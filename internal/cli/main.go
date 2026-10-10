@@ -108,10 +108,11 @@ usage:
   brig version
 
 A <ref> is the session. claude is that agent's default session, and
-claude@refactor is a session of its own, with its own guest home, its own
-sandbox, and the label reaching the agent as its display name. A label brig
-would have to rewrite is refused rather than rewritten. brig ls prints the ref
-of every sandbox, and every verb above takes one.
+claude@refactor is a session of its own. The label selects the guest home and
+the sandbox name for every agent. brig run also passes it to claude-code as
+its display name. brig sh does not pass it, and no other agent receives it.
+A label brig would have to rewrite is refused rather than rewritten. brig ls
+prints the ref of every sandbox, and every verb above takes one.
 
 global flags (left of the command, as in: brig -q run claude):
       --verbose          the execution envelope, brig's own progress and the
@@ -1129,8 +1130,9 @@ func handOver(cfg *wrap.Config, set creds.Set, t profile.Profile, tail []string,
 	return cfg.Exec(set, argv, commandTTY(cfg))
 }
 
-// agentArgs adds the agent's own session-name flag, so the name you typed
-// travels in unchanged as the display name while only the paths use the slug.
+// agentArgs adds the agent's own session-name flag. Only claude-code takes the
+// name as its display name; every other profile gets the tail unchanged, and
+// the paths use the slug either way.
 //
 // A target has no ref to name, and its profile's name is the repository's
 // word: a profile it calls claude-code may run anything, and --name means
@@ -2284,7 +2286,7 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 	}
 	// The label is the session, and it lands in the session name, the one
 	// path everything downstream reads -- the slug, the workspace, the sandbox
-	// name, the display name the agent is given.
+	// name, the display name claude-code is given.
 	if ref.Label != "" {
 		o.load.Name, o.nameGiven = ref.Label, true
 	}
