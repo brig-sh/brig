@@ -733,7 +733,7 @@ underscores. 255 bytes is the longest name of a directory.
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
 | `POST /mcp/sandboxes` | `{id, profile, servers: [{policy, server}], brigInternal}` | `{divertSocket, ca}`. Registers the MCP servers of a sandbox, apart from its routes. The broker expands each server again, so a preset's `url` and `inject` come from the preset, and a server that names a different `url` or `inject` beside a preset is a 400. A sandbox with no server, a name used twice, or no `brigInternal` is a 400. The same registration again changes nothing, so the token of a running agent stays valid. Other servers under the same id, or another address, are a 409: Brig then removes the registration, which revokes the old token, and registers again. The address must be the one the sandbox's routes use. A revoked sandbox is a 403 with `X-Brig-Refusal: revoked` |
 | `POST /mcp/tokens` | `{sandbox, session, ttlSeconds}` | `{token}`. At most 12 hours. The token carries `session`, and the broker resolves the credential for it, as for a route. A 404 when the sandbox has no MCP server registered, and a 403 with `X-Brig-Refusal: revoked` when it is revoked |
-| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends, services}`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key. `services` maps each guest service to its sandboxes |
+| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends, services}`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. A secret on a read-only store, see [Running the broker on a node](#running-the-broker-on-a-node), is never named, because no write is waiting. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key. `services` maps each guest service to its sandboxes |
 | `POST /stop` | `{ifIdle}` | `{stopping}`. With `ifIdle`, only when no sandbox is registered for routes or for a guest service |
 
 A broker on its way out answers 503 to a registration or a mint. Brig waits
@@ -764,6 +764,9 @@ broker. The cache refreshes it and writes it back, as
 [Renewal on the host](secrets.md#renewal-on-the-host) describes, so two
 sandboxes that share it share one refresh.
 
+A broker on a Kubernetes node reads the files of a mounted Secret instead.
+See [Running the broker on a node](#running-the-broker-on-a-node).
+
 The broker reads the keychain with `security`, from its own session. Measured
 on macOS 26: a process in a new session, whose parent had exited, read a
 keychain item of the login session with no prompt. A broker started from an
@@ -774,6 +777,63 @@ AWS profile, and the broker runs the host's `aws` CLI. A `gcp` route's
 secret can point at a gcloud configuration in place of a token, and the
 broker runs the host's `gcloud` CLI. See [Routes that vend](#routes-that-vend)
 and [Minted tokens](#minted-tokens).
+
+## Running the broker on a node
+
+On a Kubernetes node the broker has no keychain, no Secret Service and no
+host `aws` CLI. `brig-broker` takes flags for that case. They are for a node
+daemon that a shim of the platform starts and registers sandboxes with. Brig
+does not pass them, and nothing here changes how `brig` starts the broker on
+a workstation.
+
+| Flag | What it does |
+| --- | --- |
+| `--secret-dir <path>` | Reads every credential from the files of this directory, one file per secret, instead of from Brig's secret store |
+
+### The secret directory
+
+`--secret-dir` selects a read-only store of files. Each secret is one regular
+file named after the secret, and its bytes are the value, a trailing newline
+included. The shape is a Kubernetes Secret mounted as a volume: one file per
+key. A route's `credential.secretRef.name` names the file.
+
+```yaml
+volumes:
+  - name: brig-secrets
+    secret:
+      secretName: brig-credentials
+      defaultMode: 0440
+```
+
+The broker checks the files and not the directory. The kubelet mounts a
+Secret as a root-owned `0755` directory whose entries are symlinks through
+`..data`, so no rule about the directory's owner or mode could pass. Each
+entry is followed through its links, and these rules apply to what it
+reaches:
+
+| Entry | What the broker does |
+| --- | --- |
+| A regular file that is not world-readable (`mode & 0004 == 0`) | Serves it |
+| A regular file that any user on the node can read | Refuses to start, and the error names the file. Set `defaultMode: 0440` on the volume |
+| A name inside the secret-name grammar whose link dangles, or that cannot be read | Refuses to start, and the error names it |
+| A name outside the grammar, such as `ca.crt` (letters, digits, `-` and `_`, starting with a letter; a dot does not fit) | Skips it, and `broker.log` names it once at start |
+| A directory, or another entry that is not a regular file | Skips it, and `broker.log` names it once at start |
+| A name that starts with a dot, such as `..data` | Ignores it. It is the kubelet's own |
+
+There is no ownership rule. The node broker runs as root, or the Secret's
+`fsGroup` makes the files readable to it. A directory that does not open is
+fatal, and the broker does not start. A secret that has no file is a 502 on
+the route that reads it, with `check=credential`.
+
+The store is read-only. `Create`, `Update` and `Delete` return an error, and
+nothing writes to the directory. A secret with a lifecycle is still renewed,
+as [Renewal on the host](secrets.md#renewal-on-the-host) describes, with one
+difference. The renewed document stays in memory, because there is nowhere to
+write it. The broker logs once per secret that it cannot write the credential
+back, and serves the value it has. `GET /status` does not name the secret in
+`pending`, because no write is waiting. A restart starts from the file again,
+and a changed file replaces the held value at the next recheck, within five
+minutes. See [The renewal journal](secrets.md#the-renewal-journal).
 
 ## Routes that vend
 

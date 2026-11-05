@@ -35,6 +35,7 @@ var (
 	ErrExists      = keyring.ErrExists
 	ErrUnsupported = keyring.ErrUnsupported
 	ErrDamaged     = keyring.ErrDamaged
+	ErrReadOnly    = keyring.ErrReadOnly
 )
 
 // ProvenanceVersion is the schema version of the provenance comment document.
@@ -51,6 +52,10 @@ var (
 
 // JournalSuffix ends the name of a renewal journal. See keyring.JournalSuffix.
 const JournalSuffix = keyring.JournalSuffix
+
+// validStoreName reports whether a store reads, writes or deletes name. See
+// keyring.ValidStoreName.
+var validStoreName = keyring.ValidStoreName
 
 // JournalName is the store name of the renewal journal of name.
 func JournalName(name string) string { return keyring.JournalName(name) }
