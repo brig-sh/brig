@@ -606,7 +606,7 @@ var groups = map[string][]sub{
 		{name: "rm", flags: []string{"--force", "-f"}, operands: []operand{opPolicy}},
 		{
 			name:     "render-cilium",
-			flags:    []string{"--pod-identity"},
+			flags:    []string{"--pod-identity", "--cluster"},
 			values:   map[string]operand{"--name": opNothing, "--namespace": opNothing, "--selector": opNothing},
 			operands: []operand{opFile},
 		},
