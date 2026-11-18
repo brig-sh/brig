@@ -283,4 +283,9 @@ type Status struct {
 	Vending []string `json:"vending,omitempty"`
 	// Revoked are the sandboxes whose broker access is revoked, by id.
 	Revoked []Revocation `json:"revoked,omitempty"`
+	// Vends describes, per sandbox id, each registered route that vends:
+	// the identity its keys come from, never a key. brig info reads its own
+	// sandbox's entry, so it names the role without decrypting the pointer.
+	// A sandbox with none is left out.
+	Vends map[string]map[string]VendInfo `json:"vends,omitempty"`
 }
