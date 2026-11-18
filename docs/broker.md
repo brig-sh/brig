@@ -727,7 +727,7 @@ underscores. 255 bytes is the longest name of a directory.
 | `POST /sandboxes/<id>/revoke` | `{by, reason}`, each at most 256 bytes on one line, both optional | `{removed, remaining, already, revocation: {id, at, by, reason}}`. Removes the sandbox as `DELETE` does and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
 | `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
-| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked}`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed |
+| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends}`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key |
 | `POST /stop` | `{ifIdle}` | `{stopping}`. With `ifIdle`, only when no sandbox is registered |
 
 A broker on its way out answers 503 to a registration or a mint. Brig waits
@@ -865,6 +865,11 @@ brig: route aws: AWS role arn:aws:iam::111122223333:role/brig-coding-agent, assu
 brig: route aws: AWS role arn:aws:iam::111122223333:role/brig-coding-agent with session policies arn:aws:iam::111122223333:policy/brig-read-ec2, assumed from your profile dev
 brig: route aws: AWS as your own identity (profile dev); the sandbox can do what you can
 ```
+
+While the sandbox is registered, `brig info` names the same identity in its
+BROKER row, and `brig info --json` in `broker.vends`. It reads them from
+`GET /status`, not from the secret, so it never decrypts the pointer. A
+sandbox that is not running has no entry, and `info` names no role.
 
 ## Minted tokens
 
