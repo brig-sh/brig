@@ -25,6 +25,10 @@ type NetworkPolicy struct {
 	Metadata ObjectMeta `json:"metadata"`
 	// Spec holds the rules.
 	Spec Spec `json:"spec"`
+
+	// droppedDenyHosts lists the deny hosts Render left out. It is not
+	// marshalled.
+	droppedDenyHosts []string
 }
 
 // ObjectMeta is the Kubernetes object metadata Render writes.
@@ -86,6 +90,17 @@ type EgressRule struct {
 type EgressDenyRule struct {
 	// ToCIDR lists network ranges.
 	ToCIDR []string `json:"toCIDR,omitempty"`
+	// ToCIDRSet lists network ranges with ranges carved out of them.
+	ToCIDRSet []CIDRRule `json:"toCIDRSet,omitempty"`
+}
+
+// CIDRRule is a network range and the ranges inside it that a rule leaves
+// out.
+type CIDRRule struct {
+	// CIDR is the range.
+	CIDR string `json:"cidr"`
+	// Except lists ranges inside CIDR that the rule does not cover.
+	Except []string `json:"except,omitempty"`
 }
 
 // FQDNSelector names a DNS name. Exactly one field is set.
@@ -125,4 +140,11 @@ type DNSRule struct {
 	MatchName string `json:"matchName,omitempty"`
 	// MatchPattern is a name in which '*' is a wildcard.
 	MatchPattern string `json:"matchPattern,omitempty"`
+}
+
+// DroppedDenyHosts returns the deny hosts of the policy that Render left out,
+// in document order. Each is refused only by the absence of an allow rule for
+// it, which holds while no other policy that selects the same pods allows it.
+func (np *NetworkPolicy) DroppedDenyHosts() []string {
+	return np.droppedDenyHosts
 }

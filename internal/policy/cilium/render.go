@@ -50,7 +50,7 @@ type Options struct {
 	// PodIdentity adds a rule to the EKS Pod Identity agent.
 	PodIdentity bool
 	// BrokerCIDR is the address of the node broker, as an address or a
-	// CIDR. Empty means BrokerCIDR.
+	// prefix of its full length. Empty means BrokerCIDR.
 	BrokerCIDR string
 	// DNSSearch lists search domains of the pod's resolver beyond
 	// ClusterDomain, such as the node's own. Under a deny default the DNS
@@ -76,13 +76,13 @@ type Options struct {
 //     through Cilium's DNS proxy. toFQDNs only works for names the proxy has
 //     seen resolved. Under an allow default the rule lets every name
 //     through. Under a deny default it lets through the allow hosts,
-//     brig.internal when p has routes, and every name under ClusterDomain
-//     and o.DNSSearch. The proxy refuses any other lookup, so a guest
-//     cannot carry data out in the names it looks up.
-//   - when p has routes, a rule to the broker's address on port 443, for the
-//     node broker at brig.internal. The address is a CIDR rule, not the host
-//     entity: it sits on the node with link scope, so Cilium does not count
-//     it as the host identity.
+//     brig.internal when p has routes or MCP servers, and every name under
+//     ClusterDomain and o.DNSSearch. The proxy refuses any other lookup, so
+//     a guest cannot carry data out in the names it looks up.
+//   - when p has routes or MCP servers, a rule to the broker's address on
+//     port 443, for the node broker at brig.internal. The address is a CIDR
+//     rule, not the host entity: it sits on the node with link scope, so
+//     Cilium does not count it as the host identity.
 //   - when o.PodIdentity is set, a rule to PodIdentityCIDR and
 //     PodIdentityCIDR6 on port 80.
 //   - when o.Cluster is set, a rule to the cluster entity on every port.
@@ -97,7 +97,10 @@ type Options struct {
 //
 // Each deny CIDR becomes its own egressDeny toCIDR entry, in document order.
 // A CIDR is masked, and an IPv4-mapped one is written as the IPv4 prefix it
-// names.
+// names. When p has routes or MCP servers, a deny CIDR that covers the
+// broker's address is written as toCIDRSet with the broker in except, since
+// brig reaches the broker before it reads the deny; a deny of the broker's
+// address alone is an error.
 // Cilium has no toFQDNs for egressDeny, so a deny host cannot be rendered.
 // Under a deny default, a deny host that no allow host covers is already
 // refused and is dropped; for a deny host with '*', no allow host may match
@@ -105,7 +108,8 @@ type Options struct {
 // also an error when the policy has any allow CIDR, which may contain the
 // host's addresses, and when o.Cluster is set, since the cluster rule lets
 // through any pod or node the host may name. Any other deny host is an
-// error.
+// error. A dropped deny host is listed by DroppedDenyHosts. A deny CIDR is
+// an error when o.Cluster is set.
 //
 // A host is lowercased and loses one trailing dot. It must then be one or
 // more labels joined by '.', each a non-empty run of [a-z0-9-*]; a bare "*"
@@ -171,9 +175,10 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 			Rules: &L7Rules{},
 		}},
 	})
-	// A route is served by the node broker, which the pod reaches at
-	// brig.internal on a link-local address of the node.
-	if len(p.Spec.Routes) > 0 {
+	// A route and an MCP server are served by the node broker, which the
+	// pod reaches at brig.internal on a link-local address of the node.
+	needsBroker := len(p.Spec.Routes) > 0 || len(p.Spec.MCP) > 0
+	if needsBroker {
 		np.Spec.Egress = append(np.Spec.Egress, EgressRule{
 			ToCIDR:  []string{broker},
 			ToPorts: []PortRule{{Ports: []PortProtocol{{Port: BrokerPort, Protocol: "TCP"}}}},
@@ -246,7 +251,25 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 			if err != nil {
 				return nil, fmt.Errorf("deny[%d] cidr: %w", i, err)
 			}
-			np.Spec.EgressDeny = append(np.Spec.EgressDeny, EgressDenyRule{ToCIDR: []string{c}})
+			// Cilium matches a pod or a node by its identity, not by a CIDR
+			// rule, so a deny CIDR cannot take back what the cluster rule
+			// lets through.
+			if o.Cluster {
+				return nil, fmt.Errorf("deny[%d] cidr %q: --cluster lets through every pod and node of the cluster, and Cilium applies no CIDR rule to them, so the deny cannot be rendered", i, r.CIDR)
+			}
+			// Brig sends a call to brig.internal to the broker before it
+			// reads the deny rules, so a deny that covers the broker's
+			// address leaves the routes and MCP servers working. Cilium
+			// applies a deny before any allow, so the broker is carved out
+			// of it. A deny of the broker's address alone cannot be carved.
+			dr := EgressDenyRule{ToCIDR: []string{c}}
+			if bp, cp := netip.MustParsePrefix(broker), netip.MustParsePrefix(c); needsBroker && cp.Bits() <= bp.Bits() && cp.Contains(bp.Addr()) {
+				if cp == bp {
+					return nil, fmt.Errorf("deny[%d] cidr %q is the address of the node broker, which serves the policy's routes and MCP servers at brig.internal; brig reaches the broker before it reads the deny, and Cilium cannot deny the address and keep the broker open, so drop the deny", i, r.CIDR)
+				}
+				dr = EgressDenyRule{ToCIDRSet: []CIDRRule{{CIDR: c, Except: []string{broker}}}}
+			}
+			np.Spec.EgressDeny = append(np.Spec.EgressDeny, dr)
 		case r.Host != "":
 			h := normalizeHost(r.Host)
 			if err := checkHost(h); err != nil {
@@ -260,10 +283,13 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 			}
 			// Under a deny default the host is refused already, unless an
 			// allow host reaches it. The check is wider than Cilium's
-			// matching on purpose: it may refuse a policy that would have
-			// rendered right, and it never drops a deny host that an allow
-			// host or an allow CIDR lets through. A deny glob needs the overlap test: it
-			// can deny one name under an allow glob without covering it.
+			// matching: it may refuse a policy that would have rendered
+			// right, and it never drops a deny host that an allow host or
+			// an allow CIDR lets through. A deny glob needs the overlap
+			// test, since it can deny one name under an allow glob without
+			// covering it. The drop holds only while no other policy that
+			// selects the same pods allows the host, because Cilium joins
+			// the allow rules of every policy. So it is reported.
 			if o.Cluster {
 				return nil, fmt.Errorf("deny[%d] host %q: --cluster lets through every pod and node of the cluster, which the host may name, and Cilium egressDeny has no toFQDNs, so the deny cannot be rendered", i, r.Host)
 			}
@@ -279,6 +305,7 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 					return nil, fmt.Errorf("deny[%d] host %q overlaps allow[%d] host %q: Cilium egressDeny has no toFQDNs, so the deny cannot be rendered", i, r.Host, a.i, eg.Allow[a.i].Host)
 				}
 			}
+			np.droppedDenyHosts = append(np.droppedDenyHosts, r.Host)
 		default:
 			return nil, fmt.Errorf("deny[%d] has neither host nor cidr", i)
 		}
@@ -286,8 +313,12 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 
 	dns := []DNSRule{{MatchPattern: "*"}}
 	if deny {
-		if len(p.Spec.Routes) > 0 {
+		if needsBroker {
 			addName(DNSRule{MatchName: "brig.internal"})
+			// A route in mode host is reached at <route>.brig.internal.
+			if len(p.Spec.Routes) > 0 {
+				addName(DNSRule{MatchPattern: "*.brig.internal"})
+			}
 		}
 		depth := searchDepth(allowHosts)
 		for _, d := range search {
@@ -422,18 +453,23 @@ func canonicalCIDR(s string) (string, error) {
 	return p.Masked().String(), nil
 }
 
-// brokerPrefix returns the CIDR rule for the broker address s, which is an
-// address or a CIDR. An address becomes a prefix of its full length.
+// brokerPrefix returns the CIDR rule for the broker address s: an address,
+// or a prefix of its full length. A wider prefix is refused, because the
+// rule would open port 443 to that whole range for every selected pod.
 func brokerPrefix(s string) (string, error) {
-	if a, err := netip.ParseAddr(s); err == nil {
-		a = a.Unmap()
-		return netip.PrefixFrom(a, a.BitLen()).String(), nil
-	}
-	c, err := canonicalCIDR(s)
+	a, err := netip.ParseAddr(s)
 	if err != nil {
-		return "", fmt.Errorf("broker address %q is neither an address nor a CIDR", s)
+		p, perr := netip.ParsePrefix(s)
+		if perr != nil {
+			return "", fmt.Errorf("broker address %q is not an address", s)
+		}
+		if p.Bits() != p.Addr().BitLen() {
+			return "", fmt.Errorf("broker address %q is a range; give the one address the node broker listens on", s)
+		}
+		a = p.Addr()
 	}
-	return c, nil
+	a = a.Unmap()
+	return netip.PrefixFrom(a, a.BitLen()).String(), nil
 }
 
 // checkNamespace refuses a namespace that Kubernetes does not take as a

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -460,8 +461,8 @@ func TestRenderBrokerAddress(t *testing.T) {
 		"169.254.171.9":      "169.254.171.9/32",
 		"fd00::171:1":        "fd00::171:1/128",
 		"::ffff:169.254.1.1": "169.254.1.1/32",
-		"169.254.171.0/24":   "169.254.171.0/24",
-		"169.254.171.5/24":   "169.254.171.0/24",
+		"169.254.171.9/32":   "169.254.171.9/32",
+		"fd00::171:1/128":    "fd00::171:1/128",
 	} {
 		np, err := Render(p, Options{BrokerCIDR: in})
 		if err != nil {
@@ -472,7 +473,9 @@ func TestRenderBrokerAddress(t *testing.T) {
 			t.Errorf("%s: broker rule %q, want %q", in, got, want)
 		}
 	}
-	for _, in := range []string{"not-an-address", "169.254.171.1/40", "brig.internal"} {
+	// Negative: a range opened port 443 to all of it for every selected pod.
+	for _, in := range []string{"not-an-address", "169.254.171.1/40", "brig.internal",
+		"10.0.0.0/8", "169.254.171.0/24", "fd00::/64"} {
 		if _, err := Render(p, Options{BrokerCIDR: in}); err == nil {
 			t.Errorf("broker address %q rendered", in)
 		}
@@ -504,5 +507,157 @@ func TestRenderPodIdentityOpensBothAddresses(t *testing.T) {
 	want := []string{PodIdentityCIDR, PodIdentityCIDR6}
 	if !slices.ContainsFunc(np.Spec.Egress, func(r EgressRule) bool { return slices.Equal(r.ToCIDR, want) }) {
 		t.Errorf("no rule to %q in %+v", want, np.Spec.Egress)
+	}
+}
+
+// Negative: under --cluster a deny CIDR is refused. Cilium matches pods and
+// nodes by identity, so the deny could not take back what the cluster rule
+// lets through.
+func TestRenderRefusesADenyCIDRUnderCluster(t *testing.T) {
+	p := &v1alpha1.Policy{
+		Metadata: v1alpha1.ObjectMeta{Name: "cluster-deny-cidr"},
+		Spec: v1alpha1.PolicySpec{Egress: &v1alpha1.Egress{
+			Default: v1alpha1.EgressDeny,
+			Allow:   []v1alpha1.Rule{{Host: "api.example.com"}},
+			Deny:    []v1alpha1.Rule{{CIDR: "10.0.0.0/8"}},
+		}},
+	}
+	if _, err := Render(p, Options{Cluster: true}); err == nil || !strings.Contains(err.Error(), "deny[0] cidr") {
+		t.Errorf("err = %v, want a refusal of deny[0] cidr", err)
+	}
+	if _, err := Render(p, Options{}); err != nil {
+		t.Errorf("refused without --cluster: %v", err)
+	}
+}
+
+// A dropped deny host is reported, because it stays denied only while no
+// other policy for the same pods allows it.
+func TestRenderReportsADroppedDenyHost(t *testing.T) {
+	np, err := Render(loadPolicy(t, "deny-host-dropped"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := np.DroppedDenyHosts(); !slices.Equal(got, []string{"evil.example.com"}) {
+		t.Errorf("DroppedDenyHosts = %q, want evil.example.com", got)
+	}
+	np, err = Render(loadPolicy(t, "deny-default"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := np.DroppedDenyHosts(); len(got) != 0 {
+		t.Errorf("DroppedDenyHosts = %q with no deny host", got)
+	}
+	out, err := RenderYAML(loadPolicy(t, "deny-host-dropped"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(out, []byte("evil.example.com")) {
+		t.Errorf("the dropped host reached the object:\n%s", out)
+	}
+}
+
+// An MCP server is served by the node broker at brig.internal, as a route
+// is, so a policy with MCP servers and no routes still reaches the broker
+// and looks brig.internal up. Before, both rules keyed on routes alone and
+// the pod's calls to its MCP servers were dropped.
+func TestRenderMCPServersReachTheBroker(t *testing.T) {
+	p, err := policy.Parse([]byte(`apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: mcp
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: api.anthropic.com
+  mcp:
+    - name: nofire
+      preset: nofire
+      credential:
+        secretRef: {name: nofire-mcp}
+      tools:
+        allow: [nofire_search_entities]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	np, err := Render(&p, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(np.Spec.Egress, func(r EgressRule) bool { return slices.Equal(r.ToCIDR, []string{BrokerCIDR}) }) {
+		t.Errorf("no rule to the broker at %s in %+v", BrokerCIDR, np.Spec.Egress)
+	}
+	if !dnsAnswers(dnsNames(t, np), "brig.internal") {
+		t.Errorf("the DNS rule does not answer brig.internal: %+v", dnsNames(t, np))
+	}
+}
+
+// Brig reaches the broker before it reads the deny rules, so a deny of the
+// link-local range keeps a policy's routes working. Cilium applies a deny
+// before any allow, so the rendered deny leaves the broker out; without
+// that, the deny of 169.254.0.0/16 also dropped the calls to brig.internal.
+// A policy with no routes or MCP servers keeps the plain deny, and a deny
+// of the broker's address alone, which cannot be carved, is refused.
+func TestRenderKeepsTheBrokerOutOfADenyCIDR(t *testing.T) {
+	denyOnly := func(c string) *v1alpha1.Policy {
+		eg := &v1alpha1.Egress{Default: v1alpha1.EgressDeny, Deny: []v1alpha1.Rule{{CIDR: c}}}
+		return &v1alpha1.Policy{Metadata: v1alpha1.ObjectMeta{Name: "cidrs"}, Spec: v1alpha1.PolicySpec{Egress: eg}}
+	}
+	withRoutes := func(p *v1alpha1.Policy) *v1alpha1.Policy {
+		p.Spec.Routes = []v1alpha1.Route{{Name: "r"}}
+		return p
+	}
+	np, err := Render(withRoutes(denyOnly("169.254.0.0/16")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []EgressDenyRule{{ToCIDRSet: []CIDRRule{{CIDR: "169.254.0.0/16", Except: []string{BrokerCIDR}}}}}
+	if !reflect.DeepEqual(np.Spec.EgressDeny, want) {
+		t.Errorf("egressDeny = %+v, want %+v", np.Spec.EgressDeny, want)
+	}
+	np, err = Render(withRoutes(denyOnly("169.254.0.0/16")), Options{BrokerCIDR: "169.254.171.9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := np.Spec.EgressDeny[0].ToCIDRSet; len(got) != 1 || !slices.Equal(got[0].Except, []string{"169.254.171.9/32"}) {
+		t.Errorf("--broker-address is not the except: %+v", np.Spec.EgressDeny)
+	}
+	np, err = Render(denyOnly("169.254.0.0/16"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []EgressDenyRule{{ToCIDR: []string{"169.254.0.0/16"}}}; !reflect.DeepEqual(np.Spec.EgressDeny, want) {
+		t.Errorf("without routes egressDeny = %+v, want %+v", np.Spec.EgressDeny, want)
+	}
+	np, err = Render(withRoutes(denyOnly("203.0.113.0/24")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []EgressDenyRule{{ToCIDR: []string{"203.0.113.0/24"}}}; !reflect.DeepEqual(np.Spec.EgressDeny, want) {
+		t.Errorf("a deny away from the broker egressDeny = %+v, want %+v", np.Spec.EgressDeny, want)
+	}
+	_, err = Render(withRoutes(denyOnly("169.254.171.1/32")), Options{})
+	if err == nil || !strings.Contains(err.Error(), "deny[0]") || !strings.Contains(err.Error(), "broker") {
+		t.Errorf("a deny of the broker's address alone: err = %v, want one naming deny[0] and the broker", err)
+	}
+}
+
+// Under a deny default the DNS rule answers the names of host-mode routes,
+// <route>.brig.internal, beside brig.internal. Before, only brig.internal
+// was answered, so a route on the github-api preset never resolved.
+func TestRenderDNSAnswersHostModeRoutes(t *testing.T) {
+	p := &v1alpha1.Policy{Metadata: v1alpha1.ObjectMeta{Name: "routes"}, Spec: v1alpha1.PolicySpec{
+		Egress: &v1alpha1.Egress{Default: v1alpha1.EgressDeny},
+		Routes: []v1alpha1.Route{{Name: "github-api"}},
+	}}
+	np, err := Render(p, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"brig.internal", "github-api.brig.internal"} {
+		if !dnsAnswers(dnsNames(t, np), name) {
+			t.Errorf("the DNS rule does not answer %s: %+v", name, dnsNames(t, np))
+		}
 	}
 }

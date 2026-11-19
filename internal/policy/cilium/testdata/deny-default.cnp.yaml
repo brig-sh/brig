@@ -23,6 +23,7 @@ spec:
         - matchPattern: '*.*.*.*.githubusercontent.com'
         - matchPattern: '*.*.*.*.*.githubusercontent.com'
         - matchName: brig.internal
+        - matchPattern: '*.brig.internal'
         - matchPattern: '**.cluster.local'
         - matchPattern: '*.cluster.local'
         - matchPattern: '*.*.cluster.local'
