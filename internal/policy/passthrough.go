@@ -74,6 +74,23 @@ func refuseOwnAllow(p Policy) error {
 }
 
 // passthroughHost is the host of the upstream of r, after its preset fills it.
+// PassthroughHosts returns the upstream host of each passthrough route of p,
+// by route name.
+func PassthroughHosts(p Policy) (map[string]string, error) {
+	hosts := map[string]string{}
+	for _, r := range p.Spec.Routes {
+		if !r.Passthrough {
+			continue
+		}
+		h, err := passthroughHost(r)
+		if err != nil {
+			return nil, fmt.Errorf("policy %s: %w", p.Metadata.Name, err)
+		}
+		hosts[r.Name] = h
+	}
+	return hosts, nil
+}
+
 func passthroughHost(r v1alpha1.Route) (string, error) {
 	e, err := ExpandRoute(r)
 	if err != nil {

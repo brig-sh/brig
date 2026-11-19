@@ -3,6 +3,7 @@ package cilium
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -328,9 +329,10 @@ type allowHost struct {
 }
 
 // Check returns an error for an option Kubernetes or Cilium would not take:
-// a namespace that is not a DNS-1123 label, a broker address that is neither
-// an address nor a CIDR, or a search domain that is not a name. Render makes
-// the same checks.
+// a name that is not a DNS-1123 subdomain, a pod selector label Kubernetes
+// would refuse, a namespace that is not a DNS-1123 label, a broker address
+// that is neither an address nor a CIDR, or a search domain that is not a
+// name. Render makes the same checks.
 func (o Options) Check() error {
 	_, _, err := o.resolve()
 	return err
@@ -339,6 +341,16 @@ func (o Options) Check() error {
 // resolve checks o and returns the broker's CIDR rule and the search domains
 // the DNS rule answers under, ClusterDomain first.
 func (o Options) resolve() (broker string, search []string, err error) {
+	if o.Name != "" {
+		if err := checkObjectName(o.Name); err != nil {
+			return "", nil, err
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(o.PodSelector)) {
+		if err := checkLabel(k, o.PodSelector[k]); err != nil {
+			return "", nil, err
+		}
+	}
 	if o.Namespace != "" {
 		if err := checkNamespace(o.Namespace); err != nil {
 			return "", nil, err
@@ -471,6 +483,58 @@ func checkObjectName(name string) error {
 		}
 	}
 	return nil
+}
+
+// checkLabel refuses a pod selector label that Kubernetes would not take: a
+// key that is not an optional DNS-1123 subdomain prefix and '/' before a
+// name, or a value that is neither empty nor a name. A name is at most 63
+// characters of [A-Za-z0-9-_.] that start and end with a letter or digit.
+// Cilium's source prefixes "k8s:" and "any:" may come before the key.
+func checkLabel(key, value string) error {
+	bad := func(what, why string) error {
+		return fmt.Errorf("selector %s=%s: the %s %s; Kubernetes takes no such label", key, value, what, why)
+	}
+	k := key
+	for _, src := range []string{"k8s:", "any:"} {
+		k = strings.TrimPrefix(k, src)
+	}
+	name := k
+	if prefix, rest, ok := strings.Cut(k, "/"); ok {
+		if err := checkObjectName(prefix); err != nil {
+			return bad("key prefix", fmt.Sprintf("%q is not a DNS-1123 subdomain", prefix))
+		}
+		name = rest
+	}
+	if why := labelNameProblem(name); why != "" {
+		return bad("key", why)
+	}
+	if value != "" {
+		if why := labelNameProblem(value); why != "" {
+			return bad("value", why)
+		}
+	}
+	return nil
+}
+
+// labelNameProblem says why s is not a Kubernetes label name, or returns ""
+// when it is one.
+func labelNameProblem(s string) string {
+	switch {
+	case s == "":
+		return "is empty"
+	case len(s) > 63:
+		return "is longer than 63 characters"
+	}
+	alnum := func(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !alnum(c) && c != '-' && c != '_' && c != '.' {
+			return "holds a character other than A-Z, a-z, 0-9, '-', '_' and '.'"
+		}
+	}
+	if !alnum(s[0]) || !alnum(s[len(s)-1]) {
+		return "does not start and end with a letter or a digit"
+	}
+	return ""
 }
 
 // copyLabels returns a copy of m, or nil when m is empty, so the policy does

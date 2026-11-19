@@ -1364,7 +1364,11 @@ the policy does not name. Without the flag a deny default cuts those off.
 `--broker-address` takes the node broker's address or CIDR, when it is not
 `169.254.171.1`. `--dns-search` is repeatable and adds a search domain of
 the pod's resolver, as described below. A flag value Kubernetes or Cilium
-would not take is refused as a usage error.
+would not take is refused as a usage error, before anything is printed: a
+`--name` that is not an object name, a `--selector` label Kubernetes would
+refuse, or the same `--selector` key given twice. A passthrough route that
+the policy's egress reaches is refused as a run refuses it, since the pod
+would send its own key straight to the upstream.
 
 The mapping:
 

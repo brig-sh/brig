@@ -2881,6 +2881,10 @@ func TestRenderCiliumUsageErrors(t *testing.T) {
 		"no key":       {"render-cilium", path, "--selector", "=x"},
 		"unknown flag": {"render-cilium", path, "--bogus"},
 		"missing file": {"render-cilium", filepath.Join(t.TempDir(), "none.yaml")},
+		// Negative: these rendered and exited 0.
+		"bad broker address": {"render-cilium", path, "--name", "x", "--broker-address", "not-an-address"},
+		"bad namespace":      {"render-cilium", path, "--name", "x", "--namespace", "Agents_1"},
+		"glob search domain": {"render-cilium", path, "--name", "x", "--dns-search", "*.example.com"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := captureStdout(t, func() error { return policyCmd(args) })
@@ -2902,5 +2906,172 @@ func TestRenderCiliumRefusesAGlobCiliumCannotExpress(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "a?.example.com") {
 		t.Errorf("error does not name the rule: %v", err)
+	}
+}
+
+// A flag value Kubernetes or Cilium would not take is a usage mistake.
+func TestRenderCiliumRefusesABadFlagValueAsUsage(t *testing.T) {
+	path := writeRenderFile(t, renderDenyBody)
+	for _, args := range [][]string{
+		{"render-cilium", path, "--name", "x", "--broker-address", "not-an-address"},
+		{"render-cilium", path, "--name", "x", "--namespace", "Agents"},
+	} {
+		_, err := captureStdout(t, func() error { return policyCmd(args) })
+		var ue *usageError
+		if !errors.As(err, &ue) {
+			t.Errorf("%q: err = %v, want a usage error", args, err)
+		}
+	}
+}
+
+// --dns-search and --broker-address reach the rendered object.
+func TestRenderCiliumHonorsTheDNSAndBrokerFlags(t *testing.T) {
+	path := writeRenderFile(t, renderDenyBody)
+	out, err := captureStdout(t, func() error {
+		return policyCmd([]string{"render-cilium", path, "--name", "x",
+			"--dns-search", "us-west-2.compute.internal", "--dns-search", "corp.example",
+			"--broker-address", "169.254.171.9"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"'*.us-west-2.compute.internal'", "'*.corp.example'", "'*.cluster.local'"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %s:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "matchPattern: '*'\n") {
+		t.Errorf("a deny default answers every lookup:\n%s", out)
+	}
+}
+
+// brig policy --help names every render-cilium flag.
+func TestPolicyHelpNamesEveryRenderCiliumFlag(t *testing.T) {
+	for _, flag := range []string{"--name", "--namespace", "--selector", "--pod-identity",
+		"--cluster", "--broker-address", "--dns-search"} {
+		if !strings.Contains(policyUsage, flag) {
+			t.Errorf("brig policy --help does not name %s", flag)
+		}
+	}
+}
+
+// A --name or --selector value Kubernetes would refuse is a usage error, as
+// the other flag values are, and nothing is printed. Before, --selector was
+// never checked, a bad --name failed inside Render as a plain error, and a
+// repeated --selector key silently replaced the earlier value.
+func TestRenderCiliumRefusesABadNameOrSelectorAsUsage(t *testing.T) {
+	path := writeRenderFile(t, renderDenyBody)
+	for name, args := range map[string][]string{
+		"bad name":            {"render-cilium", path, "--name", "Web_Only"},
+		"bad selector key":    {"render-cilium", path, "--name", "x", "--selector", "app name=web"},
+		"bad selector value":  {"render-cilium", path, "--name", "x", "--selector", "app=-web"},
+		"bad selector prefix": {"render-cilium", path, "--name", "x", "--selector", "Example.COM/app=web"},
+		"long selector value": {"render-cilium", path, "--name", "x", "--selector", "app=" + strings.Repeat("a", 64)},
+		"repeated selector":   {"render-cilium", path, "--name", "x", "--selector", "app=web", "--selector", "app=api"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := captureStdout(t, func() error { return policyCmd(args) })
+			var ue *usageError
+			if !errors.As(err, &ue) {
+				t.Errorf("err = %v, want a usage error", err)
+			}
+			if out != "" {
+				t.Errorf("printed before failing: %q", out)
+			}
+		})
+	}
+	// Labels Kubernetes takes still render: a prefixed key, an empty value,
+	// and Cilium's k8s: source prefix.
+	out, err := captureStdout(t, func() error {
+		return policyCmd([]string{"render-cilium", path, "--name", "x",
+			"--selector", "app.kubernetes.io/name=web", "--selector", "tier=", "--selector", "k8s:team=a_b.c"})
+	})
+	if err != nil {
+		t.Fatalf("valid labels refused: %v", err)
+	}
+	for _, want := range []string{"app.kubernetes.io/name: web", "k8s:team: a_b.c"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// A run and `brig policy check` refuse a passthrough route that the egress
+// reaches, and render-cilium did not check: a policy with default allow and
+// a passthrough route rendered as allow-all, so the pod sent its own key
+// straight to api.anthropic.com. It is refused now, and nothing is printed.
+// The same route under a deny default still renders.
+func TestRenderCiliumRefusesAPassthroughRouteThatEgressReaches(t *testing.T) {
+	const route = "  routes:\n    - name: anthropic\n      preset: anthropic-api-key\n      passthrough: true\n"
+	head := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: pass\nspec:\n"
+	open := writeRenderFile(t, head+"  egress:\n    default: allow\n"+route)
+	out, err := captureStdout(t, func() error { return policyCmd([]string{"render-cilium", open}) })
+	if err == nil {
+		t.Fatalf("a passthrough route under an allow default rendered:\n%s", out)
+	}
+	if out != "" {
+		t.Errorf("printed before failing: %q", out)
+	}
+	if !strings.Contains(err.Error(), "route anthropic of policy pass is passthrough") {
+		t.Errorf("refusal does not name the route: %v", err)
+	}
+	closed := writeRenderFile(t, head+"  egress:\n    default: deny\n"+route)
+	if _, err := captureStdout(t, func() error { return policyCmd([]string{"render-cilium", closed}) }); err != nil {
+		t.Errorf("a passthrough route under a deny default was refused: %v", err)
+	}
+}
+
+// Cilium reads app, k8s:app and any:app as one label, so --selector keys
+// that differ only by that source prefix are the same key given twice.
+// Before, they passed as distinct keys, and with different values the
+// endpointSelector matched no pod.
+func TestRenderCiliumRefusesASelectorKeyGivenTwiceUnderAPrefix(t *testing.T) {
+	path := writeRenderFile(t, renderDenyBody)
+	_, err := captureStdout(t, func() error {
+		return policyCmd([]string{"render-cilium", path, "--name", "x", "--selector", "app=claude", "--selector", "k8s:app=agent"})
+	})
+	var ue *usageError
+	if !errors.As(err, &ue) || !strings.Contains(err.Error(), "twice") {
+		t.Errorf("err = %v, want a usage error naming the key given twice", err)
+	}
+}
+
+// --cluster opens every pod and node to the pod, so a passthrough route to
+// an upstream inside the cluster would let the guest reach it past the
+// broker with its own key. It is refused under --cluster, as a deny host
+// is, whether the upstream is written in full, as an address, or as a short
+// name the pod's resolver completes to a Service: a single label, or a name
+// ending in .svc or .svc.cluster. Before, the short names rendered. The same
+// route renders without --cluster, and a passthrough route to an upstream
+// outside the cluster renders under it.
+func TestRenderCiliumRefusesAnInClusterPassthroughUnderCluster(t *testing.T) {
+	head := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: gw\nspec:\n  egress:\n    default: deny\n"
+	route := func(upstream string) string {
+		return writeRenderFile(t, head+"  routes:\n    - name: gateway\n      upstream: "+upstream+
+			"\n      passthrough: true\n      guest:\n        env:\n          GW_URL: \"{route.url}\"\n")
+	}
+	for _, upstream := range []string{
+		"https://llm-gateway.ai.svc.cluster.local",
+		"https://llm-gateway.ai.svc.cluster",
+		"https://llm-gateway.ai.svc",
+		"https://llm-gateway",
+		"https://10.2.3.4",
+	} {
+		path := route(upstream)
+		_, err := captureStdout(t, func() error { return policyCmd([]string{"render-cilium", path, "--cluster"}) })
+		if err == nil || !strings.Contains(err.Error(), "route gateway of policy gw is passthrough") || !strings.Contains(err.Error(), "--cluster") {
+			t.Errorf("%s under --cluster: err = %v, want the refusal naming the route and --cluster", upstream, err)
+		}
+		if _, err := captureStdout(t, func() error { return policyCmd([]string{"render-cilium", path}) }); err != nil {
+			t.Errorf("%s without --cluster was refused: %v", upstream, err)
+		}
+	}
+	external := route("https://llm.example.com")
+	if _, err := captureStdout(t, func() error { return policyCmd([]string{"render-cilium", external, "--cluster"}) }); err != nil {
+		t.Errorf("a passthrough to an external upstream was refused under --cluster: %v", err)
+	}
+	outside := writeRenderFile(t, head+"  routes:\n    - name: anthropic\n      preset: anthropic-api-key\n      passthrough: true\n")
+	if _, err := captureStdout(t, func() error { return policyCmd([]string{"render-cilium", outside, "--cluster"}) }); err != nil {
+		t.Errorf("a passthrough to an upstream outside the cluster was refused under --cluster: %v", err)
 	}
 }
