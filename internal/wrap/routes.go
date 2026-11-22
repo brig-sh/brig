@@ -389,6 +389,15 @@ func vendLines(vends map[string]injector.VendInfo) []string {
 				v.AWSProfile))
 			continue
 		}
+		// The policy stays in the broker: it can be 2048 characters, which
+		// is no line to print on every run.
+		if v.Mode == "scoped" {
+			out = append(out, fmt.Sprintf("route %s: AWS as your own identity, narrowed by the scope policy "+
+				"in the secret (profile %s)", name, v.AWSProfile))
+			continue
+		}
+		// A mode this brig does not know falls through to this line, which
+		// claims too much and never too little.
 		out = append(out, fmt.Sprintf("route %s: AWS as your own identity (profile %s); "+
 			"the sandbox can do what you can", name, v.AWSProfile))
 	}
