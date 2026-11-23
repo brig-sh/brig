@@ -1380,7 +1380,7 @@ The mapping:
 | `default: deny` | `enableDefaultDeny: {egress: true}` and the allow rules |
 | `default: allow` | `enableDefaultDeny: {egress: false}` and the deny rules only. Cilium then allows everything else |
 | allow `host` | `toFQDNs` with `matchName`, or `matchPattern` for a glob. Cilium's `*` does not cross a dot, so a leading `*.` becomes `**.` and then `*.`, `*.*.` and so on, up to five labels. See below |
-| allow `cidr` | `toCIDR`, masked. An IPv4-mapped CIDR such as `::ffff:10.0.0.0/104` is written as the IPv4 CIDR it names, `10.0.0.0/8`, as brig's enforcer reads it. One that covers every `--cluster-cidr` range also opens the cluster entity. See below |
+| allow `cidr` | `toCIDR`, masked. An IPv4-mapped CIDR such as `::ffff:10.0.0.0/104` is written as the IPv4 CIDR it names, `10.0.0.0/8`, as brig's enforcer reads it. Allow CIDRs that cover every `--cluster-cidr` range, in each family the cluster has, also open the cluster entity. On a dual-stack cluster, an allow of one family's ranges leaves it closed, because the entity would open the other family too, and stderr says so. See below |
 | deny `cidr` | `egressDeny` with `toCIDR`, written the same way. One that covers every `--cluster-cidr` range also denies every pod and node. See below. With `spec.routes` or `spec.mcp`, one that covers the broker's address, such as `169.254.0.0/16`, is written as `toCIDRSet` with the broker in `except`: brig reaches the broker before it reads the deny, and Cilium applies a deny before any allow. A deny of the broker's address alone is refused |
 | deny `host` | refused, because `egressDeny` has no `toFQDNs`. Under a deny default, a host that no allow host reaches is dropped, because it is already denied, and stderr names it. See below. It is refused when the policy has any allow `cidr`, because the renderer cannot tell whether the CIDR contains the host. It is refused under `--cluster`, because the cluster rule lets through any pod or node the host may name, such as one under `*.svc.cluster.local` |
 | `spec.routes`, `spec.mcp` | a rule to the broker's address (`169.254.171.1/32`, or `--broker-address`) on port 443, where the node broker serves `brig.internal`. A CIDR rule, not the `host` entity: the address has link scope on the node and Cilium does not count it as the host |
@@ -1399,6 +1399,14 @@ policy applies.
 | covers all of them | `toCIDR`, and a deny of every pod in every namespace, of kube-dns on every port but 53, and of the `host`, `remote-node`, `kube-apiserver`, `health`, `init`, `ingress` and `unmanaged` entities | `toCIDR`, and a rule to the `cluster` entity |
 | covers part of them | refused: Cilium cannot tell those pods and nodes from the others by address | `toCIDR`. The pods and nodes in it stay closed, and stderr says so |
 | private, with no `--cluster-cidr` | refused under an allow default or `--cluster`, where the pod reaches the cluster. Rendered as `toCIDR` under a deny default without `--cluster` | `toCIDR`, with a warning on stderr |
+| IPv6, and `--cluster-cidr` names no IPv6 range | refused under an allow default, under `--cluster`, or when an allow `cidr` opens the cluster entity: the pods and nodes of an IPv6 cluster have global addresses | `toCIDR` |
+| private, outside the given ranges | `toCIDR`, with a warning on stderr where the pod reaches the cluster: if the cluster uses the range, add it to `--cluster-cidr` | `toCIDR` |
+
+Name every range the cluster's pods and nodes use, in both families: a
+secondary pod range, and the IPv6 range of a dual-stack cluster. A CIDR is
+read against the ranges of its own family. A range left out is not denied.
+On a cluster with no IPv6, a policy's IPv6 deny reaches no pod, so render a
+policy without it.
 
 kube-dns stays reachable on port 53 under a deny of the cluster, because the
 DNS rule sends every lookup there. The private ranges are `10.0.0.0/8`,
