@@ -117,12 +117,16 @@ type Options struct {
 //
 // Cilium applies no CIDR rule to a pod or a node, so a CIDR is also read
 // against o.ClusterCIDRs. A deny CIDR that covers all of them also denies
-// every pod and node (see clusterDeny), and an allow CIDR that covers all of
-// them also opens the cluster entity. A deny of part of them is an error.
-// Without o.ClusterCIDRs, a deny of a private range is an error under an
-// allow default or o.Cluster. An allow of part of the cluster, or of a
-// private range, leaves those pods and nodes closed and is listed by
-// Warnings.
+// every pod and node (see clusterDeny). Allow CIDRs that cover all of them,
+// in every family the cluster has, also open the cluster entity; an allow
+// that covers one family of a dual-stack cluster leaves it closed and is
+// listed by Warnings. A deny of part of them is an error.
+// The pod reaches the cluster under an allow default, under o.Cluster, and
+// once allow CIDRs opened the cluster entity. There, without o.ClusterCIDRs,
+// a deny of a private range is an error, and so is an IPv6 deny when
+// o.ClusterCIDRs names no IPv6 range. A CIDR is read against the ranges of
+// its own family. An allow of part of the cluster, or of a private range,
+// leaves those pods and nodes closed and is listed by Warnings.
 //
 // A host is lowercased and loses one trailing dot. It must then be one or
 // more labels joined by '.', each a non-empty run of [a-z0-9-*]; a bare "*"
@@ -221,9 +225,13 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 	}
 	// allowCIDR is the index of the first allow CIDR, or -1.
 	allowCIDR := -1
-	// allowCluster and denyCluster are set by an allow or a deny CIDR that
-	// covers every range in o.ClusterCIDRs.
+	// allowCluster is set when the allow CIDRs cover every range in
+	// o.ClusterCIDRs, of every family. denyCluster is set by a deny CIDR
+	// that covers every range of its own family.
 	var allowCluster, denyCluster bool
+	// allowFamily maps a family, true for IPv4, to the index of the first
+	// allow CIDR that covers every cluster range of that family.
+	allowFamily := map[bool]int{}
 	// Under an allow default Cilium already lets the traffic of every allow
 	// rule through, so the rules would add nothing.
 	if deny {
@@ -257,7 +265,10 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 				np.Spec.Egress = append(np.Spec.Egress, EgressRule{ToCIDR: []string{c}})
 				switch reach := res.clusterReach(c); {
 				case reach == reachAll:
-					allowCluster = true
+					is4 := netip.MustParsePrefix(c).Addr().Is4()
+					if _, ok := allowFamily[is4]; !ok {
+						allowFamily[is4] = i
+					}
 				case reach == reachPart:
 					np.warnings = append(np.warnings, fmt.Sprintf("allow[%d] cidr %q covers part of the cluster's ranges. Cilium opens a pod or a node by its identity, not by its address, so that part stays closed", i, r.CIDR))
 				case reach == reachMaybe:
@@ -265,6 +276,25 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 				}
 			default:
 				return nil, fmt.Errorf("allow[%d] has neither host nor cidr", i)
+			}
+		}
+	}
+	// Cilium opens a pod or a node by its identity, which carries the
+	// addresses of both families. An allow of the IPv4 ranges of a
+	// dual-stack cluster would open its IPv6 addresses too, which brig does
+	// not, so the cluster opens only once every family is covered.
+	if len(allowFamily) > 0 {
+		allowCluster = true
+		for _, is4 := range res.families() {
+			if _, ok := allowFamily[is4]; !ok {
+				allowCluster = false
+			}
+		}
+		if !allowCluster {
+			for _, is4 := range res.families() {
+				if i, ok := allowFamily[is4]; ok {
+					np.warnings = append(np.warnings, fmt.Sprintf("allow[%d] cidr %q covers the cluster's %s ranges and not its %s ones. Cilium opens a pod or a node by its identity, which holds addresses of both families, so the cluster stays closed; allow the %s ranges too to open it", i, eg.Allow[i].CIDR, familyName(is4), familyName(!is4), familyName(!is4)))
+				}
 			}
 		}
 	}
@@ -280,13 +310,26 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 			// CIDR rule to it. A deny that covers all of the cluster's
 			// ranges is rendered as a deny of every pod and node as well.
 			// A deny of only part of them cannot be rendered.
+			//
+			// An IPv6 cluster gives its pods and nodes global addresses,
+			// so no fallback range can tell whether an IPv6 deny covers
+			// them. Where the pod reaches the cluster, an IPv6 deny needs
+			// the cluster's IPv6 ranges. The pod reaches it under an allow
+			// default, under --cluster, and once an allow CIDR opened the
+			// cluster entity.
+			reaches := !deny || o.Cluster || allowCluster
+			if reaches && netip.MustParsePrefix(c).Addr().Is6() && !res.hasIPv6() {
+				return nil, fmt.Errorf("deny[%d] cidr %q is IPv6, and --cluster-cidr names no IPv6 range: the pods and nodes of an IPv6 cluster have global addresses, which Cilium does not match by address; pass the cluster's IPv6 ranges with --cluster-cidr, or, on a cluster with no IPv6, render the policy without this deny, which no pod could use", i, r.CIDR)
+			}
 			switch reach := res.clusterReach(c); {
 			case reach == reachAll:
 				denyCluster = true
-			case reach == reachPart:
+			case reach == reachPart && reaches:
 				return nil, fmt.Errorf("deny[%d] cidr %q covers part of the cluster's ranges, and Cilium matches a pod or a node by its identity, not by its address, so only a deny of all of them can be rendered", i, r.CIDR)
-			case reach == reachMaybe && (!deny || o.Cluster):
+			case reach == reachMaybe && reaches:
 				return nil, fmt.Errorf("deny[%d] cidr %q is a private range and may cover pods or nodes of the cluster, which Cilium does not match by address; pass the cluster's ranges with --cluster-cidr", i, r.CIDR)
+			case reach == reachNone && reaches && len(res.cluster) > 0 && isPrivate(netip.MustParsePrefix(c)):
+				np.warnings = append(np.warnings, fmt.Sprintf("deny[%d] cidr %q is a private range outside --cluster-cidr. If pods or nodes of the cluster take addresses from it, add it to --cluster-cidr, or the deny does not reach them. If it is the Service range, the deny does not apply either: Cilium turns a Service address into a pod's before policy, and the Service range does not belong in --cluster-cidr", i, r.CIDR))
 			}
 			// Brig sends a call to brig.internal to the broker before it
 			// reads the deny rules, so a deny that covers the broker's
@@ -504,8 +547,13 @@ func (res resolved) clusterReach(c string) reach {
 		}
 		return reachNone
 	}
+	// A CIDR is read against the ranges of its own family: an IPv6 deny
+	// says nothing of the IPv4 addresses of a dual-stack pod.
 	all, any := true, false
 	for _, r := range res.cluster {
+		if r.Addr().Is4() != p.Addr().Is4() {
+			continue
+		}
 		if !p.Overlaps(r) {
 			all = false
 			continue
@@ -516,12 +564,52 @@ func (res resolved) clusterReach(c string) reach {
 		}
 	}
 	switch {
-	case all:
+	case any && all:
 		return reachAll
 	case any:
 		return reachPart
 	}
 	return reachNone
+}
+
+// families lists the families of the cluster's ranges, IPv4 first, as true
+// for IPv4 and false for IPv6.
+func (res resolved) families() []bool {
+	var fams []bool
+	for _, is4 := range []bool{true, false} {
+		if slices.ContainsFunc(res.cluster, func(r netip.Prefix) bool { return r.Addr().Is4() == is4 }) {
+			fams = append(fams, is4)
+		}
+	}
+	return fams
+}
+
+// familyName names the family is4 stands for.
+func familyName(is4 bool) string {
+	if is4 {
+		return "IPv4"
+	}
+	return "IPv6"
+}
+
+// hasIPv6 reports whether the cluster's ranges name an IPv6 range.
+func (res resolved) hasIPv6() bool {
+	for _, r := range res.cluster {
+		if r.Addr().Is6() {
+			return true
+		}
+	}
+	return false
+}
+
+// isPrivate reports whether p overlaps a range in privateRanges.
+func isPrivate(p netip.Prefix) bool {
+	for _, r := range privateRanges {
+		if p.Overlaps(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // clusterDeny returns the deny rules for every pod and node of the cluster,
