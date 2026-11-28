@@ -5,6 +5,7 @@ package login
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -14,9 +15,12 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth/fakeas"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 const enrollHostKey = "hk-SECRET-host-key"
@@ -115,10 +119,11 @@ func TestLoginSucceedsWhenEnrollmentIsSkipped(t *testing.T) {
 	}
 }
 
-func TestLoginKeepsTheSignInButNoRecordWhenRevoked(t *testing.T) {
+func TestLoginKeepsTheSignInAndMarksTheRecordRevoked(t *testing.T) {
 	m := loginHost(t)
 	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(403, `{"error":{"code":"host_revoked"}}`, nil)})
-	// An earlier record for this deployment goes too.
+	// An earlier record for this deployment keeps its pinned key and loses its
+	// host key.
 	if err := testHosts.Save(hostlease.HostRecord{Deployment: s.URL, HostKey: "old", SigningKeyID: "k1", SigningPublicKey: make([]byte, 32)}); err != nil {
 		t.Fatal(err)
 	}
@@ -129,11 +134,69 @@ func TestLoginKeepsTheSignInButNoRecordWhenRevoked(t *testing.T) {
 	if _, ok := m.items[s.URL]; !ok {
 		t.Error("the sign-in was not kept")
 	}
-	if _, err := testHosts.Load(s.URL); !errors.Is(err, hostlease.ErrNotFound) {
-		t.Errorf("a host record exists: %v", err)
+	got, err := testHosts.Load(s.URL)
+	if err != nil || !got.Revoked || got.RevokedAt.IsZero() || got.SigningKeyID != "k1" || got.HostKey != "" {
+		t.Errorf("record = %+v, %v; want a revoked marker with the pinned key and no host key", got, err)
 	}
-	if !strings.Contains(out.String(), "revoked this machine's enrollment") || !strings.Contains(out.String(), "You are still signed in.") {
+	if !strings.Contains(out.String(), "revoked this machine's enrollment") || !strings.Contains(out.String(), "You are still signed in") {
 		t.Errorf("out = %q", out.String())
+	}
+}
+
+// With no earlier record the marker still exists: the next run must not take
+// a revocation for "not enrolled". brig logout clears it, and so does an
+// enrollment the deployment accepts.
+func TestRevokedMarkerWithNoEarlierRecordIsRefusedUntilLogoutOrRestore(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(403, `{"error":{"code":"host_revoked"}}`, nil)})
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := testHosts.Load(s.URL)
+	if err != nil || !got.Revoked {
+		t.Fatalf("record = %+v, %v; want a revoked marker", got, err)
+	}
+	// The next run is refused, whatever the server would say.
+	d, _ := nofireauth.ParseDeployment(s.URL)
+	r := &hostlease.Runner{
+		Deployment: func() (nofireauth.Deployment, error) { return d, nil },
+		OpenStore:  func(context.Context) (hostlease.Store, error) { return testHosts, nil },
+		Token:      func(nofireauth.Deployment) hostlease.TokenResult { return hostlease.TokenResult{Token: "t"} },
+		Leases:     func() (*hostlease.LeaseStore, error) { return hostlease.NewLeaseStore(t.TempDir()), nil },
+		MachineID:  func() (string, error) { return "m", nil },
+		Out:        io.Discard,
+	}
+	_, err = r.PolicySource(context.Background(), wrap.PolicyRun{Verbosity: wrap.Normal})
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "revoked this host") {
+		t.Fatalf("err = %v, want the revoked refusal", err)
+	}
+	// Logout clears the marker.
+	out.Reset()
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, err := testHosts.Load(s.URL); !errors.Is(err, hostlease.ErrNotFound) {
+		t.Errorf("the marker survived logout: %v", err)
+	}
+}
+
+// An administrator restores the host: the next enrollment the deployment
+// accepts replaces the marker, whether or not it pinned a key.
+func TestEnrollmentReplacesARevokedMarker(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	if err := hostlease.MarkRevoked(testHosts, s.URL, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := testHosts.Load(s.URL)
+	if err != nil || got.Revoked || got.HostKey != enrollHostKey {
+		t.Errorf("record = %+v, %v; want the new enrollment", got, err)
 	}
 }
 

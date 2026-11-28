@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
@@ -41,11 +42,12 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	rec, err := hostlease.Enroll(ctx, hostDeps(), d, token)
 	switch {
 	case errors.Is(err, hostlease.ErrRevoked):
-		// A revoked enrollment keeps no record, and an earlier one goes too.
-		if derr := store.Delete(d.String()); derr != nil && !errors.Is(derr, hostlease.ErrNotFound) {
-			fmt.Fprintf(out, "Cannot remove the earlier host record for %s: %s\n", d, nofireauth.CleanLine(derr.Error()))
+		// A revoked enrollment leaves a marker, not a gap: with no record the
+		// next run would start as if this host were not enrolled.
+		if merr := hostlease.MarkRevoked(store, d.String(), time.Now()); merr != nil {
+			fmt.Fprintf(out, "Cannot record the revocation for %s: %s\n", d, nofireauth.CleanLine(merr.Error()))
 		}
-		fmt.Fprintf(out, "%s revoked this machine's enrollment, so this host does not report to it. You are still signed in. Ask an administrator of %s to restore it.\n", d, d)
+		fmt.Fprintf(out, "%s revoked this machine's enrollment, so this host does not report to it. You are still signed in, but a run on this host will not start until it is restored. Ask an administrator of %s to restore it.\n", d, d)
 		return
 	case errors.Is(err, hostlease.ErrSignInInvalid):
 		skip(d.String() + " did not accept the new sign-in for host enrollment")

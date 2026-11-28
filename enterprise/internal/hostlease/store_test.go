@@ -128,3 +128,43 @@ func TestStoreRefusesAPlantedOrDamagedRecord(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkRevokedKeepsThePinnedKeyAndDropsTheHostKey(t *testing.T) {
+	s := NewMemoryStore()
+	const dep = "https://one.example"
+	if err := s.Save(rec(dep, "k1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkRevoked(s, dep, testNow); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Load(dep)
+	if !got.Revoked || !got.RevokedAt.Equal(testNow) || got.HostKey != "" || got.SigningKeyID != "k1" || got.SigningPublicKey[0] != 1 {
+		t.Errorf("record = %+v", got)
+	}
+	// The pin still holds against another key.
+	if err := s.Save(rec(dep, "k2", 1)); !errors.Is(err, ErrSigningKeyChanged) {
+		t.Errorf("Save with another key = %v", err)
+	}
+	// The same key replaces the marker.
+	if err := s.Save(rec(dep, "k1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Load(dep); got.Revoked {
+		t.Errorf("record still revoked: %+v", got)
+	}
+}
+
+func TestMarkRevokedWithNoRecordPinsNothing(t *testing.T) {
+	s := NewMemoryStore()
+	const dep = "https://one.example"
+	if err := MarkRevoked(s, dep, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Load(dep); err != nil || !got.Revoked {
+		t.Fatalf("record = %+v, %v", got, err)
+	}
+	if err := s.Save(rec(dep, "k9", 9)); err != nil {
+		t.Errorf("a key was pinned by an empty marker: %v", err)
+	}
+}

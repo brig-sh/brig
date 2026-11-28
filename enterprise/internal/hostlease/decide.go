@@ -72,6 +72,7 @@ type Decision struct {
 // network. Its rules:
 //
 //   - no record: NotEnrolled
+//   - a record marked revoked (see MarkRevoked): Refused, with no request sent
 //   - the record is of another machine: Refused
 //   - a fetched lease: verified, then Current, or Refused when it does not
 //     verify. It never falls back to the stored lease, whatever that holds.
@@ -85,6 +86,9 @@ func Decide(in Input) Decision {
 		return Decision{Outcome: NotEnrolled}
 	}
 	rec := *in.Record
+	if rec.Revoked {
+		return refuse("%s revoked this host, so this run did not start. Ask an administrator of %s to restore it, then run `brig login %s` again", rec.Deployment, rec.Deployment, rec.Deployment)
+	}
 	if in.CurrentMachineID != "" {
 		if err := CheckMachine(rec.MachineID, in.CurrentMachineID); err != nil {
 			return refuse("the host record for %s was made on another machine. Run `brig login %s` again on this one", rec.Deployment, rec.Deployment)

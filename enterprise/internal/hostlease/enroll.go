@@ -103,6 +103,12 @@ type HostRecord struct {
 	SigningKeyID     string    `json:"signing_key_id"`
 	SigningPublicKey []byte    `json:"signing_public_key"`
 	EnrolledAt       time.Time `json:"enrolled_at"`
+	// Revoked is set when the deployment answered host_revoked at enrollment.
+	// The record stays, with its pinned key, so a run is refused instead of
+	// running as if the host were not enrolled. A later enrollment that the
+	// deployment accepts replaces it; brig logout deletes it.
+	Revoked   bool      `json:"revoked,omitempty"`
+	RevokedAt time.Time `json:"revoked_at,omitzero"`
 }
 
 type enrollRequest struct {

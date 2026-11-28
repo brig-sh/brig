@@ -394,3 +394,26 @@ func TestPolicySourceOutputHoldsNoSecret(t *testing.T) {
 		}
 	}
 }
+
+// A revoked marker refuses the run with no request, and the journal stays
+// empty. Without it a revocation would read as "not enrolled".
+func TestPolicySourceRefusesWhileARevokedMarkerStands(t *testing.T) {
+	e := newSourceEnv(t, true)
+	hosts := NewMemoryStore()
+	if err := MarkRevoked(hosts, e.srv.URL, testNow); err != nil {
+		t.Fatal(err)
+	}
+	e.r.OpenStore = func(context.Context) (Store, error) { return hosts, nil }
+	e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+	set, err := e.ask(wrap.Normal)
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || set != nil || !strings.Contains(refusal.Message, "revoked this host") {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if e.hits.Load() != 0 {
+		t.Errorf("%d requests were sent for a revoked host", e.hits.Load())
+	}
+	if d := e.r.Decision(); d.Outcome != Refused {
+		t.Errorf("outcome = %s", d.Outcome)
+	}
+}
