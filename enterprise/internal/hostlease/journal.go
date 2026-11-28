@@ -51,7 +51,7 @@ func AppendJournal(stateDir string, e JournalEntry) error {
 		return err
 	}
 	dir := filepath.Join(stateDir, HostDirName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensureDir(dir); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(filepath.Join(dir, JournalName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)

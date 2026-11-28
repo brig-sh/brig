@@ -5,9 +5,11 @@ package hostlease
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -224,5 +226,87 @@ func TestDefaultLeaseStoreFollowsBrigStateDir(t *testing.T) {
 	}
 	if err := ForgetLeases(testDeployment); err != nil {
 		t.Error(err)
+	}
+}
+
+// Two accepts that run together each raise their own scope, and neither loses
+// the other's raise.
+func TestLeaseStoreConcurrentRaisesKeepEveryScope(t *testing.T) {
+	s := newSigner(t)
+	st := NewLeaseStore(t.TempDir())
+	const n = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	var leases []Lease
+	for i := 0; i < n; i++ {
+		leases = append(leases, s.verified(t, statementMap(policyMap(fmt.Sprintf("scope-%d", i), int64(i+1), docYAML)), testNow, nil))
+	}
+	for _, l := range leases {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- st.Accept(testDeployment, l)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	floors := st.Floors(testDeployment)
+	for i := 0; i < n; i++ {
+		if floors[fmt.Sprintf("scope-%d", i)] != int64(i+1) {
+			t.Errorf("floors = %v, a raise was lost", floors)
+			break
+		}
+	}
+}
+
+// The lease is written before the floor: when the lease cannot be written,
+// no floor above every lease on disk is left behind.
+func TestLeaseStoreFailedLeaseWriteLeavesNoFloor(t *testing.T) {
+	s := newSigner(t)
+	state := t.TempDir()
+	st := NewLeaseStore(state)
+	l := s.verified(t, statementMap(policyMap("team", 5, docYAML)), testNow, nil)
+	// A directory where the lease file goes makes the rename fail.
+	if err := os.MkdirAll(st.path("lease", testDeployment), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Accept(testDeployment, l); err == nil {
+		t.Fatal("Accept succeeded with the lease path blocked")
+	}
+	if f := st.Floors(testDeployment); len(f) != 0 {
+		t.Errorf("floors = %v after a failed lease write", f)
+	}
+}
+
+// MkdirAll leaves an existing directory as it was, so the store tightens it.
+func TestStoreTightensAnExistingHostDirectory(t *testing.T) {
+	s := newSigner(t)
+	state := t.TempDir()
+	dir := filepath.Join(state, HostDirName)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewLeaseStore(state).Accept(testDeployment, s.verified(t, statementMap(nil), testNow, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(dir); fi.Mode().Perm() != 0o700 {
+		t.Errorf("after Accept the directory mode = %v", fi.Mode().Perm())
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendJournal(state, JournalEntry{V: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(dir); fi.Mode().Perm() != 0o700 {
+		t.Errorf("after AppendJournal the directory mode = %v", fi.Mode().Perm())
 	}
 }
