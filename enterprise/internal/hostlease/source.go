@@ -187,6 +187,9 @@ func (r *Runner) gather(ctx context.Context) (Input, bool) {
 		}
 	}
 	switch {
+	case rec.Revoked:
+		// The marker decides; nothing is asked of the server.
+		in.FetchErr = ErrRevoked
 	case tok.Token != "":
 		in.Fetched, in.FetchErr = FetchLease(ctx, r.Deps, rec, tok.Token)
 	case tok.Expired:

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/brig-sh/brig/internal/secret/hostrecord"
 )
@@ -64,7 +65,9 @@ func (s *blobStore) Save(r HostRecord) error {
 	old, err := s.Load(r.Deployment)
 	switch {
 	case err == nil:
-		if old.SigningKeyID != r.SigningKeyID || !bytes.Equal(old.SigningPublicKey, r.SigningPublicKey) {
+		// A revoked marker made before any key was known pins nothing.
+		pinned := old.SigningKeyID != "" || len(old.SigningPublicKey) != 0
+		if pinned && (old.SigningKeyID != r.SigningKeyID || !bytes.Equal(old.SigningPublicKey, r.SigningPublicKey)) {
 			return ErrSigningKeyChanged
 		}
 	case errors.Is(err, ErrNotFound):
@@ -97,3 +100,20 @@ func (s *blobStore) Load(deployment string) (HostRecord, error) {
 }
 
 func (s *blobStore) Delete(deployment string) error { return s.b.Delete(deployment) }
+
+// MarkRevoked records that the deployment revoked this host's enrollment. An
+// earlier record keeps its pinned signing key and loses its host key, which the
+// deployment no longer accepts; with no earlier record the marker holds the
+// deployment alone. The run-start decision refuses while the marker stands.
+func MarkRevoked(s Store, deployment string, now time.Time) error {
+	rec, err := s.Load(deployment)
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrNotFound):
+		rec = HostRecord{Deployment: deployment}
+	default:
+		return err
+	}
+	rec.Revoked, rec.RevokedAt, rec.HostKey = true, now.UTC(), ""
+	return s.Save(rec)
+}

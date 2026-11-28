@@ -86,6 +86,8 @@ func TestDecide(t *testing.T) {
 			want: Refused, refusal: []string{"revoked this host", "administrator"}},
 		{name: "host revoked beside a good stored lease", in: Input{Record: &rec, FetchErr: ErrRevoked, Stored: ptr(good), Now: testNow},
 			want: Refused, refusal: []string{"revoked this host"}},
+		{name: "a revoked marker, whatever else is held", in: Input{Record: func() *HostRecord { r := rec; r.Revoked = true; return &r }(), Fetched: asLease(good), Stored: ptr(good), Now: testNow},
+			want: Refused, refusal: []string{"revoked this host", "administrator"}},
 		{name: "sign-in invalid", in: Input{Record: &rec, FetchErr: ErrSignInInvalid, Stored: ptr(good), Now: testNow},
 			want: Refused, refusal: []string{"no longer accepts your sign-in", "brig login"}},
 		{name: "policy revoked", in: Input{Record: &rec, FetchErr: ErrPolicyRevoked, Stored: ptr(good), Now: testNow},
