@@ -48,9 +48,9 @@ func TestCommunityHelpAndCompletionDoNotOfferLogin(t *testing.T) {
 // registerForTest records o as Main would, and undoes it when the test ends.
 func registerForTest(t *testing.T, o Options) {
 	t.Helper()
-	oldVerbs, oldUsages, oldText, oldEdition, oldAttach := slices.Clone(verbs), maps.Clone(verbUsages), usageText, edition, attachHook
+	oldVerbs, oldUsages, oldText, oldEdition, oldAttach, oldSource := slices.Clone(verbs), maps.Clone(verbUsages), usageText, edition, attachHook, policySourceHook
 	t.Cleanup(func() {
-		verbs, verbUsages, usageText, edition, attachHook = oldVerbs, oldUsages, oldText, oldEdition, oldAttach
+		verbs, verbUsages, usageText, edition, attachHook, policySourceHook = oldVerbs, oldUsages, oldText, oldEdition, oldAttach, oldSource
 		commands = map[string]Command{}
 	})
 	register(o)

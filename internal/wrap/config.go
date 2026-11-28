@@ -1,6 +1,7 @@
 package wrap
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -396,6 +397,9 @@ type Options struct {
 	// Policies, when set, are the policies of this run, and Load reads no
 	// policy directory. See PolicySet.
 	Policies *PolicySet
+	// PolicySource, when set, is asked for the policies of this run before
+	// Load resolves any. See PolicySource.
+	PolicySource PolicySource
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
 	// BRIG_WORKSPACE do not apply to it, and Workspace must be empty. See
@@ -403,6 +407,18 @@ type Options struct {
 	Identity *Identity
 	// Target is the Brigfile target the run was resolved from, for the plan.
 	Target *Target
+}
+
+// localPolicies reports whether the run would bind a policy of its own: one
+// the caller resolved, or one named by the profile or an attachment. It reads
+// names only, so a source that replaces them is not held up by a document that
+// would not have parsed.
+func localPolicies(t profile.Profile, slug string, given *PolicySet) bool {
+	if given != nil {
+		return len(given.Docs) > 0
+	}
+	names, _ := policy.EffectivePolicies(t, slug, policy.Dir())
+	return len(names) > 0
 }
 
 // Load resolves the configuration for one invocation.
@@ -723,10 +739,34 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	//
 	// A caller that resolved the policies itself hands them over, and the
 	// directory is not read: see PolicySet.
+	// The set a PolicySource supplies stands in for the caller's own, the
+	// profile's and the attachments' alike, and is the one set this run
+	// reads. A source that has no opinion leaves o.Policies as it was.
+	set := o.Policies
+	if o.PolicySource != nil {
+		run := PolicyRun{Profile: t.Name, Session: slug, Sandbox: vmName, Project: o.Project}
+		if o.Target != nil {
+			run.Target = o.Target.Name
+		}
+		supplied, err := o.PolicySource(context.Background(), run)
+		if err != nil {
+			var refusal *PolicyRefusal
+			if errors.As(err, &refusal) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("the policy source failed, so the run did not start: %w", err)
+		}
+		if supplied != nil {
+			if o.Verbosity >= Normal && localPolicies(t, slug, o.Policies) {
+				Stderr.Say("the policies you named are not applied: this build supplies the policy of the run")
+			}
+			set = supplied
+		}
+	}
 	var bound []policy.Policy
 	var policies []string
-	if o.Policies != nil {
-		bound = o.Policies.Docs
+	if set != nil {
+		bound = set.Docs
 		for _, p := range bound {
 			policies = append(policies, p.Metadata.Name)
 		}
@@ -749,12 +789,12 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// By index, not by metadata.name: two documents from two places can
 	// carry one name, and the plan has to say which one a route came from.
 	var routeOrigin map[string]string
-	if o.Policies != nil {
+	if set != nil {
 		routeOrigin = map[string]string{}
 		for i, p := range bound {
 			for _, r := range p.Spec.Routes {
-				if i < len(o.Policies.Origins) {
-					routeOrigin[r.Name] = o.Policies.Origins[i]
+				if i < len(set.Origins) {
+					routeOrigin[r.Name] = set.Origins[i]
 				}
 			}
 		}
@@ -803,8 +843,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		origins.NetworkAsked = string(askedNet)
 	}
 	var policyOrigins []string
-	if o.Policies != nil {
-		policyOrigins = o.Policies.Origins
+	if set != nil {
+		policyOrigins = set.Origins
 	}
 
 	c := &Config{
