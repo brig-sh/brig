@@ -53,6 +53,9 @@ type Deps struct {
 	HTTP *http.Client
 	// Timeout bounds the request; the default is DefaultTimeout.
 	Timeout time.Duration
+	// LeaseTimeout bounds one lease request, the whole of it; the default is
+	// DefaultLeaseTimeout.
+	LeaseTimeout time.Duration
 	// Hostname, MachineID and HardwareSerial describe this host.
 	Hostname       func() (string, error)
 	MachineID      func() (string, error)
@@ -66,6 +69,9 @@ type Deps struct {
 func (d Deps) withDefaults() Deps {
 	if d.Timeout <= 0 {
 		d.Timeout = DefaultTimeout
+	}
+	if d.LeaseTimeout <= 0 {
+		d.LeaseTimeout = DefaultLeaseTimeout
 	}
 	if d.HTTP == nil {
 		d.HTTP = nofireauth.NewHTTPClient(d.Timeout)

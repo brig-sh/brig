@@ -1,0 +1,206 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+// HostDirName is the directory of the state directory that holds what this
+// package keeps on disk: the last lease and the head_seq floors of each
+// deployment, and the run journal. None of it is secret.
+const HostDirName = "host"
+
+// maxStateFile bounds a file read from the state directory.
+const maxStateFile = 4 << 20
+
+// LeaseStore keeps, per deployment, the last lease that was accepted and the
+// highest head_seq accepted for each policy scope. The files are non-secret:
+// a lease on disk is re-verified against the host record when it is loaded, so
+// a planted or edited one is ignored, and a floor on disk can be lowered by
+// whoever can write the directory, which is the person who runs brig.
+//
+//	<state dir>/host/lease-<id>.json   the last accepted lease
+//	<state dir>/host/floor-<id>.json   the head_seq floors
+//
+// where <id> is the first 16 hex digits of the SHA-256 of the deployment URL.
+// A file that is missing or does not parse is no lease and no floor, never an
+// error. Writes go to a temporary file in the directory and are renamed over
+// the target. Files are 0600 in a 0700 directory.
+type LeaseStore struct{ dir string }
+
+// NewLeaseStore is a LeaseStore under stateDir/host.
+func NewLeaseStore(stateDir string) *LeaseStore {
+	return &LeaseStore{dir: filepath.Join(stateDir, HostDirName)}
+}
+
+// DefaultLeaseStore is the LeaseStore of brig's state directory: BRIG_STATE_DIR,
+// else ~/.brig.
+func DefaultLeaseStore() (*LeaseStore, error) {
+	dir, err := wrap.StateDir()
+	if err != nil {
+		return nil, err
+	}
+	return NewLeaseStore(dir), nil
+}
+
+// ForgetLeases deletes the stored lease and floors of a deployment, in brig's
+// state directory. Logout calls it. Files that are not there are fine.
+func ForgetLeases(deployment string) error {
+	s, err := DefaultLeaseStore()
+	if err != nil {
+		return err
+	}
+	return s.Forget(deployment)
+}
+
+func (s *LeaseStore) path(kind, deployment string) string {
+	sum := sha256.Sum256([]byte(deployment))
+	return filepath.Join(s.dir, kind+"-"+hex.EncodeToString(sum[:8])+".json")
+}
+
+type storedLease struct {
+	V          int    `json:"v"`
+	Deployment string `json:"deployment"`
+	Statement  []byte `json:"statement"`
+	Signature  []byte `json:"signature"`
+	KeyID      string `json:"key_id"`
+}
+
+type storedFloors struct {
+	V          int              `json:"v"`
+	Deployment string           `json:"deployment"`
+	Floors     map[string]int64 `json:"floors"`
+}
+
+// Load returns the stored lease of the deployment, unverified, and whether
+// there is one.
+func (s *LeaseStore) Load(deployment string) (Signed, bool) {
+	var f storedLease
+	if !readJSON(s.path("lease", deployment), &f) || f.V != 1 || f.Deployment != deployment ||
+		len(f.Statement) == 0 || len(f.Signature) == 0 || f.KeyID == "" {
+		return Signed{}, false
+	}
+	return Signed{Statement: f.Statement, Signature: f.Signature, KeyID: f.KeyID}, true
+}
+
+// Floors returns the head_seq floors of the deployment, empty when there are
+// none.
+func (s *LeaseStore) Floors(deployment string) Floors {
+	var f storedFloors
+	if !readJSON(s.path("floor", deployment), &f) || f.V != 1 || f.Deployment != deployment {
+		return Floors{}
+	}
+	out := Floors{}
+	for k, v := range f.Floors {
+		if v >= 0 {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// Accept keeps l, a lease that VerifyLease accepted, as the last lease of the
+// deployment, and raises the floor of its policy scope to its head_seq. The
+// floor goes first, so a failure between the two writes leaves a floor that
+// is too high to be wrong and a lease that is only older.
+func (s *LeaseStore) Accept(deployment string, l Lease) error {
+	if l.Policy != nil {
+		if err := s.raise(deployment, l.Policy.Scope, l.Policy.HeadSeq); err != nil {
+			return err
+		}
+	}
+	return s.write(s.path("lease", deployment), storedLease{V: 1, Deployment: deployment,
+		Statement: l.Statement, Signature: l.Signature, KeyID: l.KeyID})
+}
+
+func (s *LeaseStore) raise(deployment, scope string, seq int64) error {
+	floors := s.Floors(deployment)
+	if cur, ok := floors[scope]; ok && cur >= seq {
+		return nil
+	}
+	floors[scope] = seq
+	return s.write(s.path("floor", deployment), storedFloors{V: 1, Deployment: deployment, Floors: floors})
+}
+
+// Forget deletes the lease and the floors of the deployment.
+func (s *LeaseStore) Forget(deployment string) error {
+	var errs []error
+	for _, kind := range []string{"lease", "floor"} {
+		if err := os.Remove(s.path(kind, deployment)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Dir is the directory the store writes under.
+func (s *LeaseStore) Dir() string { return s.dir }
+
+func (s *LeaseStore) write(path string, v any) error {
+	blob, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(s.dir, path, blob)
+}
+
+// writeFileAtomic writes blob to path through a temporary file in dir, which is
+// created 0700 when missing.
+func writeFileAtomic(dir, path string, blob []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return fail(err)
+	}
+	if _, err := tmp.Write(blob); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+// readJSON reads a small JSON file into v and reports whether it could. A
+// missing, oversized or corrupt file is false.
+func readJSON(path string, v any) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	blob, err := io.ReadAll(io.LimitReader(f, maxStateFile+1))
+	if err != nil || len(blob) > maxStateFile {
+		return false
+	}
+	return json.Unmarshal(blob, v) == nil
+}

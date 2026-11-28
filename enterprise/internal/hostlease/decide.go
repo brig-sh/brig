@@ -1,0 +1,145 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Outcome is what a run start decides about the lease of the host.
+type Outcome string
+
+const (
+	// NotEnrolled: no opinion. The run goes as the stock binary would, and
+	// nothing is printed.
+	NotEnrolled Outcome = "not_enrolled"
+	// Current: a fresh lease verified. Its policy binds the run.
+	Current Outcome = "current"
+	// Cached: the server was unreachable and the stored lease verified and has
+	// not expired. Its policy binds the run.
+	Cached Outcome = "cached"
+	// OutOfLease: the server was unreachable and the stored lease verified but
+	// has expired. Its policy still binds the run, and the run is reported as
+	// out of lease.
+	OutOfLease Outcome = "out_of_lease"
+	// NoLease: the server was unreachable and no lease is stored. The run goes
+	// under the local policies.
+	NoLease Outcome = "no_lease"
+	// Refused: the server answered that the host, the sign-in or the policy is
+	// revoked, or a fresh lease did not verify. The run does not start.
+	Refused Outcome = "refused"
+)
+
+// Input is everything Decide reads.
+type Input struct {
+	// Record is the host record of the deployment, or nil when this host is
+	// not enrolled with it, or the person is not signed in.
+	Record *HostRecord
+	// Fetched and FetchErr are the answer of FetchLease. FetchErr is nil for a
+	// lease. A FetchErr that is not one of the server's refusals is an outage.
+	Fetched  Lease
+	FetchErr error
+	// Stored is the last lease this host accepted from the deployment, or nil.
+	Stored *Signed
+	// Floors are the head_seq floors of the deployment.
+	Floors Floors
+	// CurrentMachineID is the machine id read now, or "" when it could not be
+	// read, in which case only the lease's own machine check applies.
+	CurrentMachineID string
+	Now              time.Time
+}
+
+// Decision is the result of Decide.
+type Decision struct {
+	Outcome Outcome
+	// Lease is the verified lease the run is bound to: set for Current, Cached
+	// and OutOfLease.
+	Lease *Lease
+	// Save is true when Lease is a fresh one to keep, and its floor to raise.
+	Save bool
+	// Notice is the line to print at the normal level, "" for none.
+	Notice string
+	// Verbose is the line to print only at the verbose level, "" for none.
+	Verbose string
+	// Refusal is the message for the person when Outcome is Refused.
+	Refusal string
+}
+
+// Decide is the decision at the start of a run. It reads no clock, disk or
+// network. Its rules:
+//
+//   - no record: NotEnrolled
+//   - the record is of another machine: Refused
+//   - a fetched lease: verified, then Current, or Refused when it does not
+//     verify. It never falls back to the stored lease, whatever that holds.
+//   - the server's refusals (revoked, sign-in invalid, policy revoked,
+//     unknown host): Refused, whatever the stored lease holds
+//   - any other fetch error, an outage: the stored lease, re-verified, is
+//     Cached, or OutOfLease when expired. One that does not verify, or none, is
+//     NoLease. An outage never stops a run.
+func Decide(in Input) Decision {
+	if in.Record == nil {
+		return Decision{Outcome: NotEnrolled}
+	}
+	rec := *in.Record
+	if in.CurrentMachineID != "" {
+		if err := CheckMachine(rec.MachineID, in.CurrentMachineID); err != nil {
+			return refuse("the host record for %s was made on another machine. Run `brig login %s` again on this one", rec.Deployment, rec.Deployment)
+		}
+	}
+
+	switch err := in.FetchErr; {
+	case err == nil:
+		l, verr := VerifyLease(rec, in.Fetched.Statement, in.Fetched.Signature, in.Fetched.KeyID, in.Now, in.Floors)
+		if verr != nil {
+			if errors.Is(verr, ErrOlderLease) {
+				return refuse("%s sent a lease older than one this host already accepted, so this run did not start. Ask an administrator of %s", rec.Deployment, rec.Deployment)
+			}
+			return refuse("the lease from %s did not verify (%s), so this run did not start. Run `brig login %s` again, or ask an administrator of %s", rec.Deployment, verr, rec.Deployment, rec.Deployment)
+		}
+		return Decision{Outcome: Current, Lease: &l, Save: true}
+	case errors.Is(err, ErrRevoked):
+		return refuse("%s revoked this host, so this run did not start. Ask an administrator of %s to restore it", rec.Deployment, rec.Deployment)
+	case errors.Is(err, ErrSignInInvalid):
+		return refuse("%s no longer accepts your sign-in, so this run did not start. Run `brig login %s` again", rec.Deployment, rec.Deployment)
+	case errors.Is(err, ErrPolicyRevoked):
+		return refuse("the policy that applies to this host was revoked at %s, so this run did not start. Ask an administrator of %s", rec.Deployment, rec.Deployment)
+	case errors.Is(err, ErrUnknownHost):
+		return refuse("%s does not know this host any more, so this run did not start. Run `brig login %s` again", rec.Deployment, rec.Deployment)
+	}
+
+	// An outage, whatever its reason.
+	if in.Stored != nil {
+		l, verr := VerifyLease(rec, in.Stored.Statement, in.Stored.Signature, in.Stored.KeyID, in.Now, in.Floors)
+		if verr == nil {
+			if l.Expired(in.Now) {
+				return Decision{Outcome: OutOfLease, Lease: &l, Notice: fmt.Sprintf(
+					"brig: the lease for %s expired at %s and the server could not be reached, so this run is reported as out of lease",
+					rec.Deployment, l.ExpiresAt.Format(time.RFC3339))}
+			}
+			return Decision{Outcome: Cached, Lease: &l, Verbose: fmt.Sprintf(
+				"brig: the server could not be reached, so this run uses the lease held until %s", l.ExpiresAt.Format(time.RFC3339))}
+		}
+	}
+	return Decision{Outcome: NoLease, Notice: fmt.Sprintf(
+		"brig: no lease is held for %s and the server could not be reached, so this run uses your local policies", rec.Deployment)}
+}
+
+func refuse(format string, a ...any) Decision {
+	return Decision{Outcome: Refused, Refusal: fmt.Sprintf(format, a...)}
+}
+
+// LeaseState is the word the run journal writes for a decision: current,
+// out_of_lease or none. A cached lease is current.
+func (d Decision) LeaseState() string {
+	switch d.Outcome {
+	case Current, Cached:
+		return "current"
+	case OutOfLease:
+		return "out_of_lease"
+	}
+	return "none"
+}
