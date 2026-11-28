@@ -21,10 +21,12 @@
 // standard library, so the warden does not link brig. It is alpha and carries
 // no compatibility promise.
 //
-// The enterprise module requires the core as v0.0.0 and replaces it with the
-// checkout beside it. A module outside this repository that imports the
-// package pins both to one commit:
+// A module outside this repository requires github.com/brig-sh/brig/enterprise
+// at a commit, and builds with that alone. The enterprise module requires the
+// core as v0.0.0 and replaces it with the checkout beside it, which an
+// importer does not see. A command that loads the whole module graph, such as
+// go list -m all, then fails on v0.0.0 until the importer points it at the
+// same commit:
 //
-//	require github.com/brig-sh/brig/enterprise <pseudo-version>
 //	replace github.com/brig-sh/brig v0.0.0 => github.com/brig-sh/brig <pseudo-version>
 package controlroom
