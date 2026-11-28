@@ -101,6 +101,51 @@ answers with an error or does not answer within 10 seconds, `brig login` prints
 deployment says it revoked this machine's enrollment, Brig keeps the sign-in,
 keeps no host record and says so.
 
+## The host lease
+
+A host that `brig login` enrolled asks the deployment for a lease at the start
+of each `brig run` and `brig sh`. A lease is a statement that the deployment
+signed with the key Brig pinned at enrollment. It names this host and this
+machine, says when it was issued and when it expires, and may carry the policy
+this host is bound to. Brig checks the signature over the bytes it received,
+then the connector, the machine id and the times. A policy in the lease
+replaces the policies of the profile, the attachments and the Brigfile for that
+run. A lease with no policy leaves your local policies alone.
+
+The request is `POST <deployment>/api/control-room/hosts/<connector id>/lease`
+with the sign-in's access token, and it has 3 seconds. What happens next
+depends on the answer:
+
+| Answer | The run |
+| --- | --- |
+| A lease that verifies | Starts under the lease's policy. Brig keeps the lease. |
+| The deployment cannot be reached, and the kept lease has not expired | Starts under the kept lease. `-v` prints one line. |
+| The deployment cannot be reached, and the kept lease has expired | Starts under the kept lease's policy and says it is out of lease, with the time it expired. |
+| The deployment cannot be reached, and no lease is kept | Starts under your local policies and says no lease is held. |
+| The host is revoked, the sign-in is not valid, the policy was revoked, the host is unknown, or a fresh lease does not verify | Does not start. Brig says why, and to run `brig login` again or ask an administrator. |
+
+A lease that fails verification is never replaced by the kept one. A host that
+is not enrolled, or a person who is not signed in, gets the stock behavior and
+no output. If the policy has rule kinds this build does not enforce on a host,
+Brig names them in one line.
+
+Brig also refuses a lease whose policy `head_seq` is lower than the highest one
+it accepted for that deployment and scope.
+
+Brig keeps these files, none of them secret, in `host/` under its state
+directory (`~/.brig`, or `BRIG_STATE_DIR`), as 0600 files in a 0700 directory:
+
+| File | Holds |
+| --- | --- |
+| `lease-<id>.json` | The last accepted lease of a deployment: the signed bytes, the signature and the key id. Brig verifies it again each time it loads it. |
+| `floor-<id>.json` | The highest `head_seq` accepted for each policy scope of a deployment. |
+| `runs.jsonl` | One JSON line for each run that started on an enrolled host, with the sandbox, the image digest, the policy scope and revision, and the lease state (`current`, `out_of_lease` or `none`). Brig writes it when the run attaches. |
+
+`<id>` is the first 16 hex digits of the SHA-256 of the deployment URL. A
+failure to write `runs.jsonl` prints one line and never stops the run. `brig
+logout` deletes the lease and the floors of its deployment. It keeps
+`runs.jsonl`.
+
 ### `brig logout`
 
 ```bash

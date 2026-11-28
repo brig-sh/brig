@@ -92,17 +92,23 @@ func (m *memLogins) Delete(url string) error {
 // testHosts is the in-memory host record store loginHost installed.
 var testHosts hostlease.Store
 
+// testLeases is the lease store under a temporary directory that loginHost
+// installed, so no test reads the state directory of whoever runs it.
+var testLeases *hostlease.LeaseStore
+
 func loginHost(t *testing.T) *memLogins {
 	t.Helper()
 	m := &memLogins{items: map[string]login.Token{}}
 	oldStore, oldOpen, oldSleep := openLoginStore, openBrowser, loginSleep
-	oldHosts, oldDeps := openHostStore, hostDeps
+	oldHosts, oldDeps, oldForget := openHostStore, hostDeps, forgetLeases
 	hosts := hostlease.NewMemoryStore()
 	testHosts = hosts
 	openLoginStore = func() (login.Store, error) { return m, nil }
 	// Host records stay in memory and the host describes itself with fixed
 	// values, so no test reads the machine id or the keychain.
 	openHostStore = func() (hostlease.Store, error) { return hosts, nil }
+	testLeases = hostlease.NewLeaseStore(t.TempDir())
+	forgetLeases = testLeases.Forget
 	hostDeps = func() hostlease.Deps {
 		return hostlease.Deps{
 			Hostname:       func() (string, error) { return "Test-Host", nil },
@@ -116,6 +122,7 @@ func loginHost(t *testing.T) *memLogins {
 	t.Cleanup(func() {
 		openLoginStore, openBrowser, loginSleep = oldStore, oldOpen, oldSleep
 		openHostStore, hostDeps, testHosts = oldHosts, oldDeps, nil
+		forgetLeases, testLeases = oldForget, nil
 	})
 	t.Setenv(nofireauth.EnvURL, "")
 	t.Setenv("SSL_CERT_FILE", "")

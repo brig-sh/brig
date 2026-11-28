@@ -19,7 +19,10 @@ var (
 	// replace it.
 	openHostStore = hostlease.OpenStore
 	// hostDeps is what enrollment reads from the host; tests replace it.
-	hostDeps = func() hostlease.Deps { return hostlease.Deps{Version: buildinfo.Read().Version} }
+	// forgetLeases deletes the stored lease and floors of a deployment; tests
+	// replace it, so none of them reads the state directory of whoever runs them.
+	forgetLeases = hostlease.ForgetLeases
+	hostDeps     = func() hostlease.Deps { return hostlease.Deps{Version: buildinfo.Read().Version} }
 )
 
 // enrollHost enrolls this host with d after a successful sign-in and keeps the
@@ -64,6 +67,9 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 
 // forgetHost deletes the host record of d. A record that is not there is fine.
 func forgetHost(out io.Writer, d nofireauth.Deployment) {
+	if err := forgetLeases(d.String()); err != nil {
+		fmt.Fprintf(out, "Cannot remove the stored lease for %s: %s. Delete the files of its deployment from the host directory of brig's state directory yourself.\n", d, nofireauth.CleanLine(err.Error()))
+	}
 	store, err := openHostStore()
 	if err != nil {
 		return
