@@ -97,7 +97,9 @@ func TestVerifyLeaseChecks(t *testing.T) {
 
 		// g: policy
 		{name: "no scope", mutate: policyWith("scope", ""), want: ErrPolicy},
-		{name: "no revision", mutate: policyWith("revision", ""), want: ErrPolicy},
+		{name: "no revision", mutate: policyWith("revision", nil), want: ErrPolicy},
+		{name: "a revision that is a string", mutate: policyWith("revision", "12"), want: ErrPolicy},
+		{name: "a negative revision", mutate: policyWith("revision", -1), want: ErrPolicy},
 		{name: "no digest", mutate: policyWith("digest", ""), want: ErrPolicy},
 		{name: "no head_seq", mutate: policyWith("head_seq", nil), want: ErrPolicy},
 		{name: "a negative head_seq", mutate: policyWith("head_seq", -1), want: ErrPolicy},
@@ -232,14 +234,14 @@ func TestVerifyLeaseParsesThePolicy(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			l := s.verified(t, statementMap(policyMap("team", 5, doc)), testNow, nil)
 			p := l.Policy
-			if p == nil || p.Scope != "team" || p.Revision != "rev-team" || p.HeadSeq != 5 || p.Digest != "ab12" {
+			if p == nil || p.Scope != "team" || p.Revision != 12 || p.HeadSeq != 5 || p.Digest != "ab12" {
 				t.Fatalf("policy = %+v", p)
 			}
 			if p.Document.Metadata.Name != "team-egress" || p.Document.Spec.Egress == nil ||
 				p.Document.Spec.Egress.Default != "deny" || len(p.Document.Spec.Egress.Allow) != 1 {
 				t.Errorf("document = %+v", p.Document)
 			}
-			if p.Origin() != "lease:team@rev-team" || len(p.Unenforced) != 0 {
+			if p.Origin() != "lease:team@12" || len(p.Unenforced) != 0 {
 				t.Errorf("origin = %q, unenforced = %v", p.Origin(), p.Unenforced)
 			}
 		})
@@ -265,8 +267,14 @@ func TestVerifyLeaseNamesUnenforcedRuleKinds(t *testing.T) {
 	if l.Policy.Document.Spec.Egress == nil || l.Policy.Document.Spec.Egress.Default != "deny" {
 		t.Errorf("the enforced part was lost: %+v", l.Policy.Document)
 	}
-	// An unknown field elsewhere than spec is still a bad document.
+	// An unknown top-level key of the document is named too, and does not fail it.
 	doc["extra"] = true
+	l = s.verified(t, statementMap(policyMap("team", 1, doc)), testNow, nil)
+	if got := l.Policy.Unenforced; !slices.Equal(got, []string{"commands", "extra", "filesystem"}) {
+		t.Errorf("unenforced = %v", got)
+	}
+	// A broken enforced part still fails.
+	doc["spec"].(map[string]any)["egress"] = map[string]any{"default": "maybe"}
 	sg := s.signMap(t, statementMap(policyMap("team", 1, doc)))
 	if _, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil); !errors.Is(err, ErrPolicy) {
 		t.Errorf("err = %v, want ErrPolicy", err)

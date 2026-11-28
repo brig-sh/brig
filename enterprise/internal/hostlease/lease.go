@@ -8,9 +8,9 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,7 +58,7 @@ func (l Lease) Expired(now time.Time) bool { return !now.Before(l.ExpiresAt) }
 // LeasePolicy is the policy a lease binds this host to.
 type LeasePolicy struct {
 	Scope    string
-	Revision string
+	Revision int64
 	Digest   string
 	HeadSeq  int64
 	// Document is the policy, parsed. Fields of a rule kind this build does
@@ -70,7 +70,9 @@ type LeasePolicy struct {
 }
 
 // Origin is the name the plan shows for the policy of a lease.
-func (p LeasePolicy) Origin() string { return "lease:" + p.Scope + "@" + p.Revision }
+func (p LeasePolicy) Origin() string {
+	return "lease:" + p.Scope + "@" + strconv.FormatInt(p.Revision, 10)
+}
 
 // Floors is the highest head_seq this host has accepted, by policy scope, for
 // one deployment.
@@ -117,7 +119,7 @@ type statement struct {
 
 type statementPolicy struct {
 	Scope    string          `json:"scope"`
-	Revision string          `json:"revision"`
+	Revision *int64          `json:"revision"`
 	Digest   string          `json:"digest"`
 	HeadSeq  *int64          `json:"head_seq"`
 	Document json.RawMessage `json:"document"`
@@ -216,7 +218,7 @@ func parseLeasePolicy(raw []byte) (*LeasePolicy, error) {
 	if err := json.Unmarshal(raw, &sp); err != nil {
 		return nil, ErrPolicy
 	}
-	if sp.Scope == "" || sp.Revision == "" || sp.Digest == "" || sp.HeadSeq == nil || *sp.HeadSeq < 0 {
+	if sp.Scope == "" || sp.Revision == nil || *sp.Revision < 0 || sp.Digest == "" || sp.HeadSeq == nil || *sp.HeadSeq < 0 {
 		return nil, ErrPolicy
 	}
 	text, ok := documentText(sp.Document)
@@ -227,7 +229,7 @@ func parseLeasePolicy(raw []byte) (*LeasePolicy, error) {
 	if err != nil {
 		return nil, ErrPolicy
 	}
-	return &LeasePolicy{Scope: sp.Scope, Revision: sp.Revision, Digest: sp.Digest, HeadSeq: *sp.HeadSeq,
+	return &LeasePolicy{Scope: sp.Scope, Revision: *sp.Revision, Digest: sp.Digest, HeadSeq: *sp.HeadSeq,
 		Document: doc, Unenforced: unenforced}, nil
 }
 
@@ -254,32 +256,38 @@ func documentText(raw json.RawMessage) ([]byte, bool) {
 // enforcedSpec are the keys of a policy's spec that a host enforces.
 var enforcedSpec = map[string]bool{"egress": true, "routes": true}
 
-// docProbe reads the parts of a document that decide which of its rule kinds
-// this build enforces. The decode is the policy loader's own strict one.
-type docProbe struct {
-	APIVersion string                     `json:"apiVersion"`
-	Kind       string                     `json:"kind"`
-	Metadata   json.RawMessage            `json:"metadata"`
-	Spec       map[string]json.RawMessage `json:"spec"`
-}
+// documentKeys are the top-level keys of a policy document.
+var documentKeys = map[string]bool{"apiVersion": true, "kind": true, "metadata": true, "spec": true}
 
-// parseDocument parses a policy document with the policy loader. A key of spec
-// that is not a rule kind this build enforces is dropped before the load and
-// returned by name: a newer server may send a kind an older build lacks, and
-// that is a line to the person, not a failed run.
+// parseDocument parses a policy document with the policy loader. A key of the
+// document or of its spec that is not one this build enforces is dropped before
+// the load and returned by name: a newer server may send a rule kind an older
+// build lacks, and that is a line to the person, not a failed run. What is left
+// is loaded strictly.
 func parseDocument(text []byte) (policy.Policy, []string, error) {
-	var probe docProbe
-	if err := v1alpha1.UnmarshalStrict(text, &probe); err != nil || probe.Spec == nil {
-		// Not the shape the probe reads, or not a document at all: the loader
-		// decides, and says why.
+	var top map[string]json.RawMessage
+	if err := v1alpha1.UnmarshalStrict(text, &top); err != nil || top == nil || top["kind"] == nil || top["spec"] == nil {
+		// Not the shape read here, or not a document at all: the loader decides,
+		// and says why.
+		p, err := policy.Parse(text)
+		return p, nil, err
+	}
+	var spec map[string]json.RawMessage
+	if err := json.Unmarshal(top["spec"], &spec); err != nil || spec == nil {
 		p, err := policy.Parse(text)
 		return p, nil, err
 	}
 	var extra []string
-	for k := range probe.Spec {
+	for k := range top {
+		if !documentKeys[k] {
+			extra = append(extra, k)
+			delete(top, k)
+		}
+	}
+	for k := range spec {
 		if !enforcedSpec[k] {
 			extra = append(extra, k)
-			delete(probe.Spec, k)
+			delete(spec, k)
 		}
 	}
 	if len(extra) == 0 {
@@ -287,9 +295,13 @@ func parseDocument(text []byte) (policy.Policy, []string, error) {
 		return p, nil, err
 	}
 	sort.Strings(extra)
-	cleaned, err := json.Marshal(probe)
+	var err error
+	if top["spec"], err = json.Marshal(spec); err != nil {
+		return policy.Policy{}, nil, errors.New("cannot rebuild the document")
+	}
+	cleaned, err := json.Marshal(top)
 	if err != nil {
-		return policy.Policy{}, nil, fmt.Errorf("cannot rebuild the document")
+		return policy.Policy{}, nil, errors.New("cannot rebuild the document")
 	}
 	p, err := policy.Parse(cleaned)
 	return p, extra, err

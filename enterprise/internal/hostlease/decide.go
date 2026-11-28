@@ -111,21 +111,26 @@ func Decide(in Input) Decision {
 		return refuse("%s does not know this host any more, so this run did not start. Run `brig login %s` again", rec.Deployment, rec.Deployment)
 	}
 
-	// An outage, whatever its reason.
+	// An outage, whatever its reason. A sign-in that cannot be used sent no
+	// request, and the line says so instead of blaming the network.
+	why := "the server could not be reached"
+	if errors.Is(in.FetchErr, ErrSignInUnusable) {
+		why = "your sign-in could not be used (run `brig login`)"
+	}
 	if in.Stored != nil {
 		l, verr := VerifyLease(rec, in.Stored.Statement, in.Stored.Signature, in.Stored.KeyID, in.Now, in.Floors)
 		if verr == nil {
 			if l.Expired(in.Now) {
 				return Decision{Outcome: OutOfLease, Lease: &l, Notice: fmt.Sprintf(
-					"brig: the lease for %s expired at %s and the server could not be reached, so this run is reported as out of lease",
-					rec.Deployment, l.ExpiresAt.Format(time.RFC3339))}
+					"brig: the lease for %s expired at %s and %s, so this run is reported as out of lease",
+					rec.Deployment, l.ExpiresAt.Format(time.RFC3339), why)}
 			}
 			return Decision{Outcome: Cached, Lease: &l, Verbose: fmt.Sprintf(
-				"brig: the server could not be reached, so this run uses the lease held until %s", l.ExpiresAt.Format(time.RFC3339))}
+				"brig: %s, so this run uses the lease held until %s", why, l.ExpiresAt.Format(time.RFC3339))}
 		}
 	}
 	return Decision{Outcome: NoLease, Notice: fmt.Sprintf(
-		"brig: no lease is held for %s and the server could not be reached, so this run uses your local policies", rec.Deployment)}
+		"brig: no lease is held for %s and %s, so this run uses your local policies", rec.Deployment, why)}
 }
 
 func refuse(format string, a ...any) Decision {

@@ -43,6 +43,10 @@ var (
 	ErrUnreachable = errors.New("the server could not be reached")
 )
 
+// ErrSignInUnusable marks an ErrUnreachable for which no request was sent,
+// because the sign-in has expired, did not answer or was not accepted.
+var ErrSignInUnusable = errors.New("the sign-in cannot be used")
+
 // unreachable is an ErrUnreachable with a reason that is safe to print.
 func unreachable(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrUnreachable, fmt.Sprintf(format, a...))

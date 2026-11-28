@@ -124,6 +124,8 @@ depends on the answer:
 | The deployment cannot be reached, and no lease is kept | Starts under your local policies and says no lease is held. |
 | The host is revoked, the sign-in is not valid, the policy was revoked, the host is unknown, or a fresh lease does not verify | Does not start. Brig says why, and to run `brig login` again or ask an administrator. |
 
+If the sign-in has expired or the keychain does not answer, Brig sends no request and treats it as an outage, and says the sign-in could not be used.
+
 A lease that fails verification is never replaced by the kept one. A host that
 is not enrolled, or a person who is not signed in, gets the stock behavior and
 no output. If the policy has rule kinds this build does not enforce on a host,
@@ -139,7 +141,7 @@ directory (`~/.brig`, or `BRIG_STATE_DIR`), as 0600 files in a 0700 directory:
 | --- | --- |
 | `lease-<id>.json` | The last accepted lease of a deployment: the signed bytes, the signature and the key id. Brig verifies it again each time it loads it. |
 | `floor-<id>.json` | The highest `head_seq` accepted for each policy scope of a deployment. |
-| `runs.jsonl` | One JSON line for each run that started on an enrolled host, with the sandbox, the image digest, the policy scope and revision, and the lease state (`current`, `out_of_lease` or `none`). Brig writes it when the run attaches. |
+| `runs.jsonl` | One JSON line for each attached run that started on an enrolled host, with the sandbox, the image digest, the policy scope and revision, and the lease state (`current`, `out_of_lease` or `none`). Brig writes it when the run attaches, so a `--detach` run, a `--json` run, a graphical agent and a runtime other than hull write no line. |
 
 `<id>` is the first 16 hex digits of the SHA-256 of the deployment URL. A
 failure to write `runs.jsonl` prints one line and never stops the run. `brig
