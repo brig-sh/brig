@@ -220,6 +220,9 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 	o.Policies = &set
 	o.Target = target
 	o.Verbosity = verbosity
+	if verb == "run" {
+		o.PolicySource = policySourceHook
+	}
 	cfg, err := wrap.Load(p, o, runner)
 	if err != nil {
 		return nil, err

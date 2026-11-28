@@ -206,6 +206,15 @@ type Options struct {
 	// function may return ErrRelayDeclined before it runs anything.
 	// Brig Community sets none.
 	Attach func(AttachedRun) func(argv, env []string) (int, error)
+	// PolicySource, when set, supplies the policies of each run that starts
+	// a sandbox: brig run and brig sh, with a profile or with --target. It
+	// is called once per run, before the sandbox boots or is reused, and
+	// the set it returns replaces the policies the profile, the attachments
+	// and the Brigfile name; the two are never merged. A nil set leaves
+	// them as they are, and an error stops the run. See wrap.PolicySource.
+	// brig plan, info and the other verbs do not call it. Brig Community
+	// sets none.
+	PolicySource wrap.PolicySource
 }
 
 // Command is a verb that a build adds to the command line.
@@ -235,6 +244,9 @@ var (
 	edition = "community"
 	// commands are the verbs the build added, keyed by verb.
 	commands = map[string]Command{}
+	// policySourceHook is the build's PolicySource, nil for a build that sets
+	// none.
+	policySourceHook wrap.PolicySource
 	// usageText is usage with the added verbs' lines.
 	usageText = usage
 )
@@ -249,6 +261,7 @@ func register(o Options) {
 		edition = o.Edition
 	}
 	attachHook = o.Attach
+	policySourceHook = o.PolicySource
 	for _, c := range o.Commands {
 		commands[c.Verb] = c
 		verbs = append(verbs, c.Verb)
@@ -755,6 +768,9 @@ func dispatch(args []string) error {
 	}
 	sayFallback(rt)
 	opts.load.Verbosity = verbosity
+	if verb == "run" || verb == "sh" {
+		opts.load.PolicySource = policySourceHook
+	}
 	cfg, err := wrap.Load(t, opts.load, rt)
 	if err != nil {
 		return err
