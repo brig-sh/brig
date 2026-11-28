@@ -277,6 +277,7 @@ func register(o Options) {
 var enterpriseOnly = map[string]string{
 	"login":  "log in to NOFire AI",
 	"logout": "log out of NOFire AI",
+	"host":   "show the host record of a NOFire AI deployment",
 }
 
 // enterpriseOnlyf is the refusal of a verb only Brig Enterprise has.

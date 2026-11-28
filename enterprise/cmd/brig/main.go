@@ -6,6 +6,9 @@
 package main
 
 import (
+	"slices"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostcmd"
 	"github.com/brig-sh/brig/enterprise/internal/login"
 	"github.com/brig-sh/brig/enterprise/internal/recordings"
 	"github.com/brig-sh/brig/internal/cli"
@@ -14,7 +17,7 @@ import (
 func main() {
 	cli.Main(cli.Options{
 		Edition:  "enterprise",
-		Commands: append(login.Commands(), recordings.Commands()...),
+		Commands: slices.Concat(login.Commands(), hostcmd.Commands(), recordings.Commands()),
 		Attach:   recordings.Attach,
 	})
 }

@@ -1,0 +1,299 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+// Package hostcmd is brig host, the commands Brig Enterprise adds to show what
+// this host holds for a NOFire AI deployment: brig host status, which never
+// prints the host key, and brig host env, which prints it only to a pipe or a
+// file.
+package hostcmd
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/cli"
+	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+// EnvName is the variable a reporting agent reads the host key from.
+const EnvName = "CONTROL_ROOM_BRIG_AGENT_KEY"
+
+// The seams the tests replace.
+var (
+	// openStore opens the keychain service that holds host records.
+	openStore = hostlease.OpenStore
+	// stdoutIsTerminal reports whether brig's own stdout is a terminal.
+	stdoutIsTerminal = func() bool { return wrap.IsTerminal(os.Stdout) }
+	// getenv reads BRIG_NOFIRE_URL.
+	getenv = os.Getenv
+)
+
+// Commands is brig host, for cli.Options. Telemetry counts it like any
+// command a person types.
+func Commands() []cli.Command {
+	return []cli.Command{{
+		Verb: "host",
+		Synopsis: `  brig host status [URL] [--json]                show what this host holds for
+                                                 a NOFire AI deployment
+  brig host env [URL]                            write the host key to a pipe
+                                                 or a file, for a reporting agent
+`,
+		Usage:    hostUsage,
+		Complete: completeHost,
+		Run:      hostCmd,
+	}}
+}
+
+const hostUsage = `brig host -- the host record of a NOFire AI deployment
+
+usage:
+  brig host status [URL] [--json]
+  brig host env [URL]
+
+brig login enrolls this host with a deployment and keeps a host record in your
+keychain. The deployment is URL, else BRIG_NOFIRE_URL, else
+https://my.nofire.ai.
+
+brig host status prints what the record holds: the deployment, the host name,
+the connector id, the team, whether the host key can only report, when the host
+enrolled and the signing key id. It never prints the host key or the public key.
+With --json it prints one JSON object with the same fields. With no record it
+says that this host is not enrolled, and exits 0.
+
+brig host env prints one line, CONTROL_ROOM_BRIG_AGENT_KEY=<host key>, for a
+reporting agent to read. It prints the line only when its output goes to a pipe
+or a file, such as:
+
+  brig host env > "$TMPDIR/agent.env"
+
+On a terminal it prints no key, says so, and exits 1. With no record it exits 1.
+
+brig help lists every command, every flag and every setting.
+`
+
+func completeHost(rest []string, cur string) []string {
+	switch {
+	case len(rest) == 0 && !strings.HasPrefix(cur, "-"):
+		return []string{"status", "env"}
+	case len(rest) == 1 && rest[0] == "status" && strings.HasPrefix(cur, "-"):
+		return []string{"--json"}
+	}
+	return nil
+}
+
+func hostCmd(out io.Writer, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: brig host status|env [URL]; brig host --help says more")
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		_, err := io.WriteString(out, hostUsage)
+		return err
+	case "status":
+		return statusCmd(out, args[1:])
+	case "env":
+		return envCmd(out, args[1:])
+	}
+	return fmt.Errorf("brig host has no %q command; it has status and env", clean(args[0]))
+}
+
+// clean makes a word safe to put in a message: control characters go.
+func clean(s string) string { return nofireauth.CleanLine(s) }
+
+// parse reads the one optional deployment argument and, when withJSON, --json.
+func parse(name string, args []string, withJSON bool) (arg string, asJSON, help bool, err error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if withJSON {
+		fs.BoolVar(&asJSON, "json", false, "")
+	}
+	// Flags may follow the URL, as with brig login.
+	var rest []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return "", false, true, nil
+			}
+			return "", false, false, fmt.Errorf("brig host %s: %s", name, clean(err.Error()))
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		rest = append(rest, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(rest) > 1 {
+		return "", false, false, fmt.Errorf("brig host %s takes at most one deployment URL", name)
+	}
+	if len(rest) == 1 {
+		arg = rest[0]
+	}
+	return arg, asJSON, false, nil
+}
+
+// load resolves the deployment and reads its record. found is false when this
+// host holds none.
+func load(arg string) (d nofireauth.Deployment, rec hostlease.HostRecord, found bool, err error) {
+	d, _, err = nofireauth.ResolveDeployment(arg, getenv(nofireauth.EnvURL))
+	if err != nil {
+		return d, rec, false, errors.New(clean(err.Error()))
+	}
+	store, err := openStore()
+	if err != nil {
+		return d, rec, false, fmt.Errorf("brig host needs a keychain to read the host record: %s", clean(err.Error()))
+	}
+	rec, err = store.Load(d.String())
+	switch {
+	case errors.Is(err, hostlease.ErrNotFound):
+		return d, rec, false, nil
+	case err != nil:
+		return d, rec, false, fmt.Errorf("cannot read the host record for %s: %s", d, clean(err.Error()))
+	}
+	return d, rec, true, nil
+}
+
+// LeaseFields are the parts of status that come from a lease. Lease handling is
+// not part of this command yet, so every field is "unknown".
+type LeaseFields struct {
+	State          string `json:"state"`
+	Expiry         string `json:"expiry"`
+	PolicyScope    string `json:"policy_scope"`
+	PolicyRevision string `json:"policy_revision"`
+}
+
+const unknown = "unknown"
+
+// leaseFields is the one seam for lease data in brig host status. It reads no
+// file and asks no server; the change that adds lease handling fills it in.
+func leaseFields(hostlease.HostRecord) LeaseFields {
+	return LeaseFields{State: unknown, Expiry: unknown, PolicyScope: unknown, PolicyRevision: unknown}
+}
+
+// statusDTO is the shape of brig host status --json, under data. It has no
+// field for the host key or the public key.
+type statusDTO struct {
+	Enrolled     bool         `json:"enrolled"`
+	Deployment   string       `json:"deployment"`
+	Host         string       `json:"host,omitempty"`
+	ConnectorID  string       `json:"connector_id,omitempty"`
+	Team         string       `json:"team,omitempty"`
+	ReportOnly   *bool        `json:"report_only,omitempty"`
+	EnrolledAt   string       `json:"enrolled_at,omitempty"`
+	SigningKeyID string       `json:"signing_key_id,omitempty"`
+	Lease        *LeaseFields `json:"lease,omitempty"`
+}
+
+type statusDocument struct {
+	APIVersion string    `json:"apiVersion"`
+	Kind       string    `json:"kind"`
+	Data       statusDTO `json:"data"`
+}
+
+func statusCmd(out io.Writer, args []string) error {
+	arg, asJSON, help, err := parse("status", args, true)
+	if err != nil {
+		return err
+	}
+	if help {
+		_, err := io.WriteString(out, hostUsage)
+		return err
+	}
+	d, rec, found, err := load(arg)
+	if err != nil {
+		return err
+	}
+	dto := statusDTO{Deployment: d.String()}
+	if found {
+		lf := leaseFields(rec)
+		ro := rec.ReportOnly
+		dto = statusDTO{
+			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
+			Team: rec.Team, ReportOnly: &ro, EnrolledAt: rec.EnrolledAt.UTC().Format(time.RFC3339),
+			SigningKeyID: rec.SigningKeyID, Lease: &lf,
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(statusDocument{APIVersion: policy.APIVersion, Kind: "HostStatus", Data: dto})
+	}
+	if !found {
+		fmt.Fprintf(out, "This host is not enrolled with %s. brig login enrolls it.\n", d)
+		return nil
+	}
+	team := rec.Team
+	if team == "" {
+		team = "none"
+	}
+	row := func(label, v string) { fmt.Fprintf(out, "%-17s %s\n", label+":", v) }
+	row("Deployment", d.String())
+	row("Host", clean(rec.Host))
+	row("Connector", clean(rec.ConnectorID))
+	row("Team", clean(team))
+	if rec.ReportOnly {
+		row("Host key", "can report and nothing else")
+	} else {
+		row("Host key", "not limited to reporting")
+	}
+	row("Enrolled", dto.EnrolledAt)
+	row("Signing key", clean(rec.SigningKeyID))
+	lf := leaseFields(rec)
+	row("Lease state", lf.State)
+	row("Lease expiry", lf.Expiry)
+	row("Policy scope", lf.PolicyScope)
+	row("Policy revision", lf.PolicyRevision)
+	return nil
+}
+
+func envCmd(out io.Writer, args []string) error {
+	arg, _, help, err := parse("env", args, false)
+	if err != nil {
+		return err
+	}
+	if help {
+		_, err := io.WriteString(out, hostUsage)
+		return err
+	}
+	// The terminal check comes before the keychain is read, so a terminal
+	// never has the key in this process.
+	if stdoutIsTerminal() {
+		return errors.New("brig host env writes the host key only to a pipe or a file, and this output is a terminal, so it printed no key. Write it to a file, for example: brig host env > \"$TMPDIR/agent.env\"")
+	}
+	d, rec, found, err := load(arg)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("this host is not enrolled with %s, so it has no host key. brig login enrolls it", d)
+	}
+	if !plainKey(rec.HostKey) {
+		return fmt.Errorf("the host record for %s holds no usable host key. Run brig logout %s, then brig login %s", d, d, d)
+	}
+	_, err = fmt.Fprintf(out, "%s=%s\n", EnvName, rec.HostKey)
+	return err
+}
+
+// plainKey reports whether k is one non-empty token with no space or control
+// character, so the line brig host env prints is one line a reader parses as
+// KEY=value.
+func plainKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for _, r := range k {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}

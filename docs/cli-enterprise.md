@@ -122,6 +122,39 @@ keychain.
 revocation with their own CA and keep the token valid. If you answer no, or
 there is no terminal, Brig sends nothing, keeps the token, and exits `1`.
 
+### `brig host`
+
+```bash
+brig host status [URL] [--json]
+brig host env [URL]
+```
+
+`brig host` shows what the host record that `brig login` keeps holds. The
+deployment is `URL`, else `BRIG_NOFIRE_URL`, else `https://my.nofire.ai`.
+
+`brig host status` prints the deployment, the host name, the connector id, the
+team (or `none`), whether the host key can only report, when the host enrolled
+and the signing key id. It never prints the host key or the public signing key.
+With `--json` it prints one object in the `apiVersion`, `kind` and `data`
+envelope, with the same fields and no key. The `--json` flag goes after
+`status`: `brig --json host status` is refused. If this host has no record,
+`brig host status` says that the host is not enrolled and that `brig login`
+enrolls it, and exits `0`. The lease state, lease expiry, policy scope and
+policy revision print as `unknown` until Brig reads leases.
+
+`brig host env` prints one line, `CONTROL_ROOM_BRIG_AGENT_KEY=<host key>`, for a
+reporting agent to read. It prints the line only when its output is a pipe or a
+file:
+
+```bash
+brig host env > "$TMPDIR/agent.env"
+```
+
+When its output is a terminal, it prints no key, says so, and exits `1`. It
+also exits `1` when this host has no record. The key is never written to
+standard error. Treat the file as a secret: it holds a key that lets this host
+report to the deployment.
+
 ### `brig recordings`
 
 ```bash
