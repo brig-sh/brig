@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/brig-sh/brig/internal/wrap"
 )
@@ -111,19 +112,30 @@ func (s *LeaseStore) Floors(deployment string) Floors {
 
 // Accept keeps l, a lease that VerifyLease accepted, as the last lease of the
 // deployment, and raises the floor of its policy scope to its head_seq. The
-// floor goes first, so a failure between the two writes leaves a floor that
-// is too high to be wrong and a lease that is only older.
+// lease goes first. If the floor write then fails, the floor is lower than the
+// lease on disk, which the next accepted lease raises; the other order would
+// leave a floor above every lease on disk after a failed lease write, and the
+// next outage would find the stored lease below the floor and hold none.
 func (s *LeaseStore) Accept(deployment string, l Lease) error {
-	if l.Policy != nil {
-		if err := s.raise(deployment, l.Policy.Scope, l.Policy.HeadSeq); err != nil {
-			return err
-		}
+	if err := s.write(s.path("lease", deployment), storedLease{V: 1, Deployment: deployment,
+		Statement: l.Statement, Signature: l.Signature, KeyID: l.KeyID}); err != nil {
+		return err
 	}
-	return s.write(s.path("lease", deployment), storedLease{V: 1, Deployment: deployment,
-		Statement: l.Statement, Signature: l.Signature, KeyID: l.KeyID})
+	if l.Policy != nil {
+		return s.raise(deployment, l.Policy.Scope, l.Policy.HeadSeq)
+	}
+	return nil
 }
 
+// raise lifts the floor of one scope. The read and the write happen under a
+// lock on the host directory, so two runs that start together cannot
+// each read the old floors and lose the other's raise.
 func (s *LeaseStore) raise(deployment, scope string, seq int64) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	floors := s.Floors(deployment)
 	if cur, ok := floors[scope]; ok && cur >= seq {
 		return nil
@@ -132,11 +144,38 @@ func (s *LeaseStore) raise(deployment, scope string, seq int64) error {
 	return s.write(s.path("floor", deployment), storedFloors{V: 1, Deployment: deployment, Floors: floors})
 }
 
+// lock takes an exclusive flock on the host directory itself, so no lock file
+// is left behind, and returns the release. The lock covers one read and one
+// small write.
+func (s *LeaseStore) lock() (func(), error) {
+	if err := ensureDir(s.dir); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+}
+
+// ensureDir creates dir 0700 and tightens one that already exists, which
+// MkdirAll leaves as it was.
+func ensureDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o700)
+}
+
 // Forget deletes the lease and the floors of the deployment.
 func (s *LeaseStore) Forget(deployment string) error {
 	var errs []error
-	for _, kind := range []string{"lease", "floor"} {
-		if err := os.Remove(s.path(kind, deployment)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	for _, p := range []string{s.path("lease", deployment), s.path("floor", deployment)} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}
@@ -157,7 +196,7 @@ func (s *LeaseStore) write(path string, v any) error {
 // writeFileAtomic writes blob to path through a temporary file in dir, which is
 // created 0700 when missing.
 func writeFileAtomic(dir, path string, blob []byte) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensureDir(dir); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
