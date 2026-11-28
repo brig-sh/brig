@@ -42,11 +42,11 @@ func TestNewJournalEntry(t *testing.T) {
 		want JournalEntry
 	}{
 		{"current", Decision{Outcome: Current, Lease: &withPolicy},
-			JournalEntry{PolicyScope: "team", PolicyRevision: "rev-team", LeaseState: "current", LeaseExpiresAt: exp}},
+			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "current", LeaseExpiresAt: exp}},
 		{"cached is current", Decision{Outcome: Cached, Lease: &withPolicy},
-			JournalEntry{PolicyScope: "team", PolicyRevision: "rev-team", LeaseState: "current", LeaseExpiresAt: exp}},
+			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "current", LeaseExpiresAt: exp}},
 		{"out of lease", Decision{Outcome: OutOfLease, Lease: &withPolicy},
-			JournalEntry{PolicyScope: "team", PolicyRevision: "rev-team", LeaseState: "out_of_lease", LeaseExpiresAt: exp}},
+			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "out_of_lease", LeaseExpiresAt: exp}},
 		{"a lease with no policy", Decision{Outcome: Current, Lease: &noPolicy},
 			JournalEntry{LeaseState: "current", LeaseExpiresAt: noPolicy.ExpiresAt.Format(time.RFC3339)}},
 		{"no lease", Decision{Outcome: NoLease}, JournalEntry{LeaseState: "none"}},

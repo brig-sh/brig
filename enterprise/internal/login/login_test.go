@@ -776,6 +776,7 @@ const proxyChild = "BRIG_TEST_PROXY_CHILD"
 func TestProxyIsNamed(t *testing.T) {
 	if verb := os.Getenv(proxyChild); verb != "" {
 		openLoginStore = func() (login.Store, error) { return nil, login.ErrUnsupported }
+		forgetLeases = func(string) error { return nil }
 		t.Setenv(nofireauth.EnvURL, "")
 		if verb == "login" {
 			_ = loginCmd(os.Stdout, []string{"https://nofire.example.internal", "--device"})

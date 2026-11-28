@@ -36,6 +36,9 @@ func brigHelper() {
 		openLoginStore = func() (login.Store, error) { return fileLoginStore(path), nil }
 		// Host records stay in this process: the keychain is not the test's
 		// to fill, and the machine id is not its to read.
+		// Leases and floors stay in the state directory of this helper, which
+		// the smoke test sets, or in none at all.
+		forgetLeases = func(string) error { return nil }
 		hosts := hostlease.NewMemoryStore()
 		openHostStore = func() (hostlease.Store, error) { return hosts, nil }
 		hostDeps = func() hostlease.Deps {

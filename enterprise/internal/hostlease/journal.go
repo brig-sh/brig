@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 )
 
@@ -36,7 +37,7 @@ func NewJournalEntry(now time.Time, sandbox, ref, imageDigest string, d Decision
 	if d.Lease != nil {
 		e.LeaseExpiresAt = d.Lease.ExpiresAt.UTC().Format(time.RFC3339)
 		if d.Lease.Policy != nil {
-			e.PolicyScope, e.PolicyRevision = d.Lease.Policy.Scope, d.Lease.Policy.Revision
+			e.PolicyScope, e.PolicyRevision = d.Lease.Policy.Scope, strconv.FormatInt(d.Lease.Policy.Revision, 10)
 		}
 	}
 	return e

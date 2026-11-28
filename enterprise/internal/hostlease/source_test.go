@@ -97,7 +97,7 @@ func TestPolicySourceReturnsTheLeasesPolicy(t *testing.T) {
 	if set.Docs[0].Metadata.Name != "team-egress" || set.Docs[0].Spec.Egress == nil || set.Docs[0].Spec.Egress.Default != "deny" {
 		t.Errorf("doc = %+v", set.Docs[0])
 	}
-	if set.Origins[0] != "lease:team@rev-team" {
+	if set.Origins[0] != "lease:team@12" {
 		t.Errorf("origin = %q", set.Origins[0])
 	}
 	if d := e.r.Decision(); d == nil || d.Outcome != Current {
@@ -251,7 +251,7 @@ func TestPolicySourceOutage(t *testing.T) {
 			if (set != nil) != tc.wantSet {
 				t.Fatalf("set = %+v", set)
 			}
-			if set != nil && set.Origins[0] != "lease:team@rev-team" {
+			if set != nil && set.Origins[0] != "lease:team@12" {
 				t.Errorf("origin = %q", set.Origins[0])
 			}
 			if len(tc.wantOut) == 0 && e.out.Len() != 0 {
@@ -292,7 +292,8 @@ func TestPolicySourceExpiredSignInIsAnOutage(t *testing.T) {
 			if e.hits.Load() != 0 {
 				t.Error("a request was sent with no token")
 			}
-			if d := e.r.Decision(); d.Outcome != NoLease || !strings.Contains(e.out.String(), "no lease is held") {
+			if d := e.r.Decision(); d.Outcome != NoLease || !strings.Contains(e.out.String(), "no lease is held") ||
+				!strings.Contains(e.out.String(), "sign-in could not be used") || strings.Contains(e.out.String(), "reached") {
 				t.Errorf("outcome = %s, out = %q", d.Outcome, e.out.String())
 			}
 		})
@@ -372,7 +373,7 @@ func TestPolicySourceNamesUnenforcedRules(t *testing.T) {
 		t.Fatalf("set = %+v, err = %v", set, err)
 	}
 	out := e.out.String()
-	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "commands, filesystem") || !strings.Contains(out, "lease:team@rev-team") {
+	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "commands, filesystem") || !strings.Contains(out, "lease:team@12") {
 		t.Errorf("output = %q", out)
 	}
 }

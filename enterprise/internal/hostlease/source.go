@@ -190,9 +190,9 @@ func (r *Runner) gather(ctx context.Context) (Input, bool) {
 	case tok.Token != "":
 		in.Fetched, in.FetchErr = FetchLease(ctx, r.Deps, rec, tok.Token)
 	case tok.Expired:
-		in.FetchErr = unreachable("the sign-in to %s has expired. Run `brig login %s`", d, d)
+		in.FetchErr = fmt.Errorf("%w (%w): the sign-in to %s has expired", ErrUnreachable, ErrSignInUnusable, d)
 	default:
-		in.FetchErr = unreachable("the sign-in to %s cannot be used now", d)
+		in.FetchErr = fmt.Errorf("%w (%w): the sign-in to %s cannot be read or was not accepted", ErrUnreachable, ErrSignInUnusable, d)
 	}
 	return in, true
 }

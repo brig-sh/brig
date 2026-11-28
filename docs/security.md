@@ -1557,6 +1557,16 @@ locked keychain that shows an unlock prompt nobody sees cannot hold a run. On
 timeout the run goes on unrecorded, with one line on stderr that says so.
 `brig recordings flush` waits up to 30 seconds.
 
+**The host lease.** On a host enrolled by `brig login`, the same package also
+hands the token to the lease request at the start of `brig run` and `brig sh`,
+as a value, with the same rules: no token for a trust store that was not
+accepted, a bounded wait for the keychain, and no redirect followed. The token
+goes only to the deployment it was stored for, and no line Brig prints holds it
+or the host key. A lease is trusted only when its signature verifies, over the
+bytes as received, with the signing key pinned at enrollment. A lease kept on
+disk is verified again each time it is loaded. See [The host
+lease](cli-enterprise.md#the-host-lease).
+
 **The spool.** Brig writes what it captures to `recordings` in the state
 directory (`~/.brig`, or `BRIG_STATE_DIR`) as the run goes, and uploads it from
 there. The state directory is the one Brig keeps out of every project, so a

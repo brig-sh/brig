@@ -70,7 +70,7 @@ func (s signer) record() HostRecord {
 
 // policyMap is a lease's policy member with the given scope and head_seq.
 func policyMap(scope string, seq int64, doc any) map[string]any {
-	return map[string]any{"scope": scope, "revision": "rev-" + scope, "digest": "ab12", "head_seq": seq, "document": doc}
+	return map[string]any{"scope": scope, "revision": 12, "digest": "ab12", "head_seq": seq, "document": doc}
 }
 
 // statementMap is a valid statement for the record, issued 1 minute before
