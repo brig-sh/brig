@@ -13,4 +13,4 @@ findings and the model's tool calls to the NOFire AI Control Room. Brig
 Enterprise's agent runs it on a host, and the warden runs it on a Kubernetes
 node. It links only the standard library, so the warden imports it without
 linking brig. Its package documentation says how a module outside this
-repository pins it.
+repository requires it.
