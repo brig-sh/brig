@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth/fakeas"
 	"github.com/brig-sh/brig/internal/cli"
@@ -88,14 +89,34 @@ func (m *memLogins) Delete(url string) error {
 // loginHost gives a test an in-memory store, a device flow that does not
 // wait, an opener that fails the test unless the test replaces it, and no
 // BRIG_NOFIRE_URL from the developer's shell.
+// testHosts is the in-memory host record store loginHost installed.
+var testHosts hostlease.Store
+
 func loginHost(t *testing.T) *memLogins {
 	t.Helper()
 	m := &memLogins{items: map[string]login.Token{}}
 	oldStore, oldOpen, oldSleep := openLoginStore, openBrowser, loginSleep
+	oldHosts, oldDeps := openHostStore, hostDeps
+	hosts := hostlease.NewMemoryStore()
+	testHosts = hosts
 	openLoginStore = func() (login.Store, error) { return m, nil }
+	// Host records stay in memory and the host describes itself with fixed
+	// values, so no test reads the machine id or the keychain.
+	openHostStore = func() (hostlease.Store, error) { return hosts, nil }
+	hostDeps = func() hostlease.Deps {
+		return hostlease.Deps{
+			Hostname:       func() (string, error) { return "Test-Host", nil },
+			MachineID:      func() (string, error) { return "TEST-MACHINE-ID", nil },
+			HardwareSerial: func() string { return "" },
+			Version:        "test",
+		}
+	}
 	openBrowser = func(string) error { t.Error("a browser was opened"); return nil }
 	loginSleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-	t.Cleanup(func() { openLoginStore, openBrowser, loginSleep = oldStore, oldOpen, oldSleep })
+	t.Cleanup(func() {
+		openLoginStore, openBrowser, loginSleep = oldStore, oldOpen, oldSleep
+		openHostStore, hostDeps, testHosts = oldHosts, oldDeps, nil
+	})
 	t.Setenv(nofireauth.EnvURL, "")
 	t.Setenv("SSL_CERT_FILE", "")
 	t.Setenv("SSL_CERT_DIR", "")

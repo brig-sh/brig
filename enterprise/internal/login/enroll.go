@@ -1,0 +1,74 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package login
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/buildinfo"
+)
+
+var (
+	// openHostStore opens the keychain service that holds host records; tests
+	// replace it.
+	openHostStore = hostlease.OpenStore
+	// hostDeps is what enrollment reads from the host; tests replace it.
+	hostDeps = func() hostlease.Deps { return hostlease.Deps{Version: buildinfo.Read().Version} }
+)
+
+// enrollHost enrolls this host with d after a successful sign-in and keeps the
+// record. It never fails the login: every outcome is one line on out, and the
+// sign-in stays whatever the server answers, so a server without the route
+// does not break brig login. No line holds the token or the host key.
+func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, token string) {
+	skip := func(why string) {
+		fmt.Fprintf(out, "Host enrollment skipped: %s. You are still signed in.\n", nofireauth.CleanLine(why))
+	}
+	store, err := openHostStore()
+	if err != nil {
+		skip("the host record needs a keychain: " + err.Error())
+		return
+	}
+	rec, err := hostlease.Enroll(ctx, hostDeps(), d, token)
+	switch {
+	case errors.Is(err, hostlease.ErrRevoked):
+		// A revoked enrollment keeps no record, and an earlier one goes too.
+		if derr := store.Delete(d.String()); derr != nil && !errors.Is(derr, hostlease.ErrNotFound) {
+			fmt.Fprintf(out, "Cannot remove the earlier host record for %s: %s\n", d, nofireauth.CleanLine(derr.Error()))
+		}
+		fmt.Fprintf(out, "%s revoked this machine's enrollment, so this host does not report to it. You are still signed in. Ask an administrator of %s to restore it.\n", d, d)
+		return
+	case errors.Is(err, hostlease.ErrSignInInvalid):
+		skip(d.String() + " did not accept the new sign-in for host enrollment")
+		return
+	case err != nil:
+		skip(err.Error())
+		return
+	}
+	if err := store.Save(rec); err != nil {
+		if errors.Is(err, hostlease.ErrSigningKeyChanged) {
+			fmt.Fprintf(out, "The server's signing key changed, so the host record for %s was kept as it was. To trust the new key, run brig logout %s, then brig login %s.\n", d, d, d)
+			return
+		}
+		skip("cannot keep the host record: " + err.Error())
+		return
+	}
+	fmt.Fprintf(out, "Host %s now reports to %s.\n", rec.Host, d)
+}
+
+// forgetHost deletes the host record of d. A record that is not there is fine.
+func forgetHost(out io.Writer, d nofireauth.Deployment) {
+	store, err := openHostStore()
+	if err != nil {
+		return
+	}
+	if err := store.Delete(d.String()); err != nil && !errors.Is(err, hostlease.ErrNotFound) {
+		fmt.Fprintf(out, "Cannot remove the host record for %s from the keychain: %s. Delete the \"brig host\" item for it yourself.\n", d, nofireauth.CleanLine(err.Error()))
+	}
+}

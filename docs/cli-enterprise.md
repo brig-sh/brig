@@ -85,6 +85,22 @@ Brig prints a note to revoke the earlier token from the dashboard. See [The
 NOFire AI login token](security.md#the-nofire-ai-login-token) for how the
 token is protected.
 
+After the token is stored, `brig login` enrolls this host with the deployment.
+It sends the host name, the OS machine id (and on macOS the hardware serial
+number) and the Brig version, with the new token. The deployment answers with a
+host key, which Brig keeps in the keychain under the service
+`sh.brig.hostlease`, one item for each deployment, together with the host
+record and the deployment's public signing key. Brig pins that signing key at
+the first enrollment. If a later enrollment returns another key, Brig keeps the
+old record and says so. To accept the new key, run `brig logout`, then
+`brig login`.
+
+Enrollment never fails the login. If the deployment has no enrollment route,
+answers with an error or does not answer within 10 seconds, `brig login` prints
+`Host enrollment skipped` with the reason, and you are still signed in. If the
+deployment says it revoked this machine's enrollment, Brig keeps the sign-in,
+keeps no host record and says so.
+
 ### `brig logout`
 
 ```bash
@@ -97,6 +113,9 @@ about a deployment from `BRIG_NOFIRE_URL`: it sends a token only to the
 deployment the token was stored for. If the deployment does not confirm the
 revocation, Brig still deletes the token, exits `1`, and says to revoke it
 from the dashboard.
+
+`brig logout` also deletes the host record for that deployment from the
+keychain.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the

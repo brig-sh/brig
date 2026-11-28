@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/internal/cli"
 	"github.com/brig-sh/brig/internal/secret/login"
 )
@@ -33,6 +34,18 @@ func TestMain(m *testing.M) {
 func brigHelper() {
 	if path := os.Getenv("BRIG_TEST_LOGIN_STORE"); path != "" {
 		openLoginStore = func() (login.Store, error) { return fileLoginStore(path), nil }
+		// Host records stay in this process: the keychain is not the test's
+		// to fill, and the machine id is not its to read.
+		hosts := hostlease.NewMemoryStore()
+		openHostStore = func() (hostlease.Store, error) { return hosts, nil }
+		hostDeps = func() hostlease.Deps {
+			return hostlease.Deps{
+				Hostname:       func() (string, error) { return "smoke-host", nil },
+				MachineID:      func() (string, error) { return "SMOKE-MACHINE-ID", nil },
+				HardwareSerial: func() string { return "" },
+				Version:        "smoke",
+			}
+		}
 		// The device flow floors its poll interval at 5 s, and the fake
 		// authorization server answers at once, so the smoke test waits for
 		// nothing. Test-only: brig itself has no such knob.
