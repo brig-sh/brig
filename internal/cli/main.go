@@ -769,7 +769,10 @@ func dispatch(args []string) error {
 	}
 	sayFallback(rt)
 	opts.load.Verbosity = verbosity
-	if verb == "run" || verb == "sh" {
+	// Every verb below that can boot or restart a sandbox asks the hook. exec
+	// does too: it reaches EnsureRunning, so a revoked host would otherwise
+	// boot one, or restart a lease-bound one under local rules.
+	if verb == "run" || verb == "sh" || verb == "exec" {
 		opts.load.PolicySource = policySourceHook
 	}
 	cfg, err := wrap.Load(t, opts.load, rt)
