@@ -76,7 +76,7 @@ type Decision struct {
 //   - a fetched lease: verified, then Current, or Refused when it does not
 //     verify. It never falls back to the stored lease, whatever that holds.
 //   - the server's refusals (revoked, sign-in invalid, policy revoked,
-//     unknown host): Refused, whatever the stored lease holds
+//     unknown host, which is a 404 that carries the code unknown_host): Refused, whatever the stored lease holds
 //   - any other fetch error, an outage: the stored lease, re-verified, is
 //     Cached, or OutOfLease when expired. One that does not verify, or none, is
 //     NoLease. An outage never stops a run.

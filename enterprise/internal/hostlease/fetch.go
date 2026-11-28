@@ -35,8 +35,8 @@ var (
 	// ErrPolicyRevoked is a 409 policy_revoked: the policy that applies to this
 	// host was revoked, so no lease is issued.
 	ErrPolicyRevoked = errors.New("the policy that applies to this host was revoked")
-	// ErrUnknownHost is a 404: the server has no such host, as when the host
-	// record is stale. (ErrRevoked and ErrSignInInvalid are in enroll.go.)
+	// ErrUnknownHost is a 404 unknown_host: the server has no such host, as
+	// when the host record is stale. A 404 with no such code is an outage. (ErrRevoked and ErrSignInInvalid are in enroll.go.)
 	ErrUnknownHost = errors.New("the server does not know this host")
 	// ErrUnreachable is an outage: a network error, a timeout, a 5xx, or an
 	// answer that is not a lease. A run goes on under the lease it holds.
@@ -63,7 +63,7 @@ type leaseResponse struct {
 // is set, and VerifyLease is the next step.
 //
 // It maps the answers apart: ErrRevoked (403 host_revoked), ErrSignInInvalid
-// (401), ErrPolicyRevoked (409 policy_revoked) and ErrUnknownHost (404) are
+// (401), ErrPolicyRevoked (409 policy_revoked) and ErrUnknownHost (404 unknown_host) are
 // answers of the server and stop a run. Every other outcome is an
 // ErrUnreachable: a transport error, a timeout of Deps.LeaseTimeout, a 5xx, an
 // unexpected status, or a body that is too large or is not a lease. No error
@@ -105,7 +105,12 @@ func FetchLease(ctx context.Context, deps Deps, rec HostRecord, token string) (L
 	case http.StatusUnauthorized:
 		return Lease{}, ErrSignInInvalid
 	case http.StatusNotFound:
-		return Lease{}, ErrUnknownHost
+		// A bare 404 is a proxy, a captive portal or a server without the
+		// route, which is an outage. Only the server's own code says it does
+		// not know this host.
+		if errorCode(raw) == "unknown_host" {
+			return Lease{}, ErrUnknownHost
+		}
 	case http.StatusForbidden:
 		if errorCode(raw) == "host_revoked" {
 			return Lease{}, ErrRevoked

@@ -138,7 +138,7 @@ func TestPolicySourceRefusals(t *testing.T) {
 		{"host revoked", 403, `{"error":{"code":"host_revoked"}}`, "revoked this host", true},
 		{"sign-in invalid", 401, ``, "brig login", true},
 		{"policy revoked", 409, `{"error":{"code":"policy_revoked"}}`, "was revoked", true},
-		{"unknown host", 404, ``, "brig login", true},
+		{"unknown host", 404, `{"error":{"code":"unknown_host"}}`, "brig login", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newSourceEnv(t, true)
@@ -223,12 +223,14 @@ func TestPolicySourceOutage(t *testing.T) {
 		wantSet bool
 		wantOut []string
 		state   string
+		down    int
 	}{
-		{"a current lease is held, normal level: quiet", good, wrap.Normal, true, nil, "current"},
-		{"a current lease is held, verbose level: one line", good, wrap.Verbose, true, []string{"uses the lease held until"}, "current"},
-		{"an expired lease is held: still bound, one line", expired, wrap.Normal, true, []string{"expired at", "out of lease"}, "out_of_lease"},
-		{"no lease is held: local policies, one line", nil, wrap.Normal, false, []string{"no lease is held"}, "none"},
-		{"quiet prints nothing", expired, wrap.Quiet, true, nil, "out_of_lease"},
+		{"a current lease is held, normal level: quiet", good, wrap.Normal, true, nil, "current", 503},
+		{"a bare 404 is an outage, not a refusal", good, wrap.Normal, true, nil, "current", 404},
+		{"a current lease is held, verbose level: one line", good, wrap.Verbose, true, []string{"uses the lease held until"}, "current", 503},
+		{"an expired lease is held: still bound, one line", expired, wrap.Normal, true, []string{"expired at", "out of lease"}, "out_of_lease", 503},
+		{"no lease is held: local policies, one line", nil, wrap.Normal, false, []string{"no lease is held"}, "none", 503},
+		{"quiet prints nothing", expired, wrap.Quiet, true, nil, "out_of_lease", 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newSourceEnv(t, true)
@@ -243,7 +245,7 @@ func TestPolicySourceOutage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			e.status(503, `{"error":"down"}`)
+			e.status(tc.down, `{"error":"down"}`)
 			set, err := e.ask(tc.v)
 			if err != nil {
 				t.Fatalf("an outage stopped the run: %v", err)
