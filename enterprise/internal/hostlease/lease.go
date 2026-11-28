@@ -1,0 +1,296 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/policy"
+)
+
+// LeaseType is the value of the type field of a lease statement.
+const LeaseType = "brig.host-lease/v0"
+
+// ClockAllowance is how far in the future of this host's clock a lease may be
+// issued. It covers a clock that runs behind the server's, and nothing more.
+const ClockAllowance = 5 * time.Minute
+
+// Signed is a lease as the server sent it: the statement bytes exactly as
+// signed, the signature over them, and the id of the key that made it. Nothing
+// in it is trusted until VerifyLease has checked it against the host record.
+type Signed struct {
+	Statement []byte
+	Signature []byte
+	KeyID     string
+}
+
+// Lease is a signed statement of the server about this host. FetchLease returns
+// it with only Signed set. VerifyLease returns it with every field set, and a
+// Lease from VerifyLease is the only kind that is acted on.
+type Lease struct {
+	Signed
+
+	Account   string
+	Connector string
+	Host      string
+	MachineID string
+	User      string
+	IssuedAt  time.Time
+	ExpiresAt time.Time
+	// Policy is the policy this host is bound to, or nil for a lease that
+	// carries none.
+	Policy *LeasePolicy
+}
+
+// Expired reports whether the lease is past its expiry at now.
+func (l Lease) Expired(now time.Time) bool { return !now.Before(l.ExpiresAt) }
+
+// LeasePolicy is the policy a lease binds this host to.
+type LeasePolicy struct {
+	Scope    string
+	Revision string
+	Digest   string
+	HeadSeq  int64
+	// Document is the policy, parsed. Fields of a rule kind this build does
+	// not enforce are dropped from it and named in Unenforced.
+	Document policy.Policy
+	// Unenforced names the keys under spec that this build does not enforce
+	// on a host, sorted.
+	Unenforced []string
+}
+
+// Origin is the name the plan shows for the policy of a lease.
+func (p LeasePolicy) Origin() string { return "lease:" + p.Scope + "@" + p.Revision }
+
+// Floors is the highest head_seq this host has accepted, by policy scope, for
+// one deployment.
+type Floors map[string]int64
+
+// ErrLeaseInvalid is what every verification failure matches with errors.Is.
+// A caller that must tell a bad lease from an outage tests for it.
+var ErrLeaseInvalid = errors.New("the lease did not verify")
+
+// verifyError is one verification failure. It matches ErrLeaseInvalid and
+// itself. Its text names the check, never a key, a signature or the statement.
+type verifyError struct{ msg string }
+
+func (e *verifyError) Error() string        { return e.msg }
+func (e *verifyError) Is(target error) bool { return target == ErrLeaseInvalid }
+
+func newVerifyError(msg string) error { return &verifyError{msg} }
+
+// The checks of VerifyLease, in the order it makes them.
+var (
+	ErrKeyID          = newVerifyError("the lease names a signing key this host did not pin")
+	ErrSignature      = newVerifyError("the lease signature does not match the pinned signing key")
+	ErrStatement      = newVerifyError("the lease statement is not a valid host lease")
+	ErrWrongConnector = newVerifyError("the lease is for another host enrollment")
+	ErrWrongMachine   = newVerifyError("the lease is for another machine")
+	ErrIssuedAhead    = newVerifyError("the lease was issued in the future of this machine's clock")
+	ErrTimes          = newVerifyError("the lease times are not valid")
+	ErrPolicy         = newVerifyError("the policy in the lease is not valid")
+	ErrOlderLease     = newVerifyError("the lease is older than one this host already accepted")
+)
+
+// statement is the signed JSON. Unknown fields are refused.
+type statement struct {
+	Type      string          `json:"type"`
+	Account   string          `json:"account"`
+	Connector string          `json:"connector"`
+	Host      string          `json:"host"`
+	MachineID string          `json:"machine_id"`
+	User      string          `json:"user"`
+	IssuedAt  time.Time       `json:"issued_at"`
+	ExpiresAt time.Time       `json:"expires_at"`
+	Policy    json.RawMessage `json:"policy"`
+}
+
+type statementPolicy struct {
+	Scope    string          `json:"scope"`
+	Revision string          `json:"revision"`
+	Digest   string          `json:"digest"`
+	HeadSeq  *int64          `json:"head_seq"`
+	Document json.RawMessage `json:"document"`
+}
+
+// VerifyLease checks a lease against the host record, in this order, and stops
+// at the first failure:
+//
+//  1. keyID is the pinned key id, and the signature verifies over the
+//     statement bytes exactly as received, with the pinned public key
+//     (ErrKeyID, ErrSignature)
+//  2. the bytes are JSON of type LeaseType with no unknown top-level field
+//     (ErrStatement)
+//  3. connector is the record's connector id (ErrWrongConnector)
+//  4. machine_id is the record's machine id (ErrWrongMachine)
+//  5. issued_at is no later than now plus ClockAllowance (ErrIssuedAhead)
+//  6. expires_at is after issued_at (ErrTimes)
+//  7. a policy has a scope, a revision, a digest and a document that parses,
+//     and a head_seq not below the floor of its scope (ErrPolicy, ErrOlderLease)
+//
+// An expired lease is valid: expiry is a fact the caller reports, not a
+// failure. The bytes are never re-encoded before the signature is checked.
+// Every error matches ErrLeaseInvalid.
+func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string, now time.Time, floors Floors) (Lease, error) {
+	if rec.SigningKeyID == "" || keyID != rec.SigningKeyID {
+		return Lease{}, ErrKeyID
+	}
+	if len(rec.SigningPublicKey) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize ||
+		!ed25519.Verify(ed25519.PublicKey(rec.SigningPublicKey), statementBytes, signature) {
+		return Lease{}, ErrSignature
+	}
+
+	var st statement
+	dec := json.NewDecoder(bytes.NewReader(statementBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&st); err != nil || st.Type != LeaseType {
+		return Lease{}, ErrStatement
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Lease{}, ErrStatement
+	}
+	if st.Connector == "" || st.Connector != rec.ConnectorID {
+		return Lease{}, ErrWrongConnector
+	}
+	if err := CheckMachine(rec.MachineID, st.MachineID); err != nil {
+		return Lease{}, err
+	}
+	if st.IssuedAt.IsZero() || st.ExpiresAt.IsZero() {
+		return Lease{}, ErrTimes
+	}
+	if st.IssuedAt.After(now.Add(ClockAllowance)) {
+		return Lease{}, ErrIssuedAhead
+	}
+	if !st.ExpiresAt.After(st.IssuedAt) {
+		return Lease{}, ErrTimes
+	}
+
+	l := Lease{
+		Signed:    Signed{Statement: append([]byte(nil), statementBytes...), Signature: append([]byte(nil), signature...), KeyID: keyID},
+		Account:   st.Account,
+		Connector: st.Connector,
+		Host:      st.Host,
+		MachineID: st.MachineID,
+		User:      st.User,
+		IssuedAt:  st.IssuedAt.UTC(),
+		ExpiresAt: st.ExpiresAt.UTC(),
+	}
+	raw := bytes.TrimSpace(st.Policy)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return l, nil
+	}
+	p, err := parseLeasePolicy(raw)
+	if err != nil {
+		return Lease{}, err
+	}
+	if floor, ok := floors[p.Scope]; ok && p.HeadSeq < floor {
+		return Lease{}, ErrOlderLease
+	}
+	l.Policy = p
+	return l, nil
+}
+
+// CheckMachine is the machine check on its own: want, the machine id a record
+// or a lease carries, must be got, the id of the machine that is running. A
+// caller compares a record to a fresh MachineID() read with it. Neither side
+// may be empty.
+func CheckMachine(want, got string) error {
+	if want == "" || got == "" || want != got {
+		return ErrWrongMachine
+	}
+	return nil
+}
+
+func parseLeasePolicy(raw []byte) (*LeasePolicy, error) {
+	var sp statementPolicy
+	if err := json.Unmarshal(raw, &sp); err != nil {
+		return nil, ErrPolicy
+	}
+	if sp.Scope == "" || sp.Revision == "" || sp.Digest == "" || sp.HeadSeq == nil || *sp.HeadSeq < 0 {
+		return nil, ErrPolicy
+	}
+	text, ok := documentText(sp.Document)
+	if !ok {
+		return nil, ErrPolicy
+	}
+	doc, unenforced, err := parseDocument(text)
+	if err != nil {
+		return nil, ErrPolicy
+	}
+	return &LeasePolicy{Scope: sp.Scope, Revision: sp.Revision, Digest: sp.Digest, HeadSeq: *sp.HeadSeq,
+		Document: doc, Unenforced: unenforced}, nil
+}
+
+// documentText is the policy document as text, whether the statement carries
+// it as a JSON string of YAML or JSON, or as a JSON object.
+func documentText(raw json.RawMessage) ([]byte, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil, false
+	}
+	switch raw[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(raw, &s) != nil || strings.TrimSpace(s) == "" {
+			return nil, false
+		}
+		return []byte(s), true
+	case '{':
+		return raw, true
+	}
+	return nil, false
+}
+
+// enforcedSpec are the keys of a policy's spec that a host enforces.
+var enforcedSpec = map[string]bool{"egress": true, "routes": true}
+
+// docProbe reads the parts of a document that decide which of its rule kinds
+// this build enforces. The decode is the policy loader's own strict one.
+type docProbe struct {
+	APIVersion string                     `json:"apiVersion"`
+	Kind       string                     `json:"kind"`
+	Metadata   json.RawMessage            `json:"metadata"`
+	Spec       map[string]json.RawMessage `json:"spec"`
+}
+
+// parseDocument parses a policy document with the policy loader. A key of spec
+// that is not a rule kind this build enforces is dropped before the load and
+// returned by name: a newer server may send a kind an older build lacks, and
+// that is a line to the person, not a failed run.
+func parseDocument(text []byte) (policy.Policy, []string, error) {
+	var probe docProbe
+	if err := v1alpha1.UnmarshalStrict(text, &probe); err != nil || probe.Spec == nil {
+		// Not the shape the probe reads, or not a document at all: the loader
+		// decides, and says why.
+		p, err := policy.Parse(text)
+		return p, nil, err
+	}
+	var extra []string
+	for k := range probe.Spec {
+		if !enforcedSpec[k] {
+			extra = append(extra, k)
+			delete(probe.Spec, k)
+		}
+	}
+	if len(extra) == 0 {
+		p, err := policy.Parse(text)
+		return p, nil, err
+	}
+	sort.Strings(extra)
+	cleaned, err := json.Marshal(probe)
+	if err != nil {
+		return policy.Policy{}, nil, fmt.Errorf("cannot rebuild the document")
+	}
+	p, err := policy.Parse(cleaned)
+	return p, extra, err
+}
