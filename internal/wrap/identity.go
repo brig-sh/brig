@@ -96,6 +96,9 @@ type PolicyRun struct {
 	// Target is the name of the Brigfile target, or "" for a run of a
 	// profile.
 	Target string
+	// Verbosity is how much the run says about itself, so a source prints
+	// at the level the person asked for.
+	Verbosity Verbosity
 }
 
 // PolicySource lets a program that embeds brig choose the policies a run is

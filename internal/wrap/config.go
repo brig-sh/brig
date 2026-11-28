@@ -744,7 +744,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// reads. A source that has no opinion leaves o.Policies as it was.
 	set := o.Policies
 	if o.PolicySource != nil {
-		run := PolicyRun{Profile: t.Name, Session: slug, Sandbox: vmName, Project: o.Project}
+		run := PolicyRun{Profile: t.Name, Session: slug, Sandbox: vmName, Project: o.Project, Verbosity: o.Verbosity}
 		if o.Target != nil {
 			run.Target = o.Target.Name
 		}
