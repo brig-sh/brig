@@ -104,7 +104,7 @@ keeps no host record and says so.
 ## The host lease
 
 A host that `brig login` enrolled asks the deployment for a lease at the start
-of each `brig run` and `brig sh`. A lease is a statement that the deployment
+of each `brig run`, `brig sh` and `brig exec`. A lease is a statement that the deployment
 signed with the key Brig pinned at enrollment. It names this host and this
 machine, says when it was issued and when it expires, and may carry the policy
 this host is bound to. Brig checks the signature over the bytes it received,

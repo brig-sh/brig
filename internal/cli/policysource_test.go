@@ -24,6 +24,7 @@ func TestPolicySourceIsAskedByEachVerbThatStartsARun(t *testing.T) {
 	}{
 		{"run a profile", []string{"run", "faker"}, 1},
 		{"sh a profile", []string{"sh", "faker"}, 1},
+		{"exec a profile", []string{"exec", "faker", "--", "ls"}, 1},
 		{"plan a profile", []string{"plan", "faker"}, 0},
 		{"info a profile", []string{"info", "faker"}, 0},
 	} {
