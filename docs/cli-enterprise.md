@@ -101,13 +101,13 @@ answers with an error or does not answer within 10 seconds, `brig login` prints
 deployment says it revoked this machine's enrollment, Brig keeps the sign-in
 and keeps a revoked marker in the host record, with the pinned signing key and
 without the host key. While the marker stands, `brig run`, `brig sh` and
-`brig exec` do not start and say the host is revoked. An enrollment that the
+`brig exec` do not start and say the host is revoked. An enrollment that the <!-- retired-ok -->
 deployment accepts later replaces the marker, and `brig logout` deletes it.
 
 ## The host lease
 
 A host that `brig login` enrolled asks the deployment for a lease at the start
-of each `brig run`, `brig sh` and `brig exec`. A lease is a statement that the deployment
+of each `brig run`, `brig sh` and `brig exec`. A lease is a statement that the deployment <!-- retired-ok -->
 signed with the key Brig pinned at enrollment. It names this host and this
 machine, says when it was issued and when it expires, and may carry the policy
 this host is bound to. Brig checks the signature over the bytes it received,
@@ -128,6 +128,14 @@ depends on the answer:
 | The host is revoked or marked revoked, the sign-in is not valid, the policy was revoked, the host is unknown, or a fresh lease does not verify | Does not start. Brig says why, and to run `brig login` again or ask an administrator. |
 
 The deployment's refusals are told apart by their JSON error code: `host_revoked` on a 403, `policy_revoked` on a 409, and `unknown_host` on a 404. A 404 with no such code, as from a proxy or a server that has no lease route, is an outage.
+
+If the host record cannot be read, because the keychain is locked or denies
+access, or the record is damaged or names another deployment, there is no
+pinned key to verify a lease with. The run starts under your local policies and
+Brig prints one line that says the host record could not be read. Only a record
+that is not there means the host is not enrolled. If Brig cannot read the
+machine id, it prints one line and checks the lease against the machine only as
+far as the lease itself allows.
 
 If the sign-in has expired or the keychain does not answer, Brig sends no request and treats it as an outage, and says the sign-in could not be used.
 
@@ -152,6 +160,15 @@ directory (`~/.brig`, or `BRIG_STATE_DIR`), as 0600 files in a 0700 directory:
 failure to write `runs.jsonl` prints one line and never stops the run. `brig
 logout` deletes the lease and the floors of its deployment. It keeps
 `runs.jsonl`.
+
+### What the lease does not do
+
+The lease binds a cooperating person on an enrolled, signed-in host. It is not
+a control against a person who works against it. Whoever runs Brig on the host
+can reach the stock behavior by setting `BRIG_NOFIRE_URL` to another
+deployment, running `brig logout`, deleting the sign-in token, making the
+machine id unreadable, deleting the floor file, or blocking the network while
+no lease is kept. Brig does not try to stop any of these.
 
 ### `brig logout`
 
@@ -192,7 +209,11 @@ envelope, with the same fields and no key. The `--json` flag goes after
 `status`: `brig --json host status` is refused. If this host has no record,
 `brig host status` says that the host is not enrolled and that `brig login`
 enrolls it, and exits `0`. The lease state, lease expiry, policy scope and
-policy revision print as `unknown` until Brig reads leases.
+policy revision come from the lease Brig kept. Brig verifies it with the signing
+key the host record pinned before it shows it, and sends no request. The state
+is `current`, `expired`, `none` or `revoked`. A lease that is missing, or does
+not verify, is `none`, and its other fields are `none` too. A lease with no
+policy has `none` for the policy fields.
 
 `brig host env` prints one line, `CONTROL_ROOM_BRIG_AGENT_KEY=<host key>`, for a
 reporting agent to read. It prints the line only when its output is a pipe or a
