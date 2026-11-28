@@ -74,13 +74,17 @@ type Decision struct {
 //   - no record: NotEnrolled
 //   - a record marked revoked (see MarkRevoked): Refused, with no request sent
 //   - the record is of another machine: Refused
-//   - a fetched lease: verified, then Current, or Refused when it does not
+//   - a fetched lease: verified, then Current, or OutOfLease when it is
+//     already expired (its policy still binds), or Refused when it does not
 //     verify. It never falls back to the stored lease, whatever that holds.
 //   - the server's refusals (revoked, sign-in invalid, policy revoked,
 //     unknown host, which is a 404 that carries the code unknown_host): Refused, whatever the stored lease holds
 //   - any other fetch error, an outage: the stored lease, re-verified, is
 //     Cached, or OutOfLease when expired. One that does not verify, or none, is
-//     NoLease. An outage never stops a run.
+//     NoLease. An outage never stops a run. A 200 whose body is not a valid
+//     lease (not JSON, missing a field, bad base64) is an outage too, decided
+//     by FetchLease; only a lease that parses and then fails verification is
+//     Refused.
 func Decide(in Input) Decision {
 	if in.Record == nil {
 		return Decision{Outcome: NotEnrolled}
@@ -104,6 +108,11 @@ func Decide(in Input) Decision {
 			}
 			return refuse("the lease from %s did not verify (%s), so this run did not start. Run `brig login %s` again, or ask an administrator of %s", rec.Deployment, verr, rec.Deployment, rec.Deployment)
 		}
+		if l.Expired(in.Now) {
+			// Signed, but already past its time, as when the server's clock or
+			// this one is wrong. It is not a current lease.
+			return Decision{Outcome: OutOfLease, Lease: &l, Notice: expiredNotice(rec.Deployment, l, "the server sent it already expired")}
+		}
 		return Decision{Outcome: Current, Lease: &l, Save: true}
 	case errors.Is(err, ErrRevoked):
 		return refuse("%s revoked this host, so this run did not start. Ask an administrator of %s to restore it", rec.Deployment, rec.Deployment)
@@ -125,9 +134,7 @@ func Decide(in Input) Decision {
 		l, verr := VerifyLease(rec, in.Stored.Statement, in.Stored.Signature, in.Stored.KeyID, in.Now, in.Floors)
 		if verr == nil {
 			if l.Expired(in.Now) {
-				return Decision{Outcome: OutOfLease, Lease: &l, Notice: fmt.Sprintf(
-					"brig: the lease for %s expired at %s and %s, so this run is reported as out of lease",
-					rec.Deployment, l.ExpiresAt.Format(time.RFC3339), why)}
+				return Decision{Outcome: OutOfLease, Lease: &l, Notice: expiredNotice(rec.Deployment, l, why)}
 			}
 			return Decision{Outcome: Cached, Lease: &l, Verbose: fmt.Sprintf(
 				"brig: %s, so this run uses the lease held until %s", why, l.ExpiresAt.Format(time.RFC3339))}
@@ -135,6 +142,11 @@ func Decide(in Input) Decision {
 	}
 	return Decision{Outcome: NoLease, Notice: fmt.Sprintf(
 		"brig: no lease is held for %s and %s, so this run uses your local policies", rec.Deployment, why)}
+}
+
+func expiredNotice(deployment string, l Lease, why string) string {
+	return fmt.Sprintf("brig: the lease for %s expired at %s and %s, so this run is reported as out of lease",
+		deployment, l.ExpiresAt.Format(time.RFC3339), why)
 }
 
 func refuse(format string, a ...any) Decision {
