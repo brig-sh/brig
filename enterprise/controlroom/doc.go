@@ -16,7 +16,15 @@
 // Kubernetes node, the warden runs it with the node's credential. Only the
 // Registry, which names the sandboxes, and the credential differ.
 //
-// The package is public so that the warden links it without linking brig. It
-// imports nothing from brig's internal/ tree. Like api/policy/v1alpha1 it is
-// alpha: docs/stability.md says it carries no compatibility promise.
+// It is part of Brig Enterprise, under enterprise/LICENSE. It is outside
+// enterprise/internal so that the warden can link it, and it links only the
+// standard library, so the warden does not link brig. It is alpha and carries
+// no compatibility promise.
+//
+// The enterprise module requires the core as v0.0.0 and replaces it with the
+// checkout beside it. A module outside this repository that imports the
+// package pins both to one commit:
+//
+//	require github.com/brig-sh/brig/enterprise <pseudo-version>
+//	replace github.com/brig-sh/brig v0.0.0 => github.com/brig-sh/brig <pseudo-version>
 package controlroom
