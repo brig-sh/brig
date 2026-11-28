@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-const thisPackage = "github.com/brig-sh/brig/api/controlroom"
+const thisPackage = "github.com/brig-sh/brig/enterprise/controlroom"
 
 // refusedImports returns what this package may not link. direct are its own
 // imports, and deps are every package it links. It talks HTTP and reads
