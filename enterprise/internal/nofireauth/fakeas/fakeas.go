@@ -93,6 +93,10 @@ type Options struct {
 	Interval time.Duration
 	// Log, if set, is called with "METHOD path" for every request.
 	Log func(line string)
+	// Extra serves paths the fake has no endpoint for, such as another API of
+	// the deployment, by exact path. A path not named here is a 404. The
+	// handler runs with the fake's lock held, so it must not call the Server.
+	Extra map[string]http.HandlerFunc
 }
 
 type grant struct {
@@ -225,6 +229,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/device":
 		s.devicePage(w, r)
 	default:
+		if h, ok := s.o.Extra[p]; ok {
+			h(w, r)
+			return
+		}
 		http.NotFound(w, r)
 	}
 }

@@ -1,0 +1,244 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+)
+
+const (
+	// EnrollPath is the route that enrolls a host, relative to the deployment.
+	// It is the one place that names the route.
+	EnrollPath = "/api/control-room/hosts/enroll"
+
+	// DefaultTimeout is how long one enrollment request may take.
+	DefaultTimeout = 10 * time.Second
+
+	// maxBody bounds the response read. A real answer is under 1 KiB.
+	maxBody = 64 << 10
+
+	algorithmEd25519 = "ed25519"
+)
+
+// Errors a caller tells apart. None of them carries the token or the host key.
+var (
+	// ErrRevoked is a 403 host_revoked: the enrollment of this machine by this
+	// person was revoked.
+	ErrRevoked = errors.New("the server revoked this host's enrollment")
+	// ErrSignInInvalid is a 401: the server does not accept the sign-in.
+	ErrSignInInvalid = errors.New("the server does not accept the sign-in")
+	// ErrSigningKeyChanged is a later enrollment that returned another signing
+	// key than the one pinned at the first.
+	ErrSigningKeyChanged = errors.New("the server's signing key changed")
+)
+
+// Deps are what Enroll needs from the host. A zero field takes its default.
+type Deps struct {
+	// HTTP sends the request. The default sends no redirect on, so the bearer
+	// token never goes to another host.
+	HTTP *http.Client
+	// Timeout bounds the request; the default is DefaultTimeout.
+	Timeout time.Duration
+	// Hostname, MachineID and HardwareSerial describe this host.
+	Hostname       func() (string, error)
+	MachineID      func() (string, error)
+	HardwareSerial func() string
+	// Version is the brig version sent with the request.
+	Version string
+	// Now is the clock for EnrolledAt.
+	Now func() time.Time
+}
+
+func (d Deps) withDefaults() Deps {
+	if d.Timeout <= 0 {
+		d.Timeout = DefaultTimeout
+	}
+	if d.HTTP == nil {
+		d.HTTP = nofireauth.NewHTTPClient(d.Timeout)
+	}
+	if d.Hostname == nil {
+		d.Hostname = os.Hostname
+	}
+	if d.MachineID == nil {
+		d.MachineID = MachineID
+	}
+	if d.HardwareSerial == nil {
+		d.HardwareSerial = HardwareSerial
+	}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	return d
+}
+
+// HostRecord is one enrollment of this host with one deployment.
+type HostRecord struct {
+	Deployment       string    `json:"deployment"`
+	ConnectorID      string    `json:"connector_id"`
+	Host             string    `json:"host"`
+	MachineID        string    `json:"machine_id"`
+	Team             string    `json:"team,omitempty"`
+	ReportOnly       bool      `json:"report_only"`
+	HostKey          string    `json:"host_key"`
+	SigningKeyID     string    `json:"signing_key_id"`
+	SigningPublicKey []byte    `json:"signing_public_key"`
+	EnrolledAt       time.Time `json:"enrolled_at"`
+}
+
+type enrollRequest struct {
+	Host           string `json:"host"`
+	MachineID      string `json:"machine_id"`
+	HardwareSerial string `json:"hardware_serial,omitempty"`
+	BrigVersion    string `json:"brig_version"`
+}
+
+type enrollResponse struct {
+	Connector struct {
+		ID         string `json:"id"`
+		Host       string `json:"host"`
+		Team       string `json:"team"`
+		ReportOnly bool   `json:"report_only"`
+	} `json:"connector"`
+	HostKey string `json:"host_key"`
+	Signing struct {
+		KeyID     string `json:"key_id"`
+		Algorithm string `json:"algorithm"`
+		PublicKey string `json:"public_key"`
+	} `json:"signing"`
+}
+
+type errorResponse struct {
+	Code  string `json:"code"`
+	Error struct {
+		Code string `json:"code"`
+	} `json:"error"`
+}
+
+// Enroll enrolls this host with the deployment d, using the access token of the
+// sign-in. It returns the record to keep. ErrRevoked and ErrSignInInvalid mean
+// the server answered 403 host_revoked or 401. Any other error means the
+// enrollment did not happen, and its text is safe to show: it holds no token
+// and no key.
+func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token string) (HostRecord, error) {
+	deps = deps.withDefaults()
+	host, err := deps.Hostname()
+	host = strings.ToLower(strings.TrimSpace(host))
+	if err != nil || host == "" {
+		return HostRecord{}, errors.New("cannot read the host name")
+	}
+	mid, err := deps.MachineID()
+	if err != nil {
+		return HostRecord{}, err
+	}
+	body, err := json.Marshal(enrollRequest{Host: host, MachineID: mid, HardwareSerial: deps.HardwareSerial(), BrigVersion: deps.Version})
+	if err != nil {
+		return HostRecord{}, errors.New("cannot build the enrollment request")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, deps.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.String()+EnrollPath, bytes.NewReader(body))
+	if err != nil {
+		return HostRecord{}, errors.New("the enrollment address is not valid")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "brig/"+deps.Version)
+	resp, err := deps.HTTP.Do(req)
+	if err != nil {
+		// The text of a transport error names the URL, never a header.
+		return HostRecord{}, fmt.Errorf("cannot reach %s: %s", d, nofireauth.CleanLine(redact(err.Error(), token)))
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return HostRecord{}, fmt.Errorf("cannot read the answer of %s", d)
+	}
+	if len(raw) > maxBody {
+		return HostRecord{}, fmt.Errorf("the answer of %s is larger than %d KiB", d, maxBody>>10)
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return HostRecord{}, ErrSignInInvalid
+	case http.StatusForbidden:
+		var e errorResponse
+		if json.Unmarshal(raw, &e) == nil && (e.Code == "host_revoked" || e.Error.Code == "host_revoked") {
+			return HostRecord{}, ErrRevoked
+		}
+		return HostRecord{}, fmt.Errorf("%s refused the enrollment (HTTP 403)", d)
+	case http.StatusNotFound:
+		return HostRecord{}, fmt.Errorf("%s does not support host enrollment (HTTP 404)", d)
+	default:
+		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, resp.StatusCode)
+	}
+
+	var r enrollResponse
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid JSON", d)
+	}
+	pub, err := checkAnswer(r)
+	if err != nil {
+		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid: %w", d, err)
+	}
+	rec := HostRecord{
+		Deployment:       d.String(),
+		ConnectorID:      r.Connector.ID,
+		Host:             host,
+		MachineID:        mid,
+		Team:             r.Connector.Team,
+		ReportOnly:       r.Connector.ReportOnly,
+		HostKey:          r.HostKey,
+		SigningKeyID:     r.Signing.KeyID,
+		SigningPublicKey: pub,
+		EnrolledAt:       deps.Now().UTC(),
+	}
+	if h := strings.ToLower(strings.TrimSpace(r.Connector.Host)); h != "" {
+		rec.Host = h
+	}
+	return rec, nil
+}
+
+// checkAnswer validates a 200 answer and returns the signing public key. The
+// errors name the field, never its value.
+func checkAnswer(r enrollResponse) ([]byte, error) {
+	switch {
+	case r.Connector.ID == "":
+		return nil, errors.New("the connector id is empty")
+	case r.HostKey == "":
+		return nil, errors.New("the host key is empty")
+	case r.Signing.KeyID == "":
+		return nil, errors.New("the signing key id is empty")
+	case r.Signing.Algorithm != algorithmEd25519:
+		return nil, errors.New("the signing algorithm is not ed25519")
+	}
+	pub, err := base64.StdEncoding.DecodeString(r.Signing.PublicKey)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("the signing public key is not %d bytes of base64", ed25519.PublicKeySize)
+	}
+	return pub, nil
+}
+
+// redact removes the token from s, for text that comes from a library.
+func redact(s, token string) string {
+	if token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, token, "[token]")
+}

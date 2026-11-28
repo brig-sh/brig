@@ -500,6 +500,11 @@ func runLogin(out, ask io.Writer, d nofireauth.Deployment, src nofireauth.URLSou
 				d, nofireauth.CleanLine(err.Error())))
 		}
 	}
+	if held == nil {
+		// brig login only: a sign-in that a run started for itself does not
+		// stop to enroll the host.
+		enrollHost(ctx, out, d, t.AccessToken)
+	}
 	return nil
 }
 
@@ -680,6 +685,8 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	if _, err := confirmEnvironment(out, os.Stderr, "logout", d, false); err != nil {
 		return err
 	}
+	// The host record goes with the sign-in, whatever else logout finds.
+	forgetHost(out, d)
 	store, err := openLoginStore()
 	if err != nil {
 		return fmt.Errorf("brig logout needs the keychain to find the token: %w", err)

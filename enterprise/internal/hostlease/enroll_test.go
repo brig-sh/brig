@@ -1,0 +1,216 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+)
+
+const (
+	testToken   = "tok-SECRET-access-token"
+	testHostKey = "hk-SECRET-host-key"
+)
+
+func testDeps() Deps {
+	return Deps{
+		Hostname:       func() (string, error) { return "Dev-Laptop", nil },
+		MachineID:      func() (string, error) { return "MACHINE-1", nil },
+		HardwareSerial: func() string { return "SER123" },
+		Version:        "1.2.3",
+		Now:            func() time.Time { return time.Unix(1000, 0) },
+	}
+}
+
+func testPub(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(pub)
+}
+
+// answer is a 200 body; a field of m can be replaced to break it.
+func answer(pub string, mod func(m map[string]any)) string {
+	m := map[string]any{
+		"connector": map[string]any{"id": "c1", "host": "dev-laptop", "team": "sre", "report_only": true},
+		"host_key":  testHostKey,
+		"signing":   map[string]any{"key_id": "k1", "algorithm": "ed25519", "public_key": pub},
+	}
+	if mod != nil {
+		mod(m)
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+func deployment(t *testing.T, raw string) nofireauth.Deployment {
+	t.Helper()
+	d, err := nofireauth.ParseDeployment(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func serve(t *testing.T, h http.HandlerFunc) nofireauth.Deployment {
+	t.Helper()
+	s := httptest.NewServer(h)
+	t.Cleanup(s.Close)
+	return deployment(t, s.URL)
+}
+
+func reply(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+func TestEnrollSendsTheRequestAndReturnsTheRecord(t *testing.T) {
+	pub := testPub(t)
+	var method, path, auth, ctype string
+	var got map[string]string
+	d := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		method, path, auth, ctype = r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Content-Type")
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		reply(200, answer(pub, nil))(w, r)
+	})
+	rec, err := Enroll(context.Background(), testDeps(), d, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if method != "POST" || path != EnrollPath || auth != "Bearer "+testToken || ctype != "application/json" {
+		t.Errorf("request = %s %s auth %q type %q", method, path, auth, ctype)
+	}
+	want := map[string]string{"host": "dev-laptop", "machine_id": "MACHINE-1", "hardware_serial": "SER123", "brig_version": "1.2.3"}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("body[%s] = %q, want %q", k, got[k], v)
+		}
+	}
+	rawPub, _ := base64.StdEncoding.DecodeString(pub)
+	if rec.Deployment != d.String() || rec.ConnectorID != "c1" || rec.Host != "dev-laptop" || rec.MachineID != "MACHINE-1" ||
+		rec.Team != "sre" || !rec.ReportOnly || rec.HostKey != testHostKey || rec.SigningKeyID != "k1" ||
+		string(rec.SigningPublicKey) != string(rawPub) || !rec.EnrolledAt.Equal(time.Unix(1000, 0)) {
+		t.Errorf("record = %+v", rec)
+	}
+}
+
+func TestEnrollOmitsAnEmptySerial(t *testing.T) {
+	var got map[string]any
+	d := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		reply(200, answer(testPub(t), nil))(w, r)
+	})
+	deps := testDeps()
+	deps.HardwareSerial = func() string { return "" }
+	if _, err := Enroll(context.Background(), deps, d, testToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["hardware_serial"]; ok {
+		t.Errorf("body has hardware_serial: %v", got)
+	}
+}
+
+func TestEnrollAnswers(t *testing.T) {
+	pub := testPub(t)
+	short := base64.StdEncoding.EncodeToString(make([]byte, 31))
+	cases := []struct {
+		name    string
+		h       http.HandlerFunc
+		is      error
+		wantErr string
+	}{
+		{"revoked", reply(403, `{"error":{"code":"host_revoked","message":"x"}}`), ErrRevoked, ""},
+		{"revoked flat code", reply(403, `{"code":"host_revoked"}`), ErrRevoked, ""},
+		{"other 403", reply(403, `{"error":{"code":"nope"}}`), nil, "HTTP 403"},
+		{"401", reply(401, `{}`), ErrSignInInvalid, ""},
+		{"404", reply(404, "404 page not found"), nil, "HTTP 404"},
+		{"500", reply(500, "boom "+testToken+" "+testHostKey), nil, "HTTP 500"},
+		{"redirect", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://127.0.0.1:1/x", http.StatusFound)
+		}, nil, "HTTP 302"},
+		{"missing host key", reply(200, answer(pub, func(m map[string]any) { delete(m, "host_key") })), nil, "host key is empty"},
+		{"missing connector id", reply(200, answer(pub, func(m map[string]any) { m["connector"] = map[string]any{} })), nil, "connector id"},
+		{"missing key id", reply(200, answer(pub, func(m map[string]any) {
+			m["signing"] = map[string]any{"algorithm": "ed25519", "public_key": pub}
+		})), nil, "key id"},
+		{"wrong algorithm", reply(200, answer(pub, func(m map[string]any) {
+			m["signing"] = map[string]any{"key_id": "k1", "algorithm": "rsa", "public_key": pub}
+		})), nil, "algorithm"},
+		{"short public key", reply(200, answer(short, nil)), nil, "public key"},
+		{"public key not base64", reply(200, answer("***", nil)), nil, "public key"},
+		{"not json", reply(200, "<html>"+testHostKey), nil, "not valid JSON"},
+		{"oversized", reply(200, answer(pub, func(m map[string]any) { m["pad"] = strings.Repeat("x", maxBody) })), nil, "larger than"},
+		{"timeout", func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(600 * time.Millisecond):
+			}
+		}, nil, "cannot reach"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := serve(t, c.h)
+			deps := testDeps()
+			deps.Timeout = 200 * time.Millisecond
+			_, err := Enroll(context.Background(), deps, d, testToken)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			if c.is != nil && !errors.Is(err, c.is) {
+				t.Errorf("err = %v, want %v", err, c.is)
+			}
+			if c.wantErr != "" && !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("err = %q, want it to contain %q", err, c.wantErr)
+			}
+			for _, secret := range []string{testToken, testHostKey} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error %q holds a secret", err)
+				}
+			}
+		})
+	}
+}
+
+func TestEnrollHostAndMachineFailures(t *testing.T) {
+	d := serve(t, func(http.ResponseWriter, *http.Request) { t.Error("a request was sent") })
+	for name, mod := range map[string]func(*Deps){
+		"no host name": func(x *Deps) { x.Hostname = func() (string, error) { return " ", nil } },
+		"no machine id": func(x *Deps) {
+			x.MachineID = func() (string, error) { return "", errors.New("no id") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			deps := testDeps()
+			mod(&deps)
+			if _, err := Enroll(context.Background(), deps, d, testToken); err == nil {
+				t.Error("no error")
+			}
+		})
+	}
+}
+
+func TestEnrollConnectionFailureNamesNoToken(t *testing.T) {
+	d := deployment(t, "http://127.0.0.1:1")
+	_, err := Enroll(context.Background(), testDeps(), d, testToken)
+	if err == nil || strings.Contains(err.Error(), testToken) {
+		t.Errorf("err = %v", err)
+	}
+}
