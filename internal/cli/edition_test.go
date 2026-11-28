@@ -30,6 +30,28 @@ func TestCommunityLoginAndLogoutAreAHint(t *testing.T) {
 	}
 }
 
+// Brig Community has no brig host either: the verb is a hint, it is not in the
+// help text, and completion does not offer it.
+func TestCommunityHostIsAHintAndNotListed(t *testing.T) {
+	for _, args := range [][]string{{"host"}, {"host", "status"}, {"host", "env"}} {
+		out, err := captureStdout(t, func() error { return run(args) })
+		want := "brig host is part of Brig Enterprise, and this is Brig Community. Install Brig Enterprise to show the host record of a NOFire AI deployment"
+		if err == nil || err.Error() != want || out != "" {
+			t.Errorf("brig %s: err = %v, out = %q", strings.Join(args, " "), err, out)
+		}
+	}
+	out, err := captureStdout(t, func() error { return run([]string{"help"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "brig host") {
+		t.Errorf("brig help lists brig host:\n%s", out)
+	}
+	if _, got := complete([]string{"ho"}); slices.Contains(got, "host") {
+		t.Errorf("completion offers %v", got)
+	}
+}
+
 // Help and completion offer only commands that work, so Brig Community does
 // not list brig login or brig logout.
 func TestCommunityHelpAndCompletionDoNotOfferLogin(t *testing.T) {

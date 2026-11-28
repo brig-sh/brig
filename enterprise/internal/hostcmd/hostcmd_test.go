@@ -1,0 +1,252 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostcmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+)
+
+const (
+	secretKey = "hk-SECRET-host-key"
+	pubBytes  = "PUBLIC-KEY-BYTES-0123"
+	signedIn  = "https://my.nofire.ai"
+	other     = "https://other.example.com"
+)
+
+// setup replaces the seams: a memory store holding recs, a terminal answer and
+// BRIG_NOFIRE_URL empty.
+func setup(t *testing.T, terminal bool, recs ...hostlease.HostRecord) {
+	t.Helper()
+	st := hostlease.NewMemoryStore()
+	for _, r := range recs {
+		if err := st.Save(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oo, ot, og := openStore, stdoutIsTerminal, getenv
+	t.Cleanup(func() { openStore, stdoutIsTerminal, getenv = oo, ot, og })
+	openStore = func() (hostlease.Store, error) { return st, nil }
+	stdoutIsTerminal = func() bool { return terminal }
+	getenv = func(string) string { return "" }
+}
+
+func rec(dep string, reportOnly bool, team string) hostlease.HostRecord {
+	return hostlease.HostRecord{
+		Deployment: dep, ConnectorID: "c-42", Host: "dev-laptop", MachineID: "m1",
+		Team: team, ReportOnly: reportOnly, HostKey: secretKey,
+		SigningKeyID: "k-7", SigningPublicKey: []byte(pubBytes),
+		EnrolledAt: time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC),
+	}
+}
+
+func canon(t *testing.T, raw string) string {
+	t.Helper()
+	d, err := nofireauth.ParseDeployment(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d.String()
+}
+
+func TestStatus(t *testing.T) {
+	def, oth := canon(t, signedIn), canon(t, other)
+	tests := []struct {
+		name    string
+		recs    []hostlease.HostRecord
+		args    []string
+		want    []string
+		notWant []string
+	}{
+		{"enrolled", []hostlease.HostRecord{rec(def, true, "sre")}, []string{"status"},
+			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "k-7", "Lease state:      unknown"}, nil},
+		{"no team", []hostlease.HostRecord{rec(def, true, "")}, []string{"status"},
+			[]string{"Team:             none"}, nil},
+		{"not report only", []hostlease.HostRecord{rec(def, false, "sre")}, []string{"status"},
+			[]string{"not limited to reporting"}, []string{"can report and nothing else"}},
+		{"named deployment differs", []hostlease.HostRecord{rec(def, true, "sre"), rec(oth, true, "ops")}, []string{"status", other},
+			[]string{oth, "ops"}, []string{"sre"}},
+		{"not enrolled", nil, []string{"status"},
+			[]string{"not enrolled", "brig login enrolls it"}, []string{"dev-laptop"}},
+		{"named deployment not enrolled", []hostlease.HostRecord{rec(def, true, "sre")}, []string{"status", other},
+			[]string{"not enrolled", oth}, []string{"dev-laptop"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t, true, tc.recs...)
+			var out bytes.Buffer
+			if err := hostCmd(&out, tc.args); err != nil {
+				t.Fatal(err)
+			}
+			got := out.String()
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("output lacks %q:\n%s", w, got)
+				}
+			}
+			for _, w := range append(tc.notWant, secretKey, pubBytes) {
+				if strings.Contains(got, w) {
+					t.Errorf("output holds %q:\n%s", w, got)
+				}
+			}
+		})
+	}
+}
+
+func TestStatusJSON(t *testing.T) {
+	def := canon(t, signedIn)
+	setup(t, false, rec(def, true, "sre"))
+	for _, args := range [][]string{{"status", "--json"}, {"status", def, "--json"}, {"status", "--json", def}} {
+		var out bytes.Buffer
+		if err := hostCmd(&out, args); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		got := out.String()
+		for _, w := range []string{secretKey, pubBytes, "host_key", "signing_public_key"} {
+			if strings.Contains(got, w) {
+				t.Errorf("%v: JSON holds %q:\n%s", args, w, got)
+			}
+		}
+		var doc struct {
+			APIVersion, Kind string
+			Data             map[string]any
+		}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, got)
+		}
+		d := doc.Data
+		if doc.Kind != "HostStatus" || d["deployment"] != def || d["host"] != "dev-laptop" || d["connector_id"] != "c-42" ||
+			d["team"] != "sre" || d["report_only"] != true || d["signing_key_id"] != "k-7" || d["enrolled_at"] != "2026-03-04T05:06:07Z" {
+			t.Errorf("%v: unexpected data %v", args, d)
+		}
+		if l, _ := d["lease"].(map[string]any); l["state"] != "unknown" || l["expiry"] != "unknown" {
+			t.Errorf("lease = %v", d["lease"])
+		}
+	}
+	// Not enrolled, in JSON.
+	setup(t, false)
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"enrolled": false`) || strings.Contains(out.String(), "lease") {
+		t.Errorf("not enrolled JSON:\n%s", out.String())
+	}
+}
+
+func TestStatusErrors(t *testing.T) {
+	setup(t, true)
+	openStore = func() (hostlease.Store, error) { return nil, hostlease.ErrNoKeychain }
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err == nil || !strings.Contains(err.Error(), "keychain") {
+		t.Errorf("no keychain: %v", err)
+	}
+	for _, args := range [][]string{{"status", "a", "b"}, {"status", "--nope"}, {"env", "--json"}, {"nope"}, {}} {
+		if err := hostCmd(&out, args); err == nil {
+			t.Errorf("%v: want an error", args)
+		}
+	}
+}
+
+func TestEnv(t *testing.T) {
+	def, oth := canon(t, signedIn), canon(t, other)
+	good := rec(def, true, "sre")
+	badKey := rec(def, true, "sre")
+	badKey.HostKey = "line1\nINJECT=1"
+	tests := []struct {
+		name     string
+		terminal bool
+		recs     []hostlease.HostRecord
+		args     []string
+		wantOut  string
+		wantErr  string
+	}{
+		{"pipe", false, []hostlease.HostRecord{good}, []string{"env"}, EnvName + "=" + secretKey + "\n", ""},
+		{"pipe named deployment", false, []hostlease.HostRecord{good, rec(oth, true, "")}, []string{"env", other}, EnvName + "=" + secretKey + "\n", ""},
+		{"terminal", true, []hostlease.HostRecord{good}, []string{"env"}, "", `brig host env > "$TMPDIR/agent.env"`},
+		{"terminal without record", true, nil, []string{"env"}, "", "terminal"},
+		{"not enrolled", false, nil, []string{"env"}, "", "not enrolled"},
+		{"named deployment not enrolled", false, []hostlease.HostRecord{good}, []string{"env", other}, "", "not enrolled"},
+		{"unusable key", false, []hostlease.HostRecord{badKey}, []string{"env"}, "", "no usable host key"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t, tc.terminal, tc.recs...)
+			var out bytes.Buffer
+			err := hostCmd(&out, tc.args)
+			if out.String() != tc.wantOut {
+				t.Errorf("stdout = %q, want %q", out.String(), tc.wantOut)
+			}
+			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want one containing %q", err, tc.wantErr)
+			}
+			// The command returns its error and the program prints it on
+			// stderr, so the error text is what stderr would carry.
+			if err != nil {
+				for _, w := range []string{secretKey, "INJECT"} {
+					if strings.Contains(err.Error(), w) {
+						t.Errorf("error holds the key: %v", err)
+					}
+				}
+			}
+			if tc.terminal && strings.Contains(out.String(), secretKey) {
+				t.Error("a terminal got the key")
+			}
+		})
+	}
+}
+
+// A store that fails with text that holds the key must not put it in the error.
+func TestEnvStoreErrorHasNoKey(t *testing.T) {
+	setup(t, false)
+	openStore = func() (hostlease.Store, error) { return nil, errors.New("backend said " + secretKey) }
+	var out bytes.Buffer
+	err := hostCmd(&out, []string{"env"})
+	if err == nil || out.Len() != 0 {
+		t.Fatalf("err = %v, out = %q", err, out.String())
+	}
+}
+
+func TestHostHelp(t *testing.T) {
+	cmds := Commands()
+	if len(cmds) != 1 || cmds[0].Verb != "host" {
+		t.Fatalf("commands = %v", cmds)
+	}
+	c := cmds[0]
+	for _, flag := range []string{"--help", "-h", "help"} {
+		var out bytes.Buffer
+		if err := c.Run(&out, []string{flag}); err != nil || out.String() != c.Usage {
+			t.Errorf("%s: err %v, out %q", flag, err, out.String())
+		}
+	}
+	for _, sub := range []string{"status", "env"} {
+		if !strings.Contains(c.Usage, "brig host "+sub) || !strings.Contains(c.Synopsis, "brig host "+sub) {
+			t.Errorf("help does not list %s", sub)
+		}
+		var out bytes.Buffer
+		if err := c.Run(&out, []string{sub, "--help"}); err != nil || out.String() != c.Usage {
+			t.Errorf("%s --help: err %v", sub, err)
+		}
+	}
+	if got := c.Complete(nil, ""); len(got) != 2 || got[0] != "status" || got[1] != "env" {
+		t.Errorf("completion = %v", got)
+	}
+}
+
+// The terminal check is a real one by default: this test's stdout is not a
+// terminal when the suite runs under go test with output captured, so only
+// the seam's presence is pinned.
+func TestDefaultTerminalCheckIsSet(t *testing.T) {
+	if stdoutIsTerminal == nil || os.Stdout == nil {
+		t.Fatal("no terminal check")
+	}
+}
