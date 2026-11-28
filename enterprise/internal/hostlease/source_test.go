@@ -535,3 +535,27 @@ func TestPolicySourceCleansServerText(t *testing.T) {
 		t.Errorf("output = %q", out)
 	}
 }
+
+// A fresh lease that is already expired binds its policy, is reported as out of
+// lease, is journaled out_of_lease, and is not kept as the current lease.
+func TestPolicySourceFreshExpiredLeaseIsOutOfLease(t *testing.T) {
+	e := newSourceEnv(t, true)
+	m := statementMap(policyMap("team", 5, docYAML))
+	m["issued_at"] = testNow.Add(-3 * time.Hour).Format(time.RFC3339)
+	m["expires_at"] = testNow.Add(-2 * time.Hour).Format(time.RFC3339)
+	e.serve(t, m)
+	set, err := e.ask(wrap.Normal)
+	if err != nil || set == nil || set.Origins[0] != "lease:team@12" {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if out := e.out.String(); !strings.Contains(out, "out of lease") || strings.Count(out, "\n") != 1 {
+		t.Errorf("output = %q", out)
+	}
+	if d := e.r.Decision(); d.Outcome != OutOfLease {
+		t.Errorf("outcome = %s", d.Outcome)
+	}
+	e.r.RecordRun(RunInfo{Sandbox: "brig-x", Ref: "claude-code"})
+	if got := readJournal(t, e.state); len(got) != 1 || got[0]["lease_state"] != "out_of_lease" {
+		t.Errorf("journal = %v", got)
+	}
+}

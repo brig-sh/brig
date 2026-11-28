@@ -59,6 +59,9 @@ func TestDecide(t *testing.T) {
 			want: Current, saves: true},
 		{name: "a fresh lease beside a stored one", in: Input{Record: &rec, Fetched: asLease(good), Stored: ptr(expired), Now: testNow},
 			want: Current, leaseScope: "team", saves: true},
+		{name: "a fresh lease that is already expired", in: Input{Record: &rec, Fetched: asLease(expired), Now: testNow},
+			want: OutOfLease, leaseScope: "team",
+			notice: []string{"expired at " + testNow.Add(-2*time.Hour).Format(time.RFC3339), "already expired", "out of lease"}},
 		{name: "a fresh lease at the floor", in: Input{Record: &rec, Fetched: asLease(good), Floors: Floors{"team": 5}, Now: testNow},
 			want: Current, leaseScope: "team", saves: true},
 
