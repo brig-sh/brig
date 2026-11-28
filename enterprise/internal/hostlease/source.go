@@ -115,18 +115,24 @@ func (r *Runner) remember(d Decision) {
 // carries no policy, and when an outage left no lease. It returns a
 // *wrap.PolicyRefusal when the run must not start.
 func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.PolicySet, error) {
-	in, ok := r.gather(ctx)
+	out := r.out()
+	// say prints one notice line at the normal level and above.
+	say := func(format string, a ...any) {
+		if run.Verbosity >= wrap.Normal {
+			fmt.Fprintf(out, format+"\n", a...)
+		}
+	}
+	in, ok := r.gather(ctx, say)
 	if !ok {
 		r.remember(Decision{Outcome: NotEnrolled})
 		return nil, nil
 	}
 	d := Decide(in)
 	if d.Outcome == Current && d.Save {
-		r.keep(in.Record.Deployment, *d.Lease)
+		r.keep(in.Record.Deployment, *d.Lease, say)
 	}
 	r.remember(d)
 
-	out := r.out()
 	if d.Notice != "" && run.Verbosity >= wrap.Normal {
 		fmt.Fprintln(out, d.Notice)
 	}
@@ -141,16 +147,18 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 	}
 	p := d.Lease.Policy
 	if len(p.Unenforced) > 0 && run.Verbosity >= wrap.Normal {
+		// The scope and the key names come from the server.
 		fmt.Fprintf(out, "brig: the policy %s has rules this build does not enforce on a host: %s\n",
-			p.Origin(), strings.Join(p.Unenforced, ", "))
+			nofireauth.CleanLine(p.Origin()), nofireauth.CleanLine(strings.Join(p.Unenforced, ", ")))
 	}
 	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}}, nil
 }
 
 // gather reads what Decide needs. It reports false when the host is not
 // enrolled with the deployment the person is signed in to, or the person is
-// not signed in: no opinion, and no lease request.
-func (r *Runner) gather(ctx context.Context) (Input, bool) {
+// not signed in: no opinion, and no lease request. It tells say when the host
+// record or the machine id could not be read.
+func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) (Input, bool) {
 	if r.Token == nil {
 		return Input{}, false
 	}
@@ -165,20 +173,38 @@ func (r *Runner) gather(ctx context.Context) (Input, bool) {
 	if err != nil {
 		return Input{}, false
 	}
-	rec, ok := r.loadRecord(ctx, d)
-	if !ok {
+	rec, found, rerr := r.loadRecord(ctx, d)
+	if !found && rerr == nil {
 		return Input{}, false
 	}
 	tok := r.Token(d)
-	if tok.Token == "" && !tok.Expired && !tok.TimedOut && tok.Unaccepted == "" {
+	signedIn := tok.Token != "" || tok.Expired || tok.TimedOut || tok.Unaccepted != ""
+	if rerr != nil {
+		// Only a record that is not there means not enrolled. One that cannot
+		// be read may hold the pinned key, so with no key there is no lease to
+		// verify and no refusal to make: the run goes under the local
+		// policies, and the person is told once. A person who is not signed in
+		// has no lease either way, so this says nothing to them.
+		if signedIn {
+			say("brig: the host record for %s could not be read (%s), so this run uses your local policies",
+				d, nofireauth.CleanLine(rerr.Error()))
+		}
+		return Input{}, false
+	}
+	if !signedIn {
 		return Input{}, false
 	}
 
 	in := Input{Record: &rec, Now: r.now()}
-	if mid := r.MachineID; mid != nil {
-		in.CurrentMachineID, _ = mid()
-	} else {
-		in.CurrentMachineID, _ = MachineID()
+	readID := r.MachineID
+	if readID == nil {
+		readID = MachineID
+	}
+	var merr error
+	if in.CurrentMachineID, merr = readID(); merr != nil {
+		// Only the lease's own machine check applies without it.
+		say("brig: this machine's id could not be read (%s), so the lease is not checked against it",
+			nofireauth.CleanLine(merr.Error()))
 	}
 	if ls, err := r.leases(); err == nil {
 		in.Floors = ls.Floors(rec.Deployment)
@@ -200,7 +226,11 @@ func (r *Runner) gather(ctx context.Context) (Input, bool) {
 	return in, true
 }
 
-func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (HostRecord, bool) {
+// loadRecord reads the host record of d. A record that is not there, or a host
+// with no keychain, is found false with no error. Any other failure is the
+// error: a locked or denied keychain, an unreadable record, one that names
+// another deployment.
+func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec HostRecord, found bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, keychainWait)
 	defer cancel()
 	open := r.OpenStore
@@ -209,24 +239,27 @@ func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (HostR
 	}
 	store, err := open(ctx)
 	if err != nil {
-		return HostRecord{}, false
+		if errors.Is(err, ErrNoKeychain) {
+			return HostRecord{}, false, nil
+		}
+		return HostRecord{}, false, err
 	}
-	rec, err := store.Load(d.String())
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return HostRecord{}, false
+	rec, err = store.Load(d.String())
+	if errors.Is(err, ErrNotFound) {
+		return HostRecord{}, false, nil
 	}
-	return rec, err == nil
+	return rec, err == nil, err
 }
 
 // keep saves a fresh lease and raises its floor. A failure is one line: the run
 // goes on, and the next outage finds an older lease or none.
-func (r *Runner) keep(deployment string, l Lease) {
+func (r *Runner) keep(deployment string, l Lease, say func(format string, a ...any)) {
 	ls, err := r.leases()
 	if err == nil {
 		err = ls.Accept(deployment, l)
 	}
 	if err != nil {
-		fmt.Fprintf(r.out(), "brig: could not keep the lease for %s: %v\n", deployment, err)
+		say("brig: could not keep the lease for %s: %v", deployment, err)
 	}
 }
 

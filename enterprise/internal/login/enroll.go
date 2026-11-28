@@ -64,7 +64,7 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		skip("cannot keep the host record: " + err.Error())
 		return
 	}
-	fmt.Fprintf(out, "Host %s now reports to %s.\n", rec.Host, d)
+	fmt.Fprintf(out, "Host %s now reports to %s.\n", nofireauth.CleanLine(rec.Host), d)
 }
 
 // forgetHost deletes the host record of d. A record that is not there is fine.

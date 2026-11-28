@@ -356,10 +356,19 @@ func TestPolicySourceRefusesARecordOfAnotherMachine(t *testing.T) {
 	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "another machine") {
 		t.Fatalf("err = %v", err)
 	}
-	// A machine id that cannot be read leaves the lease's own check.
+	// A machine id that cannot be read leaves the lease's own check, and says
+	// so once.
+	e.out.Reset()
 	e.r.MachineID = func() (string, error) { return "", errors.New("no ioreg") }
 	if _, err := e.ask(wrap.Normal); err != nil {
 		t.Fatal(err)
+	}
+	if out := e.out.String(); strings.Count(out, "\n") != 1 || !strings.Contains(out, "machine's id could not be read") || !strings.Contains(out, "no ioreg") {
+		t.Errorf("output = %q", out)
+	}
+	e.out.Reset()
+	if _, err := e.ask(wrap.Quiet); err != nil || e.out.Len() != 0 {
+		t.Errorf("-q: err = %v, output = %q", err, e.out.String())
 	}
 }
 
@@ -415,5 +424,114 @@ func TestPolicySourceRefusesWhileARevokedMarkerStands(t *testing.T) {
 	}
 	if d := e.r.Decision(); d.Outcome != Refused {
 		t.Errorf("outcome = %s", d.Outcome)
+	}
+}
+
+type failingStore struct{ openErr, loadErr error }
+
+func (f failingStore) Save(HostRecord) error { return errors.New("not used") }
+func (f failingStore) Load(string) (HostRecord, error) {
+	return HostRecord{}, f.loadErr
+}
+func (f failingStore) Delete(string) error { return errors.New("not used") }
+
+// Only a record that is not there means not enrolled. A record that cannot be
+// read starts the run under the local policies, with one line, and sends no
+// request: with no readable record there is no pinned key to verify with.
+func TestPolicySourceUnreadableRecordSaysSoOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		open     error
+		load     error
+		wantLine bool
+	}{
+		{"keychain denied", nil, errors.New("keychain access denied"), true},
+		{"record unreadable", nil, errors.New("the stored host record for x is unreadable"), true},
+		{"store cannot be opened", errors.New("keychain is locked"), nil, true},
+		{"no record", nil, ErrNotFound, false},
+		{"no keychain on this host", ErrNoKeychain, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newSourceEnv(t, true)
+			// A lease is held, and cannot be verified without the record.
+			e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+			if _, err := e.ask(wrap.Normal); err != nil {
+				t.Fatal(err)
+			}
+			e.out.Reset()
+			hits := e.hits.Load()
+			e.r.OpenStore = func(context.Context) (Store, error) {
+				if tc.open != nil {
+					return nil, tc.open
+				}
+				return failingStore{loadErr: tc.load}, nil
+			}
+			set, err := e.ask(wrap.Normal)
+			if set != nil || err != nil {
+				t.Fatalf("set = %+v, err = %v; the run must go on under local policies", set, err)
+			}
+			if e.hits.Load() != hits {
+				t.Error("a request was sent with no readable record")
+			}
+			out := e.out.String()
+			if tc.wantLine {
+				if strings.Count(out, "\n") != 1 || !strings.Contains(out, "host record for "+e.srv.URL+" could not be read") {
+					t.Errorf("output = %q", out)
+				}
+			} else if out != "" {
+				t.Errorf("output = %q, want none", out)
+			}
+			// -q prints nothing, and neither does a person who is not signed in.
+			e.out.Reset()
+			if _, err := e.ask(wrap.Quiet); err != nil || e.out.Len() != 0 {
+				t.Errorf("-q: err = %v, output = %q", err, e.out.String())
+			}
+			*e.token = TokenResult{}
+			if _, err := e.ask(wrap.Normal); err != nil || e.out.Len() != 0 {
+				t.Errorf("not signed in: err = %v, output = %q", err, e.out.String())
+			}
+			if d := e.r.Decision(); d.Outcome != NotEnrolled {
+				t.Errorf("outcome = %s", d.Outcome)
+			}
+		})
+	}
+}
+
+// The line about a lease that could not be kept follows the verbosity of the
+// run, and no line carries a control character from the server.
+func TestPolicySourceKeepFailureFollowsVerbosity(t *testing.T) {
+	for _, tc := range []struct {
+		v    wrap.Verbosity
+		want bool
+	}{{wrap.Quiet, false}, {wrap.Normal, true}} {
+		e := newSourceEnv(t, true)
+		// A state directory that is a file cannot hold the host directory.
+		file := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e.leases = NewLeaseStore(file)
+		e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+		if _, err := e.ask(tc.v); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(e.out.String(), "could not keep the lease"); got != tc.want {
+			t.Errorf("verbosity %v: output = %q", tc.v, e.out.String())
+		}
+	}
+}
+
+func TestPolicySourceCleansServerText(t *testing.T) {
+	e := newSourceEnv(t, true)
+	doc := map[string]any{
+		"apiVersion": "brig.sh/v1alpha1", "kind": "Policy", "metadata": map[string]any{"name": "p"},
+		"spec": map[string]any{"egress": map[string]any{"default": "deny"}, "files\x1b[31m": map[string]any{}},
+	}
+	e.serve(t, statementMap(policyMap("team\x1b[2J", 1, doc)))
+	if _, err := e.ask(wrap.Normal); err != nil {
+		t.Fatal(err)
+	}
+	if out := e.out.String(); strings.ContainsRune(out, '\x1b') || !strings.Contains(out, "not enforce") {
+		t.Errorf("output = %q", out)
 	}
 }
