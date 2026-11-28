@@ -119,6 +119,20 @@ func TestLoginSucceedsWhenEnrollmentIsSkipped(t *testing.T) {
 	}
 }
 
+// The host name is the server's text. It reaches the terminal cleaned.
+func TestLoginPrintsTheServersHostNameCleaned(t *testing.T) {
+	loginHost(t)
+	body := strings.Replace(enrollAnswer(t), `"test-host"`, `"evil\u001b[2Jhost"`, 1)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, body, nil)})
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsRune(out.String(), 0x1b) || !strings.Contains(out.String(), "now reports to") {
+		t.Errorf("out = %q", out.String())
+	}
+}
+
 func TestLoginKeepsTheSignInAndMarksTheRecordRevoked(t *testing.T) {
 	m := loginHost(t)
 	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(403, `{"error":{"code":"host_revoked"}}`, nil)})
