@@ -5,6 +5,8 @@ package hostcmd
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -33,8 +35,11 @@ func setup(t *testing.T, terminal bool, recs ...hostlease.HostRecord) {
 			t.Fatal(err)
 		}
 	}
-	oo, ot, og := openStore, stdoutIsTerminal, getenv
-	t.Cleanup(func() { openStore, stdoutIsTerminal, getenv = oo, ot, og })
+	oo, ot, og, ol, on := openStore, stdoutIsTerminal, getenv, openLeases, now
+	t.Cleanup(func() { openStore, stdoutIsTerminal, getenv, openLeases, now = oo, ot, og, ol, on })
+	leases := hostlease.NewLeaseStore(t.TempDir())
+	openLeases = func() (*hostlease.LeaseStore, error) { return leases, nil }
+	now = func() time.Time { return leaseNow }
 	openStore = func() (hostlease.Store, error) { return st, nil }
 	stdoutIsTerminal = func() bool { return terminal }
 	getenv = func(string) string { return "" }
@@ -68,7 +73,7 @@ func TestStatus(t *testing.T) {
 		notWant []string
 	}{
 		{"enrolled", []hostlease.HostRecord{rec(def, true, "sre")}, []string{"status"},
-			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "k-7", "Lease state:      unknown"}, nil},
+			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "k-7", "Lease state:      none", "Lease expiry:     none"}, nil},
 		{"no team", []hostlease.HostRecord{rec(def, true, "")}, []string{"status"},
 			[]string{"Team:             none"}, nil},
 		{"not report only", []hostlease.HostRecord{rec(def, false, "sre")}, []string{"status"},
@@ -128,7 +133,7 @@ func TestStatusJSON(t *testing.T) {
 			d["team"] != "sre" || d["report_only"] != true || d["signing_key_id"] != "k-7" || d["enrolled_at"] != "2026-03-04T05:06:07Z" {
 			t.Errorf("%v: unexpected data %v", args, d)
 		}
-		if l, _ := d["lease"].(map[string]any); l["state"] != "unknown" || l["expiry"] != "unknown" {
+		if l, _ := d["lease"].(map[string]any); l["state"] != "none" || l["expiry"] != "none" || l["policy_scope"] != "none" || l["policy_revision"] != "none" {
 			t.Errorf("lease = %v", d["lease"])
 		}
 	}
@@ -248,5 +253,139 @@ func TestHostHelp(t *testing.T) {
 func TestDefaultTerminalCheckIsSet(t *testing.T) {
 	if stdoutIsTerminal == nil || os.Stdout == nil {
 		t.Fatal("no terminal check")
+	}
+}
+
+var leaseNow = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+const leaseDoc = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: team-egress
+spec:
+  egress:
+    default: deny
+`
+
+// signedLease is a lease for r, signed with priv, issued an hour before issued
+// plus the lifetime given.
+func signedLease(t *testing.T, r hostlease.HostRecord, priv ed25519.PrivateKey, issued time.Time, life time.Duration, policy any) hostlease.Signed {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"type": hostlease.LeaseType, "account": "a", "connector": r.ConnectorID, "host": r.Host,
+		"machine_id": r.MachineID, "user": "u",
+		"issued_at": issued.Format(time.RFC3339), "expires_at": issued.Add(life).Format(time.RFC3339),
+		"policy": policy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hostlease.Signed{Statement: b, Signature: ed25519.Sign(priv, b), KeyID: r.SigningKeyID}
+}
+
+func keep(t *testing.T, r hostlease.HostRecord, sg hostlease.Signed) {
+	t.Helper()
+	l, err := hostlease.VerifyLease(r, sg.Statement, sg.Signature, sg.KeyID, leaseNow, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls, _ := openLeases()
+	if err := ls.Accept(r.Deployment, l); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStatusShowsTheVerifiedStoredLease(t *testing.T) {
+	def := canon(t, signedIn)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	r := rec(def, true, "sre")
+	r.SigningPublicKey = pub
+	policy := map[string]any{"scope": "team", "revision": 12, "digest": "ab", "head_seq": 5, "document": leaseDoc}
+
+	for _, tc := range []struct {
+		name   string
+		issued time.Time
+		life   time.Duration
+		state  string
+		expiry string
+	}{
+		{"current", leaseNow.Add(-time.Minute), 15 * time.Minute, "current", "2026-11-29T12:14:00Z"},
+		{"expired", leaseNow.Add(-3 * time.Hour), time.Hour, "expired", "2026-11-29T10:00:00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t, false, r)
+			keep(t, r, signedLease(t, r, priv, tc.issued, tc.life, policy))
+			var out bytes.Buffer
+			if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
+				t.Fatal(err)
+			}
+			var doc struct{ Data struct{ Lease LeaseFields } }
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+				t.Fatal(err)
+			}
+			want := LeaseFields{State: tc.state, Expiry: tc.expiry, PolicyScope: "team", PolicyRevision: "12"}
+			if doc.Data.Lease != want {
+				t.Errorf("lease = %+v, want %+v", doc.Data.Lease, want)
+			}
+			out.Reset()
+			if err := hostCmd(&out, []string{"status"}); err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range []string{"Lease state:      " + tc.state, "Lease expiry:     " + tc.expiry, "Policy scope:     team", "Policy revision:  12"} {
+				if !strings.Contains(out.String(), w) {
+					t.Errorf("output lacks %q:\n%s", w, out.String())
+				}
+			}
+		})
+	}
+}
+
+// A stored lease that does not verify with the pinned key is never shown.
+func TestStatusHidesALeaseThatDoesNotVerify(t *testing.T) {
+	def := canon(t, signedIn)
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	otherPub, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	r := rec(def, true, "sre")
+	r.SigningPublicKey = pub
+	setup(t, false, r)
+	// Accept takes only a verified lease, so verify the forgery against a
+	// record that pins the forger's key, then store it for the real record.
+	forger := r
+	forger.SigningPublicKey = otherPub
+	policy := map[string]any{"scope": "team", "revision": 12, "digest": "ab", "head_seq": 5, "document": leaseDoc}
+	keep(t, forger, signedLease(t, r, otherPriv, leaseNow.Add(-time.Minute), 15*time.Minute, policy))
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{"Lease state:      none", "Policy scope:     none"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("output lacks %q:\n%s", w, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "team") {
+		t.Errorf("an unverified lease was shown:\n%s", out.String())
+	}
+}
+
+func TestStatusOfARevokedMarker(t *testing.T) {
+	def := canon(t, signedIn)
+	st := hostlease.NewMemoryStore()
+	if err := hostlease.MarkRevoked(st, def, leaseNow); err != nil {
+		t.Fatal(err)
+	}
+	setup(t, false)
+	openStore = func() (hostlease.Store, error) { return st, nil }
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{"Revoked:", "2026-11-29T12:00:00Z", "Lease state:      revoked"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("output lacks %q:\n%s", w, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "0001-01-01") {
+		t.Errorf("an empty enrollment time was printed:\n%s", out.String())
 	}
 }

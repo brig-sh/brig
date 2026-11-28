@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -36,6 +37,10 @@ var (
 	stdoutIsTerminal = func() bool { return wrap.IsTerminal(os.Stdout) }
 	// getenv reads BRIG_NOFIRE_URL.
 	getenv = os.Getenv
+	// openLeases opens the store of leases in brig's state directory.
+	openLeases = hostlease.DefaultLeaseStore
+	// now is the clock.
+	now = time.Now
 )
 
 // Commands is brig host, for cli.Options. Telemetry counts it like any
@@ -66,7 +71,10 @@ https://my.nofire.ai.
 
 brig host status prints what the record holds: the deployment, the host name,
 the connector id, the team, whether the host key can only report, when the host
-enrolled and the signing key id. It never prints the host key or the public key.
+enrolled and the signing key id, then the stored lease: its state (current,
+expired or none), expiry, policy scope and policy revision. It shows a lease
+only after it verifies it with the pinned key, and asks no server. It never
+prints the host key or the public key.
 With --json it prints one JSON object with the same fields. With no record it
 says that this host is not enrolled, and exits 0.
 
@@ -162,8 +170,7 @@ func load(arg string) (d nofireauth.Deployment, rec hostlease.HostRecord, found 
 	return d, rec, true, nil
 }
 
-// LeaseFields are the parts of status that come from a lease. Lease handling is
-// not part of this command yet, so every field is "unknown".
+// LeaseFields are the parts of status that come from a lease.
 type LeaseFields struct {
 	State          string `json:"state"`
 	Expiry         string `json:"expiry"`
@@ -171,12 +178,25 @@ type LeaseFields struct {
 	PolicyRevision string `json:"policy_revision"`
 }
 
-const unknown = "unknown"
+const none = "none"
 
-// leaseFields is the one seam for lease data in brig host status. It reads no
-// file and asks no server; the change that adds lease handling fills it in.
-func leaseFields(hostlease.HostRecord) LeaseFields {
-	return LeaseFields{State: unknown, Expiry: unknown, PolicyScope: unknown, PolicyRevision: unknown}
+// leaseFields is the stored lease of the record's deployment, verified with the
+// key the record pinned. A lease that is missing or does not verify reads as
+// none: status never shows what a run would not trust. It reads no network.
+func leaseFields(rec hostlease.HostRecord) LeaseFields {
+	var ls *hostlease.LeaseStore
+	if s, err := openLeases(); err == nil {
+		ls = s
+	}
+	st := hostlease.StatusOf(rec, ls, now())
+	f := LeaseFields{State: st.State, Expiry: none, PolicyScope: none, PolicyRevision: none}
+	if !st.ExpiresAt.IsZero() {
+		f.Expiry = st.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	if st.Scope != "" {
+		f.PolicyScope, f.PolicyRevision = clean(st.Scope), strconv.FormatInt(st.Revision, 10)
+	}
+	return f
 }
 
 // statusDTO is the shape of brig host status --json, under data. It has no
@@ -190,6 +210,7 @@ type statusDTO struct {
 	ReportOnly   *bool        `json:"report_only,omitempty"`
 	EnrolledAt   string       `json:"enrolled_at,omitempty"`
 	SigningKeyID string       `json:"signing_key_id,omitempty"`
+	RevokedAt    string       `json:"revoked_at,omitempty"`
 	Lease        *LeaseFields `json:"lease,omitempty"`
 }
 
@@ -216,10 +237,17 @@ func statusCmd(out io.Writer, args []string) error {
 	if found {
 		lf := leaseFields(rec)
 		ro := rec.ReportOnly
+		revokedAt, enrolledAt := "", ""
+		if !rec.EnrolledAt.IsZero() {
+			enrolledAt = rec.EnrolledAt.UTC().Format(time.RFC3339)
+		}
+		if rec.Revoked {
+			revokedAt = rec.RevokedAt.UTC().Format(time.RFC3339)
+		}
 		dto = statusDTO{
 			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
-			Team: rec.Team, ReportOnly: &ro, EnrolledAt: rec.EnrolledAt.UTC().Format(time.RFC3339),
-			SigningKeyID: rec.SigningKeyID, Lease: &lf,
+			Team: rec.Team, ReportOnly: &ro, EnrolledAt: enrolledAt,
+			SigningKeyID: rec.SigningKeyID, RevokedAt: revokedAt, Lease: &lf,
 		}
 	}
 	if asJSON {
@@ -245,8 +273,13 @@ func statusCmd(out io.Writer, args []string) error {
 	} else {
 		row("Host key", "not limited to reporting")
 	}
-	row("Enrolled", dto.EnrolledAt)
+	if dto.EnrolledAt != "" {
+		row("Enrolled", dto.EnrolledAt)
+	}
 	row("Signing key", clean(rec.SigningKeyID))
+	if rec.Revoked {
+		row("Revoked", dto.RevokedAt)
+	}
 	lf := leaseFields(rec)
 	row("Lease state", lf.State)
 	row("Lease expiry", lf.Expiry)
