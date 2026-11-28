@@ -169,6 +169,7 @@ func TestPolicySourceIsAskedOncePerLoadAboutThisRun(t *testing.T) {
 		PolicySource: source,
 		Identity:     &Identity{Sandbox: NamePrefix + "tgt-1", Key: "tgt-1", EnvAgent: ""},
 		Target:       &Target{Name: "dev"},
+		Verbosity:    Verbose,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +177,7 @@ func TestPolicySourceIsAskedOncePerLoadAboutThisRun(t *testing.T) {
 	if len(runs) != 1 {
 		t.Fatalf("source asked %d times, want 1", len(runs))
 	}
-	if r := runs[0]; r.Profile != "claude-code" || r.Session != "work" || r.Sandbox != NamePrefix+"tgt-1" || r.Target != "dev" || r.Project == "" {
+	if r := runs[0]; r.Profile != "claude-code" || r.Session != "work" || r.Sandbox != NamePrefix+"tgt-1" || r.Target != "dev" || r.Project == "" || r.Verbosity != Verbose {
 		t.Errorf("run = %+v", r)
 	}
 	if !slices.Equal(c.Policies, []string{"supplied"}) {
