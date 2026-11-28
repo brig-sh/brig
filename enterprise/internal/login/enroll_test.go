@@ -193,3 +193,33 @@ func TestLogoutWithoutARecordIsQuiet(t *testing.T) {
 		t.Errorf("out = %q", out.String())
 	}
 }
+
+// Logout deletes the stored lease and the head_seq floors of its deployment,
+// and leaves another deployment's alone.
+func TestLogoutDeletesTheStoredLease(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	const other = "https://other.example"
+	lease := hostlease.Lease{
+		Signed: hostlease.Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k1"},
+		Policy: &hostlease.LeasePolicy{Scope: "team", HeadSeq: 7},
+	}
+	for _, d := range []string{s.URL, other} {
+		if err := testLeases.Accept(d, lease); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, ok := testLeases.Load(s.URL); ok {
+		t.Error("the lease survived logout")
+	}
+	if len(testLeases.Floors(s.URL)) != 0 {
+		t.Error("the floors survived logout")
+	}
+	if _, ok := testLeases.Load(other); !ok || testLeases.Floors(other)["team"] != 7 {
+		t.Error("another deployment's lease went")
+	}
+}

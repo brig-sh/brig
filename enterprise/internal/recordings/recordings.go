@@ -62,6 +62,10 @@
 // header to the deployment's URL, path included, and follows no redirect. The recorder has
 // no way to open the store. The token is not in the argv or the environment of
 // the relay's child, it is not written to the spool, and it is never printed.
+//
+// The host lease request of enterprise/internal/hostlease needs the same token.
+// It gets it from LeaseToken, which reads through the same seam, so this
+// package still holds the one call of login.AccessToken.
 package recordings
 
 import (
@@ -240,6 +244,16 @@ func Attach(run cli.AttachedRun) func(argv, env []string) (int, error) {
 		}
 	}
 	return record(run, d, token, state)
+}
+
+// LeaseToken is the sign-in's access token for the host lease request, read
+// through the same accessToken seam and under the same rules as the recorder's:
+// no token for a trust store that was not accepted, a bounded wait for the
+// keychain, and expired reported apart. The lease client sends it to the
+// deployment and nowhere else. It is here, and not a second call of
+// login.AccessToken, so that this package stays the one that reads the token.
+func LeaseToken(d nofireauth.Deployment) (token, unaccepted string, timedOut, expired bool) {
+	return accessToken(d, login.KeyringWait)
 }
 
 // pauseWriter is where the pause for an expired sign-in prints: the lines of

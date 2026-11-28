@@ -7,7 +7,16 @@
 // Enrollment sends the host name and the OS machine id with the sign-in's
 // access token. The deployment answers with a host key, which is a secret and
 // goes to the keychain, and the public key that it signs with, which the host
-// pins. Nothing here changes how a run starts.
+// pins.
+//
+// At the start of a run the host asks for a lease: a statement signed with that
+// key, which names the host and may carry the policy it is bound to. Runner
+// checks the lease (VerifyLease), decides what the run does when the server
+// answers, is silent or refuses (Decide), binds the lease's policy through
+// wrap.PolicySource, and appends the run to a journal. The last lease, the
+// head_seq floors and the journal are plain files under the host directory of
+// brig's state directory (LeaseStore, AppendJournal). A refusal stops a run; an
+// outage never does.
 package hostlease
 
 import (

@@ -1,0 +1,393 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+type sourceEnv struct {
+	r      *Runner
+	out    *bytes.Buffer
+	srv    *httptest.Server
+	hits   atomic.Int32
+	state  string
+	leases *LeaseStore
+	signer signer
+	rec    HostRecord
+	token  *TokenResult
+	// answer is what the server does next.
+	answer func(w http.ResponseWriter)
+}
+
+// newSourceEnv is a Runner over a fake deployment, an in-memory host record
+// store, a lease store in a temporary directory and a fixed clock.
+func newSourceEnv(t *testing.T, enrolled bool) *sourceEnv {
+	t.Helper()
+	e := &sourceEnv{out: &bytes.Buffer{}, state: t.TempDir(), signer: newSigner(t), token: &TokenResult{Token: testToken}}
+	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.hits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+testToken {
+			w.WriteHeader(401)
+			return
+		}
+		e.answer(w)
+	}))
+	t.Cleanup(e.srv.Close)
+	e.rec = e.signer.record()
+	e.rec.Deployment = e.srv.URL
+	hosts := NewMemoryStore()
+	if enrolled {
+		if err := hosts.Save(e.rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.leases = NewLeaseStore(e.state)
+	e.r = &Runner{
+		Deployment: func() (nofireauth.Deployment, error) { return nofireauth.ParseDeployment(e.srv.URL) },
+		OpenStore:  func(context.Context) (Store, error) { return hosts, nil },
+		Token:      func(nofireauth.Deployment) TokenResult { return *e.token },
+		Leases:     func() (*LeaseStore, error) { return e.leases, nil },
+		StateDir:   func() (string, error) { return e.state, nil },
+		MachineID:  func() (string, error) { return testMachine, nil },
+		BootDigest: func(string) string { return "sha256:img" },
+		Now:        func() time.Time { return testNow },
+		Out:        e.out,
+	}
+	return e
+}
+
+func (e *sourceEnv) serve(t *testing.T, m map[string]any) {
+	sg := e.signer.signMap(t, m)
+	e.answer = func(w http.ResponseWriter) { w.Write([]byte(responseJSON(sg))) }
+}
+
+func (e *sourceEnv) status(code int, body string) {
+	e.answer = func(w http.ResponseWriter) { w.WriteHeader(code); w.Write([]byte(body)) }
+}
+
+func (e *sourceEnv) ask(v wrap.Verbosity) (*wrap.PolicySet, error) {
+	return e.r.PolicySource(context.Background(), wrap.PolicyRun{Profile: "claude-code", Sandbox: "brig-x", Verbosity: v})
+}
+
+func TestPolicySourceReturnsTheLeasesPolicy(t *testing.T) {
+	e := newSourceEnv(t, true)
+	e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+	set, err := e.ask(wrap.Normal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if set == nil || len(set.Docs) != 1 || len(set.Origins) != 1 {
+		t.Fatalf("set = %+v", set)
+	}
+	if set.Docs[0].Metadata.Name != "team-egress" || set.Docs[0].Spec.Egress == nil || set.Docs[0].Spec.Egress.Default != "deny" {
+		t.Errorf("doc = %+v", set.Docs[0])
+	}
+	if set.Origins[0] != "lease:team@rev-team" {
+		t.Errorf("origin = %q", set.Origins[0])
+	}
+	if d := e.r.Decision(); d == nil || d.Outcome != Current {
+		t.Errorf("decision = %+v", d)
+	}
+	if e.out.Len() != 0 {
+		t.Errorf("a current lease printed %q", e.out.String())
+	}
+	// The lease and the floor were kept.
+	if _, ok := e.leases.Load(e.srv.URL); !ok || e.leases.Floors(e.srv.URL)["team"] != 5 {
+		t.Error("the lease was not kept")
+	}
+}
+
+func TestPolicySourceNullPolicyIsNoOpinion(t *testing.T) {
+	e := newSourceEnv(t, true)
+	e.serve(t, statementMap(nil))
+	set, err := e.ask(wrap.Normal)
+	if set != nil || err != nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if d := e.r.Decision(); d.Outcome != Current {
+		t.Errorf("outcome = %s", d.Outcome)
+	}
+	if e.out.Len() != 0 {
+		t.Errorf("printed %q", e.out.String())
+	}
+}
+
+func TestPolicySourceRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		code         int
+		body         string
+		contains     string
+		wantNotSaved bool
+	}{
+		{"host revoked", 403, `{"error":{"code":"host_revoked"}}`, "revoked this host", true},
+		{"sign-in invalid", 401, ``, "brig login", true},
+		{"policy revoked", 409, `{"error":{"code":"policy_revoked"}}`, "was revoked", true},
+		{"unknown host", 404, ``, "brig login", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newSourceEnv(t, true)
+			// A good lease from an earlier run is held, and must not rescue
+			// the refusal.
+			e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+			if _, err := e.ask(wrap.Normal); err != nil {
+				t.Fatal(err)
+			}
+			e.status(tc.code, tc.body)
+			set, err := e.ask(wrap.Normal)
+			var refusal *wrap.PolicyRefusal
+			if !errors.As(err, &refusal) || set != nil {
+				t.Fatalf("set = %+v, err = %v", set, err)
+			}
+			if !strings.Contains(refusal.Message, tc.contains) || strings.Contains(refusal.Message, testToken) {
+				t.Errorf("message = %q", refusal.Message)
+			}
+			if d := e.r.Decision(); d.Outcome != Refused {
+				t.Errorf("outcome = %s", d.Outcome)
+			}
+			// A refused run writes no journal line.
+			e.r.RecordRun(RunInfo{Sandbox: "brig-x"})
+			if _, err := os.Stat(filepath.Join(e.state, "host", "runs.jsonl")); err == nil {
+				t.Error("a refused run was journaled")
+			}
+		})
+	}
+}
+
+func TestPolicySourceNotEnrolledHasNoOpinion(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(e *sourceEnv)
+	}{
+		{"no host record", func(*sourceEnv) {}},
+		{"not signed in", func(e *sourceEnv) { *e.token = TokenResult{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newSourceEnv(t, tc.name != "no host record")
+			e.status(403, `{"error":{"code":"host_revoked"}}`)
+			tc.setup(e)
+			set, err := e.ask(wrap.Verbose)
+			if set != nil || err != nil {
+				t.Fatalf("set = %+v, err = %v", set, err)
+			}
+			if e.out.Len() != 0 {
+				t.Errorf("printed %q", e.out.String())
+			}
+			if e.hits.Load() != 0 {
+				t.Error("the server was asked")
+			}
+			if d := e.r.Decision(); d.Outcome != NotEnrolled {
+				t.Errorf("outcome = %s", d.Outcome)
+			}
+			e.r.RecordRun(RunInfo{Sandbox: "brig-x"})
+			if _, err := os.Stat(filepath.Join(e.state, "host")); err == nil {
+				t.Error("a host that is not enrolled wrote files")
+			}
+		})
+	}
+}
+
+func TestPolicySourceWithNoTokenSourceHasNoOpinion(t *testing.T) {
+	e := newSourceEnv(t, true)
+	e.r.Token = nil
+	e.status(500, "")
+	if set, err := e.ask(wrap.Normal); set != nil || err != nil || e.hits.Load() != 0 {
+		t.Fatalf("set = %+v, err = %v, hits = %d", set, err, e.hits.Load())
+	}
+}
+
+func TestPolicySourceOutage(t *testing.T) {
+	good := statementMap(policyMap("team", 5, docYAML))
+	expired := statementMap(policyMap("team", 5, docYAML))
+	expired["issued_at"] = testNow.Add(-3 * time.Hour).Format(time.RFC3339)
+	expired["expires_at"] = testNow.Add(-2 * time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name    string
+		held    map[string]any
+		v       wrap.Verbosity
+		wantSet bool
+		wantOut []string
+		state   string
+	}{
+		{"a current lease is held, normal level: quiet", good, wrap.Normal, true, nil, "current"},
+		{"a current lease is held, verbose level: one line", good, wrap.Verbose, true, []string{"uses the lease held until"}, "current"},
+		{"an expired lease is held: still bound, one line", expired, wrap.Normal, true, []string{"expired at", "out of lease"}, "out_of_lease"},
+		{"no lease is held: local policies, one line", nil, wrap.Normal, false, []string{"no lease is held"}, "none"},
+		{"quiet prints nothing", expired, wrap.Quiet, true, nil, "out_of_lease"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newSourceEnv(t, true)
+			if tc.held != nil {
+				// An earlier run held this lease. Build it at the time it was issued.
+				sg := e.signer.signMap(t, tc.held)
+				l, err := VerifyLease(e.rec, sg.Statement, sg.Signature, sg.KeyID, testNow, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := e.leases.Accept(e.srv.URL, l); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.status(503, `{"error":"down"}`)
+			set, err := e.ask(tc.v)
+			if err != nil {
+				t.Fatalf("an outage stopped the run: %v", err)
+			}
+			if (set != nil) != tc.wantSet {
+				t.Fatalf("set = %+v", set)
+			}
+			if set != nil && set.Origins[0] != "lease:team@rev-team" {
+				t.Errorf("origin = %q", set.Origins[0])
+			}
+			if len(tc.wantOut) == 0 && e.out.Len() != 0 {
+				t.Errorf("printed %q", e.out.String())
+			}
+			for _, sub := range tc.wantOut {
+				if !strings.Contains(e.out.String(), sub) {
+					t.Errorf("output %q lacks %q", e.out.String(), sub)
+				}
+			}
+			if n := strings.Count(e.out.String(), "\n"); n > 1 {
+				t.Errorf("%d lines: %q", n, e.out.String())
+			}
+			e.r.RecordRun(RunInfo{Sandbox: "brig-x", Ref: "claude-code"})
+			if got := readJournal(t, e.state); len(got) != 1 || got[0]["lease_state"] != tc.state {
+				t.Errorf("journal = %v", got)
+			}
+		})
+	}
+}
+
+// A sign-in that cannot be used is an outage here: there is no token to ask
+// with, and a run is never stopped by one.
+func TestPolicySourceExpiredSignInIsAnOutage(t *testing.T) {
+	for name, res := range map[string]TokenResult{
+		"expired":    {Expired: true},
+		"timed out":  {TimedOut: true},
+		"unaccepted": {Unaccepted: "SSL_CERT_FILE"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSourceEnv(t, true)
+			*e.token = res
+			e.status(500, "")
+			set, err := e.ask(wrap.Normal)
+			if set != nil || err != nil {
+				t.Fatalf("set = %+v, err = %v", set, err)
+			}
+			if e.hits.Load() != 0 {
+				t.Error("a request was sent with no token")
+			}
+			if d := e.r.Decision(); d.Outcome != NoLease || !strings.Contains(e.out.String(), "no lease is held") {
+				t.Errorf("outcome = %s, out = %q", d.Outcome, e.out.String())
+			}
+		})
+	}
+}
+
+func TestPolicySourceBadFreshLeaseDoesNotFallBack(t *testing.T) {
+	e := newSourceEnv(t, true)
+	e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+	if _, err := e.ask(wrap.Normal); err != nil {
+		t.Fatal(err)
+	}
+	// The next lease is signed by another key.
+	bad := statementMap(policyMap("team", 6, docYAML))
+	sg := newSigner(t).signMap(t, bad)
+	e.answer = func(w http.ResponseWriter) { w.Write([]byte(responseJSON(sg))) }
+	set, err := e.ask(wrap.Normal)
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || set != nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if !strings.Contains(refusal.Message, "did not verify") {
+		t.Errorf("message = %q", refusal.Message)
+	}
+	// Nothing about the bad lease was kept.
+	if f := e.leases.Floors(e.srv.URL)["team"]; f != 5 {
+		t.Errorf("floor = %d", f)
+	}
+}
+
+func TestPolicySourceRefusesAnOlderLeaseAndRaisesTheFloor(t *testing.T) {
+	e := newSourceEnv(t, true)
+	e.serve(t, statementMap(policyMap("team", 7, docYAML)))
+	if _, err := e.ask(wrap.Normal); err != nil {
+		t.Fatal(err)
+	}
+	e.serve(t, statementMap(policyMap("team", 6, docYAML)))
+	_, err := e.ask(wrap.Normal)
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "older") {
+		t.Fatalf("err = %v", err)
+	}
+	e.serve(t, statementMap(policyMap("team", 9, docYAML)))
+	if _, err := e.ask(wrap.Normal); err != nil {
+		t.Fatal(err)
+	}
+	if f := e.leases.Floors(e.srv.URL)["team"]; f != 9 {
+		t.Errorf("floor = %d", f)
+	}
+}
+
+func TestPolicySourceRefusesARecordOfAnotherMachine(t *testing.T) {
+	e := newSourceEnv(t, true)
+	e.serve(t, statementMap(nil))
+	e.r.MachineID = func() (string, error) { return "MACHINE-2", nil }
+	_, err := e.ask(wrap.Normal)
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "another machine") {
+		t.Fatalf("err = %v", err)
+	}
+	// A machine id that cannot be read leaves the lease's own check.
+	e.r.MachineID = func() (string, error) { return "", errors.New("no ioreg") }
+	if _, err := e.ask(wrap.Normal); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPolicySourceNamesUnenforcedRules(t *testing.T) {
+	e := newSourceEnv(t, true)
+	doc := map[string]any{
+		"apiVersion": "brig.sh/v1alpha1", "kind": "Policy", "metadata": map[string]any{"name": "p"},
+		"spec": map[string]any{"egress": map[string]any{"default": "deny"}, "filesystem": map[string]any{}, "commands": []any{}},
+	}
+	e.serve(t, statementMap(policyMap("team", 1, doc)))
+	set, err := e.ask(wrap.Normal)
+	if err != nil || set == nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	out := e.out.String()
+	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "commands, filesystem") || !strings.Contains(out, "lease:team@rev-team") {
+		t.Errorf("output = %q", out)
+	}
+}
+
+// Nothing the runner prints holds the token or the host key.
+func TestPolicySourceOutputHoldsNoSecret(t *testing.T) {
+	e := newSourceEnv(t, true)
+	e.status(500, testToken+" HOST-KEY-SECRET")
+	_, _ = e.ask(wrap.Verbose)
+	e.status(403, `{"error":{"code":"host_revoked"}}`)
+	_, err := e.ask(wrap.Verbose)
+	all := e.out.String() + err.Error()
+	for _, secret := range []string{testToken, "HOST-KEY-SECRET", e.rec.HostKey} {
+		if strings.Contains(all, secret) {
+			t.Errorf("output holds %q", secret)
+		}
+	}
+}
