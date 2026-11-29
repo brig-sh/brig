@@ -45,9 +45,9 @@ func withServiceUpstream(upstream string) rigOption {
 }
 
 // gcpRig is a rig with the gcp route rt, every service of it pointed at up.
-func gcpRig(t *testing.T, up *upstream, rt Route) *rig {
+func gcpRig(t *testing.T, up *upstream, rt Route, opts ...rigOption) *rig {
 	t.Helper()
-	r := newRig(t, up, []Route{rt}, withServiceUpstream(up.URL))
+	r := newRig(t, up, []Route{rt}, append([]rigOption{withServiceUpstream(up.URL)}, opts...)...)
 	r.creds.set("gcp-token", []byte(fakeGCPToken))
 	return r
 }

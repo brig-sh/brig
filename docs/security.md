@@ -591,6 +591,22 @@ goes back to the guest, with no new mint and no retry. The broker's
 variable of your shell, such as `CLOUDSDK_PYTHON`. A `gcloud` that needs one
 of them works at import and can fail in the broker.
 
+**Downloads and uploads without the route prefix.** gcloud sends a Cloud
+Storage download or upload to `brig.internal` without
+`/<sandbox>/r/<route>`: it takes the path of an object's `mediaLink`, of
+its own upload paths and of an upload's `Location`, and puts the host of
+its endpoint override in front. The broker serves `GET` and `HEAD` under
+`/download/storage/v1/`, and `POST` and `PUT` under `/upload/storage/v1/`
+and `/resumable/upload/storage/v1/`, on bare `brig.internal`, and no other
+path or method without the prefix. Such a request is served only for the
+sandbox whose divert socket it arrived on, never one it names, and only on
+that sandbox's route with `services`, whose session token it must carry. A
+token of another sandbox or another route is refused with a 401, and a
+request on the loopback port or the link-local address gets a 404, before
+the credential is read. Every other check applies as to the same path with
+the prefix, the `storage` service's `request.allow` included, so the path
+without the prefix reaches nothing the path with it does not.
+
 **What `request.allow` does not narrow.**
 
 - `request.allow` matches methods and paths, and `*` also matches a `:verb`

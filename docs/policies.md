@@ -759,10 +759,41 @@ rule that allows any of them covers every object in the bucket.
 
 `gcloud storage` reads a bucket's `/storage/v1/b/<bucket>/storageLayout`
 before it reads an object, and fails with a 404 when the list does not
-allow it. `gcloud storage cp` and `cat` do not download through the route
-yet: gcloud downloads from the object's `mediaLink`, on a path without the
-route prefix. A client that builds the download URL from the endpoint, as
-`/download/storage/v1/b/<bucket>/o/<object>?alt=media`, works.
+allow it.
+
+gcloud sends a download and an upload to `brig.internal` without the route
+prefix. It downloads from the path of the object's `mediaLink`, starts an
+upload at a path of its own, and sends each part of a resumable upload to
+the path the upload's `Location` names, each time on the host of the
+endpoint override. The broker serves these paths on bare `brig.internal`,
+for the sandbox whose divert socket the request arrived on, on its route
+with `services`, and with that route's session token:
+
+| Method | Path that gcloud sends | Matched as |
+| --- | --- | --- |
+| `GET`, `HEAD` | `/download/storage/v1/…` | `storage` `/download/storage/v1/…` |
+| `POST`, `PUT` | `/upload/storage/v1/…` | `storage` `/upload/storage/v1/…` |
+| `POST`, `PUT` | `/resumable/upload/storage/v1/…` | `storage` `/resumable/upload/storage/v1/…` |
+
+Each is checked as the same path with the prefix, under the `storage`
+service's `request.allow`. To let `gcloud storage cp` download and upload,
+list those paths and their methods:
+
+```yaml
+- name: storage
+  request:
+    allow:
+      methods: [GET, POST, PUT]
+      paths: [/storage/v1/b/my-bucket, /storage/v1/b/my-bucket/storageLayout,
+              /storage/v1/b/my-bucket/o, /storage/v1/b/my-bucket/o/*,
+              /download/storage/v1/b/my-bucket/o/*,
+              /upload/storage/v1/b/my-bucket/o,
+              /resumable/upload/storage/v1/b/my-bucket/o]
+```
+
+`methods` applies to every path of the list, so this list also allows
+`POST` and `PUT` on `/storage/v1/b/my-bucket/o/*`. Any other path without
+the prefix, or another method on one of these, is a 404, as before.
 
 The broker takes an escaped slash only in an object name of the JSON API,
 and refuses a name with a `.`, `..` or empty piece, such as `a/../b` or
