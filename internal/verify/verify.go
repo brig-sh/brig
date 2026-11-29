@@ -292,8 +292,8 @@ func (r Result) parts() (head, note string) {
 				"its signature was not checked"
 		}
 		if r.Policy.Replaced() {
-			return fmt.Sprintf("image %s matched the replaced trust policy, but its "+
-				"signature DID NOT VERIFY (%s): %s", r.Image, replacedPolicyNote,
+			return fmt.Sprintf("image %s is under the registry of the replaced trust policy, "+
+				"but its signature DID NOT VERIFY (%s): %s", r.Image, replacedPolicyNote,
 				r.Detail), ""
 		}
 		return fmt.Sprintf("image %s claims to be published by brig-sh, but its "+

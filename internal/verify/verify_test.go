@@ -649,7 +649,8 @@ func TestFailedAndMismatchNameTheReplacedPolicy(t *testing.T) {
 			"image img claims to be published by brig-sh, but its signature DID NOT VERIFY: bad sig"},
 		{"failed, replaced policy",
 			Result{Policy: replaced, Outcome: Failed, Image: "img", Detail: "bad sig"},
-			"image img matched the replaced trust policy, but its signature DID NOT VERIFY (" +
+			"image img is under the registry of the replaced trust policy, but its signature " +
+				"DID NOT VERIFY (" +
 				note + "): bad sig"},
 		{"mismatch, default policy",
 			Result{Policy: DefaultPolicy(), Outcome: Mismatch, Image: "img", Ours: true,
