@@ -133,6 +133,8 @@ depends on the answer:
 | The deployment cannot be reached, and no lease is kept | Starts under your local policies and says no lease is held. |
 | The host is revoked or marked revoked, the sign-in is not valid, the policy was revoked, the host is unknown, or a fresh lease does not verify | Does not start. Brig says why, and to run `brig login` again or ask an administrator. |
 
+A session of a Brigfile target is not tied to the policy of its lease. A new lease policy, or none, does not stop an existing session from starting: the run is bound to the policy it resolved when it started, and the session's recorded configuration does not cover that policy.
+
 The deployment's refusals are told apart by their JSON error code: `host_revoked` on a 403, `policy_revoked` on a 409, and `unknown_host` on a 404. A 404 with no such code, as from a proxy or a server that has no lease route, is an outage.
 
 If the host record cannot be read, because the keychain is locked or denies
