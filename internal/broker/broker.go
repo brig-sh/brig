@@ -8,8 +8,11 @@
 //
 // A guest holds a session token per route and no credential. A request names
 // its sandbox and route in the path, /<sandbox-id>/r/<route>/<rest>, and the
-// token proves both. The credential is resolved on the host through a
-// secret.Broker for every request that passes, and never reaches the guest.
+// token proves both. A request to a host route, and a Cloud Storage download
+// or upload that gcloud sends without the prefix, take the sandbox from where
+// the request arrived instead, and the token still proves the route. The
+// credential is resolved on the host through a secret.Broker for every
+// request that passes, and never reaches the guest.
 // docs/broker.md has the request pipeline, the error table, the token format
 // and the audit line.
 //
@@ -215,6 +218,10 @@ type sandbox struct {
 	profile string
 	key     []byte
 	routes  map[string]*route
+	// services is the name of the sandbox's route with services, or "". A
+	// Cloud Storage request without the route prefix is served on it, so a
+	// sandbox has at most one.
+	services string
 
 	// placeholders counts the requests refused for a session token outside
 	// its carrier.
@@ -372,6 +379,16 @@ func (h *Handler) AddSandbox(s Sandbox) error {
 			names    []string
 		)
 		if len(r.Route.Services) > 0 {
+			// policy.Routes already refuses a second route with services
+			// across the policies bound to a run, so this fires only for a
+			// caller that registers routes without it. It is checked here
+			// too because a request without the prefix names no route: with
+			// a second one, the broker would have to pick which one serves it.
+			if sb.services != "" {
+				return fmt.Errorf("sandbox %s has two routes with services, %s and %s; "+
+					"register only one route with services per sandbox", s.ID, sb.services, name)
+			}
+			sb.services = name
 			var err error
 			if services, names, err = h.serviceUpstreams(r.Route); err != nil {
 				return fmt.Errorf("sandbox %s: route %s: %w", s.ID, name, err)
