@@ -648,6 +648,14 @@ Each revoke, reinstatement and refused registration writes an
 with `status=403 check=revoked`, each with the `sandbox`, and the `by` and
 `reason` of the revocation.
 
+A second `brig broker revoke` of a sandbox that is already revoked changes
+nothing. It says so, with the time and reason of the first record, and the
+reason it was given is not recorded. `brig broker reinstate` and
+`brig broker revoked` ask the running broker, which holds what it loaded at
+start. They read `revoked.json` only when no broker runs. Removing the file
+by hand does not lift a revocation of a running broker: stop the broker
+first.
+
 A tool that manages the host sends the revoke on the control socket, with
 who revoked it and why, and reads the revocations back from `GET /status`.
 
@@ -716,7 +724,7 @@ underscores. 255 bytes is the longest name of a directory.
 | --- | --- | --- |
 | `POST /sandboxes` | `{id, profile, routes: [{policy, route}], brigInternal}` | `{divertSocket, ca, regions, vends}`. A revoked sandbox is refused with 403 and `X-Brig-Refusal: revoked`, before any route is checked. The broker expands each route again, so a credential lifecycle comes only from a preset. `regions` and `vends` name, for each route that vends, the region of its AWS profile and the identity it hands out. A check of such a route that fails is a 424. See [Routes that vend](#routes-that-vend). So is a mint that fails for a `gcp` route whose secret is a gcloud pointer. See [Minted tokens](#minted-tokens). The same registration again changes nothing, so the tokens of a running agent stay valid. Other routes under the same id are a new registration with a new key. `brigInternal` is the address the guest resolves `brig.internal` to. The answer then names the divert socket and the CA certificate. See [Transports](#transports) |
 | `DELETE /sandboxes/<id>` | | `{removed, remaining}`. The divert socket of the sandbox is closed and removed |
-| `POST /sandboxes/<id>/revoke` | `{by, reason}`, each at most 256 bytes on one line, both optional | `{removed, remaining, revocation: {id, at, by, reason}}`. Removes the sandbox as `DELETE` does and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
+| `POST /sandboxes/<id>/revoke` | `{by, reason}`, each at most 256 bytes on one line, both optional | `{removed, remaining, already, revocation: {id, at, by, reason}}`. Removes the sandbox as `DELETE` does and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
 | `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
 | `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked}`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed |

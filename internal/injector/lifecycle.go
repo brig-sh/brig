@@ -462,20 +462,34 @@ func Revoke(dir, id string, r RevokeRequest) (RevokeResponse, error) {
 	return withBroker(dir, func(c Client) (RevokeResponse, error) { return c.Revoke(id, r) })
 }
 
-// Reinstate lifts the revocation of the sandbox id. With no revocation file
-// in dir there is nothing to lift, and no broker is started.
+// Reinstate lifts the revocation of the sandbox id. A running broker is asked,
+// since it holds what it loaded at start whatever the file says now. With no
+// broker and no revocation file in dir there is nothing to lift, and no broker
+// is started.
 func Reinstate(dir, id string) (ReinstateResponse, error) {
-	if _, err := os.Lstat(filepath.Join(dir, RevokedName)); errors.Is(err, os.ErrNotExist) {
-		return ReinstateResponse{}, nil
+	if !noRevocations(dir) {
+		return withBroker(dir, func(c Client) (ReinstateResponse, error) { return c.Reinstate(id) })
 	}
-	return withBroker(dir, func(c Client) (ReinstateResponse, error) { return c.Reinstate(id) })
+	return ReinstateResponse{}, nil
+}
+
+// noRevocations is whether dir has no broker running and no revocation file,
+// so there is no revocation to ask about.
+func noRevocations(dir string) bool {
+	if _, ok := livePID(dir); ok {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(dir, RevokedName))
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // Revocations lists the revoked sandboxes of the broker serving dir. It lists
-// none when dir has no revocation file; otherwise it starts a broker to read
-// them, as Revoke does, and stops it again when it is idle.
+// none when no broker runs and dir has no revocation file. A running broker
+// is asked, since it holds what it loaded at start whatever the file says
+// now. Otherwise it starts a broker to read the file, as Revoke does, and
+// stops it again when it is idle.
 func Revocations(dir string) ([]Revocation, error) {
-	if _, err := os.Lstat(filepath.Join(dir, RevokedName)); errors.Is(err, os.ErrNotExist) {
+	if noRevocations(dir) {
 		return nil, nil
 	}
 	return withBroker(dir, func(c Client) ([]Revocation, error) {

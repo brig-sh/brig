@@ -1150,3 +1150,35 @@ func TestGuestEnvFillsRouteHost(t *testing.T) {
 		t.Errorf("GH_HOST = %+v", v)
 	}
 }
+
+// A running broker holds the revocations it loaded, whatever revoked.json
+// says now, so Revocations and Reinstate ask the broker. A file removed by
+// hand must not make them report that nothing is revoked.
+func TestRevocationsAndReinstateAskARunningBroker(t *testing.T) {
+	setBroker(t)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopBroker(dir) })
+	if _, err := Register(dir, claudeSandbox(t, "brig-keep")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Revoke(dir, "brig-a", RevokeRequest{Reason: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, RevokedName)); err != nil {
+		t.Fatal(err)
+	}
+	list, err := Revocations(dir)
+	if err != nil || len(list) != 1 || list[0].ID != "brig-a" {
+		t.Fatalf("Revocations with the file removed = %+v, %v, want brig-a from the running broker", list, err)
+	}
+	got, err := Reinstate(dir, "brig-a")
+	if err != nil || !got.Reinstated {
+		t.Fatalf("Reinstate with the file removed = %+v, %v, want it reinstated", got, err)
+	}
+	if list, err := Revocations(dir); err != nil || len(list) != 0 {
+		t.Errorf("Revocations after the reinstatement = %+v, %v, want none", list, err)
+	}
+}

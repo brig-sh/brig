@@ -232,8 +232,12 @@ type RevokeResponse struct {
 	Removed bool `json:"removed"`
 	// Remaining is the number of sandboxes still registered.
 	Remaining int `json:"remaining"`
-	// Revocation is what the broker recorded. A sandbox revoked before
-	// keeps its first record.
+	// Already is whether the sandbox was revoked before. Revocation is then
+	// the first record, and the By and Reason of this request were not
+	// recorded.
+	Already bool `json:"already,omitempty"`
+	// Revocation is what the broker holds for the sandbox. A sandbox revoked
+	// before keeps its first record.
 	Revocation Revocation `json:"revocation"`
 }
 
