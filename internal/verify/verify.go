@@ -251,6 +251,14 @@ func (r Result) parts() (head, note string) {
 		}
 		return fmt.Sprintf("image %s: signature verified, booting %s", r.Image, booted), ""
 	case NotOurs:
+		if r.Policy.Replaced() {
+			// The prefix test is all that decided, and it ran against the
+			// registry the host set, which may not be brig-sh's. Name it, as
+			// Refusal does.
+			return fmt.Sprintf("image %s is not under %s, the registry this check "+
+					"trusts, so there is no signature to check it against", r.Image, r.Policy.Registry),
+				"boot it only if you trust where it came from"
+		}
 		return fmt.Sprintf("image %s is not published by brig-sh, so there is no "+
 				"signature of ours to check", r.Image),
 			"that is expected for your own image. Boot it only if you trust where it came from"
