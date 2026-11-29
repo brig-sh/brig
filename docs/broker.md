@@ -626,7 +626,8 @@ A revocation removes the sandbox as `brig stop` does, so its tokens are
 refused from the next request on, and records it in `revoked.json`. The
 broker flushes the file and its directory to disk before it answers, so a
 host crash after the answer does not lose the revocation. If it cannot
-write the file, it answers 500 and holds no revocation. From
+write the file, it answers 500: a new revocation is not held, and a sandbox
+that was already revoked stays revoked under its earlier record. From
 then on the broker refuses every registration of the sandbox with 403, so
 `brig run`, `brig sh` and an exec of it fail before the guest gets a token,
 with the broker's words, and exit `1`:
