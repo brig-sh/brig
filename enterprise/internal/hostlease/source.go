@@ -218,6 +218,9 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 		in.FetchErr = ErrRevoked
 	case tok.Token != "":
 		in.Fetched, in.FetchErr = FetchLease(ctx, r.Deps, rec, tok.Token)
+		if errors.Is(in.FetchErr, ErrRevoked) {
+			r.markRevoked(ctx, rec.Deployment, say)
+		}
 	case tok.Expired:
 		in.FetchErr = fmt.Errorf("%w (%w): the sign-in to %s has expired", ErrUnreachable, ErrSignInUnusable, d)
 	default:
@@ -249,6 +252,26 @@ func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec H
 		return HostRecord{}, false, nil
 	}
 	return rec, err == nil, err
+}
+
+// markRevoked keeps the revoked marker after the deployment answered
+// host_revoked to a lease request, so that brig host status and the next run
+// know the host is revoked without asking again. A failure is one line: this
+// run is refused either way.
+func (r *Runner) markRevoked(ctx context.Context, deployment string, say func(format string, a ...any)) {
+	ctx, cancel := context.WithTimeout(ctx, keychainWait)
+	defer cancel()
+	open := r.OpenStore
+	if open == nil {
+		open = OpenStoreContext
+	}
+	store, err := open(ctx)
+	if err == nil {
+		err = MarkRevoked(store, deployment, r.now())
+	}
+	if err != nil {
+		say("brig: could not keep the revoked marker for this host (%s)", nofireauth.CleanLine(err.Error()))
+	}
 }
 
 // keep saves a fresh lease and raises its floor. A failure is one line: the run
