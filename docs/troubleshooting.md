@@ -522,6 +522,19 @@ or set BRIG_IMAGE to a digest you have checked yourself
 **Cause:** The image is under the Brig registry, and its signature does not
 match the workflow that builds Brig images.
 
+If you set `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or
+`BRIG_VERIFY_ISSUER`, the check is yours, not Brig's. The first line then
+reads:
+
+```
+brig: image registry.example.com/team/app:1 matched the replaced trust policy,
+but its signature DID NOT VERIFY (BRIG_VERIFY_REGISTRY, BRIG_VERIFY_IDENTITY or
+BRIG_VERIFY_ISSUER is set, so this is not brig's own check): <detail>
+```
+
+The image does not claim to come from Brig. Its signature does not match the
+registry, identity and issuer that you set.
+
 **Fix:**
 
 1. Pull the image again with `BRIG_PULL=always brig run claude`. The usual

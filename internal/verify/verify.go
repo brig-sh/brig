@@ -222,6 +222,11 @@ func (r Result) Notice() *notice.Block {
 	return b
 }
 
+// replacedPolicyNote is the clause that tells a reader a result came from a
+// trust policy the host replaced, not from the one brig ships.
+const replacedPolicyNote = "BRIG_VERIFY_REGISTRY, BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER " +
+	"is set, so this is not brig's own check"
+
 // parts is what the user is told about the outcome: a heading that says what
 // the check found, and notes on what brig does about it.
 func (r Result) parts() (head, note string) {
@@ -242,8 +247,7 @@ func (r Result) parts() (head, note string) {
 		}
 		if r.Policy.Replaced() {
 			return fmt.Sprintf("image %s: matched the replaced trust policy, booting %s "+
-				"(BRIG_VERIFY_REGISTRY, BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER is set, "+
-				"so this is not brig's own check)", r.Image, booted), ""
+				"(%s)", r.Image, booted, replacedPolicyNote), ""
 		}
 		return fmt.Sprintf("image %s: signature verified, booting %s", r.Image, booted), ""
 	case NotOurs:
@@ -264,6 +268,14 @@ func (r Result) parts() (head, note string) {
 		return fmt.Sprintf("cannot reach the registry to verify image %s: %s", r.Image, r.Detail),
 			"the copy on disk could not be checked against what the registry serves"
 	case Mismatch:
+		if r.Ours && r.Policy.Replaced() {
+			// Ours means under the registry of the policy in force, which a host
+			// can have moved off brig-sh. Do not say brig-sh published it.
+			return fmt.Sprintf("image %s matched the replaced trust policy, but the copy "+
+					"in your local store is %s, NOT the %s that verified (%s)",
+					r.Image, r.Local, r.Digest, replacedPolicyNote),
+				"booting the verified digest"
+		}
 		if r.Ours {
 			return fmt.Sprintf("image %s claims to be published by brig-sh, but the copy "+
 					"in your local store is %s, NOT the %s that verified", r.Image, r.Local, r.Digest),
@@ -278,6 +290,11 @@ func (r Result) parts() (head, note string) {
 			// "did not verify" sends the reader after a bad image that is not there.
 			return fmt.Sprintf("cannot verify image %s: %s", r.Image, r.Detail),
 				"its signature was not checked"
+		}
+		if r.Policy.Replaced() {
+			return fmt.Sprintf("image %s matched the replaced trust policy, but its "+
+				"signature DID NOT VERIFY (%s): %s", r.Image, replacedPolicyNote,
+				r.Detail), ""
 		}
 		return fmt.Sprintf("image %s claims to be published by brig-sh, but its "+
 			"signature DID NOT VERIFY: %s", r.Image, r.Detail), ""

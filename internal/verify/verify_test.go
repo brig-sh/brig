@@ -627,3 +627,48 @@ func TestATimedOutSignatureCheckStaysFailed(t *testing.T) {
 		}
 	}
 }
+
+// The refusal for a signature that does not verify names the policy that
+// decided. Under a replaced policy the image never claimed to come from
+// brig-sh: it matched the registry the host set.
+func TestFailedAndMismatchNameTheReplacedPolicy(t *testing.T) {
+	const note = "BRIG_VERIFY_REGISTRY, BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER " +
+		"is set, so this is not brig's own check"
+	replaced := DefaultPolicy()
+	replaced.Registry = "registry.example.com/team/"
+	replaced.Identity = `^https://example\.com/signer$`
+	replaced.Issuer = "https://issuer.example.com"
+
+	cases := []struct {
+		name string
+		res  Result
+		want string
+	}{
+		{"failed, default policy",
+			Result{Policy: DefaultPolicy(), Outcome: Failed, Image: "img", Detail: "bad sig"},
+			"image img claims to be published by brig-sh, but its signature DID NOT VERIFY: bad sig"},
+		{"failed, replaced policy",
+			Result{Policy: replaced, Outcome: Failed, Image: "img", Detail: "bad sig"},
+			"image img matched the replaced trust policy, but its signature DID NOT VERIFY (" +
+				note + "): bad sig"},
+		{"mismatch, default policy",
+			Result{Policy: DefaultPolicy(), Outcome: Mismatch, Image: "img", Ours: true,
+				Local: "sha256:aaa", Digest: "sha256:bbb"},
+			"image img claims to be published by brig-sh, but the copy in your local store " +
+				"is sha256:aaa, NOT the sha256:bbb that verified. Booting the verified digest"},
+		{"mismatch, replaced policy",
+			Result{Policy: replaced, Outcome: Mismatch, Image: "img", Ours: true,
+				Local: "sha256:aaa", Digest: "sha256:bbb"},
+			"image img matched the replaced trust policy, but the copy in your local store " +
+				"is sha256:aaa, NOT the sha256:bbb that verified (" + note + "). Booting the verified digest"},
+	}
+	for _, c := range cases {
+		got := c.res.Message()
+		if got != c.want {
+			t.Errorf("%s:\n got  %q\n want %q", c.name, got, c.want)
+		}
+		if c.res.Policy.Replaced() && strings.Contains(got, "brig-sh") {
+			t.Errorf("%s: a replaced policy names brig-sh: %q", c.name, got)
+		}
+	}
+}
