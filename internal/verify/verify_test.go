@@ -652,6 +652,14 @@ func TestFailedAndMismatchNameTheReplacedPolicy(t *testing.T) {
 			"image img is under the registry of the replaced trust policy, but its signature " +
 				"DID NOT VERIFY (" +
 				note + "): bad sig"},
+		{"not ours, default policy",
+			Result{Policy: DefaultPolicy(), Outcome: NotOurs, Image: "img"},
+			"image img is not published by brig-sh, so there is no signature of ours to check. " +
+				"That is expected for your own image. Boot it only if you trust where it came from"},
+		{"not ours, replaced policy",
+			Result{Policy: replaced, Outcome: NotOurs, Image: "img"},
+			"image img is not under registry.example.com/team/, the registry this check trusts, " +
+				"so there is no signature to check it against. Boot it only if you trust where it came from"},
 		{"mismatch, default policy",
 			Result{Policy: DefaultPolicy(), Outcome: Mismatch, Image: "img", Ours: true,
 				Local: "sha256:aaa", Digest: "sha256:bbb"},
