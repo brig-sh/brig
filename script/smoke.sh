@@ -70,8 +70,13 @@ case "$verb" in
     # `version --json`. A hull new enough says what its gateway can do, and
     # brig then starts no probe. Off by default, so every other case drives
     # brig the way an older hull does: by the probes below.
+    # STUB_HULL_HOSTNAME is a hull whose run takes --hostname, and says so
+    # under capabilities.run; its gateway has no report, so brig still probes
+    # it the way it probes an older hull.
     if [ -n "${STUB_HULL_REPORT:-}" ]; then
-      printf '{"version": "v0.2.0", "capabilities": {"gateway": {"api": true, "egressDefault": true, "divert": true, "divertLinkLocal": true}}}\n'
+      printf '{"version": "v0.2.0", "capabilities": {"gateway": {"api": true, "egressDefault": true, "divert": true, "divertLinkLocal": true}, "run": {"hostname": true}}}\n'
+    elif [ -n "${STUB_HULL_HOSTNAME:-}" ]; then
+      printf '{"version": "v0.2.0", "capabilities": {"run": {"hostname": true}}}\n'
     else
       printf '{"version": "v0.1.0"}\n'
     fi
@@ -1669,13 +1674,27 @@ esac
 grep -Eq '^argv: run ' "$STUB_LOG" \
   && bad "a refused run booted: $(cat "$STUB_LOG")" || ok "the refused run boots nothing"
 
+echo "== host name =="
+# The stub hull reports no run.hostname unless STUB_HULL_HOSTNAME is set, as an
+# older hull does, and such a hull refuses --hostname as an unknown flag.
+: > "$STUB_LOG"
+"$WORK/brig" run claude@no-report -d < /dev/null > /dev/null 2>&1
+grep -q '^argv: run .*--name brig-claude-code-no-report' "$STUB_LOG" \
+  || bad "the run against a hull with no run.hostname report did not reach the stub"
+grep '^argv: run ' "$STUB_LOG" | grep -q -- '--hostname' \
+  && bad "a hull with no run.hostname report was handed --hostname" \
+  || ok "a hull with no run.hostname report is not handed --hostname"
+"$WORK/brig" rm claude@no-report < /dev/null > /dev/null 2>&1
+
 echo "== named session =="
 : > "$STUB_LOG"
-"$WORK/brig" run claude@my-big-refactor -p hi > /dev/null 2>&1
+STUB_HULL_HOSTNAME=1 "$WORK/brig" run claude@my-big-refactor -p hi > /dev/null 2>&1
 grep -q -- "--shared-dir $WS-my-big-refactor:$GUEST_HOME" "$STUB_LOG" \
   && ok "a named session gets its own workspace" || bad "named session gets its own workspace"
 grep -q -- '--name brig-claude-code-my-big-refactor' "$STUB_LOG" \
   && ok "a named session gets its own sandbox" || bad "named session gets its own sandbox"
+grep -Eq -- '--hostname claude-code-my-big-refactor-[0-9a-f]{8}( |$)' "$STUB_LOG" \
+  && ok "a named session gets its own host name" || bad "named session gets its own host name"
 grep -q -- "-- claude --name my-big-refactor -p hi" "$STUB_LOG" \
   && ok "the label reaches the agent" || bad "the label reaches the agent"
 

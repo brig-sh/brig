@@ -449,7 +449,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// before the boot cannot disagree about any of them.
 	check := c.backendSpec(hypervisor)
 	spec := runtime.RunSpec{
-		Name: check.Name,
+		Name:     check.Name,
+		Hostname: guestHostname(check.Name, ws.dir),
 		// The tag stays as the image; the resolved digest rides alongside it and
 		// the runtime boots Image@Digest when it can pin one. Empty Digest boots
 		// the tag, which is the hull path and any run that resolved no digest.

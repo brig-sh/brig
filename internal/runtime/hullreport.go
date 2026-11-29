@@ -17,10 +17,24 @@ type gatewayReport struct {
 	DivertLinkLocal bool `json:"divertLinkLocal"`
 }
 
-// gatewayReports holds what each hull binary answered: a *gatewayReport, or
-// nil for a hull that answered and has no report. An answer brig could not
-// read is not kept, so the next question asks again.
-var gatewayReports sync.Map
+// runReport is what a hull says its run takes, as `hull version --json`
+// prints it under capabilities.run. A key this hull does not print reads as
+// false.
+type runReport struct {
+	Hostname bool `json:"hostname"`
+}
+
+// hullReport is capabilities as a hull printed it. A section is nil when the
+// hull printed none, which is every hull older than that section.
+type hullReport struct {
+	Gateway *gatewayReport `json:"gateway"`
+	Run     *runReport     `json:"run"`
+}
+
+// hullReports holds what each hull binary answered: a *hullReport, empty for
+// a hull that answered with no capabilities. An answer brig could not read is
+// not kept, so the next question asks again.
+var hullReports sync.Map
 
 // gatewayReportOf returns the report of the hull at bin, and false when that
 // hull has none.
@@ -50,9 +64,35 @@ func gatewayReportOf(bin string) (*gatewayReport, bool) {
 // gatewayReportWithin is gatewayReportOf with the wait the caller can
 // afford. An answer that did not come in time is no report, and is not kept.
 func gatewayReportWithin(bin string, wait time.Duration) (*gatewayReport, bool) {
-	if v, ok := gatewayReports.Load(bin); ok {
-		r, _ := v.(*gatewayReport)
-		return r, r != nil
+	r, ok := hullReportWithin(bin, wait)
+	if !ok || r.Gateway == nil {
+		return nil, false
+	}
+	return r.Gateway, true
+}
+
+// runReportTimeout bounds the wait for the run report. Every run on hull asks
+// it, most of them asking no gateway question, so it is the short wait of a
+// version question and not a probe's. An answer that is late is not kept: the
+// run boots without a host name and the next run asks again.
+var runReportTimeout = versionTimeout
+
+// runReportOf returns what the hull at bin says its run takes, and false when
+// that hull has no such report. Every hull older than capabilities.run has
+// none, and a caller passes it none of the flags the report would name.
+func runReportOf(bin string) (*runReport, bool) {
+	r, ok := hullReportWithin(bin, runReportTimeout)
+	if !ok || r.Run == nil {
+		return nil, false
+	}
+	return r.Run, true
+}
+
+// hullReportWithin asks the hull at bin for its capabilities once, and keeps
+// the answer. False is a hull brig could not read an answer from in time.
+func hullReportWithin(bin string, wait time.Duration) (*hullReport, bool) {
+	if v, ok := hullReports.Load(bin); ok {
+		return v.(*hullReport), true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
@@ -69,22 +109,20 @@ func gatewayReportWithin(bin string, wait time.Duration) (*gatewayReport, bool) 
 		return nil, false
 	}
 	var doc struct {
-		Version      string `json:"version"`
-		Capabilities *struct {
-			Gateway *gatewayReport `json:"gateway"`
-		} `json:"capabilities"`
+		Version      string      `json:"version"`
+		Capabilities *hullReport `json:"capabilities"`
 	}
 	// version is in every document hull has printed, so output without it
 	// is not hull's answer, and is not kept as one.
 	if err := json.Unmarshal(out, &doc); err != nil || doc.Version == "" {
 		return nil, false
 	}
-	var r *gatewayReport
-	if doc.Capabilities != nil {
-		r = doc.Capabilities.Gateway
+	r := doc.Capabilities
+	if r == nil {
+		r = &hullReport{}
 	}
-	gatewayReports.Store(bin, r)
-	return r, r != nil
+	hullReports.Store(bin, r)
+	return r, true
 }
 
 // How brig learns what a runtime's gateway can do, as GatewayAnswers

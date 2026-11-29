@@ -616,6 +616,9 @@ func (n *nerdctl) runArgs(spec RunSpec) (args, env []string, err error) {
 		"--memory", strconv.Itoa(spec.Mem) + "m",
 		"--cpus", strconv.Itoa(spec.CPUs),
 	}
+	if spec.Hostname != "" {
+		args = append(args, "--hostname", spec.Hostname)
+	}
 	switch spec.Pull {
 	case "always", "never", "missing":
 		args = append(args, "--pull", spec.Pull)
