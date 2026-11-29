@@ -331,12 +331,12 @@ func enrolledHost(t *testing.T) (sent string, issued int, err error) {
 }
 
 func TestLoginEnrollsUnderBrigHostName(t *testing.T) {
-	t.Setenv(hostlease.EnvHostName, "Demo-Box_7.example")
+	t.Setenv(hostlease.EnvHostName, "Lab-Box_7.example")
 	sent, _, err := enrolledHost(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sent != "demo-box_7.example" {
+	if sent != "lab-box_7.example" {
 		t.Errorf("enrolled as %q, want the lowercased BRIG_HOST_NAME", sent)
 	}
 }
