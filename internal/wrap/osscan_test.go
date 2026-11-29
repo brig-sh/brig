@@ -498,6 +498,8 @@ var osPathAllowlist = []osPathAllow{
 	{"index.go", "dropLegacyWorkspaceIndex", "os.Remove", "path", "an index file in brig's state directory"},
 	{"slugclaim.go", "migrateSlugClaims", "os.Stat", "path", "an index file in brig's state directory"},
 	{"slugclaim.go", "migrateSlugClaims", "os.Remove", "old", "an index file in brig's state directory"},
+	{"slugclaim_lock_unix.go", "lockIndex", "os.MkdirAll", "filepath.Dir(path)", "brig's state directory"},
+	{"slugclaim_lock_unix.go", "lockIndex", "os.OpenFile", "path + \".lock\"", "the lock file beside an index in brig's state directory"},
 	{"projects.go", "resolvedPath", "filepath.EvalSymlinks", "dir",
 		"a project root or brig's state directory, compared and never opened"},
 	{"home.go", "removeHome", "os.OpenRoot", "dir",
