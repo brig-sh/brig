@@ -713,3 +713,23 @@ func SessionRefs() []string {
 	sort.Strings(refs)
 	return refs
 }
+
+// SessionSandboxes returns the sandbox name of every session the index holds,
+// sorted and without repeats. It is the SANDBOX column of `brig ls` for the
+// sandboxes Brig has a record of, and the name the broker files a sandbox
+// under. Unlike SessionRefs it keeps the sessions of a Brigfile target, since
+// the broker serves those too.
+func SessionSandboxes() []string {
+	index := readSessionIndex()
+	seen := make(map[string]bool, len(index))
+	names := make([]string, 0, len(index))
+	for _, e := range index {
+		if e.Sandbox == "" || seen[e.Sandbox] {
+			continue
+		}
+		seen[e.Sandbox] = true
+		names = append(names, e.Sandbox)
+	}
+	sort.Strings(names)
+	return names
+}

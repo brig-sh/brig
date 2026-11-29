@@ -1273,6 +1273,15 @@ elif grep -q '^env-token:[^<]' "$STUB_LOG"; then
 else
   ok "an exec of a revoked sandbox is refused before the guest gets a token, naming how to reinstate it"
 fi
+# A name that matches no sandbox is refused, and nothing is recorded for it.
+env "${ep_env[@]}" "$WORK/brig" broker revoke claude-code > "$WORK/ep-typo.out" 2>&1
+if [ $? = 0 ] || ! grep -q 'no sandbox named claude-code: nothing was revoked' "$WORK/ep-typo.out"; then
+  bad "brig broker revoke of a name that matches no sandbox was not refused: $(cat "$WORK/ep-typo.out")"
+elif env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1 | grep -q '^claude-code  '; then
+  bad "a refused revoke was recorded anyway"
+else
+  ok "brig broker revoke refuses a name that matches no sandbox, and records nothing"
+fi
 env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1 | grep -q '^brig-claude-code  .*smoke revoke$' \
   && ok "brig broker revoked lists the revocation" \
   || bad "brig broker revoked lists the revocation -- got: $(env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1)"

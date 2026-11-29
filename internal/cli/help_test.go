@@ -41,7 +41,7 @@ func TestEveryTopLevelVerbAnswersHelp(t *testing.T) {
 // usage, the text `brig agent --help` prints, which is unchanged.
 func TestHelpVerbPrintsTheTextTheFlagDoes(t *testing.T) {
 	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
-	verbs := append([]string{"agent", "secret", "policy", "network", "telemetry", "completion", "target"}, topLevelVerbs...)
+	verbs := append([]string{"agent", "secret", "policy", "network", "telemetry", "completion", "target", "broker"}, topLevelVerbs...)
 	for _, verb := range verbs {
 		byFlag, err := captureStdout(t, func() error { return run([]string{verb, "--help"}) })
 		if err != nil {
