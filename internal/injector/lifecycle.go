@@ -471,8 +471,9 @@ func Reinstate(dir, id string) (ReinstateResponse, error) {
 	return withBroker(dir, func(c Client) (ReinstateResponse, error) { return c.Reinstate(id) })
 }
 
-// Revocations lists the revoked sandboxes of the broker serving dir, or none
-// when no broker is running.
+// Revocations lists the revoked sandboxes of the broker serving dir. It lists
+// none when dir has no revocation file; otherwise it starts a broker to read
+// them, as Revoke does, and stops it again when it is idle.
 func Revocations(dir string) ([]Revocation, error) {
 	if _, err := os.Lstat(filepath.Join(dir, RevokedName)); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
