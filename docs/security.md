@@ -1566,7 +1566,7 @@ timeout the run goes on unrecorded, with one line on stderr that says so.
 
 **The host lease.** On a host enrolled by `brig login`, the same package also
 hands the token to the lease request at the start of `brig run`, `brig sh` and
-`brig exec`, as a value, with the same rules: no token for a trust store that was not
+`brig exec`, as a value, with the same rules: no token for a trust store that was not <!-- retired-ok -->
 accepted, a bounded wait for the keychain, and no redirect followed. The token
 goes only to the deployment it was stored for, and no line Brig prints holds it
 or the host key. A lease is trusted only when its signature verifies, over the
