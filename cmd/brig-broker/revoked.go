@@ -108,9 +108,9 @@ func cleanText(s string) (string, error) {
 
 // revokeSandbox removes a sandbox as removeSandbox does, and records that
 // its broker access is revoked, so every registration of it is refused until
-// it is reinstated. The record is written before the answer: a revocation
-// the broker could not keep is answered 500, with the sandbox removed all
-// the same.
+// it is reinstated. The record is written to disk before the answer. A
+// revocation the broker could not record is answered 500 and is not held, with
+// the sandbox removed all the same.
 func (s *server) revokeSandbox(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := broker.ValidID(id); err != nil {
@@ -137,11 +137,17 @@ func (s *server) revokeSandbox(w http.ResponseWriter, r *http.Request) {
 		s.revoked[id] = rev
 	}
 	err = s.saveRevoked()
+	if err != nil && !already {
+		// The file does not name it, so the next broker would not refuse it:
+		// keep this one in step with the file, as a failed reinstatement
+		// does, so the 500 below is true of what this broker enforces.
+		delete(s.revoked, id)
+	}
 	s.mu.Unlock()
 	if err != nil {
 		s.logger.Printf("could not record the revocation of %s: %v", id, err)
-		http.Error(w, fmt.Sprintf("sandbox %s was removed, and its revocation could not be recorded: %v", id, err),
-			http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf("sandbox %s was removed, and its revocation could not be recorded, "+
+			"so it is not revoked: %v", id, err), http.StatusInternalServerError)
 		return
 	}
 	s.auditLog.Info("revoke", "sandbox", id, "by", rev.By, "reason", rev.Reason, "removed", removed,
