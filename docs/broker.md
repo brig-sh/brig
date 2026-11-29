@@ -615,11 +615,21 @@ brig broker revoked
 brig broker reinstate brig-claude-code
 ```
 
+`brig broker revoke` takes the name from the SANDBOX column of `brig ls`.
+It refuses a name that is not a sandbox Brig has a record of, with exit `1`,
+and records nothing, so a mistyped name does not read as a done revocation.
+`--force` records a name anyway, for a sandbox that is already removed. The
+command says whether the sandbox had a route registered, and that the
+sandbox keeps running until you stop it.
+
 A revocation removes the sandbox as `brig stop` does, so its tokens are
-refused from the next request on, and records it in `revoked.json`. From
+refused from the next request on, and records it in `revoked.json`. The
+broker flushes the file and its directory to disk before it answers, so a
+host crash after the answer does not lose the revocation. If it cannot
+write the file, it answers 500 and holds no revocation. From
 then on the broker refuses every registration of the sandbox with 403, so
 `brig run`, `brig sh` and an exec of it fail before the guest gets a token,
-with the broker's words:
+with the broker's words, and exit `1`:
 
 ```
 brig: the credential broker refuses the routes of brig-claude-code: sandbox brig-claude-code: its broker access was revoked at 2026-01-02T03:04:05Z (unexpected egress), and stays revoked until `brig broker reinstate brig-claude-code`

@@ -507,6 +507,9 @@ const (
 	opFileAgent
 	opPolicy
 	opRef
+	// opSandbox is the name of a sandbox Brig has a session for, the SANDBOX
+	// column of `brig ls`, which is what the broker commands take.
+	opSandbox
 	opDir
 	opFile
 	// opNetwork is the posture set --network takes.
@@ -529,6 +532,8 @@ func operandCandidates(kind operand, cur string) (string, []string) {
 		return names(cur, policyNames())
 	case opRef:
 		return names(cur, refCandidates())
+	case opSandbox:
+		return names(cur, wrap.SessionSandboxes())
 	case opDir:
 		return dirDirs, nil
 	case opFile:
@@ -644,8 +649,13 @@ var groups = map[string][]sub{
 		},
 	},
 	"broker": {
-		{name: "revoke", flags: []string{"--reason"}, values: map[string]operand{"--reason": opNothing}},
-		{name: "reinstate"},
+		{
+			name:     "revoke",
+			flags:    []string{"--force"},
+			values:   map[string]operand{"--reason": opNothing},
+			operands: []operand{opSandbox},
+		},
+		{name: "reinstate", operands: []operand{opSandbox}},
 		{name: "revoked"},
 	},
 	"telemetry": {

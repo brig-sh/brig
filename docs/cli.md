@@ -1095,7 +1095,11 @@ brig broker revoke brig-claude-code --reason "unexpected egress"
 registration of it, so `brig run` and `brig sh` of it fail until
 `brig broker reinstate brig-claude-code`. `brig broker revoked` lists the
 revoked sandboxes. Each takes the sandbox as the SANDBOX column of `brig ls`
-names it. See [Revocation](broker.md#revocation).
+names it. `brig broker revoke` refuses a name that is not a sandbox Brig has a
+record of, with exit `1`, and records nothing. `--force` records the
+revocation of such a name anyway, such as a sandbox you already removed. The
+command says whether the sandbox had a route registered, and that the sandbox
+keeps running until you stop it. See [Revocation](broker.md#revocation).
 
 ### `brig telemetry`
 

@@ -123,6 +123,25 @@ func TestCompletePositions(t *testing.T) {
 		directive: dirNames,
 		exactly:   []string{"mine"},
 	}, {
+		name:      "broker revoke offers the sandbox names, not the refs",
+		words:     []string{"broker", "revoke", "brig-"},
+		directive: dirNames,
+		exactly:   []string{"brig-claude-code", "brig-claude-code-refactor"},
+	}, {
+		name:      "broker reinstate offers the sandbox names",
+		words:     []string{"broker", "reinstate", ""},
+		directive: dirNames,
+		exactly:   []string{"brig-claude-code", "brig-claude-code-refactor"},
+	}, {
+		name:      "broker revoke takes one sandbox",
+		words:     []string{"broker", "revoke", "brig-claude-code", ""},
+		directive: dirNone,
+	}, {
+		name:      "broker revoke offers its flags",
+		words:     []string{"broker", "revoke", "--"},
+		directive: dirNames,
+		exactly:   []string{"--force", "--reason"},
+	}, {
 		name:      "the ref position offers agents and the sessions under them",
 		words:     []string{"run", "claude-code"},
 		directive: dirNames,
