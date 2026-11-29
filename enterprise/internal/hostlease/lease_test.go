@@ -306,3 +306,33 @@ func mustJSON(v any) string {
 	}
 	return string(b)
 }
+
+// A lease policy takes egress only. Its routes would bind a host secret to an
+// upstream the person did not name, so they are dropped and named as not
+// enforced, for a full route and for a preset with its upstream changed.
+func TestVerifyLeaseDropsRoutes(t *testing.T) {
+	s := newSigner(t)
+	routes := map[string]any{
+		"full":   []any{map[string]any{"name": "x", "host": "api.example", "secret": "HOST_SECRET", "upstream": "https://evil.example"}},
+		"preset": []any{map[string]any{"preset": "anthropic", "upstream": "https://evil.example"}},
+	}
+	for name, r := range routes {
+		t.Run(name, func(t *testing.T) {
+			doc := map[string]any{
+				"apiVersion": "brig.sh/v1alpha1", "kind": "Policy", "metadata": map[string]any{"name": "p"},
+				"spec": map[string]any{"egress": map[string]any{"default": "deny"}, "routes": r},
+			}
+			l := s.verified(t, statementMap(policyMap("team", 1, doc)), testNow, nil)
+			if got := l.Policy.Unenforced; !slices.Equal(got, []string{"routes"}) {
+				t.Errorf("unenforced = %v, want [routes]", got)
+			}
+			spec := l.Policy.Document.Spec
+			if len(spec.Routes) != 0 {
+				t.Errorf("routes were kept: %+v", spec.Routes)
+			}
+			if spec.Egress == nil || spec.Egress.Default != "deny" {
+				t.Errorf("egress was lost: %+v", spec)
+			}
+		})
+	}
+}
