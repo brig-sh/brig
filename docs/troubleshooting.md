@@ -533,8 +533,7 @@ BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER is set, so this is not brig's own
 check): <detail>
 ```
 
-The image does not claim to come from Brig. Its signature does not match the
-registry, identity and issuer that you set.
+The signature does not match the registry, identity and issuer that you set.
 
 **Fix:**
 
