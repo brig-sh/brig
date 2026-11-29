@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -24,7 +25,26 @@ var (
 		return injector.Revoke(dir, id, r)
 	}
 	knownSandboxes = wrap.SessionSandboxes
+	refOfSandbox   = wrap.RefOfSandbox
+	lookupProject  = wrap.LookupProject
 )
+
+// stopAdvice is the command that stops a revoked sandbox, as a phrase to
+// follow "until you". A sandbox of a profile run has a ref. A sandbox of a
+// Brigfile target has none, and `brig ls` leaves it out of the REF table, so
+// it is stopped by its target and session. The project index gives both, and
+// the project root for -f so the command works from any directory.
+func stopAdvice(sandbox string) string {
+	if ref := refOfSandbox(sandbox); ref != "" {
+		return "run `brig stop " + ref + "`"
+	}
+	if ps, ok := lookupProject(sandbox); ok {
+		return "run `" + projectRef{target: ps.Target, session: ps.Session,
+			file: filepath.Join(ps.Root, "Brigfile")}.command("stop") + "`"
+	}
+	return "stop it with `brig stop --target <target> [--session <session>]`, " +
+		"naming the TARGET and SESSION that brig ls shows for it in its second table"
+}
 
 // brokerUsage is what `brig broker --help` prints.
 const brokerUsage = `brig broker -- revoke a sandbox's broker access, or reinstate it
@@ -81,13 +101,7 @@ func brokerCmd(out io.Writer, args []string) error {
 			return err
 		}
 		at := got.Revocation.At.Format(time.RFC3339)
-		// A sandbox of a Brigfile target has no ref to name, so the hint
-		// points at brig ls rather than printing a stop command that names
-		// no sandbox.
-		stop := "run `brig stop <ref>` with its ref from brig ls"
-		if ref := wrap.RefOfSandbox(a.id); ref != "" {
-			stop = "run `brig stop " + ref + "`"
-		}
+		stop := stopAdvice(a.id)
 		if got.Removed {
 			_, err = fmt.Fprintf(out, "%s: broker access revoked at %s; its route tokens are refused now. "+
 				"The sandbox keeps running until you %s\n", a.id, at, stop)
