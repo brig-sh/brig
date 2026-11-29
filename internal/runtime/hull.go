@@ -52,6 +52,14 @@ type hull struct {
 	versionErr  error
 }
 
+// takesHostname reports whether this hull's run takes --hostname, as its
+// `version --json` says under capabilities.run. An older hull refuses the
+// flag as unknown, and has no such report.
+func (h *hull) takesHostname() bool {
+	r, ok := runReportOf(h.bin)
+	return ok && r.Hostname
+}
+
 // version returns what `hull --version` printed, asked once per process.
 func (h *hull) version() string {
 	h.versionOnce.Do(func() {
@@ -631,6 +639,9 @@ func (h *hull) List() ([]Instance, error) {
 }
 
 func (h *hull) Run(spec RunSpec) error {
+	if spec.Hostname != "" && !h.takesHostname() {
+		spec.Hostname = ""
+	}
 	if h.linux {
 		return h.runLinux(spec)
 	}
@@ -1167,6 +1178,9 @@ func runArgsFor(rootfsMode func(RunSpec, string) (string, error), spec RunSpec, 
 		"--mem", strconv.Itoa(spec.Mem),
 		"--cpus", strconv.Itoa(spec.CPUs),
 	}
+	if spec.Hostname != "" {
+		args = append(args, "--hostname", spec.Hostname)
+	}
 	if spec.RootfsType != "" {
 		args = append(args, "--rootfs-type", spec.RootfsType)
 	}
@@ -1255,6 +1269,9 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 		"--pull", orDefault(spec.Pull, "missing"),
 		"--mem", strconv.Itoa(spec.Mem),
 		"--cpus", strconv.Itoa(spec.CPUs),
+	}
+	if spec.Hostname != "" {
+		args = append(args, "--hostname", spec.Hostname)
 	}
 	if spec.GenericBoot {
 		// The monitor is named, as on nerdctl, because the bundle ships the

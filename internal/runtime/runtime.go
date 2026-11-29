@@ -79,8 +79,10 @@ type Var struct {
 
 // RunSpec is a request to boot a sandbox.
 type RunSpec struct {
-	Name  string
-	Image string
+	Name string
+	// Hostname is the guest's host name. Empty leaves the runtime's default.
+	Hostname string
+	Image    string
 	// Digest is the registry digest verify resolved and checked for Image, or
 	// "" when none was resolved. A runtime whose store is addressable by digest
 	// boots Image@Digest instead of the tag, so the bytes that boot are the ones

@@ -105,6 +105,20 @@ hull whose `version --json` fails, prints something else, or has no
 doctor` ends its `runtime` row with `gateway asked by report` or `gateway
 asked by probe`, for a hull on macOS.
 
+The same report says whether `hull run` takes `--hostname`, the guest's host
+name. Brig passes it only when the report holds `capabilities.run.hostname`.
+An older hull refuses the flag as unknown, so it boots with its own default
+name. This question waits a few seconds at most, since a run that asks no
+gateway question should not wait on a probe's timeout.
+
+The name is the sandbox name without `brig-`, then 8 hex digits of an HMAC of
+the sandbox name and the guest home. A sandbox name with nothing left once
+`brig-` and the characters a host name cannot carry are gone gives
+`brig-<hash>`, so a host name never starts with a digit. The key is `hostname.key` in the state
+directory (`~/.brig`, or `BRIG_STATE_DIR`), 32 random bytes in a 0600 file
+that Brig creates on first use. Without the key, a guest could test guesses
+of the host's user name against the hash.
+
 ### Route mode answers
 
 A run bound to a policy with [routes](policies.md#routes) also asks whether
@@ -182,6 +196,7 @@ hull inspect <name>                     # does this sandbox exist, stopped or ru
 hull run --detach --name <name>
      --hypervisor <vz|hvi|qemu> --net <shared|none>   # none is --network offline
      --pull <missing|always|never> --mem <MB> --cpus <n>
+     [--hostname <name>-<hash>]         # when version --json says capabilities.run.hostname
      [--rootfs-type <block|virtiofs|9pfs>]
      [--annotation com.urunc.unikernel.bootKernel=<path>]
      [--annotation com.urunc.unikernel.bootInitrd=<path>]
@@ -195,9 +210,10 @@ hull exec [-t] [--cwd <dir>] [-u <user>] [--env <NAME>|<NAME>=<value>]... <name>
 hull logs [--follow] [--tail <n>] <name>
 hull stop <name>
 hull rm <name>
-hull version --json                     # what can this hull's gateway do? Asked first.
+hull version --json                     # what can this hull do? Asked first.
                                         # A hull whose answer holds capabilities.gateway
-                                        # gets none of the next three.
+                                        # gets none of the next three. One whose answer
+                                        # holds capabilities.run.hostname gets --hostname.
 hull network-gateway --help             # does this hull enforce a policy? (--egress-default)
                                         # does it route brig.internal? (--divert)
 hull network-gateway --socket <tmp>/p.sock      # does it divert 169.254.170.2? Asked
@@ -242,6 +258,7 @@ nerdctl network rm <name>                # with the sandbox, and by rm --all
 nerdctl run --detach --name <name>
      --runtime io.containerd.urunc.v2         # BRIG_CONTAINERD_RUNTIME overrides
      --memory <MB>m --cpus <n>
+     --hostname <name>-<hash>                 # the guest's host name
      [--pull <missing|always|never>]
      [--network none | --network <name>]      # offline, or isolated
      [--publish <addr>:<host port>:<guest port>/<proto>]...

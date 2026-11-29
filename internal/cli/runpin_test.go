@@ -45,6 +45,11 @@ func specText(t *testing.T, rt *recordingRuntime, dirs map[string]string) string
 	runs := make([]runtime.RunSpec, len(rt.runs))
 	for i, s := range rt.runs {
 		s.Progress, s.Notice = nil, nil
+		// The host name ends in a hash of the home, which is a temporary
+		// directory, so only its shape is pinned.
+		if n := len(s.Hostname); n > 9 && s.Hostname[n-9] == '-' {
+			s.Hostname = s.Hostname[:n-8] + "HASH"
+		}
 		runs[i] = s
 	}
 	execs := make([]runtime.ExecSpec, len(rt.execs))
@@ -95,6 +100,7 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
  "Run": [
   {
    "Name": "brig-faker",
+   "Hostname": "faker-HASH",
    "Image": "img",
    "Digest": "",
    "Pull": "missing",
