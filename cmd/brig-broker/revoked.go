@@ -146,8 +146,12 @@ func (s *server) revokeSandbox(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if err != nil {
 		s.logger.Printf("could not record the revocation of %s: %v", id, err)
-		http.Error(w, fmt.Sprintf("sandbox %s was removed, and its revocation could not be recorded, "+
-			"so it is not revoked: %v", id, err), http.StatusInternalServerError)
+		msg := "its revocation could not be recorded, so nothing was revoked"
+		if already {
+			msg = "it was already revoked, that revocation still stands, and this one was not saved"
+		}
+		http.Error(w, fmt.Sprintf("sandbox %s was removed, and %s: %v", id, msg, err),
+			http.StatusInternalServerError)
 		return
 	}
 	s.auditLog.Info("revoke", "sandbox", id, "by", rev.By, "reason", rev.Reason, "removed", removed,

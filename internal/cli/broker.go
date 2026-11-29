@@ -42,6 +42,10 @@ func stopAdvice(sandbox string) string {
 		return "run `" + projectRef{target: ps.Target, session: ps.Session,
 			file: filepath.Join(ps.Root, "Brigfile")}.command("stop") + "`"
 	}
+	if !wrap.IsProjectSandbox(sandbox) {
+		return "stop it with `brig stop <ref>`, the REF that brig ls shows for it in its first " +
+			"table. A sandbox that is already removed has nothing to stop"
+	}
 	return "stop it with `brig stop --target <target> [--session <session>]`, " +
 		"naming the TARGET and SESSION that brig ls shows for it in its second table"
 }

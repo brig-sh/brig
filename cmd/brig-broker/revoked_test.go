@@ -197,8 +197,12 @@ func TestARevokeThatCannotBeRecordedIsNotHeld(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(r.dir, injector.RevokedName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.client.Revoke("brig-a", injector.RevokeRequest{}); err == nil {
+	_, err := r.client.Revoke("brig-a", injector.RevokeRequest{})
+	if err == nil {
 		t.Fatal("a revoke that could not be recorded was answered as done")
+	}
+	if !strings.Contains(err.Error(), "nothing was revoked") {
+		t.Errorf("error %q does not say nothing was revoked", err)
 	}
 	st, err := r.client.Status()
 	if err != nil {
@@ -209,6 +213,37 @@ func TestARevokeThatCannotBeRecordedIsNotHeld(t *testing.T) {
 	}
 	if err := r.client.AddSandbox(sb); err != nil {
 		t.Errorf("registering after an unrecorded revoke: %v", err)
+	}
+}
+
+// A second revoke that cannot be recorded leaves the first in place, and the
+// answer says so rather than claiming the sandbox is not revoked.
+func TestAFailedSecondRevokeSaysTheFirstStands(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	if _, err := r.client.Revoke("brig-a", injector.RevokeRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(r.dir, injector.RevokedName)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.client.Revoke("brig-a", injector.RevokeRequest{})
+	if err == nil {
+		t.Fatal("a revoke that could not be recorded was answered as done")
+	}
+	if !strings.Contains(err.Error(), "that revocation still stands") || strings.Contains(err.Error(), "nothing was revoked") {
+		t.Errorf("error %q does not say the earlier revocation stands", err)
+	}
+	st, err := r.client.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Revoked) != 1 {
+		t.Errorf("the broker holds %+v, want the first revocation", st.Revoked)
 	}
 }
 
