@@ -20,7 +20,7 @@ const (
 	// LeasePath is the route that issues a lease, relative to the deployment,
 	// with the connector id in place of %s. It is the one place that names the
 	// route.
-	LeasePath = "/api/control-room/hosts/%s/lease"
+	LeasePath = "/api/v2/control-room/hosts/%s/lease"
 
 	// DefaultLeaseTimeout is how long one lease request may take, whole.
 	DefaultLeaseTimeout = 3 * time.Second

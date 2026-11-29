@@ -23,7 +23,7 @@ import (
 const (
 	// EnrollPath is the route that enrolls a host, relative to the deployment.
 	// It is the one place that names the route.
-	EnrollPath = "/api/control-room/hosts/enroll"
+	EnrollPath = "/api/v2/control-room/hosts/enroll"
 
 	// DefaultTimeout is how long one enrollment request may take.
 	DefaultTimeout = 10 * time.Second

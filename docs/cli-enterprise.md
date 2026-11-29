@@ -115,7 +115,7 @@ then the connector, the machine id and the times. A policy in the lease
 replaces the policies of the profile, the attachments and the Brigfile for that
 run. A lease with no policy leaves your local policies alone.
 
-The request is `POST <deployment>/api/control-room/hosts/<connector id>/lease`
+The request is `POST <deployment>/api/v2/control-room/hosts/<connector id>/lease`
 with the sign-in's access token, and it has 3 seconds. What happens next
 depends on the answer:
 

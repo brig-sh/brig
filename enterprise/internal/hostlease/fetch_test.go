@@ -46,7 +46,7 @@ func TestFetchLeaseRequest(t *testing.T) {
 	if got.Method != http.MethodPost {
 		t.Errorf("method = %s", got.Method)
 	}
-	if got.URL.EscapedPath() != "/api/control-room/hosts/conn%2Fwith%20space/lease" {
+	if got.URL.EscapedPath() != "/api/v2/control-room/hosts/conn%2Fwith%20space/lease" {
 		t.Errorf("path = %s", got.URL.EscapedPath())
 	}
 	if got.Header.Get("Authorization") != "Bearer "+testToken {
@@ -69,7 +69,7 @@ func TestFetchLeaseUsesTheLeasePath(t *testing.T) {
 	defer srv.Close()
 	rec := fetchRecord(srv.URL + "/base/")
 	_, _ = FetchLease(context.Background(), Deps{}, rec, testToken)
-	if path != "/base/api/control-room/hosts/conn-1/lease" {
+	if path != "/base/api/v2/control-room/hosts/conn-1/lease" {
 		t.Errorf("path = %q: a deployment under a path is called under that path", path)
 	}
 }
