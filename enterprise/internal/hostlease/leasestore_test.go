@@ -310,3 +310,32 @@ func TestStoreTightensAnExistingHostDirectory(t *testing.T) {
 		t.Errorf("after AppendJournal the directory mode = %v", fi.Mode().Perm())
 	}
 }
+
+// Two runs that accept different revisions together leave the higher lease
+// and the higher floor on disk, whichever finishes last.
+func TestLeaseStoreConcurrentAcceptKeepsHigherRevision(t *testing.T) {
+	s := newSigner(t)
+	for i := 0; i < 20; i++ {
+		st := NewLeaseStore(t.TempDir())
+		low := s.verified(t, statementMap(policyMap("team", 3, docYAML)), testNow, nil)
+		high := s.verified(t, statementMap(policyMap("team", 9, docYAML)), testNow, nil)
+		var wg sync.WaitGroup
+		for _, l := range []Lease{low, high} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := st.Accept(testDeployment, l); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		if f := st.Floors(testDeployment); f["team"] != 9 {
+			t.Fatalf("floors = %v, want team 9", f)
+		}
+		got, ok := st.Load(testDeployment)
+		if !ok || string(got.Statement) != string(high.Statement) {
+			t.Fatal("the stored lease is not the higher revision")
+		}
+	}
+}

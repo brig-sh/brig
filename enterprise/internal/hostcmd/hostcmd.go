@@ -234,8 +234,9 @@ func statusCmd(out io.Writer, args []string) error {
 		return err
 	}
 	dto := statusDTO{Deployment: d.String()}
+	var lf LeaseFields
 	if found {
-		lf := leaseFields(rec)
+		lf = leaseFields(rec)
 		ro := rec.ReportOnly
 		revokedAt, enrolledAt := "", ""
 		if !rec.EnrolledAt.IsZero() {
@@ -280,7 +281,6 @@ func statusCmd(out io.Writer, args []string) error {
 	if rec.Revoked {
 		row("Revoked", dto.RevokedAt)
 	}
-	lf := leaseFields(rec)
 	row("Lease state", lf.State)
 	row("Lease expiry", lf.Expiry)
 	row("Policy scope", lf.PolicyScope)
