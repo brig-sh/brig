@@ -585,3 +585,22 @@ func TestPolicySourceFreshExpiredLeaseIsOutOfLease(t *testing.T) {
 		t.Errorf("journal = %v", got)
 	}
 }
+
+// The line the person sees names routes when a lease policy carries them.
+func TestPolicySourceNamesRoutesAsUnenforced(t *testing.T) {
+	e := newSourceEnv(t, true)
+	doc := map[string]any{
+		"apiVersion": "brig.sh/v1alpha1", "kind": "Policy", "metadata": map[string]any{"name": "p"},
+		"spec": map[string]any{"egress": map[string]any{"default": "deny"},
+			"routes": []any{map[string]any{"preset": "anthropic"}}},
+	}
+	e.serve(t, statementMap(policyMap("team", 1, doc)))
+	set, err := e.ask(wrap.Normal)
+	if err != nil || set == nil || len(set.Docs) != 1 || len(set.Docs[0].Spec.Routes) != 0 {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	want := "brig: the policy lease:team@12 has rules this build does not enforce on a host: routes\n"
+	if got := e.out.String(); got != want {
+		t.Errorf("output = %q, want %q", got, want)
+	}
+}

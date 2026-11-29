@@ -257,8 +257,14 @@ func documentText(raw json.RawMessage) ([]byte, bool) {
 	return nil, false
 }
 
-// enforcedSpec are the keys of a policy's spec that a host enforces.
-var enforcedSpec = map[string]bool{"egress": true, "routes": true}
+// enforcedSpec are the keys of a policy's spec that a host takes from a lease.
+// It is egress only, which can narrow what the guest reaches and cannot add
+// anything. Routes are left out on purpose: a route carries a credential, and
+// the guest gets only the credentials the person names for it. A repository
+// policy's routes are held to rules (internal/brigfile), and a lease route has
+// none yet, so a route in a lease policy would bind a host secret to an
+// upstream the person never named. It is dropped and reported as not enforced.
+var enforcedSpec = map[string]bool{"egress": true}
 
 // documentKeys are the top-level keys of a policy document.
 var documentKeys = map[string]bool{"apiVersion": true, "kind": true, "metadata": true, "spec": true}
