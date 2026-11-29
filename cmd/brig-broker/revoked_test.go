@@ -184,3 +184,85 @@ func TestARevokeIsStrict(t *testing.T) {
 		t.Errorf("refused revokes recorded %+v", st.Revoked)
 	}
 }
+
+// A revoke the broker cannot write down is answered 500 and is not held: the
+// file is what the next broker reads, so a broker that kept the entry would
+// refuse a sandbox that its successor serves.
+func TestARevokeThatCannotBeRecordedIsNotHeld(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	sb := injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	// A directory where revoked.json goes makes the rename of the new file
+	// fail, as a full disk would make the write fail.
+	if err := os.Mkdir(filepath.Join(r.dir, injector.RevokedName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.client.Revoke("brig-a", injector.RevokeRequest{}); err == nil {
+		t.Fatal("a revoke that could not be recorded was answered as done")
+	}
+	st, err := r.client.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Revoked) != 0 {
+		t.Errorf("the broker holds %+v after a revoke it could not record", st.Revoked)
+	}
+	if err := r.client.AddSandbox(sb); err != nil {
+		t.Errorf("registering after an unrecorded revoke: %v", err)
+	}
+}
+
+// brig stop and brig rm remove the sandbox from the broker; neither lifts a
+// revocation.
+func TestARevocationSurvivesTheSandboxBeingRemoved(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	sb := injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	if err := r.client.AddSandbox(sb); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.client.Revoke("brig-a", injector.RevokeRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.client.RemoveSandbox("brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	var refused *injector.RefusedError
+	if err := r.client.AddSandbox(sb); !errors.As(err, &refused) || refused.Kind != injector.RefusalRevoked {
+		t.Fatalf("registering after the removal = %v, want a revoked refusal", err)
+	}
+}
+
+// writeReplace flushes the file and the directory that holds it before it
+// returns, so a record the broker answered for survives a host crash.
+func TestWriteReplaceReachesTheDisk(t *testing.T) {
+	dir := t.TempDir()
+	var synced []string
+	prev := syncFile
+	syncFile = func(f *os.File) error {
+		synced = append(synced, f.Name())
+		return prev(f)
+	}
+	t.Cleanup(func() { syncFile = prev })
+	path := filepath.Join(dir, "revoked.json")
+	if err := writeReplace(path, []byte("[]\n")); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{path + ".tmp", dir}
+	if len(synced) != 2 || synced[0] != want[0] || synced[1] != want[1] {
+		t.Errorf("flushed %q, want the temporary file and then %q", synced, want)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "[]\n" {
+		t.Errorf("file = %q, %v", got, err)
+	}
+	// A flush that fails is an error, and leaves no file behind to be read
+	// as the record.
+	syncFile = func(*os.File) error { return errors.New("disk gone") }
+	other := filepath.Join(dir, "other.json")
+	if err := writeReplace(other, []byte("x")); err == nil {
+		t.Error("a failed flush was answered as written")
+	}
+	if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a failed flush left %s: %v", other, err)
+	}
+}
