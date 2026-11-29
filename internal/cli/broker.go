@@ -81,16 +81,19 @@ func brokerCmd(out io.Writer, args []string) error {
 			return err
 		}
 		at := got.Revocation.At.Format(time.RFC3339)
-		stop := "brig stop"
+		// A sandbox of a Brigfile target has no ref to name, so the hint
+		// points at brig ls rather than printing a stop command that names
+		// no sandbox.
+		stop := "run `brig stop <ref>` with its ref from brig ls"
 		if ref := wrap.RefOfSandbox(a.id); ref != "" {
-			stop += " " + ref
+			stop = "run `brig stop " + ref + "`"
 		}
 		if got.Removed {
 			_, err = fmt.Fprintf(out, "%s: broker access revoked at %s; its route tokens are refused now. "+
-				"The sandbox keeps running until you run `%s`\n", a.id, at, stop)
+				"The sandbox keeps running until you %s\n", a.id, at, stop)
 		} else {
 			_, err = fmt.Fprintf(out, "%s: broker access revoked at %s; it had no route registered, so "+
-				"no token was dropped. A running sandbox keeps running until you run `%s`\n", a.id, at, stop)
+				"no token was dropped. A running sandbox keeps running until you %s\n", a.id, at, stop)
 		}
 		return err
 	case "reinstate":
