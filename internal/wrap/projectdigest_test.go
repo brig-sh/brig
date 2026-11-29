@@ -1,6 +1,7 @@
 package wrap
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -223,3 +224,67 @@ func TestRecreateRefuses(t *testing.T) {
 type stuckRuntime struct{ listingRuntime }
 
 func (r *stuckRuntime) Remove(string) error { return errors.New("busy") }
+
+// A build with a PolicySource binds each run to what the source supplies. A
+// session recorded under one supplied set starts under another, and under none
+// at all (the source has no opinion, as in an outage), and is bound to what
+// the run resolved.
+func TestASessionStartsWhenTheSuppliedPolicyChanges(t *testing.T) {
+	digestHost(t)
+	deny := func(name string) policy.Policy {
+		return policy.Policy{Metadata: v1alpha1.ObjectMeta{Name: name},
+			Spec: v1alpha1.PolicySpec{Egress: &v1alpha1.Egress{Default: "deny"}}}
+	}
+	load := func(supplied *PolicySet) *Config {
+		t.Helper()
+		id := ProjectIdentity("/src/a", "dev", "", "")
+		tg := repoTarget()
+		tg.Root, tg.Brigfile = "/src/a", "/src/a/Brigfile"
+		c, err := Load(repoClaude(t), Options{Identity: &id, Target: tg, Policies: &PolicySet{},
+			PolicySource: func(context.Context, PolicyRun) (*PolicySet, error) { return supplied, nil }}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	first := load(&PolicySet{Docs: []policy.Policy{deny("lease-a")}})
+	ps, ok := first.ProjectSession()
+	if !ok {
+		t.Fatal("no project session")
+	}
+	if err := RecordProject(ps); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct {
+		supplied *PolicySet
+		bound    []string
+	}{
+		"a changed lease policy": {&PolicySet{Docs: []policy.Policy{deny("lease-b")}}, []string{"lease-b"}},
+		"no lease policy at all": {nil, nil},
+	}
+	for what, tc := range cases {
+		c := load(tc.supplied)
+		if changed, recorded := c.ConfigChanged(); changed || !recorded {
+			t.Errorf("%s: changed %v, recorded %v, want the session to start", what, changed, recorded)
+		}
+		var got []string
+		for _, d := range c.policyDocs {
+			got = append(got, d.Metadata.Name)
+		}
+		if strings.Join(got, ",") != strings.Join(tc.bound, ",") {
+			t.Errorf("%s: the run is bound to %v, want %v", what, got, tc.bound)
+		}
+	}
+	// What boots still counts.
+	id := ProjectIdentity("/src/a", "dev", "", "")
+	tg := repoTarget()
+	tg.Root = "/src/a"
+	bigger, err := Load(repoClaude(t), Options{Identity: &id, Target: tg, Mem: 4096, Policies: &PolicySet{},
+		PolicySource: func(context.Context, PolicyRun) (*PolicySet, error) { return nil, nil }}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, _ := bigger.ConfigChanged(); !changed {
+		t.Error("more memory did not change the digest")
+	}
+}

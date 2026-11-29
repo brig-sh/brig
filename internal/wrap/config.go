@@ -309,6 +309,10 @@ type Config struct {
 	// policyDocs are the policy documents bound to this run, for the
 	// configuration digest.
 	policyDocs []policy.Policy
+	// policySourced is set when the build has a PolicySource. The policies of
+	// such a run are bound when it starts, not part of the configuration the
+	// sandbox was booted from, so ConfigDigest leaves them out.
+	policySourced bool
 	// admitted is the digest of the approval the gate admitted this run of a
 	// target under, or "". See Admit.
 	admitted string
@@ -908,6 +912,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		policyOrigins:  policyOrigins,
 		routeOrigin:    routeOrigin,
 		policyDocs:     bound,
+		policySourced:  o.PolicySource != nil,
 	}
 	if strictErr != nil {
 		return nil, strictErr

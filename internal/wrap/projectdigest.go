@@ -27,7 +27,9 @@ const configDigestVersion = 1
 //
 // It is what a boot is made of: the profile after the target's overrides,
 // the policy documents, the image, the size, the network asked for, and the
-// target's arguments, with the project root that names the session. It leaves
+// target's arguments, with the project root that names the session. In a
+// build with a PolicySource the policy documents are not covered: they are
+// bound at each run. It leaves
 // out what a sandbox does while it runs, the prose a reader sees, and every
 // host path but the root: the guest home is named after the sandbox, and the
 // directory brig was started in changes nothing that boots.
@@ -54,10 +56,18 @@ func (c *Config) ConfigDigest() string {
 	// Without its prose, and with the image and the size covered below as
 	// resolved. See digestProfile.
 	p := digestProfile(c.Profile)
+	policies := c.policyDocs
+	if c.policySourced {
+		// A build with a PolicySource binds each run to what the source
+		// supplies, or to the local policies when it supplies none. That
+		// differs between two runs of one sandbox when a lease changes or
+		// cannot be read, and the sandbox is still the one that was booted.
+		policies = nil
+	}
 	in := configDigestInput{
 		Version:  configDigestVersion,
 		Profile:  p,
-		Policies: c.policyDocs,
+		Policies: policies,
 		Image:    c.Image,
 		Mem:      c.Mem,
 		CPUs:     c.CPUs,
