@@ -53,11 +53,23 @@ type configDigestInput struct {
 // the start, and the worst a new prose field costs is a session reported as
 // changed when it is not.
 func (c *Config) ConfigDigest() string {
+	return c.digest(!c.policySourced)
+}
+
+// digestWithPolicies is the digest a build with a PolicySource took before
+// the policy documents left it: the same input, with the documents the run is
+// bound to. A session recorded then carries this form.
+func (c *Config) digestWithPolicies() string {
+	return c.digest(true)
+}
+
+// digest takes the digest, with the policy documents in it or not.
+func (c *Config) digest(withPolicies bool) string {
 	// Without its prose, and with the image and the size covered below as
 	// resolved. See digestProfile.
 	p := digestProfile(c.Profile)
 	policies := c.policyDocs
-	if c.policySourced {
+	if !withPolicies {
 		// A build with a PolicySource binds each run to what the source
 		// supplies, or to the local policies when it supplies none. That
 		// differs between two runs of one sandbox when a lease changes or
@@ -99,7 +111,16 @@ func (c *Config) ConfigChanged() (changed, recorded bool) {
 	if !ok || ps.ConfigDigest == "" {
 		return false, false
 	}
-	return ps.ConfigDigest != c.ConfigDigest(), true
+	if ps.ConfigDigest == c.ConfigDigest() {
+		return false, true
+	}
+	// A session recorded by an older build with a PolicySource covered its
+	// policy documents. Nothing but the digest's form changed for it, so it
+	// is not a changed session. The run records the new form.
+	if c.policySourced && ps.ConfigDigest == c.digestWithPolicies() {
+		return false, true
+	}
+	return true, true
 }
 
 // ProjectSession is the entry the project index keeps for this run's

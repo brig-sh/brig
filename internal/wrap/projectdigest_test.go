@@ -288,3 +288,45 @@ func TestASessionStartsWhenTheSuppliedPolicyChanges(t *testing.T) {
 		t.Error("more memory did not change the digest")
 	}
 }
+
+// A session recorded by a build with a PolicySource before the policy
+// documents left the digest carries the older form. It starts under this
+// build, and is recorded in the new form. A session whose configuration
+// changed is still refused.
+func TestASessionRecordedWithThePolicyInItsDigestStarts(t *testing.T) {
+	digestHost(t)
+	deny := policy.Policy{Metadata: v1alpha1.ObjectMeta{Name: "lease-a"},
+		Spec: v1alpha1.PolicySpec{Egress: &v1alpha1.Egress{Default: "deny"}}}
+	load := func(mem int) *Config {
+		t.Helper()
+		id := ProjectIdentity("/src/a", "dev", "", "")
+		tg := repoTarget()
+		tg.Root, tg.Brigfile = "/src/a", "/src/a/Brigfile"
+		c, err := Load(repoClaude(t), Options{Identity: &id, Target: tg, Mem: mem, Policies: &PolicySet{},
+			PolicySource: func(context.Context, PolicyRun) (*PolicySet, error) {
+				return &PolicySet{Docs: []policy.Policy{deny}}, nil
+			}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := load(0)
+	ps, _ := c.ProjectSession()
+	ps.ConfigDigest = c.digestWithPolicies()
+	if ps.ConfigDigest == c.ConfigDigest() {
+		t.Fatal("the old and the new form are the same, so the test proves nothing")
+	}
+	if err := RecordProject(ps); err != nil {
+		t.Fatal(err)
+	}
+	if changed, recorded := c.ConfigChanged(); changed || !recorded {
+		t.Errorf("old form: changed %v, recorded %v, want the session to start", changed, recorded)
+	}
+	if next, _ := c.ProjectSession(); next.ConfigDigest != c.ConfigDigest() {
+		t.Error("the run does not record the new form")
+	}
+	if changed, _ := load(4096).ConfigChanged(); !changed {
+		t.Error("more memory did not change the digest of an old-form session")
+	}
+}
