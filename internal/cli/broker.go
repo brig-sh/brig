@@ -106,6 +106,16 @@ func brokerCmd(out io.Writer, args []string) error {
 		}
 		at := got.Revocation.At.Format(time.RFC3339)
 		stop := stopAdvice(a.id)
+		if got.Already {
+			first := at
+			if got.Revocation.Reason != "" {
+				first += " (" + got.Revocation.Reason + ")"
+			}
+			_, err = fmt.Fprintf(out, "%s: broker access was already revoked at %s; this revoke changed nothing "+
+				"and its reason was not recorded. Its route tokens stay refused. A running sandbox keeps running "+
+				"until you %s\n", a.id, first, stop)
+			return err
+		}
 		if got.Removed {
 			_, err = fmt.Fprintf(out, "%s: broker access revoked at %s; its route tokens are refused now. "+
 				"The sandbox keeps running until you %s\n", a.id, at, stop)

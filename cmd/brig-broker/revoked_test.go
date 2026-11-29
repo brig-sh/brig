@@ -247,6 +247,27 @@ func TestAFailedSecondRevokeSaysTheFirstStands(t *testing.T) {
 	}
 }
 
+// A second revoke of a sandbox is answered as already revoked, with the first
+// record, and its own reason is not recorded.
+func TestASecondRevokeIsAnsweredAsAlreadyRevoked(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	first, err := r.client.Revoke("brig-a", injector.RevokeRequest{Reason: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Already {
+		t.Error("the first revoke was answered as already revoked")
+	}
+	second, err := r.client.Revoke("brig-a", injector.RevokeRequest{Reason: "second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !second.Already || second.Revocation.Reason != "first" {
+		t.Errorf("second revoke = %+v, want Already with the first record", second)
+	}
+}
+
 // brig stop and brig rm remove the sandbox from the broker; neither lifts a
 // revocation.
 func TestARevocationSurvivesTheSandboxBeingRemoved(t *testing.T) {

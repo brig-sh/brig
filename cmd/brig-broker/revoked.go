@@ -36,7 +36,7 @@ func loadRevoked(dir string) (map[string]injector.Revocation, error) {
 	var list []injector.Revocation
 	if err := json.NewDecoder(f).Decode(&list); err != nil {
 		return nil, fmt.Errorf("the revocations in %s do not parse, so the broker does not start: %w. "+
-			"Fix the file, or remove it to reinstate every sandbox it names", path, err)
+			"Fix the file, or stop the broker and remove the file to reinstate every sandbox it names", path, err)
 	}
 	out := make(map[string]injector.Revocation, len(list))
 	for _, r := range list {
@@ -157,7 +157,7 @@ func (s *server) revokeSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditLog.Info("revoke", "sandbox", id, "by", rev.By, "reason", rev.Reason, "removed", removed,
 		"already", already)
-	reply(w, injector.RevokeResponse{Removed: removed, Remaining: remaining, Revocation: rev})
+	reply(w, injector.RevokeResponse{Removed: removed, Remaining: remaining, Already: already, Revocation: rev})
 }
 
 // reinstateSandbox lifts a sandbox's revocation. The next run of the
