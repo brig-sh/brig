@@ -23,7 +23,9 @@ var (
 	// forgetLeases deletes the stored lease and floors of a deployment; tests
 	// replace it, so none of them reads the state directory of whoever runs them.
 	forgetLeases = hostlease.ForgetLeases
-	hostDeps     = func() hostlease.Deps { return hostlease.Deps{Version: buildinfo.Read().Version} }
+	hostDeps     = func() hostlease.Deps {
+		return hostlease.Deps{Hostname: hostlease.HostName, Version: buildinfo.Read().Version}
+	}
 )
 
 // enrollHost enrolls this host with d after a successful sign-in and keeps the

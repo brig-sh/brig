@@ -13,6 +13,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -298,5 +299,77 @@ func TestLogoutDeletesTheStoredLease(t *testing.T) {
 	}
 	if _, ok := testLeases.Load(other); !ok || testLeases.Floors(other)["team"] != 7 {
 		t.Error("another deployment's lease went")
+	}
+}
+
+// enrolledHost logs in against a fake deployment whose enroll route records the
+// host name it was sent, with the host reading its name as the real one does.
+func enrolledHost(t *testing.T) (sent string, issued int, err error) {
+	t.Helper()
+	loginHost(t)
+	hostDeps = func() hostlease.Deps {
+		return hostlease.Deps{
+			Hostname:       hostlease.HostName,
+			MachineID:      func() (string, error) { return "TEST-MACHINE-ID", nil },
+			HardwareSerial: func() string { return "" },
+			Version:        "test",
+		}
+	}
+	extra := map[string]http.HandlerFunc{hostlease.EnrollPath: func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Host string `json:"host"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sent = body.Host
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, enrollAnswer(t))
+	}}
+	s := fakeDeployment(t, fakeas.Options{Extra: extra})
+	var out bytes.Buffer
+	err = loginCmd(&out, []string{s.URL, "--device"})
+	return sent, len(s.Issued()), err
+}
+
+func TestLoginEnrollsUnderBrigHostName(t *testing.T) {
+	t.Setenv(hostlease.EnvHostName, "Demo-Box_7.example")
+	sent, _, err := enrolledHost(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent != "demo-box_7.example" {
+		t.Errorf("enrolled as %q, want the lowercased BRIG_HOST_NAME", sent)
+	}
+}
+
+func TestLoginEnrollsUnderTheOSNameWhenBrigHostNameIsUnset(t *testing.T) {
+	t.Setenv(hostlease.EnvHostName, "")
+	osName, err := os.Hostname()
+	if err != nil || osName == "" {
+		t.Skip("no OS host name here")
+	}
+	sent, _, err := enrolledHost(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent != strings.ToLower(strings.TrimSpace(osName)) {
+		t.Errorf("enrolled as %q, want the OS host name %q", sent, osName)
+	}
+}
+
+// An invalid name fails brig login before the deployment is contacted: no
+// sign-in is requested, so no token is issued and none is stored.
+func TestLoginRefusesAnInvalidBrigHostNameBeforeAnyRequest(t *testing.T) {
+	for _, v := range []string{"-bad", "has space", "höst", strings.Repeat("a", 254)} {
+		t.Setenv(hostlease.EnvHostName, v)
+		sent, issued, err := enrolledHost(t)
+		if !errors.Is(err, hostlease.ErrInvalidHostName) {
+			t.Fatalf("%q: err = %v", v, err)
+		}
+		if !strings.Contains(err.Error(), "BRIG_HOST_NAME") {
+			t.Errorf("%q: the error does not name the variable: %v", v, err)
+		}
+		if sent != "" || issued != 0 {
+			t.Errorf("%q: the deployment was contacted (host %q, %d tokens)", v, sent, issued)
+		}
 	}
 }

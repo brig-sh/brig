@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -77,7 +76,7 @@ func (d Deps) withDefaults() Deps {
 		d.HTTP = nofireauth.NewHTTPClient(d.Timeout)
 	}
 	if d.Hostname == nil {
-		d.Hostname = os.Hostname
+		d.Hostname = HostName
 	}
 	if d.MachineID == nil {
 		d.MachineID = MachineID
@@ -149,6 +148,9 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 	deps = deps.withDefaults()
 	host, err := deps.Hostname()
 	host = strings.ToLower(strings.TrimSpace(host))
+	if errors.Is(err, ErrInvalidHostName) {
+		return HostRecord{}, err
+	}
 	if err != nil || host == "" {
 		return HostRecord{}, errors.New("cannot read the host name")
 	}
