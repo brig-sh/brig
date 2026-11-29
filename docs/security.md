@@ -1564,9 +1564,11 @@ accepted, a bounded wait for the keychain, and no redirect followed. The token
 goes only to the deployment it was stored for, and no line Brig prints holds it
 or the host key. A lease is trusted only when its signature verifies, over the
 bytes as received, with the signing key pinned at enrollment. A lease kept on
-disk is verified again each time it is loaded. The policy in a lease can only
-narrow egress. It cannot add a route or a credential, so promise 2 is
-unchanged: a route in a lease policy is dropped and reported as not enforced.
+disk is verified again each time it is loaded. The policy in a lease replaces
+the host's local policies for the run, so its egress is what the run gets, wider
+or narrower than the local one. It cannot add a route or a credential, so
+promise 2 is unchanged: a route in a lease policy is dropped and reported as not
+enforced.
 See [The host lease](cli-enterprise.md#the-host-lease).
 
 **The spool.** Brig writes what it captures to `recordings` in the state

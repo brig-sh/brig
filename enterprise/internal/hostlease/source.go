@@ -151,6 +151,9 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 		fmt.Fprintf(out, "brig: the policy %s has rules this build does not enforce on a host: %s\n",
 			nofireauth.CleanLine(p.Origin()), nofireauth.CleanLine(strings.Join(p.Unenforced, ", ")))
 	}
+	if p.Empty {
+		return nil, nil
+	}
 	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}}, nil
 }
 

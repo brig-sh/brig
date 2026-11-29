@@ -71,6 +71,11 @@ type LeasePolicy struct {
 	// enforce on a host, sorted: unknown keys under spec and unknown
 	// top-level keys.
 	Unenforced []string
+	// Empty is true when nothing was left of the spec to enforce, as when it
+	// held only routes. Such a policy binds nothing and the local policies
+	// stay as they are, as for a lease with no policy. It still holds its
+	// scope and head_seq, so the floor and the status see it.
+	Empty bool
 }
 
 // Origin is the name the plan shows for the policy of a lease.
@@ -229,12 +234,12 @@ func parseLeasePolicy(raw []byte) (*LeasePolicy, error) {
 	if !ok {
 		return nil, ErrPolicy
 	}
-	doc, unenforced, err := parseDocument(text)
+	doc, unenforced, empty, err := parseDocument(text)
 	if err != nil {
 		return nil, ErrPolicy
 	}
 	return &LeasePolicy{Scope: sp.Scope, Revision: *sp.Revision, Digest: sp.Digest, HeadSeq: *sp.HeadSeq,
-		Document: doc, Unenforced: unenforced}, nil
+		Document: doc, Unenforced: unenforced, Empty: empty}, nil
 }
 
 // documentText is the policy document as text, whether the statement carries
@@ -258,8 +263,9 @@ func documentText(raw json.RawMessage) ([]byte, bool) {
 }
 
 // enforcedSpec are the keys of a policy's spec that a host takes from a lease.
-// It is egress only, which can narrow what the guest reaches and cannot add
-// anything. Routes are left out on purpose: a route carries a credential, and
+// It is egress only. The egress of a lease policy replaces the host's local
+// policies for the run, so it may be wider or narrower than the local one, and
+// it cannot add a route or a credential. Routes are left out on purpose: a route carries a credential, and
 // the guest gets only the credentials the person names for it. A repository
 // policy's routes are held to rules (internal/brigfile), and a lease route has
 // none yet, so a route in a lease policy would bind a host secret to an
@@ -274,18 +280,18 @@ var documentKeys = map[string]bool{"apiVersion": true, "kind": true, "metadata":
 // the load and returned by name: a newer server may send a rule kind an older
 // build lacks, and that is a line to the person, not a failed run. What is left
 // is loaded strictly.
-func parseDocument(text []byte) (policy.Policy, []string, error) {
+func parseDocument(text []byte) (policy.Policy, []string, bool, error) {
 	var top map[string]json.RawMessage
 	if err := v1alpha1.UnmarshalStrict(text, &top); err != nil || top == nil || top["kind"] == nil || top["spec"] == nil {
 		// Not the shape read here, or not a document at all: the loader decides,
 		// and says why.
 		p, err := policy.Parse(text)
-		return p, nil, err
+		return p, nil, false, err
 	}
 	var spec map[string]json.RawMessage
 	if err := json.Unmarshal(top["spec"], &spec); err != nil || spec == nil {
 		p, err := policy.Parse(text)
-		return p, nil, err
+		return p, nil, false, err
 	}
 	var extra []string
 	for k := range top {
@@ -302,17 +308,23 @@ func parseDocument(text []byte) (policy.Policy, []string, error) {
 	}
 	if len(extra) == 0 {
 		p, err := policy.Parse(text)
-		return p, nil, err
+		return p, nil, false, err
 	}
 	sort.Strings(extra)
+	if len(spec) == 0 {
+		// Nothing of the spec is enforced here, for instance a spec of routes
+		// only. The loader would refuse an empty spec, and that is not a bad
+		// lease: it binds nothing.
+		return policy.Policy{}, extra, true, nil
+	}
 	var err error
 	if top["spec"], err = json.Marshal(spec); err != nil {
-		return policy.Policy{}, nil, errors.New("cannot rebuild the document")
+		return policy.Policy{}, nil, false, errors.New("cannot rebuild the document")
 	}
 	cleaned, err := json.Marshal(top)
 	if err != nil {
-		return policy.Policy{}, nil, errors.New("cannot rebuild the document")
+		return policy.Policy{}, nil, false, errors.New("cannot rebuild the document")
 	}
 	p, err := policy.Parse(cleaned)
-	return p, extra, err
+	return p, extra, false, err
 }

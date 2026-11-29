@@ -604,3 +604,22 @@ func TestPolicySourceNamesRoutesAsUnenforced(t *testing.T) {
 		t.Errorf("output = %q, want %q", got, want)
 	}
 }
+
+// A lease policy of routes only is not refused. It binds no policy, so the
+// local policies stay, and the person sees the line that names routes.
+func TestPolicySourceRoutesOnlyBindsNothing(t *testing.T) {
+	e := newSourceEnv(t, true)
+	doc := map[string]any{
+		"apiVersion": "brig.sh/v1alpha1", "kind": "Policy", "metadata": map[string]any{"name": "p"},
+		"spec": map[string]any{"routes": []any{map[string]any{"preset": "anthropic"}}},
+	}
+	e.serve(t, statementMap(policyMap("team", 1, doc)))
+	set, err := e.ask(wrap.Normal)
+	if err != nil || set != nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	want := "brig: the policy lease:team@12 has rules this build does not enforce on a host: routes\n"
+	if got := e.out.String(); got != want {
+		t.Errorf("output = %q, want %q", got, want)
+	}
+}
