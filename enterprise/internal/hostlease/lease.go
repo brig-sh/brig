@@ -59,8 +59,11 @@ func (l Lease) Expired(now time.Time) bool { return !now.Before(l.ExpiresAt) }
 type LeasePolicy struct {
 	Scope    string
 	Revision int64
-	Digest   string
-	HeadSeq  int64
+	// Digest is the digest the deployment sent beside the document. It is
+	// required and kept for display and audit. This build does not check it
+	// against the document: how the deployment computes it is not defined here.
+	Digest  string
+	HeadSeq int64
 	// Document is the policy, parsed. Fields of a rule kind this build does
 	// not enforce are dropped from it and named in Unenforced.
 	Document policy.Policy
