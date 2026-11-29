@@ -145,19 +145,21 @@ func TestBrokerRevokeReportsWhatItDid(t *testing.T) {
 			known: []string{"brig-dev-0123"}, answer: injector.RevokeResponse{Removed: true},
 			want:  []string{"keeps running until you run `brig stop --target dev --session fix -f /work/app/Brigfile`\n"},
 			asked: "brig-dev-0123|"},
-		{name: "a target sandbox the project index lost", args: []string{"revoke", "brig-lost-0123"},
-			known: []string{"brig-lost-0123"}, answer: injector.RevokeResponse{Removed: true},
+		{name: "a target sandbox the project index lost", args: []string{"revoke", "brig--lost-0123"},
+			known: []string{"brig--lost-0123"}, answer: injector.RevokeResponse{Removed: true},
 			want: []string{"keeps running until you stop it with `brig stop --target <target> [--session <session>]`, " +
 				"naming the TARGET and SESSION that brig ls shows for it in its second table\n"},
-			asked: "brig-lost-0123|"},
+			asked: "brig--lost-0123|"},
 		{name: "a known sandbox with no route registered", args: []string{"revoke", "brig-claude-code"},
 			known: []string{"brig-claude-code"}, answer: injector.RevokeResponse{},
 			want:  []string{"revoked at 2026-01-02T03:04:05Z", "no route registered", "keeps running until you run `brig stop claude-code`\n"},
 			asked: "brig-claude-code|"},
 		{name: "a forced name nothing holds", args: []string{"revoke", "--force", "brig-gone"},
 			answer: injector.RevokeResponse{},
-			want:   []string{"brig-gone: broker access revoked", "no route registered"},
-			asked:  "brig-gone|"},
+			want: []string{"brig-gone: broker access revoked", "no route registered",
+				"keeps running until you stop it with `brig stop <ref>`, the REF that brig ls shows for it " +
+					"in its first table. A sandbox that is already removed has nothing to stop\n"},
+			asked: "brig-gone|"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
