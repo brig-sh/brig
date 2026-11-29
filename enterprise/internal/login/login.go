@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/internal/buildinfo"
 	"github.com/brig-sh/brig/internal/cli"
@@ -246,6 +247,11 @@ asks on a terminal before it contacts anything, because a repository's .envrc
 can set the variable. It does the same when SSL_CERT_FILE or SSL_CERT_DIR is
 set, for any deployment, and names a proxy from HTTPS_PROXY or HTTP_PROXY.
 
+The host enrolls under its OS host name. Set BRIG_HOST_NAME to use another:
+1 to 253 ASCII letters, digits, dots, dashes or underscores, starting with a
+letter or a digit. A value that breaks the rule fails brig login before it
+contacts anything.
+
 Brig opens your browser, or prints a code to enter on another device when
 this host looks headless (an SSH session, or Linux with no display). With no
 keychain, brig login fails before it contacts the deployment.
@@ -301,6 +307,11 @@ func loginCmd(out io.Writer, args []string) (err error) {
 		return err
 	}
 	if err != nil {
+		return err
+	}
+	// Before the deployment is resolved or contacted: a bad name must not cost
+	// a sign-in that enrollment then cannot use.
+	if err := hostlease.CheckHostNameEnv(); err != nil {
 		return err
 	}
 	d, src, err := nofireauth.ResolveDeployment(arg, os.Getenv(nofireauth.EnvURL))

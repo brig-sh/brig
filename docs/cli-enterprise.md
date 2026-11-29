@@ -86,7 +86,8 @@ NOFire AI login token](security.md#the-nofire-ai-login-token) for how the
 token is protected.
 
 After the token is stored, `brig login` enrolls this host with the deployment.
-It sends the host name, the OS machine id (and on macOS the hardware serial
+It sends the host name (the OS host name, or the value of `BRIG_HOST_NAME` when
+set), the OS machine id (and on macOS the hardware serial
 number) and the Brig version, with the new token. The deployment answers with a
 host key, which Brig keeps in the keychain under the service
 `sh.brig.hostlease`, one item for each deployment, together with the host
@@ -94,6 +95,11 @@ record and the deployment's public signing key. Brig pins that signing key at
 the first enrollment. If a later enrollment returns another key, Brig keeps the
 old record and says so. To accept the new key, run `brig logout`, then
 `brig login`.
+
+`BRIG_HOST_NAME` takes 1 to 253 ASCII letters, digits, dots, dashes or
+underscores, and must start with a letter or a digit. Brig lowercases the name
+before it sends it. A value that breaks the rule fails `brig login` before it
+contacts the deployment, and Brig does not fall back to the OS host name.
 
 Enrollment never fails the login. If the deployment has no enrollment route,
 answers with an error or does not answer within 10 seconds, `brig login` prints
@@ -446,3 +452,4 @@ what is captured, what leaves the machine, and the limits.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BRIG_NOFIRE_URL` | `https://my.nofire.ai` | the NOFire AI deployment `brig login` and `brig logout` use when no URL argument is given, and the one a run asks about recording. A value other than the default is confirmed before `brig login` contacts it. A run sends your token only to a deployment you signed in to (global only) |
+| `BRIG_HOST_NAME` | the OS host name | the name `brig login` enrolls this host under. 1 to 253 ASCII letters, digits, dots, dashes or underscores, starting with a letter or a digit; anything else fails `brig login` before it contacts the deployment (global only) |
