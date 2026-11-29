@@ -108,9 +108,10 @@ func cleanText(s string) (string, error) {
 
 // revokeSandbox removes a sandbox as removeSandbox does, and records that
 // its broker access is revoked, so every registration of it is refused until
-// it is reinstated. The record is written to disk before the answer. A
+// it is reinstated. The record is written to disk before the answer. A new
 // revocation the broker could not record is answered 500 and is not held, with
-// the sandbox removed all the same.
+// the sandbox removed all the same; a sandbox already revoked keeps its earlier
+// record.
 func (s *server) revokeSandbox(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := broker.ValidID(id); err != nil {
