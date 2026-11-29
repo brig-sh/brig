@@ -11,9 +11,9 @@ import (
 )
 
 func TestHostNameUsesTheOverrideWhenSet(t *testing.T) {
-	t.Setenv(EnvHostName, "Demo-Host_1.example")
+	t.Setenv(EnvHostName, "Lab-Host_1.example")
 	got, err := HostName()
-	if err != nil || got != "Demo-Host_1.example" {
+	if err != nil || got != "Lab-Host_1.example" {
 		t.Fatalf("HostName() = %q, %v", got, err)
 	}
 }
