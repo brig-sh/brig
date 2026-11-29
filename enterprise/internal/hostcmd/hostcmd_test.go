@@ -389,3 +389,39 @@ func TestStatusOfARevokedMarker(t *testing.T) {
 		t.Errorf("an empty enrollment time was printed:\n%s", out.String())
 	}
 }
+
+// A revoked marker wins over a stored lease that is still current.
+func TestStatusRevokedMarkerWinsOverAKeptLease(t *testing.T) {
+	def := canon(t, signedIn)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	r := rec(def, true, "sre")
+	r.SigningPublicKey = pub
+	policy := map[string]any{"scope": "team", "revision": 12, "digest": "ab", "head_seq": 5, "document": leaseDoc}
+	setup(t, false, r)
+	keep(t, r, signedLease(t, r, priv, leaseNow.Add(-time.Minute), 15*time.Minute, policy))
+	st, err := openStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostlease.MarkRevoked(st, def, leaseNow); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct{ Data struct{ Lease LeaseFields } }
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Data.Lease.State != "revoked" {
+		t.Errorf("json lease = %+v, want state revoked", doc.Data.Lease)
+	}
+	out.Reset()
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Lease state:      revoked") || strings.Contains(out.String(), "current") {
+		t.Errorf("text status:\n%s", out.String())
+	}
+}

@@ -427,6 +427,32 @@ func TestPolicySourceRefusesWhileARevokedMarkerStands(t *testing.T) {
 	}
 }
 
+// A 403 host_revoked on the lease route leaves the revoked marker behind, and
+// the next run is refused from the marker with no request.
+func TestPolicySourceKeepsTheMarkerWhenTheLeaseRouteRevokes(t *testing.T) {
+	e := newSourceEnv(t, true)
+	hosts := NewMemoryStore()
+	if err := hosts.Save(e.rec); err != nil {
+		t.Fatal(err)
+	}
+	e.r.OpenStore = func(context.Context) (Store, error) { return hosts, nil }
+	e.status(403, `{"error":{"code":"host_revoked"}}`)
+	if _, err := e.ask(wrap.Normal); err == nil {
+		t.Fatal("the run was not refused")
+	}
+	rec, err := hosts.Load(e.srv.URL)
+	if err != nil || !rec.Revoked || rec.RevokedAt.IsZero() {
+		t.Fatalf("record = %+v, err = %v", rec, err)
+	}
+	if rec.SigningKeyID != e.rec.SigningKeyID {
+		t.Error("the pinned signing key was lost")
+	}
+	hits := e.hits.Load()
+	if _, err := e.ask(wrap.Normal); err == nil || e.hits.Load() != hits {
+		t.Errorf("the next run was not refused from the marker: err = %v, requests %d -> %d", err, hits, e.hits.Load())
+	}
+}
+
 type failingStore struct{ openErr, loadErr error }
 
 func (f failingStore) Save(HostRecord) error { return errors.New("not used") }
