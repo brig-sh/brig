@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/internal/injector"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 func TestBrokerOperand(t *testing.T) {
@@ -79,7 +80,24 @@ func stubBroker(t *testing.T, known []string, answer injector.RevokeResponse) *[
 		return answer, nil
 	}
 	knownSandboxes = func() []string { return known }
-	t.Cleanup(func() { brokerRevoke, knownSandboxes = prevRevoke, prevKnown })
+	prevRef, prevProject := refOfSandbox, lookupProject
+	// brig-claude-code is a profile run with the ref claude-code. brig-dev-0123
+	// is session fix of target dev, which has no ref. Any other name has neither.
+	refOfSandbox = func(name string) string {
+		if name == "brig-claude-code" {
+			return "claude-code"
+		}
+		return ""
+	}
+	lookupProject = func(name string) (wrap.ProjectSession, bool) {
+		if name == "brig-dev-0123" {
+			return wrap.ProjectSession{Sandbox: name, Root: "/work/app", Target: "dev", Session: "fix"}, true
+		}
+		return wrap.ProjectSession{}, false
+	}
+	t.Cleanup(func() {
+		brokerRevoke, knownSandboxes, refOfSandbox, lookupProject = prevRevoke, prevKnown, prevRef, prevProject
+	})
 	return &asked
 }
 
@@ -121,11 +139,20 @@ func TestBrokerRevokeReportsWhatItDid(t *testing.T) {
 	}{
 		{name: "a registered sandbox", args: []string{"revoke", "brig-claude-code", "--reason", "egress"},
 			known: []string{"brig-claude-code"}, answer: injector.RevokeResponse{Removed: true},
-			want:  []string{"brig-claude-code: broker access revoked at 2026-01-02T03:04:05Z", "tokens are refused now", "keeps running", "brig stop"},
+			want:  []string{"brig-claude-code: broker access revoked at 2026-01-02T03:04:05Z", "tokens are refused now", "keeps running until you run `brig stop claude-code`\n"},
 			asked: "brig-claude-code|egress"},
+		{name: "a target sandbox", args: []string{"revoke", "brig-dev-0123"},
+			known: []string{"brig-dev-0123"}, answer: injector.RevokeResponse{Removed: true},
+			want:  []string{"keeps running until you run `brig stop --target dev --session fix -f /work/app/Brigfile`\n"},
+			asked: "brig-dev-0123|"},
+		{name: "a target sandbox the project index lost", args: []string{"revoke", "brig-lost-0123"},
+			known: []string{"brig-lost-0123"}, answer: injector.RevokeResponse{Removed: true},
+			want: []string{"keeps running until you stop it with `brig stop --target <target> [--session <session>]`, " +
+				"naming the TARGET and SESSION that brig ls shows for it in its second table\n"},
+			asked: "brig-lost-0123|"},
 		{name: "a known sandbox with no route registered", args: []string{"revoke", "brig-claude-code"},
 			known: []string{"brig-claude-code"}, answer: injector.RevokeResponse{},
-			want:  []string{"revoked at 2026-01-02T03:04:05Z", "no route registered", "keeps running"},
+			want:  []string{"revoked at 2026-01-02T03:04:05Z", "no route registered", "keeps running until you run `brig stop claude-code`\n"},
 			asked: "brig-claude-code|"},
 		{name: "a forced name nothing holds", args: []string{"revoke", "--force", "brig-gone"},
 			answer: injector.RevokeResponse{},
