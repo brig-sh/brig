@@ -527,9 +527,10 @@ If you set `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or
 reads:
 
 ```
-brig: image registry.example.com/team/app:1 matched the replaced trust policy,
-but its signature DID NOT VERIFY (BRIG_VERIFY_REGISTRY, BRIG_VERIFY_IDENTITY or
-BRIG_VERIFY_ISSUER is set, so this is not brig's own check): <detail>
+brig: image registry.example.com/team/app:1 is under the registry of the replaced
+trust policy, but its signature DID NOT VERIFY (BRIG_VERIFY_REGISTRY,
+BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER is set, so this is not brig's own
+check): <detail>
 ```
 
 The image does not claim to come from Brig. Its signature does not match the
