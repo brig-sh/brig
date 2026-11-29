@@ -121,10 +121,12 @@ machine, says when it was issued and when it expires, and may carry the policy
 this host is bound to. Brig checks the signature over the bytes it received,
 then the connector, the machine id and the times. A policy in the lease
 replaces the policies of the profile, the attachments and the Brigfile for that
-run. A lease policy can only narrow egress. It cannot add a route or a
-credential, so the guest still gets only the credentials you name for it. A
-`routes` rule in a lease policy is dropped, and Brig prints a line that names it
-as not enforced. A lease with no policy leaves your local policies alone.
+run. The egress of a lease policy is what the run gets,
+wider or narrower than your local policies allow. A lease policy cannot add a
+route or a credential, so the guest still gets only the credentials you name for
+it. A `routes` rule in a lease policy is dropped, and Brig prints a line that
+names it as not enforced. A lease policy of routes only binds nothing, like a
+lease with no policy, and leaves your local policies alone.
 
 The request is `POST <deployment>/api/v2/control-room/hosts/<connector id>/lease`
 with the sign-in's access token, and it has 3 seconds. What happens next

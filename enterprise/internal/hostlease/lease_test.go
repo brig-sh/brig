@@ -336,3 +336,20 @@ func TestVerifyLeaseDropsRoutes(t *testing.T) {
 		})
 	}
 }
+
+// A lease policy of routes only has nothing left to enforce. It verifies, binds
+// nothing and names routes as not enforced, as a lease with no policy would.
+func TestVerifyLeaseRoutesOnlyBindsNothing(t *testing.T) {
+	s := newSigner(t)
+	doc := map[string]any{
+		"apiVersion": "brig.sh/v1alpha1", "kind": "Policy", "metadata": map[string]any{"name": "p"},
+		"spec": map[string]any{"routes": []any{map[string]any{"preset": "anthropic"}}},
+	}
+	l := s.verified(t, statementMap(policyMap("team", 1, doc)), testNow, nil)
+	if l.Policy == nil || !l.Policy.Empty {
+		t.Fatalf("policy = %+v, want an empty one", l.Policy)
+	}
+	if got := l.Policy.Unenforced; !slices.Equal(got, []string{"routes"}) {
+		t.Errorf("unenforced = %v, want [routes]", got)
+	}
+}
