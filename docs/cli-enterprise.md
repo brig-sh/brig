@@ -107,9 +107,9 @@ answers with an error or does not answer within 10 seconds, `brig login` prints
 deployment says it revoked this machine's enrollment, Brig keeps the sign-in
 and keeps a revoked marker in the host record, with the pinned signing key and
 without the host key. While the marker stands, `brig run`, `brig sh` and
-`brig exec` do not start and say the host is revoked, and `brig host status`
+`brig exec` do not start and say the host is revoked, and `brig host status` <!-- retired-ok -->
 shows the lease state `revoked`. A run that gets a `host_revoked` answer to its
-lease request keeps the same marker. An enrollment that the <!-- retired-ok -->
+lease request keeps the same marker. An enrollment that the
 deployment accepts later replaces the marker, and `brig logout` deletes it.
 
 ## The host lease
