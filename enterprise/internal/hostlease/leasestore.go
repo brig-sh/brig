@@ -111,36 +111,41 @@ func (s *LeaseStore) Floors(deployment string) Floors {
 }
 
 // Accept keeps l, a lease that VerifyLease accepted, as the last lease of the
-// deployment, and raises the floor of its policy scope to its head_seq. The
-// lease goes first. If the floor write then fails, the floor is lower than the
-// lease on disk, which the next accepted lease raises; the other order would
-// leave a floor above every lease on disk after a failed lease write, and the
-// next outage would find the stored lease below the floor and hold none.
+// deployment, and raises the floor of its policy scope to its head_seq. Both
+// writes happen under one lock on the host directory, so two runs that start
+// together cannot interleave them. The lease goes first. If the floor write
+// then fails, the floor is lower than the lease on disk, which the next
+// accepted lease raises; the other order would leave a floor above every lease
+// on disk after a failed lease write, and the next outage would find the
+// stored lease below the floor and hold none.
+//
+// A lease whose head_seq is below the floor already on disk was overtaken by a
+// run that accepted a newer revision while this one was fetching. It is not
+// stored, so the last lease on disk is never older than the floor.
 func (s *LeaseStore) Accept(deployment string, l Lease) error {
-	if err := s.write(s.path("lease", deployment), storedLease{V: 1, Deployment: deployment,
-		Statement: l.Statement, Signature: l.Signature, KeyID: l.KeyID}); err != nil {
-		return err
-	}
-	if l.Policy != nil {
-		return s.raise(deployment, l.Policy.Scope, l.Policy.HeadSeq)
-	}
-	return nil
-}
-
-// raise lifts the floor of one scope. The read and the write happen under a
-// lock on the host directory, so two runs that start together cannot
-// each read the old floors and lose the other's raise.
-func (s *LeaseStore) raise(deployment, scope string, seq int64) error {
 	unlock, err := s.lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	floors := s.Floors(deployment)
-	if cur, ok := floors[scope]; ok && cur >= seq {
+	var floors Floors
+	if l.Policy != nil {
+		floors = s.Floors(deployment)
+		if cur, ok := floors[l.Policy.Scope]; ok && cur > l.Policy.HeadSeq {
+			return nil
+		}
+	}
+	if err := s.write(s.path("lease", deployment), storedLease{V: 1, Deployment: deployment,
+		Statement: l.Statement, Signature: l.Signature, KeyID: l.KeyID}); err != nil {
+		return err
+	}
+	if l.Policy == nil {
 		return nil
 	}
-	floors[scope] = seq
+	if cur, ok := floors[l.Policy.Scope]; ok && cur >= l.Policy.HeadSeq {
+		return nil
+	}
+	floors[l.Policy.Scope] = l.Policy.HeadSeq
 	return s.write(s.path("floor", deployment), storedFloors{V: 1, Deployment: deployment, Floors: floors})
 }
 

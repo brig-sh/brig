@@ -64,8 +64,9 @@ type LeasePolicy struct {
 	// Document is the policy, parsed. Fields of a rule kind this build does
 	// not enforce are dropped from it and named in Unenforced.
 	Document policy.Policy
-	// Unenforced names the keys under spec that this build does not enforce
-	// on a host, sorted.
+	// Unenforced names the keys of the document that this build does not
+	// enforce on a host, sorted: unknown keys under spec and unknown
+	// top-level keys.
 	Unenforced []string
 }
 
