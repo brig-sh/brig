@@ -99,6 +99,8 @@ of `import`.
 > each refresh token once. A refresh in the guest makes the stored copy
 > invalid, and the next Brig command writes that invalid copy over the fresh
 > one in the guest. This behavior can change with the agent or the provider.
+> A refresh on the host spends the stored copy the same way. See
+> [A spent Claude Code login](secrets.md#a-spent-claude-code-login).
 
 ### 3. Live environment bindings
 
