@@ -918,6 +918,18 @@ func dispatch(args []string) error {
 		if err := cfg.EnsureRunning(set); err != nil {
 			return err
 		}
+		// Asked as sh asks, so a command typed at a terminal into a running
+		// sandbox is recorded like a shell. The hook declines a run whose stdin
+		// and stdout are not one terminal before it reads a token or touches the
+		// network, so an exec driven over a pipe, by a script or as another
+		// tool's transport, is handed over exactly as before.
+		if relayRun(cfg, t) {
+			code, err := cfg.ExecAttached(set, tail, isTerminal())
+			if err != nil {
+				return err
+			}
+			return &agentExit{code: code}
+		}
 		return cfg.Exec(set, tail, isTerminal())
 	}
 	return runAgent(cfg, set, t, tail, opts.detach, jsonRun != nil)
