@@ -265,6 +265,8 @@ Four rules apply:
   the copy does not change. If you log out on the host, the copy stays
   valid. To refresh the copy, import it again. `brig secret delete`
   removes the copy permanently.
+- **A Claude Code refresh on the host spends the copy.** See
+  [A copy the host spent](#a-copy-the-host-spent).
 - **`import` does not replace a value that Brig did not write.** A value with
   no provenance is one you created by hand. `import` stops, because it
   cannot recover that value:
@@ -276,6 +278,35 @@ Four rules apply:
 
 - **`import` skips an unchanged value.** As a result, `UPDATED` shows when
   the value last changed, and not when an import last ran.
+
+### A copy the host spent
+
+`brig secret import claude-code` copies the host's Claude Code login, refresh
+token included. The provider makes each refresh token single-use. When
+Claude Code on the host refreshes its login, the document Brig stored stops
+working, before its `expiresAt`. Claude Code in the sandbox then fails at
+its first request:
+
+```console
+OAuth token revoked · Please run /login
+```
+
+To recover:
+
+1. Make sure Claude Code works on the host. Log in there again if it asks.
+2. Run `brig secret import claude-code`.
+3. Start the run again. The import does not reach a sandbox that is
+   running; the next `brig run` writes the new copy into it.
+
+Brig cannot warn about this before the run. A run reads only Brig's own
+copy and never the host's login, so it cannot see that the host refreshed.
+The [expiry warning](#expiry-warnings) covers only a copy past its
+`expiresAt`. Do not run Claude Code on the host against the same account
+while a sandbox uses the copy.
+
+A run whose [route](#a-secret-behind-a-route) serves the secret renews it on
+the host instead. The same conflict applies there, in the other direction:
+see [Renewal on the host](#renewal-on-the-host).
 
 ### Exit status
 
@@ -858,3 +889,4 @@ store into.
 | `your gcloud account cannot impersonate x; it needs roles/iam.serviceAccountTokenCreator on that service account` | your account has no grant to mint tokens for the service account. Grant the role in IAM |
 | `the gcloud command was not found; install the Google Cloud CLI: …` | the `gcloud` CLI is not on `PATH`. For the broker, that is the `PATH` of the `brig` that started it |
 | `the imported credential x (y) expired N ago`, followed by `renew it on the host, then:  brig secret import y` | a run found a stored, imported credential past its `expiryField:`. Log in on the host again and import again |
+| `OAuth token revoked · Please run /login`, from Claude Code in the sandbox | Claude Code on the host refreshed its login after the import, and Brig's copy no longer works. See [A copy the host spent](#a-copy-the-host-spent) |
