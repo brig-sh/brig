@@ -74,7 +74,7 @@ jobs:
       # Each installer's commit fixes the binary it fetches: this one
       # installs cosign v2.5.2 and the next syft v1.42.3, their defaults at
       # that commit. A bump of either pin is a bump of the binary.
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # goreleaser shells out to syft for the SBOMs.
       - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
