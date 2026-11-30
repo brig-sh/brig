@@ -245,7 +245,7 @@ func callbackHandler(state string, callbacks chan<- callback, done <-chan struct
 		}
 		q := r.URL.Query()
 		if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) != 1 {
-			resultPage(w, http.StatusBadRequest, "This sign-in response is not for this brig login. Brig is still waiting.")
+			resultPage(w, http.StatusBadRequest, pageWrongState)
 			return
 		}
 		mu.Lock()
@@ -253,35 +253,26 @@ func callbackHandler(state string, callbacks chan<- callback, done <-chan struct
 		taken = true
 		mu.Unlock()
 		if !first {
-			resultPage(w, http.StatusBadRequest, "Brig has already received a sign-in response.")
+			resultPage(w, http.StatusBadRequest, pageAlreadyReceived)
 			return
 		}
 		cb := callback{query: q, reply: make(chan bool, 1)}
 		select {
 		case callbacks <- cb:
 		case <-done:
-			resultPage(w, http.StatusServiceUnavailable, "Sign-in failed. Return to the terminal for details.")
+			resultPage(w, http.StatusServiceUnavailable, pageFailed)
 			return
 		}
 		select {
 		case ok := <-cb.reply:
 			if ok {
-				resultPage(w, http.StatusOK, "Signed in. You can close this page and return to the terminal.")
+				resultPage(w, http.StatusOK, successPage())
 			} else {
-				resultPage(w, http.StatusBadRequest, "Sign-in failed. Return to the terminal for details.")
+				resultPage(w, http.StatusBadRequest, pageFailed)
 			}
 		case <-r.Context().Done():
 		}
 	})
-}
-
-// resultPage writes a static page with no script and no external resource.
-func resultPage(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	fmt.Fprintf(w, "<!doctype html><meta charset=utf-8><title>Brig</title><p>%s</p>", msg)
 }
 
 // writeRedirectPage writes a page that sends the browser to authURL, in a new

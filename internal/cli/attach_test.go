@@ -48,7 +48,7 @@ func TestARunWithNoRelayIsUnchanged(t *testing.T) {
 		"no hook":    nil,
 		"nil answer": func(AttachedRun) func(argv, env []string) (int, error) { asked++; return nil },
 	} {
-		for _, args := range [][]string{{"run", "faker"}, {"sh", "faker"}, {"run", "faker", "--", "ls"}, {"run", "ubuntu"}, {"run", "ubuntu", "--", "ls"}} {
+		for _, args := range [][]string{{"run", "faker"}, {"sh", "faker"}, {"exec", "faker", "--", "ls"}, {"run", "faker", "--", "ls"}, {"run", "ubuntu"}, {"run", "ubuntu", "--", "ls"}} {
 			rt := &relayRuntime{kind: "hull"}
 			attachHost(t, rt, hook)
 			if _, err := captureStdout(t, func() error { return run(args) }); err != nil {
@@ -70,9 +70,11 @@ func TestARunWithNoRelayIsUnchanged(t *testing.T) {
 }
 
 // A hook that returns a function makes that function the one that runs the
-// attached exec, and its status is brig's, for the agent and for a shell.
+// attached exec, and its status is brig's, for the agent, for a shell and for
+// brig exec. exec was once handed over without asking the hook, so a command
+// typed at a terminal into a running sandbox was never recorded.
 func TestAHookRelayRunsTheAttachedExecAndItsStatusIsTheRuns(t *testing.T) {
-	for _, args := range [][]string{{"run", "faker"}, {"sh", "faker"}, {"run", "faker", "--", "ls"}, {"run", "ubuntu"}, {"run", "ubuntu", "--", "ls"}} {
+	for _, args := range [][]string{{"run", "faker"}, {"sh", "faker"}, {"exec", "faker", "--", "ls"}, {"run", "faker", "--", "ls"}, {"run", "ubuntu"}, {"run", "ubuntu", "--", "ls"}} {
 		rt := &relayRuntime{kind: "hull"}
 		var ran int
 		attachHost(t, rt, func(AttachedRun) func(argv, env []string) (int, error) {

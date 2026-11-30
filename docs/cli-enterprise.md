@@ -299,9 +299,10 @@ true:
   `https://my.nofire.ai`, as for `brig login` with no argument. A token you
   stored for another deployment does not count.
 - The runtime is hull. With nerdctl nothing is recorded, and `BRIG_RUNTIME`
-  can select it. Only `brig run` and `brig sh` are recorded, and not under
-  `--json`, with `--detach`, or for a GUI agent. `brig exec` hands over no <!-- retired-ok -->
-  terminal, so it is not recorded.
+  can select it. Only `brig run`, `brig sh` and `brig exec` are recorded, and <!-- retired-ok -->
+  not under `--json`, with `--detach`, or for a GUI agent. `brig exec` driven <!-- retired-ok -->
+  over a pipe, as a script or another tool's transport runs it, fails the
+  next condition and is not recorded.
 - Your stdin and stdout are the same terminal. A run whose input or output is
   a pipe or a file, or whose stdin and stdout are two terminals, is not
   recorded. Brig compares the terminal device, so a run started with
