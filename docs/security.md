@@ -275,8 +275,9 @@ It also has costs:
   Brig's store until you import it again or delete it. Brig warns before boot
   when the stored copy is expired, and names the command that refreshes it.
   Brig cannot see a revocation. The reverse also happens: when Claude Code on
-  the host refreshes its login, the copy Brig holds stops working, with no
-  warning. See [A copy the host spent](secrets.md#a-copy-the-host-spent).
+  the host or in the sandbox refreshes its login, the copy Brig holds stops
+  working, with no warning. See
+  [A spent Claude Code login](secrets.md#a-spent-claude-code-login).
 
 A `0600` file is still readable by anything that runs as the agent's uid
 inside the sandbox. File delivery narrows the exposure. It does not make a
