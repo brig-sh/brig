@@ -340,9 +340,18 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// No sandbox holds the name until the boot below. A run that stops
 	// before it boots one removes the sandbox from the broker, which stops
 	// when it serves no other, rather than leave it registered for nothing.
+	//
+	// Unless the sandbox is running all the same: another brig, an exec,
+	// booted it while this run was on its way, and the registration is what
+	// its guest's tokens are served by. Removing it would refuse every one
+	// of them (#614). A runtime that cannot say is answered with the removal,
+	// which refuses tokens rather than keeps them.
 	booted := false
 	defer func() {
 		if err != nil && !booted && len(c.routes) > 0 {
+			if running, rerr := c.Runtime.Running(c.VMName); rerr == nil && running {
+				return
+			}
 			c.forgetRoutes()
 		}
 	}()
