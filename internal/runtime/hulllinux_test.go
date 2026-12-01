@@ -564,7 +564,7 @@ func TestLinuxHullResolvesBootAssetsThroughOras(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &hull{bin: hullBin, linux: true}
-	ref := "ghcr.io/nofireai/hull-assets@sha256:" + strings.Repeat("a", 64)
+	ref := "ghcr.io/brig-sh/boot-assets@sha256:" + strings.Repeat("a", 64)
 	for _, replace := range []bool{false, true} {
 		got, err := h.ResolveBootAssets(BootFetch{Ref: ref, Replace: replace}, nil, nil)
 		if err != nil {

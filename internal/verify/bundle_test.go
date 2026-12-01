@@ -18,7 +18,7 @@ func sha(b []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// bundleManifest is the manifest shape hull-assets publishes: one layer per
+// bundleManifest is the manifest shape brig-sh/boot-assets publishes: one layer per
 // file, named by its title annotation, and the file's own sha256 as the layer
 // digest.
 func bundleManifest(mediaType string, files map[string]string) []byte {
@@ -39,7 +39,7 @@ var (
 	initrdDigest = sha([]byte("initrd"))
 )
 
-// fakeRegistry serves one manifest at /v2/nofireai/hull-assets/manifests/<served>
+// fakeRegistry serves one manifest at /v2/brig-sh/boot-assets/manifests/<served>
 // behind the anonymous token flow ghcr uses. It records the paths asked for.
 type fakeRegistry struct {
 	srv      *httptest.Server
@@ -61,15 +61,15 @@ func newFakeRegistry(t *testing.T, body []byte, served string) *fakeRegistry {
 			http.Redirect(w, req, r.redirect, http.StatusFound)
 		case req.URL.Path == "/token":
 			r.tokenHit++
-			if req.URL.Query().Get("scope") != "repository:nofireai/hull-assets:pull" {
+			if req.URL.Query().Get("scope") != "repository:brig-sh/boot-assets:pull" {
 				http.Error(w, "wrong scope", http.StatusBadRequest)
 				return
 			}
 			_, _ = w.Write([]byte(`{"token":"anon"}`))
-		case req.URL.Path == "/v2/nofireai/hull-assets/manifests/"+r.served:
+		case req.URL.Path == "/v2/brig-sh/boot-assets/manifests/"+r.served:
 			if req.Header.Get("Authorization") != "Bearer anon" {
 				w.Header().Set("WWW-Authenticate", fmt.Sprintf(
-					`Bearer realm=%q,service="test",scope="repository:nofireai/hull-assets:pull"`, r.realm))
+					`Bearer realm=%q,service="test",scope="repository:brig-sh/boot-assets:pull"`, r.realm))
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -88,7 +88,7 @@ func newFakeRegistry(t *testing.T, body []byte, served string) *fakeRegistry {
 }
 
 func (r *fakeRegistry) ref(tag string) string {
-	return strings.TrimPrefix(r.srv.URL, "https://") + "/nofireai/hull-assets:" + tag
+	return strings.TrimPrefix(r.srv.URL, "https://") + "/brig-sh/boot-assets:" + tag
 }
 
 // The manifest is fetched by the digest that verified, never by the tag, and
@@ -249,7 +249,7 @@ func provenance(digest, verified string, files map[string]string) string {
 	for name, d := range files {
 		entries = append(entries, fmt.Sprintf(`%q:{"sha256":%q,"size":1}`, name, strings.TrimPrefix(d, "sha256:")))
 	}
-	return fmt.Sprintf(`{"ref":"ghcr.io/nofireai/hull-assets:darwin-arm64","digest":%q,"verifiedDigest":%q,"files":{%s}}`,
+	return fmt.Sprintf(`{"ref":"ghcr.io/brig-sh/boot-assets:darwin-arm64","digest":%q,"verifiedDigest":%q,"files":{%s}}`,
 		digest, verified, strings.Join(entries, ","))
 }
 

@@ -556,7 +556,7 @@ DID NOT VERIFY prompt.
 
 ```
 brig: refusing to boot: the boot assets in ~/.hull/store/assets are not the
-bundle that verified, ghcr.io/nofireai/hull-assets:darwin-arm64
+bundle that verified, ghcr.io/brig-sh/boot-assets:0.2.1-darwin-arm64
 (sha256:e82a...): container-initrd is sha256:55d2..., not the sha256:05cb...
 it lists. Delete both files there and run again to fetch the bundle, or set
 BRIG_BOOT_ASSETS to that directory if they are your own build

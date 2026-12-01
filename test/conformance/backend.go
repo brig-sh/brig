@@ -203,7 +203,7 @@ func (s *suite) nftRow(ctx context.Context, env []string) stackRow {
 // hullLinuxStack is what the record says booted for hull on Linux: the
 // runtime bundle, and the parts of it a boot goes through, from its pins. The
 // bundle builds hull from one commit, checks it against the urunc it carries,
-// and pins the hvi urunc boots and the hull-assets release the kernel and
+// and pins the hvi urunc boots and the boot-assets release the kernel and
 // initrd come from. There is no nftables row: hull's own gateway enforces a
 // policy here, as it does on hvi, and brig's nftables table plays no part.
 //
@@ -251,7 +251,7 @@ func (s *suite) hullLinuxStack(ctx context.Context, env []string, rep *report) [
 		{"hvi", hvi},
 	}
 	if assets != "" {
-		rows = append(rows, stackRow{"hull-assets", assets})
+		rows = append(rows, stackRow{"boot-assets", assets})
 	}
 	for _, r := range []struct{ name, key string }{
 		{"containerd", "CONTAINERD_VERSION"},

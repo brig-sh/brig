@@ -797,12 +797,13 @@ The kernel and the initrd:
 | variable | effect |
 | --- | --- |
 | `BRIG_BOOT_ASSETS` | Names the directory that holds the files, on both systems. It also turns the fetch off, so Brig never downloads a release bundle over a build you are working on |
-| `BRIG_BOOT_ASSETS_REF` | Pins a specific bundle instead of the current one for your platform |
+| `BRIG_BOOT_ASSETS_REF` | Pins a specific bundle instead of the release this Brig names for your platform |
 
-The bundle is the OCI artifact `ghcr.io/nofireai/hull-assets`, and it pulls
-anonymously. See
+The bundle is the OCI artifact `ghcr.io/brig-sh/boot-assets`, and it pulls
+anonymously. Its tag names a release and a platform, and Brig asks for the
+release it was built against, the one hull asks for. See
 [What you are installing](runtimes.md#what-you-are-installing).
-`oras pull ghcr.io/nofireai/hull-assets:<os>-<arch> --output <dir>` is the
+`oras pull ghcr.io/brig-sh/boot-assets:<version>-<os>-<arch> --output <dir>` is the
 same fetch by hand.
 
 ## Building the image

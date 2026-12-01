@@ -1207,8 +1207,8 @@ any of these checks.
 
 | Trust root of the bundle | Value |
 | --- | --- |
-| Registry prefix | `ghcr.io/nofireai/` |
-| Signing identity | The `build-assets.yml` workflow in `NOFireAI/hull-assets` |
+| Registry prefix | `ghcr.io/brig-sh/boot-assets` |
+| Signing identity | The `build-assets.yml` workflow in `brig-sh/boot-assets`, on `main` |
 | Issuer | The same issuer as the image check |
 
 The kernel's identity is fixed. `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY`
@@ -1237,8 +1237,9 @@ What a difference does depends on who chose the directory.
 **`BRIG_BOOT_ASSETS` unset.** Brig chose the directory and fetches into it,
 by the digest whose signature verified.
 
-- Files of an older bundle, fetched before the tag moved, are replaced
-  with the verified bundle.
+- Files of an older bundle are replaced with the verified bundle. They come
+  from an earlier Brig, which named an earlier release, or from a
+  `BRIG_BOOT_ASSETS_REF` tag that has moved since.
 - Any other file that differs refuses the run under `warn` and `require`, and
   nothing is fetched over it. The refusal names the file, its digest and the
   digest the bundle lists. To fetch the bundle again, delete the two files.
@@ -1264,9 +1265,11 @@ The cases are:
 - files that match only hull's record
 
 `BRIG_VERIFY=off` skips the signature and the digest checks, and one line
-says so. A `BRIG_BOOT_ASSETS_REF` under `ghcr.io/nofireai/` is checked the
+says so. A `BRIG_BOOT_ASSETS_REF` under `ghcr.io/brig-sh/boot-assets` is checked the
 same way against its own digest. Any other reference has no signature of ours,
-so there is no digest to bind.
+so there is no digest to bind. That includes `ghcr.io/nofireai/hull-assets`,
+where the bundles lived before, and for it the warning or the refusal also
+says that they moved.
 
 #### The Linux runtime bundle
 

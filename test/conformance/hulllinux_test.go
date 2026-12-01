@@ -36,8 +36,8 @@ MONITORS_VERSION=FC-v1.7.0_CLH-v54.0_S5-v0.12.1_VFS-v1.13.0_QM-v10.1.1-9a44e
 CONTAINERD_VERSION=v2.3.5
 NERDCTL_VERSION=v2.3.5
 KERNEL_SOURCE=` + fakeSource + `
-ASSETS_REPO=nofireai/hull-assets
-ASSETS_VERSION=0.1.12
+ASSETS_REPO=brig-sh/boot-assets
+ASSETS_VERSION=0.2.1
 `
 )
 
@@ -64,7 +64,7 @@ func hullLinuxSuite(t *testing.T) (*fakeBrig, *suite) {
 }
 
 // hull on Linux is what the runtime bundle ships, so the record is filed
-// under the bundle's version, and names the hull, urunc, hvi and hull-assets
+// under the bundle's version, and names the hull, urunc, hvi and boot-assets
 // the bundle pins, the kernel and initrd that booted, and the image digest
 // hull reports.
 func TestHullLinuxRunIsFiledUnderTheBundle(t *testing.T) {
@@ -85,7 +85,7 @@ func TestHullLinuxRunIsFiledUnderTheBundle(t *testing.T) {
 		"| hull | `brig-sh/hull@" + fakeHullRef + "` |",
 		"| urunc | `urunc-dev/urunc@5c6bc7060d4f6d33b0d4e8fd388f9f04cc88510b` |",
 		"| hvi | `0.1.0-rc.3, commit bde7c58f0e1a2b3c4d5e6f708192a3b4c5d6e7f8` |",
-		"| hull-assets | `0.1.12, from nofireai/hull-assets` |",
+		"| boot-assets | `0.2.1, from brig-sh/boot-assets` |",
 		"| containerd | `v2.3.5` |",
 		"| rootlesskit | `v3.2.0` |",
 		"| slirp4netns | `v1.3.5` |",
