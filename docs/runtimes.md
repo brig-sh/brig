@@ -34,7 +34,7 @@ The license column comes from the `LICENSE` file of each repository, read on
 | `urunc` | the containerd shim `io.containerd.urunc.v2`, which boots the container as a microVM instead of a process | [urunc-dev/urunc](https://github.com/urunc-dev/urunc), built by the Linux runtime bundle from the `feat/unchanged_containers-exec-fixes` branch | Apache-2.0 |
 | `cosign` | verifies the signature on a guest image before it boots. Optional, and verification degrades to a warning without it | [sigstore/cosign](https://github.com/sigstore/cosign) | Apache-2.0 |
 | `oras` | pulls the boot bundle on Linux for a `genericBoot` profile. Optional otherwise | [oras-project/oras](https://github.com/oras-project/oras) | Apache-2.0 |
-| boot bundle | the kernel, `container-initrd` and the in-guest agent that let Brig exec into an image built as an ordinary container. Published as an OCI artifact at `ghcr.io/nofireai/hull-assets`, one tag per guest platform | fetched by hull on macOS. On Linux the runtime bundle carries its own kernel and initrd, and oras fetches this one only on a host without that bundle | unconfirmed: signed with keyless cosign, but the repository that builds it is not public and states no license |
+| boot bundle | the kernel, `container-initrd` and the in-guest agent that let Brig exec into an image built as an ordinary container. Published as an OCI artifact at `ghcr.io/brig-sh/boot-assets`, one tag per release and guest platform | [brig-sh/boot-assets](https://github.com/brig-sh/boot-assets), signed with keyless cosign. Fetched by hull on macOS. On Linux the runtime bundle carries its own kernel and initrd, and oras fetches this one only on a host without that bundle | Apache-2.0 for the repository that builds it. The kernel in it is Linux, GPL-2.0 |
 
 The organization that publishes Brig also publishes hull, which also works
 as a runtime without Brig, with its own command surface. nerdctl,
@@ -281,7 +281,7 @@ command exits. The sandbox must outlive the exec that used it.
 Two more tools run on the same paths:
 
 ```
-oras pull ghcr.io/nofireai/hull-assets:<os>-<arch> --output <dir>
+oras pull ghcr.io/brig-sh/boot-assets:<version>-<os>-<arch> --output <dir>
                                                 # internal/runtime/bootfetch.go
 cosign triangulate <image>                      # internal/verify/verify.go
 cosign verify --certificate-identity-regexp <identity>
@@ -605,7 +605,7 @@ not by the tag:
 - After an oras fetch by digest, Brig writes a `provenance.json` of the shape
   that hull writes. A later run can then tell an older bundle from a changed
   file.
-- `BRIG_BOOT_ASSETS_REF` pins a version of `ghcr.io/nofireai/hull-assets` the
+- `BRIG_BOOT_ASSETS_REF` pins a version of `ghcr.io/brig-sh/boot-assets` the
   same way.
 - hull refuses a reference in any other repository unless
   `HULL_BOOT_ASSETS_ALLOW_FOREIGN` is set. Brig does not set it.

@@ -357,9 +357,10 @@ func (c *Config) confirm(question string) bool {
 // the check was simply never made.
 //
 // It is a trust root of its own, so it uses its own policy: another
-// repository, another registry prefix, another workflow. Running it through
-// the image policy would land on NotOurs, which inspects nothing and reports
-// success -- worse than no check, because it reads like one.
+// repository and another workflow, under a prefix of its own. Run through the
+// image policy, it would be checked against the community-images workflow,
+// which never signs a bundle, and every boot would fail. See
+// verify.BootAssetsPolicy.
 //
 // The modes are the image's modes, so a reader has one rule to learn rather
 // than two. The signature covers the bundle's manifest, not the files on
@@ -410,13 +411,30 @@ func (c *Config) verifyBootAssets() error {
 		// The bundle was pointed somewhere else, with BRIG_BOOT_ASSETS_REF or a
 		// mirror. brig has nothing to check there and says so rather than
 		// implying it checked.
+		//
+		// A pin on the repository the bundles moved away from verified before
+		// the move and is unchecked after it, with nothing in the run to say
+		// why. That one is named, with where the bundles are now.
+		moved := ""
+		if verify.RetiredBootAssets(ref) {
+			moved = fmt.Sprintf("brig's boot assets moved to %s, and BRIG_BOOT_ASSETS_REF "+
+				"still names the repository they left", runtime.BootAssetsRepo)
+		}
 		if c.Verify == verify.Require {
-			return fmt.Errorf("refusing to boot: the boot assets at %s are not published "+
+			err := fmt.Errorf("refusing to boot: the boot assets at %s are not published "+
 				"by brig, so their signature cannot be checked (BRIG_VERIFY=require). "+
 				"Set BRIG_VERIFY=warn to boot them unchecked", ref)
+			if moved != "" {
+				err = fmt.Errorf("%w. %s", err, notice.Sentence(moved))
+			}
+			return err
 		}
-		c.alertf("%s", notice.New("boot assets "+ref+" are not published by brig").
-			Note("nothing was checked about the kernel this sandbox boots"))
+		n := notice.New("boot assets " + ref + " are not published by brig").
+			Note("nothing was checked about the kernel this sandbox boots")
+		if moved != "" {
+			n = n.Note("%s", moved)
+		}
+		c.alertf("%s", n)
 		return nil
 
 	case verify.NoTooling, verify.Unresolved:

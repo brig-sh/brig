@@ -9,11 +9,12 @@ import (
 	"testing"
 )
 
-// The tag names the guest platform, and the published bundles are tagged that
-// way. A mismatch here asks the registry for something that does not exist.
+// The tag names the release and the guest platform, <version>-<os>-<arch>, the
+// immutable tag brig-sh/boot-assets publishes and hull defaults to. A mismatch
+// here asks the registry for something that does not exist.
 func TestBootAssetsRefNamesThePlatform(t *testing.T) {
 	t.Setenv("BRIG_BOOT_ASSETS_REF", "")
-	want := bootAssetsRepo + ":" + goruntime.GOOS + "-" + goruntime.GOARCH
+	want := "ghcr.io/brig-sh/boot-assets:0.2.1-" + goruntime.GOOS + "-" + goruntime.GOARCH
 	if got := bootAssetsRef(); got != want {
 		t.Fatalf("bootAssetsRef() = %q, want %q", got, want)
 	}
@@ -44,7 +45,7 @@ func TestOrasFetchWithoutOrasExplainsItself(t *testing.T) {
 	}
 	// The reference belongs in the message: it is what someone fetching by
 	// hand has to ask for.
-	if !strings.Contains(err.Error(), bootAssetsRepo) {
+	if !strings.Contains(err.Error(), BootAssetsRepo) {
 		t.Fatalf("error does not name the bundle to fetch: %v", err)
 	}
 }

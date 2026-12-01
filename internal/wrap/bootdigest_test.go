@@ -348,7 +348,7 @@ func writeRecord(t *testing.T, assets runtime.BootAssets, digest string, files v
 	for name, d := range files {
 		entries = append(entries, fmt.Sprintf(`%q:{"sha256":%q,"size":1}`, name, strings.TrimPrefix(d, "sha256:")))
 	}
-	body := fmt.Sprintf(`{"ref":"ghcr.io/nofireai/hull-assets:darwin-arm64","digest":%q,"verifiedDigest":%q,"files":{%s}}`,
+	body := fmt.Sprintf(`{"ref":"ghcr.io/brig-sh/boot-assets:darwin-arm64","digest":%q,"verifiedDigest":%q,"files":{%s}}`,
 		digest, digest, strings.Join(entries, ","))
 	if err := os.WriteFile(filepath.Join(filepath.Dir(assets.Kernel), "provenance.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
@@ -399,7 +399,7 @@ func TestAnOverriddenBundleReferenceBindsOnlyItsOwnDigest(t *testing.T) {
 		t.Errorf("a reference with no signature of ours was called verified:\n%s", said)
 	}
 
-	const pinned = "ghcr.io/nofireai/hull-assets:darwin-arm64-0.1.5"
+	const pinned = "ghcr.io/brig-sh/boot-assets:0.2.0-darwin-arm64"
 	c, rr = digestRun(t, verify.Warn, writeBootAssets(t, publishedKernel, publishedInitrd, false))
 	t.Setenv("BRIG_BOOT_ASSETS_REF", pinned)
 	_ = c.EnsureRunning(creds.Set{})
@@ -409,5 +409,38 @@ func TestAnOverriddenBundleReferenceBindsOnlyItsOwnDigest(t *testing.T) {
 	}
 	if said := c.Err.(*bytes.Buffer).String(); !strings.Contains(said, "image and boot assets verified") {
 		t.Errorf("the pinned bundle matched and the summary does not say so:\n%s", said)
+	}
+}
+
+// A BRIG_BOOT_ASSETS_REF written when the bundles lived under
+// ghcr.io/nofireai/hull-assets verified then and is outside the policy now,
+// so it boots unchecked under warn. The run says why, and where the bundles
+// went, rather than read like any other foreign reference. Any other foreign
+// reference gets no such line.
+func TestAPinOnTheRetiredBundleRepositorySaysWhereTheBundlesWent(t *testing.T) {
+	const moved = "boot assets moved to " + runtime.BootAssetsRepo
+	for ref, retired := range map[string]bool{
+		"ghcr.io/nofireai/hull-assets:0.1.14-darwin-arm64":               true,
+		"GHCR.io/NOFireAI/hull-assets@sha256:" + strings.Repeat("a", 64): true,
+		"docker.io/someone/kernels:latest":                               false,
+		"ghcr.io/nofireai/hull-assets-mirror:latest":                     false,
+	} {
+		c, rr := digestRun(t, verify.Warn, writeBootAssets(t, publishedKernel, publishedInitrd, false))
+		t.Setenv("BRIG_BOOT_ASSETS_REF", ref)
+		_ = c.EnsureRunning(creds.Set{})
+		reachedRun(t, ref+" under warn", rr)
+		if said := c.Err.(*bytes.Buffer).String(); strings.Contains(said, moved) != retired {
+			t.Errorf("%s under warn: says the move %v, want %v:\n%s", ref, !retired, retired, said)
+		}
+
+		c, rr = digestRun(t, verify.Require, writeBootAssets(t, publishedKernel, publishedInitrd, false))
+		t.Setenv("BRIG_BOOT_ASSETS_REF", ref)
+		err := c.EnsureRunning(creds.Set{})
+		if err == nil || rr.booted != nil {
+			t.Fatalf("%s under require: the run reached the runtime (err %v)", ref, err)
+		}
+		if strings.Contains(err.Error(), moved) != retired {
+			t.Errorf("%s under require: says the move %v, want %v: %v", ref, !retired, retired, err)
+		}
 	}
 }

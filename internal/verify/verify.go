@@ -101,12 +101,26 @@ func DefaultPolicy() Policy {
 // BootAssetsPolicy matches the boot bundle: the kernel and the initrd a
 // genericBoot profile starts, which carry the in-guest agent.
 //
-// A separate policy rather than a second registry on the image one, because
+// A separate policy rather than a second identity on the image one, because
 // the two are separate trust roots. The bundle is published by another
-// repository, under another registry prefix, by another workflow, and running
-// it through DefaultPolicy would land on NotOurs -- a check that inspects
-// nothing and reports success, which is worse than no check because it reads
-// like one.
+// repository and signed by another workflow, and running it through
+// DefaultPolicy would check it against the community-images identity, which
+// never signs a bundle.
+//
+// The prefix is the repository, not the organisation. DefaultPolicy already
+// claims all of ghcr.io/brig-sh/, and a boot policy claiming the same would
+// take a BRIG_BOOT_ASSETS_REF pointed at any image there for a bundle and
+// fail it for want of the bundle's signature, and would leave the two trust
+// roots told apart by nothing but the identity.
+//
+// No separator follows the repository, because one prefix has to cover a tag
+// (":") and a digest ("@"). A reference that only shares the leading bytes,
+// boot-assets-something, is claimed and then fails the identity check: the
+// closed side, not the open one.
+//
+// The bundles brig booted before this one, under ghcr.io/nofireai/hull-assets,
+// are outside the prefix, so an override that still names them is NotOurs and
+// boots unchecked under warn. RetiredBootAssets lets the caller say so.
 //
 // The identity here was read off the signature the published bundle carries
 // rather than written from the repository layout, because a regexp that names
@@ -115,11 +129,25 @@ func DefaultPolicy() Policy {
 // with the dots escaped, for the reason DefaultPolicy gives.
 func BootAssetsPolicy() Policy {
 	return Policy{
-		Registry: "ghcr.io/nofireai/",
-		Identity: `^https://github\.com/NOFireAI/hull-assets/\.github/workflows/build-assets\.yml@refs/heads/main$`,
+		Registry: "ghcr.io/brig-sh/boot-assets",
+		Identity: `^https://github\.com/brig-sh/boot-assets/\.github/workflows/build-assets\.yml@refs/heads/main$`,
 		Issuer:   "https://token.actions.githubusercontent.com",
 		Cosign:   "cosign",
 	}
+}
+
+// retiredBootAssetsRepo is where the boot bundles lived before
+// brig-sh/boot-assets: a private repository whose signatures BootAssetsPolicy
+// no longer accepts.
+const retiredBootAssetsRepo = "ghcr.io/nofireai/hull-assets"
+
+// RetiredBootAssets reports whether ref names a bundle in the repository the
+// boot assets moved away from. Such a reference is NotOurs under
+// BootAssetsPolicy, which is accurate and says nothing about why a pin that
+// used to verify no longer does; the caller adds that.
+func RetiredBootAssets(ref string) bool {
+	rest, ok := strings.CutPrefix(strings.ToLower(normalizeRef(ref)), retiredBootAssetsRepo)
+	return ok && (rest == "" || rest[0] == ':' || rest[0] == '@')
 }
 
 // Replaced reports whether this policy differs from the one brig ships.

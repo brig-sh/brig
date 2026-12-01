@@ -22,7 +22,7 @@ To find removed spellings in a script, run
 [`script/check-retired-spellings.sh`](../script/check-retired-spellings.sh)
 over it.
 
-Three changes are not spellings:
+Four changes are not spellings:
 
 - A word on the `brig run` line
   [changed meaning](#one-word-whose-meaning-changed), and Brig prints no
@@ -31,6 +31,7 @@ Three changes are not spellings:
 - `brig sh` passes its words to the guest command as arguments, so a script
   typed as one quoted word does not run. See
   [A quoted script on `brig sh`](#a-quoted-script-on-brig-sh).
+- The [boot bundle moved](#boot-assets) to another repository.
 
 ## Verbs
 
@@ -456,6 +457,18 @@ Brig refuses to start while `BRIG_TEMPLATE_DIR` is set and
 the directory it named. Set `BRIG_PROFILE_DIR` to the same directory. Beside
 `BRIG_PROFILE_DIR`, which always won, it is ignored. Brig refuses a run that
 still sets `BRIG_CREDENTIALS_CMD`.
+
+## Boot assets
+
+The boot bundle moved from `ghcr.io/nofireai/hull-assets` to
+`ghcr.io/brig-sh/boot-assets`. Brig's default names a release,
+`<version>-<os>-<arch>`, and no longer the moving `<os>-<arch>` tag.
+
+- A `BRIG_BOOT_ASSETS_REF` that names `ghcr.io/nofireai/hull-assets` is no
+  longer verified, because the trust policy for the bundle covers the new
+  repository only. Under `warn` that bundle boots unchecked, and under
+  `require` the run is refused. Both say that the bundles moved. Unset the
+  variable, or point it at a tag of `ghcr.io/brig-sh/boot-assets`.
 
 ## The words `agent` and `profile`
 
