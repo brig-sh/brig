@@ -187,6 +187,7 @@ On macOS, from `internal/runtime/hull.go` unless another file is named:
 
 ```
 hull --version                          # does this hull boot a digest? (0.1.0-rc23 and later)
+hull assets show                        # which bundle does this hull boot? (hullbundle.go)
 hull assets pull [--force]              # HULL_BOOT_ASSETS=<dir> in the environment
 hull assets dir
 hull ps
@@ -383,6 +384,7 @@ Brig asks the runtime few questions about itself:
 | question | command |
 | --- | --- |
 | where do the boot assets live? They are under the store of hull, and a path compiled into Brig can go out of date | `hull assets dir` |
+| which boot bundle does this hull boot? Asked only before Brig hands hull a bundle that Brig chose | the `reference:` line of `hull assets show`, with `HULL_BOOT_ASSETS_REF` removed from its environment |
 | which sandboxes exist, and in what state? | `ps`, on either runtime |
 | which network does a sandbox have? | `inspect`, on either runtime |
 | can this hull pin a digest? | `hull --version` |
@@ -398,7 +400,8 @@ On an old build, Brig drops one feature at a time:
 | a hull with an unreadable `hull --version` answer | Brig pins the image |
 | a hull without `assets dir` | Brig falls back to `~/.hull/assets` |
 | a runtime without `ps -a` | Brig falls back to the plain listing |
-| a gateway that cannot enforce a policy | Brig refuses a run that carries a policy. This is the only refusal |
+| a gateway that cannot enforce a policy | Brig refuses a run that carries a policy |
+| on macOS, a hull that boots `ghcr.io/nofireai/hull-assets`, on a host that has to fetch the boot bundle | Brig refuses the fetch and says to upgrade hull. On Linux Brig fetches the bundle itself, with oras, and does not ask hull. That hull refuses Brig's bundle as foreign, and starts an initrd through an early init that the boot-assets initrd no longer carries |
 | a hull too old for a flag that Brig passes | the run fails at that flag, with the message of hull |
 
 ## What Brig requires of each
@@ -609,6 +612,13 @@ not by the tag:
   same way.
 - hull refuses a reference in any other repository unless
   `HULL_BOOT_ASSETS_ALLOW_FOREIGN` is set. Brig does not set it.
+- The minimum hull is one that boots `ghcr.io/brig-sh/boot-assets`. hull
+  v0.2.0, and the main-channel builds after it that predate the move, boot
+  `ghcr.io/nofireai/hull-assets`, so the line is the repository and not a
+  version. Before it hands hull a bundle that it chose, Brig reads the bundle
+  hull boots from `hull assets show`, and refuses a hull in another
+  repository with a message that says to upgrade. A `BRIG_BOOT_ASSETS_REF`
+  goes to hull as written, and hull's own rules decide.
 - With no verified digest and `BRIG_BOOT_ASSETS_REF` unset, Brig drops any
   `HULL_BOOT_ASSETS_REF` from the environment that it gives hull.
 
