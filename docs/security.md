@@ -1207,8 +1207,8 @@ any of these checks.
 
 | Trust root of the bundle | Value |
 | --- | --- |
-| Registry prefix | `ghcr.io/nofireai/` |
-| Signing identity | The `build-assets.yml` workflow in `NOFireAI/hull-assets` |
+| Registry prefix | `ghcr.io/brig-sh/boot-assets` |
+| Signing identity | The `build-assets.yml` workflow in [`brig-sh/boot-assets`](https://github.com/brig-sh/boot-assets), on `main` |
 | Issuer | The same issuer as the image check |
 
 The kernel's identity is fixed. `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY`
@@ -1264,9 +1264,9 @@ The cases are:
 - files that match only hull's record
 
 `BRIG_VERIFY=off` skips the signature and the digest checks, and one line
-says so. A `BRIG_BOOT_ASSETS_REF` under `ghcr.io/nofireai/` is checked the
-same way against its own digest. Any other reference has no signature of ours,
-so there is no digest to bind.
+says so. A `BRIG_BOOT_ASSETS_REF` under `ghcr.io/brig-sh/boot-assets` is
+checked the same way against its own digest. Any other reference has no
+signature of ours, so there is no digest to bind.
 
 #### The Linux runtime bundle
 
