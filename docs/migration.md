@@ -469,6 +469,11 @@ The boot bundle moved from `ghcr.io/nofireai/hull-assets` to
   repository only. Under `warn` that bundle boots unchecked, and under
   `require` the run is refused. Both say that the bundles moved. Unset the
   variable, or point it at a tag of `ghcr.io/brig-sh/boot-assets`.
+- hull v0.2.0, and the main-channel builds that predate the move, boot the
+  old repository. When the boot bundle has to be fetched, Brig refuses with
+  that hull and says to upgrade it to a build that boots
+  `ghcr.io/brig-sh/boot-assets`. `hull assets show` names the repository a
+  hull boots.
 
 ## The words `agent` and `profile`
 

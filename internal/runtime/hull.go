@@ -419,6 +419,14 @@ func (h *hull) pullAssets(dir string, notice, progress io.Writer) error {
 // fetchAssets is pullAssets for the bundle fetch names, over the files there
 // when fetch.Replace asks.
 func (h *hull) fetchAssets(dir string, fetch BootFetch, notice, progress io.Writer) error {
+	// A reference brig chose, rather than one BRIG_BOOT_ASSETS_REF names, is
+	// in brig's repository at brig's release, and only a hull that boots that
+	// release can take it. An override is the user's to pair with their hull.
+	if fetch.Ref != "" && bootAssetsRefOverride() == "" {
+		if err := h.checkHullBundle(fetch.Ref); err != nil {
+			return err
+		}
+	}
 	end := announce(notice, fetchNotice(fetch), "kernel and initrd downloaded")
 	args := []string{"assets", "pull"}
 	if fetch.Replace {
