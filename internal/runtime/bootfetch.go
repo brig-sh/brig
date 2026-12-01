@@ -18,7 +18,7 @@ import (
 // tag rather than in a multi-platform index: an OCI artifact has an empty
 // config, so the descriptors in an index come out carrying no platform and a
 // matching client resolves nothing.
-const bootAssetsRepo = "ghcr.io/nofireai/hull-assets"
+const bootAssetsRepo = "ghcr.io/brig-sh/boot-assets"
 
 // bootAssetsRef is the bundle for this host.
 //

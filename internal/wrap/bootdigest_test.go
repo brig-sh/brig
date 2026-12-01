@@ -348,7 +348,7 @@ func writeRecord(t *testing.T, assets runtime.BootAssets, digest string, files v
 	for name, d := range files {
 		entries = append(entries, fmt.Sprintf(`%q:{"sha256":%q,"size":1}`, name, strings.TrimPrefix(d, "sha256:")))
 	}
-	body := fmt.Sprintf(`{"ref":"ghcr.io/nofireai/hull-assets:darwin-arm64","digest":%q,"verifiedDigest":%q,"files":{%s}}`,
+	body := fmt.Sprintf(`{"ref":"ghcr.io/brig-sh/boot-assets:darwin-arm64","digest":%q,"verifiedDigest":%q,"files":{%s}}`,
 		digest, digest, strings.Join(entries, ","))
 	if err := os.WriteFile(filepath.Join(filepath.Dir(assets.Kernel), "provenance.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
@@ -399,7 +399,7 @@ func TestAnOverriddenBundleReferenceBindsOnlyItsOwnDigest(t *testing.T) {
 		t.Errorf("a reference with no signature of ours was called verified:\n%s", said)
 	}
 
-	const pinned = "ghcr.io/nofireai/hull-assets:darwin-arm64-0.1.5"
+	const pinned = "ghcr.io/brig-sh/boot-assets:darwin-arm64-0.1.5"
 	c, rr = digestRun(t, verify.Warn, writeBootAssets(t, publishedKernel, publishedInitrd, false))
 	t.Setenv("BRIG_BOOT_ASSETS_REF", pinned)
 	_ = c.EnsureRunning(creds.Set{})

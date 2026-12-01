@@ -102,21 +102,21 @@ func DefaultPolicy() Policy {
 // genericBoot profile starts, which carry the in-guest agent.
 //
 // A separate policy rather than a second registry on the image one, because
-// the two are separate trust roots. The bundle is published by another
-// repository, under another registry prefix, by another workflow, and running
-// it through DefaultPolicy would land on NotOurs -- a check that inspects
-// nothing and reports success, which is worse than no check because it reads
-// like one.
+// the two are separate trust roots. brig-sh/boot-assets publishes the bundle
+// with its own workflow. The images and the bundle share the ghcr.io/brig-sh/
+// prefix, so the image policy would check the bundle against the
+// community-images workflow and fail every boot. The prefix here names the
+// bundle's repository alone.
 //
-// The identity here was read off the signature the published bundle carries
-// rather than written from the repository layout, because a regexp that names
-// a workflow which does not sign anything fails every boot, and one that is
-// too loose passes signatures nobody meant to trust. Anchored at both ends and
-// with the dots escaped, for the reason DefaultPolicy gives.
+// The identity is the one the boot-assets README gives for checking a bundle.
+// A regexp that names a workflow which does not sign anything fails every
+// boot, and one that is too loose passes signatures nobody meant to trust.
+// Anchored at both ends and with the dots escaped, for the reason
+// DefaultPolicy gives.
 func BootAssetsPolicy() Policy {
 	return Policy{
-		Registry: "ghcr.io/nofireai/",
-		Identity: `^https://github\.com/NOFireAI/hull-assets/\.github/workflows/build-assets\.yml@refs/heads/main$`,
+		Registry: "ghcr.io/brig-sh/boot-assets",
+		Identity: `^https://github\.com/brig-sh/boot-assets/\.github/workflows/build-assets\.yml@refs/heads/main$`,
 		Issuer:   "https://token.actions.githubusercontent.com",
 		Cosign:   "cosign",
 	}

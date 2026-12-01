@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const pinnedRef = "ghcr.io/nofireai/hull-assets@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+const pinnedRef = "ghcr.io/brig-sh/boot-assets@sha256:3333333333333333333333333333333333333333333333333333333333333333"
 
 // argsRecordingTool writes a stand-in that logs its arguments and environment
 // and runs body, and returns the stand-in and the log.
@@ -45,7 +45,7 @@ func readLog(t *testing.T, log string) string {
 // override names the tag, so a tag that moved since the check cannot deliver
 // another bundle. A replace asks hull to fetch over the files there.
 func TestFetchAssetsPinsHullToTheVerifiedDigest(t *testing.T) {
-	t.Setenv("BRIG_BOOT_ASSETS_REF", "ghcr.io/nofireai/hull-assets:v9-darwin-arm64")
+	t.Setenv("BRIG_BOOT_ASSETS_REF", "ghcr.io/brig-sh/boot-assets:v9-darwin-arm64")
 	bin, log := argsRecordingTool(t, "hull", "")
 	h := &hull{bin: bin}
 
@@ -135,7 +135,7 @@ printf kernel > "$out/` + bootKernelName() + `"; printf initrd > "$out/` + bootI
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		t.Fatal(err)
 	}
-	digest := strings.TrimPrefix(pinnedRef, "ghcr.io/nofireai/hull-assets@")
+	digest := strings.TrimPrefix(pinnedRef, "ghcr.io/brig-sh/boot-assets@")
 	if rec.Ref != pinnedRef || rec.Digest != digest || rec.VerifiedDigest != digest {
 		t.Errorf("the record names %+v, not the bundle fetched", rec)
 	}

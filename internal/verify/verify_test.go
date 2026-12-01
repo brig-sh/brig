@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	goruntime "runtime"
 	"strings"
 	"testing"
@@ -347,14 +348,12 @@ func TestParseModeStrictRefusesATypo(t *testing.T) {
 }
 
 // The boot assets are a separate trust root from the guest images. They are
-// published by another repository, under another registry prefix, by another
-// workflow, so the image policy would refuse them as NotOurs and check
-// nothing. The identity below was read off the signature the published bundle
-// actually carries, not written from the repository layout.
+// published by another repository, by another workflow. The identity below is
+// the one the boot-assets README gives for checking a bundle.
 func TestBootAssetsPolicyPinsItsOwnRepoAndWorkflow(t *testing.T) {
 	p := BootAssetsPolicy()
 	for _, want := range []string{
-		"NOFireAI/hull-assets",
+		"brig-sh/boot-assets",
 		`build-assets\.yml`,
 		"token.actions.githubusercontent.com",
 	} {
@@ -365,14 +364,54 @@ func TestBootAssetsPolicyPinsItsOwnRepoAndWorkflow(t *testing.T) {
 	if !strings.HasPrefix(p.Identity, "^") || !strings.HasSuffix(p.Identity, "$") {
 		t.Errorf("identity regexp is not anchored at both ends: %s", p.Identity)
 	}
-	// The bundle lives under a different prefix from the images, so a policy
-	// carrying the image prefix would call the bundle NotOurs and check
-	// nothing at all -- a check that always passes.
+	// The images and the bundle are both under ghcr.io/brig-sh/. A policy
+	// carrying the image prefix would check a community image against the
+	// bundle's workflow, so the prefix has to name the bundle's repository.
 	if p.Registry == DefaultPolicy().Registry {
 		t.Error("the boot assets share the image registry prefix, so one policy would check both")
 	}
-	if !strings.HasPrefix("ghcr.io/nofireai/hull-assets:linux-amd64", p.Registry) {
+	if !strings.HasPrefix("ghcr.io/brig-sh/boot-assets:linux-amd64", p.Registry) {
 		t.Errorf("the published bundle is not under the policy's prefix %q", p.Registry)
+	}
+	if strings.HasPrefix("ghcr.io/brig-sh/claude-code:latest", p.Registry) {
+		t.Errorf("a community image is under the boot assets' prefix %q", p.Registry)
+	}
+
+	// Only the boot-assets workflow on main signs a bundle brig boots. The
+	// hull-assets workflow signed the bundles before the move, and brig no
+	// longer accepts it.
+	re := regexp.MustCompile(p.Identity)
+	if !re.MatchString("https://github.com/brig-sh/boot-assets/.github/workflows/build-assets.yml@refs/heads/main") {
+		t.Errorf("the boot-assets workflow on main does not match %s", p.Identity)
+	}
+	for _, signer := range []string{
+		"https://github.com/NOFireAI/hull-assets/.github/workflows/build-assets.yml@refs/heads/main",
+		"https://github.com/brig-sh/boot-assets/.github/workflows/build-assets.yml@refs/heads/attacker",
+		"https://github.com/brig-sh/boot-assets/.github/workflows/build-assets.yml@refs/pull/7/merge",
+		"https://github.com/brig-sh/boot-assets/.github/workflows/build-kernel.yml@refs/heads/main",
+		"https://github.com/brig-sh/community-images/.github/workflows/build-images.yml@refs/heads/main",
+	} {
+		if re.MatchString(signer) {
+			t.Errorf("the boot assets policy accepts %s", signer)
+		}
+	}
+}
+
+// A bundle still named at the old hull-assets repository is not ours any
+// more. It gets the notice a mirror gets, and no signature check passes it.
+func TestTheOldHullAssetsBundleIsNotOurs(t *testing.T) {
+	p := BootAssetsPolicy()
+	p.Cosign = "cosign-that-is-not-installed"
+	for _, ref := range []string{
+		"ghcr.io/nofireai/hull-assets:darwin-arm64",
+		"ghcr.io/nofireai/hull-assets@sha256:" + strings.Repeat("3", 64),
+	} {
+		if got := p.Image(ref).Outcome; got != NotOurs {
+			t.Errorf("Image(%s) = %v, want NotOurs", ref, got)
+		}
+		if got := p.Verify(ref, "").Outcome; got != NotOurs {
+			t.Errorf("Verify(%s) = %v, want NotOurs", ref, got)
+		}
 	}
 }
 

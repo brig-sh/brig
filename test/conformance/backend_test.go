@@ -234,12 +234,12 @@ func TestNerdctlAssetsFromWhatBrigFetched(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rec := `{"ref":"ghcr.io/nofireai/hull-assets:linux-amd64","digest":"sha256:aa","verifiedDigest":"sha256:aa","files":{}}`
+	rec := `{"ref":"ghcr.io/brig-sh/boot-assets:linux-amd64","digest":"sha256:aa","verifiedDigest":"sha256:aa","files":{}}`
 	if err := os.WriteFile(filepath.Join(dir, "provenance.json"), []byte(rec), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out := run(t, s).markdown()
-	if !strings.Contains(out, "| boot assets | `ghcr.io/nofireai/hull-assets:linux-amd64, verified sha256:aa` |") {
+	if !strings.Contains(out, "| boot assets | `ghcr.io/brig-sh/boot-assets:linux-amd64, verified sha256:aa` |") {
 		t.Errorf("the record does not name what brig fetched:\n%s", out)
 	}
 	if strings.Contains(out, data) {
