@@ -145,13 +145,14 @@ case "$verb" in
     # stub has to remember what it was told to mount.
     while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
     shift
-    # Credential delivery feeds the value on stdin to `sh -c 'cat >> "$1"'`,
-    # in pieces, and then asks stat for the file's size to check the whole
-    # of it landed. Keep what was fed, per target, so stat can answer with
-    # the truth rather than a fixed number.
+    # Credential delivery feeds the value on stdin to one script that creates
+    # the file, checks it and fills it (`cat >&3`). The brig CA is fed to
+    # `sh -c 'cat >> "$1"'`. Keep what was fed, per target, so a check can
+    # read the truth rather than a fixed answer.
     if [ "$1" = sh ] && case "${3:-}" in *'cat >'*|*'set -C'*) true ;; *) false ;; esac; then
       fed="$STUB_STATE.fed.$(printf '%s' "${5:-}" | tr / _)"
       case "$3" in
+        *'cat >&3'*) cat > "$fed" ;;
         *'set -C'*) rm -f "$fed" ;;   # the create step empties the file first
         *) cat >> "$fed" ;;
       esac

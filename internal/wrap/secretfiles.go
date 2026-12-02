@@ -2,7 +2,6 @@ package wrap
 
 import (
 	"fmt"
-	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -74,10 +73,12 @@ func (c *Config) deliverSecretFiles() error {
 // releaseTmpfs hands each covered directory to the guest user.
 //
 // Last, and unconditionally. The cover leaves the directory root-owned so that
-// nothing can be planted in it while brig is writing a credential there, which
-// also means the agent cannot write its own state into it until this runs --
-// including on a profile with no files: binding at all, where nothing else
-// would ever hand it over.
+// a guest that is not root plants nothing in it while brig is writing a
+// credential there, which also means such an agent cannot write its own state
+// into it until this runs -- including on a profile with no files: binding at
+// all, where nothing else would ever hand it over. Where the guest is root, as
+// on claude-code, the ownership holds nothing back: secretFileScript is what
+// keeps the value on the tmpfs there.
 func (c *Config) releaseTmpfs() error {
 	var roots []string
 	for _, t := range c.Profile.Tmpfs() {
@@ -268,11 +269,7 @@ func (c *Config) mountVolumes() error {
 				return fmt.Errorf("could not pin %s before covering it: %w", h.Path, err)
 			}
 		}
-		// Phase 2: cover. Left root-owned, and handed to the guest user only
-		// by releaseTmpfs at the very end. A guest that is not root cannot
-		// create in a root-owned directory, so it cannot put a symlink at a
-		// credential's path between brig's check and brig's write. The shipped
-		// profiles run the guest as root, so this covers a custom profile.
+		// Phase 2: cover. Left root-owned until releaseTmpfs, which says why.
 		for _, t := range cover {
 			// A relocated mount point is not in the home, so nothing has
 			// made it yet on a runtime that did not create it at boot.
@@ -399,13 +396,7 @@ func (c *Config) writeSecretFiles() (err error) {
 		return nil
 	}
 
-	// Hold the directories root-owned across the write. A guest that is not
-	// root cannot create in them, so it cannot put a symlink at a credential's
-	// path between brig checking that path and brig writing to it. Root
-	// writing through such a link is an arbitrary write.
-	//
-	// The shipped profiles run the guest as root. This covers a profile whose
-	// guestHome sits under a real user's home.
+	// Hold the directories root-owned across the write: see releaseTmpfs.
 	dirs := c.credentialDirs(pending)
 	if err := c.chownGuest(dirs, guestRootUser); err != nil {
 		return err
@@ -424,16 +415,56 @@ func (c *Config) writeSecretFiles() (err error) {
 	return nil
 }
 
-// writeSecretFile creates one file, checks it, and only then fills it.
+// secretFileScript creates the credential file $1, checks it and fills it from
+// stdin. $2 is its owner, $3 its mode as chmod takes it, $4 the same mode as
+// stat prints it, and $5 the size of the value.
 //
-// Three execs rather than one: the file is created empty with O_EXCL (`set -C`
-// is what makes the shell's > use it), checked to be a regular file of the
-// right ownership on a tmpfs, and only then handed the value. Checking after
-// the write would be checking where a live token had already gone.
+// A root guest can replace the path at any moment, so every check after the
+// create is of descriptor 3, and the value goes through it too. stat -f,
+// stat -L, chown and chmod follow /proc/self/fd/3 to the open file.
 //
-// The checks catch a profile whose volumes: left the path on host disk,
-// whatever the guest account is. Their ordering also closes the window a
-// guest that is not root would have to swap the path for a symlink.
+//   - cd holds the parent directory, so a parent replaced later is not used.
+//     The tmpfs check comes before rm and the create, which are relative to it.
+//   - set -C creates with O_EXCL, which follows no link. It still opens an
+//     existing file that is not a regular one, so the type is checked before
+//     the owner, the mode or the value is written.
+//   - The size is checked because a Feed can report success and deliver
+//     nothing.
+//
+// A root guest that replaces stat, sh or /proc defeats the checks. It can also
+// read the credential and copy it out.
+const secretFileScript = `set -eu
+umask 077
+die() { echo "$*" >&2; exit 1; }
+cd -P -- "${1%/*}"
+fs=$(stat -f -c %T .)
+[ "$fs" = tmpfs ] || die "its directory sits on $fs rather than an ephemeral mount, so writing a credential there would put it on host disk"
+file="./${1##*/}"
+rm -f -- "$file"
+set -C
+exec 3> "$file"
+fd=/proc/self/fd/3
+fs=$(stat -f -c %T "$fd")
+[ "$fs" = tmpfs ] || die "it sits on $fs rather than an ephemeral mount, so writing a credential there would put it on host disk"
+kind=$(stat -L -c %F "$fd")
+case "$kind" in
+regular*) ;;
+*) die "it is a $kind and must be a regular file before a credential goes into it" ;;
+esac
+chown "$2" "$fd"
+chmod "$3" "$fd"
+got=$(stat -L -c '%U|%a' "$fd")
+[ "$got" = "$2|$4" ] || die "it is $got and must be $2|$4 before a credential goes into it"
+cat >&3
+size=$(stat -L -c %s "$fd")
+[ "$size" = "$5" ] || die "it holds $size bytes after delivery, not the $5 written, so the sandbox has no usable credential where it expects one"`
+
+// writeSecretFile creates one file, checks it and fills it, in one exec: see
+// secretFileScript.
+//
+// The answer is the exec's exit status. urunc's exec can drop the output of a
+// command that exits at once, and an empty answer must not read as a check
+// that passed.
 func (c *Config) writeSecretFile(b profile.FileBinding) error {
 	r, err := profile.ParseRef(b.Ref)
 	if err != nil {
@@ -443,8 +474,6 @@ func (c *Config) writeSecretFile(b profile.FileBinding) error {
 	if err != nil {
 		return fmt.Errorf("file %s: %w", b.Path, err)
 	}
-	target := c.mountTarget(b.Path)
-	user := c.Profile.GuestUser()
 	value := c.secrets.Values[r.Name]
 	// Refused before the file exists. An empty file at a credential path is
 	// indistinguishable from a real leak to whoever finds it, and a login
@@ -454,78 +483,24 @@ func (c *Config) writeSecretFile(b profile.FileBinding) error {
 		return fmt.Errorf("%s resolved to an empty value, so the sandbox would have an empty "+
 			"credential where it expects one", b.Path)
 	}
-
-	// rm -f removes the link rather than following it; set -C then refuses to
-	// create through anything that reappeared, so a race loses loudly.
-	create := `set -e; rm -f -- "$1"; umask 077; set -C; : > "$1"; chown "$2" "$1"; chmod "$3" "$1"`
-	if err := c.guestRoot("sh", "-c", create, "sh", target, user,
-		fmt.Sprintf("%04o", mode.Perm())); err != nil {
-		return fmt.Errorf("could not create %s in the sandbox: %w", b.Path, err)
-	}
-	if err := c.verifySecretFile(b, target, user, mode); err != nil {
-		return err
+	// Also refused before the file exists. A second Feed is a second exec,
+	// which would have to open the path again.
+	if l, ok := c.Runtime.(runtime.FeedLimiter); ok && l.MaxFeed() > 0 && len(value) > l.MaxFeed() {
+		return fmt.Errorf("%s is %d bytes and this version of %s takes at most %d in one exec, "+
+			"so brig cannot write it through one open file; install a newer %s",
+			b.Path, len(value), c.Runtime.Kind(), l.MaxFeed(), c.Runtime.Kind())
 	}
 	// The value goes in on stdin. Never argv: see runtime.Var.Secret for
 	// why brig treats a stored credential in a log file as a different
-	// severity of leak from an ambient one. A runtime that cannot carry the
-	// whole value in one Feed says how much it can, and the value goes over
-	// in pieces of that size, each its own exec that appends. See
-	// runtime.FeedLimiter, and hull's MaxFeed for why it has one.
-	piece := len(value)
-	if l, ok := c.Runtime.(runtime.FeedLimiter); ok && l.MaxFeed() > 0 && l.MaxFeed() < piece {
-		piece = l.MaxFeed()
-	}
-	for start := 0; start < len(value); start += piece {
-		end := min(start+piece, len(value))
-		if err := c.Runtime.Feed(runtime.ExecSpec{
-			Name:  c.VMName,
-			User:  guestRootUser,
-			Cmd:   []string{"sh", "-c", `cat >> "$1"`, "sh", target},
-			Stdin: strings.NewReader(value[start:end]),
-		}); err != nil {
-			return fmt.Errorf("could not write %s in the sandbox: %w", b.Path, err)
-		}
-	}
-	// Re-checked after the write for size: a Feed that reported success
-	// while delivering nothing, or a piece that never landed, would leave
-	// the agent with a credential it cannot use and no way to say so.
-	size, err := c.guestOutput("stat", "-c", "%s", target)
-	if err != nil {
-		return fmt.Errorf("%s could not be checked after delivery: %w", b.Path, err)
-	}
-	if got := strings.TrimSpace(size); got != fmt.Sprint(len(value)) {
-		return fmt.Errorf("%s holds %s bytes after delivery, not the %d written, so the sandbox "+
-			"has no usable credential where it expects one", b.Path, got, len(value))
-	}
-	return nil
-}
-
-// verifySecretFile is the check that runs BEFORE the value is written.
-func (c *Config) verifySecretFile(b profile.FileBinding, target, user string, mode fs.FileMode) error {
-	// stat does not follow a symlink without -L, so "regular file" here also
-	// answers "not a link somebody aimed at the workspace".
-	got, err := c.guestOutput("stat", "-c", "%F|%U|%a", target)
-	if err != nil {
-		return fmt.Errorf("could not check %s in the sandbox: %w", b.Path, err)
-	}
-	// "regular empty file" and "regular file" are both stat's answer for what
-	// this check wants -- the file was just created, so it is the empty
-	// spelling that turns up. What is being refused is "symbolic link" and
-	// "directory": stat does not follow a link without -L, so this is also
-	// what answers "not something the sandbox aimed at the workspace".
-	want := fmt.Sprintf("%s|%o", user, mode.Perm())
-	kind, rest, _ := strings.Cut(strings.TrimSpace(got), "|")
-	if !strings.HasPrefix(kind, "regular ") || rest != want {
-		return fmt.Errorf("%s is %q in the sandbox and must be a regular file %q before a "+
-			"credential goes into it", b.Path, strings.TrimSpace(got), want)
-	}
-	fstype, err := c.guestFstype(target)
-	if err != nil {
-		return err
-	}
-	if fstype != "tmpfs" {
-		return fmt.Errorf("%s sits on %s rather than an ephemeral mount, so writing a "+
-			"credential there would put it on host disk", b.Path, fstype)
+	// severity of leak from an ambient one.
+	if err := c.Runtime.Feed(runtime.ExecSpec{
+		Name: c.VMName,
+		User: guestRootUser,
+		Cmd: []string{"sh", "-c", secretFileScript, "sh", c.mountTarget(b.Path), c.Profile.GuestUser(),
+			fmt.Sprintf("%04o", mode.Perm()), fmt.Sprintf("%o", mode.Perm()), fmt.Sprint(len(value))},
+		Stdin: strings.NewReader(value),
+	}); err != nil {
+		return fmt.Errorf("could not write %s in the sandbox: %w", b.Path, err)
 	}
 	return nil
 }

@@ -449,7 +449,7 @@ type Instance struct {
 // Runtime is the container mechanics brig delegates.
 // FeedLimiter is a runtime whose Feed cannot carry more than MaxFeed bytes
 // of stdin in one call. Optional: a runtime without the limit does not
-// implement it, and a caller hands the whole value to one Feed.
+// implement it or answers 0, and a caller hands the whole value to one Feed.
 type FeedLimiter interface {
 	MaxFeed() int
 }

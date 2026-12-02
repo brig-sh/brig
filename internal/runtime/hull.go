@@ -1521,14 +1521,22 @@ func (h *hull) Feed(spec ExecSpec) error {
 	return nil
 }
 
-// maxFeed is the most one Feed carries. hull's guest agent stalls on a
-// stdin frame over about 3.7 KB (brig-sh/hull#82), and the frame is
-// whatever one read of the pipe returns, which brig cannot shape from its
-// end. Bounding what one exec is given is the one way to bound it, and half
-// of the measured limit leaves room for another guest's being lower.
+// maxFeed is the most one Feed carries on a hull before 0.1.0-rc29. The vsock
+// device of the hvi it shipped stalled on a stdin frame over about 3.7 KB
+// (brig-sh/hull#82), and the frame is whatever one read of the pipe returns,
+// which brig cannot shape from its end. Half of the measured limit leaves room
+// for another guest's being lower.
 const maxFeed = 2048
 
-func (h *hull) MaxFeed() int { return maxFeed }
+// MaxFeed is maxFeed on a hull that stalls, and 0, no limit, from 0.1.0-rc29
+// on. An unreadable version is a build from source and gets no limit: if it is
+// old enough to stall, the deadline on the agent call ends the Feed.
+func (h *hull) MaxFeed() int {
+	if hullVersionAtLeast(h.version(), 29, true) {
+		return 0
+	}
+	return maxFeed
+}
 
 // Replace hands the process over. On success it does not return: the agent's
 // TUI gets the real terminal, ^C reaches it rather than brig, and its exit
