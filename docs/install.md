@@ -297,7 +297,7 @@ binaries `containerd-shim-runc-v1` and `-v2`, by name or by path.
 
 ## Building from source
 
-Prerequisites: Go 1.26.0 or newer.
+Prerequisites: Go 1.26.11 or newer.
 
 ```bash
 git clone https://github.com/brig-sh/brig
