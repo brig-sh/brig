@@ -414,11 +414,11 @@ func TestAnOverriddenBundleReferenceBindsOnlyItsOwnDigest(t *testing.T) {
 
 // A BRIG_BOOT_ASSETS_REF written when the bundles lived under
 // ghcr.io/nofireai/hull-assets verified then and is outside the policy now,
-// so it boots unchecked under warn. The run says why, and where the bundles
-// went, rather than read like any other foreign reference. Any other foreign
-// reference gets no such line.
+// so it boots unchecked under warn. The run says to unset or repoint the
+// variable. Under require that replaces the hint to boot unchecked, which any
+// other foreign reference keeps.
 func TestAPinOnTheRetiredBundleRepositorySaysWhereTheBundlesWent(t *testing.T) {
-	const moved = "boot assets moved to " + runtime.BootAssetsRepo
+	const moved = "Unset it, or set it to a tag of " + runtime.BootAssetsRepo
 	for ref, retired := range map[string]bool{
 		"ghcr.io/nofireai/hull-assets:0.1.14-darwin-arm64":               true,
 		"GHCR.io/NOFireAI/hull-assets@sha256:" + strings.Repeat("a", 64): true,
@@ -441,6 +441,9 @@ func TestAPinOnTheRetiredBundleRepositorySaysWhereTheBundlesWent(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), moved) != retired {
 			t.Errorf("%s under require: says the move %v, want %v: %v", ref, !retired, retired, err)
+		}
+		if strings.Contains(err.Error(), "BRIG_VERIFY=warn") == retired {
+			t.Errorf("%s under require: offers BRIG_VERIFY=warn %v, want %v: %v", ref, retired, !retired, err)
 		}
 	}
 }

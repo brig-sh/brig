@@ -9,15 +9,20 @@ import (
 	"strings"
 )
 
-// retiredHullBundleRepo is the repository hull v0.2.0, and every hull built
-// before it moved to brig-sh/boot-assets, fetches its boot assets from. Such a
-// hull refuses a reference anywhere else unless HULL_BOOT_ASSETS_ALLOW_FOREIGN
-// is set, and its early init is not the one a boot-assets initrd carries.
-//
-// The minimum is named by the repository rather than by a version: builds
-// from hull's main channel after v0.2.0 carry versions above it and still
-// boot the old repository, so no version comparison draws the line.
-const retiredHullBundleRepo = "ghcr.io/nofireai/hull-assets"
+// HullBundleError is the refusal to hand a bundle to a hull that boots another
+// repository. It is a type so a caller can tell this refusal from a failed
+// fetch.
+type HullBundleError struct {
+	Bin  string // the hull brig asked
+	Have string // the reference that hull boots
+	Want string // the reference brig was about to hand it
+}
+
+func (e *HullBundleError) Error() string {
+	return fmt.Sprintf("refusing to fetch the boot assets: hull at %s boots %s, but this "+
+		"brig needs %s. Upgrade hull to a release later than v0.2.0, then run brig again. "+
+		"To see the bundle a hull boots, run `hull assets show`", e.Bin, e.Have, e.Want)
+}
 
 // hullBundleRef is the reference the hull at bin fetches when nobody names
 // one, read off the reference line of `hull assets show`, or "" when this hull
@@ -54,6 +59,10 @@ func (h *hull) hullBundleRef() string {
 // environment variable brig does not set, which reads as a fault in hull. Asked
 // first, the refusal names what to upgrade.
 //
+// The check compares repositories and not versions. Builds from hull's main
+// channel after v0.2.0 carry versions above it and can still boot the old
+// repository.
+//
 // A hull that printed no reference line is not refused here: there is nothing
 // to compare, and its own fetch says what it thinks of the reference.
 func (h *hull) checkHullBundle(ref string) error {
@@ -61,11 +70,7 @@ func (h *hull) checkHullBundle(ref string) error {
 	if have == "" || strings.EqualFold(refRepo(have), BootAssetsRepo) {
 		return nil
 	}
-	return fmt.Errorf("refusing to fetch the boot assets: the hull at %s boots %s, and "+
-		"this brig boots %s. The kernel and initrd come from one release and the runtime "+
-		"that boots them from another, and these two do not match. Upgrade hull to a build "+
-		"that boots %s: hull v0.2.0, and the builds before the move, boot %s",
-		h.bin, have, ref, BootAssetsRepo, retiredHullBundleRepo)
+	return &HullBundleError{Bin: h.bin, Have: have, Want: ref}
 }
 
 // refRepo is the repository part of an image reference: everything before the

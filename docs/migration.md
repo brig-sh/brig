@@ -467,13 +467,12 @@ The boot bundle moved from `ghcr.io/nofireai/hull-assets` to
 - A `BRIG_BOOT_ASSETS_REF` that names `ghcr.io/nofireai/hull-assets` is no
   longer verified, because the trust policy for the bundle covers the new
   repository only. Under `warn` that bundle boots unchecked, and under
-  `require` the run is refused. Both say that the bundles moved. Unset the
-  variable, or point it at a tag of `ghcr.io/brig-sh/boot-assets`.
+  `require` the run is refused. Both messages say to unset the variable, or
+  to point it at a tag of `ghcr.io/brig-sh/boot-assets`.
 - hull v0.2.0, and the main-channel builds that predate the move, boot the
   old repository. When the boot bundle has to be fetched, Brig refuses with
-  that hull and says to upgrade it to a build that boots
-  `ghcr.io/brig-sh/boot-assets`. `hull assets show` names the repository a
-  hull boots.
+  that hull and says to upgrade it to a release later than v0.2.0.
+  `hull assets show` names the repository a hull boots.
 
 ## The words `agent` and `profile`
 
