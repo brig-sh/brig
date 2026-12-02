@@ -1,6 +1,6 @@
 module github.com/brig-sh/brig/enterprise
 
-go 1.26.0
+go 1.26.11
 
 require (
 	github.com/brig-sh/brig v0.0.0
