@@ -356,6 +356,21 @@ func TestRequestBodyTextRuleSkipsVettedNames(t *testing.T) {
 	wantAudit(t, r.lastAudit(), "reason=text")
 }
 
+// A model that only a `*` entry let through is text. The glob takes any
+// suffix, and a skip would carry a credential past toolResultDeny in it.
+func TestRequestBodyTextRuleReadsAModelAGlobLetThrough(t *testing.T) {
+	r := newBodyRig(t, v1alpha1.PresetClaudeCode, &v1alpha1.RequestBody{
+		Models:         []string{"claude-haiku-*"},
+		ToolResultDeny: []string{`AKIA[0-9A-Z]{16}`},
+	})
+	resp, body := r.messages(`{"model":"claude-haiku-AKIAABCDEFGHIJKLMNOP","messages":[{"role":"user","content":"hi"}]}`)
+	wantAnthropicError(t, resp, body, http.StatusForbidden, "permission_error")
+	wantAudit(t, r.lastAudit(), "reason=text")
+	if strings.Contains(string(body), "AKIAABCDEFGHIJKLMNOP") {
+		t.Errorf("the refusal hands the matched text back: %s", body)
+	}
+}
+
 // A beta that may carry tools inside messages would take them past
 // request.body.tools, so a route with tools rules does not forward it.
 func TestRequestBodyToolsDropsToolBetas(t *testing.T) {
