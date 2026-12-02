@@ -238,6 +238,99 @@ func checkBody(rules *v1alpha1.RequestBody, held *heldBody) *bodyRefusal {
 	return nil
 }
 
+// checkTarget runs the toolResultDeny patterns over the path and the query
+// of a call the route serves. Both reach the upstream as sent, so either is
+// a way to send text past the body check. The query is read as sent and
+// decoded, so an escape hides nothing.
+func checkTarget(rules *v1alpha1.RequestBody, rest, rawQuery string) *bodyRefusal {
+	if len(rules.ToolResultDeny) == 0 {
+		return nil
+	}
+	texts := []string{rest}
+	if rawQuery != "" {
+		texts = append(texts, rawQuery, unescapeLeniently(rawQuery))
+	}
+	for _, p := range rules.ToolResultDeny {
+		re := regexp.MustCompile(p)
+		if slices.ContainsFunc(texts, re.MatchString) {
+			// As for the body, the message names the rule and never the
+			// text it matched.
+			return &bodyRefusal{"toolResultDeny", "text",
+				"brig broker refused this request: text in the request path or query matches request.body.toolResultDeny"}
+		}
+	}
+	return nil
+}
+
+// unescapeLeniently decodes every %XX of s and turns each + into a space, and
+// keeps an escape that is not one as it is. url.QueryUnescape gives up on
+// the whole string at the first bad escape, while an upstream decodes each
+// parameter on its own, so one bad escape would hide the decoded text of
+// every other parameter.
+func unescapeLeniently(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '+':
+			b.WriteByte(' ')
+		case c == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]):
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c <= '9':
+		return c - '0'
+	case c <= 'F':
+		return c - 'A' + 10
+	}
+	return c - 'a' + 10
+}
+
+// checkModelRead refuses a GET /v1/models/{id} for a model request.body.models
+// does not take, so a route with a models rule answers only about the models
+// it serves. It runs after checkTarget: its message names the model.
+func checkModelRead(rules *v1alpha1.RequestBody, rest string) *bodyRefusal {
+	if len(rules.Models) == 0 {
+		return nil
+	}
+	id := modelOf(rest)
+	if id == "" || slices.ContainsFunc(rules.Models, func(g string) bool { return matchStar(g, id) }) {
+		return nil
+	}
+	model := clip(id, clipName)
+	return &bodyRefusal{"models", "model=" + model,
+		fmt.Sprintf("brig broker refused this request: model %q is not in request.body.models %s", model, list(rules.Models))}
+}
+
+// modelOf returns the {id} of a GET /v1/models/{id} that callOf sorted as a
+// read, as sent, without a ;parameter or a trailing slash. It is "" for
+// GET /v1/models.
+func modelOf(rest string) string {
+	segs := strings.Split(strings.TrimRight(rest, "/"), "/")
+	for i, s := range segs {
+		if j := strings.IndexAny(s, semicolons); j >= 0 {
+			segs[i] = s[:j]
+		}
+	}
+	path := strings.Join(segs, "/")
+	if len(path) <= len(modelsPath)+1 || !strings.EqualFold(path[:len(modelsPath)+1], modelsPath+"/") {
+		return ""
+	}
+	return path[len(modelsPath)+1:]
+}
+
 // textHit reports whether a pattern matches a string of body, a key or a
 // value, at any depth. The model reads more than tool results: the system
 // prompt, the history the guest sends back, tool inputs, documents and

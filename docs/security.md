@@ -363,11 +363,13 @@ scope is the limit there. See [GraphQL requests](broker.md#graphql-requests).
 
 On an Anthropic route, `request.body` checks `POST /v1/messages` for the
 model, the tool names, `max_tokens` and every string in the body. The string
-check skips only a model or a tool name that an allow list of the rule
-names exactly. A model that a `*` entry let through is read as text. The
-broker rewrites a denied `tool_use` block in the answer to that call. The
-route refuses every other call except `GET /v1/models` and
-`GET /v1/models/{id}`. A pattern finds text as it is written, so it does not
+check skips only a model or a tool name that an allow list of the rule names
+exactly. A model that a `*` entry let through is read as text. The broker
+rewrites a denied `tool_use` block in the answer to that call. The route
+refuses every other call except `GET /v1/models` and `GET /v1/models/{id}`.
+The patterns read the path and the query of every call the route serves as
+well. With `models` set, a `GET /v1/models/{id}` is refused for a model the
+rule does not take. A pattern finds text as it is written, so it does not
 stop an agent that encodes the text first. The rewrite guards against the
 model asking for a tool. It does not stop a process in the guest from
 running that tool itself.

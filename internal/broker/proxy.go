@@ -132,6 +132,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(rec, "brig broker: no such route", http.StatusNotFound)
 		return
 	}
+	// A path that a toolResultDeny pattern matches stays out of the audit
+	// line from here on, whichever step refuses the request.
+	if body := bodyRules(&rt.spec); body != nil && checkTarget(body, p.rest, r.URL.RawQuery) != nil {
+		a.path = withheldPath
+	}
 	// A route that does not vend is not served in clear text. The refusal
 	// comes before the token is read, so the token opens nothing there, and
 	// reads as for a route the sandbox does not have.
@@ -306,7 +311,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.policy, a.rule, a.reason = rt.policy, "spec.routes["+p.route+"].request.body", "path"
 			writeAnthropicError(rec, http.StatusForbidden, "permission_error", refusedCall(r.Method, p.rest))
 			return
+		case readCall:
+			if ref := checkTarget(body, p.rest, r.URL.RawQuery); ref != nil {
+				refuseTarget(rec, a, rt, p, ref)
+				return
+			}
+			if ref := checkModelRead(body, p.rest); ref != nil {
+				a.check = "body"
+				a.policy, a.rule, a.reason = rt.policy, ref.rule(p.route), ref.reason
+				writeAnthropicError(rec, ref.status(), ref.errorType(), ref.message)
+				return
+			}
 		case checkCall:
+			if ref := checkTarget(body, p.rest, r.URL.RawQuery); ref != nil {
+				refuseTarget(rec, a, rt, p, ref)
+				return
+			}
 			// The held buffer is the body as sent: findPlaceholder inflates a
 			// copy for its scan alone. The rules would read compressed bytes,
 			// and the upstream the JSON inside them, so a compressed body is
@@ -1179,3 +1199,17 @@ func (h *Handler) writeAudit(ctx context.Context, a *auditLine, status int, dur 
 	}
 	h.audit.LogAttrs(ctx, slog.LevelInfo, "broker", attrs...)
 }
+
+// refuseTarget answers a call whose path or query a toolResultDeny pattern
+// matched. The audit line keeps the call and withholds the path, which holds
+// the matched text: the rule keeps that text out of logs as well as upstream.
+func refuseTarget(w http.ResponseWriter, a *auditLine, rt *route, p routePath, ref *bodyRefusal) {
+	a.check = "body"
+	a.policy, a.rule, a.reason = rt.policy, ref.rule(p.route), ref.reason
+	a.path = withheldPath
+	writeAnthropicError(w, ref.status(), ref.errorType(), ref.message)
+}
+
+// withheldPath is the path an audit line records for a call whose path or
+// query a toolResultDeny pattern matched.
+const withheldPath = "(withheld: matches request.body.toolResultDeny)"
