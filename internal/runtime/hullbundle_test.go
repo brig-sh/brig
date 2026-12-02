@@ -11,7 +11,8 @@ import (
 
 // bundleHull writes a hull stand-in whose `assets show` prints hull's own
 // default reference the way every hull since v0.1.0-rc10 does, honouring
-// HULL_BOOT_ASSETS_REF as hull does, and whose `assets pull` leaves a mark.
+// HULL_BOOT_ASSETS_REF as hull does, and whose `assets pull` leaves a mark. Its
+// `assets dir` is the directory assets beside bin, which it does not create.
 func bundleHull(t *testing.T, defaultRef string) (bin, pulled string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -25,6 +26,9 @@ case "$1 $2" in
 	echo "directory: /nowhere"
 	echo "reference: ${HULL_BOOT_ASSETS_REF:-` + defaultRef + `}"
 	echo "provenance: none (the boot assets have not been fetched here)"
+	;;
+"assets dir")
+	echo '` + filepath.Join(dir, "assets") + `'
 	;;
 "assets pull")
 	echo "$HULL_BOOT_ASSETS_REF" > '` + pulled + `'
@@ -64,14 +68,26 @@ func TestAHullBeforeBootAssetsIsRefusedBeforeTheFetch(t *testing.T) {
 		t.Error("the bundle was fetched although the hull was refused")
 	}
 
-	// wrap matches the type to keep the refusal out of another one, so it has
-	// to survive the resolve that wraps it.
+	// The resolve returns the refusal as it is, on a first fetch and over an
+	// older bundle, so wrap can match its type.
 	t.Setenv("BRIG_BOOT_ASSETS", "")
-	t.Setenv("HOME", t.TempDir())
-	_, err = h.ResolveBootAssets(BootFetch{Ref: pinnedRef, Replace: true}, nil, nil)
-	var refusal *HullBundleError
-	if !errors.As(err, &refusal) {
-		t.Errorf("the resolve lost the hull refusal: %v", err)
+	dir := filepath.Join(filepath.Dir(bin), "assets")
+	for _, replace := range []bool{false, true} {
+		if replace {
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{bootKernelName(), bootInitrdName} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("older"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		_, rerr := h.ResolveBootAssets(BootFetch{Ref: pinnedRef, Replace: replace}, nil, nil)
+		var refusal *HullBundleError
+		if !errors.As(rerr, &refusal) || rerr.Error() != err.Error() {
+			t.Errorf("replace %v: the resolve returned %v, want %v", replace, rerr, err)
+		}
 	}
 }
 
