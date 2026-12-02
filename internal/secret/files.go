@@ -64,6 +64,13 @@ func OpenFiles(dir string) (*Files, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the secret directory %s: %w", dir, err)
 	}
+	// Each entry is resolved through a root on the directory, as Read does, so
+	// a link out of it fails here and never reads as a secret.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the secret directory %s: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
 	f := &Files{dir: dir}
 	for _, e := range entries {
 		name := e.Name()
@@ -75,7 +82,7 @@ func OpenFiles(dir string) (*Files, error) {
 			continue
 		}
 		path := filepath.Join(dir, name)
-		fi, err := os.Stat(path)
+		fi, err := root.Stat(name)
 		if err != nil {
 			return nil, fmt.Errorf("cannot read the secret %s: %w", path, err)
 		}
@@ -162,19 +169,26 @@ func (f *Files) Update(name string, _ []byte) error { return f.refuse(name) }
 func (f *Files) Delete(name string) error { return f.refuse(name) }
 
 // List returns the regular files with valid names, sorted by name, each with
-// its modification time and no provenance. Values are never read.
+// its modification time and no provenance. Values are never read. An entry is
+// resolved through a root on the directory, so a link out of it is an error,
+// not a secret.
 func (f *Files) List() ([]Secret, error) {
 	entries, err := os.ReadDir(f.dir)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the secret directory %s: %w", f.dir, err)
 	}
+	root, err := os.OpenRoot(f.dir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the secret directory %s: %w", f.dir, err)
+	}
+	defer func() { _ = root.Close() }()
 	var out []Secret
 	for _, e := range entries {
 		name := e.Name()
 		if ValidName(name) != nil {
 			continue
 		}
-		fi, err := os.Stat(filepath.Join(f.dir, name))
+		fi, err := root.Stat(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

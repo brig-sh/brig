@@ -898,7 +898,8 @@ reaches:
 | --- | --- |
 | A regular file that is not world-readable (`mode & 0004 == 0`) | Serves it |
 | A regular file that any user on the node can read | Refuses to start, and the error names the file. Set `defaultMode: 0440` on the volume |
-| A name inside the secret-name grammar whose link dangles, or that cannot be read | Refuses to start, and the error names it |
+| A name inside the secret-name grammar whose link dangles, leads out of the directory, or cannot be stat'd | Refuses to start, and the error names it |
+| A regular file the broker's user cannot open | Starts. Each request of a route that needs it fails with 502, and its audit line says `check=credential` |
 | A name outside the grammar, such as `ca.crt` (letters, digits, `-` and `_`, starting with a letter; a dot does not fit) | Skips it, and `broker.log` names it once at start |
 | A directory, or another entry that is not a regular file | Skips it, and `broker.log` names it once at start |
 | A name that starts with a dot, such as `..data` | Ignores it. It is the kubelet's own |

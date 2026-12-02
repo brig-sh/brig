@@ -224,3 +224,40 @@ func TestFilesRefusesADanglingSecretLink(t *testing.T) {
 		t.Fatalf("Skipped() = %q, want [ca.crt]", got)
 	}
 }
+
+// List resolves each entry through the same root as Read. A link planted out
+// of the directory after the open is not listed as a secret, so its name and
+// its target's modification time stay out of the answer.
+func TestFilesListDoesNotFollowALinkOutOfTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	writeSecretFile(t, outside, "gh-token", []byte("ghp_outside"), 0o440)
+	writeSecretFile(t, dir, "inventory-token", []byte("inv"), 0o440)
+	f := openFiles(t, dir)
+	if err := os.Symlink(filepath.Join(outside, "gh-token"), filepath.Join(dir, "gh-token")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.List()
+	for _, s := range got {
+		if s.Name == "gh-token" {
+			t.Fatalf("List returned the link out of the directory as a secret: %+v", got)
+		}
+	}
+	if err == nil {
+		t.Fatalf("List over a link out of the directory = %+v, want an error naming it", got)
+	}
+}
+
+// A link out of the directory at open time fails the open, as a dangling one
+// does: it is a secret the operator meant to mount and cannot be read here.
+func TestOpenFilesRefusesALinkOutOfTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	writeSecretFile(t, outside, "gh-token", []byte("ghp_outside"), 0o440)
+	if err := os.Symlink(filepath.Join(outside, "gh-token"), filepath.Join(dir, "gh-token")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenFiles(dir); err == nil {
+		t.Fatalf("OpenFiles over a link out of the directory = %+v, want an error", f)
+	}
+}
