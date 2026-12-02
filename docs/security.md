@@ -1268,8 +1268,8 @@ The cases are:
 says so. A `BRIG_BOOT_ASSETS_REF` under `ghcr.io/brig-sh/boot-assets` is checked the
 same way against its own digest. Any other reference has no signature of ours,
 so there is no digest to bind. That includes `ghcr.io/nofireai/hull-assets`,
-where the bundles lived before, and for it the warning or the refusal also
-says that they moved.
+where the bundles lived before, and for it the warning or the refusal says to
+unset the variable or point it at `ghcr.io/brig-sh/boot-assets`.
 
 #### The Linux runtime bundle
 

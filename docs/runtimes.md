@@ -617,8 +617,9 @@ not by the tag:
   `ghcr.io/nofireai/hull-assets`, so the line is the repository and not a
   version. Before it hands hull a bundle that it chose, Brig reads the bundle
   hull boots from `hull assets show`, and refuses a hull in another
-  repository with a message that says to upgrade. A `BRIG_BOOT_ASSETS_REF`
-  goes to hull as written, and hull's own rules decide.
+  repository with a message that says to upgrade to a release later than
+  v0.2.0. A `BRIG_BOOT_ASSETS_REF` goes to hull as written, and hull's own
+  rules decide.
 - With no verified digest and `BRIG_BOOT_ASSETS_REF` unset, Brig drops any
   `HULL_BOOT_ASSETS_REF` from the environment that it gives hull.
 

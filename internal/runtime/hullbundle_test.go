@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -54,13 +55,23 @@ func TestAHullBeforeBootAssetsIsRefusedBeforeTheFetch(t *testing.T) {
 		t.Fatal("a hull that boots ghcr.io/nofireai/hull-assets was handed a brig-sh/boot-assets bundle")
 	}
 	for _, want := range []string{"ghcr.io/nofireai/hull-assets:darwin-arm64", pinnedRef,
-		"Upgrade hull to a build that boots " + BootAssetsRepo} {
+		"Upgrade hull to a release later than v0.2.0", "`hull assets show`"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not name %q: %v", want, err)
 		}
 	}
 	if _, statErr := os.Stat(pulled); statErr == nil {
 		t.Error("the bundle was fetched although the hull was refused")
+	}
+
+	// wrap matches the type to keep the refusal out of another one, so it has
+	// to survive the resolve that wraps it.
+	t.Setenv("BRIG_BOOT_ASSETS", "")
+	t.Setenv("HOME", t.TempDir())
+	_, err = h.ResolveBootAssets(BootFetch{Ref: pinnedRef, Replace: true}, nil, nil)
+	var refusal *HullBundleError
+	if !errors.As(err, &refusal) {
+		t.Errorf("the resolve lost the hull refusal: %v", err)
 	}
 }
 

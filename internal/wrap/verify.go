@@ -414,20 +414,21 @@ func (c *Config) verifyBootAssets() error {
 		//
 		// A pin on the repository the bundles moved away from verified before
 		// the move and is unchecked after it, with nothing in the run to say
-		// why. That one is named, with where the bundles are now.
+		// why. The message for that one names the fix, and under require the fix
+		// replaces the hint to boot unchecked.
 		moved := ""
 		if verify.RetiredBootAssets(ref) {
-			moved = fmt.Sprintf("brig's boot assets moved to %s, and BRIG_BOOT_ASSETS_REF "+
-				"still names the repository they left", runtime.BootAssetsRepo)
+			moved = fmt.Sprintf("BRIG_BOOT_ASSETS_REF names a repository that brig no longer "+
+				"verifies. Unset it, or set it to a tag of %s", runtime.BootAssetsRepo)
 		}
 		if c.Verify == verify.Require {
-			err := fmt.Errorf("refusing to boot: the boot assets at %s are not published "+
-				"by brig, so their signature cannot be checked (BRIG_VERIFY=require). "+
-				"Set BRIG_VERIFY=warn to boot them unchecked", ref)
+			hint := "Set BRIG_VERIFY=warn to boot them unchecked"
 			if moved != "" {
-				err = fmt.Errorf("%w. %s", err, notice.Sentence(moved))
+				hint = moved
 			}
-			return err
+			return fmt.Errorf("refusing to boot: the boot assets at %s are not published "+
+				"by brig, so their signature cannot be checked (BRIG_VERIFY=require). %s",
+				ref, hint)
 		}
 		n := notice.New("boot assets " + ref + " are not published by brig").
 			Note("nothing was checked about the kernel this sandbox boots")
@@ -522,6 +523,10 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 	// until somebody deleted them by hand.
 	if differ != "" && c.staleBundle(assets) {
 		if rerr := c.refetchBootAssets(assets); rerr != nil {
+			var hull *runtime.HullBundleError
+			if errors.As(rerr, &hull) {
+				return hull
+			}
 			return fmt.Errorf("refusing to boot: the boot assets in %s are an older bundle than the "+
 				"one that verified, %s, and fetching that one failed: %v", filepath.Dir(assets.Kernel), bundle, rerr)
 		}
