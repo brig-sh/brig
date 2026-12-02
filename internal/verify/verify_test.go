@@ -374,7 +374,7 @@ func TestBootAssetsPolicyPinsItsOwnRepoAndWorkflow(t *testing.T) {
 	// One prefix covers the bundle by tag and by digest: a pinned
 	// BRIG_BOOT_ASSETS_REF that fell outside it would boot unchecked.
 	for _, ref := range []string{
-		"ghcr.io/brig-sh/boot-assets:0.2.1-linux-amd64",
+		"ghcr.io/brig-sh/boot-assets:0.2.2-linux-amd64",
 		"ghcr.io/brig-sh/boot-assets@sha256:" + strings.Repeat("a", 64),
 	} {
 		if !strings.HasPrefix(ref, p.Registry) {
@@ -702,7 +702,7 @@ func TestRetiredBootAssetsNamesOnlyTheOldRepository(t *testing.T) {
 		"ghcr.io:443/NOFireAI/hull-assets:0.1.14-linux-amd64":            true,
 		"ghcr.io/nofireai/hull-assets@sha256:" + strings.Repeat("a", 64): true,
 		"ghcr.io/nofireai/hull-assets-mirror:darwin-arm64":               false,
-		"ghcr.io/brig-sh/boot-assets:0.2.1-darwin-arm64":                 false,
+		"ghcr.io/brig-sh/boot-assets:0.2.2-darwin-arm64":                 false,
 		"ghcr.io/nofireai/urunc-claude-desktop:aarch64":                  false,
 	} {
 		if got := RetiredBootAssets(ref); got != want {
