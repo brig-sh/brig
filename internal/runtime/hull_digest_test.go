@@ -133,6 +133,25 @@ func TestHullLocalDigestIsUnknown(t *testing.T) {
 	}
 }
 
+// A hull that stalls on a large stdin frame declares the bound, and one that
+// does not declares none: brig refuses a credential over the bound.
+func TestHullMaxFeedFollowsTheVersion(t *testing.T) {
+	cases := []struct {
+		out  string
+		want int
+	}{
+		{"hull version 0.1.0-rc28", maxFeed},
+		{"hull v0.1.0-rc29 (4f5b4cb, 2026-09-24, go1.26.5, darwin/arm64)", 0},
+		{"hull v0.2.0 (d0eab08, 2026-11-19, go1.26.8, linux/amd64)", 0},
+		{"hull dev (4f5b4cb, 2026-09-24, go1.26.5, darwin/arm64)", 0},
+	}
+	for _, tc := range cases {
+		if got := stubHull(t, tc.out).(FeedLimiter).MaxFeed(); got != tc.want {
+			t.Errorf("MaxFeed on %q = %d, want %d", tc.out, got, tc.want)
+		}
+	}
+}
+
 // TestVersionToken reads the version out of each --version line a runtime has
 // printed. hull moved the version off the end of the line when it started
 // reporting its build, so a reader of the last word got the platform.

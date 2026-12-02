@@ -27,15 +27,15 @@ path.
 | binary | why Brig runs it |
 | --- | --- |
 | `/bin/true` | The readiness probe. Brig runs it until it succeeds |
-| `cat` | Reads a marker file in the guest home, `/proc/self/mountinfo` and `/proc/swaps`. Also writes a credential, as `sh -c 'cat > "$1"'` with the value on stdin |
-| `sh` | Three short scripts: create a credential file with `set -C`, write the value into it, create a mount target |
-| `stat` | `stat -c '%F\|%U\|%a'` proves that the target of a credential is a regular file of the right ownership and mode before the value goes into it. `stat -c %s` proves that it is not empty afterwards. `stat -f -c %T` reports the filesystem that a path sits on |
+| `cat` | Reads a marker file in the guest home, `/proc/self/mountinfo` and `/proc/swaps`. Also writes a credential, inside the script that `sh` runs, with the value on stdin |
+| `sh` | Two short scripts. One creates a credential file with `set -C`, checks it and writes the value, all through one open descriptor. The other creates a mount target |
+| `stat` | `stat -L -c` on `/proc/self/fd/3` proves that the open credential file is a regular file (`%F`) of the right ownership and mode (`%U\|%a`) before the value goes into it, and that it holds the whole value (`%s`) afterwards. `stat -f -c %T` reports the filesystem that a path or the open file sits on |
 | `mount` | `mount -t tmpfs` covers a directory that the profile declares. `mount --bind` keeps each hostmount in place under it |
 | `mkdir` | Creates mount targets, as `mkdir -p` and inside a shell script as `mkdir -p -- "$(dirname "$1")"` |
 | `dirname` | Inside that same script. It is an external command and not a shell builtin |
 | `chown` | Hands the covered directories to root across a credential write and back to the guest user afterwards. Also sets the owner of the credential file |
 | `chmod` | Sets the mode that a `files:` binding declares |
-| `rm` | `rm -f --` at the credential path before Brig creates it, so a planted symlink is removed and not followed |
+| `rm` | `rm -f --` on the credential file before Brig creates it, in a directory already checked to be `tmpfs`, so a planted symlink is removed and not followed |
 | `sleep` | **Linux only.** The sandbox runs `sleep infinity` so that it outlives each exec |
 | `bash` | `brig sh` runs `bash -l`. `brig sh <agent> <command...>` runs `bash -lc '"$@"' bash <command...>`. `brig sh <agent> -c '<script>'` runs `bash -lc '<script>'`. This applies to every profile, whatever its `binary:` field says |
 | the profile's `binary:` | `brig run` execs it. `claude` for claude-code, `codex` for codex, and so on |
@@ -195,9 +195,20 @@ from inside the guest:
 
 - Each covered directory must read as `tmpfs`, and each hostmount must not.
 - A guest that cannot answer fails the run.
+- One script creates each credential file with `O_EXCL`, in a directory it
+  has checked to be `tmpfs`, and holds it open. The checks and the write are
+  of that open file and not of its path. An agent that replaces the path while
+  Brig writes, as root can, redirects nothing: the value goes to the file that
+  was checked, or the run stops.
 - The covered directory stays root-owned until every credential is written,
-  and Brig hands it to the guest user last. The agent has no window in which
-  to plant a symlink at the path of a credential.
+  and Brig hands it to the guest user last. On a profile whose guest is not
+  root, such as `claude-desktop`, the agent cannot create anything in it until
+  then. On one whose guest is root, such as `claude-code`, this holds nothing
+  back.
+
+The checks use the guest's own `sh`, `stat` and `/proc`. They do not hold
+against a root agent that has replaced those. Such an agent can also read the
+credential it is given and copy it anywhere the sandbox can write.
 
 ## `volumes` and `files`
 
