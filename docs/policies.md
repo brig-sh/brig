@@ -443,15 +443,19 @@ assistant turn empty, and the Messages API refuses an empty turn when the agent
 sends its history back. `refuse` is the default for that reason.
 
 A route with `request.body` serves three calls. It checks `POST
-/v1/messages`, and it passes `GET /v1/models` and `GET /v1/models/{id}`
-unread, because they take no body and answer with no tool call. It refuses
-every other call with 403, such as `/v1/messages/batches`,
-`/v1/messages/count_tokens`, `/v1/chat/completions` and `/v1/complete`. Those
-calls take a model, tools and a prompt in shapes the rules do not read, or
-answer where the rewrite does not look. The method of the checked call is
-read in any case, so `post` is checked as `POST`. A trailing slash, a
-`;parameter` or a path in another case does not change which call a request
-is.
+/v1/messages`, and it passes `GET /v1/models` and `GET /v1/models/{id}`,
+which take no body and answer with no tool call. The path and the query of
+each call reach the upstream as sent, so `toolResultDeny` reads them too.
+With `models` set, a `GET /v1/models/{id}` for a model the rule does not
+take is refused. A path or query that a pattern matched is withheld from the
+audit line, which records `(withheld: matches request.body.toolResultDeny)`
+in its place. It refuses every other call with 403, such as
+`/v1/messages/batches`, `/v1/messages/count_tokens`, `/v1/chat/completions`
+and `/v1/complete`. Those calls take a model, tools and a prompt in shapes
+the rules do not read, or answer where the rewrite does not look. The method
+of the checked call is read in any case, so `post` is checked as `POST`. A
+trailing slash, a `;parameter` or a path in another case does not change
+which call a request is.
 
 ### Client certificates
 

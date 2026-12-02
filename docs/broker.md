@@ -150,7 +150,9 @@ error of that step, and the upstream is never dialed.
    preset](policies.md#the-gcp-preset).
 8. On a route with `request.body`, refuse any call but `POST /v1/messages`,
    `GET /v1/models` and `GET /v1/models/{id}` with 403, and check the body of
-   a `POST /v1/messages`. A compressed body is a 415. A body that is not JSON
+   a `POST /v1/messages`. The `toolResultDeny` patterns read the path and the
+   query of each served call, and `models` reads the `{id}` of a
+   `GET /v1/models/{id}`. A compressed body is a 415. A body that is not JSON
    is a 400. A miss is a 403 in the Anthropic error shape. No credential has
    been read yet.
 9. Resolve the credential through the secret broker. A failure is a 502,
@@ -488,7 +490,7 @@ changes:
 | 415 | The request body has a `Content-Encoding` other than gzip, x-gzip or deflate, more than one, does not decompress, or has bytes after its compressed stream. A `POST /v1/messages` body on a route with `request.body` is refused with 415 for any `Content-Encoding` other than identity | `content-encoding` |
 | 400 | `<rest>` is not in canonical form, or on a route with `services` its service segment holds an escape | `path` |
 | 403 | `request.allow` does not cover the request. On a `gcp` route the rule is `spec.routes[<route>].services[<service>].request.allow.<field>` | `request.allow.methods`, `request.allow.paths`, `request.allow.repos` |
-| 403 | A `request.body` rule misses on a `POST /v1/messages`: the model, a tool, `max_tokens`, or a `toolResultDeny` match. On a route with `request.body`, any call but `POST /v1/messages`, `GET /v1/models` and `GET /v1/models/{id}`, with `reason=path` | `body` |
+| 403 | A `request.body` rule misses on a `POST /v1/messages`: the model, a tool, `max_tokens`, or a `toolResultDeny` match. A `toolResultDeny` match in the path or the query of a served call, which the audit line withholds. A `GET /v1/models/{id}` for a model `models` does not take. On a route with `request.body`, any call but `POST /v1/messages`, `GET /v1/models` and `GET /v1/models/{id}`, with `reason=path` | `body` |
 | 403 | On a route with `services`, the path names no listed service | `request.services` |
 | 403 | On a route with `services`, the request has a header `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override`, or a query parameter `$httpMethod` or `httpMethod` in any case. The rule is `spec.routes[<route>]` | `request.method-override` |
 | 403 | On a route with `services`, the first path segment after the service is `batch`, in any case and with or without `;parameters`. A segment such as `batchGet` is not refused. The rule is `spec.routes[<route>].services[<service>]` | `request.batch` |
@@ -504,7 +506,7 @@ changes:
 | 502 | The `clientCertificate` secret cannot be resolved, does not parse, is not yet valid, or its key does not match | `tls.certificate` |
 | 502 | The `clientCertificate` has expired | `tls.expired` |
 | 502 | The response body has a `Content-Encoding` the broker cannot read | `response.encoding` |
-| 502 | On a route whose `request.body.toolUse` denies a tool, a JSON answer is over 8 MiB, the most the broker reads to rewrite its tool calls. An event stream is rewritten event by event and has no limit | `response.size` |
+| 502 | On a route whose `request.body.toolUse` denies a tool, a JSON answer is over 8 MiB, the most the broker reads to rewrite its tool calls. An event stream is rewritten event by event, with no limit on the whole answer. A single event over 1 MiB ends the stream mid-body, with no status for the audit line to carry | `response.size` |
 | 500 | The broker failed on a bug. `broker.log` has the error. When the response had already started, the connection is closed and the line keeps its status | `panic` |
 
 A 401 body does not say which check failed. The audit line does.

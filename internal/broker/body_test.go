@@ -525,3 +525,102 @@ func TestRequestBodyRefusesCallsOutsideTheAllowList(t *testing.T) {
 		})
 	}
 }
+
+// The path and the query of a call the route serves reach the upstream as
+// sent, so toolResultDeny reads them as it reads the body. A hit is refused
+// before the credential is read, and neither the answer nor the audit line
+// carries the text it matched.
+func TestRequestBodyTextRuleReadsThePathAndTheQuery(t *testing.T) {
+	const key = "AKIAABCDEFGHIJKLMNOP"
+	for _, tc := range []struct{ name, method, path, body string }{
+		{"model id", "GET", "/v1/models/" + key, ""},
+		{"model id parameter", "GET", "/v1/models/claude-haiku-4-5;" + key, ""},
+		{"query of a read", "GET", "/v1/models?after_id=" + key, ""},
+		{"escaped query", "GET", "/v1/models?after_id=%41KIAABCDEFGHIJKLMNOP", ""},
+		{"escaped query beside a bad escape", "POST", "/v1/messages?x=%ZZ&y=%41KIAABCDEFGHIJKLMNOP", userTurn("claude-haiku-4-5", `"hi"`)},
+		{"bad escape inside the pair", "GET", "/v1/models?y=%ZZ%41KIAABCDEFGHIJKLMNOP", ""},
+		{"query of the checked call", "POST", "/v1/messages?beta=" + key, userTurn("claude-haiku-4-5", `"hi"`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newBodyRig(t, v1alpha1.PresetClaudeCode, &v1alpha1.RequestBody{
+				ToolResultDeny: []string{`AKIA[0-9A-Z]{16}`},
+			})
+			resp, body := r.do(tc.method, "/brig-a/r/anthropic"+tc.path, r.header(), tc.body)
+			wantAnthropicError(t, resp, body, http.StatusForbidden, "permission_error")
+			line := r.lastAudit()
+			wantAudit(t, line, "check=body", "rule=spec.routes[anthropic].request.body.toolResultDeny", "reason=text")
+			if strings.Contains(body, key) || strings.Contains(line, key) || strings.Contains(line, "IAABCDEFGH") {
+				t.Errorf("the matched text leaked:\nanswer: %s\naudit: %s", body, line)
+			}
+			r.wantNothingRead(t)
+		})
+	}
+}
+
+// A route with a models rule answers GET /v1/models/{id} only for a model the
+// rule takes. The list is not a model and passes.
+func TestRequestBodyModelsRuleReadsTheModelOfARead(t *testing.T) {
+	r := newBodyRig(t, v1alpha1.PresetClaudeCode, &v1alpha1.RequestBody{Models: []string{"claude-haiku-*"}})
+	for _, path := range []string{"/v1/models", "/v1/models/claude-haiku-4-5", "/v1/models/claude-haiku-4-5/"} {
+		resp, _ := r.do("GET", "/brig-a/r/anthropic"+path, r.header(), "")
+		wantStatus(t, resp, http.StatusOK)
+	}
+	before := r.up.count()
+	for _, path := range []string{"/v1/models/claude-opus-4-1", "/v1/Models/claude-opus-4-1;x"} {
+		resp, body := r.do("GET", "/brig-a/r/anthropic"+path, r.header(), "")
+		wantAnthropicError(t, resp, body, http.StatusForbidden, "permission_error")
+		wantAudit(t, r.lastAudit(), "check=body", "rule=spec.routes[anthropic].request.body.models", `reason="model=claude-opus-4-1"`)
+	}
+	if n := r.up.count(); n != before {
+		t.Errorf("a refused read reached the upstream: %d requests, want %d", n, before)
+	}
+}
+
+// Without toolResultDeny or models, a read passes whatever it names, as
+// before.
+func TestRequestBodyReadPassesWithoutTextOrModelRules(t *testing.T) {
+	r := newBodyRig(t, v1alpha1.PresetClaudeCode, &v1alpha1.RequestBody{MaxTokens: 4096})
+	for _, path := range []string{"/v1/models/anything", "/v1/models?after_id=AKIAABCDEFGHIJKLMNOP"} {
+		resp, _ := r.do("GET", "/brig-a/r/anthropic"+path, r.header(), "")
+		wantStatus(t, resp, http.StatusOK)
+	}
+}
+
+// A call the route does not serve sends nothing upstream, and a path that a
+// pattern matches stays out of its audit line too.
+func TestRequestBodyRefusedCallWithholdsAMatchedPath(t *testing.T) {
+	const key = "AKIAABCDEFGHIJKLMNOP"
+	r := newBodyRig(t, v1alpha1.PresetClaudeCode, &v1alpha1.RequestBody{
+		ToolResultDeny: []string{`AKIA[0-9A-Z]{16}`},
+	})
+	resp, body := r.do("GET", "/brig-a/r/anthropic/v1/models/x/"+key, r.header(), "")
+	wantAnthropicError(t, resp, body, http.StatusForbidden, "permission_error")
+	line := r.lastAudit()
+	wantAudit(t, line, "check=body", "reason=path")
+	if strings.Contains(line, key) {
+		t.Errorf("the audit line holds the matched text: %s", line)
+	}
+	// A path the earlier path check refuses is withheld as well.
+	resp, _ = r.do("GET", "/brig-a/r/anthropic/v1/models//"+key, r.header(), "")
+	wantStatus(t, resp, http.StatusBadRequest)
+	line = r.lastAudit()
+	wantAudit(t, line, "check=path")
+	if strings.Contains(line, key) {
+		t.Errorf("the audit line of a path refusal holds the matched text: %s", line)
+	}
+	r.wantNothingRead(t)
+}
+
+func TestUnescapeLeniently(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"%41KIA", "AKIA"},
+		{"x=%ZZ&y=%41", "x=%ZZ&y=A"},
+		{"%ZZ%41", "%ZZA"},
+		{"a+b%2", "a b%2"},
+		{"%e2%82%ac", "\xe2\x82\xac"},
+	} {
+		if got := unescapeLeniently(tc.in); got != tc.want {
+			t.Errorf("unescapeLeniently(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
