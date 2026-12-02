@@ -504,6 +504,7 @@ changes:
 | 502 | The `clientCertificate` secret cannot be resolved, does not parse, is not yet valid, or its key does not match | `tls.certificate` |
 | 502 | The `clientCertificate` has expired | `tls.expired` |
 | 502 | The response body has a `Content-Encoding` the broker cannot read | `response.encoding` |
+| 502 | On a route whose `request.body.toolUse` denies a tool, a JSON answer is over 8 MiB, the most the broker reads to rewrite its tool calls. An event stream is rewritten event by event and has no limit | `response.size` |
 | 500 | The broker failed on a bug. `broker.log` has the error. When the response had already started, the connection is closed and the line keeps its status | `panic` |
 
 A 401 body does not say which check failed. The audit line does.

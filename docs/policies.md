@@ -392,10 +392,11 @@ exact. Where an allow list and a deny list both match a tool, deny wins.
 string in the body, each key and each value, at any depth, after it decodes
 JSON escapes. That covers the system prompt, the history the agent sends back,
 tool inputs and results, documents, search results and thinking blocks. It
-skips the `model` when `models` is set, and the tool names when `tools.allow`
-is set, because the policy named those values. It never writes the matched
-text to a log. A pattern finds text as it is written: it does not stop an
-agent that encodes the text first.
+skips the `model` when `models` names it exactly, and the tool names when
+`tools.allow` is set, because the policy named those values. A model that
+only a `*` entry let through is text, and the patterns read it. It never
+writes the matched text to a log. A pattern finds text as it is written: it
+does not stop an agent that encodes the text first.
 
 `tools` reads the top-level `tools` of the request. The `Anthropic-Beta`
 values `inline-tools-2026-09-15` and `mid-conversation-tool-changes-2026-07-01`

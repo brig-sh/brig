@@ -213,11 +213,14 @@ func checkBody(rules *v1alpha1.RequestBody, held *heldBody) *bodyRefusal {
 		}
 	}
 	if len(rules.ToolResultDeny) > 0 {
-		// A model or a tool name that an allow list let through is a value
+		// A model or a tool name that an allow list names exactly is a value
 		// the policy named, not text. A pattern that matched it would refuse
-		// every request for that model or tool.
+		// every request for that model or tool. A model that only matched a
+		// `*` entry is text: the glob lets any suffix through, and a skip
+		// would make that suffix a channel no pattern reads.
+		namedModel := slices.Contains(rules.Models, req.Model)
 		vetted := func(at []*jsonFrame) bool {
-			return len(rules.Models) > 0 && atModel(at) ||
+			return namedModel && atModel(at) ||
 				rules.Tools != nil && len(rules.Tools.Allow) > 0 && atToolName(at)
 		}
 		hit, err := textHit(rules.ToolResultDeny, body, vetted)
