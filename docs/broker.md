@@ -622,15 +622,16 @@ and records nothing, so a mistyped name does not read as a done revocation.
 command says whether the sandbox had a route registered, and that the
 sandbox keeps running until you stop it.
 
-A revocation removes the sandbox as `brig stop` does, so its tokens are
-refused from the next request on, and records it in `revoked.json`. The
-broker flushes the file and its directory to disk before it answers, so a
-host crash after the answer does not lose the revocation. If it cannot
-write the file, it answers 500: a new revocation is not held, and a sandbox
-that was already revoked stays revoked under its earlier record. From
-then on the broker refuses every registration of the sandbox with 403, so
-`brig run`, `brig sh` and an exec of it fail before the guest gets a token,
-with the broker's words, and exit `1`:
+A revocation removes the sandbox as `brig stop` does, and drops it from
+every guest service, so its route and service tokens are refused from the
+next request on, and records it in `revoked.json`. The broker flushes the
+file and its directory to disk before it answers, so a host crash after
+the answer does not lose the revocation. If it cannot write the file, it
+answers 500: a new revocation is not held, and a sandbox that was already
+revoked stays revoked under its earlier record. From then on the broker
+refuses every registration of the sandbox with 403, of its routes or of a
+guest service, so `brig run`, `brig sh` and an exec of it fail before the
+guest gets a token, with the broker's words, and exit `1`:
 
 ```
 brig: the credential broker refuses the routes of brig-claude-code: sandbox brig-claude-code: its broker access was revoked at 2026-01-02T03:04:05Z (unexpected egress), and stays revoked until `brig broker reinstate brig-claude-code`
@@ -723,12 +724,14 @@ underscores. 255 bytes is the longest name of a directory.
 | Request | Body | Answer |
 | --- | --- | --- |
 | `POST /sandboxes` | `{id, profile, routes: [{policy, route}], brigInternal}` | `{divertSocket, ca, regions, vends}`. A revoked sandbox is refused with 403 and `X-Brig-Refusal: revoked`, before any route is checked. The broker expands each route again, so a credential lifecycle comes only from a preset. `regions` and `vends` name, for each route that vends, the region of its AWS profile and the identity it hands out. A check of such a route that fails is a 424. See [Routes that vend](#routes-that-vend). So is a mint that fails for a `gcp` route whose secret is a gcloud pointer. See [Minted tokens](#minted-tokens). The same registration again changes nothing, so the tokens of a running agent stay valid. Other routes under the same id are a new registration with a new key. `brigInternal` is the address the guest resolves `brig.internal` to. The answer then names the divert socket and the CA certificate. See [Transports](#transports) |
-| `DELETE /sandboxes/<id>` | | `{removed, remaining}`. The divert socket of the sandbox is closed and removed |
-| `POST /sandboxes/<id>/revoke` | `{by, reason}`, each at most 256 bytes on one line, both optional | `{removed, remaining, already, revocation: {id, at, by, reason}}`. Removes the sandbox as `DELETE` does and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
+| `DELETE /sandboxes/<id>` | | `{removed, remaining}`. The divert socket of the sandbox is closed and removed, unless a guest service holds it. Either way, the route requests and route connections in flight on it end |
+| `DELETE /services/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from every guest service. Its service tokens fail from the next request on. The divert socket is closed when its routes do not hold it. Either way, the service requests in flight on it end. `remaining` counts the sandboxes registered for routes or for a service |
+| `DELETE /services/<kind>/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from the guest service of `kind` and keeps its other services. Its requests in flight end, though the routes keep the socket. A kind the broker does not serve, or a sandbox not registered for it, is a 404 that says which. Brig takes only those two as nothing to revoke |
+| `POST /sandboxes/<id>/revoke` | `{by, reason}`, each at most 256 bytes on one line, both optional | `{removed, remaining, already, revocation: {id, at, by, reason}}`. Removes the sandbox as `DELETE` does, drops it from every guest service, and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
 | `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
-| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends}`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key |
-| `POST /stop` | `{ifIdle}` | `{stopping}`. With `ifIdle`, only when no sandbox is registered |
+| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends, services}`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key. `services` maps each guest service to its sandboxes |
+| `POST /stop` | `{ifIdle}` | `{stopping}`. With `ifIdle`, only when no sandbox is registered for routes or for a guest service |
 
 A broker on its way out answers 503 to a registration or a mint. Brig waits
 for it to exit and starts another. It does the same when the broker it found

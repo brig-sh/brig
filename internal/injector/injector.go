@@ -290,4 +290,7 @@ type Status struct {
 	// sandbox's entry, so it names the role without decrypting the pointer.
 	// A sandbox with none is left out.
 	Vends map[string]map[string]VendInfo `json:"vends,omitempty"`
+	// Services maps each guest service with a sandbox registered for it to
+	// those sandbox ids, sorted.
+	Services map[string][]string `json:"services,omitempty"`
 }
