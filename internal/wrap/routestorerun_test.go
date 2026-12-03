@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/secret"
 	"github.com/brig-sh/brig/internal/verify"
 )
@@ -126,6 +127,42 @@ func TestARunThatStopsBeforeBootLeavesTheBrokerNothing(t *testing.T) {
 	}
 	if !onlySandbox(broker.forgotten, cfg.VMName) {
 		t.Errorf("forgotten %v after a failed boot, want the sandbox", broker.forgotten)
+	}
+}
+
+// bootedElsewhere is hull on hvi where another brig boots the sandbox while
+// this run is on its way: the run finds it stopped, and its own boot fails
+// because the instance is then running.
+type bootedElsewhere struct{ tagHull }
+
+func (b bootedElsewhere) Running(string) (bool, error) { return b.spec != nil, nil }
+
+func (b bootedElsewhere) Run(spec runtime.RunSpec) error {
+	b.spec = &spec
+	return errors.New("instance already exists: " + spec.Name)
+}
+
+// A run whose boot fails because another brig booted the sandbox meanwhile
+// leaves the registration that sandbox's guest is served by. Removing it
+// would refuse the tokens the running agent holds, and stop the broker when
+// it serves no other sandbox (#614).
+func TestARunThatLosesTheBootKeepsTheRunningSandboxRegistered(t *testing.T) {
+	t.Setenv("BRIG_HYPERVISOR", "hvi")
+	rec := &hullRecorder{}
+	cfg := routedConfig(t, claudeEndpoint, bootedElsewhere{tagHull{rec}})
+	shortStateDir(t)
+	cfg.Verify = verify.Off
+	cfg.OpenStore = func() (creds.SecretReader, error) { return fakeSecretStore{"claude-credentials": "{}"}, nil }
+	broker := &fakeBroker{}
+	cfg.broker = broker
+
+	err := cfg.EnsureRunning(creds.Set{})
+	if err == nil || !strings.Contains(err.Error(), "instance already exists") {
+		t.Fatalf("EnsureRunning = %v, want the boot to fail", err)
+	}
+	want := []string{"forget " + cfg.VMName, "register " + cfg.VMName}
+	if !slices.Equal(broker.calls, want) {
+		t.Errorf("the broker was asked %v, want %v and no removal after the failed boot", broker.calls, want)
 	}
 }
 
