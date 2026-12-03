@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -106,12 +107,12 @@ func cleanText(s string) (string, error) {
 	return s, nil
 }
 
-// revokeSandbox removes a sandbox as removeSandbox does, and records that
-// its broker access is revoked, so every registration of it is refused until
-// it is reinstated. The record is written to disk before the answer. A new
-// revocation the broker could not record is answered 500 and is not held, with
-// the sandbox removed all the same; a sandbox already revoked keeps its earlier
-// record.
+// revokeSandbox removes a sandbox as removeSandbox does, drops it from every
+// guest service, and records that its broker access is revoked, so every
+// registration of it is refused until it is reinstated. The record is
+// written to disk before the answer. A new revocation the broker could not
+// record is answered 500 and is not held, with the sandbox removed all the
+// same; a sandbox already revoked keeps its earlier record.
 func (s *server) revokeSandbox(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := broker.ValidID(id); err != nil {
@@ -131,7 +132,16 @@ func (s *server) revokeSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	removed, remaining := s.forget(id)
+	removed, _ := s.forget(id)
+	// forget keeps the guest services, which brig rm drops in a call of
+	// their own. A revoke drops them here, so their tokens fail from the
+	// next request on and a broker that serves nothing else is idle.
+	for _, kind := range slices.Sorted(maps.Keys(s.services)) {
+		if s.unregisterServiceLocked(kind, id) {
+			removed = true
+		}
+	}
+	remaining := s.registered()
 	rev, already := s.revoked[id]
 	if !already {
 		rev = injector.Revocation{ID: id, At: s.clock().UTC(), By: by, Reason: req.Reason}
