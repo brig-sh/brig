@@ -230,6 +230,11 @@ func (c *Config) credentialLine(set creds.Set) string {
 	for _, rc := range c.routeCredentials() {
 		names = append(names, rc.Name+"(route: "+rc.Route+")")
 	}
+	// The MCP servers hand the guest one token, named with the servers it
+	// opens, as a route's token is named with its route.
+	if name, servers, ok := c.mcpCredential(); ok {
+		names = append(names, name+"(mcp: "+strings.Join(servers, ", ")+")")
+	}
 	if len(names) == 0 {
 		return "(none)"
 	}

@@ -136,6 +136,8 @@ type InfoCredential struct {
 	Name   string `json:"name"`
 	Source string `json:"source,omitempty"`
 	Route  string `json:"route,omitempty"`
+	// MCP are the MCP servers a token from the broker opens.
+	MCP []string `json:"mcp,omitempty"`
 }
 
 // InfoDeny is what the denylist did to this run, rather than the list recited:
@@ -224,6 +226,9 @@ func (c *Config) infoCredentials(set creds.Set) []InfoCredential {
 	}
 	for _, rc := range c.routeCredentials() {
 		out = append(out, InfoCredential{Name: rc.Name, Source: "broker", Route: rc.Route})
+	}
+	if name, servers, ok := c.mcpCredential(); ok {
+		out = append(out, InfoCredential{Name: name, Source: "broker", MCP: servers})
 	}
 	return out
 }

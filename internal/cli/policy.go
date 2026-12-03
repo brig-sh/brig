@@ -866,8 +866,11 @@ func routeMode(r v1alpha1.Route) v1alpha1.RouteMode {
 }
 
 // printMCP prints one row per MCP server of p, on stderr with the route rows.
-// The row says where the guest's calls end up and which tools may run, and a
-// wildcard is warned about because it admits tools the author never read.
+// The row says where the guest's calls end up, which secret goes with them,
+// and which tools may run. It names the secret, as a route row does, so a
+// reader can check which of their secrets the server gets; it never reads a
+// value. A wildcard is warned about because it admits tools the author never
+// read.
 func printMCP(p policy.Policy) {
 	servers, err := policy.MCPServers([]policy.Policy{p})
 	if err != nil {
@@ -881,7 +884,11 @@ func printMCP(p policy.Policy) {
 		if slices.Contains(s.Tools.Allow, v1alpha1.MCPAllTools) {
 			tools = "tools: all (*)"
 		}
-		fmt.Fprintf(os.Stderr, "  mcp %s  %s  %s\n", s.Name, s.URL, tools)
+		row := "  mcp " + s.Name + "  " + s.URL
+		if c := s.Credential; c != nil && c.SecretRef.Name != "" {
+			row += "  secret " + c.SecretRef.Name
+		}
+		fmt.Fprintln(os.Stderr, row+"  "+tools)
 		if slices.Contains(s.Tools.Allow, v1alpha1.MCPAllTools) {
 			fmt.Fprintf(os.Stderr, "  warning: mcp %s allows every tool; list the tools it needs\n", s.Name)
 		}
@@ -1309,9 +1316,6 @@ func checkPolicy(args []string) error {
 	// reserved brig-memory, is refused by a run, so check says so first.
 	if _, err := policy.MCPServers(loaded); err != nil {
 		return fmt.Errorf("the policies bound to %s cannot apply together: %w", p.Name, err)
-	}
-	if err := wrap.RefuseMCPServers(loaded); err != nil {
-		return err
 	}
 	// A boot refuses a route that its run path cannot serve, so check says
 	// so before one is tried. A microVM or a container guest reaches an
