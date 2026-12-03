@@ -26,6 +26,10 @@ trap 'rm -rf "$WORK"' EXIT
 # brig runs with the caller's HOME here, which one assertion below depends on.
 # Telemetry would read and write that home's ~/.hull, so it is off.
 export HULL_TELEMETRY_DISABLED=1
+# brig opens $VISUAL before $EDITOR. A developer's own VISUAL would win over
+# the fake editor the edit checks set, so those checks would never run it and
+# a real editor (a GUI one, often) would open instead.
+unset VISUAL
 export STUB_LOG="$WORK/argv.log"
 export STUB_STATE="$WORK/instance"
 WS="$WORK/ws"
