@@ -240,8 +240,10 @@ release:
   # release's copy at releases/latest/download/brigfile.schema.json, which is
   # the one URL an editor setting can hold and still follow each release.
   # docs/brigfile.md names that URL, and a test holds the name to this entry.
+  # The policy schema goes beside it for the same reason.
   extra_files:
     - glob: ./api/project/v1alpha1/brigfile.schema.json
+    - glob: ./api/policy/v1alpha1/policy.schema.json
 
 # The Homebrew tap. `brews` generated formulas that installed pre-compiled
 # binaries; goreleaser deprecated that in favour of casks, which is what

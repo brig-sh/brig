@@ -277,6 +277,10 @@ type Config struct {
 	// routeDecls are the profile's secret declarations before the routed
 	// ones were dropped, for the command a refusal of a missing one names.
 	routeDecls []profile.SecretDecl
+	// mcpRefused is why this build cannot run the session: its policies
+	// declare MCP servers. Load records it and sessionRefusal returns it, so
+	// stop, rm, info and plan still reach the session. See RefuseMCPServers.
+	mcpRefused error
 	// broker serves this run's routes. nil is brig-broker; a test sets its
 	// own.
 	broker routeServer
@@ -914,6 +918,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		routesErr:      routesErr,
 		routeSkipped:   routeSkipped,
 		routeDecls:     routeDecls,
+		mcpRefused:     RefuseMCPServers(bound),
 		Verify:         verifyMode,
 		VerifyPolicy:   verifyPolicy(env),
 		RuntimePolicy:  runtimePolicy(env),
