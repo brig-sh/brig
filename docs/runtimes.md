@@ -527,8 +527,8 @@ A `genericBoot` profile boots an ordinary image. By default, Brig boots its
 root as an overlay on two disks wherever the host can build them. The lower
 disk is a read-only ext4 image of the image, built once per image. The upper
 is the sandbox's own ext4 disk, and it takes every write to the root. It is
-sparse with an apparent size of 16 GiB, grows as the guest writes, never
-shrinks, and goes away when the sandbox is removed.
+sparse with an apparent size of 16 GiB and only grows during the run.
+Writes to it do not survive `brig stop`.
 
 Brig asks hull for it with `HULL_ROOTFS_MODE=overlay-block`, on `vz` and
 `hvi`. hull formats the disks with
