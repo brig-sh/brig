@@ -572,11 +572,12 @@ func printIgnoredNote(w io.Writer, p sourceJSON) {
 		p.IgnoredUserFile, name, name, p.Source, p.Alias)
 }
 
-// The schema's place in this repository. A URL of it is the two joined by a
-// branch or a tag.
+// The schemas' place in this repository. A URL of one is the base and its
+// path joined by a branch or a tag.
 const (
-	schemaURLBase = "https://raw.githubusercontent.com/brig-sh/brig/"
-	schemaURLPath = "/api/project/v1alpha1/brigfile.schema.json"
+	schemaURLBase       = "https://raw.githubusercontent.com/brig-sh/brig/"
+	schemaURLPath       = "/api/project/v1alpha1/brigfile.schema.json"
+	policySchemaURLPath = "/api/policy/v1alpha1/policy.schema.json"
 )
 
 // releaseVersionRE is the version of a build made from a release tag. A
@@ -594,11 +595,23 @@ var releaseVersionRE = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(
 // nearest there is. That includes a build with no version at all, such as
 // one from a source archive.
 func starterSchemaURL(version string) string {
+	return schemaURLAt(version, schemaURLPath)
+}
+
+// starterPolicySchemaURL is where an editor finds the policy schema for a
+// build of the given version, by the rule starterSchemaURL gives.
+func starterPolicySchemaURL(version string) string {
+	return schemaURLAt(version, policySchemaURLPath)
+}
+
+// schemaURLAt is the URL of the schema at path for a build of the given
+// version. See starterSchemaURL.
+func schemaURLAt(version, path string) string {
 	ref := "main"
 	if releaseVersionRE.MatchString(version) {
 		ref = version
 	}
-	return schemaURLBase + ref + schemaURLPath
+	return schemaURLBase + ref + path
 }
 
 // starterBrigfile is the Brigfile init writes. It must itself load: a starter

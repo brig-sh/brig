@@ -126,6 +126,9 @@ func (c *Config) sessionRefusal() error {
 	if err := c.routeRefusal(); err != nil {
 		return err
 	}
+	if c.mcpRefused != nil {
+		return c.mcpRefused
+	}
 	// The session has no project this run, and every check after this one
 	// that compares the sandbox with this run would read that as a project to
 	// drop, and recreate the sandbox without it. See Load.
