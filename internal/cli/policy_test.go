@@ -2744,8 +2744,9 @@ const mcpCheckBody = "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  n
 	"      tools:\n        allow: [\"*\"]\n"
 
 // A policy that grants an MCP server is read before a run, so check says where
-// each server goes and which tools it allows; a wildcard gets a warning,
-// because it admits tools the author never saw.
+// each server goes, which of your secrets it sends there, and which tools it
+// allows; a wildcard gets a warning, because it admits tools the author never
+// saw.
 func TestPolicyCheckPrintsMCP(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
@@ -2755,21 +2756,19 @@ func TestPolicyCheckPrintsMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out string
-	var err error
 	note := captureStderr(t, func() {
+		var err error
 		out, err = captureStdout(t, func() error { return checkPolicy([]string{"claude-code"}) })
+		if err != nil {
+			t.Fatal(err)
+		}
 	})
-	// This build refuses every run of such a profile, so check refuses it
-	// too, with the run's words, after printing the servers.
-	if err == nil || !strings.Contains(err.Error(), "policy mcp declares mcp servers") {
-		t.Errorf("got %v, want the refusal a run gives", err)
-	}
 	if strings.TrimSpace(out) != "mcp" {
 		t.Errorf("stdout is not just the policy names: %q", out)
 	}
 	for _, want := range []string{
-		"mcp nofire  https://mcp.nofire.ai/mcp  tools: a, b",
-		"mcp wide  https://mcp.example.com/mcp  tools: all (*)",
+		"mcp nofire  https://mcp.nofire.ai/mcp  secret tok  tools: a, b",
+		"mcp wide  https://mcp.example.com/mcp  secret tok2  tools: all (*)",
 		"warning: mcp wide allows every tool",
 	} {
 		if !strings.Contains(note, want) {
