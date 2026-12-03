@@ -273,6 +273,36 @@ func (c Client) Mint(r MintRequest) (string, error) {
 	return out.Token, nil
 }
 
+// AddMCP registers the MCP servers of s.ID, apart from its routes. The same
+// servers again keep the sandbox's MCP key, so the token of an agent already
+// running stays valid. ForgetService(dir, "mcp", id) removes them.
+//
+// A broker an older brig started has no MCP endpoint, and its mux answers a
+// bare 404 that names no cause. That refusal is returned with the cause and
+// the fix, still wrapping the broker's answer.
+func (c Client) AddMCP(s MCPSandbox) (AddResponse, error) {
+	var out AddResponse
+	err := c.call(http.MethodPost, "/mcp/sandboxes", s, &out)
+	var ref *RefusedError
+	if errors.As(err, &ref) && ref.Status == http.StatusNotFound && ref.Message == unroutedMessage {
+		return out, fmt.Errorf("the credential broker running now does not serve MCP servers, since an older brig "+
+			"started it; stop the broker with `brig stop` on every sandbox and run again: %w", err)
+	}
+	return out, err
+}
+
+// MintMCP returns an MCP token for a sandbox registered for MCP servers.
+func (c Client) MintMCP(r MCPMintRequest) (string, error) {
+	var out MintResponse
+	if err := c.call(http.MethodPost, "/mcp/tokens", r, &out); err != nil {
+		return "", err
+	}
+	if out.Token == "" {
+		return "", errors.New("the credential broker minted an empty mcp token")
+	}
+	return out.Token, nil
+}
+
 // Status asks the broker what it serves.
 func (c Client) Status() (Status, error) {
 	var out Status

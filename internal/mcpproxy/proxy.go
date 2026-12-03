@@ -62,15 +62,15 @@ type Record struct {
 type Proxy struct {
 	// Credentials resolves the secret a server names.
 	Credentials secret.Broker
-	// Transport reaches the upstream. Nil means a clone of
-	// http.DefaultTransport that requires TLS 1.2 and uses no proxy.
+	// Transport reaches the upstream. Nil means DefaultTransport.
 	Transport http.RoundTripper
 	// Audit, if set, receives one Record per exchange, and one per server
 	// request dropped from a response.
 	Audit func(Record)
-	// Log, if set, receives what the guest is not told: why a credential
-	// could not be resolved. The error can name a host secret or the store's
-	// own error, such as a path.
+	// Log, if set, receives what the guest is not told: why an upstream
+	// could not be reached, or why a credential could not be resolved. The
+	// error can name host addresses, a host secret or the store's own error,
+	// such as a path.
 	Log func(server string, err error)
 
 	once      sync.Once
@@ -109,21 +109,28 @@ func proxyOwnsHeader(name string) bool {
 	return strings.HasPrefix(f, "x-forwarded-") || strings.HasPrefix(f, "x-brig-") || strings.HasPrefix(f, "proxy-")
 }
 
+// DefaultTransport returns a new clone of http.DefaultTransport that requires
+// TLS 1.2, uses no proxy and never decompresses. A caller that sets more on
+// it, a timeout, changes its own copy alone.
+func DefaultTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	// The credential goes to the upstream only, as on a route, not through
+	// a proxy the host environment names.
+	t.Proxy = nil
+	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	// The filter reads plain bytes; Accept-Encoding: identity is set on
+	// each request.
+	t.DisableCompression = true
+	return t
+}
+
 func (p *Proxy) roundTripper() http.RoundTripper {
 	p.once.Do(func() {
 		if p.Transport != nil {
 			p.transport = p.Transport
 			return
 		}
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		// The credential goes to the upstream only, as on a route, not
-		// through a proxy the host environment names.
-		t.Proxy = nil
-		t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		// The filter reads plain bytes; Accept-Encoding: identity is set
-		// on each request.
-		t.DisableCompression = true
-		p.transport = t
+		p.transport = DefaultTransport()
 	})
 	return p.transport
 }
@@ -274,6 +281,9 @@ func (x *exchange) forward(r *http.Request, method string, body []byte, rpcMetho
 
 	resp, err := x.p.roundTripper().RoundTrip(up)
 	if err != nil {
+		if x.p.Log != nil {
+			x.p.Log(srv.Name, fmt.Errorf("unreachable: %w", err))
+		}
 		x.fail(VerdictError, http.StatusBadGateway, fmt.Sprintf("mcp server %q is unreachable", srv.Name))
 		return
 	}
