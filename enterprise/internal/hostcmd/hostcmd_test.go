@@ -15,6 +15,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
+	"github.com/brig-sh/brig/enterprise/internal/hostagent"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 )
@@ -158,6 +159,43 @@ func TestStatusShowsAgentState(t *testing.T) {
 		if !strings.Contains(got, w) {
 			t.Errorf("status lacks %q:\n%s", w, got)
 		}
+	}
+}
+
+// Status shows the containment answer and the last command, its text cleaned;
+// a command for another deployment is not shown.
+func TestStatusShowsTheLastCommand(t *testing.T) {
+	def := canon(t, signedIn)
+	r := rec(def, true, "sre")
+	r.Contain = hostlease.ContainAccepted
+	setup(t, true, r)
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(filepath.Dir(ls.Dir()), "host")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	journal := `{"time":"2026-11-29T12:00:00Z","deployment":"` + def + `","id":"c1","op":"kill","sandbox":"brig-a","issued_by":"alice@example.com","outcome":"confirmed","reason":"","state":"stopped"}
+{"time":"2026-11-29T12:01:00Z","deployment":"` + def + `","id":"c2","op":"kill","sandbox":"brig-b","issued_by":"eve\u001b[2J","outcome":"refused","reason":"bad_signature"}
+{"time":"2026-11-29T12:02:00Z","deployment":"https://other.example","id":"c3","op":"kill","sandbox":"brig-c","issued_by":"bob","outcome":"confirmed","reason":""}
+`
+	if err := os.WriteFile(filepath.Join(dir, hostagent.CommandsJournalName), []byte(journal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, w := range []string{"Containment:      accepted", "Last command:     kill brig-b by eve", "at 2026-11-29T12:01:00Z: refused (bad_signature)"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("status lacks %q:\n%s", w, got)
+		}
+	}
+	if strings.ContainsRune(got, 0x1b) || strings.Contains(got, "brig-c") {
+		t.Errorf("status shows an uncleaned issuer or another deployment's command:\n%s", got)
 	}
 }
 
