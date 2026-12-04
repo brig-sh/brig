@@ -104,7 +104,7 @@ as subprocesses and does not link them. That keeps the attack surface small
 for a tool that handles credentials. Do not add a dependency unless the pull
 request says why a subprocess or the standard library is not sufficient.
 
-The Brig Enterprise module requires two modules directly. `golang.org/x/sys` is
+The Brig Enterprise module requires three modules directly. `golang.org/x/sys` is
 one of the core's four, at the same version, and Brig Enterprise requires it
 directly for the session
 recorder's pseudo-terminal, terminal-mode and `select` calls. It adds no module
@@ -116,6 +116,14 @@ a subprocess would be a second process that holds the terminal output of a
 run and would need a `zstd` binary on every host. Only `enterprise/go.mod`
 lists `compress`. The core's `go.mod` does not, and an architecture test fails if the
 Brig Community binary links it.
+The third is `github.com/cloudflare/circl`, for the ML-DSA-87 half of the
+signature that the deployment puts on a host lease. The standard library has
+no ML-DSA before Go 1.27, and the check has to run inside Brig on every lease,
+so a subprocess is not an option. Brig uses only its FIPS 204 package
+`sign/mldsa/mldsa87`. Outside test code, one file of
+`enterprise/internal/compsig` uses it, so the move to `crypto/mldsa` changes
+that file only. It adds no other module to the
+build.
 
 ## The two promises
 

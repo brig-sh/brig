@@ -4,6 +4,7 @@ go 1.26.11
 
 require (
 	github.com/brig-sh/brig v0.0.0
+	github.com/cloudflare/circl v1.6.3
 	github.com/klauspost/compress v1.20.2
 	golang.org/x/sys v0.50.0
 )
