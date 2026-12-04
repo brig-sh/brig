@@ -29,8 +29,8 @@ func writePolicyFile(t *testing.T, dir, name, body string) string {
 	return path
 }
 
-const noNetBody = "apiVersion: brig.sh/v1alpha1\nname: no-net\ndesc: nothing outbound\n" +
-	"egress:\n  default: deny\n  allow:\n    - host: api.anthropic.com\n"
+const noNetBody = "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\n  description: nothing outbound\n" +
+	"spec:\n  egress:\n    default: deny\n    allow:\n      - host: api.anthropic.com\n"
 
 // A fresh install has no policy directory or policies in it. ls says so
 // rather than printing nothing, so the reader knows the emptiness is
@@ -49,9 +49,9 @@ func TestListPoliciesEmpty(t *testing.T) {
 func TestListPoliciesSortedAndSkipsABadFile(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
-	writePolicyFile(t, dir, "b", "apiVersion: brig.sh/v1alpha1\nname: zzz\negress:\n  default: allow\n")
+	writePolicyFile(t, dir, "b", "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: zzz\nspec:\n  egress:\n    default: allow\n")
 	writePolicyFile(t, dir, "a", noNetBody)
-	writePolicyFile(t, dir, "bad", "apiVersion: brig.sh/v1alpha1\nname: broken\nunexpected: true\negress:\n  default: deny\n")
+	writePolicyFile(t, dir, "bad", "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: broken\nunexpected: true\nspec:\n  egress:\n    default: deny\n")
 
 	// listPolicies never fails the command over one bad file: the failure
 	// shows up on stderr, not as a returned error, so one broken policy
@@ -401,8 +401,8 @@ func TestCreatePolicyForceKeepsTheFileWhenTheEditorFails(t *testing.T) {
 func TestCreatePolicyForceDoesNotLoseContentWhenTheEditorFails(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
-	const original = "apiVersion: brig.sh/v1alpha1\nname: no-net\n" +
-		"desc: MY REAL CONTENT, DO NOT LOSE THIS\negress:\n  default: deny\n"
+	const original = "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\n" +
+		"  description: MY REAL CONTENT, DO NOT LOSE THIS\nspec:\n  egress:\n    default: deny\n"
 	path := writePolicyFile(t, dir, "no-net", original)
 	stubEditor(t, `exit 1`)
 
@@ -433,8 +433,8 @@ func TestCreatePolicyForceDoesNotLoseContentWhenTheEditorFails(t *testing.T) {
 func TestCreatePolicyForceDoesNotLoseContentOnABrokenSave(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
-	const original = "apiVersion: brig.sh/v1alpha1\nname: no-net\n" +
-		"desc: MY REAL CONTENT, DO NOT LOSE THIS\negress:\n  default: deny\n"
+	const original = "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\n" +
+		"  description: MY REAL CONTENT, DO NOT LOSE THIS\nspec:\n  egress:\n    default: deny\n"
 	path := writePolicyFile(t, dir, "no-net", original)
 	stubEditor(t, `printf 'name: [unclosed\n' > "$1"`)
 
@@ -624,8 +624,7 @@ func TestEditPolicyOpensAndSavesChanges(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	path := writePolicyFile(t, dir, "no-net", noNetBody)
-	stubEditor(t, `awk '!/^desc: nothing outbound$/' "$1" > "$1.new" && mv "$1.new" "$1" && `+
-		`printf 'desc: edited\n' >> "$1"`)
+	stubEditor(t, `sed 's/^  description: nothing outbound$/  description: edited/' "$1" > "$1.new" && mv "$1.new" "$1"`)
 
 	if err := editPolicy([]string{"no-net"}); err != nil {
 		t.Fatalf("editing failed: %v", err)
@@ -634,7 +633,7 @@ func TestEditPolicyOpensAndSavesChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(after), "desc: edited") {
+	if !strings.Contains(string(after), "description: edited") {
 		t.Errorf("the editor's changes are not on disk:\n%s", after)
 	}
 	entries, err := os.ReadDir(dir)
@@ -654,8 +653,7 @@ func TestEditPolicyWriteBackPreservesModeAndLeavesNoTempFile(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	path := writePolicyFile(t, dir, "no-net", noNetBody)
-	stubEditor(t, `awk '!/^desc: nothing outbound$/' "$1" > "$1.new" && mv "$1.new" "$1" && `+
-		`printf 'desc: edited\n' >> "$1"`)
+	stubEditor(t, `sed 's/^  description: nothing outbound$/  description: edited/' "$1" > "$1.new" && mv "$1.new" "$1"`)
 
 	if err := editPolicy([]string{"no-net"}); err != nil {
 		t.Fatalf("editing failed: %v", err)
@@ -689,8 +687,7 @@ func TestEditPolicyPreservesANonDefaultMode(t *testing.T) {
 	if err := os.Chmod(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stubEditor(t, `awk '!/^desc: nothing outbound$/' "$1" > "$1.new" && mv "$1.new" "$1" && `+
-		`printf 'desc: edited\n' >> "$1"`)
+	stubEditor(t, `sed 's/^  description: nothing outbound$/  description: edited/' "$1" > "$1.new" && mv "$1.new" "$1"`)
 
 	if err := editPolicy([]string{"no-net"}); err != nil {
 		t.Fatalf("editing failed: %v", err)
@@ -744,7 +741,7 @@ func TestEditPolicyRefusesARenameToAReservedName(t *testing.T) {
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	path := writePolicyFile(t, dir, "no-net", noNetBody)
 	loadTestProfiles(t)
-	stubEditor(t, `sed -i.bak 's/^name: no-net$/name: attachments/' "$1"`)
+	stubEditor(t, `sed -i.bak 's/^  name: no-net$/  name: attachments/' "$1"`)
 
 	err := editPolicy([]string{"no-net"})
 	if err == nil {
@@ -773,9 +770,9 @@ func TestEditPolicyRefusesARenameIntoAnotherFilesName(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	path := writePolicyFile(t, dir, "no-net", noNetBody)
-	otherBody := "apiVersion: brig.sh/v1alpha1\nname: staging\negress:\n  default: allow\n"
+	otherBody := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: staging\nspec:\n  egress:\n    default: allow\n"
 	other := writePolicyFile(t, dir, "staging", otherBody)
-	stubEditor(t, `sed -i.bak 's/^name: no-net$/name: staging/' "$1"`)
+	stubEditor(t, `sed -i.bak 's/^  name: no-net$/  name: staging/' "$1"`)
 
 	err := editPolicy([]string{"no-net"})
 	if err == nil {
@@ -806,7 +803,7 @@ func TestEditPolicyAllowsARenameToAFreeName(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	path := writePolicyFile(t, dir, "no-net", noNetBody)
-	stubEditor(t, `sed -i.bak 's/^name: no-net$/name: totally-new/' "$1"`)
+	stubEditor(t, `sed -i.bak 's/^  name: no-net$/  name: totally-new/' "$1"`)
 
 	if err := editPolicy([]string{"no-net"}); err != nil {
 		t.Fatalf("a rename to an unused name was refused: %v", err)
@@ -831,7 +828,7 @@ func TestEditPolicyRefusesARenameThatWouldOrphanAnAttachment(t *testing.T) {
 	if err := attachPolicy([]string{"no-net", "claude-code"}); err != nil {
 		t.Fatal(err)
 	}
-	stubEditor(t, `sed -i.bak 's/^name: no-net$/name: totally-new/' "$1"`)
+	stubEditor(t, `sed -i.bak 's/^  name: no-net$/  name: totally-new/' "$1"`)
 
 	err := editPolicy([]string{"no-net"})
 	if err == nil {
@@ -859,7 +856,7 @@ func TestEditPolicyForceRenamesAnAttachedPolicy(t *testing.T) {
 	if err := attachPolicy([]string{"no-net", "claude-code"}); err != nil {
 		t.Fatal(err)
 	}
-	stubEditor(t, `sed -i.bak 's/^name: no-net$/name: totally-new/' "$1"`)
+	stubEditor(t, `sed -i.bak 's/^  name: no-net$/  name: totally-new/' "$1"`)
 
 	if err := editPolicy([]string{"no-net", "--force"}); err != nil {
 		t.Fatalf("--force still refused the rename: %v", err)
@@ -891,7 +888,7 @@ policy: [no-net]
 	if err := profile.Load(profile.Dir()); err != nil {
 		t.Fatal(err)
 	}
-	stubEditor(t, `sed -i.bak 's/^name: no-net$/name: totally-new/' "$1"`)
+	stubEditor(t, `sed -i.bak 's/^  name: no-net$/  name: totally-new/' "$1"`)
 
 	err := editPolicy([]string{"no-net"})
 	if err == nil {
@@ -903,7 +900,7 @@ policy: [no-net]
 }
 
 // Renaming to a different name is not the only kind of save -- one that
-// keeps the same name (a rule change, a desc: edit) must not even ask
+// keeps the same name (a rule change, a description edit) must not even ask
 // whether anything is bound, since the file the binding points at is
 // still right here either way.
 func TestEditPolicyDoesNotCheckAttachmentsWhenTheNameIsUnchanged(t *testing.T) {
@@ -914,7 +911,7 @@ func TestEditPolicyDoesNotCheckAttachmentsWhenTheNameIsUnchanged(t *testing.T) {
 	if err := attachPolicy([]string{"no-net", "claude-code"}); err != nil {
 		t.Fatal(err)
 	}
-	stubEditor(t, `sed -i.bak 's/^desc:.*$/desc: updated/' "$1"`)
+	stubEditor(t, `sed -i.bak 's/^  description:.*$/  description: updated/' "$1"`)
 
 	if err := editPolicy([]string{"no-net"}); err != nil {
 		t.Fatalf("an edit that keeps the same name was refused: %v", err)
@@ -1625,7 +1622,7 @@ func TestAttachSessionDoesNotCrossProfiles(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	writePolicyFile(t, dir, "no-net", noNetBody)
-	writePolicyFile(t, dir, "staging", "apiVersion: brig.sh/v1alpha1\nname: staging\negress:\n  default: allow\n")
+	writePolicyFile(t, dir, "staging", "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: staging\nspec:\n  egress:\n    default: allow\n")
 	loadTestProfiles(t)
 
 	if err := attachPolicy([]string{"no-net", "claude-code", "-n", "work"}); err != nil {
@@ -2077,55 +2074,37 @@ func TestCheckCmdDispatch(t *testing.T) {
 const noNetEnvelope = "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\n" +
 	"spec:\n  egress:\n    default: deny\n    allow:\n      - host: api.anthropic.com\n"
 
-// check is where a bound policy is inspected, so it is where the flat form is
-// reported as retired. The notice goes to stderr, and stdout stays one name
-// per line.
-func TestCheckReportsTheFlatFormAsRetired(t *testing.T) {
+const noNetFlat = "apiVersion: brig.sh/v1alpha1\nname: no-net\ndesc: nothing outbound\n" +
+	"egress:\n  default: deny\n  allow:\n    - host: api.anthropic.com\n"
+
+// v0.7.0 removed the flat form. A bound policy written in it does not load,
+// so check names the file with the refusal and fails, as for any policy that
+// did not load.
+func TestCheckRefusesAFlatPolicy(t *testing.T) {
 	egressEnforced(t)
-	for _, c := range []struct {
-		name, body string
-		retired    bool
-	}{
-		{"flat", noNetBody, true},
-		{"envelope", noNetEnvelope, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			dir := t.TempDir()
-			t.Setenv("BRIG_POLICY_DIR", dir)
-			writePolicyFile(t, dir, "no-net", c.body)
-			loadTestProfiles(t)
-			if err := attachPolicy([]string{"no-net", "claude-code"}); err != nil {
-				t.Fatal(err)
-			}
-			var out string
-			stderr := captureStderr(t, func() {
-				var err error
-				out, err = captureStdout(t, func() error { return checkPolicy([]string{"claude-code"}) })
-				if err != nil {
-					t.Fatal(err)
-				}
-			})
-			if strings.TrimSpace(out) != "no-net" {
-				t.Errorf("stdout is not just the policy name: %q", out)
-			}
-			said := strings.Contains(stderr, "flat policy form")
-			if said != c.retired {
-				t.Fatalf("flat-form notice printed = %v, want %v:\n%s", said, c.retired, stderr)
-			}
-			if !c.retired {
-				return
-			}
-			for _, want := range []string{flatPolicyGoesIn, "brig policy show no-net"} {
-				if !strings.Contains(stderr, want) {
-					t.Errorf("the notice does not name %q:\n%s", want, stderr)
-				}
-			}
-		})
+	dir := t.TempDir()
+	t.Setenv("BRIG_POLICY_DIR", dir)
+	writePolicyFile(t, dir, "no-net", noNetEnvelope)
+	loadTestProfiles(t)
+	if err := attachPolicy([]string{"no-net", "claude-code"}); err != nil {
+		t.Fatal(err)
+	}
+	writePolicyFile(t, dir, "no-net", noNetFlat)
+	var err error
+	stderr := captureStderr(t, func() {
+		_, err = captureStdout(t, func() error { return checkPolicy([]string{"claude-code"}) })
+	})
+	if err == nil || !strings.Contains(err.Error(), "no-net") {
+		t.Errorf("check of a flat policy: err = %v, want it to name no-net as not loaded", err)
+	}
+	for _, want := range []string{"no-net.yaml", "was removed in v0.7.0", "`kind: Policy` with `metadata:` and `spec:`"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr)
+		}
 	}
 }
 
-// create writes the current spelling, so a new policy never starts out
-// retired.
+// create writes the envelope.
 func TestCreatePolicyWritesTheEnvelope(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
@@ -2137,22 +2116,31 @@ func TestCreatePolicyWritesTheEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e, ok := entries["no-net"]; !ok || e.Flat {
-		t.Errorf("the starter is not an envelope: %+v", e)
+	e, ok := entries["no-net"]
+	if !ok {
+		t.Fatalf("the starter did not load: %v", entries)
+	}
+	blob, err := os.ReadFile(e.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(blob), "kind: Policy") {
+		t.Errorf("the starter is not an envelope:\n%s", blob)
 	}
 }
 
-// The flat form outlives the other retired spellings by one release, and the
-// pages that say so name that release.
-func TestDocsNameTheFlatPolicyRemovalRelease(t *testing.T) {
-	for _, name := range []string{"docs/migration.md", "docs/stability.md", "docs/policies.md"} {
-		blob, err := os.ReadFile(filepath.Join("..", "..", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(blob), flatPolicyGoesIn) {
-			t.Errorf("%s does not name %s, the release that removes the flat policy form", name, flatPolicyGoesIn)
-		}
+// The migration page quotes the refusal of a flat document as brig prints it.
+func TestMigrationQuotesTheFlatPolicyRefusal(t *testing.T) {
+	blob, err := os.ReadFile(filepath.Join("..", "..", "docs", "migration.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, perr := policy.Parse([]byte(noNetFlat))
+	if perr == nil {
+		t.Fatal("a flat document parsed")
+	}
+	if !strings.Contains(string(blob), perr.Error()) {
+		t.Errorf("docs/migration.md does not quote the refusal:\n%s", perr)
 	}
 }
 

@@ -64,9 +64,9 @@ with full history. Without the tag, the output changes:
 2. If a subject reads badly or sits in the wrong section, fix the commit
    now, before the tag exists.
 
-3. If this release is the one that a retired spelling's notice names, such
-   as `flatPolicyGoesIn` in `internal/cli/policy.go`, remove that spelling first.
-   As an alternative, move that constant and the docs to a later release.
+3. If this release is the one that a retired spelling's notice names,
+   remove that spelling first. As an alternative, move the release in the
+   notice and the docs to a later one.
    v0.3.0 shipped with the retired spellings still in, because no step
    checked.
 

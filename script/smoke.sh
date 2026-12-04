@@ -792,11 +792,14 @@ grep -q '^argv: run' "$STUB_LOG" \
 mkdir -p "$WORK/policies"
 cat > "$WORK/policies/no-net.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
-name: no-net
-egress:
-  default: deny
-  allow:
-    - host: api.anthropic.com
+kind: Policy
+metadata:
+  name: no-net
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: api.anthropic.com
 YAML
 export BRIG_POLICY_DIR="$WORK/policies"
 "$WORK/brig" policy attach no-net claude-code > /dev/null 2>&1 \
@@ -979,8 +982,8 @@ fi
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 rm -f "$BRIG_PROFILE_DIR/hvi-default.yaml"
 
-# The envelope form, where the vz case above uses the flat form: both have to
-# reach the same boot.
+# Every rule of an attached policy, allow, cidr and deny, has to reach the
+# gateway command line of the boot.
 cat > "$WORK/policies/reachable.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
 kind: Policy
@@ -2881,11 +2884,14 @@ if [ "$(uname -s)" = Linux ]; then
 
   cat > "$lh/policies/lh-deny.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
-name: lh-deny
-egress:
-  default: deny
-  allow:
-    - host: api.anthropic.com
+kind: Policy
+metadata:
+  name: lh-deny
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: api.anthropic.com
 YAML
   lh_brig policy attach lh-deny claude-code > /dev/null 2>&1
   for hv in hvi vz; do
@@ -3103,11 +3109,14 @@ rm -f "$BRIG_PROFILE_DIR/needsecret.yaml"
 mkdir -p "$WORK/cap-policies"
 cat > "$WORK/cap-policies/no-net.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
-name: no-net
-egress:
-  default: deny
-  allow:
-    - host: api.anthropic.com
+kind: Policy
+metadata:
+  name: no-net
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: api.anthropic.com
 YAML
 export BRIG_POLICY_DIR="$WORK/cap-policies"
 "$WORK/brig" policy attach no-net claude-code > /dev/null 2>&1 \

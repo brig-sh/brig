@@ -713,7 +713,7 @@ func TestAPolicyVzCannotEnforceIsTheCapabilityCode(t *testing.T) {
 	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 	t.Setenv("BRIG_VERIFY", "off")
 	dir := shortDir(t)
-	doc := "apiVersion: brig.sh/v1alpha1\nname: no-net\negress:\n  default: deny\n"
+	doc := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n"
 	if err := os.WriteFile(filepath.Join(dir, "no-net.yaml"), []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -752,7 +752,7 @@ func TestAPolicyOnAProfileThatSetsIsolatedIsTheCapabilityCode(t *testing.T) {
 			t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 			t.Setenv("BRIG_VERIFY", "off")
 			dir := shortDir(t)
-			doc := "apiVersion: brig.sh/v1alpha1\nname: no-net\negress:\n  default: deny\n"
+			doc := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n"
 			if err := os.WriteFile(filepath.Join(dir, "no-net.yaml"), []byte(doc), 0o600); err != nil {
 				t.Fatal(err)
 			}

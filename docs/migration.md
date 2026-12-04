@@ -2,9 +2,8 @@
 
 Brig v0.5.0 removed the retired spellings, with two exceptions. `brig exec`
 stays until `brig sh` can pipe the output of a command, and its notice says
-that instead of a release. The flat form of a
-[policy document](#policy-documents) still parses, prints a notice, and is
-removed in v0.7.0. `brig run` is never removed.
+that instead of a release. v0.7.0 removed the flat form of a
+[policy document](#policy-documents). `brig run` is never removed.
 [Stability](stability.md#retired-spellings) has the rule.
 
 Brig refuses a removed command or subcommand as a usage error, with exit code
@@ -364,24 +363,23 @@ including the ambiguity of stale specs left beside old shared overrides.
 ## Policy documents
 
 A policy document uses the Kubernetes envelope: `kind: Policy`, `metadata:`
-and `spec:`. The flat form, with `name:`, `desc:` and `egress:` at the top
-level, still parses until v0.7.0. Brig converts it into the envelope as it
-loads it.
-
-`brig policy check` prints a notice for each bound policy that a file still
-writes in the flat form:
+and `spec:`. v0.7.0 removed the flat form, with `name:`, `desc:` and
+`egress:` at the top level. Brig refuses a file in the flat form, and a run
+bound to it does not start:
 
 ```
-brig: /home/you/.config/brig/policies/locked-down.yaml uses the flat policy form, which is now `kind: Policy` with `metadata:` and `spec:`
-  ↳ the old spelling is removed in v0.7.0
-  → to print it in the new form:  brig policy show locked-down
+brig: ignoring 1 unusable policy file(s):
+  locked-down.yaml: the flat policy form, a document with no `kind:`, was removed in v0.7.0; use `kind: Policy` with `metadata:` and `spec:`, and move `name:` to `metadata.name`, `desc:` to `metadata.description` and `egress:` to `spec.egress`
 ```
+
+v0.5.0 to v0.6.x read the flat form and printed a notice from
+`brig policy check`.
 
 | Flat form | Envelope |
 | --- | --- |
 | no `kind:` | `kind: Policy` |
 | `name:` | `metadata.name:` |
-| `desc:` | `metadata.description:`, which is one line. Brig joins the lines of a longer `desc:` with spaces |
+| `desc:` | `metadata.description:`, which is one line. Join the lines of a longer `desc:` with spaces |
 | `egress:` | `spec.egress:` |
 
 `apiVersion:` does not change. For instance, this flat document:
@@ -411,11 +409,9 @@ spec:
       - host: api.anthropic.com
 ```
 
-`brig policy show <name>` prints any policy in the envelope form. For a
-policy in the flat form, its output is a valid policy file.
-
-The flat form outlives the spellings v0.5.0 removed by one release, because
-v0.5.0 is the first release that prints its notice.
+`brig policy show <name>` no longer reads a flat file. Convert it by hand
+with the table, or run `brig policy show <name>` with v0.6.x and save its
+output over the file.
 
 ### A preset on another upstream
 

@@ -188,8 +188,8 @@ targets:
 		".brig/claude-api.yaml": "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata: {name: claude-api}\n" +
 			"spec:\n  egress:\n    default: deny\n    allow: [{host: api.anthropic.com}]\n",
 	})
-	writePolicyFile(t, pol, "claude-api", "apiVersion: brig.sh/v1alpha1\nname: claude-api\n"+
-		"egress:\n  default: allow\n  allow:\n    - host: yours.example\n")
+	writePolicyFile(t, pol, "claude-api", "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: claude-api\n"+
+		"spec:\n  egress:\n    default: allow\n    allow:\n      - host: yours.example\n")
 
 	d := planTargetJSON(t, "--target", "dev").Data
 	if d.Egress == nil || d.Egress.Default != "deny" || len(d.Egress.Allow) != 1 ||

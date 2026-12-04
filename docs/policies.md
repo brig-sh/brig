@@ -241,7 +241,7 @@ Kubernetes envelope: `apiVersion`, `kind`, `metadata` and `spec`.
 | field | required | what it is |
 | --- | --- | --- |
 | `apiVersion` | yes | Pins the document shape. `brig.sh/v1alpha1` is the only value this build knows. Anything else is refused |
-| `kind` | yes | `Policy`. A document without `kind` is read as the retired flat form. See [The flat form](#the-flat-form) |
+| `kind` | yes | `Policy`. Brig refuses a document without `kind`. See [The flat form](#the-flat-form) |
 | `metadata.name` | yes | The policy's identifier. Wins over the filename, and follows the same character rule as a profile name. See [Naming a policy](#naming-a-policy) |
 | `metadata.description` | no | One line, shown by `brig policy ls` |
 | `metadata.labels`, `metadata.annotations` | no | Maps of strings. Brig does not read them |
@@ -277,13 +277,10 @@ refuses a second one after `---`.
 ### The flat form
 
 Older policies leave out `kind` and put `name`, `desc` and `egress` at the
-top level. Brig still reads that form until v0.7.0. A key in the flat form
-matches its field without regard to case, as in `Egress:`. Brig refuses two
-spellings of one key, such as `name:` and `Name:`.
-`brig policy check` prints a notice for each bound policy that a file still
-writes in the flat form. `brig policy show` prints any policy in the
-envelope form.
-[Policy documents](migration.md#policy-documents) has the mapping.
+top level. v0.7.0 removed that form. Brig refuses a file that still uses it,
+and the error names the keys to move.
+[Policy documents](migration.md#policy-documents) has the mapping and an
+example.
 
 ## Routes
 
@@ -1722,7 +1719,8 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `guest.env NAME is set by route x of a; brig writes the gcloud endpoint overrides for route y of b` | a route sets a `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable while a route with `services` is bound |
 | `guest.env NAME: brig writes the gcloud endpoint overrides itself` | a `gcp` route sets a `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable in its own `guest.env` |
 | `guest.env CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE: brig writes the gcloud CA variable itself` | a `gcp` route sets the gcloud CA variable in its own `guest.env` |
-| `kind is required, and must be "Policy"` | a document with `kind:` and no value. A document with no `kind:` key is read as [the flat form](#the-flat-form) |
+| `kind is required, and must be "Policy"` | a document with `kind:` and no value, or with `metadata:` or `spec:` and no `kind:` |
+| ``the flat policy form, a document with no `kind:`, was removed in v0.7.0; …`` | a document with none of `kind:`, `metadata:` and `spec:`. See [The flat form](#the-flat-form) |
 | `not saved, <path> is unchanged: …` | `edit`'s save did not parse or validate, or renamed a name that is bound to something, without `--force`. The real file is untouched. The error names where your edit still is |
 | ``unknown profile "x". `brig agent ls` lists them`` | `attach`, `detach` or `check` naming a profile that is not there |
 | `cannot attach x to y: y is kind: shell, which has no agent to hook an egress rule into. Nothing was written` | `attach` to a `kind: shell` or `kind: gui` profile |

@@ -276,7 +276,7 @@ func TestAWindowRefusalAnswersBeforeThePolicy(t *testing.T) {
 func bindPolicy(t *testing.T, profile string) {
 	t.Helper()
 	dir := t.TempDir()
-	doc := "apiVersion: brig.sh/v1alpha1\nname: no-net\negress:\n  default: deny\n"
+	doc := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n"
 	if err := os.WriteFile(filepath.Join(dir, "no-net.yaml"), []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
 	}
