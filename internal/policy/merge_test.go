@@ -222,8 +222,8 @@ func withEgress(e Egress) Policy {
 
 func writeEgressPolicy(t *testing.T, dir, name, def, allow string) {
 	t.Helper()
-	doc := "apiVersion: " + APIVersion + "\nname: " + name +
-		"\negress:\n  default: " + def + "\n  allow:\n    - host: " + allow + "\n"
+	doc := "apiVersion: " + APIVersion + "\nkind: Policy\nmetadata:\n  name: " + name +
+		"\nspec:\n  egress:\n    default: " + def + "\n    allow:\n      - host: " + allow + "\n"
 	if err := os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
 	}

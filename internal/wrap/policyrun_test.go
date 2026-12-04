@@ -307,8 +307,8 @@ func loadWithPolicy(t *testing.T, name string) *Config {
 
 func writeTestPolicy(t *testing.T, dir, name string) {
 	t.Helper()
-	doc := "apiVersion: " + policy.APIVersion + "\nname: " + name +
-		"\negress:\n  default: deny\n  allow:\n    - host: api.anthropic.com\n"
+	doc := "apiVersion: " + policy.APIVersion + "\nkind: Policy\nmetadata:\n  name: " + name +
+		"\nspec:\n  egress:\n    default: deny\n    allow:\n      - host: api.anthropic.com\n"
 	if err := os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
 	}

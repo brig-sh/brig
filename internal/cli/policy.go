@@ -930,29 +930,6 @@ func routeModes(ps []policy.Policy) ([]v1alpha1.RouteMode, map[v1alpha1.RouteMod
 	return modes, byMode
 }
 
-// flatPolicyGoesIn is the release that stops reading the flat policy form. The
-// form is retired in v0.5.0, and stability.md removes a spelling at least one
-// release after its first notice. It was set to v0.6.0, and v0.6.0 shipped
-// with the form still read, so the removal moved one release on rather than
-// shipping a notice that names a release already out.
-const flatPolicyGoesIn = "v0.7.0"
-
-// warnFlat prints the retired-spelling notice for each loaded policy in names
-// that a file still writes in the flat form. The command it names prints the
-// same policy in the envelope form, ready to save over the file.
-func warnFlat(entries map[string]policy.Entry, names []string) {
-	for _, name := range names {
-		e, ok := entries[name]
-		if !ok || !e.Flat {
-			continue
-		}
-		warnf("%s", notice.Newf("%s uses the flat policy form, which is now `kind: Policy` "+
-			"with `metadata:` and `spec:`", e.Path).
-			Note("the old spelling is removed in %s", flatPolicyGoesIn).
-			Do("to print it in the new form", "brig policy show "+name))
-	}
-}
-
 // readPolicyFile reads and parses one policy file, for the re-check `create`
 // and `edit` run after the editor closes.
 func readPolicyFile(path string) (policy.Policy, error) {
@@ -1315,7 +1292,6 @@ func checkPolicy(args []string) error {
 		}
 		fmt.Printf("%s (not loaded)\n", name)
 	}
-	warnFlat(entries, append(slices.Clone(names), stray...))
 	if err := policy.CheckCoverage(p); err != nil {
 		return fmt.Errorf("cannot enforce any policy on %s: %w", p.Name, err)
 	}

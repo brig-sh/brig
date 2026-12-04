@@ -53,10 +53,13 @@ cpus: 2
 	policies := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", policies)
 	write(t, filepath.Join(policies, "no-net.yaml"), `apiVersion: brig.sh/v1alpha1
-name: no-net
-desc: nothing leaves
-egress:
-  default: deny
+kind: Policy
+metadata:
+  name: no-net
+  description: nothing leaves
+spec:
+  egress:
+    default: deny
 `)
 }
 

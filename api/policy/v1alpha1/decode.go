@@ -51,27 +51,6 @@ func UnmarshalStrict(doc []byte, into any) error {
 	return exactKeys(tree, reflect.TypeOf(into), "")
 }
 
-// UnmarshalFolded decodes one document the way the retired flat policy form
-// was always decoded: a key matches a field without regard to case, as
-// encoding/json matches it, so a file that spells Egress: still loads. It
-// refuses a stream of more than one document, an unknown key, and two keys
-// that name one field, such as name: and Name:, where encoding/json would
-// let one win over the other unseen. Every other document uses
-// UnmarshalStrict.
-func UnmarshalFolded(doc []byte, into any) error {
-	if err := singleDocument(doc); err != nil {
-		return err
-	}
-	if err := yaml.UnmarshalStrict(doc, into); err != nil {
-		return err
-	}
-	var tree any
-	if err := yaml.Unmarshal(doc, &tree); err != nil {
-		return err
-	}
-	return foldedKeys(tree, reflect.TypeOf(into), "")
-}
-
 // singleDocument refuses a stream with a second document after the first.
 // yaml.UnmarshalStrict reads the first document and ignores the rest. A
 // later document that holds nothing, such as a trailing --- with only
@@ -146,67 +125,6 @@ func exactKeys(v any, t reflect.Type, path string) error {
 		}
 		for k, item := range obj {
 			if err := exactKeys(item, t.Elem(), join(path, k)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// foldedKeys walks a decoded tree beside the type it was decoded into, and
-// refuses two object keys that match one field without regard to case.
-func foldedKeys(v any, t reflect.Type, path string) error {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	switch t.Kind() {
-	case reflect.Struct:
-		obj, ok := v.(map[string]any)
-		if !ok {
-			return nil
-		}
-		fields := jsonFields(t)
-		keys := make([]string, 0, len(obj))
-		for k := range obj {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		seen := map[string]string{}
-		for _, k := range keys {
-			name := ""
-			for f := range fields {
-				if f == k || (name == "" && strings.EqualFold(f, k)) {
-					name = f
-				}
-			}
-			if name == "" {
-				return fmt.Errorf("unknown field %q", join(path, k))
-			}
-			if other, ok := seen[name]; ok {
-				return fmt.Errorf("fields %q and %q both set %q; keep one", join(path, other), join(path, k), join(path, name))
-			}
-			seen[name] = k
-			if err := foldedKeys(obj[k], fields[name], join(path, k)); err != nil {
-				return err
-			}
-		}
-	case reflect.Slice, reflect.Array:
-		list, ok := v.([]any)
-		if !ok {
-			return nil
-		}
-		for i, item := range list {
-			if err := foldedKeys(item, t.Elem(), fmt.Sprintf("%s[%d]", path, i)); err != nil {
-				return err
-			}
-		}
-	case reflect.Map:
-		obj, ok := v.(map[string]any)
-		if !ok {
-			return nil
-		}
-		for k, item := range obj {
-			if err := foldedKeys(item, t.Elem(), join(path, k)); err != nil {
 				return err
 			}
 		}
