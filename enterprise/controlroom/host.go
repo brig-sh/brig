@@ -357,3 +357,72 @@ func (r *Reporter) warn(key string, err error) {
 		r.logf("controlroom: %v", err)
 	}
 }
+
+// Baseline records where each host log ends now, when this node has no State
+// file yet, and reports whether it wrote one. A run calls it before it starts
+// the agent and before it boots: the agent's first scan can come after the
+// run wrote its journal line and its first broker and gateway lines, and with
+// no State file the agent would skip those as history. With the file written
+// here, the agent finds it and reads everything after this point.
+//
+// The file is created only when absent, so a second run or a live agent keeps
+// the offsets it has.
+func (r *Reporter) Baseline() (bool, error) {
+	if r.State == "" {
+		return false, nil
+	}
+	if _, err := os.Lstat(r.State); !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	r.mu.Lock()
+	r.init()
+	r.mu.Unlock()
+	final := r.State
+	base := final + ".base"
+	r.State = base
+	defer func() { r.State = final }()
+	for _, src := range r.Sources {
+		if src.host() {
+			r.baselineHost(src)
+		}
+	}
+	r.Save()
+	defer os.Remove(base)
+	// Link fails when the name exists, so a State file another process wrote
+	// meanwhile is kept.
+	if err := os.Link(base, final); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// baselineHost sets each log of src to its current end and queues a notice
+// for what it holds.
+func (r *Reporter) baselineHost(src Source) {
+	tag := src.Kind + ":" + src.Prefix
+	d, err := openHostDir(src.Root, src.Dir)
+	if err != nil {
+		return
+	}
+	defer d.Close()
+	names, err := r.listLogs(d, src, tag)
+	if err != nil {
+		return
+	}
+	for _, name := range names {
+		f, fi, err := openLog(d, name)
+		if err != nil {
+			continue
+		}
+		f.Close()
+		sandbox, _ := src.Match(name)
+		t := tailed{key: tag + name, file: src.Prefix + name, sandbox: sandbox, capped: true}
+		if fi.Size() > 0 {
+			r.skip(t, 0, fi.Size(), "first_start")
+		}
+		r.moveTo(t.key, fi.Size(), idOf(fi))
+	}
+}

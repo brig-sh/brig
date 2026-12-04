@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostagent"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/internal/wrap"
@@ -91,6 +92,9 @@ func ensureAgent(deployment string, announce bool, stderr io.Writer) {
 		fmt.Fprintf(stderr, "brig: this host reports its sandbox events to %s\n", deployment)
 		_ = hostlease.MarkAnnounced(stateDir, deployment, time.Now())
 	}
+	// Take the baseline before the agent starts and before this run writes
+	// anything, so the lines the run writes are the agent's to send.
+	_ = hostagent.Baseline(deployment)
 	startAgent(deployment)
 }
 

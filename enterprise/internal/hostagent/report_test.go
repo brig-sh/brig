@@ -165,12 +165,15 @@ func TestAgentSendsSignedBatchesToOnlyTheAgentRoutes(t *testing.T) {
 
 	touchJournal(t, e.stateDir)
 	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
+	// As a run does: the baseline, then the agent, then the run's journal line.
+	// The agent's first scan may come before or after the line; either way the
+	// line is past the baseline and is sent.
+	if err := cfg.baseline(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { cfg.run(ctx); close(done) }()
-	// A run writes its journal line after the agent has started, so the line is
-	// new to the agent and not skipped as history.
-	time.Sleep(50 * time.Millisecond)
 	journal(t, e.stateDir, "brig-a", e.deployment)
 
 	ok := waitFor(t, func() bool {
@@ -207,10 +210,12 @@ func TestAgentResumesOnAHeadMismatch(t *testing.T) {
 
 	touchJournal(t, e.stateDir)
 	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
+	if err := cfg.baseline(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { cfg.run(ctx); close(done) }()
-	time.Sleep(50 * time.Millisecond)
 	journal(t, e.stateDir, "brig-a", e.deployment)
 	ok := waitFor(t, func() bool {
 		_, evs, _ := room.snapshot()
@@ -266,18 +271,33 @@ func TestAgentDoesNotFollowARedirect(t *testing.T) {
 		t.Errorf("a request followed the redirect to %s", r.URL.Path)
 	}))
 	defer away.Close()
-	srv := httptest.NewServer(http.RedirectHandler(away.URL, http.StatusTemporaryRedirect))
+	var mu sync.Mutex
+	asked := 0
+	redirect := http.RedirectHandler(away.URL, http.StatusTemporaryRedirect)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked++
+		mu.Unlock()
+		redirect.ServeHTTP(w, r)
+	}))
 	defer srv.Close()
 
-	e := newEnv(t)
+	// The host is enrolled with the redirecting server, so the agent's
+	// requests reach it and its answer is the redirect.
+	e := newEnvAt(t, srv.URL)
 	journal(t, e.stateDir, "brig-a", e.deployment)
 	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { cfg.run(ctx); close(done) }()
-	time.Sleep(200 * time.Millisecond)
+	// Wait for the agent to have asked, so the test cannot pass on an agent
+	// that never sent anything.
+	ok := waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return asked > 0 })
 	cancel()
 	<-done
+	if !ok {
+		t.Fatal("the agent sent no request to the deployment")
+	}
 }
 
 // With no sandbox live and nothing sent, the agent exits after the idle wait.

@@ -403,3 +403,27 @@ func trimNewline(p []byte) []byte {
 	}
 	return p
 }
+
+// Baseline records where this host's logs end now, for a deployment whose
+// agent has never reported from this host. A run calls it before it starts
+// the agent: the agent's first scan can come after the run wrote its journal
+// line, and an agent with no State file skips what it finds as history. It
+// does nothing when the State file exists.
+func Baseline(deployment string) error {
+	return Config{Deployment: deployment}.baseline()
+}
+
+func (c Config) baseline() error {
+	stateDir, gatewayDir, err := c.dirs()
+	if err != nil {
+		return err
+	}
+	files := hostlease.ReportFilesFor(stateDir, c.Deployment)
+	if err := os.MkdirAll(filepath.Dir(files.State), 0o700); err != nil {
+		return err
+	}
+	r := &controlroom.Reporter{Sources: controlroom.HostSources(stateDir, gatewayDir), State: files.State,
+		Log: log.New(io.Discard, "", 0)}
+	_, err = r.Baseline()
+	return err
+}
