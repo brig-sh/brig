@@ -55,7 +55,8 @@ const BatchType = "brig.host-batch/v0"
 // Envelope builds. A request with application/json is the unsigned form.
 const ContentType = "application/vnd.brig.host-batch+json"
 
-// Route is which stream a batch belongs to. One chain carries both.
+// Route is which stream a batch belongs to. One chain carries them all, so a
+// deployment sees one ordered history of what the host sent.
 type Route string
 
 const (
@@ -64,9 +65,13 @@ const (
 	// RouteEvents is the event route. An empty events payload with a statement
 	// is the heartbeat.
 	RouteEvents Route = "events"
+	// RouteResult is the result of a containment command. It is on the same
+	// chain as the reports, so a result cannot be replayed or dropped without
+	// the gap showing in the chain.
+	RouteResult Route = "result"
 )
 
-func (r Route) valid() bool { return r == RouteSandboxes || r == RouteEvents }
+func (r Route) valid() bool { return r == RouteSandboxes || r == RouteEvents || r == RouteResult }
 
 // Errors Verify and OpenEnvelope return. A caller that answers with an HTTP
 // status tells them apart: a bad envelope or a malformed statement is a 400,
@@ -136,7 +141,7 @@ func Build(connector, machineID string, route Route, seq int64, prev string, pay
 	case connector == "" || machineID == "":
 		return nil, errors.New("the connector and machine id are required")
 	case !route.valid():
-		return nil, fmt.Errorf("the route %q is not sandboxes or events", route)
+		return nil, fmt.Errorf("the route %q is not sandboxes, events or result", route)
 	case seq < 1:
 		return nil, errors.New("the sequence number must be at least 1")
 	case seq == 1 && prev != "":
