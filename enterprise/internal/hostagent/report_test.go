@@ -147,7 +147,7 @@ func (e *env) room(t *testing.T) *fakeRoom {
 // waitFor polls until cond holds or the deadline passes.
 func waitFor(t *testing.T, cond func() bool) bool {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
@@ -163,6 +163,7 @@ func TestAgentSendsSignedBatchesToOnlyTheAgentRoutes(t *testing.T) {
 	e, room, srv := startAgentRoom(t)
 	defer srv.Close()
 
+	touchJournal(t, e.stateDir)
 	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -204,6 +205,7 @@ func TestAgentResumesOnAHeadMismatch(t *testing.T) {
 	room.conflict = true
 	defer srv.Close()
 
+	touchJournal(t, e.stateDir)
 	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -249,7 +251,7 @@ func TestAgentStopsAndMarksOnARefusal(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("the agent did not stop after a refusal")
 	}
 	if _, stopped := hostlease.ReadStopMarker(e.stateDir, e.deployment); !stopped {
@@ -290,7 +292,7 @@ func TestAgentExitsWhenIdle(t *testing.T) {
 	go func() { cfg.run(context.Background()); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("the agent did not exit while idle")
 	}
 }

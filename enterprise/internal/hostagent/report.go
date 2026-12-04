@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -58,6 +59,12 @@ type Config struct {
 // process exits 0, so a run that started the agent is never delayed or stopped
 // by it.
 func Run(out io.Writer, args []string) error {
+	if len(args) >= 1 && args[0] == "--detach" {
+		// The middle hop: fork the agent into a session of its own and exit, so
+		// the agent is twice removed from the run and no handover orphans it.
+		detach(args[1:])
+		return nil
+	}
 	if len(args) < 1 || args[0] == "" {
 		// A person has no reason to type this; a run always passes the URL.
 		return nil
@@ -71,6 +78,67 @@ func Run(out io.Writer, args []string) error {
 	signal.Ignore(syscall.SIGINT, syscall.SIGHUP)
 	cfg.run(ctx)
 	return nil
+}
+
+// detach starts the agent, brig host report <url>, in a session of its own with
+// its stdio pointed away from the run, and does not wait for it. It then
+// returns, so the middle process exits at once and the agent is reparented
+// clear of the run. Every error is swallowed: a run that cannot start the agent
+// is never delayed or failed by it.
+func detach(args []string) {
+	if len(args) < 1 || args[0] == "" {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	cmd := exec.Command(exe, "host", "report", args[0])
+	cmd.Dir = "/"
+	// A session of its own, so a signal to the run's process group does not reach
+	// it: SIGINT or SIGHUP to the run leaves the agent alive.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// The environment is already the allow-list the run built for the middle; the
+	// agent inherits it unchanged.
+	cmd.Env = os.Environ()
+	// Point stdio away from the run: stdin at the null device, stdout and stderr
+	// at the agent log so a panic lands there. The files are closed in this
+	// middle process once the agent has dup'd them.
+	in, out := agentStdio(args[0])
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, out
+	if cmd.Start() == nil {
+		_ = cmd.Process.Release()
+	}
+	closeFile(in)
+	if out != in {
+		closeFile(out)
+	}
+}
+
+// agentStdio opens the null device for stdin and the agent log for stdout and
+// stderr. A log that cannot be opened falls back to the null device, so the
+// agent's streams never point at the run.
+func agentStdio(deployment string) (in, out *os.File) {
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return nil, nil
+	}
+	stateDir, err := wrap.StateDir()
+	if err != nil {
+		return devNull, devNull
+	}
+	logPath := hostlease.ReportFilesFor(stateDir, deployment).Log
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return devNull, devNull
+	}
+	return devNull, logFile
+}
+
+func closeFile(f *os.File) {
+	if f != nil {
+		f.Close()
+	}
 }
 
 func (c Config) now() time.Time {

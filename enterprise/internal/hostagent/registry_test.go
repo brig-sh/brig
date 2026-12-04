@@ -4,11 +4,27 @@
 package hostagent
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 )
+
+// touchJournal creates an empty run journal, so an agent that scans it before a
+// line is written starts at offset zero and later reads the line, rather than
+// starting at a non-empty file's end and skipping it as history.
+func touchJournal(t *testing.T, stateDir string) {
+	t.Helper()
+	dir := filepath.Join(stateDir, hostlease.HostDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, hostlease.JournalName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // journal writes one run journal line under stateDir.
 func journal(t *testing.T, stateDir, sandbox, deployment string) {

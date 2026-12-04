@@ -6,6 +6,8 @@
 package main
 
 import (
+	"context"
+	"os"
 	"slices"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostcmd"
@@ -16,6 +18,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/recordings"
 	"github.com/brig-sh/brig/internal/buildinfo"
 	"github.com/brig-sh/brig/internal/cli"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 func main() {
@@ -33,9 +36,27 @@ func main() {
 			// The run has booted and is about to attach: the earliest point
 			// at which this build knows a run started.
 			host.RecordRun(hostlease.RunInfo{Sandbox: run.Sandbox, Ref: run.Ref})
+			// exec attaches without a lease decision, so it probes the lock and,
+			// if none runs, starts an agent for the deployment it would resolve.
+			// run and sh already started one from PolicySource; the lock probe
+			// makes this a no-op for them.
+			ensureAgent(resolveDeployment(), false, os.Stderr)
 			return recordings.Attach(run)
 		},
-		PolicySource:  host.PolicySource,
+		PolicySource: func(ctx context.Context, run wrap.PolicyRun) (*wrap.PolicySet, error) {
+			ps, err := host.PolicySource(ctx, run)
+			// A run that decided the host is enrolled makes sure an agent runs for
+			// its deployment. One that decided not enrolled, or was refused,
+			// starts nothing.
+			if dec := host.Decision(); dec != nil {
+				switch dec.Outcome {
+				case hostlease.NotEnrolled, hostlease.Refused:
+				default:
+					ensureAgent(dec.Deployment, true, os.Stderr)
+				}
+			}
+			return ps, err
+		},
 		MCPCredential: mcplogin.Credential,
 	})
 }

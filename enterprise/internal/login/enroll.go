@@ -84,6 +84,8 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		if err := hostlease.RemoveStopMarker(dir, d.String()); err != nil {
 			fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s\n", d, nofireauth.CleanLine(err.Error()))
 		}
+		// A fresh enrollment also shows the reporting notice again on the next run.
+		_ = hostlease.RemoveAnnounced(dir, d.String())
 	}
 	fmt.Fprintf(out, "Host %s now reports to %s.\n", nofireauth.CleanLine(rec.Host), d)
 }

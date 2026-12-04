@@ -23,23 +23,25 @@ import (
 // ReportFiles names the reporting agent's files for one deployment.
 type ReportFiles struct {
 	// Lock is an flock a single live agent holds. Chain is a directory the batch
-	// chain's head lives in. State, Log and Stopped are files.
-	Lock    string
-	Chain   string
-	State   string
-	Log     string
-	Stopped string
+	// chain's head lives in. State, Log, Stopped and Announced are files.
+	Lock      string
+	Chain     string
+	State     string
+	Log       string
+	Stopped   string
+	Announced string
 }
 
 // ReportFilesFor returns the agent's file paths for a deployment under stateDir.
 func ReportFilesFor(stateDir, deployment string) ReportFiles {
 	base := filepath.Join(stateDir, HostDirName, "report-"+reportID(deployment))
 	return ReportFiles{
-		Lock:    base + ".lock",
-		Chain:   base + ".chain",
-		State:   base + ".state",
-		Log:     base + ".log",
-		Stopped: base + ".stopped",
+		Lock:      base + ".lock",
+		Chain:     base + ".chain",
+		State:     base + ".state",
+		Log:       base + ".log",
+		Stopped:   base + ".stopped",
+		Announced: base + ".announced",
 	}
 }
 
@@ -148,8 +150,35 @@ func ReadStopMarker(stateDir, deployment string) (reason string, stopped bool) {
 // it, so a fresh enrollment lets the agent start again. A marker that is not
 // there is fine.
 func RemoveStopMarker(stateDir, deployment string) error {
-	err := os.Remove(ReportFilesFor(stateDir, deployment).Stopped)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	return removeIfPresent(ReportFilesFor(stateDir, deployment).Stopped)
+}
+
+// Announced reports whether the one-line notice that this host reports to a
+// deployment has already been shown since the last enrollment. The notice is
+// shown once, when the first agent starts after a brig login.
+func Announced(stateDir, deployment string) bool {
+	_, err := os.Stat(ReportFilesFor(stateDir, deployment).Announced)
+	return err == nil
+}
+
+// MarkAnnounced records that the notice was shown, so it is not shown again
+// until brig login clears it.
+func MarkAnnounced(stateDir, deployment string, now time.Time) error {
+	dir := filepath.Join(stateDir, HostDirName)
+	if err := ensureDir(dir); err != nil {
+		return err
+	}
+	return writeFileAtomic(dir, ReportFilesFor(stateDir, deployment).Announced, []byte(now.UTC().Format(time.RFC3339)+"\n"))
+}
+
+// RemoveAnnounced clears the notice record, so the next agent after a fresh
+// enrollment shows it again. brig login calls it.
+func RemoveAnnounced(stateDir, deployment string) error {
+	return removeIfPresent(ReportFilesFor(stateDir, deployment).Announced)
+}
+
+func removeIfPresent(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
