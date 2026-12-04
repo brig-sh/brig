@@ -118,7 +118,7 @@ func TestRunnerRecordRun(t *testing.T) {
 	}{
 		{"current", &Decision{Outcome: Current, Lease: &l}, 1, "current", "team", l.ExpiresAt.Format(time.RFC3339)},
 		{"cached is written as current", &Decision{Outcome: Cached, Lease: &l}, 1, "current", "team", l.ExpiresAt.Format(time.RFC3339)},
-		{"out of lease", &Decision{Outcome: OutOfLease, Lease: &l}, 1, "out_of_lease", "team", l.ExpiresAt.Format(time.RFC3339)},
+		{"out of lease is never written again", &Decision{Outcome: OutOfLease, Lease: &l}, 0, "", "", ""},
 		{"no lease", &Decision{Outcome: NoLease}, 1, "none", "", ""},
 		{"not enrolled writes nothing", &Decision{Outcome: NotEnrolled}, 0, "", "", ""},
 		{"a refused run writes nothing", &Decision{Outcome: Refused}, 0, "", "", ""},

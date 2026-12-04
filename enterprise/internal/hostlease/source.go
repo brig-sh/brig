@@ -304,7 +304,9 @@ type RunInfo struct {
 // printed once.
 func (r *Runner) RecordRun(run RunInfo) {
 	d := r.Decision()
-	if d == nil || d.Outcome == NotEnrolled || d.Outcome == Refused {
+	// OutOfLease is not decided any more; it is refused here too, so no path
+	// can journal a run that started past its lease.
+	if d == nil || d.Outcome == NotEnrolled || d.Outcome == Refused || d.Outcome == OutOfLease {
 		return
 	}
 	dir, err := r.stateDir()
