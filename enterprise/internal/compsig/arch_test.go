@@ -10,8 +10,9 @@ import (
 	"testing"
 )
 
-// compsigtest holds a signer. Brig verifies leases and never signs one, so
-// the signer stays out of the binary and only tests import it. Both release
+// compsigtest holds the lease signer. compsig itself signs host batch
+// statements, but a lease is the deployment's and Brig never signs one, so the
+// lease signer stays out of the binary and only tests import it. Both release
 // targets are listed, so a file built only for one of them cannot slip the
 // signer in while CI runs on the other.
 func TestBinaryLinksNoSigner(t *testing.T) {
