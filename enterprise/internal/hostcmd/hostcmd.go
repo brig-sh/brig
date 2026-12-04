@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostagent"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/internal/cli"
@@ -111,6 +112,10 @@ func hostCmd(out io.Writer, args []string) error {
 		return statusCmd(out, args[1:])
 	case "env":
 		return envCmd(out, args[1:])
+	case "report":
+		// Hidden: a run starts the reporting agent, a person has no reason to.
+		// It is not in the usage or the completion, and it never fails.
+		return hostagent.Run(out, args[1:])
 	}
 	return fmt.Errorf("brig host has no %q command; it has status and env", clean(args[0]))
 }
