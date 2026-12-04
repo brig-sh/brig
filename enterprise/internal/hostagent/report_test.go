@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,6 +37,24 @@ type fakeRoom struct {
 	body      string // the body to answer events with
 	conflict  bool   // answer the first events post with a head mismatch
 	did409    bool
+
+	// The command routes. Each poll is answered with the next of commands, or
+	// with pollStatus and pollBody when set; polls counts them.
+	commands   [][]controlroom.Command
+	pollStatus int
+	pollBody   string
+	polls      int
+	// results are the result payloads by command id, in arrival order, and
+	// chain is every verified statement in arrival order, to check that a
+	// result continues the batch chain.
+	results []roomResult
+	chain   [][]byte
+}
+
+// roomResult is one result the fake deployment took.
+type roomResult struct {
+	id      string
+	payload commandResult
 }
 
 func (f *fakeRoom) handler() http.Handler {
@@ -43,6 +62,10 @@ func (f *fakeRoom) handler() http.Handler {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.paths = append(f.paths, r.URL.Path)
+		if r.URL.Path == controlroom.Base+"/agent/commands/poll" {
+			f.poll(w, r)
+			return
+		}
 		if ct := r.Header.Get("Content-Type"); ct != hoststmt.ContentType {
 			f.t.Errorf("%s content type = %q, want a signed batch", r.URL.Path, ct)
 		}
@@ -56,6 +79,19 @@ func (f *fakeRoom) handler() http.Handler {
 		if _, err := hoststmt.Verify(stmt, sig, payload, f.pub, f.expect); err != nil {
 			f.t.Errorf("%s signature did not verify: %v", r.URL.Path, err)
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		f.chain = append(f.chain, stmt)
+		if id, ok := commandResultID(r.URL.Path); ok {
+			if b, _ := hoststmt.Verify(stmt, sig, payload, f.pub, f.expect); b.Route != hoststmt.RouteResult {
+				f.t.Errorf("a result went on route %q", b.Route)
+			}
+			var res commandResult
+			if err := json.Unmarshal(payload, &res); err != nil {
+				f.t.Errorf("a result payload does not parse: %v", err)
+			}
+			f.results = append(f.results, roomResult{id: id, payload: res})
+			_, _ = w.Write([]byte(`{}`))
 			return
 		}
 		switch r.URL.Path {
@@ -85,6 +121,37 @@ func (f *fakeRoom) handler() http.Handler {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
+}
+
+// poll answers a command poll, which is plain JSON: the host key alone
+// authenticates it and nothing in it is a report.
+func (f *fakeRoom) poll(w http.ResponseWriter, r *http.Request) {
+	f.polls++
+	if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+		f.t.Errorf("the poll content type = %q, want plain JSON", ct)
+	}
+	if body, _ := io.ReadAll(r.Body); string(body) != `{"wait_s":25}` {
+		f.t.Errorf("the poll body = %s", body)
+	}
+	if f.pollStatus != 0 {
+		w.WriteHeader(f.pollStatus)
+		_, _ = w.Write([]byte(f.pollBody))
+		return
+	}
+	var next []controlroom.Command
+	if len(f.commands) > 0 {
+		next, f.commands = f.commands[0], f.commands[1:]
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"commands": append([]controlroom.Command{}, next...)})
+}
+
+// commandResultID returns the command id of a result route.
+func commandResultID(path string) (string, bool) {
+	rest, ok := strings.CutPrefix(path, controlroom.Base+"/agent/commands/")
+	if !ok {
+		return "", false
+	}
+	return strings.CutSuffix(rest, "/result")
 }
 
 func itoa(n int) string {
