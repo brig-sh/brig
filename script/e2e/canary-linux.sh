@@ -132,6 +132,34 @@ rk() {
   )
 }
 
+# rt_kind: the runtime brig drives here, as brig info reports it: hull when
+# the bundle carries one (rc24 and later), nerdctl otherwise.
+rt_kind() {
+  local k
+  k="$(timeout 60 brig info ubuntu --json < /dev/null 2> /dev/null | field data.runtime.kind 2> /dev/null || true)"
+  echo "${k:-nerdctl}"
+}
+
+# rx SANDBOX CMD...: CMD in SANDBOX through the runtime itself, not brig:
+# hull exec on hull, nerdctl exec on nerdctl.
+rx() {
+  local sb=$1
+  shift
+  if [ "$E2E_RT" = hull ]; then
+    (
+      set +u
+      # shellcheck disable=SC1091
+      . "$BUNDLE_DIR/etc/brig-env.sh"
+      timeout --kill-after=10 "${RK_TIMEOUT:-900}" hull exec "$sb" -- "$@"
+    )
+  else
+    rk exec "$sb" "$@"
+  fi
+}
+
+# The runtime brig drives, set from brig info once setup has installed brig.
+E2E_RT=nerdctl
+
 # image_present REF: whether REF is in the rootless store.
 image_present() {
   [ -n "$(rk images -q "$1" 2> /dev/null)" ]
@@ -383,7 +411,10 @@ check_doctor_linux() {
   local out rc=0 row missing="" okrows
   out="$(run 120 brig doctor 2>&1)" || rc=$?
   okrows="$(echo "$out" | awk '$1 == "ok" { print $2 }' | paste -s -d, -)"
-  for row in brig host virtual runtime subids userns uidmap devices cni boot rootfs verify profiles; do
+  # hull has no cni row: brig puts its sandboxes on a hull gateway.
+  local rows="brig host virtual runtime subids userns uidmap devices cni boot rootfs verify profiles"
+  [ "$E2E_RT" != hull ] || rows="${rows/ cni / }"
+  for row in $rows; do
     echo "$out" | awk -v r="$row" '$1 == "ok" && $2 == r { found = 1 } END { exit !found }' || missing="$missing $row"
   done
   if [ "$rc" = 0 ] && [ -z "$missing" ]; then
@@ -436,8 +467,9 @@ gate_home() {
   run 900 env -u DOCKER_CONFIG brig --verbose run -d ubuntu@pull > "$LOGS/home-pull.log" 2>&1 || rc=$?
   t1="$(now)"
   tr '\r' '\n' < "$LOGS/home-pull.log" | grep -v 'fetching image content' | tail -n 40
-  pulled="$(tr '\r' '\n' < "$LOGS/home-pull.log" | grep -c -E 'Completed pull|Pulling from OCI Registry' || true)"
-  size="$(tr '\r' '\n' < "$LOGS/home-pull.log" | grep 'Completed pull' | grep -o -E 'total: *[0-9.]+ *[A-Za-z]+' | tail -n 1 | tr -s ' ' || true)"
+  # nerdctl prints Completed pull, hull prints pull: N/M layers.
+  pulled="$(tr '\r' '\n' < "$LOGS/home-pull.log" | grep -c -E 'Completed pull|Pulling from OCI Registry|^pull: [0-9]+/[0-9]+ layers' || true)"
+  size="$(tr '\r' '\n' < "$LOGS/home-pull.log" | grep -E 'Completed pull|^pull: ' | grep -o -E 'total: *[0-9.]+ *[A-Za-z]+|[0-9.]+ [kMG]?B downloaded' | tail -n 1 | tr -s ' ' || true)"
   out="$(gsh ubuntu@pull 'echo HOME=$HOME; env | grep -c DOCKER_CONFIG')" || true
   run 300 brig rm ubuntu@pull || true
 
@@ -473,17 +505,17 @@ gate_exec() {
   t0="$(now)"
   for i in $(seq 1 "$EXEC_N"); do
     rc=0
-    out="$(RK_TIMEOUT=60 rk exec "$sb" echo "ok-$i" 2>&1)" || rc=$?
+    out="$(RK_TIMEOUT=60 rx "$sb" echo "ok-$i" 2>&1)" || rc=$?
     if [ -z "$out" ]; then
       miss_b=$((miss_b + 1)); echo "B $i: empty (exit $rc)"
     elif [ "$out" != "ok-$i" ]; then
       wrong_b=$((wrong_b + 1)); echo "B $i: wrong: $(printf '%q' "$out") (exit $rc)"
     fi
   done
-  echo "nerdctl exec x$EXEC_N: $miss_b empty, $wrong_b wrong, $(dt "$t0" "$(now)") s"
+  echo "$E2E_RT exec x$EXEC_N: $miss_b empty, $wrong_b wrong, $(dt "$t0" "$(now)") s"
   run 300 brig rm ubuntu || true
 
-  local note="brig sh: $((EXEC_N - miss_a - wrong_a))/$EXEC_N correct ($miss_a empty, $wrong_a wrong). nerdctl exec: $((EXEC_N - miss_b - wrong_b))/$EXEC_N correct ($miss_b empty, $wrong_b wrong)."
+  local note="brig sh: $((EXEC_N - miss_a - wrong_a))/$EXEC_N correct ($miss_a empty, $wrong_a wrong). $E2E_RT exec: $((EXEC_N - miss_b - wrong_b))/$EXEC_N correct ($miss_b empty, $wrong_b wrong)."
   if [ $((miss_a + wrong_a + miss_b + wrong_b)) = 0 ]; then
     res gate exec pass "$note"
   else
@@ -1376,16 +1408,22 @@ eg_tables() {
     awk '$3 ~ /^brig_egress_/ { print $3 }'
 }
 
+# eg_gateways [SANDBOX]: the hull network gateways that enforce an egress
+# default, all of them or SANDBOX's.
+eg_gateways() {
+  pgrep -a -f 'network-gateway' 2> /dev/null | grep -F -- '--egress-default' | grep -F -- "${1:-}" || true
+}
+
 # eg_resolvers: the egress resolvers still running.
 eg_resolvers() { pgrep -a -f -- '__egress-resolver' || true; }
 
 # eg_records SANDBOX: the resolver records brig keeps for SANDBOX.
 eg_records() { ls "$HOME/.brig/egress/$1".{pid,spec} 2> /dev/null || true; }
 
-# eg_tcp SANDBOX IP: whether IP:443 opens from SANDBOX, through nerdctl exec,
-# since brig sh would restart a sandbox whose resolver is gone.
+# eg_tcp SANDBOX IP: whether IP:443 opens from SANDBOX, through the runtime's
+# exec, since brig sh would restart a sandbox whose resolver is gone.
 eg_tcp() {
-  RK_TIMEOUT=30 rk exec "$1" bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$2/443' 2> /dev/null && echo OPEN || echo CLOSED" 2>&1 |
+  RK_TIMEOUT=30 rx "$1" bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$2/443' 2> /dev/null && echo OPEN || echo CLOSED" 2>&1 |
     tr -d '\r' | tail -n 1
 }
 
@@ -1396,9 +1434,12 @@ write_policy() {
   env -u VISUAL EDITOR=true timeout 60 brig policy create "$name" --force < /dev/null
   {
     echo 'apiVersion: brig.sh/v1alpha1'
-    echo "name: $name"
-    echo 'egress:'
-    printf '  %s\n' "$@"
+    echo 'kind: Policy'
+    echo 'metadata:'
+    echo "  name: $name"
+    echo 'spec:'
+    echo '  egress:'
+    printf '    %s\n' "$@"
   } > "${XDG_CONFIG_HOME:-$HOME/.config}/brig/policies/$name.yaml"
   timeout 60 brig policy show "$name"
 }
@@ -1474,11 +1515,12 @@ check_policy_enforced() {
   echo "tables: $tables"
   if [ "$(eg TCP_9.9.9.9 "$free")" = OPEN ] && [ "$(eg DNS_example.net "$free")" != NONE ] &&
      [ "$(eg TCP_example.com "$deny")" = OPEN ] && [ "$(eg DNS_example.net "$deny")" = NONE ] &&
-     [ "$(eg TCP_9.9.9.9 "$deny")" = CLOSED ] && echo "$tables" | grep -qx 'brig_egress_claude-code-egd'; then
-    res check Policy "nerdctl enforces default: deny, and the allowed name still reaches (#266)" pass \
-      "under the policy: $(echo "$deny" | one_line 160). With no policy: $(echo "$free" | one_line 160). Table brig_egress_claude-code-egd"
+     [ "$(eg TCP_9.9.9.9 "$deny")" = CLOSED ] &&
+     { [ "$E2E_RT" = hull ] || echo "$tables" | grep -qx 'brig_egress_claude-code-egd'; }; then
+    res check Policy "$E2E_RT enforces default: deny, and the allowed name still reaches (#266)" pass \
+      "under the policy: $(echo "$deny" | one_line 160). With no policy: $(echo "$free" | one_line 160). $([ "$E2E_RT" = hull ] && echo "Gateway: $(eg_gateways egd | one_line 160)" || echo "Table brig_egress_claude-code-egd")"
   else
-    res check Policy "nerdctl enforces default: deny, and the allowed name still reaches (#266)" fail \
+    res check Policy "$E2E_RT enforces default: deny, and the allowed name still reaches (#266)" fail \
       "under the policy: $(echo "$deny" | one_line 160); with no policy: $(echo "$free" | one_line 160); tables: [$(echo "$tables" | one_line 120)]"
   fi
 
@@ -1488,14 +1530,19 @@ check_policy_enforced() {
   allow="$(gsh claude-code@ega "$EG_PROBE")" || true
   if [ "$(eg TCP_example.com "$free")" = OPEN ] &&
      [ "$(eg TCP_example.com "$allow")" = CLOSED ] && [ "$(eg TCP_9.9.9.9 "$allow")" = OPEN ]; then
-    res check Policy "nerdctl enforces default: allow, and refuses the denied name (#266)" pass \
+    res check Policy "$E2E_RT enforces default: allow, and refuses the denied name (#266)" pass \
       "under the policy: $(echo "$allow" | one_line 160)"
   else
-    res check Policy "nerdctl enforces default: allow, and refuses the denied name (#266)" fail \
+    res check Policy "$E2E_RT enforces default: allow, and refuses the denied name (#266)" fail \
       "under the policy: $(echo "$allow" | one_line 160); with no policy: $(echo "$free" | one_line 160)"
   fi
   run 300 brig rm claude-code@ega || true
   run 60 brig policy detach e2e-egallow claude-code -n ega || true
+
+  if [ "$E2E_RT" = hull ]; then
+    policy_enforced_hull
+    return 0
+  fi
 
   # The table outlives its resolver and refuses new connections once the
   # resolver's heartbeat lapses, 15 s after the last beat. The address
@@ -1564,6 +1611,31 @@ check_policy_enforced() {
   else
     res check Policy "No egress table, resolver or record is left after rm (#266)" fail \
       "tables: [$(echo "$tables" | one_line 120)]; resolvers: [$(echo "$procs" | one_line 160)]; files: [$(echo "$left" | one_line 120)]"
+  fi
+}
+
+# policy_enforced_hull: the rest of check_policy_enforced on hull, where the
+# network gateway enforces the policy and there is no resolver or table.
+policy_enforced_hull() {
+  local p left
+  res check Policy "A dead resolver fails closed (#266)" skip "hull enforces the policy at its network gateway; there is no resolver"
+  res check Policy "brig sh boots a sandbox whose resolver died again, under a new one (#266)" skip \
+    "hull enforces the policy at its network gateway; there is no resolver"
+  run 60 brig policy detach e2e-egdeny claude-code -n egd
+  p="$(gsh claude-code@egd "$EG_PROBE")" || true
+  if [ "$(eg TCP_9.9.9.9 "$p")" = OPEN ] && [ "$(eg DNS_example.net "$p")" != NONE ] && [ -z "$(eg_gateways egd)" ]; then
+    res check Policy "Detaching the policy boots the sandbox without an egress gateway rule (#266)" pass "$(echo "$p" | one_line 160)"
+  else
+    res check Policy "Detaching the policy boots the sandbox without an egress gateway rule (#266)" fail \
+      "$(echo "$p" | one_line 160); gateways with an egress default: [$(eg_gateways egd | one_line 200)]"
+  fi
+  run 300 brig rm claude-code@egd || true
+  run 300 brig rm claude-code@egn || true
+  left="$(eg_gateways)"
+  if [ -z "$left" ]; then
+    res check Policy "No egress gateway is left after rm (#266)" pass "no hull network-gateway with an egress default runs"
+  else
+    res check Policy "No egress gateway is left after rm (#266)" fail "gateways: [$(echo "$left" | one_line 240)]"
   fi
 }
 
@@ -1754,6 +1826,8 @@ check_docker_fallback() {
 . "$HERE/broker-checks.sh"
 # shellcheck source=script/e2e/v050-checks.sh
 . "$HERE/v050-checks.sh"
+# shellcheck source=script/e2e/v070-checks.sh
+. "$HERE/v070-checks.sh"
 
 # claude-code boots at the profile's own size here.
 BROKER_RUN_ARGS=()
@@ -1771,6 +1845,12 @@ broker_store_up() {
       return 1
     fi
   fi
+  # A login keyring this run did not make, such as one a socket-activated
+  # daemon made between two blocks, is locked with a password the new daemon
+  # does not have, and every write is then refused. Move it aside.
+  if [ -d "$HOME/.local/share/keyrings" ] && [ ! -e "$OUT/keyrings.made" ] && [ ! -e "$OUT/keyrings.saved" ]; then
+    mv "$HOME/.local/share/keyrings" "$OUT/keyrings.saved"
+  fi
   [ -d "$HOME/.local/share/keyrings" ] || touch "$OUT/keyrings.made"
   pw="$(rand_hex 16)"
   if ! printf '%s' "$pw" | timeout 30 gnome-keyring-daemon --replace --unlock --components=secrets --daemonize >&2; then
@@ -1785,6 +1865,23 @@ broker_store_up() {
     echo "gnome-keyring-daemon started, and brig secret ls still fails"
     return 1
   fi
+  # A daemon started again in the same run answers a read before its login
+  # keyring takes a write, and the first write is then refused as a
+  # dismissed prompt. Wait for a write.
+  local probe wrote=no
+  probe="e2e-probe-$(rand_hex 4)"
+  for i in $(seq 1 20); do
+    if printf 'probe' | timeout 30 brig secret create "$probe" > /dev/null 2>&1; then
+      wrote=yes
+      timeout 30 brig secret delete "$probe" -y < /dev/null > /dev/null 2>&1 || true
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$wrote" != yes ]; then
+    echo "gnome-keyring-daemon answers a read, and refuses a write"
+    return 1
+  fi
   echo "gnome-keyring-daemon answers as the Secret Service on $DBUS_SESSION_BUS_ADDRESS, unlocked"
 }
 
@@ -1796,13 +1893,24 @@ broker_store_down() {
   if [ -e "$OUT/keyrings.made" ]; then
     rm -rf "$HOME/.local/share/keyrings" "$OUT/keyrings.made"
   fi
+  if [ -e "$OUT/keyrings.saved" ]; then
+    rm -rf "$HOME/.local/share/keyrings"
+    mv "$OUT/keyrings.saved" "$HOME/.local/share/keyrings"
+  fi
 }
 
 # broker_transport SANDBOX: the egress resolver that relays SANDBOX's
 # brig.internal to the broker, and the sandbox's table.
 broker_transport() {
-  local sock rsv table
+  local sock rsv table gw
   sock="$(divert_sock "$1")"
+  if [ "$E2E_RT" = hull ]; then
+    gw="$(pgrep -a -f 'network-gateway' 2> /dev/null | grep -F -- "=$sock" | grep -F -- '--host brig.internal=' || true)"
+    if [ -n "$gw" ]; then
+      echo "hull network-gateway pid $(echo "$gw" | awk '{ print $1 }' | head -n 1) runs with $(echo "$gw" | grep -o -- '--divert [^ =]*' | head -n 1)=<divert socket> and $(echo "$gw" | grep -o -- '--host brig.internal=[^ ]*' | head -n 1)"
+    fi
+    return 0
+  fi
   rsv="$(pgrep -a -f -- '__egress-resolver' | grep -F -- "--divert-socket $sock" | grep -F -- '--host brig.internal=' || true)"
   table="$(eg_tables | grep -x "brig_egress_${1#brig-}" || true)"
   if [ -n "$rsv" ] && [ -n "$table" ]; then
@@ -1861,6 +1969,9 @@ if [ -n "${GITHUB_RUN_ID:-}" ]; then
 fi
 block setup setup
 if [ -f "$OUT/setup.ok" ]; then
+  E2E_RT="$(rt_kind)"
+  res fact runtime "$E2E_RT"
+  say "brig drives $E2E_RT here"
   block version check_version
   block doctor-linux check_doctor_linux
   block pin check_pin_latest
@@ -1892,6 +2003,8 @@ if [ -f "$OUT/setup.ok" ]; then
   block broker check_broker_linux
   block presets check_vend_presets
   block client-certs check_client_certs
+  block v070-cli check_v070_cli
+  block mcp check_mcp
   block cosign check_cosign_hang
   block record check_record_refusals
   block fallback check_docker_fallback

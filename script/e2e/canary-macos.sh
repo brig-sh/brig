@@ -1081,8 +1081,14 @@ check_policy_refusals() {
 
   # A hull whose network-gateway --help fails, and the real hull for the rest.
   mkdir -p "$bp"
+  # brig asks version --json first, and probes only a hull whose answer
+  # holds no capabilities, so this one answers as an older hull does.
   cat > "$bp/hull" << EOS
 #!/bin/bash
+if [ "\$1" = version ] && [ "\${2:-}" = --json ]; then
+  echo "e2e: unknown flag: --json" >&2
+  exit 2
+fi
 if [ "\$1" = network-gateway ] && [ "\${2:-}" = --help ]; then
   echo "e2e: this hull answers no --help" >&2
   exit 1
@@ -1293,8 +1299,9 @@ BOOT_DIGEST_CHECKS=(
 )
 
 # An older published bundle for the re-fetch case. Any tag the moving
-# darwin-arm64 tag has left behind will do.
-OLD_BUNDLE=ghcr.io/nofireai/hull-assets:0.1.6-darwin-arm64
+# darwin-arm64 tag has left behind will do. brig refuses a hull that boots
+# the retired hull-assets bundles, so it is a boot-assets tag.
+OLD_BUNDLE=ghcr.io/brig-sh/boot-assets:0.2.0-darwin-arm64
 
 # check_boot_digests runs the boot-asset digest checks against a scratch
 # directory that HULL_BOOT_ASSETS hands hull, so hull's own store is left
@@ -1391,6 +1398,8 @@ check_boot_digests() {
 . "$HERE/broker-checks.sh"
 # shellcheck source=script/e2e/v050-checks.sh
 . "$HERE/v050-checks.sh"
+# shellcheck source=script/e2e/v070-checks.sh
+. "$HERE/v070-checks.sh"
 
 BROKER_RUN_ARGS=(--mem 2048)
 KEYCHAIN="$SCRATCH/Library/Keychains/login.keychain-db"
@@ -1455,8 +1464,14 @@ spec:
 EOF
   # The real hull, with --divert taken out of its gateway's help.
   mkdir -p "$bp"
+  # As in check_policy_refusals, version --json answers as an older hull, so
+  # brig reads the gateway's help.
   cat > "$bp/hull" << EOS
 #!/bin/bash
+if [ "\$1" = version ] && [ "\${2:-}" = --json ]; then
+  echo "e2e: unknown flag: --json" >&2
+  exit 2
+fi
 if [ "\$1" = network-gateway ] && [ "\${2:-}" = --help ]; then
   "$BIN/hull" "\$@" 2>&1 | grep -v -E '^[[:space:]]*--divert'
   exit 0
@@ -1519,6 +1534,8 @@ if [ -f "$OUT/setup.ok" ]; then
   block broker check_broker_macos
   block presets check_vend_presets
   block client-certs check_client_certs
+  block v070-cli check_v070_cli
+  block mcp check_mcp
   block gateway check_shared_gateway
   block reach check_reach
   block cosign check_cosign_hang
