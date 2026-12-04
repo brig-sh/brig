@@ -5,6 +5,7 @@ package hostlease
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -337,5 +338,59 @@ func TestLeaseStoreConcurrentAcceptKeepsHigherRevision(t *testing.T) {
 		if !ok || string(got.Statement) != string(high.Statement) {
 			t.Fatal("the stored lease is not the higher revision")
 		}
+	}
+}
+
+// Verified keeps the last lease it verified, but only for the record, the
+// lease file and the floor file it verified against: another pinned key, an
+// edited lease or a raised floor each verify afresh, and a lease that does not
+// verify against them is refused, not served from the cache.
+func TestVerifiedReusesALeaseOnlyForWhatItVerifiedAgainst(t *testing.T) {
+	s := newSigner(t)
+	st := NewLeaseStore(t.TempDir())
+	if _, err := st.Verified(s.record(), testNow); !errors.Is(err, ErrNoLease) {
+		t.Fatalf("no lease stored: err = %v, want ErrNoLease", err)
+	}
+	if err := st.Accept(testDeployment, s.verified(t, statementMap(policyMap("team", 4, docYAML)), testNow, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := st.Verified(s.record(), testNow); err != nil || l.Policy == nil || l.Policy.HeadSeq != 4 {
+		t.Fatalf("Verified = %+v, %v", l, err)
+	}
+
+	other := s.record()
+	other.SigningPublicKey = newSigner(t).pub
+	if _, err := st.Verified(other, testNow); err == nil {
+		t.Error("a lease verified for one pinned key was served for another")
+	}
+
+	path := st.path("floor", testDeployment)
+	blob, err := json.Marshal(storedFloors{V: 1, Deployment: testDeployment, Floors: map[string]int64{"team": 5}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Verified(s.record(), testNow); !errors.Is(err, ErrOlderLease) {
+		t.Errorf("after the floor rose past the lease: err = %v, want ErrOlderLease", err)
+	}
+
+	path = st.path("lease", testDeployment)
+	blob, _ = os.ReadFile(path)
+	var f storedLease
+	if err := json.Unmarshal(blob, &f); err != nil {
+		t.Fatal(err)
+	}
+	f.Statement[len(f.Statement)-3] ^= 1
+	blob, _ = json.Marshal(f)
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(st.path("floor", testDeployment)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Verified(s.record(), testNow); err == nil {
+		t.Error("an edited lease was served from the cache")
 	}
 }

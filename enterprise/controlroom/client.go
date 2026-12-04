@@ -46,11 +46,51 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("controlroom: HTTP %d: %s", e.Status, e.Message)
 }
 
+// A Batcher signs each agent request as one statement of a chain and reads the
+// deployment's answer to it. controlroom defines the interface and calls it;
+// the reporting agent (enterprise/internal/hostagent) implements it with
+// internal/hoststmt. The signing lives there and not here, so this package
+// keeps to the standard library and the warden still links it without linking
+// brig (see arch_test.go).
+//
+// A Batcher is used from one goroutine at a time: Seal builds the next
+// statement, and the Client calls Accept or Resume before the next Seal.
+type Batcher interface {
+	// Seal wraps payload, the JSON body of a post to route ("sandboxes" or
+	// "events"), into the signed request body and its content type, which the
+	// Client sends in place of the plain JSON.
+	Seal(route string, payload []byte) (body []byte, contentType string, err error)
+	// Accept advances the chain once the deployment accepted the sealed batch.
+	Accept() error
+	// Resume adopts the head the deployment named in a 409 batch_head_mismatch,
+	// so the next Seal of the same payload follows the server's record.
+	Resume(seq int64, digest string) error
+}
+
 // Client posts to the agent routes of one Control Room deployment.
 type Client struct {
-	base string
-	key  string
-	hc   *http.Client
+	base  string
+	key   string
+	hc    *http.Client
+	batch Batcher
+}
+
+// UseBatcher sets the hook that signs each agent request as a chained batch. A
+// nil Batcher, the default, sends plain JSON. It is set once, before the client
+// is used.
+func (c *Client) UseBatcher(b Batcher) { c.batch = b }
+
+// batchRoute is the route name of an agent path, or "" for a path that is not
+// sealed. Only the two agent routes carry a batch; everything else goes as
+// plain JSON whether or not a Batcher is set.
+func batchRoute(path string) string {
+	switch path {
+	case "/agent/sandboxes":
+		return "sandboxes"
+	case "/agent/events":
+		return "events"
+	}
+	return ""
 }
 
 // NewClient returns a client for the deployment at base (scheme and host,
@@ -83,19 +123,71 @@ func NewClient(base, key string, hc *http.Client) (*Client, error) {
 func (c *Client) URL() string { return c.base }
 
 func (c *Client) postJSON(ctx context.Context, path string, in, out any) error {
-	body, err := json.Marshal(in)
+	payload, err := json.Marshal(in)
 	if err != nil {
 		return fmt.Errorf("controlroom: encode %s: %w", path, err)
 	}
+	route := batchRoute(path)
+	sealed := c.batch != nil && route != ""
+	// A sealed batch that the server says follows the wrong head is resent once,
+	// after the chain resumes from the head the server named. One retry is
+	// enough: the second batch follows the server's own record, so a second
+	// mismatch would be the server disagreeing with itself.
+	for attempt := 0; ; attempt++ {
+		body, contentType := payload, "application/json"
+		if sealed {
+			b, ct, err := c.batch.Seal(route, payload)
+			if err != nil {
+				return fmt.Errorf("controlroom: seal %s: %w", path, err)
+			}
+			body, contentType = b, ct
+		}
+		resp, data, err := c.send(ctx, path, body, contentType)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			if sealed {
+				if err := c.batch.Accept(); err != nil {
+					return fmt.Errorf("controlroom: record %s batch: %w", path, err)
+				}
+			}
+			if out != nil && len(data) > 0 {
+				if err := json.Unmarshal(data, out); err != nil {
+					return fmt.Errorf("controlroom: decode %s: %w", path, err)
+				}
+			}
+			return nil
+		}
+		if sealed && attempt == 0 {
+			if seq, digest, ok := headMismatch(resp.StatusCode, data); ok {
+				if err := c.batch.Resume(seq, digest); err != nil {
+					return fmt.Errorf("controlroom: resume %s chain: %w", path, err)
+				}
+				continue
+			}
+		}
+		se := &StatusError{Status: resp.StatusCode, Message: errorText(data)}
+		if se.Status == http.StatusTooManyRequests || se.Status == http.StatusServiceUnavailable {
+			se.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), time.Now())
+		}
+		return se
+	}
+}
+
+// send posts one request and reads its answer. The response is returned with
+// its body already read and closed, so the caller reads headers and the bytes
+// without holding the connection.
+func (c *Client) send(ctx context.Context, path string, body []byte, contentType string) (*http.Response, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+Base+path, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("controlroom: build %s: %w", path, err)
+		return nil, nil, fmt.Errorf("controlroom: build %s: %w", path, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set(apiKeyHeader, c.key)
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Errorf("controlroom: csrf token: %w", err)
+		return nil, nil, fmt.Errorf("controlroom: csrf token: %w", err)
 	}
 	tok := hex.EncodeToString(b[:])
 	req.AddCookie(&http.Cookie{Name: csrfCookie, Value: tok})
@@ -104,28 +196,45 @@ func (c *Client) postJSON(ctx context.Context, path string, in, out any) error {
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, nil, ctx.Err()
 		}
-		return ErrUnreachable
+		return nil, nil, ErrUnreachable
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return ErrUnreachable
+		return nil, nil, ErrUnreachable
 	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		se := &StatusError{Status: resp.StatusCode, Message: errorText(data)}
-		if se.Status == http.StatusTooManyRequests || se.Status == http.StatusServiceUnavailable {
-			se.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), time.Now())
-		}
-		return se
+	return resp, data, nil
+}
+
+// headMismatch reads a 409 batch_head_mismatch and the head it names to resume
+// from. The code may sit at the top level or under an error object, as the
+// deployment's other answers do (see errorText).
+func headMismatch(status int, data []byte) (seq int64, digest string, ok bool) {
+	if status != http.StatusConflict {
+		return 0, "", false
 	}
-	if out != nil && len(data) > 0 {
-		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("controlroom: decode %s: %w", path, err)
-		}
+	var m struct {
+		Code  string `json:"code"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+		Head *struct {
+			Seq    int64  `json:"seq"`
+			Digest string `json:"digest"`
+		} `json:"head"`
 	}
-	return nil
+	if json.Unmarshal(data, &m) != nil {
+		return 0, "", false
+	}
+	if m.Code != "batch_head_mismatch" && m.Error.Code != "batch_head_mismatch" {
+		return 0, "", false
+	}
+	if m.Head == nil {
+		return 0, "", false
+	}
+	return m.Head.Seq, m.Head.Digest, true
 }
 
 // retryAfter reads a Retry-After header, in seconds or as an HTTP date.
