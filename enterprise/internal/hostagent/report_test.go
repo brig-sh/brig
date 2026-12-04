@@ -118,15 +118,18 @@ func startAgentRoom(t *testing.T) (*env, *fakeRoom, *httptest.Server) {
 // cadence shortened.
 func (e *env) config(srv *httptest.Server, brig func() map[string]bool) Config {
 	return Config{
-		Deployment:     e.deployment,
-		StateDir:       func() (string, error) { return e.stateDir, nil },
-		GatewayDir:     func() (string, error) { return e.stateDir, nil },
-		OpenStore:      func(context.Context) (hostlease.Store, error) { return e.store, nil },
-		MachineID:      func() (string, error) { return testMachine, nil },
-		Getenv:         func(string) string { return "" },
-		Now:            func() time.Time { return testNow },
-		HTTPClient:     srv.Client(),
-		BrigSandboxes:  brig,
+		Deployment:    e.deployment,
+		StateDir:      func() (string, error) { return e.stateDir, nil },
+		GatewayDir:    func() (string, error) { return e.stateDir, nil },
+		OpenStore:     func(context.Context) (hostlease.Store, error) { return e.store, nil },
+		MachineID:     func() (string, error) { return testMachine, nil },
+		Getenv:        func(string) string { return "" },
+		Now:           func() time.Time { return testNow },
+		HTTPClient:    srv.Client(),
+		BrigSandboxes: brig,
+		// No test reads the real keychain: a renewal finds no sign-in unless the
+		// test gives one.
+		Token:          func(string) hostlease.TokenResult { return hostlease.TokenResult{} },
 		ReportInterval: 5 * time.Millisecond,
 	}
 }
