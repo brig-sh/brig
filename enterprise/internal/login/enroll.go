@@ -13,6 +13,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/internal/buildinfo"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 var (
@@ -23,6 +24,10 @@ var (
 	// forgetLeases deletes the stored lease and floors of a deployment; tests
 	// replace it, so none of them reads the state directory of whoever runs them.
 	forgetLeases = hostlease.ForgetLeases
+	// hostStateDir is brig's state directory, where the reporting agent's stop
+	// marker lives; tests replace it, so none of them writes the state directory
+	// of whoever runs them.
+	hostStateDir = wrap.StateDir
 	hostDeps     = func() hostlease.Deps {
 		return hostlease.Deps{Hostname: hostlease.HostName, Version: buildinfo.Read().Version}
 	}
@@ -73,7 +78,36 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		skip("cannot keep the host record: " + err.Error())
 		return
 	}
+	// A fresh enrollment clears an earlier refusal, so the reporting agent may
+	// start again. The stop marker is non-secret state beside the lease files.
+	if dir, err := hostStateDir(); err == nil {
+		if err := hostlease.RemoveStopMarker(dir, d.String()); err != nil {
+			fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s\n", d, nofireauth.CleanLine(err.Error()))
+		}
+	}
 	fmt.Fprintf(out, "Host %s now reports to %s.\n", nofireauth.CleanLine(rec.Host), d)
+}
+
+// agentStopWait is how long brig logout waits for a running reporting agent to
+// let go of its lock after the stop marker is written.
+const agentStopWait = 5 * time.Second
+
+// stopAgent ends a running reporting agent for d: it writes the stop marker, so
+// no run starts one, and waits briefly for the lock to free. A marker that
+// cannot be written is one line; the agent also stops on its own when the
+// record goes.
+func stopAgent(out io.Writer, d nofireauth.Deployment) {
+	dir, err := hostStateDir()
+	if err != nil {
+		return
+	}
+	if err := hostlease.WriteStopMarker(dir, d.String(), "logged out", time.Now()); err != nil {
+		fmt.Fprintf(out, "Could not write the reporting stop marker for %s: %s\n", d, nofireauth.CleanLine(err.Error()))
+		return
+	}
+	if !hostlease.WaitForUnlock(dir, d.String(), agentStopWait) {
+		fmt.Fprintf(out, "The reporting agent for %s is still stopping; it will exit shortly.\n", d)
+	}
 }
 
 // forgetHost deletes the host record of d. A record that is not there is fine.

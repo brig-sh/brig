@@ -88,6 +88,24 @@ func TestGateRefuses(t *testing.T) {
 	}
 }
 
+// After a refusal the next run starts nothing until brig login removes the
+// marker: the gate is shut while it stands and opens once it is cleared.
+func TestARefusalBlocksUntilLoginClearsIt(t *testing.T) {
+	e := newEnv(t)
+	if err := hostlease.WriteStopMarker(e.stateDir, e.deployment, "reporting_not_granted", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := e.gate().check(); ok {
+		t.Fatal("gate opened while the stop marker stood")
+	}
+	if err := hostlease.RemoveStopMarker(e.stateDir, e.deployment); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, reason := e.gate().check(); !ok {
+		t.Fatalf("gate still shut after the marker was cleared: %s", reason)
+	}
+}
+
 // A machine id that cannot be read keeps the gate shut: the agent cannot
 // confirm the host record was made on this machine.
 func TestGateRefusesWhenTheMachineIDCannotBeRead(t *testing.T) {

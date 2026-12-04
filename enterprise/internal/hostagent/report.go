@@ -230,6 +230,12 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, rs *reporterS
 	lastActive, lastHeartbeat, lastGate := start, start, start
 	for {
 		now := c.now()
+		// The stop marker is checked every tick, not only with the full gate, so
+		// brig logout, which writes it, frees the lock without waiting a minute.
+		if _, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
+			logf("a stop marker was written; exiting")
+			return
+		}
 		if now.Sub(lastGate) >= ge {
 			lastGate = now
 			if _, ok, reason := g.check(); !ok {
