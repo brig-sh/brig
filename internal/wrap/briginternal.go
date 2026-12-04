@@ -46,8 +46,10 @@ const guestFileCreateScript = `set -e; for d in "$(dirname "$1")" "$1"; do [ ! -
 	`mkdir -p -m 0755 "$1"; chown root "$1"; chmod 0755 "$1"; rm -f -- "$2"; umask 022; set -C; : > "$2"`
 
 // guestFileReplaceScript renames the file $1 over $2, in one step, so a
-// reader of $2 sees the old file or the new one whole, never a part.
-const guestFileReplaceScript = `mv -f -- "$1" "$2"`
+// reader of $2 sees the old file or the new one whole, never a part. A
+// directory at $2, or a link to one, is refused: mv would move $1 into it
+// and exit 0, leaving $2 as it was.
+const guestFileReplaceScript = `[ ! -d "$2" ] || { echo "$2 is a directory" >&2; exit 1; }; mv -f -- "$1" "$2"`
 
 // guestFileDropScript removes the file $1, which a failed write left.
 const guestFileDropScript = `rm -f -- "$1"`

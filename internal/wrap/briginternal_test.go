@@ -867,3 +867,71 @@ func TestAServiceBesideNoEndpointRouteIsNotRefusedAsAnEndpointRoute(t *testing.T
 		t.Errorf("brigInternalRefusal = %v, want the probe's failure", err)
 	}
 }
+
+// The rename step refuses a directory at the target, or a link to one: mv
+// would move the new file into it and exit 0, leaving the target as it was.
+// A file, or a link to a file, at the target is replaced.
+func TestGuestFileReplaceScriptRefusesADirectoryAtTheTarget(t *testing.T) {
+	file := func(t *testing.T, p string) {
+		if err := os.WriteFile(p, []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir := func(t *testing.T, p string) {
+		if err := os.Mkdir(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		make   func(t *testing.T, target, other string)
+		refuse bool
+	}{
+		{"a file", func(t *testing.T, target, _ string) { file(t, target) }, false},
+		{"a link to a file", func(t *testing.T, target, other string) {
+			file(t, other)
+			if err := os.Symlink(other, target); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"a directory", func(t *testing.T, target, _ string) { mkdir(t, target) }, true},
+		{"a link to a directory", func(t *testing.T, target, other string) {
+			mkdir(t, other)
+			if err := os.Symlink(other, target); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "mcp.json.new")
+			if err := os.WriteFile(src, []byte("new"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(dir, "mcp.json")
+			c.make(t, target, filepath.Join(dir, "other"))
+			out, err := exec.Command("sh", "-c", guestFileReplaceScript, "sh", src, target).CombinedOutput()
+			if c.refuse {
+				if err == nil || !strings.Contains(string(out), "is a directory") {
+					t.Fatalf("script = %v %q, want a refusal naming the directory", err, out)
+				}
+				if _, err := os.Stat(src); err != nil {
+					t.Errorf("the new file was moved: %v", err)
+				}
+				if ents, _ := os.ReadDir(target); len(ents) != 0 {
+					t.Errorf("the directory at the target holds %v", ents)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("script = %v %q", err, out)
+			}
+			if fi, err := os.Lstat(target); err != nil || !fi.Mode().IsRegular() {
+				t.Fatalf("target is %v %v, want a regular file", fi, err)
+			}
+			if b, _ := os.ReadFile(target); string(b) != "new" {
+				t.Errorf("target holds %q, want the new file", b)
+			}
+		})
+	}
+}
