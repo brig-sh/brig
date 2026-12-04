@@ -18,9 +18,35 @@ import (
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
-// keychainWait bounds the read of the host record, which a locked keychain can
-// hold.
-const keychainWait = 5 * time.Second
+// KeychainWait bounds a read or a write of a host record, which a locked
+// keychain can hold. Neither a run nor the reporting agent has a terminal to
+// answer an unlock prompt here, so neither may wait on one.
+const KeychainWait = 5 * time.Second
+
+// LoadRecord reads the host record of deployment from the store open opens,
+// within KeychainWait.
+func LoadRecord(ctx context.Context, open func(context.Context) (Store, error), deployment string) (HostRecord, error) {
+	ctx, cancel := context.WithTimeout(ctx, KeychainWait)
+	defer cancel()
+	store, err := open(ctx)
+	if err != nil {
+		return HostRecord{}, err
+	}
+	return store.Load(deployment)
+}
+
+// KeepRevoked writes the revoked marker on the host record of deployment in the
+// store open opens, within KeychainWait, after the deployment answered
+// host_revoked, so the next run and brig host status know without asking.
+func KeepRevoked(ctx context.Context, open func(context.Context) (Store, error), deployment string, now time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, KeychainWait)
+	defer cancel()
+	store, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	return MarkRevoked(store, deployment, now)
+}
 
 // TokenResult is what the sign-in store says about a deployment: the access
 // token, or why there is none.
@@ -128,6 +154,10 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 		return nil, nil
 	}
 	d := Decide(in)
+	// The deployment the run reports under, for the journal line, and the host
+	// name a recording carries come from the record and not from Decide, which
+	// reads only what it is given.
+	d.Deployment, d.Host = in.Record.Deployment, in.Record.Host
 	if d.Outcome == Current && d.Save {
 		r.keep(in.Record.Deployment, *d.Lease, say)
 	}
@@ -237,24 +267,18 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 // error: a locked or denied keychain, an unreadable record, one that names
 // another deployment.
 func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec HostRecord, found bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, keychainWait)
-	defer cancel()
-	open := r.OpenStore
-	if open == nil {
-		open = OpenStoreContext
-	}
-	store, err := open(ctx)
-	if err != nil {
-		if errors.Is(err, ErrNoKeychain) {
-			return HostRecord{}, false, nil
-		}
-		return HostRecord{}, false, err
-	}
-	rec, err = store.Load(d.String())
-	if errors.Is(err, ErrNotFound) {
+	rec, err = LoadRecord(ctx, r.openStore(), d.String())
+	if errors.Is(err, ErrNoKeychain) || errors.Is(err, ErrNotFound) {
 		return HostRecord{}, false, nil
 	}
 	return rec, err == nil, err
+}
+
+func (r *Runner) openStore() func(context.Context) (Store, error) {
+	if r.OpenStore != nil {
+		return r.OpenStore
+	}
+	return OpenStoreContext
 }
 
 // markRevoked keeps the revoked marker after the deployment answered
@@ -262,17 +286,7 @@ func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec H
 // know the host is revoked without asking again. A failure is one line: this
 // run is refused either way.
 func (r *Runner) markRevoked(ctx context.Context, deployment string, say func(format string, a ...any)) {
-	ctx, cancel := context.WithTimeout(ctx, keychainWait)
-	defer cancel()
-	open := r.OpenStore
-	if open == nil {
-		open = OpenStoreContext
-	}
-	store, err := open(ctx)
-	if err == nil {
-		err = MarkRevoked(store, deployment, r.now())
-	}
-	if err != nil {
+	if err := KeepRevoked(ctx, r.openStore(), deployment, r.now()); err != nil {
 		say("brig: could not keep the revoked marker for this host (%s)", nofireauth.CleanLine(err.Error()))
 	}
 }

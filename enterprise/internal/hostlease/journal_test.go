@@ -63,6 +63,20 @@ func TestNewJournalEntry(t *testing.T) {
 	}
 }
 
+// The journal line carries the deployment the decision was made for, so the
+// reporting agent of one deployment can tell a run of its own from another's.
+func TestJournalCarriesDeployment(t *testing.T) {
+	e := NewJournalEntry(testNow, "brig-x", "claude", "sha256:abc",
+		Decision{Outcome: NoLease, Deployment: "https://my.nofire.ai"})
+	if e.Deployment != "https://my.nofire.ai" {
+		t.Fatalf("deployment = %q", e.Deployment)
+	}
+	blob, _ := json.Marshal(e)
+	if !bytes.Contains(blob, []byte(`"deployment":"https://my.nofire.ai"`)) {
+		t.Fatalf("line = %s", blob)
+	}
+}
+
 func TestAppendJournal(t *testing.T) {
 	state := t.TempDir()
 	for _, sandbox := range []string{"one", "two", "three"} {

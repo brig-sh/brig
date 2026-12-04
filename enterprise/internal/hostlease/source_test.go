@@ -100,8 +100,8 @@ func TestPolicySourceReturnsTheLeasesPolicy(t *testing.T) {
 	if set.Origins[0] != "lease:team@12" {
 		t.Errorf("origin = %q", set.Origins[0])
 	}
-	if d := e.r.Decision(); d == nil || d.Outcome != Current {
-		t.Errorf("decision = %+v", d)
+	if d := e.r.Decision(); d == nil || d.Outcome != Current || d.Deployment != e.srv.URL || d.Host != "laptop" {
+		t.Errorf("decision = %+v, want current for the record's deployment and host", d)
 	}
 	if e.out.Len() != 0 {
 		t.Errorf("a current lease printed %q", e.out.String())

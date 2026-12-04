@@ -211,5 +211,25 @@ if [ -n "$LOGIN_URL" ]; then
   esac
 fi
 
+# --- the host reporting agent, against the fake deployment ---
+# brig host report is the hidden agent a run starts. Run the real binary
+# directly against the fake deployment, with a fresh state directory and no
+# enrollment: the gate holds, so it sends nothing to the agent routes and writes
+# no signed chain, and it exits 0 so it never fails a run. The positive path,
+# that a signed batch arrives, is proven by the Go test
+# TestAgentSendsSignedBatchesToOnlyTheAgentRoutes, which an un-enrolled smoke
+# host cannot reach without a keychain.
+agent_home="$WORK/agent-home"; mkdir -p "$agent_home"
+agent_state="$WORK/agent-state"; mkdir -p "$agent_state"
+: > "$WORK/fakenofire.out"   # forget the login's requests
+out="$(HOME="$agent_home" BRIG_STATE_DIR="$agent_state" "$WORK/brig" host report "$LOGIN_URL" 2>&1)"; rc=$?
+chain_written=no
+[ -n "$(ls "$agent_state"/host/report-*.chain 2>/dev/null)" ] && chain_written=yes
+if [ "$rc" = 0 ] && ! grep -q "/api/v2/control-room/agent/" "$WORK/fakenofire.out" && [ "$chain_written" = no ]; then
+  ok "brig host report sends no batch from a host that is not enrolled"
+else
+  bad "brig host report leaked from an un-enrolled host (exit $rc, chain $chain_written) -- out: $out; requests: $(cat "$WORK/fakenofire.out" 2>/dev/null)"
+fi
+
 [ "$fail" = 0 ] && echo PASS || echo FAILURES
 exit "$fail"
