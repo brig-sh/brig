@@ -1,0 +1,499 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+)
+
+// cmdEnv is an enrolled host whose kept lease grants contain and whose person
+// accepted, with three live sandboxes of this deployment, a fake deployment
+// that serves commands, and the containment ops replaced by recorders.
+type cmdEnv struct {
+	*env
+	room *fakeRoom
+	srv  *httptest.Server
+	cfg  Config
+
+	mu       sync.Mutex
+	ran      []string // each op that ran, as "op sandbox"
+	killBack readBack
+	boots    map[string]bootInfo
+}
+
+var live = map[string]bool{"brig-a": true, "brig-b": true, "brig-c": true}
+
+func newCmdEnv(t *testing.T) *cmdEnv {
+	t.Helper()
+	e, room, srv := startAgentRoom(t)
+	t.Cleanup(srv.Close)
+	c := &cmdEnv{env: e, room: room, srv: srv, killBack: readBack{State: "stopped", Confirmed: true}, boots: map[string]bootInfo{}}
+	e.rec.Contain = hostlease.ContainAccepted
+	e.save(t)
+	e.grantLease(t, []string{hostlease.CapabilityReport, hostlease.CapabilityContain})
+	for name := range live {
+		journal(t, e.stateDir, name, e.deployment)
+	}
+	c.cfg = e.config(srv, func() map[string]bool { return live })
+	c.cfg.contain = containSeams{
+		kill: func(sandbox string) readBack {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.ran = append(c.ran, "kill "+sandbox)
+			return c.killBack
+		},
+		revoke: func(sandbox, _ string) readBack {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.ran = append(c.ran, "revoke_credentials "+sandbox)
+			return readBack{State: stateRevoked, Confirmed: true}
+		},
+		boot: func(sandbox string) bootInfo {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.boots[sandbox]
+		},
+		sleep: func(ctx context.Context, _ time.Duration) bool { return sleepCtx(ctx, time.Millisecond) },
+	}
+	return c
+}
+
+var nonces atomic.Int64
+
+// statement is a kill of brig-a for this host, first issued now and signed now
+// for two minutes, with a fresh nonce; over replaces its fields.
+func statement(t *testing.T, over map[string]any) []byte {
+	t.Helper()
+	m := map[string]any{
+		"type": hoststmt.CommandType, "connector": testConnector, "machine_id": testMachine,
+		"sandbox": "brig-a", "boot_id": "boot-1", "op": hoststmt.OpKill, "issued_by": "alice@example.com",
+		"issued_at":  testNow.Format(time.RFC3339),
+		"expires_at": testNow.Add(2 * time.Minute).Format(time.RFC3339),
+		"nonce":      fmt.Sprintf("nonce-%016d", nonces.Add(1)),
+	}
+	for k, v := range over {
+		m[k] = v
+	}
+	// A command signed once is first issued when it is signed, unless the case
+	// says otherwise.
+	if _, ok := over["command_issued_at"]; !ok {
+		m["command_issued_at"] = m["issued_at"]
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func delivered(id string, stmt, sig []byte) controlroom.Command {
+	return controlroom.Command{ID: id, Statement: base64.StdEncoding.EncodeToString(stmt), Signature: base64.StdEncoding.EncodeToString(sig)}
+}
+
+// command is a command signed by the deployment's key.
+func (c *cmdEnv) command(t *testing.T, id string, over map[string]any) controlroom.Command {
+	stmt := statement(t, over)
+	return delivered(id, stmt, c.signer.Sign(stmt))
+}
+
+// deliver queues each command as the answer to one poll.
+func (c *cmdEnv) deliver(cmds ...controlroom.Command) {
+	c.room.mu.Lock()
+	defer c.room.mu.Unlock()
+	for _, cmd := range cmds {
+		c.room.commands = append(c.room.commands, []controlroom.Command{cmd})
+	}
+}
+
+// run runs the agent until cond holds, then stops it.
+func (c *cmdEnv) run(t *testing.T, cond func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.cfg.run(ctx); close(done) }()
+	ok := waitFor(t, cond)
+	cancel()
+	<-done
+	if !ok {
+		paths, evs, _ := c.room.snapshot()
+		t.Fatalf("the agent did not get there: %d requests, %d events, %d results", len(paths), len(evs), len(c.results()))
+	}
+}
+
+func (c *cmdEnv) results() []roomResult {
+	c.room.mu.Lock()
+	defer c.room.mu.Unlock()
+	return append([]roomResult(nil), c.room.results...)
+}
+
+func (c *cmdEnv) ops() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ran...)
+}
+
+func (c *cmdEnv) refusedEvents() []controlroom.Event {
+	_, evs, _ := c.room.snapshot()
+	var out []controlroom.Event
+	for _, ev := range evs {
+		if ev.Kind == KindCommandRefused {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// journalLines reads the command journal, each line as written, by command id.
+func journalLines(t *testing.T, stateDir string) (map[string]string, []CommandEntry) {
+	t.Helper()
+	f, err := os.Open(filepath.Join(stateDir, hostlease.HostDirName, CommandsJournalName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	lines := map[string]string{}
+	var entries []CommandEntry
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var e CommandEntry
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			t.Fatalf("a journal line does not parse: %v", err)
+		}
+		lines[e.ID] = sc.Text()
+		entries = append(entries, e)
+	}
+	return lines, entries
+}
+
+// splice is a composite signature whose ML-DSA half comes from one signature
+// and whose ECDSA half comes from another.
+func splice(mldsaFrom, ecdsaFrom []byte) []byte {
+	n := compsig.MinSignatureSize - (2 + 2*(2+1)) // the fixed ML-DSA-87 size
+	return append(append([]byte(nil), mldsaFrom[:n]...), ecdsaFrom[n:]...)
+}
+
+// Every command that fails verification is refused without running, journaled
+// with its reason, answered with a refused result, and sent as a
+// command_refused event whose line is the journal line.
+func TestRefusedCommandsAreJournaledAndReportedTwice(t *testing.T) {
+	c := newCmdEnv(t)
+	other := compsigtest.GenerateKey(t)
+	c.boots["brig-b"] = bootInfo{BootedAt: testNow.Add(-time.Minute)}
+	c.boots["brig-c"] = bootInfo{BootedAt: testNow.Add(-time.Minute)}
+
+	forged := func(id string, sign func(stmt []byte) []byte) controlroom.Command {
+		stmt := statement(t, nil)
+		return delivered(id, stmt, sign(stmt))
+	}
+	replayStmt := statement(t, nil)
+	replaySig := c.signer.Sign(replayStmt)
+
+	cases := []struct {
+		id, reason string
+		cmd        controlroom.Command
+	}{
+		{"forged-mldsa", "bad_signature", forged("forged-mldsa", func(s []byte) []byte { return splice(other.Sign(s), c.signer.Sign(s)) })},
+		{"forged-ecdsa", "bad_signature", forged("forged-ecdsa", func(s []byte) []byte { return splice(c.signer.Sign(s), other.Sign(s)) })},
+		{"other-key", "bad_signature", forged("other-key", other.Sign)},
+		{"other-connector", "wrong_connector", c.command(t, "other-connector", map[string]any{"connector": "conn-8"})},
+		{"other-machine", "wrong_machine", c.command(t, "other-machine", map[string]any{"machine_id": "MACHINE-2"})},
+		{"expired", "expired", c.command(t, "expired", map[string]any{
+			"issued_at": testNow.Add(-3 * time.Minute).Format(time.RFC3339), "expires_at": testNow.Add(-time.Minute).Format(time.RFC3339)})},
+		{"too-long", "lifetime_too_long", c.command(t, "too-long", map[string]any{
+			"expires_at": testNow.Add(6 * time.Minute).Format(time.RFC3339)})},
+		{"replayed", "replayed", delivered("replayed", replayStmt, replaySig)},
+		{"unknown-op", "unknown_op", c.command(t, "unknown-op", map[string]any{"op": "delete_files"})},
+		{"unknown-sandbox", "unknown_sandbox", c.command(t, "unknown-sandbox", map[string]any{"sandbox": "brig-z"})},
+		{"re-signed-after-the-boot", "wrong_boot", c.command(t, "re-signed-after-the-boot", map[string]any{
+			"sandbox": "brig-b", "command_issued_at": testNow.Add(-3 * time.Minute).Format(time.RFC3339)})},
+		{"before-the-boot", "wrong_boot", c.command(t, "before-the-boot", map[string]any{
+			"sandbox": "brig-c", "issued_at": testNow.Add(-3 * time.Minute).Format(time.RFC3339),
+			"expires_at": testNow.Add(time.Minute).Format(time.RFC3339)})},
+	}
+	// The replayed command's nonce is first spent by a command that runs.
+	c.deliver(delivered("first-use", replayStmt, replaySig))
+	for _, tc := range cases {
+		c.deliver(tc.cmd)
+	}
+	c.run(t, func() bool { return len(c.results()) == len(cases)+1 && len(c.refusedEvents()) == len(cases) })
+
+	if got := c.ops(); len(got) != 1 || got[0] != "kill brig-a" {
+		t.Errorf("ops that ran = %q, want only the first use's kill", got)
+	}
+	lines, _ := journalLines(t, c.stateDir)
+	results := map[string]commandResult{}
+	for _, r := range c.results() {
+		results[r.id] = r.payload
+	}
+	events := map[string]bool{}
+	for _, ev := range c.refusedEvents() {
+		events[ev.Line] = true
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			var e CommandEntry
+			if err := json.Unmarshal([]byte(lines[tc.id]), &e); err != nil {
+				t.Fatalf("no journal line: %v", err)
+			}
+			if e.Outcome != OutcomeRefused || e.Reason != tc.reason {
+				t.Errorf("journaled %s/%s, want refused/%s", e.Outcome, e.Reason, tc.reason)
+			}
+			res, ok := results[tc.id]
+			if !ok {
+				t.Fatal("no result was posted")
+			}
+			if res.Confirmed || res.Result.Refused != tc.reason || res.Result.VerifiedBy != "agent" {
+				t.Errorf("result %+v, want unconfirmed, refused %s, verified by the agent", res, tc.reason)
+			}
+			if !events[lines[tc.id]] {
+				t.Errorf("no command_refused event carries the journal line %s", lines[tc.id])
+			}
+		})
+	}
+}
+
+// A kill first issued before the sandbox's current boot is refused, even when
+// the deployment delivered it again and signed it afresh after the boot: the
+// fresh signing time once passed the boot check and killed the newer sandbox.
+func TestAReSignedOldKillDoesNotKillANewerBoot(t *testing.T) {
+	c := newCmdEnv(t)
+	c.boots["brig-a"] = bootInfo{BootedAt: testNow.Add(-time.Minute)}
+	c.deliver(c.command(t, "old-kill", map[string]any{
+		"command_issued_at": testNow.Add(-4 * time.Minute).Format(time.RFC3339)}))
+	c.run(t, func() bool { return len(c.results()) == 1 })
+	if got := c.ops(); len(got) != 0 {
+		t.Fatalf("ops = %q: a kill issued before the boot ran", got)
+	}
+	if r := c.results()[0].payload; r.Confirmed || r.Result.Refused != reasonWrongBoot {
+		t.Errorf("result %+v, want refused %s", r, reasonWrongBoot)
+	}
+}
+
+// An entry with no statement or no signature is refused as unsigned, and runs
+// nothing.
+func TestAnUnsignedCommandIsRefused(t *testing.T) {
+	c := newCmdEnv(t)
+	signed := c.command(t, "x", nil)
+	c.deliver(
+		controlroom.Command{ID: "no-signature", Statement: signed.Statement},
+		controlroom.Command{ID: "no-statement", Signature: signed.Signature},
+	)
+	c.run(t, func() bool { return len(c.results()) == 2 })
+	if got := c.ops(); len(got) != 0 {
+		t.Errorf("an unsigned command ran %q", got)
+	}
+	for _, r := range c.results() {
+		if r.payload.Confirmed || r.payload.Result.Refused != reasonUnsigned {
+			t.Errorf("%s: result %+v, want refused unsigned", r.id, r.payload)
+		}
+	}
+	_, entries := journalLines(t, c.stateDir)
+	if len(entries) != 2 || entries[0].Reason != reasonUnsigned || entries[1].Reason != reasonUnsigned {
+		t.Errorf("journal = %+v, want two unsigned refusals", entries)
+	}
+}
+
+// A command whose id cannot address a result is refused unrun, since the
+// deployment could never hear what it did, and nothing is posted for it.
+func TestACommandWithABadIDIsRefusedUnrun(t *testing.T) {
+	c := newCmdEnv(t)
+	c.deliver(c.command(t, "../events", nil), c.command(t, "after", nil))
+	c.run(t, func() bool { return len(c.results()) == 1 })
+	if got := c.ops(); len(got) != 1 {
+		t.Errorf("ops = %q, want only the valid command's", got)
+	}
+	_, entries := journalLines(t, c.stateDir)
+	if len(entries) != 2 || entries[0].Outcome != OutcomeRefused || entries[0].Reason != reasonMalformed {
+		t.Errorf("journal = %+v, want the bad id refused as malformed first", entries)
+	}
+	paths, _, _ := c.room.snapshot()
+	for _, p := range paths {
+		if strings.Contains(p, "events/result") || strings.Contains(p, "..") {
+			t.Errorf("a request reached %s", p)
+		}
+	}
+}
+
+// With no contain in the lease, or a consent that was declined or never
+// given, the agent sends nothing to the command routes, not even a poll, and
+// still reports.
+func TestNoContainSendsNoCommandRequest(t *testing.T) {
+	for name, set := range map[string]func(t *testing.T, c *cmdEnv){
+		"a lease without contain": func(t *testing.T, c *cmdEnv) {
+			c.grantLease(t, []string{hostlease.CapabilityReport})
+		},
+		"a declined consent": func(t *testing.T, c *cmdEnv) {
+			c.rec.Contain = hostlease.ContainDeclined
+			c.save(t)
+		},
+		"no consent asked": func(t *testing.T, c *cmdEnv) {
+			c.rec.Contain = ""
+			c.save(t)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCmdEnv(t)
+			set(t, c)
+			c.deliver(c.command(t, "k1", nil))
+			c.run(t, func() bool {
+				_, _, sb := c.room.snapshot()
+				return sb > 0
+			})
+			time.Sleep(50 * time.Millisecond)
+			paths, _, _ := c.room.snapshot()
+			for _, p := range paths {
+				if strings.Contains(p, "/agent/commands") {
+					t.Errorf("a request reached %s", p)
+				}
+			}
+			if got := c.ops(); len(got) != 0 {
+				t.Errorf("ops ran: %q", got)
+			}
+		})
+	}
+}
+
+// A poll refused with report_only_host or contain_not_granted ends the polling
+// for this run of the agent, and the reporting goes on.
+func TestAPollRefusalStopsPollingAndKeepsReporting(t *testing.T) {
+	for _, code := range []string{"report_only_host", "contain_not_granted"} {
+		t.Run(code, func(t *testing.T) {
+			c := newCmdEnv(t)
+			c.room.pollStatus, c.room.pollBody = http.StatusForbidden, `{"error":{"code":"`+code+`"}}`
+			var wrote bool
+			c.run(t, func() bool {
+				c.room.mu.Lock()
+				polled := c.room.polls > 0
+				c.room.mu.Unlock()
+				if !polled {
+					return false
+				}
+				if !wrote {
+					// A run that starts after the refusal is still reported.
+					wrote = true
+					journal(t, c.stateDir, "brig-a", c.deployment)
+				}
+				_, evs, _ := c.room.snapshot()
+				for _, ev := range evs {
+					if ev.Kind == controlroom.KindRunStarted {
+						return true
+					}
+				}
+				return false
+			})
+			c.room.mu.Lock()
+			defer c.room.mu.Unlock()
+			if c.room.polls != 1 {
+				t.Errorf("%d polls, want one", c.room.polls)
+			}
+		})
+	}
+}
+
+// A kill whose read-back says the sandbox still runs is sent unconfirmed, and
+// journaled with the state read back.
+func TestAKillStillRunningIsNotConfirmed(t *testing.T) {
+	c := newCmdEnv(t)
+	c.killBack = readBack{State: "running", Detail: "the sandbox is still running after the stop"}
+	c.deliver(c.command(t, "k1", nil))
+	c.run(t, func() bool { return len(c.results()) == 1 })
+	r := c.results()[0].payload
+	if r.Confirmed || r.Result.State != "running" || r.Result.Refused != "" {
+		t.Errorf("result %+v, want unconfirmed with the state running", r)
+	}
+	_, entries := journalLines(t, c.stateDir)
+	if len(entries) != 1 || entries[0].Outcome != OutcomeUnconfirmed || entries[0].State != "running" {
+		t.Errorf("journal = %+v", entries)
+	}
+	if evs := c.refusedEvents(); len(evs) != 0 {
+		t.Errorf("a command that ran was sent as refused: %+v", evs)
+	}
+}
+
+// A command delivered twice runs once: the second delivery is answered with
+// the first result.
+func TestADuplicateDeliveryRunsOnce(t *testing.T) {
+	c := newCmdEnv(t)
+	cmd := c.command(t, "k1", nil)
+	c.deliver(cmd, cmd)
+	c.run(t, func() bool { return len(c.results()) == 2 })
+	if got := c.ops(); len(got) != 1 {
+		t.Errorf("ops = %q, want one kill", got)
+	}
+	rs := c.results()
+	if fmt.Sprint(rs[0]) != fmt.Sprint(rs[1]) {
+		t.Errorf("the second result %+v differs from the first %+v", rs[1], rs[0])
+	}
+	if _, entries := journalLines(t, c.stateDir); len(entries) != 1 {
+		t.Errorf("%d journal lines, want one", len(entries))
+	}
+}
+
+// A command that runs is answered with its read-back, signed on the result
+// route as the next link of the same batch chain the reports are on.
+func TestACommandResultContinuesTheBatchChain(t *testing.T) {
+	c := newCmdEnv(t)
+	c.deliver(c.command(t, "k1", map[string]any{"op": hoststmt.OpRevokeCredentials}))
+	c.run(t, func() bool { return len(c.results()) == 1 })
+
+	r := c.results()[0].payload
+	want := resultRecord{Op: hoststmt.OpRevokeCredentials, Sandbox: "brig-a", BootID: "boot-1", State: stateRevoked, VerifiedBy: "agent"}
+	got := r.Result
+	got.Nonce = ""
+	if !r.Confirmed || got != want || r.Result.Nonce == "" {
+		t.Errorf("result %+v, want confirmed %+v with the nonce", r, want)
+	}
+
+	c.room.mu.Lock()
+	chain := c.room.chain
+	c.room.mu.Unlock()
+	var sawResult bool
+	for i, stmt := range chain {
+		var b struct {
+			Route string `json:"route"`
+			Seq   int64  `json:"seq"`
+			Prev  string `json:"prev"`
+		}
+		if err := json.Unmarshal(stmt, &b); err != nil {
+			t.Fatal(err)
+		}
+		if b.Route == string(hoststmt.RouteResult) {
+			sawResult = true
+			if i == 0 {
+				t.Error("the result opened a chain of its own")
+			}
+		}
+		if i == 0 {
+			continue
+		}
+		sum := sha256.Sum256(chain[i-1])
+		if b.Seq != int64(i+1) || b.Prev != "sha256:"+hex.EncodeToString(sum[:]) {
+			t.Errorf("statement %d (%s) has seq %d prev %s, not the next link", i, b.Route, b.Seq, b.Prev)
+		}
+	}
+	if !sawResult {
+		t.Error("no statement on the result route")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -208,4 +209,19 @@ func TestEnvelopeRefusals(t *testing.T) {
 			t.Errorf("err = %v", err)
 		}
 	})
+}
+
+// A command result is a batch on the result route; any route outside the
+// three is refused when built.
+func TestBatchResultRoute(t *testing.T) {
+	sk := newSignerKey(t)
+	payload := []byte(`{"confirmed":false}`)
+	st, sig := signBatch(t, sk, hoststmt.RouteResult, 3, "sha256:"+strings.Repeat("ab", 32), payload)
+	b, err := hoststmt.Verify(st, sig, payload, sk.pub, hoststmt.Expect{Connector: "conn-1", MachineID: "MACHINE-1", KeyID: sk.signer.KeyID()})
+	if err != nil || b.Route != hoststmt.RouteResult {
+		t.Fatalf("batch = %+v, err = %v", b, err)
+	}
+	if _, err := hoststmt.Build("conn-1", "MACHINE-1", hoststmt.Route("exec"), 1, "", payload, sk.signer.Custody(), sk.signer.KeyID(), testNow); err == nil {
+		t.Error("a batch on the route exec was built")
+	}
 }
