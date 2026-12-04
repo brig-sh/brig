@@ -356,7 +356,16 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	if err != nil {
 		return nil, nil, err
 	}
-	client.UseBatcher(newBatcher(chain, c.now))
+	// The receipt keeper verifies the deployment's receipts with the same key the
+	// host pinned at enrollment. A record whose key does not parse keeps no
+	// receipts, as it takes no commands: the report still goes out.
+	var pub *compsig.PublicKey
+	if k, perr := compsig.ParsePublicKey(p.rec.SigningPublicKey); perr == nil {
+		pub = k
+	} else {
+		logf("not keeping batch receipts: the record's signing key does not parse: %s", cleanReason(perr))
+	}
+	client.UseBatcher(newBatcher(chain, c.now, p.rec.ConnectorID, pub, files.Receipts, logf))
 
 	filter := &deploymentFilter{}
 	var sources []controlroom.Source

@@ -66,8 +66,10 @@ type Batcher interface {
 	// "events" or "result"), into the signed request body and its content type,
 	// which the Client sends in place of the plain JSON.
 	Seal(route string, payload []byte) (body []byte, contentType string, err error)
-	// Accept advances the chain once the deployment accepted the sealed batch.
-	Accept() error
+	// Accept advances the chain once the deployment accepted the sealed batch, and
+	// is given the answer body so the Batcher can keep the receipt the deployment
+	// signed for the batch. The bytes are the response as read, or empty.
+	Accept(response []byte) error
 	// Resume adopts the head the deployment named in a 409 batch_head_mismatch,
 	// so the next Seal of the same payload follows the server's record.
 	Resume(seq int64, digest string) error
@@ -186,7 +188,7 @@ func (c *Client) postJSON(ctx context.Context, path string, in, out any) error {
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
 			if sealed {
-				if err := c.batch.Accept(); err != nil {
+				if err := c.batch.Accept(data); err != nil {
 					return fmt.Errorf("controlroom: record %s batch: %w", path, err)
 				}
 			}

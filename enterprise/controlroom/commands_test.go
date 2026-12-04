@@ -113,7 +113,7 @@ func (b *orderBatcher) Seal(route string, payload []byte) ([]byte, string, error
 	return payload, "application/vnd.brig.host-batch+json", nil
 }
 
-func (b *orderBatcher) Accept() error {
+func (b *orderBatcher) Accept([]byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.pending = false
