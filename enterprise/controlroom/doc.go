@@ -11,6 +11,20 @@
 // them and sends them, so the warden and the sidecar never talk to the
 // Control Room themselves.
 //
+// On a laptop or a standalone host, the Reporter also reads the host's own
+// logs, which name the sandbox in the line or in the file name: the
+// credential broker's audit log, of which it sends only the refusals, with
+// the path and cause of each redacted; the run journal; and the egress
+// refusals in the logs of the gateways and, on Linux, the resolvers. Other
+// files sit beside and below these logs, some of them written for a sandbox,
+// and a line read from the wrong file goes out filed under this host. So
+// each directory is opened one element at a time and each log as a regular
+// file under its own name: a link in place of either is refused unread, and
+// nothing below a log's directory is listed. The Reporter follows the audit
+// log across a rotation by its inode. On a first start, with no State file,
+// it starts each log at its end and says so with a lines_skipped event, so a
+// host's history does not go out at once.
+//
 // The same Reporter runs wherever a sandbox does. On a laptop or a
 // standalone host, Brig Enterprise's agent runs it with the host's key. On a
 // Kubernetes node, the warden runs it with the node's credential. Only the
