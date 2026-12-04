@@ -101,6 +101,7 @@ func loginHost(t *testing.T) *memLogins {
 	m := &memLogins{items: map[string]login.Token{}}
 	oldStore, oldOpen, oldSleep := openLoginStore, openBrowser, loginSleep
 	oldHosts, oldDeps, oldForget := openHostStore, hostDeps, forgetLeases
+	oldStateDir := hostStateDir
 	hosts := hostlease.NewMemoryStore()
 	testHosts = hosts
 	openLoginStore = func() (login.Store, error) { return m, nil }
@@ -109,6 +110,10 @@ func loginHost(t *testing.T) *memLogins {
 	openHostStore = func() (hostlease.Store, error) { return hosts, nil }
 	testLeases = hostlease.NewLeaseStore(t.TempDir())
 	forgetLeases = testLeases.Forget
+	// The stop marker goes to a temp directory, so no test writes the home of
+	// whoever runs it.
+	stateDir := t.TempDir()
+	hostStateDir = func() (string, error) { return stateDir, nil }
 	hostDeps = func() hostlease.Deps {
 		return hostlease.Deps{
 			Hostname:       func() (string, error) { return "Test-Host", nil },
@@ -123,6 +128,7 @@ func loginHost(t *testing.T) *memLogins {
 		openLoginStore, openBrowser, loginSleep = oldStore, oldOpen, oldSleep
 		openHostStore, hostDeps, testHosts = oldHosts, oldDeps, nil
 		forgetLeases, testLeases = oldForget, nil
+		hostStateDir = oldStateDir
 	})
 	t.Setenv(nofireauth.EnvURL, "")
 	t.Setenv("SSL_CERT_FILE", "")

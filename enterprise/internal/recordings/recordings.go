@@ -81,6 +81,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/login"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/enterprise/internal/ptyrelay"
@@ -129,7 +130,30 @@ var (
 	stateDir = defaultStateDir
 	// notice is where the lines of a recorded run go.
 	notice io.Writer = os.Stderr
+	// openHostStore opens the keychain store of host records, read to report the
+	// enrolled host name. It is a seam so tests do not read the keychain.
+	openHostStore = hostlease.OpenStoreContext
 )
+
+// recordingHost is the host name a recording reports: the enrolled name from
+// the host record of the deployment, so the Control Room files the recording
+// under the same host its sandbox events are filed under, or the OS host name
+// when this host is not enrolled with the deployment. dec is the run's lease
+// decision, which read the record already; only a run that made none, as
+// brig exec, reads the record from the keychain here.
+func recordingHost(d nofireauth.Deployment, dec *hostlease.Decision, osHost string) string {
+	if dec != nil {
+		if dec.Deployment == d.String() && dec.Host != "" {
+			return dec.Host
+		}
+		return osHost
+	}
+	rec, err := hostlease.LoadRecord(context.Background(), openHostStore, d.String())
+	if err != nil || rec.Host == "" {
+		return osHost
+	}
+	return rec.Host
+}
 
 // defaultStateDir is brig's state directory as the rest of brig resolves it:
 // BRIG_STATE_DIR, else ~/.brig. The spool goes below it, where
@@ -196,6 +220,13 @@ func newClient(base, token string) *recording.Client {
 // the pause costs the run nothing but time. If the sign-in does not finish, the
 // relay prints the sign-in's error, then one line, and declines.
 func Attach(run cli.AttachedRun) func(argv, env []string) (int, error) {
+	return AttachFor(run, nil)
+}
+
+// AttachFor is Attach for a run whose lease decision is dec, or nil when it
+// made none. The decision names the enrolled host, which the recording
+// carries.
+func AttachFor(run cli.AttachedRun, dec *hostlease.Decision) func(argv, env []string) (int, error) {
 	// Only a terminal session is recorded, and this is decided first, before
 	// the token is read or anything is printed. A run whose stdin or stdout is a
 	// pipe or a file, or whose stdin and stdout are two different terminals, is
@@ -243,10 +274,10 @@ func Attach(run cli.AttachedRun) func(argv, env []string) (int, error) {
 			case tok == "":
 				return 0, declineSignIn(w, nil)
 			}
-			return record(run, d, tok, state)(argv, env)
+			return record(run, d, dec, tok, state)(argv, env)
 		}
 	}
-	return record(run, d, token, state)
+	return record(run, d, dec, token, state)
 }
 
 // LeaseToken is the sign-in's access token for the host lease request, read
@@ -300,8 +331,11 @@ func declineUnaccepted(w io.Writer, v string) error {
 
 // record is the relay of a run that has a token for d: it asks the deployment
 // and records when the deployment says so.
-func record(run cli.AttachedRun, d nofireauth.Deployment, token, state string) func(argv, env []string) (int, error) {
+func record(run cli.AttachedRun, d nofireauth.Deployment, dec *hostlease.Decision, token, state string) func(argv, env []string) (int, error) {
 	host, _ := os.Hostname()
+	// On an enrolled host the recording carries the enrolled host name, so a
+	// reviewer sees the same host on the recording and on its sandbox events.
+	host = recordingHost(d, dec, host)
 	params := recording.Params{
 		Client: newClient(d.String(), token),
 		URL:    d.String(),

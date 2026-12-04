@@ -516,7 +516,7 @@ func runLogin(out, ask io.Writer, d nofireauth.Deployment, src nofireauth.URLSou
 	if held == nil {
 		// brig login only: a sign-in that a run started for itself does not
 		// stop to enroll the host.
-		enrollHost(ctx, out, d, t.AccessToken)
+		enrollHost(ctx, out, d, t.AccessToken, trust)
 	}
 	return nil
 }
@@ -698,7 +698,10 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	if _, err := confirmEnvironment(out, os.Stderr, "logout", d, false); err != nil {
 		return err
 	}
-	// The host record goes with the sign-in, whatever else logout finds.
+	// Stop a running reporting agent before the record goes, so the stop marker
+	// stands and no run starts another; then the host record goes with the
+	// sign-in, whatever else logout finds.
+	stopAgent(out, d)
 	forgetHost(out, d)
 	store, err := openLoginStore()
 	if err != nil {

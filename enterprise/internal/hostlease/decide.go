@@ -57,6 +57,12 @@ type Input struct {
 // Decision is the result of Decide.
 type Decision struct {
 	Outcome Outcome
+	// Deployment is the deployment the decision was made for, carried into the
+	// run journal. PolicySource sets it; Decide leaves it empty.
+	Deployment string
+	// Host is the enrolled host name of the record the decision read, carried
+	// into a recording of the run. PolicySource sets it with Deployment.
+	Host string
 	// Lease is the verified lease the run is bound to: set for Current, Cached
 	// and OutOfLease.
 	Lease *Lease

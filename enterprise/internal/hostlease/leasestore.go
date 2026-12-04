@@ -4,15 +4,15 @@
 package hostlease
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -37,7 +37,14 @@ const maxStateFile = 4 << 20
 // A file that is missing or does not parse is no lease and no floor, never an
 // error. Writes go to a temporary file in the directory and are renamed over
 // the target. Files are 0600 in a 0700 directory.
-type LeaseStore struct{ dir string }
+type LeaseStore struct {
+	dir string
+
+	// mu guards verified, the last lease Verified verified and what it was
+	// verified against.
+	mu       sync.Mutex
+	verified *verifiedLease
+}
 
 // NewLeaseStore is a LeaseStore under stateDir/host.
 func NewLeaseStore(stateDir string) *LeaseStore {
@@ -65,8 +72,7 @@ func ForgetLeases(deployment string) error {
 }
 
 func (s *LeaseStore) path(kind, deployment string) string {
-	sum := sha256.Sum256([]byte(deployment))
-	return filepath.Join(s.dir, kind+"-"+hex.EncodeToString(sum[:8])+".json")
+	return filepath.Join(s.dir, kind+"-"+hoststmt.ShortHash(deployment)+".json")
 }
 
 type storedLease struct {
@@ -86,20 +92,34 @@ type storedFloors struct {
 // Load returns the stored lease of the deployment, unverified, and whether
 // there is one.
 func (s *LeaseStore) Load(deployment string) (Signed, bool) {
+	l, _ := s.load(deployment)
+	return l, l.KeyID != ""
+}
+
+// load is Load with the file's bytes as read, for Verified to key on.
+func (s *LeaseStore) load(deployment string) (Signed, []byte) {
+	blob := readFile(s.path("lease", deployment))
 	var f storedLease
-	if !readJSON(s.path("lease", deployment), &f) || f.V != 1 || f.Deployment != deployment ||
+	if blob == nil || json.Unmarshal(blob, &f) != nil || f.V != 1 || f.Deployment != deployment ||
 		len(f.Statement) == 0 || len(f.Signature) == 0 || f.KeyID == "" {
-		return Signed{}, false
+		return Signed{}, nil
 	}
-	return Signed{Statement: f.Statement, Signature: f.Signature, KeyID: f.KeyID}, true
+	return Signed{Statement: f.Statement, Signature: f.Signature, KeyID: f.KeyID}, blob
 }
 
 // Floors returns the head_seq floors of the deployment, empty when there are
 // none.
 func (s *LeaseStore) Floors(deployment string) Floors {
+	floors, _ := s.floors(deployment)
+	return floors
+}
+
+// floors is Floors with the file's bytes as read, for Verified to key on.
+func (s *LeaseStore) floors(deployment string) (Floors, []byte) {
+	blob := readFile(s.path("floor", deployment))
 	var f storedFloors
-	if !readJSON(s.path("floor", deployment), &f) || f.V != 1 || f.Deployment != deployment {
-		return Floors{}
+	if blob == nil || json.Unmarshal(blob, &f) != nil || f.V != 1 || f.Deployment != deployment {
+		return Floors{}, blob
 	}
 	out := Floors{}
 	for k, v := range f.Floors {
@@ -107,7 +127,7 @@ func (s *LeaseStore) Floors(deployment string) Floors {
 			out[k] = v
 		}
 	}
-	return out
+	return out, blob
 }
 
 // Accept keeps l, a lease that VerifyLease accepted, as the last lease of the
@@ -237,14 +257,21 @@ func writeFileAtomic(dir, path string, blob []byte) error {
 // readJSON reads a small JSON file into v and reports whether it could. A
 // missing, oversized or corrupt file is false.
 func readJSON(path string, v any) bool {
+	blob := readFile(path)
+	return blob != nil && json.Unmarshal(blob, v) == nil
+}
+
+// readFile reads a small file whole, or returns nil when it is missing or
+// oversized or cannot be read.
+func readFile(path string) []byte {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer f.Close()
 	blob, err := io.ReadAll(io.LimitReader(f, maxStateFile+1))
 	if err != nil || len(blob) > maxStateFile {
-		return false
+		return nil
 	}
-	return json.Unmarshal(blob, v) == nil
+	return blob
 }
