@@ -244,6 +244,10 @@ type Command struct {
 	// count brig telemetry or brig completion. Leave it false for a command
 	// that a person runs and the event should name.
 	Uncounted bool
+	// Hidden keeps the command out of brig help and completion, and gives it
+	// no brig help <verb> text; dispatch still runs it. It is for a command
+	// that another program runs, which a person has no reason to type.
+	Hidden bool
 }
 
 // The build's additions, which Main records before it reads the line.
@@ -278,7 +282,8 @@ func previewMCPCredential(hook wrap.MCPCredential) wrap.MCPCredential {
 const usageAnchor = "  brig telemetry status|on|off"
 
 // register records o, so that dispatch runs each added verb, and help and
-// completion name it as they name the verbs every build has.
+// completion name it as they name the verbs every build has, unless it is
+// hidden.
 func register(o Options) {
 	if o.Edition != "" {
 		edition = o.Edition
@@ -288,6 +293,9 @@ func register(o Options) {
 	mcpCredentialHook = o.MCPCredential
 	for _, c := range o.Commands {
 		commands[c.Verb] = c
+		if c.Hidden {
+			continue
+		}
 		verbs = append(verbs, c.Verb)
 		verbUsages[c.Verb] = c.Usage
 		usageText = strings.Replace(usageText, usageAnchor, c.Synopsis+usageAnchor, 1)

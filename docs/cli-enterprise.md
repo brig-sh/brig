@@ -14,6 +14,10 @@ $ brig version
 brig v0.3.0 (91b0c7b, 2026-09-26, go1.26.0, darwin/arm64, enterprise)
 ```
 
+The `nofire` MCP server of a policy also uses your sign-in, with no
+`credential` in the policy. [The nofire MCP
+server](#the-nofire-mcp-server) says how.
+
 All other verbs, flags, exit codes and environment variables are the same in
 both editions. One thing differs for a run: when you are signed in and your
 organization turned recording on, Brig Enterprise records it. [Session
@@ -28,8 +32,9 @@ brig login [URL] [--browser | --device] [--ttl DURATION]
 ```
 
 `brig login` signs you in to a NOFire AI deployment and stores the token in
-your keychain, one token for each deployment. Brig Enterprise reads it for two
-things: `brig logout`, and [session recording](#session-recording). To log an
+your keychain, one token for each deployment. Brig Enterprise reads it for three
+things: `brig logout`, [session recording](#session-recording), and [the nofire
+MCP server](#the-nofire-mcp-server). To log an
 agent in, see [Logging an agent in](authentication.md).
 
 The deployment is the `URL` argument, else `BRIG_NOFIRE_URL`, else
@@ -470,6 +475,73 @@ command's own status. A signal that arrived while the command ran went to the
 command and does not end the wait.
 [Session recording](security.md#session-recording) lists
 what is captured, what leaves the machine, and the limits.
+
+## The nofire MCP server
+
+In Brig Enterprise, a policy's MCP server with `preset: nofire` needs no
+`credential`. It uses the session `brig login` stored:
+
+```yaml
+    - name: nofire
+      preset: nofire
+      tools:
+        allow:
+          - nofire_search_entities
+```
+
+[MCP servers](policies.md#mcp-servers) has the rest of the policy side.
+
+- **The login wins.** If you are signed in, Brig uses the login even when the
+  server names a `credential.secretRef`. It uses the secret only when no
+  login is stored, such as in CI or for a service account. That is decided
+  per server: signed out, a server with a `secretRef` keeps its secret, and
+  only one without gets the login. Brig still keeps the secret out of the
+  guest.
+- **The address is the deployment's.** The URL comes from the
+  `nofire_mcp_resource` field in the OAuth metadata of the deployment you
+  signed in to, not from the preset. If the deployment does not publish the
+  field, or publishes one that is not a valid MCP URL in printable ASCII,
+  Brig refuses the server with `deployment <d> does not publish an MCP
+  server`, unless the server has a `secretRef` to fall back on.
+- **The token is for MCP only.** The broker gets a token that is scoped `mcp`
+  from the Enterprise `brig`, which exchanges your login for it. NOFire AI's
+  API refuses it, and it cannot be exchanged again. It lasts at most 168
+  hours and never longer than the login; Brig also caps what it holds at 168
+  hours. `brig logout` ends it, since the deployment checks the login on
+  every MCP call. The scope and that cutoff are NOFire AI's to enforce.
+- **Only this preset gets it.** Brig sends the token to a server with
+  `preset: nofire`, never to a server with a `url` you wrote, to another
+  server, or to a route.
+- **If you are not signed in,** `brig run` on a terminal offers the sign-in,
+  after the approval of a target and before the boot. Without a terminal it
+  warns `the nofire MCP server will ask you to sign in; run brig login`. When
+  the agent connects with no valid login, the server lists no tools, and its
+  instructions say `Sign in to NOFire AI: run brig login on the host, then
+  retry. Then reconnect the <name> MCP server, for example with /mcp in
+  Claude Code.` After `brig login`, reconnect the server, for example with
+  `/mcp`, and its tools appear. A tool call later in the session with no
+  valid login fails with `Sign in to NOFire AI: run brig login on the host,
+  then retry.`, and works again after `brig login` with no reconnect.
+- **Plan and info do not sign in.** `brig plan` shows `NOFire AI login
+  (<deployment>)` as the server's credential. Neither `brig plan` nor `brig
+  info` prompts. If the deployment cannot be reached, they report the server
+  without the login instead of failing.
+
+A `brigd` session does not use the login, whichever edition started it. It
+refuses a `nofire` server with no `credential`, as Brig Community does.
+
+The broker gets the token from a hidden helper verb, `brig mcp-credential
+<deployment> <url>`. It is not for you to run. It reads the login from the
+keychain, exchanges it for a token scoped to MCP only, and prints that token
+alone. It refuses a `<url>` other than the `nofire_mcp_resource` of the
+deployment. Its errors name the step that failed and never quote the
+deployment's answer, which could hold a token; `brig login` shows the
+deployment's words. The broker runs only the `brig` installed beside
+`brig-broker`, and only if that file and every directory above it pass the
+broker's checks when the run registers. It then runs a private copy of the
+file it checked, never the file itself. [A credential the build
+supplies](broker.md#a-credential-the-build-supplies) lists the checks. See
+[MCP servers](security.md#mcp-servers) for the limits.
 
 ## Environment variables
 

@@ -347,3 +347,38 @@ func TestThePauseGoesToTheTerminalWhenStderrIsNotOne(t *testing.T) {
 		})
 	}
 }
+
+// The run's nofire MCP server can sign the person in before the recorder's
+// relay runs (enterprise/internal/mcplogin). That sign-in stores the login
+// where the recorder's accessToken seam reads it, so the recorder finds a
+// usable token and records without asking for a second sign-in: the default
+// signIn seam of newRecHost fails the test if it is called.
+func TestRecorderDoesNotAskAgain(t *testing.T) {
+	h := newRecHost(t)
+	d := h.expire(t)
+	seen := pipes(t)
+
+	// The MCP hook's sign-in, which writes the store as brig login does.
+	if err := h.renew(io.Discard, d); err != nil {
+		t.Fatal(err)
+	}
+
+	relay := Attach(hullRun())
+	if relay == nil {
+		t.Fatal("a run signed in by the MCP hook got no relay")
+	}
+	code, err := relay([]string{"sh", "-c", "exit 3"}, os.Environ())
+	if err != nil || code != 3 {
+		t.Fatalf("relay: %d %v", code, err)
+	}
+	if h.notice.String() != recordedNotice+"\n" {
+		t.Errorf("notice %q, want only %q", h.notice, recordedNotice)
+	}
+	if keys := h.srv.Keys(); len(keys) != 1 {
+		t.Errorf("recordings %v, want one", keys)
+	}
+	if h.srv.BadAuth() != 0 {
+		t.Errorf("%d requests with a token the deployment does not accept", h.srv.BadAuth())
+	}
+	seen()
+}

@@ -1975,6 +1975,20 @@ What this does to the two promises:
 - The plan and the approval show the source's name and its address, with
   any character a terminal would not show as itself escaped. A step of the
   build that may ask you something runs only after the approval.
+- In Brig Enterprise, the `nofire` preset sends a token derived from your
+  `brig login` instead of a secret from your store. The helper exchanges the
+  login only for the MCP URL that the deployment publishes. The helper prints
+  only the derived token, and no login token appears in its output or its
+  errors. The broker and the guest cannot open the login store. A
+  deployment's MCP URL that is not printable ASCII is refused. [The NOFire AI
+  login token](#the-nofire-ai-login-token) covers the login.
+- NOFire AI enforces the scope of the derived token and its cutoff at
+  logout. It is scoped to MCP, NOFire AI's API refuses it, and it cannot be
+  exchanged again. NOFire AI checks the login on every MCP call, so `brig
+  logout` ends it on the next call. Brig does not check the scope.
+- The lifetime cap is enforced by both. NOFire AI issues the derived token
+  for at most 168 hours and never beyond the login. Brig holds it for at most
+  168 hours whatever lifetime NOFire AI states.
 - A tool the policy does not name never reaches the server. `tools/call`
   checks the tool, `tools/list` is cut down to the allowed tools, and the
   broker refuses any method that could act around the list.
@@ -2010,6 +2024,11 @@ What it does not do:
   goes and that the helper is yours. What the token allows, and how long it
   lasts, is up to the build and the service that issued it. A process that
   runs as you can run the helper too.
+- **A process that runs as you can ask for the NOFire AI MCP token.** It can
+  run the helper, or read the login from the keychain, as it can read your
+  other keychain items. The derived token is the weaker of the two: NOFire
+  AI scopes it to the MCP server, and it lasts until you run `brig logout`,
+  up to its 168 hours.
 - **`stdio` and OAuth MCP servers are not supported yet.** A server with
   `transport: stdio` is refused. A server that signs in with OAuth cannot be
   given a static token. An MCP server that you add to the guest by hand holds

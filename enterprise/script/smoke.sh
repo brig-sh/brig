@@ -76,6 +76,30 @@ esac
 [ -z "$(ls -A "$home")" ] && ok "brig recordings flush leaves the home empty" \
   || bad "brig recordings flush wrote into the home: $(ls -A "$home")"
 
+# --- brig mcp-credential, which the broker runs ---
+# Hidden: no help line and no completion, but it runs. A deployment that is
+# not one normalised URL, or a call without exactly the deployment and the
+# MCP URL, is a usage error before the keychain is read.
+out="$("$WORK/brig" help 2>&1)"
+case "$out" in
+  *mcp-credential*) bad "brig help lists mcp-credential" ;;
+  *) ok "brig help does not list mcp-credential" ;;
+esac
+out="$("$WORK/brig" __complete -- mcp 2>/dev/null | tr '\n' ' ')"
+case "$out" in
+  *mcp-credential*) bad "completion offers mcp-credential -- got: $out" ;;
+  *) ok "completion does not offer mcp-credential" ;;
+esac
+"$WORK/brig" mcp-credential https://MY.nofire.ai/ https://mcp.nofire.ai/mcp >/dev/null 2>&1; rc=$?
+[ "$rc" = 2 ] && ok "brig mcp-credential refuses a URL that is not normalised" \
+  || bad "brig mcp-credential with a URL that is not normalised exited $rc, want 2"
+"$WORK/brig" mcp-credential https://my.nofire.ai >/dev/null 2>&1; rc=$?
+[ "$rc" = 2 ] && ok "brig mcp-credential without the MCP URL is a usage error" \
+  || bad "brig mcp-credential without the MCP URL exited $rc, want 2"
+out="$("$WORK/brig" mcp-credential --bogus 2>/dev/null)"; rc=$?
+[ "$rc" != 0 ] && [ -z "$out" ] && ok "brig mcp-credential with wrong arguments fails and prints nothing on stdout" \
+  || bad "brig mcp-credential with wrong arguments exited $rc and printed: $out"
+
 # --- brig login against the fake authorization server ---
 # fakenofire grants a token to whoever asks (-approve auto). brig-stored is a
 # test binary of internal/login that is Brig Enterprise itself, with the
@@ -135,6 +159,57 @@ case "$out" in
       || bad "the user info refusal exited $rc or wrote a store" ;;
   *) bad "brig login refuses a URL with user info -- got (exit $rc): $out" ;;
 esac
+
+# --- the nofire MCP server on brig login ---
+# A nofire server with no credential is served by the login. brig plan names
+# the login and the MCP server the deployment publishes, and asks nothing: a
+# preview does not sign in. A deployment that publishes no MCP server is
+# refused. No runtime is on PATH, so the plan only reports.
+mkdir -p "$WORK/mcp-policies" "$WORK/mcp-home"
+cat > "$WORK/mcp-policies/nofire-login.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: nofire-login
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      tools:
+        allow: [nofire_search_entities]
+YAML
+mcp_env=(PATH=/usr/bin:/bin HOME="$WORK/mcp-home" HULL_TELEMETRY_DISABLED=1 BRIG_HYPERVISOR=hvi
+  BRIG_POLICY_DIR="$WORK/mcp-policies" BRIG_STATE_DIR="$WORK/mcp-state")
+env -i "${mcp_env[@]}" "$WORK/brig" policy attach nofire-login claude-code > /dev/null 2>&1
+"$WORK/fakenofire" -addr 127.0.0.1:0 -approve auto -mcp-resource https://mcp.example.com/mcp \
+  -url-file "$WORK/fakenofire-mcp.url" > "$WORK/fakenofire-mcp.out" 2>&1 &
+fakenofire_mcp_pid=$!
+trap 'kill "$fakenofire_pid" "$fakenofire_mcp_pid" 2>/dev/null; rm -rf "$WORK"' EXIT
+for _ in $(seq 100); do [ -s "$WORK/fakenofire-mcp.url" ] && break; sleep 0.1; done
+MCP_URL="$(cat "$WORK/fakenofire-mcp.url" 2>/dev/null)"
+if [ -z "$MCP_URL" ]; then
+  bad "fakenofire with an MCP server did not report its URL -- got: $(cat "$WORK/fakenofire-mcp.out")"
+else
+  out="$(env -i "${mcp_env[@]}" BRIG_NOFIRE_URL="$MCP_URL" "$WORK/brig" plan claude-code 2>&1)"; rc=$?
+  case "$out" in
+    *"mcp nofire to https://mcp.example.com/mcp with NOFire AI login ($MCP_URL), tools nofire_search_entities, from nofire-login"*)
+      case "$out" in
+        *"Sign in now"*|*"run brig login"*) bad "brig plan of a nofire server asked or warned about a sign-in -- got: $out" ;;
+        *) [ "$rc" = 0 ] && ok "brig plan names the NOFire AI login for a nofire server with no credential" \
+          || bad "brig plan of a nofire server on the login exited $rc -- got: $out" ;;
+      esac ;;
+    *) bad "brig plan names the NOFire AI login for a nofire server with no credential -- got (exit $rc): $out" ;;
+  esac
+fi
+if [ -n "$LOGIN_URL" ]; then
+  out="$(env -i "${mcp_env[@]}" BRIG_NOFIRE_URL="$LOGIN_URL" "$WORK/brig" plan claude-code 2>&1)"; rc=$?
+  case "$out" in
+    *"deployment $LOGIN_URL does not publish an MCP server"*) [ "$rc" != 0 ] \
+      && ok "brig plan refuses a nofire server on a deployment with no MCP server" \
+      || bad "brig plan of a deployment with no MCP server exited 0 -- got: $out" ;;
+    *) bad "brig plan refuses a nofire server on a deployment with no MCP server -- got (exit $rc): $out" ;;
+  esac
+fi
 
 [ "$fail" = 0 ] && echo PASS || echo FAILURES
 exit "$fail"
