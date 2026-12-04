@@ -89,6 +89,9 @@ func verify(pk *PublicKey, lbl, ctx, msg, sig []byte) bool {
 		return false
 	}
 	rep := representative(lbl, ctx, msg)
+	// The composite pre-hash is SHA-512, but RFC 10073 sets the ECDSA half of
+	// this algorithm to ecdsa-with-SHA384, matching P-384. SHA-512 here would
+	// verify nothing the deployment signs.
 	// VerifyASN1 refuses a DER value that does not parse and bytes after it.
 	digest := sha512.Sum384(rep)
 	ecOK := ecdsa.VerifyASN1(pk.ec, digest[:], sig[mldsaSignatureSize:])

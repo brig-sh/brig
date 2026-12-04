@@ -4,25 +4,32 @@
 package compsig
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 )
 
 // compsigtest holds a signer. Brig verifies leases and never signs one, so
-// the signer stays out of the binary and only tests import it.
+// the signer stays out of the binary and only tests import it. Both release
+// targets are listed, so a file built only for one of them cannot slip the
+// signer in while CI runs on the other.
 func TestBinaryLinksNoSigner(t *testing.T) {
-	out, err := exec.Command("go", "list", "-deps", "github.com/brig-sh/brig/enterprise/cmd/brig").Output()
-	if err != nil {
-		t.Fatalf("go list -deps: %v", err)
-	}
-	pkgs := strings.Fields(string(out))
-	if len(pkgs) < 50 {
-		t.Fatalf("go list -deps named only %d packages", len(pkgs))
-	}
-	for _, p := range pkgs {
-		if strings.HasSuffix(p, "/compsigtest") {
-			t.Errorf("cmd/brig links %s", p)
+	for _, goos := range []string{"darwin", "linux"} {
+		cmd := exec.Command("go", "list", "-deps", "github.com/brig-sh/brig/enterprise/cmd/brig")
+		cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH=arm64")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go list -deps (GOOS=%s): %v", goos, err)
+		}
+		pkgs := strings.Fields(string(out))
+		if len(pkgs) < 50 {
+			t.Fatalf("go list -deps (GOOS=%s) named only %d packages", goos, len(pkgs))
+		}
+		for _, p := range pkgs {
+			if strings.HasSuffix(p, "/compsigtest") {
+				t.Errorf("cmd/brig (GOOS=%s) links %s", goos, p)
+			}
 		}
 	}
 }
