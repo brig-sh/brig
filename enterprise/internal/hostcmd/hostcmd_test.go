@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -124,6 +125,39 @@ func TestStatus(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Status reports whether the agent runs, when it last reported, and why it
+// stopped.
+func TestStatusShowsAgentState(t *testing.T) {
+	def := canon(t, signedIn)
+	setup(t, true, rec(def, true, "sre"))
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Dir(ls.Dir())
+	if err := os.MkdirAll(filepath.Join(stateDir, "host"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A report state file stands in for a last report, and a stop marker for a
+	// refusal; no lock is held, so the agent reads as not running.
+	if err := os.WriteFile(hostlease.ReportFilesFor(stateDir, def).State, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostlease.WriteStopMarker(stateDir, def, "reporting_not_granted", leaseNow); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, w := range []string{"Agent:            not running", "Last reported:", "Agent stopped:    reporting_not_granted"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("status lacks %q:\n%s", w, got)
+		}
 	}
 }
 

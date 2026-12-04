@@ -81,6 +81,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/login"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/enterprise/internal/ptyrelay"
@@ -129,7 +130,33 @@ var (
 	stateDir = defaultStateDir
 	// notice is where the lines of a recorded run go.
 	notice io.Writer = os.Stderr
+	// openHostStore opens the keychain store of host records, read to report the
+	// enrolled host name. It is a seam so tests do not read the keychain.
+	openHostStore = hostlease.OpenStoreContext
 )
+
+// hostRecordWait bounds the read of the host record for a recording's host
+// name. A locked keychain must not hold a run, which has no terminal to answer
+// an unlock prompt here.
+const hostRecordWait = 2 * time.Second
+
+// recordingHost is the host name a recording reports: the enrolled name from
+// the host record of the deployment, so the Control Room files the recording
+// under the same host its sandbox events are filed under, or the OS host name
+// when this host is not enrolled with the deployment.
+func recordingHost(d nofireauth.Deployment, osHost string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), hostRecordWait)
+	defer cancel()
+	store, err := openHostStore(ctx)
+	if err != nil {
+		return osHost
+	}
+	rec, err := store.Load(d.String())
+	if err != nil || rec.Host == "" {
+		return osHost
+	}
+	return rec.Host
+}
 
 // defaultStateDir is brig's state directory as the rest of brig resolves it:
 // BRIG_STATE_DIR, else ~/.brig. The spool goes below it, where
@@ -302,6 +329,9 @@ func declineUnaccepted(w io.Writer, v string) error {
 // and records when the deployment says so.
 func record(run cli.AttachedRun, d nofireauth.Deployment, token, state string) func(argv, env []string) (int, error) {
 	host, _ := os.Hostname()
+	// On an enrolled host the recording carries the enrolled host name, so a
+	// reviewer sees the same host on the recording and on its sandbox events.
+	host = recordingHost(d, host)
 	params := recording.Params{
 		Client: newClient(d.String(), token),
 		URL:    d.String(),

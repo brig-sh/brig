@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -72,10 +73,12 @@ https://my.nofire.ai.
 
 brig host status prints what the record holds: the deployment, the host name,
 the connector id, the team, whether the host key can only report, when the host
-enrolled and the signing key id with its algorithm, then the stored lease: its
-state (current, expired or none), expiry, policy scope and policy revision. It
-shows a lease only after it verifies it with the pinned key, and asks no
-server. It never prints the host key or the public key.
+enrolled, the signing key id with its algorithm and the reporting key id with
+its custody, whether the reporting agent runs, when it last reported and why it
+stopped, then the stored lease: its state (current, expired or none), expiry,
+policy scope and policy revision. It shows a lease only after it verifies it
+with the pinned key, and asks no server. It never prints the host key, the
+public key or the reporting key.
 With --json it prints one JSON object with the same fields. With no record it
 says that this host is not enrolled, and exits 0.
 
@@ -223,10 +226,36 @@ type statusDTO struct {
 	// it signs its report batches with. They are empty for a record from a build
 	// before the key was added, which reports nothing until the next brig login.
 	// The private half is never shown.
-	ReportingKeyID   string       `json:"reporting_key_id,omitempty"`
-	ReportingCustody string       `json:"reporting_custody,omitempty"`
-	RevokedAt        string       `json:"revoked_at,omitempty"`
-	Lease            *LeaseFields `json:"lease,omitempty"`
+	ReportingKeyID   string `json:"reporting_key_id,omitempty"`
+	ReportingCustody string `json:"reporting_custody,omitempty"`
+	RevokedAt        string `json:"revoked_at,omitempty"`
+	// AgentRunning, AgentLastReport and AgentStopped describe the reporting
+	// agent: whether one runs now, when it last wrote its report state, and why
+	// it stopped if a refusal stands.
+	AgentRunning    *bool        `json:"agent_running,omitempty"`
+	AgentLastReport string       `json:"agent_last_report,omitempty"`
+	AgentStopped    string       `json:"agent_stopped,omitempty"`
+	Lease           *LeaseFields `json:"lease,omitempty"`
+}
+
+// agentFields reads the reporting agent's state for a deployment: whether an
+// agent holds the lock, when it last wrote its report state, and the reason a
+// stop marker stands. It reads the files under the host directory and no
+// network.
+func agentFields(deployment string) (running bool, lastReport, stopped string) {
+	ls, err := openLeases()
+	if err != nil {
+		return false, "", ""
+	}
+	stateDir := filepath.Dir(ls.Dir())
+	running = hostlease.LockHeld(stateDir, deployment)
+	if fi, err := os.Stat(hostlease.ReportFilesFor(stateDir, deployment).State); err == nil {
+		lastReport = fi.ModTime().UTC().Format(time.RFC3339)
+	}
+	if reason, ok := hostlease.ReadStopMarker(stateDir, deployment); ok {
+		stopped = reason
+	}
+	return running, lastReport, stopped
 }
 
 type statusDocument struct {
@@ -263,12 +292,15 @@ func statusCmd(out io.Writer, args []string) error {
 		if rec.Revoked {
 			revokedAt = rec.RevokedAt.UTC().Format(time.RFC3339)
 		}
+		running, lastReport, stopped := agentFields(d.String())
+		ar := running
 		dto = statusDTO{
 			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
 			Team: rec.Team, ReportOnly: &ro, EnrolledAt: enrolledAt,
 			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm,
 			ReportingKeyID: rec.ReportingKeyID, ReportingCustody: rec.ReportingCustody,
-			RevokedAt: revokedAt, Lease: &lf,
+			RevokedAt: revokedAt, AgentRunning: &ar, AgentLastReport: lastReport, AgentStopped: clean(stopped),
+			Lease: &lf,
 		}
 	}
 	if asJSON {
@@ -315,6 +347,19 @@ func statusCmd(out io.Writer, args []string) error {
 	}
 	if rec.Revoked {
 		row("Revoked", dto.RevokedAt)
+	}
+	if dto.AgentRunning != nil && *dto.AgentRunning {
+		row("Agent", "running")
+	} else {
+		row("Agent", "not running")
+	}
+	if dto.AgentLastReport != "" {
+		row("Last reported", dto.AgentLastReport)
+	} else {
+		row("Last reported", "never")
+	}
+	if dto.AgentStopped != "" {
+		row("Agent stopped", dto.AgentStopped)
 	}
 	row("Lease state", lf.State)
 	row("Lease expiry", lf.Expiry)
