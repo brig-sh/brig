@@ -91,7 +91,10 @@ set), the OS machine id (and on macOS the hardware serial
 number) and the Brig version, with the new token. The deployment answers with a
 host key, which Brig keeps in the keychain under the service
 `sh.brig.hostlease`, one item for each deployment, together with the host
-record and the deployment's public signing key. Brig pins that signing key at
+record and the deployment's public signing key. The key is an RFC 10073
+ML-DSA-87 and ECDSA P-384 composite (`mldsa87-ecdsa-p384`), and its key id
+must be the first 16 hex characters of the SHA-256 of the public key bytes;
+Brig refuses any other algorithm or key id. Brig pins that signing key at
 the first enrollment. If a later enrollment returns another key, Brig keeps the
 old record and says so. To accept the new key, run `brig logout`, then
 `brig login`.
