@@ -577,8 +577,9 @@ func (h *hull) Running(name string) (bool, error) {
 // instance out. brig reads it as absence all the same in Load's ordinary
 // discovery of a name the session index has no entry for (its network and
 // its legacy home), in reapOrphanHome and dropUnbootedHome, which delete a
-// home no session owns, and in `brig rm`, which forgets the session of a
-// sandbox the reader asked to remove. Network recovery for a known legacy
+// home no session owns, in `brig rm`, which forgets the session of a
+// sandbox the reader asked to remove, and in releaseUnbooted, which gives back
+// the gateway, address and /30 of a boot that failed. Network recovery for a known legacy
 // session does not. It asks SandboxNetwork, so a posture hull cannot read
 // stays unknown rather than discarded.
 func (h *hull) Exists(name string) (bool, error) {
@@ -678,6 +679,7 @@ func (h *hull) Run(spec RunSpec) error {
 		// gatewayapi.go.
 		if err := reconcilePublications(gatewaySock, addrOf(gatewayCidr), spec.Publish); err != nil {
 			withdrawPublications(spec.Name)
+			h.releaseUnbooted(spec.Name)
 			return fmt.Errorf("cannot publish %s's ports: %w", spec.Name, err)
 		}
 	}
@@ -685,7 +687,12 @@ func (h *hull) Run(spec RunSpec) error {
 	if err != nil {
 		// No guest will boot behind the forwards installed above, and a
 		// sandbox that was never created gives stop and rm nothing to act on.
+		// A boot that joined no gateway took nothing to give back, and a
+		// refused command line starts no runtime process, not even inspect.
 		withdrawPublications(spec.Name)
+		if gatewaySock != "" {
+			h.releaseUnbooted(spec.Name)
+		}
 		return err
 	}
 
@@ -693,6 +700,7 @@ func (h *hull) Run(spec RunSpec) error {
 		// The forwards were installed for a guest that did not boot. On the
 		// shared gateway they would hold the host ports until it restarts.
 		withdrawPublications(spec.Name)
+		h.releaseUnbooted(spec.Name)
 		return err
 	}
 	// A guest that is not behind this sandbox's isolated gateway leaves nothing
@@ -706,6 +714,34 @@ func (h *hull) Run(spec RunSpec) error {
 		shutDownGateway(spec.Name)
 	}
 	return nil
+}
+
+// releaseUnbooted gives back what a boot that failed took for name: the
+// isolated gateway it started, and the address and the /30 it was assigned.
+// It does so only when hull holds no instance under the name. A boot fails
+// here when `hull run` does, and also before it, once the gateway is joined:
+// a port that cannot be published, or boot assets that cannot be fetched.
+//
+// Nothing else would. `brig rm` finds no sandbox, so it never reaches Remove,
+// and the gateway stayed up until `brig rm --all` (#470). A `hull run` that
+// fails can also be one refused because an instance still holds the name,
+// and that guest is still behind the gateway and on the address. So an
+// instance that exists, or a `hull inspect` that cannot say, keeps all of it.
+// hull also says "instance not found" for an instance whose metadata it
+// cannot read (see Exists), so one left half-created by the failed boot reads
+// as absent and is released.
+//
+// The isolated gateway goes whatever posture this boot asked for, as in
+// Remove. One left by an earlier instance whose stop or removal failed would
+// otherwise keep serving the /30 given back below, and the next sandbox
+// assigned that /30 would start a second gateway on it.
+func (h *hull) releaseUnbooted(name string) {
+	if exists, err := h.Exists(name); err != nil || exists {
+		return
+	}
+	shutDownGateway(name)
+	releaseGatewayIP(name)
+	releaseSandboxNet(name)
 }
 
 // joinGateway picks the gateway a networked sandbox joins on net, starting it
@@ -820,6 +856,7 @@ func (h *hull) runLinux(spec RunSpec) error {
 		refuse := func(err error) error { return linuxUnpublishable(err, gatewaySock) }
 		if err := reconcilePublicationsWith(gatewaySock, addrOf(gatewayCidr), spec.Publish, refuse); err != nil {
 			withdrawPublications(spec.Name)
+			h.releaseUnbooted(spec.Name)
 			return fmt.Errorf("cannot publish %s's ports: %w", spec.Name, err)
 		}
 	}
@@ -832,13 +869,18 @@ func (h *hull) runLinux(spec RunSpec) error {
 	if err != nil {
 		// No guest will boot behind the forwards installed above, and a
 		// sandbox that was never created gives stop and rm nothing to act on.
+		// As on macOS, only a boot that joined a gateway has one to give back.
 		withdrawPublications(spec.Name)
+		if gatewaySock != "" {
+			h.releaseUnbooted(spec.Name)
+		}
 		return err
 	}
 	if err := h.boot(spec, args, envVals); err != nil {
 		// The forwards were installed for a guest that did not boot. On the
 		// shared gateway they would hold the host ports until it restarts.
 		withdrawPublications(spec.Name)
+		h.releaseUnbooted(spec.Name)
 		return err
 	}
 	// As on macOS: an isolated gateway still up under a sandbox that is not
