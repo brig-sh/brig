@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,6 +60,7 @@ type Reporter struct {
 	scanned map[string]bool      // source kind -> scanned once in this process
 	refused map[string]time.Time // kind -> when the deployment refused it
 	probed  map[string]bool      // kind -> its first event of this run went alone
+	long    map[string]int64     // file key -> end of the last long line logged
 	stats   Stats
 	backoff time.Duration
 	next    time.Time
@@ -118,6 +120,9 @@ func (r *Reporter) init() {
 	}
 	if r.probed == nil {
 		r.probed = map[string]bool{}
+	}
+	if r.long == nil {
+		r.long = map[string]int64{}
 	}
 }
 
@@ -289,43 +294,11 @@ func (r *Reporter) reportSource(ctx context.Context, src Source, now time.Time) 
 			if src.MaxScan > 0 {
 				budget -= scanned
 			}
-			r.mu.Lock()
-			probe := !r.probed[src.Kind]
-			if probe {
-				// A kind's first event of a run goes with only the events of
-				// its own line: if the deployment does not know the kind, a
-				// handful are stored as unparsed, not 200.
-				n := 1
-				for n < len(batch) && batch[n].end == batch[0].end {
-					n++
-				}
-				batch = batch[:n]
-			}
-			r.mu.Unlock()
-			evs := make([]Event, len(batch))
-			for i, p := range batch {
-				evs[i] = p.ev
-			}
-			res, err := r.Client.IngestEvents(ctx, evs)
-			if err != nil {
+			batch, err = r.send(ctx, src, batch, now)
+			if err != nil || batch == nil {
 				return err
 			}
 			r.mu.Lock()
-			r.probed[src.Kind] = true
-			r.stats.Sent += len(evs)
-			r.stats.Accepted += res.Accepted
-			r.stats.Duplicates += res.Duplicates
-			r.stats.Rejected += res.Rejected
-			if probe && res.Rejected == len(evs) && res.Accepted == 0 && res.Duplicates == 0 {
-				// The probe was not stored as its kind, so this deployment
-				// does not take the kind. The offset stays, so nothing is
-				// lost when it does. Later rejections are counted only: a
-				// batch of malformed lines does not stop a kind.
-				r.refused[src.Kind] = now
-				r.mu.Unlock()
-				r.logf("controlroom: %s does not take %q events yet; they are kept and not sent", r.Client.URL(), src.Kind)
-				return nil
-			}
 			r.offsets[name] = batch[len(batch)-1].end
 			r.mu.Unlock()
 			r.Save()
@@ -335,6 +308,50 @@ func (r *Reporter) reportSource(ctx context.Context, src Source, now time.Time) 
 		}
 	}
 	return nil
+}
+
+// send posts a batch and returns the part of it the Control Room answered
+// for, which is all of it unless it went as a probe. It returns nil when the
+// deployment refused the kind, so the caller's offset stays.
+func (r *Reporter) send(ctx context.Context, src Source, batch []pending, now time.Time) ([]pending, error) {
+	r.mu.Lock()
+	probe := !r.probed[src.Kind]
+	if probe {
+		// A kind's first event of a run goes with only the events of
+		// its own line: if the deployment does not know the kind, a
+		// handful are stored as unparsed, not 200.
+		n := 1
+		for n < len(batch) && batch[n].end == batch[0].end {
+			n++
+		}
+		batch = batch[:n]
+	}
+	r.mu.Unlock()
+	evs := make([]Event, len(batch))
+	for i, p := range batch {
+		evs[i] = p.ev
+	}
+	res, err := r.Client.IngestEvents(ctx, evs)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.probed[src.Kind] = true
+	r.stats.Sent += len(evs)
+	r.stats.Accepted += res.Accepted
+	r.stats.Duplicates += res.Duplicates
+	r.stats.Rejected += res.Rejected
+	if probe && res.Rejected == len(evs) && res.Accepted == 0 && res.Duplicates == 0 {
+		// The probe was not stored as its kind, so this deployment
+		// does not take the kind. The offset stays, so nothing is
+		// lost when it does. Later rejections are counted only: a
+		// batch of malformed lines does not stop a kind.
+		r.refused[src.Kind] = now
+		r.logf("controlroom: %s does not take %q events yet; they are kept and not sent", r.Client.URL(), src.Kind)
+		return nil, nil
+	}
+	return batch, nil
 }
 
 // startAtEnd sets a file with no offset yet to its current end.
@@ -379,8 +396,29 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 	if sandbox == "" {
 		sandbox = r.Registry.Running()[id]
 	}
+	return r.scan(f, src, off, budget, tailed{key: name, file: name, id: id, sandbox: sandbox})
+}
+
+// tailed is one file being scanned, and what its events carry.
+type tailed struct {
+	key     string // its offset's key
+	file    string // the name sent
+	id      string // the container id of a capture
+	sandbox string // the sandbox the file belongs to, or ""
+	// capped skips a raw line over maxLineBytes without holding it. A
+	// capture's line is not capped: its source may send a shorter one.
+	capped bool
+}
+
+// scan returns up to one batch of events from f past off, and how many bytes
+// it scanned. A line still being written waits.
+func (r *Reporter) scan(f *os.File, src Source, off, budget int64, t tailed) ([]pending, int64, error) {
 	if _, err := f.Seek(off, io.SeekStart); err != nil {
 		return nil, 0, err
+	}
+	limit := 0
+	if t.capped {
+		limit = maxLineBytes
 	}
 	br := bufio.NewReaderSize(f, 64<<10)
 	var out []pending
@@ -389,23 +427,24 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 		if src.MaxScan > 0 && pos-off >= budget {
 			break
 		}
-		line, err := br.ReadString('\n')
-		if err != nil {
+		line, took, ok := readLine(br, limit)
+		if !ok {
 			// No newline yet: the writer is still writing this line.
 			break
 		}
 		start := pos
-		pos += int64(len(line))
-		text := line[:len(line)-1]
-		if n := len(text); n > 0 && text[n-1] == '\r' {
-			text = text[:n-1]
-		}
+		pos += took
+		text := strings.TrimSuffix(line, "\n")
+		text = strings.TrimSuffix(text, "\r")
 		// The line sent is the source's, which may be shorter than the one
 		// read (a tool call's arguments are capped), so the size that counts
 		// is the event's.
 		var evs []Event
-		if text != "" {
-			ev, ok := src.Parse(text, id, sandbox)
+		switch {
+		case limit > 0 && len(text) > limit:
+			r.tooLong(t, pos)
+		case text != "":
+			ev, ok := src.Parse(text, t.id, t.sandbox)
 			switch {
 			case !ok || len(ev.Line) > maxLineBytes:
 			case ev.Sandbox == "":
@@ -415,7 +454,10 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 				r.stats.Unnamed++
 				r.mu.Unlock()
 			default:
-				ev.Kind, ev.File, ev.Offset = src.Kind, name, start
+				if ev.Kind == "" {
+					ev.Kind = src.Kind
+				}
+				ev.File, ev.Offset = t.file, start
 				evs = append(evs, ev)
 			}
 		}
@@ -426,7 +468,7 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 				out[len(out)-1].end = pos
 			} else {
 				r.mu.Lock()
-				r.offsets[name] = pos
+				r.offsets[t.key] = pos
 				r.mu.Unlock()
 			}
 			continue
@@ -445,6 +487,52 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 		}
 	}
 	return out, pos - off, nil
+}
+
+// readLine reads one line and its newline, and how many bytes it took. A line
+// with no newline yet is not one. With limit above 0, a line longer than
+// limit is read past and not kept: what comes back is cut, and only its
+// length past limit says it was long.
+func readLine(br *bufio.Reader, limit int) (string, int64, bool) {
+	if limit <= 0 {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return "", 0, false
+		}
+		return line, int64(len(line)), true
+	}
+	var buf []byte
+	var n int64
+	for {
+		chunk, err := br.ReadSlice('\n')
+		n += int64(len(chunk))
+		// Keep a little past the limit, so a "\r\n" ending is not taken for
+		// a long line, and the length still shows one that is.
+		if room := limit + 3 - len(buf); room > 0 {
+			buf = append(buf, chunk[:min(room, len(chunk))]...)
+		}
+		switch err {
+		case nil:
+			return string(buf), n, true
+		case bufio.ErrBufferFull:
+		default:
+			return "", 0, false
+		}
+	}
+}
+
+// tooLong logs a line over maxLineBytes once, by where it ends. The line
+// itself is not logged: it may hold anything.
+func (r *Reporter) tooLong(t tailed, end int64) {
+	r.mu.Lock()
+	logged := r.long[t.key] >= end
+	if !logged {
+		r.long[t.key] = end
+	}
+	r.mu.Unlock()
+	if !logged {
+		r.logf("controlroom: %s: the line that ends at offset %d is over %d bytes and is not sent", t.file, end, maxLineBytes)
+	}
 }
 
 // ValidName reports whether s is a name the Control Room's registry takes for
