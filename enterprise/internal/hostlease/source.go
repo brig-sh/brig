@@ -128,6 +128,9 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 		return nil, nil
 	}
 	d := Decide(in)
+	// The deployment the run reports under, for the journal line, comes from the
+	// record and not from Decide, which reads only what it is given.
+	d.Deployment = in.Record.Deployment
 	if d.Outcome == Current && d.Save {
 		r.keep(in.Record.Deployment, *d.Lease, say)
 	}
