@@ -1079,5 +1079,7 @@ func TestRevokingMCPCutsACallTheGuestStoppedReading(t *testing.T) {
 	if _, err := rig.client.RemoveService(mcpKind, "brig-a"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the revoked call's slot to be given back", func() bool { return rig.inFlight("brig-a") == 0 })
+	// crypto/tls holds a cut connection for up to 5s to send close_notify,
+	// so the slot can come back a little after 5s.
+	waitWithin(t, 10*time.Second, "the revoked call's slot to be given back", func() bool { return rig.inFlight("brig-a") == 0 })
 }
