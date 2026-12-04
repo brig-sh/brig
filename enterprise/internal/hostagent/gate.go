@@ -34,10 +34,12 @@ type gate struct {
 }
 
 // pass is what a gate that opened returns: the record, which holds the host
-// key the agent authenticates with, and its parsed signing key.
+// key the agent authenticates with, its parsed signing key, and the
+// deployment's key it pinned, which verifies commands and receipts.
 type pass struct {
 	rec     hostlease.HostRecord
 	signKey *compsig.PrivateKey
+	pub     *compsig.PublicKey
 }
 
 // check reads the record and every condition. ok is true only when all hold. A
@@ -107,7 +109,12 @@ func (g gate) check() (p pass, ok bool, reason string) {
 	if v := login.UnacceptedTrust(rec.Trust, getenv); v != "" {
 		return pass{}, false, "the trust store " + v + " in the environment was not the one accepted at login"
 	}
-	return pass{rec: rec, signKey: signKey}, true, "all gate checks passed"
+	// The kept lease verified with this key, so it parses.
+	pub, err := compsig.ParsePublicKey(rec.SigningPublicKey)
+	if err != nil {
+		return pass{}, false, "the record's pinned signing key does not parse"
+	}
+	return pass{rec: rec, signKey: signKey, pub: pub}, true, "all gate checks passed"
 }
 
 // cleanReason is an error as one short line of printable text, for a detail
