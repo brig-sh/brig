@@ -1471,6 +1471,31 @@ func TestBrokerEnvCarriesTheStateDir(t *testing.T) {
 	}
 }
 
+// The broker passes the proxy and trust-store variables on to the MCP
+// credential helper, which reaches the network as brig does. They reach the
+// broker under the helper's prefix alone: under their own names Go would
+// read them for the broker's own transports and roots.
+func TestBrokerEnvCarriesProxyAndTrustStore(t *testing.T) {
+	set := map[string]string{"HTTPS_PROXY": "http://proxy:3128", "HTTP_PROXY": "http://proxy:3128",
+		"NO_PROXY": "corp", "https_proxy": "http://proxy:3128", "http_proxy": "http://proxy:3128",
+		"no_proxy": "corp", "SSL_CERT_FILE": "/etc/ca.pem", "SSL_CERT_DIR": "/etc/certs"}
+	for k, v := range set {
+		t.Setenv(k, v)
+	}
+	env := brokerEnv()
+	for k, v := range set {
+		if !slices.Contains(env, HelperEnvPrefix+k+"="+v) {
+			t.Errorf("brokerEnv = %q, want %s%s", env, HelperEnvPrefix, k)
+		}
+	}
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if _, ok := set[name]; ok {
+			t.Errorf("brokerEnv passes %s to the broker under its own name", kv)
+		}
+	}
+}
+
 // The MCP calls go to their own endpoints, apart from the routes', so a
 // route endpoint never takes an MCP registration.
 func TestClientMCPPaths(t *testing.T) {

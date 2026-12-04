@@ -62,6 +62,9 @@ type Record struct {
 type Proxy struct {
 	// Credentials resolves the secret a server names.
 	Credentials secret.Broker
+	// SourceTokens gets the token of a target with a Source. A target with
+	// a Source never reads a secret.
+	SourceTokens SourceTokens
 	// Transport reaches the upstream. Nil means DefaultTransport.
 	Transport http.RoundTripper
 	// Audit, if set, receives one Record per exchange, and one per server
@@ -81,6 +84,10 @@ type Proxy struct {
 type Target struct {
 	Sandbox secret.Workload
 	Server  v1alpha1.MCPServer // expanded: a preset already applied
+	// Source, if set, is where the token comes from, and its URL is where
+	// the request goes, in place of the server's credential and url. The
+	// broker sets it on a preset server alone.
+	Source *Source
 }
 
 // forwardedRequestHeaders are the guest headers the upstream sees. Anything
@@ -233,8 +240,45 @@ func (x *exchange) refuse(d Decision) {
 
 // forward sends the request upstream and relays the filtered answer.
 func (x *exchange) forward(r *http.Request, method string, body []byte, rpcMethod string) {
+	value, ok := x.credentialOrFail(r, nil, rpcMethod, body)
+	if !ok {
+		return
+	}
+	resp, ok := x.send(r, method, body, value)
+	if !ok {
+		return
+	}
+	// A supplied token can be revoked or expire before the cache drops it.
+	// One fresh token is tried once; a second 401 is relayed, so a token
+	// the server keeps refusing does not loop. The refused token is passed
+	// on, so calls refused together share one fresh token. A secret is not
+	// re-read: the store holds the same value.
+	if resp.StatusCode == http.StatusUnauthorized && x.t.Source != nil {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, MaxRequest))
+		resp.Body.Close()
+		if value, ok = x.credentialOrFail(r, value, rpcMethod, body); !ok {
+			return
+		}
+		if resp, ok = x.send(r, method, body, value); !ok {
+			return
+		}
+	}
+	defer resp.Body.Close()
+	x.relay(resp, rpcMethod, value)
+}
+
+// credentialOrFail returns the credential of the request, or answers the
+// guest and reports false. rejected is a supplied token the server refused,
+// or nil. rpcMethod and body are the guest's request, which the answer to an
+// *ActionError depends on.
+func (x *exchange) credentialOrFail(r *http.Request, rejected []byte, rpcMethod string, body []byte) ([]byte, bool) {
 	srv := x.t.Server
-	value, err := x.credential(r)
+	value, err := x.credential(r, rejected)
+	var action *ActionError
+	if errors.As(err, &action) {
+		x.needsAction(action, rpcMethod, body)
+		return nil, false
+	}
 	if err != nil {
 		// The reason names a host secret and may hold the store's error,
 		// such as a path, so it goes to the broker's log and not the guest.
@@ -243,12 +287,24 @@ func (x *exchange) forward(r *http.Request, method string, body []byte, rpcMetho
 		}
 		x.fail(VerdictError, http.StatusBadGateway,
 			fmt.Sprintf("the credential of mcp server %q could not be resolved; see the broker log", srv.Name))
-		return
+		return nil, false
 	}
-	up, err := http.NewRequestWithContext(r.Context(), method, srv.URL, bytes.NewReader(body))
+	return value, true
+}
+
+// send makes one round trip upstream with value as the credential, or
+// answers the guest and reports false. body is in memory, so a retry sends
+// it again.
+func (x *exchange) send(r *http.Request, method string, body []byte, value []byte) (*http.Response, bool) {
+	srv := x.t.Server
+	target := srv.URL
+	if x.t.Source != nil {
+		target = x.t.Source.URL
+	}
+	up, err := http.NewRequestWithContext(r.Context(), method, target, bytes.NewReader(body))
 	if err != nil {
 		x.fail(VerdictError, http.StatusBadGateway, fmt.Sprintf("mcp server %q has an unusable url", srv.Name))
-		return
+		return nil, false
 	}
 	names := forwardedRequestHeaders
 	// A guest header that inject.headers.allow names is forwarded too, and
@@ -268,7 +324,7 @@ func (x *exchange) forward(r *http.Request, method string, body []byte, rpcMetho
 	}
 	if err := injectHeaders(srv.Inject, up.Header, value); err != nil {
 		x.fail(VerdictError, http.StatusBadGateway, fmt.Sprintf("mcp server %q: %v", srv.Name, err))
-		return
+		return nil, false
 	}
 	// After injectHeaders, so that no allow or set entry changes the type
 	// the upstream decodes the body under.
@@ -285,16 +341,20 @@ func (x *exchange) forward(r *http.Request, method string, body []byte, rpcMetho
 			x.p.Log(srv.Name, fmt.Errorf("unreachable: %w", err))
 		}
 		x.fail(VerdictError, http.StatusBadGateway, fmt.Sprintf("mcp server %q is unreachable", srv.Name))
-		return
+		return nil, false
 	}
-	defer resp.Body.Close()
-	x.relay(resp, rpcMethod, value)
+	return resp, true
 }
 
-// credential resolves the secret the server names, or returns nil when it
-// names none. The error names the secret, never its value, and is for the
-// broker's log.
-func (x *exchange) credential(r *http.Request) ([]byte, error) {
+// credential returns the supplied token when the target has a Source, and
+// otherwise resolves the secret the server names, or returns nil when it
+// names none. rejected is a supplied token the server refused, or nil. The error names the
+// secret, never its value, and is for the broker's log, except an
+// *ActionError, which is for the guest.
+func (x *exchange) credential(r *http.Request, rejected []byte) ([]byte, error) {
+	if x.t.Source != nil {
+		return x.sourceToken(r.Context(), rejected)
+	}
 	c := x.t.Server.Credential
 	if c == nil {
 		return nil, nil
@@ -326,19 +386,25 @@ func (x *exchange) credential(r *http.Request) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("secret %q is a JSON document, not a header value", name)
 	}
+	return headerValue(v, fmt.Sprintf("secret %q", name))
+}
+
+// headerValue returns v as the upstream receives it in a header, or an error
+// naming what when v cannot be one.
+func headerValue(v []byte, what string) ([]byte, error) {
 	// net/http trims this white space from the edges of a header value it
 	// writes, so the upstream receives, and may echo, the trimmed value.
 	// Redacting the stored one would miss that echo. A secret saved from a
 	// file usually ends in a newline too.
 	v = textproto.TrimBytes(v)
 	if len(v) == 0 {
-		return nil, fmt.Errorf("secret %q is empty", name)
+		return nil, fmt.Errorf("%s is empty", what)
 	}
 	// A line break would end the header and start one of the secret's
 	// choosing; any other control byte breaks the header.
 	for _, c := range v {
 		if c < ' ' || c == 0x7f {
-			return nil, fmt.Errorf("secret %q is not a header value", name)
+			return nil, fmt.Errorf("%s is not a header value", what)
 		}
 	}
 	return v, nil

@@ -1956,6 +1956,25 @@ What this does to the two promises:
   it. So does the next exec after the policy is detached, and an exec whose
   policies name other servers revokes it before it registers them. See
   [the broker](broker.md#mcp-servers).
+- A build can supply the credential of a preset server in place of a
+  secret. The broker gets the token by running the `brig` installed beside
+  it, and only if that file, its directory and every directory above it are
+  owned by you or root and no other user can write them. The registration
+  does not name the helper. The broker runs a private copy of the `brig` it
+  verified when the run registered from the host, because a sandbox that can
+  write the original, such as through a checkout mounted read-write, writes
+  it as you. The broker sends the supplied token only to a preset server, never
+  to a server with a `url` you wrote, to another server or to a route. The
+  address it sends to is the build's, and must be one a policy could name.
+  The broker holds the supplied token in memory until shortly before it
+  expires, and drops it when a sandbox registers its source again and when
+  the last sandbox that uses it is removed or revoked. The broker replaces the supplied token in a response, as it does
+  any credential. A secret that a supplied credential replaces stays out of
+  the guest. A run whose build supplies no credential refuses a preset server
+  with no `credential.secretRef`.
+- The plan and the approval show the source's name and its address, with
+  any character a terminal would not show as itself escaped. A step of the
+  build that may ask you something runs only after the approval.
 - A tool the policy does not name never reaches the server. `tools/call`
   checks the tool, `tools/list` is cut down to the allowed tools, and the
   broker refuses any method that could act around the list.
@@ -1977,9 +1996,20 @@ What it does not do:
   such as in base64, is not caught, and it already holds the credential.
 - **A repository policy can name any secret in your store.** It can attach an
   MCP server only through a preset, and a preset's destination is fixed, so
-  the secret goes only to that address. Which secret it names is the
+  the secret goes only to that address. A credential the build supplies goes
+  to the build's address instead. Which secret it names is the
   repository's choice. The plan and the approval show the secret's name.
   [Limits of the approval](#limits-of-the-approval) has the rest.
+- **The helper check trusts root and the admin group.** A directory that
+  root's group, or on macOS the `admin` group, can write passes the check,
+  since their members can become root. Another user who can write the
+  helper, its directory or a directory above it, by mode or by a macOS ACL
+  entry, fails it. Install `brig` and `brig-broker` in a directory that only
+  you or root can write.
+- **What a supplied token grants is not Brig's.** Brig checks where the token
+  goes and that the helper is yours. What the token allows, and how long it
+  lasts, is up to the build and the service that issued it. A process that
+  runs as you can run the helper too.
 - **`stdio` and OAuth MCP servers are not supported yet.** A server with
   `transport: stdio` is refused. A server that signs in with OAuth cannot be
   given a static token. An MCP server that you add to the guest by hand holds

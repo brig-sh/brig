@@ -842,7 +842,7 @@ underscores. 255 bytes is the longest name of a directory.
 | `POST /sandboxes/<id>/revoke` | `{by, reason}`, each at most 256 bytes on one line, both optional | `{removed, remaining, already, revocation: {id, at, by, reason}}`. Removes the sandbox as `DELETE` does, drops it from every guest service, and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
 | `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
-| `POST /mcp/sandboxes` | `{id, profile, servers: [{policy, server}], brigInternal}` | `{divertSocket, ca}`. Registers the MCP servers of a sandbox, apart from its routes. The broker expands each server again, so a preset's `url` and `inject` come from the preset, and a server that names a different `url` or `inject` beside a preset is a 400. A sandbox with no server, a name used twice, or no `brigInternal` is a 400. The same registration again changes nothing, so the token of a running agent stays valid. Other servers under the same id, or another address, are a 409: Brig then removes the registration, which revokes the old token, and registers again. The address must be the one the sandbox's routes use. A revoked sandbox is a 403 with `X-Brig-Refusal: revoked` |
+| `POST /mcp/sandboxes` | `{id, profile, servers: [{policy, server, source}], brigInternal}` | `{divertSocket, ca}`. Registers the MCP servers of a sandbox, apart from its routes. The broker expands each server again, so a preset's `url` and `inject` come from the preset, and a server that names a different `url` or `inject` beside a preset is a 400. `source`, `{url, args}`, is a credential the build supplies: the broker runs `brig mcp-credential <args...> <url>`, the `brig` beside its own executable, and sends the token it prints to `url` alone. A `source` on a server with no preset, with a `url` a policy could not name, or with no `brig` the broker may run is a 400. A sandbox with no server, a name used twice, or no `brigInternal` is a 400. A first registration of a preset server with neither a credential nor a `source` is a 400. A broker started with `--listen` or `--secret-dir` refuses a `source` with a 400. The same registration again changes nothing, so the token of a running agent stays valid. A `source` is not part of what makes it the same: the same servers with another `source` replace the stored one, and with none keep it, as brigd registers them. Other servers under the same id, or another address, are a 409: Brig then removes the registration, which revokes the old token, and registers again. The address must be the one the sandbox's routes use. A revoked sandbox is a 403 with `X-Brig-Refusal: revoked` |
 | `POST /mcp/tokens` | `{sandbox, session, ttlSeconds}` | `{token}`. At most 12 hours. The token carries `session`, and the broker resolves the credential for it, as for a route. A 404 when the sandbox has no MCP server registered, and a 403 with `X-Brig-Refusal: revoked` when it is revoked |
 | `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends, services}`. `port` is 0 for a broker started with `--listen`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. A secret on a read-only store, see [Running the broker on a node](#running-the-broker-on-a-node), is never named, because no write is waiting. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key. `services` maps each guest service to its sandboxes |
 | `POST /stop` | `{ifIdle}` | `{stopping}`. With `ifIdle`, only when no sandbox is registered for routes or for a guest service |
@@ -1735,6 +1735,61 @@ response, and drops a message that has both a `method` and an `id`, a
 request from the server to the agent. It replaces the credential in a
 response with `[redacted]`, in each of the spellings a JSON string can give it.
 A call ends after 10 minutes, an answer that is still streaming included.
+
+### A credential the build supplies
+
+A server registered with a `source` takes its token from a helper, the
+`brig` in the directory of the broker's resolved executable. The broker runs
+it as `brig mcp-credential <args...> <url>`, with no input and only the
+variables brig passes the broker: those that find your own credentials, and
+`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, their lower case forms,
+`SSL_CERT_FILE` and `SSL_CERT_DIR`. brig passes the proxy and trust-store
+variables to the broker with a `BRIG_HELPER_` prefix, and the broker gives
+them their own names in the helper's environment alone. Under their own
+names, Go would use them for the broker's own connections, which carry route
+credentials. A run is bounded at 30 seconds.
+
+When a run registers, the broker checks the helper. It must be a regular
+executable file, not a link. It, its directory and every directory above it
+must be owned by you or root. None may be writable by other users, except a
+sticky directory that root owns, such as `/tmp`. Group write is accepted only
+for root's group and, on macOS, `admin`, whose members can become root. On
+macOS an ACL entry that allows a write, `append`, `add_file`,
+`add_subdirectory`, `delete`, `delete_child`, `writeattr`, `writeextattr`,
+`writesecurity` or `chown` fails the check. The refusal names the path and
+the reason. Install `brig` and `brig-broker` in a directory that only you or
+root can write, such as `~/.local/bin`.
+
+The broker runs a private copy of the `brig` it verified when the run
+registered from the host. The checks above pass a file the sandbox wrote as
+you, such as `bin/brig` in a checkout mounted read-write, and a file that is
+checked and then run by its path can be swapped in between. So when a
+registration with a source arrives, the broker copies the checked file into
+`helpers/` in its own directory, which has mode `0700`, names the copy by the
+SHA-256 of its bytes and gives it mode `0500`. A run of the helper, which the
+guest can trigger, runs that copy and never the original path, and refuses a
+copy that is not a regular file of yours with mode `0500`. The next
+registration from the host copies the helper in place, so an upgrade works
+after the next `brig run`. A copy no registration uses is removed.
+
+The helper prints one JSON line on stdout and exits 0:
+
+| Answer | Meaning |
+| --- | --- |
+| `{"token": "<t>", "expiresIn": <s>}` | The token, sent in place of `{value}`, and its lifetime in seconds, an integer from 1 to one year. A token with no lifetime, or another one, is an error |
+| `{"action": "<text>"}` | The person must do something on the host first. `initialize` is answered with no tools and the text in its instructions, `tools/list` is empty, and any other call gets a JSON-RPC error with the text |
+
+Any other output, or a non-zero exit, is an error for the broker log, with
+stderr and never stdout. A `brig` that has no `mcp-credential` verb is named
+as a build that does not supply MCP credentials.
+
+The broker keeps a token in memory until 120 seconds before it expires, or
+for half its lifetime when that is 240 seconds or less. It keeps an action
+answer for 5 seconds. After a 401 it asks the helper for a fresh token and
+retries once. Calls refused together share one run, and a token the server
+keeps refusing forces at most one run per 10 seconds. A registration that
+carries a source drops its cached token, and so does the removal or
+revocation of the last sandbox that uses it.
 
 ## Audit line
 

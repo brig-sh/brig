@@ -222,6 +222,9 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 	o.Verbosity = verbosity
 	if verb == "run" {
 		o.PolicySource = policySourceHook
+		o.MCPCredential = mcpCredentialHook
+	} else {
+		o.MCPCredential = previewMCPCredential(mcpCredentialHook)
 	}
 	cfg, err := wrap.Load(p, o, runner)
 	if err != nil {

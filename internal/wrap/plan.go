@@ -325,6 +325,11 @@ type PlanMCP struct {
 	Secrets []string `json:"secrets"`
 	// Tools is tools.allow as the policy wrote it, "*" included.
 	Tools []string `json:"tools,omitempty"`
+	// Source names the credential the build supplies in place of a secret,
+	// or is empty. URL is then the source's. SourceArgs are what the
+	// broker passes the helper for it, so the approval covers them too.
+	Source     string   `json:"source,omitempty"`
+	SourceArgs []string `json:"sourceArgs,omitempty"`
 }
 
 // PlanTarget is the Brigfile target a plan is of: which file, which profile
@@ -483,7 +488,9 @@ func (c *Config) planMCP() []PlanMCP {
 	for _, e := range c.mcp {
 		m := PlanMCP{Name: e.Server.Name, Policy: origin[e.Server.Name], Preset: string(e.Server.Preset),
 			URL: e.Server.URL, Secrets: []string{}}
-		if cr := e.Server.Credential; cr != nil && cr.SecretRef.Name != "" {
+		if src := mcpSourceFor(e, c.mcpSources); src != nil {
+			m.Source, m.URL, m.SourceArgs = src.Label, src.URL, slices.Clone(src.Args)
+		} else if cr := e.Server.Credential; cr != nil && cr.SecretRef.Name != "" {
 			m.Secrets = append(m.Secrets, cr.SecretRef.Name)
 		}
 		if e.Server.Tools != nil {
@@ -800,21 +807,32 @@ func routeText(r PlanRoute) string {
 }
 
 // mcpText is one MCP server of the BROKER rows, in the words of routeText.
+// The URL and the source's label pass through printable: the policy or the
+// build chose them, and the approval prompt shows this line.
 func mcpText(m PlanMCP) string {
 	secrets := "no secret"
-	if len(m.Secrets) > 0 {
+	switch {
+	case m.Source != "":
+		secrets = printable(m.Source)
+	case len(m.Secrets) > 0:
 		secrets = "your secret " + strings.Join(m.Secrets, ", ")
 	}
-	return fmt.Sprintf("mcp %s to %s with %s, %s, from %s", m.Name, m.URL, secrets, toolsText(m.Tools), m.Policy)
+	return fmt.Sprintf("mcp %s to %s with %s, %s, from %s", m.Name, printable(m.URL), secrets, toolsText(m.Tools),
+		m.Policy)
 }
 
 // toolsText is a tools.allow list for a reader. "*" is every tool, and is
-// said so, since a reader could take it for a tool named *.
+// said so, since a reader could take it for a tool named *. A tool name
+// passes through printable, as the policy chose it.
 func toolsText(tools []string) string {
 	if slices.Contains(tools, v1alpha1.MCPAllTools) {
 		return "all tools (*)"
 	}
-	return "tools " + strings.Join(tools, ", ")
+	names := make([]string, len(tools))
+	for i, t := range tools {
+		names[i] = printable(t)
+	}
+	return "tools " + strings.Join(names, ", ")
 }
 
 func ruleText(r policy.Rule) string {

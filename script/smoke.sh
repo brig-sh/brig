@@ -1459,6 +1459,43 @@ printf '%s\n' "$out" | grep -q '^REFUSED .*policy nofire-mcp (mcp nofire)' \
 rm -f "$WORK/policies/nofire-mcp.yaml"
 rm -rf "$mcp_state"
 
+# The nofire preset with no credential. A build may supply it, and this one
+# supplies none, so the run is refused before boot, naming the secret it
+# needs, and nothing reaches the runtime. The plan says the same.
+cat > "$WORK/policies/preset-nocred.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: preset-nocred
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      tools:
+        allow: [nofire_search_entities]
+YAML
+"$WORK/brig" policy attach preset-nocred claude-code > /dev/null 2>&1
+mcp_state="$(mktemp -d "${TMPDIR:-/tmp}/bs.XXXXXX")"
+mcp_env=(BRIG_STATE_DIR="$mcp_state" BRIG_HYPERVISOR=hvi BRIG_BROKER_BIN="$WORK/brig-broker-helper"
+  BRIG_TEST_SECRETS=claude-credentials)
+preset_refusal='mcp server nofire names no credential, and none was supplied for it; name credential.secretRef'
+: > "$STUB_LOG"
+env "${mcp_env[@]}" "$WORK/brig-stored" run claude -d > "$WORK/mcp-nocredential.out" 2>&1
+rc=$?
+[ "$rc" != 0 ] && grep -qF -- "$preset_refusal" "$WORK/mcp-nocredential.out" \
+  && ok "brig refuses a preset MCP server with no credential when the build supplies none" \
+  || bad "brig refuses a preset MCP server with no credential when the build supplies none -- got $rc: $(cat "$WORK/mcp-nocredential.out")"
+grep -q '^argv: run\|^argv: network-gateway --socket' "$STUB_LOG" \
+  && bad "the runtime was asked to boot a preset MCP run with no credential" \
+  || ok "nothing reached the runtime for a preset MCP run with no credential"
+out="$(env "${mcp_env[@]}" "$WORK/brig-stored" plan claude 2>&1)"
+printf '%s\n' "$out" | grep -qF -- "$preset_refusal" \
+  && ok "brig plan refuses a preset MCP server with no credential in the same words" \
+  || bad "brig plan refuses a preset MCP server with no credential in the same words -- got: $out"
+"$WORK/brig" policy detach preset-nocred claude-code > /dev/null 2>&1
+rm -f "$WORK/policies/preset-nocred.yaml"
+rm -rf "$mcp_state"
+
 # A server that allows every tool: check names it and warns, since "*"
 # admits tools the author never read. show prints the server as written,
 # without the url and inject the preset fills in, so its output loads back

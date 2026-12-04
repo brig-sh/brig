@@ -205,6 +205,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return err
 	}
 	c.warnExpiringCertificates(routeStore)
+	// After the admission and the refusals, and before anything is
+	// prepared: the build may ask the person here, and a run brig refuses,
+	// or a target nobody approved, must not ask anything.
+	if err := c.prepareMCPCredential(); err != nil {
+		return err
+	}
 	// Said on the run, not in BuildEnv: BuildEnv resolves the set for every
 	// verb, brig env included, so a warning from there prints on a preview that
 	// spawns nothing and lands twice on env next to reportArgv. Here it is the

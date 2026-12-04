@@ -276,6 +276,10 @@ type Config struct {
 	// credentials name, which stay on the host whether or not the profile
 	// would have delivered them.
 	routeSkipped []string
+	// unreadSecrets are the secrets in routeSkipped that a credential source
+	// replaces. They are withheld from the guest and never read, so the
+	// store need not hold them. See sourceReplacedSecrets.
+	unreadSecrets []string
 	// routeDecls are the profile's secret declarations before the routed
 	// ones were dropped, for the command a refusal of a missing one names.
 	routeDecls []profile.SecretDecl
@@ -306,6 +310,11 @@ type Config struct {
 	mcp     []policy.MCPEntry
 	mcpErr  error
 	mcpVars []runtime.Var
+	// mcpSources are the credential sources of preset servers in mcp, by
+	// name. A server with none reads its credential.secretRef. mcpPrepare
+	// is the build's step before the boot. See MCPCredential.
+	mcpSources map[string]MCPCredentialSource
+	mcpPrepare func(context.Context) error
 	// refusedProject is the remembered project projectRefused is about. See
 	// KeptProject.
 	refusedProject string
@@ -421,6 +430,10 @@ type Options struct {
 	// PolicySource, when set, is asked for the policies of this run before
 	// Load resolves any. See PolicySource.
 	PolicySource PolicySource
+	// MCPCredential, when set, is asked for the credential sources of the
+	// run's preset MCP servers. A build without it refuses a preset server
+	// that names no credential. See MCPCredential.
+	MCPCredential MCPCredential
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
 	// BRIG_WORKSPACE do not apply to it, and Workspace must be empty. See
@@ -833,11 +846,23 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if mcpErr == nil && len(mcp) > 0 {
 		o.services = append(slices.Clone(o.services), mcpKind)
 	}
-	var routeSkipped []string
+	// Asked before the secrets are withheld, since a server a source serves
+	// needs no secret in the store. Options has no NoTerminal: brigd, which
+	// sets one on the Config, passes no hook.
+	var mcpCreds MCPCredentials
+	if mcpErr == nil {
+		mcpCreds, err = askMCPCredential(o.MCPCredential, mcp, MCPCredentialRun{Profile: t.Name,
+			Sandbox: vmName, NoTerminal: !IsTerminal(os.Stdin), Verbosity: o.Verbosity})
+		if err != nil {
+			return nil, err
+		}
+	}
+	var routeSkipped, unreadSecrets []string
 	var routeDecls []profile.SecretDecl
 	if (routesErr == nil && len(routes) > 0) || (mcpErr == nil && len(mcp) > 0) {
 		routeDecls = t.Secrets
 		brokered := brokeredSecrets(routes)
+		unreadSecrets = sourceReplacedSecrets(brokered, mcp, mcpCreds.Sources)
 		maps.Copy(brokered, brokeredMCPSecrets(mcp))
 		t, bindings, routeSkipped = withBrokered(t, bindings, brokered)
 		if network != NetOffline {
@@ -933,9 +958,12 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		routePolicy:    routePolicy,
 		routesErr:      routesErr,
 		routeSkipped:   routeSkipped,
+		unreadSecrets:  unreadSecrets,
 		routeDecls:     routeDecls,
 		mcp:            mcp,
 		mcpErr:         mcpErr,
+		mcpSources:     mcpCreds.Sources,
+		mcpPrepare:     mcpCreds.Prepare,
 		Verify:         verifyMode,
 		VerifyPolicy:   verifyPolicy(env),
 		RuntimePolicy:  runtimePolicy(env),

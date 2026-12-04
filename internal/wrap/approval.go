@@ -458,10 +458,16 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 		func(k string) { add("%s is new", k) }, func(k string) { add("%s is gone", k) },
 		func(k string, a, b PlanMCP) {
 			if a.URL != b.URL {
-				add("%s sends to %s, and sent to %s", k, b.URL, a.URL)
+				add("%s sends to %s, and sent to %s", k, printable(b.URL), printable(a.URL))
 			}
 			if !slices.Equal(a.Secrets, b.Secrets) {
 				add("%s reads your secret %s, and read %s", k, listOr(b.Secrets), listOr(a.Secrets))
+			}
+			if a.Source != b.Source {
+				add("%s takes its credential from %s, and took it from %s", k, sourceOr(b.Source),
+					sourceOr(a.Source))
+			} else if !slices.Equal(a.SourceArgs, b.SourceArgs) {
+				add("%s changed what its credential source is asked", k)
 			}
 			if !slices.Equal(a.Tools, b.Tools) {
 				add("%s allows %s, and allowed %s", k, toolsText(b.Tools), toolsText(a.Tools))
@@ -568,6 +574,15 @@ func listOr(list []string) string {
 		return "none"
 	}
 	return strings.Join(list, ", ")
+}
+
+// sourceOr is an MCP server's credential source for a reader, "no source"
+// when it has none.
+func sourceOr(label string) string {
+	if label == "" {
+		return "no source"
+	}
+	return printable(label)
 }
 
 func imageWords(i ApprovalImage) string {

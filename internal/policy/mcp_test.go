@@ -95,14 +95,27 @@ func TestExpandMCPPresetFieldsLocked(t *testing.T) {
 	}
 }
 
-// The nofire preset sends the credential in a header, so a server that names
-// it with no credential is refused at load rather than failing every call.
-func TestExpandMCPPresetNeedsACredential(t *testing.T) {
+// The nofire preset sends the credential in a header, but a build may supply
+// it, so a preset server with no secretRef loads. A run whose build supplies
+// none refuses it instead.
+func TestExpandMCPNofirePresetWithoutCredential(t *testing.T) {
 	s := nofireServer()
 	s.Credential = nil
-	_, err := ExpandMCP(s)
-	if err == nil || !strings.Contains(err.Error(), "needs credential.secretRef") {
-		t.Errorf("a preset server with no credential: %v, want it refused", err)
+	if _, err := ExpandMCP(s); err != nil {
+		t.Errorf("a preset server with no credential: %v, want it accepted", err)
+	}
+}
+
+// The validation exemption for a credential-less preset server holds only
+// for the preset's own inject. A server that sets its own inject has a header
+// that no supplied credential fills, so ExpandMCP still refuses it.
+func TestExpandMCPRefusesNofireWithUserInject(t *testing.T) {
+	s := nofireServer()
+	s.Credential = nil
+	s.Inject = &v1alpha1.Inject{Headers: &v1alpha1.HeaderInject{
+		Set: []v1alpha1.Header{{Name: "X-Key", Value: "{value}"}}}}
+	if _, err := ExpandMCP(s); err == nil || !strings.Contains(err.Error(), "inject") {
+		t.Errorf("ExpandMCP = %v, want the nofire server with its own inject refused", err)
 	}
 }
 
