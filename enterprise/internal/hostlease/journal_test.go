@@ -6,10 +6,12 @@ package hostlease
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -175,5 +177,71 @@ func TestRunnerRecordRunFailureIsOneLine(t *testing.T) {
 	}
 	if n := strings.Count(out.String(), "could not write the run journal"); n != 1 {
 		t.Errorf("%d lines, want 1: %q", n, out.String())
+	}
+}
+
+// The journals are read and written under the host file rules: an append
+// through a planted symlink is refused and leaves the file outside as it was,
+// and a scan of a planted FIFO is refused at once instead of waiting on it.
+func TestTheJournalsRefuseAPlantedLinkOrFIFO(t *testing.T) {
+	dir := t.TempDir()
+	host := filepath.Join(dir, HostDirName)
+	if err := os.MkdirAll(host, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("kept\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(host, JournalName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendJournal(dir, JournalEntry{V: 1, Sandbox: "brig-a"}); err == nil {
+		t.Error("a journal line was appended through a symlink")
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "kept\n" {
+		t.Errorf("the file outside holds %q", b)
+	}
+
+	fifo := filepath.Join(host, "fifo.jsonl")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("no FIFO here: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ScanLines(fifo, 0, func([]byte) bool { return true })
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a FIFO was scanned as a journal")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a scan of a FIFO waited on it")
+	}
+}
+
+// A scan passes each complete line once and resumes after the last; a line
+// still being written is left for the next scan.
+func TestScanLinesResumesAfterTheLastCompleteLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "j.jsonl")
+	if err := os.WriteFile(path, []byte("a\nb\npart"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	next, err := ScanLines(path, 0, func(l []byte) bool { got = append(got, string(l)); return true })
+	if err != nil || strings.Join(got, ",") != "a,b" || next != 4 {
+		t.Fatalf("lines %q, next %d, err %v; want a,b and 4", got, next, err)
+	}
+	if err := os.WriteFile(path, []byte("a\nb\npartial\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	if _, err := ScanLines(path, next, func(l []byte) bool { got = append(got, string(l)); return true }); err != nil || strings.Join(got, ",") != "partial" {
+		t.Fatalf("lines %q, err %v; want partial", got, err)
+	}
+	if _, err := ScanLines(path, 100, func([]byte) bool { return true }); !errors.Is(err, ErrJournalCut) {
+		t.Errorf("a scan past the end: %v, want ErrJournalCut", err)
 	}
 }

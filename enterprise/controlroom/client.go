@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +37,9 @@ var ErrUnreachable = errors.New("controlroom: the Control Room did not answer")
 type StatusError struct {
 	Status  int
 	Message string
+	// Code is the deployment's error code, as in {"error":{"code":...}} or
+	// {"code":...}, or "".
+	Code string
 	// RetryAfter is the wait a 429 or 503 asked for in Retry-After, or 0.
 	RetryAfter time.Duration
 }
@@ -53,12 +58,13 @@ func (e *StatusError) Error() string {
 // keeps to the standard library and the warden still links it without linking
 // brig (see arch_test.go).
 //
-// A Batcher is used from one goroutine at a time: Seal builds the next
-// statement, and the Client calls Accept or Resume before the next Seal.
+// The Client calls a Batcher for one sealed post at a time: Seal builds the
+// next statement, and the Client calls Accept or Resume before the next Seal,
+// even when the reports and the command results are sent from two goroutines.
 type Batcher interface {
-	// Seal wraps payload, the JSON body of a post to route ("sandboxes" or
-	// "events"), into the signed request body and its content type, which the
-	// Client sends in place of the plain JSON.
+	// Seal wraps payload, the JSON body of a post to route ("sandboxes",
+	// "events" or "result"), into the signed request body and its content type,
+	// which the Client sends in place of the plain JSON.
 	Seal(route string, payload []byte) (body []byte, contentType string, err error)
 	// Accept advances the chain once the deployment accepted the sealed batch.
 	Accept() error
@@ -73,6 +79,11 @@ type Client struct {
 	key   string
 	hc    *http.Client
 	batch Batcher
+	// sealMu holds one sealed post from Seal to Accept. The chain's next batch
+	// is built from a head that moves only on Accept, so two posts sealed at
+	// once would carry the same sequence number and the deployment would refuse
+	// the second as a fork.
+	sealMu sync.Mutex
 }
 
 // UseBatcher sets the hook that signs each agent request as a chained batch. A
@@ -80,17 +91,21 @@ type Client struct {
 // is used.
 func (c *Client) UseBatcher(b Batcher) { c.batch = b }
 
-// batchRoute is the route name of an agent path, or "" for a path that is not
-// sealed. Only the two agent routes carry a batch; everything else goes as
-// plain JSON whether or not a Batcher is set.
-func batchRoute(path string) string {
-	switch path {
-	case "/agent/sandboxes":
-		return "sandboxes"
-	case "/agent/events":
-		return "events"
+// ValidCommandID reports whether id can name a command in a path: letters,
+// digits, '-', '_' and '.', at most 128 of them, and not a dot segment. An id
+// with a '/' or a '%' could address another route under the same key.
+func ValidCommandID(id string) bool {
+	if id == "" || len(id) > 128 || id == "." || id == ".." {
+		return false
 	}
-	return ""
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // NewClient returns a client for the deployment at base (scheme and host,
@@ -122,13 +137,20 @@ func NewClient(base, key string, hc *http.Client) (*Client, error) {
 // URL is the deployment the client talks to.
 func (c *Client) URL() string { return c.base }
 
-func (c *Client) postJSON(ctx context.Context, path string, in, out any) error {
+// postJSON posts in to path and decodes the answer into out. route is the
+// batch route the post is sealed on when a Batcher is set: "sandboxes",
+// "events" or "result". It is "" for a post that is never sealed, as the
+// command poll is; the caller names it, so no path is read for it.
+func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) error {
 	payload, err := json.Marshal(in)
 	if err != nil {
 		return fmt.Errorf("controlroom: encode %s: %w", path, err)
 	}
-	route := batchRoute(path)
 	sealed := c.batch != nil && route != ""
+	if sealed {
+		c.sealMu.Lock()
+		defer c.sealMu.Unlock()
+	}
 	// A sealed batch that the server says follows the wrong head is resent once,
 	// after the chain resumes from the head the server named. One retry is
 	// enough: the second batch follows the server's own record, so a second
@@ -167,7 +189,7 @@ func (c *Client) postJSON(ctx context.Context, path string, in, out any) error {
 				continue
 			}
 		}
-		se := &StatusError{Status: resp.StatusCode, Message: errorText(data)}
+		se := &StatusError{Status: resp.StatusCode, Message: errorText(data), Code: errorCode(data)}
 		if se.Status == http.StatusTooManyRequests || se.Status == http.StatusServiceUnavailable {
 			se.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), time.Now())
 		}
@@ -210,28 +232,21 @@ func (c *Client) send(ctx context.Context, path string, body []byte, contentType
 
 // headMismatch reads a 409 batch_head_mismatch and the head it names to resume
 // from. The code may sit at the top level or under an error object, as the
-// deployment's other answers do (see errorText).
+// deployment's other answers do (see errorCode).
 func headMismatch(status int, data []byte) (seq int64, digest string, ok bool) {
 	if status != http.StatusConflict {
 		return 0, "", false
 	}
+	if errorCode(data) != "batch_head_mismatch" {
+		return 0, "", false
+	}
 	var m struct {
-		Code  string `json:"code"`
-		Error struct {
-			Code string `json:"code"`
-		} `json:"error"`
 		Head *struct {
 			Seq    int64  `json:"seq"`
 			Digest string `json:"digest"`
 		} `json:"head"`
 	}
-	if json.Unmarshal(data, &m) != nil {
-		return 0, "", false
-	}
-	if m.Code != "batch_head_mismatch" && m.Error.Code != "batch_head_mismatch" {
-		return 0, "", false
-	}
-	if m.Head == nil {
+	if json.Unmarshal(data, &m) != nil || m.Head == nil {
 		return 0, "", false
 	}
 	return m.Head.Seq, m.Head.Digest, true
@@ -274,6 +289,24 @@ func errorText(data []byte) string {
 	return s
 }
 
+// errorCode reads the code of an error answer, under an error object or at the
+// top level.
+func errorCode(data []byte) string {
+	var e struct {
+		Code  string `json:"code"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &e) != nil {
+		return ""
+	}
+	if e.Error.Code != "" {
+		return e.Error.Code
+	}
+	return e.Code
+}
+
 // Sandbox is one sandbox as R20 takes it.
 type Sandbox struct {
 	Sandbox string `json:"sandbox"`
@@ -288,7 +321,7 @@ type Sandbox struct {
 // given and leaves the host's others alone, so it can run beside brainctl's
 // agent, which reports full snapshots.
 func (c *Client) ReportSandboxes(ctx context.Context, sb []Sandbox) error {
-	return c.postJSON(ctx, "/agent/sandboxes", struct {
+	return c.postJSON(ctx, "/agent/sandboxes", "sandboxes", struct {
 		Snapshot  bool      `json:"snapshot"`
 		Sandboxes []Sandbox `json:"sandboxes"`
 	}{false, sb}, nil)
@@ -314,8 +347,47 @@ type EventsResult struct {
 // IngestEvents is R21.
 func (c *Client) IngestEvents(ctx context.Context, evs []Event) (EventsResult, error) {
 	var out EventsResult
-	err := c.postJSON(ctx, "/agent/events", struct {
+	err := c.postJSON(ctx, "/agent/events", "events", struct {
 		Events []Event `json:"events"`
 	}{evs}, &out)
 	return out, err
+}
+
+// PollWait is how long a command poll asks the deployment to hold the request
+// open when it has no command. It is under the agent's 30 s request timeout, so
+// an answer at the end of the wait still arrives.
+const PollWait = 25
+
+// Command is one command as the poll delivers it: an id and a statement and
+// signature, each standard base64, as sent. Nothing in it is trusted until the
+// agent has verified the signature.
+type Command struct {
+	ID        string `json:"id"`
+	Statement string `json:"statement"`
+	Signature string `json:"signature"`
+}
+
+// PollCommands asks the deployment for the commands it holds for this host,
+// waiting up to PollWait seconds for one. It is plain JSON, authenticated as the
+// other agent routes are; the commands themselves are signed.
+func (c *Client) PollCommands(ctx context.Context) ([]Command, error) {
+	var out struct {
+		Commands []Command `json:"commands"`
+	}
+	err := c.postJSON(ctx, "/agent/commands/poll", "", struct {
+		WaitS int `json:"wait_s"`
+	}{PollWait}, &out)
+	return out.Commands, err
+}
+
+// ErrCommandID is a command id that cannot name a command in a path.
+var ErrCommandID = errors.New("controlroom: the command id is not valid")
+
+// PostCommandResult sends the result of command id as a batch on the result
+// route, on the same chain as the reports.
+func (c *Client) PostCommandResult(ctx context.Context, id string, result any) error {
+	if !ValidCommandID(id) {
+		return ErrCommandID
+	}
+	return c.postJSON(ctx, "/agent/commands/"+url.PathEscape(id)+"/result", "result", result, nil)
 }

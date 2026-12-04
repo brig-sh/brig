@@ -15,10 +15,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
@@ -61,6 +64,18 @@ type Config struct {
 	// ReportInterval, Heartbeat, GateEvery and IdleStop override the cadence; a
 	// zero field takes the constant above.
 	ReportInterval, Heartbeat, GateEvery, IdleStop time.Duration
+
+	// contain holds the seams of the containment ops; a nil field takes the
+	// real host's.
+	contain containSeams
+}
+
+// containSeams are the parts of the command loop the tests replace.
+type containSeams struct {
+	kill   func(sandbox string) readBack
+	revoke func(sandbox, issuedBy string) readBack
+	boot   func(sandbox string) bootInfo
+	sleep  func(ctx context.Context, d time.Duration) bool
 }
 
 // Run is brig host report <deployment URL>, the hidden agent command. It never
@@ -232,7 +247,70 @@ func (c Config) run(ctx context.Context) {
 	}
 	rs.r.Load()
 	logf("reporting this host's sandboxes to %s", c.Deployment)
+
+	cctx, stopCommands := context.WithCancel(ctx)
+	commandsDone := make(chan struct{})
+	if cmd := c.commander(stateDir, p, rs, g.Leases, logf); cmd != nil {
+		go func() { defer close(commandsDone); cmd.run(cctx) }()
+	} else {
+		close(commandsDone)
+	}
+	// The loop decides when the agent ends; a command in flight is let finish so
+	// its journal line and result are not cut off half written.
+	defer func() { stopCommands(); <-commandsDone }()
 	c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(g.Leases, logf), logf)
+}
+
+// commander builds the command loop, or returns nil when this host takes no
+// commands: the person declined or was never asked, the kept lease does not
+// grant contain, or the record holds no key to verify commands with. Nothing is
+// sent to the command routes then, not even a poll.
+func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, logf func(string, ...any)) *commander {
+	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, c.now()) }
+	if !permitted() {
+		return nil
+	}
+	pub, err := compsig.ParsePublicKey(p.rec.SigningPublicKey)
+	if err != nil {
+		logf("not taking containment commands: the record's signing key does not parse: %s", cleanReason(err))
+		return nil
+	}
+	nonces := hoststmt.NewFileNonceStore(filepath.Join(stateDir, hostlease.HostDirName), c.Deployment)
+	// The store forgets a nonce by the same clock Check judges expiry by: on two
+	// clocks a nonce could be dropped while its command still verifies, and the
+	// command would run again.
+	nonces.Clock = c.now
+	cmd := &commander{
+		client:     rs.r.Client,
+		stateDir:   stateDir,
+		deployment: c.Deployment,
+		pub:        pub,
+		expect:     hoststmt.CommandExpect{Connector: p.rec.ConnectorID, MachineID: p.rec.MachineID},
+		nonces:     nonces,
+		now:        c.now,
+		logf:       logf,
+		permitted:  permitted,
+		ready:      rs.scanned,
+		sandboxes:  rs.reg.Running,
+		boot:       c.contain.boot,
+		kill:       c.contain.kill,
+		revoke:     c.contain.revoke,
+		sleep:      c.contain.sleep,
+	}
+	if cmd.boot == nil {
+		cmd.boot = currentBoot
+	}
+	if cmd.kill == nil {
+		cmd.kill = killer{}.kill
+	}
+	if cmd.revoke == nil {
+		cmd.revoke = func(sandbox, issuedBy string) readBack { return revokeCredentials(hostBroker{}, sandbox, issuedBy) }
+	}
+	if cmd.sleep == nil {
+		cmd.sleep = sleepCtx
+	}
+	logf("taking containment commands from %s", c.Deployment)
+	return cmd
 }
 
 // renewer builds the lease renewer from the config.
@@ -288,6 +366,10 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	for _, src := range controlroom.HostSources(stateDir, gatewayDir) {
 		sources = append(sources, filter.wrap(src, c.Deployment))
 	}
+	// The command journal names its deployment on each line, so it needs no
+	// filter, and a refused command for a sandbox no run journal owns is still
+	// heard.
+	sources = append(sources, commandSource(stateDir, c.Deployment))
 	reg := registry{stateDir: stateDir, deployment: c.Deployment, brigSandboxes: c.BrigSandboxes}
 	r := &controlroom.Reporter{
 		Client:   client,
@@ -299,14 +381,24 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 		Log:      log.New(logWriter(logf), "", 0),
 		Notices:  filter.allows,
 	}
-	return &reporterState{r: r, reg: reg}, filter, nil
+	rs := &reporterState{r: r, reg: reg, scanned: make(chan struct{})}
+	rs.rec.Store(&p.rec)
+	return rs, filter, nil
 }
 
 // reporterState pairs the reporter with its registry, so the loop can ask
-// whether a sandbox is live without rebuilding it.
+// whether a sandbox is live without rebuilding it, and holds the record of the
+// last gate that passed, for the command loop to read.
 type reporterState struct {
 	r   *controlroom.Reporter
 	reg registry
+	rec atomic.Pointer[hostlease.HostRecord]
+	// scanned is closed after the first report. On a host that has never
+	// reported, that report starts each log at its end, so a refused command
+	// journaled before it would never go out as an event; the command loop
+	// waits for it.
+	scanned     chan struct{}
+	scannedOnce sync.Once
 }
 
 // loop reports until a gate fails, a refusal stands, or the host has been idle
@@ -337,6 +429,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 				return
 			}
 			p = np
+			rs.rec.Store(&np.rec)
 		}
 		filter.refresh(journalSandboxes(stateDir, c.Deployment))
 		live := len(rs.reg.Running()) > 0
@@ -346,6 +439,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		}
 		before := rs.r.Stats().Sent
 		rs.r.Tick(ctx, now)
+		rs.scannedOnce.Do(func() { close(rs.scanned) })
 		after := rs.r.Stats().Sent
 		if live || after > before {
 			lastActive = now
