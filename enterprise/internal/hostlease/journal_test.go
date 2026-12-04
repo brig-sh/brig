@@ -45,8 +45,6 @@ func TestNewJournalEntry(t *testing.T) {
 			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "current", LeaseExpiresAt: exp}},
 		{"cached is current", Decision{Outcome: Cached, Lease: &withPolicy},
 			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "current", LeaseExpiresAt: exp}},
-		{"out of lease", Decision{Outcome: OutOfLease, Lease: &withPolicy},
-			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "out_of_lease", LeaseExpiresAt: exp}},
 		{"a lease with no policy", Decision{Outcome: Current, Lease: &noPolicy},
 			JournalEntry{LeaseState: "current", LeaseExpiresAt: noPolicy.ExpiresAt.Format(time.RFC3339)}},
 		{"no lease", Decision{Outcome: NoLease}, JournalEntry{LeaseState: "none"}},
@@ -118,7 +116,6 @@ func TestRunnerRecordRun(t *testing.T) {
 	}{
 		{"current", &Decision{Outcome: Current, Lease: &l}, 1, "current", "team", l.ExpiresAt.Format(time.RFC3339)},
 		{"cached is written as current", &Decision{Outcome: Cached, Lease: &l}, 1, "current", "team", l.ExpiresAt.Format(time.RFC3339)},
-		{"out of lease", &Decision{Outcome: OutOfLease, Lease: &l}, 1, "out_of_lease", "team", l.ExpiresAt.Format(time.RFC3339)},
 		{"no lease", &Decision{Outcome: NoLease}, 1, "none", "", ""},
 		{"not enrolled writes nothing", &Decision{Outcome: NotEnrolled}, 0, "", "", ""},
 		{"a refused run writes nothing", &Decision{Outcome: Refused}, 0, "", "", ""},

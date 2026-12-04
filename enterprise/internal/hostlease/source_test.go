@@ -212,10 +212,9 @@ func TestPolicySourceWithNoTokenSourceHasNoOpinion(t *testing.T) {
 }
 
 func TestPolicySourceOutage(t *testing.T) {
+	// An expired lease held through an outage is refused, not bound: see
+	// TestPolicySourceExpiredLeaseUnreachableDoesNotRun.
 	good := statementMap(policyMap("team", 5, docYAML))
-	expired := statementMap(policyMap("team", 5, docYAML))
-	expired["issued_at"] = testNow.Add(-3 * time.Hour).Format(time.RFC3339)
-	expired["expires_at"] = testNow.Add(-2 * time.Hour).Format(time.RFC3339)
 	for _, tc := range []struct {
 		name    string
 		held    map[string]any
@@ -228,9 +227,8 @@ func TestPolicySourceOutage(t *testing.T) {
 		{"a current lease is held, normal level: quiet", good, wrap.Normal, true, nil, "current", 503},
 		{"a bare 404 is an outage, not a refusal", good, wrap.Normal, true, nil, "current", 404},
 		{"a current lease is held, verbose level: one line", good, wrap.Verbose, true, []string{"uses the lease held until"}, "current", 503},
-		{"an expired lease is held: still bound, one line", expired, wrap.Normal, true, []string{"expired at", "out of lease"}, "out_of_lease", 503},
 		{"no lease is held: local policies, one line", nil, wrap.Normal, false, []string{"no lease is held"}, "none", 503},
-		{"quiet prints nothing", expired, wrap.Quiet, true, nil, "out_of_lease", 503},
+		{"quiet prints nothing", good, wrap.Quiet, true, nil, "current", 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newSourceEnv(t, true)
@@ -562,8 +560,10 @@ func TestPolicySourceCleansServerText(t *testing.T) {
 	}
 }
 
-// A fresh lease that is already expired binds its policy, is reported as out of
-// lease, is journaled out_of_lease, and is not kept as the current lease.
+// A fresh lease that is already expired once bound its policy and was
+// journaled out_of_lease. No run starts past a lease any more: it is refused,
+// nothing is journaled, and the lease is not kept. The name is the one the test
+// had when the run went ahead.
 func TestPolicySourceFreshExpiredLeaseIsOutOfLease(t *testing.T) {
 	e := newSourceEnv(t, true)
 	m := statementMap(policyMap("team", 5, docYAML))
@@ -571,18 +571,22 @@ func TestPolicySourceFreshExpiredLeaseIsOutOfLease(t *testing.T) {
 	m["expires_at"] = testNow.Add(-2 * time.Hour).Format(time.RFC3339)
 	e.serve(t, m)
 	set, err := e.ask(wrap.Normal)
-	if err != nil || set == nil || set.Origins[0] != "lease:team@12" {
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || set != nil {
 		t.Fatalf("set = %+v, err = %v", set, err)
 	}
-	if out := e.out.String(); !strings.Contains(out, "out of lease") || strings.Count(out, "\n") != 1 {
-		t.Errorf("output = %q", out)
+	if !strings.Contains(refusal.Message, "before it arrived") {
+		t.Errorf("message = %q", refusal.Message)
 	}
-	if d := e.r.Decision(); d.Outcome != OutOfLease {
+	if d := e.r.Decision(); d.Outcome != Refused {
 		t.Errorf("outcome = %s", d.Outcome)
 	}
 	e.r.RecordRun(RunInfo{Sandbox: "brig-x", Ref: "claude-code"})
-	if got := readJournal(t, e.state); len(got) != 1 || got[0]["lease_state"] != "out_of_lease" {
-		t.Errorf("journal = %v", got)
+	if _, err := os.Stat(filepath.Join(e.state, HostDirName, JournalName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused run was journaled: %v", err)
+	}
+	if _, ok := e.leases.Load(e.srv.URL); ok {
+		t.Error("an expired lease was kept")
 	}
 }
 
