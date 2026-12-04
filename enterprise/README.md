@@ -10,7 +10,8 @@ of the rest of this repository does not cover it.
 right to use, build or distribute them.
 
 `controlroom` is the reporter that sends a node's sandboxes, the warden's
-findings and the model's tool calls to the NOFire AI Control Room. Brig
+findings and the model's tool calls to the NOFire AI Control Room, and on a
+host the broker's refusals, the run journal and the egress refusals. Brig
 Enterprise's agent runs it on a host, and the warden runs it on a Kubernetes
 node. It links only the standard library, so the warden imports it without
 linking brig. Its package documentation says how a module outside this

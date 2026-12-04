@@ -19,10 +19,14 @@ const (
 // redaction.
 const maxFieldBytes = 4 << 10
 
-// A Source is one kind of file the Reporter tails in the capture directory,
-// <container-id><Suffix>, and how a line of it becomes an event.
+// A Source is one kind of file the Reporter tails, and how a line of it
+// becomes an event. A capture source reads <container-id><Suffix> in the
+// capture directory. A host source, one with Match, reads a log of the host's
+// own in the directory it names.
 type Source struct {
-	// Kind is the R21 kind of the events.
+	// Kind is the R21 kind of the events, unless Parse names another for a
+	// line. The probe and a refusal go by Kind: one file's offset cannot
+	// move past one kind and stop at another.
 	Kind string
 	// Suffix names the files: the container id followed by it.
 	Suffix string
@@ -39,7 +43,26 @@ type Source struct {
 	// that the line is not one to send. sandbox is the name the Registry
 	// gave the container, or "" when it has none.
 	Parse func(line, containerID, sandbox string) (Event, bool)
+
+	// Root is the directory a host source starts from, such as Brig's state
+	// directory, as the caller names it. Dir is the slash-separated path
+	// under Root of the directory the files are in. Only that directory's
+	// own entries are read, and each element of Dir must be a directory,
+	// not a link to one.
+	Root, Dir string
+	// Match picks a file of Dir by name, and returns the sandbox its name
+	// gives it, or "" when its lines name their own.
+	Match func(name string) (sandbox string, ok bool)
+	// Prefix goes before a file's name in the name sent, such as "egress/".
+	Prefix string
+	// Rotated is the suffix the writer renames a full file to, such as
+	// ".1". The Reporter finishes the old file there, by its inode, before
+	// it starts the new one.
+	Rotated string
 }
+
+// host reports whether s reads a host log.
+func (s Source) host() bool { return s.Match != nil }
 
 // match returns the container id of a file name this source reads.
 func (s Source) match(name string) (string, bool) {
