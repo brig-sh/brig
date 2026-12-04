@@ -39,7 +39,7 @@ type Registry interface {
 }
 
 // Reporter reports a node's sandboxes and the records its Sources pick from
-// the capture directory.
+// the capture directory and from the host's own logs.
 type Reporter struct {
 	Client   *Client
 	Dir      string // the capture directory
@@ -60,7 +60,11 @@ type Reporter struct {
 	scanned map[string]bool      // source kind -> scanned once in this process
 	refused map[string]time.Time // kind -> when the deployment refused it
 	probed  map[string]bool      // kind -> its first event of this run went alone
-	long    map[string]int64     // file key -> end of the last long line logged
+	ids     map[string]fileID    // host file key -> the file its offset is in
+	found   bool                 // Load read a State file
+	skipped []Event              // lines_skipped notices not yet answered for
+	warned  map[string]string    // host source -> the refusal last logged for it
+	long    map[string]int64     // host file key -> end of the last long line logged
 	stats   Stats
 	backoff time.Duration
 	next    time.Time
@@ -120,6 +124,12 @@ func (r *Reporter) init() {
 	}
 	if r.probed == nil {
 		r.probed = map[string]bool{}
+	}
+	if r.ids == nil {
+		r.ids = map[string]fileID{}
+	}
+	if r.warned == nil {
+		r.warned = map[string]string{}
 	}
 	if r.long == nil {
 		r.long = map[string]int64{}
@@ -192,11 +202,15 @@ func (r *Reporter) report(ctx context.Context, now time.Time) error {
 		if refused {
 			continue
 		}
-		if err := r.reportSource(ctx, src, now); err != nil {
+		report := r.reportSource
+		if src.host() {
+			report = r.reportHost
+		}
+		if err := report(ctx, src, now); err != nil {
 			return err
 		}
 	}
-	return nil
+	return r.sendSkipped(ctx)
 }
 
 // reportSandboxes sends the sandboxes that started or stopped since the last
@@ -558,6 +572,10 @@ type state struct {
 	Offsets map[string]int64  `json:"offsets"`
 	Running map[string]string `json:"running"`
 	Names   map[string]string `json:"names"`
+	// Files names the file each host offset is in, so a rotation is not
+	// taken for the same file grown.
+	Files   map[string]fileID `json:"files,omitempty"`
+	Skipped []Event           `json:"skipped,omitempty"`
 }
 
 // Load reads State. Run calls it; a caller that drives Tick itself calls it
@@ -573,6 +591,9 @@ func (r *Reporter) Load() {
 	if err != nil {
 		return
 	}
+	// A State file means this node reported before, so a host log it does
+	// not hold is new since then and is read from its start.
+	r.found = true
 	var st state
 	if json.Unmarshal(b, &st) != nil {
 		return
@@ -593,6 +614,10 @@ func (r *Reporter) Load() {
 			r.names[id] = name
 		}
 	}
+	for k, id := range st.Files {
+		r.ids[k] = id
+	}
+	r.skipped = st.Skipped
 }
 
 // Save writes State whole: a crash leaves the old file or the new one, not
@@ -612,7 +637,7 @@ func (r *Reporter) Save() {
 			}
 		}
 	}
-	b, err := json.Marshal(state{Offsets: r.offsets, Running: r.seen, Names: names})
+	b, err := json.Marshal(state{Offsets: r.offsets, Running: r.seen, Names: names, Files: r.ids, Skipped: r.skipped})
 	r.mu.Unlock()
 	if err != nil {
 		return
