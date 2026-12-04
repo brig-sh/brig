@@ -18,6 +18,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostagent"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/cli"
 )
 
 const (
@@ -326,7 +327,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s: err %v, out %q", flag, err, out.String())
 		}
 	}
-	for _, sub := range []string{"status", "env"} {
+	for _, sub := range []string{"status", "env", "verify"} {
 		if !strings.Contains(c.Usage, "brig host "+sub) || !strings.Contains(c.Synopsis, "brig host "+sub) {
 			t.Errorf("help does not list %s", sub)
 		}
@@ -335,7 +336,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s --help: err %v", sub, err)
 		}
 	}
-	if got := c.Complete(nil, ""); len(got) != 2 || got[0] != "status" || got[1] != "env" {
+	if got := c.Complete(nil, ""); len(got) != 3 || got[0] != "status" || got[1] != "env" || got[2] != "verify" {
 		t.Errorf("completion = %v", got)
 	}
 }
@@ -515,5 +516,22 @@ func TestStatusRevokedMarkerWinsOverAKeptLease(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Lease state:      revoked") || strings.Contains(out.String(), "current") {
 		t.Errorf("text status:\n%s", out.String())
+	}
+}
+
+// A bad flag or a second URL is the same usage error, exit 2, whichever
+// subcommand it is given to: status and env once exited 1 where verify
+// exited 2.
+func TestEverySubcommandGivesAUsageErrorTheSameExitCode(t *testing.T) {
+	for _, args := range [][]string{
+		{"status", "--bogus"}, {"env", "--bogus"}, {"verify", "--bogus"},
+		{"status", "https://a.example", "https://b.example"},
+		{"env", "https://a.example", "https://b.example"},
+		{"verify", "https://a.example", "https://b.example"},
+	} {
+		var out bytes.Buffer
+		if err := hostCmd(&out, args); cli.ExitCode(err) != 2 {
+			t.Errorf("%q: exit = %d (%v), want 2", args, cli.ExitCode(err), err)
+		}
 	}
 }

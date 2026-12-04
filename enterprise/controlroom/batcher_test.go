@@ -32,7 +32,7 @@ func (b *fakeBatcher) Seal(route string, payload []byte) ([]byte, string, error)
 	return env, "application/vnd.brig.host-batch+json", err
 }
 
-func (b *fakeBatcher) Accept() error {
+func (b *fakeBatcher) Accept([]byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.accepts++
