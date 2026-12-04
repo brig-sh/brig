@@ -4,11 +4,16 @@
 package hostlease
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 )
 
 // JournalName is the file of the run journal, in the host directory of the
@@ -47,24 +52,86 @@ func NewJournalEntry(now time.Time, sandbox, ref, imageDigest string, d Decision
 	return e
 }
 
-// AppendJournal appends e as one line to the journal under stateDir. The line
-// is one write to a file opened for append, 0600, in a 0700 directory.
+// AppendJournal appends e as one line to the journal under stateDir.
 func AppendJournal(stateDir string, e JournalEntry) error {
 	line, err := json.Marshal(e)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(stateDir, HostDirName)
+	return AppendLine(filepath.Join(stateDir, HostDirName, JournalName), line)
+}
+
+// AppendLine appends line and a newline to the JSONL journal at path, in one
+// write to a file opened for append, 0600, in a 0700 directory. The run
+// journal, the command journal and the receipts journal are all written by
+// it, under the rules hoststmt keeps for every host file: no symlink is
+// written through and nothing but a regular file is opened, since the host
+// directory is the user's and a link or a FIFO can be planted in it.
+func AppendLine(path string, line []byte) error {
+	dir, name := filepath.Split(path)
 	if err := ensureDir(dir); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, JournalName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
+	return hoststmt.AppendFile(dir, name, append(line[:len(line):len(line)], '\n'))
 }
+
+// ErrJournalCut is ScanLines finding the journal shorter than the offset it
+// was asked to scan from, as after a truncation: the caller scans it again
+// from the start.
+var ErrJournalCut = errors.New("the journal is shorter than the offset to scan from")
+
+// ScanLines calls fn with each complete line of the JSONL journal at path from
+// offset from on, until fn returns false, and returns the offset after the
+// last line it passed to fn. The line is fn's only for the call. A missing journal has no lines. A last line with
+// no newline yet is still being written and is left for a later scan. The
+// journal is opened under the rules AppendLine writes it by, so a symlink or
+// a FIFO planted at the path is refused rather than read or waited on.
+func ScanLines(path string, from int64, fn func(line []byte) bool) (int64, error) {
+	dir, name := filepath.Split(path)
+	f, err := hoststmt.OpenRead(dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return from, nil
+	}
+	if err != nil {
+		return from, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return from, err
+	}
+	if fi.Size() < from {
+		return from, ErrJournalCut
+	}
+	if _, err := f.Seek(from, io.SeekStart); err != nil {
+		return from, err
+	}
+	r := bufio.NewReaderSize(f, 64<<10)
+	var line []byte
+	var n int64
+	for {
+		chunk, err := r.ReadSlice('\n')
+		n += int64(len(chunk))
+		if len(line) <= maxJournalLine {
+			line = append(line, chunk...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return from, nil
+		}
+		from += n
+		// A line longer than the bound is no line this build writes, and it is
+		// skipped rather than held in memory whole.
+		keep := len(line) <= maxJournalLine
+		l := line[:len(line)-1]
+		line, n = line[:0], 0
+		if keep && !fn(l) {
+			return from, nil
+		}
+	}
+}
+
+// maxJournalLine bounds one journal line ScanLines passes on.
+const maxJournalLine = 1 << 20

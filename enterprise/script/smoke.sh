@@ -240,5 +240,69 @@ else
   bad "brig host report leaked from an un-enrolled host (exit $rc, chain $chain_written) -- out: $out; requests: $(cat "$WORK/fakenofire.out" 2>/dev/null)"
 fi
 
+
+# --- containment commands, against the stub runtime ---
+# agent.test is a test binary of internal/hostagent that is one enrolled
+# agent run, with its record and a fake deployment in the process, taking one
+# kill. The kill goes through the real runtime code to the stub hull below,
+# which holds one sandbox in a file and logs its argv. A forged kill comes
+# first and must leave the sandbox running and the stub unasked to stop it;
+# the signed kill must then stop it and be confirmed by what ps reads back.
+go test -c -o "$WORK/agent.test" ./internal/hostagent || { echo "build failed"; exit 1; }
+cat > "$WORK/hull" <<'STUB'
+#!/bin/bash
+{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$STUB_LOG"
+verb="$1"; shift
+case "$verb" in
+  --version) printf 'hull version 0.1.0-rc23 (go1.26.8, darwin/arm64)\n' ;;
+  version) printf '{"version": "v0.1.0"}\n' ;;
+  ps)
+    [ -f "$STUB_STATE" ] && printf '%s running\n' "$(cat "$STUB_STATE")"
+    [ "${1:-}" = -a ] && [ -f "$STUB_STATE.stopped" ] && \
+      printf '%s stopped\n' "$(cat "$STUB_STATE.stopped")"
+    ;;
+  stop) [ -f "$STUB_STATE" ] && mv "$STUB_STATE" "$STUB_STATE.stopped" ;;
+esac
+exit 0
+STUB
+chmod +x "$WORK/hull"
+contain_state="$WORK/contain-state"; mkdir -p "$contain_state"
+contain_home="$WORK/contain-home"; mkdir -p "$contain_home"
+printf brig-smoke > "$WORK/instance"
+agent() {
+  HOME="$contain_home" BRIG_RUNTIME=hull BRIG_RUNTIME_BIN="$WORK/hull" \
+    STUB_STATE="$WORK/instance" STUB_LOG="$WORK/hull.log" \
+    BRIG_TEST_AGENT_HELPER=1 BRIG_TEST_AGENT_STATE="$contain_state" BRIG_TEST_AGENT_SANDBOX=brig-smoke \
+    "$WORK/agent.test" "$1" 2>&1
+}
+journal="$contain_state/host/commands.jsonl"
+
+out="$(agent forged)"; rc=$?
+case "$out" in
+  *"result cmd-smoke-forged confirmed=false state= refused=bad_signature"*"event command_refused brig-smoke"*) ;;
+  *) bad "a forged kill is refused and reported -- got (exit $rc): $out" ;;
+esac
+if [ "$rc" = 0 ] && [ -f "$WORK/instance" ] && ! grep -q '^argv: stop' "$WORK/hull.log" 2>/dev/null &&
+   grep -q '"id":"cmd-smoke-forged".*"outcome":"refused","reason":"bad_signature"' "$journal"; then
+  ok "a forged kill is refused, journaled, and leaves the sandbox running"
+else
+  bad "a forged kill reached the sandbox (exit $rc) -- out: $out; stub: $(cat "$WORK/hull.log" 2>/dev/null)"
+fi
+
+out="$(agent signed)"; rc=$?
+case "$out" in
+  *"result cmd-smoke-signed confirmed=true state=stopped refused="*) ;;
+  *) bad "a signed kill is confirmed -- got (exit $rc): $out" ;;
+esac
+if [ "$rc" = 0 ] && [ ! -f "$WORK/instance" ] && [ -f "$WORK/instance.stopped" ] &&
+   grep -q '^argv: stop brig-smoke' "$WORK/hull.log" &&
+   grep -q '"id":"cmd-smoke-signed".*"outcome":"confirmed".*"state":"stopped"' "$journal"; then
+  ok "a signed kill stops the sandbox and is confirmed by the read-back"
+else
+  bad "a signed kill did not stop the sandbox (exit $rc) -- out: $out; stub: $(cat "$WORK/hull.log" 2>/dev/null)"
+fi
+mode="$(stat -c %a "$journal" 2>/dev/null || stat -f %Lp "$journal")"
+[ "$mode" = 600 ] && ok "the command journal is 0600" || bad "the command journal is $mode, want 600"
+
 [ "$fail" = 0 ] && echo PASS || echo FAILURES
 exit "$fail"

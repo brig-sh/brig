@@ -42,6 +42,9 @@ func TestAgentEnvIsAnAllowList(t *testing.T) {
 		"SSL_CERT_FILE":               "/etc/ssl/accepted.pem",
 		"HTTPS_PROXY":                 "http://proxy:8080",
 		"BRIG_NOFIRE_URL":             "https://my.nofire.ai",
+		"BRIG_RUNTIME":                "hull",
+		"BRIG_RUNTIME_BIN":            "/opt/hull/bin/hull",
+		"DO_NOT_TRACK":                "1",
 		"CONTROL_ROOM_BRIG_AGENT_KEY": secretHostKey,
 		"BRIG_REPORTING_PRIVATE_KEY":  secretSignKey,
 		"AWS_SECRET_ACCESS_KEY":       "SECRET",
@@ -60,7 +63,8 @@ func TestAgentEnvIsAnAllowList(t *testing.T) {
 		}
 	}
 	// The allow-listed variables are forwarded.
-	for _, k := range []string{"HOME", "PATH", "BRIG_STATE_DIR", "BRIG_GATEWAY_DIR", "SSL_CERT_FILE", "HTTPS_PROXY", "BRIG_NOFIRE_URL"} {
+	for _, k := range []string{"HOME", "PATH", "BRIG_STATE_DIR", "BRIG_GATEWAY_DIR", "SSL_CERT_FILE", "HTTPS_PROXY", "BRIG_NOFIRE_URL",
+		"BRIG_RUNTIME", "BRIG_RUNTIME_BIN", "DO_NOT_TRACK"} {
 		if forwarded[k] != env[k] {
 			t.Errorf("allow-listed %s was not forwarded: %q", k, forwarded[k])
 		}

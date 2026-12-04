@@ -75,7 +75,8 @@ brig host status prints what the record holds: the deployment, the host name,
 the connector id, the team, whether the host key can only report, when the host
 enrolled, the signing key id with its algorithm and the reporting key id with
 its custody, whether the reporting agent runs, when it last reported and why it
-stopped, then the stored lease: its state (current, expired or none), expiry,
+stopped, your answer to containment at login, the last containment command
+(its op, sandbox, issuer, time and outcome), then the stored lease: its state (current, expired or none), expiry,
 policy scope and policy revision. It shows a lease only after it verifies it
 with the pinned key, and asks no server. It never prints the host key, the
 public key or the reporting key.
@@ -232,10 +233,44 @@ type statusDTO struct {
 	// AgentRunning, AgentLastReport and AgentStopped describe the reporting
 	// agent: whether one runs now, when it last wrote its report state, and why
 	// it stopped if a refusal stands.
-	AgentRunning    *bool        `json:"agent_running,omitempty"`
-	AgentLastReport string       `json:"agent_last_report,omitempty"`
-	AgentStopped    string       `json:"agent_stopped,omitempty"`
-	Lease           *LeaseFields `json:"lease,omitempty"`
+	AgentRunning    *bool  `json:"agent_running,omitempty"`
+	AgentLastReport string `json:"agent_last_report,omitempty"`
+	AgentStopped    string `json:"agent_stopped,omitempty"`
+	// Contain is the answer given at login to containment: accepted, declined,
+	// or empty when the deployment granted none to ask about.
+	Contain string `json:"contain,omitempty"`
+	// LastCommand is the last containment command the agent took or refused.
+	LastCommand *CommandFields `json:"last_command,omitempty"`
+	Lease       *LeaseFields   `json:"lease,omitempty"`
+}
+
+// CommandFields is one line of the command journal as status shows it. Of a
+// refused command, Op, Sandbox and IssuedBy are what its statement claimed,
+// which no valid signature may back.
+type CommandFields struct {
+	Op       string `json:"op"`
+	Sandbox  string `json:"sandbox"`
+	IssuedBy string `json:"issued_by"`
+	Time     string `json:"time"`
+	Outcome  string `json:"outcome"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// lastCommand reads the last line of the command journal for deployment, its
+// text cleaned: a refused command's fields are whatever its sender wrote.
+func lastCommand(deployment string) *CommandFields {
+	ls, err := openLeases()
+	if err != nil {
+		return nil
+	}
+	e, ok := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment)
+	if !ok {
+		return nil
+	}
+	return &CommandFields{
+		Op: clean(e.Op), Sandbox: clean(e.Sandbox), IssuedBy: clean(e.IssuedBy),
+		Time: e.Time.UTC().Format(time.RFC3339), Outcome: clean(e.Outcome), Reason: clean(e.Reason),
+	}
 }
 
 // agentFields reads the reporting agent's state for a deployment: whether an
@@ -300,6 +335,7 @@ func statusCmd(out io.Writer, args []string) error {
 			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm,
 			ReportingKeyID: rec.ReportingKeyID, ReportingCustody: rec.ReportingCustody,
 			RevokedAt: revokedAt, AgentRunning: &ar, AgentLastReport: lastReport, AgentStopped: clean(stopped),
+			Contain: rec.Contain, LastCommand: lastCommand(d.String()),
 			Lease: &lf,
 		}
 	}
@@ -360,6 +396,16 @@ func statusCmd(out io.Writer, args []string) error {
 	}
 	if dto.AgentStopped != "" {
 		row("Agent stopped", dto.AgentStopped)
+	}
+	if dto.Contain != "" {
+		row("Containment", clean(dto.Contain))
+	}
+	if c := dto.LastCommand; c != nil {
+		outcome := c.Outcome
+		if c.Reason != "" {
+			outcome += " (" + c.Reason + ")"
+		}
+		row("Last command", fmt.Sprintf("%s %s by %s at %s: %s", c.Op, c.Sandbox, c.IssuedBy, c.Time, outcome))
 	}
 	row("Lease state", lf.State)
 	row("Lease expiry", lf.Expiry)

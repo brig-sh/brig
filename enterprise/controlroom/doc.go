@@ -11,6 +11,11 @@
 // them and sends them, so the warden and the sidecar never talk to the
 // Control Room themselves.
 //
+// The Client also carries the containment command routes Brig Enterprise's
+// agent uses: a long poll for commands, and the post of each command's result
+// as a batch on the same chain as the reports. It only moves bytes: the agent
+// verifies each command's signature and decides whether to act on it.
+//
 // On a laptop or a standalone host, the Reporter also reads the host's own
 // logs, which name the sandbox in the line or in the file name: the
 // credential broker's audit log, of which it sends only the refusals, with
