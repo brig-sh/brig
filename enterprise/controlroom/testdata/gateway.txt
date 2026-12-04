@@ -1,0 +1,23 @@
+# Each case is a line saying what the Reporter sends, "<kind> <sandbox>" or
+# "- -" for nothing, and the line of the log it is about. The sandbox is the
+# one the file is named for, here brig-7f3a.
+# egress_refused_dns brig-7f3a
+2026/12/04 10:00:00 egress: refused the A query github.com. from 198.18.9.2
+# egress_refused_dns brig-7f3a
+egress: refused the query one.one.one.one. from 198.18.9.2
+# egress_rejected_conn brig-7f3a
+2026/12/04 10:00:01 egress: rejected a connection to 140.82.112.3:443 from 198.18.9.2
+# egress_refused_dns brig-7f3a
+2026/12/04 10:00:02 egress: 480 more refused or failed queries were not logged
+# egress_refused_dns brig-7f3a
+2026/12/04 10:00:03 egress: the log of refused and failed queries is full, and no more are logged
+# unparsed brig-7f3a
+2026/12/04 10:00:04 egress: example.org.: read udp 10.0.0.2:53: connection refused
+# unparsed brig-7f3a
+2026/12/04 10:00:05 egress: a connection from 198.18.9.2 was rejected by policy
+# - -
+2026/12/04 10:00:06 egress: installed the table brig_egress
+# - -
+2026/12/04 10:00:07 network-gateway: refused to start a second listener
+# - -
+2026/12/04 10:00:08 gateway up on 198.18.9.1

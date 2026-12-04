@@ -1,0 +1,12 @@
+# Each case is a line saying what the Reporter sends, "<kind> <sandbox>" or
+# "- -" for nothing, and the line of the log it is about.
+# run_started brig-7f3a
+{"v":1,"started_at":"2026-12-04T10:00:00Z","sandbox":"brig-7f3a","ref":"claude","image_digest":"sha256:4f1c","policy_scope":"org","policy_revision":"7","lease_state":"valid","lease_expires_at":"2026-12-05T10:00:00Z"}
+# run_started brig-other
+{"v":1,"started_at":"2026-12-04T10:05:00Z","sandbox":"brig-other","ref":"codex","image_digest":"sha256:9a0b","policy_scope":"","policy_revision":"","lease_state":"none","lease_expires_at":""}
+# - -
+   
+# - -
+{"v":1,"sandbox":"Not A Name"}
+# - -
+not json at all
