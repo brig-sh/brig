@@ -30,7 +30,8 @@ fork=$(git merge-base "$base" "$head")
 names() {
 	# `func TestFoo(` and its Benchmark, Fuzz and Example siblings, in test
 	# files only. -h because the file a test lives in is free to change.
-	git grep -h -E '^func (Test|Benchmark|Fuzz|Example)[A-Za-z0-9_]*\(' "$1" -- '*_test.go' 2>/dev/null |
+	# --no-line-number/--no-column: grep.lineNumber in git config would prefix `160:` and break the sed.
+	git grep -h --no-line-number --no-column -E '^func (Test|Benchmark|Fuzz|Example)[A-Za-z0-9_]*\(' "$1" -- '*_test.go' 2>/dev/null |
 		sed -E 's/^func ([A-Za-z0-9_]+).*/\1/' | sort -u
 }
 
