@@ -105,7 +105,7 @@ func Decide(in Input) Decision {
 	// Checked before the fetch result: an outage would otherwise run such a
 	// host on its local policies, when no lease can ever verify for it.
 	if rec.Algorithm() != compsig.Algorithm {
-		return refuse("the host record for %s was enrolled under an ed25519 signing key, which Brig no longer accepts, so this run did not start. Run `brig logout %s`, then `brig login %s`", rec.Deployment, rec.Deployment, rec.Deployment)
+		return refuse("the host record for %s is pinned to a signing algorithm this Brig does not accept, so this run did not start. Run `brig logout %s`, then `brig login %s`", rec.Deployment, rec.Deployment, rec.Deployment)
 	}
 
 	switch err := in.FetchErr; {

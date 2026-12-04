@@ -102,7 +102,7 @@ func newVerifyError(msg string) error { return &verifyError{msg} }
 
 // The checks of VerifyLease, in the order it makes them.
 var (
-	ErrSigningAlgorithm = newVerifyError("this host was enrolled under an ed25519 signing key, which Brig no longer accepts. Run `brig logout`, then `brig login`")
+	ErrSigningAlgorithm = newVerifyError("this host is pinned to a signing algorithm this Brig does not accept. Run `brig logout`, then `brig login`")
 	ErrKeyID            = newVerifyError("the lease names a signing key this host did not pin")
 	ErrSignature        = newVerifyError("the lease signature does not match the pinned signing key")
 	ErrStatement        = newVerifyError("the lease statement is not a valid host lease")
