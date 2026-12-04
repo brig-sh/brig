@@ -8,11 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/internal/buildinfo"
+	"github.com/brig-sh/brig/internal/cli"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -31,7 +35,19 @@ var (
 	hostDeps     = func() hostlease.Deps {
 		return hostlease.Deps{Hostname: hostlease.HostName, Version: buildinfo.Read().Version}
 	}
+	// containAnswer reads the answer to the contain question; ok is false with
+	// no terminal to ask on. Tests replace it.
+	containAnswer = func() (line string, ok bool) {
+		if !isTerminal() {
+			return "", false
+		}
+		line, _ = cli.ReadAnswer(os.Stdin)
+		return line, true
+	}
 )
+
+// containQuestion is asked at login when the deployment grants contain.
+const containQuestion = "Your organization can stop sandboxes on this host and revoke their credentials. Accept? [Y/n] "
 
 // enrollHost enrolls this host with d after a successful sign-in and keeps the
 // record. trust is the SSL_CERT_FILE and SSL_CERT_DIR the person accepted at
@@ -70,6 +86,14 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	if len(trust) > 0 {
 		rec.Trust = trust
 	}
+	// The deployment may grant contain in its answer or in the first lease. The
+	// person is asked before the record is stored, so no agent takes a command
+	// on a host whose person was not asked. Each login asks again, so an answer
+	// can be changed.
+	first, haveLease := firstLease(ctx, rec, token)
+	if slices.Contains(rec.Offered, hostlease.CapabilityContain) || (haveLease && first.Grants(hostlease.CapabilityContain)) {
+		rec.Contain = askContain(out, d)
+	}
 	if err := store.Save(rec); err != nil {
 		if errors.Is(err, hostlease.ErrSigningKeyChanged) {
 			fmt.Fprintf(out, "The server's signing key changed, so the host record for %s was kept as it was. To trust the new key, run brig logout %s, then brig login %s.\n", d, d, d)
@@ -86,8 +110,52 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		}
 		// A fresh enrollment also shows the reporting notice again on the next run.
 		_ = hostlease.RemoveAnnounced(dir, d.String())
+		// The first lease is kept, so the agent knows what it may do before the
+		// next run fetches one. A failure only means that run fetches it.
+		if haveLease {
+			_ = hostlease.NewLeaseStore(dir).Accept(d.String(), first)
+		}
 	}
 	fmt.Fprintf(out, "Host %s now reports to %s.\n", nofireauth.CleanLine(rec.Host), d)
+}
+
+// askContain asks the person whether the deployment may contain this host's
+// sandboxes. An empty line or yes accepts; anything else, or no terminal to
+// ask on, declines.
+func askContain(out io.Writer, d nofireauth.Deployment) string {
+	fmt.Fprint(out, containQuestion)
+	line, ok := containAnswer()
+	if !ok {
+		fmt.Fprintln(out)
+		fmt.Fprintf(out, "There is no terminal to answer on, so this is declined. Run brig login %s from a terminal to accept.\n", d)
+		return hostlease.ContainDeclined
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "", "y", "yes":
+		return hostlease.ContainAccepted
+	}
+	fmt.Fprintf(out, "Declined: %s cannot stop sandboxes on this host or revoke their credentials. brig login %s asks again.\n", d, d)
+	return hostlease.ContainDeclined
+}
+
+// firstLease fetches and verifies the host's first lease after enrollment. ok
+// is false when there is none to use: the deployment did not answer, or the
+// lease did not verify against the record just made.
+func firstLease(ctx context.Context, rec hostlease.HostRecord, token string) (hostlease.Lease, bool) {
+	l, err := hostlease.FetchLease(ctx, hostDeps(), rec, token)
+	if err != nil {
+		return hostlease.Lease{}, false
+	}
+	var floors hostlease.Floors
+	if dir, err := hostStateDir(); err == nil {
+		floors = hostlease.NewLeaseStore(dir).Floors(rec.Deployment)
+	}
+	now := time.Now()
+	l, err = hostlease.VerifyLease(rec, l.Statement, l.Signature, l.KeyID, now, floors)
+	if err != nil || l.Expired(now) {
+		return hostlease.Lease{}, false
+	}
+	return l, true
 }
 
 // agentStopWait is how long brig logout waits for a running reporting agent to
