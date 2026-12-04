@@ -7,7 +7,7 @@ nothing else here.
 # The host reporting agent
 
 After `brig login` enrolls this host with a NOFire AI deployment, every
-`brig run`, `brig sh` and `brig exec` on the host makes sure one reporting
+`brig run`, `brig sh` and `brig exec` on the host makes sure one reporting <!-- retired-ok: brig exec still starts the agent -->
 agent runs for that deployment. The agent sends the host's sandbox list and
 the refusals in the host's own logs to the deployment, so the Control Room can
 put them on the timeline of a recording. You never start it yourself.
