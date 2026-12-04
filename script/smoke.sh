@@ -164,13 +164,13 @@ case "$verb" in
       exit 0
     fi
     # A file brig replaces whole is fed to a temporary path and renamed over
-    # the target (`mv -f -- "$1" "$2"`), or the temporary is dropped on
-    # failure (`rm -f -- "$1"`). Follow both, so the fed copy sits at the
-    # path a check reads.
-    if [ "$1" = sh ] && case "${3:-}" in 'mv -f -- '*|'rm -f -- '*) true ;; *) false ;; esac; then
+    # the target (a directory check, then `mv -f -- "$1" "$2"`), or the
+    # temporary is dropped on failure (`rm -f -- "$1"`). Follow both, so the
+    # fed copy sits at the path a check reads.
+    if [ "$1" = sh ] && case "${3:-}" in *'mv -f -- '*|'rm -f -- '*) true ;; *) false ;; esac; then
       src="$STUB_STATE.fed.$(printf '%s' "${5:-}" | tr / _)"
       case "$3" in
-        mv*) mv -f "$src" "$STUB_STATE.fed.$(printf '%s' "${6:-}" | tr / _)" ;;
+        *'mv -f -- '*) mv -f "$src" "$STUB_STATE.fed.$(printf '%s' "${6:-}" | tr / _)" ;;
         rm*) rm -f "$src" ;;
       esac
       exit 0
