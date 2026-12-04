@@ -5,7 +5,13 @@
 // puts on a host lease: RFC 10073 id-MLDSA87-ECDSA-P384-SHA512, ML-DSA-87
 // together with ECDSA on P-384. Both halves must verify. One that does not, or
 // bytes that do not parse, mean the signature does not verify; there is no
-// partial answer. The package only verifies: Brig never signs a lease.
+// partial answer.
+//
+// It also signs, with GenerateKey and PrivateKey (see sign.go): a host signs
+// its own batch statements (internal/hoststmt) with the same scheme. It still
+// never signs a lease. A lease is the deployment's, and the test-only signer in
+// compsigtest, not this package, is what stands in for the deployment in a
+// test.
 package compsig
 
 import (
