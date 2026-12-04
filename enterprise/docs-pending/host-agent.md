@@ -7,7 +7,7 @@ nothing else here.
 # The host reporting agent
 
 After `brig login` enrolls this host with a NOFire AI deployment, every
-`brig run`, `brig sh` and `brig exec` on the host makes sure one reporting
+`brig run`, `brig sh` and `brig exec` on the host makes sure one reporting <!-- retired-ok: brig exec still starts the agent -->
 agent runs for that deployment. The agent sends the host's sandbox list and
 the refusals in the host's own logs to the deployment, so the Control Room can
 put them on the timeline of a recording. You never start it yourself.
@@ -44,10 +44,11 @@ the deployment sees one ordered run per host and a gap or a replay stands out.
 The host key and the signing key stay in your keychain; neither is ever put in
 the environment or the command line of the agent.
 
-The agent never reads your sign-in. It uses the host key the enrollment
-stored, and it reports under the trust store (`SSL_CERT_FILE`,
-`SSL_CERT_DIR`) you accepted at `brig login`: if the environment sets a
-different one, the agent sends nothing.
+The agent reports with the host key the enrollment stored, never with your
+sign-in. It reads your sign-in for one thing only: to renew the lease while a
+sandbox is live (see [The lease](#the-lease)). It works under the trust store
+(`SSL_CERT_FILE`, `SSL_CERT_DIR`) you accepted at `brig login`: if the
+environment sets a different one, the agent sends nothing.
 
 ## The gates
 
@@ -77,6 +78,8 @@ same per-deployment id the lease files use:
 | `host/report-<id>.state` | how far each log was sent, and the sandboxes last seen |
 | `host/report-<id>.log` | one line per notable event |
 | `host/report-<id>.stopped` | why the agent stopped, when a refusal stands |
+| `host/nonces-<id>.json` | the nonces of the containment commands taken, until each expires |
+| `host/commands.jsonl` | one line per containment command, taken or refused (0600) |
 
 ## Stopping it
 
@@ -88,3 +91,110 @@ writes the marker and waits briefly for the running agent to stop.
 
 `brig host status` shows whether an agent runs, when it last reported, and why
 it stopped.
+
+## The lease
+
+A run checks the kept lease before the sandbox boots. A lease with time left
+lets the run start even when the deployment cannot be reached. Once the lease
+has expired and no fresh one can be fetched, the run is refused and says to get
+online or run `brig login` again. A refused run writes no journal line.
+
+So that a person who boots a sandbox online and then works offline is not
+refused at the next run, the agent renews the lease while a sandbox is live,
+once half its lifetime has passed. It reads the sign-in the way a run does. A
+renewal that fails is tried again after 30 seconds, then twice as long each
+time up to 10 minutes, and not at all after the lease expires. With no usable
+sign-in the agent writes one line to its log and does not try again, since it
+cannot prompt. If the deployment answers that the host is revoked, the agent
+marks the host revoked and stops, as a run does.
+
+## Containment commands
+
+A deployment can ask the agent to act on a sandbox on this host. There are two
+commands and no others:
+
+- `kill` stops the sandbox as `brig stop` does: its broker routes are withdrawn,
+  so its session tokens are refused from the next request, and the runtime stops
+  it;
+- `revoke_credentials` revokes the sandbox at the credential broker, as
+  `brig broker revoke` does.
+
+No command runs a program, reads a file or changes a policy.
+
+### Consent
+
+The agent takes commands only when both of these hold:
+
+- you accepted at `brig login`, which asks, when the deployment offers
+  containment:
+
+  ```
+  Your organization can stop sandboxes on this host and revoke their credentials. Accept? [Y/n]
+  ```
+
+- the kept lease verifies and grants the contain capability.
+
+To decline, answer `n`. The answer is stored with the host record, and a host
+that declined sends no request to the command routes, not even a poll. Every
+`brig login` asks again, so a login is also how you change the answer. With no
+terminal to ask on, the answer is no.
+
+### Verification
+
+The agent asks the deployment for commands every 2 seconds, one at a time, and
+backs off from 2 seconds to 60 seconds while the deployment cannot be reached.
+If the deployment answers that this host is report-only or that containment is
+not granted, the agent stops asking until it next starts; reporting goes on.
+
+Each command is a statement signed by the deployment. The agent runs it only
+when all of these hold, and refuses it otherwise:
+
+- it carries a statement and a signature (else `unsigned`);
+- the signature verifies with the key pinned at `brig login`;
+- it names this host's connector and machine;
+- it has not expired, its lifetime is at most 5 minutes, and it was issued no
+  more than 60 seconds ahead of this host's clock;
+- its nonce has not been seen before, which a replay would show;
+- its operation is `kill` or `revoke_credentials`;
+- the sandbox is live and was started for this deployment (else
+  `unknown_sandbox`);
+- the command was first issued after the sandbox's current boot (else
+  `wrong_boot`): a command meant for an earlier boot does not stop a later one
+  that took its name. The agent reads the time the deployment first issued the
+  command, which stays the same when the deployment signs it again to deliver
+  it again.
+
+The deployment delivers a command again until it has the result. A command
+this host already handled runs once: each later delivery, after a restart too,
+is answered with the result in the journal. A result that cannot be sent is
+sent again at the next delivery.
+
+### What the deployment hears
+
+For each command the agent answers with a result, signed and chained like a
+report batch. A `kill` is confirmed only when the runtime, read back after the
+stop, lists the sandbox as not running; with no runtime found it is never
+confirmed. A `revoke_credentials` is confirmed only when the broker's status
+then lists the sandbox as revoked. A broker too old to have the revoke route
+fails the command and says to update Brig; there is no weaker revoke to fall
+back on.
+
+A refused command is answered with a refused result and its reason, and is also
+sent as a `command_refused` event under the sandbox it named, whose line is the
+line the agent journaled.
+
+### The journal
+
+Every command, taken or refused, is one line in `host/commands.jsonl`: the
+time, the deployment, the command id, the operation, the sandbox, who issued
+it, the outcome (`confirmed`, `unconfirmed` or `refused`), the reason, the
+state read back, and the command's boot id and nonce. A later delivery of the
+command is answered from this line. The operation, sandbox and issuer of a refused command are
+what the command claimed, which no valid signature may back.
+
+`brig host status` shows your answer to containment and the last command:
+
+```
+Containment:      accepted
+Last command:     kill brig-a by alice@example.com at 2026-12-05T10:04:12Z: confirmed
+```

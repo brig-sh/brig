@@ -33,6 +33,11 @@ var allowedEnv = []string{
 	"http_proxy", "https_proxy", "no_proxy",
 	"ALL_PROXY", "all_proxy",
 	"BRIG_NOFIRE_URL",
+	// A containment kill drives the runtime from the agent. It must find the
+	// runtime the runs use, or it would stop nothing, or another runtime's
+	// sandbox of the same name; and a telemetry opt-out holds there too.
+	"BRIG_RUNTIME", "BRIG_RUNTIME_BIN", "BRIG_CONTAINERD_RUNTIME",
+	"DO_NOT_TRACK", "HULL_TELEMETRY_DISABLED",
 }
 
 // agentEnv is the allow-list of the agent's environment, built from getenv.

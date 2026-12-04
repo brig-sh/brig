@@ -138,7 +138,23 @@ type HostRecord struct {
 	// deployment accepts replaces it; brig logout deletes it.
 	Revoked   bool      `json:"revoked,omitempty"`
 	RevokedAt time.Time `json:"revoked_at,omitzero"`
+	// Contain is the person's answer at login when the deployment granted the
+	// contain capability: ContainAccepted or ContainDeclined, or "" when it was
+	// not asked. The agent takes containment commands only when it is
+	// ContainAccepted, so a lease that later grants contain does not reach a
+	// host whose person was never asked.
+	Contain string `json:"contain,omitempty"`
+	// Offered is the capabilities the enrollment answer named. It is not kept:
+	// brig login reads it to ask about contain before the record is stored, and
+	// afterwards only the lease says what the deployment grants.
+	Offered []string `json:"-"`
 }
+
+// The answers HostRecord.Contain holds.
+const (
+	ContainAccepted = "accepted"
+	ContainDeclined = "declined"
+)
 
 // Algorithm is the signing algorithm the record pinned, with an empty field
 // read as ed25519.
@@ -176,7 +192,11 @@ type enrollResponse struct {
 		ReportOnly bool   `json:"report_only"`
 	} `json:"connector"`
 	HostKey string `json:"host_key"`
-	Signing struct {
+	// Capabilities is what the deployment grants this host, as a lease names
+	// them. A deployment that does not send it grants nothing here; the first
+	// lease still can.
+	Capabilities []string `json:"capabilities"`
+	Signing      struct {
 		KeyID     string `json:"key_id"`
 		Algorithm string `json:"algorithm"`
 		PublicKey string `json:"public_key"`
@@ -293,6 +313,7 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		ReportingKey:     reportKeyStr,
 		ReportingCustody: hoststmt.CustodyUserReadable,
 		EnrolledAt:       deps.Now().UTC(),
+		Offered:          r.Capabilities,
 	}
 	if h := strings.ToLower(strings.TrimSpace(r.Connector.Host)); h != "" {
 		rec.Host = h
