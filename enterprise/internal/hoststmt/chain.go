@@ -95,6 +95,16 @@ func (c *Chain) load() error {
 // Head is the current head of the chain.
 func (c *Chain) Head() Head { return c.head }
 
+// Pending is the batch Next last built but Accept has not yet made the head, if
+// one stands. The reporting agent reads it to learn the sequence and digest of
+// the batch it just sent, so it can match the deployment's receipt to it.
+func (c *Chain) Pending() (Head, bool) {
+	if c.pending == nil {
+		return Head{}, false
+	}
+	return *c.pending, true
+}
+
 // Next builds and signs the next batch on route over payload and returns the
 // request body and its content type. It does not move the head: the caller
 // calls Accept once the batch is sent. Calling Next again before Accept builds
