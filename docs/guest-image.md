@@ -121,7 +121,7 @@ set the user separately.
 
 | profiles | `guestHome` | guest user |
 | --- | --- | --- |
-| `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode` | `/root` | root |
+| `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode`, `pi` | `/root` | root |
 | `claude-desktop` | `/home/claude` | `claude` |
 | `cursor` | `/home/cursor` | `cursor` |
 | `ubuntu` | `/root/work` | The derived name is `work`, which is not an account in that image. Nothing reads it there, because the image already runs as `root` |

@@ -47,7 +47,7 @@ versions and paths differ on your host:
           run any agent once to fetch them, or set BRIG_BOOT_ASSETS to a directory that has them
   ok  rootfs    overlay root available
   ok  verify    cosign at /opt/homebrew/bin/cosign, BRIG_VERIFY=warn
-  ok  profiles  9 built in, 0 in /Users/you/.config/brig
+  ok  profiles  10 built in, 0 in /Users/you/.config/brig
   ok  secrets   keychain reachable
   --  brigd     not running (no socket at /Users/you/.brig/brigd.sock)
   --  image     pass an agent to check its image: brig doctor claude

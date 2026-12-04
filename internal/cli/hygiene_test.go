@@ -291,6 +291,38 @@ func TestBrigFlagsOverlapWithShippedAgentsOnlyWhereKnown(t *testing.T) {
 			knownOverlaps: map[string]string{},
 		},
 		{
+			// Captured from `pi --help` and `pi <command> --help` for install,
+			// remove, update, list, config, auth and mcp, run inside
+			// ghcr.io/brig-sh/pi-stock:root (pi 1.7.0), 2026-12-04.
+			// This is the union of the global flags and every subcommand's flags,
+			// the same scope as opencode's: brig forwards the whole tail after
+			// `--`, so `brig run pi -- mcp list --json` reaches a subcommand flag
+			// as directly as a global one.
+			name: "pi",
+			agentFlags: []string{
+				"--agent-dir", "--all", "--api-key", "--append-system-prompt", "--approve", "--bearer-token-env-var",
+				"--continue", "--credentials", "--cwd", "--description", "--env",
+				"--exclude-tools", "--export", "--extension", "--extensions", "--exposure",
+				"--fork", "--force", "--header", "--help", "--json", "--list-models",
+				"--local", "--mode", "--model", "--models", "--name", "--no-approve",
+				"--no-browser", "--no-builtin-tools", "--no-context-files", "--no-extensions",
+				"--no-mcp", "--no-prompt-templates", "--no-refresh", "--no-session",
+				"--no-skills", "--no-themes", "--no-tools", "--oauth-callback-port",
+				"--oauth-client-id", "--oauth-client-name", "--oauth-client-registration",
+				"--oauth-client-secret", "--offline", "--print", "--prompt-template",
+				"--provider", "--resume", "--self", "--session", "--session-dir",
+				"--session-id", "--skill", "--system-prompt", "--theme", "--thinking",
+				"--timeout", "--tools", "--tui-mode", "--url", "--use-theme", "--verbose",
+				"--version", "--min-expiry",
+				"-a", "-c", "-e", "-h", "-l", "-n", "-na", "-nbt", "-nc", "-ne", "-np",
+				"-ns", "-nt", "-p", "-r", "-t", "-v", "-xt",
+			},
+			knownOverlaps: map[string]string{
+				"--offline": "pi --offline skips startup network operations; brig's --offline is `--network offline`, so `brig run pi --offline` never reaches pi and `--` is the way through",
+				"--json":    "pi --json exists only on `pi auth check` and `pi mcp list`; brig's run-line --json is read first, so `brig run pi -- mcp list --json` is the way through",
+			},
+		},
+		{
 			// claude-desktop is kind: gui. The app owns the console and brig execs
 			// no binary, so there is no flag vocabulary to collide with. The empty
 			// list accounts for the profile rather than forgetting it.

@@ -110,6 +110,7 @@ names the file that won, which depends on how the file names sort.
 | `grok` |  | agent, example profile | `ghcr.io/brig-sh/grok-stock:root` |
 | `herdr` | `herd` | agent | `ghcr.io/brig-sh/herdr-stock:latest` |
 | `opencode` |  | agent, example profile | `ghcr.io/brig-sh/opencode-stock:root` |
+| `pi` |  | agent, example profile | `ghcr.io/brig-sh/pi-stock:root` |
 | `ubuntu` |  | shell | `docker.io/library/ubuntu:latest` |
 
 - "example profile" is the profile's own `desc:`, which `brig agent ls`
@@ -144,7 +145,7 @@ Signature verification depends on the registry
 
 | profiles | registry | signature |
 | --- | --- | --- |
-| `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode` | `ghcr.io/brig-sh`, Brig's own builds | Brig can verify a signature against this registry |
+| `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode`, `pi` | `ghcr.io/brig-sh`, Brig's own builds | Brig can verify a signature against this registry |
 | `claude-desktop` | `ghcr.io/nofireai/` | Brig cannot verify the signature and warns on every boot. The image is single-architecture, `aarch64` only |
 | `ubuntu` | Docker Hub | Brig cannot verify the signature and warns on every boot |
 
@@ -700,7 +701,7 @@ Shipped profiles:
 | profiles | what they declare | where state lives |
 | --- | --- | --- |
 | `claude-code`, `claude-desktop`, `herdr` | `volumes:` | In-guest state can live in memory and stay off host disk |
-| `codex`, `cursor`, `gemini`, `grok`, `opencode`, `ubuntu` | No `volumes:` | Everything under `guestHome` persists to host disk, with nothing memory-only |
+| `codex`, `cursor`, `gemini`, `grok`, `opencode`, `pi`, `ubuntu` | No `volumes:` | Everything under `guestHome` persists to host disk, with nothing memory-only |
 
 ### State lost at `brig stop`
 

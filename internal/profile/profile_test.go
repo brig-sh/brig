@@ -137,6 +137,7 @@ func TestPublishedImagesMatchProfileNames(t *testing.T) {
 		"gemini":      "ghcr.io/brig-sh/gemini-stock:root",
 		"grok":        "ghcr.io/brig-sh/grok-stock:root",
 		"opencode":    "ghcr.io/brig-sh/opencode-stock:root",
+		"pi":          "ghcr.io/brig-sh/pi-stock:root",
 		// herdr is built on root only, so its default stock image is the root
 		// one and there is no separate :root tag.
 		"herdr": "ghcr.io/brig-sh/herdr-stock:latest",
