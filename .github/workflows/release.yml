@@ -71,10 +71,14 @@ jobs:
           go -C enterprise mod tidy
           git diff --exit-code
 
-      # Each installer's commit fixes the binary it fetches: this one
-      # installs cosign v2.5.2 and the next syft v1.42.3, their defaults at
-      # that commit. A bump of either pin is a bump of the binary.
+      # cosign is pinned by version: installer v4 defaults to cosign v3,
+      # whose sign-blob writes only the new bundle format and refuses the
+      # --output-signature and --output-certificate that .goreleaser.yaml
+      # passes. The .sig and .pem are what install.md tells people to verify.
+      # The next installer's commit fixes the syft it fetches, v1.42.3.
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v2.6.6
 
       # goreleaser shells out to syft for the SBOMs.
       - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
