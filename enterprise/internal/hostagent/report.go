@@ -49,6 +49,12 @@ type Config struct {
 	// BrigSandboxes lists the sandboxes brig knows now; the default reads brig's
 	// boot records.
 	BrigSandboxes func() map[string]bool
+	// Token reads the sign-in for a lease renewal; the default reads it as a run
+	// does, through recordings.LeaseToken.
+	Token func(deployment string) hostlease.TokenResult
+	// LeaseDeps is what a lease renewal needs from the host; a zero field takes
+	// the default a run uses.
+	LeaseDeps hostlease.Deps
 	// ReportInterval, Heartbeat, GateEvery and IdleStop override the cadence; a
 	// zero field takes the constant above.
 	ReportInterval, Heartbeat, GateEvery, IdleStop time.Duration
@@ -223,7 +229,22 @@ func (c Config) run(ctx context.Context) {
 	}
 	rs.r.Load()
 	logf("reporting this host's sandboxes to %s", c.Deployment)
-	c.loop(ctx, stateDir, g, rs, filter, logf)
+	c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(g.Leases, logf), logf)
+}
+
+// renewer builds the lease renewer from the config.
+func (c Config) renewer(leases *hostlease.LeaseStore, logf func(string, ...any)) *renewer {
+	token := c.Token
+	if token == nil {
+		token = leaseToken
+	}
+	return &renewer{
+		deployment: c.Deployment,
+		leases:     leases,
+		deps:       c.LeaseDeps,
+		token:      func() hostlease.TokenResult { return token(c.Deployment) },
+		logf:       logf,
+	}
 }
 
 // gate builds the gate from the config.
@@ -286,7 +307,7 @@ type reporterState struct {
 
 // loop reports until a gate fails, a refusal stands, or the host has been idle
 // for idleStop.
-func (c Config) loop(ctx context.Context, stateDir string, g gate, rs *reporterState, filter *deploymentFilter, logf func(string, ...any)) {
+func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, logf func(string, ...any)) {
 	interval := orDefault(c.ReportInterval, reportInterval)
 	hb := orDefault(c.Heartbeat, heartbeat)
 	ge := orDefault(c.GateEvery, gateEvery)
@@ -306,13 +327,19 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, rs *reporterS
 		}
 		if now.Sub(lastGate) >= ge {
 			lastGate = now
-			if _, ok, reason := g.check(); !ok {
+			np, ok, reason := g.check()
+			if !ok {
 				logf("stopping: %s", reason)
 				return
 			}
+			p = np
 		}
 		filter.refresh(journalSandboxes(stateDir, c.Deployment))
 		live := len(rs.reg.Running()) > 0
+		if rn.step(ctx, now, p.rec, live) {
+			c.markRevoked(p.rec.Deployment, logf)
+			return
+		}
 		before := rs.r.Stats().Sent
 		rs.r.Tick(ctx, now)
 		after := rs.r.Stats().Sent
@@ -357,6 +384,26 @@ func (c Config) markStopped(stateDir, reason string, logf func(string, ...any)) 
 	logf("the deployment refused this host: %s", reason)
 	if err := hostlease.WriteStopMarker(stateDir, c.Deployment, reason, c.now()); err != nil {
 		logf("could not write the stop marker: %v", err)
+	}
+}
+
+// markRevoked keeps the revoked marker after a renewal was answered
+// host_revoked, as a run does, so the gate, brig host status and the next run
+// know without asking again.
+func (c Config) markRevoked(deployment string, logf func(string, ...any)) {
+	logf("the deployment revoked this host's enrollment; exiting")
+	ctx, cancel := context.WithTimeout(context.Background(), keychainWait)
+	defer cancel()
+	open := c.OpenStore
+	if open == nil {
+		open = hostlease.OpenStoreContext
+	}
+	store, err := open(ctx)
+	if err == nil {
+		err = hostlease.MarkRevoked(store, deployment, c.now())
+	}
+	if err != nil {
+		logf("could not keep the revoked marker: %s", cleanReason(err))
 	}
 }
 

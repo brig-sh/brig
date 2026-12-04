@@ -20,6 +20,13 @@
 // granted, it writes a stop marker and exits, and no run starts it again until
 // brig login removes the marker.
 //
+// While a sandbox is live it also renews the kept lease once half its lifetime
+// has passed, so a host that goes offline mid-session keeps the other half to
+// start its next run under. It reads the sign-in for that the way a run does;
+// with no usable sign-in it logs one line and does not try again until it next
+// starts. A failed renewal is retried after 30 s, then twice as long each time
+// up to 10 min, until the lease expires.
+//
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
 //
