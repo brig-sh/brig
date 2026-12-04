@@ -23,15 +23,12 @@ const (
 	// Cached: the server was unreachable and the stored lease verified and has
 	// not expired. Its policy binds the run.
 	Cached Outcome = "cached"
-	// OutOfLease: the server was unreachable and the stored lease verified but
-	// has expired. Its policy still binds the run, and the run is reported as
-	// out of lease.
-	OutOfLease Outcome = "out_of_lease"
 	// NoLease: the server was unreachable and no lease is stored. The run goes
 	// under the local policies.
 	NoLease Outcome = "no_lease"
 	// Refused: the server answered that the host, the sign-in or the policy is
-	// revoked, or a fresh lease did not verify. The run does not start.
+	// revoked, a fresh lease did not verify, or the only lease is expired. The
+	// run does not start.
 	Refused Outcome = "refused"
 )
 
@@ -63,8 +60,8 @@ type Decision struct {
 	// Host is the enrolled host name of the record the decision read, carried
 	// into a recording of the run. PolicySource sets it with Deployment.
 	Host string
-	// Lease is the verified lease the run is bound to: set for Current, Cached
-	// and OutOfLease.
+	// Lease is the verified lease the run is bound to: set for Current and
+	// Cached.
 	Lease *Lease
 	// Save is true when Lease is a fresh one to keep, and its floor to raise.
 	Save bool
@@ -84,14 +81,16 @@ type Decision struct {
 //   - the record is of another machine: Refused
 //   - the record pinned ed25519, or no algorithm: Refused, whatever the
 //     server or the stored lease holds, since no lease verifies with it
-//   - a fetched lease: verified, then Current, or OutOfLease when it is
-//     already expired (its policy still binds), or Refused when it does not
-//     verify. It never falls back to the stored lease, whatever that holds.
+//   - a fetched lease: verified, then Current, or Refused when it does not
+//     verify or is already expired. It never falls back to the stored lease,
+//     whatever that holds.
 //   - the server's refusals (revoked, sign-in invalid, policy revoked,
 //     unknown host, which is a 404 that carries the code unknown_host): Refused, whatever the stored lease holds
 //   - any other fetch error, an outage: the stored lease, re-verified, is
-//     Cached, or OutOfLease when expired. One that does not verify, or none, is
-//     NoLease. An outage never stops a run. A 200 whose body is not a valid
+//     Cached, or Refused when expired: a host that stays offline past its
+//     lease could otherwise run for ever on rules the deployment may have
+//     replaced. One that does not verify, or none, is NoLease. An outage
+//     never stops a run that holds an unexpired lease. A 200 whose body is not a valid
 //     lease (not JSON, missing a field, bad base64) is an outage too, decided
 //     by FetchLease; only a lease that parses and then fails verification is
 //     Refused.
@@ -125,8 +124,10 @@ func Decide(in Input) Decision {
 		}
 		if l.Expired(in.Now) {
 			// Signed, but already past its time, as when the server's clock or
-			// this one is wrong. It is not a current lease.
-			return Decision{Outcome: OutOfLease, Lease: &l, Notice: expiredNotice(rec.Deployment, l, "the server sent it already expired")}
+			// this one is wrong. It is not a current lease, and no run starts
+			// past a lease.
+			return refuse("the lease from %s expired at %s, before it arrived, so this run did not start. Check this host's clock, then try again",
+				rec.Deployment, l.ExpiresAt.Format(time.RFC3339))
 		}
 		return Decision{Outcome: Current, Lease: &l, Save: true}
 	case errors.Is(err, ErrRevoked):
@@ -149,7 +150,7 @@ func Decide(in Input) Decision {
 		l, verr := VerifyLease(rec, in.Stored.Statement, in.Stored.Signature, in.Stored.KeyID, in.Now, in.Floors)
 		if verr == nil {
 			if l.Expired(in.Now) {
-				return Decision{Outcome: OutOfLease, Lease: &l, Notice: expiredNotice(rec.Deployment, l, why)}
+				return refuse("%s", expiredRefusal(rec.Deployment, l, in.FetchErr))
 			}
 			return Decision{Outcome: Cached, Lease: &l, Verbose: fmt.Sprintf(
 				"brig: %s, so this run uses the lease held until %s", why, l.ExpiresAt.Format(time.RFC3339))}
@@ -159,23 +160,32 @@ func Decide(in Input) Decision {
 		"brig: no lease is held for %s and %s, so this run uses your local policies", rec.Deployment, why)}
 }
 
-func expiredNotice(deployment string, l Lease, why string) string {
-	return fmt.Sprintf("brig: the lease for %s expired at %s and %s, so this run is reported as out of lease",
-		deployment, l.ExpiresAt.Format(time.RFC3339), why)
+// expiredRefusal is the message of a run refused because the lease it holds
+// has expired and no fresh one came. It names both ways out: a host that gets
+// online fetches a fresh lease at the next run, and brig login replaces a
+// sign-in that can no longer fetch one.
+func expiredRefusal(deployment string, l Lease, fetchErr error) string {
+	why := "a fresh one could not be fetched"
+	if errors.Is(fetchErr, ErrSignInUnusable) {
+		why = "your sign-in could not be used to fetch a fresh one"
+	}
+	return fmt.Sprintf("the lease for %s expired at %s and %s, so this run did not start. Get online, or run `brig login %s`, then try again",
+		deployment, l.ExpiresAt.Format(time.RFC3339), why, deployment)
 }
 
 func refuse(format string, a ...any) Decision {
 	return Decision{Outcome: Refused, Refusal: fmt.Sprintf(format, a...)}
 }
 
-// LeaseState is the word the run journal writes for a decision: current,
-// out_of_lease or none. A cached lease is current.
+// LeaseState is the word the run journal writes for a decision: current or
+// none. A cached lease is current. A line an older build wrote may say
+// out_of_lease, for a run it started on an expired lease; no run starts so
+// now, since Decide refuses it, and the reporting agent sends the line as it
+// was written.
 func (d Decision) LeaseState() string {
 	switch d.Outcome {
 	case Current, Cached:
 		return "current"
-	case OutOfLease:
-		return "out_of_lease"
 	}
 	return "none"
 }
