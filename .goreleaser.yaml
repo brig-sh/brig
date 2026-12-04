@@ -225,9 +225,9 @@ release:
   # now, which makes the review the only thing standing between a tag and
   # something the world can download.
   draft: true
-  # Both editions. checksums.txt covers both, so one signature vouches for
-  # every archive.
-  ids: [brig, brig-enterprise]
+  # No ids filter: both editions are the only archives, and goreleaser's
+  # filter lets checksums.txt through but drops its signature, certificate
+  # and the SBOMs, which carry no archive id.
   # Re-run the workflow for a tag that already has a draft -- a
   # workflow_dispatch retry, or a second push -- and target that draft
   # instead of opening a second release beside it. Without this, tag
