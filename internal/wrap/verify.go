@@ -351,10 +351,10 @@ func (c *Config) confirm(question string) bool {
 // verifyBootAssets checks the kernel and initrd a genericBoot profile starts.
 //
 // brig verified the guest image and not the kernel that runs it, which is the
-// more privileged of the two: the initrd carries the in-guest agent, and seven
-// of the nine shipped profiles boot a bundle rather than their own image, so
-// this is the ordinary path rather than an edge case. The bundle is signed;
-// the check was simply never made.
+// more privileged of the two: the initrd carries the in-guest agent, and
+// every one of the hvi profiles (docs/profiles.md) boots a bundle rather
+// than its own image, so this is the ordinary path rather than an edge
+// case. The bundle is signed; the check was simply never made.
 //
 // It is a trust root of its own, so it uses its own policy: another
 // repository and another workflow, under a prefix of its own. Run through the

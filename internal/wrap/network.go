@@ -261,8 +261,8 @@ func (c *Config) checkBackend(hypervisor string) error {
 	}
 	// A policy the backend cannot enforce is refused as that, whatever chose
 	// the network. Its exit code is 7, and a script reads that code to tell
-	// this refusal from every other one. Most shipped profiles set network:
-	// isolated, so the profile refusal below would otherwise answer first on
+	// this refusal from every other one. Every shipped profile that asks for
+	// hvi also sets network: isolated, so the profile refusal below would otherwise answer first on
 	// vz and qemu, and the policy refusal would exit 1.
 	var refusal *runtime.CapabilityError
 	if errors.As(err, &refusal) {

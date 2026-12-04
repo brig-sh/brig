@@ -75,7 +75,7 @@ The sandbox is a microVM on macOS and on Linux.
 
 | Host | How the microVM boots |
 | --- | --- |
-| macOS | [hull](https://github.com/brig-sh/hull) boots it. Its `hvi` backend uses Hypervisor.framework, and seven of the nine shipped profiles ask for `hvi`. Its `vz` backend uses Virtualization.framework, and `claude-desktop` and `cursor` run on `vz`. `BRIG_HYPERVISOR` overrides the profile. See [Run paths compared](runtimes.md#run-paths-compared). `brew install --cask brig` installs hull |
+| macOS | [hull](https://github.com/brig-sh/hull) boots it. Its `hvi` backend uses Hypervisor.framework, and [the `hvi` profiles](profiles.md#the-hvi-profiles) ask for it. Its `vz` backend uses Virtualization.framework, and `claude-desktop` runs on `vz`. `cursor` names no backend and gets `hvi`. `BRIG_HYPERVISOR` overrides the profile. See [Run paths compared](runtimes.md#run-paths-compared). `brew install --cask brig` installs hull |
 | Linux | Brig drives `hull` when a `hull` is on `PATH`, and `nerdctl` otherwise. `BRIG_RUNTIME` names either one. Both hand the container to the urunc shim (`io.containerd.urunc.v2`), which on nerdctl is the default. The guest gets its own kernel |
 
 On a Linux host that has another microVM shim, `BRIG_CONTAINERD_RUNTIME` can
@@ -1288,11 +1288,10 @@ Two things are narrower on macOS than on Linux:
 
 ### The kernel, not only the image
 
-Seven of the nine shipped profiles boot a kernel and an initrd that Brig
-downloads: `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode` and
-`ubuntu`. Brig checks that bundle too, under the same
-[`BRIG_VERIFY` mode](#verification-modes), as a second check with its own
-trust root.
+Every one of [the `hvi` profiles](profiles.md#the-hvi-profiles) boots a
+kernel and an initrd that Brig downloads. Brig checks that bundle too, under
+the same [`BRIG_VERIFY` mode](#verification-modes), as a second check with its
+own trust root.
 
 `cursor` and `claude-desktop` boot the kernel in their own image, so nothing
 in this section applies to them. `cursor` has no published image today.

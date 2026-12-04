@@ -1569,7 +1569,7 @@ only backend with a graphical console. See [Runtimes](runtimes.md).
 
 <details><summary>macOS 14</summary>
 
-For the built-in `hvi` profiles, set `BRIG_HYPERVISOR=vz` and
+For [the `hvi` profiles](profiles.md#the-hvi-profiles), set `BRIG_HYPERVISOR=vz` and
 `BRIG_NETWORK=shared`. Brig refuses an `hvi` run on macOS 14, and `vz` cannot
 satisfy the isolated posture of those profiles.
 
