@@ -2,7 +2,7 @@ package wrap
 
 import (
 	"errors"
-	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,11 +49,21 @@ func (r *livenessRuntime) Run(spec runtime.RunSpec) error {
 func (r *livenessRuntime) Probe(runtime.ExecSpec) bool { return true }
 func (r *livenessRuntime) LogsHint(name string) string { return "hull logs " + name }
 
-// Output stands in for the guest reading its own home: a guest that mounts the
-// workspace reads back the marker brig put there.
-func (r *livenessRuntime) Output(runtime.ExecSpec) (string, error) {
-	b, err := os.ReadFile(filepath.Join(r.workspace, markerFile))
-	return string(b), err
+// Output stands in for the guest reading its own home. It runs the guest's
+// command on this machine, with the guest's path to the marker pointed at the
+// directory the guest mounts: a guest that mounts the workspace reads back the
+// marker brig put there, and one whose home went empty finds no marker, with
+// whatever the command does about that.
+func (r *livenessRuntime) Output(spec runtime.ExecSpec) (string, error) {
+	argv := make([]string, len(spec.Cmd))
+	for i, arg := range spec.Cmd {
+		if strings.HasSuffix(arg, "/"+markerFile) {
+			arg = filepath.Join(r.workspace, markerFile)
+		}
+		argv[i] = arg
+	}
+	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	return string(out), err
 }
 
 // livenessConfig is a run with nothing in its way: no secret files to deliver,
