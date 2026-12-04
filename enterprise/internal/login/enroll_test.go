@@ -232,6 +232,39 @@ func TestLoginDoesNotReplacePinnedSigningKey(t *testing.T) {
 	}
 }
 
+// brig logout writes the reporting stop marker, so no run starts an agent; a
+// later brig login removes it.
+func TestLogoutWritesAndLoginClearsTheStopMarker(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	dir, err := hostStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := nofireauth.ParseDeployment(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A stale marker from an earlier refusal.
+	if err := hostlease.WriteStopMarker(dir, d.String(), "refused", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+		t.Fatal("login did not clear the stop marker")
+	}
+	out.Reset()
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); !stopped {
+		t.Fatal("logout did not write the stop marker")
+	}
+}
+
 func TestLogoutRemovesTheHostRecord(t *testing.T) {
 	loginHost(t)
 	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})

@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -201,16 +200,17 @@ func (r *Reporter) reportHostFile(ctx context.Context, src Source, d *os.Root, n
 	found := r.found
 	r.mu.Unlock()
 	switch {
-	case !held:
+	case !held && first && !found:
 		// With no State file this node has not reported before, and a log
-		// it finds may hold months: it starts at the end and says so. With
-		// one, a log it does not hold is new since then and is read whole.
+		// it finds may hold months: it starts at the end and says so, as a
+		// baseline does.
+		off = fi.Size()
+		r.skipToEnd(t, fi)
+	case !held:
+		// With a State file, a log it does not hold is new since then and is
+		// read whole.
 		off = 0
-		if first && !found && fi.Size() > 0 {
-			off = fi.Size()
-			r.skip(t, 0, off, "first_start")
-		}
-		r.moveTo(t.key, off, id)
+		r.moveTo(t.key, 0, id)
 	case was.known() && id.known() && was != id:
 		// The file under this name is not the one the offset is in.
 		if src.Rotated != "" {
@@ -237,6 +237,16 @@ func (r *Reporter) reportHostFile(ctx context.Context, src Source, d *os.Root, n
 	return r.tail(ctx, src, f, t, now)
 }
 
+// skipToEnd sets t's offset to the end of its file, fi, and queues a notice
+// for what the file holds: the first start of a node that has not reported
+// before, whether a scan or a baseline finds it so.
+func (r *Reporter) skipToEnd(t tailed, fi os.FileInfo) {
+	if fi.Size() > 0 {
+		r.skip(t, 0, fi.Size(), skipFirstStart)
+	}
+	r.moveTo(t.key, fi.Size(), idOf(fi))
+}
+
 // finishRotated sends the rest of the file an offset is in from its rotated
 // name, rotated, when that is still the file. When it is not, the rest is
 // gone, and a notice says from where. It reports false when the deployment
@@ -253,7 +263,7 @@ func (r *Reporter) finishRotated(ctx context.Context, src Source, d *os.Root, ro
 		r.mu.Lock()
 		off := r.offsets[t.key]
 		r.mu.Unlock()
-		r.skip(t, off, -1, "rotated")
+		r.skip(t, off, -1, skipRotated)
 		return true, nil
 	}
 	defer f.Close()
@@ -304,20 +314,26 @@ func (r *Reporter) moveTo(key string, off int64, id fileID) {
 	r.Save()
 }
 
+// The reason words of a lines_skipped notice, as the Control Room's ingest
+// takes them. Any other word, or a notice with a line, is stored as unparsed
+// at high severity, so the notice would read as an attack, not a gap.
+const (
+	skipFirstStart = "skipped_at_first_start"
+	skipRotated    = "rotated_file_not_found"
+)
+
 // skip queues a notice that the lines of t from offset from up to to (-1 when
 // that is not known) were not sent. It is kept in State until the Control
-// Room answers for it.
+// Room answers for it. The notice has no line: the offset and the parsed
+// reason and skipped_to are the whole of it, the shape the ingest reads.
 func (r *Reporter) skip(t tailed, from, to int64, reason string) {
-	line := "msg=" + KindLinesSkipped + " file=" + logfmtValue(t.file) + " from=" + strconv.FormatInt(from, 10)
-	parsed := map[string]any{"reason": reason, "from": from}
+	parsed := map[string]any{"reason": reason}
 	if to >= 0 {
-		line += " to=" + strconv.FormatInt(to, 10)
-		parsed["to"] = to
+		parsed["skipped_to"] = to
 	}
-	line += " reason=" + reason
 	r.mu.Lock()
 	r.skipped = append(r.skipped, Event{Kind: KindLinesSkipped, Sandbox: t.sandbox, File: t.file,
-		Offset: from, Line: line, Parsed: parsed})
+		Offset: from, Parsed: parsed})
 	r.mu.Unlock()
 	r.logf("controlroom: %s: lines from offset %d were not sent (%s)", t.file, from, reason)
 }
@@ -355,5 +371,67 @@ func (r *Reporter) warn(key string, err error) {
 	r.mu.Unlock()
 	if !same {
 		r.logf("controlroom: %v", err)
+	}
+}
+
+// Baseline records where each host log ends now, when this node has no State
+// file yet. A run calls it before it starts
+// the agent and before it boots: the agent's first scan can come after the
+// run wrote its journal line and its first broker and gateway lines, and with
+// no State file the agent would skip those as history. With the file written
+// here, the agent finds it and reads everything after this point.
+//
+// The file is created only when absent, so a second run or a live agent keeps
+// the offsets it has.
+func (r *Reporter) Baseline() error {
+	if r.State == "" {
+		return nil
+	}
+	if _, err := os.Lstat(r.State); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	r.mu.Lock()
+	r.init()
+	r.mu.Unlock()
+	final := r.State
+	base := final + ".base"
+	r.State = base
+	defer func() { r.State = final }()
+	for _, src := range r.Sources {
+		if src.host() {
+			r.baselineHost(src)
+		}
+	}
+	r.Save()
+	defer os.Remove(base)
+	// Link fails when the name exists, so a State file another process wrote
+	// meanwhile is kept.
+	if err := os.Link(base, final); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
+}
+
+// baselineHost sets each log of src to its current end and queues a notice
+// for what it holds.
+func (r *Reporter) baselineHost(src Source) {
+	tag := src.Kind + ":" + src.Prefix
+	d, err := openHostDir(src.Root, src.Dir)
+	if err != nil {
+		return
+	}
+	defer d.Close()
+	names, err := r.listLogs(d, src, tag)
+	if err != nil {
+		return
+	}
+	for _, name := range names {
+		f, fi, err := openLog(d, name)
+		if err != nil {
+			continue
+		}
+		f.Close()
+		sandbox, _ := src.Match(name)
+		r.skipToEnd(tailed{key: tag + name, file: src.Prefix + name, sandbox: sandbox, capped: true}, fi)
 	}
 }
