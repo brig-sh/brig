@@ -131,8 +131,8 @@ Only `brig doctor` prints this message.
           run any agent once to fetch them, or set BRIG_BOOT_ASSETS to a directory that has them
 ```
 
-**Cause:** Brig has not yet downloaded the kernel and initrd that most
-built-in profiles boot.
+**Cause:** Brig has not yet downloaded the kernel and initrd that
+[the `hvi` profiles](profiles.md#the-hvi-profiles) boot.
 
 **Fix:** None. This is normal before the first boot, and the next
 `brig run` fetches them. A run does not download into a directory that
@@ -766,8 +766,8 @@ interrupt controller does not exist here. Set BRIG_HYPERVISOR=vz BRIG_NETWORK=sh
 for this run, or upgrade macOS
 ```
 
-**Cause:** Most built-in profiles use the `hvi` hypervisor backend, which
-needs macOS 15 or newer.
+**Cause:** [the `hvi` profiles](profiles.md#the-hvi-profiles) use the `hvi` hypervisor
+backend, which needs macOS 15 or newer.
 
 **Fix:** Upgrade to macOS 15 or newer and keep `hvi`.
 
@@ -852,7 +852,7 @@ When the resolver did not start, the refusal quotes the start of its log,
 
 ## docker does not carry annotations
 
-Linux only, for most built-in profiles.
+Linux only, for [the `hvi` profiles](profiles.md#the-hvi-profiles).
 
 ```
 brig: could not start the sandbox: this profile boots an unmodified image,

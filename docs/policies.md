@@ -109,12 +109,12 @@ On macOS, `isolated` needs the `hvi` backend. On Linux, nerdctl and hull both pr
 | Case | Posture |
 | --- | --- |
 | A new sandbox on `hvi`, or on Linux with nerdctl or hull | `isolated` |
-| The seven built-in `hvi` profiles | `isolated`. Each profile names that posture |
+| [The `hvi` profiles](profiles.md#the-hvi-profiles) | `isolated`. Each profile names that posture |
 | `claude-desktop` | `shared`. The profile names that posture, because its GUI requires `vz`, where Brig cannot give a sandbox its own network |
 | The unpublished `cursor` profile | The profile names no posture. It gets `isolated` on nerdctl, `hvi` and hull on Linux, and the `shared` fallback on `vz` and `qemu` |
 | A custom profile with no `network:` field, on `vz` or `qemu` | `shared`, only when no flag, environment setting or retained posture names a network. The `NETWORK` row in `brig info` names that backend fallback |
 | An explicit `isolated`, such as `--network isolated`, on `vz` or `qemu` | Refused |
-| A built-in `hvi` profile overridden to `vz` or `qemu` | Needs `--network shared` or `BRIG_NETWORK=shared`, because the profile asks for isolation |
+| One of the `hvi` profiles overridden to `vz` or `qemu` | Needs `--network shared` or `BRIG_NETWORK=shared`, because the profile asks for isolation |
 | A networked run on hull on Linux on a monitor other than `hvi` | Refused. Only `hvi` joins a network gateway. Unset `BRIG_HYPERVISOR`, or run it with `--network offline` |
 
 On `hvi`, the network of each isolated sandbox used about 28.7 MB of memory

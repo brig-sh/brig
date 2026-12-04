@@ -158,8 +158,8 @@ The profile decides where `GH_TOKEN` comes from:
 
 | Profiles | Source of `GH_TOKEN` |
 | --- | --- |
-| `claude-code`, `claude-desktop`, `herdr` | your exported `GH_TOKEN` if you set one, then a stored `gh-token` secret |
-| the other six | your exported `GH_TOKEN` only |
+| `claude-code`, `claude-desktop`, `herdr`, which declare a `gh-token` secret | your exported `GH_TOKEN` if you set one, then a stored `gh-token` secret |
+| a profile that declares no `gh-token` secret | your exported `GH_TOKEN` only |
 
 To store the token once:
 
