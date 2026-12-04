@@ -295,5 +295,21 @@ fi
 mode="$(stat -c %a "$journal" 2>/dev/null || stat -f %Lp "$journal")"
 [ "$mode" = 600 ] && ok "the command journal is 0600" || bad "the command journal is $mode, want 600"
 
+# --- brig host verify, over a journal with a good and a forged receipt ---
+# verify.test is a test binary of internal/hostcmd that is one brig host verify
+# over a receipts journal it builds in the process: one receipt the pinned key
+# signed and one another key signed. The good one verifies, the forged one is
+# reported with its reason, and the command exits 1. verify asks no server, so
+# this needs no fake deployment.
+go test -c -o "$WORK/verify.test" ./internal/hostcmd || { echo "build failed"; exit 1; }
+out="$(BRIG_TEST_HOSTCMD_HELPER=1 "$WORK/verify.test" verify 2>&1)"; rc=$?
+if [ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'Verified:          1' &&
+   printf '%s' "$out" | grep -q 'batch 2: bad_signature' &&
+   printf '%s' "$out" | grep -q 'Chain:             intact'; then
+  ok "brig host verify reports a good receipt and a forged one, and exits 1"
+else
+  bad "brig host verify over a good and a forged receipt (exit $rc) -- got: $out"
+fi
+
 [ "$fail" = 0 ] && echo PASS || echo FAILURES
 exit "$fail"
