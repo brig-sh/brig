@@ -175,6 +175,33 @@ func EgressServed(p profile.Profile, rt runtime.Runtime, bound []policy.Policy) 
 	return runtime.EgressServed(rt, env.String("HYPERVISOR", p.Hypervisor), spec)
 }
 
+// MCPServed returns why a run of p on rt would be refused for the MCP servers
+// of the policies bound, or nil when they declare none or the run can have
+// them. It is mcpRefusal, with the same words, for brig policy check. A run
+// with MCP servers takes the isolated posture, unless it is offline. A nil rt
+// skips the run path check, as a run with no runtime does.
+//
+// hooked says that the build has an MCPCredential. A run asks it for the
+// credential of a preset server that names none, and check does not, so with
+// hooked such a server is not refused for its missing credential.
+func MCPServed(p profile.Profile, rt runtime.Runtime, servers []policy.MCPEntry, hooked bool) error {
+	env := NewEnv(p.Name, nil)
+	net := NetIsolated
+	if env.String("NETWORK", p.Network) == string(NetOffline) {
+		net = NetOffline
+	}
+	c := &Config{Profile: p, Runtime: rt, Network: net, env: env, mcp: servers}
+	if hooked {
+		c.mcpSources = map[string]MCPCredentialSource{}
+		for _, e := range servers {
+			if e.Server.Preset != "" && e.Server.Credential == nil {
+				c.mcpSources[e.Server.Name] = MCPCredentialSource{}
+			}
+		}
+	}
+	return c.mcpRefusal()
+}
+
 // modeServed returns whether this run's path serves mode m besides endpoint.
 func (c *Config) modeServed(m v1alpha1.RouteMode) bool {
 	return c.Runtime != nil && checkMode(m, c.env, c.Runtime, c.routePath(), c.Network.RuntimeNet()) == nil

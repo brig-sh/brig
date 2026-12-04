@@ -1331,7 +1331,8 @@ func checkPolicy(args []string) error {
 	}
 	// The same holds for MCP servers: a name two policies share, or the
 	// reserved brig-memory, is refused by a run, so check says so first.
-	if _, err := policy.MCPServers(loaded); err != nil {
+	servers, err := policy.MCPServers(loaded)
+	if err != nil {
 		return fmt.Errorf("the policies bound to %s cannot apply together: %w", p.Name, err)
 	}
 	// A boot refuses it with the same words. See routeRefusal in internal/wrap.
@@ -1368,10 +1369,21 @@ func checkPolicy(args []string) error {
 				"the run before boot: %w", p.Name, err)
 		}
 	}
-	// A route is served on the sandbox's own gateway address, so a run with
-	// one needs a network of its own. The line states that plan, on stderr
-	// with the route rows, so stdout stays one policy name per line.
-	if len(routes) > 0 {
+	// A boot refuses MCP servers for an agent brig does not point at them,
+	// on a run path that cannot route brig.internal, and for a preset server
+	// with no credential that the build's hook does not supply.
+	var mcpRT runtime.Runtime
+	if detectErr == nil {
+		mcpRT = rt
+	}
+	if err := wrap.MCPServed(p, mcpRT, servers, mcpCredentialHook != nil); err != nil {
+		return fmt.Errorf("brig refuses the run of %s before boot: %w", p.Name, err)
+	}
+	// A route or an MCP server is served on the sandbox's own gateway
+	// address, so a run with one needs a network of its own. The line states
+	// that plan, on stderr with the route rows, so stdout stays one policy
+	// name per line.
+	if len(routes) > 0 || len(servers) > 0 {
 		fmt.Fprintf(os.Stderr, "posture: %s\n", wrap.NetIsolated)
 	}
 	// Only where the answer would otherwise read as a verdict: names
