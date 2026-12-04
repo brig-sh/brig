@@ -71,10 +71,10 @@ https://my.nofire.ai.
 
 brig host status prints what the record holds: the deployment, the host name,
 the connector id, the team, whether the host key can only report, when the host
-enrolled and the signing key id, then the stored lease: its state (current,
-expired or none), expiry, policy scope and policy revision. It shows a lease
-only after it verifies it with the pinned key, and asks no server. It never
-prints the host key or the public key.
+enrolled and the signing key id with its algorithm, then the stored lease: its
+state (current, expired or none), expiry, policy scope and policy revision. It
+shows a lease only after it verifies it with the pinned key, and asks no
+server. It never prints the host key or the public key.
 With --json it prints one JSON object with the same fields. With no record it
 says that this host is not enrolled, and exits 0.
 
@@ -202,16 +202,20 @@ func leaseFields(rec hostlease.HostRecord) LeaseFields {
 // statusDTO is the shape of brig host status --json, under data. It has no
 // field for the host key or the public key.
 type statusDTO struct {
-	Enrolled     bool         `json:"enrolled"`
-	Deployment   string       `json:"deployment"`
-	Host         string       `json:"host,omitempty"`
-	ConnectorID  string       `json:"connector_id,omitempty"`
-	Team         string       `json:"team,omitempty"`
-	ReportOnly   *bool        `json:"report_only,omitempty"`
-	EnrolledAt   string       `json:"enrolled_at,omitempty"`
-	SigningKeyID string       `json:"signing_key_id,omitempty"`
-	RevokedAt    string       `json:"revoked_at,omitempty"`
-	Lease        *LeaseFields `json:"lease,omitempty"`
+	Enrolled     bool   `json:"enrolled"`
+	Deployment   string `json:"deployment"`
+	Host         string `json:"host,omitempty"`
+	ConnectorID  string `json:"connector_id,omitempty"`
+	Team         string `json:"team,omitempty"`
+	ReportOnly   *bool  `json:"report_only,omitempty"`
+	EnrolledAt   string `json:"enrolled_at,omitempty"`
+	SigningKeyID string `json:"signing_key_id,omitempty"`
+	// SigningAlgorithm is the algorithm of the pinned key. A record written
+	// before Brig pinned it shows ed25519, so the person sees why its leases
+	// are refused.
+	SigningAlgorithm string       `json:"signing_algorithm,omitempty"`
+	RevokedAt        string       `json:"revoked_at,omitempty"`
+	Lease            *LeaseFields `json:"lease,omitempty"`
 }
 
 type statusDocument struct {
@@ -238,7 +242,10 @@ func statusCmd(out io.Writer, args []string) error {
 	if found {
 		lf = leaseFields(rec)
 		ro := rec.ReportOnly
-		revokedAt, enrolledAt := "", ""
+		revokedAt, enrolledAt, algorithm := "", "", ""
+		if rec.SigningKeyID != "" || len(rec.SigningPublicKey) != 0 {
+			algorithm = rec.Algorithm()
+		}
 		if !rec.EnrolledAt.IsZero() {
 			enrolledAt = rec.EnrolledAt.UTC().Format(time.RFC3339)
 		}
@@ -248,7 +255,7 @@ func statusCmd(out io.Writer, args []string) error {
 		dto = statusDTO{
 			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
 			Team: rec.Team, ReportOnly: &ro, EnrolledAt: enrolledAt,
-			SigningKeyID: rec.SigningKeyID, RevokedAt: revokedAt, Lease: &lf,
+			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm, RevokedAt: revokedAt, Lease: &lf,
 		}
 	}
 	if asJSON {
@@ -277,7 +284,11 @@ func statusCmd(out io.Writer, args []string) error {
 	if dto.EnrolledAt != "" {
 		row("Enrolled", dto.EnrolledAt)
 	}
-	row("Signing key", clean(rec.SigningKeyID))
+	signing := clean(rec.SigningKeyID)
+	if dto.SigningAlgorithm != "" {
+		signing += " (" + clean(dto.SigningAlgorithm) + ")"
+	}
+	row("Signing key", signing)
 	if rec.Revoked {
 		row("Revoked", dto.RevokedAt)
 	}

@@ -4,12 +4,13 @@
 package hostlease
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
 )
 
 const (
@@ -42,18 +43,16 @@ var docObject = map[string]any{
 	}},
 }
 
+// signer stands in for the deployment, with a composite key.
 type signer struct {
-	pub  ed25519.PublicKey
-	priv ed25519.PrivateKey
+	pub []byte
+	key compsigtest.Key
 }
 
 func newSigner(t *testing.T) signer {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return signer{pub, priv}
+	k := compsigtest.GenerateKey(t)
+	return signer{k.Public, k}
 }
 
 func (s signer) record() HostRecord {
@@ -65,6 +64,7 @@ func (s signer) record() HostRecord {
 		HostKey:          "host-key-secret",
 		SigningKeyID:     testKeyID,
 		SigningPublicKey: s.pub,
+		SigningAlgorithm: compsig.Algorithm,
 	}
 }
 
@@ -100,7 +100,7 @@ func (s signer) signMap(t *testing.T, m map[string]any) Signed {
 }
 
 func (s signer) signBytes(b []byte) Signed {
-	return Signed{Statement: b, Signature: ed25519.Sign(s.priv, b), KeyID: testKeyID}
+	return Signed{Statement: b, Signature: s.key.Sign(b), KeyID: testKeyID}
 }
 
 // responseJSON is the 200 body of the lease route for a signed lease.

@@ -5,8 +5,6 @@ package hostcmd
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -14,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 )
@@ -49,9 +49,16 @@ func rec(dep string, reportOnly bool, team string) hostlease.HostRecord {
 	return hostlease.HostRecord{
 		Deployment: dep, ConnectorID: "c-42", Host: "dev-laptop", MachineID: "m1",
 		Team: team, ReportOnly: reportOnly, HostKey: secretKey,
-		SigningKeyID: "k-7", SigningPublicKey: []byte(pubBytes),
+		SigningKeyID: "k-7", SigningPublicKey: []byte(pubBytes), SigningAlgorithm: compsig.Algorithm,
 		EnrolledAt: time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC),
 	}
+}
+
+// ed25519Rec is rec as written before Brig pinned the signing algorithm.
+func ed25519Rec(dep string) hostlease.HostRecord {
+	r := rec(dep, true, "sre")
+	r.SigningAlgorithm = ""
+	return r
 }
 
 func canon(t *testing.T, raw string) string {
@@ -73,9 +80,11 @@ func TestStatus(t *testing.T) {
 		notWant []string
 	}{
 		{"enrolled", []hostlease.HostRecord{rec(def, true, "sre")}, []string{"status"},
-			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "k-7", "Lease state:      none", "Lease expiry:     none"}, nil},
+			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "Signing key:      k-7 (mldsa87-ecdsa-p384)", "Lease state:      none", "Lease expiry:     none"}, nil},
 		{"no team", []hostlease.HostRecord{rec(def, true, "")}, []string{"status"},
 			[]string{"Team:             none"}, nil},
+		{"enrolled before the composite key", []hostlease.HostRecord{ed25519Rec(def)}, []string{"status"},
+			[]string{"Signing key:      k-7 (ed25519)"}, nil},
 		{"not report only", []hostlease.HostRecord{rec(def, false, "sre")}, []string{"status"},
 			[]string{"not limited to reporting"}, []string{"can report and nothing else"}},
 		{"named deployment differs", []hostlease.HostRecord{rec(def, true, "sre"), rec(oth, true, "ops")}, []string{"status", other},
@@ -130,7 +139,7 @@ func TestStatusJSON(t *testing.T) {
 		}
 		d := doc.Data
 		if doc.Kind != "HostStatus" || d["deployment"] != def || d["host"] != "dev-laptop" || d["connector_id"] != "c-42" ||
-			d["team"] != "sre" || d["report_only"] != true || d["signing_key_id"] != "k-7" || d["enrolled_at"] != "2026-03-04T05:06:07Z" {
+			d["team"] != "sre" || d["report_only"] != true || d["signing_key_id"] != "k-7" || d["signing_algorithm"] != compsig.Algorithm || d["enrolled_at"] != "2026-03-04T05:06:07Z" {
 			t.Errorf("%v: unexpected data %v", args, d)
 		}
 		if l, _ := d["lease"].(map[string]any); l["state"] != "none" || l["expiry"] != "none" || l["policy_scope"] != "none" || l["policy_revision"] != "none" {
@@ -267,9 +276,9 @@ spec:
     default: deny
 `
 
-// signedLease is a lease for r, signed with priv, issued an hour before issued
-// plus the lifetime given.
-func signedLease(t *testing.T, r hostlease.HostRecord, priv ed25519.PrivateKey, issued time.Time, life time.Duration, policy any) hostlease.Signed {
+// signedLease is a lease for r, signed with key, issued at issued and
+// expiring after the lifetime given.
+func signedLease(t *testing.T, r hostlease.HostRecord, key compsigtest.Key, issued time.Time, life time.Duration, policy any) hostlease.Signed {
 	t.Helper()
 	b, err := json.Marshal(map[string]any{
 		"type": hostlease.LeaseType, "account": "a", "connector": r.ConnectorID, "host": r.Host,
@@ -280,7 +289,7 @@ func signedLease(t *testing.T, r hostlease.HostRecord, priv ed25519.PrivateKey, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return hostlease.Signed{Statement: b, Signature: ed25519.Sign(priv, b), KeyID: r.SigningKeyID}
+	return hostlease.Signed{Statement: b, Signature: key.Sign(b), KeyID: r.SigningKeyID}
 }
 
 func keep(t *testing.T, r hostlease.HostRecord, sg hostlease.Signed) {
@@ -297,9 +306,9 @@ func keep(t *testing.T, r hostlease.HostRecord, sg hostlease.Signed) {
 
 func TestStatusShowsTheVerifiedStoredLease(t *testing.T) {
 	def := canon(t, signedIn)
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	key := compsigtest.GenerateKey(t)
 	r := rec(def, true, "sre")
-	r.SigningPublicKey = pub
+	r.SigningPublicKey = key.Public
 	policy := map[string]any{"scope": "team", "revision": 12, "digest": "ab", "head_seq": 5, "document": leaseDoc}
 
 	for _, tc := range []struct {
@@ -314,7 +323,7 @@ func TestStatusShowsTheVerifiedStoredLease(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup(t, false, r)
-			keep(t, r, signedLease(t, r, priv, tc.issued, tc.life, policy))
+			keep(t, r, signedLease(t, r, key, tc.issued, tc.life, policy))
 			var out bytes.Buffer
 			if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
 				t.Fatal(err)
@@ -343,17 +352,16 @@ func TestStatusShowsTheVerifiedStoredLease(t *testing.T) {
 // A stored lease that does not verify with the pinned key is never shown.
 func TestStatusHidesALeaseThatDoesNotVerify(t *testing.T) {
 	def := canon(t, signedIn)
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	otherPub, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	forgerKey := compsigtest.GenerateKey(t)
 	r := rec(def, true, "sre")
-	r.SigningPublicKey = pub
+	r.SigningPublicKey = compsigtest.GenerateKey(t).Public
 	setup(t, false, r)
 	// Accept takes only a verified lease, so verify the forgery against a
 	// record that pins the forger's key, then store it for the real record.
 	forger := r
-	forger.SigningPublicKey = otherPub
+	forger.SigningPublicKey = forgerKey.Public
 	policy := map[string]any{"scope": "team", "revision": 12, "digest": "ab", "head_seq": 5, "document": leaseDoc}
-	keep(t, forger, signedLease(t, r, otherPriv, leaseNow.Add(-time.Minute), 15*time.Minute, policy))
+	keep(t, forger, signedLease(t, r, forgerKey, leaseNow.Add(-time.Minute), 15*time.Minute, policy))
 	var out bytes.Buffer
 	if err := hostCmd(&out, []string{"status"}); err != nil {
 		t.Fatal(err)
@@ -393,12 +401,12 @@ func TestStatusOfARevokedMarker(t *testing.T) {
 // A revoked marker wins over a stored lease that is still current.
 func TestStatusRevokedMarkerWinsOverAKeptLease(t *testing.T) {
 	def := canon(t, signedIn)
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	key := compsigtest.GenerateKey(t)
 	r := rec(def, true, "sre")
-	r.SigningPublicKey = pub
+	r.SigningPublicKey = key.Public
 	policy := map[string]any{"scope": "team", "revision": 12, "digest": "ab", "head_seq": 5, "document": leaseDoc}
 	setup(t, false, r)
-	keep(t, r, signedLease(t, r, priv, leaseNow.Add(-time.Minute), 15*time.Minute, policy))
+	keep(t, r, signedLease(t, r, key, leaseNow.Add(-time.Minute), 15*time.Minute, policy))
 	st, err := openStore()
 	if err != nil {
 		t.Fatal(err)

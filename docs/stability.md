@@ -63,6 +63,13 @@ version, and brigd refuses a version it does not know.
 | The NOFire AI login token | Under the service name `sh.brig.login`, in the same keychain or keyring, one item for each deployment |
 | The host record of a NOFire AI enrollment | Under the service name `sh.brig.hostlease`, in the same keychain or keyring, one item for each deployment |
 
+The host record pins the deployment's signing key with its algorithm, in the
+field `signing_algorithm`. The only algorithm Brig accepts is
+`mldsa87-ecdsa-p384`. A record written before Brig added the field has none,
+counts as `ed25519`, and verifies no lease. On a host with such a record, run
+`brig logout`, then `brig login`. `brig host status --json` shows the
+algorithm as `signing_algorithm`.
+
 How one secret is laid out in that store is Brig's own. See
 [Where a value lives](secrets.md#where-a-value-lives).
 
