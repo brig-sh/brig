@@ -114,9 +114,9 @@ rm_route_state() {
 
 # ---------------------------------------------------------------- documents
 
-# check_policy_documents: the v1alpha1 envelope loads, with a route; the flat
-# form still loads, a trailing --- included, and check says it is retired;
-# and the documents brig must refuse are refused, each with its reason.
+# check_policy_documents: the v1alpha1 envelope loads, with a route; check
+# refuses the flat form, which v0.7.0 removed; and the documents brig must
+# refuse are refused, each with its reason.
 # Nothing boots.
 check_policy_documents() {
   local out rc=0 bad name want missing="" listed
@@ -148,39 +148,35 @@ spec:
           methods: [GET]
           paths: [/headers]
 EOF
-  # The flat form, with no kind, as policies before the envelope were
-  # written, ending in a --- with nothing after it.
-  printf '%s\n' 'apiVersion: brig.sh/v1alpha1' 'name: e2e-flat' 'egress:' '  default: deny' '  allow:' \
-    '    - host: example.com' '---' | put_policy e2e-flat
-
   out="$(bto 60 brig policy show e2e-env < /dev/null 2>&1)" || rc=$?
   echo "policy show e2e-env: exit $rc"
   echo "$out"
-  local rc2=0 out2
-  out2="$(bto 60 brig policy show e2e-flat < /dev/null 2>&1)" || rc2=$?
-  echo "policy show e2e-flat: exit $rc2"
-  echo "$out2"
-  if [ "$rc" = 0 ] && echo "$out" | grep -q '^kind: Policy' && echo "$out" | grep -q 'name: echo-1' &&
-     [ "$rc2" = 0 ] && echo "$out2" | grep -q '^kind: Policy' && echo "$out2" | grep -q 'example.com'; then
-    res check Policy "A v1alpha1 policy with a route loads, and so does the flat form with a trailing --- (#516)" pass \
-      "policy show prints both as kind: Policy; e2e-env keeps route echo-1, e2e-flat its allow rule"
+  if [ "$rc" = 0 ] && echo "$out" | grep -q '^kind: Policy' && echo "$out" | grep -q 'name: echo-1'; then
+    res check Policy "A v1alpha1 policy with a route loads (#516)" pass \
+      "policy show prints it as kind: Policy, with route echo-1"
   else
-    res check Policy "A v1alpha1 policy with a route loads, and so does the flat form with a trailing --- (#516)" fail \
-      "e2e-env: exit $rc, $(echo "$out" | one_line 200); e2e-flat: exit $rc2, $(echo "$out2" | one_line 200)"
+    res check Policy "A v1alpha1 policy with a route loads (#516)" fail "exit $rc: $(echo "$out" | one_line 300)"
   fi
 
-  rc=0
+  # The flat form, with no kind, as policies before the envelope were
+  # written. v0.7.0 removed it: the policy attaches while it is an
+  # envelope, then the file is rewritten flat, and check refuses it.
+  printf '%s\n' 'apiVersion: brig.sh/v1alpha1' 'kind: Policy' 'metadata:' '  name: e2e-flat' 'spec:' \
+    '  egress:' '    default: deny' | put_policy e2e-flat
   run 60 brig policy attach e2e-flat claude-code -n flat < /dev/null || true
-  out="$(bto 60 brig policy check claude-code -n flat < /dev/null 2>&1)" || rc=$?
-  echo "policy check claude-code -n flat: exit $rc"
-  echo "$out"
+  printf '%s\n' 'apiVersion: brig.sh/v1alpha1' 'name: e2e-flat' 'egress:' '  default: deny' '  allow:' \
+    '    - host: example.com' '---' | put_policy e2e-flat
+  local rc2=0 out2
+  out2="$(bto 60 brig policy check claude-code -n flat < /dev/null 2>&1)" || rc2=$?
+  echo "policy check claude-code -n flat: exit $rc2"
+  echo "$out2"
   run 60 brig policy detach e2e-flat claude-code -n flat < /dev/null || true
-  if [ "$rc" = 0 ] && echo "$out" | grep -q 'e2e-flat.yaml uses the flat policy form'; then
-    res check Policy "policy check names a policy still in the flat form (#516)" pass \
-      "exit 0: $(echo "$out" | grep 'flat policy form' | one_line 200)"
+  if [ "$rc2" != 0 ] && echo "$out2" | grep -q 'e2e-flat.yaml' && echo "$out2" | grep -q 'was removed in v0.7.0'; then
+    res check Policy "policy check refuses a policy in the flat form, naming the file and the change (#749)" pass \
+      "exit $rc2: $(echo "$out2" | grep 'removed in v0.7.0' | one_line 240)"
   else
-    res check Policy "policy check names a policy still in the flat form (#516)" fail \
-      "exit $rc: $(echo "$out" | one_line 300)"
+    res check Policy "policy check refuses a policy in the flat form, naming the file and the change (#749)" fail \
+      "exit $rc2: $(echo "$out2" | one_line 300)"
   fi
 
   # Each document brig must refuse, and the reason it gives. A route's name
@@ -575,7 +571,7 @@ EOF
   leak=$(( $(count_of "$dummy" "$info$infoj") + $(count_of "$oauth_at" "$info$infoj") + $(count_of "$tok" "$info$infoj") ))
   if echo "$info" | grep -q 'transport brig.internal, routes echo, anthropic' && echo "$info" | grep -q "brig-broker pid $pidf on 127.0.0.1:" &&
      echo "$info" | grep -q 'modes endpoint' && [ "$jrun" = true ] && [ "$jpid" = "$pidf" ] && [ "$jtr" = brig.internal ] &&
-     [ "$jmodes" = endpoint ] && [ "${jph:-0}" -ge 1 ] 2> /dev/null && [ "$leak" = 0 ]; then
+     case ",$jmodes," in *,endpoint,*) true ;; *) false ;; esac && [ "${jph:-0}" -ge 1 ] 2> /dev/null && [ "$leak" = 0 ]; then
     res check Broker "$G_INFO" pass \
       "$(echo "$info" | one_line 300). --json: running, pid $jpid as broker.pid says, transport $jtr, modes $jmodes, placeholder refusals $jph. No dummy or token in either"
   else
