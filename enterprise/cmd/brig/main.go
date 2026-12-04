@@ -11,6 +11,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostcmd"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/login"
+	"github.com/brig-sh/brig/enterprise/internal/mcplogin"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/enterprise/internal/recordings"
 	"github.com/brig-sh/brig/internal/buildinfo"
@@ -27,13 +28,14 @@ func main() {
 	}
 	cli.Main(cli.Options{
 		Edition:  "enterprise",
-		Commands: slices.Concat(login.Commands(), hostcmd.Commands(), recordings.Commands()),
+		Commands: slices.Concat(login.Commands(), hostcmd.Commands(), recordings.Commands(), mcplogin.Commands()),
 		Attach: func(run cli.AttachedRun) func(argv, env []string) (int, error) {
 			// The run has booted and is about to attach: the earliest point
 			// at which this build knows a run started.
 			host.RecordRun(hostlease.RunInfo{Sandbox: run.Sandbox, Ref: run.Ref})
 			return recordings.Attach(run)
 		},
-		PolicySource: host.PolicySource,
+		PolicySource:  host.PolicySource,
+		MCPCredential: mcplogin.Credential,
 	})
 }

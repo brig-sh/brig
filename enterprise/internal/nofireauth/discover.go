@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
 )
 
 // ErrNotSupported means the deployment has no Brig login yet: it has no
@@ -23,6 +25,10 @@ type Metadata struct {
 	TokenEndpoint               string
 	DeviceAuthorizationEndpoint string
 	RevocationEndpoint          string
+	// MCPResource is nofire_mcp_resource, the URL of the NOFire AI MCP
+	// server. It is "" when the deployment has MCP sign-in off, or names a
+	// URL that is not a valid MCP server URL or not printable ASCII.
+	MCPResource string
 }
 
 // MetadataURL returns where RFC 8414 puts the metadata of d: the well-known
@@ -42,6 +48,9 @@ type rawMetadata struct {
 	RevocationEndpoint    string   `json:"revocation_endpoint"`
 	CodeChallengeMethods  []string `json:"code_challenge_methods_supported"`
 	IssParameterSupported bool     `json:"authorization_response_iss_parameter_supported"`
+	// MCPResource is raw, so a deployment that publishes it as another JSON
+	// type loses MCP sign-in alone and not every caller of Discover.
+	MCPResource json.RawMessage `json:"nofire_mcp_resource"`
 }
 
 // Discover fetches and validates the metadata of the deployment (AUTH001
@@ -98,11 +107,36 @@ func (c *Client) Discover(ctx context.Context) (Metadata, error) {
 	if !m.IssParameterSupported {
 		return Metadata{}, fmt.Errorf("%s does not support the iss authorization response parameter (RFC 9207), which brig login requires. Ask its administrator to upgrade it", c.d)
 	}
+	// The login token goes to this URL, so a resource the policy would refuse
+	// as a server URL is dropped here. So is one with a byte that is not
+	// printable ASCII: a C1 control, a line separator or a bidi override
+	// would reach the plan and the approval prompt, and could make them read
+	// as another address. That is not a login error: only the MCP exchange
+	// needs it, and Exchange says it is off.
+	var mcpResource string
+	if len(m.MCPResource) > 0 && json.Unmarshal(m.MCPResource, &mcpResource) != nil {
+		mcpResource = ""
+	}
+	if !printableASCII(mcpResource) || v1alpha1.CheckMCPURL(mcpResource) != nil {
+		mcpResource = ""
+	}
 	return Metadata{
 		Issuer:                      m.Issuer,
 		AuthorizationEndpoint:       m.AuthorizationEndpoint,
 		TokenEndpoint:               m.TokenEndpoint,
 		DeviceAuthorizationEndpoint: m.DeviceEndpoint,
 		RevocationEndpoint:          m.RevocationEndpoint,
+		MCPResource:                 mcpResource,
 	}, nil
+}
+
+// printableASCII reports whether every byte of s is printable ASCII and not
+// a space.
+func printableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= ' ' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
 }

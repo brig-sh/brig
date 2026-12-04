@@ -56,16 +56,19 @@
 //
 // # The token
 //
-// This is the one place that reads a login token during a run. It calls
-// login.AccessToken, and an architecture test pins that nothing else does. The
-// token goes to the recorder as a value, in a client that sends it as a bearer
-// header to the deployment's URL, path included, and follows no redirect. The recorder has
-// no way to open the store. The token is not in the argv or the environment of
-// the relay's child, it is not written to the spool, and it is never printed.
+// This package and enterprise/internal/mcplogin are the only callers of
+// login.AccessToken, which an architecture test pins. mcplogin reads the token
+// at run start only to see whether the person is signed in, and in brig
+// mcp-credential, which the broker runs for a run's NOFire AI MCP server.
+// Here the token goes to the recorder as a value, in a client that sends it as
+// a bearer header to the deployment's URL, path included, and follows no
+// redirect. The recorder has no way to open the store. The token is not in the
+// argv or the environment of the relay's child, it is not written to the
+// spool, and it is never printed.
 //
 // The host lease request of enterprise/internal/hostlease needs the same token.
 // It gets it from LeaseToken, which reads through the same seam, so this
-// package still holds the one call of login.AccessToken.
+// package still holds its one call of login.AccessToken.
 package recordings
 
 import (
@@ -107,7 +110,7 @@ var (
 	// accessToken is the token stored for a deployment, or "", the name of
 	// the trust-store variable that was not accepted at sign-in, if one stops it
 	// being used, and whether a stored sign-in has expired. It is the one call
-	// of login.AccessToken in the module.
+	// of login.AccessToken in the module besides enterprise/internal/mcplogin.
 	accessToken = login.AccessToken
 	// signIn is brig login's sign-in for a deployment. It is the one way a run
 	// writes the login store, and only for a sign-in that has expired.

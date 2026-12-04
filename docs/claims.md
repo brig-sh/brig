@@ -304,6 +304,11 @@ the guest has none.
 | "A run whose build supplies no credential refuses a preset server with no `credential.secretRef`." | MCP servers | `go:TestCommunityRefusesNoFireWithoutCredential` `smoke:brig refuses a preset MCP server with no credential when the build supplies none` |
 | "The plan and the approval show the source's name and its address, with any character a terminal would not show as itself escaped." | MCP servers | `go:TestPlanMCPSourceTextIsPrintable` `go:TestApprovalDigestChangesWithCredentialSource` |
 | "A step of the build that may ask you something runs only after the approval." | MCP servers | `go:TestMCPCredentialPrepareWaitsForTheApproval` `go:TestMCPCredentialPrepareRunsBeforeTheBoot` |
+| "The helper exchanges the login only for the MCP URL that the deployment publishes." | MCP servers | `go:TestHelperRefusesAnotherURL` |
+| "The helper prints only the derived token, and no login token appears in its output or its errors." | MCP servers | `go:TestHelperPrintsToken` `go:TestHelperErrorsNeverHoldToken` `go:TestHelperErrorsNeverHoldALongTokenPrefix` `go:TestHelperErrorsNeverQuoteTokenType` |
+| "The broker and the guest cannot open the login store." | MCP servers | `go:TestRunPathCannotOpenTheLoginStore` |
+| "A deployment's MCP URL that is not printable ASCII is refused." | MCP servers | `go:TestDiscoverMCPResourceRefusesUnprintable` |
+| "Brig holds it for at most 168 hours whatever lifetime NOFire AI states." | MCP servers | `go:TestExchangeClampsTheLifetime` |
 | "The route refuses every other call except `GET /v1/models` and `GET /v1/models/{id}`." | What is still exposed | `go:TestRequestBodyRefusesCallsOutsideTheAllowList` `go:TestMessagesSiblingsAreRefusedOnABodyRoute` |
 | "On an Anthropic route, `request.body` checks `POST /v1/messages` for the model, the tool names, `max_tokens` and every string in the body." | What is still exposed | `go:TestRequestBodyRefusalsHappenBeforeResolve` `go:TestRequestBodyTextRuleReadsTheWholeBody` `go:TestRequestBodyReadsKeysAsTheUpstreamDoes` |
 | "The patterns read the path and the query of every call the route serves as well." | What is still exposed | `go:TestRequestBodyTextRuleReadsThePathAndTheQuery` `go:TestRequestBodyRefusedCallWithholdsAMatchedPath` `go:TestUnescapeLeniently` |

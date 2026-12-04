@@ -122,6 +122,36 @@ func TestARegisteredCommandIsRunHelpedAndCompleted(t *testing.T) {
 	}
 }
 
+// A hidden command is for a program, not a person: dispatch runs it, but help
+// and completion do not name it, and brig help <verb> has no usage for it.
+func TestAHiddenCommandIsRunButNotListed(t *testing.T) {
+	var got []string
+	registerForTest(t, Options{Commands: []Command{{
+		Verb:   "hidden-helper",
+		Usage:  "brig hidden-helper -- for a program\n",
+		Hidden: true,
+		Run: func(out io.Writer, args []string) error {
+			got = args
+			_, err := io.WriteString(out, "ran\n")
+			return err
+		},
+	}}})
+
+	out, err := captureStdout(t, func() error { return run([]string{"hidden-helper", "x"}) })
+	if err != nil || out != "ran\n" || !slices.Equal(got, []string{"x"}) {
+		t.Errorf("brig hidden-helper: out %q, err %v, args %q", out, err, got)
+	}
+	for _, args := range [][]string{{"help"}, {"help", "hidden-helper"}} {
+		out, _ = captureStdout(t, func() error { return run(args) })
+		if strings.Contains(out, "hidden-helper") {
+			t.Errorf("brig %s names the hidden command:\n%s", strings.Join(args, " "), out)
+		}
+	}
+	if _, got := complete([]string{"hid"}); slices.Contains(got, "hidden-helper") {
+		t.Errorf("completion offers %v", got)
+	}
+}
+
 // The added verbs' lines go above a line of usage, so that line must stay.
 func TestUsageHasTheAnchorForAddedVerbs(t *testing.T) {
 	if !strings.Contains(usage, "\n"+usageAnchor) {

@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,10 +30,12 @@ import (
 )
 
 const (
-	clientID     = "brig"
-	metadataPath = "/.well-known/oauth-authorization-server"
-	deviceGrant  = "urn:ietf:params:oauth:grant-type:device_code"
-	codeLifetime = 60 * time.Second
+	clientID        = "brig"
+	metadataPath    = "/.well-known/oauth-authorization-server"
+	deviceGrant     = "urn:ietf:params:oauth:grant-type:device_code"
+	exchangeGrant   = "urn:ietf:params:oauth:grant-type:token-exchange"
+	accessTokenType = "urn:ietf:params:oauth:token-type:access_token"
+	codeLifetime    = 60 * time.Second
 	// userCodeAlphabet has no vowels and no look-alike characters (R4).
 	userCodeAlphabet = "BCDFGHJKLMNPQRSTVWXZ"
 )
@@ -86,6 +89,21 @@ type Options struct {
 	DefaultTTL, MaxTTL time.Duration
 	// ExpiresIn overrides expires_in; nil reports the granted lifetime.
 	ExpiresIn *int
+	// MCPResource turns MCP sign-in on: it is sent as nofire_mcp_resource,
+	// the token-exchange grant is offered, and the exchange only issues
+	// tokens for this resource. "" leaves MCP sign-in off.
+	MCPResource string
+	// MCPResourceJSON, if set, is sent as nofire_mcp_resource in place of
+	// MCPResource, as raw JSON of any type.
+	MCPResourceJSON json.RawMessage
+	// MCPExpiresIn is the expires_in of an exchanged token; 0 is 3600.
+	MCPExpiresIn int64
+	// RevokedSubjects are login tokens the exchange refuses with
+	// invalid_grant, as if revoked on the dashboard before Brig asked.
+	RevokedSubjects []string
+	// ExchangeStatus, if not 0, makes the exchange answer with this status
+	// and an empty body, such as 500.
+	ExchangeStatus int
 	// RevokeStatus is the status of the revocation endpoint; 0 is 200.
 	RevokeStatus int
 	// Interval is the device polling interval; 0 is 5 s. A test lowers it so
@@ -123,6 +141,8 @@ type Server struct {
 
 	mu                                sync.Mutex
 	requests, agents, issued, revoked []string
+	mcpIssued                         []string
+	exchanges                         []url.Values
 	ttls                              []int
 	tokens                            map[string]bool
 	codes                             map[string]*grant
@@ -174,6 +194,17 @@ func (s *Server) Close() error {
 
 // Issued returns the access tokens issued.
 func (s *Server) Issued() []string { return s.copy(&s.issued) }
+
+// MCPIssued returns the mcp access tokens issued by the token exchange.
+func (s *Server) MCPIssued() []string { return s.copy(&s.mcpIssued) }
+
+// Exchanges returns the form of every token exchange request, in order,
+// including the ones the fake refused.
+func (s *Server) Exchanges() []url.Values {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]url.Values(nil), s.exchanges...)
+}
 
 // Revoked returns the tokens presented to the revocation endpoint.
 func (s *Server) Revoked() []string { return s.copy(&s.revoked) }
@@ -279,6 +310,13 @@ func (s *Server) metadata(w http.ResponseWriter, r *http.Request, prefix string)
 	if !s.o.NoDevice {
 		m["device_authorization_endpoint"] = base + "/oauth/device_authorization"
 		grants = append(grants, deviceGrant)
+	}
+	if s.o.MCPResource != "" {
+		m["nofire_mcp_resource"] = s.o.MCPResource
+		grants = append(grants, exchangeGrant)
+	}
+	if s.o.MCPResourceJSON != nil {
+		m["nofire_mcp_resource"] = s.o.MCPResourceJSON
 	}
 	m["grant_types_supported"] = grants
 	writeJSON(w, http.StatusOK, m)
@@ -407,10 +445,61 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.issue(w, g.ttl)
+		return
 	case deviceGrant:
 		s.pollDevice(w, f.Get("device_code"))
+		return
+	case exchangeGrant:
+		if s.o.MCPResource == "" {
+			break
+		}
+		s.exchange(w, r, f)
+		return
+	}
+	// MCP sign-in off lists the grants on offer, as the real server does.
+	grants := "authorization_code, " + deviceGrant
+	writeJSON(w, http.StatusBadRequest, map[string]string{
+		"error":             "unsupported_grant_type",
+		"error_description": "supported grants: " + grants,
+	})
+}
+
+// exchange is RFC 8693 as brain-go#6837 answers it: the login token for an
+// mcp-only token. It refuses a subject it did not issue, a revoked one, and an
+// mcp token, all with the same invalid_grant.
+func (s *Server) exchange(w http.ResponseWriter, r *http.Request, f url.Values) {
+	s.exchanges = append(s.exchanges, f)
+	subject := f.Get("subject_token")
+	switch {
+	case s.o.ExchangeStatus != 0:
+		w.WriteHeader(s.o.ExchangeStatus)
+	case r.Header.Get("Authorization") != "":
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+	case f.Get("subject_token_type") != accessTokenType || subject == "" || f.Has("audience"):
+		oauthError(w, "invalid_request")
+	case f.Get("scope") != "mcp":
+		oauthError(w, "invalid_scope")
+	case f.Get("resource") != s.o.MCPResource:
+		oauthError(w, "invalid_target")
+	case !s.tokens[subject] || slices.Contains(s.o.RevokedSubjects, subject):
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":             "invalid_grant",
+			"error_description": "the Brig sign-in is not valid, so run brig login again",
+		})
 	default:
-		oauthError(w, "unsupported_grant_type")
+		tok := randomString(32)
+		s.mcpIssued = append(s.mcpIssued, tok)
+		expiresIn := s.o.MCPExpiresIn
+		if expiresIn == 0 {
+			expiresIn = 3600
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"access_token":      tok,
+			"issued_token_type": accessTokenType,
+			"token_type":        "Bearer",
+			"expires_in":        expiresIn,
+			"scope":             "mcp",
+		})
 	}
 }
 

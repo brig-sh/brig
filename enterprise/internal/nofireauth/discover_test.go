@@ -243,3 +243,71 @@ func TestTransportErrorKeepsCancellation(t *testing.T) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}
 }
+
+func TestDiscoverReadsMCPResource(t *testing.T) {
+	s := start(t, fakeas.Options{MCPResource: "https://mcp.example.com/mcp"})
+	m, err := client(t, s.URL).Discover(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.MCPResource != "https://mcp.example.com/mcp" {
+		t.Errorf("MCPResource = %q", m.MCPResource)
+	}
+	off := start(t, fakeas.Options{})
+	m, err = client(t, off.URL).Discover(context.Background())
+	if err != nil || m.MCPResource != "" {
+		t.Errorf("MCP sign-in off: MCPResource = %q, err = %v", m.MCPResource, err)
+	}
+}
+
+// A resource the policy would refuse as a server URL is dropped, not an error:
+// the login still works, and the server is refused when it is wanted.
+func TestDiscoverMCPResourceRefusesHTTP(t *testing.T) {
+	s := start(t, fakeas.Options{MCPResource: "http://mcp.example.com/mcp"})
+	m, err := client(t, s.URL).Discover(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.MCPResource != "" {
+		t.Errorf("MCPResource = %q, want it refused", m.MCPResource)
+	}
+}
+
+// A resource with a rune a terminal does not show as itself is dropped too:
+// it would reach the plan and the approval prompt, where a C1 control, a line
+// separator or a bidi override could make it read as another address.
+func TestDiscoverMCPResourceRefusesUnprintable(t *testing.T) {
+	for name, resource := range map[string]string{
+		"C1 CSI":         "https://mcp.example.com/\u009b31mmcp",
+		"line separator": "https://mcp.example.com/a b",
+		"bidi override":  "https://mcp.example.com/‮mcp",
+		"non-ASCII":      "https://mcp.exämple.com/mcp",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := start(t, fakeas.Options{MCPResource: resource})
+			m, err := client(t, s.URL).Discover(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.MCPResource != "" {
+				t.Errorf("MCPResource = %q, want it refused", m.MCPResource)
+			}
+		})
+	}
+}
+
+// A nofire_mcp_resource that is not a string turns MCP sign-in off and
+// leaves discovery, which brig login and the recorder need too, working.
+func TestDiscoverIgnoresANonStringMCPResource(t *testing.T) {
+	for _, raw := range []string{`["https://mcp.example.com/mcp"]`, `42`, `{"url":"x"}`, `null`} {
+		s := start(t, fakeas.Options{MCPResourceJSON: json.RawMessage(raw)})
+		m, err := client(t, s.URL).Discover(context.Background())
+		if err != nil {
+			t.Errorf("%s: Discover = %v, want no error", raw, err)
+			continue
+		}
+		if m.MCPResource != "" {
+			t.Errorf("%s: MCPResource = %q, want none", raw, m.MCPResource)
+		}
+	}
+}

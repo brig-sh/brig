@@ -3,7 +3,7 @@
 
 // Package login is brig login and brig logout, the commands Brig Enterprise
 // adds to the command line of internal/cli, and AccessToken, the one way the
-// session recorder reads the token they store.
+// session recorder and the MCP login helper read the token they store.
 package login
 
 import (
@@ -144,7 +144,7 @@ const KeyringWait = 3 * time.Second
 // the keychain and nothing else: no prompt that it waits on, no network call, no
 // file written, and no detail about why there is no token, with one exception:
 // expired is true when a login is stored for d and its time has passed. That is
-// all it says about a login that is not usable, so its one caller can sign the
+// all it says about a login that is not usable, so the recorder can sign the
 // person in again. It still returns no token then.
 //
 // It waits at most wait for the keychain. The keychain call is bound to that
@@ -159,11 +159,13 @@ const KeyringWait = 3 * time.Second
 // returns a variable's value, and it never names one for a person who has no
 // unexpired login.
 //
-// It is the one read of the login store outside brig login and brig logout,
-// and the session recorder is its one caller (see the architecture tests of
-// internal/secret/login and of enterprise/internal/recordings). The recorder
-// sends the token to d and nowhere else. The token is never handed to a
-// sandbox.
+// It is the one read of the login store outside brig login and brig logout.
+// It has two callers: the session recorder, and brig mcp-credential
+// (enterprise/internal/mcplogin), which the broker runs because it must not
+// link the store itself (see the architecture tests of internal/secret/login
+// and of enterprise/internal/recordings). Each sends the token to d and
+// nowhere else; the helper only exchanges it there for an MCP token. The
+// token is never handed to a sandbox.
 func AccessToken(d nofireauth.Deployment, wait time.Duration) (token, unaccepted string, timedOut, expired bool) {
 	if d.String() == "" {
 		return "", "", false, false

@@ -21,9 +21,10 @@ func main() {
 	approve := flag.String("approve", "page", "how to answer a sign-in: auto, deny or page")
 	maxTTL := flag.Duration("max-ttl", 720*time.Hour, "longest token lifetime the server grants")
 	urlFile := flag.String("url-file", "", "write the server URL to this file once it listens, so a script can use -addr with port 0")
+	mcpResource := flag.String("mcp-resource", "", "the MCP server the deployment publishes as nofire_mcp_resource; empty publishes none")
 	flag.Parse()
 
-	o := fakeas.Options{MaxTTL: *maxTTL, Log: func(line string) { log.Print(line) }}
+	o := fakeas.Options{MaxTTL: *maxTTL, MCPResource: *mcpResource, Log: func(line string) { log.Print(line) }}
 	switch *approve {
 	case "auto":
 		o.Approval = fakeas.Auto

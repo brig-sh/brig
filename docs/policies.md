@@ -1051,7 +1051,8 @@ spec:
 
 Store the token first, with `brig secret create nofire-mcp`. See
 [Secrets](secrets.md). The `nofire` preset points at the NOFire AI MCP
-server. The [NOFire AI documentation](https://docs.nofire.ai/mcp/getting-started) lists
+server. Brig Enterprise can use your `brig login` in place of the secret:
+see [The nofire MCP server](cli-enterprise.md#the-nofire-mcp-server). The [NOFire AI documentation](https://docs.nofire.ai/mcp/getting-started) lists
 its tools, all read-only. The example names all nine. Name only the ones
 the agent needs.
 
