@@ -78,8 +78,50 @@ same per-deployment id the lease files use:
 | `host/report-<id>.state` | how far each log was sent, and the sandboxes last seen |
 | `host/report-<id>.log` | one line per notable event |
 | `host/report-<id>.stopped` | why the agent stopped, when a refusal stands |
+| `host/report-<id>.receipts.jsonl` | one line per batch, with the deployment's receipt for it (0600) |
 | `host/nonces-<id>.json` | the nonces of the containment commands taken, until each expires |
 | `host/commands.jsonl` | one line per containment command, taken or refused (0600) |
+
+## Receipts
+
+The deployment answers each signed batch with a receipt: its own signed word
+that it accepted the batch, naming the ledger rows the batch became. The agent
+verifies the receipt with the key pinned at `brig login`, then keeps it beside
+the chain, one line per batch, in `host/report-<id>.receipts.jsonl`. A batch
+from a deployment too old to send a receipt is kept with none, and so is a
+receipt that does not verify, with the reason it was refused; neither stops the
+agent from reporting. The lines are chained by a per-line digest of the line
+before, so a later edit, removal or swap of a line shows when the journal is
+read back. Lines older than 30 days are dropped, and the journal is capped by
+dropping the oldest lines first.
+
+### What a receipt proves, and what it does not
+
+A receipt proves that the deployment accepted a batch. It does not prove that
+the host's own journal has not since been changed: the journal is a file in
+your state directory, so a host whose user account is compromised can delete or
+rewrite its own receipts. The authority for what the deployment actually holds
+is the deployment's checkpoints, which a compromised host cannot forge. A
+checkpoint that covers a batch's ledger rows is the deployment's own record
+that the batch landed, independent of anything the host kept.
+
+### brig host verify
+
+`brig host verify [URL] [--checkpoint FILE] [--json]` reads the kept journal
+and reports, without sending any request:
+
+- how many batches carry a receipt that verifies with the pinned key, how many
+  carry none, and how many carry one that fails, with the reason for each;
+- whether the line chain is intact;
+- the range of batch sequence numbers, and whether a gap breaks it.
+
+With `--checkpoint FILE`, a `{"statement","signature"}` checkpoint the
+deployment published, it verifies the checkpoint with the pinned key, checks
+that its account is the one the receipts carry, and reports which receipts the
+checkpoint covers and which are not yet covered. It contacts no server.
+
+It exits 0 when everything present verifies, 1 when a receipt or the checkpoint
+fails to verify or the chain is broken, and 2 on a usage error.
 
 ## Stopping it
 
