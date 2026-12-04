@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
-	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
@@ -262,17 +261,11 @@ func (c Config) run(ctx context.Context) {
 }
 
 // commander builds the command loop, or returns nil when this host takes no
-// commands: the person declined or was never asked, the kept lease does not
-// grant contain, or the record holds no key to verify commands with. Nothing is
-// sent to the command routes then, not even a poll.
+// commands: the person declined or was never asked, or the kept lease does not
+// grant contain. Nothing is sent to the command routes then, not even a poll.
 func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, logf func(string, ...any)) *commander {
 	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, c.now()) }
 	if !permitted() {
-		return nil
-	}
-	pub, err := compsig.ParsePublicKey(p.rec.SigningPublicKey)
-	if err != nil {
-		logf("not taking containment commands: the record's signing key does not parse: %s", cleanReason(err))
 		return nil
 	}
 	nonces := hoststmt.NewFileNonceStore(filepath.Join(stateDir, hostlease.HostDirName), c.Deployment)
@@ -284,7 +277,7 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 		client:     rs.r.Client,
 		stateDir:   stateDir,
 		deployment: c.Deployment,
-		pub:        pub,
+		pub:        p.pub,
 		expect:     hoststmt.CommandExpect{Connector: p.rec.ConnectorID, MachineID: p.rec.MachineID},
 		nonces:     nonces,
 		now:        c.now,
@@ -359,7 +352,9 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	if err != nil {
 		return nil, nil, err
 	}
-	client.UseBatcher(newBatcher(chain, c.now))
+	// The receipt keeper verifies the deployment's receipts with the same key the
+	// host pinned at enrollment, which the gate parsed.
+	client.UseBatcher(newBatcher(chain, c.now, p.rec.ConnectorID, p.rec.SigningKeyID, p.rec.ReportingKeyID, p.pub, files.Receipts, logf))
 
 	filter := &deploymentFilter{}
 	var sources []controlroom.Source

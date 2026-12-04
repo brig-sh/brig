@@ -54,6 +54,9 @@ func Commands() []cli.Command {
                                                  a NOFire AI deployment
   brig host env [URL]                            write the host key to a pipe
                                                  or a file, for a reporting agent
+  brig host verify [URL] [--checkpoint FILE] [--json]
+                                                 check the kept batch receipts
+                                                 against the pinned key
 `,
 		Usage:    hostUsage,
 		Complete: completeHost,
@@ -66,6 +69,7 @@ const hostUsage = `brig host -- the host record of a NOFire AI deployment
 usage:
   brig host status [URL] [--json]
   brig host env [URL]
+  brig host verify [URL] [--checkpoint FILE] [--json]
 
 brig login enrolls this host with a deployment and keeps a host record in your
 keychain. The deployment is URL, else BRIG_NOFIRE_URL, else
@@ -91,22 +95,34 @@ or a file, such as:
 
 On a terminal it prints no key, says so, and exits 1. With no record it exits 1.
 
+brig host verify reads the kept journal of batch receipts and reports, without
+asking the deployment: how many batches have a receipt that verifies with the
+pinned key, how many have none, how many have one that fails and why, whether
+the line chain is intact, and the batch sequence range. With --checkpoint FILE,
+a {"statement","signature"} checkpoint the deployment published, it verifies the
+checkpoint with the pinned key, checks its account against the receipts', and
+says which receipts the checkpoint covers. It exits 0 when everything present
+verifies, 1 when anything fails verification or the chain is broken, and 2 on a
+usage error. With --json it prints one apiVersion, kind and data object.
+
 brig help lists every command, every flag and every setting.
 `
 
 func completeHost(rest []string, cur string) []string {
 	switch {
 	case len(rest) == 0 && !strings.HasPrefix(cur, "-"):
-		return []string{"status", "env"}
+		return []string{"status", "env", "verify"}
 	case len(rest) == 1 && rest[0] == "status" && strings.HasPrefix(cur, "-"):
 		return []string{"--json"}
+	case len(rest) == 1 && rest[0] == "verify" && strings.HasPrefix(cur, "-"):
+		return []string{"--checkpoint", "--json"}
 	}
 	return nil
 }
 
 func hostCmd(out io.Writer, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: brig host status|env [URL]; brig host --help says more")
+		return errors.New("usage: brig host status|env|verify [URL]; brig host --help says more")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -116,32 +132,36 @@ func hostCmd(out io.Writer, args []string) error {
 		return statusCmd(out, args[1:])
 	case "env":
 		return envCmd(out, args[1:])
+	case "verify":
+		return verifyCmd(out, args[1:])
 	case "report":
 		// Hidden: a run starts the reporting agent, a person has no reason to.
 		// It is not in the usage or the completion, and it never fails.
 		return hostagent.Run(out, args[1:])
 	}
-	return fmt.Errorf("brig host has no %q command; it has status and env", clean(args[0]))
+	return fmt.Errorf("brig host has no %q command; it has status, env and verify", clean(args[0]))
 }
 
 // clean makes a word safe to put in a message: control characters go.
 func clean(s string) string { return nofireauth.CleanLine(s) }
 
-// parse reads the one optional deployment argument and, when withJSON, --json.
-func parse(name string, args []string, withJSON bool) (arg string, asJSON, help bool, err error) {
+// parse reads the one optional deployment argument and the flags flags
+// declares on the set, which may come before or after the URL, as with brig
+// login. Every subcommand reads its arguments here, so a bad flag or a second
+// URL is the same usage error, exit 2, whichever subcommand it went to.
+func parse(name string, args []string, flags func(*flag.FlagSet)) (arg string, help bool, err error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	if withJSON {
-		fs.BoolVar(&asJSON, "json", false, "")
+	if flags != nil {
+		flags(fs)
 	}
-	// Flags may follow the URL, as with brig login.
 	var rest []string
 	for {
 		if err := fs.Parse(args); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
-				return "", false, true, nil
+				return "", true, nil
 			}
-			return "", false, false, fmt.Errorf("brig host %s: %s", name, clean(err.Error()))
+			return "", false, cli.Usagef("brig host %s: %s", name, clean(err.Error()))
 		}
 		if fs.NArg() == 0 {
 			break
@@ -150,12 +170,12 @@ func parse(name string, args []string, withJSON bool) (arg string, asJSON, help 
 		args = fs.Args()[1:]
 	}
 	if len(rest) > 1 {
-		return "", false, false, fmt.Errorf("brig host %s takes at most one deployment URL", name)
+		return "", false, cli.Usagef("brig host %s takes at most one deployment URL", name)
 	}
 	if len(rest) == 1 {
 		arg = rest[0]
 	}
-	return arg, asJSON, false, nil
+	return arg, false, nil
 }
 
 // load resolves the deployment and reads its record. found is false when this
@@ -300,7 +320,8 @@ type statusDocument struct {
 }
 
 func statusCmd(out io.Writer, args []string) error {
-	arg, asJSON, help, err := parse("status", args, true)
+	var asJSON bool
+	arg, help, err := parse("status", args, func(fs *flag.FlagSet) { fs.BoolVar(&asJSON, "json", false, "") })
 	if err != nil {
 		return err
 	}
@@ -415,7 +436,7 @@ func statusCmd(out io.Writer, args []string) error {
 }
 
 func envCmd(out io.Writer, args []string) error {
-	arg, _, help, err := parse("env", args, false)
+	arg, help, err := parse("env", args, nil)
 	if err != nil {
 		return err
 	}
