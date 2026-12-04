@@ -410,7 +410,7 @@ func TestRenderWritesCanonicalCIDRs(t *testing.T) {
 	for _, r := range np.Spec.Egress[1:] {
 		allow = append(allow, r.ToCIDR...)
 	}
-	for _, r := range np.Spec.EgressDeny {
+	for _, r := range policyDeny(t, np) {
 		deny = append(deny, r.ToCIDR...)
 	}
 	if want := []string{"10.0.0.0/8", "2001:db8::/32"}; !slices.Equal(allow, want) {
@@ -616,29 +616,29 @@ func TestRenderKeepsTheBrokerOutOfADenyCIDR(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []EgressDenyRule{{ToCIDRSet: []CIDRRule{{CIDR: "169.254.0.0/16", Except: []string{BrokerCIDR}}}}}
-	if !reflect.DeepEqual(np.Spec.EgressDeny, want) {
-		t.Errorf("egressDeny = %+v, want %+v", np.Spec.EgressDeny, want)
+	if !reflect.DeepEqual(policyDeny(t, np), want) {
+		t.Errorf("egressDeny = %+v, want %+v", policyDeny(t, np), want)
 	}
 	np, err = Render(withRoutes(denyOnly("169.254.0.0/16")), Options{BrokerCIDR: "169.254.171.9"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := np.Spec.EgressDeny[0].ToCIDRSet; len(got) != 1 || !slices.Equal(got[0].Except, []string{"169.254.171.9/32"}) {
-		t.Errorf("--broker-address is not the except: %+v", np.Spec.EgressDeny)
+	if got := policyDeny(t, np)[0].ToCIDRSet; len(got) != 1 || !slices.Equal(got[0].Except, []string{"169.254.171.9/32"}) {
+		t.Errorf("--broker-address is not the except: %+v", policyDeny(t, np))
 	}
 	np, err = Render(denyOnly("169.254.0.0/16"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []EgressDenyRule{{ToCIDR: []string{"169.254.0.0/16"}}}; !reflect.DeepEqual(np.Spec.EgressDeny, want) {
-		t.Errorf("without routes egressDeny = %+v, want %+v", np.Spec.EgressDeny, want)
+	if want := []EgressDenyRule{{ToCIDR: []string{"169.254.0.0/16"}}}; !reflect.DeepEqual(policyDeny(t, np), want) {
+		t.Errorf("without routes egressDeny = %+v, want %+v", policyDeny(t, np), want)
 	}
 	np, err = Render(withRoutes(denyOnly("203.0.113.0/24")), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []EgressDenyRule{{ToCIDR: []string{"203.0.113.0/24"}}}; !reflect.DeepEqual(np.Spec.EgressDeny, want) {
-		t.Errorf("a deny away from the broker egressDeny = %+v, want %+v", np.Spec.EgressDeny, want)
+	if want := []EgressDenyRule{{ToCIDR: []string{"203.0.113.0/24"}}}; !reflect.DeepEqual(policyDeny(t, np), want) {
+		t.Errorf("a deny away from the broker egressDeny = %+v, want %+v", policyDeny(t, np), want)
 	}
 	_, err = Render(withRoutes(denyOnly("169.254.171.1/32")), Options{})
 	if err == nil || !strings.Contains(err.Error(), "deny[0]") || !strings.Contains(err.Error(), "broker") {
@@ -729,11 +729,11 @@ func TestRenderDenyOfTheClusterDeniesPodsAndNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(np.Spec.EgressDeny[0].ToCIDR, []string{"10.0.0.0/8"}) {
-		t.Errorf("the deny CIDR is not rendered first: %+v", np.Spec.EgressDeny)
+	if !slices.Equal(policyDeny(t, np)[0].ToCIDR, []string{"10.0.0.0/8"}) {
+		t.Errorf("the deny CIDR is not rendered first: %+v", policyDeny(t, np))
 	}
 	want := clusterDeny()
-	if got := np.Spec.EgressDeny[1:]; !reflect.DeepEqual(got, want) {
+	if got := policyDeny(t, np)[1:]; !reflect.DeepEqual(got, want) {
 		t.Errorf("cluster deny = %+v, want %+v", got, want)
 	}
 	// The pod selectors require the namespace label. Without it NotIn would
@@ -810,8 +810,8 @@ func TestRenderDenyUnderClusterWithTheRanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(np.Spec.EgressDeny); got != 2+len(clusterDeny()) {
-		t.Errorf("%d deny rules, want the two CIDRs and the cluster deny: %+v", got, np.Spec.EgressDeny)
+	if got := len(policyDeny(t, np)); got != 2+len(clusterDeny()) {
+		t.Errorf("%d deny rules, want the two CIDRs and the cluster deny: %+v", got, policyDeny(t, np))
 	}
 }
 
@@ -897,14 +897,14 @@ func TestRenderAnIPv6DenyWithTheClusterIPv6Range(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(np.Spec.EgressDeny) != 1 {
-		t.Errorf("a deny outside the cluster rendered %d rules, want 1: %+v", len(np.Spec.EgressDeny), np.Spec.EgressDeny)
+	if len(policyDeny(t, np)) != 1 {
+		t.Errorf("a deny outside the cluster rendered %d rules, want 1: %+v", len(policyDeny(t, np)), policyDeny(t, np))
 	}
 	np, err = Render(cidrPolicy(v1alpha1.EgressAllow, nil, []string{"2600:1f14::/32"}), Options{ClusterCIDRs: ranges})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(np.Spec.EgressDeny); got != 1+len(clusterDeny()) {
+	if got := len(policyDeny(t, np)); got != 1+len(clusterDeny()) {
 		t.Errorf("a deny of the cluster's IPv6 range rendered %d rules, want the CIDR and the cluster deny", got)
 	}
 }
@@ -1026,11 +1026,112 @@ func TestRenderAPartialClusterDenyRendersWhereThePodCannotReachIt(t *testing.T) 
 	if err != nil {
 		t.Fatalf("a partial deny under a closed cluster: %v", err)
 	}
-	if !reflect.DeepEqual(np.Spec.EgressDeny, []EgressDenyRule{{ToCIDR: []string{"10.2.5.0/24"}}}) {
-		t.Errorf("egressDeny = %+v, want the toCIDR alone", np.Spec.EgressDeny)
+	if got := policyDeny(t, np); !reflect.DeepEqual(got, []EgressDenyRule{{ToCIDR: []string{"10.2.5.0/24"}}}) {
+		t.Errorf("policy deny = %+v, want the toCIDR alone", got)
 	}
 	// Negative: where the pod reaches the cluster, it is still refused.
 	if _, err := Render(cidrPolicy(v1alpha1.EgressAllow, nil, []string{"10.2.5.0/24"}), Options{ClusterCIDRs: clusterRanges}); err == nil {
 		t.Error("a partial deny under an allow default rendered")
+	}
+}
+
+// policyDeny returns the deny rules of np that come from the policy. It
+// checks that the object starts with the rules every object has, and leaves
+// out the deny of the other ports of an opened address at the end.
+func policyDeny(t *testing.T, np *NetworkPolicy) []EgressDenyRule {
+	t.Helper()
+	if len(np.Spec.EgressDeny) < len(alwaysDeny) {
+		t.Fatalf("egressDeny has %d rules, fewer than the %d every object starts with: %+v", len(np.Spec.EgressDeny), len(alwaysDeny), np.Spec.EgressDeny)
+	}
+	for i, c := range alwaysDeny {
+		r := np.Spec.EgressDeny[i]
+		got := ""
+		switch {
+		case len(r.ToCIDR) == 1:
+			got = r.ToCIDR[0]
+		case len(r.ToCIDRSet) == 1:
+			got = r.ToCIDRSet[0].CIDR
+		}
+		if got != c {
+			t.Fatalf("egressDeny[%d] = %+v, want the deny of %s every object starts with", i, r, c)
+		}
+	}
+	rest := np.Spec.EgressDeny[len(alwaysDeny):]
+	for len(rest) > 0 {
+		last := rest[len(rest)-1]
+		if len(last.ToCIDR) != 1 || len(last.ToPorts) == 0 {
+			break
+		}
+		rest = rest[:len(rest)-1]
+	}
+	return rest
+}
+
+// Brig refuses the link-local range, and all IPv6, with or without a policy,
+// and the renderer wrote no deny for them: under an allow default, or a deny
+// default that allows 0.0.0.0/0, a pod on EKS read the node's instance-role
+// credentials from 169.254.169.254, or the Pod Identity agent's over IPv6 at
+// fd00:ec2::23. Every object now starts with a deny of 169.254.0.0/16,
+// fd00:ec2::/64 and fe80::/10. It leaves out only the addresses it opens
+// itself, the broker for routes and MCP servers and the Pod Identity agent
+// under --pod-identity, and keeps their other ports denied.
+func TestRenderAlwaysDeniesTheMetadataService(t *testing.T) {
+	set := func(c string, except ...string) EgressDenyRule {
+		if len(except) == 0 {
+			return EgressDenyRule{ToCIDR: []string{c}}
+		}
+		return EgressDenyRule{ToCIDRSet: []CIDRRule{{CIDR: c, Except: except}}}
+	}
+	ports := func(c string, lo, hi int) EgressDenyRule {
+		return EgressDenyRule{ToCIDR: []string{c}, ToPorts: []PortRule{{Ports: []PortProtocol{
+			{Port: "1", EndPort: lo, Protocol: "ANY"},
+			{Port: strconv.Itoa(hi), EndPort: 65535, Protocol: "ANY"},
+		}}}}
+	}
+	withRoutes := func(p *v1alpha1.Policy) *v1alpha1.Policy {
+		p.Spec.Routes = []v1alpha1.Route{{Name: "r"}}
+		return p
+	}
+	allow := func() *v1alpha1.Policy { return cidrPolicy(v1alpha1.EgressAllow, nil, nil) }
+	v6, ll := set("fd00:ec2::/64"), set("fe80::/10")
+	for name, tc := range map[string]struct {
+		p    *v1alpha1.Policy
+		o    Options
+		want []EgressDenyRule
+	}{
+		"allow default": {allow(), Options{}, []EgressDenyRule{set("169.254.0.0/16"), v6, ll}},
+		"deny default, all v4": {cidrPolicy(v1alpha1.EgressDeny, []string{"0.0.0.0/0"}, nil), Options{},
+			[]EgressDenyRule{set("169.254.0.0/16"), v6, ll}},
+		"routes": {withRoutes(allow()), Options{},
+			[]EgressDenyRule{set("169.254.0.0/16", BrokerCIDR), v6, ll, ports(BrokerCIDR, 442, 444)}},
+		"pod identity": {allow(), Options{PodIdentity: true}, []EgressDenyRule{
+			set("169.254.0.0/16", PodIdentityCIDR), set("fd00:ec2::/64", PodIdentityCIDR6), ll,
+			ports(PodIdentityCIDR, 79, 81), ports(PodIdentityCIDR6, 79, 81)}},
+		"routes and pod identity": {withRoutes(allow()), Options{PodIdentity: true}, []EgressDenyRule{
+			set("169.254.0.0/16", BrokerCIDR, PodIdentityCIDR), set("fd00:ec2::/64", PodIdentityCIDR6), ll,
+			ports(BrokerCIDR, 442, 444), ports(PodIdentityCIDR, 79, 81), ports(PodIdentityCIDR6, 79, 81)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			np, err := Render(tc.p, tc.o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(np.Spec.EgressDeny, tc.want) {
+				t.Errorf("egressDeny = %+v, want %+v", np.Spec.EgressDeny, tc.want)
+			}
+		})
+	}
+	// A policy deny of the Pod Identity agent's address alone is refused
+	// under --pod-identity, as one of the broker's is with routes.
+	_, err := Render(cidrPolicy(v1alpha1.EgressAllow, nil, []string{"169.254.170.23/32"}), Options{PodIdentity: true})
+	if err == nil || !strings.Contains(err.Error(), "deny[0]") || !strings.Contains(err.Error(), "Pod Identity") {
+		t.Errorf("a deny of the Pod Identity agent alone: err = %v, want one naming deny[0] and Pod Identity", err)
+	}
+	// The broker may not take the address of the metadata service, which
+	// the object would then open.
+	for _, b := range []string{"169.254.169.254", "fd00:ec2::254"} {
+		if _, err := Render(withRoutes(allow()), Options{BrokerCIDR: b}); err == nil || !strings.Contains(err.Error(), "metadata") {
+			t.Errorf("--broker-address %s: err = %v, want one naming the metadata service", b, err)
+		}
 	}
 }

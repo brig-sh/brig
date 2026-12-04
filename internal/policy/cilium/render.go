@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
@@ -100,12 +101,19 @@ type Options struct {
 // Under an allow default, enableDefaultDeny.egress is false and the allow
 // rules are left out, because Cilium already lets that traffic through.
 //
+// The egressDeny list always starts with a deny of each range in alwaysDeny,
+// the IPv4 and IPv6 ranges of the cloud metadata service and IPv6
+// link-local, which brig refuses with or without a policy.
+//
 // Each deny CIDR becomes its own egressDeny toCIDR entry, in document order.
 // A CIDR is masked, and an IPv4-mapped one is written as the IPv4 prefix it
-// names. When p has routes or MCP servers, a deny CIDR that covers the
-// broker's address is written as toCIDRSet with the broker in except, since
-// brig reaches the broker before it reads the deny; a deny of the broker's
-// address alone is an error.
+// names. A deny that covers an address the object opens is written as
+// toCIDRSet with that address in except: the broker when p has routes or MCP
+// servers, since brig reaches the broker before it reads the deny, and the
+// Pod Identity agent under o.PodIdentity. A deny of the address's other
+// ports follows at the end, since the object opens it on one port only. A
+// deny of such an address alone is an error, and so is a broker address of
+// the metadata service.
 // Cilium has no toFQDNs for egressDeny, so a deny host cannot be rendered.
 // Under a deny default, a deny host that no allow host covers is already
 // refused and is dropped; for a deny host with '*', no allow host may match
@@ -210,6 +218,28 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 	}
 	if o.Cluster {
 		np.Spec.Egress = append(np.Spec.Egress, EgressRule{ToEntities: []string{"cluster"}})
+	}
+	// opened lists the addresses this object opens on its own. Brig
+	// reaches the broker before it reads the deny rules, so a deny that
+	// covers the broker leaves the routes and MCP servers working.
+	var opened []opening
+	if needsBroker {
+		opened = append(opened, opening{broker, BrokerPort, "the node broker, which serves the policy's routes and MCP servers at brig.internal"})
+	}
+	if o.PodIdentity {
+		opened = append(opened,
+			opening{PodIdentityCIDR, PodIdentityPort, "the EKS Pod Identity agent, which --pod-identity opens"},
+			opening{PodIdentityCIDR6, PodIdentityPort, "the EKS Pod Identity agent, which --pod-identity opens"})
+	}
+	// Brig refuses these ranges with or without a policy. Without the deny,
+	// a pod under an allow default reads the node's credentials from the
+	// cloud metadata service.
+	for _, c := range alwaysDeny {
+		dr, hit := carve(c, opened)
+		if hit != nil {
+			return nil, fmt.Errorf("%s is %s, which every object denies", hit.cidr, c)
+		}
+		np.Spec.EgressDeny = append(np.Spec.EgressDeny, dr)
 	}
 
 	// allowHosts holds the normalized allow hosts and their index, for the
@@ -331,17 +361,12 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 			case reach == reachNone && reaches && len(res.cluster) > 0 && isPrivate(netip.MustParsePrefix(c)):
 				np.warnings = append(np.warnings, fmt.Sprintf("deny[%d] cidr %q is a private range outside --cluster-cidr. If pods or nodes of the cluster take addresses from it, add it to --cluster-cidr, or the deny does not reach them. If it is the Service range, the deny does not apply either: Cilium turns a Service address into a pod's before policy, and the Service range does not belong in --cluster-cidr", i, r.CIDR))
 			}
-			// Brig sends a call to brig.internal to the broker before it
-			// reads the deny rules, so a deny that covers the broker's
-			// address leaves the routes and MCP servers working. Cilium
-			// applies a deny before any allow, so the broker is carved out
-			// of it. A deny of the broker's address alone cannot be carved.
-			dr := EgressDenyRule{ToCIDR: []string{c}}
-			if bp, cp := netip.MustParsePrefix(broker), netip.MustParsePrefix(c); needsBroker && cp.Bits() <= bp.Bits() && cp.Contains(bp.Addr()) {
-				if cp == bp {
-					return nil, fmt.Errorf("deny[%d] cidr %q is the address of the node broker, which serves the policy's routes and MCP servers at brig.internal; brig reaches the broker before it reads the deny, and Cilium cannot deny the address and keep the broker open, so drop the deny", i, r.CIDR)
-				}
-				dr = EgressDenyRule{ToCIDRSet: []CIDRRule{{CIDR: c, Except: []string{broker}}}}
+			// Cilium applies a deny before any allow, so an address this
+			// object opens is cut out of a deny that covers it. A deny of
+			// exactly that address cannot be cut.
+			dr, hit := carve(c, opened)
+			if hit != nil {
+				return nil, fmt.Errorf("deny[%d] cidr %q is the address of %s, and Cilium cannot deny the address and keep it open, so drop the deny", i, r.CIDR, hit.what)
 			}
 			np.Spec.EgressDeny = append(np.Spec.EgressDeny, dr)
 		case r.Host != "":
@@ -391,6 +416,15 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 	if denyCluster {
 		np.Spec.EgressDeny = append(np.Spec.EgressDeny, clusterDeny()...)
 	}
+	// An opening taken out of a deny is open on every port. Brig opens it
+	// on its one port only, so its other ports stay denied.
+	for _, op := range opened {
+		if slices.ContainsFunc(np.Spec.EgressDeny, func(r EgressDenyRule) bool {
+			return slices.ContainsFunc(r.ToCIDRSet, func(c CIDRRule) bool { return slices.Contains(c.Except, op.cidr) })
+		}) {
+			np.Spec.EgressDeny = append(np.Spec.EgressDeny, portsDeny(op))
+		}
+	}
 
 	dns := []DNSRule{{MatchPattern: "*"}}
 	if deny {
@@ -411,6 +445,65 @@ func Render(p *v1alpha1.Policy, o Options) (*NetworkPolicy, error) {
 	}
 	np.Spec.Egress[0].ToPorts[0].Rules.DNS = dns
 	return np, nil
+}
+
+// alwaysDeny lists the ranges every rendered object denies, as brig's own
+// enforcer refuses them whatever the policy says. 169.254.0.0/16 holds the
+// cloud metadata service and the EKS Pod Identity agent. fd00:ec2::/64 holds
+// the IPv6 addresses of the EC2 metadata service, its DNS resolver and the
+// Pod Identity agent, and fe80::/10 is IPv6 link-local.
+var alwaysDeny = []string{"169.254.0.0/16", "fd00:ec2::/64", "fe80::/10"}
+
+// metadataAddrs are the addresses of the EC2 metadata service. The broker
+// may not take one, since the object would open it.
+var metadataAddrs = []string{"169.254.169.254/32", "fd00:ec2::254/128"}
+
+// opening is an address the rendered object opens on one TCP port, which a
+// deny that covers it must leave out.
+type opening struct {
+	// cidr is the address, as a prefix of its full length.
+	cidr string
+	// port is the one port the object opens it on.
+	port string
+	// what names the address in an error.
+	what string
+}
+
+// portsDeny returns the deny of every port of o.cidr but o.port. carve takes
+// an opening out of a deny on every port, so this keeps the rest of the
+// address denied, as brig does.
+func portsDeny(o opening) EgressDenyRule {
+	p, _ := strconv.Atoi(o.port)
+	var ports []PortProtocol
+	if p > 1 {
+		ports = append(ports, PortProtocol{Port: "1", EndPort: p - 1, Protocol: "ANY"})
+	}
+	if p < 65535 {
+		ports = append(ports, PortProtocol{Port: strconv.Itoa(p + 1), EndPort: 65535, Protocol: "ANY"})
+	}
+	return EgressDenyRule{ToCIDR: []string{o.cidr}, ToPorts: []PortRule{{Ports: ports}}}
+}
+
+// carve returns the deny rule for the canonical CIDR c, with every opening
+// that c covers in except. It returns the opening that c is equal to, if any,
+// since a deny of exactly that address cannot leave it out.
+func carve(c string, open []opening) (EgressDenyRule, *opening) {
+	cp := netip.MustParsePrefix(c)
+	var except []string
+	for i, o := range open {
+		op := netip.MustParsePrefix(o.cidr)
+		if !cp.Contains(op.Addr()) || cp.Bits() > op.Bits() {
+			continue
+		}
+		if cp == op {
+			return EgressDenyRule{}, &open[i]
+		}
+		except = append(except, o.cidr)
+	}
+	if len(except) == 0 {
+		return EgressDenyRule{ToCIDR: []string{c}}, nil
+	}
+	return EgressDenyRule{ToCIDRSet: []CIDRRule{{CIDR: c, Except: except}}}, nil
 }
 
 // searchDepth returns how many labels the patterns of a search domain cover
@@ -485,6 +578,9 @@ func (o Options) resolve() (resolved, error) {
 		b, err := brokerPrefix(o.BrokerCIDR)
 		if err != nil {
 			return res, err
+		}
+		if slices.Contains(metadataAddrs, b) {
+			return res, fmt.Errorf("broker address %q is the EC2 metadata service, which the object would open to the pod", o.BrokerCIDR)
 		}
 		res.broker = b
 	}
