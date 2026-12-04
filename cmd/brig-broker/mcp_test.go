@@ -53,6 +53,13 @@ func mcpResult(w http.ResponseWriter, _ *http.Request) {
 // records the request; nil is mcpResult.
 func newMCPRig(t *testing.T, answer http.HandlerFunc) *mcpRig {
 	t.Helper()
+	return newMCPRigHelper(t, answer, nil)
+}
+
+// newMCPRigHelper is newMCPRig whose broker finds its credential helper with
+// helper. nil is the broker's own lookup.
+func newMCPRigHelper(t *testing.T, answer http.HandlerFunc, helper func() (string, error)) *mcpRig {
+	t.Helper()
 	if answer == nil {
 		answer = mcpResult
 	}
@@ -67,7 +74,7 @@ func newMCPRig(t *testing.T, answer http.HandlerFunc) *mcpRig {
 		answer(w, r)
 	}))
 	t.Cleanup(up.Close)
-	cfg := serverConfig{dir: shortDir(t), logTo: io.Discard, transport: transportTo(up)}
+	cfg := serverConfig{dir: shortDir(t), logTo: io.Discard, transport: transportTo(up), helper: helper}
 	rig.running = startBrokerWith(t, cfg, nil)
 	if err := rig.store.Create(mcpSecretName, []byte(mcpSecretValue)); err != nil {
 		t.Fatal(err)
@@ -354,7 +361,7 @@ func TestMCPRefusesUnexpandableRegistration(t *testing.T) {
 		Tools:      &v1alpha1.MCPTools{Allow: []string{"*"}}}}
 	rig.addMCP(t, "brig-b", internalB, asWritten)
 	for _, id := range []string{"brig-a", "brig-b"} {
-		if got := rig.mcpServersOf(t, id).servers["nofire"].URL; got != "https://mcp.nofire.ai/mcp" {
+		if got := rig.mcpServersOf(t, id).servers["nofire"].server.URL; got != "https://mcp.nofire.ai/mcp" {
 			t.Errorf("%s: the preset server is served at %q", id, got)
 		}
 	}

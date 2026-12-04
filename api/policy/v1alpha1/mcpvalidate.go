@@ -67,7 +67,7 @@ func (s *MCPServer) validate(expanded bool) error {
 		if complete {
 			return fmt.Errorf("url is required")
 		}
-	} else if err := checkMCPURL(s.URL); err != nil {
+	} else if err := CheckMCPURL(s.URL); err != nil {
 		return err
 	}
 	if s.Credential != nil {
@@ -115,6 +115,19 @@ func (s *MCPServer) validateInject(complete bool) error {
 	if in.Headers == nil {
 		return fmt.Errorf("inject needs headers.set")
 	}
+	// A build may supply a preset server's credential, so the preset needs no
+	// secretRef here. A run whose build supplies none refuses the server, so
+	// {value} is never sent unfilled. A header without {value} would still
+	// hold its value in the policy itself, refused below for every server.
+	if s.Preset != "" && s.Credential == nil {
+		for _, hd := range in.Headers.Set {
+			if !strings.Contains(hd.Value, PlaceholderValue) {
+				return fmt.Errorf("inject.headers.set %s holds a value of its own; name the secret in "+
+					"credential.secretRef, never in a header value", hd.Name)
+			}
+		}
+		return in.Headers.validate(false)
+	}
 	// With no credential, {value} has nothing to stand for: the server would
 	// load, and the proxy would refuse every request it sends.
 	if complete && s.Credential == nil {
@@ -134,10 +147,11 @@ func (s *MCPServer) validateInject(complete bool) error {
 	return in.Headers.validate(complete && s.Credential != nil)
 }
 
-// checkMCPURL refuses an MCP endpoint that is not an https:// URL, or that
+// CheckMCPURL refuses an MCP endpoint that is not an https:// URL, or that
 // carries a secret in the URL. Unlike a route upstream, an MCP endpoint has a
-// path.
-func checkMCPURL(raw string) error {
+// path. It is exported so an endpoint a build supplies is held to the same
+// rules.
+func CheckMCPURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("url %q is not a URL: %w", raw, err)

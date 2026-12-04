@@ -1,12 +1,16 @@
 package wrap
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -31,6 +35,189 @@ const mcpKind = "mcp"
 // configuration names it, and Claude Code expands it when it reads the file,
 // so the token is never written into the guest.
 const mcpTokenVar = "BRIG_MCP_TOKEN"
+
+// MCPCredentialServer is a preset server of a run, as an MCPCredential is
+// told of it.
+type MCPCredentialServer struct {
+	Name   string
+	Preset v1alpha1.MCPPreset
+	// SecretRef is the secret the server names, or "" when it names none.
+	SecretRef string
+}
+
+// MCPCredentialRun describes the run an MCPCredential is asked about. It
+// carries names and facts only, nothing a build could use to change the run.
+type MCPCredentialRun struct {
+	// Profile is the name of the profile the run boots, and Sandbox the
+	// sandbox it boots or joins.
+	Profile, Sandbox string
+	// NoTerminal says the run has no terminal to ask the person on.
+	NoTerminal bool
+	// Verbosity is how much the run says about itself, so a build prints at
+	// the level the person asked for.
+	Verbosity Verbosity
+	// Preview says the run is only reported, by brig plan or brig info.
+	// Nothing after Load runs for it, so Prepare is never called.
+	Preview bool
+	// Servers are the run's preset servers, the only ones a source may
+	// serve.
+	Servers []MCPCredentialServer
+}
+
+// MCPCredentialSource is where the broker gets one preset server's token in
+// place of a secret. See injector.MCPSource.
+type MCPCredentialSource struct {
+	// Label names the source to a person, in the plan and the approval, in
+	// place of a secret's name.
+	Label string
+	// URL is where the token goes, in place of the preset's url.
+	URL string
+	// Args are the helper's arguments before URL.
+	Args []string
+}
+
+// MCPCredentials is a build's answer about one run.
+type MCPCredentials struct {
+	// Sources are by server name. A server with no source keeps its
+	// credential.secretRef, and one with neither is refused.
+	Sources map[string]MCPCredentialSource
+	// Prepare, if set, runs after the run is admitted and before it boots.
+	// It may ask the person and wait on them, which Load must not: Load
+	// also serves a target run before its approval. An error stops the run.
+	Prepare func(ctx context.Context) error
+}
+
+// MCPCredential lets a build supply the credential of a run's preset MCP
+// servers. Load calls it once, and only for a run with a preset server. It
+// must not ask the person or wait on them: that is Prepare's. An error stops
+// the run before it boots.
+type MCPCredential func(ctx context.Context, run MCPCredentialRun) (MCPCredentials, error)
+
+// noCredentialRefusal is the refusal of a preset server that has no
+// credential and no source to stand for one.
+const noCredentialRefusal = "mcp server %s names no credential, and none was supplied for it; " +
+	"name credential.secretRef"
+
+// mcpSourceFor is the source of entry e among sources, or nil. Only a preset
+// server has one: a server that names the preset's URL by hand is not the
+// preset, so the supplied token never reaches it.
+func mcpSourceFor(e policy.MCPEntry, sources map[string]MCPCredentialSource) *MCPCredentialSource {
+	if e.Server.Preset == "" {
+		return nil
+	}
+	src, ok := sources[e.Server.Name]
+	if !ok {
+		return nil
+	}
+	return &src
+}
+
+// askMCPCredential asks hook for the sources of the preset servers among
+// mcp, and checks its answer. It returns nothing when there is no hook or
+// no such server.
+func askMCPCredential(hook MCPCredential, mcp []policy.MCPEntry, run MCPCredentialRun) (MCPCredentials, error) {
+	if hook == nil {
+		return MCPCredentials{}, nil
+	}
+	for _, e := range mcp {
+		if e.Server.Preset == "" {
+			continue
+		}
+		sv := MCPCredentialServer{Name: e.Server.Name, Preset: e.Server.Preset}
+		if c := e.Server.Credential; c != nil {
+			sv.SecretRef = c.SecretRef.Name
+		}
+		run.Servers = append(run.Servers, sv)
+	}
+	if len(run.Servers) == 0 {
+		return MCPCredentials{}, nil
+	}
+	got, err := hook(context.Background(), run)
+	if err != nil {
+		return MCPCredentials{}, fmt.Errorf("the credential of the MCP servers could not be supplied: %w", err)
+	}
+	// The broker checks the URL again. Checked here too, so the plan never
+	// shows a source the broker would refuse.
+	for name, src := range got.Sources {
+		if !slices.ContainsFunc(run.Servers, func(sv MCPCredentialServer) bool { return sv.Name == name }) {
+			return MCPCredentials{}, fmt.Errorf("the build supplied a credential for mcp server %s, "+
+				"which is not a preset server of the run", printable(name))
+		}
+		if src.Label == "" {
+			return MCPCredentials{}, fmt.Errorf("the build supplied a credential for mcp server %s with no label", name)
+		}
+		if err := v1alpha1.CheckMCPURL(src.URL); err != nil {
+			return MCPCredentials{}, fmt.Errorf("the build supplied a credential for mcp server %s: %s", name,
+				printable(err.Error()))
+		}
+	}
+	return got, nil
+}
+
+// sourceReplacedSecrets are the secrets that only servers with a source
+// name. They stay withheld from the guest, and the broker never reads them,
+// so the run does not need them in the store. A secret a route or another
+// server also names is still read, and is not one of them.
+func sourceReplacedSecrets(routes map[string]string, servers []policy.MCPEntry,
+	sources map[string]MCPCredentialSource) []string {
+	replaced, read := map[string]bool{}, map[string]bool{}
+	for name := range routes {
+		read[name] = true
+	}
+	for _, e := range servers {
+		c := e.Server.Credential
+		if c == nil || c.SecretRef.Name == "" {
+			continue
+		}
+		if mcpSourceFor(e, sources) != nil {
+			replaced[c.SecretRef.Name] = true
+		} else {
+			read[c.SecretRef.Name] = true
+		}
+	}
+	var out []string
+	for name := range replaced {
+		if !read[name] {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// prepareMCPCredential runs the build's Prepare, if it gave one. EnsureRunning
+// calls it after the admission, so a target run that was not approved never
+// reaches a step that can ask the person anything.
+func (c *Config) prepareMCPCredential() error {
+	if c.mcpPrepare == nil {
+		return nil
+	}
+	if err := c.mcpPrepare(context.Background()); err != nil {
+		return fmt.Errorf("the credential of the MCP servers of %s could not be prepared: %w", c.VMName, err)
+	}
+	return nil
+}
+
+// printable is s with each rune a terminal would not show as itself, such as
+// a C1 control, a bidi override or a line separator, written as a \u escape.
+// A URL or a label can carry such runes, and printed raw they could make the
+// plan or the approval read as something else.
+func printable(s string) string {
+	if !strings.ContainsFunc(s, notPrintable) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if notPrintable(r) {
+			fmt.Fprintf(&b, "\\u%04x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func notPrintable(r rune) bool { return !unicode.IsPrint(r) }
 
 // brokerProcess serves MCP servers as it serves routes, from the broker
 // directory under ~/.brig/host.
@@ -58,6 +245,9 @@ func (b *brokerProcess) MintMCP(r injector.MCPMintRequest) (string, error) {
 // secret, with the server that names each. Each stays on the host as a
 // route's does: the broker sends it upstream, and a copy in the guest would
 // reach the server around the tool allowlist.
+//
+// A server with a credential source is listed too. The broker never reads
+// its secret, but a copy in the guest would still reach the server.
 func brokeredMCPSecrets(servers []policy.MCPEntry) map[string]string {
 	out := map[string]string{}
 	for _, e := range servers {
@@ -143,6 +333,13 @@ func (c *Config) mcpRefusal() error {
 	if len(c.mcp) == 0 {
 		return nil
 	}
+	// A preset sends {value} in a header. With no secret and no source
+	// there is nothing to fill it with.
+	for _, e := range c.mcp {
+		if e.Server.Preset != "" && e.Server.Credential == nil && mcpSourceFor(e, c.mcpSources) == nil {
+			return fmt.Errorf(noCredentialRefusal, e.Server.Name)
+		}
+	}
 	list, plural := c.mcpList()
 	declares, wayOut := "declares", "detach the policy"
 	if plural {
@@ -196,7 +393,11 @@ func (c *Config) serveMCP() error {
 	b := c.routeBroker()
 	reg := injector.MCPSandbox{ID: c.VMName, Profile: c.brokerProfile(), BrigInternal: addr.String()}
 	for _, e := range c.mcp {
-		reg.Servers = append(reg.Servers, injector.MCPServer{Policy: e.Policy, Server: e.Server})
+		sv := injector.MCPServer{Policy: e.Policy, Server: e.Server}
+		if src := mcpSourceFor(e, c.mcpSources); src != nil {
+			sv.Source = &injector.MCPSource{URL: src.URL, Args: slices.Clone(src.Args)}
+		}
+		reg.Servers = append(reg.Servers, sv)
 	}
 	added, err := b.RegisterMCP(reg)
 	var ref *injector.RefusedError

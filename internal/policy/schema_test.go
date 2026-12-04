@@ -104,15 +104,16 @@ func TestThePolicySchemaRequiresTools(t *testing.T) {
 	}
 }
 
-// A preset sends the credential in a header, so a preset server with no
-// credential is refused at load. The schema makes an editor flag it too.
-func TestThePolicySchemaRequiresACredentialWithAPreset(t *testing.T) {
+// A preset sends the credential in a header, but a build may supply it, so
+// the schema must not flag a preset server with no credential that the
+// validator accepts.
+func TestThePolicySchemaAllowsANofirePresetWithoutCredential(t *testing.T) {
 	defs := object(t, readSchema(t)["$defs"], "$defs")
 	branches, _ := object(t, defs["mcpServer"], "mcpServer")["oneOf"].([]any)
 	for _, b := range branches {
 		required, _ := object(t, b, "mcpServer.oneOf")["required"].([]any)
-		if slices.Contains(required, any("preset")) && !slices.Contains(required, any("credential")) {
-			t.Errorf("mcpServer.oneOf branch %v names preset without credential", required)
+		if slices.Contains(required, any("preset")) && slices.Contains(required, any("credential")) {
+			t.Errorf("mcpServer.oneOf branch %v requires a credential with a preset", required)
 		}
 	}
 }

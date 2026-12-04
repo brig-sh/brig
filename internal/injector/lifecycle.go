@@ -497,19 +497,48 @@ func recordedPort(dir string) (int, error) {
 // Secret Service on the session bus, which DBUS_SESSION_BUS_ADDRESS and
 // XDG_RUNTIME_DIR name. BRIG_STATE_DIR places what a guest service keeps,
 // which the broker must find where brig does; it names a directory, not a
-// credential.
+// credential. The proxy and trust-store variables (HelperEnvNames) are for
+// the MCP credential helper the broker runs, which reaches the network as
+// brig does. They are passed under HelperEnvPrefix, never under their own
+// names: Go reads those for the broker's own transports, the renewal of a
+// route credential included, and for the system roots on Linux, so a proxy
+// or CA set in the shell that started the broker could read route
+// credentials.
 func brokerEnv() []string {
-	names := []string{"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "BRIG_STATE_DIR"}
-	if goruntime.GOOS == "linux" {
-		names = append(names, "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
-	}
 	var env []string
-	for _, k := range names {
+	for _, k := range BrokerEnvNames() {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
 	}
+	for _, k := range HelperEnvNames() {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, HelperEnvPrefix+k+"="+v)
+		}
+	}
 	return env
+}
+
+// BrokerEnvNames are the variables brokerEnv passes under their own names,
+// and the broker passes on to the MCP credential helper.
+func BrokerEnvNames() []string {
+	names := []string{"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "BRIG_STATE_DIR"}
+	if goruntime.GOOS == "linux" {
+		names = append(names, "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+	}
+	return names
+}
+
+// HelperEnvPrefix is the prefix under which brokerEnv passes each of
+// HelperEnvNames. The broker gives them back their own names in the
+// environment of the MCP credential helper alone.
+const HelperEnvPrefix = "BRIG_HELPER_"
+
+// HelperEnvNames are the proxy and trust-store variables brokerEnv passes
+// under HelperEnvPrefix, for the MCP credential helper.
+func HelperEnvNames() []string {
+	return []string{"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR"}
 }
 
 // Bin finds brig-broker: BRIG_BROKER_BIN, then beside the brig that runs,

@@ -46,6 +46,15 @@ type guestService struct {
 	// same reports whether a new registration's data equals the old one,
 	// so the nonce and the tokens minted under it survive.
 	same func(prev, next any) bool
+	// update, if set, takes into prev what of next same does not compare,
+	// when same reports true. s.mu is held.
+	update func(prev, next any)
+	// fresh, if set, checks the data of a registration of a sandbox that
+	// has none yet, and its error refuses it with 400. s.mu is held.
+	fresh func(next any) error
+	// dropped, if set, is told of the data of a registration that was
+	// dropped. s.mu is held.
+	dropped func(data any)
 	// serve answers one request that passed every shared check. session is
 	// the session the token was minted for, read from the verified token,
 	// so the service resolves and audits as a route of that session does.
@@ -134,7 +143,15 @@ func (s *server) registerService(kind, id string, internal netip.Addr, data any)
 			return injector.AddResponse{}, http.StatusConflict, fmt.Errorf(
 				"sandbox %s is registered for %s with other settings", id, kind)
 		}
+		if svc.update != nil {
+			svc.update(old.data, data)
+		}
 		return s.serviceAdded(id), http.StatusOK, nil
+	}
+	if svc.fresh != nil {
+		if err := svc.fresh(data); err != nil {
+			return injector.AddResponse{}, http.StatusBadRequest, err
+		}
 	}
 	// The routes and the guest services of a sandbox share its divert
 	// socket, which serves one brig.internal address. Routes that do not
@@ -218,6 +235,9 @@ func (s *server) unregisterServiceLocked(kind, id string) bool {
 	clear(reg.key)
 	reg.cancel()
 	delete(s.serviceRegs[kind], id)
+	if svc := s.services[kind]; svc.dropped != nil {
+		svc.dropped(reg.data)
+	}
 	if l := s.diverts[id]; l != nil {
 		l.release(kind)
 		if !l.held() {

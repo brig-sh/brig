@@ -108,6 +108,10 @@ type serverConfig struct {
 	// address, because a test can dial from no other. run never sets it. See
 	// canonicalAddr.
 	loopbackAddresses bool
+	// helper returns the checked path of the credential helper. nil is
+	// findHelper, the brig beside the broker's executable; tests point it at
+	// a temporary directory.
+	helper func() (string, error)
 }
 
 // lifecycleRenewer returns the Renewer that keeps a credential of lifecycle
@@ -186,6 +190,9 @@ type server struct {
 	// mcpGate bounds the MCP calls in flight per sandbox. See mcp.go.
 	mcpProxy *mcpproxy.Proxy
 	mcpGate  mcpGate
+	// helperTokens gets the token of a server with a credential source from
+	// the helper, and caches it. See mcpsource.go.
+	helperTokens *helperTokens
 }
 
 // newServer takes the lock, the keys and both listeners. It returns
@@ -282,6 +289,7 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 	}
 	s.creds = newCredentials(store, renewerFor, s.logger.Printf)
 	s.auditLog = slog.New(slog.NewTextHandler(s.audit, nil))
+	s.helperTokens = newHelperTokens(cfg.helper, cfg.now, filepath.Join(cfg.dir, helperCopyDir))
 	s.mcpProxy = s.newMCPProxy(cfg.transport)
 	s.addService(s.mcpService(mcpKey))
 	s.handler, err = broker.New(broker.Config{

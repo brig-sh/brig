@@ -43,7 +43,7 @@
   },
   "$defs": {
     "mcpServer": {
-      "description": "One MCP server behind the broker. Either a preset with a credential, or a full definition with url, credential and inject.",
+      "description": "One MCP server behind the broker. Either a preset, with a credential unless the build supplies one, or a full definition with url, credential and inject.",
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "tools"],
@@ -66,7 +66,7 @@
           "pattern": "^https://[^?@#]+$"
         },
         "credential": {
-          "description": "The secret that inject sends upstream. It is never delivered to the guest.",
+          "description": "The secret that inject sends upstream. It is never delivered to the guest. A preset server needs one unless the build supplies its credential.",
           "type": "object"
         },
         "inject": {
@@ -77,7 +77,7 @@
       },
       "oneOf": [
         {
-          "required": ["preset", "credential"],
+          "required": ["preset"],
           "not": { "anyOf": [{ "required": ["url"] }, { "required": ["inject"] }] }
         },
         {

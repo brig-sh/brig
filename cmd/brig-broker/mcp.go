@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
@@ -92,7 +94,101 @@ type mcpServers struct {
 	// workload is who the credentials are resolved for.
 	workload secret.Workload
 	// servers are the sandbox's servers, expanded, by name.
-	servers map[string]v1alpha1.MCPServer
+	servers map[string]mcpServer
+}
+
+// mcpServer is one registered MCP server. source is not part of its
+// identity: brig asks the build for it on each run, sh and exec, and brigd
+// never does, so the same servers can arrive with another source or none. A
+// registration of the same servers with a source replaces the stored one in
+// place, and one without keeps it, so neither revokes the running agent's
+// token. source holds nil for a server with no source.
+type mcpServer struct {
+	server v1alpha1.MCPServer
+	source *atomic.Pointer[mcpproxy.Source]
+}
+
+// sameMCP reports whether two registrations name the same workload and the
+// same servers, whatever their sources.
+func sameMCP(prev, next any) bool {
+	p, n := prev.(mcpServers), next.(mcpServers)
+	if p.workload != n.workload || len(p.servers) != len(n.servers) {
+		return false
+	}
+	for name, ps := range p.servers {
+		ns, ok := n.servers[name]
+		if !ok || !reflect.DeepEqual(ps.server, ns.server) {
+			return false
+		}
+	}
+	return true
+}
+
+// updateMCP takes into prev each source next carries, for a registration
+// sameMCP accepted, and drops the cached token of a source no registration
+// uses any more. s.mu is held.
+func (s *server) updateMCP(prev, next any) {
+	p, n := prev.(mcpServers), next.(mcpServers)
+	var replaced []mcpproxy.Source
+	for name, ns := range n.servers {
+		src := ns.source.Load()
+		if src == nil {
+			continue
+		}
+		if old := p.servers[name].source.Swap(src); old != nil {
+			replaced = append(replaced, *old)
+		}
+	}
+	s.forgetUnusedSources(replaced)
+}
+
+// freshMCP refuses a first registration with a preset server that has
+// neither a credential nor a source: every call to it would fail. A
+// registration of servers already registered may leave the source out, as
+// brigd's does, and keeps the stored one.
+func freshMCP(next any) error {
+	for _, sv := range next.(mcpServers).servers {
+		if sv.server.Credential == nil && sv.source.Load() == nil && sv.server.Preset != "" {
+			return fmt.Errorf("mcp %s: the server names no credential and the registration carries no "+
+				"credential source", sv.server.Name)
+		}
+	}
+	return nil
+}
+
+// droppedMCP drops the cached token of each source of a dropped
+// registration that no other registration uses, so a removed or revoked
+// sandbox leaves no token behind. s.mu is held.
+func (s *server) droppedMCP(data any) {
+	var srcs []mcpproxy.Source
+	for _, sv := range data.(mcpServers).servers {
+		if src := sv.source.Load(); src != nil {
+			srcs = append(srcs, *src)
+		}
+	}
+	s.forgetUnusedSources(srcs)
+}
+
+// forgetUnusedSources drops the cached token and the pinned helper of each of
+// srcs that no registered MCP server uses. s.mu is held.
+func (s *server) forgetUnusedSources(srcs []mcpproxy.Source) {
+	if len(srcs) == 0 {
+		return
+	}
+	used := map[string]bool{}
+	for _, reg := range s.serviceRegs[mcpKind] {
+		for _, sv := range reg.data.(mcpServers).servers {
+			if src := sv.source.Load(); src != nil {
+				used[sourceKey(*src)] = true
+			}
+		}
+	}
+	for _, src := range srcs {
+		if !used[sourceKey(src)] {
+			s.helperTokens.forget(src)
+			s.helperTokens.unpin(src)
+		}
+	}
 }
 
 // mcpService is the guest service of the MCP servers, signing with hostKey,
@@ -103,7 +199,10 @@ func (s *server) mcpService(hostKey []byte) *guestService {
 		label:     mcpLabel,
 		tokenType: mcpTokenType,
 		hostKey:   hostKey,
-		same:      func(prev, next any) bool { return reflect.DeepEqual(prev, next) },
+		same:      sameMCP,
+		update:    s.updateMCP,
+		fresh:     freshMCP,
+		dropped:   s.droppedMCP,
 		serve:     s.serveMCP,
 		// A probe of another sandbox, a request off brig.internal and a bad
 		// or replayed token each leave a line, as a refusal of serveMCP does.
@@ -126,9 +225,10 @@ func (s *server) newMCPProxy(transport http.RoundTripper) *mcpproxy.Proxy {
 		transport = mcpproxy.DefaultTransport()
 	}
 	return &mcpproxy.Proxy{
-		Credentials: s.creds,
-		Transport:   transport,
-		Audit:       s.writeMCPRecord,
+		Credentials:  s.creds,
+		SourceTokens: s.helperTokens,
+		Transport:    transport,
+		Audit:        s.writeMCPRecord,
 		// The guest is told the server is unreachable or its credential
 		// failed, and the reason, which can name host addresses or a host
 		// secret, goes to the broker log alone.
@@ -188,7 +288,12 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("sandbox %s: no mcp servers to register", req.ID), http.StatusBadRequest)
 		return
 	}
-	servers := map[string]v1alpha1.MCPServer{}
+	servers := map[string]mcpServer{}
+	var sources []mcpproxy.Source
+	// copies are the private copies of the helper, one per source, which
+	// are pinned once the registration succeeds and removed if it fails.
+	var copies []string
+	defer func() { s.helperTokens.release(copies) }()
 	for _, sv := range req.Servers {
 		e, err := expandRegistered(sv.Server)
 		if err != nil {
@@ -200,13 +305,40 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 				http.StatusBadRequest)
 			return
 		}
-		servers[e.Name] = e
+		// The preset is checked on the expanded server, so the supplied token
+		// goes to the source's URL alone, never to one a policy wrote.
+		source := new(atomic.Pointer[mcpproxy.Source])
+		if src := sv.Source; src != nil {
+			if flags := s.nodeFlags(); flags != "" {
+				// A node broker runs no brig of the host's: the helper would
+				// run with the node daemon's environment.
+				http.Error(w, fmt.Sprintf("sandbox %s: mcp %s: a broker started with %s does not take a "+
+					"credential source", req.ID, e.Name, flags), http.StatusBadRequest)
+				return
+			}
+			helperCopy, err := checkMCPSource(e, src, s.helperTokens.copyHelper)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
+				return
+			}
+			copies = append(copies, helperCopy)
+			source.Store(&mcpproxy.Source{URL: src.URL, Args: slices.Clone(src.Args)})
+			sources = append(sources, *source.Load())
+		}
+		servers[e.Name] = mcpServer{server: e, source: source}
 	}
 	data := mcpServers{workload: secret.Workload{Sandbox: req.ID, Profile: req.Profile}, servers: servers}
 	resp, status, err := s.registerService(mcpKind, req.ID, internal, data)
 	if err != nil {
 		serviceRefusal(w, err, status)
 		return
+	}
+	// A registration that carries a source runs the copy of the helper it
+	// verified, and asks it anew, so a token cached before the person's
+	// credential changed is not handed out.
+	for i, src := range sources {
+		s.helperTokens.pin(src, copies[i])
+		s.helperTokens.forget(src)
 	}
 	reply(w, resp)
 }
@@ -335,7 +467,7 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 	// resolved for it, as a route of that session resolves.
 	wl := reg.workload
 	wl.Session = session
-	s.mcpProxy.Serve(w, r.WithContext(ctx), mcpproxy.Target{Sandbox: wl, Server: srv})
+	s.mcpProxy.Serve(w, r.WithContext(ctx), mcpproxy.Target{Sandbox: wl, Server: srv.server, Source: srv.source.Load()})
 }
 
 // writeMCPAudit writes the line of one MCP request refused before the proxy.

@@ -274,6 +274,22 @@ type ReinstateResponse struct {
 type MCPServer struct {
 	Policy string             `json:"policy"`
 	Server v1alpha1.MCPServer `json:"server"`
+	// Source, if set, is where the broker gets the server's token in place
+	// of the secret the server names. The broker accepts it on a preset
+	// server alone.
+	Source *MCPSource `json:"source,omitempty"`
+}
+
+// MCPSource is a credential a build supplies for a preset server. The broker
+// runs the brig installed beside it as `brig mcp-credential <Args...> <URL>`,
+// and sends the token it prints to URL alone. The registration names no
+// binary: whoever can send one must not choose what the broker runs.
+type MCPSource struct {
+	// URL is where the token goes, in place of the preset's url.
+	URL string `json:"url"`
+	// Args are the helper's arguments before URL. They mean something to the
+	// build that supplied the source, and nothing to the broker.
+	Args []string `json:"args,omitempty"`
 }
 
 // MCPSandbox is a sandbox's MCP servers, the body of add-mcp. It is a

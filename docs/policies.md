@@ -1063,7 +1063,7 @@ the agent needs.
 | `preset` | no | `nofire`. Sets `transport`, `url` and `inject`. The preset fixes where the credential goes, so a server with a `preset` may not set `url` or `inject` |
 | `transport` | with no preset | `http`, the only value. `stdio` is refused |
 | `url` | with no preset | The upstream, `https://`, with no userinfo and no query string, as the upstream of a route |
-| `credential.secretRef.name` | with a preset, or when `inject` uses `{value}` | The secret in your store that the broker sends. The whole secret: `credential.field` is refused, and so is a secret that is a JSON document, as on a route without `credential.field`, since it would send every token in it. Brig refuses a header that holds `{value}` when the server names no credential |
+| `credential.secretRef.name` | with a preset, unless the build supplies the credential, or when `inject` uses `{value}` | The secret in your store that the broker sends. The whole secret: `credential.field` is refused, and so is a secret that is a JSON document, as on a route without `credential.field`, since it would send every token in it. Brig refuses a header that holds `{value}` when the server names no credential |
 | `inject.headers` | with no preset | The headers to set, with `{value}` standing for the secret, as for a [route](#route-fields). `inject.headers` is the only part of `inject` an MCP server accepts |
 | `tools.allow` | yes | The tools the agent may call, at least one. A preset never sets it. `"*"` allows every tool and is the only wildcard |
 

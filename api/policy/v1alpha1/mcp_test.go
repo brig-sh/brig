@@ -262,3 +262,64 @@ tools: {allow: [a]}
 		t.Fatal("DeepCopy of nil is not nil")
 	}
 }
+
+// nofireInject is the header the nofire preset sends, as preset expansion
+// writes it.
+func nofireInject() *Inject {
+	return &Inject{Headers: &HeaderInject{Set: []Header{{Name: "Authorization", Value: "Bearer " + PlaceholderValue}}}}
+}
+
+// A build may supply a preset server's credential, so the preset validates
+// with no credential.secretRef.
+func TestMCPNoFirePresetWithoutCredentialValid(t *testing.T) {
+	s := &MCPServer{
+		Name: "nofire", Preset: MCPPresetNofire, Transport: MCPTransportHTTP,
+		URL:    "https://mcp.nofire.ai/mcp",
+		Inject: nofireInject(), Tools: &MCPTools{Allow: []string{"query"}},
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A preset server with no credential still may not carry a secret in a
+// header value: the policy form, before any expansion, is refused.
+func TestMCPPresetWithoutCredentialRefusesALiteralHeader(t *testing.T) {
+	wantMCPError(t, mcpPolicy(`
+name: nofire
+preset: nofire
+tools:
+  allow: ["*"]
+inject:
+  headers:
+    set:
+      - name: X-Api-Key
+        value: sk-live-pasted
+`), "never in a header value")
+}
+
+// The exemption is a preset's alone: a server with a hand-written url still
+// needs a credential for {value}.
+func TestMCPOtherServerWithoutCredentialStillRefused(t *testing.T) {
+	s := &MCPServer{
+		Name: "docs", Transport: MCPTransportHTTP, URL: "https://mcp.nofire.ai/mcp",
+		Inject: nofireInject(), Tools: &MCPTools{Allow: []string{"query"}},
+	}
+	err := s.Validate()
+	want := "header Authorization sends {value}, so the server needs credential.secretRef"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("Validate = %v, want an error containing %q", err, want)
+	}
+}
+
+func TestMCPNoFireWithSecretRefStillValid(t *testing.T) {
+	s := &MCPServer{
+		Name: "nofire", Preset: MCPPresetNofire, Transport: MCPTransportHTTP,
+		URL:        "https://mcp.nofire.ai/mcp",
+		Credential: &CredentialRef{SecretRef: SecretRef{Name: "nofire-token"}},
+		Inject:     nofireInject(), Tools: &MCPTools{Allow: []string{"query"}},
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

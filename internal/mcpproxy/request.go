@@ -251,16 +251,20 @@ func ErrorBody(d Decision) []byte {
 	if len(id) == 0 || d.Verdict == RefuseParse || d.Verdict == RefuseBatch {
 		id = json.RawMessage("null")
 	}
+	return rpcErrorBody(id, code, msg)
+}
+
+// rpcErrorBody is the JSON-RPC error response to the request id, with code
+// and msg.
+func rpcErrorBody(id json.RawMessage, code int, msg string) []byte {
+	type rpcError struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
 	out, _ := json.Marshal(struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
-		Error   struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}{JSONRPC: "2.0", ID: id, Error: struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}{code, msg}})
+		Error   rpcError        `json:"error"`
+	}{JSONRPC: "2.0", ID: id, Error: rpcError{code, msg}})
 	return out
 }

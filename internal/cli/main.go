@@ -11,6 +11,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -215,6 +216,13 @@ type Options struct {
 	// brig plan, info and the other verbs do not call it. Brig Community
 	// sets none.
 	PolicySource wrap.PolicySource
+	// MCPCredential, when set, supplies the credential of a run's preset MCP
+	// servers. brig run, sh and exec, with a profile or with --target, call
+	// it to start the run. brig plan and info call it with Preview set, so a
+	// preview shows the source the run would use. A build that sets none
+	// refuses a preset server that names no credential. See
+	// wrap.MCPCredential.
+	MCPCredential wrap.MCPCredential
 }
 
 // Command is a verb that a build adds to the command line.
@@ -247,9 +255,24 @@ var (
 	// policySourceHook is the build's PolicySource, nil for a build that sets
 	// none.
 	policySourceHook wrap.PolicySource
+	// mcpCredentialHook is the build's MCPCredential, nil for a build that
+	// sets none.
+	mcpCredentialHook wrap.MCPCredential
 	// usageText is usage with the added verbs' lines.
 	usageText = usage
 )
+
+// previewMCPCredential wraps hook for a verb that only reports a run: it
+// sets Preview, so the hook knows that the run never reaches its Prepare.
+func previewMCPCredential(hook wrap.MCPCredential) wrap.MCPCredential {
+	if hook == nil {
+		return nil
+	}
+	return func(ctx context.Context, run wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+		run.Preview = true
+		return hook(ctx, run)
+	}
+}
 
 // usageAnchor is the line of usage that the added verbs' lines go above.
 const usageAnchor = "  brig telemetry status|on|off"
@@ -262,6 +285,7 @@ func register(o Options) {
 	}
 	attachHook = o.Attach
 	policySourceHook = o.PolicySource
+	mcpCredentialHook = o.MCPCredential
 	for _, c := range o.Commands {
 		commands[c.Verb] = c
 		verbs = append(verbs, c.Verb)
@@ -774,6 +798,10 @@ func dispatch(args []string) error {
 	// boot one, or restart a lease-bound one under local rules.
 	if verb == "run" || verb == "sh" || verb == "exec" {
 		opts.load.PolicySource = policySourceHook
+		opts.load.MCPCredential = mcpCredentialHook
+	}
+	if verb == "plan" || verb == "info" {
+		opts.load.MCPCredential = previewMCPCredential(mcpCredentialHook)
 	}
 	cfg, err := wrap.Load(t, opts.load, rt)
 	if err != nil {

@@ -28,7 +28,11 @@
 #                         installs Brig Enterprise, the brig that adds brig
 #                         login, from its own archive in the same release,
 #                         checked against the same checksums.txt
-#   BRIG_INSTALL_DIR      where to install (default /usr/local/bin)
+#   BRIG_INSTALL_DIR      where to install (default /usr/local/bin). A
+#                         build that supplies MCP credentials needs a
+#                         directory that only you or root can write, and so
+#                         must every directory above it be; brig-broker
+#                         refuses to run the brig beside it otherwise
 #   BRIG_VERSION          a brig tag instead of the newest release
 #   HULL_VERSION          a hull tag instead of the newest release
 #   BRIG_INSTALL_HULL=0   skip hull, and leave macOS without a runtime
