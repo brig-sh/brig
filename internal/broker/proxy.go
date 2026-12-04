@@ -32,9 +32,11 @@ import (
 // goes back to the guest.
 const maxReplay = 8 << 20
 
-// ServeHTTP serves /<sandbox-id>/r/<route>/<rest>, and /<rest> at a host
-// route's own name <route>.brig.internal. The checks run in the order
-// of docs/broker.md, and a request that fails one never reaches the upstream.
+// ServeHTTP serves /<sandbox-id>/r/<route>/<rest>, /<rest> at a host route's
+// own name <route>.brig.internal, and a Cloud Storage download or upload that
+// gcloud sends to brig.internal without the route prefix (see
+// isUnprefixedMedia). The checks run in the order of docs/broker.md, and a
+// request that fails one never reaches the upstream.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := h.now()
 	rec := &recorder{ResponseWriter: w}
@@ -99,6 +101,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.check = "path"
 			http.Error(rec, "brig broker: no such route", http.StatusNotFound)
 			return
+		}
+	} else if isUnprefixedMedia(r) {
+		// The path names neither the sandbox nor the route. The sandbox is
+		// the one whose divert socket the request arrived on, as for a host
+		// route, and never one the request names. The route is that
+		// sandbox's route with services, and the token has to be its token.
+		// The path is then the route's own /storage/<path>, so every check
+		// after this one runs on it as on the path with the prefix.
+		id, _ := h.arrival("", r.RemoteAddr)
+		a.arrived = id
+		if id == "" || (h.vendOnly != nil && h.vendOnly(r)) {
+			a.check = "arrival"
+			http.Error(rec, "brig broker: no such route", http.StatusNotFound)
+			return
+		}
+		p = routePath{sandbox: id, rest: "/" + storageService + r.URL.Path,
+			escapedRest: "/" + storageService + r.URL.EscapedPath()}
+		if sb := h.sandbox(id); sb != nil {
+			p.route = sb.services
 		}
 	} else {
 		p, ok = splitRoutePath(r.URL)
@@ -812,6 +833,15 @@ func hostRoute(host string) (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+// isBrigInternal reports whether host is bare brig.internal, with a port, case
+// and one trailing dot dropped as hostRoute drops them.
+func isBrigInternal(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.TrimSuffix(strings.ToLower(host), ".") == strings.TrimPrefix(v1alpha1.HostName(""), ".")
 }
 
 // splitRoutePath splits /<sandbox>/r/<route>/<rest>. A sandbox id and a route

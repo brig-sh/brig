@@ -110,6 +110,14 @@ https://brig.internal/<sandbox-id>/r/<route>/<rest>
 that vends is reached at `http://169.254.170.2/<sandbox-id>/r/<route>`
 instead. See [Transports](#transports).
 
+One request names neither: a Cloud Storage download or upload that gcloud
+sends to bare `brig.internal`, on `/download/storage/v1/…`,
+`/upload/storage/v1/…` or `/resumable/upload/storage/v1/…`. The broker
+takes the sandbox from the divert socket the request arrived on and the
+route from that sandbox's route with `services`, and reads the path as
+`<rest>` = `/storage/<path>`. See [The gcp
+preset](policies.md#the-gcp-preset).
+
 The broker runs these steps in order. A request that fails one step gets the
 error of that step, and the upstream is never dialed.
 
@@ -121,13 +129,17 @@ error of that step, and the upstream is never dialed.
    socket, only the sandbox of that socket is served. An unknown sandbox or
    route, or another sandbox's path, is a 404. A request on the link-local
    address is served only for a route that vends. Any other route is a 404
-   there, before its token is read.
+   there, before its token is read. A gcloud download or upload without the
+   route prefix is served only on a divert socket. The sandbox is that
+   socket's and the route is its route with `services`. Anywhere else it
+   is a 404 with `check=arrival`.
 3. Read the session token from `Authorization: Bearer`, or from another
    carrier of the route that [Placeholder detection](#placeholder-detection)
    lists, such as the basic-auth password that git's credential helper
    sends.
 4. Verify the token: the signature with the sandbox key, the sandbox claim
-   against the path, the route claim against the route, and the expiry.
+   against the path, or the arrival when the path names no sandbox, the
+   route claim against the route, and the expiry.
    Any failure is a 401.
 5. Read the body, up to 8 MiB, and check the expiry again: the body can
    take longer to arrive than the token had left. An expired token is a
@@ -464,7 +476,7 @@ changes:
 | Status | When | `check=` on the audit line |
 | --- | --- | --- |
 | 400 | The request asks for a protocol upgrade, or is a `CONNECT` | `upgrade` |
-| 404 | The path is not `/<sandbox-id>/r/<route>/…`, names a sandbox or route the broker does not serve, or names a sandbox other than the one whose divert socket the request arrived on. On a route that vends, any `<rest>` but `/`. On the link-local address, a route that does not vend | `path`, `arrival`, `sandbox`, `route`, `route.cleartext` |
+| 404 | The path is not `/<sandbox-id>/r/<route>/…` or a gcloud download or upload path without the prefix, names a sandbox or route the broker does not serve, or names a sandbox other than the one whose divert socket the request arrived on. A gcloud path without the prefix that did not arrive on a divert socket, or whose sandbox has no route with `services`. On a route that vends, any `<rest>` but `/`. On the link-local address, a route that does not vend | `path`, `arrival`, `sandbox`, `route`, `route.cleartext` |
 | 401 | No token, a malformed token, a bad signature, a token of another sandbox or route, or an expired token | `token`, `signature`, `token.sandbox`, `token.route`, `expired` |
 | 400 | The request body could not be read | `body` |
 | 408 | The part of the body the broker holds did not arrive within `BodyTimeout` | `body` |
@@ -1448,7 +1460,7 @@ msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refacto
 | Field | What it is |
 | --- | --- |
 | `workload` | The workload the credential was resolved for. Only a request with a valid token has one |
-| `sandbox`, `route` | From the path |
+| `sandbox`, `route` | From the path. For a host route and a gcloud download or upload without the prefix, the sandbox comes from the arrival |
 | `method` | The request method, cut to 16 bytes |
 | `path` | `<rest>`, without the query, cut to 256 bytes |
 | `status` | The status sent to the guest |

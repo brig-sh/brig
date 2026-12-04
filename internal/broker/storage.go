@@ -1,7 +1,9 @@
 package broker
 
 import (
+	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -74,4 +76,44 @@ func matchPath(rest, erest string, objects map[int]bool) string {
 		segs[i] = dec
 	}
 	return "/" + strings.Join(segs, "/")
+}
+
+// storageService is the service of a route with services that serves Cloud
+// Storage, and the one an unprefixed media request is served on.
+const storageService = "storage"
+
+// unprefixedMedia are the Cloud Storage media paths that gcloud sends to
+// brig.internal without the route prefix, with the methods it sends to each.
+// gcloud's apitools client takes the URL of a download from the object's
+// mediaLink, the start of an upload from paths of its own that begin with a
+// slash, and each chunk of a resumable upload from the Location of the
+// upload. Each time it swaps in the scheme and host of the endpoint override
+// and keeps the path, so /<sandbox>/r/<route>/storage is lost, and the
+// request would be a 404 that gcloud reports as "not found".
+var unprefixedMedia = []struct {
+	prefix  string
+	methods []string
+}{
+	{"/download/storage/v1/", []string{http.MethodGet, http.MethodHead}},
+	{"/upload/storage/v1/", []string{http.MethodPost, http.MethodPut}},
+	{"/resumable/upload/storage/v1/", []string{http.MethodPost, http.MethodPut}},
+}
+
+// isUnprefixedMedia reports whether r is a Cloud Storage download or upload
+// that gcloud sent to bare brig.internal without the route prefix. The path
+// is matched as the guest escaped it, so an escaped separator, a doubled
+// slash or another case in the prefix is not one, and only the methods that
+// gcloud sends there are. Any other request names its sandbox and route in
+// the path, or its route in the host.
+func isUnprefixedMedia(r *http.Request) bool {
+	if !isBrigInternal(r.Host) {
+		return false
+	}
+	path := r.URL.EscapedPath()
+	for _, m := range unprefixedMedia {
+		if strings.HasPrefix(path, m.prefix) {
+			return slices.Contains(m.methods, r.Method)
+		}
+	}
+	return false
 }
