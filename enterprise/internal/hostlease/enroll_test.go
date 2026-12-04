@@ -120,6 +120,63 @@ func TestEnrollSendsTheRequestAndReturnsTheRecord(t *testing.T) {
 	}
 }
 
+func TestEnrollSendsAndKeepsTheHostSigningKey(t *testing.T) {
+	pub := testPub(t)
+	var sent struct {
+		SigningKey struct {
+			Algorithm string `json:"algorithm"`
+			PublicKey string `json:"public_key"`
+			Custody   string `json:"custody"`
+		} `json:"signing_key"`
+	}
+	d := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+		reply(200, answer(pub, nil))(w, r)
+	})
+	rec, err := Enroll(context.Background(), testDeps(), d, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The request names the key by its public half, at user-readable custody.
+	if sent.SigningKey.Algorithm != compsig.Algorithm || sent.SigningKey.Custody != "user-readable" {
+		t.Fatalf("signing_key = %+v", sent.SigningKey)
+	}
+	rawPub, err := base64.StdEncoding.DecodeString(sent.SigningKey.PublicKey)
+	if err != nil || len(rawPub) != compsig.PublicKeySize {
+		t.Fatalf("signing_key.public_key is not a composite public key: %v", err)
+	}
+	// The record keeps the id and custody, and the private half as a parseable
+	// key whose public half is the one that was sent.
+	if rec.ReportingKeyID != compsig.KeyID(rawPub) || rec.ReportingCustody != "user-readable" {
+		t.Fatalf("record reporting fields = %q %q", rec.ReportingKeyID, rec.ReportingCustody)
+	}
+	key, err := compsig.ParsePrivateKeyString(rec.ReportingKey)
+	if err != nil {
+		t.Fatalf("stored reporting key does not parse: %v", err)
+	}
+	if string(key.Public()) != string(rawPub) {
+		t.Fatal("the stored private key's public half is not the one sent to the deployment")
+	}
+	// The stored private key is not the host key, and neither leaks into the
+	// public fields the status command shows.
+	if rec.ReportingKey == "" || rec.ReportingKey == rec.HostKey {
+		t.Fatal("the reporting private key is empty or is the host key")
+	}
+}
+
+// A request that fails writes no key: the generated private half is only kept
+// on a 200.
+func TestEnrollFailureKeepsNoKey(t *testing.T) {
+	d := serve(t, reply(401, `{}`))
+	rec, err := Enroll(context.Background(), testDeps(), d, testToken)
+	if !errors.Is(err, ErrSignInInvalid) {
+		t.Fatalf("err = %v", err)
+	}
+	if rec.ReportingKey != "" || rec.ReportingKeyID != "" {
+		t.Fatalf("a failed enrollment returned a key: %+v", rec)
+	}
+}
+
 func TestEnrollOmitsAnEmptySerial(t *testing.T) {
 	var got map[string]any
 	d := serve(t, func(w http.ResponseWriter, r *http.Request) {

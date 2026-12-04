@@ -213,7 +213,13 @@ type statusDTO struct {
 	// SigningAlgorithm is the algorithm of the pinned key. A record written
 	// before Brig pinned it shows ed25519, so the person sees why its leases
 	// are refused.
-	SigningAlgorithm string       `json:"signing_algorithm,omitempty"`
+	SigningAlgorithm string `json:"signing_algorithm,omitempty"`
+	// ReportingKeyID and ReportingCustody are the host's own signing key, the one
+	// it signs its report batches with. They are empty for a record from a build
+	// before the key was added, which reports nothing until the next brig login.
+	// The private half is never shown.
+	ReportingKeyID   string       `json:"reporting_key_id,omitempty"`
+	ReportingCustody string       `json:"reporting_custody,omitempty"`
 	RevokedAt        string       `json:"revoked_at,omitempty"`
 	Lease            *LeaseFields `json:"lease,omitempty"`
 }
@@ -255,7 +261,9 @@ func statusCmd(out io.Writer, args []string) error {
 		dto = statusDTO{
 			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
 			Team: rec.Team, ReportOnly: &ro, EnrolledAt: enrolledAt,
-			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm, RevokedAt: revokedAt, Lease: &lf,
+			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm,
+			ReportingKeyID: rec.ReportingKeyID, ReportingCustody: rec.ReportingCustody,
+			RevokedAt: revokedAt, Lease: &lf,
 		}
 	}
 	if asJSON {
@@ -289,6 +297,17 @@ func statusCmd(out io.Writer, args []string) error {
 		signing += " (" + clean(dto.SigningAlgorithm) + ")"
 	}
 	row("Signing key", signing)
+	if rec.ReportingKeyID == "" {
+		// A record from a build before the reporting key, or one whose key was
+		// not minted: the person sees why nothing reports, and that a login fixes it.
+		row("Reporting key", "none; run brig login to mint one")
+	} else {
+		reporting := clean(rec.ReportingKeyID)
+		if rec.ReportingCustody != "" {
+			reporting += " (" + clean(rec.ReportingCustody) + ")"
+		}
+		row("Reporting key", reporting)
+	}
 	if rec.Revoked {
 		row("Revoked", dto.RevokedAt)
 	}

@@ -29,10 +29,12 @@ var (
 )
 
 // enrollHost enrolls this host with d after a successful sign-in and keeps the
-// record. It never fails the login: every outcome is one line on out, and the
-// sign-in stays whatever the server answers, so a server without the route
-// does not break brig login. No line holds the token or the host key.
-func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, token string) {
+// record. trust is the SSL_CERT_FILE and SSL_CERT_DIR the person accepted at
+// this login, which the record keeps so the reporting agent never reads the
+// sign-in to learn them. It never fails the login: every outcome is one line on
+// out, and the sign-in stays whatever the server answers, so a server without
+// the route does not break brig login. No line holds the token or the host key.
+func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, token string, trust map[string]string) {
 	skip := func(why string) {
 		fmt.Fprintf(out, "Host enrollment skipped: %s. You are still signed in.\n", nofireauth.CleanLine(why))
 	}
@@ -57,6 +59,11 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	case err != nil:
 		skip(err.Error())
 		return
+	}
+	// The trust store the person accepted is kept with the record, so the agent
+	// can refuse to report when the environment's trust store is not this one.
+	if len(trust) > 0 {
+		rec.Trust = trust
 	}
 	if err := store.Save(rec); err != nil {
 		if errors.Is(err, hostlease.ErrSigningKeyChanged) {

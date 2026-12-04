@@ -516,7 +516,7 @@ func runLogin(out, ask io.Writer, d nofireauth.Deployment, src nofireauth.URLSou
 	if held == nil {
 		// brig login only: a sign-in that a run started for itself does not
 		// stop to enroll the host.
-		enrollHost(ctx, out, d, t.AccessToken)
+		enrollHost(ctx, out, d, t.AccessToken, trust)
 	}
 	return nil
 }
