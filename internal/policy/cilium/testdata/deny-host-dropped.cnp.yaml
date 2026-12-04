@@ -23,6 +23,13 @@ spec:
         - matchPattern: '*.*.*.*.*.cluster.local'
   - toFQDNs:
     - matchName: api.anthropic.com
+  egressDeny:
+  - toCIDR:
+    - 169.254.0.0/16
+  - toCIDR:
+    - fd00:ec2::/64
+  - toCIDR:
+    - fe80::/10
   enableDefaultDeny:
     egress: true
   endpointSelector: {}

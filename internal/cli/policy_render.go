@@ -119,7 +119,7 @@ func renderCiliumPolicy(args []string) error {
 		wrap.Stderr.Say(w)
 	}
 	for _, h := range np.DroppedDenyHosts() {
-		wrap.Stderr.Say(fmt.Sprintf("deny host %q is left out: the object denies it only by not allowing it, so it stays denied only while no other CiliumNetworkPolicy for these pods allows it", h))
+		wrap.Stderr.Say(fmt.Sprintf("deny host %q is left out: the object denies it only by not allowing it, so it stays denied only while no other CiliumNetworkPolicy for these pods allows it, and while it shares no address with an allow host. Brig's deny wins over an allow on a shared address, as on a CDN; Cilium's does not", h))
 	}
 	return nil
 }

@@ -30,6 +30,37 @@ spec:
         protocol: TCP
   - toFQDNs:
     - matchName: sts.amazonaws.com
+  egressDeny:
+  - toCIDRSet:
+    - cidr: 169.254.0.0/16
+      except:
+      - 169.254.170.23/32
+  - toCIDRSet:
+    - cidr: fd00:ec2::/64
+      except:
+      - fd00:ec2::23/128
+  - toCIDR:
+    - fe80::/10
+  - toCIDR:
+    - 169.254.170.23/32
+    toPorts:
+    - ports:
+      - endPort: 79
+        port: "1"
+        protocol: ANY
+      - endPort: 65535
+        port: "81"
+        protocol: ANY
+  - toCIDR:
+    - fd00:ec2::23/128
+    toPorts:
+    - ports:
+      - endPort: 79
+        port: "1"
+        protocol: ANY
+      - endPort: 65535
+        port: "81"
+        protocol: ANY
   enableDefaultDeny:
     egress: true
   endpointSelector: {}

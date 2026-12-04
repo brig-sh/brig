@@ -1369,9 +1369,14 @@ names a range the cluster's pods and nodes take their addresses from, as
 described below. A flag value Kubernetes or Cilium would not take is refused
 as a usage error, before anything is printed: a `--name` that is not an
 object name, a `--selector` label Kubernetes would refuse, or the same
-`--selector` key given twice. A passthrough route that the policy's egress
-reaches is refused as a run refuses it, since the pod would send its own
-key straight to the upstream.
+`--selector` key given twice, also as `app` and `k8s:app`. A passthrough
+route that the policy's egress reaches is refused as a run refuses it,
+since the pod would send its own key straight to the upstream, and so is
+one whose upstream is inside the cluster under `--cluster`: an address, a
+name under `cluster.local` or a `--dns-search` domain, or a short name the
+pod's resolver completes to a Service, such as `llm-gateway` or
+`llm-gateway.ai.svc`. A `--broker-address` of the EC2 metadata service is
+refused.
 
 The mapping:
 
@@ -1384,6 +1389,7 @@ The mapping:
 | deny `cidr` | `egressDeny` with `toCIDR`, written the same way. One that covers every `--cluster-cidr` range also denies every pod and node. See below. With `spec.routes` or `spec.mcp`, one that covers the broker's address, such as `169.254.0.0/16`, is written as `toCIDRSet` with the broker in `except`: brig reaches the broker before it reads the deny, and Cilium applies a deny before any allow. A deny of the broker's address alone is refused |
 | deny `host` | refused, because `egressDeny` has no `toFQDNs`. Under a deny default, a host that no allow host reaches is dropped, because it is already denied, and stderr names it. See below. It is refused when the policy has any allow `cidr`, because the renderer cannot tell whether the CIDR contains the host. It is refused under `--cluster`, because the cluster rule lets through any pod or node the host may name, such as one under `*.svc.cluster.local` |
 | `spec.routes`, `spec.mcp` | a rule to the broker's address (`169.254.171.1/32`, or `--broker-address`) on port 443, where the node broker serves `brig.internal`. A CIDR rule, not the `host` entity: the address has link scope on the node and Cilium does not count it as the host |
+| every policy | `egressDeny` of `169.254.0.0/16`, `fd00:ec2::/64` and `fe80::/10`. The first holds the cloud metadata service and the EKS Pod Identity agent, the second their IPv6 addresses and the VPC resolver's, the third IPv6 link-local. Brig refuses all three with or without a policy, and without the deny a pod under an allow default reads the node's credentials from `169.254.169.254`. The broker's address is cut out with `spec.routes` or `spec.mcp`, and the Pod Identity agent's with `--pod-identity`, on their one port: a second deny keeps their other ports closed |
 
 Cilium matches a pod or a node of the cluster by its identity, and applies
 no CIDR rule to its address. A `toCIDR` rule alone neither denies nor opens
@@ -1429,6 +1435,11 @@ refuses every name on an address it denies for one name. Neither holds once
 the objects are applied side by side. Render one object for the policies
 bound to a set of pods, or keep the deny host out of the others' allows.
 
+The same holds within one object. A deny host that shares an address with
+an allow host, as two names on one CDN do, is refused by brig on that
+address, and Cilium lets the address through for the allow host. stderr
+says so for each dropped deny host.
+
 The first rule is always a DNS rule to kube-dns. Cilium's DNS proxy is what
 makes `toFQDNs` work. Under an allow default the rule answers every lookup.
 Under a deny default it answers only the allow hosts, `brig.internal` when
@@ -1455,7 +1466,16 @@ service or straight to a kube-dns pod, over UDP and TCP.
 The DNS rule reaches kube-dns, the pods labeled `k8s-app: kube-dns` in
 `kube-system`. A cluster that runs NodeLocal DNSCache sends lookups to the
 cache on the node instead, and the rule does not reach it, so no allow host
-resolves. Add a rule for the cache to the rendered object on such a cluster.
+resolves. The cache usually listens on `169.254.20.10`, which the object
+denies with the rest of `169.254.0.0/16` under either default, so on such
+a cluster no lookup is answered until the object is edited to take that
+address out of the deny and add a rule for the cache.
+
+Two things brig's enforcer refuses are left to the policy here. Brig
+refuses all IPv6, and the object denies only the IPv6 ranges above, so an
+IPv6 allow `cidr`, or an allow host that resolves to IPv6, is opened on a
+cluster with IPv6. Brig carries only TCP, UDP and ping, and an allow rule
+here opens every protocol to its destination.
 
 Only `*` is accepted as a wildcard in a host glob.
 `?`, `[` and `\` are refused, and the error names the rule. A `*` inside a label, as in `a*.example.com`, matches within one label in Cilium, which is narrower than brig.
@@ -1491,6 +1511,7 @@ spec:
         - matchPattern: '*.*.*.*.githubusercontent.com'
         - matchPattern: '*.*.*.*.*.githubusercontent.com'
         - matchName: brig.internal
+        - matchPattern: '*.brig.internal'
         - matchPattern: '**.cluster.local'
         - matchPattern: '*.cluster.local'
         - matchPattern: '*.*.cluster.local'
@@ -1519,8 +1540,26 @@ spec:
   - toCIDR:
     - 10.0.0.0/8
   egressDeny:
+  - toCIDRSet:
+    - cidr: 169.254.0.0/16
+      except:
+      - 169.254.171.1/32
+  - toCIDR:
+    - fd00:ec2::/64
+  - toCIDR:
+    - fe80::/10
   - toCIDR:
     - 10.1.0.0/16
+  - toCIDR:
+    - 169.254.171.1/32
+    toPorts:
+    - ports:
+      - endPort: 442
+        port: "1"
+        protocol: ANY
+      - endPort: 65535
+        port: "444"
+        protocol: ANY
   enableDefaultDeny:
     egress: true
   endpointSelector:
