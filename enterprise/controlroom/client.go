@@ -103,17 +103,17 @@ func batchRoute(path string) string {
 		return "events"
 	}
 	if id, ok := strings.CutPrefix(path, "/agent/commands/"); ok {
-		if id, ok := strings.CutSuffix(id, "/result"); ok && validCommandID(id) {
+		if id, ok := strings.CutSuffix(id, "/result"); ok && ValidCommandID(id) {
 			return "result"
 		}
 	}
 	return ""
 }
 
-// validCommandID reports whether id can name a command in a path: letters,
+// ValidCommandID reports whether id can name a command in a path: letters,
 // digits, '-', '_' and '.', at most 128 of them, and not a dot segment. An id
 // with a '/' or a '%' could address another route under the same key.
-func validCommandID(id string) bool {
+func ValidCommandID(id string) bool {
 	if id == "" || len(id) > 128 || id == "." || id == ".." {
 		return false
 	}
@@ -409,7 +409,7 @@ var ErrCommandID = errors.New("controlroom: the command id is not valid")
 // PostCommandResult sends the result of command id as a batch on the result
 // route, on the same chain as the reports.
 func (c *Client) PostCommandResult(ctx context.Context, id string, result any) error {
-	if !validCommandID(id) {
+	if !ValidCommandID(id) {
 		return ErrCommandID
 	}
 	return c.postJSON(ctx, "/agent/commands/"+url.PathEscape(id)+"/result", result, nil)

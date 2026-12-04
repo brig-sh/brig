@@ -138,7 +138,19 @@ type HostRecord struct {
 	// deployment accepts replaces it; brig logout deletes it.
 	Revoked   bool      `json:"revoked,omitempty"`
 	RevokedAt time.Time `json:"revoked_at,omitzero"`
+	// Contain is the person's answer at login when the deployment granted the
+	// contain capability: ContainAccepted or ContainDeclined, or "" when it was
+	// not asked. The agent takes containment commands only when it is
+	// ContainAccepted, so a lease that later grants contain does not reach a
+	// host whose person was never asked.
+	Contain string `json:"contain,omitempty"`
 }
+
+// The answers HostRecord.Contain holds.
+const (
+	ContainAccepted = "accepted"
+	ContainDeclined = "declined"
+)
 
 // Algorithm is the signing algorithm the record pinned, with an empty field
 // read as ed25519.
