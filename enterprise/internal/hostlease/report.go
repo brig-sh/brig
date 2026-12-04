@@ -23,13 +23,15 @@ import (
 // ReportFiles names the reporting agent's files for one deployment.
 type ReportFiles struct {
 	// Lock is an flock a single live agent holds. Chain is a directory the batch
-	// chain's head lives in. State, Log, Stopped and Announced are files.
+	// chain's head lives in. State, Log, Stopped, Announced and Receipts are
+	// files. Receipts is the journal of batch receipts the deployment signed.
 	Lock      string
 	Chain     string
 	State     string
 	Log       string
 	Stopped   string
 	Announced string
+	Receipts  string
 }
 
 // ReportFilesFor returns the agent's file paths for a deployment under stateDir.
@@ -42,6 +44,7 @@ func ReportFilesFor(stateDir, deployment string) ReportFiles {
 		Log:       base + ".log",
 		Stopped:   base + ".stopped",
 		Announced: base + ".announced",
+		Receipts:  base + ".receipts.jsonl",
 	}
 }
 
