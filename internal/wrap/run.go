@@ -265,6 +265,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		//
 		// Recreate rather than fail: all persistent state lives in the
 		// workspace on the host, so restarting costs nothing but the boot.
+		//
+		// The guest is asked about its mount only once it answers, so ask
+		// keeps the answer for the case after it.
+		var mount workspaceMount
+		ask := func() workspaceMount { mount = c.guestMountsWorkspace(); return mount }
 		switch stale := c.projectShareStale(); {
 		case c.postureChanged() || c.networkStale():
 			if c.netRecovery == networkRecovered && !c.netExplicit {
@@ -284,14 +289,23 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			c.warnf("%s", notice.New("the running sandbox is not answering").
 				Note("its guest may have failed while booting").
 				Note("brig restarts it, and %s", disconnects))
-		case !c.guestMountsWorkspace():
-			c.warnf("%s", notice.New("the running sandbox is not mounting "+c.Workspace+": its share went stale").
-				Note("the directory was renamed or replaced, or the workspace changed").
-				Note("brig restarts it, and %s", disconnects))
 		case stale != "":
+			// Ahead of the marker read: this restart is owed whatever the
+			// guest says about its home, so a read that fails cannot refuse it.
 			c.warnf("%s", notice.New(stale).
 				Note("a share cannot be attached to a live sandbox, so brig restarts it").
 				Note("%s", disconnects))
+		case ask() == mountUnknown:
+			// Other sessions may be using this sandbox, and a restart
+			// disconnects them. A guest that did not answer has said nothing
+			// about its share, so it is left running.
+			return fmt.Errorf("the running sandbox %s did not say whether it mounts %s, so brig "+
+				"does not restart it under the sessions using it; run the command again, or "+
+				"`brig stop` the sandbox so the next run boots it", c.VMName, c.Workspace)
+		case mount == mountStale:
+			c.warnf("%s", notice.New("the running sandbox is not mounting "+c.Workspace+": its share went stale").
+				Note("the directory was renamed or replaced, or the workspace changed").
+				Note("brig restarts it, and %s", disconnects))
 		default:
 			// The broker has to know the sandbox before its agent sends a
 			// request, and the tokens of this exec are minted here. With no
@@ -878,33 +892,76 @@ func guestLogLine(line string) string {
 	return line
 }
 
+// workspaceMount is what a running guest said about its home share.
+type workspaceMount int
+
+const (
+	// mountUnknown is a guest that did not answer the marker read.
+	mountUnknown workspaceMount = iota
+	// mountMatches is a guest that read back this workspace's marker.
+	mountMatches
+	// mountStale is a guest that read back another marker or none, or a
+	// workspace whose own marker cannot be read on the host.
+	mountStale
+)
+
+// markerReadScript prints the file at $1, and nothing when the guest cannot
+// read it. hull hands back only stdout and exits 1 both for a dropped agent
+// connection and for a command that failed, so a missing marker has to come
+// back as an answer: an empty one, with the exec succeeding.
+const markerReadScript = `cat -- "$1" 2>/dev/null || :`
+
+// mountReadAttempts is how many times guestMountsWorkspace reads the marker
+// before it gives up. mountReadBackoff times the attempt is the pause after a
+// failed read. Vars for tests.
+var (
+	mountReadAttempts = 3
+	mountReadBackoff  = 500 * time.Millisecond
+)
+
 // guestMountsWorkspace asks the guest which workspace it actually has.
 //
 // Only a reachable guest can answer for its own share, so the caller waits for
 // one first. An exec that cannot land says nothing about the mount, and treating
 // that silence as "stale" is how a second invocation would destroy a VM the first
-// one is still booting.
-func (c *Config) guestMountsWorkspace() bool {
+// one is still booting, or one that other sessions are using.
+//
+// A guest that answers is stale unless it reads back this workspace's marker,
+// and that includes reading back nothing: a directory deleted and created again
+// at the same path leaves the guest bound to the old one, and its home empty.
+// An exec that failed is not an answer. The read is idempotent, and under
+// parallel execs the agent connection can drop while the guest is fine, so it
+// is tried again. A read that ran into the agent call's deadline is not: that
+// guest is not answering, and waiting on it again only holds the run longer.
+func (c *Config) guestMountsWorkspace() workspaceMount {
 	// Through the root like every other workspace access: the marker is read
 	// back out of the guest's own home, and following a symlink there would
 	// compare the guest's answer against some unrelated host file.
 	r, err := c.openWorkspace()
 	if err != nil {
-		return false
+		return mountStale
 	}
 	defer func() { _ = r.Close() }()
 	want, err := r.readFile(markerFile)
 	if err != nil {
-		return false
+		return mountStale
 	}
-	seen, err := c.Runtime.Output(runtime.ExecSpec{
-		Name: c.VMName,
-		Cmd:  []string{"cat", c.Profile.GuestHome + "/" + markerFile},
-	})
-	if err != nil {
-		return false
+	for attempt := 1; ; attempt++ {
+		seen, err := c.Runtime.Output(runtime.ExecSpec{
+			Name: c.VMName,
+			Cmd:  []string{"sh", "-c", markerReadScript, "sh", c.Profile.GuestHome + "/" + markerFile},
+		})
+		if err == nil {
+			if strings.TrimSpace(seen) == strings.TrimSpace(string(want)) {
+				return mountMatches
+			}
+			return mountStale
+		}
+		if errors.Is(err, context.DeadlineExceeded) || attempt >= mountReadAttempts {
+			return mountUnknown
+		}
+		time.Sleep(time.Duration(attempt) * mountReadBackoff)
 	}
-	return strings.TrimSpace(seen) == strings.TrimSpace(string(want))
 }
 
 // shares is the mount set this run hands the runtime: the guest home, the
