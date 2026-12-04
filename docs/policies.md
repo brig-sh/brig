@@ -1023,7 +1023,8 @@ Only the `claude-code` profile takes MCP servers, and Brig refuses a run of
 any other profile whose policies declare one. A run with an MCP server
 needs `brig.internal`, so it runs where a route in mode `endpoint` does, and
 is isolated as a run with a route is. On hull on Linux that is the `hvi`
-monitor: Brig refuses the run before boot on another.
+monitor: Brig refuses the run before boot on another. `brig policy check`
+refuses the same runs, with the same words, before a run is tried.
 
 ```yaml
 apiVersion: brig.sh/v1alpha1

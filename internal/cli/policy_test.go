@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 func writePolicyFile(t *testing.T, dir, name, body string) string {
@@ -2751,6 +2753,10 @@ func TestPolicyCheckPrintsMCP(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	writePolicyFile(t, dir, "mcp", mcpCheckBody)
+	t.Setenv("BRIG_HYPERVISOR", "hvi")
+	stubDetectRuntimeFor(t, func(runtime.Preference) (runtime.Runtime, error) {
+		return routingRuntime{doctorRuntime{bin: "hull"}, nil}, nil
+	})
 	loadTestProfiles(t)
 	if err := attachPolicy([]string{"mcp", "claude-code"}); err != nil {
 		t.Fatal(err)
@@ -2770,10 +2776,108 @@ func TestPolicyCheckPrintsMCP(t *testing.T) {
 		"mcp nofire  https://mcp.nofire.ai/mcp  secret tok  tools: a, b",
 		"mcp wide  https://mcp.example.com/mcp  secret tok2  tools: all (*)",
 		"warning: mcp wide allows every tool",
+		"posture: isolated",
 	} {
 		if !strings.Contains(note, want) {
 			t.Errorf("check output lacks %q:\n%s", want, note)
 		}
+	}
+}
+
+// check refuses MCP servers that a run refuses before boot: for an agent brig
+// does not point at them, and on a run path that cannot route brig.internal.
+// Before, check printed the servers and exited 0. No posture is planned for a
+// run that cannot happen.
+func TestCheckRefusesMCPServersTheRunRefuses(t *testing.T) {
+	noRuntime := func(runtime.Preference) (runtime.Runtime, error) { return nil, errors.New("no runtime") }
+	routing := func(probe error) func(runtime.Preference) (runtime.Runtime, error) {
+		return func(runtime.Preference) (runtime.Runtime, error) {
+			return routingRuntime{doctorRuntime{bin: "hull"}, probe}, nil
+		}
+	}
+	for _, c := range []struct {
+		name, agent, network string
+		detect               func(runtime.Preference) (runtime.Runtime, error)
+		want                 []string
+	}{
+		{"another agent", "codex", "", noRuntime,
+			[]string{"brig refuses the run of codex before boot", "brig serves only to claude-code"}},
+		{"a run path that cannot route brig.internal", "claude-code", "", routing(errors.New("`network-gateway` of hull has no --divert")),
+			[]string{"brig refuses the run of claude-code before boot", "each MCP server of policy mcp (mcp nofire, wide)", "has no --divert"}},
+		{"an offline run", "claude-code", "offline", routing(nil),
+			[]string{"brig refuses the run of claude-code before boot", "an offline run cannot reach"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("BRIG_POLICY_DIR", dir)
+			t.Setenv("BRIG_HYPERVISOR", "hvi")
+			if c.network != "" {
+				t.Setenv("BRIG_NETWORK", c.network)
+			}
+			stubDetectRuntimeFor(t, c.detect)
+			writePolicyFile(t, dir, "mcp", mcpCheckBody)
+			loadTestProfiles(t)
+			if err := attachPolicy([]string{"mcp", c.agent}); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			stderr := captureStderr(t, func() {
+				_, err = captureStdout(t, func() error { return checkPolicy([]string{c.agent}) })
+			})
+			for _, want := range c.want {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("check = %v, want a refusal saying %q", err, want)
+				}
+			}
+			if strings.Contains(stderr, "posture:") {
+				t.Errorf("check planned a posture for a run it refuses:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// A preset server with no credential is refused by a run unless the build's
+// MCPCredential hook supplies one. check cannot ask the hook, so it refuses
+// the server only in a build without one, and passes it in a build with one.
+func TestCheckLeavesAPresetWithNoCredentialToTheBuildHook(t *testing.T) {
+	const body = "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: nofire\nspec:\n  mcp:\n" +
+		"    - name: nofire\n      preset: nofire\n      tools:\n        allow: [a]\n"
+	for _, c := range []struct {
+		name   string
+		hook   wrap.MCPCredential
+		refuse bool
+	}{
+		{"a build without a hook", nil, true},
+		{"a build with a hook", func(context.Context, wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+			return wrap.MCPCredentials{}, nil
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("BRIG_POLICY_DIR", dir)
+			t.Setenv("BRIG_HYPERVISOR", "hvi")
+			stubDetectRuntimeFor(t, func(runtime.Preference) (runtime.Runtime, error) {
+				return routingRuntime{doctorRuntime{bin: "hull"}, nil}, nil
+			})
+			prev := mcpCredentialHook
+			mcpCredentialHook = c.hook
+			t.Cleanup(func() { mcpCredentialHook = prev })
+			writePolicyFile(t, dir, "nofire", body)
+			loadTestProfiles(t)
+			if err := attachPolicy([]string{"nofire", "claude-code"}); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			captureStderr(t, func() {
+				_, err = captureStdout(t, func() error { return checkPolicy([]string{"claude-code"}) })
+			})
+			switch {
+			case c.refuse && (err == nil || !strings.Contains(err.Error(), "names no credential")):
+				t.Errorf("check = %v, want the no-credential refusal", err)
+			case !c.refuse && err != nil:
+				t.Errorf("check = %v, want a pass: the hook may supply the credential", err)
+			}
+		})
 	}
 }
 
