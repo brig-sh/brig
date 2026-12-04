@@ -128,6 +128,16 @@ it. A `routes` rule in a lease policy is dropped, and Brig prints a line that
 names it as not enforced. A lease policy of routes only binds nothing, like a
 lease with no policy, and leaves your local policies alone.
 
+The lease signature is hybrid: ML-DSA-87, a post-quantum signature, together
+with ECDSA on the P-384 curve, as RFC 10073 defines them under the name
+`mldsa87-ecdsa-p384`. A lease verifies only when both signatures verify. Brig
+accepts no other algorithm, at enrollment or on a lease, and in particular no
+Ed25519. A host enrolled before Brig moved to this algorithm keeps an Ed25519
+key in its host record, and no lease verifies with it. On that host,
+`brig run`, `brig sh` and `brig exec` do not start, and `brig login` keeps the <!-- retired-ok -->
+old record and says the signing key changed. To enroll the host again, run
+`brig logout`, then `brig login`.
+
 The request is `POST <deployment>/api/v2/control-room/hosts/<connector id>/lease`
 with the sign-in's access token, and it has 3 seconds. What happens next
 depends on the answer:
@@ -218,7 +228,8 @@ deployment is `URL`, else `BRIG_NOFIRE_URL`, else `https://my.nofire.ai`.
 
 `brig host status` prints the deployment, the host name, the connector id, the
 team (or `none`), whether the host key can only report, when the host enrolled
-and the signing key id. It never prints the host key or the public signing key.
+and the signing key id with its algorithm. It never prints the host key or the
+public signing key.
 With `--json` it prints one object in the `apiVersion`, `kind` and `data`
 envelope, with the same fields and no key. The `--json` flag goes after
 `status`: `brig --json host status` is refused. If this host has no record,

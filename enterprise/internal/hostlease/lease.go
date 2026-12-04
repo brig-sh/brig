@@ -5,7 +5,6 @@ package hostlease
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/internal/policy"
 )
 
@@ -102,15 +102,16 @@ func newVerifyError(msg string) error { return &verifyError{msg} }
 
 // The checks of VerifyLease, in the order it makes them.
 var (
-	ErrKeyID          = newVerifyError("the lease names a signing key this host did not pin")
-	ErrSignature      = newVerifyError("the lease signature does not match the pinned signing key")
-	ErrStatement      = newVerifyError("the lease statement is not a valid host lease")
-	ErrWrongConnector = newVerifyError("the lease is for another host enrollment")
-	ErrWrongMachine   = newVerifyError("the lease is for another machine")
-	ErrIssuedAhead    = newVerifyError("the lease was issued in the future of this machine's clock")
-	ErrTimes          = newVerifyError("the lease times are not valid")
-	ErrPolicy         = newVerifyError("the policy in the lease is not valid")
-	ErrOlderLease     = newVerifyError("the lease is older than one this host already accepted")
+	ErrSigningAlgorithm = newVerifyError("this host was enrolled under an ed25519 signing key, which Brig no longer accepts. Run `brig logout`, then `brig login`")
+	ErrKeyID            = newVerifyError("the lease names a signing key this host did not pin")
+	ErrSignature        = newVerifyError("the lease signature does not match the pinned signing key")
+	ErrStatement        = newVerifyError("the lease statement is not a valid host lease")
+	ErrWrongConnector   = newVerifyError("the lease is for another host enrollment")
+	ErrWrongMachine     = newVerifyError("the lease is for another machine")
+	ErrIssuedAhead      = newVerifyError("the lease was issued in the future of this machine's clock")
+	ErrTimes            = newVerifyError("the lease times are not valid")
+	ErrPolicy           = newVerifyError("the policy in the lease is not valid")
+	ErrOlderLease       = newVerifyError("the lease is older than one this host already accepted")
 )
 
 // statement is the signed JSON. Unknown fields are refused.
@@ -137,7 +138,9 @@ type statementPolicy struct {
 // VerifyLease checks a lease against the host record, in this order, and stops
 // at the first failure:
 //
-//  1. keyID is the pinned key id, and the signature verifies over the
+//  1. the record pinned a mldsa87-ecdsa-p384 key, not ed25519 and not
+//     a record with no algorithm (ErrSigningAlgorithm); keyID is the pinned
+//     key id, and both halves of the composite signature verify over the
 //     statement bytes exactly as received, with the pinned public key
 //     (ErrKeyID, ErrSignature)
 //  2. the bytes are JSON of type LeaseType with no unknown top-level field
@@ -153,11 +156,21 @@ type statementPolicy struct {
 // failure. The bytes are never re-encoded before the signature is checked.
 // Every error matches ErrLeaseInvalid.
 func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string, now time.Time, floors Floors) (Lease, error) {
+	// A record pinned to ed25519 verifies nothing: the deployment no longer
+	// signs with that key, so whatever verifies with it is not from the
+	// deployment of today.
+	if rec.Algorithm() != compsig.Algorithm {
+		return Lease{}, ErrSigningAlgorithm
+	}
 	if rec.SigningKeyID == "" || keyID != rec.SigningKeyID {
 		return Lease{}, ErrKeyID
 	}
-	if len(rec.SigningPublicKey) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize ||
-		!ed25519.Verify(ed25519.PublicKey(rec.SigningPublicKey), statementBytes, signature) {
+	if len(rec.SigningPublicKey) != compsig.PublicKeySize ||
+		len(signature) < compsig.MinSignatureSize || len(signature) > compsig.MaxSignatureSize {
+		return Lease{}, ErrSignature
+	}
+	pk, err := compsig.ParsePublicKey(rec.SigningPublicKey)
+	if err != nil || !pk.Verify(statementBytes, signature) {
 		return Lease{}, ErrSignature
 	}
 

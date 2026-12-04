@@ -6,8 +6,6 @@ package login
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -18,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth/fakeas"
@@ -28,14 +28,11 @@ const enrollHostKey = "hk-SECRET-host-key"
 
 func enrollAnswer(t *testing.T) string {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	k := compsigtest.GenerateKey(t)
 	b, _ := json.Marshal(map[string]any{
 		"connector": map[string]any{"id": "c1", "host": "test-host", "team": "sre", "report_only": true},
 		"host_key":  enrollHostKey,
-		"signing":   map[string]any{"key_id": "k1", "algorithm": "ed25519", "public_key": base64.StdEncoding.EncodeToString(pub)},
+		"signing":   map[string]any{"key_id": k.KeyID(), "algorithm": compsig.Algorithm, "public_key": base64.StdEncoding.EncodeToString(k.Public)},
 	})
 	return string(b)
 }
@@ -64,7 +61,8 @@ func TestLoginEnrollsTheHostAndKeepsTheRecord(t *testing.T) {
 		t.Errorf("enrollment sent %q, want the issued token", got)
 	}
 	rec, err := testHosts.Load(s.URL)
-	if err != nil || rec.HostKey != enrollHostKey || rec.Host != "test-host" || rec.SigningKeyID != "k1" || rec.Team != "sre" {
+	if err != nil || rec.HostKey != enrollHostKey || rec.Host != "test-host" || rec.Team != "sre" ||
+		rec.SigningAlgorithm != compsig.Algorithm || rec.SigningKeyID != compsig.KeyID(rec.SigningPublicKey) {
 		t.Fatalf("record = %+v, %v", rec, err)
 	}
 	if !strings.Contains(out.String(), "Host test-host now reports to "+s.URL+".") {

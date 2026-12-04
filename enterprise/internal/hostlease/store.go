@@ -23,8 +23,8 @@ var ErrNoKeychain = hostrecord.ErrUnsupported
 // Store keeps one HostRecord per deployment URL.
 type Store interface {
 	// Save keeps r under r.Deployment and replaces an earlier record, unless
-	// the earlier one pinned another signing key: then it returns
-	// ErrSigningKeyChanged and keeps the earlier record.
+	// the earlier one pinned another signing key or algorithm: then it
+	// returns ErrSigningKeyChanged and keeps the earlier record.
 	Save(r HostRecord) error
 	// Load returns the record of the deployment, or ErrNotFound.
 	Load(deployment string) (HostRecord, error)
@@ -67,7 +67,10 @@ func (s *blobStore) Save(r HostRecord) error {
 	case err == nil:
 		// A revoked marker made before any key was known pins nothing.
 		pinned := old.SigningKeyID != "" || len(old.SigningPublicKey) != 0
-		if pinned && (old.SigningKeyID != r.SigningKeyID || !bytes.Equal(old.SigningPublicKey, r.SigningPublicKey)) {
+		// The algorithm is part of the pin: a record pinned to ed25519 is
+		// never moved to the composite key by an enrollment on its own.
+		if pinned && (old.Algorithm() != r.Algorithm() || old.SigningKeyID != r.SigningKeyID ||
+			!bytes.Equal(old.SigningPublicKey, r.SigningPublicKey)) {
 			return ErrSigningKeyChanged
 		}
 	case errors.Is(err, ErrNotFound):

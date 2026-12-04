@@ -5,8 +5,6 @@ package hostlease
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 )
 
@@ -35,13 +35,20 @@ func testDeps() Deps {
 	}
 }
 
+// testPub is a new composite public key, as base64.
 func testPub(t *testing.T) string {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	return base64.StdEncoding.EncodeToString(compsigtest.GenerateKey(t).Public)
+}
+
+// keyIDOf is the key id the deployment sends for pub, a base64 public key.
+// pub that does not decode gets a placeholder: its answer is refused anyway.
+func keyIDOf(pub string) string {
+	raw, err := base64.StdEncoding.DecodeString(pub)
 	if err != nil {
-		t.Fatal(err)
+		return "k1"
 	}
-	return base64.StdEncoding.EncodeToString(pub)
+	return compsig.KeyID(raw)
 }
 
 // answer is a 200 body; a field of m can be replaced to break it.
@@ -49,7 +56,7 @@ func answer(pub string, mod func(m map[string]any)) string {
 	m := map[string]any{
 		"connector": map[string]any{"id": "c1", "host": "dev-laptop", "team": "sre", "report_only": true},
 		"host_key":  testHostKey,
-		"signing":   map[string]any{"key_id": "k1", "algorithm": "ed25519", "public_key": pub},
+		"signing":   map[string]any{"key_id": keyIDOf(pub), "algorithm": compsig.Algorithm, "public_key": pub},
 	}
 	if mod != nil {
 		mod(m)
@@ -106,8 +113,9 @@ func TestEnrollSendsTheRequestAndReturnsTheRecord(t *testing.T) {
 	}
 	rawPub, _ := base64.StdEncoding.DecodeString(pub)
 	if rec.Deployment != d.String() || rec.ConnectorID != "c1" || rec.Host != "dev-laptop" || rec.MachineID != "MACHINE-1" ||
-		rec.Team != "sre" || !rec.ReportOnly || rec.HostKey != testHostKey || rec.SigningKeyID != "k1" ||
-		string(rec.SigningPublicKey) != string(rawPub) || !rec.EnrolledAt.Equal(time.Unix(1000, 0)) {
+		rec.Team != "sre" || !rec.ReportOnly || rec.HostKey != testHostKey || rec.SigningKeyID != keyIDOf(pub) ||
+		string(rec.SigningPublicKey) != string(rawPub) || rec.SigningAlgorithm != compsig.Algorithm ||
+		!rec.EnrolledAt.Equal(time.Unix(1000, 0)) {
 		t.Errorf("record = %+v", rec)
 	}
 }
@@ -131,6 +139,10 @@ func TestEnrollOmitsAnEmptySerial(t *testing.T) {
 func TestEnrollAnswers(t *testing.T) {
 	pub := testPub(t)
 	short := base64.StdEncoding.EncodeToString(make([]byte, 31))
+	ed25519Pub := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	bent, _ := base64.StdEncoding.DecodeString(pub)
+	bent[len(bent)-1] ^= 0x01
+	offCurve := base64.StdEncoding.EncodeToString(bent)
 	cases := []struct {
 		name    string
 		h       http.HandlerFunc
@@ -149,11 +161,19 @@ func TestEnrollAnswers(t *testing.T) {
 		{"missing host key", reply(200, answer(pub, func(m map[string]any) { delete(m, "host_key") })), nil, "host key is empty"},
 		{"missing connector id", reply(200, answer(pub, func(m map[string]any) { m["connector"] = map[string]any{} })), nil, "connector id"},
 		{"missing key id", reply(200, answer(pub, func(m map[string]any) {
-			m["signing"] = map[string]any{"algorithm": "ed25519", "public_key": pub}
+			m["signing"] = map[string]any{"algorithm": compsig.Algorithm, "public_key": pub}
 		})), nil, "key id"},
 		{"wrong algorithm", reply(200, answer(pub, func(m map[string]any) {
-			m["signing"] = map[string]any{"key_id": "k1", "algorithm": "rsa", "public_key": pub}
+			m["signing"] = map[string]any{"key_id": keyIDOf(pub), "algorithm": "rsa", "public_key": pub}
 		})), nil, "algorithm"},
+		{"ed25519", reply(200, answer(pub, func(m map[string]any) {
+			m["signing"] = map[string]any{"key_id": keyIDOf(ed25519Pub), "algorithm": "ed25519", "public_key": ed25519Pub}
+		})), nil, "algorithm"},
+		{"ed25519 key named composite", reply(200, answer(ed25519Pub, nil)), nil, "public key"},
+		{"key id of another key", reply(200, answer(pub, func(m map[string]any) {
+			m["signing"] = map[string]any{"key_id": keyIDOf(testPub(t)), "algorithm": compsig.Algorithm, "public_key": pub}
+		})), nil, "key id does not match"},
+		{"point off the curve", reply(200, answer(offCurve, nil)), nil, "not a valid"},
 		{"short public key", reply(200, answer(short, nil)), nil, "public key"},
 		{"public key not base64", reply(200, answer("***", nil)), nil, "public key"},
 		{"not json", reply(200, "<html>"+testHostKey), nil, "not valid JSON"},

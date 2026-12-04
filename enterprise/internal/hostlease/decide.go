@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
 )
 
 // Outcome is what a run start decides about the lease of the host.
@@ -74,6 +76,8 @@ type Decision struct {
 //   - no record: NotEnrolled
 //   - a record marked revoked (see MarkRevoked): Refused, with no request sent
 //   - the record is of another machine: Refused
+//   - the record pinned ed25519, or no algorithm: Refused, whatever the
+//     server or the stored lease holds, since no lease verifies with it
 //   - a fetched lease: verified, then Current, or OutOfLease when it is
 //     already expired (its policy still binds), or Refused when it does not
 //     verify. It never falls back to the stored lease, whatever that holds.
@@ -97,6 +101,11 @@ func Decide(in Input) Decision {
 		if err := CheckMachine(rec.MachineID, in.CurrentMachineID); err != nil {
 			return refuse("the host record for %s was made on another machine. Run `brig login %s` again on this one", rec.Deployment, rec.Deployment)
 		}
+	}
+	// Checked before the fetch result: an outage would otherwise run such a
+	// host on its local policies, when no lease can ever verify for it.
+	if rec.Algorithm() != compsig.Algorithm {
+		return refuse("the host record for %s was enrolled under an ed25519 signing key, which Brig no longer accepts, so this run did not start. Run `brig logout %s`, then `brig login %s`", rec.Deployment, rec.Deployment, rec.Deployment)
 	}
 
 	switch err := in.FetchErr; {

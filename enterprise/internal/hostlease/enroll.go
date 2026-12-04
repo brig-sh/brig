@@ -6,7 +6,6 @@ package hostlease
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 )
 
@@ -27,9 +27,13 @@ const (
 	// DefaultTimeout is how long one enrollment request may take.
 	DefaultTimeout = 10 * time.Second
 
-	// maxBody bounds the response read. A real answer is under 1 KiB.
+	// maxBody bounds the response read. A real answer is under 8 KiB, most of
+	// it the composite public key.
 	maxBody = 64 << 10
 
+	// algorithmEd25519 is what a record with no signing algorithm was pinned
+	// to: every record written before the composite key. Brig verifies no lease
+	// with it.
 	algorithmEd25519 = "ed25519"
 )
 
@@ -92,15 +96,19 @@ func (d Deps) withDefaults() Deps {
 
 // HostRecord is one enrollment of this host with one deployment.
 type HostRecord struct {
-	Deployment       string    `json:"deployment"`
-	ConnectorID      string    `json:"connector_id"`
-	Host             string    `json:"host"`
-	MachineID        string    `json:"machine_id"`
-	Team             string    `json:"team,omitempty"`
-	ReportOnly       bool      `json:"report_only"`
-	HostKey          string    `json:"host_key"`
-	SigningKeyID     string    `json:"signing_key_id"`
-	SigningPublicKey []byte    `json:"signing_public_key"`
+	Deployment       string `json:"deployment"`
+	ConnectorID      string `json:"connector_id"`
+	Host             string `json:"host"`
+	MachineID        string `json:"machine_id"`
+	Team             string `json:"team,omitempty"`
+	ReportOnly       bool   `json:"report_only"`
+	HostKey          string `json:"host_key"`
+	SigningKeyID     string `json:"signing_key_id"`
+	SigningPublicKey []byte `json:"signing_public_key"`
+	// SigningAlgorithm is the algorithm of SigningPublicKey. It is empty in a
+	// record written before Brig pinned it, which means ed25519; see
+	// Algorithm.
+	SigningAlgorithm string    `json:"signing_algorithm,omitempty"`
 	EnrolledAt       time.Time `json:"enrolled_at"`
 	// Revoked is set when the deployment answered host_revoked at enrollment.
 	// The record stays, with its pinned key, so a run is refused instead of
@@ -108,6 +116,15 @@ type HostRecord struct {
 	// deployment accepts replaces it; brig logout deletes it.
 	Revoked   bool      `json:"revoked,omitempty"`
 	RevokedAt time.Time `json:"revoked_at,omitzero"`
+}
+
+// Algorithm is the signing algorithm the record pinned, with an empty field
+// read as ed25519.
+func (r HostRecord) Algorithm() string {
+	if r.SigningAlgorithm == "" {
+		return algorithmEd25519
+	}
+	return r.SigningAlgorithm
 }
 
 type enrollRequest struct {
@@ -221,6 +238,7 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		HostKey:          r.HostKey,
 		SigningKeyID:     r.Signing.KeyID,
 		SigningPublicKey: pub,
+		SigningAlgorithm: compsig.Algorithm,
 		EnrolledAt:       deps.Now().UTC(),
 	}
 	if h := strings.ToLower(strings.TrimSpace(r.Connector.Host)); h != "" {
@@ -239,12 +257,20 @@ func checkAnswer(r enrollResponse) ([]byte, error) {
 		return nil, errors.New("the host key is empty")
 	case r.Signing.KeyID == "":
 		return nil, errors.New("the signing key id is empty")
-	case r.Signing.Algorithm != algorithmEd25519:
-		return nil, errors.New("the signing algorithm is not ed25519")
+	case r.Signing.Algorithm != compsig.Algorithm:
+		// ed25519 included: the deployment no longer signs with it, and a key
+		// pinned now would have to verify every lease to come.
+		return nil, errors.New("the signing algorithm is not " + compsig.Algorithm)
 	}
 	pub, err := base64.StdEncoding.DecodeString(r.Signing.PublicKey)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("the signing public key is not %d bytes of base64", ed25519.PublicKeySize)
+	if err != nil || len(pub) != compsig.PublicKeySize {
+		return nil, fmt.Errorf("the signing public key is not %d bytes of base64", compsig.PublicKeySize)
+	}
+	if _, err := compsig.ParsePublicKey(pub); err != nil {
+		return nil, errors.New("the signing public key is not a valid " + compsig.Algorithm + " key")
+	}
+	if r.Signing.KeyID != compsig.KeyID(pub) {
+		return nil, errors.New("the signing key id does not match the signing public key")
 	}
 	return pub, nil
 }
