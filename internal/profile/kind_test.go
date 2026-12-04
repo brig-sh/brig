@@ -54,6 +54,7 @@ func TestBuiltInKinds(t *testing.T) {
 		"claude-code":    KindAgent,
 		"claude-desktop": KindGUI,
 		"codex":          KindAgent,
+		"pi":             KindAgent,
 		"ubuntu":         KindShell,
 	} {
 		p, ok := Lookup(name)

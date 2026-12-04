@@ -41,7 +41,7 @@ The profile decides where the login is stored:
 | Profiles | Where the login is stored | After `brig stop` |
 | --- | --- | --- |
 | `claude-code`, `herdr` | a memory-backed mount | lost. The next `brig run` asks again |
-| `claude-desktop`, `codex`, `cursor`, `gemini`, `grok`, `opencode` | the guest home, on host disk | kept, until `brig rm` deletes a guest home Brig created |
+| `claude-desktop`, `codex`, `cursor`, `gemini`, `grok`, `opencode`, `pi` | the guest home, on host disk | kept, until `brig rm` deletes a guest home Brig created |
 
 For `claude-code`, the login never reaches host disk.
 

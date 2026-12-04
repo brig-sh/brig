@@ -54,6 +54,7 @@ func TestBuiltInProfilesBindWhatForwardBound(t *testing.T) {
 		"gemini":   {"GEMINI_API_KEY", "GH_TOKEN"},
 		"grok":     {"XAI_API_KEY", "GH_TOKEN"},
 		"opencode": {"OPENROUTER_API_KEY", "GH_TOKEN"},
+		"pi":       {"GH_TOKEN"},
 		"ubuntu":   {"GH_TOKEN"},
 	} {
 		p, ok := Lookup(name)
