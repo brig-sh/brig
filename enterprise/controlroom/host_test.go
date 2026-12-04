@@ -3,7 +3,9 @@ package controlroom
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -287,11 +289,13 @@ func TestAFirstStartSkipsWhatIsThereAndSaysSo(t *testing.T) {
 		if e.File == "runs.jsonl" {
 			size = int64(len(`{"v":1,"sandbox":"brig-7f3a"}`) + 1)
 		}
-		if e.Offset != 0 || e.Parsed["to"] != float64(size) || e.Parsed["reason"] != "first_start" {
+		if e.Offset != 0 || e.Parsed["skipped_to"] != float64(size) || e.Parsed["reason"] != skipFirstStart {
 			t.Fatalf("notice = %+v, want 0 to %d", e, size)
 		}
-		if fields, ok := logfmtFields(e.Line); !ok || fields[0].value != KindLinesSkipped {
-			t.Fatalf("notice line = %q", e.Line)
+		// The ingest stores a notice with a line as unparsed, at high
+		// severity: the notice is its offset and parsed fields alone.
+		if e.Line != "" {
+			t.Fatalf("notice has a line: %q", e.Line)
 		}
 	}
 	appendLines(t, h.audit(), fmt.Sprintf(refusal, "new"))
@@ -456,7 +460,7 @@ func TestALogRotatedTwiceSaysWhereItsLinesWereLost(t *testing.T) {
 	if got := fmt.Sprint(paths(all)); got != want {
 		t.Fatalf("sent %s, want %s", got, want)
 	}
-	if n := all[1]; n.File != "audit.log" || n.Parsed["reason"] != "rotated" || n.Parsed["to"] != nil {
+	if n := all[1]; n.File != "audit.log" || n.Parsed["reason"] != skipRotated || n.Parsed["skipped_to"] != nil || n.Line != "" {
 		t.Fatalf("notice = %+v", n)
 	}
 	tick(r, 1)
@@ -739,5 +743,80 @@ func TestHostBatchesAreBoundedAndAnOffsetWaitsForTheAnswer(t *testing.T) {
 	}
 	if want := int64(len(b.String()) - len(fmt.Sprintf(refusal, "partial")) + 1); r.offsets[KindBrokerDecision+":audit.log"] != want {
 		t.Fatalf("offset = %d, want %d", r.offsets[KindBrokerDecision+":audit.log"], want)
+	}
+}
+
+// newHostReporter is a second Reporter over the same host and State, as the
+// agent a run starts after it took the baseline.
+func newHostReporter(r *Reporter, h host) *Reporter {
+	r2 := &Reporter{Client: r.Client, Dir: r.Dir, Registry: registry{}, Runtime: "hull",
+		Sources: HostSources(h.state, h.gw), State: r.State, Log: log.New(h.logs, "", 0)}
+	r2.Load()
+	return r2
+}
+
+// A run takes the baseline, then writes its journal line and boots; the agent
+// it started scans only after that. The lines the run wrote are sent, and only
+// what was there before the baseline is skipped.
+func TestABaselineTakenBeforeTheRunKeepsTheRunsOwnLines(t *testing.T) {
+	f, r, h := setupHost(t, false)
+	writeFile(t, h.audit(), fmt.Sprintf(refusal, "old"))
+	if err := r.Baseline(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(r.State); err != nil {
+		t.Fatalf("no State file was written: %v", err)
+	}
+	appendLines(t, h.audit(), fmt.Sprintf(refusal, "during-boot"))
+	writeFile(t, h.runs(), `{"v":1,"sandbox":"brig-7f3a"}`+"\n")
+	agent := newHostReporter(r, h)
+	tick(agent, 1)
+	got := byFile(f.all())
+	a := got["audit.log"]
+	if len(a) != 2 || a[0].Kind != KindLinesSkipped || !strings.Contains(a[1].Line, "path=/during-boot ") {
+		t.Fatalf("audit.log events = %+v, want the notice for the old line and the line written during boot", a)
+	}
+	if rl := got["runs.jsonl"]; len(rl) != 1 || rl[0].Kind != KindRunStarted {
+		t.Fatalf("runs.jsonl events = %+v, want the run's own line", rl)
+	}
+}
+
+// A State file already there, from a live agent or an earlier run, is kept as
+// it is: a baseline taken then would skip what the agent has not sent yet.
+func TestABaselineLeavesAStateFileAlone(t *testing.T) {
+	_, r, h := setupHost(t, true)
+	writeFile(t, h.audit(), fmt.Sprintf(refusal, "unsent"))
+	before, err := os.ReadFile(r.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Baseline(); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.ReadFile(r.State)
+	if !bytes.Equal(before, after) {
+		t.Fatalf("State changed from %q to %q", before, after)
+	}
+	if _, err := os.Stat(r.State + ".base"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the baseline's scratch file was left: %v", err)
+	}
+}
+
+// A link planted where a log is named is refused by the baseline as by a
+// scan: no offset is taken for it and nothing of its target is read.
+func TestABaselineRefusesALinkUnderALogsName(t *testing.T) {
+	_, r, h := setupHost(t, false)
+	if err := os.Symlink(outside(t), h.gateway()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Baseline(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(r.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "sandbox-brig-7f3a.log") {
+		t.Fatalf("State holds an offset for the planted link: %s", b)
 	}
 }

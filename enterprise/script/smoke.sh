@@ -116,10 +116,14 @@ trap 'kill "$fakenofire_pid" 2>/dev/null; rm -rf "$WORK"' EXIT
 for _ in $(seq 100); do [ -s "$WORK/fakenofire.url" ] && break; sleep 0.1; done
 LOGIN_URL="$(cat "$WORK/fakenofire.url" 2>/dev/null)"
 login_store="$WORK/login-store.json"
+# brig logout writes the reporting agent's stop marker under brig's state
+# directory. Without a scratch one, each run of this script left a marker and
+# a lock for a fake deployment in the ~/.brig of whoever ran it.
+login_state="$WORK/login-state"
 if [ -z "$LOGIN_URL" ]; then
   bad "fakenofire did not report its URL -- got: $(cat "$WORK/fakenofire.out")"
 else
-  out="$(BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" login "$LOGIN_URL" --device --ttl 1d 2>&1)"; rc=$?
+  out="$(BRIG_STATE_DIR="$login_state" BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" login "$LOGIN_URL" --device --ttl 1d 2>&1)"; rc=$?
   case "$out" in
     *"Logged in to"*) [ "$rc" = 0 ] && ok "brig login --device against the fake logs in" \
       || bad "brig login --device exited $rc -- got: $out" ;;
@@ -129,17 +133,22 @@ else
     && ok "the login store holds the deployment URL after login" \
     || bad "the login store holds $LOGIN_URL after login -- got: $(cat "$login_store" 2>&1)"
 
-  out="$(BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" logout "$LOGIN_URL" 2>&1)"; rc=$?
+  out="$(BRIG_STATE_DIR="$login_state" BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" logout "$LOGIN_URL" 2>&1)"; rc=$?
   if [ "$rc" = 0 ] && ! grep -qF "$LOGIN_URL" "$login_store"; then
     ok "brig logout exits 0 and removes the token from the store"
   else
     bad "brig logout exited $rc, store: $(cat "$login_store") -- got: $out"
   fi
+  # The marker is the proof that logout wrote its state where BRIG_STATE_DIR
+  # says, and so nowhere else.
+  [ -n "$(ls "$login_state"/host/report-*.stopped 2>/dev/null)" ] \
+    && ok "brig logout writes the stop marker under BRIG_STATE_DIR" \
+    || bad "brig logout wrote no stop marker under $login_state -- got: $(ls -R "$login_state" 2>&1)"
 
   # A deployment named only by the environment is confirmed, and without a
   # terminal nobody can: the login is refused before the store is touched.
   printf '{}' > "$login_store"
-  out="$(BRIG_NOFIRE_URL="$LOGIN_URL" BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" login --device 2>&1 </dev/null)"; rc=$?
+  out="$(BRIG_NOFIRE_URL="$LOGIN_URL" BRIG_STATE_DIR="$login_state" BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" login --device 2>&1 </dev/null)"; rc=$?
   case "$out" in
     *"(from BRIG_NOFIRE_URL)"*"BRIG_NOFIRE_URL names $LOGIN_URL, and brig needs a terminal to confirm it. Pass the URL as an argument to log in without one"*)
       if [ "$rc" != 0 ] && [ "$(cat "$login_store")" = '{}' ]; then
@@ -151,7 +160,7 @@ else
   esac
 fi
 
-out="$(BRIG_TEST_LOGIN_STORE="$WORK/login-evil.json" "$WORK/brig-stored" login https://user@evil.example 2>&1)"; rc=$?
+out="$(BRIG_STATE_DIR="$login_state" BRIG_TEST_LOGIN_STORE="$WORK/login-evil.json" "$WORK/brig-stored" login https://user@evil.example 2>&1)"; rc=$?
 case "$out" in
   *"has a user name or password"*)
     [ "$rc" != 0 ] && [ ! -e "$WORK/login-evil.json" ] \
@@ -209,6 +218,26 @@ if [ -n "$LOGIN_URL" ]; then
       || bad "brig plan of a deployment with no MCP server exited 0 -- got: $out" ;;
     *) bad "brig plan refuses a nofire server on a deployment with no MCP server -- got (exit $rc): $out" ;;
   esac
+fi
+
+# --- the host reporting agent, against the fake deployment ---
+# brig host report is the hidden agent a run starts. Run the real binary
+# directly against the fake deployment, with a fresh state directory and no
+# enrollment: the gate holds, so it sends nothing to the agent routes and writes
+# no signed chain, and it exits 0 so it never fails a run. The positive path,
+# that a signed batch arrives, is proven by the Go test
+# TestAgentSendsSignedBatchesToOnlyTheAgentRoutes, which an un-enrolled smoke
+# host cannot reach without a keychain.
+agent_home="$WORK/agent-home"; mkdir -p "$agent_home"
+agent_state="$WORK/agent-state"; mkdir -p "$agent_state"
+: > "$WORK/fakenofire.out"   # forget the login's requests
+out="$(HOME="$agent_home" BRIG_STATE_DIR="$agent_state" "$WORK/brig" host report "$LOGIN_URL" 2>&1)"; rc=$?
+chain_written=no
+[ -n "$(ls "$agent_state"/host/report-*.chain 2>/dev/null)" ] && chain_written=yes
+if [ "$rc" = 0 ] && ! grep -q "/api/v2/control-room/agent/" "$WORK/fakenofire.out" && [ "$chain_written" = no ]; then
+  ok "brig host report sends no batch from a host that is not enrolled"
+else
+  bad "brig host report leaked from an un-enrolled host (exit $rc, chain $chain_written) -- out: $out; requests: $(cat "$WORK/fakenofire.out" 2>/dev/null)"
 fi
 
 [ "$fail" = 0 ] && echo PASS || echo FAILURES

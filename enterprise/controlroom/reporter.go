@@ -52,6 +52,15 @@ type Reporter struct {
 	// sends what the Control Room already has, and it drops the duplicates.
 	State string
 	Log   *log.Logger
+	// Notices, when set, says whether a lines_skipped notice about a log of
+	// sandbox may go out, "" for a log of no sandbox. A notice names the
+	// sandbox, the file and how much of it was skipped, so a host that
+	// reports to more than one deployment sends each the notices of its own
+	// sandboxes alone, as it does their lines. The lines are skipped all the
+	// same. A notice is asked about when it is queued and again before it is
+	// sent, since one queued by Baseline or before a restart was queued with
+	// no one to ask.
+	Notices func(sandbox string) bool
 
 	mu      sync.Mutex
 	offsets map[string]int64     // file name -> offset of the first unsent byte

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,10 +20,11 @@ import (
 )
 
 const (
-	secretKey = "hk-SECRET-host-key"
-	pubBytes  = "PUBLIC-KEY-BYTES-0123"
-	signedIn  = "https://my.nofire.ai"
-	other     = "https://other.example.com"
+	secretKey       = "hk-SECRET-host-key"
+	pubBytes        = "PUBLIC-KEY-BYTES-0123"
+	secretReportKey = "rk-SECRET-reporting-private-key"
+	signedIn        = "https://my.nofire.ai"
+	other           = "https://other.example.com"
 )
 
 // setup replaces the seams: a memory store holding recs, a terminal answer and
@@ -50,6 +52,7 @@ func rec(dep string, reportOnly bool, team string) hostlease.HostRecord {
 		Deployment: dep, ConnectorID: "c-42", Host: "dev-laptop", MachineID: "m1",
 		Team: team, ReportOnly: reportOnly, HostKey: secretKey,
 		SigningKeyID: "k-7", SigningPublicKey: []byte(pubBytes), SigningAlgorithm: compsig.Algorithm,
+		ReportingKeyID: "r-9", ReportingKey: secretReportKey, ReportingCustody: "user-readable",
 		EnrolledAt: time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC),
 	}
 }
@@ -58,6 +61,13 @@ func rec(dep string, reportOnly bool, team string) hostlease.HostRecord {
 func ed25519Rec(dep string) hostlease.HostRecord {
 	r := rec(dep, true, "sre")
 	r.SigningAlgorithm = ""
+	return r
+}
+
+// noReportKey is rec as written before the host had its own signing key.
+func noReportKey(dep string) hostlease.HostRecord {
+	r := rec(dep, true, "sre")
+	r.ReportingKeyID, r.ReportingKey, r.ReportingCustody = "", "", ""
 	return r
 }
 
@@ -80,7 +90,9 @@ func TestStatus(t *testing.T) {
 		notWant []string
 	}{
 		{"enrolled", []hostlease.HostRecord{rec(def, true, "sre")}, []string{"status"},
-			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "Signing key:      k-7 (mldsa87-ecdsa-p384)", "Lease state:      none", "Lease expiry:     none"}, nil},
+			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "Signing key:      k-7 (mldsa87-ecdsa-p384)", "Reporting key:    r-9 (user-readable)", "Lease state:      none", "Lease expiry:     none"}, nil},
+		{"no reporting key", []hostlease.HostRecord{noReportKey(def)}, []string{"status"},
+			[]string{"Reporting key:    none; run brig login to mint one"}, nil},
 		{"no team", []hostlease.HostRecord{rec(def, true, "")}, []string{"status"},
 			[]string{"Team:             none"}, nil},
 		{"enrolled before the composite key", []hostlease.HostRecord{ed25519Rec(def)}, []string{"status"},
@@ -107,12 +119,45 @@ func TestStatus(t *testing.T) {
 					t.Errorf("output lacks %q:\n%s", w, got)
 				}
 			}
-			for _, w := range append(tc.notWant, secretKey, pubBytes) {
+			for _, w := range append(tc.notWant, secretKey, pubBytes, secretReportKey) {
 				if strings.Contains(got, w) {
 					t.Errorf("output holds %q:\n%s", w, got)
 				}
 			}
 		})
+	}
+}
+
+// Status reports whether the agent runs, when it last reported, and why it
+// stopped.
+func TestStatusShowsAgentState(t *testing.T) {
+	def := canon(t, signedIn)
+	setup(t, true, rec(def, true, "sre"))
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Dir(ls.Dir())
+	if err := os.MkdirAll(filepath.Join(stateDir, "host"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A report state file stands in for a last report, and a stop marker for a
+	// refusal; no lock is held, so the agent reads as not running.
+	if err := os.WriteFile(hostlease.ReportFilesFor(stateDir, def).State, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostlease.WriteStopMarker(stateDir, def, "reporting_not_granted", leaseNow); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, w := range []string{"Agent:            not running", "Last reported:", "Agent stopped:    reporting_not_granted"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("status lacks %q:\n%s", w, got)
+		}
 	}
 }
 
@@ -125,7 +170,7 @@ func TestStatusJSON(t *testing.T) {
 			t.Fatalf("%v: %v", args, err)
 		}
 		got := out.String()
-		for _, w := range []string{secretKey, pubBytes, "host_key", "signing_public_key"} {
+		for _, w := range []string{secretKey, pubBytes, secretReportKey, "host_key", "signing_public_key", `"reporting_key"`} {
 			if strings.Contains(got, w) {
 				t.Errorf("%v: JSON holds %q:\n%s", args, w, got)
 			}
@@ -139,7 +184,8 @@ func TestStatusJSON(t *testing.T) {
 		}
 		d := doc.Data
 		if doc.Kind != "HostStatus" || d["deployment"] != def || d["host"] != "dev-laptop" || d["connector_id"] != "c-42" ||
-			d["team"] != "sre" || d["report_only"] != true || d["signing_key_id"] != "k-7" || d["signing_algorithm"] != compsig.Algorithm || d["enrolled_at"] != "2026-03-04T05:06:07Z" {
+			d["team"] != "sre" || d["report_only"] != true || d["signing_key_id"] != "k-7" || d["signing_algorithm"] != compsig.Algorithm ||
+			d["reporting_key_id"] != "r-9" || d["reporting_custody"] != "user-readable" || d["enrolled_at"] != "2026-03-04T05:06:07Z" {
 			t.Errorf("%v: unexpected data %v", args, d)
 		}
 		if l, _ := d["lease"].(map[string]any); l["state"] != "none" || l["expiry"] != "none" || l["policy_scope"] != "none" || l["policy_revision"] != "none" {
