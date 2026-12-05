@@ -122,6 +122,35 @@ func TestOpenFilesOpensThroughARotation(t *testing.T) {
 	}
 }
 
+// List names every secret that exists while the Secret rotates.
+func TestFilesListsEverySecretThroughARotation(t *testing.T) {
+	k := newKubeletDir(t, "gh-token", "npm-token")
+	f := openFiles(t, k.dir)
+	k.rotating()
+	lists, failed := 0, 0
+	var first string
+	for end := time.Now().Add(time.Second); time.Now().Before(end); lists++ {
+		names, err := f.List()
+		got := fmt.Sprint(err)
+		if err == nil {
+			var listed []string
+			for _, s := range names {
+				listed = append(listed, s.Name)
+			}
+			got = strings.Join(listed, " ")
+		}
+		if got != "gh-token npm-token" {
+			failed++
+			if first == "" {
+				first = got
+			}
+		}
+	}
+	if failed > 0 {
+		t.Fatalf("%d of %d lists missed a secret that existed; the first gave %q", failed, lists, first)
+	}
+}
+
 // A FIFO at a secret's name is refused at once: Read opens before it checks,
 // and the open must not wait for a writer.
 func TestFilesRefusesAFIFOWithoutBlocking(t *testing.T) {
