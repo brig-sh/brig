@@ -2430,10 +2430,17 @@ func pruneSessionIndex(kind string, list []runtime.Instance) {
 	for _, inst := range list {
 		live = append(live, inst.Name)
 	}
-	live = append(live, wrap.SandboxesOfOtherRuntimes(kind)...)
+	live = append(live, sandboxesElsewhere(kind)...)
 	wrap.PruneSessions(live)
 	runtime.PruneBootedNets(live)
 	wrap.PruneBoots(live)
+}
+
+// sandboxesElsewhere names the sandboxes a listing on kind cannot see and a
+// prune must count as present: those the session index records on another
+// runtime, and those it records on kind in another containerd place.
+func sandboxesElsewhere(kind string) []string {
+	return append(wrap.SandboxesOfOtherRuntimes(kind), wrap.SandboxesOfOtherPlaces(kind, runtime.ContainerdPlace(kind))...)
 }
 
 // sandboxRow is one line of the listing, gathered before anything is printed
@@ -3232,6 +3239,9 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	for _, inst := range after {
 		live = append(live, inst.Name)
 	}
+	// A sandbox of another runtime or another containerd place was not in the
+	// list, and was not removed. Its gateway, its ports and its records stay.
+	live = append(live, sandboxesElsewhere(rt.Kind())...)
 	if p, ok := rt.(runtime.NetworkPruner); ok {
 		p.PruneNetworks(live)
 	}

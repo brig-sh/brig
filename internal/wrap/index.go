@@ -132,6 +132,10 @@ type sessionEntry struct {
 	Project   string `json:"project,omitempty"`
 	Ephemeral bool   `json:"ephemeral,omitempty"`
 	Runtime   string `json:"runtime,omitempty"`
+	// Place is where the runtime keeps the sandbox, runtime.ContainerdPlace
+	// when the session was last run, "" for a runtime with no such place and
+	// for an entry written before brig recorded it.
+	Place string `json:"place,omitempty"`
 }
 
 // stateDir is where brig keeps what has to outlive a single invocation.
@@ -583,6 +587,29 @@ func SandboxesOfOtherRuntimes(kind string) []string {
 	return out
 }
 
+// SandboxesOfOtherPlaces names every sandbox the session index records on kind
+// in a place other than place: another containerd namespace, or another
+// containerd.
+//
+// `brig ls` counts them as present when it prunes, for the reason it counts a
+// sandbox of another runtime: a listing of one namespace says nothing about
+// another. A brig run without the bundle launcher's CONTAINERD_NAMESPACE
+// listed the default namespace, saw none of the host's sandboxes, and pruned
+// the record of the network each booted on, so none of them could be
+// restarted. An entry that records no place is pruned as before; the next run
+// of its session records one.
+func SandboxesOfOtherPlaces(kind, place string) []string {
+	var out []string
+	for _, entry := range readSessionIndex() {
+		if entry.Place == "" || entry.Place == place || entryRuntime(entry, kind) != kind {
+			continue
+		}
+		out = append(out, entry.Sandbox)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // OtherRuntimeSession is a session the index records on another runtime: its
 // ref, "" for a session of a Brigfile target, whose key is no ref; its
 // sandbox; its guest home; and the runtime it is recorded on.
@@ -675,6 +702,7 @@ func (c *Config) rememberSession() {
 		Project:   c.Project,
 		Ephemeral: c.EphemeralHome,
 		Runtime:   runtimeKind(c.Runtime),
+		Place:     runtime.ContainerdPlace(runtimeKind(c.Runtime)),
 	}
 	index := readSessionIndex()
 	if index[key] == entry {

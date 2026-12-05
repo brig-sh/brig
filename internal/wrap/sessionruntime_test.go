@@ -376,3 +376,46 @@ func TestTheRefusalOfAnUnrecordedSessionCountsDockerAsReachingIt(t *testing.T) {
 		})
 	}
 }
+
+// ls counts a sandbox recorded on its own runtime in another containerd place
+// as there: a listing of one namespace cannot see another's. One recorded in
+// the place it lists, or in none because brig did not record it yet, is
+// pruned as before when it is not listed. One of another runtime is left to
+// SandboxesOfOtherRuntimes.
+func TestSandboxesOfOtherPlaces(t *testing.T) {
+	isolateState(t)
+	readIndexAs(t, "linux")
+	if err := writeSessionIndex(map[string]sessionEntry{
+		"probe@brig":   {Home: "/a", Sandbox: "brig-probe-brig", Runtime: "nerdctl", Place: "brig"},
+		"probe@here":   {Home: "/b", Sandbox: "brig-probe-here", Runtime: "nerdctl", Place: "default"},
+		"probe@legacy": {Home: "/c", Sandbox: "brig-probe-legacy", Runtime: "nerdctl"},
+		"probe@hull":   {Home: "/d", Sandbox: "brig-probe-hull", Runtime: "hull", Place: "brig"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := SandboxesOfOtherPlaces("nerdctl", "default")
+	if len(got) != 1 || got[0] != "brig-probe-brig" {
+		t.Errorf("SandboxesOfOtherPlaces(nerdctl, default) = %v, want only the one in namespace brig", got)
+	}
+}
+
+// A run records the place its runtime keeps the sandbox, so a later listing
+// from another place knows the sandbox is not its to prune.
+func TestARunRecordsThePlaceOfItsSandbox(t *testing.T) {
+	isolateState(t)
+	t.Setenv("BRIG_POLICY_DIR", t.TempDir())
+	t.Setenv("BRIG_HYPERVISOR", "")
+	t.Setenv("CONTAINERD_NAMESPACE", "brig")
+	t.Setenv("CONTAINERD_ADDRESS", "")
+	c, _, err := bootOn(t, testProfile(t, "hypervisor: hvi\n"), "nerdctl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := recordedEntry(c.VMName)
+	if !ok {
+		t.Fatalf("no session entry for %s", c.VMName)
+	}
+	if entry.Place != "brig" {
+		t.Errorf("the session of %s records place %q, want brig", c.VMName, entry.Place)
+	}
+}
