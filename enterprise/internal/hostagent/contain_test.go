@@ -45,7 +45,7 @@ func (f *fakeRuntime) List() ([]brigruntime.Instance, error) {
 
 func (f *fakeRuntime) killer(revoked *[]string) killer {
 	return killer{
-		detect: func() (sandboxRuntime, error) { return f, nil },
+		rt: f,
 		revokeRoutes: func(name string) error {
 			f.calls = append(f.calls, "revoke routes "+name)
 			if revoked != nil {
@@ -70,7 +70,7 @@ func TestAKillIsNotConfirmedWhileTheSandboxRuns(t *testing.T) {
 func TestAKillIsNotConfirmedWithNoRuntime(t *testing.T) {
 	var touched bool
 	k := killer{
-		detect:       func() (sandboxRuntime, error) { return nil, brigruntime.ErrNoRuntime },
+		rtErr:        brigruntime.ErrNoRuntime,
 		revokeRoutes: func(string) error { touched = true; return nil },
 	}
 	rb := k.kill("brig-a")
@@ -107,6 +107,57 @@ func TestAKillIsConfirmedWhenTheReadBackShowsItStopped(t *testing.T) {
 	want := []string{"revoke routes brig-a", "stop brig-a", "list", "running brig-a"}
 	if fmt.Sprint(rt.calls) != fmt.Sprint(want) {
 		t.Errorf("calls %q, want %q", rt.calls, want)
+	}
+}
+
+// A sandbox still booting reads back as unreadable, or starting, and not as
+// running. That is not a stop: a kill confirmed on it was recorded as done
+// while the sandbox came up and kept running.
+func TestAKillIsNotConfirmedWhileTheSandboxBoots(t *testing.T) {
+	for _, state := range []string{"unreadable", "starting", "created", ""} {
+		rt := &fakeRuntime{list: []string{"brig-a " + state}}
+		rb := rt.killer(nil).kill("brig-a")
+		if rb.Confirmed || rb.Detail == "" {
+			t.Errorf("state %q: read-back %+v, want unconfirmed with a reason", state, rb)
+		}
+	}
+}
+
+// nerdctl lists a status, not a state: each reads back in hull's words, so a
+// sandbox nerdctl lists as exited is stopped and a kill of it is confirmed,
+// and one it lists as up is still running.
+func TestANerdctlStatusReadsBackInHullsWords(t *testing.T) {
+	for status, want := range map[string]string{
+		"Up 3 minutes":               stateRunning,
+		"Up 2 seconds (Paused)":      statePaused,
+		"Exited (137) 2 minutes ago": stateStopped,
+		"Exited (0) 1 hour ago":      stateStopped,
+		"Created":                    stateCreated,
+		"Paused":                     statePaused,
+		"running":                    stateRunning,
+		"stopped":                    stateStopped,
+		"unreadable":                 "unreadable",
+	} {
+		if got := runtimeState(status); got != want {
+			t.Errorf("%q reads back as %q, want %q", status, got, want)
+		}
+	}
+	rt := &fakeRuntime{list: []string{"brig-a Exited (137) 2 minutes ago"}}
+	if rb := rt.killer(nil).kill("brig-a"); !rb.Confirmed || rb.State != stateStopped {
+		t.Errorf("a kill of a sandbox nerdctl lists as exited read back %+v, want confirmed and stopped", rb)
+	}
+	rt = &fakeRuntime{list: []string{"brig-a Up 3 minutes"}}
+	if rb := rt.killer(nil).kill("brig-a"); rb.Confirmed || rb.State != stateRunning {
+		t.Errorf("a kill of a sandbox nerdctl lists as up read back %+v, want unconfirmed and running", rb)
+	}
+}
+
+// A sandbox gone from the list after the stop is stopped.
+func TestAKillIsConfirmedWhenTheSandboxIsGone(t *testing.T) {
+	rt := &fakeRuntime{list: []string{"brig-b running"}}
+	rb := rt.killer(nil).kill("brig-a")
+	if !rb.Confirmed || rb.State != stateAbsent {
+		t.Errorf("read-back %+v, want confirmed and absent", rb)
 	}
 }
 
@@ -174,5 +225,29 @@ func TestARevokeIsConfirmedByTheStatus(t *testing.T) {
 	}
 	if len(b.asked) != 1 || b.asked[0].By != "alice@example.com" {
 		t.Errorf("revoke requests %+v, want one by the issuer", b.asked)
+	}
+}
+
+// A deployment's revoke ends with the sandbox's current boot. A lasting one
+// would refuse credentials to the next sandbox of the same name, which may be
+// another deployment's.
+func TestARevokeIsForTheCurrentBootOnly(t *testing.T) {
+	b := &fakeBroker{listed: []string{"brig-a"}}
+	revokeCredentials(b, "brig-a", "alice@example.com")
+	if len(b.asked) != 1 || b.asked[0].Scope != injector.ScopeBoot {
+		t.Fatalf("revoke requests %+v, want one scoped to the boot", b.asked)
+	}
+}
+
+// A broker too old to take a boot-scoped revoke answers 400 and records
+// nothing. The command fails; the agent never falls back to a lasting revoke.
+func TestARevokeAnOlderBrokerCannotScopeFails(t *testing.T) {
+	b := &fakeBroker{revokeErr: &injector.RefusedError{Status: http.StatusBadRequest}, listed: []string{"brig-a"}}
+	rb := revokeCredentials(b, "brig-a", "alice")
+	if rb.Confirmed || !strings.Contains(rb.Detail, "for one boot") {
+		t.Fatalf("read-back %+v, want a failure naming the boot scope", rb)
+	}
+	if len(b.asked) != 1 || b.read != 0 {
+		t.Fatalf("%d revokes and %d status reads, want one scoped revoke and no fallback", len(b.asked), b.read)
 	}
 }

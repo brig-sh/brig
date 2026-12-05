@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -81,15 +82,18 @@ type Runner struct {
 	// MachineID reads this machine's id; the default is MachineID.
 	MachineID func() (string, error)
 	// BootDigest is the image digest the sandbox booted, or ""; the default
-	// reads brig's boot record.
+	// reads brig's boot record. RecordRun reads it; RecordBoot is handed the
+	// digest of the boot.
 	BootDigest func(sandbox string) string
 	// Now is the clock; the default is time.Now.
 	Now func() time.Time
 	// Out is where lines go; the default is os.Stderr.
 	Out io.Writer
 
-	mu         sync.Mutex
-	last       *Decision
+	mu   sync.Mutex
+	last *Decision
+	// booted is each sandbox RecordBoot was told this process booted.
+	booted     map[string]bool
 	journalErr sync.Once
 }
 
@@ -303,6 +307,15 @@ func (r *Runner) keep(deployment string, l Lease, say func(format string, a ...a
 	}
 }
 
+// bootDigest is the image digest the sandbox booted, from the seam or else
+// from brig's boot record.
+func (r *Runner) bootDigest(sandbox string) string {
+	if r.BootDigest != nil {
+		return r.BootDigest(sandbox)
+	}
+	return wrap.BootRecords()[sandbox].Image.Digest
+}
+
 // RunInfo names a run that started.
 type RunInfo struct {
 	Sandbox string
@@ -310,23 +323,66 @@ type RunInfo struct {
 	Ref string
 }
 
-// RecordRun appends the run to the journal when the last decision was for an
-// enrolled host and let the run start. It never fails the run: a write error is
-// printed once.
+// RecordBoot appends the line that binds a boot to the deployment of the last
+// decision. The build's Booted hook calls it each time the run boots a
+// sandbox, on any runtime, attached or not, and before the guest answers. The
+// line carries the boot's booted_at, so a reporting agent takes the sandbox as
+// this deployment's only while brig's boot record still holds that boot. The
+// hook fires only for a boot this process made, so the line never binds a
+// boot another run started.
+func (r *Runner) RecordBoot(run wrap.BootedRun) {
+	r.mu.Lock()
+	if r.booted == nil {
+		r.booted = map[string]bool{}
+	}
+	r.booted[run.Sandbox] = true
+	r.mu.Unlock()
+	r.record(run.Sandbox, run.Ref, run.Boot.Image.Digest, run.Boot.BootedAt)
+}
+
+// RecordRun appends a line for a run about to attach to its sandbox. The line
+// has no booted_at: the attach hook is asked as well for a run that found its
+// sandbox up, booted earlier for another deployment or for none, and a line
+// bound to that boot would hand it to this run's deployment. It binds nothing,
+// so it keeps a claim this deployment already holds and ends one another
+// deployment holds. It writes nothing for a sandbox this process booted:
+// RecordBoot wrote that run's line.
 func (r *Runner) RecordRun(run RunInfo) {
+	r.mu.Lock()
+	booted := r.booted[run.Sandbox]
+	r.mu.Unlock()
+	if booted {
+		return
+	}
+	r.record(run.Sandbox, run.Ref, r.bootDigest(run.Sandbox), time.Time{})
+}
+
+// record appends the line of a run when the last decision let the run start,
+// bound to the boot that started at bootedAt unless that is the zero time. A
+// run on a host not enrolled with its deployment is recorded too, with that
+// deployment, so the sandbox is no longer attributed to a deployment an
+// earlier run of the same name was for: a reporting agent attributes a sandbox
+// by the latest line that names it, and then only for the boot that line's
+// booted_at binds. It never fails the run: a write error is printed once.
+func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 	d := r.Decision()
-	if d == nil || d.Outcome == NotEnrolled || d.Outcome == Refused {
+	if d == nil || d.Outcome == Refused {
 		return
 	}
 	dir, err := r.stateDir()
-	if err == nil {
-		digest := ""
-		if r.BootDigest != nil {
-			digest = r.BootDigest(run.Sandbox)
-		} else if rec, ok := wrap.BootRecords()[run.Sandbox]; ok {
-			digest = rec.Image.Digest
+	if err == nil && d.Outcome == NotEnrolled {
+		// Only a host that has a journal records an unenrolled run: one that
+		// never enrolled has no agent to mislead, and gets no host directory.
+		if _, serr := os.Lstat(filepath.Join(dir, HostDirName, JournalName)); serr != nil {
+			return
 		}
-		err = AppendJournal(dir, NewJournalEntry(r.now(), run.Sandbox, run.Ref, digest, *d))
+	}
+	if err == nil {
+		e := NewJournalEntry(r.now(), sandbox, ref, digest, *d)
+		if !bootedAt.IsZero() {
+			e.BootedAt = FormatBootedAt(bootedAt)
+		}
+		err = AppendJournal(dir, e)
 	}
 	if err != nil {
 		r.journalErr.Do(func() {

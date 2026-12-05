@@ -3,6 +3,7 @@ package controlroom
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,7 +12,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // hostKinds are every kind the host sources send.
@@ -796,5 +799,72 @@ func TestABaselineRefusesALinkUnderALogsName(t *testing.T) {
 	}
 	if strings.Contains(string(b), "sandbox-brig-7f3a.log") {
 		t.Fatalf("State holds an offset for the planted link: %s", b)
+	}
+}
+
+// fakeSnapshots is a host's runtime list: each sandbox with its state, or
+// none to read when broken.
+type fakeSnapshots struct {
+	mu     sync.Mutex
+	sb     []Sandbox
+	broken bool
+}
+
+func (f *fakeSnapshots) Snapshot() ([]Sandbox, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Sandbox(nil), f.sb...), !f.broken
+}
+
+func (f *fakeSnapshots) set(sb ...Sandbox) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sb = sb
+}
+
+// A host reporter sends full snapshots with each sandbox's state: when the
+// list or a state changes, and again snapshotEvery after the last one. The
+// Control Room learns a sandbox runs again after a kill only from a state it
+// is sent; a report of only the sandboxes that started or stopped never sent
+// it one, so the Control Room could not kill that sandbox again.
+func TestAHostReporterSendsFullSnapshotsWithStates(t *testing.T) {
+	f, r, _ := setupHost(t, true)
+	f.snapshots = true
+	snaps := &fakeSnapshots{}
+	snaps.set(Sandbox{Sandbox: "brig-a", State: "running"})
+	r.Snapshots = snaps
+	t0 := time.Now()
+	r.Tick(context.Background(), t0)
+	r.Tick(context.Background(), t0.Add(10*time.Second))
+	snaps.set(Sandbox{Sandbox: "brig-a", State: "stopped"})
+	r.Tick(context.Background(), t0.Add(20*time.Second))
+	r.Tick(context.Background(), t0.Add(20*time.Second+snapshotEvery))
+	f.mu.Lock()
+	var got []string
+	for _, snap := range f.sandboxes {
+		var one []string
+		for _, sb := range snap {
+			one = append(one, sb.Sandbox+"="+sb.State+"/"+sb.Runtime)
+		}
+		got = append(got, strings.Join(one, ","))
+	}
+	f.mu.Unlock()
+	want := []string{"brig-a=running/hull", "brig-a=stopped/hull", "brig-a=stopped/hull"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("R20 snapshots = %q, want %q", got, want)
+	}
+}
+
+// With a runtime that cannot be read, no snapshot is sent: one that left a
+// sandbox out would count toward the Control Room marking it gone.
+func TestAHostReporterSendsNoSnapshotItCouldNotRead(t *testing.T) {
+	f, r, _ := setupHost(t, true)
+	f.snapshots = true
+	r.Snapshots = &fakeSnapshots{broken: true}
+	r.Tick(context.Background(), time.Now())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sandboxes) != 0 {
+		t.Fatalf("R20 = %+v, want none", f.sandboxes)
 	}
 }

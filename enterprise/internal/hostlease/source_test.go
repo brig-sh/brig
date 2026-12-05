@@ -627,3 +627,28 @@ func TestPolicySourceRoutesOnlyBindsNothing(t *testing.T) {
 		t.Errorf("output = %q, want %q", got, want)
 	}
 }
+
+// A host with a run journal records a run it is not enrolled for too, with no
+// deployment of its own, so a reporting agent no longer attributes a sandbox of
+// the same name to the deployment an earlier run was for.
+func TestAnUnenrolledRunIsJournaledWhereAJournalExists(t *testing.T) {
+	e := newSourceEnv(t, false)
+	if err := AppendJournal(e.state, JournalEntry{V: 1, Sandbox: "brig-x", Deployment: "https://a.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ask(wrap.Normal); err != nil {
+		t.Fatal(err)
+	}
+	if d := e.r.Decision(); d.Outcome != NotEnrolled {
+		t.Fatalf("outcome = %s", d.Outcome)
+	}
+	e.r.RecordRun(RunInfo{Sandbox: "brig-x"})
+	b, err := os.ReadFile(filepath.Join(e.state, "host", "runs.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 2 || strings.Contains(lines[1], "a.example.com") || !strings.Contains(lines[1], `"brig-x"`) {
+		t.Fatalf("journal = %q, want a second line for brig-x with no deployment", lines)
+	}
+}

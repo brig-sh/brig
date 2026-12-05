@@ -329,6 +329,20 @@ func (c *Client) ReportSandboxes(ctx context.Context, sb []Sandbox) error {
 	}{false, sb}, nil)
 }
 
+// ReportSnapshot is R20 with a snapshot: sb is every sandbox the host runs,
+// each with its state. The Control Room reads a sandbox left out of two
+// snapshots at least 10 s apart as gone, so a caller sends one only when it
+// read the whole list.
+func (c *Client) ReportSnapshot(ctx context.Context, sb []Sandbox) error {
+	if sb == nil {
+		sb = []Sandbox{}
+	}
+	return c.postJSON(ctx, "/agent/sandboxes", "sandboxes", struct {
+		Snapshot  bool      `json:"snapshot"`
+		Sandboxes []Sandbox `json:"sandboxes"`
+	}{true, sb}, nil)
+}
+
 // Event is one event as R21 takes it.
 type Event struct {
 	Kind    string         `json:"kind"`
