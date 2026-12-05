@@ -27,6 +27,7 @@ type fakeRoom struct {
 	status    int
 	retry     string // Retry-After sent with status
 	seenKeys  map[string]bool
+	snapshots bool // R20 is a full snapshot, from a reporter with Snapshots
 }
 
 func (f *fakeRoom) handler(t *testing.T) http.Handler {
@@ -59,8 +60,11 @@ func (f *fakeRoom) handler(t *testing.T) http.Handler {
 			if err := dec.Decode(&body); err != nil {
 				t.Errorf("R20 body: %v", err)
 			}
-			if body.Snapshot {
+			if body.Snapshot && !f.snapshots {
 				t.Errorf("R20 sent a snapshot")
+			}
+			if !body.Snapshot && f.snapshots {
+				t.Errorf("R20 sent no snapshot from a reporter with Snapshots")
 			}
 			f.sandboxes = append(f.sandboxes, body.Sandboxes)
 			_, _ = io.WriteString(w, `{"accepted":1}`)

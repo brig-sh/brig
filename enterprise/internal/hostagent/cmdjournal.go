@@ -45,6 +45,11 @@ type CommandEntry struct {
 	Reason     string    `json:"reason"`
 	State      string    `json:"state,omitempty"`
 	Detail     string    `json:"detail,omitempty"`
+	// BootID and Nonce are the command's, so the line holds the whole result
+	// and a redelivery is answered from it. Any nonce the deployment delivered
+	// for the command answers it, so the first is kept.
+	BootID string `json:"boot_id,omitempty"`
+	Nonce  string `json:"nonce,omitempty"`
 }
 
 // appendCommand appends e as one line to the command journal under stateDir,
@@ -67,6 +72,21 @@ func LastCommand(stateDir, deployment string) (e CommandEntry, ok bool) {
 	_, _ = hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
 		var line CommandEntry
 		if json.Unmarshal(b, &line) == nil && line.Deployment == deployment {
+			e, ok = line, true
+		}
+		return true
+	})
+	return e, ok
+}
+
+// findCommand is the last line of the command journal under stateDir for
+// command id of deployment. ok is false when the agent has not handled it.
+func findCommand(stateDir, deployment, id string) (e CommandEntry, ok bool) {
+	// The last line for the id wins: a command refused for a reason that can
+	// pass is decided again, and the later line is its answer.
+	_, _ = hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
+		var line CommandEntry
+		if json.Unmarshal(b, &line) == nil && line.Deployment == deployment && line.ID == id {
 			e, ok = line, true
 		}
 		return true

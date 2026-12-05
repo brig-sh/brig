@@ -183,8 +183,12 @@ func agentHelper(out io.Writer, args []string) int {
 	if err := hostlease.NewLeaseStore(stateDir).Accept(rec.Deployment, l); err != nil {
 		return fail(err)
 	}
+	// The sandbox booted a minute ago for this deployment: its journal line and
+	// its boot record name the same boot. The boot record is the helper's own,
+	// since the stub runtime writes none.
+	booted := now.Add(-time.Minute)
 	if err := hostlease.AppendJournal(stateDir, hostlease.JournalEntry{V: 1, StartedAt: now.Format("2006-01-02T15:04:05Z"),
-		Sandbox: sandbox, Deployment: rec.Deployment, LeaseState: "current"}); err != nil {
+		Sandbox: sandbox, Deployment: rec.Deployment, BootedAt: hostlease.FormatBootedAt(booted), LeaseState: "current"}); err != nil {
 		return fail(err)
 	}
 
@@ -195,12 +199,13 @@ func agentHelper(out io.Writer, args []string) int {
 		OpenStore:  func(context.Context) (hostlease.Store, error) { return store, nil },
 		MachineID:  func() (string, error) { return testMachine, nil },
 		Getenv:     func(string) string { return "" },
-		HTTPClient: srv.Client(),
-		// The stub runtime keeps no boot records, so brig's list of its
-		// sandboxes is the one the smoke test started.
-		BrigSandboxes:  func() map[string]bool { return map[string]bool{sandbox: true} },
+		// The runtime is the stub the smoke test put on PATH: the agent lists
+		// the sandbox, kills it and reads it back through the real runtime
+		// code.
+		HTTPClient:     srv.Client(),
 		Token:          func(string) hostlease.TokenResult { return hostlease.TokenResult{} },
 		ReportInterval: 50 * time.Millisecond,
+		boots:          func() map[string]bootInfo { return map[string]bootInfo{sandbox: {BootedAt: booted}} },
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

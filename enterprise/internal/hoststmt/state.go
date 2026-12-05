@@ -145,35 +145,49 @@ func WriteFile(dir, name string, blob []byte) error {
 // with ErrPlantedSymlink and anything but a regular file with ErrNotRegular,
 // so nothing is written through a link or into a FIFO.
 func AppendFile(dir, name string, data []byte) error {
-	root, err := os.OpenRoot(dir)
+	f, err := OpenAppend(dir, name)
 	if err != nil {
 		return err
-	}
-	defer root.Close()
-	switch fi, err := root.Lstat(name); {
-	case err == nil && fi.Mode()&fs.ModeSymlink != 0:
-		return ErrPlantedSymlink
-	case err == nil && !fi.Mode().IsRegular():
-		return ErrNotRegular
-	case err != nil && !errors.Is(err, fs.ErrNotExist):
-		return err
-	}
-	f, err := root.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
-	if err != nil {
-		if isSymlinkRefusal(err) {
-			return ErrPlantedSymlink
-		}
-		return err
-	}
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		f.Close()
-		return ErrNotRegular
 	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return err
 	}
 	return f.Close()
+}
+
+// OpenAppend opens dir/name for appending, creating it 0600, by the rules every
+// file of the host agent follows: through an os.Root of dir, following no
+// symlink, and only as a regular file. A link planted at the name is
+// ErrPlantedSymlink and anything else that is not a regular file ErrNotRegular,
+// so nothing the agent writes, its own log included, lands in a file the name
+// was made to point at.
+func OpenAppend(dir, name string) (*os.File, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	switch fi, err := root.Lstat(name); {
+	case err == nil && fi.Mode()&fs.ModeSymlink != 0:
+		return nil, ErrPlantedSymlink
+	case err == nil && !fi.Mode().IsRegular():
+		return nil, ErrNotRegular
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return nil, err
+	}
+	f, err := root.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		if isSymlinkRefusal(err) {
+			return nil, ErrPlantedSymlink
+		}
+		return nil, err
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, ErrNotRegular
+	}
+	return f, nil
 }
 
 // EnsureDir creates dir 0700 and tightens one that already exists, which

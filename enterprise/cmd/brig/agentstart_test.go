@@ -45,6 +45,9 @@ func TestAgentEnvIsAnAllowList(t *testing.T) {
 		"BRIG_RUNTIME":                "hull",
 		"BRIG_RUNTIME_BIN":            "/opt/hull/bin/hull",
 		"DO_NOT_TRACK":                "1",
+		"CONTAINERD_NAMESPACE":        "brig",
+		"CONTAINERD_SNAPSHOTTER":      "overlayfs",
+		"CNI_PATH":                    "/opt/brig/libexec/cni",
 		"CONTROL_ROOM_BRIG_AGENT_KEY": secretHostKey,
 		"BRIG_REPORTING_PRIVATE_KEY":  secretSignKey,
 		"AWS_SECRET_ACCESS_KEY":       "SECRET",
@@ -64,7 +67,10 @@ func TestAgentEnvIsAnAllowList(t *testing.T) {
 	}
 	// The allow-listed variables are forwarded.
 	for _, k := range []string{"HOME", "PATH", "BRIG_STATE_DIR", "BRIG_GATEWAY_DIR", "SSL_CERT_FILE", "HTTPS_PROXY", "BRIG_NOFIRE_URL",
-		"BRIG_RUNTIME", "BRIG_RUNTIME_BIN", "DO_NOT_TRACK"} {
+		"BRIG_RUNTIME", "BRIG_RUNTIME_BIN", "DO_NOT_TRACK",
+		// The Linux bundle's launcher sets these for the runtime: without the
+		// namespace the agent saw none of the host's sandboxes.
+		"CONTAINERD_NAMESPACE", "CONTAINERD_SNAPSHOTTER", "CNI_PATH"} {
 		if forwarded[k] != env[k] {
 			t.Errorf("allow-listed %s was not forwarded: %q", k, forwarded[k])
 		}
