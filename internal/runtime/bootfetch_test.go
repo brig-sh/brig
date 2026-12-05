@@ -14,7 +14,7 @@ import (
 // here asks the registry for something that does not exist.
 func TestBootAssetsRefNamesThePlatform(t *testing.T) {
 	t.Setenv("BRIG_BOOT_ASSETS_REF", "")
-	want := "ghcr.io/brig-sh/boot-assets:0.2.2-" + goruntime.GOOS + "-" + goruntime.GOARCH
+	want := "ghcr.io/brig-sh/boot-assets:0.2.3-" + goruntime.GOOS + "-" + goruntime.GOARCH
 	if got := bootAssetsRef(); got != want {
 		t.Fatalf("bootAssetsRef() = %q, want %q", got, want)
 	}
