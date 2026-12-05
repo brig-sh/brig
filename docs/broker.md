@@ -261,6 +261,12 @@ roots, except where a route's `inject.tls.ca` replaces them. It does not use a
 proxy from the environment. A TLS failure is a 502, and there is no retry
 without verification.
 
+An HTTP/2 connection to an upstream that has sent nothing for 30 seconds gets
+a PING, and the broker closes it when no answer comes within 15 seconds. An
+upstream that went away without closing its connections, such as a killed
+container or a dropped NAT entry, then costs the requests already on the
+connection, and the next request dials again.
+
 A route with `inject.tls` has a transport of its own for each sandbox. The
 broker builds it from the transport that the routes without `inject.tls` use,
 so the dial and timeout settings are the same. It takes over no TLS session
