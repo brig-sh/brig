@@ -80,10 +80,30 @@ type tlsLeaf struct {
 	notAfter    string
 }
 
+// upstreamPingAfter and upstreamPingTimeout are the HTTP/2 health check of
+// the upstream transport: a connection that has received no frame for
+// upstreamPingAfter is sent a PING, and closed when no answer comes within
+// upstreamPingTimeout. Variables so a test can shorten them.
+var (
+	upstreamPingAfter   = 30 * time.Second
+	upstreamPingTimeout = 15 * time.Second
+)
+
 // defaultHTTPTransport is defaultTransport as the type a route clones.
+//
+// An HTTP/2 upstream gets one connection for every request of a route. When
+// the upstream goes away without a RST or a FIN (a killed container, a lost
+// node, a NAT or load balancer entry dropped), the connection stays open,
+// and each new request is sent on it and hangs until its caller gives up,
+// for as long as the kernel keeps retrying the unacknowledged data. The
+// health check closes such a connection, and the next request dials. A live
+// upstream answers a PING while a model takes minutes before its first byte,
+// so the check needs no ResponseHeaderTimeout. A route's own transport is a
+// clone, and keeps the check.
 func defaultHTTPTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
+	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: upstreamPingAfter, PingTimeout: upstreamPingTimeout}
 	return t
 }
 

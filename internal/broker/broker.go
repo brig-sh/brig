@@ -19,7 +19,8 @@
 // hold open: it sets ReadHeaderTimeout and IdleTimeout on its http.Server and
 // limits the connections per sandbox. The upstream transport has no
 // ResponseHeaderTimeout, because a model can take minutes before the first
-// byte of an event stream.
+// byte of an event stream. It checks an HTTP/2 connection with a PING
+// instead, so an upstream that vanished does not hold a route.
 package broker
 
 import (
