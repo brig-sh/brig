@@ -374,7 +374,10 @@ func TestARunThatFailsBeforeTheBootReleasesItsHostPorts(t *testing.T) {
 	t.Setenv("BRIG_BOOT_ASSETS", t.TempDir())
 
 	want, _ := ParsePublications([]string{"18080:80"})
-	h := &hull{bin: "hull"}
+	// The failed boot asks `hull inspect` whether an instance holds the name
+	// before it gives the address back, so this hull answers that. Whatever
+	// hull is on PATH would answer from the real store, under this test's HOME.
+	h := &hull{bin: failingBootHull(t, false)}
 	err := h.Run(RunSpec{Name: sandbox, Image: "ubuntu:latest", Hypervisor: "hvi",
 		GenericBoot: true, Publish: want})
 	if err == nil || !strings.Contains(err.Error(), bootKernelName()) {
