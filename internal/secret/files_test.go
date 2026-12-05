@@ -114,6 +114,21 @@ func TestFilesRefusesAWorldReadableFileAtOpen(t *testing.T) {
 	openFiles(t, group)
 }
 
+// Read checks the mode of the file it opens. A secret that turned
+// world-readable after the store opened is refused, not served.
+func TestFilesReadRefusesASecretThatTurnedWorldReadable(t *testing.T) {
+	dir := t.TempDir()
+	path := writeSecretFile(t, dir, "gh-token", []byte("ghp_fake"), 0o400)
+	f := openFiles(t, dir)
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.Read("gh-token")
+	if err == nil || !strings.Contains(err.Error(), "any user on the node can read it") {
+		t.Fatalf("Read of a world-readable secret = %q, %v; want a refusal", got, err)
+	}
+}
+
 func TestFilesSkipsNamesOutsideTheGrammar(t *testing.T) {
 	dir := t.TempDir()
 	writeSecretFile(t, dir, "gh-token", []byte("x"), 0o400)

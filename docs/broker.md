@@ -1002,8 +1002,11 @@ for the bytes it reads.
 When the Secret changes, the kubelet writes the new version, renames
 `..data` to it and removes the old one. A read that the rotation catches
 between those steps follows the links again, so the request gets the old
-value or the new one instead of failing, and a broker that starts during a
-rotation still opens the directory.
+value or the new one instead of failing. A broker that starts during a
+rotation that keeps every key still opens the directory. When a rotation
+removes a key, the key's link dangles for a moment before the kubelet
+removes it, and a broker that starts in that moment refuses to start, as for
+any dangling link.
 
 The rules:
 
