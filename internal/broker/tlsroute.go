@@ -91,7 +91,7 @@ var (
 
 // defaultHTTPTransport is defaultTransport as the type a route clones.
 //
-// An HTTP/2 upstream gets one connection for every request of a route. When
+// Every request of a route to an HTTP/2 upstream shares one connection. When
 // the upstream goes away without a RST or a FIN (a killed container, a lost
 // node, a NAT or load balancer entry dropped), the connection stays open,
 // and each new request is sent on it and hangs until its caller gives up,
