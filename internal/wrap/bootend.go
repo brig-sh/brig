@@ -15,9 +15,9 @@ import "time"
 //
 // A file of its own, and not a field of the boot record: brig rm drops that
 // record, and boots.json is what brig ls and a host agent read as the current
-// boot. Like boots.json in this release there is no lock. A write lost to a
-// race costs the lift of one revocation, which stays until the person stops
-// the sandbox again, and never lifts one.
+// boot. Unlike boots.json there is no lock. A write lost to a race costs the
+// lift of one revocation, which stays until the person stops the sandbox
+// again, and never lifts one.
 
 // endedBootName is the file, inside stateDir.
 const endedBootName = "ended.json"
