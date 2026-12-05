@@ -29,7 +29,14 @@ type JournalEntry struct {
 	// Deployment is the URL the run's lease came from, so the reporting agent of
 	// one deployment can tell a run of its own from a run under another. It is
 	// empty only for a line a build before this field wrote.
-	Deployment     string `json:"deployment,omitempty"`
+	Deployment string `json:"deployment,omitempty"`
+	// BootedAt is the BootedAt of brig's boot record of the sandbox, in the
+	// form FormatBootedAt writes, when this run booted it. It binds the line to
+	// that one boot: a reporting agent takes a sandbox as its deployment's only
+	// while the sandbox's boot record still holds this time. It is empty when
+	// there was no boot record, when the run attached to a sandbox it found up,
+	// and on a line a build before this field wrote.
+	BootedAt       string `json:"booted_at,omitempty"`
 	Ref            string `json:"ref"`
 	ImageDigest    string `json:"image_digest"`
 	PolicyScope    string `json:"policy_scope"`
@@ -50,6 +57,26 @@ func NewJournalEntry(now time.Time, sandbox, ref, imageDigest string, d Decision
 		}
 	}
 	return e
+}
+
+// bootedAtLayout is RFC 3339 in UTC with all nine digits of the nanoseconds,
+// so a boot time read back compares equal to the boot record's own.
+const bootedAtLayout = "2006-01-02T15:04:05.000000000Z"
+
+// FormatBootedAt is t as a journal line's booted_at.
+func FormatBootedAt(t time.Time) string {
+	return t.UTC().Format(bootedAtLayout)
+}
+
+// ParseBootedAt reads a journal line's booted_at. It reports false for an
+// empty value, and for one that is not a time in the form FormatBootedAt
+// writes.
+func ParseBootedAt(s string) (time.Time, bool) {
+	t, err := time.Parse(bootedAtLayout, s)
+	if err != nil || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 // AppendJournal appends e as one line to the journal under stateDir.

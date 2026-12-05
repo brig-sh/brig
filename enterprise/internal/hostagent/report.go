@@ -24,7 +24,6 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
-	brigruntime "github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -41,7 +40,8 @@ const (
 )
 
 // Config is what the agent reads from the host. A zero field takes the default
-// of the real host; the tests set the seams and shorten the cadence.
+// of the real host, set once by resolved; the tests set the seams and shorten
+// the cadence.
 type Config struct {
 	Deployment string
 	StateDir   func() (string, error)
@@ -51,9 +51,6 @@ type Config struct {
 	Getenv     func(string) string
 	Now        func() time.Time
 	HTTPClient *http.Client
-	// BrigSandboxes lists the sandboxes brig knows now; the default reads brig's
-	// boot records.
-	BrigSandboxes func() map[string]bool
 	// Token reads the sign-in for a lease renewal; the default reads it as a run
 	// does, through recordings.LeaseToken.
 	Token func(deployment string) hostlease.TokenResult
@@ -67,6 +64,14 @@ type Config struct {
 	// contain holds the seams of the containment ops; a nil field takes the
 	// real host's.
 	contain containSeams
+	// runtime finds the runtime the sandboxes run under; the default is the one
+	// brig ls drives. The agent calls it once, when it starts: the runtime does
+	// not change under a running agent, and finding it runs its binary.
+	runtime func() (sandboxRuntime, error)
+	// boots reads brig's boot records, keyed by sandbox name; the default is
+	// bootRecords. The view and the command loop's check before an op both
+	// read through it.
+	boots func() map[string]bootInfo
 }
 
 // containSeams are the parts of the command loop the tests replace.
@@ -151,7 +156,8 @@ func agentStdio(deployment string) (in, out *os.File) {
 		return devNull, devNull
 	}
 	logPath := hostlease.ReportFilesFor(stateDir, deployment).Log
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	logDir, logName := filepath.Split(logPath)
+	logFile, err := hoststmt.OpenAppend(logDir, logName)
 	if err != nil {
 		return devNull, devNull
 	}
@@ -164,35 +170,64 @@ func closeFile(f *os.File) {
 	}
 }
 
-func (c Config) now() time.Time {
-	if c.Now != nil {
-		return c.Now()
+// resolved is c with each field it leaves zero set to the real host's
+// default. run and Baseline begin with it, and everything they build is given
+// the resolved values, so no part of the agent checks for a nil func of its
+// own: the gate once called a nil Getenv on every real start, since a run
+// builds the Config from the deployment alone while every test passed one in.
+func (c Config) resolved() Config {
+	if c.StateDir == nil {
+		c.StateDir = wrap.StateDir
 	}
-	return time.Now()
-}
-
-func (c Config) dirs() (stateDir, gatewayDir string, err error) {
-	sd := c.StateDir
-	if sd == nil {
-		sd = wrap.StateDir
+	if c.Getenv == nil {
+		c.Getenv = os.Getenv
 	}
-	stateDir, err = sd()
-	if err != nil {
-		return "", "", err
+	if c.GatewayDir == nil {
+		getenv := c.Getenv
+		c.GatewayDir = func() (string, error) { return gatewayDir(getenv) }
 	}
-	gd := c.GatewayDir
-	if gd == nil {
-		gd = c.gatewayDir
+	if c.OpenStore == nil {
+		c.OpenStore = hostlease.OpenStoreContext
 	}
-	gatewayDir, err = gd()
-	return stateDir, gatewayDir, err
+	if c.MachineID == nil {
+		c.MachineID = hostlease.MachineID
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.HTTPClient == nil {
+		c.HTTPClient = &http.Client{Timeout: requestTimeout}
+	}
+	if c.Token == nil {
+		c.Token = leaseToken
+	}
+	if c.runtime == nil {
+		c.runtime = detectRuntime
+	}
+	if c.boots == nil {
+		c.boots = bootRecords
+	}
+	if c.contain.boot == nil {
+		boots := c.boots
+		c.contain.boot = func(sandbox string) bootInfo { return boots()[sandbox] }
+	}
+	if c.contain.revoke == nil {
+		c.contain.revoke = func(sandbox, issuedBy string) readBack { return revokeCredentials(hostBroker{}, sandbox, issuedBy) }
+	}
+	if c.contain.sleep == nil {
+		c.contain.sleep = sleepCtx
+	}
+	c.ReportInterval = orDefault(c.ReportInterval, reportInterval)
+	c.Heartbeat = orDefault(c.Heartbeat, heartbeat)
+	c.GateEvery = orDefault(c.GateEvery, gateEvery)
+	c.IdleStop = orDefault(c.IdleStop, idleStop)
+	return c
 }
 
 // gatewayDir finds the directory brig's gateways write their logs in, the same
 // way the runtime does: BRIG_GATEWAY_DIR, else the directory of
 // BRIG_GATEWAY_SOCK, else ~/.brig.
-func (c Config) gatewayDir() (string, error) {
-	getenv := c.getenv
+func gatewayDir(getenv func(string) string) (string, error) {
 	if d := getenv("BRIG_GATEWAY_DIR"); d != "" {
 		return d, nil
 	}
@@ -206,17 +241,15 @@ func (c Config) gatewayDir() (string, error) {
 	return filepath.Join(home, ".brig"), nil
 }
 
-func (c Config) getenv(k string) string {
-	if c.Getenv != nil {
-		return c.Getenv(k)
-	}
-	return os.Getenv(k)
-}
-
 // run is the agent: it takes the lock, opens the log, checks the gate, and
 // reports until a gate fails, a refusal stands, or nothing is left to do.
 func (c Config) run(ctx context.Context) {
-	stateDir, gatewayDir, err := c.dirs()
+	c = c.resolved()
+	stateDir, err := c.StateDir()
+	if err != nil {
+		return
+	}
+	gatewayDir, err := c.GatewayDir()
 	if err != nil {
 		return
 	}
@@ -239,7 +272,17 @@ func (c Config) run(ctx context.Context) {
 		return
 	}
 
-	rs, filter, err := c.build(stateDir, gatewayDir, files, p, logf)
+	rt, rtErr := c.runtime()
+	if rtErr != nil {
+		rt = nil
+		logf("no runtime to list or stop sandboxes with: %s", cleanReason(rtErr))
+	}
+	view := newSandboxView(stateDir, c.Deployment, rt, c.boots)
+	if c.contain.kill == nil {
+		c.contain.kill = killer{rt: rt, rtErr: rtErr}.kill
+	}
+
+	rs, filter, err := c.build(stateDir, gatewayDir, files, p, view, logf)
 	if err != nil {
 		logf("could not start reporting: %v", err)
 		return
@@ -264,7 +307,7 @@ func (c Config) run(ctx context.Context) {
 // commands: the person declined or was never asked, or the kept lease does not
 // grant contain. Nothing is sent to the command routes then, not even a poll.
 func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, logf func(string, ...any)) *commander {
-	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, c.now()) }
+	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, c.Now()) }
 	if !permitted() {
 		return nil
 	}
@@ -272,7 +315,7 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 	// The store forgets a nonce by the same clock Check judges expiry by: on two
 	// clocks a nonce could be dropped while its command still verifies, and the
 	// command would run again.
-	nonces.Clock = c.now
+	nonces.Clock = c.Now
 	cmd := &commander{
 		client:     rs.r.Client,
 		stateDir:   stateDir,
@@ -280,27 +323,16 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 		pub:        p.pub,
 		expect:     hoststmt.CommandExpect{Connector: p.rec.ConnectorID, MachineID: p.rec.MachineID},
 		nonces:     nonces,
-		now:        c.now,
+		now:        c.Now,
 		logf:       logf,
 		permitted:  permitted,
 		ready:      rs.scanned,
-		sandboxes:  rs.reg.Running,
+		live:       rs.view.Live,
 		boot:       c.contain.boot,
+		bound:      rs.view.Bound,
 		kill:       c.contain.kill,
 		revoke:     c.contain.revoke,
 		sleep:      c.contain.sleep,
-	}
-	if cmd.boot == nil {
-		cmd.boot = currentBoot
-	}
-	if cmd.kill == nil {
-		cmd.kill = killer{}.kill
-	}
-	if cmd.revoke == nil {
-		cmd.revoke = func(sandbox, issuedBy string) readBack { return revokeCredentials(hostBroker{}, sandbox, issuedBy) }
-	}
-	if cmd.sleep == nil {
-		cmd.sleep = sleepCtx
 	}
 	logf("taking containment commands from %s", c.Deployment)
 	return cmd
@@ -308,15 +340,11 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 
 // renewer builds the lease renewer from the config.
 func (c Config) renewer(leases *hostlease.LeaseStore, logf func(string, ...any)) *renewer {
-	token := c.Token
-	if token == nil {
-		token = leaseToken
-	}
 	return &renewer{
 		deployment: c.Deployment,
 		leases:     leases,
 		deps:       c.LeaseDeps,
-		token:      func() hostlease.TokenResult { return token(c.Deployment) },
+		token:      func() hostlease.TokenResult { return c.Token(c.Deployment) },
 		logf:       logf,
 	}
 }
@@ -336,7 +364,7 @@ func (c Config) gate(stateDir string) gate {
 
 // build assembles the reporter, its client with the signing hook, and the
 // deployment filter the loop refreshes.
-func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, p pass, logf func(string, ...any)) (*reporterState, *deploymentFilter, error) {
+func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, p pass, view *sandboxView, logf func(string, ...any)) (*reporterState, *deploymentFilter, error) {
 	if err := os.MkdirAll(files.Chain, 0o700); err != nil {
 		return nil, nil, err
 	}
@@ -344,17 +372,13 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	if err != nil {
 		return nil, nil, err
 	}
-	hc := c.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: requestTimeout}
-	}
-	client, err := controlroom.NewClient(c.Deployment, p.rec.HostKey, hc)
+	client, err := controlroom.NewClient(c.Deployment, p.rec.HostKey, c.HTTPClient)
 	if err != nil {
 		return nil, nil, err
 	}
 	// The receipt keeper verifies the deployment's receipts with the same key the
 	// host pinned at enrollment, which the gate parsed.
-	client.UseBatcher(newBatcher(chain, c.now, p.rec.ConnectorID, p.rec.SigningKeyID, p.rec.ReportingKeyID, p.pub, files.Receipts, logf))
+	client.UseBatcher(newBatcher(chain, c.Now, p.rec.ConnectorID, p.rec.SigningKeyID, p.rec.ReportingKeyID, p.pub, files.Receipts, logf))
 
 	filter := &deploymentFilter{}
 	var sources []controlroom.Source
@@ -365,29 +389,29 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	// filter, and a refused command for a sandbox no run journal owns is still
 	// heard.
 	sources = append(sources, commandSource(stateDir, c.Deployment))
-	reg := registry{stateDir: stateDir, deployment: c.Deployment, brigSandboxes: c.BrigSandboxes}
 	r := &controlroom.Reporter{
-		Client:   client,
-		Dir:      stateDir, // no capture sources here; host sources name their own directories
-		Registry: reg,
-		Sources:  sources,
-		Runtime:  runtimeName(),
-		State:    files.State,
-		Log:      log.New(logWriter(logf), "", 0),
-		Notices:  filter.allows,
+		Client:    client,
+		Dir:       stateDir, // no capture sources here; host sources name their own directories
+		Registry:  view,
+		Snapshots: view,
+		Sources:   sources,
+		Runtime:   view.runtime,
+		State:     files.State,
+		Log:       log.New(logWriter(logf), "", 0),
+		Notices:   filter.allows,
 	}
-	rs := &reporterState{r: r, reg: reg, scanned: make(chan struct{})}
+	rs := &reporterState{r: r, view: view, scanned: make(chan struct{})}
 	rs.rec.Store(&p.rec)
 	return rs, filter, nil
 }
 
-// reporterState pairs the reporter with its registry, so the loop can ask
-// whether a sandbox is live without rebuilding it, and holds the record of the
-// last gate that passed, for the command loop to read.
+// reporterState pairs the reporter with the sandbox view it reports from, so
+// the loop and the command loop read the same sandboxes, and holds the record
+// of the last gate that passed, for the command loop to read.
 type reporterState struct {
-	r   *controlroom.Reporter
-	reg registry
-	rec atomic.Pointer[hostlease.HostRecord]
+	r    *controlroom.Reporter
+	view *sandboxView
+	rec  atomic.Pointer[hostlease.HostRecord]
 	// scanned is closed after the first report. On a host that has never
 	// reported, that report starts each log at its end, so a refused command
 	// journaled before it would never go out as an event; the command loop
@@ -399,17 +423,13 @@ type reporterState struct {
 // loop reports until a gate fails, a refusal stands, or the host has been idle
 // for idleStop.
 func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, logf func(string, ...any)) {
-	interval := orDefault(c.ReportInterval, reportInterval)
-	hb := orDefault(c.Heartbeat, heartbeat)
-	ge := orDefault(c.GateEvery, gateEvery)
-	idle := orDefault(c.IdleStop, idleStop)
-
-	t := time.NewTicker(interval)
+	hb, ge, idle := c.Heartbeat, c.GateEvery, c.IdleStop
+	t := time.NewTicker(c.ReportInterval)
 	defer t.Stop()
-	start := c.now()
+	start := c.Now()
 	lastActive, lastHeartbeat, lastGate := start, start, start
 	for {
-		now := c.now()
+		now := c.Now()
 		// The stop marker is checked every tick, not only with the full gate, so
 		// brig logout, which writes it, frees the lock without waiting a minute.
 		if _, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
@@ -426,8 +446,12 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			p = np
 			rs.rec.Store(&np.rec)
 		}
-		filter.refresh(journalSandboxes(stateDir, c.Deployment))
-		live := len(rs.reg.Running()) > 0
+		// One read of the journal and the boot records and one listing of the
+		// runtime a tick; the filter, the liveness, the report and the snapshot
+		// all use it.
+		rs.view.refresh()
+		filter.refresh(rs.view.Mine())
+		live := len(rs.view.Running()) > 0
 		if rn.step(ctx, now, p.rec, live) {
 			c.markRevoked(p.rec.Deployment, logf)
 			return
@@ -442,6 +466,14 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		if live && now.Sub(lastHeartbeat) >= hb {
 			lastHeartbeat = now
 			if refused, reason := c.beat(ctx, rs.r); refused {
+				if c.reenrolled(p.rec) {
+					// brig login enrolled the host again and the deployment
+					// renewed its key: the refusal is of the key this agent
+					// started with, not of the host. It exits without the stop
+					// marker, so the next run starts an agent with the new key.
+					logf("the host was enrolled again since this agent started; exiting")
+					return
+				}
 				c.markStopped(stateDir, reason, logf)
 				return
 			}
@@ -450,10 +482,34 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			logf("no sandbox live and nothing unsent for %s; exiting", idle)
 			return
 		}
+		if !c.waitTick(ctx, t, stateDir) {
+			logf("a stop marker was written; exiting")
+			return
+		}
+	}
+}
+
+// stopCheck is how often the agent looks for the stop marker between ticks.
+// brig login waits a few seconds for a running agent to see the marker before
+// it clears it; checked only each tick, an agent still running with the key
+// the login replaced outlived the login about half the time.
+const stopCheck = time.Second
+
+// waitTick waits for the next tick, looking for the stop marker meanwhile. It
+// reports false when the marker was written or ctx ended.
+func (c Config) waitTick(ctx context.Context, t *time.Ticker, stateDir string) bool {
+	check := time.NewTicker(min(stopCheck, c.ReportInterval))
+	defer check.Stop()
+	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-t.C:
+			return true
+		case <-check.C:
+			if _, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
+				return false
+			}
 		}
 	}
 }
@@ -471,11 +527,18 @@ func (c Config) beat(ctx context.Context, r *controlroom.Reporter) (refused bool
 	return false, ""
 }
 
+// reenrolled reports whether the host record now holds another host key than
+// rec, the record this agent started with: brig login enrolled the host again.
+func (c Config) reenrolled(rec hostlease.HostRecord) bool {
+	now, err := hostlease.LoadRecord(context.Background(), c.OpenStore, c.Deployment)
+	return err == nil && now.HostKey != rec.HostKey
+}
+
 // markStopped writes the stop marker so no run starts an agent for this
 // deployment until brig login removes it.
 func (c Config) markStopped(stateDir, reason string, logf func(string, ...any)) {
 	logf("the deployment refused this host: %s", reason)
-	if err := hostlease.WriteStopMarker(stateDir, c.Deployment, reason, c.now()); err != nil {
+	if err := hostlease.WriteStopMarker(stateDir, c.Deployment, reason, c.Now()); err != nil {
 		logf("could not write the stop marker: %v", err)
 	}
 }
@@ -485,23 +548,21 @@ func (c Config) markStopped(stateDir, reason string, logf func(string, ...any)) 
 // know without asking again.
 func (c Config) markRevoked(deployment string, logf func(string, ...any)) {
 	logf("the deployment revoked this host's enrollment; exiting")
-	open := c.OpenStore
-	if open == nil {
-		open = hostlease.OpenStoreContext
-	}
-	if err := hostlease.KeepRevoked(context.Background(), open, deployment, c.now()); err != nil {
+	if err := hostlease.KeepRevoked(context.Background(), c.OpenStore, deployment, c.Now()); err != nil {
 		logf("could not keep the revoked marker: %s", cleanReason(err))
 	}
 }
 
-// runtimeName is the runtime the sandboxes are reported under: the kind of
-// the runtime brig ls drives on this host. The platform alone does not say: a
-// Linux host that carries hull runs its sandboxes on hull, and BRIG_RUNTIME
-// names either runtime anywhere. With no runtime to find, it is the platform's
-// default.
-func runtimeName() string {
-	if rt, err := brigruntime.Detect(); err == nil {
-		return rt.Kind()
+// runtimeName is the runtime the sandboxes are reported under: the kind of rt,
+// the runtime the agent lists and stops them with, which is the one brig ls
+// drives. The platform alone does not say: a Linux host that carries hull runs
+// its sandboxes on hull, and BRIG_RUNTIME names either runtime anywhere. With
+// no runtime, or one that names no kind, it is the platform's default.
+func runtimeName(rt sandboxRuntime) string {
+	if k, ok := rt.(interface{ Kind() string }); ok {
+		if kind := k.Kind(); kind != "" {
+			return kind
+		}
 	}
 	if runtime.GOOS == "darwin" {
 		return "hull"
@@ -523,7 +584,8 @@ func orDefault(d, def time.Duration) time.Duration {
 // reasons reach this log, and a control character or a line break in one
 // could forge a line of it or rewrite a terminal that shows it.
 func openLog(path string) (func(string, ...any), func()) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	dir, name := filepath.Split(path)
+	f, err := hoststmt.OpenAppend(dir, name)
 	if err != nil {
 		return func(string, ...any) {}, func() {}
 	}
@@ -560,7 +622,12 @@ func Baseline(deployment string) error {
 }
 
 func (c Config) baseline() error {
-	stateDir, gatewayDir, err := c.dirs()
+	c = c.resolved()
+	stateDir, err := c.StateDir()
+	if err != nil {
+		return err
+	}
+	gatewayDir, err := c.GatewayDir()
 	if err != nil {
 		return err
 	}

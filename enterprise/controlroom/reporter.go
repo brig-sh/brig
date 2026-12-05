@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -38,13 +39,33 @@ type Registry interface {
 	Running() map[string]string
 }
 
+// A Snapshotter lists every sandbox a host runs for the deployment, each with
+// the state its runtime reads back, for a full snapshot. ok is false when the
+// runtime could not be read: a snapshot that left a sandbox out would count
+// toward the Control Room marking it gone.
+type Snapshotter interface {
+	Snapshot() (sb []Sandbox, ok bool)
+}
+
+// snapshotEvery is the longest a Reporter with Snapshots goes without
+// sending a full snapshot. One is sent at once when a sandbox or its state
+// changes; the repeat tells the Control Room the host still sees the same
+// sandboxes, so a row it changed, such as one it marked killed, is corrected
+// by what the host sees.
+const snapshotEvery = 30 * time.Second
+
 // Reporter reports a node's sandboxes and the records its Sources pick from
 // the capture directory and from the host's own logs.
 type Reporter struct {
 	Client   *Client
 	Dir      string // the capture directory
 	Registry Registry
-	Sources  []Source
+	// Snapshots, when set, replaces the reports of sandboxes that started or
+	// stopped with full snapshots, each sandbox with its state. A host agent
+	// sets it: the Control Room learns a sandbox stopped, or runs again after
+	// a kill, only from a state it is sent.
+	Snapshots Snapshotter
+	Sources   []Source
 	// Runtime is reported with each sandbox, e.g. "hull" or "kubernetes".
 	Runtime string
 	// State is a file that keeps, across restarts, how far each file was sent
@@ -77,6 +98,9 @@ type Reporter struct {
 	stats   Stats
 	backoff time.Duration
 	next    time.Time
+
+	lastSnapshot   string    // the last full snapshot sent, as compared
+	lastSnapshotAt time.Time // when it was sent
 }
 
 // Stats is what the reporter did.
@@ -196,7 +220,11 @@ func (r *Reporter) Tick(ctx context.Context, now time.Time) {
 // report sends the registry, then each source. A sandbox has to be in the
 // node's registry before its events can name it.
 func (r *Reporter) report(ctx context.Context, now time.Time) error {
-	if err := r.reportSandboxes(ctx); err != nil {
+	report := r.reportSandboxes
+	if r.Snapshots != nil {
+		report = func(ctx context.Context) error { return r.reportSnapshot(ctx, now) }
+	}
+	if err := report(ctx); err != nil {
 		return err
 	}
 	for _, src := range r.Sources {
@@ -267,6 +295,40 @@ func (r *Reporter) reportSandboxes(ctx context.Context) error {
 	if len(sb) > 0 {
 		r.Save()
 	}
+	return nil
+}
+
+// reportSnapshot sends a full snapshot when it differs from the last one
+// sent, or snapshotEvery after it.
+func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
+	sb, ok := r.Snapshots.Snapshot()
+	if !ok {
+		return nil
+	}
+	var kept []Sandbox
+	for _, s := range sb {
+		if ValidName(s.Sandbox) {
+			if s.Runtime == "" {
+				s.Runtime = r.Runtime
+			}
+			kept = append(kept, s)
+		}
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].Sandbox < kept[j].Sandbox })
+	key := fmt.Sprint(kept)
+	r.mu.Lock()
+	due := key != r.lastSnapshot || now.Sub(r.lastSnapshotAt) >= snapshotEvery
+	r.mu.Unlock()
+	if !due {
+		return nil
+	}
+	if err := r.Client.ReportSnapshot(ctx, kept); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.lastSnapshot, r.lastSnapshotAt = key, now
+	r.stats.Sandboxes += len(kept)
+	r.mu.Unlock()
 	return nil
 }
 

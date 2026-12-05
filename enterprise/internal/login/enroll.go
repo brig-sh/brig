@@ -102,6 +102,12 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		skip("cannot keep the host record: " + err.Error())
 		return
 	}
+	// An agent still running with the host key this enrollment replaced would
+	// be refused with it and write the stop marker after this login cleared
+	// it, leaving the host silent until the next login. It is stopped before
+	// the marker is cleared; one slower than the wait sees the record changed
+	// and exits without the marker.
+	stopRunningAgent(d)
 	// A fresh enrollment clears an earlier refusal, so the reporting agent may
 	// start again. The stop marker is non-secret state beside the lease files.
 	if dir, err := hostStateDir(); err == nil {
@@ -178,6 +184,20 @@ func stopAgent(out io.Writer, d nofireauth.Deployment) {
 	}
 	if !hostlease.WaitForUnlock(dir, d.String(), agentStopWait) {
 		fmt.Fprintf(out, "The reporting agent for %s is still stopping; it will exit shortly.\n", d)
+	}
+}
+
+// stopRunningAgent ends a reporting agent for d that is running, if one is,
+// before a new enrollment: it writes the stop marker, waits briefly for the
+// agent's lock, and leaves the marker for the enrollment to clear. With no
+// agent running it writes nothing.
+func stopRunningAgent(d nofireauth.Deployment) {
+	dir, err := hostStateDir()
+	if err != nil || !hostlease.LockHeld(dir, d.String()) {
+		return
+	}
+	if hostlease.WriteStopMarker(dir, d.String(), "enrolled again", time.Now()) == nil {
+		hostlease.WaitForUnlock(dir, d.String(), agentStopWait)
 	}
 }
 

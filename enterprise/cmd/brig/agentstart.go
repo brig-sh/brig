@@ -38,6 +38,11 @@ var allowedEnv = []string{
 	// sandbox of the same name; and a telemetry opt-out holds there too.
 	"BRIG_RUNTIME", "BRIG_RUNTIME_BIN", "BRIG_CONTAINERD_RUNTIME",
 	"DO_NOT_TRACK", "HULL_TELEMETRY_DISABLED",
+	// The Linux bundle's launcher sets these for the runtime, which reads them
+	// itself. Without the namespace the agent listed the default containerd
+	// namespace, saw none of the host's sandboxes, reported nothing and could
+	// contain nothing.
+	"CONTAINERD_NAMESPACE", "CONTAINERD_ADDRESS", "CONTAINERD_SNAPSHOTTER", "CNI_PATH",
 }
 
 // agentEnv is the allow-list of the agent's environment, built from getenv.
