@@ -60,16 +60,19 @@ func TestDecide(t *testing.T) {
 		{name: "a fresh lease beside a stored one", in: Input{Record: &rec, Fetched: asLease(good), Stored: ptr(expired), Now: testNow},
 			want: Current, leaseScope: "team", saves: true},
 		{name: "a fresh lease that is already expired", in: Input{Record: &rec, Fetched: asLease(expired), Now: testNow},
-			want: OutOfLease, leaseScope: "team",
-			notice: []string{"expired at " + testNow.Add(-2*time.Hour).Format(time.RFC3339), "already expired", "out of lease"}},
+			want:    Refused,
+			refusal: []string{"expired at " + testNow.Add(-2*time.Hour).Format(time.RFC3339), "before it arrived", "did not start", "clock"}},
 		{name: "a fresh lease at the floor", in: Input{Record: &rec, Fetched: asLease(good), Floors: Floors{"team": 5}, Now: testNow},
 			want: Current, leaseScope: "team", saves: true},
 
 		{name: "an outage with a current stored lease", in: Input{Record: &rec, FetchErr: outage, Stored: ptr(good), Now: testNow},
 			want: Cached, leaseScope: "team", verbose: true},
 		{name: "an outage with an expired stored lease", in: Input{Record: &rec, FetchErr: outage, Stored: ptr(expired), Now: testNow},
-			want: OutOfLease, leaseScope: "team",
-			notice: []string{"expired at " + testNow.Add(-2*time.Hour).Format(time.RFC3339), "could not be reached", "out of lease"}},
+			want:    Refused,
+			refusal: []string{"expired at " + testNow.Add(-2*time.Hour).Format(time.RFC3339), "could not be fetched", "did not start", "Get online", "brig login " + rec.Deployment}},
+		{name: "an unusable sign-in with an expired stored lease", in: Input{Record: &rec, FetchErr: fmt.Errorf("%w (%w): expired", ErrUnreachable, ErrSignInUnusable), Stored: ptr(expired), Now: testNow},
+			want:    Refused,
+			refusal: []string{"sign-in could not be used", "did not start", "brig login " + rec.Deployment}},
 		{name: "an outage with no stored lease", in: Input{Record: &rec, FetchErr: outage, Now: testNow},
 			want: NoLease, notice: []string{"no lease is held", "could not be reached"}},
 		{name: "an outage with a stored lease of another deployment", in: Input{Record: &rec, FetchErr: outage, Stored: ptr(storedOtherDeployment), Now: testNow},
@@ -132,7 +135,7 @@ func TestDecide(t *testing.T) {
 			if scope != tc.leaseScope {
 				t.Errorf("bound scope = %q, want %q", scope, tc.leaseScope)
 			}
-			if (d.Lease != nil) != (tc.want == Current || tc.want == Cached || tc.want == OutOfLease) {
+			if (d.Lease != nil) != (tc.want == Current || tc.want == Cached) {
 				t.Errorf("Lease = %v", d.Lease)
 			}
 			for _, sub := range tc.notice {
@@ -185,7 +188,7 @@ func TestDecideRefusalsAreNeverOutages(t *testing.T) {
 }
 
 func TestLeaseState(t *testing.T) {
-	for out, want := range map[Outcome]string{Current: "current", Cached: "current", OutOfLease: "out_of_lease", NoLease: "none"} {
+	for out, want := range map[Outcome]string{Current: "current", Cached: "current", NoLease: "none", Refused: "none"} {
 		if got := (Decision{Outcome: out}).LeaseState(); got != want {
 			t.Errorf("%s: %q, want %q", out, got, want)
 		}

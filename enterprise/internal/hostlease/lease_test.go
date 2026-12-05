@@ -228,6 +228,43 @@ func TestVerifyLeaseExpiry(t *testing.T) {
 	}
 }
 
+func TestVerifyLeaseCapabilities(t *testing.T) {
+	s := newSigner(t)
+
+	t.Run("absent grants nothing", func(t *testing.T) {
+		l := s.verified(t, statementMap(nil), testNow, nil)
+		if len(l.Capabilities) != 0 || l.Grants(CapabilityReport) || l.Grants(CapabilityContain) {
+			t.Errorf("capabilities = %v", l.Capabilities)
+		}
+	})
+	t.Run("empty grants nothing", func(t *testing.T) {
+		m := statementMap(nil)
+		m["capabilities"] = []any{}
+		l := s.verified(t, m, testNow, nil)
+		if len(l.Capabilities) != 0 {
+			t.Errorf("capabilities = %v", l.Capabilities)
+		}
+	})
+	t.Run("both are granted", func(t *testing.T) {
+		m := statementMap(nil)
+		m["capabilities"] = []any{"report", "contain"}
+		l := s.verified(t, m, testNow, nil)
+		if !l.Grants(CapabilityReport) || !l.Grants(CapabilityContain) {
+			t.Errorf("capabilities = %v", l.Capabilities)
+		}
+	})
+	t.Run("an unknown capability is dropped, a known one is kept", func(t *testing.T) {
+		m := statementMap(nil)
+		// A duplicate is kept once and an unknown value a newer deployment may
+		// add is dropped rather than failing the lease.
+		m["capabilities"] = []any{"wipe", "report", "report"}
+		l := s.verified(t, m, testNow, nil)
+		if len(l.Capabilities) != 1 || !l.Grants(CapabilityReport) || l.Grants("wipe") {
+			t.Errorf("capabilities = %v", l.Capabilities)
+		}
+	})
+}
+
 func TestVerifyLeaseParsesThePolicy(t *testing.T) {
 	s := newSigner(t)
 	for name, doc := range map[string]any{"string": docYAML, "json string": mustJSON(docObject), "object": docObject} {

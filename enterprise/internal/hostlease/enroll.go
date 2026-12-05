@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 )
 
@@ -67,6 +68,10 @@ type Deps struct {
 	Version string
 	// Now is the clock for EnrolledAt.
 	Now func() time.Time
+	// GenerateReportingKey makes the host's own signing key, the one it signs its
+	// report batches with. The default is compsig.GenerateKey. The public half
+	// goes to the deployment at enrollment and the private half into the record.
+	GenerateReportingKey func() (*compsig.PrivateKey, error)
 }
 
 func (d Deps) withDefaults() Deps {
@@ -91,6 +96,9 @@ func (d Deps) withDefaults() Deps {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
+	if d.GenerateReportingKey == nil {
+		d.GenerateReportingKey = compsig.GenerateKey
+	}
 	return d
 }
 
@@ -108,15 +116,45 @@ type HostRecord struct {
 	// SigningAlgorithm is the algorithm of SigningPublicKey. It is empty in a
 	// record written before Brig pinned it, which means ed25519; see
 	// Algorithm.
-	SigningAlgorithm string    `json:"signing_algorithm,omitempty"`
-	EnrolledAt       time.Time `json:"enrolled_at"`
+	SigningAlgorithm string `json:"signing_algorithm,omitempty"`
+	// ReportingKeyID, ReportingKey and ReportingCustody are the host's own
+	// signing key, the one it signs its report batches with. ReportingKey is the
+	// secret half, kept in the keychain beside the host key; the others are safe
+	// to show. A record written before this field was added holds none, and such
+	// a host reports nothing until the next brig login mints one.
+	ReportingKeyID   string `json:"reporting_key_id,omitempty"`
+	ReportingKey     string `json:"reporting_key,omitempty"`
+	ReportingCustody string `json:"reporting_custody,omitempty"`
+	// Trust is the SSL_CERT_FILE and SSL_CERT_DIR the person accepted at login,
+	// as absolute paths, keyed by the variable name. The reporting agent sends
+	// only when the environment's trust store is unset or equal to these, so it
+	// never reads a trust store the sign-in did not accept, and it never reads
+	// the sign-in itself.
+	Trust      map[string]string `json:"trust,omitempty"`
+	EnrolledAt time.Time         `json:"enrolled_at"`
 	// Revoked is set when the deployment answered host_revoked at enrollment.
 	// The record stays, with its pinned key, so a run is refused instead of
 	// running as if the host were not enrolled. A later enrollment that the
 	// deployment accepts replaces it; brig logout deletes it.
 	Revoked   bool      `json:"revoked,omitempty"`
 	RevokedAt time.Time `json:"revoked_at,omitzero"`
+	// Contain is the person's answer at login when the deployment granted the
+	// contain capability: ContainAccepted or ContainDeclined, or "" when it was
+	// not asked. The agent takes containment commands only when it is
+	// ContainAccepted, so a lease that later grants contain does not reach a
+	// host whose person was never asked.
+	Contain string `json:"contain,omitempty"`
+	// Offered is the capabilities the enrollment answer named. It is not kept:
+	// brig login reads it to ask about contain before the record is stored, and
+	// afterwards only the lease says what the deployment grants.
+	Offered []string `json:"-"`
 }
+
+// The answers HostRecord.Contain holds.
+const (
+	ContainAccepted = "accepted"
+	ContainDeclined = "declined"
+)
 
 // Algorithm is the signing algorithm the record pinned, with an empty field
 // read as ed25519.
@@ -128,10 +166,22 @@ func (r HostRecord) Algorithm() string {
 }
 
 type enrollRequest struct {
-	Host           string `json:"host"`
-	MachineID      string `json:"machine_id"`
-	HardwareSerial string `json:"hardware_serial,omitempty"`
-	BrigVersion    string `json:"brig_version"`
+	Host           string            `json:"host"`
+	MachineID      string            `json:"machine_id"`
+	HardwareSerial string            `json:"hardware_serial,omitempty"`
+	BrigVersion    string            `json:"brig_version"`
+	SigningKey     *enrollSigningKey `json:"signing_key,omitempty"`
+}
+
+// enrollSigningKey is the host's own signing key as the enroll request carries
+// it: the algorithm, the public half as base64, and the custody grade of how
+// the private half is held. The grade is user-readable, the one an in-memory
+// key reports: the server records with every later batch that the key is a
+// value any process of the user can read.
+type enrollSigningKey struct {
+	Algorithm string `json:"algorithm"`
+	PublicKey string `json:"public_key"`
+	Custody   string `json:"custody"`
 }
 
 type enrollResponse struct {
@@ -142,7 +192,11 @@ type enrollResponse struct {
 		ReportOnly bool   `json:"report_only"`
 	} `json:"connector"`
 	HostKey string `json:"host_key"`
-	Signing struct {
+	// Capabilities is what the deployment grants this host, as a lease names
+	// them. A deployment that does not send it grants nothing here; the first
+	// lease still can.
+	Capabilities []string `json:"capabilities"`
+	Signing      struct {
 		KeyID     string `json:"key_id"`
 		Algorithm string `json:"algorithm"`
 		PublicKey string `json:"public_key"`
@@ -175,7 +229,23 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 	if err != nil {
 		return HostRecord{}, err
 	}
-	body, err := json.Marshal(enrollRequest{Host: host, MachineID: mid, HardwareSerial: deps.HardwareSerial(), BrigVersion: deps.Version})
+	// The host's own signing key is minted here so its public half can go in the
+	// enrollment request. Its private half is kept only on a successful
+	// enrollment, below, never written on a request that then fails.
+	reportKey, err := deps.GenerateReportingKey()
+	if err != nil {
+		return HostRecord{}, errors.New("cannot generate the host's signing key")
+	}
+	reportKeyStr, err := reportKey.MarshalString()
+	if err != nil {
+		return HostRecord{}, errors.New("cannot encode the host's signing key")
+	}
+	signing := &enrollSigningKey{
+		Algorithm: compsig.Algorithm,
+		PublicKey: base64.StdEncoding.EncodeToString(reportKey.Public()),
+		Custody:   hoststmt.CustodyUserReadable,
+	}
+	body, err := json.Marshal(enrollRequest{Host: host, MachineID: mid, HardwareSerial: deps.HardwareSerial(), BrigVersion: deps.Version, SigningKey: signing})
 	if err != nil {
 		return HostRecord{}, errors.New("cannot build the enrollment request")
 	}
@@ -239,7 +309,11 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		SigningKeyID:     r.Signing.KeyID,
 		SigningPublicKey: pub,
 		SigningAlgorithm: compsig.Algorithm,
+		ReportingKeyID:   reportKey.KeyID(),
+		ReportingKey:     reportKeyStr,
+		ReportingCustody: hoststmt.CustodyUserReadable,
 		EnrolledAt:       deps.Now().UTC(),
+		Offered:          r.Capabilities,
 	}
 	if h := strings.ToLower(strings.TrimSpace(r.Connector.Host)); h != "" {
 		rec.Host = h

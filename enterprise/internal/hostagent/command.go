@@ -1,0 +1,371 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+// The command loop's cadence: a pause between polls that answered, and the
+// back-off after a poll that failed, from pollRetryMin doubling to pollRetryMax.
+const (
+	pollGap      = 2 * time.Second
+	pollRetryMin = 2 * time.Second
+	pollRetryMax = 60 * time.Second
+)
+
+// The refusal reasons the agent adds to those of hoststmt.Check.
+const (
+	reasonUnsigned       = "unsigned"
+	reasonMalformed      = "malformed"
+	reasonUnknownSandbox = "unknown_sandbox"
+	reasonWrongBoot      = "wrong_boot"
+	reasonNotRecorded    = "nonce_not_recorded"
+)
+
+// The poll refusals that mean this host takes no commands. The agent stops
+// polling for the rest of its run and goes on reporting.
+var noCommandCodes = map[string]bool{"report_only_host": true, "contain_not_granted": true}
+
+// commandClient is the part of the controlroom client the command loop uses.
+type commandClient interface {
+	PollCommands(ctx context.Context) ([]controlroom.Command, error)
+	PostCommandResult(ctx context.Context, id string, result any) error
+}
+
+// commandResult is the payload of a command's result.
+type commandResult struct {
+	Confirmed bool         `json:"confirmed"`
+	Detail    string       `json:"detail"`
+	Result    resultRecord `json:"result"`
+}
+
+// resultRecord is what the agent read back, and whether it refused.
+type resultRecord struct {
+	Op         string `json:"op"`
+	Sandbox    string `json:"sandbox"`
+	BootID     string `json:"boot_id"`
+	Nonce      string `json:"nonce"`
+	State      string `json:"state"`
+	VerifiedBy string `json:"verified_by"`
+	Refused    string `json:"refused"`
+}
+
+// bootInfo is what Brig knows of a sandbox's current boot: when it booted, or
+// zero when Brig holds no boot record for it.
+type bootInfo struct {
+	BootedAt time.Time
+}
+
+// commander takes the deployment's containment commands: it polls, verifies
+// each command against the pinned key, runs the two ops of the closed catalog,
+// journals every command it took or refused, and posts each result on the
+// batch chain. It runs one command at a time.
+type commander struct {
+	client     commandClient
+	stateDir   string
+	deployment string
+	pub        *compsig.PublicKey
+	expect     hoststmt.CommandExpect
+	nonces     hoststmt.NonceStore
+	now        func() time.Time
+	logf       func(string, ...any)
+	// permitted reports whether commands may still be taken: the kept lease
+	// grants contain and the person accepted. It is asked before each poll, so
+	// a lease renewed without contain ends the polling.
+	permitted func() bool
+	// ready is closed once the command loop may start; nil starts it at once.
+	ready <-chan struct{}
+	// live reports whether a sandbox is live and this deployment's, and if so
+	// the boot that makes it so.
+	live func(sandbox string) (time.Time, bool)
+	// boot reads the sandbox's boot record afresh, just before an op runs.
+	boot func(sandbox string) bootInfo
+	// bound reads the run journal afresh, just before an op runs, and
+	// reports the boot it binds the sandbox to for this deployment now.
+	bound  func(sandbox string) (time.Time, bool)
+	kill   func(sandbox string) readBack
+	revoke func(sandbox, issuedBy string) readBack
+	sleep  func(ctx context.Context, d time.Duration) bool
+}
+
+// run polls until ctx ends, commands are no longer permitted, or the
+// deployment says this host takes none.
+func (c *commander) run(ctx context.Context) {
+	if c.ready != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.ready:
+		}
+	}
+	backoff := time.Duration(0)
+	for ctx.Err() == nil {
+		if !c.permitted() {
+			c.logf("containment commands are no longer permitted; not polling")
+			return
+		}
+		cmds, err := c.client.PollCommands(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			var se *controlroom.StatusError
+			if errors.As(err, &se) && se.Status == http.StatusForbidden && noCommandCodes[se.Code] {
+				c.logf("the deployment takes no containment commands from this host (%s); not polling", se.Code)
+				return
+			}
+			if backoff == 0 {
+				backoff = pollRetryMin
+			} else {
+				backoff = min(2*backoff, pollRetryMax)
+			}
+			c.logf("the command poll failed: %s; polling again in %s", cleanReason(err), backoff)
+			if !c.sleep(ctx, backoff) {
+				return
+			}
+			continue
+		}
+		backoff = 0
+		for _, cmd := range cmds {
+			if ctx.Err() != nil {
+				return
+			}
+			c.handle(ctx, cmd)
+		}
+		if !c.sleep(ctx, pollGap) {
+			return
+		}
+	}
+}
+
+// handle answers one delivered command. A command id this host already
+// handled is answered with the result its journal line records: the
+// deployment delivers a command again, signed afresh with a new nonce, until it
+// has a result, and running it again would act twice on one command, while
+// checking it again would refuse its first nonce as replayed after a restart.
+// Any other command is verified, run when it passes, and journaled and
+// answered either way.
+func (c *commander) handle(ctx context.Context, raw controlroom.Command) {
+	if prev, ok := findCommand(c.stateDir, c.deployment, raw.ID); ok && !decideAgain(prev, raw) {
+		c.post(ctx, raw.ID, resultOf(prev))
+		return
+	}
+	entry := c.decide(raw)
+	if err := appendCommand(c.stateDir, entry); err != nil {
+		c.logf("could not write the command journal: %s", cleanReason(err))
+	}
+	if entry.Outcome == OutcomeRefused {
+		c.logf("refused command %s (%s): %s", raw.ID, entry.Op, entry.Reason)
+	} else {
+		c.logf("ran command %s: %s %s, %s", raw.ID, entry.Op, entry.Sandbox, entry.Outcome)
+	}
+	c.post(ctx, raw.ID, resultOf(entry))
+}
+
+// decideAgain reports whether a command refused before is decided again when it
+// is delivered again, not answered from the journal. Answered from the journal, a
+// kill refused once for a full disk would never run. Only a refusal local to this
+// host that can pass qualifies. A nonce that could not be recorded was not spent,
+// so the same statement is decided again. A sandbox missing from the listing is
+// decided again only under a fresh nonce: the first decision spent the old one, so
+// the same statement would only come back as replayed.
+func decideAgain(prev CommandEntry, raw controlroom.Command) bool {
+	if prev.Outcome != OutcomeRefused {
+		return false
+	}
+	switch prev.Reason {
+	case reasonNotRecorded:
+		return true
+	case reasonUnknownSandbox:
+		stmt, err := base64.StdEncoding.DecodeString(raw.Statement)
+		return err == nil && peekClaim(stmt).Nonce != prev.Nonce
+	}
+	return false
+}
+
+// resultOf is the result a journal line records. The first answer to a
+// command and every later one are built here from the same line, so a
+// redelivery is answered with exactly what was posted first.
+func resultOf(e CommandEntry) commandResult {
+	r := commandResult{Detail: e.Detail, Confirmed: e.Outcome == OutcomeConfirmed, Result: resultRecord{
+		Op: e.Op, Sandbox: e.Sandbox, BootID: e.BootID, Nonce: e.Nonce, State: e.State, VerifiedBy: "agent",
+	}}
+	if e.Outcome == OutcomeRefused {
+		r.Result.Refused = e.Reason
+	}
+	return r
+}
+
+// decide verifies raw and, when it passes, runs it. It returns the journal
+// line, which holds everything the result says.
+func (c *commander) decide(raw controlroom.Command) CommandEntry {
+	e := c.verifyAndRun(raw)
+	// The deployment refuses a result with no detail, so a line whose op or
+	// refusal gave none still says what happened.
+	if e.Detail == "" {
+		e.Detail = "the " + e.Op + " ran; the sandbox reads back as " + e.State
+	}
+	return e
+}
+
+func (c *commander) verifyAndRun(raw controlroom.Command) CommandEntry {
+	now := c.now()
+	entry := CommandEntry{Time: now.UTC(), Deployment: c.deployment, ID: raw.ID}
+	refuse := func(reason, detail string, claimed claim) CommandEntry {
+		entry.Op, entry.Sandbox, entry.IssuedBy = claimed.Op, claimed.Sandbox, claimed.IssuedBy
+		entry.BootID, entry.Nonce = claimed.BootID, claimed.Nonce
+		entry.Outcome, entry.Reason, entry.Detail = OutcomeRefused, reason, detail
+		return entry
+	}
+
+	if !controlroom.ValidCommandID(raw.ID) {
+		// Its result could not be addressed, so the deployment would never hear
+		// what a command run under this id did.
+		return refuse(reasonMalformed, "the command id is not valid", claim{})
+	}
+	if raw.Statement == "" || raw.Signature == "" {
+		return refuse(reasonUnsigned, "the command carries no statement or no signature", claim{})
+	}
+	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
+	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
+	if err1 != nil || err2 != nil {
+		return refuse(reasonMalformed, "the command's statement or signature is not base64", claim{})
+	}
+	claimed := peekClaim(stmt)
+	cmd, err := hoststmt.Check(stmt, sig, c.pub, c.expect, now, c.nonces)
+	if err != nil {
+		var ce *hoststmt.RefusalError
+		if errors.As(err, &ce) {
+			return refuse(ce.Reason, ce.Error(), claimed)
+		}
+		// The nonce could not be recorded, so a replay could not be refused
+		// later: the command is not run.
+		return refuse(reasonNotRecorded, "the command's nonce could not be recorded: "+cleanReason(err), claimed)
+	}
+	verified := claim{Op: cmd.Op, Sandbox: cmd.Sandbox, IssuedBy: cmd.IssuedBy, BootID: cmd.BootID, Nonce: cmd.Nonce}
+	owned, ok := c.live(cmd.Sandbox)
+	if !ok {
+		return refuse(reasonUnknownSandbox, "this host reports no such sandbox for this deployment", verified)
+	}
+	if wrongBoot(cmd, bootInfo{BootedAt: owned}) {
+		return refuse(reasonWrongBoot, "the command is for another boot of the sandbox", verified)
+	}
+	// The sandbox was this deployment's when the view last read it, which can
+	// be a tick ago. A sandbox of the same name booted since, for another
+	// deployment or for none, is not, and neither is one a run for another
+	// deployment attached to since, which writes a journal line and no boot.
+	// So the boot record and the run journal are both read again just before
+	// the op, and the op runs only on the boot the decision was made on, while
+	// the journal still binds it to this deployment.
+	if b := c.boot(cmd.Sandbox); b.BootedAt.IsZero() || !b.BootedAt.Equal(owned) {
+		return refuse(reasonUnknownSandbox, "the sandbox booted again, or its boot record went, after the command was checked", verified)
+	}
+	if at, ok := c.bound(cmd.Sandbox); !ok || !at.Equal(owned) {
+		return refuse(reasonUnknownSandbox, "a run for another deployment took the sandbox after the command was checked", verified)
+	}
+
+	var rb readBack
+	switch cmd.Op {
+	case hoststmt.OpKill:
+		rb = c.kill(cmd.Sandbox)
+	case hoststmt.OpRevokeCredentials:
+		rb = c.revoke(cmd.Sandbox, cmd.IssuedBy)
+	default:
+		// Check admits only the catalog; this is the backstop should it grow.
+		return refuse(hoststmt.ErrCmdUnknownOp.Reason, hoststmt.ErrCmdUnknownOp.Error(), verified)
+	}
+	entry.Op, entry.Sandbox, entry.IssuedBy = cmd.Op, cmd.Sandbox, cmd.IssuedBy
+	entry.BootID, entry.Nonce = cmd.BootID, cmd.Nonce
+	entry.Outcome, entry.State, entry.Detail = OutcomeUnconfirmed, rb.State, rb.Detail
+	if rb.Confirmed {
+		entry.Outcome = OutcomeConfirmed
+	}
+	return entry
+}
+
+// wrongBoot reports whether cmd was meant for an earlier sandbox of the same
+// name: it was first issued before the current boot, beyond the clock skew a
+// command may have. The time compared is command_issued_at, which a
+// redelivery keeps. issued_at is signed afresh on each redelivery, so an old
+// kill delivered again after a new sandbox of the same name started passed
+// this check on it and killed the new sandbox.
+func wrongBoot(cmd hoststmt.Command, b bootInfo) bool {
+	return !b.BootedAt.IsZero() && cmd.CommandIssuedAt.Add(hoststmt.CommandSkew).Before(b.BootedAt)
+}
+
+// post sends a result. One that fails is not kept to try again: the
+// deployment delivers the command again until it has a result, and each
+// delivery posts it once more. A queue of its own once grew a copy per poll
+// and sent each copy every two seconds.
+func (c *commander) post(ctx context.Context, id string, res commandResult) {
+	err := c.client.PostCommandResult(ctx, id, res)
+	if err == nil || errors.Is(err, controlroom.ErrCommandID) {
+		return
+	}
+	c.logf("could not send the result of command %s: %s", id, cleanReason(err))
+}
+
+// claim is what a statement says about itself, read before or after it is
+// verified.
+type claim struct {
+	Op       string `json:"op"`
+	Sandbox  string `json:"sandbox"`
+	IssuedBy string `json:"issued_by"`
+	BootID   string `json:"boot_id"`
+	Nonce    string `json:"nonce"`
+}
+
+// peekClaim reads the fields of an unverified statement for the journal and the
+// result, so a refusal says what was refused. Nothing read here is acted on.
+func peekClaim(stmt []byte) claim {
+	var c claim
+	_ = json.Unmarshal(stmt, &c)
+	return c
+}
+
+// sleepCtx waits d, or until ctx ends; it reports whether the wait finished.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// bootRecords reads what Brig knows of each sandbox's boot from its boot
+// records, keyed by sandbox name. A record that cannot be read is no record.
+func bootRecords() map[string]bootInfo {
+	recs := wrap.BootRecords()
+	out := make(map[string]bootInfo, len(recs))
+	for name, rec := range recs {
+		out[name] = bootInfo{BootedAt: rec.BootedAt}
+	}
+	return out
+}
+
+// containPermitted reports whether the agent may take commands: the person
+// accepted at login and the kept lease, verified now, grants contain. A
+// declined or unasked consent wins over any lease.
+func containPermitted(rec hostlease.HostRecord, leases *hostlease.LeaseStore, now time.Time) bool {
+	if rec.Contain != hostlease.ContainAccepted {
+		return false
+	}
+	l, err := leases.Verified(rec, now)
+	return err == nil && !l.Expired(now) && l.Grants(hostlease.CapabilityContain)
+}

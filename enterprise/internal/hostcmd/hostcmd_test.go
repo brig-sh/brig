@@ -8,21 +8,25 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
+	"github.com/brig-sh/brig/enterprise/internal/hostagent"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/cli"
 )
 
 const (
-	secretKey = "hk-SECRET-host-key"
-	pubBytes  = "PUBLIC-KEY-BYTES-0123"
-	signedIn  = "https://my.nofire.ai"
-	other     = "https://other.example.com"
+	secretKey       = "hk-SECRET-host-key"
+	pubBytes        = "PUBLIC-KEY-BYTES-0123"
+	secretReportKey = "rk-SECRET-reporting-private-key"
+	signedIn        = "https://my.nofire.ai"
+	other           = "https://other.example.com"
 )
 
 // setup replaces the seams: a memory store holding recs, a terminal answer and
@@ -50,6 +54,7 @@ func rec(dep string, reportOnly bool, team string) hostlease.HostRecord {
 		Deployment: dep, ConnectorID: "c-42", Host: "dev-laptop", MachineID: "m1",
 		Team: team, ReportOnly: reportOnly, HostKey: secretKey,
 		SigningKeyID: "k-7", SigningPublicKey: []byte(pubBytes), SigningAlgorithm: compsig.Algorithm,
+		ReportingKeyID: "r-9", ReportingKey: secretReportKey, ReportingCustody: "user-readable",
 		EnrolledAt: time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC),
 	}
 }
@@ -58,6 +63,13 @@ func rec(dep string, reportOnly bool, team string) hostlease.HostRecord {
 func ed25519Rec(dep string) hostlease.HostRecord {
 	r := rec(dep, true, "sre")
 	r.SigningAlgorithm = ""
+	return r
+}
+
+// noReportKey is rec as written before the host had its own signing key.
+func noReportKey(dep string) hostlease.HostRecord {
+	r := rec(dep, true, "sre")
+	r.ReportingKeyID, r.ReportingKey, r.ReportingCustody = "", "", ""
 	return r
 }
 
@@ -80,7 +92,9 @@ func TestStatus(t *testing.T) {
 		notWant []string
 	}{
 		{"enrolled", []hostlease.HostRecord{rec(def, true, "sre")}, []string{"status"},
-			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "Signing key:      k-7 (mldsa87-ecdsa-p384)", "Lease state:      none", "Lease expiry:     none"}, nil},
+			[]string{"Deployment:", def, "dev-laptop", "c-42", "sre", "can report and nothing else", "2026-03-04T05:06:07Z", "Signing key:      k-7 (mldsa87-ecdsa-p384)", "Reporting key:    r-9 (user-readable)", "Lease state:      none", "Lease expiry:     none"}, nil},
+		{"no reporting key", []hostlease.HostRecord{noReportKey(def)}, []string{"status"},
+			[]string{"Reporting key:    none; run brig login to mint one"}, nil},
 		{"no team", []hostlease.HostRecord{rec(def, true, "")}, []string{"status"},
 			[]string{"Team:             none"}, nil},
 		{"enrolled before the composite key", []hostlease.HostRecord{ed25519Rec(def)}, []string{"status"},
@@ -107,12 +121,82 @@ func TestStatus(t *testing.T) {
 					t.Errorf("output lacks %q:\n%s", w, got)
 				}
 			}
-			for _, w := range append(tc.notWant, secretKey, pubBytes) {
+			for _, w := range append(tc.notWant, secretKey, pubBytes, secretReportKey) {
 				if strings.Contains(got, w) {
 					t.Errorf("output holds %q:\n%s", w, got)
 				}
 			}
 		})
+	}
+}
+
+// Status reports whether the agent runs, when it last reported, and why it
+// stopped.
+func TestStatusShowsAgentState(t *testing.T) {
+	def := canon(t, signedIn)
+	setup(t, true, rec(def, true, "sre"))
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Dir(ls.Dir())
+	if err := os.MkdirAll(filepath.Join(stateDir, "host"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A report state file stands in for a last report, and a stop marker for a
+	// refusal; no lock is held, so the agent reads as not running.
+	if err := os.WriteFile(hostlease.ReportFilesFor(stateDir, def).State, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostlease.WriteStopMarker(stateDir, def, "reporting_not_granted", leaseNow); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, w := range []string{"Agent:            not running", "Last reported:", "Agent stopped:    reporting_not_granted"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("status lacks %q:\n%s", w, got)
+		}
+	}
+}
+
+// Status shows the containment answer and the last command, its text cleaned;
+// a command for another deployment is not shown.
+func TestStatusShowsTheLastCommand(t *testing.T) {
+	def := canon(t, signedIn)
+	r := rec(def, true, "sre")
+	r.Contain = hostlease.ContainAccepted
+	setup(t, true, r)
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(filepath.Dir(ls.Dir()), "host")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	journal := `{"time":"2026-11-29T12:00:00Z","deployment":"` + def + `","id":"c1","op":"kill","sandbox":"brig-a","issued_by":"alice@example.com","outcome":"confirmed","reason":"","state":"stopped"}
+{"time":"2026-11-29T12:01:00Z","deployment":"` + def + `","id":"c2","op":"kill","sandbox":"brig-b","issued_by":"eve\u001b[2J","outcome":"refused","reason":"bad_signature"}
+{"time":"2026-11-29T12:02:00Z","deployment":"https://other.example","id":"c3","op":"kill","sandbox":"brig-c","issued_by":"bob","outcome":"confirmed","reason":""}
+`
+	if err := os.WriteFile(filepath.Join(dir, hostagent.CommandsJournalName), []byte(journal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, w := range []string{"Containment:      accepted", "Last command:     kill brig-b by eve", "at 2026-11-29T12:01:00Z: refused (bad_signature)"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("status lacks %q:\n%s", w, got)
+		}
+	}
+	if strings.ContainsRune(got, 0x1b) || strings.Contains(got, "brig-c") {
+		t.Errorf("status shows an uncleaned issuer or another deployment's command:\n%s", got)
 	}
 }
 
@@ -125,7 +209,7 @@ func TestStatusJSON(t *testing.T) {
 			t.Fatalf("%v: %v", args, err)
 		}
 		got := out.String()
-		for _, w := range []string{secretKey, pubBytes, "host_key", "signing_public_key"} {
+		for _, w := range []string{secretKey, pubBytes, secretReportKey, "host_key", "signing_public_key", `"reporting_key"`} {
 			if strings.Contains(got, w) {
 				t.Errorf("%v: JSON holds %q:\n%s", args, w, got)
 			}
@@ -139,7 +223,8 @@ func TestStatusJSON(t *testing.T) {
 		}
 		d := doc.Data
 		if doc.Kind != "HostStatus" || d["deployment"] != def || d["host"] != "dev-laptop" || d["connector_id"] != "c-42" ||
-			d["team"] != "sre" || d["report_only"] != true || d["signing_key_id"] != "k-7" || d["signing_algorithm"] != compsig.Algorithm || d["enrolled_at"] != "2026-03-04T05:06:07Z" {
+			d["team"] != "sre" || d["report_only"] != true || d["signing_key_id"] != "k-7" || d["signing_algorithm"] != compsig.Algorithm ||
+			d["reporting_key_id"] != "r-9" || d["reporting_custody"] != "user-readable" || d["enrolled_at"] != "2026-03-04T05:06:07Z" {
 			t.Errorf("%v: unexpected data %v", args, d)
 		}
 		if l, _ := d["lease"].(map[string]any); l["state"] != "none" || l["expiry"] != "none" || l["policy_scope"] != "none" || l["policy_revision"] != "none" {
@@ -242,7 +327,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s: err %v, out %q", flag, err, out.String())
 		}
 	}
-	for _, sub := range []string{"status", "env"} {
+	for _, sub := range []string{"status", "env", "verify"} {
 		if !strings.Contains(c.Usage, "brig host "+sub) || !strings.Contains(c.Synopsis, "brig host "+sub) {
 			t.Errorf("help does not list %s", sub)
 		}
@@ -251,7 +336,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s --help: err %v", sub, err)
 		}
 	}
-	if got := c.Complete(nil, ""); len(got) != 2 || got[0] != "status" || got[1] != "env" {
+	if got := c.Complete(nil, ""); len(got) != 3 || got[0] != "status" || got[1] != "env" || got[2] != "verify" {
 		t.Errorf("completion = %v", got)
 	}
 }
@@ -431,5 +516,22 @@ func TestStatusRevokedMarkerWinsOverAKeptLease(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Lease state:      revoked") || strings.Contains(out.String(), "current") {
 		t.Errorf("text status:\n%s", out.String())
+	}
+}
+
+// A bad flag or a second URL is the same usage error, exit 2, whichever
+// subcommand it is given to: status and env once exited 1 where verify
+// exited 2.
+func TestEverySubcommandGivesAUsageErrorTheSameExitCode(t *testing.T) {
+	for _, args := range [][]string{
+		{"status", "--bogus"}, {"env", "--bogus"}, {"verify", "--bogus"},
+		{"status", "https://a.example", "https://b.example"},
+		{"env", "https://a.example", "https://b.example"},
+		{"verify", "https://a.example", "https://b.example"},
+	} {
+		var out bytes.Buffer
+		if err := hostCmd(&out, args); cli.ExitCode(err) != 2 {
+			t.Errorf("%q: exit = %d (%v), want 2", args, cli.ExitCode(err), err)
+		}
 	}
 }

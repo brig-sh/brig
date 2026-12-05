@@ -21,6 +21,17 @@ import (
 // LeaseType is the value of the type field of a lease statement.
 const LeaseType = "brig.host-lease/v0"
 
+// The capabilities a lease may grant this host. A lease carries any subset of
+// them in its capabilities array; one absent is not granted, and an empty or
+// missing array grants nothing.
+const (
+	// CapabilityReport lets the host report to the deployment.
+	CapabilityReport = "report"
+	// CapabilityContain lets the host act on a contain command, such as killing
+	// a sandbox or revoking its credentials.
+	CapabilityContain = "contain"
+)
+
 // ClockAllowance is how far in the future of this host's clock a lease may be
 // issued. It covers a clock that runs behind the server's, and nothing more.
 const ClockAllowance = 5 * time.Minute
@@ -50,10 +61,26 @@ type Lease struct {
 	// Policy is the policy this host is bound to, or nil for a lease that
 	// carries none.
 	Policy *LeasePolicy
+	// Capabilities are what the lease grants this host, a subset of
+	// CapabilityReport and CapabilityContain in the order the statement lists
+	// them, with each kept only once. A capability a newer deployment may add
+	// that this build does not know is dropped, not a failed lease. Absent or
+	// empty grants nothing.
+	Capabilities []string
 }
 
 // Expired reports whether the lease is past its expiry at now.
 func (l Lease) Expired(now time.Time) bool { return !now.Before(l.ExpiresAt) }
+
+// Grants reports whether the lease grants the named capability.
+func (l Lease) Grants(capability string) bool {
+	for _, c := range l.Capabilities {
+		if c == capability {
+			return true
+		}
+	}
+	return false
+}
 
 // LeasePolicy is the policy a lease binds this host to.
 type LeasePolicy struct {
@@ -116,15 +143,16 @@ var (
 
 // statement is the signed JSON. Unknown fields are refused.
 type statement struct {
-	Type      string          `json:"type"`
-	Account   string          `json:"account"`
-	Connector string          `json:"connector"`
-	Host      string          `json:"host"`
-	MachineID string          `json:"machine_id"`
-	User      string          `json:"user"`
-	IssuedAt  time.Time       `json:"issued_at"`
-	ExpiresAt time.Time       `json:"expires_at"`
-	Policy    json.RawMessage `json:"policy"`
+	Type         string          `json:"type"`
+	Account      string          `json:"account"`
+	Connector    string          `json:"connector"`
+	Host         string          `json:"host"`
+	MachineID    string          `json:"machine_id"`
+	User         string          `json:"user"`
+	IssuedAt     time.Time       `json:"issued_at"`
+	ExpiresAt    time.Time       `json:"expires_at"`
+	Policy       json.RawMessage `json:"policy"`
+	Capabilities []string        `json:"capabilities"`
 }
 
 type statementPolicy struct {
@@ -200,14 +228,15 @@ func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string,
 	}
 
 	l := Lease{
-		Signed:    Signed{Statement: append([]byte(nil), statementBytes...), Signature: append([]byte(nil), signature...), KeyID: keyID},
-		Account:   st.Account,
-		Connector: st.Connector,
-		Host:      st.Host,
-		MachineID: st.MachineID,
-		User:      st.User,
-		IssuedAt:  st.IssuedAt.UTC(),
-		ExpiresAt: st.ExpiresAt.UTC(),
+		Signed:       Signed{Statement: append([]byte(nil), statementBytes...), Signature: append([]byte(nil), signature...), KeyID: keyID},
+		Account:      st.Account,
+		Connector:    st.Connector,
+		Host:         st.Host,
+		MachineID:    st.MachineID,
+		User:         st.User,
+		IssuedAt:     st.IssuedAt.UTC(),
+		ExpiresAt:    st.ExpiresAt.UTC(),
+		Capabilities: knownCapabilities(st.Capabilities),
 	}
 	raw := bytes.TrimSpace(st.Policy)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
@@ -233,6 +262,26 @@ func CheckMachine(want, got string) error {
 		return ErrWrongMachine
 	}
 	return nil
+}
+
+// knownCapabilities keeps the capabilities this build knows, in the order the
+// statement lists them and each only once. A value this build does not know is
+// dropped: a newer deployment may grant a capability an older host cannot act
+// on, and that is not a reason to refuse the lease.
+func knownCapabilities(raw []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, c := range raw {
+		if c != CapabilityReport && c != CapabilityContain {
+			continue
+		}
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
 }
 
 func parseLeasePolicy(raw []byte) (*LeasePolicy, error) {

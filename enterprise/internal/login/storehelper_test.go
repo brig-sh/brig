@@ -27,7 +27,17 @@ func TestMain(m *testing.M) {
 	if os.Getenv(brigHelperEnv) == "1" {
 		brigHelper()
 	}
-	os.Exit(m.Run())
+	// A test that does not set the host state directory itself would write
+	// the reporting agent's stop marker under the real ~/.brig of whoever
+	// runs the tests: a logout test once left one there on every run.
+	dir, err := os.MkdirTemp("", "brig-login-state")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("BRIG_STATE_DIR", dir)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 // brigHelper runs Brig Enterprise on os.Args with the file store, and exits.

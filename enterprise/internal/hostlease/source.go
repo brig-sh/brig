@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,35 @@ import (
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
-// keychainWait bounds the read of the host record, which a locked keychain can
-// hold.
-const keychainWait = 5 * time.Second
+// KeychainWait bounds a read or a write of a host record, which a locked
+// keychain can hold. Neither a run nor the reporting agent has a terminal to
+// answer an unlock prompt here, so neither may wait on one.
+const KeychainWait = 5 * time.Second
+
+// LoadRecord reads the host record of deployment from the store open opens,
+// within KeychainWait.
+func LoadRecord(ctx context.Context, open func(context.Context) (Store, error), deployment string) (HostRecord, error) {
+	ctx, cancel := context.WithTimeout(ctx, KeychainWait)
+	defer cancel()
+	store, err := open(ctx)
+	if err != nil {
+		return HostRecord{}, err
+	}
+	return store.Load(deployment)
+}
+
+// KeepRevoked writes the revoked marker on the host record of deployment in the
+// store open opens, within KeychainWait, after the deployment answered
+// host_revoked, so the next run and brig host status know without asking.
+func KeepRevoked(ctx context.Context, open func(context.Context) (Store, error), deployment string, now time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, KeychainWait)
+	defer cancel()
+	store, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	return MarkRevoked(store, deployment, now)
+}
 
 // TokenResult is what the sign-in store says about a deployment: the access
 // token, or why there is none.
@@ -55,15 +82,18 @@ type Runner struct {
 	// MachineID reads this machine's id; the default is MachineID.
 	MachineID func() (string, error)
 	// BootDigest is the image digest the sandbox booted, or ""; the default
-	// reads brig's boot record.
+	// reads brig's boot record. RecordRun reads it; RecordBoot is handed the
+	// digest of the boot.
 	BootDigest func(sandbox string) string
 	// Now is the clock; the default is time.Now.
 	Now func() time.Time
 	// Out is where lines go; the default is os.Stderr.
 	Out io.Writer
 
-	mu         sync.Mutex
-	last       *Decision
+	mu   sync.Mutex
+	last *Decision
+	// booted is each sandbox RecordBoot was told this process booted.
+	booted     map[string]bool
 	journalErr sync.Once
 }
 
@@ -128,6 +158,10 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 		return nil, nil
 	}
 	d := Decide(in)
+	// The deployment the run reports under, for the journal line, and the host
+	// name a recording carries come from the record and not from Decide, which
+	// reads only what it is given.
+	d.Deployment, d.Host = in.Record.Deployment, in.Record.Host
 	if d.Outcome == Current && d.Save {
 		r.keep(in.Record.Deployment, *d.Lease, say)
 	}
@@ -237,24 +271,18 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 // error: a locked or denied keychain, an unreadable record, one that names
 // another deployment.
 func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec HostRecord, found bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, keychainWait)
-	defer cancel()
-	open := r.OpenStore
-	if open == nil {
-		open = OpenStoreContext
-	}
-	store, err := open(ctx)
-	if err != nil {
-		if errors.Is(err, ErrNoKeychain) {
-			return HostRecord{}, false, nil
-		}
-		return HostRecord{}, false, err
-	}
-	rec, err = store.Load(d.String())
-	if errors.Is(err, ErrNotFound) {
+	rec, err = LoadRecord(ctx, r.openStore(), d.String())
+	if errors.Is(err, ErrNoKeychain) || errors.Is(err, ErrNotFound) {
 		return HostRecord{}, false, nil
 	}
 	return rec, err == nil, err
+}
+
+func (r *Runner) openStore() func(context.Context) (Store, error) {
+	if r.OpenStore != nil {
+		return r.OpenStore
+	}
+	return OpenStoreContext
 }
 
 // markRevoked keeps the revoked marker after the deployment answered
@@ -262,17 +290,7 @@ func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec H
 // know the host is revoked without asking again. A failure is one line: this
 // run is refused either way.
 func (r *Runner) markRevoked(ctx context.Context, deployment string, say func(format string, a ...any)) {
-	ctx, cancel := context.WithTimeout(ctx, keychainWait)
-	defer cancel()
-	open := r.OpenStore
-	if open == nil {
-		open = OpenStoreContext
-	}
-	store, err := open(ctx)
-	if err == nil {
-		err = MarkRevoked(store, deployment, r.now())
-	}
-	if err != nil {
+	if err := KeepRevoked(ctx, r.openStore(), deployment, r.now()); err != nil {
 		say("brig: could not keep the revoked marker for this host (%s)", nofireauth.CleanLine(err.Error()))
 	}
 }
@@ -289,6 +307,15 @@ func (r *Runner) keep(deployment string, l Lease, say func(format string, a ...a
 	}
 }
 
+// bootDigest is the image digest the sandbox booted, from the seam or else
+// from brig's boot record.
+func (r *Runner) bootDigest(sandbox string) string {
+	if r.BootDigest != nil {
+		return r.BootDigest(sandbox)
+	}
+	return wrap.BootRecords()[sandbox].Image.Digest
+}
+
 // RunInfo names a run that started.
 type RunInfo struct {
 	Sandbox string
@@ -296,23 +323,66 @@ type RunInfo struct {
 	Ref string
 }
 
-// RecordRun appends the run to the journal when the last decision was for an
-// enrolled host and let the run start. It never fails the run: a write error is
-// printed once.
+// RecordBoot appends the line that binds a boot to the deployment of the last
+// decision. The build's Booted hook calls it each time the run boots a
+// sandbox, on any runtime, attached or not, and before the guest answers. The
+// line carries the boot's booted_at, so a reporting agent takes the sandbox as
+// this deployment's only while brig's boot record still holds that boot. The
+// hook fires only for a boot this process made, so the line never binds a
+// boot another run started.
+func (r *Runner) RecordBoot(run wrap.BootedRun) {
+	r.mu.Lock()
+	if r.booted == nil {
+		r.booted = map[string]bool{}
+	}
+	r.booted[run.Sandbox] = true
+	r.mu.Unlock()
+	r.record(run.Sandbox, run.Ref, run.Boot.Image.Digest, run.Boot.BootedAt)
+}
+
+// RecordRun appends a line for a run about to attach to its sandbox. The line
+// has no booted_at: the attach hook is asked as well for a run that found its
+// sandbox up, booted earlier for another deployment or for none, and a line
+// bound to that boot would hand it to this run's deployment. It binds nothing,
+// so it keeps a claim this deployment already holds and ends one another
+// deployment holds. It writes nothing for a sandbox this process booted:
+// RecordBoot wrote that run's line.
 func (r *Runner) RecordRun(run RunInfo) {
+	r.mu.Lock()
+	booted := r.booted[run.Sandbox]
+	r.mu.Unlock()
+	if booted {
+		return
+	}
+	r.record(run.Sandbox, run.Ref, r.bootDigest(run.Sandbox), time.Time{})
+}
+
+// record appends the line of a run when the last decision let the run start,
+// bound to the boot that started at bootedAt unless that is the zero time. A
+// run on a host not enrolled with its deployment is recorded too, with that
+// deployment, so the sandbox is no longer attributed to a deployment an
+// earlier run of the same name was for: a reporting agent attributes a sandbox
+// by the latest line that names it, and then only for the boot that line's
+// booted_at binds. It never fails the run: a write error is printed once.
+func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 	d := r.Decision()
-	if d == nil || d.Outcome == NotEnrolled || d.Outcome == Refused {
+	if d == nil || d.Outcome == Refused {
 		return
 	}
 	dir, err := r.stateDir()
-	if err == nil {
-		digest := ""
-		if r.BootDigest != nil {
-			digest = r.BootDigest(run.Sandbox)
-		} else if rec, ok := wrap.BootRecords()[run.Sandbox]; ok {
-			digest = rec.Image.Digest
+	if err == nil && d.Outcome == NotEnrolled {
+		// Only a host that has a journal records an unenrolled run: one that
+		// never enrolled has no agent to mislead, and gets no host directory.
+		if _, serr := os.Lstat(filepath.Join(dir, HostDirName, JournalName)); serr != nil {
+			return
 		}
-		err = AppendJournal(dir, NewJournalEntry(r.now(), run.Sandbox, run.Ref, digest, *d))
+	}
+	if err == nil {
+		e := NewJournalEntry(r.now(), sandbox, ref, digest, *d)
+		if !bootedAt.IsZero() {
+			e.BootedAt = FormatBootedAt(bootedAt)
+		}
+		err = AppendJournal(dir, e)
 	}
 	if err != nil {
 		r.journalErr.Do(func() {

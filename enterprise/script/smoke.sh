@@ -116,10 +116,14 @@ trap 'kill "$fakenofire_pid" 2>/dev/null; rm -rf "$WORK"' EXIT
 for _ in $(seq 100); do [ -s "$WORK/fakenofire.url" ] && break; sleep 0.1; done
 LOGIN_URL="$(cat "$WORK/fakenofire.url" 2>/dev/null)"
 login_store="$WORK/login-store.json"
+# brig logout writes the reporting agent's stop marker under brig's state
+# directory. Without a scratch one, each run of this script left a marker and
+# a lock for a fake deployment in the ~/.brig of whoever ran it.
+login_state="$WORK/login-state"
 if [ -z "$LOGIN_URL" ]; then
   bad "fakenofire did not report its URL -- got: $(cat "$WORK/fakenofire.out")"
 else
-  out="$(BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" login "$LOGIN_URL" --device --ttl 1d 2>&1)"; rc=$?
+  out="$(BRIG_STATE_DIR="$login_state" BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" login "$LOGIN_URL" --device --ttl 1d 2>&1)"; rc=$?
   case "$out" in
     *"Logged in to"*) [ "$rc" = 0 ] && ok "brig login --device against the fake logs in" \
       || bad "brig login --device exited $rc -- got: $out" ;;
@@ -129,17 +133,22 @@ else
     && ok "the login store holds the deployment URL after login" \
     || bad "the login store holds $LOGIN_URL after login -- got: $(cat "$login_store" 2>&1)"
 
-  out="$(BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" logout "$LOGIN_URL" 2>&1)"; rc=$?
+  out="$(BRIG_STATE_DIR="$login_state" BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" logout "$LOGIN_URL" 2>&1)"; rc=$?
   if [ "$rc" = 0 ] && ! grep -qF "$LOGIN_URL" "$login_store"; then
     ok "brig logout exits 0 and removes the token from the store"
   else
     bad "brig logout exited $rc, store: $(cat "$login_store") -- got: $out"
   fi
+  # The marker is the proof that logout wrote its state where BRIG_STATE_DIR
+  # says, and so nowhere else.
+  [ -n "$(ls "$login_state"/host/report-*.stopped 2>/dev/null)" ] \
+    && ok "brig logout writes the stop marker under BRIG_STATE_DIR" \
+    || bad "brig logout wrote no stop marker under $login_state -- got: $(ls -R "$login_state" 2>&1)"
 
   # A deployment named only by the environment is confirmed, and without a
   # terminal nobody can: the login is refused before the store is touched.
   printf '{}' > "$login_store"
-  out="$(BRIG_NOFIRE_URL="$LOGIN_URL" BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" login --device 2>&1 </dev/null)"; rc=$?
+  out="$(BRIG_NOFIRE_URL="$LOGIN_URL" BRIG_STATE_DIR="$login_state" BRIG_TEST_LOGIN_STORE="$login_store" "$WORK/brig-stored" login --device 2>&1 </dev/null)"; rc=$?
   case "$out" in
     *"(from BRIG_NOFIRE_URL)"*"BRIG_NOFIRE_URL names $LOGIN_URL, and brig needs a terminal to confirm it. Pass the URL as an argument to log in without one"*)
       if [ "$rc" != 0 ] && [ "$(cat "$login_store")" = '{}' ]; then
@@ -151,7 +160,7 @@ else
   esac
 fi
 
-out="$(BRIG_TEST_LOGIN_STORE="$WORK/login-evil.json" "$WORK/brig-stored" login https://user@evil.example 2>&1)"; rc=$?
+out="$(BRIG_STATE_DIR="$login_state" BRIG_TEST_LOGIN_STORE="$WORK/login-evil.json" "$WORK/brig-stored" login https://user@evil.example 2>&1)"; rc=$?
 case "$out" in
   *"has a user name or password"*)
     [ "$rc" != 0 ] && [ ! -e "$WORK/login-evil.json" ] \
@@ -209,6 +218,163 @@ if [ -n "$LOGIN_URL" ]; then
       || bad "brig plan of a deployment with no MCP server exited 0 -- got: $out" ;;
     *) bad "brig plan refuses a nofire server on a deployment with no MCP server -- got (exit $rc): $out" ;;
   esac
+fi
+
+# --- the host reporting agent, against the fake deployment ---
+# brig host report is the hidden agent a run starts. Run the real binary
+# directly against the fake deployment, with a fresh state directory and no
+# enrollment: the gate holds, so it sends nothing to the agent routes and writes
+# no signed chain, and it exits 0 so it never fails a run. The positive path,
+# that a signed batch arrives, is proven by the Go test
+# TestAgentSendsSignedBatchesToOnlyTheAgentRoutes, which an un-enrolled smoke
+# host cannot reach without a keychain.
+agent_home="$WORK/agent-home"; mkdir -p "$agent_home"
+agent_state="$WORK/agent-state"; mkdir -p "$agent_state"
+: > "$WORK/fakenofire.out"   # forget the login's requests
+out="$(HOME="$agent_home" BRIG_STATE_DIR="$agent_state" "$WORK/brig" host report "$LOGIN_URL" 2>&1)"; rc=$?
+chain_written=no
+[ -n "$(ls "$agent_state"/host/report-*.chain 2>/dev/null)" ] && chain_written=yes
+if [ "$rc" = 0 ] && ! grep -q "/api/v2/control-room/agent/" "$WORK/fakenofire.out" && [ "$chain_written" = no ]; then
+  ok "brig host report sends no batch from a host that is not enrolled"
+else
+  bad "brig host report leaked from an un-enrolled host (exit $rc, chain $chain_written) -- out: $out; requests: $(cat "$WORK/fakenofire.out" 2>/dev/null)"
+fi
+
+# --- the boot binds the run journal line, on nerdctl and detached ---
+# The run journal binds a sandbox to the boot brig's boot record holds. Only
+# the attach hook on hull wrote a line before, so `brig run -d` and any run on
+# nerdctl booted a sandbox no deployment could claim. The stub nerdctl logs
+# its argv and exits 0 with no output, so a run boots, and then stops on the
+# mount check, which reads nothing back: a run that fails after its boot still
+# leaves a sandbox, and its line has to be there all the same. The host is not
+# enrolled, so the line names no deployment, and a host with a journal writes
+# it even so. A run refused before the boot writes none. The nerdctl
+# adapter's shim choice is Linux only, so the section is too.
+if [ "$(uname -s)" = Linux ]; then
+  bj="$WORK/bj"
+  mkdir -p "$bj/ws" "$bj/state/host" "$bj/gw" "$bj/home" "$bj/assets"
+  : > "$bj/state/host/runs.jsonl"
+  # Stand-ins for the kernel and initrd, and no image check, as in the core
+  # smoke test: a CI runner has no cosign and must not reach a registry.
+  for f in Image bzImage container-initrd; do printf 'stand-in\n' > "$bj/assets/$f"; done
+  cat > "$bj/nerdctl" <<'STUB'
+#!/bin/sh
+{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$BJ_LOG"
+exit 0
+STUB
+  chmod +x "$bj/nerdctl"
+  bj_brig() {
+    HOME="$bj/home" BJ_LOG="$bj/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$bj/nerdctl" \
+      BRIG_WORKSPACE="$bj/ws" BRIG_STATE_DIR="$bj/state" BRIG_GATEWAY_DIR="$bj/gw" \
+      BRIG_VERIFY=off BRIG_BOOT_ASSETS="$bj/assets" BRIG_READY_TIMEOUT=5 \
+      BRIG_NOFIRE_URL="$LOGIN_URL" "$WORK/brig" "$@"
+  }
+  # A shim brig refuses: the run stops before anything boots.
+  BRIG_CONTAINERD_RUNTIME=containerd-shim-runc-v2 bj_brig run claude -d > "$bj/refused.out" 2>&1; rc=$?
+  lines="$(wc -l < "$bj/state/host/runs.jsonl" | tr -d ' ')"
+  [ "$rc" != 0 ] && [ "$lines" = 0 ] && grep -q 'refusing BRIG_CONTAINERD_RUNTIME' "$bj/refused.out" &&
+    ! grep -q '^argv: run ' "$bj/argv.log" 2>/dev/null && ok "a run refused before the boot writes no run journal line" \
+    || bad "a refused run wrote $lines run journal lines (exit $rc) -- got: $(cat "$bj/refused.out")"
+
+  bj_brig run claude -d > "$bj/run.out" 2>&1; rc=$?
+  lines="$(wc -l < "$bj/state/host/runs.jsonl" | tr -d ' ')"
+  line="$(cat "$bj/state/host/runs.jsonl")"
+  # booted_at has nine digits of nanoseconds and the boot record's own form
+  # drops trailing zeros, so the two are compared as times. Both must be
+  # there: GNU date reads an empty string as today's midnight, so a line with
+  # no booted_at and a boot record with no bootedAt would compare equal.
+  journal_at="$(printf '%s' "$line" | sed -n 's/.*"booted_at":"\([^"]*\)".*/\1/p')"
+  record_at="$(sed -n 's/.*"bootedAt": *"\([^"]*\)".*/\1/p' "$bj/state/boots.json" 2>/dev/null)"
+  journal_ns="$(date -u -d "$journal_at" +%s%N 2>/dev/null)"
+  record_ns="$(date -u -d "$record_at" +%s%N 2>/dev/null)"
+  if grep -q '^argv: run ' "$bj/argv.log" && [ "$lines" = 1 ] &&
+     [ "$(printf '%s\n' "$record_at" | wc -l | tr -d ' ')" = 1 ] &&
+     [ -n "$journal_at" ] && [ -n "$record_at" ] &&
+     [ -n "$journal_ns" ] && [ "$journal_ns" = "$record_ns" ]; then
+    ok "a boot of brig run -d on nerdctl writes one run journal line bound to its boot record"
+  else
+    bad "brig run -d on nerdctl wrote $lines lines (exit $rc), booted_at $journal_at, boot record $record_at -- out: $(cat "$bj/run.out"); journal: $line"
+  fi
+fi
+
+
+# --- containment commands, against the stub runtime ---
+# agent.test is a test binary of internal/hostagent that is one enrolled
+# agent run, with its record and a fake deployment in the process, taking one
+# kill. The kill goes through the real runtime code to the stub hull below,
+# which holds one sandbox in a file and logs its argv. A forged kill comes
+# first and must leave the sandbox running and the stub unasked to stop it;
+# the signed kill must then stop it and be confirmed by what ps reads back.
+go test -c -o "$WORK/agent.test" ./internal/hostagent || { echo "build failed"; exit 1; }
+cat > "$WORK/hull" <<'STUB'
+#!/bin/bash
+{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$STUB_LOG"
+verb="$1"; shift
+case "$verb" in
+  --version) printf 'hull version 0.1.0-rc23 (go1.26.8, darwin/arm64)\n' ;;
+  version) printf '{"version": "v0.1.0"}\n' ;;
+  ps)
+    [ -f "$STUB_STATE" ] && printf '%s running\n' "$(cat "$STUB_STATE")"
+    [ "${1:-}" = -a ] && [ -f "$STUB_STATE.stopped" ] && \
+      printf '%s stopped\n' "$(cat "$STUB_STATE.stopped")"
+    ;;
+  stop) [ -f "$STUB_STATE" ] && mv "$STUB_STATE" "$STUB_STATE.stopped" ;;
+esac
+exit 0
+STUB
+chmod +x "$WORK/hull"
+contain_state="$WORK/contain-state"; mkdir -p "$contain_state"
+contain_home="$WORK/contain-home"; mkdir -p "$contain_home"
+printf brig-smoke > "$WORK/instance"
+agent() {
+  HOME="$contain_home" BRIG_RUNTIME=hull BRIG_RUNTIME_BIN="$WORK/hull" \
+    STUB_STATE="$WORK/instance" STUB_LOG="$WORK/hull.log" \
+    BRIG_TEST_AGENT_HELPER=1 BRIG_TEST_AGENT_STATE="$contain_state" BRIG_TEST_AGENT_SANDBOX=brig-smoke \
+    "$WORK/agent.test" "$1" 2>&1
+}
+journal="$contain_state/host/commands.jsonl"
+
+out="$(agent forged)"; rc=$?
+case "$out" in
+  *"result cmd-smoke-forged confirmed=false state= refused=bad_signature"*"event command_refused brig-smoke"*) ;;
+  *) bad "a forged kill is refused and reported -- got (exit $rc): $out" ;;
+esac
+if [ "$rc" = 0 ] && [ -f "$WORK/instance" ] && ! grep -q '^argv: stop' "$WORK/hull.log" 2>/dev/null &&
+   grep -q '"id":"cmd-smoke-forged".*"outcome":"refused","reason":"bad_signature"' "$journal"; then
+  ok "a forged kill is refused, journaled, and leaves the sandbox running"
+else
+  bad "a forged kill reached the sandbox (exit $rc) -- out: $out; stub: $(cat "$WORK/hull.log" 2>/dev/null)"
+fi
+
+out="$(agent signed)"; rc=$?
+case "$out" in
+  *"result cmd-smoke-signed confirmed=true state=stopped refused="*) ;;
+  *) bad "a signed kill is confirmed -- got (exit $rc): $out" ;;
+esac
+if [ "$rc" = 0 ] && [ ! -f "$WORK/instance" ] && [ -f "$WORK/instance.stopped" ] &&
+   grep -q '^argv: stop brig-smoke' "$WORK/hull.log" &&
+   grep -q '"id":"cmd-smoke-signed".*"outcome":"confirmed".*"state":"stopped"' "$journal"; then
+  ok "a signed kill stops the sandbox and is confirmed by the read-back"
+else
+  bad "a signed kill did not stop the sandbox (exit $rc) -- out: $out; stub: $(cat "$WORK/hull.log" 2>/dev/null)"
+fi
+mode="$(stat -c %a "$journal" 2>/dev/null || stat -f %Lp "$journal")"
+[ "$mode" = 600 ] && ok "the command journal is 0600" || bad "the command journal is $mode, want 600"
+
+# --- brig host verify, over a journal with a good and a forged receipt ---
+# verify.test is a test binary of internal/hostcmd that is one brig host verify
+# over a receipts journal it builds in the process: one receipt the pinned key
+# signed and one another key signed. The good one verifies, the forged one is
+# reported with its reason, and the command exits 1. verify asks no server, so
+# this needs no fake deployment.
+go test -c -o "$WORK/verify.test" ./internal/hostcmd || { echo "build failed"; exit 1; }
+out="$(BRIG_TEST_HOSTCMD_HELPER=1 "$WORK/verify.test" verify 2>&1)"; rc=$?
+if [ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'Verified:          1' &&
+   printf '%s' "$out" | grep -q 'batch 2: bad_signature' &&
+   printf '%s' "$out" | grep -q 'Chain:             intact'; then
+  ok "brig host verify reports a good receipt and a forged one, and exits 1"
+else
+  bad "brig host verify over a good and a forged receipt (exit $rc) -- got: $out"
 fi
 
 [ "$fail" = 0 ] && echo PASS || echo FAILURES

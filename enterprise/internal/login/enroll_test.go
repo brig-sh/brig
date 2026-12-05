@@ -232,6 +232,39 @@ func TestLoginDoesNotReplacePinnedSigningKey(t *testing.T) {
 	}
 }
 
+// brig logout writes the reporting stop marker, so no run starts an agent; a
+// later brig login removes it.
+func TestLogoutWritesAndLoginClearsTheStopMarker(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	dir, err := hostStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := nofireauth.ParseDeployment(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A stale marker from an earlier refusal.
+	if err := hostlease.WriteStopMarker(dir, d.String(), "refused", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+		t.Fatal("login did not clear the stop marker")
+	}
+	out.Reset()
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); !stopped {
+		t.Fatal("logout did not write the stop marker")
+	}
+}
+
 func TestLogoutRemovesTheHostRecord(t *testing.T) {
 	loginHost(t)
 	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
@@ -369,5 +402,54 @@ func TestLoginRefusesAnInvalidBrigHostNameBeforeAnyRequest(t *testing.T) {
 		if sent != "" || issued != 0 {
 			t.Errorf("%q: the deployment was contacted (host %q, %d tokens)", v, sent, issued)
 		}
+	}
+}
+
+// A reporting agent still running when the host enrolls again holds a host key
+// the deployment has just replaced. Login stops it before it clears the stop
+// marker, so the agent cannot be refused with the old key and write a marker
+// that leaves the host silent until the next login.
+func TestLoginStopsARunningAgentBeforeItClearsTheMarker(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	dir, err := hostStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := nofireauth.ParseDeployment(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, ok, err := hostlease.TryLock(dir, d.String())
+	if err != nil || !ok {
+		t.Fatalf("TryLock = %v, %v", ok, err)
+	}
+	// The agent stands for itself: it exits when it sees the stop marker.
+	sawMarker := make(chan bool, 1)
+	go func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+				sawMarker <- true
+				unlock()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		sawMarker <- false
+		unlock()
+	}()
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	if !<-sawMarker {
+		t.Fatal("login did not tell the running agent to stop")
+	}
+	if hostlease.LockHeld(dir, d.String()) {
+		t.Fatal("the agent still holds its lock after login")
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+		t.Fatal("login left the stop marker in place")
 	}
 }

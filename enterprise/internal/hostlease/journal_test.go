@@ -6,12 +6,17 @@ package hostlease
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 func readJournal(t *testing.T, state string) []map[string]any {
@@ -45,8 +50,6 @@ func TestNewJournalEntry(t *testing.T) {
 			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "current", LeaseExpiresAt: exp}},
 		{"cached is current", Decision{Outcome: Cached, Lease: &withPolicy},
 			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "current", LeaseExpiresAt: exp}},
-		{"out of lease", Decision{Outcome: OutOfLease, Lease: &withPolicy},
-			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "out_of_lease", LeaseExpiresAt: exp}},
 		{"a lease with no policy", Decision{Outcome: Current, Lease: &noPolicy},
 			JournalEntry{LeaseState: "current", LeaseExpiresAt: noPolicy.ExpiresAt.Format(time.RFC3339)}},
 		{"no lease", Decision{Outcome: NoLease}, JournalEntry{LeaseState: "none"}},
@@ -60,6 +63,20 @@ func TestNewJournalEntry(t *testing.T) {
 				t.Errorf("entry = %+v\nwant    %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The journal line carries the deployment the decision was made for, so the
+// reporting agent of one deployment can tell a run of its own from another's.
+func TestJournalCarriesDeployment(t *testing.T) {
+	e := NewJournalEntry(testNow, "brig-x", "claude", "sha256:abc",
+		Decision{Outcome: NoLease, Deployment: "https://my.nofire.ai"})
+	if e.Deployment != "https://my.nofire.ai" {
+		t.Fatalf("deployment = %q", e.Deployment)
+	}
+	blob, _ := json.Marshal(e)
+	if !bytes.Contains(blob, []byte(`"deployment":"https://my.nofire.ai"`)) {
+		t.Fatalf("line = %s", blob)
 	}
 }
 
@@ -104,7 +121,6 @@ func TestRunnerRecordRun(t *testing.T) {
 	}{
 		{"current", &Decision{Outcome: Current, Lease: &l}, 1, "current", "team", l.ExpiresAt.Format(time.RFC3339)},
 		{"cached is written as current", &Decision{Outcome: Cached, Lease: &l}, 1, "current", "team", l.ExpiresAt.Format(time.RFC3339)},
-		{"out of lease", &Decision{Outcome: OutOfLease, Lease: &l}, 1, "out_of_lease", "team", l.ExpiresAt.Format(time.RFC3339)},
 		{"no lease", &Decision{Outcome: NoLease}, 1, "none", "", ""},
 		{"not enrolled writes nothing", &Decision{Outcome: NotEnrolled}, 0, "", "", ""},
 		{"a refused run writes nothing", &Decision{Outcome: Refused}, 0, "", "", ""},
@@ -148,6 +164,109 @@ func TestRunnerRecordRun(t *testing.T) {
 	}
 }
 
+// seedBootRecord points brig's state directory at a new one whose boot record
+// says sandbox booted at at.
+func seedBootRecord(t *testing.T, sandbox string, at time.Time) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("BRIG_STATE_DIR", dir)
+	blob, err := json.Marshal(map[string]wrap.BootRecord{sandbox: {BootedAt: at}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "boots.json"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := wrap.BootRecords()[sandbox].BootedAt; !got.Equal(at) {
+		t.Fatalf("the seeded boot record reads back as %v, want %v", got, at)
+	}
+}
+
+// A line is bound to a boot only when the run booted the sandbox, which only
+// the boot hook knows: RecordBoot writes the boot's own time, to the
+// nanosecond. RecordRun, which the attach hook calls for a run that may have
+// found its sandbox up, writes no booted_at, whatever brig's boot record
+// holds: a boot that started after the decision may still be another run's.
+func TestRecordRunBindsTheLineToTheBootTheRunStarted(t *testing.T) {
+	booted := testNow.Add(1234567891 * time.Nanosecond)
+	tests := []struct {
+		name   string
+		record func(r *Runner)
+		want   time.Time
+		text   string
+	}{
+		{"booted by this run", func(r *Runner) {
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: booted}})
+		}, booted, "2026-11-29T12:00:01.234567891Z"},
+		{"booted at the decision", func(r *Runner) {
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: testNow}})
+		}, testNow, "2026-11-29T12:00:00.000000000Z"},
+		{"attached to an earlier boot", func(r *Runner) {
+			seedBootRecord(t, "brig-x", testNow.Add(-time.Second))
+			r.RecordRun(RunInfo{Sandbox: "brig-x"})
+		}, time.Time{}, ""},
+		{"attached to a boot that started after the decision", func(r *Runner) {
+			seedBootRecord(t, "brig-x", booted)
+			r.RecordRun(RunInfo{Sandbox: "brig-x"})
+		}, time.Time{}, ""},
+		{"no boot record", func(r *Runner) { r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x"}) }, time.Time{}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+				Out: io.Discard}
+			r.remember(Decision{Outcome: NoLease, Deployment: "https://my.nofire.ai"})
+			tc.record(r)
+			got := readJournal(t, state)
+			if len(got) != 1 {
+				t.Fatalf("lines = %v", got)
+			}
+			at, has := got[0]["booted_at"]
+			if tc.text == "" {
+				if has {
+					t.Fatalf("booted_at = %v, want none", at)
+				}
+				return
+			}
+			if at != tc.text {
+				t.Fatalf("booted_at = %v, want %s", at, tc.text)
+			}
+			back, ok := ParseBootedAt(at.(string))
+			if !ok || !back.Equal(tc.want) {
+				t.Fatalf("booted_at reads back as %v (%t), want %v", back, ok, tc.want)
+			}
+		})
+	}
+	for _, bad := range []string{"", "2026-11-29T12:00:01Z", "yesterday", "0001-01-01T00:00:00.000000000Z"} {
+		if _, ok := ParseBootedAt(bad); ok {
+			t.Errorf("ParseBootedAt(%q) read a boot time", bad)
+		}
+	}
+}
+
+// A run that boots its sandbox and then attaches to it has one line, the
+// bound one RecordBoot wrote: the attach hook's unbound line after it would be
+// the latest line for the sandbox. A sandbox the process did not boot still
+// gets the attach line.
+func TestRecordRunWritesNothingForASandboxThisProcessBooted(t *testing.T) {
+	state := t.TempDir()
+	r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+		BootDigest: func(string) string { return "" }, Out: io.Discard}
+	r.remember(Decision{Outcome: NoLease, Deployment: "https://my.nofire.ai"})
+	r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Ref: "claude-code", Boot: wrap.BootRecord{BootedAt: testNow,
+		Image: wrap.BootImage{Digest: "sha256:booted"}}})
+	r.RecordRun(RunInfo{Sandbox: "brig-x", Ref: "claude-code"})
+	got := readJournal(t, state)
+	if len(got) != 1 || got[0]["booted_at"] == nil || got[0]["image_digest"] != "sha256:booted" {
+		t.Fatalf("journal = %v, want the one bound line of the boot", got)
+	}
+	r.RecordRun(RunInfo{Sandbox: "brig-y"})
+	if got := readJournal(t, state); len(got) != 2 || got[1]["sandbox"] != "brig-y" || got[1]["booted_at"] != nil {
+		t.Errorf("journal = %v, want an unbound line for the sandbox this process did not boot", got)
+	}
+}
+
 // A journal that cannot be written never fails the run, and says so once.
 func TestRunnerRecordRunFailureIsOneLine(t *testing.T) {
 	dir := t.TempDir()
@@ -164,5 +283,71 @@ func TestRunnerRecordRunFailureIsOneLine(t *testing.T) {
 	}
 	if n := strings.Count(out.String(), "could not write the run journal"); n != 1 {
 		t.Errorf("%d lines, want 1: %q", n, out.String())
+	}
+}
+
+// The journals are read and written under the host file rules: an append
+// through a planted symlink is refused and leaves the file outside as it was,
+// and a scan of a planted FIFO is refused at once instead of waiting on it.
+func TestTheJournalsRefuseAPlantedLinkOrFIFO(t *testing.T) {
+	dir := t.TempDir()
+	host := filepath.Join(dir, HostDirName)
+	if err := os.MkdirAll(host, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("kept\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(host, JournalName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendJournal(dir, JournalEntry{V: 1, Sandbox: "brig-a"}); err == nil {
+		t.Error("a journal line was appended through a symlink")
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "kept\n" {
+		t.Errorf("the file outside holds %q", b)
+	}
+
+	fifo := filepath.Join(host, "fifo.jsonl")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("no FIFO here: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ScanLines(fifo, 0, func([]byte) bool { return true })
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a FIFO was scanned as a journal")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a scan of a FIFO waited on it")
+	}
+}
+
+// A scan passes each complete line once and resumes after the last; a line
+// still being written is left for the next scan.
+func TestScanLinesResumesAfterTheLastCompleteLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "j.jsonl")
+	if err := os.WriteFile(path, []byte("a\nb\npart"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	next, err := ScanLines(path, 0, func(l []byte) bool { got = append(got, string(l)); return true })
+	if err != nil || strings.Join(got, ",") != "a,b" || next != 4 {
+		t.Fatalf("lines %q, next %d, err %v; want a,b and 4", got, next, err)
+	}
+	if err := os.WriteFile(path, []byte("a\nb\npartial\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	if _, err := ScanLines(path, next, func(l []byte) bool { got = append(got, string(l)); return true }); err != nil || strings.Join(got, ",") != "partial" {
+		t.Fatalf("lines %q, err %v; want partial", got, err)
+	}
+	if _, err := ScanLines(path, 100, func([]byte) bool { return true }); !errors.Is(err, ErrJournalCut) {
+		t.Errorf("a scan past the end: %v, want ErrJournalCut", err)
 	}
 }
