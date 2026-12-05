@@ -57,8 +57,10 @@ func newStallProxy(t *testing.T, target string) *stallProxy {
 			p.mu.Lock()
 			p.conns = append(p.conns, sc)
 			p.mu.Unlock()
-			t.Cleanup(func() { _ = c.Close(); _ = u.Close() })
+			// Either side ending closes both, so no connection outlives
+			// the listener's close at the end of the test.
 			pipe := func(dst, src net.Conn) {
+				defer func() { _ = dst.Close(); _ = src.Close() }()
 				buf := make([]byte, 32<<10)
 				for {
 					n, err := src.Read(buf)
@@ -93,6 +95,9 @@ func (p *stallProxy) stall() {
 // An HTTP/2 connection to an upstream that went silent is dropped, and the
 // requests after it are served on a new connection instead of hanging on the
 // dead one.
+//
+// It sets the package's ping times, so it must not run in parallel with a
+// test that builds an upstream transport.
 func TestASilentHTTP2UpstreamConnectionIsDropped(t *testing.T) {
 	savedAfter, savedTimeout := upstreamPingAfter, upstreamPingTimeout
 	t.Cleanup(func() { upstreamPingAfter, upstreamPingTimeout = savedAfter, savedTimeout })

@@ -262,10 +262,12 @@ proxy from the environment. A TLS failure is a 502, and there is no retry
 without verification.
 
 An HTTP/2 connection to an upstream that has sent nothing for 30 seconds gets
-a PING, and the broker closes it when no answer comes within 15 seconds. An
-upstream that went away without closing its connections, such as a killed
-container or a dropped NAT entry, then costs the requests already on the
-connection, and the next request dials again.
+a PING, and the broker closes it when no answer comes within 15 seconds. When
+an upstream goes away without closing its connection, such as a killed
+container or a dropped NAT entry, the requests of the route fail for up to 45
+seconds, and then the next request dials again. An HTTP/1.1 connection has no
+such check: a request sent on one that went silent fails at the guest's own
+timeout, and the connection closes with it.
 
 A route with `inject.tls` has a transport of its own for each sandbox. The
 broker builds it from the transport that the routes without `inject.tls` use,
