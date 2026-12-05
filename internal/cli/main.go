@@ -223,6 +223,13 @@ type Options struct {
 	// refuses a preset server that names no credential. See
 	// wrap.MCPCredential.
 	MCPCredential wrap.MCPCredential
+	// Booted, when set, is told of each sandbox a run boots: brig run, sh and
+	// exec, with a profile or with --target, on every runtime, attached or
+	// not. It is called once per boot, before brig waits for the guest to
+	// answer, and never for a sandbox the run found up. brig plan, info, stop
+	// and the other verbs boot nothing and never call it. Brig Community sets
+	// none. See wrap.Options.Booted.
+	Booted func(wrap.BootedRun)
 }
 
 // Command is a verb that a build adds to the command line.
@@ -262,6 +269,8 @@ var (
 	// mcpCredentialHook is the build's MCPCredential, nil for a build that
 	// sets none.
 	mcpCredentialHook wrap.MCPCredential
+	// bootedHook is the build's Booted, nil for a build that sets none.
+	bootedHook func(wrap.BootedRun)
 	// usageText is usage with the added verbs' lines.
 	usageText = usage
 )
@@ -291,6 +300,7 @@ func register(o Options) {
 	attachHook = o.Attach
 	policySourceHook = o.PolicySource
 	mcpCredentialHook = o.MCPCredential
+	bootedHook = o.Booted
 	for _, c := range o.Commands {
 		commands[c.Verb] = c
 		if c.Hidden {
@@ -807,6 +817,7 @@ func dispatch(args []string) error {
 	if verb == "run" || verb == "sh" || verb == "exec" {
 		opts.load.PolicySource = policySourceHook
 		opts.load.MCPCredential = mcpCredentialHook
+		opts.load.Booted = bootedHook
 	}
 	if verb == "plan" || verb == "info" {
 		opts.load.MCPCredential = previewMCPCredential(mcpCredentialHook)
