@@ -107,6 +107,14 @@ func (a netAlloc) lock() (func(), error) { return flock(a.path) }
 // each does a read-modify-write, and two brig processes doing one at once is
 // the ordinary case rather than the unlucky one.
 func flock(path string) (func(), error) {
+	return LockBeside(path)
+}
+
+// LockBeside takes an exclusive lock on path + ".lock" and returns the
+// release. It is flock for a store outside the gateway directory, such as
+// brig's boot records. The lock is not reentrant: a holder that takes it
+// again through another descriptor waits for itself.
+func LockBeside(path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
