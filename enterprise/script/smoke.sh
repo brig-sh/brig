@@ -271,13 +271,16 @@ STUB
   lines="$(wc -l < "$bj/state/host/runs.jsonl" | tr -d ' ')"
   line="$(cat "$bj/state/host/runs.jsonl")"
   # booted_at has nine digits of nanoseconds and the boot record's own form
-  # drops trailing zeros, so the two are compared as times.
+  # drops trailing zeros, so the two are compared as times. Both must be
+  # there: GNU date reads an empty string as today's midnight, so a line with
+  # no booted_at and a boot record with no bootedAt would compare equal.
   journal_at="$(printf '%s' "$line" | sed -n 's/.*"booted_at":"\([^"]*\)".*/\1/p')"
   record_at="$(sed -n 's/.*"bootedAt": *"\([^"]*\)".*/\1/p' "$bj/state/boots.json" 2>/dev/null)"
   journal_ns="$(date -u -d "$journal_at" +%s%N 2>/dev/null)"
   record_ns="$(date -u -d "$record_at" +%s%N 2>/dev/null)"
   if grep -q '^argv: run ' "$bj/argv.log" && [ "$lines" = 1 ] &&
      [ "$(printf '%s\n' "$record_at" | wc -l | tr -d ' ')" = 1 ] &&
+     [ -n "$journal_at" ] && [ -n "$record_at" ] &&
      [ -n "$journal_ns" ] && [ "$journal_ns" = "$record_ns" ]; then
     ok "a boot of brig run -d on nerdctl writes one run journal line bound to its boot record"
   else
