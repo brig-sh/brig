@@ -38,7 +38,7 @@ type Registry interface {
 }
 
 // Reporter reports a node's sandboxes and the records its Sources pick from
-// the capture directory.
+// the capture directory, and from the files a Source names by its Path.
 type Reporter struct {
 	Client   *Client
 	Dir      string // the capture directory
@@ -53,7 +53,7 @@ type Reporter struct {
 	Log   *log.Logger
 
 	mu      sync.Mutex
-	offsets map[string]int64     // file name -> offset of the first unsent byte
+	offsets map[string]int64     // Source.stateKey -> offset of the first unsent byte
 	seen    map[string]string    // container id -> sandbox name, last reported running
 	names   map[string]string    // container id -> sandbox name, ever seen, for the records it still has
 	scanned map[string]bool      // source kind -> scanned once in this process
@@ -248,37 +248,68 @@ type pending struct {
 	end int64
 }
 
+// files returns the files a source reads now: its Path, or the files of the
+// capture directory it matches. A missing Path is a broker that has not
+// started yet, and no error.
+func (r *Reporter) files(src Source) ([]string, error) {
+	if src.Path != "" {
+		// The audit log sits in a directory another user owns. A link put
+		// there would point the reporter at a file only the reporter's own
+		// user can read, so only a regular file is read.
+		fi, err := os.Lstat(src.Path)
+		if err != nil || !fi.Mode().IsRegular() {
+			return nil, nil
+		}
+		return []string{src.Path}, nil
+	}
+	ents, err := os.ReadDir(r.Dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, e := range ents {
+		if _, ok := src.match(e.Name()); ok && e.Type().IsRegular() {
+			files = append(files, e.Name())
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+// path is where a file a source reads is.
+func (r *Reporter) path(src Source, name string) string {
+	if src.Path != "" {
+		return name
+	}
+	return filepath.Join(r.Dir, name)
+}
+
 // reportSource sends what the source's files gained since the last report, a
 // batch at a time, and moves a file's offset only past what the Control Room
 // answered for.
 func (r *Reporter) reportSource(ctx context.Context, src Source, now time.Time) error {
-	ents, err := os.ReadDir(r.Dir)
+	files, err := r.files(src)
 	if err != nil {
 		r.logf("controlroom: %v", err)
 		return nil
 	}
-	var files []string
 	present := map[string]bool{}
-	for _, e := range ents {
-		if _, ok := src.match(e.Name()); ok && e.Type().IsRegular() {
-			files = append(files, e.Name())
-			present[e.Name()] = true
-		}
+	for _, name := range files {
+		present[name] = true
 	}
-	sort.Strings(files)
 	r.mu.Lock()
 	first := !r.scanned[src.Kind]
 	r.scanned[src.Kind] = true
 	// A file the node removed has nothing more to send.
-	for name := range r.offsets {
-		if _, ok := src.match(name); ok && !present[name] {
-			delete(r.offsets, name)
+	for key := range r.offsets {
+		if name, ok := src.fileOf(key); ok && !present[name] {
+			delete(r.offsets, key)
 		}
 	}
 	r.mu.Unlock()
 	for _, name := range files {
 		if first && src.FromEnd {
-			r.startAtEnd(name)
+			r.startAtEnd(src, name)
 		}
 		budget := src.MaxScan
 		for {
@@ -326,7 +357,7 @@ func (r *Reporter) reportSource(ctx context.Context, src Source, now time.Time) 
 				r.logf("controlroom: %s does not take %q events yet; they are kept and not sent", r.Client.URL(), src.Kind)
 				return nil
 			}
-			r.offsets[name] = batch[len(batch)-1].end
+			r.offsets[src.stateKey(name)] = batch[len(batch)-1].end
 			r.mu.Unlock()
 			r.Save()
 			if src.MaxScan > 0 && budget <= 0 {
@@ -338,23 +369,39 @@ func (r *Reporter) reportSource(ctx context.Context, src Source, now time.Time) 
 }
 
 // startAtEnd sets a file with no offset yet to its current end.
-func (r *Reporter) startAtEnd(name string) {
-	fi, err := os.Stat(filepath.Join(r.Dir, name))
+func (r *Reporter) startAtEnd(src Source, name string) {
+	fi, err := os.Stat(r.path(src, name))
 	if err != nil {
 		return
 	}
+	key := src.stateKey(name)
 	r.mu.Lock()
-	if _, ok := r.offsets[name]; !ok {
-		r.offsets[name] = fi.Size()
+	if _, ok := r.offsets[key]; !ok {
+		r.offsets[key] = fi.Size()
 	}
 	r.mu.Unlock()
+}
+
+// registered returns the sandbox names the Registry has given, now or
+// before: the sandboxes a line that names its own may be sent for.
+func (r *Reporter) registered() map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]bool{}
+	for _, name := range r.names {
+		out[name] = true
+	}
+	for _, name := range r.seen {
+		out[name] = true
+	}
+	return out
 }
 
 // read returns up to one batch of events from a file past its offset, and how
 // many bytes it scanned. A file shorter than its offset starts over; a line
 // still being written waits.
 func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64, error) {
-	path := filepath.Join(r.Dir, name)
+	path := r.path(src, name)
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, err
@@ -364,19 +411,38 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 	if err != nil {
 		return nil, 0, err
 	}
-	id, _ := src.match(name)
-	r.mu.Lock()
-	off := r.offsets[name]
-	if off > fi.Size() {
-		off = 0
-		r.offsets[name] = 0
+	// A capture names its sandbox by its file, and a line of a Path names
+	// its own.
+	var id, sandbox string
+	var registered map[string]bool
+	if src.Path != "" {
+		// What was opened is the regular file files saw, and not a link
+		// put in its place since.
+		lfi, err := os.Lstat(path)
+		if err != nil || !fi.Mode().IsRegular() || !os.SameFile(fi, lfi) {
+			return nil, 0, errors.New("controlroom: " + path + " is not a regular file")
+		}
+		registered = r.registered()
+	} else {
+		id, _ = src.match(name)
 	}
-	sandbox := r.names[id]
+	key := src.stateKey(name)
+	r.mu.Lock()
+	off := r.offsets[key]
+	if off > fi.Size() {
+		// The broker rotates audit.log to audit.log.1 and starts an empty
+		// one, which is read from its start.
+		off = 0
+		r.offsets[key] = 0
+	}
+	if src.Path == "" {
+		sandbox = r.names[id]
+	}
 	r.mu.Unlock()
 	if off == fi.Size() {
 		return nil, 0, nil
 	}
-	if sandbox == "" {
+	if sandbox == "" && src.Path == "" {
 		sandbox = r.Registry.Running()[id]
 	}
 	if _, err := f.Seek(off, io.SeekStart); err != nil {
@@ -408,14 +474,21 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 			ev, ok := src.Parse(text, id, sandbox)
 			switch {
 			case !ok || len(ev.Line) > maxLineBytes:
-			case ev.Sandbox == "":
+			case ev.Sandbox == "" || (registered != nil && !registered[ev.Sandbox]):
 				// The Control Room files an event under a sandbox, and
-				// nothing names this container's.
+				// nothing names this container's. A broker serves every
+				// sandbox of its user, and a line of one the Registry
+				// never named is not this node's to report.
 				r.mu.Lock()
 				r.stats.Unnamed++
 				r.mu.Unlock()
 			default:
 				ev.Kind, ev.File, ev.Offset = src.Kind, name, start
+				if src.Path != "" {
+					// The path holds the user's home directory, and the
+					// file's name is enough to tell its offsets apart.
+					ev.File = filepath.Base(name)
+				}
 				evs = append(evs, ev)
 			}
 		}
@@ -426,7 +499,7 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 				out[len(out)-1].end = pos
 			} else {
 				r.mu.Lock()
-				r.offsets[name] = pos
+				r.offsets[key] = pos
 				r.mu.Unlock()
 			}
 			continue
@@ -517,7 +590,8 @@ func (r *Reporter) Save() {
 	// A name is kept while its container still has a file here.
 	names := map[string]string{}
 	for id, name := range r.names {
-		for file := range r.offsets {
+		for key := range r.offsets {
+			file := fileName(key)
 			if len(file) > len(id) && file[:len(id)] == id && file[len(id)] == '.' {
 				names[id] = name
 				break
