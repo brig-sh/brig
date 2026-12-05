@@ -269,6 +269,15 @@ seconds, and then the next request dials again. An HTTP/1.1 connection has no
 such check: a request sent on one that went silent fails at the guest's own
 timeout, and the connection closes with it.
 
+The 30 seconds are fixed, and a PING answered counts as traffic, so while a
+request waits on a silent upstream its connection carries a PING every 30
+seconds. An upstream
+that limits how often a client may ping closes such a connection: a gRPC
+server by default allows one PING per 5 minutes while it sends nothing, and
+answers the fourth with `GOAWAY` (`too_many_pings`), about 2 minutes into the
+wait, failing the request. The broker serves REST APIs and no gRPC client, so
+this matters only for a REST upstream that sets the same kind of limit.
+
 A route with `inject.tls` has a transport of its own for each sandbox. The
 broker builds it from the transport that the routes without `inject.tls` use,
 so the dial and timeout settings are the same. It takes over no TLS session
