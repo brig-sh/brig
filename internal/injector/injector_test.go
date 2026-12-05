@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1181,6 +1182,136 @@ func TestRevocationsAndReinstateAskARunningBroker(t *testing.T) {
 	}
 	if list, err := Revocations(dir); err != nil || len(list) != 0 {
 		t.Errorf("Revocations after the reinstatement = %+v, %v, want none", list, err)
+	}
+}
+
+// A revocation scoped to a boot is lifted by ReinstateBoot, which starts a
+// broker to read the file when none runs, as Reinstate does. A lasting one
+// stays. With no broker and no revocation file there is nothing to lift, and
+// no broker is started: a run sends the lift after every brig stop.
+func TestReinstateBootLiftsOnlyABootRevocation(t *testing.T) {
+	setBroker(t)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopBroker(dir) })
+	if got, err := ReinstateBoot(dir, "brig-a", time.Now()); err != nil || got.Reinstated {
+		t.Fatalf("ReinstateBoot with nothing revoked = %+v, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, PIDName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReinstateBoot with nothing revoked started a broker: %v", err)
+	}
+	if _, err := Revoke(dir, "brig-a", RevokeRequest{Scope: ScopeBoot}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Revoke(dir, "brig-b", RevokeRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	waitExit(dir)
+	if got, err := ReinstateBoot(dir, "brig-b", time.Now()); err != nil || got.Reinstated {
+		t.Errorf("ReinstateBoot of a lasting revocation = %+v, %v, want nothing lifted", got, err)
+	}
+	if got, err := ReinstateBoot(dir, "brig-a", time.Now()); err != nil || !got.Reinstated {
+		t.Errorf("ReinstateBoot of a boot revocation = %+v, %v, want it lifted", got, err)
+	}
+	list, err := Revocations(dir)
+	if err != nil || len(list) != 1 || list[0].ID != "brig-b" {
+		t.Errorf("Revocations = %+v, %v, want brig-b alone", list, err)
+	}
+}
+
+// A call right after one that stopped the idle broker finds a broker that
+// answers, never one on its way out. A host agent sends a revoke and reads
+// the revocation back at once, and a run lifts a revocation and then asks
+// the broker again. Each call here starts a broker and stops it, with no
+// wait between them.
+func TestACallRightAfterAnIdleStopIsNotReset(t *testing.T) {
+	setBroker(t)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopBroker(dir) })
+	for i := 0; i < 50; i++ {
+		if _, err := Revoke(dir, "brig-a", RevokeRequest{Scope: ScopeBoot}); err != nil {
+			t.Fatalf("round %d: Revoke: %v", i, err)
+		}
+		if list, err := Revocations(dir); err != nil || len(list) != 1 {
+			t.Fatalf("round %d: Revocations after the revoke = %+v, %v, want brig-a", i, list, err)
+		}
+		if got, err := ReinstateBoot(dir, "brig-a", time.Now()); err != nil || !got.Reinstated {
+			t.Fatalf("round %d: ReinstateBoot = %+v, %v, want it lifted", i, got, err)
+		}
+		if list, err := Revocations(dir); err != nil || len(list) != 0 {
+			t.Fatalf("round %d: Revocations after the lift = %+v, %v, want none", i, list, err)
+		}
+	}
+}
+
+// A broker that agreed to stop when idle still answers for a moment before it
+// exits. A call that stopped it returns only once it is gone, so the next
+// call starts or finds a live broker rather than one on its way out. The
+// broker here exits 200ms after it agrees.
+func TestACallThatStopsTheIdleBrokerWaitsForItToExit(t *testing.T) {
+	var dir string
+	var exited atomic.Bool
+	dir, _ = controlServer(t, func(method, path string) (int, string) {
+		switch path {
+		case "/status":
+			return 200, `{"pid":1}`
+		case "/stop":
+			time.AfterFunc(200*time.Millisecond, func() {
+				_ = os.Remove(filepath.Join(dir, PIDName))
+				exited.Store(true)
+			})
+			return 200, `{"stopping":true}`
+		}
+		return 404, "404 page not found\n"
+	})
+	start, err := ProcessStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, PIDName), []byte(PIDLine(os.Getpid(), start)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Revocations(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !exited.Load() {
+		t.Error("Revocations returned while the broker it stopped was still running")
+	}
+}
+
+// A broker older than the boot scope does not serve the lift's path and
+// answers the mux's own 404. It cannot hold a revocation scoped to a boot,
+// since it refuses the scope, so there is nothing to lift, and a lasting
+// revocation it holds is untouched.
+func TestReinstateBootTakesAnOlderBrokersNotFoundAsNothing(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		switch path {
+		case "/status":
+			return 200, `{"pid":1}`
+		case "/stop":
+			return 200, `{"stopping":false}`
+		}
+		return 404, "404 page not found\n"
+	})
+	start, err := ProcessStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, PIDName), []byte(PIDLine(os.Getpid(), start)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReinstateBoot(dir, "brig-a", time.Now())
+	if err != nil || got.Reinstated {
+		t.Fatalf("ReinstateBoot on an older broker = %+v, %v, want nothing lifted", got, err)
+	}
+	if got := strings.Join(calls(), "|"); !strings.Contains(got, "DELETE /revocations/brig-a/boot") ||
+		strings.Contains(got, "DELETE /revocations/brig-a|") || strings.HasSuffix(got, "DELETE /revocations/brig-a") {
+		t.Errorf("calls = %q, want the boot path alone", got)
 	}
 }
 

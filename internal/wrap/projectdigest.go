@@ -171,5 +171,7 @@ func (c *Config) Recreate() error {
 	dropSessionEntries(c.VMName)
 	runtime.ForgetBootedNet(c.VMName)
 	ForgetBoot(c.VMName)
+	// The person asked for a new boot, so the old one ended. See EndedBoot.
+	c.markBootEnded()
 	return nil
 }

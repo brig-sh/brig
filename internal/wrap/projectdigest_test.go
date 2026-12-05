@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/policy"
@@ -190,6 +191,32 @@ func TestRecreateKeepsTheHomeAndTheEntry(t *testing.T) {
 	}
 	if _, err := os.Stat(guestState(next.Workspace)); err != nil {
 		t.Errorf("the next run reaped the home: %v", err)
+	}
+}
+
+// A recreate removes the sandbox because the person asked for a new boot, so
+// it records that the old boot ended: the next run lifts a broker revocation
+// scoped to it. The record of the boot goes first, so the end names no boot,
+// which is what the next run finds.
+func TestRecreateEndsTheBoot(t *testing.T) {
+	digestHost(t)
+	c := loadProject(t, "/src/a", "dev", "")
+	ps, _ := c.ProjectSession()
+	bootHome(t, c)
+	if err := RecordProject(ps); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeIndex(bootRecordName, map[string]BootRecord{c.VMName: {
+		BootedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}}); err != nil {
+		t.Fatal(err)
+	}
+	c.Runtime = &listingRuntime{names: []string{c.VMName}}
+	if err := c.Recreate(); err != nil {
+		t.Fatal(err)
+	}
+	end, ok := endedBoot(c.VMName)
+	if !ok || end.At.IsZero() || !end.Boot.IsZero() {
+		t.Errorf("the ended boot is %+v, %v; want one with a time that names no boot", end, ok)
 	}
 }
 
