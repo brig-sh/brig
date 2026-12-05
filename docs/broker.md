@@ -996,8 +996,8 @@ The broker checks the files and not the directory. The kubelet mounts a
 Secret as a root-owned `0755` directory whose entries are symlinks through
 `..data`, so no rule about the directory's owner or mode could pass. Each
 entry is followed through its links, and these rules apply to what it
-reaches. The broker checks the file it opened, so a rule holds for the bytes
-it reads.
+reaches. On a request, the broker checks the file it opened, so a rule holds
+for the bytes it reads.
 
 When the Secret changes, the kubelet writes the new version, renames
 `..data` to it and removes the old one. A read that the rotation catches

@@ -125,8 +125,10 @@ func statSecret(root *os.Root, name string) (os.FileInfo, error) {
 }
 
 // openSecret opens name in root for reading, again when a rotation moved
-// it. O_NONBLOCK keeps a FIFO at the name from blocking the open; the caller
-// refuses anything but a regular file.
+// it. The caller's fstat of the open file is what refuses anything but a
+// regular file, but it needs the open to return first: a read-only open of a
+// FIFO waits for a writer, and O_NONBLOCK is what makes it return.
+// TestFilesRefusesAFIFOWithoutBlocking hangs without the flag.
 func openSecret(root *os.Root, name string) (*os.File, error) {
 	for try := 1; ; try++ {
 		f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -227,7 +229,7 @@ func (f *Files) List() ([]Secret, error) {
 		if ValidName(name) != nil {
 			continue
 		}
-		fi, err := root.Stat(name)
+		fi, err := statSecret(root, name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
