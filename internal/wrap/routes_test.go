@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/creds"
@@ -50,6 +51,16 @@ type fakeBroker struct {
 	mcpRegistered []injector.MCPSandbox
 	mcpMinted     []injector.MCPMintRequest
 	mcpForgotten  []string
+	// bootLifts are the sandboxes whose boot-scoped revocation was lifted,
+	// in order. onBootLift, when set, runs on each lift.
+	bootLifts  []string
+	onBootLift func(id string)
+	// bootRevoked are the revocations scoped to a boot it holds, by sandbox.
+	// It refuses their registration with 403 revoked, and a lift removes one
+	// recorded at or before the lift's time. bootLiftTimes are the times the
+	// lifts carried, in order.
+	bootRevoked   map[string]injector.Revocation
+	bootLiftTimes []time.Time
 }
 
 const fakeBrokerPort = 47821
@@ -57,6 +68,9 @@ const fakeBrokerPort = 47821
 func (f *fakeBroker) Register(s injector.Sandbox) (int, injector.AddResponse, error) {
 	if f.registerErr != nil {
 		return 0, injector.AddResponse{}, f.registerErr
+	}
+	if err := f.refuseRevoked(s.ID); err != nil {
+		return 0, injector.AddResponse{}, err
 	}
 	f.registered = append(f.registered, s)
 	f.calls = append(f.calls, "register "+s.ID)
@@ -108,11 +122,42 @@ func (f *fakeBroker) ForgetService(kind, id string) error {
 	return nil
 }
 
+func (f *fakeBroker) ReinstateBoot(id string, before time.Time) (bool, error) {
+	f.bootLifts = append(f.bootLifts, id)
+	f.bootLiftTimes = append(f.bootLiftTimes, before)
+	if f.onBootLift != nil {
+		f.onBootLift(id)
+	}
+	rev, ok := f.bootRevoked[id]
+	if !ok || rev.At.After(before) {
+		return false, nil
+	}
+	delete(f.bootRevoked, id)
+	return true, nil
+}
+
+func (f *fakeBroker) BootRevocation(id string) (injector.Revocation, bool, error) {
+	rev, ok := f.bootRevoked[id]
+	return rev, ok, nil
+}
+
+// refuseRevoked is the broker's 403 for a sandbox it holds revoked.
+func (f *fakeBroker) refuseRevoked(id string) error {
+	if rev, ok := f.bootRevoked[id]; ok {
+		return &injector.RefusedError{Status: http.StatusForbidden, Kind: injector.RefusalRevoked,
+			Message: "sandbox " + id + ": " + bootRevocationText(rev)}
+	}
+	return nil
+}
+
 // RegisterMCP refuses other servers for a sandbox it holds with 409, as the
 // broker does: the sandbox's tokens would reach them.
 func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, error) {
 	if f.registerErr != nil {
 		return injector.AddResponse{}, f.registerErr
+	}
+	if err := f.refuseRevoked(s.ID); err != nil {
+		return injector.AddResponse{}, err
 	}
 	f.calls = append(f.calls, "register mcp "+s.ID)
 	if old, ok := f.mcp[s.ID]; ok && !reflect.DeepEqual(old, s) {

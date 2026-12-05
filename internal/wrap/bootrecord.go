@@ -178,6 +178,29 @@ func ForgetBoot(name string) {
 	_ = writeIndex(bootRecordName, all)
 }
 
+// recordedBoot is the BootedAt of the boot recorded for name, and zero when
+// none is.
+func recordedBoot(name string) time.Time {
+	return BootRecords()[name].BootedAt
+}
+
+// forgetBootOf drops the record of name only while it is the boot booted at
+// bootedAt, and drops nothing when bootedAt is zero. A run reads the boot it
+// replaces before it removes the old guest, and drops its record only after
+// the checks before its own boot. A record that changed in between is for a
+// boot another run made of the name since, and stays.
+func forgetBootOf(name string, bootedAt time.Time) {
+	if bootedAt.IsZero() {
+		return
+	}
+	all := readIndex[BootRecord](bootRecordName)
+	if rec, ok := all[name]; !ok || !rec.BootedAt.Equal(bootedAt) {
+		return
+	}
+	delete(all, name)
+	_ = writeIndex(bootRecordName, all)
+}
+
 // PruneBoots drops the record of every sandbox not in keep, so a sandbox
 // removed outside brig does not hand its record to the next one of its name.
 func PruneBoots(keep []string) {

@@ -4,10 +4,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/secret"
@@ -170,6 +173,7 @@ func TestARevokeIsStrict(t *testing.T) {
 		{"a b", injector.RevokeRequest{}},
 		{"brig-a", injector.RevokeRequest{By: "a\nb"}},
 		{"brig-a", injector.RevokeRequest{Reason: strings.Repeat("x", maxRevokeText+1)}},
+		{"brig-a", injector.RevokeRequest{Scope: "forever"}},
 	} {
 		var refused *injector.RefusedError
 		if _, err := r.client.Revoke(c.id, c.req); !errors.As(err, &refused) || refused.Status != http.StatusBadRequest {
@@ -286,6 +290,272 @@ func TestARevocationSurvivesTheSandboxBeingRemoved(t *testing.T) {
 	var refused *injector.RefusedError
 	if err := r.client.AddSandbox(sb); !errors.As(err, &refused) || refused.Kind != injector.RefusalRevoked {
 		t.Fatalf("registering after the removal = %v, want a revoked refusal", err)
+	}
+}
+
+// bootRevoke revokes id for its current boot alone.
+func (r *running) bootRevoke(t *testing.T, id, reason string) injector.RevokeResponse {
+	t.Helper()
+	got, err := r.client.Revoke(id, injector.RevokeRequest{By: "deployment", Reason: reason, Scope: injector.ScopeBoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// refusedAsRevoked fails the test unless err is the broker's 403 revoked
+// refusal, and returns its message.
+func refusedAsRevoked(t *testing.T, what string, err error) string {
+	t.Helper()
+	var refused *injector.RefusedError
+	if !errors.As(err, &refused) || refused.Status != http.StatusForbidden || refused.Kind != injector.RefusalRevoked {
+		t.Fatalf("%s = %v, want a 403 revoked refusal", what, err)
+	}
+	return refused.Message
+}
+
+// A revocation scoped to a boot refuses the sandbox as a lasting one does,
+// through a removal and a broker restart, since the boot it was for may
+// still be running. Only the boot lift, which a fresh boot of the name
+// sends, lets it register again, and then with a new key, so the tokens of
+// the contained boot stay refused.
+func TestABootRevocationHoldsUntilTheBootLift(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	sb := injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	if err := r.client.AddSandbox(sb); err != nil {
+		t.Fatal(err)
+	}
+	token := r.mint(t, "brig-a", "anthropic")
+	got := r.bootRevoke(t, "brig-a", "contained")
+	if !got.Removed || got.Already || got.Revocation.Scope != injector.ScopeBoot {
+		t.Fatalf("a boot revoke = %+v, want the sandbox removed and a boot-scoped record", got)
+	}
+	if code := r.send(t, "brig-a", "anthropic", token, "/v1/messages"); code != http.StatusNotFound {
+		t.Errorf("the token of a boot-revoked sandbox got %d, want 404", code)
+	}
+	msg := refusedAsRevoked(t, "registering a boot-revoked sandbox", r.client.AddSandbox(sb))
+	for _, want := range []string{"brig-a", "deployment", "contained", "`brig stop` ends that boot",
+		"brig broker reinstate brig-a"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the refusal %q does not name %q", msg, want)
+		}
+	}
+	if _, err := r.client.Mint(injector.MintRequest{Sandbox: "brig-a", Route: "anthropic"}); err == nil {
+		t.Error("a boot-revoked sandbox was minted a token")
+	}
+	if _, err := r.client.RemoveSandbox("brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	refusedAsRevoked(t, "registering after the removal", r.client.AddSandbox(sb))
+	r = r.restart(t, u)
+	refusedAsRevoked(t, "registering after a restart", r.client.AddSandbox(sb))
+	st, err := r.client.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Revoked) != 1 || st.Revoked[0].Scope != injector.ScopeBoot {
+		t.Fatalf("status revoked = %+v, want brig-a scoped to its boot", st.Revoked)
+	}
+	re, err := r.client.ReinstateBoot("brig-a", time.Now())
+	if err != nil || !re.Reinstated {
+		t.Fatalf("the boot lift = %+v, %v, want it reinstated", re, err)
+	}
+	if err := r.client.AddSandbox(sb); err != nil {
+		t.Fatalf("registering after the boot lift: %v", err)
+	}
+	if code := r.send(t, "brig-a", "anthropic", token, "/v1/messages"); code != http.StatusUnauthorized {
+		t.Errorf("a token of the revoked boot got %d after the lift, want 401", code)
+	}
+	if code := r.send(t, "brig-a", "anthropic", r.mint(t, "brig-a", "anthropic"), "/v1/messages"); code != http.StatusOK {
+		t.Errorf("a token after the boot lift got %d, want 200", code)
+	}
+	r = r.restart(t, u)
+	if err := r.client.AddSandbox(sb); err != nil {
+		t.Errorf("the boot lift did not outlive a restart: %v", err)
+	}
+	if lines := auditWith(t, r.dir, "msg=reinstate", "sandbox=brig-a", "scope=boot"); len(lines) == 0 {
+		t.Error("no audit line names the boot lift")
+	}
+}
+
+// The boot lift carries when the run saw the old guest gone, and lifts only
+// a revocation recorded at or before then. One recorded later is for a boot
+// another run made of the same name since: the run that saw the old guest
+// gone at T must not lift the revocation of a newer boot made at T+1. A lift
+// that does not say when lifts nothing.
+func TestABootLiftLeavesARevocationRecordedAfterItsTime(t *testing.T) {
+	at := time.Date(2026, 3, 4, 5, 6, 7, 8, time.UTC)
+	r := startBrokerWith(t, serverConfig{dir: shortDir(t), logTo: io.Discard, now: func() time.Time { return at }},
+		newUpstream(t))
+	r.bootRevoke(t, "brig-a", "contained")
+	for _, path := range []string{"/revocations/brig-a/boot", "/revocations/brig-a/boot?before=yesterday"} {
+		w := httptest.NewRecorder()
+		r.srv.controlMux().ServeHTTP(w, httptest.NewRequest(http.MethodDelete, path, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("DELETE %s = %d, want 400", path, w.Code)
+		}
+	}
+	if re, err := r.client.ReinstateBoot("brig-a", at.Add(-time.Nanosecond)); err != nil || re.Reinstated {
+		t.Fatalf("a lift bounded before the revocation = %+v, %v, want nothing lifted", re, err)
+	}
+	st, err := r.client.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Revoked) != 1 || st.Revoked[0].ID != "brig-a" {
+		t.Fatalf("status revoked = %+v, want brig-a still revoked", st.Revoked)
+	}
+	if re, err := r.client.ReinstateBoot("brig-a", at); err != nil || !re.Reinstated {
+		t.Errorf("a lift bounded at the revocation's time = %+v, %v, want it lifted", re, err)
+	}
+}
+
+// The boot lift leaves a lasting revocation in place: what an operator ran
+// `brig broker revoke` for is not lifted by a reboot of the sandbox, before
+// or after a broker restart.
+func TestABootLiftLeavesALastingRevocation(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	sb := injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	if _, err := r.client.Revoke("brig-a", injector.RevokeRequest{By: "ops", Reason: "unexpected egress"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, when := range []string{"before a restart", "after a restart"} {
+		re, err := r.client.ReinstateBoot("brig-a", time.Now())
+		if err != nil || re.Reinstated {
+			t.Fatalf("the boot lift of a lasting revocation %s = %+v, %v, want nothing lifted", when, re, err)
+		}
+		msg := refusedAsRevoked(t, "registering after the boot lift "+when, r.client.AddSandbox(sb))
+		if !strings.HasSuffix(msg, "and stays revoked until `brig broker reinstate brig-a`") {
+			t.Errorf("the refusal of a lasting revocation %s changed: %q", when, msg)
+		}
+		r = r.restart(t, u)
+	}
+	if re, err := r.client.ReinstateBoot("brig-b", time.Now()); err != nil || re.Reinstated {
+		t.Errorf("the boot lift of a sandbox never revoked = %+v, %v", re, err)
+	}
+}
+
+// An unscoped revoke of a sandbox revoked for its boot widens the record to
+// a lasting one, with its own by and reason, and is not answered as already
+// revoked: the boot lift would otherwise end what the operator asked to
+// hold.
+func TestAnUnscopedRevokeWidensABootRevocation(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	sb := injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	r.bootRevoke(t, "brig-a", "contained")
+	got, err := r.client.Revoke("brig-a", injector.RevokeRequest{By: "ops", Reason: "keep it out"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Already || got.Revocation.Scope != "" || got.Revocation.By != "ops" || got.Revocation.Reason != "keep it out" {
+		t.Fatalf("an unscoped revoke over a boot revocation = %+v, want a new lasting record", got)
+	}
+	r = r.restart(t, u)
+	if re, err := r.client.ReinstateBoot("brig-a", time.Now()); err != nil || re.Reinstated {
+		t.Fatalf("the boot lift of a widened revocation = %+v, %v, want nothing lifted", re, err)
+	}
+	refusedAsRevoked(t, "registering after the boot lift of a widened revocation", r.client.AddSandbox(sb))
+	if lines := auditWith(t, r.dir, "msg=revoke", "sandbox=brig-a", "by=ops", "widened=true"); len(lines) == 0 {
+		t.Error("no audit line names the widened revocation")
+	}
+}
+
+// A boot-scoped revoke of a sandbox revoked for good changes nothing: it is
+// answered as already revoked with the lasting record, so the caller can see
+// that a later boot lift will not end it.
+func TestABootRevokeDoesNotNarrowALastingOne(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	sb := injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	if _, err := r.client.Revoke("brig-a", injector.RevokeRequest{Reason: "lasting"}); err != nil {
+		t.Fatal(err)
+	}
+	got := r.bootRevoke(t, "brig-a", "contained")
+	if !got.Already || got.Revocation.Scope != "" || got.Revocation.Reason != "lasting" {
+		t.Fatalf("a boot revoke over a lasting one = %+v, want Already with the lasting record", got)
+	}
+	if re, err := r.client.ReinstateBoot("brig-a", time.Now()); err != nil || re.Reinstated {
+		t.Fatalf("the boot lift after a narrowing revoke = %+v, %v, want nothing lifted", re, err)
+	}
+	refusedAsRevoked(t, "registering after the boot lift", r.client.AddSandbox(sb))
+}
+
+// A second boot revoke of a sandbox revoked for its boot is answered as
+// already revoked, and the record takes its time, by and reason. The boot
+// lift compares that time with the end of a boot: a record that kept the
+// first time would be lifted by the end of a boot that ended before the
+// second revoke was sent, which may not be the boot the second revoke was
+// for.
+func TestASecondBootRevokeRenewsTheRecord(t *testing.T) {
+	first := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	now := first.Add(time.Hour)
+	// The broker reads its clock on its own goroutine.
+	var clock atomic.Pointer[time.Time]
+	clock.Store(&first)
+	u := newUpstream(t)
+	r := startBrokerWith(t, serverConfig{dir: shortDir(t), logTo: io.Discard, now: func() time.Time { return *clock.Load() }},
+		u)
+	sb := injector.Sandbox{ID: "brig-b", Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	r.bootRevoke(t, "brig-b", "first")
+	clock.Store(&now)
+	got, err := r.client.Revoke("brig-b", injector.RevokeRequest{By: "deployment 2", Reason: "second",
+		Scope: injector.ScopeBoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Already || got.Revocation.Scope != injector.ScopeBoot || !got.Revocation.At.Equal(now) ||
+		got.Revocation.By != "deployment 2" || got.Revocation.Reason != "second" {
+		t.Fatalf("a second boot revoke = %+v, want Already with a record of its own time, by and reason", got)
+	}
+	// A boot that ended between the two revokes lifts nothing.
+	if re, err := r.client.ReinstateBoot("brig-b", first.Add(time.Minute)); err != nil || re.Reinstated {
+		t.Fatalf("a lift bounded between the two revokes = %+v, %v, want nothing lifted", re, err)
+	}
+	r = r.restart(t, u)
+	st, err := r.client.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Revoked) != 1 || !st.Revoked[0].At.Equal(now) || st.Revoked[0].Reason != "second" {
+		t.Errorf("after a restart the broker holds %+v, want the renewed record", st.Revoked)
+	}
+	refusedAsRevoked(t, "registering after the second boot revoke", r.client.AddSandbox(sb))
+	if lines := auditWith(t, r.dir, "msg=revoke", "sandbox=brig-b", "reason=second", "renewed=true"); len(lines) == 0 {
+		t.Error("no audit line names the renewed revocation")
+	}
+}
+
+// A widening the broker cannot write down is answered 500, and the boot
+// revocation it would have replaced still stands, in the broker and in the
+// file: neither is left lasting while the next broker would read it as
+// scoped, nor lifted.
+func TestAFailedWidenKeepsTheBootRevocation(t *testing.T) {
+	u := newUpstream(t)
+	r := startBroker(t, shortDir(t), u, nil)
+	r.bootRevoke(t, "brig-a", "contained")
+	path := filepath.Join(r.dir, injector.RevokedName)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.client.Revoke("brig-a", injector.RevokeRequest{Reason: "keep it out"})
+	if err == nil {
+		t.Fatal("a widening that could not be recorded was answered as done")
+	}
+	if !strings.Contains(err.Error(), "its revocation for this boot still stands") {
+		t.Errorf("error %q does not say the boot revocation stands", err)
+	}
+	st, err := r.client.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Revoked) != 1 || st.Revoked[0].Scope != injector.ScopeBoot || st.Revoked[0].Reason != "contained" {
+		t.Errorf("the broker holds %+v, want the boot revocation", st.Revoked)
 	}
 }
 

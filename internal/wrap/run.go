@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/notice"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/termfilter"
@@ -344,9 +345,25 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// credential reaches a live session.
 			return c.deliverSecretFiles()
 		}
+		// Before the guest is touched: a restart brig makes on its own does
+		// not end the boot a revocation scoped to a boot was for. See
+		// holdBootRevocation.
+		if err := c.holdBootRevocation(); err != nil {
+			return err
+		}
+	}
+	// The boot this run replaces, read before its guest is removed. Another
+	// run of the name can boot and record its own boot before endOldBoot
+	// drops this one, and that record must stay. See endOldBoot.
+	oldBoot := recordedBoot(c.VMName)
+	if running {
 		_ = c.Runtime.Stop(c.VMName)
 		_ = c.Runtime.Remove(c.VMName)
 	}
+	// Taken before the removal that tells whether the old guest is gone, for
+	// the boot lift below: a revocation recorded after this is for a boot
+	// another run made since.
+	goneAt := time.Now()
 	// Clear a stale stopped instance holding the name.
 	removeErr := c.Runtime.Remove(c.VMName)
 	// The guest booted below is a new one. The guest before it was stopped
@@ -357,7 +374,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	c.forgetRoutes()
 	// After the registration goes, so a guest the runtime keeps holds no
 	// valid token either.
-	if err := c.nameStillHeld(removeErr); err != nil {
+	gone, err := c.oldGuestGone(removeErr)
+	if err != nil {
 		return err
 	}
 	// No sandbox holds the name until the boot below. A run that stops
@@ -401,6 +419,15 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// rather than inside either check, because there is one answer for the step
 	// and two checks that reach it. See sayVerified.
 	c.sayVerified()
+	// After the checks above, so a refused run lifts nothing and starts no
+	// broker for the lift, and before the registration, which the lift lets
+	// through. A guest that was up when this run began was restarted by brig
+	// on its own, which does not end its boot, so only a run that found it
+	// stopped or gone can lift anything, and only after brig stopped or
+	// removed it because a person asked.
+	if gone {
+		c.endOldBoot(!running, oldBoot, goneAt)
+	}
 	// Once the checks above have passed, so a refused run starts no broker.
 	// The broker has to know the sandbox before its agent sends a request,
 	// and the tokens of this exec are minted here.
@@ -963,10 +990,15 @@ func (c *Config) Stop() error {
 	c.forgetRoutes()
 	err := c.Runtime.Stop(c.VMName)
 	if err == nil {
+		// Only once the sandbox is down: a person asked for this stop, so it
+		// ends the boot a revocation scoped to a boot was for. See
+		// EndedBoot.
+		c.markBootEnded()
 		return nil
 	}
 	running, askErr := c.Runtime.Running(c.VMName)
 	if askErr == nil && !running {
+		c.markBootEnded()
 		return nil
 	}
 	if askErr != nil {
@@ -1019,6 +1051,11 @@ func (c *Config) Remove() error {
 	runtime.ForgetPublications(c.VMName)
 	runtime.ForgetBootedNet(c.VMName)
 	ForgetBoot(c.VMName)
+	// After the record goes, and only when the sandbox went: a person asked
+	// for this removal, so it ends the boot. See EndedBoot.
+	if err == nil {
+		c.markBootEnded()
+	}
 	// And the approval of a target's session. A session removed and run again
 	// is a new session, and you approve it again. Dropped whether or not the
 	// runtime removed the sandbox: an approval is never worth keeping by
@@ -1029,7 +1066,8 @@ func (c *Config) Remove() error {
 	return err
 }
 
-// nameStillHeld answers the removal that clears the name before a boot. The
+// oldGuestGone answers the removal that clears the name before a boot, and
+// reports whether the runtime said that no guest of the name is left. The
 // removal fails on every first boot, since nothing holds the name, so a
 // failure alone says nothing. A failure that leaves the sandbox there stops
 // the run with the runtime's reason. Ignored, it reached the boot as "instance
@@ -1041,16 +1079,149 @@ func (c *Config) Remove() error {
 //
 // When the runtime cannot say whether the sandbox is there, or has no way to
 // say, the boot goes ahead as it did before: the runtime refuses a name that
-// is taken, so the boot cannot take a second sandbox's name.
-func (c *Config) nameStillHeld(removeErr error) error {
+// is taken, so the boot cannot take a second sandbox's name. gone is false
+// then, since the guest before may still be running.
+func (c *Config) oldGuestGone(removeErr error) (gone bool, err error) {
 	if removeErr == nil {
-		return nil
+		return true, nil
 	}
-	if held, err := sandboxExists(c.Runtime, c.VMName); err != nil || !held {
-		return nil
+	held, err := sandboxExists(c.Runtime, c.VMName)
+	if err != nil {
+		return false, nil
 	}
-	return fmt.Errorf("could not start the sandbox: %s is left from an earlier run and could not be removed, "+
-		"so its name is taken: %w", c.VMName, removeErr)
+	if !held {
+		return true, nil
+	}
+	return false, fmt.Errorf("could not start the sandbox: %s is left from an earlier run and could not be "+
+		"removed, so its name is taken: %w", c.VMName, removeErr)
+}
+
+// endOldBoot forgets the boot before this one, once the runtime has said its
+// guest is gone and the checks before the boot have passed. Its record goes
+// first: boots.json keeps it until this boot is recorded, and anything that
+// reads it in between would take the old boot for the current one. It goes
+// only while it is still oldBoot, the boot the run saw before it removed the
+// guest. The removal and the checks can take minutes, and in that time
+// another run of the name can boot and record its boot, which a host agent
+// needs to contain that sandbox.
+//
+// When the run found the guest stopped or gone, foundDown, a broker
+// revocation scoped to the old boot is lifted, since that boot has ended and
+// a sandbox name repeats: a later sandbox of the name, perhaps for another
+// deployment, is not the one that was contained. foundDown is false for a
+// restart brig made on its own, which does not end the boot.
+//
+// A guest stops by itself too. A contained guest can write into its home,
+// which the next boot mounts again, and power itself off, and a lift then
+// would give that home a guest with tokens. So the boot ended only when
+// brig stopped or removed it because a person asked, and an EndedBoot says
+// so for this same boot. Without one the revocation stays, and the run says
+// how to end the boot.
+//
+// The lift is bounded by when brig ended the boot, and by goneAt, when the
+// run saw the old guest gone: a revocation recorded after either is for a
+// later boot, and stays. A lasting revocation stays. The lift is sent whether
+// or not this run has a route, so a revocation does not wait for the first
+// run that has one. A lift that fails is said and does not stop the boot: the
+// revocation then still refuses the registration below.
+func (c *Config) endOldBoot(foundDown bool, oldBoot, goneAt time.Time) {
+	forgetBootOf(c.VMName, oldBoot)
+	if !foundDown {
+		return
+	}
+	end, ok := endedBoot(c.VMName)
+	if !ok || !end.Boot.Equal(oldBoot) {
+		c.sayBootNotEnded()
+		return
+	}
+	before := goneAt
+	if end.At.Before(before) {
+		before = end.At
+	}
+	lifted, err := c.routeBroker().ReinstateBoot(c.VMName, before)
+	switch {
+	case err != nil:
+		c.warnf("the credential broker could not lift the revocation of %s for its earlier boot: %v",
+			c.VMName, err)
+	case lifted:
+		c.warnf("the revocation of %s for its earlier boot is lifted, since brig stopped that boot and this "+
+			"run boots it again", c.VMName)
+	}
+}
+
+// sayBootNotEnded tells the person that a sandbox found stopped or gone
+// stays revoked for its earlier boot, since brig did not end that boot, and
+// how to end it. A broker that cannot say is not worth a line: the
+// registration below reports a revocation that refuses it.
+func (c *Config) sayBootNotEnded() {
+	if _, held, err := c.routeBroker().BootRevocation(c.VMName); err != nil || !held {
+		return
+	}
+	c.warnf("%s", notice.New("sandbox "+c.VMName+" stays revoked for its earlier boot").
+		Note("brig found it stopped or gone, and did not stop it, so that boot may not have ended").
+		Do("to end that boot, stop it and run it again", c.stopCommand()).
+		Do("or lift the revocation", "brig broker reinstate "+c.VMName))
+}
+
+// stopCommand is the brig stop of this sandbox: by the ref brig ls shows for
+// it, or by the target and session of a Brigfile target's sandbox, which has
+// no ref. brig stop does not take a sandbox name.
+func (c *Config) stopCommand() string {
+	if ref := RefOfSandbox(c.VMName); ref != "" {
+		return "brig stop " + ref
+	}
+	if ps, ok := LookupProject(c.VMName); ok {
+		line := "brig stop --target " + ps.Target
+		if ps.Session != "" {
+			line += " --session " + ps.Session
+		}
+		return line
+	}
+	return "brig stop <ref>"
+}
+
+// holdBootRevocation is asked before brig restarts a guest that was up when
+// the run began: one that does not answer, no longer mounts its workspace,
+// or whose shares, network or posture moved. Such a restart does not end the
+// boot a revocation scoped to a boot was for. The guest can make itself
+// unhealthy, and a restart that lifted the revocation would hand it fresh
+// tokens on the next exec without the person asking for a new boot.
+//
+// A run with a route or an MCP server is refused before the guest is
+// touched. Restarted, the broker would refuse its registration all the same,
+// and the guest the revocation was for would be gone with its boot record. A
+// run with neither restarts the guest, says that it stays revoked, and lifts
+// nothing. A broker that cannot say whether the sandbox is revoked refuses a
+// run that would register, for the same reason.
+func (c *Config) holdBootRevocation() error {
+	rev, held, err := c.routeBroker().BootRevocation(c.VMName)
+	registers := len(c.routes) > 0 || len(c.mcp) > 0
+	switch {
+	case err != nil && registers:
+		return fmt.Errorf("sandbox %s: the credential broker could not say whether it is revoked for its boot, "+
+			"which a restart brig makes on its own would not end, so brig does not restart it: %w", c.VMName, err)
+	case held && registers:
+		return fmt.Errorf("sandbox %s: %s, and a restart brig makes on its own does not end that boot, so brig "+
+			"does not restart it. Run `brig stop` on it and run it again, or `brig broker reinstate %s`",
+			c.VMName, bootRevocationText(rev), c.VMName)
+	case held:
+		c.warnf("sandbox %s stays revoked for its earlier boot: brig restarts it on its own, which does not "+
+			"end that boot", c.VMName)
+	}
+	return nil
+}
+
+// bootRevocationText names a revocation scoped to a boot, as the broker's
+// refusal does.
+func bootRevocationText(r injector.Revocation) string {
+	msg := "its broker access was revoked at " + r.At.UTC().Format(time.RFC3339)
+	if r.By != "" {
+		msg += " by " + r.By
+	}
+	if r.Reason != "" {
+		msg += " (" + r.Reason + ")"
+	}
+	return msg + " for this boot of it"
 }
 
 // execSpec is the one request Exec and ExecAttached both hand the runtime, so

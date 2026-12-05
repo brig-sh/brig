@@ -13,9 +13,10 @@ import (
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
-// brokerRevoke sends a revoke to the broker, and knownSandboxes lists the
-// sandbox names Brig has a record of. They are variables so a test can run
-// the command without a broker or a state directory.
+// brokerRevoke sends a revoke to the broker, brokerRevocations lists the
+// revocations it holds, and knownSandboxes lists the sandbox names Brig has a
+// record of. They are variables so a test can run the command without a
+// broker or a state directory.
 var (
 	brokerRevoke = func(id string, r injector.RevokeRequest) (injector.RevokeResponse, error) {
 		dir, err := injector.Dir()
@@ -23,6 +24,13 @@ var (
 			return injector.RevokeResponse{}, err
 		}
 		return injector.Revoke(dir, id, r)
+	}
+	brokerRevocations = func() ([]injector.Revocation, error) {
+		dir, err := injector.Dir()
+		if err != nil {
+			return nil, err
+		}
+		return injector.Revocations(dir)
 	}
 	knownSandboxes = wrap.SessionSandboxes
 	refOfSandbox   = wrap.RefOfSandbox
@@ -148,16 +156,19 @@ func brokerCmd(out io.Writer, args []string) error {
 		if len(rest) > 0 {
 			return usagef("brig broker revoked takes no argument")
 		}
-		dir, err := injector.Dir()
-		if err != nil {
-			return err
-		}
-		list, err := injector.Revocations(dir)
+		list, err := brokerRevocations()
 		if err != nil {
 			return err
 		}
 		for _, r := range list {
-			line := []string{r.ID, r.At.Format(time.RFC3339)}
+			// What ends it: a revocation for one boot ends with a fresh boot
+			// of the sandbox, the first run after brig stop or brig rm, which
+			// a lasting one outlives.
+			until := "until reinstated"
+			if r.Scope == injector.ScopeBoot {
+				until = "until a fresh boot"
+			}
+			line := []string{r.ID, r.At.Format(time.RFC3339), until}
 			if r.By != "" {
 				line = append(line, "by "+r.By)
 			}

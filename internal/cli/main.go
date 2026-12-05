@@ -2980,6 +2980,11 @@ func removeSandbox(cfg *wrap.Config, ref string, dryRun bool) error {
 				}
 				runtime.ForgetBootedNet(cfg.VMName)
 				wrap.ForgetBoot(cfg.VMName)
+				// You asked to be rid of it, which ends its boot. See
+				// wrap.EndedBoot.
+				if err := wrap.MarkBootEnded(cfg.VMName); err != nil {
+					warnf("could not record that brig ended the boot of %s: %v", cfg.VMName, err)
+				}
 				wrap.ForgetSlugClaim(cfg.VMName)
 				if forgot {
 					for _, n := range stays {
@@ -3196,6 +3201,11 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 		if err != nil {
 			warnf("could not remove %s: %v", inst.Name, err)
 			continue
+		}
+		// As brig rm of one sandbox: removed because you asked, which ends
+		// its boot. See wrap.EndedBoot.
+		if err := wrap.MarkBootEnded(inst.Name); err != nil {
+			warnf("could not record that brig ended the boot of %s: %v", inst.Name, err)
 		}
 		fmt.Println(inst.Name)
 		removed++

@@ -659,6 +659,30 @@ func Reinstate(dir, id string) (ReinstateResponse, error) {
 	return ReinstateResponse{}, nil
 }
 
+// ReinstateBoot lifts the revocation of the sandbox id when it is scoped to
+// a boot, and leaves a lasting one. A fresh boot of the sandbox calls it,
+// since the boot the revocation was for has ended. Like Reinstate, it starts
+// no broker when none runs and dir has no revocation file.
+//
+// A broker older than the scope answers the path 404. It refuses a scoped
+// revoke, so it holds no revocation this would lift, and the 404 is nothing
+// to lift.
+//
+// before is when the old boot ended. A revocation recorded after it is for a
+// boot another run made since, and stays. See Client.ReinstateBoot.
+func ReinstateBoot(dir, id string, before time.Time) (ReinstateResponse, error) {
+	if noRevocations(dir) {
+		return ReinstateResponse{}, nil
+	}
+	return withBroker(dir, func(c Client) (ReinstateResponse, error) {
+		got, err := c.ReinstateBoot(id, before)
+		if notFound(err) {
+			return ReinstateResponse{}, nil
+		}
+		return got, err
+	})
+}
+
 // noRevocations is whether dir has no broker running and no revocation file,
 // so there is no revocation to ask about.
 func noRevocations(dir string) bool {
@@ -686,6 +710,12 @@ func Revocations(dir string) ([]Revocation, error) {
 
 // withBroker runs call against the broker serving dir, starting one when
 // none is running, and then stops it when it is idle.
+//
+// A broker that agreed to stop is waited for until it has exited. It still
+// answers for a moment after it agreed, so a call right after this one, such
+// as a host agent reading back the revocation it just sent, would find it
+// alive, take it for the running broker, and have its request reset as it
+// exits.
 func withBroker[T any](dir string, call func(Client) (T, error)) (T, error) {
 	var zero T
 	b, _, err := ensure(dir)
@@ -696,5 +726,12 @@ func withBroker[T any](dir string, call func(Client) (T, error)) (T, error) {
 	if err != nil {
 		return zero, err
 	}
-	return out, stopIfIdle(b.Client)
+	stopping, err := b.Client.Stop(true)
+	if err != nil && !errors.Is(err, ErrNotRunning) {
+		return out, err
+	}
+	if stopping {
+		waitExit(dir)
+	}
+	return out, nil
 }
