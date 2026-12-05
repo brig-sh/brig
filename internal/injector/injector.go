@@ -232,14 +232,30 @@ type RemoveResponse struct {
 	Remaining int `json:"remaining"`
 }
 
-// RevokeRequest is the body of revoke-sandbox. Both fields are free text
+// RevokeRequest is the body of revoke-sandbox. By and Reason are free text
 // the broker records with the revocation, and may be empty.
 type RevokeRequest struct {
 	// By names who revoked the sandbox.
 	By string `json:"by,omitempty"`
 	// Reason says why.
 	Reason string `json:"reason,omitempty"`
+	// Scope is "" for a revocation that holds until it is reinstated, or
+	// ScopeBoot for one that a fresh boot of the sandbox also lifts. A
+	// sandbox id is a name, and names repeat: a containment asked for one
+	// boot must not refuse a later sandbox that takes the same name. A
+	// broker older than the field refuses the request with 400 and records
+	// nothing.
+	Scope string `json:"scope,omitempty"`
 }
+
+// ScopeBoot is the Scope of a revocation that ends with the boot it was
+// for: the next fresh boot of the sandbox lifts it, as Reinstate does.
+const ScopeBoot = "boot"
+
+// BootLiftBefore is the query parameter of the boot lift that carries when
+// the run saw the old guest gone, in RFC 3339 form. The broker lifts only a
+// revocation recorded at or before it, and refuses a lift without it.
+const BootLiftBefore = "before"
 
 // Revocation is a sandbox whose broker access is revoked.
 type Revocation struct {
@@ -247,6 +263,8 @@ type Revocation struct {
 	At     time.Time `json:"at"`
 	By     string    `json:"by,omitempty"`
 	Reason string    `json:"reason,omitempty"`
+	// Scope is the Scope of the revoke that recorded it.
+	Scope string `json:"scope,omitempty"`
 }
 
 // RevokeResponse is the answer to revoke-sandbox.

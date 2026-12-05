@@ -35,6 +35,16 @@ type routeServer interface {
 	// when nothing is left. A broker that does not hold it is nothing to
 	// remove. It starts nothing.
 	ForgetService(kind, id string) error
+	// ReinstateBoot lifts a revocation of a sandbox that is scoped to a
+	// boot and recorded at or before before, the time the run saw the old
+	// guest gone, and leaves a lasting one. It reports whether it lifted
+	// one. It starts no broker when none runs and no revocation is
+	// recorded.
+	ReinstateBoot(id string, before time.Time) (bool, error)
+	// BootRevocation is the revocation of a sandbox scoped to a boot, and
+	// false when the sandbox has none, or has a lasting one. It starts no
+	// broker when none runs and no revocation is recorded.
+	BootRevocation(id string) (injector.Revocation, bool, error)
 	// RegisterMCP registers the MCP servers of s, starting the broker when
 	// none is running, and returns its answer. Other servers than the ones
 	// registered are refused, with 409.
@@ -95,6 +105,32 @@ func (b *brokerProcess) ForgetService(kind, id string) error {
 		return err
 	}
 	return injector.ForgetService(dir, kind, id)
+}
+
+func (b *brokerProcess) ReinstateBoot(id string, before time.Time) (bool, error) {
+	dir, err := injector.Dir()
+	if err != nil {
+		return false, err
+	}
+	got, err := injector.ReinstateBoot(dir, id, before)
+	return got.Reinstated, err
+}
+
+func (b *brokerProcess) BootRevocation(id string) (injector.Revocation, bool, error) {
+	dir, err := injector.Dir()
+	if err != nil {
+		return injector.Revocation{}, false, err
+	}
+	list, err := injector.Revocations(dir)
+	if err != nil {
+		return injector.Revocation{}, false, err
+	}
+	for _, r := range list {
+		if r.ID == id && r.Scope == injector.ScopeBoot {
+			return r, true, nil
+		}
+	}
+	return injector.Revocation{}, false, nil
 }
 
 func (b *brokerProcess) Status() (injector.Status, bool) {

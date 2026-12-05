@@ -745,8 +745,10 @@ brig: the credential broker refuses the routes of brig-claude-code: sandbox brig
 ```
 
 The record outlives the broker: `brig stop`, `brig rm` and a broker that
-stops when it is idle keep it, and the next broker reads it at start. Only
-`brig broker reinstate`, or the control call below, lifts it. A broker that
+stops when it is idle keep it, and the next broker reads it at start.
+`brig broker reinstate`, or the control call below, lifts it. Nothing else
+does, except for a revocation scoped to one boot. See
+[A revocation for one boot](#a-revocation-for-one-boot). A broker that
 cannot read `revoked.json` does not start, since reading it as empty would
 serve every sandbox it names. A sandbox with no route never registers, so a
 revocation does not stop it from running. Stop it as well to end the agent.
@@ -766,6 +768,75 @@ first.
 
 A tool that manages the host sends the revoke on the control socket, with
 who revoked it and why, and reads the revocations back from `GET /status`.
+
+#### A revocation for one boot
+
+The broker knows a sandbox by its name, and names repeat: a sandbox with no
+name of its own is named after its profile. A tool that contains one boot of
+a sandbox, such as a host agent that acts for one deployment, sends the
+revoke with `"scope": "boot"`. The broker then refuses the sandbox as it
+refuses any revoked one, through `brig stop`, `brig rm` and a broker
+restart, until the next fresh boot of the name. The refusal says so:
+
+```
+brig: the credential broker refuses the routes of brig-claude-code: sandbox brig-claude-code: its broker access was revoked at 2026-01-02T03:04:05Z by deployment (contained) for this boot of it, and stays revoked until the sandbox is stopped and boots again, or `brig broker reinstate brig-claude-code`
+```
+
+A fresh boot is a run that finds the sandbox stopped or gone: you stopped
+or removed it, something else stopped it, or it was never there. Once the
+image checks pass, and before the run registers anything, it lifts the
+revocation with `DELETE /revocations/<id>/boot`. It does so after the
+runtime removed the old guest or said that the old guest is gone, and also
+when the run has no route. It says so on stderr. The new guest registers
+with a new key, so the tokens of the revoked boot stay refused. A run that
+the image checks refuse lifts nothing. An exec into the running guest
+lifts nothing. A run on a runtime that cannot say whether the old guest is
+gone lifts nothing either.
+
+A restart that Brig makes on its own is not a fresh boot. Brig restarts a
+running guest that does not answer, that no longer mounts its workspace, or
+whose shares, network or posture changed. The guest can cause the first
+two itself, so a restart of a sandbox revoked for its boot lifts nothing.
+A run that has a route or an MCP server to register does not restart the
+guest at all, since the broker would refuse the registration. The run
+fails, and leaves the guest and its boot record as they are:
+
+```
+brig: sandbox brig-claude-code: its broker access was revoked at 2026-01-02T03:04:05Z by deployment (contained) for this boot of it, and a restart brig makes on its own does not end that boot, so brig does not restart it. Run `brig stop` on it and run it again, or `brig broker reinstate brig-claude-code`
+```
+
+A run with nothing to register restarts the guest, says on stderr that the
+sandbox stays revoked for its earlier boot, and lifts nothing.
+
+The lift carries the time the run saw the old guest gone, as
+`?before=<RFC 3339 time>`. The broker lifts only a revocation recorded at
+or before that time. The broker knows a sandbox only by its name. Without
+the time, a run that saw the old guest gone could lift the revocation of a
+newer boot that another run made of the name in the meantime.
+
+These limits apply:
+
+- A guest that powers itself off reads as stopped, so the next run lifts
+  its revocation, as it does after a host agent stops a contained sandbox.
+- A restart with nothing to register removes the old guest before it boots
+  the new one. If that boot fails, the next run finds the old guest gone
+  and lifts the revocation.
+
+The lift leaves a lasting revocation in place. A revoke with no scope, of a
+sandbox revoked for one boot, makes the record lasting, with its own `by`
+and `reason`, and is not answered as `already`. A revoke scoped to a boot,
+of a sandbox revoked for good, changes nothing: it is answered as `already`,
+with the lasting record, which has no `scope`. `brig broker revoke` always
+records a lasting revocation, and `brig broker reinstate` lifts either kind.
+`brig broker revoked` shows which kind each one is: `until a fresh boot`
+for one scoped to a boot, and `until reinstated` for a lasting one.
+The audit lines of a revoke and a reinstatement carry the `scope`, and a
+revoke that made a record lasting carries `widened=true`.
+
+A broker older than the scope refuses a revoke that carries one with 400,
+and removes and records nothing. It answers the lift with 404, which Brig
+takes as nothing to lift, since that broker holds no revocation for one
+boot.
 
 When brig's secret store does not open, Brig refuses a run with a route
 before boot, with exit `6`. A store that stops opening after the boot
@@ -839,8 +910,9 @@ underscores. 255 bytes is the longest name of a directory.
 | `DELETE /sandboxes/<id>` | | `{removed, remaining}`. The divert socket of the sandbox is closed and removed, unless a guest service holds it. Either way, the route requests and route connections in flight on it end |
 | `DELETE /services/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from every guest service. Its service tokens fail from the next request on. The divert socket is closed when its routes do not hold it. Either way, the service requests in flight on it end. `remaining` counts the sandboxes registered for routes or for a service |
 | `DELETE /services/<kind>/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from the guest service of `kind` and keeps its other services. Its requests in flight end, though the routes keep the socket. A kind the broker does not serve, or a sandbox not registered for it, is a 404 that says which. Brig takes only those two as nothing to revoke |
-| `POST /sandboxes/<id>/revoke` | `{by, reason}`, each at most 256 bytes on one line, both optional | `{removed, remaining, already, revocation: {id, at, by, reason}}`. Removes the sandbox as `DELETE` does, drops it from every guest service, and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
+| `POST /sandboxes/<id>/revoke` | `{by, reason, scope}`. `by` and `reason` are each at most 256 bytes on one line, and optional. `scope` is empty, for a revocation that lasts until a reinstatement, or `boot`. Any other `scope` is a 400 | `{removed, remaining, already, revocation: {id, at, by, reason, scope}}`. Removes the sandbox as `DELETE` does, drops it from every guest service, and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A request with no `scope`, of a sandbox revoked for one boot, replaces that record with a lasting one, and `already` is absent. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
 | `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
+| `DELETE /revocations/<id>/boot?before=<time>` | | `{reinstated}`. Lifts the revocation only when its `scope` is `boot` and it was recorded at or before `before`, an RFC 3339 time, and is false otherwise. A lasting revocation stays. A missing or malformed `before` is a 400 and lifts nothing. See [A revocation for one boot](#a-revocation-for-one-boot) |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
 | `POST /mcp/sandboxes` | `{id, profile, servers: [{policy, server, source}], brigInternal}` | `{divertSocket, ca}`. Registers the MCP servers of a sandbox, apart from its routes. The broker expands each server again, so a preset's `url` and `inject` come from the preset, and a server that names a different `url` or `inject` beside a preset is a 400. `source`, `{url, args}`, is a credential the build supplies: the broker runs `brig mcp-credential <args...> <url>`, the `brig` beside its own executable, and sends the token it prints to `url` alone. A `source` on a server with no preset, with a `url` a policy could not name, or with no `brig` the broker may run is a 400. A sandbox with no server, a name used twice, or no `brigInternal` is a 400. A first registration of a preset server with neither a credential nor a `source` is a 400. A broker started with `--listen` or `--secret-dir` refuses a `source` with a 400. The same registration again changes nothing, so the token of a running agent stays valid. A `source` is not part of what makes it the same: the same servers with another `source` replace the stored one, and with none keep it, as brigd registers them. Other servers under the same id, or another address, are a 409: Brig then removes the registration, which revokes the old token, and registers again. The address must be the one the sandbox's routes use. A revoked sandbox is a 403 with `X-Brig-Refusal: revoked` |
 | `POST /mcp/tokens` | `{sandbox, session, ttlSeconds}` | `{token}`. At most 12 hours. The token carries `session`, and the broker resolves the credential for it, as for a route. A 404 when the sandbox has no MCP server registered, and a 403 with `X-Brig-Refusal: revoked` when it is revoked |

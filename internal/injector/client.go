@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"syscall"
@@ -220,6 +221,22 @@ func (c Client) Revoke(id string, r RevokeRequest) (RevokeResponse, error) {
 func (c Client) Reinstate(id string) (ReinstateResponse, error) {
 	var out ReinstateResponse
 	err := c.call(http.MethodDelete, "/revocations/"+id, nil, &out)
+	return out, err
+}
+
+// ReinstateBoot lifts the revocation of the sandbox id only when it is
+// scoped to a boot, and leaves a lasting one in place. It is its own path,
+// not a query on Reinstate's: a broker older than the scope would ignore the
+// query and lift the lasting revocation an operator recorded. That broker
+// answers this path 404.
+//
+// before is when the run saw the old guest gone. The broker lifts only a
+// revocation recorded at or before it: one recorded later is for a boot
+// another run made since, and stays.
+func (c Client) ReinstateBoot(id string, before time.Time) (ReinstateResponse, error) {
+	var out ReinstateResponse
+	q := url.Values{BootLiftBefore: {before.UTC().Format(time.RFC3339Nano)}}
+	err := c.call(http.MethodDelete, "/revocations/"+id+"/boot?"+q.Encode(), nil, &out)
 	return out, err
 }
 

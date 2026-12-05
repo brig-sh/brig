@@ -30,6 +30,8 @@ type livenessRuntime struct {
 	boots   int
 	stops   int
 	removes int
+	// onRun, when set, runs at the start of each boot.
+	onRun func()
 }
 
 func (r *livenessRuntime) Kind() string                 { return "hull" }
@@ -37,6 +39,9 @@ func (r *livenessRuntime) Running(string) (bool, error) { return r.running, r.ru
 func (r *livenessRuntime) Stop(string) error            { r.stops++; return nil }
 func (r *livenessRuntime) Remove(string) error          { r.removes++; return nil }
 func (r *livenessRuntime) Run(spec runtime.RunSpec) error {
+	if r.onRun != nil {
+		r.onRun()
+	}
 	r.spec = spec
 	r.boots++
 	return nil
