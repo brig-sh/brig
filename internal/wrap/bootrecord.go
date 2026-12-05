@@ -151,14 +151,38 @@ func policyDigests(docs []policy.Policy) []BootPolicy {
 	return out
 }
 
-// recordBoot records what this run booted. A warning when the write fails:
-// the sandbox is up, and only `brig ls` loses the record.
-func (c *Config) recordBoot() {
+// recordBoot records what this run booted, and returns the record. A warning
+// when the write fails: the sandbox is up, and only `brig ls` loses the
+// record. The record is returned all the same, because the boot happened.
+func (c *Config) recordBoot() BootRecord {
+	rec := c.bootRecord(time.Now())
 	all := readIndex[BootRecord](bootRecordName)
-	all[c.VMName] = c.bootRecord(time.Now())
+	all[c.VMName] = rec
 	if err := writeIndex(bootRecordName, all); err != nil {
 		c.warnf("could not record what %s was booted with: %v", c.VMName, err)
 	}
+	return rec
+}
+
+// BootedRun describes a boot to a build's Booted hook. It carries names, a
+// time and digests, nothing a hook could use to change the run.
+type BootedRun struct {
+	// Sandbox is the name of the sandbox that booted.
+	Sandbox string
+	// Ref is the agent, or agent@name, as the run names it: the Ref the
+	// build's attach hook is given for the same run. For a Brigfile target it
+	// is the profile the target boots.
+	Ref string
+	// Boot is the record of the boot, as boots.json holds it.
+	Boot BootRecord
+}
+
+// bootedRef is the Ref of BootedRun.
+func (c *Config) bootedRef() string {
+	if c.RawName == "" {
+		return c.Profile.Name
+	}
+	return c.Profile.Name + "@" + c.RawName
 }
 
 // BootRecords is every sandbox's boot record, keyed by sandbox name. A

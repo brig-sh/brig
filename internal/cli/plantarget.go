@@ -223,6 +223,7 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 	if verb == "run" {
 		o.PolicySource = policySourceHook
 		o.MCPCredential = mcpCredentialHook
+		o.Booted = bootedHook
 	} else {
 		o.MCPCredential = previewMCPCredential(mcpCredentialHook)
 	}

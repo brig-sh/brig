@@ -71,10 +71,10 @@ func TestCommunityHelpAndCompletionDoNotOfferLogin(t *testing.T) {
 func registerForTest(t *testing.T, o Options) {
 	t.Helper()
 	oldVerbs, oldUsages, oldText, oldEdition, oldAttach, oldSource := slices.Clone(verbs), maps.Clone(verbUsages), usageText, edition, attachHook, policySourceHook
-	oldCredential := mcpCredentialHook
+	oldCredential, oldBooted := mcpCredentialHook, bootedHook
 	t.Cleanup(func() {
 		verbs, verbUsages, usageText, edition, attachHook, policySourceHook = oldVerbs, oldUsages, oldText, oldEdition, oldAttach, oldSource
-		mcpCredentialHook = oldCredential
+		mcpCredentialHook, bootedHook = oldCredential, oldBooted
 		commands = map[string]Command{}
 	})
 	register(o)
