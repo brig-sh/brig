@@ -23,18 +23,58 @@ Nothing else is printed during a run.
 
 ## What is reported
 
-The agent reports a sandbox, and the lines filed under it, only when the run
-journal names that sandbox under this deployment. A line that names no
+The agent reports a sandbox, and the lines filed under it, only when that
+boot of the sandbox was started for this deployment. A line that names no
 sandbox, such as a credential broker refusal before a token verified, is sent
 too. For each sandbox the agent sends:
 
-- the sandbox's run journal line, which holds names and digests only;
+- the sandbox's run journal line, which holds names, digests and times only;
 - the credential broker's refusals, with the path and cause of each redacted;
 - the egress refusals in the logs of the gateways and, on Linux, the
   resolvers.
 
 A request the broker served, and a connection the egress policy allowed, are
 most of those logs and never leave the host.
+
+### Which sandboxes are this deployment's
+
+Sandbox names repeat: a sandbox with no name of its own is named after its
+profile. Some runs also write no run journal line, such as a run on a host
+that was never enrolled. A name alone does not prove that a sandbox belongs
+to a deployment, so the agent binds each sandbox to one boot.
+
+Each time a run boots a sandbox, Brig tells the build, and the build writes a
+run journal line that carries the boot time from Brig's boot record, as
+`booted_at`. This happens on every runtime, for `brig run -d`, `--json` and
+graphical runs as well as attached ones, and before the guest answers, so a
+sandbox whose guest never comes up is still this deployment's. On hull, a run
+that attaches to a sandbox it found up writes a line with no `booted_at`,
+because that run did not start the boot. On `nerdctl`, and for a `-d`,
+`--json` or graphical run on any runtime, a run that finds its sandbox up
+writes no line at all. The agent takes a sandbox as this deployment's only
+when all of these hold:
+
+- the latest journal line that names the sandbox is for this deployment;
+- that line, or an earlier line of this deployment for the same boot, carries
+  a `booted_at`;
+- Brig's boot record for the sandbox holds that same boot time now.
+
+A line for another deployment, or for none, ends the claim. A run of this
+deployment that attaches to the sandbox keeps it. A run that finds the
+sandbox up and writes no line leaves the claim as it was, so it does not end
+another deployment's claim, and the boot binding still has to match. These
+are not this deployment's: a sandbox that booted again with no new line for
+this deployment, a sandbox with a missing or unreadable boot record, and a
+sandbox whose lines were all written by a build from before `booted_at`. The
+agent reports none of their events, leaves them out of its snapshot, and
+refuses a command for them.
+
+This rule depends on the boot record being new for each boot. Brig replaces a
+sandbox's boot record only when a new boot is almost finished, so while a
+sandbox of the same name boots again, the agent can still read the record of
+the boot before it. For those seconds, the agent of the previous boot's
+deployment can take the new boot as its own. The gap closes once Brig
+removes the old record when a new boot starts.
 
 ## What leaves the machine
 
@@ -198,8 +238,11 @@ when all of these hold, and refuses it otherwise:
   more than 60 seconds ahead of this host's clock;
 - its nonce has not been seen before, which a replay would show;
 - its operation is `kill` or `revoke_credentials`;
-- the sandbox is live and was started for this deployment (else
-  `unknown_sandbox`);
+- the sandbox is live and its current boot was started for this deployment,
+  as [above](#which-sandboxes-are-this-deployments) (else `unknown_sandbox`).
+  Just before the operation runs, the agent reads the boot record again. If
+  the sandbox booted again or its record is gone, the operation does not run
+  and the command is refused with `unknown_sandbox`;
 - the command was first issued after the sandbox's current boot (else
   `wrong_boot`): a command meant for an earlier boot does not stop a later one
   that took its name. The agent reads the time the deployment first issued the
@@ -215,8 +258,8 @@ sent again at the next delivery.
 
 For each command the agent answers with a result, signed and chained like a
 report batch. A `kill` is confirmed only when the runtime, read back after the
-stop, lists the sandbox as not running; with no runtime found it is never
-confirmed. A `revoke_credentials` is confirmed only when the broker's status
+stop, lists the sandbox as stopped or no longer lists it; with no runtime found
+it is never confirmed. A `revoke_credentials` is confirmed only when the broker's status
 then lists the sandbox as revoked. A broker too old to have the revoke route
 fails the command and says to update Brig; there is no weaker revoke to fall
 back on.

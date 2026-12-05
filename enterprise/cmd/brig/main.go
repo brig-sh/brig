@@ -32,9 +32,13 @@ func main() {
 	cli.Main(cli.Options{
 		Edition:  "enterprise",
 		Commands: slices.Concat(login.Commands(), hostcmd.Commands(), recordings.Commands(), mcplogin.Commands()),
+		// Each boot binds its sandbox to the deployment of the run's lease
+		// decision, on every runtime and whether or not the run attaches.
+		Booted: host.RecordBoot,
 		Attach: func(run cli.AttachedRun) func(argv, env []string) (int, error) {
-			// The run has booted and is about to attach: the earliest point
-			// at which this build knows a run started.
+			// The run is about to attach. One that booted its sandbox has its
+			// line from Booted; one that found it up gets a line that binds no
+			// boot.
 			host.RecordRun(hostlease.RunInfo{Sandbox: run.Sandbox, Ref: run.Ref})
 			// exec attaches without a lease decision, so it probes the lock and,
 			// if none runs, starts an agent for the deployment it would resolve.

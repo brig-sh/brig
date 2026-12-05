@@ -15,21 +15,19 @@ import (
 )
 
 // gate is everything the agent checks before any request and again every
-// minute. A zero field takes the default of the real host.
+// minute. Config.gate builds it from a resolved Config, so every field is set.
 type gate struct {
 	StateDir   string
 	Deployment string
-	// OpenStore opens the keychain store of host records; the default is
-	// hostlease.OpenStoreContext.
+	// OpenStore opens the keychain store of host records.
 	OpenStore func(ctx context.Context) (hostlease.Store, error)
-	// Leases is where leases and floors live; the default is the one under
-	// StateDir.
+	// Leases is where leases and floors live.
 	Leases *hostlease.LeaseStore
-	// MachineID reads this machine's id; the default is hostlease.MachineID.
+	// MachineID reads this machine's id.
 	MachineID func() (string, error)
-	// Getenv reads the trust-store variables; the default is os.Getenv.
+	// Getenv reads the trust-store variables.
 	Getenv func(string) string
-	// Now is the clock; the default is time.Now.
+	// Now is the clock.
 	Now func() time.Time
 }
 
@@ -46,29 +44,12 @@ type pass struct {
 // reason is returned whether ok or not, so the log can say why the agent did or
 // did not run. It reads no network.
 func (g gate) check() (p pass, ok bool, reason string) {
-	leases := g.Leases
-	if leases == nil {
-		leases = hostlease.NewLeaseStore(g.StateDir)
-	}
-	now := time.Now
-	if g.Now != nil {
-		now = g.Now
-	}
-	readID := g.MachineID
-	if readID == nil {
-		readID = hostlease.MachineID
-	}
-	getenv := g.Getenv
-	openStore := g.OpenStore
-	if openStore == nil {
-		openStore = hostlease.OpenStoreContext
-	}
-
+	leases, now, readID, getenv := g.Leases, g.Now, g.MachineID, g.Getenv
 	// A stop marker from an earlier refusal stands until brig login removes it.
 	if _, stopped := hostlease.ReadStopMarker(g.StateDir, g.Deployment); stopped {
 		return pass{}, false, "a stop marker stands for this deployment"
 	}
-	rec, err := hostlease.LoadRecord(context.Background(), openStore, g.Deployment)
+	rec, err := hostlease.LoadRecord(context.Background(), g.OpenStore, g.Deployment)
 	if err != nil {
 		return pass{}, false, "the host record could not be read or this host is not enrolled: " + cleanReason(err)
 	}
@@ -101,6 +82,12 @@ func (g gate) check() (p pass, ok bool, reason string) {
 	}
 	if err != nil {
 		return pass{}, false, "the kept lease does not verify"
+	}
+	// Verified leaves expiry to the caller. Past it the agent stops, as a run
+	// would refuse to start: the next run fetches a fresh lease and starts an
+	// agent that sends what was written meanwhile, from the offsets kept.
+	if l.Expired(now()) {
+		return pass{}, false, "the kept lease has expired"
 	}
 	if !l.Grants(hostlease.CapabilityReport) {
 		return pass{}, false, "the lease does not grant the report capability"

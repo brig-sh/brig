@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/brig-sh/brig/internal/injector"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
@@ -15,7 +16,8 @@ import (
 
 // readBack is what a containment op found after it acted: the state it read
 // back from Brig's own records, whether that state shows the op took, and a
-// line for the deployment saying why when it does not.
+// line for the deployment saying why when it does not. A confirmed op needs no
+// line: the agent words one from the state for every result that has none.
 type readBack struct {
 	State     string
 	Confirmed bool
@@ -42,7 +44,10 @@ type sandboxRuntime interface {
 // then stops it through the runtime, and reads the state back from the list
 // brig ls prints.
 type killer struct {
-	detect func() (sandboxRuntime, error)
+	// rt is the runtime the agent found when it started, and rtErr why it
+	// found none.
+	rt    sandboxRuntime
+	rtErr error
 	// revokeRoutes withdraws the broker routes; the default is wrap.RevokeRoutes.
 	revokeRoutes func(name string) error
 }
@@ -53,16 +58,12 @@ func detectRuntime() (sandboxRuntime, error) { return brigruntime.Detect() }
 // lists it as not running. With no runtime found nothing can be read back, so
 // a sandbox that is merely absent from an empty list is not taken as stopped.
 func (k killer) kill(sandbox string) readBack {
-	detect := k.detect
-	if detect == nil {
-		detect = detectRuntime
-	}
-	rt, err := detect()
-	if err != nil {
-		if errors.Is(err, brigruntime.ErrNoRuntime) {
+	rt := k.rt
+	if rt == nil {
+		if k.rtErr == nil || errors.Is(k.rtErr, brigruntime.ErrNoRuntime) {
 			return readBack{State: stateUnknown, Detail: "no runtime was found on this host, so the sandbox's state cannot be read back"}
 		}
-		return readBack{State: stateUnknown, Detail: "the runtime could not be used: " + cleanReason(err)}
+		return readBack{State: stateUnknown, Detail: "the runtime could not be used: " + cleanReason(k.rtErr)}
 	}
 	revoke := k.revokeRoutes
 	if revoke == nil {
@@ -81,7 +82,7 @@ func (k killer) kill(sandbox string) readBack {
 	state := stateAbsent
 	for _, in := range list {
 		if in.Name == sandbox {
-			state = in.State
+			state = runtimeState(in.State)
 		}
 	}
 	running, err := rt.Running(sandbox)
@@ -95,7 +96,52 @@ func (k killer) kill(sandbox string) readBack {
 		}
 		return readBack{State: state, Detail: detail}
 	}
+	// Not running is not stopped. A sandbox still booting reads back as
+	// unreadable, or as starting, and not as running; a kill confirmed on
+	// that was recorded as done while the sandbox came up and kept running.
+	// Only a state that says the sandbox stopped, or its absence from the
+	// list, confirms.
+	if !stoppedState(state) {
+		return readBack{State: state, Detail: "the sandbox does not read back as stopped after the stop; it reads as " + state}
+	}
 	return readBack{State: state, Confirmed: true}
+}
+
+// The states hull lists a sandbox in, the words the agent reads back and
+// reports in for either runtime.
+const (
+	stateRunning = "running"
+	stateStopped = "stopped"
+	stateCreated = "created"
+	statePaused  = "paused"
+)
+
+// runtimeState is a runtime's state for a sandbox in hull's words. hull lists
+// running, stopped, created or paused; nerdctl lists a status such as
+// "Up 3 minutes", "Exited (137) 2 minutes ago", "Created" or "Paused". Read
+// as it was, no nerdctl sandbox ever read back as stopped, so no kill on
+// Linux was confirmed, and the snapshot sent a state the deployment does not
+// know. A state of neither kind is kept as read.
+func runtimeState(s string) string {
+	s = strings.TrimSpace(s)
+	switch lower := strings.ToLower(s); {
+	case lower == "up" || strings.HasPrefix(lower, "up "):
+		if strings.HasSuffix(lower, "(paused)") {
+			return statePaused
+		}
+		return stateRunning
+	case lower == "exited" || strings.HasPrefix(lower, "exited "):
+		return stateStopped
+	case lower == stateCreated, lower == statePaused, lower == stateRunning, lower == stateStopped:
+		return lower
+	}
+	return s
+}
+
+// stoppedState reports whether a read-back state, in hull's words, says the
+// sandbox no longer runs: absent from the runtime's list, or stopped.
+func stoppedState(state string) bool {
+	return state == stateAbsent || state == stateStopped
 }
 
 // brokerControl is the part of the credential broker a revoke needs. It is a

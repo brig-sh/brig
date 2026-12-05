@@ -231,6 +231,60 @@ else
   bad "brig host report leaked from an un-enrolled host (exit $rc, chain $chain_written) -- out: $out; requests: $(cat "$WORK/fakenofire.out" 2>/dev/null)"
 fi
 
+# --- the boot binds the run journal line, on nerdctl and detached ---
+# The run journal binds a sandbox to the boot brig's boot record holds. Only
+# the attach hook on hull wrote a line before, so `brig run -d` and any run on
+# nerdctl booted a sandbox no deployment could claim. The stub nerdctl logs
+# its argv and exits 0 with no output, so a run boots, and then stops on the
+# mount check, which reads nothing back: a run that fails after its boot still
+# leaves a sandbox, and its line has to be there all the same. The host is not
+# enrolled, so the line names no deployment, and a host with a journal writes
+# it even so. A run refused before the boot writes none. The nerdctl
+# adapter's shim choice is Linux only, so the section is too.
+if [ "$(uname -s)" = Linux ]; then
+  bj="$WORK/bj"
+  mkdir -p "$bj/ws" "$bj/state/host" "$bj/gw" "$bj/home" "$bj/assets"
+  : > "$bj/state/host/runs.jsonl"
+  # Stand-ins for the kernel and initrd, and no image check, as in the core
+  # smoke test: a CI runner has no cosign and must not reach a registry.
+  for f in Image bzImage container-initrd; do printf 'stand-in\n' > "$bj/assets/$f"; done
+  cat > "$bj/nerdctl" <<'STUB'
+#!/bin/sh
+{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$BJ_LOG"
+exit 0
+STUB
+  chmod +x "$bj/nerdctl"
+  bj_brig() {
+    HOME="$bj/home" BJ_LOG="$bj/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$bj/nerdctl" \
+      BRIG_WORKSPACE="$bj/ws" BRIG_STATE_DIR="$bj/state" BRIG_GATEWAY_DIR="$bj/gw" \
+      BRIG_VERIFY=off BRIG_BOOT_ASSETS="$bj/assets" BRIG_READY_TIMEOUT=5 \
+      BRIG_NOFIRE_URL="$LOGIN_URL" "$WORK/brig" "$@"
+  }
+  # A shim brig refuses: the run stops before anything boots.
+  BRIG_CONTAINERD_RUNTIME=containerd-shim-runc-v2 bj_brig run claude -d > "$bj/refused.out" 2>&1; rc=$?
+  lines="$(wc -l < "$bj/state/host/runs.jsonl" | tr -d ' ')"
+  [ "$rc" != 0 ] && [ "$lines" = 0 ] && grep -q 'refusing BRIG_CONTAINERD_RUNTIME' "$bj/refused.out" &&
+    ! grep -q '^argv: run ' "$bj/argv.log" 2>/dev/null && ok "a run refused before the boot writes no run journal line" \
+    || bad "a refused run wrote $lines run journal lines (exit $rc) -- got: $(cat "$bj/refused.out")"
+
+  bj_brig run claude -d > "$bj/run.out" 2>&1; rc=$?
+  lines="$(wc -l < "$bj/state/host/runs.jsonl" | tr -d ' ')"
+  line="$(cat "$bj/state/host/runs.jsonl")"
+  # booted_at has nine digits of nanoseconds and the boot record's own form
+  # drops trailing zeros, so the two are compared as times.
+  journal_at="$(printf '%s' "$line" | sed -n 's/.*"booted_at":"\([^"]*\)".*/\1/p')"
+  record_at="$(sed -n 's/.*"bootedAt": *"\([^"]*\)".*/\1/p' "$bj/state/boots.json" 2>/dev/null)"
+  journal_ns="$(date -u -d "$journal_at" +%s%N 2>/dev/null)"
+  record_ns="$(date -u -d "$record_at" +%s%N 2>/dev/null)"
+  if grep -q '^argv: run ' "$bj/argv.log" && [ "$lines" = 1 ] &&
+     [ "$(printf '%s\n' "$record_at" | wc -l | tr -d ' ')" = 1 ] &&
+     [ -n "$journal_ns" ] && [ "$journal_ns" = "$record_ns" ]; then
+    ok "a boot of brig run -d on nerdctl writes one run journal line bound to its boot record"
+  else
+    bad "brig run -d on nerdctl wrote $lines lines (exit $rc), booted_at $journal_at, boot record $record_at -- out: $(cat "$bj/run.out"); journal: $line"
+  fi
+fi
+
 
 # --- containment commands, against the stub runtime ---
 # agent.test is a test binary of internal/hostagent that is one enrolled
