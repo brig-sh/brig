@@ -24,7 +24,7 @@ const BootAssetsRepo = "ghcr.io/brig-sh/boot-assets"
 // initrd and the runtime that boots it are two halves of one contract -- which
 // init runs first and what it expects to find -- so this names a release
 // rather than the moving <os>-<arch> tag, and moves with hull's BundleVersion.
-const bootAssetsVersion = "0.2.2"
+const bootAssetsVersion = "0.2.3"
 
 // bootAssetsRef is the bundle for this host.
 //
