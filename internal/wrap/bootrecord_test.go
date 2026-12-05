@@ -2,7 +2,9 @@ package wrap
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -180,4 +182,63 @@ func TestARefusedOrFailedBootRecordsNothing(t *testing.T) {
 	if got := BootRecords(); len(got) != 0 {
 		t.Errorf("records = %+v, want none for boots that did not happen", got)
 	}
+}
+
+// A boot recorded while another sandbox's record is forgotten keeps both
+// outcomes. Each reads the whole file and writes it back, so without a lock
+// one of them writes over the other: a lost record of a sandbox that booted
+// is a running sandbox a host agent refuses to contain, and a forgotten one
+// that comes back is a removed boot it takes for current.
+func TestConcurrentBootRecordsAndForgetsKeepEveryChange(t *testing.T) {
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	const pairs = 4
+	booting := make([]*Config, pairs)
+	for i := range booting {
+		booting[i] = verifyConfig(t, "ghcr.io/brig-sh/claude-code:arm64", verify.Off)
+		booting[i].VMName = fmt.Sprintf("brig-boot-%d", i)
+	}
+	for round := 0; round < 25; round++ {
+		gone := map[string]BootRecord{}
+		for i := 0; i < pairs; i++ {
+			gone[fmt.Sprintf("brig-gone-%d", i)] = BootRecord{BootedAt: time.Now().UTC(), Policies: []BootPolicy{}}
+		}
+		if err := writeIndex(bootRecordName, gone); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < pairs; i++ {
+			wg.Add(2)
+			go func(c *Config) {
+				defer wg.Done()
+				<-start
+				c.recordBoot()
+			}(booting[i])
+			go func(name string) {
+				defer wg.Done()
+				<-start
+				ForgetBoot(name)
+			}(fmt.Sprintf("brig-gone-%d", i))
+		}
+		close(start)
+		wg.Wait()
+		all := BootRecords()
+		for i := 0; i < pairs; i++ {
+			if _, ok := all[fmt.Sprintf("brig-boot-%d", i)]; !ok {
+				t.Fatalf("round %d: the record of brig-boot-%d was lost: %v", round, i, keysOf(all))
+			}
+			if _, ok := all[fmt.Sprintf("brig-gone-%d", i)]; ok {
+				t.Fatalf("round %d: the forgotten record of brig-gone-%d came back: %v", round, i, keysOf(all))
+			}
+		}
+	}
+}
+
+// keysOf is the sandbox names of records.
+func keysOf(records map[string]BootRecord) []string {
+	out := make([]string, 0, len(records))
+	for name := range records {
+		out = append(out, name)
+	}
+	return out
 }
