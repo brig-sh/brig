@@ -6,8 +6,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/secret"
 	"github.com/brig-sh/brig/internal/verify"
 )
@@ -143,6 +145,26 @@ func TestARoutedBootForgetsBeforeItRegisters(t *testing.T) {
 	want := []string{"forget " + cfg.VMName, "register " + cfg.VMName}
 	if len(broker.calls) < 2 || !slices.Equal(broker.calls[:2], want) {
 		t.Errorf("the broker was asked %v, want %v first", broker.calls, want)
+	}
+}
+
+// A fresh boot after brig stop lifts the revocation of the boot before it
+// ahead of the registration, or the broker would refuse the registration of the new boot.
+func TestTheBootLiftComesBeforeTheRegistration(t *testing.T) {
+	cfg, rec, broker := routedOnHvi(t, func() (creds.SecretReader, error) {
+		return fakeSecretStore{"claude-credentials": "{}"}, nil
+	})
+	broker.bootRevoked = map[string]injector.Revocation{cfg.VMName: {ID: cfg.VMName,
+		At: time.Now().Add(-time.Minute), Scope: injector.ScopeBoot}}
+	endedByAPerson(t, cfg.VMName)
+	registeredAtLift := -1
+	broker.onBootLift = func(string) { registeredAtLift = len(broker.registered) }
+	if err := cfg.EnsureRunning(creds.Set{}); rec.spec == nil {
+		t.Fatalf("the run did not reach the runtime: %v", err)
+	}
+	if registeredAtLift != 0 || len(broker.registered) != 1 {
+		t.Errorf("the lift came with %d registrations made, and %d in all; want it before the one registration",
+			registeredAtLift, len(broker.registered))
 	}
 }
 

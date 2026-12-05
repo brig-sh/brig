@@ -1288,6 +1288,54 @@ out="$(env "${ep_env[@]}" "$WORK/brig-stored" info claude 2>/dev/null)"
 printf '%s\n' "$out" | grep -q '^BROKER  *transport brig.internal, routes anthropic; brig-broker pid [0-9]* on 127.0.0.1:[0-9]*;.* modes endpoint' \
   && ok "brig info names the brig.internal transport and the endpoint mode" \
   || bad "brig info names the brig.internal transport and the endpoint mode -- got: $out"
+# A revocation scoped to a boot, as a tool that manages the host sends it on
+# the control socket: the exec into that boot is refused before the guest
+# gets a token, and a stop and a fresh run of the name lift it, so the next
+# sandbox of the name gets a token. brig has no flag for the scope.
+ep_ctl='import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+body = json.dumps({"by": "smoke", "reason": "smoke boot revoke", "scope": "boot"})
+s.sendall(("POST /sandboxes/%s/revoke HTTP/1.1\r\nHost: broker\r\nContent-Type: application/json\r\n"
+           "Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (sys.argv[2], len(body), body)).encode())
+out = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    out += chunk
+head, _, rest = out.decode(errors="replace").partition("\r\n\r\n")
+print(head.split("\r\n")[0]); print(rest.strip())'
+out="$(python3 -c "$ep_ctl" "$ep_state/host/broker/control.sock" brig-claude-code 2>&1)"
+bootrevoked=1
+if ! printf '%s\n' "$out" | grep -q '^HTTP/1.1 200 ' || ! printf '%s\n' "$out" | grep -q '"scope":"boot"'; then
+  bootrevoked=0
+  bad "a boot-scoped revoke on the control socket was not recorded: $out"
+fi
+: > "$STUB_LOG"
+env "${ep_env[@]}" "$WORK/brig-stored" sh claude true > "$WORK/ep-bootrevoked.out" 2>&1
+rc=$?
+if [ "$rc" = 0 ]; then
+  bad "an exec into a boot-revoked sandbox ran: $(cat "$WORK/ep-bootrevoked.out")"
+elif ! grep -q 'revoked at .*(smoke boot revoke) for this boot of it' "$WORK/ep-bootrevoked.out"; then
+  bad "the refusal of a boot-revoked sandbox does not name the revocation: $(cat "$WORK/ep-bootrevoked.out")"
+elif grep -q '^env-token:[^<]' "$STUB_LOG"; then
+  bad "a boot-revoked sandbox's exec reached the guest with a token: $(grep '^env-token' "$STUB_LOG")"
+else
+  ok "an exec into a boot-revoked sandbox is refused before the guest gets a token"
+fi
+env "${ep_env[@]}" "$WORK/brig" stop claude > /dev/null 2>&1
+: > "$STUB_LOG"
+env "${ep_env[@]}" "$WORK/brig-stored" run claude -d > "$WORK/ep-bootlifted.out" 2>&1
+rc=$?
+if [ "$bootrevoked" != 1 ]; then
+  bad "no boot-scoped revocation was recorded, so a fresh run had nothing to lift"
+elif [ "$rc" != 0 ] || ! grep -q '^env-token:[^<]' "$STUB_LOG"; then
+  bad "a fresh run after a boot-scoped revoke got no token -- got $rc: $(cat "$WORK/ep-bootlifted.out")"
+elif env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1 | grep -q '^brig-claude-code  '; then
+  bad "a fresh run left the boot-scoped revocation in place: $(env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1)"
+else
+  ok "brig stop and a fresh brig run lift a boot-scoped revocation, and the new sandbox gets a token"
+fi
 # A revoked sandbox stays without its routes: the next exec of it is refused
 # before the guest gets a token, and runs again once it is reinstated.
 env "${ep_env[@]}" "$WORK/brig" broker revoke brig-claude-code --reason "smoke revoke" > "$WORK/ep-revoke.out" 2>&1 \

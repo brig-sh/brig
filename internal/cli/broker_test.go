@@ -184,3 +184,28 @@ func TestBrokerRevokeReportsWhatItDid(t *testing.T) {
 		})
 	}
 }
+
+// brig broker revoked says what ends each revocation: a fresh boot for one
+// scoped to a boot, as a host agent records it, and only a reinstatement for
+// one brig broker revoke records. Without it the two read the same, and a
+// person cannot tell which one a fresh boot will lift.
+func TestBrokerRevokedSaysWhatEndsEachRevocation(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	prev := brokerRevocations
+	brokerRevocations = func() ([]injector.Revocation, error) {
+		return []injector.Revocation{
+			{ID: "brig-a", At: at, By: "deployment", Reason: "contained", Scope: injector.ScopeBoot},
+			{ID: "brig-b", At: at, Reason: "unexpected egress"},
+		}, nil
+	}
+	t.Cleanup(func() { brokerRevocations = prev })
+	var out bytes.Buffer
+	if err := brokerCmd(&out, []string{"revoked"}); err != nil {
+		t.Fatal(err)
+	}
+	want := "brig-a  2026-01-02T03:04:05Z  until a fresh boot  by deployment  contained\n" +
+		"brig-b  2026-01-02T03:04:05Z  until reinstated  unexpected egress\n"
+	if out.String() != want {
+		t.Errorf("brig broker revoked printed\n%s\nwant\n%s", out.String(), want)
+	}
+}

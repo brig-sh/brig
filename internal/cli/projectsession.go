@@ -219,6 +219,11 @@ func removeProject(cfg *wrap.Config, ref projectRef, dryRun bool) error {
 		_, _ = wrap.ForgetSandbox(cfg.VMName)
 		runtime.ForgetBootedNet(cfg.VMName)
 		wrap.ForgetBoot(cfg.VMName)
+		// You asked to be rid of it, which ends its boot. See
+		// wrap.EndedBoot.
+		if err := wrap.MarkBootEnded(cfg.VMName); err != nil {
+			warnf("could not record that brig ended the boot of %s: %v", cfg.VMName, err)
+		}
 		wrap.ForgetSlugClaim(cfg.VMName)
 		_, _ = wrap.Revoke(cfg.VMName)
 		for _, n := range stays {

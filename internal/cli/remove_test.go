@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -417,6 +418,36 @@ func TestRemoveAllRevokesEverySandboxsTokens(t *testing.T) {
 		}
 		if strings.Join(revoked, " ") != "brig-faker brig-faker-refactor" {
 			t.Errorf("brig %s revoked %v, want both sandboxes", strings.Join(args, " "), revoked)
+		}
+	}
+}
+
+// rm --all removes each sandbox because you asked, which ends its boot: the
+// next run of the name lifts a broker revocation scoped to that boot. It goes
+// through the runtime and not through wrap.Config.Remove, so it records the
+// end of each boot itself.
+func TestRemoveAllEndsEachSandboxsBoot(t *testing.T) {
+	rt := twoSandboxes()
+	removeHost(t, rt)
+	swap(t, &revokeRoutes, func(string) error { return nil })
+	if _, err := captureStdout(t, func() error { return run([]string{"rm", "--all", "-y"}) }); err != nil {
+		t.Fatalf("brig rm --all: %v", err)
+	}
+	dir, err := wrap.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := os.ReadFile(filepath.Join(dir, "ended.json"))
+	if err != nil {
+		t.Fatalf("brig rm --all recorded no ended boot: %v", err)
+	}
+	var ended map[string]wrap.EndedBoot
+	if err := json.Unmarshal(blob, &ended); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"brig-faker", "brig-faker-refactor"} {
+		if end, ok := ended[name]; !ok || end.At.IsZero() || !end.Boot.IsZero() {
+			t.Errorf("the ended boot of %s is %+v, %v; want one with a time and no boot record left", name, end, ok)
 		}
 	}
 }

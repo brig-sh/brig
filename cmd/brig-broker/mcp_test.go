@@ -992,6 +992,35 @@ func TestMCPRefusesARevokedSandbox(t *testing.T) {
 	}
 }
 
+// A revocation scoped to a boot refuses MCP as a lasting one does, until the
+// boot lift. After the lift the sandbox registers its MCP servers again.
+func TestMCPRefusesABootRevokedSandboxUntilTheBootLift(t *testing.T) {
+	rig := newMCPRig(t, nil)
+	rig.addMCP(t, "brig-a", internalA)
+	if _, err := rig.client.Revoke("brig-a", injector.RevokeRequest{Reason: "contained",
+		Scope: injector.ScopeBoot}); err != nil {
+		t.Fatal(err)
+	}
+	sb := injector.MCPSandbox{ID: "brig-a", Profile: "claude-code", Servers: []injector.MCPServer{nofireMCP()},
+		BrigInternal: internalA}
+	var refused *injector.RefusedError
+	if _, err := rig.client.AddMCP(sb); !errors.As(err, &refused) || refused.Status != http.StatusForbidden ||
+		refused.Kind != injector.RefusalRevoked {
+		t.Fatalf("registering MCP for a boot-revoked sandbox = %v, want a 403 revoked refusal", err)
+	}
+	if _, err := rig.client.MintMCP(injector.MCPMintRequest{Sandbox: "brig-a"}); !errors.As(err, &refused) ||
+		refused.Kind != injector.RefusalRevoked {
+		t.Errorf("minting MCP for a boot-revoked sandbox = %v, want a 403 revoked refusal", err)
+	}
+	if re, err := rig.client.ReinstateBoot("brig-a", time.Now()); err != nil || !re.Reinstated {
+		t.Fatalf("the boot lift = %+v, %v", re, err)
+	}
+	rig.addMCP(t, "brig-a", internalA)
+	if n := len(rig.upstream()); n != 0 {
+		t.Errorf("upstream saw %d requests, want none", n)
+	}
+}
+
 // workloadRecorder is a secret broker that records the workload of each
 // resolve and answers from the broker it wraps.
 type workloadRecorder struct {

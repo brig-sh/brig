@@ -476,6 +476,9 @@ func (s *server) controlMux() http.Handler {
 	mux.HandleFunc("DELETE /sandboxes/{id}", s.removeSandbox)
 	mux.HandleFunc("POST /sandboxes/{id}/revoke", s.revokeSandbox)
 	mux.HandleFunc("DELETE /revocations/{id}", s.reinstateSandbox)
+	// A path of its own, not a query: a broker older than the scope would
+	// ignore the query and lift a lasting revocation.
+	mux.HandleFunc("DELETE /revocations/{id}/boot", s.reinstateBoot)
 	mux.HandleFunc("DELETE /services/sandboxes/{id}", s.removeServices)
 	mux.HandleFunc("DELETE /services/{kind}/sandboxes/{id}", s.removeService)
 	mux.HandleFunc("POST /tokens", s.mint)

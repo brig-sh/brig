@@ -996,6 +996,40 @@ func TestARevokeEndsTheServicesOfTheSandbox(t *testing.T) {
 	}
 }
 
+// A revocation scoped to a boot ends the guest services as a lasting one
+// does, and refuses them until the boot lift. The token of the revoked boot
+// stays refused after the lift, since the sandbox registers with a new key.
+func TestABootRevokeEndsTheServicesUntilTheBootLift(t *testing.T) {
+	rig := serviceRig(t)
+	register(t, rig.running, "echo", "brig-a", internalA, "store-1")
+	token, err := rig.srv.mintService("echo", "brig-a", "s1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.client.Revoke("brig-a", injector.RevokeRequest{Reason: "contained",
+		Scope: injector.ScopeBoot}); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyEcho(rig.running, "brig-a", token); err == nil {
+		t.Error("the service token of a boot-revoked sandbox verifies")
+	}
+	var refused revokedError
+	_, code, err := rig.srv.registerService("echo", "brig-a", netip.MustParseAddr(internalA), "store-1")
+	if code != http.StatusForbidden || !errors.As(err, &refused) {
+		t.Fatalf("registering a boot-revoked sandbox for a service = %d %v, want a 403 revoked refusal", code, err)
+	}
+	if _, err := rig.srv.mintService("echo", "brig-a", "s1", time.Minute); !errors.As(err, &refused) {
+		t.Errorf("minting for a boot-revoked sandbox = %v, want a revoked refusal", err)
+	}
+	if re, err := rig.client.ReinstateBoot("brig-a", time.Now()); err != nil || !re.Reinstated {
+		t.Fatalf("the boot lift = %+v, %v", re, err)
+	}
+	register(t, rig.running, "echo", "brig-a", internalA, "store-1")
+	if err := verifyEcho(rig.running, "brig-a", token); err == nil {
+		t.Error("a token minted before the boot revoke verifies after the lift")
+	}
+}
+
 // A sandbox with routes and a service loses both to one revoke, and its
 // divert socket closes, since nothing holds it.
 func TestARevokeEndsRoutesAndServicesTogether(t *testing.T) {

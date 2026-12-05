@@ -490,7 +490,9 @@ limits apply:
 **Revocation.** `brig stop` revokes the sandbox's session tokens, so it can
 fetch no more keys until its next exec registers it again. `brig broker
 revoke` keeps it from the route until `brig broker reinstate`: every later
-run and exec of it is refused. See [Revocation](broker.md#revocation).
+run and exec of it is refused. See [Revocation](broker.md#revocation). A
+revocation for one boot, which a tool that manages the host can send, ends
+sooner. See [A revocation for one boot](#a-revocation-for-one-boot).
 A secret you import again with another role, mode or scope policy takes
 effect at the next fetch: the broker does not serve keys it fetched for the
 old secret, and fetches again. Keys already handed out stay valid until
@@ -660,8 +662,10 @@ credential baked into it is not refused.
 requests get no more Google tokens until its next exec registers it again.
 `brig broker revoke` keeps it from the route until `brig broker reinstate`:
 every later run and exec of it is refused. See
-[Revocation](broker.md#revocation). A secret you import again with another
-configuration, mode or service account takes effect at the next request.
+[Revocation](broker.md#revocation). A revocation for one boot ends sooner.
+See [A revocation for one boot](#a-revocation-for-one-boot). A secret you
+import again with another configuration, mode or service account takes
+effect at the next request.
 The guest never holds a Google token, so nothing it holds outlives the
 session token. A token the broker has minted stays valid at Google until it
 expires. To cut a service account off sooner, remove its roles or the
@@ -713,6 +717,24 @@ it lists. An override that points elsewhere sends gcloud a session token that
 no other host takes. A run does not print which Google identity the sandbox
 acts as, as the aws route does. `brig secret import` prints it. Brig does not
 set a minted token's lifetime.
+
+### A revocation for one boot
+
+A tool that manages the host, such as the host agent of a deployment, can
+revoke a sandbox for one boot of it. The broker refuses the sandbox as it
+refuses any revoked one until that boot ends. The boot ends only when Brig
+stops or removes the sandbox because you asked: `brig stop`, `brig rm`,
+`brig rm --all`, or `brig run --target <name> --recreate`. The first run
+after that lifts the revocation. A guest that powers itself off, a stop
+that the runtime or a host agent makes, and a restart that Brig makes on
+its own do not end the boot, and the revocation stays.
+
+The guest home outlives the boot. What the contained guest wrote there
+runs again in the next boot, which gets its credentials once the
+revocation is lifted. Look through the home before you run the sandbox
+again, or remove the sandbox with `brig rm`, which deletes a guest home
+that Brig created. See
+[A revocation for one boot](broker.md#a-revocation-for-one-boot).
 
 ## The secret store
 
