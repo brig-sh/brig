@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // maxFileValue bounds the bytes Read takes from one file. A mounted Secret
@@ -82,7 +83,7 @@ func OpenFiles(dir string) (*Files, error) {
 			continue
 		}
 		path := filepath.Join(dir, name)
-		fi, err := root.Stat(name)
+		fi, err := statSecret(root, name)
 		if err != nil {
 			return nil, fmt.Errorf("cannot read the secret %s: %w", path, err)
 		}
@@ -96,6 +97,43 @@ func OpenFiles(dir string) (*Files, error) {
 	}
 	slices.Sort(f.skipped)
 	return f, nil
+}
+
+// rotationTries bounds how often a name is resolved again when a rotation
+// moved it. One more try suffices unless the kubelet rotates the Secret
+// again within the same walk.
+const rotationTries = 4
+
+// movedByRotation reports whether err can come from a walk through the
+// kubelet's links that a rotation moved. The kubelet renames ..data to the
+// new version and then removes the old one, so a walk that resolved ..data
+// to the old version can reach a directory that is gone, although the name
+// is valid at every instant. Resolving the name again reaches the new
+// version.
+func movedByRotation(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// statSecret stats name in root, again when a rotation moved it.
+func statSecret(root *os.Root, name string) (os.FileInfo, error) {
+	for try := 1; ; try++ {
+		fi, err := root.Stat(name)
+		if err == nil || try == rotationTries || !movedByRotation(err) {
+			return fi, err
+		}
+	}
+}
+
+// openSecret opens name in root for reading, again when a rotation moved
+// it. O_NONBLOCK keeps a FIFO at the name from blocking the open; the caller
+// refuses anything but a regular file.
+func openSecret(root *os.Root, name string) (*os.File, error) {
+	for try := 1; ; try++ {
+		f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err == nil || try == rotationTries || !movedByRotation(err) {
+			return f, err
+		}
+	}
 }
 
 // checkReadable refuses a secret file that any user on the node can read.
@@ -128,10 +166,19 @@ func (f *Files) Read(name string) ([]byte, error) {
 		return nil, fmt.Errorf("cannot open the secret directory %s: %w", f.dir, err)
 	}
 	defer func() { _ = root.Close() }()
-	fi, err := root.Stat(name)
+	// The checks apply to the file that was opened, so they hold for the
+	// bytes that are read. A stat before the open would check one file and
+	// read another when the name changes in between, as it does on each
+	// rotation of a mounted Secret.
+	file, err := openSecret(root, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotFound
 	}
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the secret %s: %w", path, err)
+	}
+	defer func() { _ = file.Close() }()
+	fi, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the secret %s: %w", path, err)
 	}
@@ -141,14 +188,6 @@ func (f *Files) Read(name string) ([]byte, error) {
 	if err := checkReadable(path, fi); err != nil {
 		return nil, err
 	}
-	file, err := root.Open(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("cannot read the secret %s: %w", path, err)
-	}
-	defer func() { _ = file.Close() }()
 	value, err := io.ReadAll(io.LimitReader(file, maxFileValue+1))
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the secret %s: %w", path, err)
