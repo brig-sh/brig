@@ -175,6 +175,13 @@ case "$verb" in
       esac
       exit 0
     fi
+    # The workspace marker is read through `sh -c 'cat -- "$1" 2>/dev/null || :'`,
+    # so a guest whose home has no marker answers with nothing rather than
+    # failing. Read it from the share this sandbox booted with.
+    if [ "$1" = sh ] && [ "${3:-}" = 'cat -- "$1" 2>/dev/null || :' ]; then
+      cat "$(cat "$STUB_STATE.share")/.brig-workspace" 2>/dev/null || :
+      exit 0
+    fi
     case "$1" in
       /bin/true) exit 0 ;;
       cat)

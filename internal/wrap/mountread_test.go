@@ -1,0 +1,163 @@
+package wrap
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/runtime"
+)
+
+// flakyMarker is a guest whose first marker reads fail with err, and whose
+// later reads go to the guest underneath. failures < 0 fails every read.
+type flakyMarker struct {
+	*livenessRuntime
+	failures int
+	err      error
+	reads    int
+}
+
+func (f *flakyMarker) Output(spec runtime.ExecSpec) (string, error) {
+	f.reads++
+	if f.failures < 0 || f.reads <= f.failures {
+		return "", f.err
+	}
+	return f.livenessRuntime.Output(spec)
+}
+
+func flakyConfig(t *testing.T, failures int) (*Config, *flakyMarker) {
+	t.Helper()
+	saved := mountReadBackoff
+	mountReadBackoff = 0
+	t.Cleanup(func() { mountReadBackoff = saved })
+	rt := &livenessRuntime{running: true}
+	c := livenessConfig(t, rt)
+	// What hull's exec client prints when the agent connection drops, and it
+	// exits 1 for it, as it does for a cat that failed.
+	f := &flakyMarker{livenessRuntime: rt, failures: failures,
+		err: errors.New("exit status 1: connection to guest agent lost: EOF")}
+	c.Runtime = f
+	return c, f
+}
+
+// The v0.7.0 stress run. Twenty parallel `brig sh` on one sandbox, one marker
+// read lost its agent connection, and brig restarted the sandbox under the
+// other sessions. A read that failed has said nothing about the share.
+func TestEnsureRunningKeepsASandboxWhoseMarkerReadFailed(t *testing.T) {
+	c, f := flakyConfig(t, -1)
+
+	err := c.EnsureRunning(creds.Set{})
+	if err == nil {
+		t.Fatal("a marker read that failed every time let the run go on")
+	}
+	if !strings.Contains(err.Error(), c.VMName) {
+		t.Errorf("the refusal does not name the sandbox: %v", err)
+	}
+	if f.boots != 0 || f.stops != 0 || f.removes != 0 {
+		t.Errorf("a sandbox whose marker read failed was restarted (%d boots, %d stops, %d removes)",
+			f.boots, f.stops, f.removes)
+	}
+	if said := c.Err.(*bytes.Buffer).String(); strings.Contains(said, "went stale") {
+		t.Errorf("a failed marker read was reported as a stale share:\n%s", said)
+	}
+	if f.reads != mountReadAttempts {
+		t.Errorf("read the marker %d times, want %d", f.reads, mountReadAttempts)
+	}
+}
+
+// A failed read is tried again, and a guest that then reads its marker is
+// reused as it is.
+func TestEnsureRunningRetriesAMarkerReadThatFailed(t *testing.T) {
+	c, f := flakyConfig(t, mountReadAttempts-1)
+
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("a guest that answered on a later read was refused: %v", err)
+	}
+	if f.boots != 0 || f.stops != 0 || f.removes != 0 {
+		t.Errorf("a sandbox mounting this workspace was restarted (%d boots, %d stops, %d removes)",
+			f.boots, f.stops, f.removes)
+	}
+}
+
+// The other direction, after failed reads. A guest that reads back another
+// workspace's marker is stale and is restarted, as before.
+func TestEnsureRunningRestartsAfterARetryReadsAnotherMarker(t *testing.T) {
+	c, f := flakyConfig(t, 1)
+	// The workspace on the host was replaced: its marker is not the one the
+	// guest reads back.
+	f.livenessRuntime.workspace = t.TempDir()
+	writeWorkspaceFile(t, f.livenessRuntime.workspace, markerFile, "another workspace\n")
+
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("the restart failed: %v", err)
+	}
+	if said := c.Err.(*bytes.Buffer).String(); !strings.Contains(said, "went stale") {
+		t.Errorf("a guest mounting another workspace was not reported as stale:\n%s", said)
+	}
+	if f.boots != 1 {
+		t.Errorf("booted %d times, want 1", f.boots)
+	}
+}
+
+// The workspace was deleted and created again at the same path. The guest
+// stays bound to the directory that went, so its home is empty and it has no
+// marker to read back. That is an answer, and the share is stale, as in
+// v0.7.0. Folding it into a failed read refused this run and every one after.
+func TestEnsureRunningRestartsAGuestWhoseHomeWentEmpty(t *testing.T) {
+	c, f := flakyConfig(t, 0)
+	f.livenessRuntime.workspace = t.TempDir()
+
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("a guest with an empty home was refused rather than restarted: %v", err)
+	}
+	if said := c.Err.(*bytes.Buffer).String(); !strings.Contains(said, "went stale") {
+		t.Errorf("a guest with no marker was not reported as stale:\n%s", said)
+	}
+	if f.boots != 1 {
+		t.Errorf("booted %d times, want 1", f.boots)
+	}
+	if f.reads != 1 {
+		t.Errorf("read the marker %d times; a guest that answered is not asked again", f.reads)
+	}
+}
+
+// A read that ran into the agent call's deadline is a guest that is not
+// answering. hull already waited the whole deadline on it, so it is not asked
+// again: the refusal comes after one read.
+func TestEnsureRunningDoesNotRetryAMarkerReadThatTimedOut(t *testing.T) {
+	c, f := flakyConfig(t, -1)
+	f.err = fmt.Errorf("the guest did not answer: %w (%v)", context.DeadlineExceeded, errors.New("signal: killed"))
+
+	if err := c.EnsureRunning(creds.Set{}); err == nil {
+		t.Fatal("a marker read that timed out let the run go on")
+	}
+	if f.boots != 0 || f.stops != 0 || f.removes != 0 {
+		t.Errorf("a sandbox whose marker read timed out was restarted (%d boots, %d stops, %d removes)",
+			f.boots, f.stops, f.removes)
+	}
+	if f.reads != 1 {
+		t.Errorf("read the marker %d times after a timeout, want 1", f.reads)
+	}
+}
+
+// The run names a project the running sandbox does not mount, so it restarts
+// whatever the guest says about its home. A marker read that fails does not
+// get to refuse a restart that is owed anyway.
+func TestEnsureRunningRestartsForAProjectWhateverTheMarkerRead(t *testing.T) {
+	c, f := flakyConfig(t, -1)
+	c.Project = t.TempDir()
+	if c.projectShareStale() == "" {
+		t.Fatal("the project did not read as stale, so this case tests nothing")
+	}
+
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("a run owed a restart for its project was refused: %v", err)
+	}
+	if f.boots != 1 {
+		t.Errorf("booted %d times, want 1", f.boots)
+	}
+}
