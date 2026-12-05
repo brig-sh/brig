@@ -94,7 +94,7 @@ func TestAHullBeforeBootAssetsIsRefusedBeforeTheFetch(t *testing.T) {
 // A hull that boots brig's repository takes the verified bundle as before.
 func TestAHullOnBootAssetsIsHandedTheVerifiedBundle(t *testing.T) {
 	t.Setenv("BRIG_BOOT_ASSETS_REF", "")
-	bin, pulled := bundleHull(t, "ghcr.io/brig-sh/boot-assets:0.2.2-darwin-arm64")
+	bin, pulled := bundleHull(t, "ghcr.io/brig-sh/boot-assets:0.2.3-darwin-arm64")
 	h := &hull{bin: bin}
 
 	if err := h.fetchAssets(t.TempDir(), BootFetch{Ref: pinnedRef}, nil, nil); err != nil {
@@ -124,11 +124,11 @@ func TestAnOverrideIsHandedToAnyHull(t *testing.T) {
 
 func TestRefRepo(t *testing.T) {
 	for ref, want := range map[string]string{
-		"ghcr.io/brig-sh/boot-assets:0.2.2-darwin-arm64":                      "ghcr.io/brig-sh/boot-assets",
+		"ghcr.io/brig-sh/boot-assets:0.2.3-darwin-arm64":                      "ghcr.io/brig-sh/boot-assets",
 		"ghcr.io/brig-sh/boot-assets@sha256:" + strings.Repeat("a", 64):       "ghcr.io/brig-sh/boot-assets",
-		"ghcr.io/brig-sh/boot-assets:0.2.2@sha256:" + strings.Repeat("a", 64): "ghcr.io/brig-sh/boot-assets",
+		"ghcr.io/brig-sh/boot-assets:0.2.3@sha256:" + strings.Repeat("a", 64): "ghcr.io/brig-sh/boot-assets",
 		"localhost:5000/boot-assets":                                          "localhost:5000/boot-assets",
-		"localhost:5000/boot-assets:0.2.2-linux-amd64":                        "localhost:5000/boot-assets",
+		"localhost:5000/boot-assets:0.2.3-linux-amd64":                        "localhost:5000/boot-assets",
 	} {
 		if got := refRepo(ref); got != want {
 			t.Errorf("refRepo(%q) = %q, want %q", ref, got, want)
