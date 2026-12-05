@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -50,6 +51,9 @@ func newCmdEnv(t *testing.T) *cmdEnv {
 	e, room, srv := startAgentRoom(t)
 	t.Cleanup(srv.Close)
 	c := &cmdEnv{env: e, room: room, srv: srv, killBack: readBack{State: "stopped", Confirmed: true}, boots: map[string]bootInfo{}}
+	for name := range live {
+		c.boots[name] = bootInfo{BootedAt: testBoot}
+	}
 	e.rec.Contain = hostlease.ContainAccepted
 	e.save(t)
 	e.grantLease(t, []string{hostlease.CapabilityReport, hostlease.CapabilityContain})
@@ -70,14 +74,25 @@ func newCmdEnv(t *testing.T) *cmdEnv {
 			c.ran = append(c.ran, "revoke_credentials "+sandbox)
 			return readBack{State: stateRevoked, Confirmed: true}
 		},
-		boot: func(sandbox string) bootInfo {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			return c.boots[sandbox]
-		},
 		sleep: func(ctx context.Context, _ time.Duration) bool { return sleepCtx(ctx, time.Millisecond) },
 	}
+	// The view and the check before an op read the same boot records.
+	c.cfg.boots = func() map[string]bootInfo {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return maps.Clone(c.boots)
+	}
 	return c
+}
+
+// reboot is a new boot of sandbox at at, booted by a run of this deployment:
+// its boot record and its journal line.
+func (c *cmdEnv) reboot(t *testing.T, sandbox string, at time.Time) {
+	t.Helper()
+	c.mu.Lock()
+	c.boots[sandbox] = bootInfo{BootedAt: at}
+	c.mu.Unlock()
+	journalBoot(t, c.stateDir, sandbox, c.deployment, hostlease.FormatBootedAt(at))
 }
 
 var nonces atomic.Int64
@@ -200,8 +215,8 @@ func splice(mldsaFrom, ecdsaFrom []byte) []byte {
 func TestRefusedCommandsAreJournaledAndReportedTwice(t *testing.T) {
 	c := newCmdEnv(t)
 	other := compsigtest.GenerateKey(t)
-	c.boots["brig-b"] = bootInfo{BootedAt: testNow.Add(-time.Minute)}
-	c.boots["brig-c"] = bootInfo{BootedAt: testNow.Add(-time.Minute)}
+	c.reboot(t, "brig-b", testNow.Add(-time.Minute))
+	c.reboot(t, "brig-c", testNow.Add(-time.Minute))
 
 	forged := func(id string, sign func(stmt []byte) []byte) controlroom.Command {
 		stmt := statement(t, nil)
@@ -279,7 +294,7 @@ func TestRefusedCommandsAreJournaledAndReportedTwice(t *testing.T) {
 // fresh signing time once passed the boot check and killed the newer sandbox.
 func TestAReSignedOldKillDoesNotKillANewerBoot(t *testing.T) {
 	c := newCmdEnv(t)
-	c.boots["brig-a"] = bootInfo{BootedAt: testNow.Add(-time.Minute)}
+	c.reboot(t, "brig-a", testNow.Add(-time.Minute))
 	c.deliver(c.command(t, "old-kill", map[string]any{
 		"command_issued_at": testNow.Add(-4 * time.Minute).Format(time.RFC3339)}))
 	c.run(t, func() bool { return len(c.results()) == 1 })
@@ -495,5 +510,214 @@ func TestACommandResultContinuesTheBatchChain(t *testing.T) {
 	}
 	if !sawResult {
 		t.Error("no statement on the result route")
+	}
+}
+
+// The deployment refuses a result with an empty detail, so every result
+// carries one, a confirmed kill whose read-back gave none included.
+func TestEveryResultHasADetail(t *testing.T) {
+	c := newCmdEnv(t)
+	c.deliver(c.command(t, "k1", nil))
+	c.run(t, func() bool { return len(c.results()) == 1 })
+	if r := c.results()[0]; !r.payload.Confirmed || r.payload.Detail == "" {
+		t.Fatalf("result = %+v, want a confirmed result with a detail", r.payload)
+	}
+}
+
+// A result the deployment rejects as invalid is not posted again on its own:
+// it was once posted at about six a second as copies piled up on each poll.
+// The deployment's redelivery of the command posts it once more each time.
+func TestARejectedResultIsNotRetried(t *testing.T) {
+	c := newCmdEnv(t)
+	c.room.mu.Lock()
+	c.room.resultStatus = http.StatusBadRequest
+	c.room.mu.Unlock()
+	cmd := c.command(t, "k1", nil)
+	c.deliver(cmd)
+	c.run(t, func() bool {
+		c.room.mu.Lock()
+		defer c.room.mu.Unlock()
+		return c.room.polls >= 6
+	})
+	if n := len(c.results()); n != 1 {
+		t.Fatalf("%d result posts for one delivery, want 1", n)
+	}
+}
+
+// A result that fails is not kept to post again on its own: each delivery of
+// the command posts it once, however many times the command is delivered,
+// and the command runs once.
+func TestAFailedResultIsKeptOncePerCommand(t *testing.T) {
+	c := newCmdEnv(t)
+	c.room.mu.Lock()
+	c.room.resultStatus = http.StatusServiceUnavailable
+	c.room.mu.Unlock()
+	cmd := c.command(t, "k1", nil)
+	c.deliver(cmd, cmd, cmd)
+	c.run(t, func() bool {
+		c.room.mu.Lock()
+		defer c.room.mu.Unlock()
+		return c.room.polls >= 8
+	})
+	if n := len(c.results()); n != 3 {
+		t.Fatalf("%d result posts for three deliveries, want one each", n)
+	}
+	if got := c.ops(); len(got) != 1 {
+		t.Errorf("ops = %q, want one kill", got)
+	}
+}
+
+// The deployment delivers a command again until it has a result, signed
+// afresh with a new nonce and signing time each time. A redelivery of a
+// command id already handled is answered with the first result and runs
+// nothing: with a new nonce it once passed the check and ran again.
+func TestARedeliveredCommandIsAnsweredFromTheJournal(t *testing.T) {
+	c := newCmdEnv(t)
+	first := c.command(t, "k1", nil)
+	again := c.command(t, "k1", map[string]any{
+		"issued_at":         testNow.Add(time.Second).Format(time.RFC3339),
+		"command_issued_at": testNow.Format(time.RFC3339),
+	})
+	c.deliver(first, again)
+	c.run(t, func() bool { return len(c.results()) == 2 })
+	if got := c.ops(); len(got) != 1 {
+		t.Fatalf("ops = %q, want one kill for one command", got)
+	}
+	rs := c.results()
+	if fmt.Sprint(rs[0]) != fmt.Sprint(rs[1]) {
+		t.Errorf("the redelivery was answered %+v, not with the first result %+v", rs[1], rs[0])
+	}
+	if _, entries := journalLines(t, c.stateDir); len(entries) != 1 {
+		t.Errorf("%d journal lines, want one", len(entries))
+	}
+}
+
+// A command handled before the agent restarted is answered from the journal
+// when it is delivered again, with the result it had, and not refused: its
+// nonce is already recorded, so checking it again refused it as replayed.
+func TestAHandledCommandIsAnsweredAfterARestart(t *testing.T) {
+	c := newCmdEnv(t)
+	cmd := c.command(t, "k1", nil)
+	c.deliver(cmd)
+	c.run(t, func() bool { return len(c.results()) == 1 })
+	c.deliver(cmd)
+	c.run(t, func() bool { return len(c.results()) == 2 })
+	rs := c.results()
+	if rs[1].payload.Result.Refused != "" || fmt.Sprint(rs[0]) != fmt.Sprint(rs[1]) {
+		t.Errorf("after a restart the command was answered %+v, want the first result %+v", rs[1], rs[0])
+	}
+	if got := c.ops(); len(got) != 1 {
+		t.Errorf("ops = %q, want one kill", got)
+	}
+}
+
+// A command refused because its sandbox was missing from the listing is decided
+// again when the deployment re-signs it with a fresh nonce: answered from the
+// journal, a kill for a sandbox the agent had not seen yet would never run. The
+// same statement again is still answered from the journal, since its nonce was
+// spent.
+func TestACommandForASandboxNotYetListedIsDecidedAgainUnderAFreshNonce(t *testing.T) {
+	c := newCmdEnv(t)
+	var mu sync.Mutex
+	listed := map[string]bool{"brig-a": true}
+	brig := func() map[string]bool {
+		mu.Lock()
+		defer mu.Unlock()
+		out := map[string]bool{}
+		for k, v := range listed {
+			out[k] = v
+		}
+		return out
+	}
+	c.cfg.runtime = func() (sandboxRuntime, error) { return brigRuntime(brig), nil }
+	c.reboot(t, "brig-z", testBoot)
+
+	first := c.command(t, "k1", map[string]any{"sandbox": "brig-z"})
+	c.deliver(first, first)
+	c.run(t, func() bool { return len(c.results()) == 2 })
+	rs := c.results()
+	if rs[0].payload.Result.Refused != reasonUnknownSandbox || rs[1].payload.Result.Refused != reasonUnknownSandbox {
+		t.Fatalf("results = %+v, want unknown_sandbox twice", rs)
+	}
+
+	mu.Lock()
+	listed["brig-z"] = true
+	mu.Unlock()
+	c.deliver(c.command(t, "k1", map[string]any{"sandbox": "brig-z"})) // re-signed: a fresh nonce
+	c.run(t, func() bool { return len(c.results()) == 3 })
+	if got := c.ops(); fmt.Sprint(got) != "[kill brig-z]" {
+		t.Fatalf("ops = %q, want the kill once the sandbox is listed", got)
+	}
+}
+
+// A signed kill for a sandbox of this deployment's name that booted again for
+// another deployment, or booted again with no journal line at all, is refused
+// as unknown_sandbox and runs nothing; the sandbox booted for this deployment
+// beside it is killed.
+func TestAKillForASandboxBootedAgainNotForThisDeploymentIsRefused(t *testing.T) {
+	newBoot := testBoot.Add(time.Minute)
+	for _, tc := range []struct {
+		name    string
+		journal func(c *cmdEnv)
+	}{
+		{"for another deployment", func(c *cmdEnv) {
+			journalBoot(t, c.stateDir, "brig-a", "https://other.example.com", hostlease.FormatBootedAt(newBoot))
+		}},
+		{"with no journal line", func(*cmdEnv) {}},
+		{"and attached to by a run of this deployment", func(c *cmdEnv) {
+			journalBoot(t, c.stateDir, "brig-a", "https://other.example.com", hostlease.FormatBootedAt(newBoot))
+			journalBoot(t, c.stateDir, "brig-a", c.deployment, "")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCmdEnv(t)
+			c.boots["brig-a"] = bootInfo{BootedAt: newBoot}
+			tc.journal(c)
+			c.deliver(c.command(t, "kill-a", nil), c.command(t, "kill-b", map[string]any{"sandbox": "brig-b"}))
+			c.run(t, func() bool { return len(c.results()) == 2 })
+			if got := c.ops(); fmt.Sprint(got) != "[kill brig-b]" {
+				t.Fatalf("ops = %q, want only the kill of brig-b", got)
+			}
+			for _, r := range c.results() {
+				if r.id == "kill-a" && r.payload.Result.Refused != reasonUnknownSandbox {
+					t.Errorf("kill of brig-a: result %+v, want refused %s", r.payload, reasonUnknownSandbox)
+				}
+			}
+		})
+	}
+}
+
+// The boot record is read again just before an op runs. A sandbox that booted
+// again, or whose boot record went, after the command was checked against the
+// view is not acted on: the op is refused as unknown_sandbox.
+func TestABootThatChangesBeforeTheOpRunsStopsIt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		now  bootInfo
+	}{
+		{"booted again", bootInfo{BootedAt: testBoot.Add(time.Second)}},
+		{"boot record gone", bootInfo{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCmdEnv(t)
+			c.cfg.contain.boot = func(sandbox string) bootInfo {
+				if sandbox == "brig-a" {
+					return tc.now
+				}
+				return bootInfo{BootedAt: testBoot}
+			}
+			c.deliver(c.command(t, "kill-a", nil),
+				c.command(t, "revoke-a", map[string]any{"op": hoststmt.OpRevokeCredentials}),
+				c.command(t, "kill-b", map[string]any{"sandbox": "brig-b"}))
+			c.run(t, func() bool { return len(c.results()) == 3 })
+			if got := c.ops(); fmt.Sprint(got) != "[kill brig-b]" {
+				t.Fatalf("ops = %q, want only the kill of brig-b", got)
+			}
+			for _, r := range c.results() {
+				if r.id != "kill-b" && r.payload.Result.Refused != reasonUnknownSandbox {
+					t.Errorf("%s: result %+v, want refused %s", r.id, r.payload, reasonUnknownSandbox)
+				}
+			}
+		})
 	}
 }

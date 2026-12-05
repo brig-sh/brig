@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
 )
 
 // fakeRoom is a deployment that takes the two agent routes. It opens every
@@ -48,7 +51,9 @@ type fakeRoom struct {
 	// chain is every verified statement in arrival order, to check that a
 	// result continues the batch chain.
 	results []roomResult
-	chain   [][]byte
+	// resultStatus, when set, is the status every result is answered with.
+	resultStatus int
+	chain        [][]byte
 }
 
 // roomResult is one result the fake deployment took.
@@ -86,6 +91,11 @@ func (f *fakeRoom) handler() http.Handler {
 				f.t.Errorf("a result payload does not parse: %v", err)
 			}
 			f.results = append(f.results, roomResult{id: id, payload: res})
+			if f.resultStatus != 0 {
+				w.WriteHeader(f.resultStatus)
+				_, _ = w.Write([]byte(`{"error":{"code":"invalid_request","message":"rejected"}}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{}`))
 			return
 		}
@@ -185,15 +195,23 @@ func startAgentRoom(t *testing.T) (*env, *fakeRoom, *httptest.Server) {
 // cadence shortened.
 func (e *env) config(srv *httptest.Server, brig func() map[string]bool) Config {
 	return Config{
-		Deployment:    e.deployment,
-		StateDir:      func() (string, error) { return e.stateDir, nil },
-		GatewayDir:    func() (string, error) { return e.stateDir, nil },
-		OpenStore:     func(context.Context) (hostlease.Store, error) { return e.store, nil },
-		MachineID:     func() (string, error) { return testMachine, nil },
-		Getenv:        func(string) string { return "" },
-		Now:           func() time.Time { return testNow },
-		HTTPClient:    srv.Client(),
-		BrigSandboxes: brig,
+		Deployment: e.deployment,
+		StateDir:   func() (string, error) { return e.stateDir, nil },
+		GatewayDir: func() (string, error) { return e.stateDir, nil },
+		OpenStore:  func(context.Context) (hostlease.Store, error) { return e.store, nil },
+		MachineID:  func() (string, error) { return testMachine, nil },
+		Getenv:     func(string) string { return "" },
+		Now:        func() time.Time { return testNow },
+		HTTPClient: srv.Client(),
+		runtime:    func() (sandboxRuntime, error) { return brigRuntime(brig), nil },
+		// Every sandbox brig lists booted at testBoot, the boot journal writes.
+		boots: func() map[string]bootInfo {
+			out := map[string]bootInfo{}
+			for name := range brig() {
+				out[name] = bootInfo{BootedAt: testBoot}
+			}
+			return out
+		},
 		// No test reads the real keychain: a renewal finds no sign-in unless the
 		// test gives one.
 		Token:          func(string) hostlease.TokenResult { return hostlease.TokenResult{} },
@@ -312,7 +330,11 @@ func TestAgentStopsAndMarksOnARefusal(t *testing.T) {
 	journal(t, e.stateDir, "brig-a", e.deployment)
 
 	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
-	cfg.Now = time.Now               // real clock, so the heartbeat fires
+	// A clock that moves in real time from the lease's own day, so the heartbeat
+	// fires and the kept lease, issued for an hour at testNow, is not expired:
+	// the gate stops an agent whose lease has.
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
 	cfg.Heartbeat = time.Millisecond // beat at once while the sandbox is live
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -371,7 +393,10 @@ func TestAgentExitsWhenIdle(t *testing.T) {
 	defer srv.Close()
 
 	cfg := e.config(srv, func() map[string]bool { return map[string]bool{} }) // nothing live
-	cfg.Now = time.Now
+	// Real time from the lease's own day: with time.Now the kept lease is
+	// expired and the gate stops the agent before the idle wait is reached.
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
 	cfg.IdleStop = 50 * time.Millisecond
 	done := make(chan struct{})
 	go func() { cfg.run(context.Background()); close(done) }()
@@ -379,5 +404,45 @@ func TestAgentExitsWhenIdle(t *testing.T) {
 	case <-done:
 	case <-time.After(15 * time.Second):
 		t.Fatal("the agent did not exit while idle")
+	}
+	log, _ := os.ReadFile(hostlease.ReportFilesFor(e.stateDir, e.deployment).Log)
+	if !strings.Contains(string(log), "no sandbox live and nothing unsent") {
+		t.Fatalf("the agent exited, but not from the idle wait:\n%s", log)
+	}
+}
+
+// brigRuntime is a runtime that lists brig's sandboxes as running, for tests
+// that replace the kill.
+type brigRuntime func() map[string]bool
+
+func (b brigRuntime) List() ([]brigruntime.Instance, error) {
+	var out []brigruntime.Instance
+	for name := range b() {
+		out = append(out, brigruntime.Instance{Name: name, State: "running"})
+	}
+	return out, nil
+}
+
+func (brigRuntime) Stop(string) error            { return nil }
+func (brigRuntime) Running(string) (bool, error) { return false, nil }
+
+// The agent log is opened by the rules every agent file follows: a link
+// planted at its name is refused, and nothing is written to where it points.
+// The log holds server text, so it must not land in another file.
+func TestTheAgentLogRefusesALinkPlantedAtItsName(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte("before\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "report.log")
+	if err := os.Symlink(target, logPath); err != nil {
+		t.Fatal(err)
+	}
+	logf, closeLog := openLog(logPath)
+	logf("a line from the agent")
+	closeLog()
+	if b, _ := os.ReadFile(target); string(b) != "before\n" {
+		t.Fatalf("the link's target was written: %q", b)
 	}
 }

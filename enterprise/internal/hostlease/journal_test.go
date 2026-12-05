@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 func readJournal(t *testing.T, state string) []map[string]any {
@@ -158,6 +161,109 @@ func TestRunnerRecordRun(t *testing.T) {
 				t.Errorf("printed %q", out.String())
 			}
 		})
+	}
+}
+
+// seedBootRecord points brig's state directory at a new one whose boot record
+// says sandbox booted at at.
+func seedBootRecord(t *testing.T, sandbox string, at time.Time) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("BRIG_STATE_DIR", dir)
+	blob, err := json.Marshal(map[string]wrap.BootRecord{sandbox: {BootedAt: at}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "boots.json"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := wrap.BootRecords()[sandbox].BootedAt; !got.Equal(at) {
+		t.Fatalf("the seeded boot record reads back as %v, want %v", got, at)
+	}
+}
+
+// A line is bound to a boot only when the run booted the sandbox, which only
+// the boot hook knows: RecordBoot writes the boot's own time, to the
+// nanosecond. RecordRun, which the attach hook calls for a run that may have
+// found its sandbox up, writes no booted_at, whatever brig's boot record
+// holds: a boot that started after the decision may still be another run's.
+func TestRecordRunBindsTheLineToTheBootTheRunStarted(t *testing.T) {
+	booted := testNow.Add(1234567891 * time.Nanosecond)
+	tests := []struct {
+		name   string
+		record func(r *Runner)
+		want   time.Time
+		text   string
+	}{
+		{"booted by this run", func(r *Runner) {
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: booted}})
+		}, booted, "2026-11-29T12:00:01.234567891Z"},
+		{"booted at the decision", func(r *Runner) {
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: testNow}})
+		}, testNow, "2026-11-29T12:00:00.000000000Z"},
+		{"attached to an earlier boot", func(r *Runner) {
+			seedBootRecord(t, "brig-x", testNow.Add(-time.Second))
+			r.RecordRun(RunInfo{Sandbox: "brig-x"})
+		}, time.Time{}, ""},
+		{"attached to a boot that started after the decision", func(r *Runner) {
+			seedBootRecord(t, "brig-x", booted)
+			r.RecordRun(RunInfo{Sandbox: "brig-x"})
+		}, time.Time{}, ""},
+		{"no boot record", func(r *Runner) { r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x"}) }, time.Time{}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+				Out: io.Discard}
+			r.remember(Decision{Outcome: NoLease, Deployment: "https://my.nofire.ai"})
+			tc.record(r)
+			got := readJournal(t, state)
+			if len(got) != 1 {
+				t.Fatalf("lines = %v", got)
+			}
+			at, has := got[0]["booted_at"]
+			if tc.text == "" {
+				if has {
+					t.Fatalf("booted_at = %v, want none", at)
+				}
+				return
+			}
+			if at != tc.text {
+				t.Fatalf("booted_at = %v, want %s", at, tc.text)
+			}
+			back, ok := ParseBootedAt(at.(string))
+			if !ok || !back.Equal(tc.want) {
+				t.Fatalf("booted_at reads back as %v (%t), want %v", back, ok, tc.want)
+			}
+		})
+	}
+	for _, bad := range []string{"", "2026-11-29T12:00:01Z", "yesterday", "0001-01-01T00:00:00.000000000Z"} {
+		if _, ok := ParseBootedAt(bad); ok {
+			t.Errorf("ParseBootedAt(%q) read a boot time", bad)
+		}
+	}
+}
+
+// A run that boots its sandbox and then attaches to it has one line, the
+// bound one RecordBoot wrote: the attach hook's unbound line after it would be
+// the latest line for the sandbox. A sandbox the process did not boot still
+// gets the attach line.
+func TestRecordRunWritesNothingForASandboxThisProcessBooted(t *testing.T) {
+	state := t.TempDir()
+	r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+		BootDigest: func(string) string { return "" }, Out: io.Discard}
+	r.remember(Decision{Outcome: NoLease, Deployment: "https://my.nofire.ai"})
+	r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Ref: "claude-code", Boot: wrap.BootRecord{BootedAt: testNow,
+		Image: wrap.BootImage{Digest: "sha256:booted"}}})
+	r.RecordRun(RunInfo{Sandbox: "brig-x", Ref: "claude-code"})
+	got := readJournal(t, state)
+	if len(got) != 1 || got[0]["booted_at"] == nil || got[0]["image_digest"] != "sha256:booted" {
+		t.Fatalf("journal = %v, want the one bound line of the boot", got)
+	}
+	r.RecordRun(RunInfo{Sandbox: "brig-y"})
+	if got := readJournal(t, state); len(got) != 2 || got[1]["sandbox"] != "brig-y" || got[1]["booted_at"] != nil {
+		t.Errorf("journal = %v, want an unbound line for the sandbox this process did not boot", got)
 	}
 }
 
