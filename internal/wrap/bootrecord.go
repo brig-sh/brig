@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 
 	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/verify"
 )
 
@@ -27,9 +29,14 @@ import (
 // the digest of the document as it was bound, not the file as it is now.
 //
 // A file of its own, for the reason networks.json gives: an older release
-// rewrites sessions.json with the fields it knows. Like sessions.json there is
-// no lock, and a write lost to a race costs only the record, which the next
-// boot of that sandbox writes again.
+// rewrites sessions.json with the fields it knows. Unlike sessions.json, every
+// read-modify-write holds a lock on boots.json.lock. A host agent refuses to
+// contain a sandbox it has no record for, so a record lost to a race, such as
+// a removal of one sandbox writing back the file it read before another
+// sandbox's boot was recorded, leaves a running sandbox it cannot contain.
+// The lock orders the writers of this build only: an older brig that shares
+// the state directory writes boots.json without it, and can still lose a
+// record that way.
 
 // bootRecordName is the file, inside stateDir.
 const bootRecordName = "boots.json"
@@ -151,14 +158,79 @@ func policyDigests(docs []policy.Policy) []BootPolicy {
 	return out
 }
 
-// recordBoot records what this run booted. A warning when the write fails:
-// the sandbox is up, and only `brig ls` loses the record.
-func (c *Config) recordBoot() {
-	all := readIndex[BootRecord](bootRecordName)
-	all[c.VMName] = c.bootRecord(time.Now())
-	if err := writeIndex(bootRecordName, all); err != nil {
+// recordBoot records what this run booted, and returns the record. A warning
+// when the write fails: the sandbox is up, and only `brig ls` loses the
+// record. The record is returned all the same, because the boot happened.
+func (c *Config) recordBoot() BootRecord {
+	rec := c.bootRecord(time.Now())
+	err := updateBoots(func(all map[string]BootRecord) bool {
+		all[c.VMName] = rec
+		return true
+	})
+	if err != nil {
 		c.warnf("could not record what %s was booted with: %v", c.VMName, err)
 	}
+	return rec
+}
+
+// updateBoots reads the boot records, lets change edit them, and writes them
+// back when change reports that it did, all under an exclusive lock beside
+// boots.json, so two brig processes that each change one record keep both
+// changes. change must not call updateBoots: the lock is not reentrant.
+//
+// A file that is there and cannot be read, or does not parse, fails the
+// update and is left as it is. readIndex takes such a file for an empty one,
+// which suits a read, but the write after it would keep only this change and
+// drop the record of every other sandbox, each a sandbox a host agent then
+// cannot contain.
+func updateBoots(change func(all map[string]BootRecord) bool) error {
+	path, err := indexPath(bootRecordName)
+	if err != nil {
+		return err
+	}
+	unlock, err := runtime.LockBeside(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	all := map[string]BootRecord{}
+	blob, err := readStateFile(bootRecordName)
+	if err != nil {
+		return fmt.Errorf("%s cannot be read, so brig leaves it as it is: %w", path, err)
+	}
+	if blob != nil {
+		if err := json.Unmarshal(blob, &all); err != nil {
+			return fmt.Errorf("%s does not hold boot records, so brig leaves it as it is: %w", path, err)
+		}
+		if all == nil {
+			all = map[string]BootRecord{}
+		}
+	}
+	if !change(all) {
+		return nil
+	}
+	return writeIndex(bootRecordName, all)
+}
+
+// BootedRun describes a boot to a build's Booted hook. It carries names, a
+// time and digests, nothing a hook could use to change the run.
+type BootedRun struct {
+	// Sandbox is the name of the sandbox that booted.
+	Sandbox string
+	// Ref is the agent, or agent@name, as the run names it: the Ref the
+	// build's attach hook is given for the same run. For a Brigfile target it
+	// is the profile the target boots.
+	Ref string
+	// Boot is the record of the boot, as boots.json holds it.
+	Boot BootRecord
+}
+
+// bootedRef is the Ref of BootedRun.
+func (c *Config) bootedRef() string {
+	if c.RawName == "" {
+		return c.Profile.Name
+	}
+	return c.Profile.Name + "@" + c.RawName
 }
 
 // BootRecords is every sandbox's boot record, keyed by sandbox name. A
@@ -170,12 +242,18 @@ func BootRecords() map[string]BootRecord {
 // ForgetBoot drops the record of a removed sandbox. Errors are dropped, as
 // ForgetBootedNet drops its own.
 func ForgetBoot(name string) {
-	all := readIndex[BootRecord](bootRecordName)
-	if _, ok := all[name]; !ok {
+	// Read first without the lock, so a command with nothing to forget
+	// creates no lock file in a state directory it would not write.
+	if _, ok := BootRecords()[name]; !ok {
 		return
 	}
-	delete(all, name)
-	_ = writeIndex(bootRecordName, all)
+	_ = updateBoots(func(all map[string]BootRecord) bool {
+		if _, ok := all[name]; !ok {
+			return false
+		}
+		delete(all, name)
+		return true
+	})
 }
 
 // recordedBoot is the BootedAt of the boot recorded for name, and zero when
@@ -189,33 +267,37 @@ func recordedBoot(name string) time.Time {
 // replaces before it removes the old guest, and drops its record only after
 // the checks before its own boot. A record that changed in between is for a
 // boot another run made of the name since, and stays.
+//
+// The check and the removal are one update under the lock, so a record
+// written between them is not dropped either.
 func forgetBootOf(name string, bootedAt time.Time) {
 	if bootedAt.IsZero() {
 		return
 	}
-	all := readIndex[BootRecord](bootRecordName)
-	if rec, ok := all[name]; !ok || !rec.BootedAt.Equal(bootedAt) {
-		return
-	}
-	delete(all, name)
-	_ = writeIndex(bootRecordName, all)
+	_ = updateBoots(func(all map[string]BootRecord) bool {
+		if rec, ok := all[name]; !ok || !rec.BootedAt.Equal(bootedAt) {
+			return false
+		}
+		delete(all, name)
+		return true
+	})
 }
 
 // PruneBoots drops the record of every sandbox not in keep, so a sandbox
 // removed outside brig does not hand its record to the next one of its name.
 func PruneBoots(keep []string) {
-	all := readIndex[BootRecord](bootRecordName)
-	if len(all) == 0 {
+	// As ForgetBoot, nothing recorded is nothing to lock.
+	if len(BootRecords()) == 0 {
 		return
 	}
-	pruned := false
-	for name := range all {
-		if !slices.Contains(keep, name) {
-			delete(all, name)
-			pruned = true
+	_ = updateBoots(func(all map[string]BootRecord) bool {
+		pruned := false
+		for name := range all {
+			if !slices.Contains(keep, name) {
+				delete(all, name)
+				pruned = true
+			}
 		}
-	}
-	if pruned {
-		_ = writeIndex(bootRecordName, all)
-	}
+		return pruned
+	})
 }

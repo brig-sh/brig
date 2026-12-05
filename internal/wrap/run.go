@@ -563,6 +563,20 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return fmt.Errorf("could not start the sandbox: %w", err)
 	}
 	booted = true
+	// What booted, and under which check and policies, for `brig ls`. Only
+	// here, once the runtime has started the sandbox, for the reason the
+	// posture below is recorded only here. First, because the sandbox runs
+	// whatever fails after this, and a sandbox with no record is one a build
+	// cannot bind a containment to.
+	rec := c.recordBoot()
+	// The build hears of the boot here, before anything below can fail and
+	// before the readiness wait: a guest that never answers is still a
+	// sandbox, and one the build cannot tell apart from any other is one it
+	// cannot account for or stop. Only here, so a sandbox found up, or a boot
+	// refused or failed, is never reported.
+	if c.bootedHook != nil {
+		c.bootedHook(BootedRun{Sandbox: c.VMName, Ref: c.bootedRef(), Boot: rec})
+	}
 	// Recorded once the boot has installed the ports. The spec already
 	// carried them: Load merges this line's --publish into the record it
 	// read. A run refused before this point, by verification or by the boot
@@ -574,9 +588,6 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// which the runtime has been told a network, so it is the one point at
 	// which the record can say which one the sandbox has.
 	c.recordPosture()
-	// What booted, and under which check and policies, for `brig ls`. Only
-	// here, for the reason the posture above is recorded only here.
-	c.recordBoot()
 	// The share is bound now and cannot be changed on a live sandbox, so this
 	// is the moment the path becomes a fact about the instance. Recorded before
 	// the readiness wait for that reason: a sandbox that boots and never answers

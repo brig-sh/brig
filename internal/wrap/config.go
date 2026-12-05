@@ -339,6 +339,8 @@ type Config struct {
 	// such a run are bound when it starts, not part of the configuration the
 	// sandbox was booted from, so ConfigDigest leaves them out.
 	policySourced bool
+	// bootedHook is the build's Booted, nil when it set none.
+	bootedHook func(BootedRun)
 	// admitted is the digest of the approval the gate admitted this run of a
 	// target under, or "". See Admit.
 	admitted string
@@ -434,6 +436,13 @@ type Options struct {
 	// run's preset MCP servers. A build without it refuses a preset server
 	// that names no credential. See MCPCredential.
 	MCPCredential MCPCredential
+	// Booted, when set, is called once for each boot this run makes, as soon
+	// as the runtime has started the sandbox and before brig waits for the
+	// guest to answer: a guest that never answers is still a sandbox that
+	// runs. It is not called for a sandbox the run found up, nor for a run
+	// refused or failed before the boot. It must not fail the run, and is
+	// given the record even when brig could not write it. See BootedRun.
+	Booted func(BootedRun)
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
 	// BRIG_WORKSPACE do not apply to it, and Workspace must be empty. See
@@ -982,6 +991,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		routeOrigin:    routeOrigin,
 		policyDocs:     bound,
 		policySourced:  o.PolicySource != nil,
+		bootedHook:     o.Booted,
 	}
 	if strictErr != nil {
 		return nil, strictErr
