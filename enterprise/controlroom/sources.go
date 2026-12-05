@@ -13,11 +13,29 @@ const (
 	KindWarden = "warden_finding"
 	// KindToolCall is a model's tool call, or the result of one.
 	KindToolCall = "model_tool_call"
+	// KindModelCall is one call to a model API: the provider, the model,
+	// the token counts, the status and the duration.
+	KindModelCall = "model_call"
+	// KindBrokerRoute is one request a brig-broker route served or
+	// refused.
+	KindBrokerRoute = "broker_route"
+	// KindMCPCall is one tools/call brig-broker's MCP proxy judged.
+	KindMCPCall = "mcp_call"
 )
 
 // maxFieldBytes caps a tool call's arguments and a result's text, after
 // redaction.
 const maxFieldBytes = 4 << 10
+
+// The bounds the Control Room puts on the fields of the record kinds. A
+// field past its bound fails the whole event, so a value that does not fit
+// is left out, or the line is not sent when the field is one the kind needs.
+const (
+	maxIDBytes     = 256
+	maxWordBytes   = 64
+	maxReasonBytes = 512
+	maxPathBytes   = 2048
+)
 
 // A Source is one kind of file the Reporter tails in the capture directory,
 // <container-id><Suffix>, and how a line of it becomes an event.
@@ -39,6 +57,63 @@ type Source struct {
 	// that the line is not one to send. sandbox is the name the Registry
 	// gave the container, or "" when it has none.
 	Parse func(line, containerID, sandbox string) (Event, bool)
+	// Path, when set, is the one file the source tails, outside the
+	// capture directory, such as brig-broker's audit.log. Suffix and Skip
+	// are then unused. Each line names its own sandbox: Parse gets no
+	// container id and no sandbox, and an event goes only when the
+	// Registry has named the sandbox the line names.
+	Path string
+}
+
+// legacy reports whether the source keeps a file's offset under the bare
+// file name, as State did when one source read each file. The two kinds
+// that came first keep doing so, so a State written before this keeps
+// its offsets.
+func (s Source) legacy() bool {
+	return s.Path == "" && (s.Kind == KindWarden || s.Kind == KindToolCall)
+}
+
+// stateKey is the name State keeps the offset of a file the source reads
+// under: the file's name in the capture directory, or the Path. A source
+// that is not legacy keys it by its kind too, so two sources that read one
+// file, such as tool calls and model calls of a capture, or the routes and
+// the MCP calls of an audit log, each read it at its own pace.
+func (s Source) stateKey(name string) string {
+	if s.legacy() {
+		return name
+	}
+	return s.Kind + ":" + name
+}
+
+// fileOf returns the file of a State key, when the key is one of this
+// source's.
+func (s Source) fileOf(key string) (string, bool) {
+	name := key
+	if s.legacy() {
+		// A container id and a capture name hold no colon.
+		if strings.Contains(key, ":") {
+			return "", false
+		}
+	} else {
+		var ok bool
+		if name, ok = strings.CutPrefix(key, s.Kind+":"); !ok {
+			return "", false
+		}
+	}
+	if s.Path != "" {
+		return name, name == s.Path
+	}
+	_, ok := s.match(name)
+	return name, ok
+}
+
+// fileName is the file a State key names, without the kind a source that
+// is not legacy adds.
+func fileName(key string) string {
+	if _, file, ok := strings.Cut(key, ":"); ok {
+		return file
+	}
+	return key
 }
 
 // match returns the container id of a file name this source reads.
