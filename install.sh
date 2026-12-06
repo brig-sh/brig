@@ -70,8 +70,9 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 #
 # v0.1.0-rc7 is the floor: it is the first release carrying the rootless
 # bundle, so BRIG_INSTALL_ROOTLESS against anything older fails naming the
-# asset it wanted. rc24 is the pin. It carries hull v0.3.0, built from its
-# tagged commit, and makes hull the runtime when it carries one;
+# asset it wanted. rc25 is the pin. It carries hull v0.3.2, built from its
+# tagged commit, hvi 0.1.0-rc.5, boot-assets 0.2.3 and brig v0.7.1, and makes
+# hull the runtime when it carries one;
 # BRIG_RUNTIME still names nerdctl. It carries the urunc that reads hull's
 # gateway annotations, so a sandbox on hull on Linux joins a network gateway;
 # its kernel and initrd are the hull-assets release signed for that urunc,
@@ -90,7 +91,7 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 # model is. A user install makes the host packages and the subuid range itself
 # when the user has sudo.
 RUNTIME_REPO=NOFireAI/brig-standalone-linux
-RUNTIME_VERSION=v0.1.0-rc24
+RUNTIME_VERSION=v0.1.0-rc25
 RUNTIME_SIG_IDENTITY='^https://github.com/NOFireAI/brig-standalone-linux/.github/workflows/release.yml@refs/tags/'
 RUNTIME_SIG_ISSUER=https://token.actions.githubusercontent.com
 
