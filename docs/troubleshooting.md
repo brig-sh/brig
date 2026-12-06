@@ -984,7 +984,9 @@ brig: the running sandbox is not mounting /Users/alex/work: its share went stale
 ```
 
 **Cause:** A `--home` (or `BRIG_WORKSPACE`) differs from the guest home that
-the running sandbox mounts.
+the running sandbox mounts. The same happens when the directory was renamed,
+or deleted and created again at the same path: the running sandbox still
+mounts the old directory, and its guest home reads back empty.
 
 **Fix:** The `WORKSPACE` column shows which guest home a sandbox mounts:
 
@@ -1072,6 +1074,27 @@ above the warning are the end of its log, and the restart deletes that log.
 
 **Fix:** Read those lines. If the guest fails again on the restart, see
 [The sandbox never became ready](#the-sandbox-never-became-ready).
+
+### The guest did not say which home it mounts
+
+```
+brig: the running sandbox brig-claude-work did not say whether it mounts /Users/alex/work, so brig does not restart it under the sessions using it; run the command again, or `brig stop` the sandbox so the next run boots it
+```
+
+**Cause:** Brig reads the guest home's marker back out of the guest before it
+reuses a running sandbox. The guest did not answer that read: the exec failed
+on every attempt, or ran into its deadline. Brig cannot tell whether the share
+went stale, so it leaves the sandbox running rather than disconnect the other
+sessions on it. This is not a restart. A guest that answers and has no marker
+is a stale share, and Brig restarts it (see
+[Different guest home](#different-guest-home)).
+
+**Fix:** Run the command again. If it fails the same way, stop the sandbox,
+and the next run boots it:
+
+```bash
+brig stop claude
+```
 
 ## Unknown command: trust
 
