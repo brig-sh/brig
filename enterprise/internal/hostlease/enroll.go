@@ -139,10 +139,12 @@ type HostRecord struct {
 	Revoked   bool      `json:"revoked,omitempty"`
 	RevokedAt time.Time `json:"revoked_at,omitzero"`
 	// Contain is the person's answer at login when the deployment granted the
-	// contain capability: ContainAccepted or ContainDeclined, or "" when it was
-	// not asked. The agent takes containment commands only when it is
-	// ContainAccepted, so a lease that later grants contain does not reach a
-	// host whose person was never asked.
+	// contain or the introspect capability: ContainAccepted or ContainDeclined,
+	// or "" when it was not asked. One question covers both: introspection
+	// installs a warden that can hold and kill this host's sandboxes, which is
+	// what contain lets the deployment do. The agent takes containment
+	// commands only when it is ContainAccepted, so a lease that later grants
+	// contain does not reach a host whose person was never asked.
 	Contain string `json:"contain,omitempty"`
 	// Offered is the capabilities the enrollment answer named. It is not kept:
 	// brig login reads it to ask about contain before the record is stored, and

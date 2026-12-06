@@ -46,8 +46,10 @@ var (
 	}
 )
 
-// containQuestion is asked at login when the deployment grants contain.
-const containQuestion = "Your organization can stop sandboxes on this host and revoke their credentials. Accept? [y/N] "
+// containQuestion is asked at login when the deployment grants contain or
+// introspect. Introspection installs a warden that holds and kills sandboxes,
+// so the one answer covers both.
+const containQuestion = "Your organization can stop sandboxes on this host, revoke their credentials, and watch them with an introspection warden. Accept? [y/N] "
 
 // enrollHost enrolls this host with d after a successful sign-in and keeps the
 // record. trust is the SSL_CERT_FILE and SSL_CERT_DIR the person accepted at
@@ -94,7 +96,7 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	// on a host whose person was not asked. Each login asks again, so an answer
 	// can be changed.
 	first, haveLease := firstLease(ctx, rec, token)
-	if slices.Contains(rec.Offered, hostlease.CapabilityContain) || (haveLease && first.Grants(hostlease.CapabilityContain)) {
+	if offersContain(rec.Offered) || (haveLease && (first.Grants(hostlease.CapabilityContain) || first.Grants(hostlease.CapabilityIntrospect))) {
 		rec.Contain = askContain(out, d)
 	}
 	if err := store.Save(rec); err != nil {
@@ -128,6 +130,12 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	fmt.Fprintf(out, "Host %s now reports to %s.\n", nofireauth.CleanLine(rec.Host), d)
 }
 
+// offersContain reports whether the enrollment answer offered contain or
+// introspect, the two capabilities the contain question covers.
+func offersContain(offered []string) bool {
+	return slices.Contains(offered, hostlease.CapabilityContain) || slices.Contains(offered, hostlease.CapabilityIntrospect)
+}
+
 // askContain asks the person whether the deployment may contain this host's
 // sandboxes. Only yes accepts. An empty line declines, as anything else and
 // no terminal to ask on do: consent to having sandboxes stopped by someone
@@ -144,7 +152,7 @@ func askContain(out io.Writer, d nofireauth.Deployment) string {
 	case "y", "yes":
 		return hostlease.ContainAccepted
 	}
-	fmt.Fprintf(out, "Declined: %s cannot stop sandboxes on this host or revoke their credentials. brig login %s asks again.\n", d, d)
+	fmt.Fprintf(out, "Declined: %s cannot stop sandboxes on this host, revoke their credentials or install introspection. brig login %s asks again.\n", d, d)
 	return hostlease.ContainDeclined
 }
 

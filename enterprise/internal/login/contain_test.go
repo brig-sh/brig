@@ -174,3 +174,13 @@ func TestLoginAsksAboutContainAgain(t *testing.T) {
 		t.Errorf("contain = %q (%v), want the second answer", rec.Contain, err)
 	}
 }
+
+// Introspection installs a warden that can hold and kill sandboxes, so a
+// deployment that offers introspect without contain asks the same question,
+// once, and the answer is kept as the contain answer.
+func TestLoginAsksTheContainQuestionForIntrospect(t *testing.T) {
+	rec, out, asked := loginContain(t, containRoutes(t, []string{hostlease.CapabilityReport, hostlease.CapabilityIntrospect}, nil), "y", true)
+	if asked != 1 || !strings.Contains(out, containQuestion) || rec.Contain != hostlease.ContainAccepted {
+		t.Errorf("asked %d, contain %q, out %q", asked, rec.Contain, out)
+	}
+}
