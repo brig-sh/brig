@@ -43,6 +43,10 @@ var allowedEnv = []string{
 	// namespace, saw none of the host's sandboxes, reported nothing and could
 	// contain nothing.
 	"CONTAINERD_NAMESPACE", "CONTAINERD_ADDRESS", "CONTAINERD_SNAPSHOTTER", "CNI_PATH",
+	// On Linux the host record and the reporting key are in the Secret
+	// Service, reached over the session bus. A bus address names a socket,
+	// not a secret.
+	"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
 }
 
 // agentEnv is the allow-list of the agent's environment, built from getenv.

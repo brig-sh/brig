@@ -48,6 +48,8 @@ func TestAgentEnvIsAnAllowList(t *testing.T) {
 		"CONTAINERD_NAMESPACE":        "brig",
 		"CONTAINERD_SNAPSHOTTER":      "overlayfs",
 		"CNI_PATH":                    "/opt/brig/libexec/cni",
+		"DBUS_SESSION_BUS_ADDRESS":    "unix:path=/run/user/1000/bus",
+		"XDG_RUNTIME_DIR":             "/run/user/1000",
 		"CONTROL_ROOM_BRIG_AGENT_KEY": secretHostKey,
 		"BRIG_REPORTING_PRIVATE_KEY":  secretSignKey,
 		"AWS_SECRET_ACCESS_KEY":       "SECRET",
@@ -70,7 +72,9 @@ func TestAgentEnvIsAnAllowList(t *testing.T) {
 		"BRIG_RUNTIME", "BRIG_RUNTIME_BIN", "DO_NOT_TRACK",
 		// The Linux bundle's launcher sets these for the runtime: without the
 		// namespace the agent saw none of the host's sandboxes.
-		"CONTAINERD_NAMESPACE", "CONTAINERD_SNAPSHOTTER", "CNI_PATH"} {
+		"CONTAINERD_NAMESPACE", "CONTAINERD_SNAPSHOTTER", "CNI_PATH",
+		// On Linux the keychain is the Secret Service, over the session bus.
+		"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"} {
 		if forwarded[k] != env[k] {
 			t.Errorf("allow-listed %s was not forwarded: %q", k, forwarded[k])
 		}
