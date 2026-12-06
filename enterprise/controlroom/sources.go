@@ -13,11 +13,29 @@ const (
 	KindWarden = "warden_finding"
 	// KindToolCall is a model's tool call, or the result of one.
 	KindToolCall = "model_tool_call"
+	// KindModelCall is one call to a model API: the provider, the model,
+	// the token counts, the status and the duration.
+	KindModelCall = "model_call"
+	// KindBrokerRoute is one request a brig-broker route served or
+	// refused.
+	KindBrokerRoute = "broker_route"
+	// KindMCPCall is one tools/call brig-broker's MCP proxy judged.
+	KindMCPCall = "mcp_call"
 )
 
 // maxFieldBytes caps a tool call's arguments and a result's text, after
 // redaction.
 const maxFieldBytes = 4 << 10
+
+// The bounds the Control Room puts on the fields of the record kinds. A
+// field past its bound fails the whole event, so a value that does not fit
+// is left out, or the line is not sent when the field is one the kind needs.
+const (
+	maxIDBytes     = 256
+	maxWordBytes   = 64
+	maxReasonBytes = 512
+	maxPathBytes   = 2048
+)
 
 // A Source is one kind of file the Reporter tails, and how a line of it
 // becomes an event. A capture source reads <container-id><Suffix> in the
@@ -35,6 +53,9 @@ type Source struct {
 	Skip []string
 	// FromEnd starts a file found on the first scan at its end. A capture
 	// directory keeps every old session, and those would all go out at once.
+	// A host source with FromEnd also starts at the end of a log that State
+	// does not hold yet when State exists: State written before the source
+	// was added does not mean the log is new since then.
 	FromEnd bool
 	// MaxScan bounds what one scan reads of one file, so a large capture
 	// catches up over several scans without holding the others back.
@@ -59,10 +80,75 @@ type Source struct {
 	// ".1". The Reporter finishes the old file there, by its inode, before
 	// it starts the new one.
 	Rotated string
+	// Scope, when set, keeps the State of a host source apart from another
+	// source of the same kind that reads a file of the same name in another
+	// directory, such as the audit logs of two users on one node. It goes
+	// into the State keys, not into the name sent.
+	Scope string
+	// Registered sends a line of a host source only for a sandbox the
+	// Registry names now or has named before. A broker's audit log holds
+	// the lines of every sandbox of the user who runs the broker, and only
+	// the sandboxes the Registry knows are this node's to report.
+	Registered bool
+}
+
+// legacy reports whether the source keeps a file's offset under the bare
+// file name, as State did when one source read each file. The two kinds
+// that came first keep doing so, so a State written before this keeps
+// its offsets.
+func (s Source) legacy() bool {
+	return s.Kind == KindWarden || s.Kind == KindToolCall
+}
+
+// stateKey is the name State keeps the offset of a capture file the source
+// reads under. A source that is not legacy keys it by its kind too, so two
+// sources that read one capture, such as the tool calls and the model
+// calls, each read it at its own pace.
+func (s Source) stateKey(name string) string {
+	if s.legacy() {
+		return name
+	}
+	return s.Kind + ":" + name
+}
+
+// fileOf returns the file of a State key, when the key is one of this
+// source's.
+func (s Source) fileOf(key string) (string, bool) {
+	name := key
+	if s.legacy() {
+		// A container id and a capture name hold no colon.
+		if strings.Contains(key, ":") {
+			return "", false
+		}
+	} else {
+		var ok bool
+		if name, ok = strings.CutPrefix(key, s.Kind+":"); !ok {
+			return "", false
+		}
+	}
+	_, ok := s.match(name)
+	return name, ok
+}
+
+// fileName is the file a State key names, without the kind a source that
+// is not legacy adds.
+func fileName(key string) string {
+	if _, file, ok := strings.Cut(key, ":"); ok {
+		return file
+	}
+	return key
 }
 
 // host reports whether s reads a host log.
 func (s Source) host() bool { return s.Match != nil }
+
+// tag is what the State keys of a host source's files start with.
+func (s Source) tag() string {
+	if s.Scope != "" {
+		return s.Kind + ":" + s.Scope + "/" + s.Prefix
+	}
+	return s.Kind + ":" + s.Prefix
+}
 
 // match returns the container id of a file name this source reads.
 func (s Source) match(name string) (string, bool) {
