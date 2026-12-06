@@ -135,6 +135,20 @@ var (
 	openHostStore = hostlease.OpenStoreContext
 )
 
+// unenrolledHost is the host name a recording reports when this host is not
+// enrolled with the deployment: the name it would enroll under, BRIG_HOST_NAME
+// or the OS host name, in lower case as the deployment keeps an enrolled host.
+// The OS often names a laptop in mixed case, and the same laptop then showed
+// under two spellings once it enrolled. A BRIG_HOST_NAME that breaks the rule
+// stops an enrollment; here it only names a recording, so the OS name stands.
+func unenrolledHost() string {
+	name, err := hostlease.HostName()
+	if err != nil || name == "" {
+		name, _ = os.Hostname()
+	}
+	return strings.ToLower(name)
+}
+
 // recordingHost is the host name a recording reports: the enrolled name from
 // the host record of the deployment, so the Control Room files the recording
 // under the same host its sandbox events are filed under, or the OS host name
@@ -332,10 +346,9 @@ func declineUnaccepted(w io.Writer, v string) error {
 // record is the relay of a run that has a token for d: it asks the deployment
 // and records when the deployment says so.
 func record(run cli.AttachedRun, d nofireauth.Deployment, dec *hostlease.Decision, token, state string) func(argv, env []string) (int, error) {
-	host, _ := os.Hostname()
 	// On an enrolled host the recording carries the enrolled host name, so a
 	// reviewer sees the same host on the recording and on its sandbox events.
-	host = recordingHost(d, dec, host)
+	host := recordingHost(d, dec, unenrolledHost())
 	params := recording.Params{
 		Client: newClient(d.String(), token),
 		URL:    d.String(),
