@@ -118,6 +118,27 @@ func TestLoginSucceedsWhenEnrollmentIsSkipped(t *testing.T) {
 	}
 }
 
+// A host name that another connector holds is said in Brig's words, on the
+// same skip line, and the sign-in stays.
+func TestLoginSaysWhenAnotherConnectorHoldsTheHostName(t *testing.T) {
+	const id = "3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b"
+	m := loginHost(t)
+	body := `{"error":{"code":"host_connector_taken","message":"x"},"holder":{"connector_id":"` + id + `","report_only":false,"managed":true}}`
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(409, body, nil)})
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if _, ok := m.items[s.URL]; !ok {
+		t.Error("no sign-in stored")
+	}
+	want := "Host enrollment skipped: another connector of " + s.URL + " already holds the host name test-host (connector " + id +
+		"); an administrator of " + s.URL + " must revoke it before this host can enroll. You are still signed in.\n"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("out = %q, want the line %q", out.String(), want)
+	}
+}
+
 // The host name is the server's text. It reaches the terminal cleaned.
 func TestLoginPrintsTheServersHostNameCleaned(t *testing.T) {
 	loginHost(t)
