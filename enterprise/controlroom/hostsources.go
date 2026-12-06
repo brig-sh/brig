@@ -109,7 +109,9 @@ type field struct {
 // logfmtFields reads a line as the broker's slog text handler writes it:
 // key=value pairs split by spaces, a value quoted as Go quotes a string when
 // it needs to be. It reads no more than that; the Control Room parses the
-// line again. It reports false for a line it cannot read whole.
+// line again. It reports false for a line it cannot read whole, which
+// includes a quoted value followed by anything but a space: slog never
+// writes one, and reading on would take the rest of it as another field.
 func logfmtFields(line string) ([]field, bool) {
 	var out []field
 	for i := 0; i < len(line); {
@@ -129,6 +131,9 @@ func logfmtFields(line string) ([]field, bool) {
 			}
 			f.value, _ = strconv.Unquote(q)
 			f.end = f.start + len(q)
+			if f.end < len(line) && line[f.end] != ' ' {
+				return nil, false
+			}
 		} else {
 			n := strings.IndexByte(rest, ' ')
 			if n < 0 {

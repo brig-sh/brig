@@ -105,7 +105,7 @@ func openLog(d *os.Root, name string) (*os.File, os.FileInfo, error) {
 // A host log is read to its end on each report, so a rotation is finished in
 // one; MaxScan is a capture source's.
 func (r *Reporter) reportHost(ctx context.Context, src Source, now time.Time) error {
-	tag := src.Kind + ":" + src.Prefix
+	tag := src.tag()
 	// The first scan is the first even when it finds no directory: a log
 	// that appears later is new, and is read from its start.
 	r.mu.Lock()
@@ -144,9 +144,13 @@ func (r *Reporter) reportHost(ctx context.Context, src Source, now time.Time) er
 	}
 	r.mu.Unlock()
 	src.MaxScan = 0
+	var registered map[string]bool
+	if src.Registered {
+		registered = r.registered()
+	}
 	for _, name := range names {
 		sandbox, _ := src.Match(name)
-		t := tailed{key: tag + name, file: src.Prefix + name, sandbox: sandbox, capped: true}
+		t := tailed{key: tag + name, file: src.Prefix + name, sandbox: sandbox, capped: true, registered: registered}
 		if ok, err := r.reportHostFile(ctx, src, d, name, t, first, now); err != nil || !ok {
 			return err
 		}
@@ -200,10 +204,11 @@ func (r *Reporter) reportHostFile(ctx context.Context, src Source, d *os.Root, n
 	found := r.found
 	r.mu.Unlock()
 	switch {
-	case !held && first && !found:
+	case !held && first && (!found || src.FromEnd):
 		// With no State file this node has not reported before, and a log
 		// it finds may hold months: it starts at the end and says so, as a
-		// baseline does.
+		// baseline does. A source with FromEnd does the same with a State
+		// file, which may predate the source.
 		off = fi.Size()
 		r.skipToEnd(t, fi)
 	case !held:
@@ -431,7 +436,7 @@ func (r *Reporter) Baseline() error {
 // baselineHost sets each log of src to its current end and queues a notice
 // for what it holds.
 func (r *Reporter) baselineHost(src Source) {
-	tag := src.Kind + ":" + src.Prefix
+	tag := src.tag()
 	d, err := openHostDir(src.Root, src.Dir)
 	if err != nil {
 		return
