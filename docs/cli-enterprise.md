@@ -238,6 +238,7 @@ there is no terminal, Brig sends nothing, keeps the token, and exits `1`.
 ```bash
 brig host status [URL] [--json]
 brig host env [URL]
+brig host introspection status|enable|disable [URL]
 ```
 
 `brig host` shows what the host record that `brig login` keeps holds. The
@@ -270,6 +271,81 @@ When its output is a terminal, it prints no key, says so, and exits `1`. It
 also exits `1` when this host has no record. The key is never written to
 standard error. Treat the file as a secret: it holds a key that lets this host
 report to the deployment.
+
+### `brig host introspection`
+
+```bash
+brig host introspection status [URL] [--json]
+brig host introspection enable [URL]
+brig host introspection disable [URL]
+```
+
+An introspection host runs a warden beside its sandboxes. The warden watches
+each guest from the host, holds or kills a sandbox that breaks a rule, and
+reports its findings and the guest's model, tool and MCP calls and broker
+routes to the deployment.
+
+`brig host introspection enable` makes this host one, when three things are
+true:
+
+- You accepted the containment question when `brig login` asked. It covers
+  introspection too, because the warden can hold and kill sandboxes. The
+  answer is kept in the host record. With no terminal to answer on, it is
+  declined.
+- The lease this host holds grants the `introspect` capability.
+- The deployment describes a bundle for this host's platform. This build
+  installs the rootless bundle on Linux, `linux/amd64` or `linux/arm64`.
+
+It then:
+
+1. Asks the deployment for the bundle's description, a statement it signed with
+   the key Brig pinned at enrollment, and verifies it as it verifies a lease:
+   the signature over the bytes it received, the connector, the machine id and
+   the times. A description with a field Brig does not know is refused.
+2. Pulls the bundle, an OCI artifact on ghcr.io named by its digest, with
+   `oras`, as Brig pulls its boot assets. The description may carry a
+   short-lived pull token the deployment vended for it; the token goes only to
+   ghcr.io, in a 0600 file, never in an argument or the environment. Your
+   sign-in token never goes to a registry. A description that names another
+   registry is refused.
+3. Checks the publisher's keyless cosign signature on the artifact. Brig pins
+   the signer: the bundle repository's release workflow, run for a release tag.
+   It then checks the size and SHA-256 of the bundle and its installer against
+   the description, and that the artifact's `checksums.txt` lists both.
+4. Backs up the tree the installer replaces to `host/backups/`.
+5. Runs the installer as your user. It gets the paths of the checked files and
+   an environment with no token or key in it.
+6. Makes a fresh composite key (`mldsa87-ecdsa-p384`, the scheme of the host
+   lease) for the warden, and enrolls its public half with the deployment as
+   the warden of this host. The request is signed with this host's reporting
+   key and carries the lease it holds. The deployment answers with the warden
+   connector's own key.
+7. Writes the warden's Control Room settings, `control-room.env`, and its two
+   keys, `control-room.key` and `control-room-signing.key`, each 0600, and
+   restarts `brig-warden`. The warden signs every batch with its signing key;
+   the env file names both keys by path. The host key is not given to the
+   warden.
+
+Running it again with the same description installs nothing and gives the
+warden a fresh key. A new description installs again.
+
+While introspection is on, the warden reports every broker route, refusals
+included, so the reporting agent no longer sends the broker's refusals itself:
+a refusal reaches the deployment once.
+
+`brig host introspection disable` revokes the warden connector at the
+deployment, turns the warden's reporting off and removes both key files. The
+bundle stays installed, and the warden goes on enforcing. If the deployment
+cannot be reached, the files are still removed, and Brig says the warden's key
+stays valid until an administrator revokes it.
+
+`brig host introspection status` shows your answer to the containment
+question, whether the lease grants introspection, and the version, digest,
+expiry and reported kinds of the installed bundle. It asks no server and
+prints no key.
+
+A link in place of any file or directory these commands write is refused, and
+nothing is written through it.
 
 ### `brig recordings`
 

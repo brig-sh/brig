@@ -382,7 +382,7 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 
 	filter := &deploymentFilter{}
 	var sources []controlroom.Source
-	for _, src := range controlroom.HostSources(stateDir, gatewayDir) {
+	for _, src := range agentSources(p.rec, stateDir, gatewayDir) {
 		sources = append(sources, filter.wrap(src, c.Deployment))
 	}
 	// The command journal names its deployment on each line, so it needs no

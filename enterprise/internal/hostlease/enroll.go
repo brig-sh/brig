@@ -146,6 +146,11 @@ type HostRecord struct {
 	// commands only when it is ContainAccepted, so a lease that later grants
 	// contain does not reach a host whose person was never asked.
 	Contain string `json:"contain,omitempty"`
+	// Introspection is set by brig host introspection enable and cleared by
+	// disable. On such a host the warden reports the broker's routes, refusals
+	// included, so the reporting agent leaves its broker_decision source out
+	// and a refusal reaches the deployment once.
+	Introspection bool `json:"introspection,omitempty"`
 	// Offered is the capabilities the enrollment answer named. It is not kept:
 	// brig login reads it to ask about contain before the record is stored, and
 	// afterwards only the lease says what the deployment grants.
