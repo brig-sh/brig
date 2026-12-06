@@ -57,6 +57,9 @@ func Commands() []cli.Command {
   brig host verify [URL] [--checkpoint FILE] [--json]
                                                  check the kept batch receipts
                                                  against the pinned key
+  brig host introspection status|enable|disable [URL]
+                                                 install the introspection
+                                                 bundle the deployment grants
 `,
 		Usage:    hostUsage,
 		Complete: completeHost,
@@ -70,6 +73,9 @@ usage:
   brig host status [URL] [--json]
   brig host env [URL]
   brig host verify [URL] [--checkpoint FILE] [--json]
+  brig host introspection status [URL] [--json]
+  brig host introspection enable [URL]
+  brig host introspection disable [URL]
 
 brig login enrolls this host with a deployment and keeps a host record in your
 keychain. The deployment is URL, else BRIG_NOFIRE_URL, else
@@ -105,13 +111,25 @@ says which receipts the checkpoint covers. It exits 0 when everything present
 verifies, 1 when anything fails verification or the chain is broken, and 2 on a
 usage error. With --json it prints one apiVersion, kind and data object.
 
+brig host introspection enable makes this host an introspection host when
+the deployment grants it and you accepted introspection at brig login. It
+fetches the deployment's signed description of the bundle, verifies it with the
+pinned key, downloads the bundle and its installer, checks their digests and
+the publisher's cosign signature, backs up the tree it replaces, installs the
+bundle and points the warden's reporting at the deployment. brig host
+introspection disable turns that reporting off and leaves the bundle installed.
+brig host introspection status shows your answer, whether the lease grants it,
+and what is installed, and asks no server.
+
 brig help lists every command, every flag and every setting.
 `
 
 func completeHost(rest []string, cur string) []string {
 	switch {
 	case len(rest) == 0 && !strings.HasPrefix(cur, "-"):
-		return []string{"status", "env", "verify"}
+		return []string{"status", "env", "verify", "introspection"}
+	case len(rest) == 1 && rest[0] == "introspection" && !strings.HasPrefix(cur, "-"):
+		return []string{"status", "enable", "disable"}
 	case len(rest) == 1 && rest[0] == "status" && strings.HasPrefix(cur, "-"):
 		return []string{"--json"}
 	case len(rest) == 1 && rest[0] == "verify" && strings.HasPrefix(cur, "-"):
@@ -122,7 +140,7 @@ func completeHost(rest []string, cur string) []string {
 
 func hostCmd(out io.Writer, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: brig host status|env|verify [URL]; brig host --help says more")
+		return errors.New("usage: brig host status|env|verify|introspection [URL]; brig host --help says more")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -134,12 +152,14 @@ func hostCmd(out io.Writer, args []string) error {
 		return envCmd(out, args[1:])
 	case "verify":
 		return verifyCmd(out, args[1:])
+	case "introspection":
+		return introspectionCmd(out, args[1:])
 	case "report":
 		// Hidden: a run starts the reporting agent, a person has no reason to.
 		// It is not in the usage or the completion, and it never fails.
 		return hostagent.Run(out, args[1:])
 	}
-	return fmt.Errorf("brig host has no %q command; it has status, env and verify", clean(args[0]))
+	return fmt.Errorf("brig host has no %q command; it has status, env, verify and introspection", clean(args[0]))
 }
 
 // clean makes a word safe to put in a message: control characters go.

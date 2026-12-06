@@ -382,7 +382,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s --help: err %v", sub, err)
 		}
 	}
-	if got := c.Complete(nil, ""); len(got) != 3 || got[0] != "status" || got[1] != "env" || got[2] != "verify" {
+	if got := c.Complete(nil, ""); len(got) != 4 || got[0] != "status" || got[1] != "env" || got[2] != "verify" || got[3] != "introspection" {
 		t.Errorf("completion = %v", got)
 	}
 }

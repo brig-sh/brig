@@ -69,6 +69,11 @@ func Read() Info {
 	return info.withRelease(releaseVersion)
 }
 
+// Released reports whether this binary carries a release build's version
+// stamp. Code that must never run in a release, such as a test-only signer,
+// refuses to start when it is set.
+func Released() bool { return releaseVersion != "" }
+
 // withRelease replaces the version with the one the release build stamped,
 // when it stamped one.
 func (i Info) withRelease(version string) Info {
