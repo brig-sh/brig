@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -153,6 +155,44 @@ func TestGatewaySpecDistinguishesNetworks(t *testing.T) {
 func TestOwnsGatewayRejectsAnUnrelatedProcess(t *testing.T) {
 	if ownsGateway(1, "/tmp/sandbox-s.sock") {
 		t.Error("pid 1 was mistaken for a gateway")
+	}
+}
+
+// hull locks a claim file beside each socket and never removes it, so the
+// gateway directory grew three files for every sandbox removed. The claim a
+// live gateway holds must stay: removing it would let a second gateway claim
+// the same socket.
+func TestClearGatewayRecordRemovesOnlyUnheldClaims(t *testing.T) {
+	scratchIsolatedDir(t)
+	sock, err := isolatedSocket("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := []string{sock + gatewayClaimSuffix, qemuGatewaySocket(sock) + gatewayClaimSuffix}
+	held := gatewayAPISocket(sock) + gatewayClaimSuffix
+	for _, p := range append(free, held) {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := os.OpenFile(held, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+
+	clearGatewayRecord(sock)
+
+	for _, p := range free {
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("an unheld claim was left behind: %s (stat err %v)", p, err)
+		}
+	}
+	if _, err := os.Stat(held); err != nil {
+		t.Errorf("the claim a gateway holds was removed: %s (%v)", held, err)
 	}
 }
 
