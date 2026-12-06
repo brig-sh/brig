@@ -84,7 +84,7 @@ type Reporter struct {
 	Notices func(sandbox string) bool
 
 	mu      sync.Mutex
-	offsets map[string]int64     // file name -> offset of the first unsent byte
+	offsets map[string]int64     // Source.stateKey, or Source.tag and a host log's name -> offset of the first unsent byte
 	seen    map[string]string    // container id -> sandbox name, last reported running
 	names   map[string]string    // container id -> sandbox name, ever seen, for the records it still has
 	scanned map[string]bool      // source kind -> scanned once in this process
@@ -360,15 +360,15 @@ func (r *Reporter) reportSource(ctx context.Context, src Source, now time.Time) 
 	first := !r.scanned[src.Kind]
 	r.scanned[src.Kind] = true
 	// A file the node removed has nothing more to send.
-	for name := range r.offsets {
-		if _, ok := src.match(name); ok && !present[name] {
-			delete(r.offsets, name)
+	for key := range r.offsets {
+		if name, ok := src.fileOf(key); ok && !present[name] {
+			delete(r.offsets, key)
 		}
 	}
 	r.mu.Unlock()
 	for _, name := range files {
 		if first && src.FromEnd {
-			r.startAtEnd(name)
+			r.startAtEnd(src, name)
 		}
 		budget := src.MaxScan
 		for {
@@ -384,7 +384,7 @@ func (r *Reporter) reportSource(ctx context.Context, src Source, now time.Time) 
 				return err
 			}
 			r.mu.Lock()
-			r.offsets[name] = batch[len(batch)-1].end
+			r.offsets[src.stateKey(name)] = batch[len(batch)-1].end
 			r.mu.Unlock()
 			r.Save()
 			if src.MaxScan > 0 && budget <= 0 {
@@ -440,24 +440,46 @@ func (r *Reporter) send(ctx context.Context, src Source, batch []pending, now ti
 }
 
 // startAtEnd sets a file with no offset yet to its current end.
-func (r *Reporter) startAtEnd(name string) {
+func (r *Reporter) startAtEnd(src Source, name string) {
 	fi, err := os.Stat(filepath.Join(r.Dir, name))
 	if err != nil {
 		return
 	}
+	key := src.stateKey(name)
 	r.mu.Lock()
-	if _, ok := r.offsets[name]; !ok {
-		r.offsets[name] = fi.Size()
+	if _, ok := r.offsets[key]; !ok {
+		r.offsets[key] = fi.Size()
 	}
 	r.mu.Unlock()
+}
+
+// registered returns the sandbox names the Registry gives now or has given
+// before: the sandboxes a line that names its own may be sent for. The
+// Registry is asked as well, since a reporter with Snapshots does not keep
+// the names it reports.
+func (r *Reporter) registered() map[string]bool {
+	out := map[string]bool{}
+	if r.Registry != nil {
+		for _, name := range r.Registry.Running() {
+			out[name] = true
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, name := range r.names {
+		out[name] = true
+	}
+	for _, name := range r.seen {
+		out[name] = true
+	}
+	return out
 }
 
 // read returns up to one batch of events from a file past its offset, and how
 // many bytes it scanned. A file shorter than its offset starts over; a line
 // still being written waits.
 func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64, error) {
-	path := filepath.Join(r.Dir, name)
-	f, err := os.Open(path)
+	f, err := os.Open(filepath.Join(r.Dir, name))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -467,11 +489,12 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 		return nil, 0, err
 	}
 	id, _ := src.match(name)
+	key := src.stateKey(name)
 	r.mu.Lock()
-	off := r.offsets[name]
+	off := r.offsets[key]
 	if off > fi.Size() {
 		off = 0
-		r.offsets[name] = 0
+		r.offsets[key] = 0
 	}
 	sandbox := r.names[id]
 	r.mu.Unlock()
@@ -481,7 +504,7 @@ func (r *Reporter) read(src Source, name string, budget int64) ([]pending, int64
 	if sandbox == "" {
 		sandbox = r.Registry.Running()[id]
 	}
-	return r.scan(f, src, off, budget, tailed{key: name, file: name, id: id, sandbox: sandbox})
+	return r.scan(f, src, off, budget, tailed{key: key, file: name, id: id, sandbox: sandbox})
 }
 
 // tailed is one file being scanned, and what its events carry.
@@ -493,6 +516,10 @@ type tailed struct {
 	// capped skips a raw line over maxLineBytes without holding it. A
 	// capture's line is not capped: its source may send a shorter one.
 	capped bool
+	// registered, when set, holds the only sandboxes a line may be sent
+	// for: a host log whose lines name their own sandbox can hold the lines
+	// of sandboxes the Registry never named (see Source.Registered).
+	registered map[string]bool
 }
 
 // scan returns up to one batch of events from f past off, and how many bytes
@@ -532,9 +559,11 @@ func (r *Reporter) scan(f *os.File, src Source, off, budget int64, t tailed) ([]
 			ev, ok := src.Parse(text, t.id, t.sandbox)
 			switch {
 			case !ok || len(ev.Line) > maxLineBytes:
-			case ev.Sandbox == "":
+			case ev.Sandbox == "" || (t.registered != nil && !t.registered[ev.Sandbox]):
 				// The Control Room files an event under a sandbox, and
-				// nothing names this container's.
+				// nothing names this container's. A broker serves every
+				// sandbox of its user, and a line of one the Registry
+				// never named is not this node's to report.
 				r.mu.Lock()
 				r.stats.Unnamed++
 				r.mu.Unlock()
@@ -701,7 +730,8 @@ func (r *Reporter) Save() {
 	// A name is kept while its container still has a file here.
 	names := map[string]string{}
 	for id, name := range r.names {
-		for file := range r.offsets {
+		for key := range r.offsets {
+			file := fileName(key)
 			if len(file) > len(id) && file[:len(id)] == id && file[len(id)] == '.' {
 				names[id] = name
 				break
