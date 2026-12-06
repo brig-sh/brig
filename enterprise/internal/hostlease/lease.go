@@ -30,6 +30,10 @@ const (
 	// CapabilityContain lets the host act on a contain command, such as killing
 	// a sandbox or revoking its credentials.
 	CapabilityContain = "contain"
+	// CapabilityIntrospect lets the host install the introspection bundle the
+	// deployment describes and report what its warden sees. A host acts on it
+	// only when its person accepted the contain question at login.
+	CapabilityIntrospect = "introspect"
 )
 
 // ClockAllowance is how far in the future of this host's clock a lease may be
@@ -62,8 +66,8 @@ type Lease struct {
 	// carries none.
 	Policy *LeasePolicy
 	// Capabilities are what the lease grants this host, a subset of
-	// CapabilityReport and CapabilityContain in the order the statement lists
-	// them, with each kept only once. A capability a newer deployment may add
+	// CapabilityReport, CapabilityContain and CapabilityIntrospect in the order
+	// the statement lists them, with each kept only once. A capability a newer deployment may add
 	// that this build does not know is dropped, not a failed lease. Absent or
 	// empty grants nothing.
 	Capabilities []string
@@ -272,7 +276,7 @@ func knownCapabilities(raw []string) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, c := range raw {
-		if c != CapabilityReport && c != CapabilityContain {
+		if c != CapabilityReport && c != CapabilityContain && c != CapabilityIntrospect {
 			continue
 		}
 		if seen[c] {

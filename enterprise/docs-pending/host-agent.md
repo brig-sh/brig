@@ -238,11 +238,14 @@ No command runs a program, reads a file or changes a policy.
 The agent takes commands only when both of these hold:
 
 - you accepted at `brig login`, which asks, when the deployment offers
-  containment:
+  containment or introspection:
 
   ```
-  Your organization can stop sandboxes on this host and revoke their credentials. Accept? [y/N]
+  Your organization can stop sandboxes on this host, revoke their credentials, and watch them with an introspection warden. Accept? [y/N]
   ```
+
+  One answer covers both: an introspection warden can hold and kill this
+  host's sandboxes, which is what containment lets the deployment do.
 
 - the kept lease verifies and grants the contain capability.
 
