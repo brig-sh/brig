@@ -6,6 +6,8 @@ package recordings
 import (
 	"context"
 	"errors"
+	stdos "os"
+	"strings"
 	"testing"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
@@ -58,5 +60,23 @@ func TestRecordingHostTakesTheNameFromTheLeaseDecision(t *testing.T) {
 	}
 	if got := recordingHost(d, &hostlease.Decision{Outcome: hostlease.NotEnrolled}, "os-name"); got != "os-name" {
 		t.Errorf("not enrolled: host = %q, want the OS name", got)
+	}
+}
+
+// A host that is not enrolled reports the name it would enroll under, in lower
+// case: BRIG_HOST_NAME when it is set and valid, else the OS host name.
+func TestUnenrolledHostIsTheEnrollNameInLowerCase(t *testing.T) {
+	t.Setenv(hostlease.EnvHostName, "Booth-Laptop")
+	if got := unenrolledHost(); got != "booth-laptop" {
+		t.Errorf("unenrolledHost() = %q, want booth-laptop", got)
+	}
+
+	t.Setenv(hostlease.EnvHostName, "not a valid name")
+	name, err := stdos.Hostname()
+	if err != nil {
+		t.Skip("no OS host name on this machine")
+	}
+	if got := unenrolledHost(); got != strings.ToLower(name) {
+		t.Errorf("unenrolledHost() with an invalid BRIG_HOST_NAME = %q, want the OS name %q in lower case", got, name)
 	}
 }
