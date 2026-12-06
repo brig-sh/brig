@@ -208,13 +208,27 @@ type errorResponse struct {
 	Error struct {
 		Code string `json:"code"`
 	} `json:"error"`
+	// Holder is the connector that already holds the host name, sent with a
+	// 409 host_connector_taken. An older server does not send it.
+	Holder *struct {
+		ConnectorID string `json:"connector_id"`
+	} `json:"holder"`
+}
+
+// is reports whether the answer carries code, as error.code or as the
+// top-level code.
+func (e errorResponse) is(code string) bool {
+	return e.Code == code || e.Error.Code == code
 }
 
 // Enroll enrolls this host with the deployment d, using the access token of the
 // sign-in. It returns the record to keep. ErrRevoked and ErrSignInInvalid mean
-// the server answered 403 host_revoked or 401. Any other error means the
-// enrollment did not happen, and its text is safe to show: it holds no token
-// and no key.
+// the server answered 403 host_revoked or 401. A 409 host_connector_taken
+// means another connector of the account, such as an operator agent, already
+// holds the host name; its error names the host name and, when the server sends
+// it as a UUID, the holder's connector id, and says that an administrator must
+// revoke that connector. Any other error means the enrollment did not happen,
+// and its text is safe to show: it holds no token and no key.
 func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token string) (HostRecord, error) {
 	deps = deps.withDefaults()
 	host, err := deps.Hostname()
@@ -280,10 +294,26 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		return HostRecord{}, ErrSignInInvalid
 	case http.StatusForbidden:
 		var e errorResponse
-		if json.Unmarshal(raw, &e) == nil && (e.Code == "host_revoked" || e.Error.Code == "host_revoked") {
+		if json.Unmarshal(raw, &e) == nil && e.is("host_revoked") {
 			return HostRecord{}, ErrRevoked
 		}
 		return HostRecord{}, fmt.Errorf("%s refused the enrollment (HTTP 403)", d)
+	case http.StatusConflict:
+		// A laptop enrollment never takes over a host name that another
+		// connector holds, so only an administrator can free it. The text is
+		// Brig's own: of the server's answer only a connector id that parses as
+		// a UUID reaches it, so the server cannot put words on the terminal.
+		var e errorResponse
+		if json.Unmarshal(raw, &e) == nil && e.is("host_connector_taken") {
+			held := ""
+			if e.Holder != nil && isUUID(e.Holder.ConnectorID) {
+				held = " (connector " + e.Holder.ConnectorID + ")"
+			}
+			return HostRecord{}, errors.New(nofireauth.CleanMessage(fmt.Sprintf(
+				"another connector of %s already holds the host name %s%s; an administrator of %s must revoke it before this host can enroll",
+				d, host, held, d)))
+		}
+		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, resp.StatusCode)
 	case http.StatusNotFound:
 		return HostRecord{}, fmt.Errorf("%s does not support host enrollment (HTTP 404)", d)
 	default:
@@ -347,6 +377,27 @@ func checkAnswer(r enrollResponse) ([]byte, error) {
 		return nil, errors.New("the signing key id does not match the signing public key")
 	}
 	return pub, nil
+}
+
+// isUUID reports whether s is a UUID in its canonical text form: 32 hex digits
+// in groups of 8, 4, 4, 4 and 12, joined by dashes.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case i == 8 || i == 13 || i == 18 || i == 23:
+			if c != '-' {
+				return false
+			}
+		case '0' <= c && c <= '9', 'a' <= c && c <= 'f', 'A' <= c && c <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // redact removes the token from s, for text that comes from a library.

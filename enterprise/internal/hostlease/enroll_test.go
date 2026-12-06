@@ -211,6 +211,8 @@ func TestEnrollAnswers(t *testing.T) {
 		{"other 403", reply(403, `{"error":{"code":"nope"}}`), nil, "HTTP 403"},
 		{"401", reply(401, `{}`), ErrSignInInvalid, ""},
 		{"404", reply(404, "404 page not found"), nil, "HTTP 404"},
+		{"other 409", reply(409, `{"error":{"code":"conflict","message":"`+testToken+`"}}`), nil, "HTTP 409"},
+		{"409 not json", reply(409, "host_connector_taken "+testToken), nil, "HTTP 409"},
 		{"500", reply(500, "boom "+testToken+" "+testHostKey), nil, "HTTP 500"},
 		{"redirect", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "http://127.0.0.1:1/x", http.StatusFound)
@@ -260,6 +262,53 @@ func TestEnrollAnswers(t *testing.T) {
 			for _, secret := range []string{testToken, testHostKey} {
 				if strings.Contains(err.Error(), secret) {
 					t.Errorf("error %q holds a secret", err)
+				}
+			}
+		})
+	}
+}
+
+// A 409 host_connector_taken names the host name Brig sent and, when the
+// server sends it as a UUID, the connector that holds it. Of the server's
+// answer nothing else reaches the text.
+func TestEnrollHostConnectorTaken(t *testing.T) {
+	const id = "3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b"
+	cases := []struct {
+		name   string
+		body   string
+		wantID bool
+	}{
+		{"with holder", `{"error":{"code":"host_connector_taken","message":"` + testToken + `"},"holder":{"connector_id":"` + id + `","report_only":false,"managed":true}}`, true},
+		{"flat code with holder", `{"code":"host_connector_taken","holder":{"connector_id":"` + id + `"}}`, true},
+		{"no holder", `{"error":{"code":"host_connector_taken","message":"taken"}}`, false},
+		{"holder id not a uuid", `{"error":{"code":"host_connector_taken"},"holder":{"connector_id":"evil\n\u001b[2J` + testToken + `"}}`, false},
+		{"holder id uuid with a newline", `{"error":{"code":"host_connector_taken"},"holder":{"connector_id":"` + id[:35] + `\n"}}`, false},
+		{"holder id empty", `{"error":{"code":"host_connector_taken"},"holder":{"connector_id":""}}`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := serve(t, reply(409, c.body))
+			_, err := Enroll(context.Background(), testDeps(), d, testToken)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			msg := err.Error()
+			want := "another connector of " + d.String() + " already holds the host name dev-laptop"
+			if !strings.Contains(msg, want) || !strings.Contains(msg, "an administrator of "+d.String()+" must revoke it") {
+				t.Errorf("err = %q, want it to contain %q and the revoke advice", msg, want)
+			}
+			if strings.Contains(msg, "HTTP 409") {
+				t.Errorf("err = %q, want the specific text, not the generic one", msg)
+			}
+			if got := strings.Contains(msg, "(connector "+id+")"); got != c.wantID {
+				t.Errorf("err = %q, names the holder = %v, want %v", msg, got, c.wantID)
+			}
+			if !c.wantID && strings.Contains(msg, "(connector") {
+				t.Errorf("err = %q names a connector", msg)
+			}
+			for _, bad := range []string{testToken, "evil", "taken\"", "\n", "\x1b"} {
+				if strings.Contains(msg, bad) {
+					t.Errorf("err = %q holds %q from the server", msg, bad)
 				}
 			}
 		})

@@ -56,8 +56,11 @@ const containQuestion = "Your organization can stop sandboxes on this host and r
 // out, and the sign-in stays whatever the server answers, so a server without
 // the route does not break brig login. No line holds the token or the host key.
 func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, token string, trust map[string]string) {
+	// The reason is a whole message, not one server string: a server string in
+	// it was cut on its own already, and the cap of one would cut Brig's own
+	// words, such as the advice to revoke a connector that holds the host name.
 	skip := func(why string) {
-		fmt.Fprintf(out, "Host enrollment skipped: %s. You are still signed in.\n", nofireauth.CleanLine(why))
+		fmt.Fprintf(out, "Host enrollment skipped: %s. You are still signed in.\n", nofireauth.CleanMessage(why))
 	}
 	store, err := openHostStore()
 	if err != nil {
