@@ -1112,6 +1112,32 @@ func clearGatewayRecord(sock string) {
 	_ = os.Remove(gatewaySpecPath(sock))
 	_ = os.Remove(gatewayLogPath(sock))
 	_ = os.Remove(gatewayAPISocket(sock))
+	for _, path := range []string{sock, qemuGatewaySocket(sock), gatewayAPISocket(sock)} {
+		removeSocketClaim(path + gatewayClaimSuffix)
+	}
+}
+
+// gatewayClaimSuffix names the file hull locks beside each socket a gateway
+// listens on. hull never removes it, so a sandbox gateway would leave three in
+// the gateway directory for every sandbox that ever ran.
+const gatewayClaimSuffix = ".claim"
+
+// removeSocketClaim removes one of hull's claim files, unless a gateway still
+// holds it.
+//
+// The lock is taken before the removal and held across it. A claim removed
+// while a gateway holds it would let the next gateway lock a new file at the
+// same path, and two gateways would each believe the socket is theirs.
+func removeSocketClaim(path string) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return
+	}
+	_ = os.Remove(path)
 }
 
 func gatewayPID(sock string) (int, bool) {
