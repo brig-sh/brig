@@ -200,6 +200,52 @@ func TestStatusShowsTheLastCommand(t *testing.T) {
 	}
 }
 
+// A command taken before this enrollment is not shown: the deployment at the
+// same URL may be another one since the host last logged in, with its own
+// commands.
+func TestStatusHidesCommandsFromBeforeTheEnrollment(t *testing.T) {
+	def := canon(t, signedIn)
+	r := rec(def, true, "sre")
+	r.Contain = hostlease.ContainAccepted
+	r.EnrolledAt = time.Date(2026, 11, 29, 12, 1, 0, 0, time.UTC)
+	setup(t, true, r)
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(filepath.Dir(ls.Dir()), "host")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	journal := `{"time":"2026-11-29T12:00:00Z","deployment":"` + def + `","id":"c1","op":"kill","sandbox":"brig-a","issued_by":"alice@example.com","outcome":"confirmed","reason":"","state":"stopped"}
+`
+	path := filepath.Join(dir, hostagent.CommandsJournalName)
+	if err := os.WriteFile(path, []byte(journal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); strings.Contains(got, "Last command") || strings.Contains(got, "brig-a") {
+		t.Errorf("status shows a command from before the enrollment:\n%s", got)
+	}
+
+	// A command taken when the host enrolled is this enrollment's.
+	journal += `{"time":"2026-11-29T12:01:00Z","deployment":"` + def + `","id":"c2","op":"kill","sandbox":"brig-b","issued_by":"bob@example.com","outcome":"confirmed","reason":"","state":"stopped"}
+`
+	if err := os.WriteFile(path, []byte(journal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "Last command:     kill brig-b by bob@example.com") {
+		t.Errorf("status lacks the command taken at enrollment:\n%s", got)
+	}
+}
+
 func TestStatusJSON(t *testing.T) {
 	def := canon(t, signedIn)
 	setup(t, false, rec(def, true, "sre"))

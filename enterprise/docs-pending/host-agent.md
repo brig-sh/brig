@@ -306,7 +306,8 @@ state read back, and the command's boot id and nonce. A later delivery of the
 command is answered from this line. The operation, sandbox and issuer of a refused command are
 what the command claimed, which no valid signature may back.
 
-`brig host status` shows your answer to containment and the last command:
+`brig host status` shows your answer to containment and the last command since
+your last `brig login`:
 
 ```
 Containment:      accepted

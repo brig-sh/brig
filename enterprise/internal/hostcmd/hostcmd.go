@@ -276,14 +276,17 @@ type CommandFields struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-// lastCommand reads the last line of the command journal for deployment, its
-// text cleaned: a refused command's fields are whatever its sender wrote.
-func lastCommand(deployment string) *CommandFields {
+// lastCommand reads the last line of the command journal for deployment since
+// the host enrolled, its text cleaned: a refused command's fields are whatever
+// its sender wrote. The journal names a deployment by its URL, and after a
+// logout and login the URL may serve another deployment, whose status must not
+// show the commands of the one before.
+func lastCommand(deployment string, enrolledAt time.Time) *CommandFields {
 	ls, err := openLeases()
 	if err != nil {
 		return nil
 	}
-	e, ok := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment)
+	e, ok := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment, enrolledAt)
 	if !ok {
 		return nil
 	}
@@ -356,7 +359,7 @@ func statusCmd(out io.Writer, args []string) error {
 			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm,
 			ReportingKeyID: rec.ReportingKeyID, ReportingCustody: rec.ReportingCustody,
 			RevokedAt: revokedAt, AgentRunning: &ar, AgentLastReport: lastReport, AgentStopped: clean(stopped),
-			Contain: rec.Contain, LastCommand: lastCommand(d.String()),
+			Contain: rec.Contain, LastCommand: lastCommand(d.String(), rec.EnrolledAt),
 			Lease: &lf,
 		}
 	}

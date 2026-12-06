@@ -66,12 +66,12 @@ func commandsJournal(stateDir string) string {
 	return filepath.Join(stateDir, hostlease.HostDirName, CommandsJournalName)
 }
 
-// LastCommand is the last line of the command journal for deployment, for brig
-// host status. ok is false when there is none.
-func LastCommand(stateDir, deployment string) (e CommandEntry, ok bool) {
+// LastCommand is the last line of the command journal for deployment taken at
+// or after since, for brig host status. ok is false when there is none.
+func LastCommand(stateDir, deployment string, since time.Time) (e CommandEntry, ok bool) {
 	_, _ = hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
 		var line CommandEntry
-		if json.Unmarshal(b, &line) == nil && line.Deployment == deployment {
+		if json.Unmarshal(b, &line) == nil && line.Deployment == deployment && !line.Time.Before(since) {
 			e, ok = line, true
 		}
 		return true
