@@ -65,7 +65,13 @@ type Reporter struct {
 	// sets it: the Control Room learns a sandbox stopped, or runs again after
 	// a kill, only from a state it is sent.
 	Snapshots Snapshotter
-	Sources   []Source
+	// SkipSandboxes, when set, sends no sandbox report at all: the reporter
+	// reports for a host whose own agent owns its sandboxes, as the
+	// introspection warden does under its brig_warden connector, which a
+	// deployment admits on R21 alone. Registry still names the sandboxes the
+	// records are sent for.
+	SkipSandboxes bool
+	Sources       []Source
 	// Runtime is reported with each sandbox, e.g. "hull" or "kubernetes".
 	Runtime string
 	// State is a file that keeps, across restarts, how far each file was sent
@@ -223,6 +229,9 @@ func (r *Reporter) report(ctx context.Context, now time.Time) error {
 	report := r.reportSandboxes
 	if r.Snapshots != nil {
 		report = func(ctx context.Context) error { return r.reportSnapshot(ctx, now) }
+	}
+	if r.SkipSandboxes {
+		report = func(context.Context) error { return nil }
 	}
 	if err := report(ctx); err != nil {
 		return err

@@ -196,6 +196,23 @@ func TestRegistryGoesBeforeTheEventsThatNameIt(t *testing.T) {
 	}
 }
 
+// A reporter for a host whose agent owns the sandboxes sends no R20, and its
+// records still name the sandbox the Registry gives.
+func TestAReporterThatSkipsSandboxesSendsOnlyRecords(t *testing.T) {
+	f, r, dir := setup(t, KindWarden)
+	r.SkipSandboxes = true
+	appendLines(t, filepath.Join(dir, cid+".warden.ndjson"), finding("custom.nofire.kernel_module_load")+"\n")
+	tick(r, 2)
+	for _, c := range f.calls {
+		if c == Base+"/agent/sandboxes" {
+			t.Fatalf("calls = %v, want no sandbox report", f.calls)
+		}
+	}
+	if all := f.all(); len(all) != 1 || all[0].Sandbox != "brig-ubuntu" {
+		t.Fatalf("events = %+v", all)
+	}
+}
+
 func TestARefusedKindStopsAloneAndKeepsItsPlace(t *testing.T) {
 	f, r, dir := setup(t, KindToolCall) // takes tool calls, not warden findings
 	var lines []string
