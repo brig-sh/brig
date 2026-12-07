@@ -53,6 +53,47 @@ func journalBoot(t *testing.T, stateDir, sandbox, deployment, bootedAt string) {
 	}
 }
 
+// journalRef writes one run journal line like journalBoot, with ref as the run's
+// ref, so a test can see which ref a bound boot reports.
+func journalRef(t *testing.T, stateDir, sandbox, deployment, bootedAt, ref string) {
+	t.Helper()
+	e := hostlease.JournalEntry{V: 1, StartedAt: testNow.Format("2006-01-02T15:04:05Z"), Sandbox: sandbox,
+		Deployment: deployment, BootedAt: bootedAt, Ref: ref, LeaseState: "current"}
+	if err := hostlease.AppendJournal(stateDir, e); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// bootsImage is boot records that say every sandbox rt lists booted at testBoot
+// with the given digest, verification outcome and mode.
+func bootsImage(rt sandboxRuntime, digest, outcome, mode string) func() map[string]bootInfo {
+	return func() map[string]bootInfo {
+		out := map[string]bootInfo{}
+		if f, ok := rt.(*fakeRuntime); ok && f != nil {
+			for _, l := range f.list {
+				name, _, _ := strings.Cut(l, " ")
+				out[name] = bootInfo{BootedAt: testBoot, ImageDigest: digest,
+					VerificationOutcome: outcome, VerificationMode: mode}
+			}
+		}
+		return out
+	}
+}
+
+// snapshotOf returns the one sandbox the view's snapshot holds, failing the test
+// when the snapshot is not fresh or does not hold exactly one.
+func snapshotOf(t *testing.T, v *sandboxView) controlroom.Sandbox {
+	t.Helper()
+	sb, ok := v.Snapshot()
+	if !ok {
+		t.Fatal("Snapshot reported it could not read the runtime")
+	}
+	if len(sb) != 1 {
+		t.Fatalf("snapshot = %+v, want exactly one sandbox", sb)
+	}
+	return sb[0]
+}
+
 // bootsListed is boot records that say every sandbox rt lists booted at
 // testBoot.
 func bootsListed(rt sandboxRuntime) func() map[string]bootInfo {
@@ -69,7 +110,7 @@ func bootsListed(rt sandboxRuntime) func() map[string]bootInfo {
 }
 
 // has reports whether the journal binds a boot to name.
-func has(bound map[string]time.Time, name string) bool {
+func has(bound map[string]binding, name string) bool {
 	_, ok := bound[name]
 	return ok
 }
@@ -357,5 +398,116 @@ func TestSandboxesAreReportedUnderTheRuntimeThatListsThem(t *testing.T) {
 	}
 	if got := runtimeName(nil); got != want {
 		t.Errorf("with no runtime the sandboxes are reported under %q, want %q", got, want)
+	}
+}
+
+// A reported sandbox carries the ref its run journal line bound, the agent and
+// label that ref parses to, and the boot record of the boot it is bound to: the
+// signal that a boot was reported, the image digest, and the outcome and mode of
+// the image signature check. Without these the Control Room shows the sandbox
+// with no ref and its image as not reported.
+func TestASandboxReportsItsRefAndBootRecord(t *testing.T) {
+	dir := t.TempDir()
+	journalRef(t, dir, "brig-a", testDeployment, hostlease.FormatBootedAt(testBoot), "claude-code@refactor")
+	rt := &fakeRuntime{list: []string{"brig-a running"}}
+	v := newSandboxView(dir, testDeployment, rt,
+		bootsImage(rt, "sha256:"+strings.Repeat("a", 64), "verified", "warn"))
+	v.refresh()
+	sb := snapshotOf(t, v)
+	if sb.Ref != "claude-code@refactor" || sb.Agent != "claude-code" || sb.Label != "refactor" {
+		t.Errorf("ref/agent/label = %q/%q/%q, want claude-code@refactor/claude-code/refactor", sb.Ref, sb.Agent, sb.Label)
+	}
+	if !sb.BootReported {
+		t.Error("BootReported = false, want true for a sandbox the journal binds a boot to")
+	}
+	if sb.ImageDigest != "sha256:"+strings.Repeat("a", 64) ||
+		sb.ImageVerificationOutcome != "verified" || sb.ImageVerificationMode != "warn" {
+		t.Errorf("boot values = %q/%q/%q, want the record's digest, verified and warn",
+			sb.ImageDigest, sb.ImageVerificationOutcome, sb.ImageVerificationMode)
+	}
+}
+
+// A ref with no label gives the agent and an empty label, so a sandbox started
+// as `claude-code` reports that agent and no label.
+func TestASandboxRefWithNoLabelReportsNoLabel(t *testing.T) {
+	dir := t.TempDir()
+	journalRef(t, dir, "brig-a", testDeployment, hostlease.FormatBootedAt(testBoot), "claude-code")
+	rt := &fakeRuntime{list: []string{"brig-a running"}}
+	v := newSandboxView(dir, testDeployment, rt, bootsListed(rt))
+	v.refresh()
+	sb := snapshotOf(t, v)
+	if sb.Ref != "claude-code" || sb.Agent != "claude-code" || sb.Label != "" {
+		t.Errorf("ref/agent/label = %q/%q/%q, want claude-code/claude-code/empty", sb.Ref, sb.Agent, sb.Label)
+	}
+}
+
+// A journal ref that does not parse or is outside the server's shape leaves the
+// ref, agent and label empty, and the sandbox is still reported with its boot
+// record. A ref the server would refuse, if sent, would drop the whole sandbox
+// from the report.
+func TestASandboxWithAnUnreportableRefIsStillReportedRefLess(t *testing.T) {
+	long := "claude-code@" + strings.Repeat("a", 130) // over 128 and slug-clean otherwise
+	for _, ref := range []string{"a@b@c", long, "Brig Space", ".leading-dot"} {
+		t.Run(ref, func(t *testing.T) {
+			dir := t.TempDir()
+			journalRef(t, dir, "brig-a", testDeployment, hostlease.FormatBootedAt(testBoot), ref)
+			rt := &fakeRuntime{list: []string{"brig-a running"}}
+			v := newSandboxView(dir, testDeployment, rt,
+				bootsImage(rt, "sha256:"+strings.Repeat("b", 64), "verified", "require"))
+			v.refresh()
+			sb := snapshotOf(t, v)
+			if sb.Ref != "" || sb.Agent != "" || sb.Label != "" {
+				t.Errorf("ref/agent/label = %q/%q/%q, want all empty for an unreportable ref", sb.Ref, sb.Agent, sb.Label)
+			}
+			if !sb.BootReported || sb.ImageVerificationOutcome != "verified" {
+				t.Errorf("sandbox = %+v, want it still reported with its boot record", sb)
+			}
+		})
+	}
+}
+
+// A later line of another deployment removes the sandbox, and a line of this
+// deployment after it, with a new boot and a new ref, reports the new ref and
+// never the old one: the ref moves with the boot the latest line binds.
+func TestARebootReportsTheNewRefNotTheOld(t *testing.T) {
+	const other = "https://other.example.com"
+	newBoot := testBoot.Add(time.Minute)
+	dir := t.TempDir()
+	rt := &fakeRuntime{list: []string{"brig-a running"}}
+
+	journalRef(t, dir, "brig-a", testDeployment, hostlease.FormatBootedAt(testBoot), "claude-code@old")
+	v := newSandboxView(dir, testDeployment, rt, bootsOf(map[string]time.Time{"brig-a": testBoot}))
+	v.refresh()
+	if sb := snapshotOf(t, v); sb.Ref != "claude-code@old" {
+		t.Fatalf("ref = %q before the reboot, want claude-code@old", sb.Ref)
+	}
+
+	// Another deployment takes the name, then this deployment reboots it.
+	journalRef(t, dir, "brig-a", other, hostlease.FormatBootedAt(newBoot), "stranger@theirs")
+	v.boots = bootsOf(map[string]time.Time{"brig-a": newBoot})
+	v.refresh()
+	if sb, ok := v.Snapshot(); !ok || len(sb) != 0 {
+		t.Fatalf("snapshot = %+v (%t), want empty while another deployment holds the name", sb, ok)
+	}
+
+	journalRef(t, dir, "brig-a", testDeployment, hostlease.FormatBootedAt(newBoot), "claude-code@new")
+	v.refresh()
+	if sb := snapshotOf(t, v); sb.Ref != "claude-code@new" {
+		t.Fatalf("ref = %q after the reboot, want claude-code@new, never the old ref", sb.Ref)
+	}
+}
+
+// A line of this deployment with no booted_at and a different ref attaches to
+// the boot and does not change the ref reported for it: the ref moves only with
+// a line that moves the boot.
+func TestAnAttachLineDoesNotChangeTheBoundRef(t *testing.T) {
+	dir := t.TempDir()
+	rt := &fakeRuntime{list: []string{"brig-a running"}}
+	journalRef(t, dir, "brig-a", testDeployment, hostlease.FormatBootedAt(testBoot), "claude-code@first")
+	journalRef(t, dir, "brig-a", testDeployment, "", "claude-code@second")
+	v := newSandboxView(dir, testDeployment, rt, bootsOf(map[string]time.Time{"brig-a": testBoot}))
+	v.refresh()
+	if sb := snapshotOf(t, v); sb.Ref != "claude-code@first" {
+		t.Fatalf("ref = %q, want claude-code@first: an attach line with no booted_at keeps the bound ref", sb.Ref)
 	}
 }

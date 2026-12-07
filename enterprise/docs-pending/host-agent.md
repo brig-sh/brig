@@ -38,6 +38,13 @@ with a capital letter. For each sandbox the agent sends:
 A request the broker served, and a connection the egress policy allowed, are
 most of those logs and never leave the host.
 
+The sandbox list the agent sends names, for each sandbox, its ref and the
+agent and label the ref holds, the digest of the image the sandbox booted
+when it booted by digest, and the outcome and mode of the image signature
+check Brig made when it booted. These are the facts `brig --json ls` prints
+on the host. The ref is sent only when it is one the deployment can take; a
+sandbox whose ref it cannot take is listed without one.
+
 When the agent skips lines of a log, as at its first start, it sends a notice
 that names the log, its sandbox and how much of it was skipped. A notice goes
 only for a log of one of this deployment's sandboxes, or for the broker's
