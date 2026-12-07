@@ -469,6 +469,55 @@ func localPolicies(t profile.Profile, slug string, given *PolicySet) bool {
 	return len(names) > 0
 }
 
+// hostKept is what the run's own policies keep off the guest: the secrets
+// their routes inject and their MCP servers' credentials name, and whether a
+// route of theirs reaches GitHub, which keeps GH_TOKEN and GITHUB_TOKEN on
+// the host whatever secret they name (see withoutGitHubToken).
+type hostKept struct {
+	secrets map[string]string
+	github  string
+}
+
+// localBrokered is what the run's own policies keep off the guest, read
+// from the policies as written. given is the set a caller resolved itself,
+// or nil to read the profile's and the attachments' from the policy
+// directory. A bound policy that does not load refuses the run, as it does
+// without a supplied set: its secrets are not known, so none could be kept
+// back.
+func localBrokered(t profile.Profile, slug string, given *PolicySet) (hostKept, error) {
+	var docs []policy.Policy
+	if given != nil {
+		docs = given.Docs
+	} else {
+		var err error
+		if docs, _, err = policy.ResolvePolicies(t, slug, policy.Dir()); err != nil {
+			return hostKept{}, fmt.Errorf("a policy bound to this run does not load, so brig cannot tell which "+
+				"secrets it keeps on the host, and the run did not start: %w", err)
+		}
+	}
+	kept := hostKept{secrets: map[string]string{}}
+	for _, p := range docs {
+		for _, r := range p.Spec.Routes {
+			for _, name := range routeSecretNames(r) {
+				kept.secrets[name] = r.Name
+			}
+		}
+		for _, m := range p.Spec.MCP {
+			if m.Credential != nil && m.Credential.SecretRef.Name != "" {
+				kept.secrets[m.Credential.SecretRef.Name] = m.Name
+			}
+		}
+	}
+	routes, _, err := routesOf(docs)
+	if err != nil {
+		return hostKept{}, fmt.Errorf("the routes of the policies bound to this run do not resolve, so brig cannot "+
+			"tell which secrets they keep on the host, and the run did not start: %w", err)
+	}
+	api, git := githubRoutes(routes)
+	kept.github = firstNonEmpty(git, api)
+	return kept, nil
+}
+
 // Load resolves the configuration for one invocation.
 func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	envAgent := t.Name
@@ -791,6 +840,10 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// profile's and the attachments' alike, and is the one set this run
 	// reads. A source that has no opinion leaves o.Policies as it was.
 	set := o.Policies
+	// keepLocal are the secrets the run's own policies keep on the host,
+	// read only when a supplied set replaces those policies. See
+	// localBrokered.
+	var keepLocal hostKept
 	if o.PolicySource != nil {
 		run := PolicyRun{Profile: t.Name, Session: slug, Sandbox: vmName, Project: o.Project, Verbosity: o.Verbosity}
 		if o.Target != nil {
@@ -807,6 +860,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		if supplied != nil {
 			if o.Verbosity >= Normal && localPolicies(t, slug, o.Policies) {
 				Stderr.Say("the policies you named are not applied: this build supplies the policy of the run")
+			}
+			if keepLocal, err = localBrokered(t, slug, o.Policies); err != nil {
+				return nil, err
 			}
 			set = supplied
 		}
@@ -876,6 +932,48 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		t, bindings, routeSkipped = withBrokered(t, bindings, brokered)
 		if network != NetOffline {
 			network = NetIsolated
+		}
+	}
+	// A supplied set drops the routes and MCP servers of the run's own
+	// policies, and with them the step above that keeps their secrets out of
+	// the guest. The person chose to keep those secrets on the host, and a
+	// set from elsewhere does not change that: they are withheld all the
+	// same, so the guest loses the upstream and never gains the secret. They
+	// are not added to routeSkipped, since no route of this run reads them.
+	if len(keepLocal.secrets) > 0 || keepLocal.github != "" {
+		var kept []string
+		t, bindings, kept = withBrokered(t, bindings, keepLocal.secrets)
+		// A route that reaches GitHub keeps the host's GitHub token out of
+		// the guest whatever secret it names (withoutGitHubToken), and that
+		// holds when the route is not applied too.
+		forwardGH := strict("FORWARD_GITHUB_TOKEN", false)
+		if keepLocal.github != "" && forwardGH {
+			for _, b := range bindings {
+				if slices.Contains(githubTokenVars, b.Name) {
+					envWarnings = append(envWarnings, fmt.Sprintf("forwarding %s because %s is set: the real token is in "+
+						"the guest, and route %s of your policies is not applied", b.Name,
+						env.setting("FORWARD_GITHUB_TOKEN"), keepLocal.github))
+				}
+			}
+		}
+		if keepLocal.github != "" && !forwardGH {
+			drop := func(in []profile.EnvBinding) []profile.EnvBinding {
+				return slices.DeleteFunc(slices.Clone(in), func(b profile.EnvBinding) bool {
+					if slices.Contains(githubTokenVars, b.Name) {
+						kept = append(kept, b.Name)
+						return true
+					}
+					return false
+				})
+			}
+			t.Env = drop(t.Env)
+			bindings = drop(bindings)
+		}
+		slices.Sort(kept)
+		kept = slices.Compact(kept)
+		if o.Verbosity >= Normal && len(kept) > 0 {
+			Stderr.Say("kept on the host, and not given to the agent, because the policies that route them are not applied: " +
+				strings.Join(kept, ", "))
 		}
 	}
 	// A service takes the posture for the reason a route does: the guest

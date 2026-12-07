@@ -1701,7 +1701,9 @@ kept on disk is verified again each time it is loaded. The policy in a lease rep
 the host's local policies for the run, so its egress is what the run gets, wider
 or narrower than the local one. It cannot add a route or a credential, so
 promise 2 is unchanged: a route in a lease policy is dropped and reported as not
-enforced.
+enforced. A secret one of your own policies keeps on the host, behind a route or
+as an MCP server's credential, stays on the host under a lease policy too: the
+route is not applied, and the secret is not given to the agent either.
 See [The host lease](cli-enterprise.md#the-host-lease).
 
 **The spool.** Brig writes what it captures to `recordings` in the state

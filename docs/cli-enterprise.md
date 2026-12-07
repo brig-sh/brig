@@ -136,6 +136,15 @@ it. A `routes` rule in a lease policy is dropped, and Brig prints a line that
 names it as not enforced. A lease policy of routes only binds nothing, like a
 lease with no policy, and leaves your local policies alone.
 
+The routes and MCP servers of your own policies are not applied under a lease
+policy, but the secrets they keep on the host stay there: the agent gets
+neither the route nor the secret. A route of yours that reaches GitHub also
+keeps `GH_TOKEN` and `GITHUB_TOKEN` on the host, unless
+`BRIG_FORWARD_GITHUB_TOKEN` is set, which Brig warns about. Brig prints a line that names
+what it kept. A run that needs one of those upstreams cannot reach it while the
+lease carries a policy. A policy bound to the run that does not load refuses
+the run, as it does without a lease.
+
 The lease signature is hybrid: ML-DSA-87, a post-quantum signature, together
 with ECDSA on the P-384 curve, as RFC 10073 defines them under the name
 `mldsa87-ecdsa-p384`. A lease verifies only when both signatures verify. Brig
