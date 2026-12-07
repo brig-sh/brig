@@ -14,7 +14,18 @@ import (
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/session"
 )
+
+// binding is the boot the run journal binds a sandbox to and the ref of the run
+// that bound it. The ref travels with the boot because the same line carries
+// both: a line that moves the boot moves the ref, and one that unbinds the boot
+// drops the ref, so the report never shows a boot's own ref against a different
+// boot.
+type binding struct {
+	at  time.Time
+	ref string
+}
 
 // runJournal is the boot of each sandbox the run journal binds to one
 // deployment. It reads the journal from where it last stopped, so a tick
@@ -24,25 +35,26 @@ type runJournal struct {
 	stateDir   string
 	deployment string
 	off        int64
-	set        map[string]time.Time
+	set        map[string]binding
 }
 
 // read takes the lines appended since the last read and returns, for each
-// sandbox the journal binds to this deployment, the boot it binds. The map is
-// the journal's own: the caller does not change it.
+// sandbox the journal binds to this deployment, the boot it binds and the run's
+// ref. The map is the journal's own: the caller does not change it.
 //
 // The latest line for a name decides. Names repeat: an unnamed sandbox is
 // named after its profile, so a sandbox once run for this deployment and later
 // run for another, or for none, is no longer this deployment's. Kept for good,
 // it let this deployment kill another's sandbox and receive its refusals. A
 // line for this deployment binds the boot its booted_at names, which the run
-// that booted the sandbox writes. One with no booted_at, from a run of this
-// deployment that attached to a sandbox it found up, or from a build before
-// the field, binds nothing new and leaves the boot as it was. One whose
-// booted_at cannot be read unbinds the name.
-func (j *runJournal) read() map[string]time.Time {
+// that booted the sandbox writes, and the ref that same line carries. One with
+// no booted_at, from a run of this deployment that attached to a sandbox it
+// found up, or from a build before the field, binds nothing new and leaves the
+// boot and the ref as they were. One whose booted_at cannot be read unbinds the
+// name and drops its ref.
+func (j *runJournal) read() map[string]binding {
 	if j.set == nil {
-		j.set = map[string]time.Time{}
+		j.set = map[string]binding{}
 	}
 	path := filepath.Join(j.stateDir, hostlease.HostDirName, hostlease.JournalName)
 	take := func(line []byte) bool {
@@ -50,6 +62,7 @@ func (j *runJournal) read() map[string]time.Time {
 			Sandbox    string  `json:"sandbox"`
 			Deployment string  `json:"deployment"`
 			BootedAt   *string `json:"booted_at"`
+			Ref        string  `json:"ref"`
 		}
 		if json.Unmarshal(line, &e) != nil || !controlroom.ValidName(e.Sandbox) {
 			return true
@@ -60,7 +73,7 @@ func (j *runJournal) read() map[string]time.Time {
 		case e.BootedAt == nil:
 		default:
 			if at, ok := hostlease.ParseBootedAt(*e.BootedAt); ok {
-				j.set[e.Sandbox] = at
+				j.set[e.Sandbox] = binding{at: at, ref: e.Ref}
 			} else {
 				delete(j.set, e.Sandbox)
 			}
@@ -69,7 +82,7 @@ func (j *runJournal) read() map[string]time.Time {
 	}
 	next, err := hostlease.ScanLines(path, j.off, take)
 	if errors.Is(err, hostlease.ErrJournalCut) {
-		j.set = map[string]time.Time{}
+		j.set = map[string]binding{}
 		next, _ = hostlease.ScanLines(path, 0, take)
 	}
 	j.off = next
@@ -125,9 +138,9 @@ func (v *sandboxView) refresh() {
 	bound := v.journal.read()
 	boots := v.boots()
 	v.owned = map[string]time.Time{}
-	for name, at := range bound {
-		if b, ok := boots[name]; ok && !b.BootedAt.IsZero() && b.BootedAt.Equal(at) {
-			v.owned[name] = at
+	for name, b := range bound {
+		if rec, ok := boots[name]; ok && !rec.BootedAt.IsZero() && rec.BootedAt.Equal(b.at) {
+			v.owned[name] = b.at
 		}
 	}
 	v.fresh = false
@@ -140,9 +153,31 @@ func (v *sandboxView) refresh() {
 	}
 	listed := []controlroom.Sandbox{}
 	for _, in := range list {
-		if _, ok := v.owned[in.Name]; ok {
-			listed = append(listed, controlroom.Sandbox{Sandbox: in.Name, State: runtimeState(in.State), Runtime: v.runtime})
+		if _, ok := v.owned[in.Name]; !ok {
+			continue
 		}
+		sb := controlroom.Sandbox{Sandbox: in.Name, State: runtimeState(in.State), Runtime: v.runtime}
+		// The boot the journal binds is this deployment's, so its boot record is
+		// the one that holds the image this sandbox booted and the signature
+		// check it booted under. Without these the Control Room shows the image
+		// as not yet reported. in.Name is owned, so boots holds it.
+		if rec, ok := boots[in.Name]; ok {
+			sb.BootReported = true
+			sb.ImageDigest = rec.ImageDigest
+			sb.ImageVerificationOutcome = rec.VerificationOutcome
+			sb.ImageVerificationMode = rec.VerificationMode
+		}
+		// The ref is an address other hosts type back, so it is sent only when it
+		// both parses and is a name the server keeps. A ref outside the server's
+		// shape would make the server drop the whole sandbox from the report, so
+		// the sandbox goes ref-less instead and is still reported. Agent and
+		// label are the parsed ref's, split here so the Control Room does not.
+		if ref := bound[in.Name].ref; ref != "" && serverRefShape(ref) {
+			if parsed, err := session.ParseRef(ref); err == nil {
+				sb.Ref, sb.Agent, sb.Label = ref, parsed.Agent, parsed.Label
+			}
+		}
+		listed = append(listed, sb)
 	}
 	v.listed, v.fresh = listed, true
 }
@@ -213,8 +248,32 @@ func (v *sandboxView) liveBoot(sandbox string) (time.Time, bool) {
 func (v *sandboxView) Bound(sandbox string) (time.Time, bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	at, ok := v.journal.read()[sandbox]
-	return at, ok
+	b, ok := v.journal.read()[sandbox]
+	return b.at, ok
+}
+
+// serverRefShape reports whether ref is one the Control Room's report keeps:
+// ^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$. The server drops a whole sandbox whose
+// ref is set and does not match, so a ref outside this shape is never put in the
+// report; the sandbox is reported with an empty ref instead. The ref's bytes
+// are all ASCII when it matches, so the byte length bounds the rune count.
+func serverRefShape(ref string) bool {
+	if ref == "" || len(ref) > 128 {
+		return false
+	}
+	for i, c := range ref {
+		alnum := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+		if i == 0 {
+			if !alnum {
+				return false
+			}
+			continue
+		}
+		if !(alnum || c == '.' || c == '_' || c == '@' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // Snapshot is a full snapshot of this deployment's sandboxes with the states

@@ -64,9 +64,18 @@ type resultRecord struct {
 }
 
 // bootInfo is what Brig knows of a sandbox's current boot: when it booted, or
-// zero when Brig holds no boot record for it.
+// zero when Brig holds no boot record for it, and the image it booted with the
+// signature check it booted under, which the report carries to the Control Room.
 type bootInfo struct {
 	BootedAt time.Time
+	// ImageDigest is the digest of the image the sandbox booted, or empty when
+	// the record holds none.
+	ImageDigest string
+	// VerificationOutcome and VerificationMode are Brig's own words for the
+	// image signature check: the outcome (verified, not-ours and the rest) and
+	// the mode (off, warn, require).
+	VerificationOutcome string
+	VerificationMode    string
 }
 
 // commander takes the deployment's containment commands: it polls, verifies
@@ -354,7 +363,12 @@ func bootRecords() map[string]bootInfo {
 	recs := wrap.BootRecords()
 	out := make(map[string]bootInfo, len(recs))
 	for name, rec := range recs {
-		out[name] = bootInfo{BootedAt: rec.BootedAt}
+		out[name] = bootInfo{
+			BootedAt:            rec.BootedAt,
+			ImageDigest:         rec.Image.Digest,
+			VerificationOutcome: rec.Image.Verification.Outcome,
+			VerificationMode:    rec.Image.Verification.Mode,
+		}
 	}
 	return out
 }
