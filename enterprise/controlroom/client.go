@@ -317,6 +317,23 @@ type Sandbox struct {
 	Label   string `json:"label"`
 	State   string `json:"state"`
 	Runtime string `json:"runtime"`
+	// BootReported is the reporter's signal that it holds a boot record for the
+	// sandbox and so the three fields below carry meaning. It is omitted when
+	// false so the node reporter, which fills none of these, sends the same
+	// bytes it sent before this field existed.
+	BootReported bool `json:"boot_reported,omitempty"`
+	// ImageDigest is the digest of the image the sandbox booted. The server
+	// keeps it only when it is "sha256:" plus 64 lowercase hex and drops any
+	// other value, so a reporter that cannot vouch for the shape still sends it
+	// and the server decides.
+	ImageDigest string `json:"image_digest,omitempty"`
+	// ImageVerificationOutcome is Brig's word for what the image signature check
+	// found: verified, not-ours, no-tooling, unresolved, mismatch, failed or
+	// unchecked.
+	ImageVerificationOutcome string `json:"image_verification_outcome,omitempty"`
+	// ImageVerificationMode is the mode the check ran under: off, warn or
+	// require.
+	ImageVerificationMode string `json:"image_verification_mode,omitempty"`
 }
 
 // ReportSandboxes is R20 without a snapshot: it adds or updates the sandboxes

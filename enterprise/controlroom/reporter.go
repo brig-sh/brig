@@ -667,6 +667,28 @@ func ValidName(s string) bool {
 	return true
 }
 
+// ValidRef reports whether s is a ref the Control Room's registry takes for a
+// sandbox: a letter or a digit, then up to 127 letters, digits, dots,
+// underscores, at signs and dashes. The Control Room drops a whole sandbox
+// from a report when its ref is set and is not in this shape, so a reporter
+// sends an empty ref in place of one that is not. The bytes of a ref that
+// matches are all ASCII, so the byte length bounds the rune count.
+func ValidRef(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i, c := range s {
+		ok := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+		if i > 0 {
+			ok = ok || c == '.' || c == '_' || c == '@' || c == '-'
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // state is what State keeps.
 type state struct {
 	Offsets map[string]int64  `json:"offsets"`
