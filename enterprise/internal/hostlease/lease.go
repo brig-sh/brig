@@ -296,6 +296,9 @@ func parseLeasePolicy(raw []byte) (*LeasePolicy, error) {
 	if !ok {
 		return nil, ErrPolicy
 	}
+	if text, ok = specEnvelope(sp.Scope, text); !ok {
+		return nil, ErrPolicy
+	}
 	doc, unenforced, empty, err := parseDocument(text)
 	if err != nil {
 		return nil, ErrPolicy
@@ -322,6 +325,49 @@ func documentText(raw json.RawMessage) ([]byte, bool) {
 		return raw, true
 	}
 	return nil, false
+}
+
+// policyScope is the prefix of the scope of a lease policy that names one
+// policy of the deployment.
+const policyScope = "policy:"
+
+// specEnvelope is the document of a lease policy in the envelope the loader
+// reads. A deployment stores a policy as its spec and may send it that way: the
+// keys of spec at the top of the document, with no apiVersion, kind or
+// metadata. The scope of such a policy names it, so the spec is put in a Policy
+// of that name, and from there it is parsed as any other document. A document
+// with any envelope key, an empty one, or one under a scope that names no
+// policy is returned as it came, and the loader decides it as before: a mix of
+// kind and a top-level egress is still refused, not guessed at. A name that is
+// not a valid policy name is refused by the loader when anything of the spec is
+// enforced here; a spec with nothing enforced binds nothing, whatever its name.
+// A key that is no spec key, a mistyped one included, is dropped and named like
+// any key this build does not enforce, so such a lease binds nothing where it
+// was refused before. It returns false only when the envelope cannot be built.
+func specEnvelope(scope string, text []byte) ([]byte, bool) {
+	name, ok := strings.CutPrefix(scope, policyScope)
+	if !ok {
+		return text, true
+	}
+	var top map[string]json.RawMessage
+	if err := v1alpha1.UnmarshalStrict(text, &top); err != nil || len(top) == 0 {
+		return text, true
+	}
+	for k := range top {
+		if documentKeys[k] {
+			return text, true
+		}
+	}
+	b, err := json.Marshal(map[string]any{
+		"apiVersion": v1alpha1.APIVersion,
+		"kind":       v1alpha1.Kind,
+		"metadata":   map[string]string{"name": name},
+		"spec":       top,
+	})
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }
 
 // enforcedSpec are the keys of a policy's spec that a host takes from a lease.
