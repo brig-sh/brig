@@ -122,6 +122,10 @@ func writeSignerKey(b64 string) (string, func(), error) {
 // registryConfig writes a docker-style registry config holding cred, in a
 // fresh 0700 directory, and returns the directory and its cleanup. With no
 // token it writes nothing and returns "".
+//
+// The token goes in registrytoken, which oras and cosign send as the bearer
+// token. ghcr.io refuses the same token as a basic-auth password, because a
+// basic credential is exchanged at its token endpoint again.
 func registryConfig(cred Credential) (string, func(), error) {
 	if cred.Token == "" {
 		return "", func() {}, nil
@@ -131,8 +135,7 @@ func registryConfig(cred Credential) (string, func(), error) {
 		return "", nil, err
 	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
-	auth := base64.StdEncoding.EncodeToString([]byte("brig:" + cred.Token))
-	b, err := json.Marshal(map[string]any{"auths": map[string]any{cred.Registry: map[string]string{"auth": auth}}})
+	b, err := json.Marshal(map[string]any{"auths": map[string]any{cred.Registry: map[string]string{"registrytoken": cred.Token}}})
 	if err != nil {
 		cleanup()
 		return "", nil, err
