@@ -14,13 +14,13 @@ var ErrSigner = newVerifyError("the descriptor names a signer this Brig does not
 // pinned one is refused.
 //
 // The identity is the release workflow of the private bundle repository run
-// for a release tag (v and a digit, then the rest of the tag), written as brig
+// for a release tag (v and a digit, then SemVer's characters), written as brig
 // writes the boot assets' identity (verify.BootAssetsPolicy): anchored at both
 // ends, with the dots escaped, so a certificate from a branch, a pull request
 // or a look-alike workflow name does not pass.
 var signers = map[string]Signer{
 	"ghcr.io/nofireai/brig-introspection": {
-		IdentityRegexp: `^https://github\.com/NOFireAI/brig-standalone-linux-priv/\.github/workflows/release\.yml@refs/tags/v[0-9][0-9A-Za-z.+_-]*$`,
+		IdentityRegexp: `^https://github\.com/NOFireAI/brig-standalone-linux-priv/\.github/workflows/release\.yml@refs/tags/v[0-9][0-9A-Za-z.+-]*$`,
 		Issuer:         "https://token.actions.githubusercontent.com",
 	},
 }

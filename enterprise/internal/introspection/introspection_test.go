@@ -35,7 +35,7 @@ const (
 	testHostKey   = "nfck_test_host_key_0123456789abcdef"
 	testRepo      = "ghcr.io/nofireai/brig-introspection"
 	testManifest  = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-	testIdentity  = `^https://github\.com/NOFireAI/brig-standalone-linux-priv/\.github/workflows/release\.yml@refs/tags/v[0-9][0-9A-Za-z.+_-]*$`
+	testIdentity  = `^https://github\.com/NOFireAI/brig-standalone-linux-priv/\.github/workflows/release\.yml@refs/tags/v[0-9][0-9A-Za-z.+-]*$`
 	testIssuer    = "https://token.actions.githubusercontent.com"
 )
 
@@ -305,6 +305,29 @@ func TestThePullTakesOnlyTheVendedToken(t *testing.T) {
 	b.Pull = Pull{Token: "vended"}
 	if c := credentialFor(b); c.Token != "vended" || c.Registry != "ghcr.io" || c.PlainHTTP {
 		t.Fatalf("the vended pull got %+v", c)
+	}
+}
+
+// ghcr.io denies its own pull token sent as a basic-auth password, so the
+// config must carry it as registrytoken and nothing else.
+func TestRegistryConfigSendsTheTokenAsBearer(t *testing.T) {
+	dir, cleanup, err := registryConfig(Credential{Registry: "ghcr.io", Token: "vended"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Auths map[string]map[string]string `json:"auths"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Auths["ghcr.io"]; len(cfg.Auths) != 1 || len(got) != 1 || got["registrytoken"] != "vended" {
+		t.Fatalf("config is %s", raw)
 	}
 }
 
