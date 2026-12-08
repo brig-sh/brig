@@ -120,6 +120,14 @@ shows the lease state `revoked`. A run that gets a `host_revoked` answer to its
 lease request keeps the same marker. An enrollment that the
 deployment accepts later replaces the marker, and `brig logout` deletes it.
 
+A host the deployment contained, after a kill or a credential revoke, is not
+revoked: an administrator of the deployment can release it. If the deployment
+says it contained this host, `brig login` keeps the sign-in and the host record
+as they were, keeps no marker, and says an administrator can release the host,
+after which you run `brig login` again. A run that gets a `host_revoked`
+answer with the reason `contained` to its lease request does not start,
+keeps no marker either, and asks the deployment again at the next run.
+
 ## The host lease
 
 A host that `brig login` enrolled asks the deployment for a lease at the start
@@ -166,10 +174,11 @@ depends on the answer:
 | The deployment cannot be reached, and the kept lease has expired | Starts under the kept lease's policy and says it is out of lease, with the time it expired. |
 | The deployment cannot be reached, and no lease is kept | Starts under your local policies and says no lease is held. |
 | The host is revoked or marked revoked, the sign-in is not valid, the policy was revoked, the host is unknown, or a fresh lease does not verify | Does not start. Brig says why, and to run `brig login` again or ask an administrator. |
+| The host is contained | Does not start. Brig says the deployment contained the host and that an administrator can release it. |
 
 A session of a Brigfile target is not tied to the policy of its lease. A new lease policy, or none, does not stop an existing session from starting: the run is bound to the policy it resolved when it started, and the session's recorded configuration does not cover that policy.
 
-The deployment's refusals are told apart by their JSON error code: `host_revoked` on a 403, `policy_revoked` on a 409, and `unknown_host` on a 404. A 404 with no such code, as from a proxy or a server that has no lease route, is an outage.
+The deployment's refusals are told apart by their JSON error code: `host_revoked` on a 403, `policy_revoked` on a 409, and `unknown_host` on a 404. A 404 with no such code, as from a proxy or a server that has no lease route, is an outage. A contained host is answered `host_revoked` too, with `"reason": "contained"` in the error, so that a Brig that does not read the reason still refuses the run; a `host_revoked` with no reason, or one Brig does not know, is a revocation.
 
 If the host record cannot be read, because the keychain is locked or denies
 access, or the record is damaged or names another deployment, there is no

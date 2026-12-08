@@ -136,6 +136,8 @@ func TestPolicySourceRefusals(t *testing.T) {
 		wantNotSaved bool
 	}{
 		{"host revoked", 403, `{"error":{"code":"host_revoked"}}`, "revoked this host", true},
+		{"host contained", 403, `{"error":{"code":"host_revoked","message":"This host is contained. An admin can release it.","reason":"contained"}}`, "contained this host", true},
+		{"host revoked, unknown reason", 403, `{"error":{"code":"host_revoked","reason":"paused"}}`, "revoked this host", true},
 		{"sign-in invalid", 401, ``, "brig login", true},
 		{"policy revoked", 409, `{"error":{"code":"policy_revoked"}}`, "was revoked", true},
 		{"unknown host", 404, `{"error":{"code":"unknown_host"}}`, "brig login", true},
@@ -448,6 +450,56 @@ func TestPolicySourceKeepsTheMarkerWhenTheLeaseRouteRevokes(t *testing.T) {
 	hits := e.hits.Load()
 	if _, err := e.ask(wrap.Normal); err == nil || e.hits.Load() != hits {
 		t.Errorf("the next run was not refused from the marker: err = %v, requests %d -> %d", err, hits, e.hits.Load())
+	}
+}
+
+// A 403 host_revoked whose reason is contained refuses the run but leaves no
+// revoked marker, so the next run asks the server again and starts once an
+// administrator released the host.
+func TestPolicySourceKeepsNoMarkerWhenTheHostIsContained(t *testing.T) {
+	e := newSourceEnv(t, true)
+	hosts := NewMemoryStore()
+	if err := hosts.Save(e.rec); err != nil {
+		t.Fatal(err)
+	}
+	e.r.OpenStore = func(context.Context) (Store, error) { return hosts, nil }
+	e.status(403, `{"error":{"code":"host_revoked","message":"This host is contained. An admin can release it.","reason":"contained"}}`)
+	_, err := e.ask(wrap.Normal)
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "contained this host") || strings.Contains(refusal.Message, "revoked") {
+		t.Fatalf("err = %v, want the contained refusal", err)
+	}
+	rec, err := hosts.Load(e.srv.URL)
+	if err != nil || rec.Revoked || !rec.RevokedAt.IsZero() || rec.HostKey != e.rec.HostKey {
+		t.Fatalf("record = %+v, err = %v; want it as it was", rec, err)
+	}
+	hits := e.hits.Load()
+	e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+	if _, err := e.ask(wrap.Normal); err != nil || e.hits.Load() == hits {
+		t.Fatalf("the run after a release: err = %v, requests %d -> %d", err, hits, e.hits.Load())
+	}
+	if d := e.r.Decision(); d.Outcome != Current {
+		t.Errorf("outcome = %s", d.Outcome)
+	}
+}
+
+// A host_revoked with a reason this build does not know is a revocation: the
+// run is refused with the revoked text and the marker is kept.
+func TestPolicySourceTakesAnUnknownReasonAsRevoked(t *testing.T) {
+	e := newSourceEnv(t, true)
+	hosts := NewMemoryStore()
+	if err := hosts.Save(e.rec); err != nil {
+		t.Fatal(err)
+	}
+	e.r.OpenStore = func(context.Context) (Store, error) { return hosts, nil }
+	e.status(403, `{"error":{"code":"host_revoked","reason":"paused"}}`)
+	_, err := e.ask(wrap.Normal)
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "revoked this host") || strings.Contains(refusal.Message, "contained") {
+		t.Fatalf("err = %v, want the revoked refusal", err)
+	}
+	if rec, err := hosts.Load(e.srv.URL); err != nil || !rec.Revoked {
+		t.Fatalf("record = %+v, err = %v; want the revoked marker", rec, err)
 	}
 }
 

@@ -94,6 +94,10 @@ func TestDecide(t *testing.T) {
 			want: Refused, refusal: []string{"revoked this host"}},
 		{name: "a revoked marker, whatever else is held", in: Input{Record: func() *HostRecord { r := rec; r.Revoked = true; return &r }(), Fetched: asLease(good), Stored: ptr(good), Now: testNow},
 			want: Refused, refusal: []string{"revoked this host", "administrator"}},
+		{name: "host contained", in: Input{Record: &rec, FetchErr: ErrContained, Now: testNow},
+			want: Refused, refusal: []string{"contained this host", "did not start", "administrator", "release"}},
+		{name: "host contained beside a good stored lease", in: Input{Record: &rec, FetchErr: ErrContained, Stored: ptr(good), Now: testNow},
+			want: Refused, refusal: []string{"contained this host"}},
 		{name: "sign-in invalid", in: Input{Record: &rec, FetchErr: ErrSignInInvalid, Stored: ptr(good), Now: testNow},
 			want: Refused, refusal: []string{"no longer accepts your sign-in", "brig login"}},
 		{name: "policy revoked", in: Input{Record: &rec, FetchErr: ErrPolicyRevoked, Stored: ptr(good), Now: testNow},
@@ -173,7 +177,7 @@ func TestDecideRefusalsAreNeverOutages(t *testing.T) {
 	s := newSigner(t)
 	rec := s.record()
 	good := s.signMap(t, statementMap(policyMap("team", 5, docYAML)))
-	for _, err := range []error{ErrRevoked, ErrSignInInvalid, ErrPolicyRevoked, ErrUnknownHost} {
+	for _, err := range []error{ErrRevoked, ErrContained, ErrSignInInvalid, ErrPolicyRevoked, ErrUnknownHost} {
 		for _, stored := range []*Signed{nil, &good} {
 			if d := Decide(Input{Record: &rec, FetchErr: err, Stored: stored, Now: testNow}); d.Outcome != Refused || d.Refusal == "" {
 				t.Errorf("%v with stored %v: outcome %s", err, stored != nil, d.Outcome)
@@ -184,6 +188,25 @@ func TestDecideRefusalsAreNeverOutages(t *testing.T) {
 		if d := Decide(Input{Record: &rec, FetchErr: err, Now: testNow}); d.Outcome == Refused || d.Outcome == NotEnrolled {
 			t.Errorf("%v: outcome %s, want a run that starts", err, d.Outcome)
 		}
+	}
+}
+
+// A contained host and a revoked one get different words: a release lifts a
+// containment, and a person told the host is revoked would not ask for one.
+func TestDecideContainedIsNotRevoked(t *testing.T) {
+	s := newSigner(t)
+	rec := s.record()
+	contained := Decide(Input{Record: &rec, FetchErr: ErrContained, Now: testNow}).Refusal
+	revoked := Decide(Input{Record: &rec, FetchErr: ErrRevoked, Now: testNow}).Refusal
+	if strings.Contains(contained, "revoked") || strings.Contains(contained, "restore") {
+		t.Errorf("contained refusal = %q, holds the revoked text", contained)
+	}
+	if strings.Contains(revoked, "contained") || strings.Contains(revoked, "release") {
+		t.Errorf("revoked refusal = %q, holds the contained text", revoked)
+	}
+	want := rec.Deployment + " revoked this host, so this run did not start. Ask an administrator of " + rec.Deployment + " to restore it"
+	if revoked != want {
+		t.Errorf("revoked refusal = %q, want %q", revoked, want)
 	}
 }
 

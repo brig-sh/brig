@@ -208,6 +208,9 @@ func TestEnrollAnswers(t *testing.T) {
 	}{
 		{"revoked", reply(403, `{"error":{"code":"host_revoked","message":"x"}}`), ErrRevoked, ""},
 		{"revoked flat code", reply(403, `{"code":"host_revoked"}`), ErrRevoked, ""},
+		{"contained", reply(403, `{"error":{"code":"host_revoked","message":"This host is contained. An admin can release it.","reason":"contained"}}`), ErrContained, ""},
+		{"contained flat code", reply(403, `{"code":"host_revoked","reason":"contained"}`), ErrContained, ""},
+		{"revoked, unknown reason", reply(403, `{"error":{"code":"host_revoked","reason":"paused"}}`), ErrRevoked, ""},
 		{"other 403", reply(403, `{"error":{"code":"nope"}}`), nil, "HTTP 403"},
 		{"401", reply(401, `{}`), ErrSignInInvalid, ""},
 		{"404", reply(404, "404 page not found"), nil, "HTTP 404"},
