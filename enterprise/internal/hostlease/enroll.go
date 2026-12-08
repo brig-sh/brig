@@ -43,6 +43,10 @@ var (
 	// ErrRevoked is a 403 host_revoked: the enrollment of this machine by this
 	// person was revoked.
 	ErrRevoked = errors.New("the server revoked this host's enrollment")
+	// ErrContained is a 403 host_revoked whose reason is contained: the
+	// deployment contained this host after a kill or a credential revoke. An
+	// administrator can release it, so it leaves no revoked marker.
+	ErrContained = errors.New("the server contained this host")
 	// ErrSignInInvalid is a 401: the server does not accept the sign-in.
 	ErrSignInInvalid = errors.New("the server does not accept the sign-in")
 	// ErrSigningKeyChanged is a later enrollment that returned another signing
@@ -229,8 +233,9 @@ func (e errorResponse) is(code string) bool {
 }
 
 // Enroll enrolls this host with the deployment d, using the access token of the
-// sign-in. It returns the record to keep. ErrRevoked and ErrSignInInvalid mean
-// the server answered 403 host_revoked or 401. A 409 host_connector_taken
+// sign-in. It returns the record to keep. ErrRevoked, ErrContained and
+// ErrSignInInvalid mean the server answered 403 host_revoked, 403
+// host_revoked with the reason contained, or 401. A 409 host_connector_taken
 // means another connector of the account, such as an operator agent, already
 // holds the host name; its error names the host name and, when the server sends
 // it as a UUID, the holder's connector id, and says that an administrator must
@@ -302,7 +307,7 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 	case http.StatusForbidden:
 		var e errorResponse
 		if json.Unmarshal(raw, &e) == nil && e.is("host_revoked") {
-			return HostRecord{}, ErrRevoked
+			return HostRecord{}, revokedOrContained(raw)
 		}
 		return HostRecord{}, fmt.Errorf("%s refused the enrollment (HTTP 403)", d)
 	case http.StatusConflict:

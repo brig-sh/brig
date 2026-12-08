@@ -255,6 +255,9 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 		in.FetchErr = ErrRevoked
 	case tok.Token != "":
 		in.Fetched, in.FetchErr = FetchLease(ctx, r.Deps, rec, tok.Token)
+		// A contained host keeps no marker, though its answer is host_revoked
+		// too: a release lifts it, and the next run must ask the server again
+		// to learn that.
 		if errors.Is(in.FetchErr, ErrRevoked) {
 			r.markRevoked(ctx, rec.Deployment, say)
 		}

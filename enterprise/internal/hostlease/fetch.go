@@ -36,7 +36,7 @@ var (
 	// host was revoked, so no lease is issued.
 	ErrPolicyRevoked = errors.New("the policy that applies to this host was revoked")
 	// ErrUnknownHost is a 404 unknown_host: the server has no such host, as
-	// when the host record is stale. A 404 with no such code is an outage. (ErrRevoked and ErrSignInInvalid are in enroll.go.)
+	// when the host record is stale. A 404 with no such code is an outage. (ErrRevoked, ErrContained and ErrSignInInvalid are in enroll.go.)
 	ErrUnknownHost = errors.New("the server does not know this host")
 	// ErrUnreachable is an outage: a network error, a timeout, a 5xx, or an
 	// answer that is not a lease. A run goes on under the lease it holds.
@@ -62,9 +62,10 @@ type leaseResponse struct {
 // token of the sign-in. It returns the lease unverified: only its Signed part
 // is set, and VerifyLease is the next step.
 //
-// It maps the answers apart: ErrRevoked (403 host_revoked), ErrSignInInvalid
-// (401), ErrPolicyRevoked (409 policy_revoked) and ErrUnknownHost (404 unknown_host) are
-// answers of the server and stop a run. Every other outcome is an
+// It maps the answers apart: ErrRevoked (403 host_revoked), ErrContained (403
+// host_revoked with the reason contained), ErrSignInInvalid (401),
+// ErrPolicyRevoked (409 policy_revoked) and ErrUnknownHost (404 unknown_host)
+// are answers of the server and stop a run. Every other outcome is an
 // ErrUnreachable: a transport error, a timeout of Deps.LeaseTimeout, a 5xx, an
 // unexpected status, or a body that is too large or is not a lease. No error
 // holds the token.
@@ -113,7 +114,7 @@ func FetchLease(ctx context.Context, deps Deps, rec HostRecord, token string) (L
 		}
 	case http.StatusForbidden:
 		if errorCode(raw) == "host_revoked" {
-			return Lease{}, ErrRevoked
+			return Lease{}, revokedOrContained(raw)
 		}
 	case http.StatusConflict:
 		if errorCode(raw) == "policy_revoked" {
@@ -153,6 +154,43 @@ func decodeBase64(s string) ([]byte, error) {
 		return b, nil
 	}
 	return base64.RawStdEncoding.DecodeString(s)
+}
+
+// reasonContained is the reason the deployment puts beside host_revoked for a
+// host it contained.
+const reasonContained = "contained"
+
+// revokedOrContained is the error of a 403 host_revoked: ErrContained when its
+// reason says the host is contained, ErrRevoked for anything else. A body
+// with no reason, or one this build does not know, is a revocation, so a
+// server Brig does not understand still stops the run.
+func revokedOrContained(raw []byte) error {
+	if errorReason(raw) == reasonContained {
+		return ErrContained
+	}
+	return ErrRevoked
+}
+
+// errorReason is the reason beside the code of an error body, as error.reason
+// or as the top-level reason. It is "" for anything else.
+func errorReason(raw []byte) string {
+	var e struct {
+		Reason string          `json:"reason"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &e) != nil {
+		return ""
+	}
+	if e.Reason != "" {
+		return e.Reason
+	}
+	var o struct {
+		Reason string `json:"reason"`
+	}
+	if json.Unmarshal(e.Error, &o) == nil {
+		return o.Reason
+	}
+	return ""
 }
 
 // errorCode is the error code of an error body, in the shapes the enrollment

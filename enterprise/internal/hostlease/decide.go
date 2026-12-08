@@ -84,7 +84,7 @@ type Decision struct {
 //   - a fetched lease: verified, then Current, or Refused when it does not
 //     verify or is already expired. It never falls back to the stored lease,
 //     whatever that holds.
-//   - the server's refusals (revoked, sign-in invalid, policy revoked,
+//   - the server's refusals (revoked, contained, sign-in invalid, policy revoked,
 //     unknown host, which is a 404 that carries the code unknown_host): Refused, whatever the stored lease holds
 //   - any other fetch error, an outage: the stored lease, re-verified, is
 //     Cached, or Refused when expired: a host that stays offline past its
@@ -132,6 +132,10 @@ func Decide(in Input) Decision {
 		return Decision{Outcome: Current, Lease: &l, Save: true}
 	case errors.Is(err, ErrRevoked):
 		return refuse("%s revoked this host, so this run did not start. Ask an administrator of %s to restore it", rec.Deployment, rec.Deployment)
+	case errors.Is(err, ErrContained):
+		// Not the revoked text: a containment is lifted by a release, and the
+		// person should know whom to ask.
+		return refuse("%s contained this host, so this run did not start. An administrator of %s can release it", rec.Deployment, rec.Deployment)
 	case errors.Is(err, ErrSignInInvalid):
 		return refuse("%s no longer accepts your sign-in, so this run did not start. Run `brig login %s` again", rec.Deployment, rec.Deployment)
 	case errors.Is(err, ErrPolicyRevoked):
