@@ -48,18 +48,7 @@ func (s ScriptInstaller) Command(ctx context.Context, req InstallRequest) *exec.
 		environ = os.Environ
 	}
 	cmd := exec.CommandContext(ctx, "sh", req.Script, "--user")
-	var env []string
-	for _, kv := range environ() {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		for _, a := range installerEnv {
-			if k == a {
-				env = append(env, kv)
-			}
-		}
-	}
+	env := allowEnv(environ(), installerEnv)
 	env = append(env,
 		"INSTALL_BRIG_BUNDLE="+req.Bundle,
 		"INSTALL_BRIG_REQUIRE_SIGCHECK=true",
@@ -70,6 +59,24 @@ func (s ScriptInstaller) Command(ctx context.Context, req InstallRequest) *exec.
 	cmd.Env = env
 	cmd.Stdin = nil
 	return cmd
+}
+
+// allowEnv is the entries of environ whose names allow lists, in environ's
+// order.
+func allowEnv(environ, allow []string) []string {
+	var env []string
+	for _, kv := range environ {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		for _, a := range allow {
+			if k == a {
+				env = append(env, kv)
+			}
+		}
+	}
+	return env
 }
 
 // Install implements Installer.

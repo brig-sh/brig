@@ -200,47 +200,54 @@ func TarBackup(backupDir, stateDir string, now func() time.Time) func(context.Co
 		if err != nil {
 			return "", err
 		}
-		var rel []string
-		for _, p := range []string{
+		return tarBackup(ctx, home, backupDir, []string{
 			filepath.Join(home, ".local", "share", "brig", "data"),
 			filepath.Join(home, ".config", "brig"),
 			stateDir,
 			filepath.Join(home, ".config", "systemd", "user", "brig-containerd.service"),
 			filepath.Join(home, ".config", "systemd", "user", "brig-warden.service"),
-		} {
-			r, err := filepath.Rel(home, p)
-			if err != nil || r == ".." || filepath.IsAbs(r) {
-				continue
-			}
-			if _, err := os.Lstat(p); err == nil {
-				rel = append(rel, r)
-			}
-		}
-		if len(rel) == 0 {
-			return "", nil
-		}
-		if err := os.MkdirAll(backupDir, 0o700); err != nil {
-			return "", err
-		}
-		out := filepath.Join(backupDir, "brig-before-introspection-"+now().UTC().Format("20060102T150405Z")+".tar.gz")
-		args := []string{"-czf", out, "-C", home, "--exclude=*.sock", "--exclude=host/introspection-work"}
-		// The backup directory sits in the state directory the archive takes,
-		// so it is left out: tar would read the archive it is writing, and an
-		// earlier backup would be copied into each new one. A real run on xob0
-		// failed with "file changed as we read it" before this.
-		if r, err := filepath.Rel(home, backupDir); err == nil && r != ".." && !strings.HasPrefix(r, "../") && !filepath.IsAbs(r) {
-			args = append(args, "--exclude="+r)
-		}
-		args = append(args, rel...)
-		cmd := exec.CommandContext(ctx, "tar", args...)
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-		if b, err := cmd.CombinedOutput(); err != nil {
-			// A partial archive is no backup; it is not left to be taken for one.
-			_ = os.Remove(out)
-			return "", fmt.Errorf("tar: %v: %s", err, firstLine(b))
-		}
-		return out, nil
+		}, now)
 	}
+}
+
+// tarBackup writes the paths under home that are there to a gzipped tar in
+// backupDir, named by the time, and says where. With none there it writes
+// nothing and returns "".
+func tarBackup(ctx context.Context, home, backupDir string, paths []string, now func() time.Time) (string, error) {
+	var rel []string
+	for _, p := range paths {
+		r, err := filepath.Rel(home, p)
+		if err != nil || r == ".." || filepath.IsAbs(r) {
+			continue
+		}
+		if _, err := os.Lstat(p); err == nil {
+			rel = append(rel, r)
+		}
+	}
+	if len(rel) == 0 {
+		return "", nil
+	}
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return "", err
+	}
+	out := filepath.Join(backupDir, "brig-before-introspection-"+now().UTC().Format("20060102T150405Z")+".tar.gz")
+	args := []string{"-czf", out, "-C", home, "--exclude=*.sock", "--exclude=host/introspection-work"}
+	// The backup directory sits in the state directory the archive takes,
+	// so it is left out: tar would read the archive it is writing, and an
+	// earlier backup would be copied into each new one. A real run on xob0
+	// failed with "file changed as we read it" before this.
+	if r, err := filepath.Rel(home, backupDir); err == nil && r != ".." && !strings.HasPrefix(r, "../") && !filepath.IsAbs(r) {
+		args = append(args, "--exclude="+r)
+	}
+	args = append(args, rel...)
+	cmd := exec.CommandContext(ctx, "tar", args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if b, err := cmd.CombinedOutput(); err != nil {
+		// A partial archive is no backup; it is not left to be taken for one.
+		_ = os.Remove(out)
+		return "", fmt.Errorf("tar: %v: %s", err, firstLine(b))
+	}
+	return out, nil
 }
 
 // SystemdRestart restarts the user's brig-warden unit.
