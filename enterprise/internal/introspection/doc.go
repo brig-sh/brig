@@ -19,6 +19,13 @@
 // cosign, the installer, the backup and the warden restart) is an interface,
 // so the tests replace them.
 //
+// On Linux the installer is the bundle's install.sh, handed the tarball. On
+// an Apple Silicon Mac it is the package's install-macos.sh, which runs from
+// inside the unpacked package (macos.go): Enable unpacks the checked tarball
+// into a private directory, refusing links and paths that leave it, runs the
+// package's own install-macos.sh only when it is byte for byte the installer
+// it checked, and writes the warden's settings under the package's prefix.
+//
 // Every file it writes under the brig tree or the state directory goes through
 // an os.Root and is refused when a link stands in its place or in place of a
 // directory on its way. The host key goes to the warden only through a 0600

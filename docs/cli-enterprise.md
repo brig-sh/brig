@@ -303,7 +303,11 @@ true:
   declined.
 - The lease this host holds grants the `introspect` capability.
 - The deployment describes a bundle for this host's platform. This build
-  installs the rootless bundle on Linux, `linux/amd64` or `linux/arm64`.
+  installs the rootless bundle on Linux, `linux/amd64` or `linux/arm64`, and
+  the macOS package on an Apple Silicon Mac, `darwin/arm64`. The bundle's
+  installer must be the one of its platform: `install.sh` on Linux,
+  `install-macos.sh` on macOS. A description that names the other is refused
+  before anything is pulled.
 
 It then:
 
@@ -338,6 +342,41 @@ It then:
 Running it again with the same description installs nothing and gives the
 warden a fresh key. A new description installs again.
 
+#### On macOS
+
+On an Apple Silicon Mac the bundle is the macOS introspection package, and
+the steps above differ in three places:
+
+- Step 5 unpacks the checked tarball into a new private directory first.
+  Brig unpacks only directories and regular files. It refuses a link, a
+  device, and a path that is absolute or leaves the package, and it writes
+  nothing outside that directory. It then runs the package's own
+  `install-macos.sh` with `bash`, from inside the package, as
+  `install-macos.sh --prefix ~/.brig-introspection`, and only when that file is
+  byte for byte the installer it checked in step 3. The package keeps
+  everything under that prefix, apart from any other brig or hull on the Mac.
+  It is the package's own default, and not under `~/.brig`, because the
+  package refuses a prefix inside the state directory of another brig. A home
+  directory with a space in its path cannot hold the package, and Brig says
+  so.
+- Step 4 backs up `~/.brig`, the package's `etc`, `share` and `config`, and
+  the warden's launchd agent. The package's binaries and guest are left out,
+  because the installer replaces them whole from the signed package.
+- Step 7 writes the settings and keys under
+  `~/.brig-introspection/state/warden/` and restarts the warden, the launchd
+  agent `sh.brig.introspection.warden`, through the package's
+  `bin/brig-introspection-warden restart`.
+
+Only runs started through `~/.brig-introspection/bin/brig-introspection` are
+introspected: that wrapper boots each sandbox on `hvi` with introspection on.
+A `brig run` of the brig that installed the package is not watched by the
+warden. The warden's settings name the broker audit logs of both.
+
+If the package is no longer at the prefix, for example after an uninstall by
+hand, `enable` installs it again, even for the same description.
+`~/.brig-introspection/share/install-macos.sh --uninstall --prefix
+~/.brig-introspection` removes the package.
+
 While introspection is on, the warden reports every broker route, refusals
 included, so the reporting agent no longer sends the broker's refusals itself:
 a refusal reaches the deployment once.
@@ -348,14 +387,15 @@ reports, or stops sending them beside one that now does.
 
 `brig host introspection disable` revokes the warden connector at the
 deployment, turns the warden's reporting off and removes both key files. The
-bundle stays installed, and the warden goes on enforcing. If the deployment
+bundle stays installed, and the warden goes on enforcing; on macOS too,
+where disable does not run the package's uninstall. If the deployment
 cannot be reached, the files are still removed, and Brig says the warden's key
 stays valid until an administrator revokes it.
 
 `brig host introspection status` shows your answer to the containment
 question, whether the lease grants introspection, and the version, digest,
-expiry and reported kinds of the installed bundle. It asks no server and
-prints no key.
+expiry and reported kinds of the installed bundle, on Linux and macOS alike.
+It asks no server and prints no key.
 
 A link in place of any file or directory these commands write is refused, and
 nothing is written through it.

@@ -92,8 +92,14 @@ func introspectionCmd(out io.Writer, args []string) error {
 				return errors.New(clean(err.Error()))
 			}
 			restartAgent(out, stateDir, d.String())
-			_, err := fmt.Fprintf(out, "The warden on this host no longer reports to %s, and its key is revoked. The bundle stays installed.\n", d)
-			return err
+			if _, err := fmt.Fprintf(out, "The warden on this host no longer reports to %s, and its key is revoked. The bundle stays installed.\n", d); err != nil {
+				return err
+			}
+			if prefix, ok := macPrefix(); ok {
+				_, err := fmt.Fprintf(out, "%s/share/install-macos.sh --uninstall --prefix %s removes it.\n", prefix, prefix)
+				return err
+			}
+			return nil
 		}
 		lease, err := ls.Verified(rec, now())
 		if err != nil {
@@ -111,6 +117,9 @@ func introspectionCmd(out io.Writer, args []string) error {
 			}
 		} else {
 			fmt.Fprintf(out, "The introspection bundle %s is already installed.\n", clean(res.Version))
+		}
+		if prefix, ok := macPrefix(); ok {
+			fmt.Fprintf(out, "Only runs through %s/bin/brig-introspection are introspected.\n", prefix)
 		}
 		_, err = fmt.Fprintf(out, "The warden reports %s to %s.\n", strings.Join(res.Kinds, ", "), d)
 		return err
@@ -175,19 +184,58 @@ func restartAgent(out io.Writer, stateDir, deployment string) {
 	}
 }
 
+// macPrefix is where the macOS package is installed, on macOS only.
+func macPrefix() (string, bool) {
+	if runtime.GOOS != "darwin" {
+		return "", false
+	}
+	p, err := introspection.DefaultMacPrefix()
+	return p, err == nil
+}
+
 func introspectionDeps(stateDir string) (introspection.Deps, error) {
+	return introspectionDepsFor(runtime.GOOS, runtime.GOARCH, stateDir)
+}
+
+// introspectionDepsFor is introspectionDeps for goos/goarch, so a test on
+// either OS sees what the other gets.
+func introspectionDepsFor(goos, goarch, stateDir string) (introspection.Deps, error) {
+	api := nofireauth.NewHTTPClient(introspection.DefaultDescriptorTimeout)
+	backups := filepath.Join(stateDir, "host", "backups")
+	audit := filepath.Join(stateDir, "host", "broker", "audit.log")
+	deps := introspection.Deps{
+		HTTP: api, Puller: introspection.ORASPuller{}, Verifier: introspection.CosignVerifier{},
+		StateDir: stateDir,
+		Platform: goos + "/" + goarch, Version: "brig", Now: now,
+	}
+	if goos == "darwin" {
+		prefix, err := introspection.DefaultMacPrefix()
+		if err != nil {
+			return introspection.Deps{}, err
+		}
+		deps.Installer = introspection.MacInstaller{Prefix: prefix}
+		deps.Backup = introspection.MacTarBackup(backups, stateDir, prefix, now)
+		deps.RestartWarden = introspection.LaunchdRestart{Prefix: prefix}.Restart
+		deps.AgentDir = introspection.MacAgentDir(prefix)
+		deps.InstalledOnDisk = introspection.MacPackageInstalled(prefix)
+		// The introspected runs are the package's brig-introspection ones,
+		// whose broker keeps its audit log under the package's own state
+		// directory. This brig's own log is read too: with introspection on,
+		// its reporting agent leaves the broker's refusals to the warden.
+		deps.BrokerAudit = []string{audit}
+		if pkgAudit := filepath.Join(prefix, "state", "brig", "host", "broker", "audit.log"); pkgAudit != audit {
+			deps.BrokerAudit = append(deps.BrokerAudit, pkgAudit)
+		}
+		return deps, nil
+	}
 	agentDir, err := introspection.DefaultAgentDir()
 	if err != nil {
 		return introspection.Deps{}, err
 	}
-	api := nofireauth.NewHTTPClient(introspection.DefaultDescriptorTimeout)
-	return introspection.Deps{
-		HTTP: api, Puller: introspection.ORASPuller{}, Verifier: introspection.CosignVerifier{},
-		Installer:     introspection.ScriptInstaller{},
-		Backup:        introspection.TarBackup(filepath.Join(stateDir, "host", "backups"), stateDir, now),
-		RestartWarden: introspection.SystemdRestart,
-		StateDir:      stateDir, AgentDir: agentDir,
-		BrokerAudit: []string{filepath.Join(stateDir, "host", "broker", "audit.log")},
-		Platform:    runtime.GOOS + "/" + runtime.GOARCH, Version: "brig", Now: now,
-	}, nil
+	deps.Installer = introspection.ScriptInstaller{}
+	deps.Backup = introspection.TarBackup(backups, stateDir, now)
+	deps.RestartWarden = introspection.SystemdRestart
+	deps.AgentDir = agentDir
+	deps.BrokerAudit = []string{audit}
+	return deps, nil
 }

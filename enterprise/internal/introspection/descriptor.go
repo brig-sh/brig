@@ -22,12 +22,13 @@ import (
 const DescriptorType = "brig.introspection-bundle/v0"
 
 // The platforms and variants this build installs. A descriptor for any other
-// is valid but refused by Enable, so a newer deployment that adds macOS does
-// not break the status of an older host.
+// is valid but refused by Enable, so a newer deployment that adds a platform
+// does not break the status of an older host.
 const (
-	PlatformLinuxAMD64 = "linux/amd64"
-	PlatformLinuxARM64 = "linux/arm64"
-	VariantRootless    = "rootless"
+	PlatformLinuxAMD64  = "linux/amd64"
+	PlatformLinuxARM64  = "linux/arm64"
+	PlatformDarwinARM64 = "darwin/arm64"
+	VariantRootless     = "rootless"
 )
 
 // The record kinds the warden can report. A descriptor's reporting.kinds may
@@ -48,8 +49,32 @@ const maxBundleSize = 2 << 30
 // maxInstallerSize bounds the installer script. Today's is 55 KB.
 const maxInstallerSize = 1 << 20
 
-// installerName is the installer's file name in the OCI artifact.
-const installerName = "install.sh"
+// The installer's file name in the OCI artifact, per platform. The Linux
+// bundle's install.sh is handed the tarball (ScriptInstaller); the macOS
+// package's install-macos.sh runs from inside the unpacked package
+// (MacInstaller). The two take different arguments, so Installable pairs each
+// platform with its own, and the artifact's checksums.txt lists each under
+// its own name.
+const (
+	installerName    = "install.sh"
+	macInstallerName = "install-macos.sh"
+)
+
+// installerFor is the installer a bundle for platform must carry, or "" for
+// a platform this build does not install on.
+func installerFor(platform string) string {
+	switch platform {
+	case PlatformLinuxAMD64, PlatformLinuxARM64:
+		return installerName
+	case PlatformDarwinARM64:
+		return macInstallerName
+	}
+	return ""
+}
+
+// knownInstaller reports whether name is the installer of some platform. A
+// descriptor whose installer is named anything else is valid on no host.
+func knownInstaller(name string) bool { return name == installerName || name == macInstallerName }
 
 // Signed is a descriptor as the deployment sent it. Nothing in it is trusted
 // until VerifyDescriptor has checked it against the host record.
@@ -263,7 +288,7 @@ func validBundle(b Bundle) bool {
 		return false
 	}
 	if !validFile(b.Files.Bundle, maxBundleSize) || !validFile(b.Files.Installer, maxInstallerSize) ||
-		b.Files.Installer.Name != installerName || b.Files.Bundle.Name == installerName {
+		!knownInstaller(b.Files.Installer.Name) || knownInstaller(b.Files.Bundle.Name) {
 		return false
 	}
 	if b.Pull.Ref != "" {
@@ -330,14 +355,22 @@ func keepKnownKinds(raw []string) []string {
 
 // Installable reports why this build cannot install the descriptor's bundle,
 // or "" when it can.
+//
+// The installer must be the one of the host's platform: a Linux bundle that
+// names install-macos.sh, or a macOS one that names install.sh, is refused
+// before anything is pulled. Each installer is run its own way, and the other
+// way would hand it arguments it does not take.
 func (d Descriptor) Installable(platform string) string {
+	want := installerFor(platform)
 	switch {
 	case d.Bundle.Platform != platform:
 		return "the bundle is for " + d.Bundle.Platform + ", and this host is " + platform
 	case d.Bundle.Variant != VariantRootless:
 		return "the bundle is the " + d.Bundle.Variant + " variant, and this Brig installs only the rootless one"
-	case platform != PlatformLinuxAMD64 && platform != PlatformLinuxARM64:
-		return "this Brig installs introspection on Linux only"
+	case want == "":
+		return "this Brig installs introspection on Linux (linux/amd64, linux/arm64) and Apple Silicon macOS (darwin/arm64) only"
+	case d.Bundle.Files.Installer.Name != want:
+		return "the bundle's installer is " + d.Bundle.Files.Installer.Name + ", and on " + platform + " this Brig runs only " + want
 	}
 	return ""
 }
