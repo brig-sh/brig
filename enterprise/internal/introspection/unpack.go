@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -118,6 +119,12 @@ func packageEntryName(raw string) (string, error) {
 	case path.IsAbs(name) || strings.ContainsAny(name, "\\\x00"):
 		return "", fmt.Errorf("%w: %q is not a relative path", ErrUnsafePackage, raw)
 	case path.Clean(name) != name || name == ".." || strings.HasPrefix(name, "../") || strings.Contains(name, "/../"):
+		return "", fmt.Errorf("%w: %q is not a clean path inside the package", ErrUnsafePackage, raw)
+	}
+	// The checks above already imply it, and the os.Root the files are
+	// written through cannot leave dir either. IsLocal is the check the
+	// standard library and code scanning both name for an archive path.
+	if !filepath.IsLocal(name) {
 		return "", fmt.Errorf("%w: %q is not a clean path inside the package", ErrUnsafePackage, raw)
 	}
 	return name, nil
