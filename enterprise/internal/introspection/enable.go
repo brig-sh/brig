@@ -36,8 +36,16 @@ type Deps struct {
 	// StateDir is brig's state directory (~/.brig), which holds host/.
 	StateDir string
 	// AgentDir is the bundle's state tree (~/.local/share/brig/agent), which
-	// holds warden/.
+	// holds warden/. On macOS it is the package's <prefix>/state
+	// (MacAgentDir), which the installer makes: Enable does not create it
+	// before the installer runs, since install-macos.sh refuses a prefix that
+	// holds anything but an install of its own.
 	AgentDir string
+	// InstalledOnDisk reports whether the bundle Enable installed last is
+	// still on disk. When it says no, Enable installs again, even though the
+	// descriptor is the one installed last. nil is yes, as on Linux; on macOS
+	// it is MacPackageInstalled, so an --uninstall by hand is noticed.
+	InstalledOnDisk func() bool
 	// BrokerAudit are the broker audit logs of this host's user.
 	BrokerAudit []string
 	// Platform is this host's platform, such as linux/amd64.
@@ -152,21 +160,25 @@ func Enable(ctx context.Context, deps Deps, rec hostlease.HostRecord, lease host
 		return Result{}, err
 	}
 	defer stateRoot.Close()
-	agentRoot, err := openOrMakeRoot(deps.AgentDir)
-	if err != nil {
-		return Result{}, err
-	}
-	defer agentRoot.Close()
 
 	res := Result{Version: d.Bundle.Version, Digest: d.Bundle.Ref, Kinds: d.Kinds}
 	prev, had := Installed(rec, deps.StateDir, now)
-	if !had || prev.Bundle.Ref != d.Bundle.Ref {
+	onDisk := deps.InstalledOnDisk == nil || deps.InstalledOnDisk()
+	if !had || prev.Bundle.Ref != d.Bundle.Ref || !onDisk {
 		backup, err := installBundle(ctx, deps, stateRoot, d, credentialFor(d.Bundle))
 		if err != nil {
 			return Result{}, err
 		}
 		res.Installed, res.Backup = true, backup
 	}
+	// Opened after the installer ran: on macOS the agent tree is inside the
+	// package's prefix, which the installer refuses to install into when it
+	// already holds something that is not an install of its own.
+	agentRoot, err := openOrMakeRoot(deps.AgentDir)
+	if err != nil {
+		return Result{}, err
+	}
+	defer agentRoot.Close()
 
 	// A fresh warden connector each time: its key is made here and never
 	// leaves this host, and the deployment replaces the warden it had.

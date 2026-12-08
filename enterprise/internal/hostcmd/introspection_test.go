@@ -6,12 +6,15 @@ package hostcmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/introspection"
 )
 
 // Status shows the answer at login and that nothing is installed or granted,
@@ -107,5 +110,48 @@ func TestRestartAgentWithNoAgentDoesNothing(t *testing.T) {
 	}
 	if _, ok := hostlease.ReadStopMarker(stateDir, d); ok {
 		t.Fatal("a stop marker was written")
+	}
+}
+
+// On a Mac the package installs under ~/.brig-introspection, the warden's
+// settings go under its state, and the warden restarts through launchd; on
+// Linux nothing changes.
+func TestIntrospectionDepsPerPlatform(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", "")
+	stateDir := filepath.Join(home, ".brig")
+	prefix := filepath.Join(home, ".brig-introspection")
+
+	mac, err := introspectionDepsFor("darwin", "arm64", stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, ok := mac.Installer.(introspection.MacInstaller)
+	if !ok || inst.Prefix != prefix || mac.Platform != introspection.PlatformDarwinARM64 ||
+		mac.AgentDir != filepath.Join(prefix, "state") || mac.InstalledOnDisk == nil || mac.RestartWarden == nil {
+		t.Fatalf("darwin deps: installer %#v, platform %s, agent %s", mac.Installer, mac.Platform, mac.AgentDir)
+	}
+	wantAudit := []string{filepath.Join(stateDir, "host", "broker", "audit.log"),
+		filepath.Join(prefix, "state", "brig", "host", "broker", "audit.log")}
+	if strings.Join(mac.BrokerAudit, ",") != strings.Join(wantAudit, ",") {
+		t.Fatalf("darwin broker audit %v, want %v", mac.BrokerAudit, wantAudit)
+	}
+
+	linux, err := introspectionDepsFor("linux", "amd64", stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := linux.Installer.(introspection.ScriptInstaller); !ok || linux.InstalledOnDisk != nil ||
+		linux.AgentDir != filepath.Join(home, ".local", "share", "brig", "agent") || linux.Platform != introspection.PlatformLinuxAMD64 ||
+		strings.Join(linux.BrokerAudit, ",") != wantAudit[0] {
+		t.Fatalf("linux deps changed: installer %#v, agent %s, audit %v", linux.Installer, linux.AgentDir, linux.BrokerAudit)
+	}
+
+	// A home with a space cannot hold the package: the warden splits its
+	// flags on spaces, and install-macos.sh refuses such a prefix.
+	t.Setenv("HOME", filepath.Join(t.TempDir(), "Jane Doe"))
+	if _, err := introspectionDepsFor("darwin", "arm64", stateDir); !errors.Is(err, introspection.ErrBadPrefix) {
+		t.Fatalf("got %v, want ErrBadPrefix", err)
 	}
 }
