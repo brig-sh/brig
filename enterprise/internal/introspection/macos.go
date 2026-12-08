@@ -17,11 +17,16 @@ import (
 )
 
 // The macOS introspection package (darwin/arm64) installs under a prefix of
-// its own, apart from any brig or hull on the Mac. Its install-macos.sh runs
-// from inside the unpacked package, so Brig unpacks the checked tarball first.
-// Under the prefix:
+// its own. It carries no brig: the brig that installed it boots its runs on
+// the package's hull (runtime.go). Its install-macos.sh runs from inside the
+// unpacked package, so Brig unpacks the checked tarball first. Under the
+// prefix:
 //
-//	bin/brig-introspection         brig with every run introspected
+//	libexec/hull, hvi, sidecar     the introspecting runtime
+//	libexec/warden                 the warden, and brig-warden-start
+//	data/boot, data/kernel         the telemetry guest, and the vmlinux the
+//	                               sidecar reads
+//	state/introspect               the captures and hold sockets
 //	bin/brig-introspection-warden  start, stop, restart of the warden's agent
 //	state/warden/control-room.env  the warden's Control Room settings
 //	.brig-introspection            the marker of an install
@@ -213,11 +218,10 @@ func (l LaunchdRestart) Restart(ctx context.Context) error {
 // MacTarBackup is TarBackup for the macOS package: brig's state directory and
 // what install-macos.sh replaces that is not in the signed package as it
 // stands, which is the warden's flags and policies (etc), the package's
-// share, this install's brig config, and the launchd agent's plist.
-// libexec and data are left out: install-macos.sh takes both whole from the
-// package, and they are hundreds of megabytes of binaries any release
-// package of that version restores. state is left out because the installer
-// keeps it.
+// share, and the launchd agent's plist. libexec and data are left out:
+// install-macos.sh takes both whole from the package, and they are hundreds
+// of megabytes of binaries any release package of that version restores.
+// state is left out because the installer keeps it.
 func MacTarBackup(backupDir, stateDir, prefix string, now func() time.Time) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
 		home, err := os.UserHomeDir()
@@ -228,7 +232,6 @@ func MacTarBackup(backupDir, stateDir, prefix string, now func() time.Time) func
 			stateDir,
 			filepath.Join(prefix, "etc"),
 			filepath.Join(prefix, "share"),
-			filepath.Join(prefix, "config"),
 			filepath.Join(home, macLaunchAgents, macWardenLabel+".plist"),
 		}, now)
 	}

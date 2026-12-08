@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -46,6 +47,61 @@ func TestIntrospectionStatus(t *testing.T) {
 		Data IntrospectionFields `json:"data"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil || env.Kind != "HostIntrospection" || env.Data.Consent != "accepted" {
+		t.Fatalf("json %q: %v", out.String(), err)
+	}
+}
+
+// On a Mac with the package recorded for the deployment, status shows the
+// runtime the runs boot on, or that they are not introspected and why.
+func TestIntrospectionStatusShowsTheIntrospectedRuntime(t *testing.T) {
+	r := rec(canon(t, signedIn), true, "sre")
+	r.Contain = hostlease.ContainAccepted
+	setup(t, true, r)
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Dir(ls.Dir())
+	prefix := filepath.Join(t.TempDir(), ".brig-introspection")
+	for _, d := range []string{"libexec", "data/kernel", "data/boot", "state/introspect", "host"} {
+		if err := os.MkdirAll(filepath.Join(prefix, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for rel, mode := range map[string]os.FileMode{
+		".brig-introspection": 0o600, "libexec/hull": 0o755, "libexec/sidecar": 0o755, "data/kernel/vmlinux": 0o644,
+	} {
+		if err := os.WriteFile(filepath.Join(prefix, rel), []byte("x"), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, _ := json.Marshal(map[string]string{"deployment": r.Deployment, "platform": "darwin/arm64", "prefix": prefix})
+	if err := os.MkdirAll(filepath.Join(stateDir, "host"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "host", "introspection-runtime.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"introspection", "status"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "runtime:    " + filepath.Join(prefix, "libexec", "hull") + " (runs are introspected)\n"; !strings.Contains(out.String(), want) {
+		t.Fatalf("status lacks %q:\n%s", want, out.String())
+	}
+
+	if err := os.Remove(filepath.Join(prefix, ".brig-introspection")); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := hostCmd(&out, []string{"introspection", "status", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	var env struct {
+		Data IntrospectionFields `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil || env.Data.Runtime != "" || !strings.Contains(env.Data.RuntimeProblem, ".brig-introspection is not there") {
 		t.Fatalf("json %q: %v", out.String(), err)
 	}
 }
@@ -128,12 +184,12 @@ func TestIntrospectionDepsPerPlatform(t *testing.T) {
 		t.Fatal(err)
 	}
 	inst, ok := mac.Installer.(introspection.MacInstaller)
-	if !ok || inst.Prefix != prefix || mac.Platform != introspection.PlatformDarwinARM64 ||
+	if !ok || inst.Prefix != prefix || mac.Platform != introspection.PlatformDarwinARM64 || mac.RuntimePrefix != prefix ||
 		mac.AgentDir != filepath.Join(prefix, "state") || mac.InstalledOnDisk == nil || mac.RestartWarden == nil {
 		t.Fatalf("darwin deps: installer %#v, platform %s, agent %s", mac.Installer, mac.Platform, mac.AgentDir)
 	}
-	wantAudit := []string{filepath.Join(stateDir, "host", "broker", "audit.log"),
-		filepath.Join(prefix, "state", "brig", "host", "broker", "audit.log")}
+	// The runs are this brig's own, so its broker's log is the one.
+	wantAudit := []string{filepath.Join(stateDir, "host", "broker", "audit.log")}
 	if strings.Join(mac.BrokerAudit, ",") != strings.Join(wantAudit, ",") {
 		t.Fatalf("darwin broker audit %v, want %v", mac.BrokerAudit, wantAudit)
 	}
@@ -142,7 +198,7 @@ func TestIntrospectionDepsPerPlatform(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := linux.Installer.(introspection.ScriptInstaller); !ok || linux.InstalledOnDisk != nil ||
+	if _, ok := linux.Installer.(introspection.ScriptInstaller); !ok || linux.InstalledOnDisk != nil || linux.RuntimePrefix != "" ||
 		linux.AgentDir != filepath.Join(home, ".local", "share", "brig", "agent") || linux.Platform != introspection.PlatformLinuxAMD64 ||
 		strings.Join(linux.BrokerAudit, ",") != wantAudit[0] {
 		t.Fatalf("linux deps changed: installer %#v, agent %s, audit %v", linux.Installer, linux.AgentDir, linux.BrokerAudit)
