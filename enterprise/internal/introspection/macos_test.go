@@ -454,6 +454,7 @@ func newMacEnableFixture(t *testing.T) (*enableFixture, string, *[]*exec.Cmd) {
 	fx.deps.Platform = PlatformDarwinARM64
 	fx.deps.AgentDir = MacAgentDir(prefix)
 	fx.deps.InstalledOnDisk = MacPackageInstalled(prefix)
+	fx.deps.RuntimePrefix = prefix
 	fx.deps.Installer = MacInstaller{Prefix: prefix, TempDir: tmp, Run: func(c *exec.Cmd) error {
 		fx.installs++
 		ran = append(ran, c)
@@ -471,9 +472,7 @@ func newMacEnableFixture(t *testing.T) (*enableFixture, string, *[]*exec.Cmd) {
 				return err
 			}
 		}
-		if err := os.WriteFile(filepath.Join(prefix, ".brig-introspection"), nil, 0o600); err != nil {
-			return err
-		}
+		makePackage(t, prefix)
 		return os.WriteFile(filepath.Join(prefix, "bin", "brig-introspection-warden"), []byte("#!/bin/sh\n"), 0o755)
 	}}
 	fx.deps.RestartWarden = LaunchdRestart{Prefix: prefix, Run: func(c *exec.Cmd) ([]byte, error) {

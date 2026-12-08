@@ -22,6 +22,9 @@ import (
 )
 
 func main() {
+	// On a Mac with the introspection package enabled, the runs boot on its
+	// hull. First, so nothing of the core has read the environment yet.
+	introspect()
 	// enable and disable restart a running reporting agent, so it reads the
 	// host record they changed.
 	hostcmd.StartAgent = startAgent

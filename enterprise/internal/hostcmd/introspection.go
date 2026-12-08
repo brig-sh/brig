@@ -31,6 +31,12 @@ type IntrospectionFields struct {
 	Digest     string   `json:"digest"`
 	Expires    string   `json:"expires"`
 	Kinds      []string `json:"kinds"`
+	// Runtime is, on a Mac with the package installed for the deployment,
+	// the hull its runs boot on, introspected. RuntimeProblem says why runs
+	// are not introspected when the package is recorded but not all there.
+	// Both are empty on Linux.
+	Runtime        string `json:"runtime,omitempty"`
+	RuntimeProblem string `json:"runtimeProblem,omitempty"`
 }
 
 // introspectionCmd is brig host introspection status|enable|disable [URL].
@@ -96,7 +102,8 @@ func introspectionCmd(out io.Writer, args []string) error {
 				return err
 			}
 			if prefix, ok := macPrefix(); ok {
-				_, err := fmt.Fprintf(out, "%s/share/install-macos.sh --uninstall --prefix %s removes it.\n", prefix, prefix)
+				_, err := fmt.Fprintf(out, "Runs for %s boot on the stock runtime again. %s/share/install-macos.sh --uninstall --prefix %s removes the package.\n",
+					d, prefix, prefix)
 				return err
 			}
 			return nil
@@ -119,7 +126,7 @@ func introspectionCmd(out io.Writer, args []string) error {
 			fmt.Fprintf(out, "The introspection bundle %s is already installed.\n", clean(res.Version))
 		}
 		if prefix, ok := macPrefix(); ok {
-			fmt.Fprintf(out, "Only runs through %s/bin/brig-introspection are introspected.\n", prefix)
+			fmt.Fprintf(out, "Runs for %s are introspected: they boot on %s/libexec/hull.\n", d, prefix)
 		}
 		_, err = fmt.Fprintf(out, "The warden reports %s to %s.\n", strings.Join(res.Kinds, ", "), d)
 		return err
@@ -140,6 +147,15 @@ func introspectionStatus(out io.Writer, d nofireauth.Deployment, rec hostlease.H
 		f.Expires = desc.ExpiresAt.Format(time.RFC3339)
 		f.Kinds = slices.Clone(desc.Kinds)
 	}
+	if rr, ok := introspection.ReadRuntimeRecord(stateDir); ok && rr.Deployment == d.String() {
+		if err := introspection.CheckPackage(rr.Prefix); err != nil {
+			// Not clean, which cuts a long line: the error names paths of
+			// the record, which checkMacPrefix keeps to graphic characters.
+			f.RuntimeProblem = err.Error()
+		} else {
+			f.Runtime = filepath.Join(rr.Prefix, "libexec", "hull")
+		}
+	}
 	if asJSON {
 		return json.NewEncoder(out).Encode(map[string]any{"apiVersion": "brig.sh/v1alpha1", "kind": "HostIntrospection", "data": f})
 	}
@@ -149,6 +165,15 @@ func introspectionStatus(out io.Writer, d nofireauth.Deployment, rec hostlease.H
 	}
 	_, err := fmt.Fprintf(out, "deployment: %s\nconsent:    %s\ngranted:    %t\ninstalled:  %s\ndigest:     %s\nexpires:    %s\nreports:    %s\n",
 		f.Deployment, f.Consent, f.Granted, f.Installed, f.Digest, f.Expires, kinds)
+	if err != nil {
+		return err
+	}
+	switch {
+	case f.Runtime != "":
+		_, err = fmt.Fprintf(out, "runtime:    %s (runs are introspected)\n", f.Runtime)
+	case f.RuntimeProblem != "":
+		_, err = fmt.Fprintf(out, "runtime:    stock (runs are not introspected: %s)\n", f.RuntimeProblem)
+	}
 	return err
 }
 
@@ -218,14 +243,8 @@ func introspectionDepsFor(goos, goarch, stateDir string) (introspection.Deps, er
 		deps.RestartWarden = introspection.LaunchdRestart{Prefix: prefix}.Restart
 		deps.AgentDir = introspection.MacAgentDir(prefix)
 		deps.InstalledOnDisk = introspection.MacPackageInstalled(prefix)
-		// The introspected runs are the package's brig-introspection ones,
-		// whose broker keeps its audit log under the package's own state
-		// directory. This brig's own log is read too: with introspection on,
-		// its reporting agent leaves the broker's refusals to the warden.
+		deps.RuntimePrefix = prefix
 		deps.BrokerAudit = []string{audit}
-		if pkgAudit := filepath.Join(prefix, "state", "brig", "host", "broker", "audit.log"); pkgAudit != audit {
-			deps.BrokerAudit = append(deps.BrokerAudit, pkgAudit)
-		}
 		return deps, nil
 	}
 	agentDir, err := introspection.DefaultAgentDir()

@@ -25,6 +25,8 @@
 // into a private directory, refusing links and paths that leave it, runs the
 // package's own install-macos.sh only when it is byte for byte the installer
 // it checked, and writes the warden's settings under the package's prefix.
+// The package carries no brig: Enable records it, and Activate then boots the
+// runs of the deployment on the package's hull, introspected (runtime.go).
 //
 // Every file it writes under the brig tree or the state directory goes through
 // an os.Root and is refused when a link stands in its place or in place of a

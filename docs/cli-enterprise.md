@@ -354,28 +354,57 @@ the steps above differ in three places:
   `install-macos.sh` with `bash`, from inside the package, as
   `install-macos.sh --prefix ~/.brig-introspection`, and only when that file is
   byte for byte the installer it checked in step 3. The package keeps
-  everything under that prefix, apart from any other brig or hull on the Mac.
-  It is the package's own default, and not under `~/.brig`, because the
-  package refuses a prefix inside the state directory of another brig. A home
-  directory with a space in its path cannot hold the package, and Brig says
-  so.
-- Step 4 backs up `~/.brig`, the package's `etc`, `share` and `config`, and
-  the warden's launchd agent. The package's binaries and guest are left out,
+  everything under that prefix. The package carries no brig. It carries hull
+  with the introspection patches, `hvi`, the introspection sidecar, the
+  warden, and the telemetry guest. The prefix is the package's own default,
+  and not under `~/.brig` or `~/.hull`, because the package refuses a prefix
+  inside either. A home directory with a space in its path cannot hold the
+  package, and Brig says so.
+- Step 4 backs up `~/.brig`, the package's `etc` and `share`, and the
+  warden's launchd agent. The package's binaries and guest are left out,
   because the installer replaces them whole from the signed package.
 - Step 7 writes the settings and keys under
   `~/.brig-introspection/state/warden/` and restarts the warden, the launchd
   agent `sh.brig.introspection.warden`, through the package's
-  `bin/brig-introspection-warden restart`.
+  `bin/brig-introspection-warden restart`. It also records the package in
+  `host/introspection-runtime.json` under the state directory.
 
-Only runs started through `~/.brig-introspection/bin/brig-introspection` are
-introspected: that wrapper boots each sandbox on `hvi` with introspection on.
-A `brig run` of the brig that installed the package is not watched by the
-warden. The warden's settings name the broker audit logs of both.
+From then on, your own `brig run` and `brig sh` are introspected when they
+report to that deployment. There is no second brig to run. Brig
+boots each sandbox on the package's hull, `~/.brig-introspection/libexec/hull`,
+on `hvi`, with the package's guest (`BRIG_BOOT_ASSETS` names its `data/boot`).
+It hands hull `HULL_INTROSPECT=1` and the paths of the sidecar, of the guest's
+`vmlinux` and of the capture directory `state/introspect`, where the warden
+reads the captures. Brig passes hull no `--store-dir`, so hull keeps its
+default store, `~/.hull/store`. The sandboxes you had before stay listed,
+and the warden reads the same instance records. Every verb uses that hull,
+so `brig ls`, `brig doctor` and `brig info` show it as the runtime.
 
-If the package is no longer at the prefix, for example after an uninstall by
-hand, `enable` installs it again, even for the same description.
-`~/.brig-introspection/share/install-macos.sh --uninstall --prefix
-~/.brig-introspection` removes the package.
+A run is not introspected, and runs as you asked, when you set one of these
+to something other than the package's: `BRIG_RUNTIME` (other than `hull`),
+`BRIG_RUNTIME_BIN`, `BRIG_HYPERVISOR` (other than `hvi`), `BRIG_BOOT_ASSETS`
+or `HULL_BOOT_ASSETS`. Brig does not override them. A verb that boots or
+joins a sandbox says in one line that the run is not introspected, and which
+setting is why. A profile's `runtimeBin` loses to the package's hull, as it loses to
+`BRIG_RUNTIME_BIN`. A profile that boots on `vz`, such as a graphical one, is
+refused by hull while introspection is on, because hull introspects on `hvi`
+only.
+
+If the package is not all there, for example after an uninstall by hand, a
+run is not stopped. It boots on the stock runtime, and one line says that it
+is not introspected, what is missing, and that `enable` installs it again.
+`enable` then installs the package again, even for the same description.
+Brig refuses nothing here because the run is still bound by its lease and its
+policies. Only the warden's view is missing, and every run says so.
+
+The package's guest is not Brig's signed boot bundle. Brig checked the
+package's signature and digests when it installed it, but a run treats a
+directory in `BRIG_BOOT_ASSETS` as your own build, as it does for any
+directory named there. See `BRIG_VERIFY` in [cli.md](cli.md).
+
+`brig host introspection disable` removes the record, so runs boot on the
+stock runtime again. `~/.brig-introspection/share/install-macos.sh
+--uninstall --prefix ~/.brig-introspection` removes the package.
 
 While introspection is on, the warden reports every broker route, refusals
 included, so the reporting agent no longer sends the broker's refusals itself:
@@ -387,15 +416,18 @@ reports, or stops sending them beside one that now does.
 
 `brig host introspection disable` revokes the warden connector at the
 deployment, turns the warden's reporting off and removes both key files. The
-bundle stays installed, and the warden goes on enforcing; on macOS too,
-where disable does not run the package's uninstall. If the deployment
+bundle stays installed, and the warden goes on enforcing. On macOS the
+package stays installed too, but runs boot on the stock runtime again, so the
+warden sees no new run. If the deployment
 cannot be reached, the files are still removed, and Brig says the warden's key
 stays valid until an administrator revokes it.
 
 `brig host introspection status` shows your answer to the containment
 question, whether the lease grants introspection, and the version, digest,
 expiry and reported kinds of the installed bundle, on Linux and macOS alike.
-It asks no server and prints no key.
+On macOS it also shows the runtime the runs boot on, introspected, or why they
+are not introspected when the package is not all there. It asks no server and
+prints no key.
 
 A link in place of any file or directory these commands write is refused, and
 nothing is written through it.

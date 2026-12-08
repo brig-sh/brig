@@ -46,6 +46,11 @@ type Deps struct {
 	// descriptor is the one installed last. nil is yes, as on Linux; on macOS
 	// it is MacPackageInstalled, so an --uninstall by hand is noticed.
 	InstalledOnDisk func() bool
+	// RuntimePrefix is, on macOS, the package's prefix. Enable then records
+	// it, so the runs of the deployment boot on the package's hull (see
+	// Activate), and Disable removes the record. "" on Linux, where the
+	// bundle's runtime is the one runs use.
+	RuntimePrefix string
 	// BrokerAudit are the broker audit logs of this host's user.
 	BrokerAudit []string
 	// Platform is this host's platform, such as linux/amd64.
@@ -216,6 +221,14 @@ func Enable(ctx context.Context, deps Deps, rec hostlease.HostRecord, lease host
 	if err := writeFile(stateRoot, installedName(rec.Deployment), b, 0o600); err != nil {
 		return Result{}, err
 	}
+	if deps.RuntimePrefix != "" {
+		if err := writeRuntimeRecord(stateRoot, RuntimeRecord{
+			Deployment: rec.Deployment, Platform: d.Bundle.Platform, Prefix: deps.RuntimePrefix,
+			Version: d.Bundle.Version, Digest: d.Bundle.Ref,
+		}); err != nil {
+			return Result{}, err
+		}
+	}
 	rec.Introspection = true
 	if err := deps.SaveRecord(rec); err != nil {
 		return Result{}, fmt.Errorf("cannot keep the host record: %w", err)
@@ -291,6 +304,12 @@ func readSmall(root *os.Root, rel string) ([]byte, error) {
 func Disable(ctx context.Context, deps Deps, rec hostlease.HostRecord, token string) error {
 	var revokeErr error
 	if root, err := os.OpenRoot(deps.StateDir); err == nil {
+		// First, so that runs go back to the stock runtime whatever fails
+		// after it.
+		if err := removeRuntimeRecord(root, rec.Deployment); err != nil {
+			root.Close()
+			return err
+		}
 		if f, ok := readInstalled(root, rec); ok && f.WardenConnector != "" {
 			revokeErr = revokeWarden(ctx, deps.HTTP, rec, token, deps.Version)
 		}
