@@ -66,8 +66,10 @@ line.
 {"v":1,"op":"version"}
 ```
 
-`agent` is a profile name or alias. `name` is the optional session name and
-follows the same rules as `brig --name`.
+`agent` is a profile name or alias. Omit `name` to use its default session.
+For a session named `refactor`, send `refactor` as `name`. On the CLI, the
+same session is addressed as `claude-code@refactor`. See
+[Session names](migration.md#session-names).
 
 A response looks like:
 
