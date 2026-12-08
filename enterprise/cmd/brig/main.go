@@ -22,6 +22,9 @@ import (
 )
 
 func main() {
+	// enable and disable restart a running reporting agent, so it reads the
+	// host record they changed.
+	hostcmd.StartAgent = startAgent
 	host := &hostlease.Runner{
 		Deps: hostlease.Deps{Version: buildinfo.Read().Version},
 		Token: func(d nofireauth.Deployment) hostlease.TokenResult {

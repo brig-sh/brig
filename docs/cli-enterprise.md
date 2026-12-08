@@ -333,6 +333,10 @@ While introspection is on, the warden reports every broker route, refusals
 included, so the reporting agent no longer sends the broker's refusals itself:
 a refusal reaches the deployment once.
 
+Enable and disable restart the reporting agent when one is running, so it
+reads the change at once: it stops leaving refusals to a warden that no longer
+reports, or stops sending them beside one that now does.
+
 `brig host introspection disable` revokes the warden connector at the
 deployment, turns the warden's reporting off and removes both key files. The
 bundle stays installed, and the warden goes on enforcing. If the deployment
