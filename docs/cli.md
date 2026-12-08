@@ -635,6 +635,10 @@ The host address defaults to `127.0.0.1`, so a published port is reachable
 from this machine only. The execution envelope shows the address of each
 port.
 
+The host bind and the guest listener are separate. Inside the sandbox, the
+service must listen on the guest's network address. A service listening only
+on the guest's `127.0.0.1` does not answer a published port.
+
 A publication belongs to the sandbox and outlives a run. `brig stop`
 releases the host port and keeps the publication, so the next `brig run`
 opens the same ports again. `brig network unpublish` removes one, and
