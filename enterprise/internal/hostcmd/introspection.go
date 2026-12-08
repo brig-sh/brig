@@ -91,6 +91,7 @@ func introspectionCmd(out io.Writer, args []string) error {
 			if err := introspection.Disable(ctx, deps, rec, token); err != nil {
 				return errors.New(clean(err.Error()))
 			}
+			restartAgent(out, stateDir, d.String())
 			_, err := fmt.Fprintf(out, "The warden on this host no longer reports to %s, and its key is revoked. The bundle stays installed.\n", d)
 			return err
 		}
@@ -102,6 +103,7 @@ func introspectionCmd(out io.Writer, args []string) error {
 		if err != nil {
 			return errors.New(clean(err.Error()))
 		}
+		restartAgent(out, stateDir, d.String())
 		if res.Installed {
 			fmt.Fprintf(out, "Installed the introspection bundle %s (%s).\n", clean(res.Version), res.Digest)
 			if res.Backup != "" {
@@ -139,6 +141,38 @@ func introspectionStatus(out io.Writer, d nofireauth.Deployment, rec hostlease.H
 	_, err := fmt.Fprintf(out, "deployment: %s\nconsent:    %s\ngranted:    %t\ninstalled:  %s\ndigest:     %s\nexpires:    %s\nreports:    %s\n",
 		f.Deployment, f.Consent, f.Granted, f.Installed, f.Digest, f.Expires, kinds)
 	return err
+}
+
+// StartAgent starts the reporting agent of a deployment, as a run does. The
+// brig command sets it.
+var StartAgent func(deployment string)
+
+// agentRestartWait is how long enable and disable wait for a running
+// reporting agent to stop, as brig logout waits.
+var agentRestartWait = 5 * time.Second
+
+// restartAgent ends the reporting agent running for deployment, if one is,
+// and starts it again. An agent reads the host record and its own binary when
+// it starts. One left running would keep leaving broker refusals to a warden
+// that disable revoked, or send them beside the warden that enable started,
+// and after an upgrade it would run the brig it started from. With no agent
+// running there is nothing to restart: the next run starts one.
+func restartAgent(out io.Writer, stateDir, deployment string) {
+	if !hostlease.LockHeld(stateDir, deployment) {
+		return
+	}
+	if err := hostlease.WriteStopMarker(stateDir, deployment, "introspection changed", now()); err != nil {
+		fmt.Fprintf(out, "Could not restart the reporting agent: %s. It picks up the change when it next starts.\n", clean(err.Error()))
+		return
+	}
+	hostlease.WaitForUnlock(stateDir, deployment, agentRestartWait)
+	if err := hostlease.RemoveStopMarker(stateDir, deployment); err != nil {
+		fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s. brig login clears it.\n", deployment, clean(err.Error()))
+		return
+	}
+	if StartAgent != nil {
+		StartAgent(deployment)
+	}
 }
 
 func introspectionDeps(stateDir string) (introspection.Deps, error) {
