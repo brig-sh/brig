@@ -419,7 +419,9 @@ against that signed record, as it checks the
 [Linux runtime bundle](security.md#the-linux-runtime-bundle). The summary
 then says the boot assets verified, and `BRIG_VERIFY=require` boots the run.
 A kernel or initrd that is not what the record lists, or a signature that
-does not verify, refuses the run in every mode except `off`.
+does not verify, refuses the run in every mode except `off`. When brig cannot
+check the signature, because cosign is not installed or Sigstore cannot be
+reached, `warn` says so and boots, and `require` refuses the run.
 
 A record whose `checksums.txt` no longer lists the `SHA256SUMS` beside it,
 as after the package is reinstalled by hand over an earlier one, is a

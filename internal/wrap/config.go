@@ -228,10 +228,12 @@ type Config struct {
 	// imageCheck is what the guest image check of this run found, nil when
 	// none ran. The boot record reads it; see recordBoot.
 	imageCheck *verify.Result
-	// bundleRecord is the BRIG_BOOT_ASSETS directory when it holds the Linux
-	// runtime bundle's record. The record, not the boot bundle's signature,
-	// vouches for the files there, so verifyBootAssets leaves the signature
-	// alone and checkBootDigests checks the record instead.
+	// bundleRecord is the BRIG_BOOT_ASSETS directory when it holds a release's
+	// record of its guest: the Linux runtime bundle's, or a complete signed
+	// record on any runtime, as the macOS introspection package carries. The
+	// record, not the boot bundle's signature, vouches for the files there, so
+	// verifyBootAssets leaves the signature alone and checkBootDigests checks
+	// the record instead.
 	bundleRecord string
 	AllowRefs    bool
 	AllowDenied  bool
