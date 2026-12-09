@@ -398,8 +398,9 @@ is why. A profile's `runtimeBin` loses to the package's hull, as it loses to
 refused by hull while introspection is on, because hull introspects on `hvi`
 only.
 
-If the package is not all there, for example after an uninstall by hand, a
-run is not stopped. It boots on the stock runtime, and one line says that it
+If the package is not all there, for example after an uninstall by hand,
+or its guest's signed record no longer matches its release, a run is not
+stopped. It boots on the stock runtime, and one line says that it
 is not introspected, what is missing, and that `enable` installs it again.
 `enable` then installs the package again, even for the same description.
 Brig refuses nothing here because the run is still bound by its lease and its
@@ -417,8 +418,18 @@ introspected run hands it to the core as `BRIG_VERIFY_RUNTIME_IDENTITY` and
 against that signed record, as it checks the
 [Linux runtime bundle](security.md#the-linux-runtime-bundle). The summary
 then says the boot assets verified, and `BRIG_VERIFY=require` boots the run.
-A file the record does not list, or a signature that does not verify,
-refuses the run in every mode except `off`.
+A kernel or initrd that is not what the record lists, or a signature that
+does not verify, refuses the run in every mode except `off`.
+
+A record whose `checksums.txt` no longer lists the `SHA256SUMS` beside it,
+as after the package is reinstalled by hand over an earlier one, is a
+package that is not all there: the run boots on the stock runtime, says
+so, and `enable` installs the package again. Brig reads only the two small
+files for this, on every invocation. It does not hash the kernel on every
+command; the check before each boot does. When `enable` keeps no record, it
+removes any `checksums.txt` and signature files an earlier install left
+beside the guest. A package that an earlier Brig installed without a record
+is installed again by the next `enable`, which keeps the record.
 
 An older package (rc11, rc12) keeps no such record, and neither does one
 installed from an artifact without the signature of its `checksums.txt`. A

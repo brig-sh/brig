@@ -198,37 +198,37 @@ func (m MacInstaller) Install(ctx context.Context, req InstallRequest) error {
 // record that does not verify refuses every run in every mode, and without
 // one the runs keep the warning they had before.
 //
-// Nothing is copied, and the runs keep that warning, for a package with no
+// Nothing is kept, and the runs keep that warning, for a package with no
 // data/boot/SHA256SUMS (rc11 and rc12 have none), for an artifact that
 // carries no signature of its checksums.txt, which an older publisher made
 // and which leaves nothing to vouch for the record with, and for a key
 // signer, which only a test build accepts and whose signature the core's
-// keyless record check cannot take.
+// keyless record check cannot take. Whatever release files stand beside the
+// guest are removed then too: install-macos.sh may leave data/boot as it
+// was, and a checksums.txt of an earlier install beside this package's
+// SHA256SUMS is a complete record that no longer binds, which the core
+// refuses in every mode but off.
 func (m MacInstaller) keepBootRecord(req InstallRequest) error {
-	if req.Checksums == "" || req.ChecksumsSig == "" || req.ChecksumsCert == "" ||
-		req.IdentityRegexp == "" || req.Issuer == "" {
-		return nil
-	}
 	root, err := os.OpenRoot(m.Prefix)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
+	keep := req.Checksums != "" && req.ChecksumsSig != "" && req.ChecksumsCert != "" &&
+		req.IdentityRegexp != "" && req.Issuer != ""
 	fi, err := root.Lstat(path.Join(pkgBootAssets, verify.RecordFile))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil
+		keep = false
 	case err != nil:
 		return err
 	case !fi.Mode().IsRegular():
 		return fmt.Errorf("%w: %s", ErrLinkInPlace, path.Join(pkgBootAssets, verify.RecordFile))
 	}
-	var copied []string
-	undo := func() {
-		for _, rel := range copied {
-			_ = removeFile(root, rel)
-		}
+	if !keep {
+		return dropBootRecord(root)
 	}
+	undo := func() { _ = dropBootRecord(root) }
 	for _, f := range []struct{ src, name string }{
 		{req.Checksums, checksumsName},
 		{req.ChecksumsSig, checksumsSigName},
@@ -244,12 +244,34 @@ func (m MacInstaller) keepBootRecord(req InstallRequest) error {
 			undo()
 			return fmt.Errorf("cannot keep %s beside the package's guest: %w", f.name, err)
 		}
-		copied = append(copied, rel)
 	}
 	policy := verify.Policy{Identity: req.IdentityRegexp, Issuer: req.Issuer, Cosign: m.cosign()}
 	if err := checkBootRecord(filepath.Join(m.Prefix, filepath.FromSlash(pkgBootAssets)), policy); err != nil {
 		undo()
 		return fmt.Errorf("%w: %v", ErrBootRecord, err)
+	}
+	return nil
+}
+
+// dropBootRecord removes the release files beside the package's guest, so
+// what is left there is no signed record. A link in place of one is removed,
+// not followed: os.Root removes the link itself. A directory in place of one
+// is an error, since removing it is not Brig's to do.
+func dropBootRecord(root *os.Root) error {
+	for _, name := range []string{checksumsName, checksumsSigName, checksumsCertName} {
+		rel := path.Join(pkgBootAssets, name)
+		fi, err := root.Lstat(rel)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue
+		case err != nil:
+			return err
+		case fi.IsDir():
+			return fmt.Errorf("%w: %s", ErrLinkInPlace, rel)
+		}
+		if err := root.Remove(rel); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -266,22 +288,21 @@ var ErrBootRecord = errors.New("the introspection package's record of its guest 
 var pkgGuestFiles = []string{"Image", "container-initrd"}
 
 // checkBootRecord checks the record in dir as the core checks it before a
-// boot: the release's checksums.txt lists SHA256SUMS, every file SHA256SUMS
-// lists is beside it with that digest, the guest's files among them, and
-// policy verifies the signature on checksums.txt.
+// boot: the release's checksums.txt lists SHA256SUMS, the guest's kernel and
+// initrd are beside it with the digests SHA256SUMS lists for them, and policy
+// verifies the signature on checksums.txt. Only the two files a run boots are
+// hashed, as the core hashes only those: a further name in the record is no
+// file a run reads, and failing enable over it would refuse a package whose
+// guest verifies.
 func checkBootRecord(dir string, policy verify.Policy) error {
 	rec, err := verify.ReadBundleRecord(dir)
 	if err != nil {
 		return err
 	}
 	for _, name := range pkgGuestFiles {
-		if rec.Files[name] == "" {
+		want := rec.Files[name]
+		if want == "" {
 			return fmt.Errorf("%s lists no %s", verify.RecordFile, name)
-		}
-	}
-	for name, want := range rec.Files {
-		if !filepath.IsLocal(name) || filepath.Base(name) != name {
-			return fmt.Errorf("%s lists %q, which is not a file beside it", verify.RecordFile, name)
 		}
 		got, err := verify.FileDigest(filepath.Join(dir, name))
 		if err != nil {
@@ -325,13 +346,27 @@ func readRegular(p string, max int64) ([]byte, error) {
 	return os.ReadFile(p)
 }
 
-// MacPackageInstalled reports whether the package's marker is at prefix. An
-// --uninstall by hand removes it, and Enable then installs again even though
-// the descriptor it installed last is the one the deployment describes.
+// MacPackageInstalled reports whether the package at prefix is installed
+// whole, so Enable may skip installing it when the descriptor is the one it
+// installed last. When it says no, Enable installs again:
+//
+//   - CheckPackage finds it broken: no marker after an --uninstall by hand, a
+//     file a run needs gone, or a boot record that no longer matches its
+//     release. Activate sends every run of such a package to the stock
+//     runtime and says that enable installs it again, so enable must.
+//   - Its guest has a SHA256SUMS and no complete signed record beside it: a
+//     package an earlier Brig installed, which kept no record, or one whose
+//     record keepBootRecord removed. Installing again keeps the record when
+//     the artifact carries its signature. An artifact without one installs
+//     again on every enable and still keeps none; no published artifact of a
+//     package with a SHA256SUMS lacks it.
 func MacPackageInstalled(prefix string) func() bool {
 	return func() bool {
-		fi, err := os.Lstat(filepath.Join(prefix, macMarker))
-		return err == nil && fi.Mode().IsRegular()
+		if CheckPackage(prefix) != nil {
+			return false
+		}
+		boot := filepath.Join(prefix, filepath.FromSlash(pkgBootAssets))
+		return verify.HasSignedRecord(boot) || !verify.HasBundleRecord(boot)
 	}
 }
 
