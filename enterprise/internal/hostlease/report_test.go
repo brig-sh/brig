@@ -51,9 +51,14 @@ func TestWaitForUnlock(t *testing.T) {
 	if !WaitForUnlock(dir, dep, 2*time.Second) {
 		t.Fatal("WaitForUnlock gave up while the lock was about to free")
 	}
-	// A lock that never frees times out.
-	held, _, _ := TryLock(dir, dep)
-	_ = held
+	// A lock that never frees times out. The unlock func is kept until the
+	// test ends: dropped, it and the file it closes over can be collected, and
+	// the file's finalizer closes it, which releases the lock mid-test.
+	held, ok, _ := TryLock(dir, dep)
+	if !ok {
+		t.Fatal("could not take the lock again")
+	}
+	defer held()
 	if WaitForUnlock(dir, dep, 100*time.Millisecond) {
 		t.Fatal("WaitForUnlock said free while the lock was held")
 	}
