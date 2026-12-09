@@ -1391,7 +1391,9 @@ unset the variable or point it at `ghcr.io/brig-sh/boot-assets`.
 The Linux runtime bundle ships its own kernel and initrd, and its signed
 release lists their checksums in a `SHA256SUMS`. On Linux, when the
 directory `BRIG_BOOT_ASSETS` names holds a `SHA256SUMS`, Brig checks that
-record instead of the boot bundle's signature:
+record instead of the boot bundle's signature. On any runtime, so does a
+directory that holds a release's complete signed record, as the last
+paragraph of this section says:
 
 1. The kernel and initrd must hash to what `SHA256SUMS` lists.
 2. The release's `checksums.txt` must list that `SHA256SUMS`.
@@ -1412,8 +1414,16 @@ put the files back, reinstall the bundle with `install.sh`.
 The first two checks need no network, so a changed file refuses even where
 the signature cannot be checked.
 
-Only a run through nerdctl, or through hull on Linux, reads the record. On
-hull on macOS a `SHA256SUMS` in a named directory is ignored.
+On nerdctl and on hull on Linux, a `SHA256SUMS` alone takes a named
+directory to this check, so a bundle with a signature file missing is
+reported as one that cannot be checked. On any other runtime, hull on macOS
+among them, Brig reads the record only when all four files are beside the
+kernel, each a regular file: `SHA256SUMS`, `checksums.txt`,
+`checksums.txt.sig` and `checksums.txt.pem`. A `SHA256SUMS` alone, such as
+hull keeps in its own asset directory, is ignored there, and the directory
+gets the boot bundle's check. The macOS introspection package of Brig
+Enterprise keeps a complete record beside its guest; see
+[cli-enterprise.md](cli-enterprise.md).
 
 #### After the check
 

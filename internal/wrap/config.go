@@ -146,8 +146,9 @@ type Config struct {
 	Verify       verify.Mode
 	VerifyPolicy verify.Policy
 	// RuntimePolicy is who signs the Linux runtime bundle's releases, whose
-	// record vouches for the kernel and initrd the bundle carries. A zero
-	// value is the bundle's own release workflow.
+	// record vouches for the kernel and initrd the bundle carries, and of any
+	// other release whose complete signed record a named boot directory
+	// keeps. A zero value is the bundle's own release workflow.
 	RuntimePolicy verify.Policy
 	// Network is the posture this run was resolved to, which is the one the
 	// next boot gets. Held here so the envelope, the report and the spec

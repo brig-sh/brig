@@ -295,10 +295,18 @@ func TestAChangedKernelRefusesWhereTheSignatureCannotBeChecked(t *testing.T) {
 }
 
 // The runtime bundle runs on Linux alone. On hull, a named directory that
-// holds a SHA256SUMS is somebody's build, and it gets the boot bundle's
-// check, not the runtime bundle's.
+// holds a SHA256SUMS and no release beside it, as hull's own asset directory
+// does, is somebody's build, and it gets the boot bundle's check, not the
+// runtime bundle's. A complete signed record is another matter; see
+// TestASignedRecordVouchesOnAMacHull.
 func TestASHA256SUMSOnHullIsNotTheRuntimeBundle(t *testing.T) {
-	c, rr, log := bundleRecordRun(t, verify.Warn, runtimeBundleDir(t, publishedKernel), "ok")
+	assets := runtimeBundleDir(t, publishedKernel)
+	for _, name := range []string{"checksums.txt", "checksums.txt.sig", "checksums.txt.pem"} {
+		if err := os.Remove(filepath.Join(filepath.Dir(assets.Kernel), name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, rr, log := bundleRecordRun(t, verify.Warn, assets, "ok")
 	rr.kind = "hull"
 	registryServes(t, published())
 
