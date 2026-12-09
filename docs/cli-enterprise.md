@@ -383,14 +383,15 @@ so `brig ls`, `brig doctor` and `brig info` show it as the runtime.
 A run is not introspected, and runs as you asked, when you set one of these
 to something other than the package's: `BRIG_RUNTIME` (other than `hull`),
 `BRIG_RUNTIME_BIN`, the hypervisor (other than `hvi`), `BRIG_BOOT_ASSETS` or
-`HULL_BOOT_ASSETS`. The same holds for `BRIG_VERIFY=require`: it checks a
-directory in `BRIG_BOOT_ASSETS` against Brig's published boot assets, and the
-package's guest is the telemetry kernel, so every run would be refused. The
-hypervisor and the verify mode are read as a run reads them, the agent's own
-`BRIG_<AGENT>_HYPERVISOR` or `BRIG_<AGENT>_VERIFY` before `BRIG_HYPERVISOR` or
-`BRIG_VERIFY`, with `<AGENT>` the profile the run resolves: `brig run claude`
-and `brig claude@refactor` read `BRIG_CLAUDE_CODE_HYPERVISOR`. `strict` is
-`require` under another name. Brig does not override them. A verb that boots or joins a
+`HULL_BOOT_ASSETS`. With a package that keeps a signed record of its guest,
+as described below, the same holds for `BRIG_VERIFY_RUNTIME_IDENTITY` and
+`BRIG_VERIFY_RUNTIME_ISSUER` set to anything but the package's signer. With
+an older package, it holds for `BRIG_VERIFY=require` instead. These settings
+are read as a run reads them, the agent's own `BRIG_<AGENT>_<KEY>`, such as
+`BRIG_<AGENT>_HYPERVISOR`, before `BRIG_<KEY>`, with `<AGENT>` the profile
+the run resolves: `brig run claude` and `brig claude@refactor` read
+`BRIG_CLAUDE_CODE_HYPERVISOR`. `strict` is `require` under another name.
+Brig does not override them. A verb that boots or joins a
 sandbox says in one line that the run is not introspected, and which setting
 is why. A profile's `runtimeBin` loses to the package's hull, as it loses to
 `BRIG_RUNTIME_BIN`. A profile that boots on `vz`, such as a graphical one, is
@@ -404,10 +405,28 @@ is not introspected, what is missing, and that `enable` installs it again.
 Brig refuses nothing here because the run is still bound by its lease and its
 policies. Only the warden's view is missing, and every run says so.
 
-The package's guest is not Brig's signed boot bundle. Brig checked the
-package's signature and digests when it installed it, but a run treats a
-directory in `BRIG_BOOT_ASSETS` as your own build, as it does for any
-directory named there. See `BRIG_VERIFY` in [cli.md](cli.md).
+The package's guest is the telemetry kernel and its initrd, not Brig's
+signed boot bundle. From rc13 on, the package lists both files in
+`data/boot/SHA256SUMS`, and its release's `checksums.txt` lists that file.
+The artifact carries `checksums.txt` with its keyless signature, made by the
+same release workflow that signs the artifact. `enable` keeps the three
+files beside the guest and checks them there, so a record that does not
+verify fails `enable` and no run meets it. It records the signer, and every
+introspected run hands it to the core as `BRIG_VERIFY_RUNTIME_IDENTITY` and
+`BRIG_VERIFY_RUNTIME_ISSUER`. Before each boot, the core checks the guest
+against that signed record, as it checks the
+[Linux runtime bundle](security.md#the-linux-runtime-bundle). The summary
+then says the boot assets verified, and `BRIG_VERIFY=require` boots the run.
+A file the record does not list, or a signature that does not verify,
+refuses the run in every mode except `off`.
+
+An older package (rc11, rc12) keeps no such record, and neither does one
+installed from an artifact without the signature of its `checksums.txt`. A
+run treats its guest as your own build, as it does for any directory named
+in `BRIG_BOOT_ASSETS`. Under the default `warn`, every run says that nothing
+vouches for the kernel it boots. Under `require`, the run is not
+introspected, as above, because the check would refuse the guest. See
+`BRIG_VERIFY` in [cli.md](cli.md).
 
 `brig host introspection disable` removes the record, so runs boot on the
 stock runtime again. `~/.brig-introspection/share/install-macos.sh

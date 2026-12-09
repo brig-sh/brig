@@ -19,6 +19,14 @@ type InstallRequest struct {
 	// IdentityRegexp and Issuer are the publisher identity the installer's
 	// own cosign check takes, from the descriptor.
 	IdentityRegexp, Issuer string
+	// Checksums, ChecksumsSig and ChecksumsCert are the absolute paths of the
+	// artifact's checksums.txt and of the keyless signature and certificate
+	// cosign sign-blob made for it, when the artifact carries both. All three
+	// are "" for an artifact that carries no signature of its checksums.txt.
+	// The macOS installer keeps them beside the package's guest, where they
+	// make the package's boot record (see MacInstaller.Install); the Linux
+	// installer takes no record from Brig and ignores them.
+	Checksums, ChecksumsSig, ChecksumsCert string
 }
 
 // Installer runs the bundle's installer. ScriptInstaller is the one Enable uses.

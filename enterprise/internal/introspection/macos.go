@@ -8,12 +8,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/brig-sh/brig/internal/verify"
 )
 
 // The macOS introspection package (darwin/arm64) installs under a prefix of
@@ -112,6 +116,9 @@ type MacInstaller struct {
 	// Environ is the environment the allowlist reads; the default is
 	// os.Environ.
 	Environ func() []string
+	// Cosign is the cosign that checks the package's boot record; "" is
+	// BRIG_COSIGN_BIN, else cosign on PATH, as for CosignVerifier.
+	Cosign string
 }
 
 // macInstallerEnv are the variables of the caller's environment
@@ -168,7 +175,141 @@ func (m MacInstaller) Install(ctx context.Context, req InstallRequest) error {
 	if err := run(m.Command(ctx, pkg)); err != nil {
 		return fmt.Errorf("the package installer stopped: %w", err)
 	}
+	return m.keepBootRecord(req)
+}
+
+// keepBootRecord makes the package's guest a release record brig checks on
+// every run.
+//
+// A run boots the package's telemetry kernel and initrd from data/boot, which
+// the boot bundle in the registry does not list, so without a record every
+// introspected run warned that nothing vouches for its kernel, and
+// BRIG_VERIFY=require refused it. The package lists the two files in
+// data/boot/SHA256SUMS, and its release's checksums.txt lists that file; the
+// artifact carries checksums.txt with the publisher's keyless signature of
+// it. Copied beside SHA256SUMS, the four files are the complete signed record
+// the core's boot-asset check binds to on any runtime
+// (verify.HasSignedRecord), and Activate points that check at the
+// descriptor's signer.
+//
+// The record is checked here as a run will check it, files, listing and
+// signature, so a package whose record does not verify fails enable rather
+// than every run after it. On a failure the copies are removed again: a
+// record that does not verify refuses every run in every mode, and without
+// one the runs keep the warning they had before.
+//
+// Nothing is copied, and the runs keep that warning, for a package with no
+// data/boot/SHA256SUMS (rc11 and rc12 have none), for an artifact that
+// carries no signature of its checksums.txt, which an older publisher made
+// and which leaves nothing to vouch for the record with, and for a key
+// signer, which only a test build accepts and whose signature the core's
+// keyless record check cannot take.
+func (m MacInstaller) keepBootRecord(req InstallRequest) error {
+	if req.Checksums == "" || req.ChecksumsSig == "" || req.ChecksumsCert == "" ||
+		req.IdentityRegexp == "" || req.Issuer == "" {
+		return nil
+	}
+	root, err := os.OpenRoot(m.Prefix)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	fi, err := root.Lstat(path.Join(pkgBootAssets, verify.RecordFile))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("%w: %s", ErrLinkInPlace, path.Join(pkgBootAssets, verify.RecordFile))
+	}
+	var copied []string
+	undo := func() {
+		for _, rel := range copied {
+			_ = removeFile(root, rel)
+		}
+	}
+	for _, f := range []struct{ src, name string }{
+		{req.Checksums, checksumsName},
+		{req.ChecksumsSig, checksumsSigName},
+		{req.ChecksumsCert, checksumsCertName},
+	} {
+		b, err := readRegular(f.src, maxRecordFileSize)
+		if err != nil {
+			undo()
+			return fmt.Errorf("cannot read the bundle's %s: %w", f.name, err)
+		}
+		rel := path.Join(pkgBootAssets, f.name)
+		if err := writeFile(root, rel, b, 0o644); err != nil {
+			undo()
+			return fmt.Errorf("cannot keep %s beside the package's guest: %w", f.name, err)
+		}
+		copied = append(copied, rel)
+	}
+	policy := verify.Policy{Identity: req.IdentityRegexp, Issuer: req.Issuer, Cosign: m.cosign()}
+	if err := checkBootRecord(filepath.Join(m.Prefix, filepath.FromSlash(pkgBootAssets)), policy); err != nil {
+		undo()
+		return fmt.Errorf("%w: %v", ErrBootRecord, err)
+	}
 	return nil
+}
+
+// maxRecordFileSize caps each file of the boot record Brig copies, as
+// readSmall caps what it reads from the artifact.
+const maxRecordFileSize = 1 << 20
+
+// ErrBootRecord is a package whose record of its guest does not verify.
+var ErrBootRecord = errors.New("the introspection package's record of its guest did not verify, so it was not kept")
+
+// pkgGuestFiles are the files of data/boot a run boots, which the record must
+// list: hull's names for an arm64 kernel and the initrd.
+var pkgGuestFiles = []string{"Image", "container-initrd"}
+
+// checkBootRecord checks the record in dir as the core checks it before a
+// boot: the release's checksums.txt lists SHA256SUMS, every file SHA256SUMS
+// lists is beside it with that digest, the guest's files among them, and
+// policy verifies the signature on checksums.txt.
+func checkBootRecord(dir string, policy verify.Policy) error {
+	rec, err := verify.ReadBundleRecord(dir)
+	if err != nil {
+		return err
+	}
+	for _, name := range pkgGuestFiles {
+		if rec.Files[name] == "" {
+			return fmt.Errorf("%s lists no %s", verify.RecordFile, name)
+		}
+	}
+	for name, want := range rec.Files {
+		if !filepath.IsLocal(name) || filepath.Base(name) != name {
+			return fmt.Errorf("%s lists %q, which is not a file beside it", verify.RecordFile, name)
+		}
+		got, err := verify.FileDigest(filepath.Join(dir, name))
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("%s is %s, not the %s that %s lists", name, got, want, verify.RecordFile)
+		}
+	}
+	switch res := policy.Blob(rec.Checksums, rec.Signature, rec.Cert); res.Outcome {
+	case verify.Verified:
+		return nil
+	case verify.NoTooling:
+		return fmt.Errorf("cosign is not there to check the signature on %s", checksumsName)
+	default:
+		return fmt.Errorf("the signature on %s did not verify: %s", checksumsName, res.Detail)
+	}
+}
+
+// cosign is the cosign binary keepBootRecord runs.
+func (m MacInstaller) cosign() string {
+	if m.Cosign != "" {
+		return m.Cosign
+	}
+	if bin := os.Getenv("BRIG_COSIGN_BIN"); bin != "" {
+		return bin
+	}
+	return "cosign"
 }
 
 // readRegular reads the regular file p of at most max bytes. A link in its
