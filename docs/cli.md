@@ -94,6 +94,31 @@ to the agent:
 brig run claude ~/code/demo -- --version
 ```
 
+#### Progress while the sandbox starts
+
+A boot can take a minute before the agent starts. On a terminal, Brig shows
+what it is doing on one line of stderr, behind a braille spinner:
+
+```
+⠼ verifying ghcr.io/brig-sh/claude-code-stock:root... (3s)
+```
+
+The line names each slow step in turn: the image and boot-asset checks, the
+download of the kernel and initrd, the registration with the credential
+broker, the boot, and the wait for the sandbox to answer. On hull, an image
+pull shows as a step of its own. On nerdctl, the pull is part of the boot.
+The seconds show once a step takes 2 seconds. Brig clears the line before it
+prints anything else, before the agent takes the terminal, on an error, and
+on Ctrl-C. `brig sh` and `brig run -d` show the same line when they boot a
+sandbox.
+
+Brig shows the line only when stderr is a terminal and Brig is in the
+foreground. It does not show the line under `-q`, `--verbose` or `--json`,
+or when `TERM` is `dumb` or not set. In those cases, and when stderr is a
+pipe or a file, Brig writes no spinner and no control characters. Under
+`--verbose`, Brig prints its narration and the runtime's output as lines.
+The line has no color, so `NO_COLOR` does not change it.
+
 #### Run a Brigfile target
 
 ```bash

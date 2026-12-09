@@ -94,6 +94,8 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	cfg := tr.cfg
 	if jsonRun != nil {
 		jsonRun.sandbox = cfg.VMName
+		// A program reads a --json run, so it gets no progress line.
+		cfg.NoSpinner = true
 	}
 	t := cfg.Profile
 	// After --, the arguments replace the target's own, all of them: a run

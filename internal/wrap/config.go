@@ -355,6 +355,12 @@ type Config struct {
 	// caller waits for an answer that cannot arrive. See confirm.
 	NoTerminal bool
 
+	// NoSpinner keeps the progress line off the terminal. The CLI sets it for
+	// --json, whose caller is a program. See spinner.
+	NoSpinner bool
+	// spin is the run's spinner, made the first time a phase asks for it.
+	spin *spinner
+
 	Out io.Writer
 	Err io.Writer
 

@@ -381,7 +381,10 @@ func (c *Config) serveRoutes(set creds.Set) error {
 		}
 		c.routeSetup = append(c.routeSetup, setup...)
 	}
+	// The broker may have to start first.
+	end := c.phase("registering " + c.VMName + " with the credential broker")
 	_, added, err := b.Register(s)
+	end()
 	if err != nil {
 		// A credential the broker could not vend is the user's to fix on
 		// the host, so it exits as a credential failure and keeps the
