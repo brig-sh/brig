@@ -225,6 +225,7 @@ func Enable(ctx context.Context, deps Deps, rec hostlease.HostRecord, lease host
 		if err := writeRuntimeRecord(stateRoot, RuntimeRecord{
 			Deployment: rec.Deployment, Platform: d.Bundle.Platform, Prefix: deps.RuntimePrefix,
 			Version: d.Bundle.Version, Digest: d.Bundle.Ref,
+			SignerIdentity: d.Bundle.Signer.IdentityRegexp, SignerIssuer: d.Bundle.Signer.Issuer,
 		}); err != nil {
 			return Result{}, err
 		}
@@ -270,17 +271,65 @@ func installBundle(ctx context.Context, deps Deps, stateRoot *os.Root, d Descrip
 			return "", err
 		}
 	}
+	req := InstallRequest{
+		Script: abs(path.Join(work, files.Installer.Name)), Bundle: abs(path.Join(work, files.Bundle.Name)),
+		IdentityRegexp: d.Bundle.Signer.IdentityRegexp, Issuer: d.Bundle.Signer.Issuer,
+	}
+	signed, err := checksumsSigned(stateRoot, work)
+	if err != nil {
+		return "", err
+	}
+	if signed {
+		req.Checksums = abs(path.Join(work, checksumsName))
+		req.ChecksumsSig = abs(path.Join(work, checksumsSigName))
+		req.ChecksumsCert = abs(path.Join(work, checksumsCertName))
+	}
 	backup, err := deps.Backup(ctx)
 	if err != nil {
 		return "", fmt.Errorf("cannot back up the brig tree, so nothing was installed: %w", err)
 	}
-	if err := deps.Installer.Install(ctx, InstallRequest{
-		Script: abs(path.Join(work, files.Installer.Name)), Bundle: abs(path.Join(work, files.Bundle.Name)),
-		IdentityRegexp: d.Bundle.Signer.IdentityRegexp, Issuer: d.Bundle.Signer.Issuer,
-	}); err != nil {
+	if err := deps.Installer.Install(ctx, req); err != nil {
 		return backup, err
 	}
 	return backup, nil
+}
+
+// The artifact's checksums.txt, and the keyless signature and certificate
+// cosign sign-blob made for it. The publisher's cosign signature on the
+// artifact covers the artifact; this one covers checksums.txt alone, so the
+// release record that lists the package's boot assets can be checked where
+// the package is installed, on every run, without the artifact (see
+// MacInstaller.Install).
+const (
+	checksumsName     = "checksums.txt"
+	checksumsSigName  = "checksums.txt.sig"
+	checksumsCertName = "checksums.txt.pem"
+)
+
+// checksumsSigned reports whether the artifact pulled into work carries the
+// signature and certificate of its checksums.txt, both regular files of at
+// most 1 MiB. An artifact with neither is one from before its publisher
+// signed checksums.txt, and is not an error. One with only one of them, or a
+// link or an oversized file in place of either, is a broken artifact.
+func checksumsSigned(root *os.Root, work string) (bool, error) {
+	found := 0
+	for _, name := range []string{checksumsSigName, checksumsCertName} {
+		rel := path.Join(work, name)
+		if _, err := root.Lstat(rel); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if _, err := readSmall(root, rel); err != nil {
+			return false, fmt.Errorf("the bundle's %s is not usable: %w", name, err)
+		}
+		found++
+	}
+	switch found {
+	case 0:
+		return false, nil
+	case 1:
+		return false, fmt.Errorf("the bundle carries one of %s and %s and not the other", checksumsSigName, checksumsCertName)
+	}
+	return true, nil
 }
 
 // readSmall reads a regular file of at most 1 MiB under root. A link in its

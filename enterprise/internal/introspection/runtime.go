@@ -43,6 +43,13 @@ type RuntimeRecord struct {
 	Prefix  string `json:"prefix"`
 	Version string `json:"version"`
 	Digest  string `json:"digest"`
+	// SignerIdentity and SignerIssuer are the keyless signer of the package,
+	// from the descriptor Enable installed: the identity regexp and issuer of
+	// bsl-priv's release workflow. The package's record of its guest is
+	// signed by the same workflow, so a run checks it against them. Empty
+	// for a record from before Enable kept them, and for a key signer.
+	SignerIdentity string `json:"signer_identity_regexp,omitempty"`
+	SignerIssuer   string `json:"signer_issuer,omitempty"`
 }
 
 // The package files a run uses, relative to the prefix.
@@ -122,14 +129,24 @@ var ErrPackageBroken = errors.New("the introspection package is not all there")
 //
 // A setting the person made beats the package: BRIG_RUNTIME other than hull,
 // BRIG_RUNTIME_BIN, BRIG_BOOT_ASSETS or HULL_BOOT_ASSETS naming anything but
-// the package's, a hypervisor other than hvi, or BRIG_VERIFY=require. The run
-// then goes their way, and the notice says it is not introspected and which
-// setting is why. The hypervisor and the verify mode are read the way the
-// core reads them, BRIG_<AGENT>_<KEY> before BRIG_<KEY>, for each of agents,
-// the words after the verb that may name the agent. require is an override
-// because it checks a named boot directory against brig's published boot
-// assets, and the package's guest is the telemetry kernel, so every run would
-// be refused.
+// the package's, a hypervisor other than hvi, BRIG_VERIFY=require for a
+// package with no signed record of its guest, or, for one with it,
+// BRIG_VERIFY_RUNTIME_IDENTITY or _ISSUER other than the package's signer.
+// The run then goes their way, and the notice says it is not introspected and
+// which setting is why. The settings the core reads per agent are read the
+// way it reads them, BRIG_<AGENT>_<KEY> before BRIG_<KEY>, for each of
+// agents, the words after the verb that may name the agent.
+//
+// The package's guest is the telemetry kernel, which brig's published boot
+// assets do not list. A package from rc13 on keeps a complete signed record
+// of it in data/boot (MacInstaller.keepBootRecord), and the core checks a
+// named boot directory with one against that record on every run, with the
+// identity in BRIG_VERIFY_RUNTIME_IDENTITY and _ISSUER. Activate sets both to
+// the package's signer, which Enable recorded from the descriptor, so the
+// run's guest is verified and require boots it. A package without the record
+// is checked against the published boot assets, so warn says on every run
+// that nothing vouches for its kernel, and require would refuse every run:
+// for that package require stays an override.
 // hull keeps its default store, ~/.hull/store, which is the one the warden
 // reads: brig passes no --store-dir and hull reads no variable for it, so
 // only a wrapper in BRIG_RUNTIME_BIN could move it, and that is one of the
@@ -155,7 +172,13 @@ func Activate(stateDir, deployment, platform string, getenv func(string) string,
 	}
 	at := func(rel string) string { return filepath.Join(r.Prefix, filepath.FromSlash(rel)) }
 	hull, boot := at(pkgHull), at(pkgBootAssets)
-	if why := userOverride(getenv, agents, hull, boot); why != "" {
+	// Only whether the record is there is read here. The core reads the
+	// record itself before the boot and checks it, and that check is the one
+	// that decides. Enable keeps the signer whenever the installer kept the
+	// record, so a record with no signer recorded is one this brig did not
+	// make, and Activate sets no identity for it.
+	signed := r.SignerIdentity != "" && r.SignerIssuer != "" && verify.HasSignedRecord(boot)
+	if why := userOverride(getenv, agents, hull, boot, signed, r); why != "" {
 		return Activation{Notice: "brig: this run is not introspected: " + why +
 			". Unset it to have the run introspected for " + deployment}
 	}
@@ -163,7 +186,7 @@ func Activate(stateDir, deployment, platform string, getenv func(string) string,
 		return Activation{Notice: "brig: this run is not introspected and boots on the stock runtime: " +
 			err.Error() + ". brig host introspection enable installs it again"}
 	}
-	return Activation{Runtime: hull, Env: []string{
+	env := []string{
 		"BRIG_RUNTIME=hull",
 		"BRIG_RUNTIME_BIN=" + hull,
 		// brig boots a directory named here as the kernel and initrd it names,
@@ -175,12 +198,20 @@ func Activate(stateDir, deployment, platform string, getenv func(string) string,
 		"HULL_INTROSPECT_KERNEL=" + at(pkgKernel),
 		"HULL_INTROSPECT_SIDECAR=" + at(pkgSidecar),
 		"HULL_INTROSPECT_DIR=" + at(pkgIntrospectTo),
-	}}
+	}
+	if signed {
+		env = append(env,
+			"BRIG_VERIFY_RUNTIME_IDENTITY="+r.SignerIdentity,
+			"BRIG_VERIFY_RUNTIME_ISSUER="+r.SignerIssuer,
+		)
+	}
+	return Activation{Runtime: hull, Env: env}
 }
 
 // userOverride names the setting of the person's that keeps a run off the
-// package, or "".
-func userOverride(getenv func(string) string, agents []string, hull, boot string) string {
+// package, or "". signed says the package keeps a signed record of its guest
+// that r's signer can check.
+func userOverride(getenv func(string) string, agents []string, hull, boot string, signed bool, r RuntimeRecord) string {
 	if v := getenv("BRIG_RUNTIME"); v != "" && v != "hull" {
 		return "BRIG_RUNTIME is " + v + ", and introspection runs on hull"
 	}
@@ -190,9 +221,22 @@ func userOverride(getenv func(string) string, agents []string, hull, boot string
 	if n, v := agentSetting(getenv, agents, "HYPERVISOR"); v != "" && v != "hvi" {
 		return n + " is " + v + ", and hull introspects on hvi only"
 	}
-	if n, v := agentSetting(getenv, agents, "VERIFY"); v != "" && isRequire(v) {
+	if n, v := agentSetting(getenv, agents, "VERIFY"); v != "" && isRequire(v) && !signed {
 		return n + " is " + strings.TrimSpace(v) + ", which checks the guest against brig's published boot assets, " +
-			"and an introspected run boots the package's telemetry kernel"
+			"and an introspected run boots the package's telemetry kernel, which this package keeps no signed record of"
+	}
+	if signed {
+		// The core reads both per agent, and the person's value wins over the
+		// one Activate sets, so the run would check the package's record
+		// against a signer the package does not have and refuse.
+		for _, s := range []struct{ key, want string }{
+			{"VERIFY_RUNTIME_IDENTITY", r.SignerIdentity},
+			{"VERIFY_RUNTIME_ISSUER", r.SignerIssuer},
+		} {
+			if n, v := agentSetting(getenv, agents, s.key); v != "" && v != s.want {
+				return n + " is " + v + ", and an introspected run checks the package's guest against the package's own signer"
+			}
+		}
 	}
 	for _, k := range []string{"BRIG_BOOT_ASSETS", "HULL_BOOT_ASSETS"} {
 		if v := getenv(k); v != "" && v != boot {
