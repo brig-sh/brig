@@ -667,9 +667,11 @@ image of an agent.
 
 The `runtime` line names the runtime, its version and its path. For hull it
 reads `!!` when hull is a release older than the one this Brig needs, and
-the exit status is then `4`, as a run's is. It also reads `!!` when hull
-does not say which version it is, and that case leaves the exit status
-alone. A development build of hull, which names no release, reads `ok`. See
+the exit status is then `4`, as a run's is, and the lines that need a
+runtime read `not reached`. It also reads `!!` when hull does not say which
+version it is. That case leaves the exit status alone, and the lines after
+it are still checked against that hull, since a run is not refused over
+it. A development build of hull, which names no release, reads `ok`. See
 [hull is older than this Brig needs](troubleshooting.md#hull-is-older-than-this-brig-needs).
 
 The `rootfs` line says whether this host can build the overlay root that a
