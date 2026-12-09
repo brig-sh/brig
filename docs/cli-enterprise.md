@@ -388,7 +388,9 @@ directory in `BRIG_BOOT_ASSETS` against Brig's published boot assets, and the
 package's guest is the telemetry kernel, so every run would be refused. The
 hypervisor and the verify mode are read as a run reads them, the agent's own
 `BRIG_<AGENT>_HYPERVISOR` or `BRIG_<AGENT>_VERIFY` before `BRIG_HYPERVISOR` or
-`BRIG_VERIFY`. Brig does not override them. A verb that boots or joins a
+`BRIG_VERIFY`, with `<AGENT>` the profile the run resolves: `brig run claude`
+and `brig claude@refactor` read `BRIG_CLAUDE_CODE_HYPERVISOR`. `strict` is
+`require` under another name. Brig does not override them. A verb that boots or joins a
 sandbox says in one line that the run is not introspected, and which setting
 is why. A profile's `runtimeBin` loses to the package's hull, as it loses to
 `BRIG_RUNTIME_BIN`. A profile that boots on `vz`, such as a graphical one, is
