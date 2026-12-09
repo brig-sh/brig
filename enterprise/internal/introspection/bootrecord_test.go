@@ -235,7 +235,9 @@ func TestMacInstallerDoesNotFollowALinkBesideTheGuest(t *testing.T) {
 // Nothing is kept, nothing is checked and the install succeeds as before for
 // a package with no record of its guest (rc11, rc12), for an artifact that
 // carries no signature of its checksums.txt, and for a key signer, whose
-// signature the core's keyless record check cannot take.
+// signature the core's keyless record check cannot take. Release files an
+// earlier install left beside the guest are removed: beside this package's
+// SHA256SUMS they would be a record that no longer binds.
 func TestMacInstallerKeepsNoRecordWithoutOne(t *testing.T) {
 	cases := map[string]func(m *MacInstaller, fx *macInstallerFixture){
 		"a package with no record": func(m *MacInstaller, fx *macInstallerFixture) {
@@ -255,6 +257,20 @@ func TestMacInstallerKeepsNoRecordWithoutOne(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m, fx, log := signedInstall(t, "bad", testReleaseChecksums(testBootRecord(), ""))
 			change(&m, &fx)
+			run := m.Run
+			m.Run = func(c *exec.Cmd) error {
+				if err := run(c); err != nil {
+					return err
+				}
+				// An earlier install's release files, which install-macos.sh
+				// may leave beside the guest.
+				for _, name := range []string{checksumsName, checksumsSigName, checksumsCertName} {
+					if err := os.WriteFile(filepath.Join(fx.prefix, "data", "boot", name), []byte("stale"), 0o644); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 			if err := m.Install(context.Background(), fx.req); err != nil {
 				t.Fatalf("Install: %v", err)
 			}
@@ -399,8 +415,7 @@ func TestActivateHandsTheCoreThePackagesSigner(t *testing.T) {
 	}
 }
 
-// Without a complete signed record, or with no signer recorded, the run gets
-// no signer and require keeps it off the package, as before the record: the
+// Without a complete signed record the run gets no signer and require keeps it off the package, as before the record: the
 // core checks a directory with no record against brig's published boot
 // assets, which do not list the telemetry kernel.
 func TestActivateHandsNoSignerWithoutACompleteRecord(t *testing.T) {
@@ -419,9 +434,6 @@ func TestActivateHandsNoSignerWithoutACompleteRecord(t *testing.T) {
 			if err := os.Symlink(other, sig); err != nil {
 				t.Fatal(err)
 			}
-		},
-		"no signer recorded": func(t *testing.T, s, p string) {
-			writeTestRuntimeRecord(t, s, RuntimeRecord{Deployment: testDeployment, Platform: PlatformDarwinARM64, Prefix: p, Version: "v0.7.0"})
 		},
 	}
 	for name, change := range cases {
@@ -470,5 +482,144 @@ func TestThePersonsRuntimeSignerIsNotOverridden(t *testing.T) {
 	act := Activate(plain, testDeployment, PlatformDarwinARM64, envOf(map[string]string{"BRIG_VERIFY_RUNTIME_IDENTITY": "^x"}))
 	if act.Runtime == "" || act.Notice != "" || hasRuntimeSigner(act.Env) {
 		t.Fatalf("without a record, a person's signer: %+v", act)
+	}
+}
+
+// A record beside the guest is checked against its release by hashing the
+// two files a run boots. A further name in SHA256SUMS is no file a run reads,
+// and does not fail enable.
+func TestMacInstallerHashesOnlyTheGuestsFiles(t *testing.T) {
+	record := append(testBootRecord(), []byte(strings.TrimPrefix(sha([]byte("not shipped")), "sha256:")+"  KVER\n")...)
+	m, fx, _ := signedInstall(t, "ok", testReleaseChecksums(record, ""))
+	run := m.Run
+	m.Run = func(c *exec.Cmd) error {
+		if err := run(c); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(fx.prefix, "data", "boot", verify.RecordFile), record, 0o644)
+	}
+	if err := m.Install(context.Background(), fx.req); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if !verify.HasSignedRecord(filepath.Join(fx.prefix, "data", "boot")) {
+		t.Fatal("the record was not kept")
+	}
+}
+
+// A record that no longer binds, a checksums.txt that does not list the
+// SHA256SUMS beside it, as after a package reinstalled by hand over a kept
+// one, does not stop the run: the core would refuse it in every mode but
+// off, so the run boots on the stock runtime and one line says why and what
+// installs it again. So does a record with no signer recorded, which the core
+// would check against the wrong workflow. A kernel that differs from a record
+// that binds is not fenced here: Activate hashes nothing, and the core
+// refuses it, as a change to the files should be.
+func TestActivateFencesABootRecordThatNoLongerBinds(t *testing.T) {
+	cases := map[string]struct {
+		change func(t *testing.T, stateDir, prefix string)
+		want   string
+	}{
+		"another release's SHA256SUMS": {func(t *testing.T, _, p string) {
+			rec := strings.TrimPrefix(sha([]byte("rc14 kernel")), "sha256:") + "  Image\n"
+			if err := os.WriteFile(filepath.Join(p, "data", "boot", verify.RecordFile), []byte(rec), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, "does not match its release"},
+		"no signer recorded": {func(t *testing.T, s, p string) {
+			writeTestRuntimeRecord(t, s, RuntimeRecord{Deployment: testDeployment, Platform: PlatformDarwinARM64, Prefix: p, Version: "v0.7.0"})
+		}, "has no signer recorded"},
+	}
+	for name, c := range cases {
+		for _, env := range []map[string]string{nil, {"BRIG_VERIFY": "require"}} {
+			t.Run(name+" "+env["BRIG_VERIFY"], func(t *testing.T) {
+				stateDir, prefix := signedRuntimeFixture(t)
+				c.change(t, stateDir, prefix)
+				act := Activate(stateDir, testDeployment, PlatformDarwinARM64, envOf(env))
+				if env == nil && (act.Env != nil || act.Runtime != "") {
+					t.Fatalf("a record the core would refuse was handed to it: %+v", act)
+				}
+				if env == nil && (!strings.HasPrefix(act.Notice, "brig: this run is not introspected and boots on the stock runtime: ") ||
+					!strings.Contains(act.Notice, c.want) || !strings.Contains(act.Notice, "brig host introspection enable installs it again") ||
+					strings.Contains(act.Notice, "\n")) {
+					t.Fatalf("notice %q, want one line naming %q", act.Notice, c.want)
+				}
+				if env != nil && act.Env != nil {
+					t.Fatalf("under require a record that does not bind was used: %+v", act)
+				}
+			})
+		}
+	}
+
+	stateDir, prefix := signedRuntimeFixture(t)
+	if err := os.WriteFile(filepath.Join(prefix, "data", "boot", "Image"), []byte("a changed kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if act := Activate(stateDir, testDeployment, PlatformDarwinARM64, noEnv); act.Runtime == "" || !hasRuntimeSigner(act.Env) {
+		t.Fatalf("a changed kernel beside a record that binds was fenced, which takes hashing it: %+v", act)
+	}
+}
+
+// Enable installs again a package whose boot record no longer binds, as it
+// does a package with a file missing, so the notice's "enable installs it
+// again" holds, and the record is kept anew.
+func TestEnableReinstallsAPackageWhoseBootRecordNoLongerBinds(t *testing.T) {
+	fx, prefix, _ := signedMacEnable(t, "ok")
+	if _, err := Enable(context.Background(), fx.deps, fx.rec, grantingLease(fx), "tok"); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	stale := strings.TrimPrefix(sha([]byte("rc14 kernel")), "sha256:") + "  Image\n"
+	if err := os.WriteFile(filepath.Join(prefix, "data", "boot", verify.RecordFile), []byte(stale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if MacPackageInstalled(prefix)() {
+		t.Fatal("a package whose record does not bind counts as installed")
+	}
+	res, err := Enable(context.Background(), fx.deps, fx.rec, grantingLease(fx), "tok")
+	if err != nil || !res.Installed || fx.installs != 2 {
+		t.Fatalf("Enable over a record that does not bind: %v, res %+v, installs %d", err, res, fx.installs)
+	}
+	if err := CheckPackage(prefix); err != nil {
+		t.Fatalf("after enable: %v", err)
+	}
+	if act := Activate(fx.deps.StateDir, fx.rec.Deployment, PlatformDarwinARM64, noEnv); !hasRuntimeSigner(act.Env) {
+		t.Fatalf("after enable the run does not check the record: %+v", act)
+	}
+}
+
+// A package an earlier Brig installed at the same digest kept no record. When
+// Brig is upgraded, enable installs it again so the record is kept, and
+// records the signer. A package with no SHA256SUMS at all (rc11, rc12) is not
+// installed again, and no signer is recorded for it.
+func TestEnableKeepsTheRecordOfAPackageAnEarlierBrigInstalled(t *testing.T) {
+	fx, prefix, _ := signedMacEnable(t, "ok")
+	if _, err := Enable(context.Background(), fx.deps, fx.rec, grantingLease(fx), "tok"); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	for _, name := range []string{checksumsName, checksumsSigName, checksumsCertName} {
+		mustRemove(t, filepath.Join(prefix, "data", "boot", name))
+	}
+	writeTestRuntimeRecord(t, fx.deps.StateDir, RuntimeRecord{Deployment: fx.rec.Deployment, Platform: PlatformDarwinARM64, Prefix: prefix})
+	res, err := Enable(context.Background(), fx.deps, fx.rec, grantingLease(fx), "tok")
+	if err != nil || !res.Installed || fx.installs != 2 {
+		t.Fatalf("Enable after an upgrade: %v, res %+v, installs %d", err, res, fx.installs)
+	}
+	if r, _ := ReadRuntimeRecord(fx.deps.StateDir); !verify.HasSignedRecord(filepath.Join(prefix, "data", "boot")) || r.SignerIdentity != testIdentity {
+		t.Fatalf("the record was not kept, or its signer not recorded: %+v", r)
+	}
+
+	old, oldPrefix, _ := newMacEnableFixture(t)
+	for i := 0; i < 2; i++ {
+		if _, err := Enable(context.Background(), old.deps, old.rec, grantingLease(old), "tok"); err != nil {
+			t.Fatalf("Enable %d of a package without a record: %v", i, err)
+		}
+	}
+	if old.installs != 1 {
+		t.Fatalf("a package without a record installed %d times", old.installs)
+	}
+	if r, _ := ReadRuntimeRecord(old.deps.StateDir); r.SignerIdentity != "" || r.SignerIssuer != "" {
+		t.Fatalf("a signer was recorded with no record beside the guest: %+v", r)
+	}
+	if verify.HasSignedRecord(filepath.Join(oldPrefix, "data", "boot")) {
+		t.Fatal("a record appeared")
 	}
 }

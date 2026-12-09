@@ -20,6 +20,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/controlroom/batchsign"
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/internal/verify"
 )
 
 // Deps are what Enable and Disable need from the host. Every field is set by
@@ -222,11 +223,19 @@ func Enable(ctx context.Context, deps Deps, rec hostlease.HostRecord, lease host
 		return Result{}, err
 	}
 	if deps.RuntimePrefix != "" {
-		if err := writeRuntimeRecord(stateRoot, RuntimeRecord{
+		rr := RuntimeRecord{
 			Deployment: rec.Deployment, Platform: d.Bundle.Platform, Prefix: deps.RuntimePrefix,
 			Version: d.Bundle.Version, Digest: d.Bundle.Ref,
-			SignerIdentity: d.Bundle.Signer.IdentityRegexp, SignerIssuer: d.Bundle.Signer.Issuer,
-		}); err != nil {
+		}
+		// The signer only of a record the installer kept: this run's install,
+		// or an earlier one of the same package, since a package with a
+		// SHA256SUMS and no record is installed again (MacPackageInstalled).
+		// A signer recorded with no record beside the guest would vouch for
+		// nothing, and a run would hand it to the core all the same.
+		if verify.HasSignedRecord(filepath.Join(deps.RuntimePrefix, filepath.FromSlash(pkgBootAssets))) {
+			rr.SignerIdentity, rr.SignerIssuer = d.Bundle.Signer.IdentityRegexp, d.Bundle.Signer.Issuer
+		}
+		if err := writeRuntimeRecord(stateRoot, rr); err != nil {
 			return Result{}, err
 		}
 	}

@@ -152,8 +152,8 @@ var ErrPackageBroken = errors.New("the introspection package is not all there")
 // only a wrapper in BRIG_RUNTIME_BIN could move it, and that is one of the
 // settings above.
 //
-// A package whose files are not there, as after an uninstall by hand, does
-// not stop the run: it runs on the stock runtime, and the notice says it is
+// A package whose files are not there, as after an uninstall by hand, or
+// whose boot record no longer binds to its release, does not stop the run: it runs on the stock runtime, and the notice says it is
 // not introspected and how to put the package back. Refusing would stop every
 // run on the host over a broken install, and the run is still bound by its
 // lease and policies; it is only not watched, and it says so every time.
@@ -172,17 +172,24 @@ func Activate(stateDir, deployment, platform string, getenv func(string) string,
 	}
 	at := func(rel string) string { return filepath.Join(r.Prefix, filepath.FromSlash(rel)) }
 	hull, boot := at(pkgHull), at(pkgBootAssets)
-	// Only whether the record is there is read here. The core reads the
-	// record itself before the boot and checks it, and that check is the one
-	// that decides. Enable keeps the signer whenever the installer kept the
-	// record, so a record with no signer recorded is one this brig did not
-	// make, and Activate sets no identity for it.
-	signed := r.SignerIdentity != "" && r.SignerIssuer != "" && verify.HasSignedRecord(boot)
+	// The core reads the record itself before the boot and checks it, and
+	// that check is the one that decides. CheckPackage below makes sure only
+	// that the record still binds, which is cheap; Enable records the signer
+	// only when the installer kept the record.
+	hasRecord := verify.HasSignedRecord(boot)
+	signed := hasRecord && r.SignerIdentity != "" && r.SignerIssuer != ""
 	if why := userOverride(getenv, agents, hull, boot, signed, r); why != "" {
 		return Activation{Notice: "brig: this run is not introspected: " + why +
 			". Unset it to have the run introspected for " + deployment}
 	}
-	if err := CheckPackage(r.Prefix); err != nil {
+	err = CheckPackage(r.Prefix)
+	if err == nil && hasRecord && !signed {
+		// A record with no signer recorded would be checked against the Linux
+		// bundle's workflow, which did not sign it, and refused in every
+		// mode. Enable records the signer of a record it finds kept.
+		err = fmt.Errorf("%w: the boot record in %s has no signer recorded for it", ErrPackageBroken, boot)
+	}
+	if err != nil {
 		return Activation{Notice: "brig: this run is not introspected and boots on the stock runtime: " +
 			err.Error() + ". brig host introspection enable installs it again"}
 	}
@@ -270,6 +277,15 @@ func agentSetting(getenv func(string) string, agents []string, key string) (name
 // its marker, an executable hull and sidecar, the guest kernel the sidecar
 // reads, the boot assets and the capture directory. A link in place of any
 // of them counts as missing.
+//
+// A complete signed record beside the guest must still bind: the release's
+// checksums.txt must list the SHA256SUMS beside it. The core refuses a
+// record that does not bind in every mode but off, so a package reinstalled
+// by hand over a kept checksums.txt would stop every run on the host, the
+// outage the stock-runtime fallback exists to prevent. Only the two small
+// files are read, since every verb asks: the guest's kernel and initrd are
+// not hashed here. The core hashes them before each boot, and refuses one
+// that differs, which is a change to the files and not a stale record.
 func CheckPackage(prefix string) error {
 	if err := checkMacPrefix(prefix); err != nil {
 		return err
@@ -301,6 +317,12 @@ func CheckPackage(prefix string) error {
 			return fmt.Errorf("%w: %s is not a regular file", ErrPackageBroken, path.Join(prefix, c.rel))
 		case c.exec && fi.Mode().Perm()&0o100 == 0:
 			return fmt.Errorf("%w: %s is not executable", ErrPackageBroken, path.Join(prefix, c.rel))
+		}
+	}
+	boot := filepath.Join(prefix, filepath.FromSlash(pkgBootAssets))
+	if verify.HasSignedRecord(boot) {
+		if _, err := verify.ReadBundleRecord(boot); err != nil {
+			return fmt.Errorf("%w: its boot record in %s does not match its release: %v", ErrPackageBroken, boot, err)
 		}
 	}
 	return nil
