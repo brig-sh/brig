@@ -72,6 +72,28 @@ func HasBundleRecord(dir string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
+// HasSignedRecord reports whether dir holds a complete signed record: the
+// RecordFile, the release's checksums.txt, and the signature and certificate
+// cosign sign-blob wrote for it, each a regular file. A link in place of any
+// of them is not a record.
+//
+// HasBundleRecord asks for RecordFile alone, which is enough on a runtime
+// that boots the Linux runtime bundle, where any SHA256SUMS in the directory
+// is the bundle's and a missing signature is worth reporting. Elsewhere a
+// SHA256SUMS alone is no release's record: hull keeps one of its own beside
+// the files it fetches. All four files are what a release leaves and hull
+// does not, so a directory that holds them is checked against them on any
+// runtime, the macOS introspection package's guest among them.
+func HasSignedRecord(dir string) bool {
+	for _, name := range []string{RecordFile, releaseChecksums, releaseSignature, releaseCert} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
 // RecordDigests reads the record in dir: the sha256 it lists for each file,
 // or ErrNoBundleRecord when dir has none. It reads nothing else, so it needs no
 // network and no signature, and what it lists is vouched for only once

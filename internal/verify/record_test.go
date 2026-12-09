@@ -126,6 +126,44 @@ func TestReadBundleRecordMissingReleaseFiles(t *testing.T) {
 	}
 }
 
+// A signed record is all four files, each a regular file. A SHA256SUMS alone,
+// the shape of hull's own asset directory, is not one, nor is a record with a
+// file missing or a link in place of one.
+func TestHasSignedRecordWantsAllFourRegularFiles(t *testing.T) {
+	dir, _ := bundleDir(t)
+	if !HasSignedRecord(dir) {
+		t.Fatal("HasSignedRecord is false for a complete record")
+	}
+	for _, name := range []string{RecordFile, releaseChecksums, releaseSignature, releaseCert} {
+		dir, _ := bundleDir(t)
+		p := filepath.Join(dir, name)
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if HasSignedRecord(dir) {
+			t.Errorf("without %s: HasSignedRecord is true", name)
+		}
+		elsewhere := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(elsewhere, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(elsewhere, p); err != nil {
+			t.Fatal(err)
+		}
+		if HasSignedRecord(dir) {
+			t.Errorf("with a link in place of %s: HasSignedRecord is true", name)
+		}
+	}
+
+	hullDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hullDir, RecordFile), []byte(hexOf([]byte("k"))+"  Image\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if HasSignedRecord(hullDir) || !HasBundleRecord(hullDir) {
+		t.Error("a SHA256SUMS alone is a signed record, or not a bundle record")
+	}
+}
+
 func TestParseSums(t *testing.T) {
 	h := hexOf([]byte("x"))
 	got, err := parseSums([]byte(h + "  text\n" + strings.ToUpper(h) + " *binary\n\n"))
