@@ -665,6 +665,13 @@ the hypervisor, the runtime, the credential broker, the boot assets, the
 overlay root, cosign, the profile directory, the secret store, brigd and the
 image of an agent.
 
+The `runtime` line names the runtime, its version and its path. For hull it
+reads `!!` when hull is a release older than the one this Brig needs, and
+the exit status is then `4`, as a run's is. It also reads `!!` when hull
+does not say which version it is, and that case leaves the exit status
+alone. A development build of hull, which names no release, reads `ok`. See
+[hull is older than this Brig needs](troubleshooting.md#hull-is-older-than-this-brig-needs).
+
 The `rootfs` line says whether this host can build the overlay root that a
 `genericBoot` profile boots by default. When it cannot, the line names what
 is missing, and a run keeps the runtime's own root. It reads `!!` only when
@@ -1375,7 +1382,7 @@ on success, and the usual error line on stderr. See
 | `1` | a general failure |
 | `2` | a usage error: an unknown flag, a stray argument, or a value in the wrong place, as reported by the verb's own parser |
 | `3` | no such thing: an unknown agent, a sandbox that is not there, no Brigfile, or a target the Brigfile does not have |
-| `4` | no usable runtime: none installed, an unknown `BRIG_RUNTIME`, or `BRIG_RUNTIME_BIN` (or a profile's own `runtimeBin`) pointing at nothing or at the other runtime. The refusal names the setting that caused it |
+| `4` | no usable runtime: none installed, an unknown `BRIG_RUNTIME`, `BRIG_RUNTIME_BIN` (or a profile's own `runtimeBin`) pointing at nothing or at the other runtime, or a hull older than the release Brig needs. The refusal names the setting that caused it, or the two versions |
 | `5` | a boot refused over image verification |
 | `6` | a required secret was not resolved, or the secret store did not open. A declared secret marked `required: false` produces a warning and no failure |
 | `7` | the runtime and backend cannot enforce a property bound to the sandbox, or cannot confirm they do, or a run that required `--isolation microvm` would not get one. The refusal names the property, the runtime and the backend, or the boundary and the setting. See [Exit 7 cases](#exit-7-cases) |

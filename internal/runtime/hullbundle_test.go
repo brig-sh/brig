@@ -59,7 +59,7 @@ func TestAHullBeforeBootAssetsIsRefusedBeforeTheFetch(t *testing.T) {
 		t.Fatal("a hull that boots ghcr.io/nofireai/hull-assets was handed a brig-sh/boot-assets bundle")
 	}
 	for _, want := range []string{"ghcr.io/nofireai/hull-assets:darwin-arm64", pinnedRef,
-		"Upgrade hull to a release later than v0.2.0", "`hull assets show`"} {
+		"Upgrade hull to " + MinHullVersion + " or later", "`hull assets show`"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not name %q: %v", want, err)
 		}

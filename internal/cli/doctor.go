@@ -439,13 +439,52 @@ func runtimeCheck(agent *profile.Profile) (check, runtime.Runtime) {
 		}, nil
 	}
 	finding := fmt.Sprintf("%s at %s", rt.Kind(), bin)
-	// Best-effort: a runtime that will not answer --version is still a runtime,
-	// so the version is added when it is there and left out when it is not,
-	// rather than failing the check over a line brig could not read.
-	if v, verr := runtime.Version(bin); verr == nil && v != "" {
+	if out, isHull, verr := runtime.HullVersion(rt); isHull {
+		if c, failed := hullVersionCheck(rt, out, verr); failed {
+			return c, nil
+		}
+		finding = fmt.Sprintf("hull %s at %s", shortVersion(out), bin)
+	} else if v, verr := runtime.Version(bin); verr == nil && v != "" {
+		// Best-effort for nerdctl: one that will not answer --version is still
+		// a runtime, and brig holds it to no version, so the version is added
+		// when it is there and left out when it is not.
 		finding = fmt.Sprintf("%s %s at %s", rt.Kind(), shortVersion(v), bin)
 	}
 	return check{Name: "runtime", State: statePass, Finding: finding + gatewayNote(rt) + notTheBundle(rt)}, rt
+}
+
+// hullVersionCheck is the runtime row for a hull that brig holds to
+// runtime.MinHullVersion, and true, when that hull fails it.
+//
+// A release older than the minimum fails the row and the exit status, with
+// the run's own refusal: the run refuses that hull with exit 4, and doctor said
+// ok to the hull of #791 that the run then failed on. A hull whose version
+// cannot be read fails the row and leaves the exit status alone. The run does
+// not refuse it (see runtime.CheckHull), and an ok would vouch for a version
+// nobody read. A development build passes, as the run lets it through.
+func hullVersionCheck(rt runtime.Runtime, out string, verr error) (check, bool) {
+	bin := rt.Bin()
+	if verr != nil || out == "" {
+		why := "it printed nothing"
+		if verr != nil {
+			why = verr.Error()
+		}
+		fix := fmt.Sprintf("run `%s --version`: this brig needs hull %s or later", bin, runtime.MinHullVersion)
+		if goruntime.GOOS == "darwin" {
+			fix += ". The first run after an install can wait on the macOS security scan, so run brig doctor again"
+		}
+		return check{Name: "runtime", State: stateFail,
+			Finding: fmt.Sprintf("hull at %s did not say which version it is (%s)", bin, why),
+			Fix:     fix}, true
+	}
+	var old *runtime.HullTooOldError
+	if err := runtime.CheckHull(rt); errors.As(err, &old) {
+		return check{Name: "runtime", State: stateFail,
+			Finding: fmt.Sprintf("hull %s at %s, older than the hull %s this brig needs",
+				old.Have, bin, runtime.MinHullVersion),
+			Fix: old.Remedy(), err: err}, true
+	}
+	return check{}, false
 }
 
 // gatewayNote says how brig learns what this runtime's gateway can do, when

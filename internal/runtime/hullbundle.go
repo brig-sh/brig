@@ -12,6 +12,11 @@ import (
 // HullBundleError is the refusal to hand a bundle to a hull that boots another
 // repository. It is a type so a caller can tell this refusal from a failed
 // fetch.
+//
+// It is ErrBadRuntime underneath, as HullTooOldError is: the hull is what has
+// to change, and a script reads that from 4. The run reaches this refusal
+// inside the boot-asset checks, whose refusals are 5, and a hull refused here
+// exited 5 as if a signature had failed (#791).
 type HullBundleError struct {
 	Bin  string // the hull brig asked
 	Have string // the reference that hull boots
@@ -20,9 +25,11 @@ type HullBundleError struct {
 
 func (e *HullBundleError) Error() string {
 	return fmt.Sprintf("refusing to fetch the boot assets: hull at %s boots %s, but this "+
-		"brig needs %s. Upgrade hull to a release later than v0.2.0, then run brig again. "+
-		"To see the bundle a hull boots, run `hull assets show`", e.Bin, e.Have, e.Want)
+		"brig needs %s. Upgrade hull to %s or later, then run brig again. "+
+		"To see the bundle a hull boots, run `hull assets show`", e.Bin, e.Have, e.Want, MinHullVersion)
 }
+
+func (e *HullBundleError) Unwrap() error { return ErrBadRuntime }
 
 // hullBundleRef is the reference the hull at bin fetches when nobody names
 // one, read off the reference line of `hull assets show`, or "" when this hull
@@ -59,9 +66,9 @@ func (h *hull) hullBundleRef() string {
 // environment variable brig does not set, which reads as a fault in hull. Asked
 // first, the refusal names what to upgrade.
 //
-// The check compares repositories and not versions. Builds from hull's main
-// channel after v0.2.0 carry versions above it and can still boot the old
-// repository.
+// The check compares repositories and not versions, and stays beside
+// CheckHull for the builds that check lets through: a development build says
+// no release, and can be built from a tree before the move.
 //
 // A hull that printed no reference line is not refused here: there is nothing
 // to compare, and its own fetch says what it thinks of the reference.
