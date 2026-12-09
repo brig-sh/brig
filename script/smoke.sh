@@ -60,13 +60,14 @@ cat > "$WORK/hull" <<'STUB'
 verb="$1"; shift
 case "$verb" in
   --version)
-    # What the real one prints. rc23 is the first that resolves a digest
-    # reference against its store; a case below drives an older one. It ends
+    # What the real one prints. 0.3.0 is the oldest hull this brig boots on,
+    # runtime.MinHullVersion, so every run here proves the minimum is taken;
+    # a case below drives an older one, which brig refuses. It ends
     # with the platform the build is for, and on a Linux host brig drives a
     # hull as the macOS one only when that says darwin, as internal/hullstub
     # has the Go tests' stubs say. A version that names its own platform, as
     # the hull on Linux section's does, is printed as is.
-    v="${STUB_HULL_VERSION:-0.1.0-rc23}"
+    v="${STUB_HULL_VERSION:-0.3.0}"
     case "$v" in *'('*) ;; *) v="$v (go1.26.8, darwin/arm64)" ;; esac
     printf 'hull version %s\n' "$v"
     ;;
@@ -3136,6 +3137,31 @@ case "$out" in
   *BRIG_RUNTIME_BIN*) ok "the refusal names BRIG_RUNTIME_BIN" ;;
   *) bad "the refusal names BRIG_RUNTIME_BIN -- got: $out" ;;
 esac
+# So is a hull older than the one this brig boots on, and it is refused before
+# anything is verified, fetched or booted. `brew upgrade --cask brig` left hull
+# 0.2.0 behind, the run failed at the boot bundle with 5, and doctor said ok
+# (#791). The refusal names both versions and what to do, and doctor's runtime
+# row fails with the same fix and exits 4 as the run does.
+: > "$STUB_LOG"
+out="$(STUB_HULL_VERSION=0.2.0 "$WORK/brig" run claude -d 2>&1)"; rc=$?
+[ "$rc" = 4 ] && ok "a hull older than brig needs exits 4" \
+  || bad "a hull older than brig needs exits 4 -- got $rc: $out"
+case "$out" in
+  *"is 0.2.0, and this brig needs hull 0.3.0 or later. Install hull 0.3.0 or later, then run brig again"*)
+    ok "the refusal names the hull's version, the one brig needs, and what to install" ;;
+  *) bad "the refusal names the hull's version, the one brig needs, and what to install -- got: $out" ;;
+esac
+grep -q '^argv: run \|^argv: assets ' "$STUB_LOG" \
+  && bad "a hull older than brig needs was asked to boot or fetch: $(grep '^argv: run \|^argv: assets ' "$STUB_LOG")" \
+  || ok "a hull older than brig needs is asked to boot and fetch nothing"
+STUB_HULL_VERSION=0.2.0 "$WORK/brig" doctor > "$WORK/olddoctor.out" 2>&1; rc=$?
+if [ "$rc" = 4 ] &&
+   grep -q '^  !!  runtime   hull 0.2.0 at .*, older than the hull 0.3.0 this brig needs$' "$WORK/olddoctor.out" &&
+   grep -q '^          install hull 0.3.0 or later$' "$WORK/olddoctor.out"; then
+  ok "doctor fails a hull older than brig needs, with the fix, and exits 4"
+else
+  bad "doctor fails a hull older than brig needs, with the fix, and exits 4 -- got $rc: $(cat "$WORK/olddoctor.out")"
+fi
 # A credential a run required but could not resolve is 6. A profile of our own
 # that declares a required secret nothing supplies fails at credential
 # resolution, before the sandbox boots -- whether the store is absent (Linux) or
@@ -3665,14 +3691,10 @@ case "$out" in
   *"BRIG_VERIFY=off"*) ok "brig -q still says nothing checked the image" ;;
   *) bad "brig -q hid that the image was never checked -- got: $out" ;;
 esac
-# An older hull cannot boot the bytes it checked, which is a caveat on the
-# claim rather than a note beside it, so it survives -q too.
-fresh
-out="$(STUB_HULL_VERSION=0.1.0-rc21 BRIG_VERIFY=warn "$WORK/brig" -q run claude -p hi 2>&1)"
-case "$out" in
-  *"cannot boot by digest"*) ok "brig -q still says the boot is not pinned to what verified" ;;
-  *) bad "brig -q hid that the boot is not pinned -- got: $out" ;;
-esac
+# A hull too old to boot by digest, before 0.1.0-rc23, is older than the
+# hull this brig boots on at all, and is refused before the verify (see "exit
+# codes"). So the run no longer reaches the caveat that it boots the tag; the
+# unit tests of verifyImage hold that notice for a runtime that cannot pin.
 # And an ordinary warning is still an ordinary warning: the level means
 # verification, not "important", or -q is back to printing what it suppresses.
 fresh
@@ -3709,14 +3731,14 @@ count=$(printf '%s\n' "$out" | grep -c 'BRIG_VERIFY=off')
   || bad "BRIG_VERIFY=off stated $count times under --verbose -- got: $out"
 
 fresh
-out="$(STUB_HULL_VERSION=0.1.0-rc21 BRIG_VERIFY=warn "$WORK/brig" run claude -p hi 2>&1)"
-case "$out" in
-  *"cannot boot by digest"*) ok "an older hull is told why the tag is booted" ;;
-  *) bad "an older hull is told why the tag is booted -- got: $out" ;;
+out="$(STUB_HULL_VERSION=0.1.0-rc21 BRIG_VERIFY=warn "$WORK/brig" run claude -p hi 2>&1)"; rc=$?
+case "$rc:$out" in
+  '4:'*"is 0.1.0-rc21, and this brig needs hull 0.3.0 or later"*) ok "a hull too old to boot by digest is refused" ;;
+  *) bad "a hull too old to boot by digest is refused -- got $rc: $out" ;;
 esac
 grep 'argv: run ' "$STUB_LOG" | tail -1 | grep -q '@sha256:' \
   && bad "an older hull was handed a digest it cannot resolve" \
-  || ok "an older hull boots the tag"
+  || ok "an older hull is handed no digest"
 
 fresh
 out="$(BRIG_VERIFY=warn COSIGN_FAIL=1 "$WORK/brig" run claude -p hi 2>&1)"; rc=$?
@@ -4075,7 +4097,7 @@ echo "== doctor =="
 rc=$?
 [ "$rc" = 0 ] && ok "doctor exits 0 on the stub host" \
   || bad "doctor exits 0 -- got $rc: $(cat "$WORK/doctor.err")"
-grep -q '^  ok  runtime .*0.1.0-rc23' "$WORK/doctor.out" \
+grep -q '^  ok  runtime   hull 0.3.0 at ' "$WORK/doctor.out" \
   && ok "doctor names the runtime version" \
   || bad "doctor names the runtime version -- got: $(grep runtime "$WORK/doctor.out")"
 # The runtime row says how brig learns what the gateway can do: by the

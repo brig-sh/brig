@@ -186,7 +186,7 @@ subprocess. Brig has four direct Go dependencies:
 On macOS, from `internal/runtime/hull.go` unless another file is named:
 
 ```
-hull --version                          # does this hull boot a digest? (0.1.0-rc23 and later)
+hull --version                          # is this hull 0.3.0 or later? (hullminimum.go)
 hull assets show                        # which bundle does this hull boot? (hullbundle.go)
 hull assets pull [--force]              # HULL_BOOT_ASSETS=<dir> in the environment
 hull assets dir
@@ -387,16 +387,17 @@ Brig asks the runtime few questions about itself:
 | which boot bundle does this hull boot? Asked only before Brig hands hull a bundle that Brig chose | the `reference:` line of `hull assets show`, with `HULL_BOOT_ASSETS_REF` removed from its environment |
 | which sandboxes exist, and in what state? | `ps`, on either runtime |
 | which network does a sandbox have? | `inspect`, on either runtime |
-| can this hull pin a digest? | `hull --version` |
+| is this hull at least the release Brig needs, and can it pin a digest? Asked once per command | `hull --version` |
 | does this hull enforce a policy? | `version --json`, and `network-gateway --help` on a hull with no capability report. See [Egress policy answers](#egress-policy-answers) |
 | does this hull route `brig.internal`? | `version --json`, and on a hull with no capability report whether `network-gateway --help` lists `--divert`. See [Route mode answers](#route-mode-answers) |
 
-On an old build, Brig drops one feature at a time:
+On an old build, Brig refuses a hull release older than the one it needs,
+and otherwise drops one feature at a time:
 
 | build | what Brig does |
 | --- | --- |
-| a current hull release | hull boots a digest reference from its own store, so Brig pins the image that it verified |
-| an older hull that cannot pin a digest | hull boots the tag, and Brig says so |
+| a hull release older than 0.3.0 | Brig refuses it with exit `4`, before it verifies or fetches anything |
+| hull 0.3.0 or later | hull boots a digest reference from its own store, so Brig pins the image that it verified |
 | a hull with an unreadable `hull --version` answer | Brig pins the image |
 | a hull without `assets dir` | Brig falls back to `~/.hull/assets` |
 | a runtime without `ps -a` | Brig falls back to the plain listing |
@@ -612,14 +613,21 @@ not by the tag:
   same way.
 - hull refuses a reference in any other repository unless
   `HULL_BOOT_ASSETS_ALLOW_FOREIGN` is set. Brig does not set it.
-- The minimum hull is one that boots `ghcr.io/brig-sh/boot-assets`. hull
-  v0.2.0, and the main-channel builds after it that predate the move, boot
-  `ghcr.io/nofireai/hull-assets`, so the line is the repository and not a
-  version. Before it hands hull a bundle that it chose, Brig reads the bundle
-  hull boots from `hull assets show`, and refuses a hull in another
-  repository with a message that says to upgrade to a release later than
-  v0.2.0. A `BRIG_BOOT_ASSETS_REF` goes to hull as written, and hull's own
-  rules decide.
+- The minimum hull is 0.3.0, on macOS and for hull on Linux. It is the
+  first release that boots `ghcr.io/brig-sh/boot-assets` through the
+  `/init` that its bundles carry. hull 0.2.0 boots
+  `ghcr.io/nofireai/hull-assets`. Before anything is verified, fetched or
+  booted, Brig reads `hull --version` and refuses an older release with exit
+  `4`, and `brig doctor` fails its `runtime` line. A build from a channel or
+  from source after a release counts as that release. A build that names
+  no release is not refused. See
+  [hull is older than this Brig needs](troubleshooting.md#hull-is-older-than-this-brig-needs).
+- The version is not the whole line. A build that names no release can be
+  built from a tree before the move. So before it hands hull a bundle that it
+  chose, Brig also reads the bundle hull boots from `hull assets show`, and
+  refuses a hull in another repository with exit `4`. A
+  `BRIG_BOOT_ASSETS_REF` goes to hull as written, and hull's own rules
+  decide.
 - With no verified digest and `BRIG_BOOT_ASSETS_REF` unset, Brig drops any
   `HULL_BOOT_ASSETS_REF` from the environment that it gives hull.
 

@@ -24,7 +24,7 @@ the same two codes ([Exit codes](cli.md#exit-codes)).
 
 | Line | Exit status |
 |---|---|
-| `runtime`, with a missing or broken runtime | `4` |
+| `runtime`, with a missing or broken runtime, or a hull older than Brig needs | `4` |
 | `secrets`, with a secret store that does not open | `6` |
 | Every other line, a `!!` line included | `0`. The line prints its fix. |
 
@@ -88,6 +88,60 @@ brig doctor
 ```
 
 The `runtime` line reads `ok` and names the binary that it found.
+
+## hull is older than this Brig needs
+
+```
+brig: hull at /opt/homebrew/bin/hull is 0.2.0, and this brig needs hull 0.3.0 or later.
+Run `brew upgrade --cask hull`, then run brig again
+```
+
+`brig doctor` prints the same fix on its `runtime` line:
+
+```
+  !!  runtime   hull 0.2.0 at /opt/homebrew/bin/hull, older than the hull 0.3.0 this brig needs
+          run `brew upgrade --cask hull`
+```
+
+**Exit code:** `4`, from `brig run`, `brig sh` and `brig doctor` alike.
+
+**Cause:** Brig boots on hull 0.3.0 or later, on macOS and when Brig drives
+hull on Linux. hull 0.3.0 is the first release that boots the boot bundle
+Brig pins, from `ghcr.io/brig-sh/boot-assets`. The Brig cask depends on the
+hull cask with no version, because Homebrew cannot require a version of a
+cask. So `brew upgrade --cask brig` upgrades Brig and leaves an older hull
+in place. Brig refuses that hull before it verifies, fetches or boots
+anything.
+
+A build of hull from a channel, or from source after a release, counts as
+the release it follows. A build that names no release, such as `hull dev`,
+is not refused. The `brew upgrade` fix is printed when the hull Brig runs
+was installed by a Homebrew cask. Otherwise the fix is
+`install hull 0.3.0 or later`.
+
+**Fix:**
+
+1. On macOS with Homebrew, upgrade the hull cask:
+
+   ```bash
+   brew upgrade --cask hull
+   ```
+
+2. Otherwise install hull 0.3.0 or later ([Install Brig](install.md)), or
+   point `BRIG_RUNTIME_BIN` at a newer build.
+
+**Confirm:**
+
+```bash
+brig doctor
+```
+
+The `runtime` line reads `ok` and names the version.
+
+If the `runtime` line says that hull did not say which version it is, run
+`hull --version`. The first run of a newly installed hull can wait on the
+macOS security scan, so run `brig doctor` again. That line does not change
+the exit status, and a run is not refused over it.
 
 ## unknown BRIG_RUNTIME
 

@@ -149,13 +149,22 @@ func (c *Config) sessionRefusal() error {
 	return nil
 }
 
-// backendRefusal is what this host and this backend refuse about the run, or
-// nil. EnsureRunning returns it before the workspace is prepared, and Plan
-// reports it, for the reason sessionRefusal gives.
+// backendRefusal is what this host, this runtime and this backend refuse about
+// the run, or nil. EnsureRunning returns it before the workspace is prepared,
+// and Plan reports it, for the reason sessionRefusal gives.
 //
-// Read-only too. preflightHypervisor reads the macOS version, and
-// checkBackend asks the runtime's CanRun, which starts and writes nothing.
+// Read-only too. CheckHull reads hull's version, preflightHypervisor reads
+// the macOS version, and checkBackend asks the runtime's CanRun, which starts
+// and writes nothing.
 func (c *Config) backendRefusal(hypervisor string) error {
+	// First: a hull older than this brig needs boots nothing brig hands it.
+	// It failed at the boot bundle, after the verify and the fetch, as a
+	// refused verification, and named neither version (#791). The version is
+	// the one the run reads for PinsDigest anyway, so asking it here starts no
+	// process of its own. nerdctl is not asked.
+	if err := runtime.CheckHull(c.Runtime); err != nil {
+		return err
+	}
 	// Refuse a backend the host cannot boot before the workspace is prepared
 	// or an image is pulled, so the floor lands as one sentence that names the
 	// way past it rather than as the runtime dying at boot with no name. See

@@ -30,6 +30,11 @@ func TestExitCode(t *testing.T) {
 		{"a missing profile", notFoundf("unknown profile %q", "nope"), 3},
 		{"no runtime on PATH", runtime.ErrNoRuntime, 4},
 		{"a broken runtime", runtime.ErrBadRuntime, 4},
+		{"a hull older than brig needs", &runtime.HullTooOldError{Bin: "/opt/homebrew/bin/hull", Have: "0.2.0"}, 4},
+		// Reached inside the boot-asset checks, whose refusals are 5. The hull
+		// is what has to change, so it is 4 all the same (#791).
+		{"a hull that boots another bundle, inside a verify refusal",
+			&wrap.VerifyRefusedError{Err: &runtime.HullBundleError{Bin: "/opt/homebrew/bin/hull"}}, 4},
 		{"a verification refusal", &wrap.VerifyRefusedError{Err: errors.New("refused")}, 5},
 		{"an unresolved credential", &creds.MissingSecretsError{
 			Sandbox: "brig-claude-code",

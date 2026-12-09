@@ -1289,16 +1289,11 @@ Pinning is for images under `ghcr.io/brig-sh/`. An image Brig did not publish
 carries no signature of ours, so Brig makes no cosign call for it. It boots
 by tag, with one line that says whose image it is.
 
-Pinning works on Linux, and on macOS with a current hull (see
+Pinning works on Linux, and on macOS on every hull that Brig boots on. A
+hull too old to boot a digest from its own store, before 0.1.0-rc23, is
+also older than hull 0.3.0, the oldest that Brig boots on, and Brig refuses
+it before it verifies anything (see
 [Every command Brig runs](runtimes.md#every-command-brig-runs)).
-
-With an older hull, Brig verifies and boots the tag, and prints one line
-that says so. The gap remains until you upgrade hull:
-
-- Under the default `missing` pull policy, cosign checks the tag in the
-  registry. That is not necessarily the copy hull already holds.
-  `BRIG_PULL=always` is the workaround.
-- Brig does not name a digest on a boot that did not pin one.
 
 Two things are narrower on macOS than on Linux:
 
