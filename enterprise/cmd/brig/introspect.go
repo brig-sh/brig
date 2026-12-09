@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/brig-sh/brig/enterprise/internal/introspection"
+	"github.com/brig-sh/brig/internal/profile"
+	"github.com/brig-sh/brig/internal/session"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -33,6 +35,10 @@ func introspect() {
 	if err != nil {
 		return
 	}
+	// The agent's settings are named after its resolved profile, so the
+	// registry is loaded before the core loads it again, as doctor and report
+	// do. A profile that does not load is the core's to report.
+	_ = profile.Load(profile.Dir())
 	applyIntrospection(stateDir, resolveDeployment(), runtime.GOOS+"/"+runtime.GOARCH, os.Args[1:], os.Getenv, os.Setenv, os.Stderr)
 }
 
@@ -45,7 +51,7 @@ func applyIntrospection(stateDir, deployment, platform string, args []string,
 	if deployment == "" {
 		return
 	}
-	act := introspection.Activate(stateDir, deployment, platform, getenv, operands(args)...)
+	act := introspection.Activate(stateDir, deployment, platform, getenv, agentNames(args)...)
 	for _, kv := range act.Env {
 		k, v, _ := strings.Cut(kv, "=")
 		if err := setenv(k, v); err != nil {
@@ -79,13 +85,60 @@ func operands(args []string) []string {
 	return out
 }
 
-// verb is the first word of args that is not one of brig's global flags,
-// which take no value.
+// verb is the verb of args: the first word that is not one of brig's global
+// flags, which take no value, or run when that word is a run with no verb,
+// as `brig claude` and `brig claude@refactor` are.
 func verb(args []string) string {
+	w := firstWord(args)
+	if !bootVerbs[w] && isRunRef(w) {
+		return "run"
+	}
+	return w
+}
+
+// firstWord is the first word of args that is not a flag.
+func firstWord(args []string) string {
 	for _, a := range args {
 		if !strings.HasPrefix(a, "-") {
 			return a
 		}
 	}
 	return ""
+}
+
+// isRunRef reports whether w is a ref to an agent brig has, the word the core
+// turns into a run when it matches no verb. The core tries the verbs first; a
+// profile named like a verb is not one this check can tell apart, and the cost
+// is only a notice on that verb.
+func isRunRef(w string) bool {
+	ref, err := session.ParseRef(w)
+	if err != nil {
+		return false
+	}
+	_, ok := profile.Lookup(ref.Agent)
+	return ok
+}
+
+// agentNames are the names a run's agent settings are looked up under: each
+// operand, and the verbless run's ref, resolved as the core resolves them.
+// An alias becomes its profile's name and a ref its agent, so
+// BRIG_CLAUDE_CODE_HYPERVISOR counts for `brig run claude` and for
+// `brig claude@refactor`.
+func agentNames(args []string) []string {
+	words := operands(args)
+	if w := firstWord(args); !bootVerbs[w] && isRunRef(w) {
+		words = append([]string{w}, words...)
+	}
+	names := make([]string, 0, len(words))
+	for _, w := range words {
+		name := w
+		if ref, err := session.ParseRef(w); err == nil {
+			name = ref.Agent
+		}
+		if p, ok := profile.Lookup(name); ok {
+			name = p.Name
+		}
+		names = append(names, name)
+	}
+	return names
 }

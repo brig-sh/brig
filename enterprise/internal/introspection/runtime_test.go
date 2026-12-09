@@ -175,7 +175,9 @@ func TestActivateReadsTheAgentsOwnSettings(t *testing.T) {
 	}{
 		"the agent's hypervisor":                {map[string]string{"BRIG_CLAUDE_HYPERVISOR": "vz"}, []string{"claude"}, "BRIG_CLAUDE_HYPERVISOR is vz"},
 		"a dashed agent's verify":               {map[string]string{"BRIG_CLAUDE_CODE_VERIFY": "require"}, []string{"claude-code"}, "BRIG_CLAUDE_CODE_VERIFY is require"},
-		"require in another case":               {map[string]string{"BRIG_VERIFY": " Require"}, []string{"claude"}, "BRIG_VERIFY is  Require"},
+		"require in another case":               {map[string]string{"BRIG_VERIFY": " Require"}, []string{"claude"}, "BRIG_VERIFY is Require,"},
+		"strict, the other spelling of require": {map[string]string{"BRIG_VERIFY": "strict"}, []string{"claude"}, "BRIG_VERIFY is strict,"},
+		"a verify value that is not a mode":     {map[string]string{"BRIG_VERIFY": "sometimes"}, []string{"claude"}, ""},
 		"the agent's hvi beats a global vz":     {map[string]string{"BRIG_CLAUDE_HYPERVISOR": "hvi", "BRIG_HYPERVISOR": "vz"}, []string{"claude"}, ""},
 		"another agent's hypervisor":            {map[string]string{"BRIG_CODEX_HYPERVISOR": "vz"}, []string{"claude"}, ""},
 		"warn":                                  {map[string]string{"BRIG_VERIFY": "warn"}, []string{"claude"}, ""},

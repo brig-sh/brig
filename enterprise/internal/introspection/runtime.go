@@ -190,8 +190,8 @@ func userOverride(getenv func(string) string, agents []string, hull, boot string
 	if n, v := agentSetting(getenv, agents, "HYPERVISOR"); v != "" && v != "hvi" {
 		return n + " is " + v + ", and hull introspects on hvi only"
 	}
-	if n, v := agentSetting(getenv, agents, "VERIFY"); strings.EqualFold(strings.TrimSpace(v), string(verify.Require)) {
-		return n + " is " + v + ", which checks the guest against brig's published boot assets, " +
+	if n, v := agentSetting(getenv, agents, "VERIFY"); v != "" && isRequire(v) {
+		return n + " is " + strings.TrimSpace(v) + ", which checks the guest against brig's published boot assets, " +
 			"and an introspected run boots the package's telemetry kernel"
 	}
 	for _, k := range []string{"BRIG_BOOT_ASSETS", "HULL_BOOT_ASSETS"} {
@@ -200,6 +200,13 @@ func userOverride(getenv func(string) string, agents []string, hull, boot string
 		}
 	}
 	return ""
+}
+
+// isRequire reports whether v is a spelling of verify.Require, read as the
+// core reads BRIG_VERIFY, so require and strict are both caught.
+func isRequire(v string) bool {
+	m, err := verify.ParseModeStrict(v)
+	return err == nil && m == verify.Require
 }
 
 // agentSetting returns the name and value of the setting key a run of one of

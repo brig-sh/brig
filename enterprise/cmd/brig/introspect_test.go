@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/brig-sh/brig/internal/profile"
 )
 
 const testDeployment = "https://nofire.example"
@@ -112,9 +114,12 @@ func TestThePersonsRuntimeSettingIsNotOverridden(t *testing.T) {
 }
 
 // The agent a run names is the one whose own settings count: a vz hypervisor
-// set for claude keeps `brig run claude` off the package, and leaves
+// set for claude-code keeps `brig run claude` off the package, and leaves
 // `brig run codex` introspected.
 func TestTheAgentsOwnHypervisorIsNotOverridden(t *testing.T) {
+	if err := profile.Load(); err != nil {
+		t.Fatal(err)
+	}
 	stateDir, prefix := macHost(t)
 	for _, c := range []struct {
 		args       []string
@@ -125,16 +130,67 @@ func TestTheAgentsOwnHypervisorIsNotOverridden(t *testing.T) {
 		{[]string{"run", "codex"}, true},
 		{[]string{"run", "codex", "--", "claude"}, true},
 	} {
-		env := fakeEnv{"BRIG_CLAUDE_HYPERVISOR": "vz"}
+		env := fakeEnv{"BRIG_CLAUDE_CODE_HYPERVISOR": "vz"}
 		var stderr bytes.Buffer
 		applyIntrospection(stateDir, testDeployment, "darwin/arm64", c.args, env.get, env.set, &stderr)
 		got := env["BRIG_RUNTIME_BIN"] == prefix+"/libexec/hull"
 		if got != c.introspect {
 			t.Fatalf("%v: introspected %v, want %v (env %v, said %q)", c.args, got, c.introspect, env, stderr.String())
 		}
-		if !c.introspect && !strings.Contains(stderr.String(), "BRIG_CLAUDE_HYPERVISOR is vz") {
+		if !c.introspect && !strings.Contains(stderr.String(), "BRIG_CLAUDE_CODE_HYPERVISOR is vz") {
 			t.Fatalf("%v said %q", c.args, stderr.String())
 		}
+	}
+}
+
+// The agent's settings are named after the profile the run resolves, as the
+// core names them: claude is an alias of claude-code, and a ref names its
+// agent. A run with no verb is a run.
+func TestTheResolvedAgentsSettingsCount(t *testing.T) {
+	if err := profile.Load(); err != nil {
+		t.Fatal(err)
+	}
+	stateDir, prefix := macHost(t)
+	for _, args := range [][]string{
+		{"run", "claude"},
+		{"sh", "claude@refactor"},
+		{"claude"},
+		{"--verbose", "claude-code@refactor"},
+	} {
+		env := fakeEnv{"BRIG_CLAUDE_CODE_HYPERVISOR": "vz"}
+		var stderr bytes.Buffer
+		applyIntrospection(stateDir, testDeployment, "darwin/arm64", args, env.get, env.set, &stderr)
+		if env["BRIG_RUNTIME_BIN"] == prefix+"/libexec/hull" {
+			t.Fatalf("%v was introspected over BRIG_CLAUDE_CODE_HYPERVISOR=vz (env %v)", args, env)
+		}
+		if strings.Count(stderr.String(), "\n") != 1 || !strings.Contains(stderr.String(), "BRIG_CLAUDE_CODE_HYPERVISOR is vz") {
+			t.Fatalf("%v said %q", args, stderr.String())
+		}
+	}
+}
+
+// A run with no verb is told, as a verbed run is, that a broken package
+// leaves it on the stock runtime.
+func TestAVerblessRunIsToldToo(t *testing.T) {
+	if err := profile.Load(); err != nil {
+		t.Fatal(err)
+	}
+	stateDir, prefix := macHost(t)
+	if err := os.Remove(filepath.Join(prefix, "libexec", "hull")); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"claude"}, {"claude@refactor"}} {
+		env := fakeEnv{}
+		var stderr bytes.Buffer
+		applyIntrospection(stateDir, testDeployment, "darwin/arm64", args, env.get, env.set, &stderr)
+		if strings.Count(stderr.String(), "\n") != 1 || !strings.Contains(stderr.String(), "stock runtime") {
+			t.Fatalf("%v said %q", args, stderr.String())
+		}
+	}
+	var stderr bytes.Buffer
+	applyIntrospection(stateDir, testDeployment, "darwin/arm64", []string{"ls"}, fakeEnv{}.get, fakeEnv{}.set, &stderr)
+	if stderr.Len() != 0 {
+		t.Fatalf("ls said %q", stderr.String())
 	}
 }
 
