@@ -582,7 +582,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		Progress: c.runtimeOutput(),
 		Notice:   c.runtimeNotice(),
 	}
-	if err := c.Runtime.Run(spec); err != nil {
+	// hull reports a pull, which nests in this phase. nerdctl does not, so its
+	// pull shows as the boot.
+	end := c.phase("starting sandbox " + c.VMName)
+	err = c.Runtime.Run(spec)
+	end()
+	if err != nil {
 		return fmt.Errorf("could not start the sandbox: %w", err)
 	}
 	booted = true
@@ -765,6 +770,10 @@ func (c *Config) warnBundleEnv() {
 // binds its listener a few seconds later. Everything that asks the guest a
 // question waits here first.
 func (c *Config) waitReady() bool {
+	// The last phase of a boot. It ends before the guest's log is printed and
+	// before the agent takes the terminal.
+	end := c.phase("waiting for sandbox " + c.VMName + " to answer")
+	defer end()
 	deadline := time.Now().Add(c.ReadyTimeout)
 	for {
 		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}}) {
@@ -1549,5 +1558,7 @@ func (c *Config) resolveBootAssets() (runtime.BootAssets, error) {
 	if !ok {
 		return runtime.BootAssets{}, nil
 	}
+	// A download inside nests in this phase and shows as the download.
+	defer c.phase("finding the boot assets")()
 	return r.ResolveBootAssets(runtime.BootFetch{Ref: c.verifiedBootRef()}, c.runtimeNotice(), c.runtimeOutput())
 }

@@ -841,6 +841,8 @@ func dispatch(args []string) error {
 	// name still empty, which is honest: no sandbox was named yet.
 	if jsonRun != nil {
 		jsonRun.sandbox = cfg.VMName
+		// A program reads a --json run, so it gets no progress line.
+		cfg.NoSpinner = true
 	}
 	// Before the verb does anything, so a change the guest made to the
 	// project's .git is named ahead of the stop or rm a user is likely to

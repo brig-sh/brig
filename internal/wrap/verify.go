@@ -101,7 +101,9 @@ func (c *Config) verifyImage() error {
 // sees and what the runtime boots, and under the default pull policy those need
 // not be the same bytes -- the limitation documented in docs/security.md.
 func (c *Config) verifyTag() error {
+	end := c.phase("verifying " + c.Image)
 	res := checkTag(c.VerifyPolicy, c.Image)
+	end()
 	c.imageCheck = &res
 
 	switch res.Outcome {
@@ -161,8 +163,10 @@ func (c *Config) verifyDigest() error {
 	// What the store already holds for this reference, so the resolve can be
 	// compared against it. A runtime that cannot say returns "", which reads as
 	// "no local copy" and raises no mismatch.
+	end := c.phase("verifying " + c.Image)
 	local, _ := c.Runtime.LocalDigest(c.Image)
 	res := checkDigest(c.VerifyPolicy, c.Image, local)
+	end()
 	c.imageCheck = &res
 
 	switch res.Outcome {
@@ -405,7 +409,9 @@ func (c *Config) verifyBootAssets() error {
 	// unit test.
 	policy := verify.BootAssetsPolicy()
 	policy.Cosign = c.VerifyPolicy.Cosign
+	end := c.phase("verifying the boot assets " + ref)
 	res := checkDigest(policy, ref, "")
+	end()
 
 	switch res.Outcome {
 	case verify.Verified:
@@ -526,7 +532,11 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 			fmt.Errorf("this %s finds the kernel and initrd inside its own run", c.Runtime.Kind()))
 	}
 
+	// The registry is asked for the bundle's manifest, which can take seconds.
+	comparing := "checking the kernel and initrd against " + c.bundleRef
+	end := c.phase(comparing)
 	differ, source, fallback, err := compareBootDigests(c.bundleRef, c.bundleDigest, assets)
+	end()
 	// Files an earlier fetch left, of a bundle the tag named before it moved,
 	// are fetched again: brig chose the directory and fetches into it, so
 	// replacing them is its own business. A run after every publish refused
@@ -540,7 +550,9 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 			return fmt.Errorf("refusing to boot: the boot assets in %s are an older bundle than the "+
 				"one that verified, %s, and fetching that one failed: %v", filepath.Dir(assets.Kernel), bundle, rerr)
 		}
+		end := c.phase(comparing)
 		differ, source, fallback, err = compareBootDigests(c.bundleRef, c.bundleDigest, assets)
+		end()
 	}
 	switch {
 	case err != nil:
@@ -807,7 +819,10 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 		policy = verify.RuntimeBundlePolicy()
 	}
 	policy.Cosign = c.VerifyPolicy.Cosign
-	switch res := policy.Blob(rec.Checksums, rec.Signature, rec.Cert); res.Outcome {
+	end := c.phase("verifying the signed record of " + rec.Release)
+	res := policy.Blob(rec.Checksums, rec.Signature, rec.Cert)
+	end()
+	switch res.Outcome {
 	case verify.Verified:
 	case verify.NoTooling:
 		return c.bundleRecordUnread(dir, errors.New(c.VerifyPolicy.CosignMissing()))
