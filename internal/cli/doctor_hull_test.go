@@ -122,3 +122,39 @@ func TestDoctorPassesAHullAtOrPastTheMinimum(t *testing.T) {
 		})
 	}
 }
+
+// A hull whose version did not read is still the hull a run drives, most
+// often a new one in the macOS security scan after an upgrade. The rows after
+// the runtime row are checked against it, as they were before the version was
+// checked, rather than all reading "not reached" while the upgrade is being
+// diagnosed. A hull too old leaves them not reached: the run refuses it, so
+// there is nothing for them to ask.
+func TestDoctorStillChecksAHullWhoseVersionCannotBeRead(t *testing.T) {
+	rows := []string{"boot", "rootfs"}
+	t.Run("unreadable", func(t *testing.T) {
+		healthyHost(t)
+		doctorHull(t, filepath.Join(t.TempDir(), "hull"), "")
+		checks := runDoctor(nil, nil)
+		if rt := findCheck(t, checks, "runtime"); rt.State != stateFail {
+			t.Fatalf("the runtime row is %q %q, want !!", rt.State, rt.Finding)
+		}
+		for _, name := range rows {
+			if c := findCheck(t, checks, name); c.State != statePass {
+				t.Errorf("the %s row is %q %q, want it checked against the hull and ok", name, c.State, c.Finding)
+			}
+		}
+		if err := doctorExit(checks); err != nil {
+			t.Errorf("doctor gated its exit status on a version it could not read: %v", err)
+		}
+	})
+	t.Run("too old", func(t *testing.T) {
+		healthyHost(t)
+		doctorHull(t, filepath.Join(t.TempDir(), "hull"), "hull v0.2.0 (6c0d1d4, 2026-11-19, go1.26.9, darwin/arm64)")
+		checks := runDoctor(nil, nil)
+		for _, name := range rows {
+			if c := findCheck(t, checks, name); c != notReached(name) {
+				t.Errorf("the %s row is %q %q, want not reached under a hull the run refuses", name, c.State, c.Finding)
+			}
+		}
+	})
+}

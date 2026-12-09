@@ -3730,15 +3730,18 @@ count=$(printf '%s\n' "$out" | grep -c 'BRIG_VERIFY=off')
   && ok "BRIG_VERIFY=off is stated exactly once under --verbose" \
   || bad "BRIG_VERIFY=off stated $count times under --verbose -- got: $out"
 
+# The log is emptied first, so what it holds is this run's alone: fresh
+# stops a sandbox and leaves the lines of the runs before it there.
 fresh
+: > "$STUB_LOG"
 out="$(STUB_HULL_VERSION=0.1.0-rc21 BRIG_VERIFY=warn "$WORK/brig" run claude -p hi 2>&1)"; rc=$?
 case "$rc:$out" in
   '4:'*"is 0.1.0-rc21, and this brig needs hull 0.3.0 or later"*) ok "a hull too old to boot by digest is refused" ;;
   *) bad "a hull too old to boot by digest is refused -- got $rc: $out" ;;
 esac
-grep 'argv: run ' "$STUB_LOG" | tail -1 | grep -q '@sha256:' \
-  && bad "an older hull was handed a digest it cannot resolve" \
-  || ok "an older hull is handed no digest"
+grep -q '^argv: run ' "$STUB_LOG" \
+  && bad "a hull too old to boot by digest was booted: $(grep '^argv: run ' "$STUB_LOG")" \
+  || ok "a hull too old to boot by digest is not booted, so it is handed no digest"
 
 fresh
 out="$(BRIG_VERIFY=warn COSIGN_FAIL=1 "$WORK/brig" run claude -p hi 2>&1)"; rc=$?

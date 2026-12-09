@@ -194,7 +194,10 @@ func runDoctor(agent *profile.Profile, loadErr error) []check {
 // already stuck.
 func doctorChecks(agent *profile.Profile, loadErr error, secrets func() check) []check {
 	rtCheck, rt := runtimeCheck(agent)
-	runtimeOK := rtCheck.State == statePass
+	// The runtime came back, so the rows that need one ask it. That is not
+	// the same as a row that passed: a hull whose version did not read fails
+	// its row and is still the hull a run drives. See runtimeCheck.
+	runtimeOK := rt != nil
 	name := ""
 	if agent != nil {
 		name = agent.Name
@@ -395,8 +398,9 @@ func virtualCheck() check {
 // one failure here that gates the exit status -- it is exactly "fix the runtime
 // before this can run", which is exit 4 -- so its error is carried through
 // unchanged for exitCode to class. The runtime comes back beside the row when
-// the row passes, and nil otherwise, so the boot check asks the same runtime
-// rather than detecting a second one.
+// a run would drive it, and nil otherwise, so the boot check asks the same
+// runtime rather than detecting a second one. A hull whose version did not
+// read is one a run drives: its row fails and the rows after it still ask it.
 //
 // Given an agent whose profile names a runtimeBin, that binary is the one a run
 // of the agent drives, so it is the one detected here. Otherwise `brig doctor
@@ -441,7 +445,17 @@ func runtimeCheck(agent *profile.Profile) (check, runtime.Runtime) {
 	finding := fmt.Sprintf("%s at %s", rt.Kind(), bin)
 	if out, isHull, verr := runtime.HullVersion(rt); isHull {
 		if c, failed := hullVersionCheck(rt, out, verr); failed {
-			return c, nil
+			// A hull too old boots nothing brig hands it, and the run refuses
+			// it, so nothing after this row has a runtime to ask. One whose
+			// version did not read is not refused by the run, most often a
+			// new hull still in the macOS security scan after an upgrade, so
+			// the rest of the report is checked against it as before. Leaving
+			// it out emptied the report at the moment the upgrade is being
+			// diagnosed.
+			if c.err != nil {
+				return c, nil
+			}
+			return c, rt
 		}
 		finding = fmt.Sprintf("hull %s at %s", shortVersion(out), bin)
 	} else if v, verr := runtime.Version(bin); verr == nil && v != "" {
@@ -459,9 +473,10 @@ func runtimeCheck(agent *profile.Profile) (check, runtime.Runtime) {
 // A release older than the minimum fails the row and the exit status, with
 // the run's own refusal: the run refuses that hull with exit 4, and doctor said
 // ok to the hull of #791 that the run then failed on. A hull whose version
-// cannot be read fails the row and leaves the exit status alone. The run does
-// not refuse it (see runtime.CheckHull), and an ok would vouch for a version
-// nobody read. A development build passes, as the run lets it through.
+// cannot be read fails the row and leaves the exit status alone, and its
+// check carries no err, which is how runtimeCheck tells the two apart. The run
+// does not refuse it (see runtime.CheckHull), and an ok would vouch for a
+// version nobody read. A development build passes, as the run lets it through.
 func hullVersionCheck(rt runtime.Runtime, out string, verr error) (check, bool) {
 	bin := rt.Bin()
 	if verr != nil || out == "" {

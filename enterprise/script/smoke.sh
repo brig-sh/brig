@@ -311,7 +311,7 @@ cat > "$WORK/hull" <<'STUB'
 { printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$STUB_LOG"
 verb="$1"; shift
 case "$verb" in
-  --version) printf 'hull version 0.1.0-rc23 (go1.26.8, darwin/arm64)\n' ;;
+  --version) printf 'hull version 0.3.0 (go1.26.8, darwin/arm64)\n' ;;
   version) printf '{"version": "v0.1.0"}\n' ;;
   ps)
     [ -f "$STUB_STATE" ] && printf '%s running\n' "$(cat "$STUB_STATE")"
