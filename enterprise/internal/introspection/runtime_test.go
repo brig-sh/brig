@@ -148,6 +148,7 @@ func TestActivateDoesNotOverrideThePersonsSettings(t *testing.T) {
 		"BRIG_HYPERVISOR":  "vz",
 		"BRIG_BOOT_ASSETS": "/Users/u/my-kernel",
 		"HULL_BOOT_ASSETS": "/Users/u/my-kernel",
+		"BRIG_VERIFY":      "require",
 	} {
 		t.Run(k, func(t *testing.T) {
 			act := Activate(stateDir, testDeployment, PlatformDarwinARM64, envOf(map[string]string{k: v}))
@@ -156,6 +157,43 @@ func TestActivateDoesNotOverrideThePersonsSettings(t *testing.T) {
 			}
 			if !strings.HasPrefix(act.Notice, "brig: this run is not introspected: "+k+" is "+v) || strings.Contains(act.Notice, "\n") {
 				t.Fatalf("notice %q, want one line naming %s", act.Notice, k)
+			}
+		})
+	}
+}
+
+// The hypervisor and the verify mode are read as the core reads them, the
+// agent's BRIG_<AGENT>_<KEY> before BRIG_<KEY>. Without that, a vz agent
+// would get HULL_INTROSPECT, and an agent under require would refuse to boot
+// the package's guest.
+func TestActivateReadsTheAgentsOwnSettings(t *testing.T) {
+	stateDir, _ := runtimeFixture(t)
+	for name, c := range map[string]struct {
+		env    map[string]string
+		agents []string
+		want   string // the setting the notice names, "" when the run is introspected
+	}{
+		"the agent's hypervisor":                {map[string]string{"BRIG_CLAUDE_HYPERVISOR": "vz"}, []string{"claude"}, "BRIG_CLAUDE_HYPERVISOR is vz"},
+		"a dashed agent's verify":               {map[string]string{"BRIG_CLAUDE_CODE_VERIFY": "require"}, []string{"claude-code"}, "BRIG_CLAUDE_CODE_VERIFY is require"},
+		"require in another case":               {map[string]string{"BRIG_VERIFY": " Require"}, []string{"claude"}, "BRIG_VERIFY is  Require"},
+		"the agent's hvi beats a global vz":     {map[string]string{"BRIG_CLAUDE_HYPERVISOR": "hvi", "BRIG_HYPERVISOR": "vz"}, []string{"claude"}, ""},
+		"another agent's hypervisor":            {map[string]string{"BRIG_CODEX_HYPERVISOR": "vz"}, []string{"claude"}, ""},
+		"warn":                                  {map[string]string{"BRIG_VERIFY": "warn"}, []string{"claude"}, ""},
+		"no agent named reads the global alone": {map[string]string{"BRIG_CLAUDE_HYPERVISOR": "vz"}, nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			act := Activate(stateDir, testDeployment, PlatformDarwinARM64, envOf(c.env), c.agents...)
+			if c.want == "" {
+				if act.Env == nil || act.Notice != "" {
+					t.Fatalf("not introspected: %+v", act)
+				}
+				return
+			}
+			if act.Env != nil || act.Runtime != "" {
+				t.Fatalf("the run was pointed at the package: %+v", act)
+			}
+			if !strings.HasPrefix(act.Notice, "brig: this run is not introspected: "+c.want) {
+				t.Fatalf("notice %q, want it to name %q", act.Notice, c.want)
 			}
 		})
 	}

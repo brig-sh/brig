@@ -94,7 +94,7 @@ func TestThePersonsRuntimeSettingIsNotOverridden(t *testing.T) {
 	for _, verb := range []string{"run", "sh", "exec", "ls"} {
 		env := fakeEnv{"BRIG_RUNTIME_BIN": "/opt/homebrew/bin/hull"}
 		var stderr bytes.Buffer
-		applyIntrospection(stateDir, testDeployment, "darwin/arm64", []string{"-v", verb, "claude"}, env.get, env.set, &stderr)
+		applyIntrospection(stateDir, testDeployment, "darwin/arm64", []string{"--verbose", verb, "claude"}, env.get, env.set, &stderr)
 		if len(env) != 1 || env["BRIG_RUNTIME_BIN"] != "/opt/homebrew/bin/hull" {
 			t.Fatalf("%s: env %v", verb, env)
 		}
@@ -107,6 +107,33 @@ func TestThePersonsRuntimeSettingIsNotOverridden(t *testing.T) {
 		}
 		if strings.Count(said, "\n") != 1 || !strings.Contains(said, "not introspected") || !strings.Contains(said, "BRIG_RUNTIME_BIN") {
 			t.Fatalf("%s said %q", verb, said)
+		}
+	}
+}
+
+// The agent a run names is the one whose own settings count: a vz hypervisor
+// set for claude keeps `brig run claude` off the package, and leaves
+// `brig run codex` introspected.
+func TestTheAgentsOwnHypervisorIsNotOverridden(t *testing.T) {
+	stateDir, prefix := macHost(t)
+	for _, c := range []struct {
+		args       []string
+		introspect bool
+	}{
+		{[]string{"run", "claude"}, false},
+		{[]string{"--verbose", "run", "--rm", "claude", "--", "codex"}, false},
+		{[]string{"run", "codex"}, true},
+		{[]string{"run", "codex", "--", "claude"}, true},
+	} {
+		env := fakeEnv{"BRIG_CLAUDE_HYPERVISOR": "vz"}
+		var stderr bytes.Buffer
+		applyIntrospection(stateDir, testDeployment, "darwin/arm64", c.args, env.get, env.set, &stderr)
+		got := env["BRIG_RUNTIME_BIN"] == prefix+"/libexec/hull"
+		if got != c.introspect {
+			t.Fatalf("%v: introspected %v, want %v (env %v, said %q)", c.args, got, c.introspect, env, stderr.String())
+		}
+		if !c.introspect && !strings.Contains(stderr.String(), "BRIG_CLAUDE_HYPERVISOR is vz") {
+			t.Fatalf("%v said %q", c.args, stderr.String())
 		}
 	}
 }

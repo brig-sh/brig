@@ -382,10 +382,15 @@ so `brig ls`, `brig doctor` and `brig info` show it as the runtime.
 
 A run is not introspected, and runs as you asked, when you set one of these
 to something other than the package's: `BRIG_RUNTIME` (other than `hull`),
-`BRIG_RUNTIME_BIN`, `BRIG_HYPERVISOR` (other than `hvi`), `BRIG_BOOT_ASSETS`
-or `HULL_BOOT_ASSETS`. Brig does not override them. A verb that boots or
-joins a sandbox says in one line that the run is not introspected, and which
-setting is why. A profile's `runtimeBin` loses to the package's hull, as it loses to
+`BRIG_RUNTIME_BIN`, the hypervisor (other than `hvi`), `BRIG_BOOT_ASSETS` or
+`HULL_BOOT_ASSETS`. The same holds for `BRIG_VERIFY=require`: it checks a
+directory in `BRIG_BOOT_ASSETS` against Brig's published boot assets, and the
+package's guest is the telemetry kernel, so every run would be refused. The
+hypervisor and the verify mode are read as a run reads them, the agent's own
+`BRIG_<AGENT>_HYPERVISOR` or `BRIG_<AGENT>_VERIFY` before `BRIG_HYPERVISOR` or
+`BRIG_VERIFY`. Brig does not override them. A verb that boots or joins a
+sandbox says in one line that the run is not introspected, and which setting
+is why. A profile's `runtimeBin` loses to the package's hull, as it loses to
 `BRIG_RUNTIME_BIN`. A profile that boots on `vz`, such as a graphical one, is
 refused by hull while introspection is on, because hull introspects on `hvi`
 only.
