@@ -466,8 +466,10 @@ The boot bundle moved from `ghcr.io/nofireai/hull-assets` to
   `require` the run is refused. Both messages say to unset the variable, or
   to point it at a tag of `ghcr.io/brig-sh/boot-assets`.
 - hull v0.2.0, and the main-channel builds that predate the move, boot the
-  old repository. When the boot bundle has to be fetched, Brig refuses with
-  that hull and says to upgrade it to a release later than v0.2.0.
+  old repository. Brig refuses such a hull by its version before it fetches
+  or boots anything, and says which hull it needs: 0.3.0 or later, with
+  `brew upgrade --cask hull` for a hull Homebrew installed. See
+  [hull is older than this Brig needs](troubleshooting.md#hull-is-older-than-this-brig-needs).
   `hull assets show` names the repository a hull boots.
 
 ## The words `agent` and `profile`
