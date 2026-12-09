@@ -45,7 +45,7 @@ func applyIntrospection(stateDir, deployment, platform string, args []string,
 	if deployment == "" {
 		return
 	}
-	act := introspection.Activate(stateDir, deployment, platform, getenv)
+	act := introspection.Activate(stateDir, deployment, platform, getenv, operands(args)...)
 	for _, kv := range act.Env {
 		k, v, _ := strings.Cut(kv, "=")
 		if err := setenv(k, v); err != nil {
@@ -56,6 +56,27 @@ func applyIntrospection(stateDir, deployment, platform string, args []string,
 	if act.Notice != "" && bootVerbs[verb(args)] {
 		fmt.Fprintln(stderr, act.Notice)
 	}
+}
+
+// operands are the words after the verb that are not flags. One of them names
+// the agent a run boots; the others are flag values or the agent's own
+// arguments. The agent's settings are looked up under each of them, so a flag
+// value is only a name no setting uses.
+func operands(args []string) []string {
+	var out []string
+	seen := false
+	for _, a := range args {
+		switch {
+		case a == "--":
+			return out
+		case strings.HasPrefix(a, "-"):
+		case !seen:
+			seen = true
+		default:
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // verb is the first word of args that is not one of brig's global flags,

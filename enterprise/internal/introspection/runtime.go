@@ -11,6 +11,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
+
+	"github.com/brig-sh/brig/internal/verify"
 )
 
 // On a Mac there is one brig. Once Enable has installed the macOS package for
@@ -119,8 +122,14 @@ var ErrPackageBroken = errors.New("the introspection package is not all there")
 //
 // A setting the person made beats the package: BRIG_RUNTIME other than hull,
 // BRIG_RUNTIME_BIN, BRIG_BOOT_ASSETS or HULL_BOOT_ASSETS naming anything but
-// the package's, or BRIG_HYPERVISOR other than hvi. The run then goes their
-// way, and the notice says it is not introspected and which setting is why.
+// the package's, a hypervisor other than hvi, or BRIG_VERIFY=require. The run
+// then goes their way, and the notice says it is not introspected and which
+// setting is why. The hypervisor and the verify mode are read the way the
+// core reads them, BRIG_<AGENT>_<KEY> before BRIG_<KEY>, for each of agents,
+// the words after the verb that may name the agent. require is an override
+// because it checks a named boot directory against brig's published boot
+// assets, and the package's guest is the telemetry kernel, so every run would
+// be refused.
 // hull keeps its default store, ~/.hull/store, which is the one the warden
 // reads: brig passes no --store-dir and hull reads no variable for it, so
 // only a wrapper in BRIG_RUNTIME_BIN could move it, and that is one of the
@@ -131,7 +140,7 @@ var ErrPackageBroken = errors.New("the introspection package is not all there")
 // not introspected and how to put the package back. Refusing would stop every
 // run on the host over a broken install, and the run is still bound by its
 // lease and policies; it is only not watched, and it says so every time.
-func Activate(stateDir, deployment, platform string, getenv func(string) string) Activation {
+func Activate(stateDir, deployment, platform string, getenv func(string) string, agents ...string) Activation {
 	if platform != PlatformDarwinARM64 {
 		return Activation{}
 	}
@@ -146,7 +155,7 @@ func Activate(stateDir, deployment, platform string, getenv func(string) string)
 	}
 	at := func(rel string) string { return filepath.Join(r.Prefix, filepath.FromSlash(rel)) }
 	hull, boot := at(pkgHull), at(pkgBootAssets)
-	if why := userOverride(getenv, hull, boot); why != "" {
+	if why := userOverride(getenv, agents, hull, boot); why != "" {
 		return Activation{Notice: "brig: this run is not introspected: " + why +
 			". Unset it to have the run introspected for " + deployment}
 	}
@@ -171,15 +180,19 @@ func Activate(stateDir, deployment, platform string, getenv func(string) string)
 
 // userOverride names the setting of the person's that keeps a run off the
 // package, or "".
-func userOverride(getenv func(string) string, hull, boot string) string {
+func userOverride(getenv func(string) string, agents []string, hull, boot string) string {
 	if v := getenv("BRIG_RUNTIME"); v != "" && v != "hull" {
 		return "BRIG_RUNTIME is " + v + ", and introspection runs on hull"
 	}
 	if v := getenv("BRIG_RUNTIME_BIN"); v != "" && v != hull {
 		return "BRIG_RUNTIME_BIN is " + v + ", and introspection runs on " + hull
 	}
-	if v := getenv("BRIG_HYPERVISOR"); v != "" && v != "hvi" {
-		return "BRIG_HYPERVISOR is " + v + ", and hull introspects on hvi only"
+	if n, v := agentSetting(getenv, agents, "HYPERVISOR"); v != "" && v != "hvi" {
+		return n + " is " + v + ", and hull introspects on hvi only"
+	}
+	if n, v := agentSetting(getenv, agents, "VERIFY"); strings.EqualFold(strings.TrimSpace(v), string(verify.Require)) {
+		return n + " is " + v + ", which checks the guest against brig's published boot assets, " +
+			"and an introspected run boots the package's telemetry kernel"
 	}
 	for _, k := range []string{"BRIG_BOOT_ASSETS", "HULL_BOOT_ASSETS"} {
 		if v := getenv(k); v != "" && v != boot {
@@ -187,6 +200,19 @@ func userOverride(getenv func(string) string, hull, boot string) string {
 		}
 	}
 	return ""
+}
+
+// agentSetting returns the name and value of the setting key a run of one of
+// agents reads, with the precedence of wrap.Env: BRIG_<AGENT>_<KEY> for the
+// first agent that has one, then BRIG_<KEY>. An empty value is no setting.
+func agentSetting(getenv func(string) string, agents []string, key string) (name, value string) {
+	for _, a := range agents {
+		n := "BRIG_" + strings.ToUpper(strings.ReplaceAll(a, "-", "_")) + "_" + key
+		if v := getenv(n); v != "" {
+			return n, v
+		}
+	}
+	return "BRIG_" + key, getenv("BRIG_" + key)
 }
 
 // CheckPackage reports what of the package at prefix a run needs is missing:
