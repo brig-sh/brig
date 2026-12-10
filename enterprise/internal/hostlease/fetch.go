@@ -62,8 +62,9 @@ type leaseResponse struct {
 // token of the sign-in. It returns the lease unverified: only its Signed part
 // is set, and VerifyLease is the next step.
 //
-// It maps the answers apart: ErrRevoked (403 host_revoked), ErrContained (403
-// host_revoked with the reason contained), ErrSignInInvalid (401),
+// It maps the answers apart: ErrRevoked (403 host_revoked), ErrContained and
+// ErrKeyOff (403 host_revoked with the reason contained or key_off),
+// ErrSignInInvalid (401),
 // ErrPolicyRevoked (409 policy_revoked) and ErrUnknownHost (404 unknown_host)
 // are answers of the server and stop a run. Every other outcome is an
 // ErrUnreachable: a transport error, a timeout of Deps.LeaseTimeout, a 5xx, an
@@ -156,17 +157,23 @@ func decodeBase64(s string) ([]byte, error) {
 	return base64.RawStdEncoding.DecodeString(s)
 }
 
-// reasonContained is the reason the deployment puts beside host_revoked for a
-// host it contained.
-const reasonContained = "contained"
+// The reasons the deployment puts beside host_revoked: a host it contained,
+// and a host whose key it turned off without revoking it.
+const (
+	reasonContained = "contained"
+	reasonKeyOff    = "key_off"
+)
 
-// revokedOrContained is the error of a 403 host_revoked: ErrContained when its
-// reason says the host is contained, ErrRevoked for anything else. A body
+// revokedOrContained is the error of a 403 host_revoked: ErrContained or
+// ErrKeyOff when its reason says so, ErrRevoked for anything else. A body
 // with no reason, or one this build does not know, is a revocation, so a
 // server Brig does not understand still stops the run.
 func revokedOrContained(raw []byte) error {
-	if errorReason(raw) == reasonContained {
+	switch errorReason(raw) {
+	case reasonContained:
 		return ErrContained
+	case reasonKeyOff:
+		return ErrKeyOff
 	}
 	return ErrRevoked
 }

@@ -101,6 +101,12 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 		r.off = true
 		r.logf("not renewing the lease: %v; a run or brig login fetches a fresh one", err)
 		return false
+	case errors.Is(err, hostlease.ErrKeyOff):
+		// Retrying cannot help while the key is off; a run or brig login asks
+		// the deployment again.
+		r.off = true
+		r.logf("not renewing the lease: %v; a run or brig login asks again", err)
+		return false
 	}
 	if r.backoff == 0 {
 		r.backoff = renewRetryMin

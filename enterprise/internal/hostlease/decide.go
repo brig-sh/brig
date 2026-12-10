@@ -136,6 +136,10 @@ func Decide(in Input) Decision {
 		// Not the revoked text: a containment is lifted by a release, and the
 		// person should know whom to ask.
 		return refuse("%s contained this host, so this run did not start. An administrator of %s can release it", rec.Deployment, rec.Deployment)
+	case errors.Is(err, ErrKeyOff):
+		// Not the revoked text either: a revoke is final, while a host whose
+		// key is off comes back after a reinstate and a new login.
+		return refuse("%s turned this host's key off, so this run did not start. Ask an owner or an administrator of %s to reinstate this host, then run `brig login %s` again", rec.Deployment, rec.Deployment, rec.Deployment)
 	case errors.Is(err, ErrSignInInvalid):
 		return refuse("%s no longer accepts your sign-in, so this run did not start. Run `brig login %s` again", rec.Deployment, rec.Deployment)
 	case errors.Is(err, ErrPolicyRevoked):
