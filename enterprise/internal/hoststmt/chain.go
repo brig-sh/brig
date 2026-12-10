@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -153,10 +154,12 @@ func (c *Chain) loadPending() error {
 	// may already be the server's head; dropping it would let Next sign a
 	// second statement for its seq, the fork this file exists to prevent. The
 	// agent stops and says so instead of reporting into a key that is turned
-	// off.
+	// off. The path and the content type are checked as Next wrote them: the
+	// resend carries the host key, so a file edited to name another path
+	// would send the signed batch, with that key, to another route.
 	var st pendingState
 	if json.Unmarshal(blob, &st) != nil || st.V != 1 || st.Connector != c.connector ||
-		!st.Route.valid() || st.Path == "" || st.Body == "" || st.ContentType == "" ||
+		!st.Route.valid() || !validBatchPath(st.Route, st.Path) || st.Body == "" || st.ContentType != ContentType ||
 		st.Seq < 1 || !validHead(st.Seq-1, st.Prev) || !validDigest(st.Digest) {
 		return errors.New("the pending batch file does not parse")
 	}
@@ -210,8 +213,8 @@ func (c *Chain) Next(route Route, path string, payload []byte, now time.Time) (b
 	if c.pending != nil {
 		return nil, "", ErrBatchPending
 	}
-	if path == "" {
-		return nil, "", errors.New("the request path is required")
+	if !validBatchPath(route, path) {
+		return nil, "", errors.New("the request path is not the route's")
 	}
 	seq := c.head.Seq + 1
 	statement, err := Build(c.connector, c.machineID, route, seq, c.head.Digest, payload, c.signer.Custody(), c.signer.KeyID(), now)
@@ -340,4 +343,36 @@ func validHead(seq int64, digest string) bool {
 func ShortHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:8])
+}
+
+// validBatchPath reports whether path is the one route is posted to:
+// /agent/sandboxes, /agent/events, or /agent/commands/<id>/result for an id
+// of letters, digits, '-', '_' and '.', at most 128 of them, and not a dot
+// segment. It is the same set controlroom.ValidCommandID allows, kept here
+// because a pending batch is resent with the host key to the path it names.
+func validBatchPath(route Route, path string) bool {
+	switch route {
+	case RouteSandboxes:
+		return path == "/agent/sandboxes"
+	case RouteEvents:
+		return path == "/agent/events"
+	case RouteResult:
+		id, ok := strings.CutPrefix(path, "/agent/commands/")
+		if !ok {
+			return false
+		}
+		id, ok = strings.CutSuffix(id, "/result")
+		if !ok || id == "" || len(id) > 128 || id == "." || id == ".." {
+			return false
+		}
+		for _, r := range id {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
