@@ -84,6 +84,11 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		// renewed the host key while refusing, so a new login is the way back.
 		fmt.Fprintf(out, "%s contained this host, so it was not enrolled. You are still signed in. An administrator of %s can release it; then run brig login %s again.\n", d, d, d)
 		return
+	case errors.Is(err, hostlease.ErrKeyOff):
+		// No marker: nothing is revoked, and after a reinstate the next login
+		// enrolls the host with the new signing key it mints.
+		fmt.Fprintf(out, "%s turned this host's key off, so it was not enrolled. You are still signed in. Ask an owner or an administrator of %s to reinstate this host, then run brig login %s again.\n", d, d, d)
+		return
 	case errors.Is(err, hostlease.ErrSignInInvalid):
 		skip(d.String() + " did not accept the new sign-in for host enrollment")
 		return
