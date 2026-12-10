@@ -14,9 +14,11 @@ that a trigger is met, say which one in an issue.
 Brig boots nothing itself. [Runtimes](runtimes.md) says what does, and
 where the decisions of Brig end and the decisions of the runtime start.
 
-To own the boot path is to own Virtualization.framework, a kernel command
-line, an image store, a snapshotter, and the vulnerability surface of all of
-them. Brig exists to handle your credentials carefully, with four direct
+Owning the boot path would mean maintaining the runtime's boot backends,
+a kernel command line, an image store, a snapshotter, and the vulnerability
+surface of all of them.
+
+Brig exists to handle your credentials carefully, with four direct
 dependencies. The README section "How it works" lists the four things that
 Brig adds on top:
 
