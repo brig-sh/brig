@@ -22,7 +22,7 @@ type fakeBatcher struct {
 	resumed  []int64
 }
 
-func (b *fakeBatcher) Seal(route string, payload []byte) ([]byte, string, error) {
+func (b *fakeBatcher) Seal(route, _ string, payload []byte) ([]byte, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.seq++
@@ -38,6 +38,11 @@ func (b *fakeBatcher) Accept([]byte) error {
 	b.accepts++
 	return nil
 }
+
+// Pending is never set: a fake batch is settled or forgotten by its post.
+func (b *fakeBatcher) Pending() (string, []byte, string, bool) { return "", nil, "", false }
+
+func (b *fakeBatcher) Discard() error { return nil }
 
 func (b *fakeBatcher) Resume(seq int64, digest string) error {
 	b.mu.Lock()

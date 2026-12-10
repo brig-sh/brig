@@ -55,6 +55,10 @@ type fakeRoom struct {
 	// resultStatus, when set, is the status every result is answered with.
 	resultStatus int
 	chain        [][]byte
+	// taken is the digest of each batch answered with a 2xx. A batch sent again
+	// whose answer was lost, as one is when a test ends the agent mid-request,
+	// is answered as the deployment does: with success, storing nothing twice.
+	taken map[string]bool
 }
 
 // roomResult is one result the fake deployment took.
@@ -89,6 +93,14 @@ func (f *fakeRoom) handler() http.Handler {
 			return
 		}
 		f.chain = append(f.chain, stmt)
+		digest := hoststmt.Digest(stmt)
+		if f.taken[digest] {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		if f.taken == nil {
+			f.taken = map[string]bool{}
+		}
 		if id, ok := commandResultID(r.URL.Path); ok {
 			if route != string(hoststmt.RouteResult) {
 				f.t.Errorf("a result went on route %q", route)
@@ -103,12 +115,14 @@ func (f *fakeRoom) handler() http.Handler {
 				_, _ = w.Write([]byte(`{"error":{"code":"invalid_request","message":"rejected"}}`))
 				return
 			}
+			f.taken[digest] = true
 			_, _ = w.Write([]byte(`{}`))
 			return
 		}
 		switch r.URL.Path {
 		case controlroom.Base + "/agent/sandboxes":
 			f.sandboxes++
+			f.taken[digest] = true
 			_, _ = w.Write([]byte(`{}`))
 		case controlroom.Base + "/agent/events":
 			if f.conflict && !f.did409 {
@@ -127,6 +141,7 @@ func (f *fakeRoom) handler() http.Handler {
 			}
 			_ = json.Unmarshal(payload, &in)
 			f.events = append(f.events, in.Events...)
+			f.taken[digest] = true
 			_, _ = w.Write([]byte(`{"accepted":` + itoa(len(in.Events)) + `}`))
 		default:
 			f.t.Errorf("a request reached %s, not an agent route", r.URL.Path)

@@ -98,7 +98,7 @@ type orderBatcher struct {
 	pending bool
 }
 
-func (b *orderBatcher) Seal(route string, payload []byte) ([]byte, string, error) {
+func (b *orderBatcher) Seal(route, _ string, payload []byte) ([]byte, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.pending {
@@ -116,6 +116,10 @@ func (b *orderBatcher) Accept([]byte) error {
 }
 
 func (b *orderBatcher) Resume(int64, string) error { return nil }
+
+func (b *orderBatcher) Pending() (string, []byte, string, bool) { return "", nil, "", false }
+
+func (b *orderBatcher) Discard() error { return nil }
 
 // Reports and results sent from two goroutines are sealed one at a time.
 func TestSealedPostsFromTwoGoroutinesDoNotInterleave(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 )
@@ -51,7 +52,7 @@ func TestChainAdvancesOverBothRoutes(t *testing.T) {
 	c := newChain(t, dir, sk)
 
 	payload := []byte(`{"sandboxes":[]}`)
-	body, _, err := c.Next(hoststmt.RouteSandboxes, payload, testNow)
+	body, _, err := c.Next(hoststmt.RouteSandboxes, "/agent/sandboxes", payload, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +74,7 @@ func TestChainAdvancesOverBothRoutes(t *testing.T) {
 	// The next batch is on the other route, and it follows the first by digest:
 	// one chain carries both routes.
 	eventPayload := []byte(`{"events":[]}`)
-	body, _, err = c.Next(hoststmt.RouteEvents, eventPayload, testNow)
+	body, _, err = c.Next(hoststmt.RouteEvents, "/agent/events", eventPayload, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,22 +84,25 @@ func TestChainAdvancesOverBothRoutes(t *testing.T) {
 	}
 }
 
+// Next twice with no settle refuses the second and signs nothing: a second
+// statement for one seq is a fork once the first reached the server.
 func TestNextWithoutAcceptDoesNotAdvance(t *testing.T) {
 	sk := newSignerKey(t)
 	c := newChain(t, t.TempDir(), sk)
 	payload := []byte(`{}`)
-	bodyA, _, err := c.Next(hoststmt.RouteEvents, payload, testNow)
+	bodyA, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", payload, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bodyB, _, err := c.Next(hoststmt.RouteEvents, payload, testNow)
-	if err != nil {
-		t.Fatal(err)
+	bodyB, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{"events":[]}`), testNow.Add(time.Minute))
+	if !errors.Is(err, hoststmt.ErrBatchPending) || bodyB != nil {
+		t.Fatalf("a second Next with the first pending: body %q, err %v", bodyB, err)
 	}
-	a := openBatch(t, sk, bodyA, payload)
-	b := openBatch(t, sk, bodyB, payload)
-	if a.Seq != 1 || b.Seq != 1 {
-		t.Errorf("seqs = %d, %d; want both 1", a.Seq, b.Seq)
+	if a := openBatch(t, sk, bodyA, payload); a.Seq != 1 {
+		t.Errorf("seq = %d, want 1", a.Seq)
+	}
+	if p, ok := c.PendingBatch(); !ok || string(p.Body) != string(bodyA) {
+		t.Errorf("the pending batch is not the first one signed")
 	}
 	if c.Head().Seq != 0 {
 		t.Errorf("head advanced without Accept: %+v", c.Head())
@@ -109,22 +113,19 @@ func TestResumeContinuesFromNamedHead(t *testing.T) {
 	sk := newSignerKey(t)
 	c := newChain(t, t.TempDir(), sk)
 	payload := []byte(`{}`)
-	if _, _, err := c.Next(hoststmt.RouteEvents, payload, testNow); err != nil {
-		t.Fatal(err)
-	}
 	// Build a pending batch, then resume from a head the server named: the
 	// pending batch is dropped and the next one follows the server's head.
-	named := hoststmt.Head{Seq: 5, Digest: "sha256:" + makeHex(t, 64)}
-	if _, _, err := c.Next(hoststmt.RouteEvents, payload, testNow); err != nil {
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", payload, testNow); err != nil {
 		t.Fatal(err)
 	}
+	named := hoststmt.Head{Seq: 5, Digest: "sha256:" + makeHex(t, 64)}
 	if err := c.Resume(named); err != nil {
 		t.Fatal(err)
 	}
 	if c.Head() != named {
 		t.Fatalf("head = %+v, want %+v", c.Head(), named)
 	}
-	body, _, err := c.Next(hoststmt.RouteSandboxes, payload, testNow)
+	body, _, err := c.Next(hoststmt.RouteSandboxes, "/agent/sandboxes", payload, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,12 +135,165 @@ func TestResumeContinuesFromNamedHead(t *testing.T) {
 	}
 }
 
+func pendingFile(dir string) string {
+	m, _ := filepath.Glob(filepath.Join(dir, "chain-*.pending.json"))
+	if len(m) != 1 {
+		return ""
+	}
+	return m[0]
+}
+
+// The pending batch is written to disk before Next returns it, and a new Chain
+// over the same directory loads the identical bytes, path and content type, and
+// refuses to sign another statement for its seq.
+func TestThePendingBatchSurvivesAReopen(t *testing.T) {
+	sk := newSignerKey(t)
+	dir := t.TempDir()
+	c := newChain(t, dir, sk)
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	body, ct, err := c.Next(hoststmt.RouteResult, "/agent/commands/c1/result", []byte(`{"ok":true}`), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pendingFile(dir) == "" {
+		t.Fatal("no pending batch file after Next")
+	}
+	want, _ := c.PendingBatch()
+
+	reopened := newChain(t, dir, sk)
+	got, ok := reopened.PendingBatch()
+	if !ok {
+		t.Fatal("the reopened chain has no pending batch")
+	}
+	if string(got.Body) != string(body) || got.ContentType != ct || got.Path != "/agent/commands/c1/result" ||
+		got.Route != hoststmt.RouteResult || got.Seq != 2 || got.Digest != want.Digest || !got.SentAt.Equal(want.SentAt) {
+		t.Fatalf("reopened pending batch = %+v, want %+v", got, want)
+	}
+	if _, _, err := reopened.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); !errors.Is(err, hoststmt.ErrBatchPending) {
+		t.Fatalf("Next on a reopened chain with a batch pending: err = %v", err)
+	}
+}
+
+// Accept, Resume and Discard each settle the pending batch, on disk as well as
+// in memory, so a reopen finds nothing to resend.
+func TestEachSettleClearsThePendingBatchOnDisk(t *testing.T) {
+	named := hoststmt.Head{Seq: 5, Digest: "sha256:" + makeHex(t, 64)}
+	for name, settle := range map[string]func(*hoststmt.Chain) error{
+		"Accept":  (*hoststmt.Chain).Accept,
+		"Resume":  func(c *hoststmt.Chain) error { return c.Resume(named) },
+		"Discard": (*hoststmt.Chain).Discard,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sk := newSignerKey(t)
+			dir := t.TempDir()
+			c := newChain(t, dir, sk)
+			if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
+				t.Fatal(err)
+			}
+			if err := settle(c); err != nil {
+				t.Fatal(err)
+			}
+			if f := pendingFile(dir); f != "" {
+				t.Fatalf("%s left the pending batch file %s", name, f)
+			}
+			if _, ok := newChain(t, dir, sk).PendingBatch(); ok {
+				t.Fatalf("a reopen after %s found a pending batch", name)
+			}
+			if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
+				t.Fatalf("Next after %s: %v", name, err)
+			}
+		})
+	}
+}
+
+// Discard leaves the head where it was, so the next batch is a new statement
+// at the same seq: the server wrote nothing for the refused one.
+func TestDiscardSignsTheSameSeqAgain(t *testing.T) {
+	sk := newSignerKey(t)
+	c := newChain(t, t.TempDir(), sk)
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"events":[]}`)
+	body, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", payload, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := openBatch(t, sk, body, payload); b.Seq != 1 || b.Prev != "" {
+		t.Fatalf("batch after a discard = %+v, want seq 1 again", b)
+	}
+	if err := c.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Discard(); err == nil {
+		t.Fatal("Discard with no batch pending did not fail")
+	}
+}
+
+// A pending batch file that does not parse fails the open, as an unreadable
+// head does: dropping it could sign a second statement for a seq the server
+// already holds.
+func TestAPendingFileThatDoesNotParseFailsTheOpen(t *testing.T) {
+	sk := newSignerKey(t)
+	dir := t.TempDir()
+	c := newChain(t, dir, sk)
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pendingFile(dir), []byte(`{"v":1,"connector":"conn-1"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hoststmt.NewChain(dir, "conn-1", "MACHINE-1", sk.signer); err == nil {
+		t.Fatal("a pending file that does not parse opened as a chain")
+	}
+}
+
+// A symlink planted where the chain keeps its pending batch is refused on the
+// write, so Next sends nothing, and the file it points at is left untouched.
+func TestSymlinkAtPendingFileRefused(t *testing.T) {
+	sk := newSignerKey(t)
+	dir := t.TempDir()
+	c := newChain(t, dir, sk)
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
+		t.Fatal(err)
+	}
+	path := pendingFile(dir)
+	if err := c.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("do not touch"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if body, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); !errors.Is(err, hoststmt.ErrPlantedSymlink) || body != nil {
+		t.Fatalf("Next over a symlink: body %q, err %v", body, err)
+	}
+	if _, err := hoststmt.NewChain(dir, "conn-1", "MACHINE-1", sk.signer); !errors.Is(err, hoststmt.ErrPlantedSymlink) {
+		t.Errorf("NewChain over a symlink: err = %v", err)
+	}
+	b, err := os.ReadFile(outside)
+	if err != nil || string(b) != "do not touch" {
+		t.Errorf("outside file = %q, %v", b, err)
+	}
+}
+
 func TestChainPersistsAcrossReopen(t *testing.T) {
 	sk := newSignerKey(t)
 	dir := t.TempDir()
 	c := newChain(t, dir, sk)
 	payload := []byte(`{}`)
-	if _, _, err := c.Next(hoststmt.RouteEvents, payload, testNow); err != nil {
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", payload, testNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Accept(); err != nil {
@@ -157,7 +311,7 @@ func TestStateFileIs0600(t *testing.T) {
 	sk := newSignerKey(t)
 	dir := t.TempDir()
 	c := newChain(t, dir, sk)
-	if _, _, err := c.Next(hoststmt.RouteEvents, []byte(`{}`), testNow); err != nil {
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Accept(); err != nil {
@@ -179,7 +333,7 @@ func TestSymlinkAtStateFileRefused(t *testing.T) {
 	sk := newSignerKey(t)
 	dir := t.TempDir()
 	c := newChain(t, dir, sk)
-	if _, _, err := c.Next(hoststmt.RouteEvents, []byte(`{}`), testNow); err != nil {
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Accept(); err != nil {
@@ -199,7 +353,7 @@ func TestSymlinkAtStateFileRefused(t *testing.T) {
 	}
 
 	// The write refuses rather than follow the link.
-	if _, _, err := c.Next(hoststmt.RouteEvents, []byte(`{}`), testNow); err != nil {
+	if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Accept(); !errors.Is(err, hoststmt.ErrPlantedSymlink) {

@@ -36,13 +36,13 @@ type batcher struct {
 	pub          *compsig.PublicKey
 	journal      *receiptJournal
 	logf         func(string, ...any)
-	// last is the batch Seal built, so Accept can match the deployment's receipt to
-	// it. Seal and Accept run under mu and the Client's own seal lock, so one batch
-	// stands between a Seal and its Accept.
+	// last is the batch Accept settled, so keepReceipt can match the
+	// deployment's receipt to it. Accept reads it from the chain's pending batch,
+	// which may be one resent after a restart and not one this run sealed.
 	last sealed
 }
 
-// sealed is what Seal remembers of the batch it built for Accept to journal.
+// sealed is what Accept remembers of the batch it settled, for the journal.
 type sealed struct {
 	route  string
 	seq    int64
@@ -63,34 +63,47 @@ func newBatcher(chain *hoststmt.Chain, now func() time.Time, connector, keyID, r
 	return b
 }
 
-// Seal builds and signs the next batch on route over payload, and remembers the
-// batch so Accept can match the receipt to it.
-func (b *batcher) Seal(route string, payload []byte) ([]byte, string, error) {
+// Seal builds and signs the next batch on route over payload, for a post to
+// path. The chain keeps it pending, on disk, until it is settled.
+func (b *batcher) Seal(route, path string, payload []byte) ([]byte, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	now := b.now()
-	body, contentType, err := b.chain.Next(hoststmt.Route(route), payload, now)
-	if err != nil {
-		return nil, "", err
-	}
-	if h, ok := b.chain.Pending(); ok {
-		b.last = sealed{route: route, seq: h.Seq, digest: h.Digest, sentAt: now}
-	}
-	return body, contentType, nil
+	return b.chain.Next(hoststmt.Route(route), path, payload, b.now())
 }
 
-// Accept advances the chain after the deployment took the sealed batch, then
-// keeps the receipt the answer carried. A receipt that does not verify is kept
-// with its reason and does not fail the report: the chain has already advanced,
-// so the only effect of a bad receipt is a journal line that says so.
+// Pending is the batch Seal signed that is not yet settled, to resend as it is.
+func (b *batcher) Pending() (string, []byte, string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.chain.PendingBatch()
+	return p.Path, p.Body, p.ContentType, ok
+}
+
+// Accept advances the chain after the deployment took the pending batch, then
+// keeps the receipt the answer carried, checked against that batch. A receipt
+// that does not verify is kept with its reason and does not fail the report:
+// the chain has already advanced, so the only effect of a bad receipt is a
+// journal line that says so.
 func (b *batcher) Accept(response []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	p, ok := b.chain.PendingBatch()
 	if err := b.chain.Accept(); err != nil {
 		return err
 	}
+	if ok {
+		b.last = sealed{route: string(p.Route), seq: p.Seq, digest: p.Digest, sentAt: p.SentAt}
+	}
 	b.keepReceipt(response)
 	return nil
+}
+
+// Discard drops the pending batch after a refusal the deployment wrote nothing
+// for.
+func (b *batcher) Discard() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.chain.Discard()
 }
 
 // Resume adopts the head the deployment named in a 409 batch_head_mismatch.
@@ -100,9 +113,9 @@ func (b *batcher) Resume(seq int64, digest string) error {
 	return b.chain.Resume(hoststmt.Head{Seq: seq, Digest: digest})
 }
 
-// keepReceipt verifies the receipt in response against the batch Seal built and
-// writes one journal line for it. An error only reaches the log: receipt keeping
-// never fails a report.
+// keepReceipt verifies the receipt in response against the batch Accept settled
+// and writes one journal line for it. An error only reaches the log: receipt
+// keeping never fails a report.
 func (b *batcher) keepReceipt(response []byte) {
 	if b.pub == nil || b.journal == nil {
 		return
