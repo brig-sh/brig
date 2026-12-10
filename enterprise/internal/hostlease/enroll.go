@@ -47,6 +47,12 @@ var (
 	// deployment contained this host after a kill or a credential revoke. An
 	// administrator can release it, so it leaves no revoked marker.
 	ErrContained = errors.New("the server contained this host")
+	// ErrKeyOff is a 403 host_revoked whose reason is key_off: the deployment
+	// turned this host's key off, by an administrator or after two chains
+	// signed by one key, and did not revoke the host. Nothing is revoked for
+	// an administrator to restore. It leaves no revoked marker, so the next
+	// run or login asks the deployment again.
+	ErrKeyOff = errors.New("the server turned this host's key off")
 	// ErrSignInInvalid is a 401: the server does not accept the sign-in.
 	ErrSignInInvalid = errors.New("the server does not accept the sign-in")
 	// ErrSigningKeyChanged is a later enrollment that returned another signing
@@ -233,9 +239,9 @@ func (e errorResponse) is(code string) bool {
 }
 
 // Enroll enrolls this host with the deployment d, using the access token of the
-// sign-in. It returns the record to keep. ErrRevoked, ErrContained and
-// ErrSignInInvalid mean the server answered 403 host_revoked, 403
-// host_revoked with the reason contained, or 401. A 409 host_connector_taken
+// sign-in. It returns the record to keep. ErrRevoked, ErrContained, ErrKeyOff
+// and ErrSignInInvalid mean the server answered 403 host_revoked, 403
+// host_revoked with the reason contained or key_off, or 401. A 409 host_connector_taken
 // means another connector of the account, such as an operator agent, already
 // holds the host name; its error names the host name and, when the server sends
 // it as a UUID, the holder's connector id, and says that an administrator must

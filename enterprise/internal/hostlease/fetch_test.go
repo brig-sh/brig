@@ -86,6 +86,8 @@ func TestFetchLeaseMapsAnswers(t *testing.T) {
 		{"revoked, string error", 403, `{"error":"host_revoked"}`, ErrRevoked},
 		{"contained", 403, `{"error":{"code":"host_revoked","message":"This host is contained. An admin can release it.","reason":"contained"}}`, ErrContained},
 		{"contained, flat code", 403, `{"code":"host_revoked","reason":"contained"}`, ErrContained},
+		{"key off", 403, `{"error":{"code":"host_revoked","message":"This host's key is turned off.","reason":"key_off"}}`, ErrKeyOff},
+		{"key off, flat code", 403, `{"code":"host_revoked","reason":"key_off"}`, ErrKeyOff},
 		{"revoked, unknown reason", 403, `{"error":{"code":"host_revoked","reason":"paused"}}`, ErrRevoked},
 		{"revoked, reason not a string", 403, `{"error":{"code":"host_revoked","reason":{"x":1}}}`, ErrRevoked},
 		{"a reason with another code", 403, `{"error":{"code":"nope","reason":"contained"}}`, ErrUnreachable},

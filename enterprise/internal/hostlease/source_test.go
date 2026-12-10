@@ -137,6 +137,7 @@ func TestPolicySourceRefusals(t *testing.T) {
 	}{
 		{"host revoked", 403, `{"error":{"code":"host_revoked"}}`, "revoked this host", true},
 		{"host contained", 403, `{"error":{"code":"host_revoked","message":"This host is contained. An admin can release it.","reason":"contained"}}`, "contained this host", true},
+		{"host key off", 403, `{"error":{"code":"host_revoked","message":"This host's key is turned off.","reason":"key_off"}}`, "turned this host's key off", true},
 		{"host revoked, unknown reason", 403, `{"error":{"code":"host_revoked","reason":"paused"}}`, "revoked this host", true},
 		{"sign-in invalid", 401, ``, "brig login", true},
 		{"policy revoked", 409, `{"error":{"code":"policy_revoked"}}`, "was revoked", true},
@@ -480,6 +481,28 @@ func TestPolicySourceKeepsNoMarkerWhenTheHostIsContained(t *testing.T) {
 	}
 	if d := e.r.Decision(); d.Outcome != Current {
 		t.Errorf("outcome = %s", d.Outcome)
+	}
+}
+
+// A 403 host_revoked whose reason is key_off refuses the run but leaves no
+// revoked marker, so the run after an administrator revoked the host and the
+// person logged in again asks the server again.
+func TestPolicySourceKeepsNoMarkerWhenTheKeyIsOff(t *testing.T) {
+	e := newSourceEnv(t, true)
+	hosts := NewMemoryStore()
+	if err := hosts.Save(e.rec); err != nil {
+		t.Fatal(err)
+	}
+	e.r.OpenStore = func(context.Context) (Store, error) { return hosts, nil }
+	e.status(403, `{"error":{"code":"host_revoked","message":"This host's key is turned off.","reason":"key_off"}}`)
+	_, err := e.ask(wrap.Normal)
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "turned this host's key off") || strings.Contains(refusal.Message, "revoked this host") {
+		t.Fatalf("err = %v, want the key-off refusal", err)
+	}
+	rec, err := hosts.Load(e.srv.URL)
+	if err != nil || rec.Revoked || !rec.RevokedAt.IsZero() || rec.HostKey != e.rec.HostKey {
+		t.Fatalf("record = %+v, err = %v; want it as it was", rec, err)
 	}
 }
 

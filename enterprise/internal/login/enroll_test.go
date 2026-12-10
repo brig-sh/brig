@@ -207,6 +207,37 @@ func TestLoginKeepsTheRecordWhenTheHostIsContained(t *testing.T) {
 	}
 }
 
+// A host whose key is off keeps the sign-in and its earlier record, with no
+// revoked marker, and is told to ask an administrator, not to have the host
+// revoked.
+func TestLoginKeepsTheRecordWhenTheKeyIsOff(t *testing.T) {
+	m := loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(403, `{"error":{"code":"host_revoked","message":"This host's key is turned off.","reason":"key_off"}}`, nil)})
+	before := hostlease.HostRecord{Deployment: s.URL, HostKey: "old", SigningKeyID: "k1", SigningPublicKey: make([]byte, 32)}
+	if err := testHosts.Save(before); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if _, ok := m.items[s.URL]; !ok {
+		t.Error("the sign-in was not kept")
+	}
+	got, err := testHosts.Load(s.URL)
+	if err != nil || got.Revoked || got.SigningKeyID != "k1" || got.HostKey != "old" {
+		t.Errorf("record = %+v, %v; want the earlier record, not a revoked marker", got, err)
+	}
+	for _, want := range []string{"turned this host's key off", "You are still signed in", "Ask an administrator of " + s.URL} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("out = %q, lacks %q", out.String(), want)
+		}
+	}
+	if strings.Contains(out.String(), "revoke") || strings.Contains(out.String(), "restore") {
+		t.Errorf("out = %q, holds the revoked text", out.String())
+	}
+}
+
 // With no earlier record the marker still exists: the next run must not take
 // a revocation for "not enrolled". brig logout clears it, and so does an
 // enrollment the deployment accepts.
