@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -191,6 +192,11 @@ func replaceBootArtifacts(locate assetLocator, fetch assetFetcher, replace bool)
 				"in %s, and this runtime cannot fetch them", bootKernelName(), bootInitrdName, dir)
 		default:
 			if ferr := fetch(dir); ferr != nil {
+				// Its message already names the upgrade.
+				var refused *HullBundleError
+				if errors.As(ferr, &refused) {
+					return "", "", refused
+				}
 				return "", "", fmt.Errorf("this profile boots an unmodified image, which needs %s and %s; "+
 					"fetching them failed: %w", bootKernelName(), bootInitrdName, ferr)
 			}

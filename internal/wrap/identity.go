@@ -1,6 +1,7 @@
 package wrap
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -78,6 +79,47 @@ type PolicySet struct {
 	// "attachment to <name>".
 	Origins []string
 }
+
+// PolicyRun describes the run a PolicySource is asked about. It carries
+// names and paths only, nothing a source could use to change the run.
+type PolicyRun struct {
+	// Profile is the name of the profile the run boots.
+	Profile string
+	// Session is the session's slug, or "" for the profile's default
+	// session.
+	Session string
+	// Sandbox is the name of the sandbox the run boots or joins.
+	Sandbox string
+	// Project is the host directory mounted as the project, or "" when the
+	// run mounts none.
+	Project string
+	// Target is the name of the Brigfile target, or "" for a run of a
+	// profile.
+	Target string
+	// Verbosity is how much the run says about itself, so a source prints
+	// at the level the person asked for.
+	Verbosity Verbosity
+}
+
+// PolicySource lets a program that embeds brig choose the policies a run is
+// bound to. Load calls it once, before it resolves any policy of its own.
+//
+// Returning a set replaces the policies the profile, the attachments and a
+// Brigfile would bind: they are not merged with it, because a union could only
+// widen what the source meant to narrow. Returning nil with no error leaves
+// the local policies as they are. Returning an error stops the run before it
+// boots; a *PolicyRefusal carries a message written for the person running it.
+// An empty, non-nil set binds no policy.
+type PolicySource func(ctx context.Context, run PolicyRun) (*PolicySet, error)
+
+// PolicyRefusal is the error a PolicySource returns to refuse a run with a
+// message for the person who asked for it. Load returns it unchanged, so the
+// message is what the person reads.
+type PolicyRefusal struct {
+	Message string
+}
+
+func (r *PolicyRefusal) Error() string { return r.Message }
 
 // Origins says where a run's image, memory, vCPUs and network came from.
 type Origins struct {

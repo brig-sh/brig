@@ -1,7 +1,9 @@
 # goreleaser builds and publishes brig.
 #
 # Three binaries from one module: brig, the CLI, brigd, the session daemon,
-# and brig-broker, the credential broker of brokered routes. All three are
+# and brig-broker, the credential broker of brokered routes. A fourth,
+# brig-enterprise, is the brig of Brig Enterprise, built from the nested
+# enterprise module. Both editions share brigd and brig-broker. All are
 # pure Go with no cgo, so one Linux runner cross-compiles every
 # target -- including darwin/arm64, which is the one that matters most. The
 # keychain is read by shelling out to `security` rather than through cgo
@@ -23,14 +25,20 @@ before:
   hooks:
     - go mod tidy
     - go test ./...
+    # The enterprise module is not part of ./... above.
+    - go -C enterprise mod tidy
+    - go -C enterprise test ./...
 
-# No version is stamped into either binary. `brig version` reads the tag,
-# commit and modified flag the Go toolchain embeds from the checkout, which
-# is why the release workflow clones with full history: a shallow clone
-# without the tag would embed a pseudo-version instead. The `go mod tidy`
-# hook above has to leave the tree clean, or every release build reads as
-# +dirty; goreleaser checks the tree before hooks run, so the release
-# workflow runs the tidy first and fails on a diff.
+# Every binary is stamped with one version, v{{ .Version }}, through
+# buildinfo.releaseVersion, so brig, brigd, brig-broker and Brig Enterprise
+# report the same string. The toolchain alone would not give that: it derives
+# the nested enterprise module's version from enterprise/v* tags, which
+# releases do not push. The commit and modified flag still come from what the
+# Go toolchain embeds from the checkout, which is why the release workflow
+# clones with full history. The `go mod tidy` hooks above have to leave the
+# tree clean, or every release build reads as +dirty; goreleaser checks the
+# tree before hooks run, so the release workflow runs the tidy first and
+# fails on a diff.
 builds:
   - id: brig
     main: ./cmd/brig
@@ -43,6 +51,7 @@ builds:
       # Where brig's own telemetry goes. hull bakes the same endpoint into its
       # copy of the client.
       - -X github.com/brig-sh/hull/pkg/telemetry.Endpoint={{ .Env.TELEMETRY_ENDPOINT }}
+      - -X github.com/brig-sh/brig/internal/buildinfo.releaseVersion=v{{ .Version }}
     mod_timestamp: "{{ .CommitTimestamp }}"
 
   - id: brigd
@@ -55,6 +64,23 @@ builds:
       - -s -w
       # brigd sends no command event, but it uploads what is queued.
       - -X github.com/brig-sh/hull/pkg/telemetry.Endpoint={{ .Env.TELEMETRY_ENDPOINT }}
+      - -X github.com/brig-sh/brig/internal/buildinfo.releaseVersion=v{{ .Version }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+  # Brig Enterprise: the same CLI plus brig login and brig logout. It is built
+  # in enterprise/, whose go.mod replaces the core with the directory above,
+  # so both editions come from one commit.
+  - id: brig-enterprise
+    dir: enterprise
+    main: ./cmd/brig
+    binary: brig
+    env: [CGO_ENABLED=0]
+    goos: [darwin, linux]
+    goarch: [arm64, amd64]
+    ldflags:
+      - -s -w
+      - -X github.com/brig-sh/hull/pkg/telemetry.Endpoint={{ .Env.TELEMETRY_ENDPOINT }}
+      - -X github.com/brig-sh/brig/internal/buildinfo.releaseVersion=v{{ .Version }}
     mod_timestamp: "{{ .CommitTimestamp }}"
 
   # A binary of its own because it refreshes credentials, and no package on
@@ -68,6 +94,7 @@ builds:
     goarch: [arm64, amd64]
     ldflags:
       - -s -w
+      - -X github.com/brig-sh/brig/internal/buildinfo.releaseVersion=v{{ .Version }}
     mod_timestamp: "{{ .CommitTimestamp }}"
 
 # Developer ID signing and notarization for the macOS binaries.
@@ -83,7 +110,7 @@ builds:
 notarize:
   macos:
     - enabled: '{{ isEnvSet "MACOS_SIGN_P12" }}'
-      ids: [brig, brigd, brig-broker]
+      ids: [brig, brig-enterprise, brigd, brig-broker]
       sign:
         certificate: "{{.Env.MACOS_SIGN_P12}}"
         password: "{{.Env.MACOS_SIGN_PASSWORD}}"
@@ -107,11 +134,31 @@ archives:
       # The completion scripts, verbatim: these are the bytes `brig completion
       # <shell>` prints, so the archive and the command cannot disagree about
       # what a shell is asked to source. The cask below installs them.
-      - src: cmd/brig/completions/brig.bash
+      - src: internal/cli/completions/brig.bash
         dst: completions/brig.bash
-      - src: cmd/brig/completions/brig.zsh
+      - src: internal/cli/completions/brig.zsh
         dst: completions/brig.zsh
-      - src: cmd/brig/completions/brig.fish
+      - src: internal/cli/completions/brig.fish
+        dst: completions/brig.fish
+
+  # Brig Enterprise, with the same brigd and brig-broker. It carries both
+  # licenses: LICENSE for the core and enterprise/LICENSE for the Enterprise
+  # code. It goes on the same release as Brig Community, under the same
+  # checksums.txt and signature. Sign-in to NOFire AI checks the license, so
+  # the download itself is public.
+  - id: brig-enterprise
+    ids: [brig-enterprise, brigd, brig-broker]
+    name_template: "{{ .ProjectName }}-enterprise-{{ .Version }}-{{ .Os }}-{{ .Arch }}"
+    formats: [tar.gz]
+    files:
+      - README.md
+      - LICENSE
+      - enterprise/LICENSE
+      - src: internal/cli/completions/brig.bash
+        dst: completions/brig.bash
+      - src: internal/cli/completions/brig.zsh
+        dst: completions/brig.zsh
+      - src: internal/cli/completions/brig.fish
         dst: completions/brig.fish
 
 checksum:
@@ -178,20 +225,25 @@ release:
   # now, which makes the review the only thing standing between a tag and
   # something the world can download.
   draft: true
+  # No ids filter: both editions are the only archives, and goreleaser's
+  # filter lets checksums.txt through but drops its signature, certificate
+  # and the SBOMs, which carry no archive id.
   # Re-run the workflow for a tag that already has a draft -- a
   # workflow_dispatch retry, or a second push -- and target that draft
   # instead of opening a second release beside it. Without this, tag
   # v0.1.0-rc16 ended up with two releases of the same name, a Draft and a
   # Pre-release; the fix is to publish the draft, not create another. (GitHub
-  # only, goreleaser >= v2.5; the workflow pins `~> v2`.)
+  # only, goreleaser >= v2.5; the workflows pin an exact v2 release.)
   use_existing_draft: true
   prerelease: auto
   # The Brigfile schema, as an asset of its own. GitHub serves the newest
   # release's copy at releases/latest/download/brigfile.schema.json, which is
   # the one URL an editor setting can hold and still follow each release.
   # docs/brigfile.md names that URL, and a test holds the name to this entry.
+  # The policy schema goes beside it for the same reason.
   extra_files:
     - glob: ./api/project/v1alpha1/brigfile.schema.json
+    - glob: ./api/policy/v1alpha1/policy.schema.json
 
 # The Homebrew tap. `brews` generated formulas that installed pre-compiled
 # binaries; goreleaser deprecated that in favour of casks, which is what
@@ -230,14 +282,18 @@ homebrew_casks:
       bash: completions/brig.bash
       zsh: completions/brig.zsh
       fish: completions/brig.fish
-    # The channel casks declare a conflict with this one, and Homebrew reads
-    # only the conflicts of the cask being installed. So without this half,
-    # `brew install --cask brig` over an installed brig@main is not stopped:
-    # it fails later, while linking the binaries, with a message about a link
-    # rather than about the two casks.
+    # Every brig cask, of either edition, installs a binary named brig, and
+    # Homebrew reads only the conflicts of the cask being installed. So each
+    # cask names all five others. Without that, `brew install --cask brig`
+    # over an installed brig@main is not stopped: it fails later, while
+    # linking the binaries, with a message about a link rather than about the
+    # two casks.
     conflicts:
       - cask: brig@main
       - cask: brig@experimental
+      - cask: brig-enterprise
+      - cask: brig-enterprise@main
+      - cask: brig-enterprise@experimental
     dependencies:
       # Guest-image signature verification degrades to a warning without it,
       # so ship it rather than let the check quietly do nothing.
@@ -253,8 +309,9 @@ homebrew_casks:
     # follows.
     skip_upload: auto
     caveats: |
-      On Linux, brig drives nerdctl and needs nothing else. On macOS it drives
-      hull, which brew installed alongside this cask.
+      On macOS, brig drives hull, which brew installed alongside this cask. On
+      Linux, it drives hull when a hull is on PATH, and nerdctl otherwise. The
+      runtime bundle that install.sh installs carries both.
 
       Guest images are verified with cosign before boot. An image brig-sh did
       not publish is reported and booted anyway -- bring-your-own images are a
@@ -262,4 +319,48 @@ homebrew_casks:
       verification stops and asks.
 
       Start with:
+        brig run claude
+
+  # Brig Enterprise: the same cask around the Enterprise archive, which adds
+  # brig login and brig logout. It opens its own pull request against the
+  # tap, from a branch of its own.
+  - name: brig-enterprise
+    ids: [brig-enterprise]
+    binaries: [brig, brigd, brig-broker]
+    repository:
+      owner: brig-sh
+      name: homebrew-brig
+      branch: brig-enterprise-{{ .Version }}
+      pull_request:
+        enabled: true
+        base:
+          branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    homepage: https://github.com/brig-sh/brig
+    # Under 80 characters, as for the cask above.
+    description: Brig with NOFire AI sign-in, to run coding agents in a microVM sandbox
+    completions:
+      bash: completions/brig.bash
+      zsh: completions/brig.zsh
+      fish: completions/brig.fish
+    conflicts:
+      - cask: brig
+      - cask: brig@main
+      - cask: brig@experimental
+      - cask: brig-enterprise@main
+      - cask: brig-enterprise@experimental
+    dependencies:
+      - formula: cosign
+      - cask: brig-sh/brig/hull
+    skip_upload: auto
+    caveats: |
+      This is Brig Enterprise: brig with brig login and brig logout, which
+      sign you in to NOFire AI. enterprise/LICENSE in the archive covers the
+      Enterprise code, and LICENSE covers the rest.
+
+      On macOS, brig drives hull, which brew installed alongside this cask. On
+      Linux, it drives hull when a hull is on PATH, and nerdctl otherwise.
+
+      Start with:
+        brig login
         brig run claude

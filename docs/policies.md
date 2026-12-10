@@ -44,7 +44,7 @@ checks and writes that document instead and opens no editor.
 `brig policy check` names each policy bound to the profile, and says where
 Brig can enforce it. On a host where a run of the profile cannot enforce the
 egress rules, check refuses them with exit status `7`, as the run does. On
-Linux with nerdctl, or on macOS with `BRIG_HYPERVISOR=hvi`, it prints:
+Linux with nerdctl, or on macOS on `hvi`, the default backend, it prints:
 
 ```
 locked-down
@@ -109,12 +109,12 @@ On macOS, `isolated` needs the `hvi` backend. On Linux, nerdctl and hull both pr
 | Case | Posture |
 | --- | --- |
 | A new sandbox on `hvi`, or on Linux with nerdctl or hull | `isolated` |
-| The seven built-in `hvi` profiles | `isolated`. Each profile names that posture |
+| [The `hvi` profiles](profiles.md#the-hvi-profiles) | `isolated`. Each profile names that posture |
 | `claude-desktop` | `shared`. The profile names that posture, because its GUI requires `vz`, where Brig cannot give a sandbox its own network |
 | The unpublished `cursor` profile | The profile names no posture. It gets `isolated` on nerdctl, `hvi` and hull on Linux, and the `shared` fallback on `vz` and `qemu` |
 | A custom profile with no `network:` field, on `vz` or `qemu` | `shared`, only when no flag, environment setting or retained posture names a network. The `NETWORK` row in `brig info` names that backend fallback |
 | An explicit `isolated`, such as `--network isolated`, on `vz` or `qemu` | Refused |
-| A built-in `hvi` profile overridden to `vz` or `qemu` | Needs `--network shared` or `BRIG_NETWORK=shared`, because the profile asks for isolation |
+| One of the `hvi` profiles overridden to `vz` or `qemu` | Needs `--network shared` or `BRIG_NETWORK=shared`, because the profile asks for isolation |
 | A networked run on hull on Linux on a monitor other than `hvi` | Refused. Only `hvi` joins a network gateway. Unset `BRIG_HYPERVISOR`, or run it with `--network offline` |
 
 On `hvi`, the network of each isolated sandbox used about 28.7 MB of memory
@@ -241,10 +241,11 @@ Kubernetes envelope: `apiVersion`, `kind`, `metadata` and `spec`.
 | field | required | what it is |
 | --- | --- | --- |
 | `apiVersion` | yes | Pins the document shape. `brig.sh/v1alpha1` is the only value this build knows. Anything else is refused |
-| `kind` | yes | `Policy`. A document without `kind` is read as the retired flat form. See [The flat form](#the-flat-form) |
+| `kind` | yes | `Policy`. Brig refuses a document without `kind`. See [The flat form](#the-flat-form) |
 | `metadata.name` | yes | The policy's identifier. Wins over the filename, and follows the same character rule as a profile name. See [Naming a policy](#naming-a-policy) |
 | `metadata.description` | no | One line, shown by `brig policy ls` |
 | `metadata.labels`, `metadata.annotations` | no | Maps of strings. Brig does not read them |
+| `spec.mcp` | no | The remote MCP servers the run attaches. See [MCP servers](#mcp-servers) |
 | `spec.egress.default` | yes | `allow` or `deny`, applied to any traffic neither list below names |
 | `spec.egress.allow` | no | Exceptions to a `deny` default |
 | `spec.egress.deny` | no | A host or range to refuse regardless. Where the rules are enforced, `deny` takes priority over `allow` and over `default`. See [Where a policy is enforced](#where-a-policy-is-enforced-and-where-it-is-not) |
@@ -276,13 +277,10 @@ refuses a second one after `---`.
 ### The flat form
 
 Older policies leave out `kind` and put `name`, `desc` and `egress` at the
-top level. Brig still reads that form until v0.6.0. A key in the flat form
-matches its field without regard to case, as in `Egress:`. Brig refuses two
-spellings of one key, such as `name:` and `Name:`.
-`brig policy check` prints a notice for each bound policy that a file still
-writes in the flat form. `brig policy show` prints any policy in the
-envelope form.
-[Policy documents](migration.md#policy-documents) has the mapping.
+top level. v0.7.0 removed that form. Brig refuses a file that still uses it,
+and the error names the keys to move.
+[Policy documents](migration.md#policy-documents) has the mapping and an
+example.
 
 ## Routes
 
@@ -332,8 +330,9 @@ A policy needs `spec.egress`, `spec.routes`, or both.
 | `name` | yes | The path segment of the route URL, and unique across the policies bound to a run. Lowercase letters, digits and dashes, starting with a letter: the name also names the guest variable `BRIG_ROUTE_<NAME>_TOKEN`, with `-` read as `_`, so Brig refuses a dot and an underscore |
 | `preset` | no | A route type that Brig ships. See [Presets](#presets) |
 | `mode` | no | `endpoint`, the default: the tool is pointed at the route URL. `host`: the guest reaches the route at `https://<route>.brig.internal`, so `name` is at most 63 characters and does not end with a dash. This build of Brig refuses a route in any other mode before boot. See [Route modes](broker.md#route-modes) |
+| `passthrough` | no | `true` for a route that holds no credential: the guest sends its own, and the broker forwards it after the request rules. It takes no `credential`, no `inject` but `inject.headers.allow`, no `guest.git`, no `{session.token}` in `guest.env`, and only the `anthropic-api-key` and `claude-code` presets, or none. See [Passthrough routes](#passthrough-routes) |
 | `upstream` | unless a preset sets it | A bare `https://` origin in canonical form, such as `https://api.example.com:8443`. Brig refuses a path (a lone `/` too), a query, a fragment, a user name, upper case, a wildcard, an IPv6 zone, a trailing dot, a host that is not a DNS name or an IP address, and a port outside 1-65535 |
-| `credential.secretRef.name` | yes, unless the route is certificate-only | A secret in Brig's store. It is never delivered to the guest. On an `aws` route the guest gets temporary keys made from it. See [The aws preset](#the-aws-preset). A route is certificate-only when `inject` sets `tls.clientCertificate` and neither `headers.set` nor `basicAuth` |
+| `credential.secretRef.name` | yes, unless the route is certificate-only or passthrough | A secret in Brig's store. It is never delivered to the guest. On an `aws` route the guest gets temporary keys made from it. See [The aws preset](#the-aws-preset). A route is certificate-only when `inject` sets `tls.clientCertificate` and neither `headers.set` nor `basicAuth` |
 | `credential.field` | no | For a document-shaped secret, the field that is injected |
 | `inject.headers.set` | unless a preset sets it, `basicAuth` is set, or the route is certificate-only | `{name, value}` pairs. Each replaces a guest header of the same name. A value holds `{value}` at most once, and at least one value holds it. A value never holds `{route.url}` or `{session.token}` |
 | `inject.headers.remove` | no | Guest headers dropped before the request goes upstream, and before `set` applies. `Authorization` is always in the list, because the guest's own `Authorization` carries a session token |
@@ -346,10 +345,17 @@ A policy needs `spec.egress`, `spec.routes`, or both.
 | `guest.git.insteadOf` | no | URL prefixes that git in the guest rewrites to the route |
 | `request.allow.methods` | no | HTTP methods, in upper case |
 | `request.allow.paths` | no | Globs on the path after the route prefix, or on the whole path on a `host` route. Each starts with `/` |
-| `request.allow.repos` | no | `owner/name` globs. Only the `github-token` preset takes them, and the `github-api` preset refuses them |
+| `request.allow.repos` | no | `owner/name` globs, matched without ASCII case, as GitHub matches names. The glob is lowered too, so `[A-Z]` reads as `[a-z]`. Only the `github-token` preset takes them, and the `github-api` preset refuses them |
 | `request.allow.graphql.queries` | no | Top-level fields a GraphQL query may select, such as `repository`. `*` allows any. Only the `github-api` preset takes `graphql` |
 | `request.allow.graphql.mutations` | no | Mutations a GraphQL request may call, such as `addComment`. `*` allows any |
 | `request.allow.graphql.repos` | no | `owner/name` globs that each root `repository` field, and the repository of each node ID a mutation names (both repositories of a pull request), must match. With it, `queries` may list only `repository` and `rateLimit` |
+| `request.body.models` | no | Model names that the request's `model` may name, exact or with `*` as a wildcard. A request for another model is a 403. Only the `claude-code` and `anthropic-api-key` presets take it |
+| `request.body.tools.allow` | no | Exact tool names that the request's `tools` may name. A request that names another tool is a 403. With `tools.deny` alone, every other name passes |
+| `request.body.tools.deny` | no | Exact tool names that the request's `tools` may not name. A request that names one is a 403. Deny wins over allow |
+| `request.body.maxTokens` | no | The largest `max_tokens` a request may ask for. A larger value is a 403, and a request without `max_tokens` passes. Zero, or leaving the key out, sets no limit |
+| `request.body.toolResultDeny` | no | RE2 patterns matched against every string in the body, keys included, at any depth. A match is a 403, and the matched text is never logged |
+| `request.body.toolUse.deny` | no | Exact tool names that the model may not call. A `tool_use` block of one of them in the answer is rewritten, and the request still goes upstream |
+| `request.body.toolUse.action` | no | `refuse`, the default, replaces the rewritten block with a text block that says the tool was refused. `drop` removes the block |
 
 On a `gcp` route `request.allow` belongs to each entry of `services`, and
 Brig refuses one on the route itself.
@@ -368,6 +374,138 @@ exception is `Authorization`, which is always removed and which a route may
 set. No header list names `Host`, `Connection`, `Content-Length`,
 `Transfer-Encoding`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer` or a `Proxy-`
 header, because the broker sets or drops those itself.
+
+### Body rules for the Messages API
+
+`request.body` limits a `POST /v1/messages` by its body, and the tool calls
+in its answer. Only the `claude-code` and `anthropic-api-key` presets take
+it. Brig refuses it on any other preset, and on a route with no preset. A
+compressed body on that path is refused with 415, because the broker reads
+the body as plain JSON.
+
+In `models`, `*` is the only wildcard. It matches any run of characters,
+including none, and every other glob character is refused. `tools` names are
+exact. Where an allow list and a deny list both match a tool, deny wins.
+`toolResultDeny` takes RE2 patterns. The broker matches them against every
+string in the body, each key and each value, at any depth, after it decodes
+JSON escapes. That covers the system prompt, the history the agent sends back,
+tool inputs and results, documents, search results and thinking blocks. It
+skips the `model` when `models` names it exactly, and the tool names when
+`tools.allow` is set, because the policy named those values. A model that
+only a `*` entry let through is text, and the patterns read it. It never
+writes the matched text to a log. A pattern finds text as it is written: it
+does not stop an agent that encodes the text first.
+
+`tools` reads the top-level `tools` of the request. The `Anthropic-Beta`
+values `inline-tools-2026-09-15` and `mid-conversation-tool-changes-2026-07-01`
+may let a request declare or change tools inside `messages`, in shapes the
+rule does not read. On a route with `tools`, the broker drops those two
+values before it forwards the request, as the presets drop a value outside
+their reviewed list. The audit line counts them in `dropped.anthropic-beta`.
+
+A route with the body rules, and the tool calls the model may not make:
+
+```yaml
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: claude-body
+  description: Claude Code with the model, the tools and the tool calls limited
+spec:
+  egress:
+    default: deny
+  routes:
+    - name: anthropic
+      preset: claude-code
+      credential:
+        secretRef: { name: claude-credentials }
+      request:
+        body:
+          models: [claude-sonnet-4-5, "claude-haiku-*"]  # any other model is a 403
+          tools:
+            deny: [WebSearch]                # a request naming it is a 403
+          maxTokens: 8192                    # a larger max_tokens is a 403
+          toolResultDeny: ['(?i)BEGIN [A-Z ]*PRIVATE KEY']  # a match is a 403
+          toolUse:
+            deny: [Bash]                     # a Bash call in the answer is rewritten
+            action: refuse                   # the default; drop removes the block
+```
+
+On a route with `toolUse`, the agent does not get the tool call. The answer
+carries a text block in its place, which says that the policy of the route
+refused the tool. When no other tool call remains in the answer, `stop_reason`
+reads `end_turn` rather than `tool_use`, so the agent carries on without the
+tool. Under `drop`, the block is gone, and `stop_reason` is set the same way.
+When the tool call was the only block of the answer, `drop` leaves the
+assistant turn empty, and the Messages API refuses an empty turn when the agent
+sends its history back. `refuse` is the default for that reason.
+
+A route with `request.body` serves three calls. It checks `POST
+/v1/messages`, and it passes `GET /v1/models` and `GET /v1/models/{id}`,
+which take no body and answer with no tool call. The path and the query of
+each call reach the upstream as sent, so `toolResultDeny` reads them too.
+With `models` set, a `GET /v1/models/{id}` for a model the rule does not
+take is refused. A path or query that a pattern matched is withheld from the
+audit line, which records `(withheld: matches request.body.toolResultDeny)`
+in its place. It refuses every other call with 403, such as
+`/v1/messages/batches`, `/v1/messages/count_tokens`, `/v1/chat/completions`
+and `/v1/complete`. Those calls take a model, tools and a prompt in shapes
+the rules do not read, or answer where the rewrite does not look. The method
+of the checked call is read in any case, so `post` is checked as `POST`. A
+trailing slash, a `;parameter` or a path in another case does not change
+which call a request is.
+
+### Passthrough routes
+
+A passthrough route checks the requests of a guest that holds its own key.
+The broker applies `request.allow` and `request.body`, and forwards the
+guest's credential as it was sent. It holds no secret for the route.
+
+```yaml
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: anthropic-checked
+spec:
+  egress:
+    default: deny
+  routes:
+    - name: anthropic
+      preset: anthropic-api-key
+      passthrough: true
+      request:
+        allow:
+          methods: [POST]
+          paths: ["/v1/messages"]
+        body:
+          models: ["claude-sonnet-4-5*"]
+          maxTokens: 8192
+          toolUse:
+            deny: [Bash]
+```
+
+The preset still sets the upstream, `ANTHROPIC_BASE_URL` and the
+`Anthropic-Beta` allow list. It no longer sets `ANTHROPIC_API_KEY`, so the
+guest keeps its own.
+
+The egress has no `allow` for `api.anthropic.com`. The guest holds its own
+key, so an `allow` for the host would let it send the key there directly,
+past `request.body`. Brig refuses a policy that allows the upstream of its
+own passthrough route, and tells you to remove that `allow`. It also refuses
+a run whose merged egress would let the guest reach the upstream: with no
+`spec.egress`, under `default: allow`, with an `allow` from another bound
+policy that covers the host, or with any `allow` cidr. The starter from
+`brig policy create` allows `api.anthropic.com`, so remove that `allow`
+before you add a passthrough route to it.
+
+A policy from a Brigfile may not declare a passthrough route. See
+[What a repository policy may not set](brigfile.md#what-a-repository-policy-may-not-set).
+
+The route has no session token, so the broker serves it only for a request
+that arrived bound to the sandbox: on its divert socket, or from the address
+it registered on a node broker. See [Passthrough
+routes](broker.md#passthrough-routes) for what the broker checks, and what it
+leaves to the egress rules.
 
 ### Client certificates
 
@@ -513,6 +651,11 @@ The reviewed `Anthropic-Beta` values are `oauth-2025-04-20`,
 They are the values Claude Code 2.1.292, 2.1.301 and 2.1.309 send. The
 `claude-code` preset does not set the header. It only drops the values
 outside the list.
+Both Anthropic presets take `request.body`, which limits the model, the tools
+and the tool calls of the answer. See
+[Body rules for the Messages API](#body-rules-for-the-messages-api). On a
+route with `request.body.tools`, the broker also drops
+`inline-tools-2026-09-15` and `mid-conversation-tool-changes-2026-07-01`.
 
 A value outside the list costs each session two `400` answers from the
 upstream. Claude Code then retries without the features the value names. The
@@ -548,6 +691,10 @@ all a GitHub Enterprise host needs. To keep the `github.com` forms on a
 route with another upstream, such as a mirror, write `guest.git.insteadOf`
 out.
 
+`request.allow.repos` ignores ASCII case, as GitHub does. On an upstream
+that tells names apart by case, such as a mirror, a glob also covers each
+name that differs from it only in case.
+
 A policy that a Brigfile holds is limited further. See
 [What a repository policy may not set](brigfile.md#what-a-repository-policy-may-not-set).
 
@@ -572,7 +719,8 @@ says why, and [The aws route](security.md#the-aws-route) states what that
 hands the guest.
 
 The route's secret holds a pointer, not keys: the AWS profile on your host,
-and whether the sandbox assumes a role or gets your own identity.
+and whether the sandbox assumes a role, gets your own identity, or gets your
+own identity narrowed by a scope policy.
 `brig secret import` writes it. See
 [An AWS profile behind a route](secrets.md#an-aws-profile-behind-a-route).
 
@@ -598,7 +746,8 @@ rule for the AWS endpoints the agent uses. A host rule does not make the
 access read-only. `*.amazonaws.com` lets the guest make every call the keys
 allow, writes included, and reach resources in other accounts, such as an
 S3 bucket that someone else owns. The role's policy limits the calls, and
-the secret's session policies, if it names any, limit them further.
+the secret's session policies, if it names any, limit them further. In
+scoped mode, your own identity and the secret's scope policy limit them.
 
 The route itself needs no `allow` rule. The guest fetches keys from
 `169.254.170.2`, which Brig sends to the broker. The rest of
@@ -812,7 +961,7 @@ Each route gets a row per run path under it, with the answer of the
 its mode is served:
 
 ```console
-$ BRIG_HYPERVISOR=hvi brig policy check claude-code
+$ brig policy check claude-code
 claude-only
   route anthropic  preset claude-code  mode endpoint
     hull on hvi  enforced: hull's gateway answers brig.internal with its own address and diverts port 443 of it to the broker, which serves it with TLS under the brig CA; transport: brig.internal
@@ -860,6 +1009,132 @@ brig: policy claude-only (route anthropic) declares a route in mode endpoint, an
 
 `brig plan` and `brig run` report the same refusal.
 
+## MCP servers
+
+`spec.mcp` lists remote MCP servers that the agent in the guest can call.
+The credential of a server stays on the host. The broker stands in front of
+the server: it adds the credential, lets only the tools you name run, and
+audits each call. The guest reaches a server at
+`https://brig.internal/<sandbox-id>/mcp/<name>` with a token of its own.
+Only the `claude-code` profile takes MCP servers, and Brig refuses a run of
+any other profile whose policies declare one. A run with an MCP server
+needs `brig.internal`, so it runs where a route in mode `endpoint` does, and
+is isolated as a run with a route is. On hull on Linux that is the `hvi`
+monitor: Brig refuses the run before boot on another. `brig policy check`
+refuses the same runs, with the same words, before a run is tried.
+
+```yaml
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: nofire
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      credential:
+        secretRef: { name: nofire-mcp }
+      tools:
+        allow:
+          - nofire_search_entities
+          - nofire_get_entity_dependencies
+          - nofire_get_entity_changes
+          - nofire_get_entity_metrics
+          - nofire_assess_deployment_risk
+          - nofire_analyze_blast_radius
+          - nofire_find_related_incidents
+          - nofire_get_cluster_summary
+          - nofire_get_recent_deploys
+```
+
+Store the token first, with `brig secret create nofire-mcp`. See
+[Secrets](secrets.md). The `nofire` preset points at the NOFire AI MCP
+server. Brig Enterprise can use your `brig login` in place of the secret:
+see [The nofire MCP server](cli-enterprise.md#the-nofire-mcp-server). The [NOFire AI documentation](https://docs.nofire.ai/mcp/getting-started) lists
+its tools, all read-only. The example names all nine. Name only the ones
+the agent needs.
+
+### MCP server fields
+
+| field | required | what it is |
+| --- | --- | --- |
+| `name` | yes | The name of the server. It is the last segment of the guest's URL, and unique across the policies bound to a run. `brig-memory` is reserved |
+| `preset` | no | `nofire`. Sets `transport`, `url` and `inject`. The preset fixes where the credential goes, so a server with a `preset` may not set `url` or `inject` |
+| `transport` | with no preset | `http`, the only value. `stdio` is refused |
+| `url` | with no preset | The upstream, `https://`, with no userinfo and no query string, as the upstream of a route |
+| `credential.secretRef.name` | with a preset, unless the build supplies the credential, or when `inject` uses `{value}` | The secret in your store that the broker sends. The whole secret: `credential.field` is refused, and so is a secret that is a JSON document, as on a route without `credential.field`, since it would send every token in it. Brig refuses a header that holds `{value}` when the server names no credential |
+| `inject.headers` | with no preset | The headers to set, with `{value}` standing for the secret, as for a [route](#route-fields). `inject.headers` is the only part of `inject` an MCP server accepts |
+| `tools.allow` | yes | The tools the agent may call, at least one. A preset never sets it. `"*"` allows every tool and is the only wildcard |
+
+`"*"` allows a tool the server adds after you wrote the policy.
+`brig policy check` warns for it, and `brig plan` says "all tools (*)".
+List the tools instead.
+
+### What the broker forwards
+
+| Request | What the broker does |
+| --- | --- |
+| `initialize` | Forwards it, after removing `sampling`, `elicitation` and `roots` from the client capabilities |
+| `ping`, `notifications/*` | Forwards them |
+| `tools/list` | Forwards it, and cuts the answer down to the allowed tools, on every page |
+| `tools/call` | Forwards a call of an allowed tool. Any other tool gets a JSON-RPC error, and the request never reaches the server |
+| any other method, such as `resources/read` or `prompts/get` | Refuses it with `-32601` |
+| a batch | Refuses it whole with `-32600` |
+
+`POST` and `DELETE` go to the server. `GET` gets 405, so the server has no
+stream of its own to the agent. The broker also drops a request that the
+server sends the agent, such as sampling, inside a response. It asks the
+server for an uncompressed response and refuses a compressed one with 502,
+because it cannot filter one. A request is at most 1 MiB. A sandbox has at
+most 8 MCP calls in flight, and a call ends after 10 minutes.
+
+Brig writes the servers into `/brig/mcp/mcp.json`, and starts `claude` with `--mcp-config` for it. The file holds
+no token: it names `BRIG_MCP_TOKEN`, which Claude Code expands when it reads
+the file. The token reaches the guest in the environment of the exec, never
+in argv, and it opens the MCP servers of that sandbox and nothing else. A
+route refuses it. See [the broker](broker.md#mcp-servers) and
+[MCP servers](security.md#mcp-servers).
+
+A profile that binds the secret an MCP server's credential names, as an
+`env` or `files` binding, does not hand it to the guest. Brig drops the
+binding and never reads the secret for it, because a copy in the guest
+could reach the server around the tool allowlist.
+
+### In a repository
+
+A policy that a [Brigfile](brigfile.md) supplies may declare an MCP server
+only through a preset, and may not set `url` or `inject`. A repository can
+attach NOFire AI, and your token goes only to the preset's address. It may
+still name any secret in your store, so `brig plan` and the approval show
+the secret name of each server, and a change to a server asks again. A
+policy in your own policy directory has no such limit.
+
+### What check and plan print for MCP servers
+
+`check` prints each server under its policy, with its upstream, the name of
+the secret it sends there, and its tools:
+
+```console
+$ brig policy check claude-code
+nofire
+  mcp nofire  https://mcp.nofire.ai/mcp  secret nofire-mcp  tools: nofire_search_entities, nofire_get_entity_dependencies
+```
+
+`brig plan` has one row for each server in its `BROKER` rows, in the form
+`mcp nofire to https://mcp.nofire.ai/mcp with your secret nofire-mcp, tools
+nofire_search_entities, from nofire`. It prints the name of the secret and
+never its value.
+
+### Schema for editors
+
+`brig policy create` writes a `# yaml-language-server: $schema=` line as the
+first line of the file. It points at
+`api/policy/v1alpha1/policy.schema.json`, a JSON Schema (draft 2020-12) for
+the whole document, which an editor with the YAML language server uses to
+complete `spec.mcp` and flag a wrong key. `egress` and `routes` are typed
+loosely. The schema is help for the editor: `brig policy check` and the run
+apply the rules above, and they win if the two differ.
+
 ## Naming a policy
 
 A policy name follows the same character rule as a profile name: lowercase
@@ -887,8 +1162,9 @@ brig: name "no" reads as false when written unquoted in YAML, not as itself; pic
 | `brig policy attach <policy> <profile> [-n NAME]` | bind it to every run of a profile, or, with `-n`, to one session by name instead |
 | `brig policy detach <policy> <profile> [-n NAME]` | reverse an attach |
 | `brig policy check <profile> [-n NAME]` | list what is effectively bound to a run of the profile (or `-n` session) with its routes, and report whether Brig can enforce anything against it at all |
+| `brig policy render-cilium <file> [--name N] [--namespace NS] [--selector k=v] [--pod-identity] [--cluster] [--broker-address ADDR] [--dns-search DOMAIN] [--cluster-cidr CIDR]` | print the `spec.egress` section of a policy file as a CiliumNetworkPolicy. See [render-cilium](#render-cilium) |
 
-Complete command lines for all eight:
+Complete command lines for all nine:
 
 ```bash
 brig policy ls
@@ -900,6 +1176,7 @@ brig policy attach locked-down claude-code
 brig policy detach locked-down claude-code
 brig policy check claude-code
 brig policy rm locked-down --force
+brig policy render-cilium locked-down.yaml --name locked-down
 ```
 
 A policy is bound in one of three ways: an inline entry in the `policy:`
@@ -970,7 +1247,7 @@ bindings.
 `check` lists every policy that applies to one profile or, with `-n`, to one
 of its sessions. It covers inline, profile-level and session-level bindings.
 It also runs the same refusal as `attach`. On Linux with hull or nerdctl, or on
-macOS with `BRIG_HYPERVISOR=hvi`:
+macOS on `hvi`, the default backend:
 
 ```console
 $ brig policy check claude-code
@@ -981,14 +1258,16 @@ no policy applies to ubuntu
 brig: cannot enforce any policy on ubuntu: ubuntu is kind: shell, which has no agent to hook an egress rule into
 ```
 
-`check` does four checks:
+`check` does five checks:
 
 1. Is the profile `kind: shell` or `kind: gui`? Such a profile can never
    enforce a policy.
 2. Does every bound name still resolve to a policy that loaded?
 3. Can the routes of the bound policies apply together? See
    [Several policies with routes](#several-policies-with-routes).
-4. Can a run of the profile on this host enforce the egress rules? Where it
+4. Does the merged egress refuse the upstream of every passthrough route?
+   See [Passthrough routes](#passthrough-routes).
+5. Can a run of the profile on this host enforce the egress rules? Where it
    cannot, on `vz`, `qemu` or docker, `check` refuses them
    with exit status `7`, as the run does. An offline run passes, and with no
    runtime on the host this check is skipped.
@@ -1058,6 +1337,233 @@ nothing declares:
 $ brig policy edit locked-down
 brig: not saved, /home/you/.config/brig/policies/locked-down.yaml is unchanged: renaming locked-down to totally-new would leave claude-code pointing at a name nothing declares. Detach it first, or pass --force to rename it anyway
 your edit is still at /tmp/brig-policy-edit-2427992151.yaml
+```
+
+### render-cilium
+
+A cluster that runs Brig's broker enforces egress at the CNI, not in Brig.
+`brig policy render-cilium` turns the `spec.egress` section of a policy file
+into a CiliumNetworkPolicy and prints it on stdout. It reads the path you
+give it, so the policy does not have to be installed.
+
+```bash
+brig policy render-cilium deny-default.yaml --namespace agents --selector app=claude
+```
+
+The object name defaults to `metadata.name`, and it must be a valid
+Kubernetes name. `--name` replaces it. `--namespace` must be a valid
+namespace name. `--selector` is repeatable and sets the pod labels the policy
+applies to. With none, it applies to every pod in the namespace.
+`--pod-identity` adds a rule to the EKS Pod Identity agent at
+`169.254.170.23/32` and `fd00:ec2::23/128` on port 80. `--cluster` adds a
+rule to the cluster entity, every pod and node of the cluster on every port.
+A brig policy's egress names the hosts a sandbox reaches outside. A pod on a
+cluster also talks to the services beside it, a database or a queue, which
+the policy does not name. Without the flag a deny default cuts those off.
+`--broker-address` takes the node broker's address, when it is not
+`169.254.171.1`. A range is refused, because the rule would open port 443 to
+all of it. `--dns-search` is repeatable and adds a search domain of
+the pod's resolver, as described below. `--cluster-cidr` is repeatable and
+names a range the cluster's pods and nodes take their addresses from, as
+described below. A flag value Kubernetes or Cilium would not take is refused
+as a usage error, before anything is printed: a `--name` that is not an
+object name, a `--selector` label Kubernetes would refuse, or the same
+`--selector` key given twice, also as `app` and `k8s:app`. A passthrough
+route that the policy's egress reaches is refused as a run refuses it,
+since the pod would send its own key straight to the upstream, and so is
+one whose upstream is inside the cluster under `--cluster`: an address, a
+name under `cluster.local` or a `--dns-search` domain, or a short name the
+pod's resolver completes to a Service, such as `llm-gateway` or
+`llm-gateway.ai.svc`. A `--broker-address` of the EC2 metadata service is
+refused.
+
+The mapping:
+
+| policy | CiliumNetworkPolicy |
+| --- | --- |
+| `default: deny` | `enableDefaultDeny: {egress: true}` and the allow rules |
+| `default: allow` | `enableDefaultDeny: {egress: false}` and the deny rules only. Cilium then allows everything else |
+| allow `host` | `toFQDNs` with `matchName`, or `matchPattern` for a glob. Cilium's `*` does not cross a dot, so a leading `*.` becomes `**.` and then `*.`, `*.*.` and so on, up to five labels. See below |
+| allow `cidr` | `toCIDR`, masked. An IPv4-mapped CIDR such as `::ffff:10.0.0.0/104` is written as the IPv4 CIDR it names, `10.0.0.0/8`, as brig's enforcer reads it. Allow CIDRs that cover every `--cluster-cidr` range, in each family the cluster has, also open the cluster entity. On a dual-stack cluster, an allow of one family's ranges leaves it closed, because the entity would open the other family too, and stderr says so. See below |
+| deny `cidr` | `egressDeny` with `toCIDR`, written the same way. One that covers every `--cluster-cidr` range also denies every pod and node. See below. With `spec.routes` or `spec.mcp`, one that covers the broker's address, such as `169.254.0.0/16`, is written as `toCIDRSet` with the broker in `except`: brig reaches the broker before it reads the deny, and Cilium applies a deny before any allow. A deny of the broker's address alone is refused |
+| deny `host` | refused, because `egressDeny` has no `toFQDNs`. Under a deny default, a host that no allow host reaches is dropped, because it is already denied, and stderr names it. See below. It is refused when the policy has any allow `cidr`, because the renderer cannot tell whether the CIDR contains the host. It is refused under `--cluster`, because the cluster rule lets through any pod or node the host may name, such as one under `*.svc.cluster.local` |
+| `spec.routes`, `spec.mcp` | a rule to the broker's address (`169.254.171.1/32`, or `--broker-address`) on port 443, where the node broker serves `brig.internal`. A CIDR rule, not the `host` entity: the address has link scope on the node and Cilium does not count it as the host |
+| every policy | `egressDeny` of `169.254.0.0/16`, `fd00:ec2::/64` and `fe80::/10`. The first holds the cloud metadata service and the EKS Pod Identity agent, the second their IPv6 addresses and the VPC resolver's, the third IPv6 link-local. Brig refuses all three with or without a policy, and without the deny a pod under an allow default reads the node's credentials from `169.254.169.254`. The broker's address is cut out with `spec.routes` or `spec.mcp`, and the Pod Identity agent's with `--pod-identity`, on their one port: a second deny keeps their other ports closed |
+
+Cilium matches a pod or a node of the cluster by its identity, and applies
+no CIDR rule to its address. A `toCIDR` rule alone neither denies nor opens
+them, where brig's enforcer would. So the renderer needs the cluster's own
+ranges, given with `--cluster-cidr`: on EKS with ENI addressing, the VPC's
+CIDR; elsewhere, the pod and node CIDRs. Name the ranges of pods and nodes,
+not the service range. Cilium sends a service address to a pod before the
+policy applies.
+
+| `cidr` and the cluster's ranges | deny | allow, under a deny default |
+| --- | --- | --- |
+| outside them | `toCIDR` | `toCIDR` |
+| covers all of them | `toCIDR`, and a deny of every pod in every namespace, of kube-dns on every port but 53, and of the `host`, `remote-node`, `kube-apiserver`, `health`, `init`, `ingress` and `unmanaged` entities | `toCIDR`, and a rule to the `cluster` entity |
+| covers part of them | refused: Cilium cannot tell those pods and nodes from the others by address | `toCIDR`. The pods and nodes in it stay closed, and stderr says so |
+| private, with no `--cluster-cidr` | refused under an allow default or `--cluster`, where the pod reaches the cluster. Rendered as `toCIDR` under a deny default without `--cluster` | `toCIDR`, with a warning on stderr |
+| IPv6, and `--cluster-cidr` names no IPv6 range | refused under an allow default, under `--cluster`, or when an allow `cidr` opens the cluster entity: the pods and nodes of an IPv6 cluster have global addresses | `toCIDR` |
+| private, outside the given ranges | `toCIDR`, with a warning on stderr where the pod reaches the cluster: if the cluster uses the range, add it to `--cluster-cidr` | `toCIDR` |
+
+Name every range the cluster's pods and nodes use, in both families: a
+secondary pod range, and the IPv6 range of a dual-stack cluster. A CIDR is
+read against the ranges of its own family. A range left out is not denied.
+On a cluster with no IPv6, a policy's IPv6 deny reaches no pod, so render a
+policy without it.
+
+kube-dns stays reachable on port 53 under a deny of the cluster, because the
+DNS rule sends every lookup there. The private ranges are `10.0.0.0/8`,
+`172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`. For
+example, on a cluster in the VPC `10.2.0.0/16`:
+
+```bash
+brig policy render-cilium lan.yaml --cluster-cidr 10.2.0.0/16
+```
+
+A policy with `default: allow` and a deny of `10.0.0.0/8` then blocks every
+pod, node and the API server, as brig does, and still reaches the world.
+Without the flag it is refused.
+
+A dropped deny host stays denied only while no other CiliumNetworkPolicy
+that selects the same pods allows it. Cilium joins the allow rules of every
+policy that selects a pod, and a denial here is only the absence of an allow
+rule. brig applies `deny` over `allow` across every bound policy, and it
+refuses every name on an address it denies for one name. Neither holds once
+the objects are applied side by side. Render one object for the policies
+bound to a set of pods, or keep the deny host out of the others' allows.
+
+The same holds within one object. A deny host that shares an address with
+an allow host, as two names on one CDN do, is refused by brig on that
+address, and Cilium lets the address through for the allow host. stderr
+says so for each dropped deny host.
+
+The first rule is always a DNS rule to kube-dns. Cilium's DNS proxy is what
+makes `toFQDNs` work. Under an allow default the rule answers every lookup.
+Under a deny default it answers only the allow hosts, `brig.internal` when
+the policy has routes or MCP servers, `*.brig.internal` for the routes in
+mode `host`, and the names under the resolver's search domains.
+The proxy refuses any other lookup, so a sandbox cannot carry data out in
+the names it looks up, as in `<data>.attacker.example`. Brig's own resolver
+refuses those names too.
+
+A pod's resolver, with the usual `ndots:5`, looks a name up under each search
+domain before it looks it up as written. glibc moves on to the next name when
+the proxy refuses one. musl does not: it waits for another answer until it
+times out, and the lookup fails. So the DNS rule answers every name under
+`cluster.local`, which kube-dns serves itself. Pass any other search domain
+in the pod's `/etc/resolv.conf` with `--dns-search`. On EKS that is the
+node's domain, such as `us-east-2.compute.internal`. Without it, a name the
+policy allows does not resolve in an image built on musl, such as Alpine.
+
+The rule to the `cluster` entity under `--cluster` also reaches kube-dns, on
+every port. On Cilium 1.17.3 the DNS rule still applies to that traffic: a
+lookup of a name the policy does not allow is refused, through the kube-dns
+service or straight to a kube-dns pod, over UDP and TCP.
+
+The DNS rule reaches kube-dns, the pods labeled `k8s-app: kube-dns` in
+`kube-system`. A cluster that runs NodeLocal DNSCache sends lookups to the
+cache on the node instead, and the rule does not reach it, so no allow host
+resolves. The cache usually listens on `169.254.20.10`, which the object
+denies with the rest of `169.254.0.0/16` under either default, so on such
+a cluster no lookup is answered until the object is edited to take that
+address out of the deny and add a rule for the cache.
+
+Two things brig's enforcer refuses are left to the policy here. Brig
+refuses all IPv6, and the object denies only the IPv6 ranges above, so an
+IPv6 allow `cidr`, or an allow host that resolves to IPv6, is opened on a
+cluster with IPv6. Brig carries only TCP, UDP and ping, and an allow rule
+here opens every protocol to its destination.
+
+Only `*` is accepted as a wildcard in a host glob.
+`?`, `[` and `\` are refused, and the error names the rule. A `*` inside a label, as in `a*.example.com`, matches within one label in Cilium, which is narrower than brig.
+
+A leading `*.` matches names of any depth in brig. Cilium 1.17 reads `**.` as one label: under `**.amazonaws.com` alone, it lets `sts.amazonaws.com` through and drops `sts.us-east-2.amazonaws.com`. So the renderer writes `**.` for a release that spans labels with it, and one pattern for each depth from one to five labels for one that does not. A name more than five labels deep under the glob is dropped on such a release. None of the patterns matches the apex, as `*.` does not in brig.
+
+This is the output for a deny default with a host, a glob, a CIDR and a
+route:
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: deny-default
+  namespace: agents
+spec:
+  egress:
+  - toEndpoints:
+    - matchLabels:
+        k8s:io.kubernetes.pod.namespace: kube-system
+        k8s:k8s-app: kube-dns
+    toPorts:
+    - ports:
+      - port: "53"
+        protocol: ANY
+      rules:
+        dns:
+        - matchName: api.anthropic.com
+        - matchPattern: '**.githubusercontent.com'
+        - matchPattern: '*.githubusercontent.com'
+        - matchPattern: '*.*.githubusercontent.com'
+        - matchPattern: '*.*.*.githubusercontent.com'
+        - matchPattern: '*.*.*.*.githubusercontent.com'
+        - matchPattern: '*.*.*.*.*.githubusercontent.com'
+        - matchName: brig.internal
+        - matchPattern: '*.brig.internal'
+        - matchPattern: '**.cluster.local'
+        - matchPattern: '*.cluster.local'
+        - matchPattern: '*.*.cluster.local'
+        - matchPattern: '*.*.*.cluster.local'
+        - matchPattern: '*.*.*.*.cluster.local'
+        - matchPattern: '*.*.*.*.*.cluster.local'
+        - matchPattern: '*.*.*.*.*.*.cluster.local'
+        - matchPattern: '*.*.*.*.*.*.*.cluster.local'
+        - matchPattern: '*.*.*.*.*.*.*.*.cluster.local'
+        - matchPattern: '*.*.*.*.*.*.*.*.*.cluster.local'
+  - toCIDR:
+    - 169.254.171.1/32
+    toPorts:
+    - ports:
+      - port: "443"
+        protocol: TCP
+  - toFQDNs:
+    - matchName: api.anthropic.com
+  - toFQDNs:
+    - matchPattern: '**.githubusercontent.com'
+    - matchPattern: '*.githubusercontent.com'
+    - matchPattern: '*.*.githubusercontent.com'
+    - matchPattern: '*.*.*.githubusercontent.com'
+    - matchPattern: '*.*.*.*.githubusercontent.com'
+    - matchPattern: '*.*.*.*.*.githubusercontent.com'
+  - toCIDR:
+    - 10.0.0.0/8
+  egressDeny:
+  - toCIDRSet:
+    - cidr: 169.254.0.0/16
+      except:
+      - 169.254.171.1/32
+  - toCIDR:
+    - fd00:ec2::/64
+  - toCIDR:
+    - fe80::/10
+  - toCIDR:
+    - 10.1.0.0/16
+  - toCIDR:
+    - 169.254.171.1/32
+    toPorts:
+    - ports:
+      - endPort: 442
+        port: "1"
+        protocol: ANY
+      - endPort: 65535
+        port: "444"
+        protocol: ANY
+  enableDefaultDeny:
+    egress: true
+  endpointSelector:
+    matchLabels:
+      app: claude
 ```
 
 ## Bind one session
@@ -1213,7 +1719,8 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `guest.env NAME is set by route x of a; brig writes the gcloud endpoint overrides for route y of b` | a route sets a `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable while a route with `services` is bound |
 | `guest.env NAME: brig writes the gcloud endpoint overrides itself` | a `gcp` route sets a `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable in its own `guest.env` |
 | `guest.env CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE: brig writes the gcloud CA variable itself` | a `gcp` route sets the gcloud CA variable in its own `guest.env` |
-| `kind is required, and must be "Policy"` | a document with `kind:` and no value. A document with no `kind:` key is read as [the flat form](#the-flat-form) |
+| `kind is required, and must be "Policy"` | a document with `kind:` and no value, or with `metadata:` or `spec:` and no `kind:` |
+| ``the flat policy form, a document with no `kind:`, was removed in v0.7.0; …`` | a document with none of `kind:`, `metadata:` and `spec:`. See [The flat form](#the-flat-form) |
 | `not saved, <path> is unchanged: …` | `edit`'s save did not parse or validate, or renamed a name that is bound to something, without `--force`. The real file is untouched. The error names where your edit still is |
 | ``unknown profile "x". `brig agent ls` lists them`` | `attach`, `detach` or `check` naming a profile that is not there |
 | `cannot attach x to y: y is kind: shell, which has no agent to hook an egress rule into. Nothing was written` | `attach` to a `kind: shell` or `kind: gui` profile |
@@ -1402,11 +1909,13 @@ The relay passes the bytes on unchanged, and never logs them.
 
 **`attach` and `check` do not inspect rules.** They refuse a `kind: shell`
 or `kind: gui` profile, and a name bound to nothing. They can tell you that
-the document parses, not that an `allow` glob matches what you meant.
+the document parses, not that an `allow` glob matches what you meant. The one
+exception is a passthrough route: `check` refuses egress that would let the
+guest reach its upstream.
 
 **Brig's merge applies no priority.** It concatenates the `allow` and `deny`
-lists from every bound policy. On `hvi`, the gateway orders deny, allow and
-default. On nerdctl, Brig's table does.
+lists from every bound policy. On `hvi` and on hull on Linux, the gateway
+orders deny, allow and default. On nerdctl, Brig's table does.
 
 **The manual tests cover these cases:**
 
@@ -1417,6 +1926,12 @@ default. On nerdctl, Brig's table does.
 | [Egress policy on hull on Linux](manual-tests/egress-policy-hull-linux.md) | a urunc guest on hull on Linux, on hvi | a `default: deny` policy with `host` allows. The allowed names reach and the others fail to resolve | the run drove hull directly, not `brig run` |
 | [Egress conformance on nerdctl, bundle v0.1.0-rc17, rootless](manual-tests/egress-conformance-nerdctl-v0.1.0-rc17-rootless.md) | a urunc guest on rootless nerdctl, from the runtime bundle | the network conformance suite run by `script/egress-conformance.sh`, every case against a guest with no policy | a rootful nerdctl, an arm64 host |
 | [Egress conformance on nerdctl, bundle v0.1.0-rc21, rootless](manual-tests/egress-conformance-nerdctl-v0.1.0-rc21-rootless.md) | a urunc guest on rootless nerdctl, from the runtime bundle | the network conformance suite run by `script/egress-conformance.sh`, every case against a guest with no policy | a rootful nerdctl, an arm64 host |
+| [Egress conformance on `hvi`, hull v0.2.0](manual-tests/egress-conformance-hvi-v0.2.0.md) | a real guest on `hvi`, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | the `vz` and `qemu` backends |
+| [Egress conformance on hull on Linux, bundle v0.1.0-rc23, rootless](manual-tests/egress-conformance-hull-linux-v0.1.0-rc23-rootless.md) | a urunc guest on hull on Linux, on hvi, from the runtime bundle, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | a rootful runtime bundle, an arm64 host |
+
+`script/egress-conformance.sh -backend hull-linux` runs the same suite on
+hull on Linux, with the hull the runtime bundle ships. Its record is
+`egress-conformance-hull-linux-<bundle version>.md`.
 
 **What a `host` rule covers depends on the default.** A `host` rule is
 enforced through the resolver that Brig puts in front of the sandbox.

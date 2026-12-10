@@ -28,6 +28,29 @@ type routeServer interface {
 	// Forget removes a sandbox, which refuses its tokens from then on, and
 	// stops the broker when no sandbox is left. It starts nothing.
 	Forget(id string) error
+	// ForgetRoutes removes a sandbox's routes and leaves its services, and
+	// stops the broker when nothing is left. It starts nothing.
+	ForgetRoutes(id string) error
+	// ForgetService removes one service of a sandbox, and stops the broker
+	// when nothing is left. A broker that does not hold it is nothing to
+	// remove. It starts nothing.
+	ForgetService(kind, id string) error
+	// ReinstateBoot lifts a revocation of a sandbox that is scoped to a
+	// boot and recorded at or before before, the time the old boot ended,
+	// and leaves a lasting one. It reports whether it lifted
+	// one. It starts no broker when none runs and no revocation is
+	// recorded.
+	ReinstateBoot(id string, before time.Time) (bool, error)
+	// BootRevocation is the revocation of a sandbox scoped to a boot, and
+	// false when the sandbox has none, or has a lasting one. It starts no
+	// broker when none runs and no revocation is recorded.
+	BootRevocation(id string) (injector.Revocation, bool, error)
+	// RegisterMCP registers the MCP servers of s, starting the broker when
+	// none is running, and returns its answer. Other servers than the ones
+	// registered are refused, with 409.
+	RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, error)
+	// MintMCP returns an MCP token for a sandbox registered for MCP servers.
+	MintMCP(r injector.MCPMintRequest) (string, error)
 	// Status is what a running broker reports, and false when none answers.
 	// A broker whose process is alive and does not answer reports its PID
 	// alone, with false. It starts nothing.
@@ -66,6 +89,48 @@ func (b *brokerProcess) Forget(id string) error {
 		return err
 	}
 	return injector.Forget(dir, id)
+}
+
+func (b *brokerProcess) ForgetRoutes(id string) error {
+	dir, err := injector.Dir()
+	if err != nil {
+		return err
+	}
+	return injector.ForgetRoutes(dir, id)
+}
+
+func (b *brokerProcess) ForgetService(kind, id string) error {
+	dir, err := injector.Dir()
+	if err != nil {
+		return err
+	}
+	return injector.ForgetService(dir, kind, id)
+}
+
+func (b *brokerProcess) ReinstateBoot(id string, before time.Time) (bool, error) {
+	dir, err := injector.Dir()
+	if err != nil {
+		return false, err
+	}
+	got, err := injector.ReinstateBoot(dir, id, before)
+	return got.Reinstated, err
+}
+
+func (b *brokerProcess) BootRevocation(id string) (injector.Revocation, bool, error) {
+	dir, err := injector.Dir()
+	if err != nil {
+		return injector.Revocation{}, false, err
+	}
+	list, err := injector.Revocations(dir)
+	if err != nil {
+		return injector.Revocation{}, false, err
+	}
+	for _, r := range list {
+		if r.ID == id && r.Scope == injector.ScopeBoot {
+			return r, true, nil
+		}
+	}
+	return injector.Revocation{}, false, nil
 }
 
 func (b *brokerProcess) Status() (injector.Status, bool) {
@@ -120,10 +185,18 @@ func (c *Config) routeRefusal() error {
 	if err := c.modeRefusal(); err != nil {
 		return err
 	}
+	// Ahead of the runtime: the egress the policies merge to is the same on
+	// every run path, and a passthrough route's rules hold only under it.
+	if err := policy.RefusePassthroughEgress(c.policyDocs); err != nil {
+		return err
+	}
 	if len(c.routes) == 0 || c.Runtime == nil {
 		return nil
 	}
-	if c.brigInternal() {
+	// A run with a service reaches brig.internal too, and its routes are
+	// registered there, but brigInternalRefusal refuses it in the service's
+	// words: this refusal names the endpoint routes, and needs one.
+	if len(c.endpointRoutes()) > 0 {
 		if err := c.endpointCheck(); err != nil {
 			return fmt.Errorf("policy %s declares a route in mode endpoint or host, which the guest reaches at %s: %w",
 				c.endpointList(), injector.BrigInternal, err)
@@ -159,9 +232,12 @@ func (c *Config) routeRefusal() error {
 }
 
 // brigInternal reports whether this run's guest reaches the broker at
-// brig.internal: a run with a route in mode endpoint.
+// brig.internal: a run with a route in mode endpoint, or with a service. A
+// run with a service registers its routes at the brig.internal address
+// whatever their modes, because the broker refuses routes at no address
+// beside a service that holds the divert socket at one.
 func (c *Config) brigInternal() bool {
-	return c.Runtime != nil && len(c.endpointRoutes()) > 0
+	return c.Runtime != nil && (len(c.endpointRoutes()) > 0 || len(c.services) > 0)
 }
 
 // awsShadowVars are the variables an AWS SDK reads before the container
@@ -305,7 +381,10 @@ func (c *Config) serveRoutes(set creds.Set) error {
 		}
 		c.routeSetup = append(c.routeSetup, setup...)
 	}
+	// The broker may have to start first.
+	end := c.phase("registering " + c.VMName + " with the credential broker")
 	_, added, err := b.Register(s)
+	end()
 	if err != nil {
 		// A credential the broker could not vend is the user's to fix on
 		// the host, so it exits as a credential failure and keeps the
@@ -313,6 +392,12 @@ func (c *Config) serveRoutes(set creds.Set) error {
 		var ref *injector.RefusedError
 		if errors.As(err, &ref) && ref.Kind == injector.RefusalCredential {
 			return creds.NewBrokerCredentialError(c.VMName, ref.Message)
+		}
+		// A revoked sandbox is not run without its routes: the agent would
+		// boot pointed at routes that refuse it. The broker's words say
+		// who revoked it and how to reinstate it.
+		if errors.As(err, &ref) && ref.Kind == injector.RefusalRevoked {
+			return fmt.Errorf("the credential broker refuses the routes of %s: %s", c.VMName, ref.Message)
 		}
 		return fmt.Errorf("could not register the routes of %s with the credential broker: %w", c.VMName, err)
 	}
@@ -362,6 +447,16 @@ func (c *Config) serveRoutes(set creds.Set) error {
 // the user sees whose power it gets before the agent runs. Sorted, so the
 // lines do not move between runs.
 func (c *Config) sayVends(vends map[string]injector.VendInfo) {
+	for _, line := range vendLines(vends) {
+		c.warnf("%s", line)
+	}
+}
+
+// vendLines describe each route that vends, sorted by route: whose
+// credentials the sandbox gets. The run line and the BROKER row share them,
+// so the two never disagree on what the sandbox can do.
+func vendLines(vends map[string]injector.VendInfo) []string {
+	var out []string
 	for _, name := range slices.Sorted(maps.Keys(vends)) {
 		v := vends[name]
 		if v.RoleARN != "" {
@@ -369,12 +464,23 @@ func (c *Config) sayVends(vends map[string]injector.VendInfo) {
 			if len(v.PolicyARNs) > 0 {
 				role += " with session policies " + strings.Join(v.PolicyARNs, ", ")
 			}
-			c.warnf("route %s: AWS role %s, assumed from your profile %s", name, role, v.AWSProfile)
+			out = append(out, fmt.Sprintf("route %s: AWS role %s, assumed from your profile %s", name, role,
+				v.AWSProfile))
 			continue
 		}
-		c.warnf("route %s: AWS as your own identity (profile %s); the sandbox can do what you can", name,
-			v.AWSProfile)
+		// The policy stays in the broker: it can be 2048 characters, which
+		// is no line to print on every run.
+		if v.Mode == "scoped" {
+			out = append(out, fmt.Sprintf("route %s: AWS as your own identity, narrowed by the scope policy "+
+				"in the secret (profile %s)", name, v.AWSProfile))
+			continue
+		}
+		// A mode this brig does not know falls through to this line, which
+		// claims too much and never too little.
+		out = append(out, fmt.Sprintf("route %s: AWS as your own identity (profile %s); "+
+			"the sandbox can do what you can", name, v.AWSProfile))
 	}
+	return out
 }
 
 // forgetRoutes revokes this sandbox's session tokens: the broker stops
@@ -382,6 +488,18 @@ func (c *Config) sayVends(vends map[string]injector.VendInfo) {
 // and does not fail the stop.
 func (c *Config) forgetRoutes() {
 	if err := c.routeBroker().Forget(c.VMName); err != nil {
+		c.warnf("the credential broker could not revoke the session tokens of %s: %v", c.VMName, err)
+	}
+	if err := forgetModes(c.VMName); err != nil {
+		c.warnf("could not remove what the routes of %s left on the host: %v", c.VMName, err)
+	}
+}
+
+// forgetRoutesOnly revokes this sandbox's session tokens and keeps its guest
+// services registered, so the tokens of an agent another exec started for
+// them stay valid. A failure is said and does not fail the exec.
+func (c *Config) forgetRoutesOnly() {
+	if err := c.routeBroker().ForgetRoutes(c.VMName); err != nil {
 		c.warnf("the credential broker could not revoke the session tokens of %s: %v", c.VMName, err)
 	}
 	if err := forgetModes(c.VMName); err != nil {
@@ -463,16 +581,16 @@ func namesBrokered(refs []string, brokered map[string]string) bool {
 	return false
 }
 
-// withRoutes returns the profile and the env bindings a run with routes
-// delivers. A secret a route injects is never delivered to the guest: a
-// files: binding of it is dropped, an env binding whose chain names it is
-// dropped whole, so an ambient value cannot stand in for it either, and it
-// leaves the profile's secrets list, so brig does not read it. The broker
-// reads it on the host. skipped names each secret a route injects, whether
-// or not the profile delivers it.
-func withRoutes(t profile.Profile, bindings []profile.EnvBinding, routes []v1alpha1.Route) (
+// withBrokered returns the profile and the env bindings a run delivers when
+// the broker holds the secrets brokered names: the ones the routes inject and
+// the ones the MCP servers' credentials name. Such a secret is never
+// delivered to the guest: a files: binding of it is dropped, an env binding
+// whose chain names it is dropped whole, so an ambient value cannot stand in
+// for it either, and it leaves the profile's secrets list, so brig does not
+// read it. The broker reads it on the host. skipped names each brokered
+// secret, whether or not the profile delivers it.
+func withBrokered(t profile.Profile, bindings []profile.EnvBinding, brokered map[string]string) (
 	profile.Profile, []profile.EnvBinding, []string) {
-	brokered := brokeredSecrets(routes)
 	if len(brokered) == 0 {
 		return t, bindings, nil
 	}
@@ -526,7 +644,7 @@ func githubRoutes(routes []v1alpha1.Route) (api, git string) {
 // withoutGitHubToken drops GH_TOKEN and GITHUB_TOKEN when a route reaches
 // GitHub. The route keeps the token on the host, and forwarding it as well
 // would put the real token in the guest beside the route's session token.
-// withRoutes drops them only when the route brokers the same secret. With
+// withBrokered drops them only when the route brokers the same secret. With
 // forward set, both stay, and the warning says where the token is. forward
 // is its own setting, not BRIG_ALLOW_DENIED: the billing denylist is a
 // separate decision. override is the setting to quote, such as

@@ -64,7 +64,7 @@ const (
 	fakeNFT    = "nftables v1.0.9 (Old Doc Yak #3)"
 	fakeHVI    = "hvi 0.1.0 (core 0.1.0)"
 	fakeDigest = "sha256:1e1a12685b539e2b89de428be712254858b8b86ad5a46f377d4c373a7a8dd0c3"
-	fakeAssets = "ghcr.io/nofireai/hull-assets:darwin-arm64"
+	fakeAssets = "ghcr.io/brig-sh/boot-assets:darwin-arm64"
 )
 
 func (f *fakeBrig) exec(_ context.Context, env []string, name string, args ...string) (string, string, int, error) {

@@ -34,7 +34,7 @@ The license column comes from the `LICENSE` file of each repository, read on
 | `urunc` | the containerd shim `io.containerd.urunc.v2`, which boots the container as a microVM instead of a process | [urunc-dev/urunc](https://github.com/urunc-dev/urunc), built by the Linux runtime bundle from the `feat/unchanged_containers-exec-fixes` branch | Apache-2.0 |
 | `cosign` | verifies the signature on a guest image before it boots. Optional, and verification degrades to a warning without it | [sigstore/cosign](https://github.com/sigstore/cosign) | Apache-2.0 |
 | `oras` | pulls the boot bundle on Linux for a `genericBoot` profile. Optional otherwise | [oras-project/oras](https://github.com/oras-project/oras) | Apache-2.0 |
-| boot bundle | the kernel, `container-initrd` and the in-guest agent that let Brig exec into an image built as an ordinary container. Published as an OCI artifact at `ghcr.io/nofireai/hull-assets`, one tag per guest platform | fetched by hull on macOS. On Linux the runtime bundle carries its own kernel and initrd, and oras fetches this one only on a host without that bundle | unconfirmed: signed with keyless cosign, but the repository that builds it is not public and states no license |
+| boot bundle | the kernel, `container-initrd` and the in-guest agent that let Brig exec into an image built as an ordinary container. Published as an OCI artifact at `ghcr.io/brig-sh/boot-assets`, one tag per release and guest platform | [brig-sh/boot-assets](https://github.com/brig-sh/boot-assets), signed with keyless cosign. Fetched by hull on macOS. On Linux the runtime bundle carries its own kernel and initrd, and oras fetches this one only on a host without that bundle | Apache-2.0 for the repository that builds it. The kernel in it is Linux, GPL-2.0 |
 
 The organization that publishes Brig also publishes hull, which also works
 as a runtime without Brig, with its own command surface. nerdctl,
@@ -50,19 +50,19 @@ backend.
 
 | run path | how it reaches the hypervisor | when Brig uses it | graphical console (`kind: gui`) | `--network isolated` |
 | --- | --- | --- | --- | --- |
-| hull on `vz` | Virtualization.framework, through the `vz-runner` helper | macOS, when neither the profile nor `BRIG_HYPERVISOR` names a backend | yes. It is the only backend that can show a graphical console | refused |
-| hull on `hvi` | Hypervisor.framework directly, through the `hvi` microVM monitor | macOS, when the profile or `BRIG_HYPERVISOR` names it | refused | yes. It is the only backend that runs a network gateway of its own |
+| hull on `vz` | Virtualization.framework, through the `vz-runner` helper | macOS, when the profile or `BRIG_HYPERVISOR` names it, and for a graphical profile that names no backend | yes. It is the only backend that can show a graphical console | refused |
+| hull on `hvi` | Hypervisor.framework directly, through the `hvi` microVM monitor | macOS, by default: when the profile or `BRIG_HYPERVISOR` names it, and when neither names a backend | refused | yes. It is the only backend that runs a network gateway of its own |
 | hull on `qemu` | see the hull documentation. The source of Brig does not say which framework `qemu` uses, or what it needs on the host | macOS, when the profile or `BRIG_HYPERVISOR` names it | refused | refused |
 | nerdctl with urunc | the containerd shim `io.containerd.urunc.v2`, which boots the container as a microVM | Linux, when no `hull` is on `PATH`, or with `BRIG_RUNTIME=nerdctl` | refused | yes. Brig creates a network for each sandbox |
 | hull on Linux | the containerd shim `io.containerd.urunc.v2`, as nerdctl does. A networked sandbox boots on the `hvi` monitor | Linux, by default when a `hull` is on `PATH`. brig-standalone-linux carries one from v0.1.0-rc22 | refused | yes. Brig starts a network gateway for each isolated sandbox, as on `hvi` |
 
-The nine shipped profiles divide as follows on macOS:
+The built-in profiles use these defaults on macOS:
 
 | profiles | backend | network |
 | --- | --- | --- |
-| seven of the nine | `hypervisor: hvi` | `network: isolated`, so each new sandbox has a network of its own |
-| `claude-desktop` | none named, so `vz` | `shared` |
-| `cursor` | none named, so `vz` | none named, so `shared` |
+| [The `hvi` profiles](profiles.md#the-hvi-profiles) | `hypervisor: hvi` | `network: isolated`, so each new sandbox has a network of its own |
+| `claude-desktop` | none named, and graphical, so `vz` | `shared` |
+| `cursor` | none named, so `hvi` | none named, so `isolated` |
 
 A profile with no network choice falls back to `shared` on `vz` or `qemu`.
 The `NETWORK` row in `brig info` names the reason. `vz` and `qemu` still
@@ -104,6 +104,20 @@ hull whose `version --json` fails, prints something else, or has no
 `capabilities.gateway` is an older hull, and Brig probes it as before. `brig
 doctor` ends its `runtime` row with `gateway asked by report` or `gateway
 asked by probe`, for a hull on macOS.
+
+The same report says whether `hull run` takes `--hostname`, the guest's host
+name. Brig passes it only when the report holds `capabilities.run.hostname`.
+An older hull refuses the flag as unknown, so it boots with its own default
+name. This question waits a few seconds at most, since a run that asks no
+gateway question should not wait on a probe's timeout.
+
+The name is the sandbox name without `brig-`, then 8 hex digits of an HMAC of
+the sandbox name and the guest home. A sandbox name with nothing left once
+`brig-` and the characters a host name cannot carry are gone gives
+`brig-<hash>`, so a host name never starts with a digit. The key is `hostname.key` in the state
+directory (`~/.brig`, or `BRIG_STATE_DIR`), 32 random bytes in a 0600 file
+that Brig creates on first use. Without the key, a guest could test guesses
+of the host's user name against the hash.
 
 ### Route mode answers
 
@@ -172,7 +186,8 @@ subprocess. Brig has four direct Go dependencies:
 On macOS, from `internal/runtime/hull.go` unless another file is named:
 
 ```
-hull --version                          # does this hull boot a digest? (0.1.0-rc23 and later)
+hull --version                          # is this hull 0.3.0 or later? (hullminimum.go)
+hull assets show                        # which bundle does this hull boot? (hullbundle.go)
 hull assets pull [--force]              # HULL_BOOT_ASSETS=<dir> in the environment
 hull assets dir
 hull ps
@@ -182,6 +197,7 @@ hull inspect <name>                     # does this sandbox exist, stopped or ru
 hull run --detach --name <name>
      --hypervisor <vz|hvi|qemu> --net <shared|none>   # none is --network offline
      --pull <missing|always|never> --mem <MB> --cpus <n>
+     [--hostname <name>-<hash>]         # when version --json says capabilities.run.hostname
      [--rootfs-type <block|virtiofs|9pfs>]
      [--annotation com.urunc.unikernel.bootKernel=<path>]
      [--annotation com.urunc.unikernel.bootInitrd=<path>]
@@ -195,9 +211,10 @@ hull exec [-t] [--cwd <dir>] [-u <user>] [--env <NAME>|<NAME>=<value>]... <name>
 hull logs [--follow] [--tail <n>] <name>
 hull stop <name>
 hull rm <name>
-hull version --json                     # what can this hull's gateway do? Asked first.
+hull version --json                     # what can this hull do? Asked first.
                                         # A hull whose answer holds capabilities.gateway
-                                        # gets none of the next three.
+                                        # gets none of the next three. One whose answer
+                                        # holds capabilities.run.hostname gets --hostname.
 hull network-gateway --help             # does this hull enforce a policy? (--egress-default)
                                         # does it route brig.internal? (--divert)
 hull network-gateway --socket <tmp>/p.sock      # does it divert 169.254.170.2? Asked
@@ -242,6 +259,7 @@ nerdctl network rm <name>                # with the sandbox, and by rm --all
 nerdctl run --detach --name <name>
      --runtime io.containerd.urunc.v2         # BRIG_CONTAINERD_RUNTIME overrides
      --memory <MB>m --cpus <n>
+     --hostname <name>-<hash>                 # the guest's host name
      [--pull <missing|always|never>]
      [--network none | --network <name>]      # offline, or isolated
      [--publish <addr>:<host port>:<guest port>/<proto>]...
@@ -264,7 +282,7 @@ command exits. The sandbox must outlive the exec that used it.
 Two more tools run on the same paths:
 
 ```
-oras pull ghcr.io/nofireai/hull-assets:<os>-<arch> --output <dir>
+oras pull ghcr.io/brig-sh/boot-assets:<version>-<os>-<arch> --output <dir>
                                                 # internal/runtime/bootfetch.go
 cosign triangulate <image>                      # internal/verify/verify.go
 cosign verify --certificate-identity-regexp <identity>
@@ -366,22 +384,25 @@ Brig asks the runtime few questions about itself:
 | question | command |
 | --- | --- |
 | where do the boot assets live? They are under the store of hull, and a path compiled into Brig can go out of date | `hull assets dir` |
+| which boot bundle does this hull boot? Asked only before Brig hands hull a bundle that Brig chose | the `reference:` line of `hull assets show`, with `HULL_BOOT_ASSETS_REF` removed from its environment |
 | which sandboxes exist, and in what state? | `ps`, on either runtime |
 | which network does a sandbox have? | `inspect`, on either runtime |
-| can this hull pin a digest? | `hull --version` |
+| is this hull at least the release Brig needs, and can it pin a digest? Asked once per command | `hull --version` |
 | does this hull enforce a policy? | `version --json`, and `network-gateway --help` on a hull with no capability report. See [Egress policy answers](#egress-policy-answers) |
 | does this hull route `brig.internal`? | `version --json`, and on a hull with no capability report whether `network-gateway --help` lists `--divert`. See [Route mode answers](#route-mode-answers) |
 
-On an old build, Brig drops one feature at a time:
+On an old build, Brig refuses a hull release older than the one it needs,
+and otherwise drops one feature at a time:
 
 | build | what Brig does |
 | --- | --- |
-| a current hull release | hull boots a digest reference from its own store, so Brig pins the image that it verified |
-| an older hull that cannot pin a digest | hull boots the tag, and Brig says so |
+| a hull release older than 0.3.0 | Brig refuses it with exit `4`, before it verifies or fetches anything |
+| hull 0.3.0 or later | hull boots a digest reference from its own store, so Brig pins the image that it verified |
 | a hull with an unreadable `hull --version` answer | Brig pins the image |
 | a hull without `assets dir` | Brig falls back to `~/.hull/assets` |
 | a runtime without `ps -a` | Brig falls back to the plain listing |
-| a gateway that cannot enforce a policy | Brig refuses a run that carries a policy. This is the only refusal |
+| a gateway that cannot enforce a policy | Brig refuses a run that carries a policy |
+| on macOS, a hull that boots `ghcr.io/nofireai/hull-assets`, on a host that has to fetch the boot bundle | Brig refuses the fetch and says to upgrade hull. On Linux Brig fetches the bundle itself, with oras, and does not ask hull. That hull refuses Brig's bundle as foreign, and starts an initrd through an early init that the boot-assets initrd no longer carries |
 | a hull too old for a flag that Brig passes | the run fails at that flag, with the message of hull |
 
 ## What Brig requires of each
@@ -417,7 +438,7 @@ On an old build, Brig drops one feature at a time:
   [Things Brig does not claim](security.md#things-brig-does-not-claim) for the
   answer per backend.
 
-The seven `hvi` profiles also set `genericBoot: true`
+The `hvi` profiles also set `genericBoot: true`
 (`internal/profile/specs`). So the default macOS path needs the `hvi`
 binary beside hull, a working gateway and the boot bundle.
 `BRIG_HYPERVISOR=vz` with `BRIG_NETWORK=shared` moves those profiles to
@@ -588,10 +609,25 @@ not by the tag:
 - After an oras fetch by digest, Brig writes a `provenance.json` of the shape
   that hull writes. A later run can then tell an older bundle from a changed
   file.
-- `BRIG_BOOT_ASSETS_REF` pins a version of `ghcr.io/nofireai/hull-assets` the
+- `BRIG_BOOT_ASSETS_REF` pins a version of `ghcr.io/brig-sh/boot-assets` the
   same way.
 - hull refuses a reference in any other repository unless
   `HULL_BOOT_ASSETS_ALLOW_FOREIGN` is set. Brig does not set it.
+- The minimum hull is 0.3.0, on macOS and for hull on Linux. It is the
+  first release that boots `ghcr.io/brig-sh/boot-assets` through the
+  `/init` that its bundles carry. hull 0.2.0 boots
+  `ghcr.io/nofireai/hull-assets`. Before anything is verified, fetched or
+  booted, Brig reads `hull --version` and refuses an older release with exit
+  `4`, and `brig doctor` fails its `runtime` line. A build from a channel or
+  from source after a release counts as that release. A build that names
+  no release is not refused. See
+  [hull is older than this Brig needs](troubleshooting.md#hull-is-older-than-this-brig-needs).
+- The version is not the whole line. A build that names no release can be
+  built from a tree before the move. So before it hands hull a bundle that it
+  chose, Brig also reads the bundle hull boots from `hull assets show`, and
+  refuses a hull in another repository with exit `4`. A
+  `BRIG_BOOT_ASSETS_REF` goes to hull as written, and hull's own rules
+  decide.
 - With no verified digest and `BRIG_BOOT_ASSETS_REF` unset, Brig drops any
   `HULL_BOOT_ASSETS_REF` from the environment that it gives hull.
 

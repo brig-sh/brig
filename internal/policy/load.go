@@ -13,9 +13,6 @@ import (
 type Entry struct {
 	Policy Policy
 	Path   string
-	// Flat is whether the file uses the retired flat form, which `brig
-	// policy check` reports. Policy holds the converted envelope either way.
-	Flat bool
 }
 
 // reservedBasenames are the files in the policy directory that are not
@@ -89,7 +86,7 @@ func LoadAll(dir string) (map[string]Entry, error) {
 			unusable = append(unusable, fmt.Sprintf("%s: %v", name, err))
 			continue
 		}
-		p, flat, err := parse(blob)
+		p, err := Parse(blob)
 		if err != nil {
 			unusable = append(unusable, fmt.Sprintf("%s: %v", name, err))
 			continue
@@ -99,7 +96,7 @@ func LoadAll(dir string) (map[string]Entry, error) {
 				"%s and %s both declare the policy %q; %s wins",
 				filepath.Base(prev.Path), name, p.Metadata.Name, name))
 		}
-		entries[p.Metadata.Name] = Entry{Policy: p, Path: path, Flat: flat}
+		entries[p.Metadata.Name] = Entry{Policy: p, Path: path}
 	}
 
 	var parts []string

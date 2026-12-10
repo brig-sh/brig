@@ -1,0 +1,33 @@
+name: pi
+desc: pi (Earendil Works, provider-agnostic) -- example profile
+binary: pi
+image: ghcr.io/brig-sh/pi-stock:root
+
+# Boots as an ordinary OCI image: the image carries no kernel, so the
+# runtime supplies one. hvi is the backend that path is built around.
+hypervisor: hvi
+network: isolated
+genericBoot: true
+# The root account, which is what makes this work on a rootless Linux install:
+# rootlesskit maps container uid 0 to the invoking user, so a root guest IS
+# that user -- it opens /dev/kvm and owns the workspace it writes. A guest on
+# 501 or 1000 lands on a subuid that owns nothing. It costs nothing on macOS,
+# where hvi presents the host user's files as uid 0 by default.
+#
+# brig takes the guest account from the last element of this path.
+guestHome: /root
+
+# pi is model-agnostic, so there is no one provider credential to name, and
+# none is forwarded. Run `/login` inside pi, which keeps the result in
+# ~/.pi/agent/auth.json in the persisted home, or name a provider's key in
+# BRIG_FORWARD_ENV, with GH_TOKEN beside it, since that list replaces the
+# binding below. None is denied: pi has OAuth logins (Anthropic, OpenAI
+# Codex, Copilot, xAI and others), but it lets a stored credential own its
+# provider and reads the environment only when nothing is stored, so a stored
+# login already outranks an env key and there is nothing for a deny to guard.
+env:
+  - name: GH_TOKEN
+    ref: env.GH_TOKEN
+headless: true
+mem: 4096
+cpus: 4

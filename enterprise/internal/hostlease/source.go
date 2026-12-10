@@ -1,0 +1,395 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+// KeychainWait bounds a read or a write of a host record, which a locked
+// keychain can hold. Neither a run nor the reporting agent has a terminal to
+// answer an unlock prompt here, so neither may wait on one.
+const KeychainWait = 5 * time.Second
+
+// LoadRecord reads the host record of deployment from the store open opens,
+// within KeychainWait.
+func LoadRecord(ctx context.Context, open func(context.Context) (Store, error), deployment string) (HostRecord, error) {
+	ctx, cancel := context.WithTimeout(ctx, KeychainWait)
+	defer cancel()
+	store, err := open(ctx)
+	if err != nil {
+		return HostRecord{}, err
+	}
+	return store.Load(deployment)
+}
+
+// KeepRevoked writes the revoked marker on the host record of deployment in the
+// store open opens, within KeychainWait, after the deployment answered
+// host_revoked, so the next run and brig host status know without asking.
+func KeepRevoked(ctx context.Context, open func(context.Context) (Store, error), deployment string, now time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, KeychainWait)
+	defer cancel()
+	store, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	return MarkRevoked(store, deployment, now)
+}
+
+// TokenResult is what the sign-in store says about a deployment: the access
+// token, or why there is none.
+type TokenResult struct {
+	Token string
+	// Expired says a sign-in is stored and has run out. TimedOut says the
+	// keychain did not answer. Unaccepted names a trust-store variable that was
+	// not accepted at sign-in. With none of them and no Token, the person is not
+	// signed in.
+	Expired, TimedOut bool
+	Unaccepted        string
+}
+
+// Runner makes the decision at the start of a run and keeps its result for the
+// run journal. A zero field takes the default of the real host. It is safe for
+// concurrent use.
+type Runner struct {
+	// Deps is what lease requests need from the host.
+	Deps Deps
+	// Deployment is the deployment the person is signed in to; the default is
+	// the one brig login uses with no argument.
+	Deployment func() (nofireauth.Deployment, error)
+	// OpenStore opens the store of host records; the default is OpenStoreContext.
+	OpenStore func(ctx context.Context) (Store, error)
+	// Token reads the sign-in. It has no default: a Runner with no Token has no
+	// sign-in, so every run is NotEnrolled.
+	Token func(d nofireauth.Deployment) TokenResult
+	// Leases is where leases and floors live; the default is DefaultLeaseStore.
+	Leases func() (*LeaseStore, error)
+	// StateDir is the state directory; the default is brig's.
+	StateDir func() (string, error)
+	// MachineID reads this machine's id; the default is MachineID.
+	MachineID func() (string, error)
+	// BootDigest is the image digest the sandbox booted, or ""; the default
+	// reads brig's boot record. RecordRun reads it; RecordBoot is handed the
+	// digest of the boot.
+	BootDigest func(sandbox string) string
+	// Now is the clock; the default is time.Now.
+	Now func() time.Time
+	// Out is where lines go; the default is os.Stderr.
+	Out io.Writer
+
+	mu   sync.Mutex
+	last *Decision
+	// booted is each sandbox RecordBoot was told this process booted.
+	booted     map[string]bool
+	journalErr sync.Once
+}
+
+func (r *Runner) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Runner) out() io.Writer {
+	if r.Out != nil {
+		return r.Out
+	}
+	return os.Stderr
+}
+
+func (r *Runner) stateDir() (string, error) {
+	if r.StateDir != nil {
+		return r.StateDir()
+	}
+	return wrap.StateDir()
+}
+
+func (r *Runner) leases() (*LeaseStore, error) {
+	if r.Leases != nil {
+		return r.Leases()
+	}
+	return DefaultLeaseStore()
+}
+
+// Decision is the decision of the last PolicySource call, or nil before one.
+func (r *Runner) Decision() *Decision {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last
+}
+
+func (r *Runner) remember(d Decision) {
+	r.mu.Lock()
+	r.last = &d
+	r.mu.Unlock()
+}
+
+// PolicySource is the wrap.PolicySource of an enrolled host. It asks the
+// deployment for a lease, decides (see Decide) and binds the run to the policy
+// of the lease: a set with the document and the origin lease:<scope>@<revision>.
+// It returns nil, with no error, when the host is not enrolled, when the lease
+// carries no policy, and when an outage left no lease. It returns a
+// *wrap.PolicyRefusal when the run must not start.
+func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.PolicySet, error) {
+	out := r.out()
+	// say prints one notice line at the normal level and above.
+	say := func(format string, a ...any) {
+		if run.Verbosity >= wrap.Normal {
+			fmt.Fprintf(out, format+"\n", a...)
+		}
+	}
+	in, ok := r.gather(ctx, say)
+	if !ok {
+		r.remember(Decision{Outcome: NotEnrolled})
+		return nil, nil
+	}
+	d := Decide(in)
+	// The deployment the run reports under, for the journal line, and the host
+	// name a recording carries come from the record and not from Decide, which
+	// reads only what it is given.
+	d.Deployment, d.Host = in.Record.Deployment, in.Record.Host
+	if d.Outcome == Current && d.Save {
+		r.keep(in.Record.Deployment, *d.Lease, say)
+	}
+	r.remember(d)
+
+	if d.Notice != "" && run.Verbosity >= wrap.Normal {
+		fmt.Fprintln(out, d.Notice)
+	}
+	if d.Verbose != "" && run.Verbosity >= wrap.Verbose {
+		fmt.Fprintln(out, d.Verbose)
+	}
+	if d.Outcome == Refused {
+		return nil, &wrap.PolicyRefusal{Message: d.Refusal}
+	}
+	if d.Lease == nil || d.Lease.Policy == nil {
+		return nil, nil
+	}
+	p := d.Lease.Policy
+	if len(p.Unenforced) > 0 && run.Verbosity >= wrap.Normal {
+		// The scope and the key names come from the server.
+		fmt.Fprintf(out, "brig: the policy %s has rules this build does not enforce on a host: %s\n",
+			nofireauth.CleanLine(p.Origin()), nofireauth.CleanLine(strings.Join(p.Unenforced, ", ")))
+	}
+	if p.Empty {
+		return nil, nil
+	}
+	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}}, nil
+}
+
+// gather reads what Decide needs. It reports false when the host is not
+// enrolled with the deployment the person is signed in to, or the person is
+// not signed in: no opinion, and no lease request. It tells say when the host
+// record or the machine id could not be read.
+func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) (Input, bool) {
+	if r.Token == nil {
+		return Input{}, false
+	}
+	dep := r.Deployment
+	if dep == nil {
+		dep = func() (nofireauth.Deployment, error) {
+			d, _, err := nofireauth.ResolveDeployment("", os.Getenv(nofireauth.EnvURL))
+			return d, err
+		}
+	}
+	d, err := dep()
+	if err != nil {
+		return Input{}, false
+	}
+	rec, found, rerr := r.loadRecord(ctx, d)
+	if !found && rerr == nil {
+		return Input{}, false
+	}
+	tok := r.Token(d)
+	signedIn := tok.Token != "" || tok.Expired || tok.TimedOut || tok.Unaccepted != ""
+	if rerr != nil {
+		// Only a record that is not there means not enrolled. One that cannot
+		// be read may hold the pinned key, so with no key there is no lease to
+		// verify and no refusal to make: the run goes under the local
+		// policies, and the person is told once. A person who is not signed in
+		// has no lease either way, so this says nothing to them.
+		if signedIn {
+			say("brig: the host record for %s could not be read (%s), so this run uses your local policies",
+				d, nofireauth.CleanLine(rerr.Error()))
+		}
+		return Input{}, false
+	}
+	if !signedIn {
+		return Input{}, false
+	}
+
+	in := Input{Record: &rec, Now: r.now()}
+	readID := r.MachineID
+	if readID == nil {
+		readID = MachineID
+	}
+	var merr error
+	if in.CurrentMachineID, merr = readID(); merr != nil {
+		// Only the lease's own machine check applies without it.
+		say("brig: this machine's id could not be read (%s), so the lease is not checked against it",
+			nofireauth.CleanLine(merr.Error()))
+	}
+	if ls, err := r.leases(); err == nil {
+		in.Floors = ls.Floors(rec.Deployment)
+		if s, ok := ls.Load(rec.Deployment); ok {
+			in.Stored = &s
+		}
+	}
+	switch {
+	case rec.Revoked:
+		// The marker decides; nothing is asked of the server.
+		in.FetchErr = ErrRevoked
+	case tok.Token != "":
+		in.Fetched, in.FetchErr = FetchLease(ctx, r.Deps, rec, tok.Token)
+		// A contained host keeps no marker, though its answer is host_revoked
+		// too: a release lifts it, and the next run must ask the server again
+		// to learn that.
+		if errors.Is(in.FetchErr, ErrRevoked) {
+			r.markRevoked(ctx, rec.Deployment, say)
+		}
+	case tok.Expired:
+		in.FetchErr = fmt.Errorf("%w (%w): the sign-in to %s has expired", ErrUnreachable, ErrSignInUnusable, d)
+	default:
+		in.FetchErr = fmt.Errorf("%w (%w): the sign-in to %s cannot be read or was not accepted", ErrUnreachable, ErrSignInUnusable, d)
+	}
+	return in, true
+}
+
+// loadRecord reads the host record of d. A record that is not there, or a host
+// with no keychain, is found false with no error. Any other failure is the
+// error: a locked or denied keychain, an unreadable record, one that names
+// another deployment.
+func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec HostRecord, found bool, err error) {
+	rec, err = LoadRecord(ctx, r.openStore(), d.String())
+	if errors.Is(err, ErrNoKeychain) || errors.Is(err, ErrNotFound) {
+		return HostRecord{}, false, nil
+	}
+	return rec, err == nil, err
+}
+
+func (r *Runner) openStore() func(context.Context) (Store, error) {
+	if r.OpenStore != nil {
+		return r.OpenStore
+	}
+	return OpenStoreContext
+}
+
+// markRevoked keeps the revoked marker after the deployment answered
+// host_revoked to a lease request, so that brig host status and the next run
+// know the host is revoked without asking again. A failure is one line: this
+// run is refused either way.
+func (r *Runner) markRevoked(ctx context.Context, deployment string, say func(format string, a ...any)) {
+	if err := KeepRevoked(ctx, r.openStore(), deployment, r.now()); err != nil {
+		say("brig: could not keep the revoked marker for this host (%s)", nofireauth.CleanLine(err.Error()))
+	}
+}
+
+// keep saves a fresh lease and raises its floor. A failure is one line: the run
+// goes on, and the next outage finds an older lease or none.
+func (r *Runner) keep(deployment string, l Lease, say func(format string, a ...any)) {
+	ls, err := r.leases()
+	if err == nil {
+		err = ls.Accept(deployment, l)
+	}
+	if err != nil {
+		say("brig: could not keep the lease for %s: %v", deployment, err)
+	}
+}
+
+// bootDigest is the image digest the sandbox booted, from the seam or else
+// from brig's boot record.
+func (r *Runner) bootDigest(sandbox string) string {
+	if r.BootDigest != nil {
+		return r.BootDigest(sandbox)
+	}
+	return wrap.BootRecords()[sandbox].Image.Digest
+}
+
+// RunInfo names a run that started.
+type RunInfo struct {
+	Sandbox string
+	// Ref is the agent, or agent@name, as the run names it.
+	Ref string
+}
+
+// RecordBoot appends the line that binds a boot to the deployment of the last
+// decision. The build's Booted hook calls it each time the run boots a
+// sandbox, on any runtime, attached or not, and before the guest answers. The
+// line carries the boot's booted_at, so a reporting agent takes the sandbox as
+// this deployment's only while brig's boot record still holds that boot. The
+// hook fires only for a boot this process made, so the line never binds a
+// boot another run started.
+func (r *Runner) RecordBoot(run wrap.BootedRun) {
+	r.mu.Lock()
+	if r.booted == nil {
+		r.booted = map[string]bool{}
+	}
+	r.booted[run.Sandbox] = true
+	r.mu.Unlock()
+	r.record(run.Sandbox, run.Ref, run.Boot.Image.Digest, run.Boot.BootedAt)
+}
+
+// RecordRun appends a line for a run about to attach to its sandbox. The line
+// has no booted_at: the attach hook is asked as well for a run that found its
+// sandbox up, booted earlier for another deployment or for none, and a line
+// bound to that boot would hand it to this run's deployment. It binds nothing,
+// so it keeps a claim this deployment already holds and ends one another
+// deployment holds. It writes nothing for a sandbox this process booted:
+// RecordBoot wrote that run's line.
+func (r *Runner) RecordRun(run RunInfo) {
+	r.mu.Lock()
+	booted := r.booted[run.Sandbox]
+	r.mu.Unlock()
+	if booted {
+		return
+	}
+	r.record(run.Sandbox, run.Ref, r.bootDigest(run.Sandbox), time.Time{})
+}
+
+// record appends the line of a run when the last decision let the run start,
+// bound to the boot that started at bootedAt unless that is the zero time. A
+// run on a host not enrolled with its deployment is recorded too, with that
+// deployment, so the sandbox is no longer attributed to a deployment an
+// earlier run of the same name was for: a reporting agent attributes a sandbox
+// by the latest line that names it, and then only for the boot that line's
+// booted_at binds. It never fails the run: a write error is printed once.
+func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
+	d := r.Decision()
+	if d == nil || d.Outcome == Refused {
+		return
+	}
+	dir, err := r.stateDir()
+	if err == nil && d.Outcome == NotEnrolled {
+		// Only a host that has a journal records an unenrolled run: one that
+		// never enrolled has no agent to mislead, and gets no host directory.
+		if _, serr := os.Lstat(filepath.Join(dir, HostDirName, JournalName)); serr != nil {
+			return
+		}
+	}
+	if err == nil {
+		e := NewJournalEntry(r.now(), sandbox, ref, digest, *d)
+		if !bootedAt.IsZero() {
+			e.BootedAt = FormatBootedAt(bootedAt)
+		}
+		err = AppendJournal(dir, e)
+	}
+	if err != nil {
+		r.journalErr.Do(func() {
+			fmt.Fprintf(r.out(), "brig: could not write the run journal: %v\n", err)
+		})
+	}
+}

@@ -24,7 +24,15 @@
 #
 # Settings:
 #
-#   BRIG_INSTALL_DIR      where to install (default /usr/local/bin)
+#   BRIG_EDITION          community (default) or enterprise. enterprise
+#                         installs Brig Enterprise, the brig that adds brig
+#                         login, from its own archive in the same release,
+#                         checked against the same checksums.txt
+#   BRIG_INSTALL_DIR      where to install (default /usr/local/bin). A
+#                         build that supplies MCP credentials needs a
+#                         directory that only you or root can write, and so
+#                         must every directory above it be; brig-broker
+#                         refuses to run the brig beside it otherwise
 #   BRIG_VERSION          a brig tag instead of the newest release
 #   HULL_VERSION          a hull tag instead of the newest release
 #   BRIG_INSTALL_HULL=0   skip hull, and leave macOS without a runtime
@@ -62,14 +70,17 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 #
 # v0.1.0-rc7 is the floor: it is the first release carrying the rootless
 # bundle, so BRIG_INSTALL_ROOTLESS against anything older fails naming the
-# asset it wanted. rc22 is the pin. It carries hull, built from a pinned
-# commit, and the urunc that reads hull's gateway annotations, so a sandbox on
-# hull on Linux joins a network gateway; its kernel and initrd are the
-# hull-assets release signed for that urunc, and its hvi fails the boot when it
+# asset it wanted. rc25 is the pin. It carries hull v0.3.2, built from its
+# tagged commit, hvi 0.1.0-rc.5, boot-assets 0.2.3 and brig v0.7.1, and makes
+# hull the runtime when it carries one;
+# BRIG_RUNTIME still names nerdctl. It carries the urunc that reads hull's
+# gateway annotations, so a sandbox on hull on Linux joins a network gateway;
+# its kernel and initrd are the hull-assets release signed for that urunc,
+# and its hvi fails the boot when it
 # cannot use the gateway socket, where the one before booted the guest with no
 # network. It records the sha256 of its kernel and initrd, and keeps that
 # record with the release's signed checksums.txt where brig checks it before a
-# boot. Its guest kernel is the 6.18 LTS with Landlock,
+# boot. Its guest kernel is 6.18.64, the 6.18 LTS with Landlock,
 # its amd64 kernel brings up every vCPU --cpus asks for, and its urunc boots
 # arm64 guests under cloud-hypervisor. Its cloud-hypervisor is v54.0, which
 # keeps the virtio-net offloads off by default. It ships hvi, the monitor brig
@@ -80,7 +91,7 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 # model is. A user install makes the host packages and the subuid range itself
 # when the user has sudo.
 RUNTIME_REPO=NOFireAI/brig-standalone-linux
-RUNTIME_VERSION=v0.1.0-rc22
+RUNTIME_VERSION=v0.1.0-rc25
 RUNTIME_SIG_IDENTITY='^https://github.com/NOFireAI/brig-standalone-linux/.github/workflows/release.yml@refs/tags/'
 RUNTIME_SIG_ISSUER=https://token.actions.githubusercontent.com
 
@@ -91,6 +102,14 @@ COSIGN_SHA_LINUX_ARM64=c5d324e091826b0d7a78eb16fef316450b4eb9aaec045611c08ba06f5
 
 say() { printf 'brig-install: %s\n' "$1" >&2; }
 die() { say "$1"; exit 1; }
+
+# Checked first, so a typo stops the install before anything is downloaded,
+# rather than installing the edition it did not ask for.
+case "${BRIG_EDITION:-community}" in
+  community)  brig_archive_prefix=brig ;;
+  enterprise) brig_archive_prefix=brig-enterprise ;;
+  *) die "BRIG_EDITION is \"$BRIG_EDITION\", which is not an edition. Set it to community or enterprise, or leave it unset for community" ;;
+esac
 
 command -v curl > /dev/null 2>&1 || die "curl is required"
 command -v tar  > /dev/null 2>&1 || die "tar is required"
@@ -191,7 +210,7 @@ fetch_brig() {
   fi
 
   bare="${brig_version#v}"
-  archive="brig-${bare}-${os}-${arch}.tar.gz"
+  archive="${brig_archive_prefix}-${bare}-${os}-${arch}.tar.gz"
   base="https://github.com/$BRIG_REPO/releases/download/$brig_version"
 
   say "downloading $archive"

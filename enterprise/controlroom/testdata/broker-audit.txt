@@ -1,0 +1,36 @@
+# Each case is a line saying what the Reporter sends, "<kind> <sandbox>" or
+# "- -" for nothing, and the line of the log it is about.
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refactor sandbox=brig-7f3a route=anthropic method=POST path=/v1/messages status=200 dur=1.8s
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refactor sandbox=brig-7f3a route=github method=GET path=/repos/acme/app/contents status=304 dur=40ms
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refactor sandbox=brig-7f3a route=github method=GET path=/repos/acme/app status=399 dur=40ms
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker method=GET status=401 dur=2ms check=token arrived=brig-7f3a
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refactor sandbox=brig-7f3a route=github method=DELETE path=/repos/acme/app status=403 dur=3ms check=allow policy=github-ro rule=request.allow reason="method DELETE not allowed"
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refactor sandbox=brig-7f3a route=github method=POST path=/graphql status=502 dur=90ms check=resolve cause="lookup failed: dial tcp: i/o timeout"
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refactor sandbox=brig-7f3a route=anthropic method=POST path=/v1/messages status=429 dur=1ms check=budget
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refactor sandbox=brig-7f3a route=anthropic method=POST path=/v1/messages check=tool_use reason="tool=Bash"
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=divert sandbox=brig-7f3a dst=198.18.1.1:443 transport=brig.internal check=port dur=1ms
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=divert sandbox=brig-7f3a dst=198.18.1.1:443 transport=brig.internal dur=41s
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a kind=mcp path=brig-7f3a server=linear method=tools/call tool=delete_issue verdict=refused:tool status=403 dur=4ms
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker method=GET status=401 dur=2ms check=token
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker method=GET status=40x dur=2ms
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker method="GET status=403
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=revoke sandbox=brig-7f3a
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/Work sandbox=brig-Work route=github method=DELETE path=/repos/acme/app status=403 dur=3ms check=allow arrived=brig-7f3a
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker method=GET status=401 dur=2ms check=token arrived=brig-Work

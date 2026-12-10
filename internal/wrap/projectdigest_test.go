@@ -1,11 +1,13 @@
 package wrap
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/policy"
@@ -192,6 +194,32 @@ func TestRecreateKeepsTheHomeAndTheEntry(t *testing.T) {
 	}
 }
 
+// A recreate removes the sandbox because the person asked for a new boot, so
+// it records that the old boot ended: the next run lifts a broker revocation
+// scoped to it. The record of the boot goes first, so the end names no boot,
+// which is what the next run finds.
+func TestRecreateEndsTheBoot(t *testing.T) {
+	digestHost(t)
+	c := loadProject(t, "/src/a", "dev", "")
+	ps, _ := c.ProjectSession()
+	bootHome(t, c)
+	if err := RecordProject(ps); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeIndex(bootRecordName, map[string]BootRecord{c.VMName: {
+		BootedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}}); err != nil {
+		t.Fatal(err)
+	}
+	c.Runtime = &listingRuntime{names: []string{c.VMName}}
+	if err := c.Recreate(); err != nil {
+		t.Fatal(err)
+	}
+	end, ok := endedBoot(c.VMName)
+	if !ok || end.At.IsZero() || !end.Boot.IsZero() {
+		t.Errorf("the ended boot is %+v, %v; want one with a time that names no boot", end, ok)
+	}
+}
+
 // A recreate needs the entry, without which the next run would take the home
 // for an orphan, and is only for a target's sandbox. A sandbox the runtime
 // could not remove is reported, and the entry and home stay.
@@ -223,3 +251,109 @@ func TestRecreateRefuses(t *testing.T) {
 type stuckRuntime struct{ listingRuntime }
 
 func (r *stuckRuntime) Remove(string) error { return errors.New("busy") }
+
+// A build with a PolicySource binds each run to what the source supplies. A
+// session recorded under one supplied set starts under another, and under none
+// at all (the source has no opinion, as in an outage), and is bound to what
+// the run resolved.
+func TestASessionStartsWhenTheSuppliedPolicyChanges(t *testing.T) {
+	digestHost(t)
+	deny := func(name string) policy.Policy {
+		return policy.Policy{Metadata: v1alpha1.ObjectMeta{Name: name},
+			Spec: v1alpha1.PolicySpec{Egress: &v1alpha1.Egress{Default: "deny"}}}
+	}
+	load := func(supplied *PolicySet) *Config {
+		t.Helper()
+		id := ProjectIdentity("/src/a", "dev", "", "")
+		tg := repoTarget()
+		tg.Root, tg.Brigfile = "/src/a", "/src/a/Brigfile"
+		c, err := Load(repoClaude(t), Options{Identity: &id, Target: tg, Policies: &PolicySet{},
+			PolicySource: func(context.Context, PolicyRun) (*PolicySet, error) { return supplied, nil }}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	first := load(&PolicySet{Docs: []policy.Policy{deny("lease-a")}})
+	ps, ok := first.ProjectSession()
+	if !ok {
+		t.Fatal("no project session")
+	}
+	if err := RecordProject(ps); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct {
+		supplied *PolicySet
+		bound    []string
+	}{
+		"a changed lease policy": {&PolicySet{Docs: []policy.Policy{deny("lease-b")}}, []string{"lease-b"}},
+		"no lease policy at all": {nil, nil},
+	}
+	for what, tc := range cases {
+		c := load(tc.supplied)
+		if changed, recorded := c.ConfigChanged(); changed || !recorded {
+			t.Errorf("%s: changed %v, recorded %v, want the session to start", what, changed, recorded)
+		}
+		var got []string
+		for _, d := range c.policyDocs {
+			got = append(got, d.Metadata.Name)
+		}
+		if strings.Join(got, ",") != strings.Join(tc.bound, ",") {
+			t.Errorf("%s: the run is bound to %v, want %v", what, got, tc.bound)
+		}
+	}
+	// What boots still counts.
+	id := ProjectIdentity("/src/a", "dev", "", "")
+	tg := repoTarget()
+	tg.Root = "/src/a"
+	bigger, err := Load(repoClaude(t), Options{Identity: &id, Target: tg, Mem: 4096, Policies: &PolicySet{},
+		PolicySource: func(context.Context, PolicyRun) (*PolicySet, error) { return nil, nil }}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, _ := bigger.ConfigChanged(); !changed {
+		t.Error("more memory did not change the digest")
+	}
+}
+
+// A session recorded by a build with a PolicySource before the policy
+// documents left the digest carries the older form. It starts under this
+// build, and is recorded in the new form. A session whose configuration
+// changed is still refused.
+func TestASessionRecordedWithThePolicyInItsDigestStarts(t *testing.T) {
+	digestHost(t)
+	deny := policy.Policy{Metadata: v1alpha1.ObjectMeta{Name: "lease-a"},
+		Spec: v1alpha1.PolicySpec{Egress: &v1alpha1.Egress{Default: "deny"}}}
+	load := func(mem int) *Config {
+		t.Helper()
+		id := ProjectIdentity("/src/a", "dev", "", "")
+		tg := repoTarget()
+		tg.Root, tg.Brigfile = "/src/a", "/src/a/Brigfile"
+		c, err := Load(repoClaude(t), Options{Identity: &id, Target: tg, Mem: mem, Policies: &PolicySet{},
+			PolicySource: func(context.Context, PolicyRun) (*PolicySet, error) {
+				return &PolicySet{Docs: []policy.Policy{deny}}, nil
+			}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := load(0)
+	ps, _ := c.ProjectSession()
+	ps.ConfigDigest = c.digestWithPolicies()
+	if ps.ConfigDigest == c.ConfigDigest() {
+		t.Fatal("the old and the new form are the same, so the test proves nothing")
+	}
+	if err := RecordProject(ps); err != nil {
+		t.Fatal(err)
+	}
+	if changed, recorded := c.ConfigChanged(); changed || !recorded {
+		t.Errorf("old form: changed %v, recorded %v, want the session to start", changed, recorded)
+	}
+	if next, _ := c.ProjectSession(); next.ConfigDigest != c.ConfigDigest() {
+		t.Error("the run does not record the new form")
+	}
+	if changed, _ := load(4096).ConfigChanged(); !changed {
+		t.Error("more memory did not change the digest of an old-form session")
+	}
+}

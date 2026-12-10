@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"syscall"
@@ -25,10 +26,14 @@ var callTimeout = 10 * time.Second
 // does from memory, with room for a slow host.
 //
 // vendTimeout is what each route that vends adds. The broker checks those
-// routes one after another before it answers, up to two aws calls per route
-// at 30s each, and a slow SSO refresh must come back as the broker's
-// credential refusal, not as "the broker did not answer". One fixed bound
-// would cut off a run with two aws routes.
+// routes one after another before it answers, and a slow SSO refresh must
+// come back as the broker's credential refusal, not as "the broker did not
+// answer". One fixed bound would cut off a run with two aws routes. The
+// longest check is a scoped route: up to three get-scoped-credentials calls
+// (the retry without a duration, and the full request again when the
+// parent session was renewed in between) and the region read, at 30s each.
+// The injector cannot tell a scoped secret from another, so every route
+// that vends gets that bound, and a check that ends early ends the wait.
 //
 // mintTimeout is what each gcp route (one with services) adds. For a gcloud
 // pointer the broker runs gcloud (bounded at 30s) and tokeninfo (10s) before
@@ -38,7 +43,7 @@ var callTimeout = 10 * time.Second
 // Variables so a test can shorten them.
 var (
 	addTimeout  = 30 * time.Second
-	vendTimeout = 70 * time.Second
+	vendTimeout = 130 * time.Second
 	mintTimeout = 45 * time.Second
 )
 
@@ -121,8 +126,11 @@ func (c Client) callWithin(timeout time.Duration, method, path string, body, out
 			msg = resp.Status
 		}
 		ref := &RefusedError{Status: resp.StatusCode, Message: msg}
-		if resp.Header.Get(RefusalHeader) == RefusalCredential {
+		switch resp.Header.Get(RefusalHeader) {
+		case RefusalCredential:
 			ref.Kind = RefusalCredential
+		case RefusalRevoked:
+			ref.Kind = RefusalRevoked
 		}
 		return ref
 	}
@@ -138,7 +146,8 @@ type RefusedError struct {
 	Status  int
 	Message string
 	// Kind is "credential" for a refusal the user fixes by fixing a
-	// credential on the host, such as an expired AWS login.
+	// credential on the host, such as an expired AWS login, and "revoked"
+	// for a sandbox whose broker access is revoked.
 	Kind string
 }
 
@@ -150,11 +159,26 @@ const RefusalHeader = "X-Brig-Refusal"
 // RefusalCredential is the RefusalHeader value of a credential refusal.
 const RefusalCredential = "credential"
 
+// RefusalRevoked is the RefusalHeader value of a registration refused
+// because the sandbox's broker access is revoked.
+const RefusalRevoked = "revoked"
+
 func (e *RefusedError) Error() string { return "the credential broker refused: " + e.Message }
 
 // StoppingMessage is the refusal of a broker on its way out, with 503. The
 // caller waits for it to exit and starts another.
 const StoppingMessage = "the credential broker is stopping"
+
+// NoServiceMessage and NotRegisteredMessage are the broker's 404 refusals of
+// the removal of one service kind of a sandbox. They are what ForgetService
+// takes as nothing to revoke: any other 404 is a path the broker does not
+// serve, which revokes nothing.
+func NoServiceMessage(kind string) string { return "this broker serves no " + kind }
+
+// NotRegisteredMessage: see NoServiceMessage.
+func NotRegisteredMessage(kind, id string) string {
+	return "sandbox " + id + " is not registered for " + kind
+}
 
 func stopping(err error) bool {
 	var r *RefusedError
@@ -184,6 +208,77 @@ func (c Client) RemoveSandbox(id string) (RemoveResponse, error) {
 	return out, err
 }
 
+// Revoke removes the sandbox id, as RemoveSandbox does, and refuses every
+// registration of it until Reinstate. The revocation outlives the broker.
+func (c Client) Revoke(id string, r RevokeRequest) (RevokeResponse, error) {
+	var out RevokeResponse
+	err := c.call(http.MethodPost, "/sandboxes/"+id+"/revoke", r, &out)
+	return out, err
+}
+
+// Reinstate lifts the revocation of the sandbox id. Its next run registers
+// it again.
+func (c Client) Reinstate(id string) (ReinstateResponse, error) {
+	var out ReinstateResponse
+	err := c.call(http.MethodDelete, "/revocations/"+id, nil, &out)
+	return out, err
+}
+
+// ReinstateBoot lifts the revocation of the sandbox id only when it is
+// scoped to a boot, and leaves a lasting one in place. It is its own path,
+// not a query on Reinstate's: a broker older than the scope would ignore the
+// query and lift the lasting revocation an operator recorded. That broker
+// answers this path 404.
+//
+// before is when the old boot ended: when brig stopped or removed it, or
+// when the run saw the old guest gone if that is earlier. The broker lifts
+// only a revocation recorded at or before it: one recorded later is for a
+// boot another run made since, and stays.
+func (c Client) ReinstateBoot(id string, before time.Time) (ReinstateResponse, error) {
+	var out ReinstateResponse
+	q := url.Values{BootLiftBefore: {before.UTC().Format(time.RFC3339Nano)}}
+	err := c.call(http.MethodDelete, "/revocations/"+id+"/boot?"+q.Encode(), nil, &out)
+	return out, err
+}
+
+// RemoveServices stops serving the sandbox id on every guest service. Its
+// service tokens are refused from the next request on. Remaining counts
+// routes and services together. A broker without services answers 404.
+func (c Client) RemoveServices(id string) (RemoveResponse, error) {
+	var out RemoveResponse
+	err := c.call(http.MethodDelete, "/services/sandboxes/"+id, nil, &out)
+	return out, err
+}
+
+// RemoveService stops serving the sandbox id on the guest service of kind.
+// Its tokens for kind are refused from the next request on, and its other
+// kinds stay. Remaining counts routes and services together. A kind that is
+// not one path segment, or an id the broker would refuse, is refused here,
+// so the request names no other path.
+func (c Client) RemoveService(kind, id string) (RemoveResponse, error) {
+	if kind == "" || strings.ContainsAny(kind, "/?#%") {
+		return RemoveResponse{}, fmt.Errorf("guest service kind %q is not one path segment", kind)
+	}
+	if err := validID(id); err != nil {
+		return RemoveResponse{}, err
+	}
+	var out RemoveResponse
+	err := c.call(http.MethodDelete, "/services/"+kind+"/sandboxes/"+id, nil, &out)
+	return out, err
+}
+
+// validID is broker.ValidID, which this package does not import: the broker
+// package would bring its credential stores into brig.
+func validID(id string) error {
+	if id == "" || id == "." || id == ".." || len(id) > 255 || strings.ContainsFunc(id, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '_' || r == '.')
+	}) {
+		return fmt.Errorf("sandbox id %q is not 1 to 255 letters, digits, dots, dashes and underscores", id)
+	}
+	return nil
+}
+
 // Mint returns a session token for one route of a registered sandbox.
 func (c Client) Mint(r MintRequest) (string, error) {
 	var out MintResponse
@@ -192,6 +287,36 @@ func (c Client) Mint(r MintRequest) (string, error) {
 	}
 	if out.Token == "" {
 		return "", errors.New("the credential broker minted an empty token")
+	}
+	return out.Token, nil
+}
+
+// AddMCP registers the MCP servers of s.ID, apart from its routes. The same
+// servers again keep the sandbox's MCP key, so the token of an agent already
+// running stays valid. ForgetService(dir, "mcp", id) removes them.
+//
+// A broker an older brig started has no MCP endpoint, and its mux answers a
+// bare 404 that names no cause. That refusal is returned with the cause and
+// the fix, still wrapping the broker's answer.
+func (c Client) AddMCP(s MCPSandbox) (AddResponse, error) {
+	var out AddResponse
+	err := c.call(http.MethodPost, "/mcp/sandboxes", s, &out)
+	var ref *RefusedError
+	if errors.As(err, &ref) && ref.Status == http.StatusNotFound && ref.Message == unroutedMessage {
+		return out, fmt.Errorf("the credential broker running now does not serve MCP servers, since an older brig "+
+			"started it; stop the broker with `brig stop` on every sandbox and run again: %w", err)
+	}
+	return out, err
+}
+
+// MintMCP returns an MCP token for a sandbox registered for MCP servers.
+func (c Client) MintMCP(r MCPMintRequest) (string, error) {
+	var out MintResponse
+	if err := c.call(http.MethodPost, "/mcp/tokens", r, &out); err != nil {
+		return "", err
+	}
+	if out.Token == "" {
+		return "", errors.New("the credential broker minted an empty mcp token")
 	}
 	return out.Token, nil
 }

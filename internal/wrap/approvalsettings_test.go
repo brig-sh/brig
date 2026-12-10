@@ -14,7 +14,9 @@ import (
 // reads from your environment.
 var notSettings = map[string]string{
 	"PROJECT":       "the guest variable brig sets to where the project is mounted",
+	"MCP_TOKEN":     "the guest variable brig sets to the run's MCP token",
 	"ROUTE_":        "the prefix of the guest variables a route sets",
+	"HELPER_":       "the prefix under which brig passes the broker the variables of its credential helper",
 	"LS_KEEP_INDEX": "a setting of brig ls, which boots nothing",
 }
 

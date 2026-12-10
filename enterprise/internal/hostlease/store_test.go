@@ -1,0 +1,170 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/brig-sh/brig/internal/secret/hostrecord"
+)
+
+func rec(dep, keyID string, pub byte) HostRecord {
+	k := make([]byte, 32)
+	k[0] = pub
+	return HostRecord{Deployment: dep, ConnectorID: "c-" + dep, Host: "h", MachineID: "m", HostKey: "key-" + keyID, SigningKeyID: keyID, SigningPublicKey: k}
+}
+
+func TestStoreSaveLoadReplaceDelete(t *testing.T) {
+	s := NewMemoryStore()
+	const dep = "https://one.example"
+	if _, err := s.Load(dep); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Load before Save = %v", err)
+	}
+	a := rec(dep, "k1", 1)
+	if err := s.Save(a); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Load(dep)
+	if err != nil || got.HostKey != a.HostKey || got.SigningKeyID != "k1" || got.ConnectorID != a.ConnectorID {
+		t.Fatalf("Load = %+v, %v", got, err)
+	}
+	// A later enrollment with the same signing key replaces the record.
+	b := a
+	b.HostKey, b.ConnectorID, b.Team = "key-new", "c2", "ops"
+	if err := s.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Load(dep); got.HostKey != "key-new" || got.ConnectorID != "c2" || got.Team != "ops" {
+		t.Errorf("after replace = %+v", got)
+	}
+	if err := s.Delete(dep); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(dep); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second Delete = %v", err)
+	}
+}
+
+func TestStorePinsTheSigningKey(t *testing.T) {
+	const dep = "https://one.example"
+	cases := []struct {
+		name string
+		next HostRecord
+	}{
+		{"other key id", rec(dep, "k2", 1)},
+		{"other public key", rec(dep, "k1", 2)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewMemoryStore()
+			old := rec(dep, "k1", 1)
+			if err := s.Save(old); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Save(c.next); !errors.Is(err, ErrSigningKeyChanged) {
+				t.Fatalf("Save = %v, want ErrSigningKeyChanged", err)
+			}
+			if got, _ := s.Load(dep); got.HostKey != old.HostKey || got.SigningKeyID != "k1" || got.SigningPublicKey[0] != 1 {
+				t.Errorf("the old record was not kept: %+v", got)
+			}
+			// A deliberate reset: delete, then enroll.
+			if err := s.Delete(dep); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Save(c.next); err != nil {
+				t.Errorf("Save after Delete = %v", err)
+			}
+		})
+	}
+}
+
+func TestStoreDeploymentsAreSeparate(t *testing.T) {
+	s := NewMemoryStore()
+	u1, u2 := "https://one.example", "https://two.example"
+	if err := s.Save(rec(u1, "k1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(rec(u2, "k9", 9)); err != nil {
+		t.Fatalf("a second deployment with its own key: %v", err)
+	}
+	if got, _ := s.Load(u1); got.SigningKeyID != "k1" {
+		t.Errorf("u1 = %+v", got)
+	}
+	if err := s.Delete(u2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Load(u1); err != nil {
+		t.Errorf("u1 lost with u2: %v", err)
+	}
+}
+
+// badBlobs hands back what it is told, for a record that was planted or damaged.
+type badBlobs struct{ v []byte }
+
+func (b badBlobs) Save(string, []byte) error   { return nil }
+func (b badBlobs) Load(string) ([]byte, error) { return b.v, nil }
+func (b badBlobs) Delete(string) error         { return nil }
+
+var _ hostrecord.Store = badBlobs{}
+
+func TestStoreRefusesAPlantedOrDamagedRecord(t *testing.T) {
+	for name, v := range map[string]string{
+		"another deployment": `{"deployment":"https://evil.example","host_key":"planted"}`,
+		"not json":           `{{ planted`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := NewStore(badBlobs{[]byte(v)})
+			got, err := s.Load("https://one.example")
+			if err == nil || errors.Is(err, ErrNotFound) || got.HostKey != "" || strings.Contains(err.Error(), "planted") || strings.Contains(err.Error(), "evil") {
+				t.Errorf("Load = %+v, %v", got, err)
+			}
+			// A record that cannot be read is not replaced by a new one.
+			if err := s.Save(rec("https://one.example", "k1", 1)); err == nil {
+				t.Error("Save replaced an unreadable record")
+			}
+		})
+	}
+}
+
+func TestMarkRevokedKeepsThePinnedKeyAndDropsTheHostKey(t *testing.T) {
+	s := NewMemoryStore()
+	const dep = "https://one.example"
+	if err := s.Save(rec(dep, "k1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkRevoked(s, dep, testNow); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Load(dep)
+	if !got.Revoked || !got.RevokedAt.Equal(testNow) || got.HostKey != "" || got.SigningKeyID != "k1" || got.SigningPublicKey[0] != 1 {
+		t.Errorf("record = %+v", got)
+	}
+	// The pin still holds against another key.
+	if err := s.Save(rec(dep, "k2", 1)); !errors.Is(err, ErrSigningKeyChanged) {
+		t.Errorf("Save with another key = %v", err)
+	}
+	// The same key replaces the marker.
+	if err := s.Save(rec(dep, "k1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Load(dep); got.Revoked {
+		t.Errorf("record still revoked: %+v", got)
+	}
+}
+
+func TestMarkRevokedWithNoRecordPinsNothing(t *testing.T) {
+	s := NewMemoryStore()
+	const dep = "https://one.example"
+	if err := MarkRevoked(s, dep, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Load(dep); err != nil || !got.Revoked {
+		t.Fatalf("record = %+v, %v", got, err)
+	}
+	if err := s.Save(rec(dep, "k9", 9)); err != nil {
+		t.Errorf("a key was pinned by an empty marker: %v", err)
+	}
+}

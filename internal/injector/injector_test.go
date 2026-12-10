@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1148,5 +1150,594 @@ func TestGuestEnvFillsRouteHost(t *testing.T) {
 	}
 	if v := vars(got)["GH_HOST"]; v.Value != "github-api.brig.internal" || v.Secret {
 		t.Errorf("GH_HOST = %+v", v)
+	}
+}
+
+// A running broker holds the revocations it loaded, whatever revoked.json
+// says now, so Revocations and Reinstate ask the broker. A file removed by
+// hand must not make them report that nothing is revoked.
+func TestRevocationsAndReinstateAskARunningBroker(t *testing.T) {
+	setBroker(t)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopBroker(dir) })
+	if _, err := Register(dir, claudeSandbox(t, "brig-keep")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Revoke(dir, "brig-a", RevokeRequest{Reason: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, RevokedName)); err != nil {
+		t.Fatal(err)
+	}
+	list, err := Revocations(dir)
+	if err != nil || len(list) != 1 || list[0].ID != "brig-a" {
+		t.Fatalf("Revocations with the file removed = %+v, %v, want brig-a from the running broker", list, err)
+	}
+	got, err := Reinstate(dir, "brig-a")
+	if err != nil || !got.Reinstated {
+		t.Fatalf("Reinstate with the file removed = %+v, %v, want it reinstated", got, err)
+	}
+	if list, err := Revocations(dir); err != nil || len(list) != 0 {
+		t.Errorf("Revocations after the reinstatement = %+v, %v, want none", list, err)
+	}
+}
+
+// A revocation scoped to a boot is lifted by ReinstateBoot, which starts a
+// broker to read the file when none runs, as Reinstate does. A lasting one
+// stays. With no broker and no revocation file there is nothing to lift, and
+// no broker is started: a run sends the lift after every brig stop.
+func TestReinstateBootLiftsOnlyABootRevocation(t *testing.T) {
+	setBroker(t)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopBroker(dir) })
+	if got, err := ReinstateBoot(dir, "brig-a", time.Now()); err != nil || got.Reinstated {
+		t.Fatalf("ReinstateBoot with nothing revoked = %+v, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, PIDName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReinstateBoot with nothing revoked started a broker: %v", err)
+	}
+	if _, err := Revoke(dir, "brig-a", RevokeRequest{Scope: ScopeBoot}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Revoke(dir, "brig-b", RevokeRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	waitExit(dir)
+	if got, err := ReinstateBoot(dir, "brig-b", time.Now()); err != nil || got.Reinstated {
+		t.Errorf("ReinstateBoot of a lasting revocation = %+v, %v, want nothing lifted", got, err)
+	}
+	if got, err := ReinstateBoot(dir, "brig-a", time.Now()); err != nil || !got.Reinstated {
+		t.Errorf("ReinstateBoot of a boot revocation = %+v, %v, want it lifted", got, err)
+	}
+	list, err := Revocations(dir)
+	if err != nil || len(list) != 1 || list[0].ID != "brig-b" {
+		t.Errorf("Revocations = %+v, %v, want brig-b alone", list, err)
+	}
+}
+
+// A call right after one that stopped the idle broker finds a broker that
+// answers, never one on its way out. A host agent sends a revoke and reads
+// the revocation back at once, and a run lifts a revocation and then asks
+// the broker again. Each call here starts a broker and stops it, with no
+// wait between them.
+func TestACallRightAfterAnIdleStopIsNotReset(t *testing.T) {
+	setBroker(t)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopBroker(dir) })
+	for i := 0; i < 50; i++ {
+		if _, err := Revoke(dir, "brig-a", RevokeRequest{Scope: ScopeBoot}); err != nil {
+			t.Fatalf("round %d: Revoke: %v", i, err)
+		}
+		if list, err := Revocations(dir); err != nil || len(list) != 1 {
+			t.Fatalf("round %d: Revocations after the revoke = %+v, %v, want brig-a", i, list, err)
+		}
+		if got, err := ReinstateBoot(dir, "brig-a", time.Now()); err != nil || !got.Reinstated {
+			t.Fatalf("round %d: ReinstateBoot = %+v, %v, want it lifted", i, got, err)
+		}
+		if list, err := Revocations(dir); err != nil || len(list) != 0 {
+			t.Fatalf("round %d: Revocations after the lift = %+v, %v, want none", i, list, err)
+		}
+	}
+}
+
+// A broker that agreed to stop when idle still answers for a moment before it
+// exits. A call that stopped it returns only once it is gone, so the next
+// call starts or finds a live broker rather than one on its way out. The
+// broker here exits 200ms after it agrees.
+func TestACallThatStopsTheIdleBrokerWaitsForItToExit(t *testing.T) {
+	var dir string
+	var exited atomic.Bool
+	dir, _ = controlServer(t, func(method, path string) (int, string) {
+		switch path {
+		case "/status":
+			return 200, `{"pid":1}`
+		case "/stop":
+			time.AfterFunc(200*time.Millisecond, func() {
+				_ = os.Remove(filepath.Join(dir, PIDName))
+				exited.Store(true)
+			})
+			return 200, `{"stopping":true}`
+		}
+		return 404, "404 page not found\n"
+	})
+	start, err := ProcessStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, PIDName), []byte(PIDLine(os.Getpid(), start)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Revocations(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !exited.Load() {
+		t.Error("Revocations returned while the broker it stopped was still running")
+	}
+}
+
+// A broker older than the boot scope does not serve the lift's path and
+// answers the mux's own 404. It cannot hold a revocation scoped to a boot,
+// since it refuses the scope, so there is nothing to lift, and a lasting
+// revocation it holds is untouched.
+func TestReinstateBootTakesAnOlderBrokersNotFoundAsNothing(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		switch path {
+		case "/status":
+			return 200, `{"pid":1}`
+		case "/stop":
+			return 200, `{"stopping":false}`
+		}
+		return 404, "404 page not found\n"
+	})
+	start, err := ProcessStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, PIDName), []byte(PIDLine(os.Getpid(), start)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReinstateBoot(dir, "brig-a", time.Now())
+	if err != nil || got.Reinstated {
+		t.Fatalf("ReinstateBoot on an older broker = %+v, %v, want nothing lifted", got, err)
+	}
+	if got := strings.Join(calls(), "|"); !strings.Contains(got, "DELETE /revocations/brig-a/boot") ||
+		strings.Contains(got, "DELETE /revocations/brig-a|") || strings.HasSuffix(got, "DELETE /revocations/brig-a") {
+		t.Errorf("calls = %q, want the boot path alone", got)
+	}
+}
+
+// controlServer answers the control calls of a fake broker on a socket in a
+// short directory, and records "METHOD path" per request in order. answer
+// gives the status and body per request.
+func controlServer(t *testing.T, answer func(method, path string) (int, string)) (dir string, calls func() []string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "brk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ln, err := net.Listen("unix", filepath.Join(dir, SocketName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var got []string
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		status, body := answer(r.Method, r.URL.Path)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return dir, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
+}
+
+func TestForgetRevokesServices(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		switch path {
+		case "/sandboxes/brig-a":
+			return 200, `{"removed":true,"remaining":1}`
+		case "/services/sandboxes/brig-a":
+			return 200, `{"removed":true,"remaining":2}`
+		}
+		return 200, `{"stopping":true}`
+	})
+	if err := Forget(dir, "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	want := "DELETE /sandboxes/brig-a|DELETE /services/sandboxes/brig-a"
+	if got := strings.Join(calls(), "|"); got != want {
+		t.Errorf("calls = %q, want %q", got, want)
+	}
+}
+
+// With only a service registered the routes answer counts nothing, and the
+// services answer decides that the broker is idle.
+func TestForgetStopsAnIdleBrokerHoldingOnlyAService(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		switch path {
+		case "/sandboxes/brig-a":
+			return 200, `{"removed":false,"remaining":0}`
+		case "/services/sandboxes/brig-a":
+			return 200, `{"removed":true,"remaining":0}`
+		}
+		return 200, `{"stopping":true}`
+	})
+	if err := Forget(dir, "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls(), "|"); !strings.HasSuffix(got, "POST /stop") {
+		t.Errorf("calls = %q, want the broker stopped", got)
+	}
+}
+
+// A service that is left keeps the broker, though no route is.
+func TestForgetKeepsABrokerThatStillServesAService(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		if path == "/sandboxes/brig-a" {
+			return 200, `{"removed":true,"remaining":0}`
+		}
+		return 200, `{"removed":true,"remaining":1}`
+	})
+	if err := Forget(dir, "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range calls() {
+		if c == "POST /stop" {
+			t.Error("the broker was stopped with a service still registered")
+		}
+	}
+}
+
+func TestForgetOnABrokerWithoutServices(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		switch path {
+		case "/sandboxes/brig-a":
+			return 200, `{"removed":true,"remaining":0}`
+		case "/services/sandboxes/brig-a":
+			return 404, "not found"
+		}
+		return 200, `{"stopping":true}`
+	})
+	if err := Forget(dir, "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls(), "|"); !strings.HasSuffix(got, "POST /stop") {
+		t.Errorf("calls = %q, want the idle broker stopped", got)
+	}
+}
+
+// A refused routes removal does not leave the services in place, and both
+// refusals are returned.
+func TestForgetRevokesServicesWhenTheRoutesRefuse(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		if path == "/sandboxes/brig-a" {
+			return 500, "routes broke"
+		}
+		return 500, "services broke"
+	})
+	err := Forget(dir, "brig-a")
+	if err == nil || !strings.Contains(err.Error(), "routes broke") || !strings.Contains(err.Error(), "services broke") {
+		t.Fatalf("Forget = %v, want both refusals", err)
+	}
+	if got := strings.Join(calls(), "|"); got != "DELETE /sandboxes/brig-a|DELETE /services/sandboxes/brig-a" {
+		t.Errorf("calls = %q", got)
+	}
+}
+
+// ForgetRoutes removes the routes alone. The broker counts routes and
+// services in remaining, so a service still registered keeps it running,
+// and a broker with nothing left is stopped.
+func TestForgetRoutesLeavesServices(t *testing.T) {
+	for _, c := range []struct {
+		remaining int
+		want      string
+	}{
+		{1, "DELETE /sandboxes/brig-a"},
+		{0, "DELETE /sandboxes/brig-a|POST /stop"},
+	} {
+		dir, calls := controlServer(t, func(method, path string) (int, string) {
+			if method == http.MethodDelete {
+				return 200, fmt.Sprintf(`{"removed":true,"remaining":%d}`, c.remaining)
+			}
+			return 200, `{"stopping":true}`
+		})
+		if err := ForgetRoutes(dir, "brig-a"); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(calls(), "|"); got != c.want {
+			t.Errorf("%d remaining: calls = %q, want %q", c.remaining, got, c.want)
+		}
+	}
+}
+
+// The broker's own 404s, a sandbox not registered for the kind and a kind it
+// does not serve, leave nothing to revoke.
+func TestForgetServiceTakesNotFoundAsNothing(t *testing.T) {
+	for _, body := range []string{NotRegisteredMessage("echo", "brig-a") + "\n", NoServiceMessage("echo") + "\n"} {
+		dir, calls := controlServer(t, func(method, path string) (int, string) {
+			return 404, body
+		})
+		if err := ForgetService(dir, "echo", "brig-a"); err != nil {
+			t.Fatalf("404 %q = %v, want nothing to revoke", body, err)
+		}
+		if got := strings.Join(calls(), "|"); got != "DELETE /services/echo/sandboxes/brig-a" {
+			t.Errorf("calls = %q", got)
+		}
+	}
+}
+
+// A broker older than guest services does not have the path, and answers the
+// mux's own 404. It lists no service registration, so there is nothing to
+// revoke.
+func TestForgetServiceTakesAnOlderBrokersNotFoundAsNothing(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		if path == "/status" {
+			return 200, `{"sandboxes":["brig-a"]}`
+		}
+		return 404, "404 page not found\n"
+	})
+	if err := ForgetService(dir, "echo", "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls(), "|"); got != "DELETE /services/echo/sandboxes/brig-a|GET /status" {
+		t.Errorf("calls = %q", got)
+	}
+}
+
+// A 404 the broker did not explain is not taken as nothing to revoke: a
+// broker that lists the sandbox for the kind, or that answers 404 in other
+// words, still serves the token, and so does one that answers 500.
+func TestForgetServiceFailsClosed(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		status int
+		body   string
+		listed string
+	}{
+		{"unrouted path, sandbox listed", 404, "404 page not found\n", `{"services":{"echo":["brig-a"]}}`},
+		{"404 in other words", 404, "not found\n", `{}`},
+		{"server error", 500, "boom\n", `{}`},
+	} {
+		dir, _ := controlServer(t, func(method, path string) (int, string) {
+			if path == "/status" {
+				return 200, c.listed
+			}
+			return c.status, c.body
+		})
+		if err := ForgetService(dir, "echo", "brig-a"); err == nil {
+			t.Errorf("%s: ForgetService = nil, want an error", c.name)
+		}
+	}
+}
+
+// A kind that is not one path segment, or an id the broker would refuse, is
+// refused before any call, so the request cannot reach another path.
+func TestForgetServiceRefusesABadTarget(t *testing.T) {
+	for _, c := range []struct{ kind, id string }{
+		{"", "brig-a"}, {"a/b", "brig-a"}, {"echo", ""}, {"echo", ".."}, {"echo", "a/b"}, {"echo", "a?b"},
+	} {
+		dir, calls := controlServer(t, func(method, path string) (int, string) {
+			return 200, `{"removed":true,"remaining":1}`
+		})
+		if err := ForgetService(dir, c.kind, c.id); err == nil {
+			t.Errorf("ForgetService(%q, %q) = nil, want a refusal", c.kind, c.id)
+		}
+		if got := calls(); len(got) != 0 {
+			t.Errorf("ForgetService(%q, %q) called %q", c.kind, c.id, got)
+		}
+	}
+}
+
+func TestForgetServiceStopsAnIdleBroker(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		if method == http.MethodDelete {
+			return 200, `{"removed":true,"remaining":0}`
+		}
+		return 200, `{"stopping":true}`
+	})
+	if err := ForgetService(dir, "echo", "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls(), "|"); got != "DELETE /services/echo/sandboxes/brig-a|POST /stop" {
+		t.Errorf("calls = %q", got)
+	}
+}
+
+// A sandbox with only a service registered is in the status under Services
+// alone. ForgetAll revokes it too, and the broker stops with it gone.
+func TestForgetAllRevokesAServiceOnlySandbox(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		switch {
+		case path == "/status":
+			return 200, `{"sandboxes":["brig-a"],"services":{"echo":["brig-a","brig-b"]}}`
+		case method == http.MethodDelete:
+			return 200, `{"removed":true,"remaining":0}`
+		}
+		return 200, `{"stopping":true}`
+	})
+	got, err := ForgetAll(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, " ") != "brig-a brig-b" {
+		t.Errorf("ForgetAll removed %v, want brig-a and brig-b", got)
+	}
+	want := "GET /status|DELETE /sandboxes/brig-a|DELETE /services/sandboxes/brig-a|" +
+		"DELETE /sandboxes/brig-b|DELETE /services/sandboxes/brig-b|POST /stop"
+	if c := strings.Join(calls(), "|"); c != want {
+		t.Errorf("calls = %q, want %q", c, want)
+	}
+}
+
+// A guest service may keep its state under BRIG_STATE_DIR, which the broker
+// must find where brig does. Nothing else of brig's environment is passed.
+func TestBrokerEnvCarriesTheStateDir(t *testing.T) {
+	t.Setenv("BRIG_STATE_DIR", "/tmp/brig-state")
+	t.Setenv("BRIG_POLICY_DIR", "/tmp/brig-policies")
+	env := brokerEnv()
+	if !slices.Contains(env, "BRIG_STATE_DIR=/tmp/brig-state") {
+		t.Errorf("brokerEnv = %q, want BRIG_STATE_DIR", env)
+	}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "BRIG_POLICY_DIR=") {
+			t.Errorf("brokerEnv passes %s", kv)
+		}
+	}
+}
+
+// The broker passes the proxy and trust-store variables on to the MCP
+// credential helper, which reaches the network as brig does. They reach the
+// broker under the helper's prefix alone: under their own names Go would
+// read them for the broker's own transports and roots.
+func TestBrokerEnvCarriesProxyAndTrustStore(t *testing.T) {
+	set := map[string]string{"HTTPS_PROXY": "http://proxy:3128", "HTTP_PROXY": "http://proxy:3128",
+		"NO_PROXY": "corp", "https_proxy": "http://proxy:3128", "http_proxy": "http://proxy:3128",
+		"no_proxy": "corp", "SSL_CERT_FILE": "/etc/ca.pem", "SSL_CERT_DIR": "/etc/certs"}
+	for k, v := range set {
+		t.Setenv(k, v)
+	}
+	env := brokerEnv()
+	for k, v := range set {
+		if !slices.Contains(env, HelperEnvPrefix+k+"="+v) {
+			t.Errorf("brokerEnv = %q, want %s%s", env, HelperEnvPrefix, k)
+		}
+	}
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if _, ok := set[name]; ok {
+			t.Errorf("brokerEnv passes %s to the broker under its own name", kv)
+		}
+	}
+}
+
+// The MCP calls go to their own endpoints, apart from the routes', so a
+// route endpoint never takes an MCP registration.
+func TestClientMCPPaths(t *testing.T) {
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		switch method + " " + path {
+		case "POST /mcp/sandboxes":
+			return 200, `{"divertSocket":"/x/sock","ca":"PEM"}`
+		case "POST /mcp/tokens":
+			return 200, `{"token":"fake-mcp-token"}`
+		}
+		return 404, "no such endpoint"
+	})
+	c := Client{Socket: filepath.Join(dir, SocketName)}
+	srv := v1alpha1.MCPServer{Name: "nofire", Preset: v1alpha1.MCPPresetNofire,
+		Credential: &v1alpha1.CredentialRef{SecretRef: v1alpha1.SecretRef{Name: "nofire-token"}},
+		Tools:      &v1alpha1.MCPTools{Allow: []string{"*"}}}
+	added, err := c.AddMCP(MCPSandbox{ID: "brig-a", Profile: "claude-code",
+		Servers: []MCPServer{{Policy: "nofire", Server: srv}}, BrigInternal: "192.168.64.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added.DivertSocket != "/x/sock" || added.CA != "PEM" {
+		t.Errorf("add mcp = %+v", added)
+	}
+	tok, err := c.MintMCP(MCPMintRequest{Sandbox: "brig-a", Session: "s1", TTLSeconds: 60})
+	if err != nil || tok != "fake-mcp-token" {
+		t.Fatalf("mint mcp = %q, %v", tok, err)
+	}
+	if got, want := strings.Join(calls(), "|"), "POST /mcp/sandboxes|POST /mcp/tokens"; got != want {
+		t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+// An empty MCP token is an error, not a token.
+func TestMintMCPRefusesAnEmptyToken(t *testing.T) {
+	dir, _ := controlServer(t, func(string, string) (int, string) { return 200, `{"token":""}` })
+	if _, err := (Client{Socket: filepath.Join(dir, SocketName)}).MintMCP(MCPMintRequest{Sandbox: "brig-a"}); err == nil {
+		t.Error("an empty mcp token was taken")
+	}
+}
+
+// RegisterMCP starts the broker as Register does, and the broker hands back
+// the divert socket and the CA a sandbox reaches brig.internal by. The
+// registry's removal of kind mcp revokes it, and stops the idle broker.
+func TestRegisterMCPStartsTheBroker(t *testing.T) {
+	setBroker(t)
+	// The divert socket is a unix socket under the state directory, and the
+	// temporary directory of macOS is too long for its path.
+	short, err := os.MkdirTemp("/tmp", "bm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	t.Setenv("BRIG_STATE_DIR", short)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopBroker(dir) })
+	srv := v1alpha1.MCPServer{Name: "nofire", Preset: v1alpha1.MCPPresetNofire,
+		Credential: &v1alpha1.CredentialRef{SecretRef: v1alpha1.SecretRef{Name: "nofire-token"}},
+		Tools:      &v1alpha1.MCPTools{Allow: []string{"*"}}}
+	b, resp, err := RegisterMCP(dir, MCPSandbox{ID: "brig-a", Profile: "claude-code",
+		Servers: []MCPServer{{Policy: "nofire", Server: srv}}, BrigInternal: "198.18.1.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.DivertSocket == "" || resp.CA == "" {
+		t.Errorf("RegisterMCP answer = %+v, want a divert socket and the CA", resp)
+	}
+	if _, err := b.Client.MintMCP(MCPMintRequest{Sandbox: "brig-a"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := b.Client.Status()
+	if err != nil || !slices.Equal(st.Services["mcp"], []string{"brig-a"}) {
+		t.Fatalf("status = %+v, %v", st, err)
+	}
+	if err := ForgetService(dir, "mcp", "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing else was registered, so the broker is stopping or gone, and
+	// mints nothing either way. A broker closing its control socket can
+	// answer with a bare EOF, which is gone as well; only a refusal from a
+	// broker that kept running, or a token, is a failure.
+	tok, err := b.Client.MintMCP(MCPMintRequest{Sandbox: "brig-a"})
+	var ref *RefusedError
+	if err == nil || tok != "" || (errors.As(err, &ref) && !stopping(err)) {
+		t.Errorf("an mcp token after ForgetService = %q, %v, want the broker stopped", tok, err)
+	}
+}
+
+// A broker an older brig started has no MCP endpoint, and its mux answers a
+// bare 404. The refusal says that the broker predates MCP servers and how to
+// replace it, rather than "404 page not found".
+func TestAddMCPOnABrokerWithoutMCP(t *testing.T) {
+	dir, _ := controlServer(t, func(method, path string) (int, string) {
+		return http.StatusNotFound, "404 page not found\n"
+	})
+	c, _ := controlClient(dir)
+	_, err := c.AddMCP(MCPSandbox{ID: "brig-a", Profile: "claude-code", BrigInternal: "192.168.64.1"})
+	if err == nil || !strings.Contains(err.Error(), "does not serve MCP servers") ||
+		!strings.Contains(err.Error(), "brig stop") {
+		t.Errorf("AddMCP on a broker without MCP = %v, want a refusal that names the old broker and the fix", err)
+	}
+	// Another 404, such as a refused sandbox, keeps the broker's words.
+	dir, _ = controlServer(t, func(method, path string) (int, string) {
+		return http.StatusNotFound, "sandbox brig-a has no mcp server registered\n"
+	})
+	c, _ = controlClient(dir)
+	_, err = c.AddMCP(MCPSandbox{ID: "brig-a", Profile: "claude-code", BrigInternal: "192.168.64.1"})
+	if err == nil || strings.Contains(err.Error(), "does not serve MCP servers") {
+		t.Errorf("another 404 = %v, want the broker's own words", err)
 	}
 }

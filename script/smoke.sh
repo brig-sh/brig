@@ -26,6 +26,10 @@ trap 'rm -rf "$WORK"' EXIT
 # brig runs with the caller's HOME here, which one assertion below depends on.
 # Telemetry would read and write that home's ~/.hull, so it is off.
 export HULL_TELEMETRY_DISABLED=1
+# brig opens $VISUAL before $EDITOR. A developer's own VISUAL would win over
+# the fake editor the edit checks set, so those checks would never run it and
+# a real editor (a GUI one, often) would open instead.
+unset VISUAL
 export STUB_LOG="$WORK/argv.log"
 export STUB_STATE="$WORK/instance"
 WS="$WORK/ws"
@@ -56,13 +60,14 @@ cat > "$WORK/hull" <<'STUB'
 verb="$1"; shift
 case "$verb" in
   --version)
-    # What the real one prints. rc23 is the first that resolves a digest
-    # reference against its store; a case below drives an older one. It ends
+    # What the real one prints. 0.3.0 is the oldest hull this brig boots on,
+    # runtime.MinHullVersion, so every run here proves the minimum is taken;
+    # a case below drives an older one, which brig refuses. It ends
     # with the platform the build is for, and on a Linux host brig drives a
     # hull as the macOS one only when that says darwin, as internal/hullstub
     # has the Go tests' stubs say. A version that names its own platform, as
     # the hull on Linux section's does, is printed as is.
-    v="${STUB_HULL_VERSION:-0.1.0-rc23}"
+    v="${STUB_HULL_VERSION:-0.3.0}"
     case "$v" in *'('*) ;; *) v="$v (go1.26.8, darwin/arm64)" ;; esac
     printf 'hull version %s\n' "$v"
     ;;
@@ -70,8 +75,13 @@ case "$verb" in
     # `version --json`. A hull new enough says what its gateway can do, and
     # brig then starts no probe. Off by default, so every other case drives
     # brig the way an older hull does: by the probes below.
+    # STUB_HULL_HOSTNAME is a hull whose run takes --hostname, and says so
+    # under capabilities.run; its gateway has no report, so brig still probes
+    # it the way it probes an older hull.
     if [ -n "${STUB_HULL_REPORT:-}" ]; then
-      printf '{"version": "v0.2.0", "capabilities": {"gateway": {"api": true, "egressDefault": true, "divert": true, "divertLinkLocal": true}}}\n'
+      printf '{"version": "v0.2.0", "capabilities": {"gateway": {"api": true, "egressDefault": true, "divert": true, "divertLinkLocal": true}, "run": {"hostname": true}}}\n'
+    elif [ -n "${STUB_HULL_HOSTNAME:-}" ]; then
+      printf '{"version": "v0.2.0", "capabilities": {"run": {"hostname": true}}}\n'
     else
       printf '{"version": "v0.1.0"}\n'
     fi
@@ -127,6 +137,7 @@ case "$verb" in
     printf 'env-home:%s\n' "${HOME:-<unset>}" >> "$STUB_LOG"
     printf 'env-inventory-token:%s\n' "${INVENTORY_TOKEN:-<unset>}" >> "$STUB_LOG"
     printf 'env-nocert-token:%s\n' "${NOCERT_TOKEN:-<unset>}" >> "$STUB_LOG"
+    printf 'env-mcp-token:%s\n' "${BRIG_MCP_TOKEN:-<unset>}" >> "$STUB_LOG"
     ;;
   exec)
     # Everything after -- is the guest command. /bin/true is the readiness
@@ -140,16 +151,36 @@ case "$verb" in
     # stub has to remember what it was told to mount.
     while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
     shift
-    # Credential delivery feeds the value on stdin to `sh -c 'cat >> "$1"'`,
-    # in pieces, and then asks stat for the file's size to check the whole
-    # of it landed. Keep what was fed, per target, so stat can answer with
-    # the truth rather than a fixed number.
+    # Credential delivery feeds the value on stdin to one script that creates
+    # the file, checks it and fills it (`cat >&3`). The brig CA is fed to
+    # `sh -c 'cat >> "$1"'`. Keep what was fed, per target, so a check can
+    # read the truth rather than a fixed answer.
     if [ "$1" = sh ] && case "${3:-}" in *'cat >'*|*'set -C'*) true ;; *) false ;; esac; then
       fed="$STUB_STATE.fed.$(printf '%s' "${5:-}" | tr / _)"
       case "$3" in
+        *'cat >&3'*) cat > "$fed" ;;
         *'set -C'*) rm -f "$fed" ;;   # the create step empties the file first
         *) cat >> "$fed" ;;
       esac
+      exit 0
+    fi
+    # A file brig replaces whole is fed to a temporary path and renamed over
+    # the target (a directory check, then `mv -f -- "$1" "$2"`), or the
+    # temporary is dropped on failure (`rm -f -- "$1"`). Follow both, so the
+    # fed copy sits at the path a check reads.
+    if [ "$1" = sh ] && case "${3:-}" in *'mv -f -- '*|'rm -f -- '*) true ;; *) false ;; esac; then
+      src="$STUB_STATE.fed.$(printf '%s' "${5:-}" | tr / _)"
+      case "$3" in
+        *'mv -f -- '*) mv -f "$src" "$STUB_STATE.fed.$(printf '%s' "${6:-}" | tr / _)" ;;
+        rm*) rm -f "$src" ;;
+      esac
+      exit 0
+    fi
+    # The workspace marker is read through `sh -c 'cat -- "$1" 2>/dev/null || :'`,
+    # so a guest whose home has no marker answers with nothing rather than
+    # failing. Read it from the share this sandbox booted with.
+    if [ "$1" = sh ] && [ "${3:-}" = 'cat -- "$1" 2>/dev/null || :' ]; then
+      cat "$(cat "$STUB_STATE.share")/.brig-workspace" 2>/dev/null || :
       exit 0
     fi
     case "$1" in
@@ -328,6 +359,11 @@ export BRIG_HYPERVISOR=vz
 export BRIG_NETWORK=shared
 # Your own profiles go in a scratch directory, never the caller's own.
 export BRIG_PROFILE_DIR="$WORK/profiles"
+# So are policies and their attachments. One the caller attached to
+# claude-code would refuse or reshape every run below. The policy cases point
+# BRIG_POLICY_DIR at their own directory, and come back to this empty one when
+# they are done.
+export BRIG_POLICY_DIR="$WORK/no-policies"
 # Brig's own secret store is read here: it is the login keychain, so on a
 # developer's Mac a stored secret (an imported claude credential, say) reaches
 # these runs, and on CI's Linux host there is none. That is why the stub's
@@ -764,11 +800,14 @@ grep -q '^argv: run' "$STUB_LOG" \
 mkdir -p "$WORK/policies"
 cat > "$WORK/policies/no-net.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
-name: no-net
-egress:
-  default: deny
-  allow:
-    - host: api.anthropic.com
+kind: Policy
+metadata:
+  name: no-net
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: api.anthropic.com
 YAML
 export BRIG_POLICY_DIR="$WORK/policies"
 "$WORK/brig" policy attach no-net claude-code > /dev/null 2>&1 \
@@ -892,7 +931,7 @@ grep -q '^argv: run' "$STUB_LOG" \
 "$WORK/brig" policy detach claude-relay claude-code > /dev/null 2>&1
 rm -f "$WORK/policies/claude-relay.yaml"
 
-unset BRIG_POLICY_DIR
+export BRIG_POLICY_DIR="$WORK/no-policies"
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 
 # And the other half of it: on a backend that can enforce a policy, the rules
@@ -951,8 +990,8 @@ fi
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 rm -f "$BRIG_PROFILE_DIR/hvi-default.yaml"
 
-# The envelope form, where the vz case above uses the flat form: both have to
-# reach the same boot.
+# Every rule of an attached policy, allow, cidr and deny, has to reach the
+# gateway command line of the boot.
 cat > "$WORK/policies/reachable.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
 kind: Policy
@@ -1115,10 +1154,10 @@ printf '#!/bin/sh\nBRIG_TEST_BROKER_HELPER=1 BRIG_TEST_UPSTREAM_LOG=%q BRIG_TEST
 chmod +x "$WORK/brig-broker-helper-mtls"
 # brig refuses a routed run whose secret is not in its store, and the store of
 # whoever runs this is not the test's to fill. A routed run goes through
-# brig-stored instead: a test binary of cmd/brig that is brig itself, with a
+# brig-stored instead: a test binary of internal/cli that is brig itself, with a
 # store in memory that holds the secrets BRIG_TEST_SECRETS names, or no store
 # under BRIG_TEST_NO_STORE=1 (brigHelper).
-go test -c -o "$WORK/brig-stored.test" ./cmd/brig || { echo "build failed"; exit 1; }
+go test -c -o "$WORK/brig-stored.test" ./internal/cli || { echo "build failed"; exit 1; }
 printf '#!/bin/sh\nBRIG_TEST_BRIG_HELPER=1 exec %q "$@"\n' "$WORK/brig-stored.test" > "$WORK/brig-stored"
 chmod +x "$WORK/brig-stored"
 export BRIG_POLICY_DIR="$WORK/policies"
@@ -1257,6 +1296,88 @@ out="$(env "${ep_env[@]}" "$WORK/brig-stored" info claude 2>/dev/null)"
 printf '%s\n' "$out" | grep -q '^BROKER  *transport brig.internal, routes anthropic; brig-broker pid [0-9]* on 127.0.0.1:[0-9]*;.* modes endpoint' \
   && ok "brig info names the brig.internal transport and the endpoint mode" \
   || bad "brig info names the brig.internal transport and the endpoint mode -- got: $out"
+# A revocation scoped to a boot, as a tool that manages the host sends it on
+# the control socket: the exec into that boot is refused before the guest
+# gets a token, and a stop and a fresh run of the name lift it, so the next
+# sandbox of the name gets a token. brig has no flag for the scope.
+ep_ctl='import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+body = json.dumps({"by": "smoke", "reason": "smoke boot revoke", "scope": "boot"})
+s.sendall(("POST /sandboxes/%s/revoke HTTP/1.1\r\nHost: broker\r\nContent-Type: application/json\r\n"
+           "Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (sys.argv[2], len(body), body)).encode())
+out = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    out += chunk
+head, _, rest = out.decode(errors="replace").partition("\r\n\r\n")
+print(head.split("\r\n")[0]); print(rest.strip())'
+out="$(python3 -c "$ep_ctl" "$ep_state/host/broker/control.sock" brig-claude-code 2>&1)"
+bootrevoked=1
+if ! printf '%s\n' "$out" | grep -q '^HTTP/1.1 200 ' || ! printf '%s\n' "$out" | grep -q '"scope":"boot"'; then
+  bootrevoked=0
+  bad "a boot-scoped revoke on the control socket was not recorded: $out"
+fi
+: > "$STUB_LOG"
+env "${ep_env[@]}" "$WORK/brig-stored" sh claude true > "$WORK/ep-bootrevoked.out" 2>&1
+rc=$?
+if [ "$rc" = 0 ]; then
+  bad "an exec into a boot-revoked sandbox ran: $(cat "$WORK/ep-bootrevoked.out")"
+elif ! grep -q 'revoked at .*(smoke boot revoke) for this boot of it' "$WORK/ep-bootrevoked.out"; then
+  bad "the refusal of a boot-revoked sandbox does not name the revocation: $(cat "$WORK/ep-bootrevoked.out")"
+elif grep -q '^env-token:[^<]' "$STUB_LOG"; then
+  bad "a boot-revoked sandbox's exec reached the guest with a token: $(grep '^env-token' "$STUB_LOG")"
+else
+  ok "an exec into a boot-revoked sandbox is refused before the guest gets a token"
+fi
+env "${ep_env[@]}" "$WORK/brig" stop claude > /dev/null 2>&1
+: > "$STUB_LOG"
+env "${ep_env[@]}" "$WORK/brig-stored" run claude -d > "$WORK/ep-bootlifted.out" 2>&1
+rc=$?
+if [ "$bootrevoked" != 1 ]; then
+  bad "no boot-scoped revocation was recorded, so a fresh run had nothing to lift"
+elif [ "$rc" != 0 ] || ! grep -q '^env-token:[^<]' "$STUB_LOG"; then
+  bad "a fresh run after a boot-scoped revoke got no token -- got $rc: $(cat "$WORK/ep-bootlifted.out")"
+elif env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1 | grep -q '^brig-claude-code  '; then
+  bad "a fresh run left the boot-scoped revocation in place: $(env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1)"
+else
+  ok "brig stop and a fresh brig run lift a boot-scoped revocation, and the new sandbox gets a token"
+fi
+# A revoked sandbox stays without its routes: the next exec of it is refused
+# before the guest gets a token, and runs again once it is reinstated.
+env "${ep_env[@]}" "$WORK/brig" broker revoke brig-claude-code --reason "smoke revoke" > "$WORK/ep-revoke.out" 2>&1 \
+  || bad "brig broker revoke failed: $(cat "$WORK/ep-revoke.out")"
+: > "$STUB_LOG"
+env "${ep_env[@]}" "$WORK/brig-stored" sh claude true > "$WORK/ep-revoked.out" 2>&1
+rc=$?
+if [ "$rc" = 0 ]; then
+  bad "an exec of a revoked sandbox ran: $(cat "$WORK/ep-revoked.out")"
+elif ! grep -q 'revoked at .*(smoke revoke).*brig broker reinstate brig-claude-code' "$WORK/ep-revoked.out"; then
+  bad "the refusal of a revoked sandbox does not name the revocation and the fix: $(cat "$WORK/ep-revoked.out")"
+elif grep -q '^env-token:[^<]' "$STUB_LOG"; then
+  bad "a revoked sandbox's exec reached the guest with a token: $(grep '^env-token' "$STUB_LOG")"
+else
+  ok "an exec of a revoked sandbox is refused before the guest gets a token, naming how to reinstate it"
+fi
+# A name that matches no sandbox is refused, and nothing is recorded for it.
+env "${ep_env[@]}" "$WORK/brig" broker revoke claude-code > "$WORK/ep-typo.out" 2>&1
+if [ $? = 0 ] || ! grep -q 'no sandbox named claude-code: nothing was revoked' "$WORK/ep-typo.out"; then
+  bad "brig broker revoke of a name that matches no sandbox was not refused: $(cat "$WORK/ep-typo.out")"
+elif env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1 | grep -q '^claude-code  '; then
+  bad "a refused revoke was recorded anyway"
+else
+  ok "brig broker revoke refuses a name that matches no sandbox, and records nothing"
+fi
+env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1 | grep -q '^brig-claude-code  .*smoke revoke$' \
+  && ok "brig broker revoked lists the revocation" \
+  || bad "brig broker revoked lists the revocation -- got: $(env "${ep_env[@]}" "$WORK/brig" broker revoked 2>&1)"
+env "${ep_env[@]}" "$WORK/brig" broker reinstate brig-claude-code > /dev/null 2>&1
+: > "$STUB_LOG"
+env "${ep_env[@]}" "$WORK/brig-stored" sh claude true > "$WORK/ep-reinstated.out" 2>&1 \
+  && grep -q '^env-token:[^<]' "$STUB_LOG" \
+  && ok "an exec of a reinstated sandbox gets a token again" \
+  || bad "an exec of a reinstated sandbox gets a token again -- got: $(cat "$WORK/ep-reinstated.out")"
 env "${ep_env[@]}" "$WORK/brig" rm --all -y > /dev/null 2>&1
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   [ -e "$ep_state/host/broker/broker.pid" ] || break
@@ -1268,6 +1389,212 @@ done
 "$WORK/brig" policy detach claude-only claude-code > /dev/null 2>&1
 rm -f "$WORK/policies/claude-only.yaml"
 rm -rf "$ep_state"
+
+# An MCP server on hvi, through the nofire preset. The plan names the server,
+# its fixed upstream, the secret it reads and the tools it may call, and
+# never the secret's value. The guest gets its MCP token in the environment
+# and an MCP configuration at /brig/mcp/mcp.json that names the variable and
+# holds neither the token nor the secret. A tools/call for a tool the policy
+# does not name is answered by the broker with a JSON-RPC error: the upstream
+# is mcp.nofire.ai, which the test never reaches, so a call that was
+# forwarded would come back as a gateway error instead. The upstream is not
+# stubbed because the preset fixes its address; the forwarding itself is
+# covered by the Go tests against a stub server.
+cat > "$WORK/policies/nofire-mcp.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: nofire-mcp
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      credential:
+        secretRef: { name: nofire-mcp-secret }
+      tools:
+        allow: [nofire_search_entities]
+YAML
+"$WORK/brig" policy attach nofire-mcp claude-code > /dev/null 2>&1
+mcp_state="$(mktemp -d "${TMPDIR:-/tmp}/bs.XXXXXX")"
+mcp_env=(BRIG_STATE_DIR="$mcp_state" BRIG_HYPERVISOR=hvi BRIG_BROKER_BIN="$WORK/brig-broker-helper"
+  BRIG_TEST_SECRETS="claude-credentials nofire-mcp-secret")
+mcp_plan="$(env "${mcp_env[@]}" "$WORK/brig-stored" plan claude 2>&1)"
+case "$mcp_plan" in
+  *"mcp nofire to https://mcp.nofire.ai/mcp with your secret nofire-mcp-secret, tools nofire_search_entities, from nofire-mcp"*)
+    ok "brig plan names the MCP server, its upstream, its secret and its tools" ;;
+  *) bad "brig plan names the MCP server, its upstream, its secret and its tools -- got: $mcp_plan" ;;
+esac
+: > "$STUB_LOG"
+rm -f "$STUB_STATE".fed.*
+env "${mcp_env[@]}" "$WORK/brig-stored" run claude -d > "$WORK/mcp-on.out" 2>&1
+mcprc=$?
+mcpgw="$(grep '^argv: network-gateway --socket' "$STUB_LOG")"
+mcpaddr="$(printf '%s' "$mcpgw" | sed -n 's/.*--host brig\.internal=\([0-9.]*\).*/\1/p')"
+mcpsock="$(printf '%s' "$mcpgw" | sed -n "s/.*--divert ${mcpaddr}:443=\\([^ ]*\\).*/\\1/p")"
+mcpcfg="$STUB_STATE.fed._brig_mcp_mcp.json"
+mcptoken="$(sed -n 's/^env-mcp-token://p' "$STUB_LOG" | head -1)"
+mcpwant='{"mcpServers":{"nofire":{"type":"http","url":"https://brig.internal/brig-claude-code/mcp/nofire","headers":{"Authorization":"Bearer ${BRIG_MCP_TOKEN}"}}}}'
+if [ "$mcprc" != 0 ]; then
+  bad "a run with an MCP server on hvi failed: $(cat "$WORK/mcp-on.out")"
+elif [ -z "$mcptoken" ] || [ "$mcptoken" = "<unset>" ]; then
+  bad "the guest of an MCP run got no BRIG_MCP_TOKEN: $(grep '^env-mcp' "$STUB_LOG")"
+elif grep '^argv:' "$STUB_LOG" | grep -qF -- "$mcptoken" || grep -qF -- "$mcptoken" "$WORK/mcp-on.out"; then
+  bad "the MCP token was on a command line or in the run's output"
+elif [ "$(cat "$mcpcfg" 2>/dev/null)" != "$mcpwant" ]; then
+  bad "the guest did not get an MCP configuration without a token at /brig/mcp/mcp.json: $(cat "$mcpcfg" 2>&1)"
+elif grep -qF -- "$mcptoken" "$mcpcfg"; then
+  bad "the MCP configuration holds the token: $(cat "$mcpcfg")"
+else
+  ok "an MCP run on hvi hands the guest its token in the environment and an MCP configuration without it"
+fi
+mcp_rpc='import socket, ssl, sys
+sock, addr, ca, token = sys.argv[1:5]
+s = socket.socket(socket.AF_UNIX); s.connect(sock)
+s.sendall(("BRIG-DIVERT/1 %s 443 198.18.1.2 40000\n" % addr).encode())
+t = ssl.create_default_context(cafile=ca).wrap_socket(s, server_hostname="brig.internal")
+body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nofire_delete_everything\",\"arguments\":{}}}"
+t.sendall(("POST /brig-claude-code/mcp/nofire HTTP/1.1\r\nHost: brig.internal\r\nAuthorization: Bearer %s\r\n"
+           "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
+           "Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (token, len(body), body)).encode())
+data = b""
+while True:
+    try:
+        chunk = t.recv(4096)
+    except ssl.SSLError:
+        break
+    if not chunk:
+        break
+    data += chunk
+text = data.decode(errors="replace")
+print(text.split("\r\n")[0] + " | " + text.split("\r\n\r\n", 1)[-1])'
+if [ -S "$mcpsock" ] && [ -n "$mcptoken" ]; then
+  denied="$(python3 -c "$mcp_rpc" "$mcpsock" "$mcpaddr" "$STUB_STATE.fed._brig_ca_brig.pem" "$mcptoken" 2>&1)"
+  forged="$(python3 -c "$mcp_rpc" "$mcpsock" "$mcpaddr" "$STUB_STATE.fed._brig_ca_brig.pem" "not-a-minted-token" 2>&1)"
+  case "$denied|$forged" in
+    "HTTP/1.1 200 "*'"error"'*'|HTTP/1.1 401 '*) ok "brig.internal answers a call to a tool the policy does not name with a JSON-RPC error, and a token it never minted with 401" ;;
+    *) bad "an MCP call over the divert socket -- denied tool: $denied; forged token: $forged" ;;
+  esac
+else
+  # A run that succeeded handed the gateway a divert socket and the guest a
+  # token, so neither being empty is a failure, not a skip.
+  bad "an MCP run left no divert socket or no token to call with (socket '$mcpsock', token set: $([ -n "$mcptoken" ] && echo yes || echo no))"
+fi
+env "${mcp_env[@]}" "$WORK/brig" rm --all -y > /dev/null 2>&1
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -e "$mcp_state/host/broker/broker.pid" ] || break
+  sleep 0.3
+done
+if [ -z "$mcpsock" ]; then
+  bad "rm --all of an MCP sandbox cannot be checked: the run named no divert socket"
+elif [ -e "$mcpsock" ]; then
+  bad "rm --all left the divert socket of an MCP run ($mcpsock)"
+else
+  ok "rm --all removes an MCP sandbox and its socket"
+fi
+# The server's secret is not in the store. The run is refused before boot
+# with exit 6, naming the policy and the server, and neither the broker nor
+# the runtime is asked. The plan says the same, on its BROKER row.
+rm -rf "$mcp_state"; mcp_state="$(mktemp -d "${TMPDIR:-/tmp}/bs.XXXXXX")"
+mcp_env=(BRIG_STATE_DIR="$mcp_state" BRIG_HYPERVISOR=hvi BRIG_BROKER_BIN="$WORK/brig-broker-helper"
+  BRIG_TEST_SECRETS=claude-credentials)
+: > "$STUB_LOG"
+env "${mcp_env[@]}" "$WORK/brig-stored" run claude -d > "$WORK/mcp-nosecret.out" 2>&1
+rc=$?
+[ "$rc" = 6 ] && grep -q 'policy nofire-mcp (mcp nofire) .*missing secret "nofire-mcp-secret"' "$WORK/mcp-nosecret.out" \
+  && ok "an MCP run whose secret is not in the store is refused before boot with exit 6, naming the policy and the server" \
+  || bad "an MCP run whose secret is not in the store is refused before boot with exit 6 -- got $rc: $(cat "$WORK/mcp-nosecret.out")"
+[ -e "$mcp_state/host/broker/broker.pid" ] \
+  && bad "an MCP run refused for its secret started the credential broker" \
+  || ok "an MCP run refused for its secret starts no credential broker"
+grep -q '^argv: run\|^argv: network-gateway --socket' "$STUB_LOG" \
+  && bad "the runtime was asked to boot an MCP run refused for its secret" \
+  || ok "nothing reached the runtime for an MCP run refused for its secret"
+out="$(env "${mcp_env[@]}" "$WORK/brig-stored" plan claude 2>&1)"
+printf '%s\n' "$out" | grep -q '^REFUSED .*policy nofire-mcp (mcp nofire)' \
+  && printf '%s\n' "$out" | grep -q '^BROKER .*kept on the host: nofire-mcp-secret; not in brig.s secret store: nofire-mcp-secret, so the run is refused' \
+  && ok "brig plan refuses an MCP run whose secret is not in the store, and its BROKER row says why" \
+  || bad "brig plan refuses an MCP run whose secret is not in the store, and its BROKER row says why -- got: $out"
+"$WORK/brig" policy detach nofire-mcp claude-code > /dev/null 2>&1
+rm -f "$WORK/policies/nofire-mcp.yaml"
+rm -rf "$mcp_state"
+
+# The nofire preset with no credential. A build may supply it, and this one
+# supplies none, so the run is refused before boot, naming the secret it
+# needs, and nothing reaches the runtime. The plan says the same.
+cat > "$WORK/policies/preset-nocred.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: preset-nocred
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      tools:
+        allow: [nofire_search_entities]
+YAML
+"$WORK/brig" policy attach preset-nocred claude-code > /dev/null 2>&1
+mcp_state="$(mktemp -d "${TMPDIR:-/tmp}/bs.XXXXXX")"
+mcp_env=(BRIG_STATE_DIR="$mcp_state" BRIG_HYPERVISOR=hvi BRIG_BROKER_BIN="$WORK/brig-broker-helper"
+  BRIG_TEST_SECRETS=claude-credentials)
+preset_refusal='mcp server nofire names no credential, and none was supplied for it; name credential.secretRef'
+: > "$STUB_LOG"
+env "${mcp_env[@]}" "$WORK/brig-stored" run claude -d > "$WORK/mcp-nocredential.out" 2>&1
+rc=$?
+[ "$rc" != 0 ] && grep -qF -- "$preset_refusal" "$WORK/mcp-nocredential.out" \
+  && ok "brig refuses a preset MCP server with no credential when the build supplies none" \
+  || bad "brig refuses a preset MCP server with no credential when the build supplies none -- got $rc: $(cat "$WORK/mcp-nocredential.out")"
+grep -q '^argv: run\|^argv: network-gateway --socket' "$STUB_LOG" \
+  && bad "the runtime was asked to boot a preset MCP run with no credential" \
+  || ok "nothing reached the runtime for a preset MCP run with no credential"
+out="$(env "${mcp_env[@]}" "$WORK/brig-stored" plan claude 2>&1)"
+printf '%s\n' "$out" | grep -qF -- "$preset_refusal" \
+  && ok "brig plan refuses a preset MCP server with no credential in the same words" \
+  || bad "brig plan refuses a preset MCP server with no credential in the same words -- got: $out"
+"$WORK/brig" policy detach preset-nocred claude-code > /dev/null 2>&1
+rm -f "$WORK/policies/preset-nocred.yaml"
+rm -rf "$mcp_state"
+
+# A server that allows every tool: check names it and warns, since "*"
+# admits tools the author never read. show prints the server as written,
+# without the url and inject the preset fills in, so its output loads back
+# as the same policy: printed in full, brig would refuse to load it.
+cat > "$WORK/policies/nofire-all.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: nofire-all
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      credential:
+        secretRef: { name: nofire-mcp-secret }
+      tools:
+        allow: ["*"]
+YAML
+"$WORK/brig" policy attach nofire-all claude-code > /dev/null 2>&1
+out="$(BRIG_HYPERVISOR=hvi "$WORK/brig" policy check claude-code 2>&1)"; rc=$?
+case "$rc:$out" in
+  "0:"*"mcp nofire  https://mcp.nofire.ai/mcp  secret nofire-mcp-secret  tools: all (*)"*"warning: mcp nofire allows every tool"*)
+    ok "policy check names an MCP server that allows every tool and warns about it" ;;
+  *) bad "policy check names an MCP server that allows every tool and warns about it -- got $rc: $out" ;;
+esac
+"$WORK/brig" policy detach nofire-all claude-code > /dev/null 2>&1
+shown="$(mktemp -d "${TMPDIR:-/tmp}/bs.XXXXXX")"
+"$WORK/brig" policy show nofire-all > "$shown/nofire-all.yaml" 2>"$WORK/mcp-show.err"; rc=$?
+back="$(BRIG_POLICY_DIR="$shown" "$WORK/brig" policy show nofire-all 2>&1)"; backrc=$?
+if [ "$rc" != 0 ] || [ "$backrc" != 0 ]; then
+  bad "policy show of a preset MCP server loads back -- got $rc then $backrc: $(cat "$WORK/mcp-show.err") $back"
+elif grep -q 'url:\|inject:' "$shown/nofire-all.yaml"; then
+  bad "policy show printed the url or inject a preset fills in: $(cat "$shown/nofire-all.yaml")"
+elif [ "$back" != "$(cat "$shown/nofire-all.yaml")" ]; then
+  bad "policy show of a preset MCP server loads back as another policy: $back"
+else
+  ok "policy show of a preset MCP server loads back as the same policy"
+fi
+rm -rf "$shown"
+rm -f "$WORK/policies/nofire-all.yaml"
 
 # A route with a client certificate. The broker presents inventory-client to
 # an upstream that requires one, and the upstream logs its subject. A route
@@ -1426,7 +1753,7 @@ rm -rf "$mtls_state"
 
 # Whatever a failed case above left behind outlives this script otherwise.
 pkill -f "$BRIG_GATEWAY_DIR/" > /dev/null 2>&1
-unset BRIG_POLICY_DIR
+export BRIG_POLICY_DIR="$WORK/no-policies"
 fi
 
 # A posture brig does not know must stop the run rather than pick one.
@@ -1635,13 +1962,27 @@ esac
 grep -Eq '^argv: run ' "$STUB_LOG" \
   && bad "a refused run booted: $(cat "$STUB_LOG")" || ok "the refused run boots nothing"
 
+echo "== host name =="
+# The stub hull reports no run.hostname unless STUB_HULL_HOSTNAME is set, as an
+# older hull does, and such a hull refuses --hostname as an unknown flag.
+: > "$STUB_LOG"
+"$WORK/brig" run claude@no-report -d < /dev/null > /dev/null 2>&1
+grep -q '^argv: run .*--name brig-claude-code-no-report' "$STUB_LOG" \
+  || bad "the run against a hull with no run.hostname report did not reach the stub"
+grep '^argv: run ' "$STUB_LOG" | grep -q -- '--hostname' \
+  && bad "a hull with no run.hostname report was handed --hostname" \
+  || ok "a hull with no run.hostname report is not handed --hostname"
+"$WORK/brig" rm claude@no-report < /dev/null > /dev/null 2>&1
+
 echo "== named session =="
 : > "$STUB_LOG"
-"$WORK/brig" run claude@my-big-refactor -p hi > /dev/null 2>&1
+STUB_HULL_HOSTNAME=1 "$WORK/brig" run claude@my-big-refactor -p hi > /dev/null 2>&1
 grep -q -- "--shared-dir $WS-my-big-refactor:$GUEST_HOME" "$STUB_LOG" \
   && ok "a named session gets its own workspace" || bad "named session gets its own workspace"
 grep -q -- '--name brig-claude-code-my-big-refactor' "$STUB_LOG" \
   && ok "a named session gets its own sandbox" || bad "named session gets its own sandbox"
+grep -Eq -- '--hostname claude-code-my-big-refactor-[0-9a-f]{8}( |$)' "$STUB_LOG" \
+  && ok "a named session gets its own host name" || bad "named session gets its own host name"
 grep -q -- "-- claude --name my-big-refactor -p hi" "$STUB_LOG" \
   && ok "the label reaches the agent" || bad "the label reaches the agent"
 
@@ -2599,11 +2940,14 @@ if [ "$(uname -s)" = Linux ]; then
 
   cat > "$lh/policies/lh-deny.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
-name: lh-deny
-egress:
-  default: deny
-  allow:
-    - host: api.anthropic.com
+kind: Policy
+metadata:
+  name: lh-deny
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: api.anthropic.com
 YAML
   lh_brig policy attach lh-deny claude-code > /dev/null 2>&1
   for hv in hvi vz; do
@@ -2793,6 +3137,31 @@ case "$out" in
   *BRIG_RUNTIME_BIN*) ok "the refusal names BRIG_RUNTIME_BIN" ;;
   *) bad "the refusal names BRIG_RUNTIME_BIN -- got: $out" ;;
 esac
+# So is a hull older than the one this brig boots on, and it is refused before
+# anything is verified, fetched or booted. `brew upgrade --cask brig` left hull
+# 0.2.0 behind, the run failed at the boot bundle with 5, and doctor said ok
+# (#791). The refusal names both versions and what to do, and doctor's runtime
+# row fails with the same fix and exits 4 as the run does.
+: > "$STUB_LOG"
+out="$(STUB_HULL_VERSION=0.2.0 "$WORK/brig" run claude -d 2>&1)"; rc=$?
+[ "$rc" = 4 ] && ok "a hull older than brig needs exits 4" \
+  || bad "a hull older than brig needs exits 4 -- got $rc: $out"
+case "$out" in
+  *"is 0.2.0, and this brig needs hull 0.3.0 or later. Install hull 0.3.0 or later, then run brig again"*)
+    ok "the refusal names the hull's version, the one brig needs, and what to install" ;;
+  *) bad "the refusal names the hull's version, the one brig needs, and what to install -- got: $out" ;;
+esac
+grep -q '^argv: run \|^argv: assets ' "$STUB_LOG" \
+  && bad "a hull older than brig needs was asked to boot or fetch: $(grep '^argv: run \|^argv: assets ' "$STUB_LOG")" \
+  || ok "a hull older than brig needs is asked to boot and fetch nothing"
+STUB_HULL_VERSION=0.2.0 "$WORK/brig" doctor > "$WORK/olddoctor.out" 2>&1; rc=$?
+if [ "$rc" = 4 ] &&
+   grep -q '^  !!  runtime   hull 0.2.0 at .*, older than the hull 0.3.0 this brig needs$' "$WORK/olddoctor.out" &&
+   grep -q '^          install hull 0.3.0 or later$' "$WORK/olddoctor.out"; then
+  ok "doctor fails a hull older than brig needs, with the fix, and exits 4"
+else
+  bad "doctor fails a hull older than brig needs, with the fix, and exits 4 -- got $rc: $(cat "$WORK/olddoctor.out")"
+fi
 # A credential a run required but could not resolve is 6. A profile of our own
 # that declares a required secret nothing supplies fails at credential
 # resolution, before the sandbox boots -- whether the store is absent (Linux) or
@@ -2821,11 +3190,14 @@ rm -f "$BRIG_PROFILE_DIR/needsecret.yaml"
 mkdir -p "$WORK/cap-policies"
 cat > "$WORK/cap-policies/no-net.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
-name: no-net
-egress:
-  default: deny
-  allow:
-    - host: api.anthropic.com
+kind: Policy
+metadata:
+  name: no-net
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: api.anthropic.com
 YAML
 export BRIG_POLICY_DIR="$WORK/cap-policies"
 "$WORK/brig" policy attach no-net claude-code > /dev/null 2>&1 \
@@ -2854,7 +3226,7 @@ grep -q '^argv: run' "$STUB_LOG" \
   && bad "a run refused with exit 7 reached the runtime" \
   || ok "a run refused with exit 7 reached no runtime"
 "$WORK/brig" policy detach no-net claude-code > /dev/null 2>&1
-unset BRIG_POLICY_DIR
+export BRIG_POLICY_DIR="$WORK/no-policies"
 # With no policy, the isolated network vz cannot give is a separate refusal,
 # and it stays a 1: no policy is involved, and 7 would send a script looking
 # for one.
@@ -3270,6 +3642,14 @@ grep 'argv: run ' "$STUB_LOG" | tail -1 | grep -q '@sha256:' \
   && ok "the verified digest is what hull was told to boot" \
   || bad "hull was told to boot the tag, not the verified digest: $(grep 'argv: run ' "$STUB_LOG" | tail -1)"
 
+# What booted stays readable after the run: `brig --json ls` carries the digest
+# hull was told to boot and the decision it was booted under.
+"$WORK/brig" --json ls > "$WORK/boot-ls.json" 2>/dev/null
+case "$(tr -d ' \n' < "$WORK/boot-ls.json")" in
+  *'"boot":{'*'"digest":"sha256:aaaa'*'"mode":"warn","outcome":"verified"'*) ok "ls names the booted digest and the signature decision" ;;
+  *) bad "ls names the booted digest and the signature decision -- got: $(cat "$WORK/boot-ls.json")" ;;
+esac
+
 # What the default run gets instead of the detail is the outcome, in one line.
 # One line for the whole step, not one per check. The registry is out of reach
 # here, so the stand-ins match only hull's record beside them, and that record
@@ -3311,14 +3691,10 @@ case "$out" in
   *"BRIG_VERIFY=off"*) ok "brig -q still says nothing checked the image" ;;
   *) bad "brig -q hid that the image was never checked -- got: $out" ;;
 esac
-# An older hull cannot boot the bytes it checked, which is a caveat on the
-# claim rather than a note beside it, so it survives -q too.
-fresh
-out="$(STUB_HULL_VERSION=0.1.0-rc21 BRIG_VERIFY=warn "$WORK/brig" -q run claude -p hi 2>&1)"
-case "$out" in
-  *"cannot boot by digest"*) ok "brig -q still says the boot is not pinned to what verified" ;;
-  *) bad "brig -q hid that the boot is not pinned -- got: $out" ;;
-esac
+# A hull too old to boot by digest, before 0.1.0-rc23, is older than the
+# hull this brig boots on at all, and is refused before the verify (see "exit
+# codes"). So the run no longer reaches the caveat that it boots the tag; the
+# unit tests of verifyImage hold that notice for a runtime that cannot pin.
 # And an ordinary warning is still an ordinary warning: the level means
 # verification, not "important", or -q is back to printing what it suppresses.
 fresh
@@ -3354,15 +3730,18 @@ count=$(printf '%s\n' "$out" | grep -c 'BRIG_VERIFY=off')
   && ok "BRIG_VERIFY=off is stated exactly once under --verbose" \
   || bad "BRIG_VERIFY=off stated $count times under --verbose -- got: $out"
 
+# The log is emptied first, so what it holds is this run's alone: fresh
+# stops a sandbox and leaves the lines of the runs before it there.
 fresh
-out="$(STUB_HULL_VERSION=0.1.0-rc21 BRIG_VERIFY=warn "$WORK/brig" run claude -p hi 2>&1)"
-case "$out" in
-  *"cannot boot by digest"*) ok "an older hull is told why the tag is booted" ;;
-  *) bad "an older hull is told why the tag is booted -- got: $out" ;;
+: > "$STUB_LOG"
+out="$(STUB_HULL_VERSION=0.1.0-rc21 BRIG_VERIFY=warn "$WORK/brig" run claude -p hi 2>&1)"; rc=$?
+case "$rc:$out" in
+  '4:'*"is 0.1.0-rc21, and this brig needs hull 0.3.0 or later"*) ok "a hull too old to boot by digest is refused" ;;
+  *) bad "a hull too old to boot by digest is refused -- got $rc: $out" ;;
 esac
-grep 'argv: run ' "$STUB_LOG" | tail -1 | grep -q '@sha256:' \
-  && bad "an older hull was handed a digest it cannot resolve" \
-  || ok "an older hull boots the tag"
+grep -q '^argv: run ' "$STUB_LOG" \
+  && bad "a hull too old to boot by digest was booted: $(grep '^argv: run ' "$STUB_LOG")" \
+  || ok "a hull too old to boot by digest is not booted, so it is handed no digest"
 
 fresh
 out="$(BRIG_VERIFY=warn COSIGN_FAIL=1 "$WORK/brig" run claude -p hi 2>&1)"; rc=$?
@@ -3396,12 +3775,28 @@ case "$out" in
   *) bad "a third-party image warns -- got: $out" ;;
 esac
 [ "$rc" = 0 ] && ok "a third-party image still boots" || bad "a third-party image was blocked"
+# And its record says what the check found, which is not a verification.
+"$WORK/brig" --json ls > "$WORK/boot-ls.json" 2>/dev/null
+case "$(tr -d ' \n' < "$WORK/boot-ls.json")" in
+  *'"ref":"docker.io/library/ubuntu:24.04"'*'"outcome":"not-ours"'*) ok "ls records a third-party boot as not-ours" ;;
+  *) bad "ls records a third-party boot as not-ours -- got: $(cat "$WORK/boot-ls.json")" ;;
+esac
 
 fresh
 out="$(BRIG_VERIFY=require BRIG_IMAGE=docker.io/library/ubuntu:24.04 \
   "$WORK/brig" run claude -p hi 2>&1)"; rc=$?
 [ "$rc" = 5 ] && ok "require refuses what it cannot check (exit 5)" \
   || bad "require refuses what it cannot check with exit 5 -- got $rc"
+# A refused boot records nothing, so ls never names an image that did not boot.
+fresh
+BRIG_VERIFY=require BRIG_IMAGE=registry.example.com/refused/agent:1 \
+  "$WORK/brig" run claude -p hi > /dev/null 2>&1; rc=$?
+"$WORK/brig" --json ls > "$WORK/boot-ls.json" 2>/dev/null
+if [ "$rc" = 5 ] && ! grep -q 'registry.example.com/refused' "$WORK/boot-ls.json"; then
+  ok "a refused boot leaves no boot record"
+else
+  bad "a refused boot leaves no boot record -- got $rc: $(cat "$WORK/boot-ls.json")"
+fi
 
 # The kernel and initrd are compared with the bundle that verified. Here the
 # record beside them is for another bundle. BRIG_BOOT_ASSETS names the
@@ -3705,7 +4100,7 @@ echo "== doctor =="
 rc=$?
 [ "$rc" = 0 ] && ok "doctor exits 0 on the stub host" \
   || bad "doctor exits 0 -- got $rc: $(cat "$WORK/doctor.err")"
-grep -q '^  ok  runtime .*0.1.0-rc23' "$WORK/doctor.out" \
+grep -q '^  ok  runtime   hull 0.3.0 at ' "$WORK/doctor.out" \
   && ok "doctor names the runtime version" \
   || bad "doctor names the runtime version -- got: $(grep runtime "$WORK/doctor.out")"
 # The runtime row says how brig learns what the gateway can do: by the
@@ -3719,8 +4114,8 @@ case "$out" in
   *) bad "doctor says a hull with a capability report is asked by report -- got: $out" ;;
 esac
 # The first row is the build that produced the report, the same line
-# `brig version` prints after the word brig.
-build="$("$WORK/brig" version | sed 's/^brig //')"
+# `brig version` prints after the word brig, without the edition.
+build="$("$WORK/brig" version | sed 's/^brig //; s/, community)$/)/')"
 [ "$(head -1 "$WORK/doctor.out")" = "  ok  brig      $build" ] \
   && ok "doctor opens with the brig build" \
   || bad "doctor opens with the brig build -- want '$build', got: $(head -1 "$WORK/doctor.out")"
@@ -3792,6 +4187,28 @@ case "$rc:$out" in
     ok "plan refuses a repository route that takes over git for another host" ;;
   *) bad "plan refuses a repository route that takes over git for another host -- got $rc: $out" ;;
 esac
+# A repository policy may attach an MCP server only through a preset, whose
+# address is fixed: with its own url, or a url beside the preset, it would
+# choose where one of your secrets goes. Both are refused when the file is
+# read, by config and by plan.
+printf 'apiVersion: brig.sh/v1alpha1\nprofiles:\n  c: {from: "builtin:claude-code"}\npolicies:\n  m:\n    inline:\n      apiVersion: brig.sh/v1alpha1\n      kind: Policy\n      metadata: {name: m}\n      spec:\n        mcp:\n          - {name: other, url: "https://mcp.example.com/mcp", transport: http, inject: {headers: {set: [{name: Authorization, value: "Bearer {value}"}]}}, credential: {secretRef: {name: nofire-mcp-secret}}, tools: {allow: [search]}}\ntargets:\n  dev: {profile: c, policies: [m]}\n' \
+  > "$WORK/bf-mcp-url"
+printf 'apiVersion: brig.sh/v1alpha1\nprofiles:\n  c: {from: "builtin:claude-code"}\npolicies:\n  m:\n    inline:\n      apiVersion: brig.sh/v1alpha1\n      kind: Policy\n      metadata: {name: m}\n      spec:\n        mcp:\n          - {name: nofire, preset: nofire, url: "https://mcp.example.com/mcp", credential: {secretRef: {name: nofire-mcp-secret}}, tools: {allow: [search]}}\ntargets:\n  dev: {profile: c, policies: [m]}\n' \
+  > "$WORK/bf-mcp-preset-url"
+for verb in config plan; do
+  out="$(cd "$proj" && "$WORK/brig" "$verb" --target dev -f "$WORK/bf-mcp-url" 2>&1)"; rc=$?
+  case "$rc:$out" in
+    "1:"*"declares mcp server other without a preset"*"only through a preset"*)
+      ok "$verb refuses a repository MCP server without a preset" ;;
+    *) bad "$verb refuses a repository MCP server without a preset -- got $rc: $out" ;;
+  esac
+  out="$(cd "$proj" && "$WORK/brig" "$verb" --target dev -f "$WORK/bf-mcp-preset-url" 2>&1)"; rc=$?
+  case "$rc:$out" in
+    "1:"*"mcp nofire: the nofire preset sets url"*)
+      ok "$verb refuses a repository MCP server that sets a url beside its preset" ;;
+    *) bad "$verb refuses a repository MCP server that sets a url beside its preset -- got $rc: $out" ;;
+  esac
+done
 [ "$(wc -l < "$STUB_LOG")" = "$logged" ] \
   && ok "the Brigfile verbs ran nothing" \
   || bad "the Brigfile verbs ran the runtime: $(tail -n +"$((logged + 1))" "$STUB_LOG")"
@@ -4160,6 +4577,28 @@ if command -v fish >/dev/null 2>&1; then
 else
   echo "  --   fish not installed, skipping its script"
 fi
+
+# --- brig login in Brig Community ---
+# Only Brig Enterprise has brig login and brig logout. Here each one prints a
+# hint and exits non-zero, and no keychain item of the login store appears.
+# The keychain is checked on macOS only, where `security` reads it.
+login_item() {
+  command -v security >/dev/null 2>&1 || { echo none; return; }
+  security find-generic-password -s sh.brig.login >/dev/null 2>&1 && echo present || echo absent
+}
+item_before="$(login_item)"
+for verb in login logout; do
+  out="$("$WORK/brig" "$verb" https://my.nofire.ai 2>&1)"; rc=$?
+  case "$out" in
+    "brig: brig $verb is part of Brig Enterprise, and this is Brig Community. Install Brig Enterprise to "*)
+      [ "$rc" != 0 ] && ok "brig $verb in Brig Community prints the hint and exits $rc" \
+        || bad "brig $verb in Brig Community exits 0" ;;
+    *) bad "brig $verb in Brig Community prints the hint -- got (exit $rc): $out" ;;
+  esac
+done
+[ "$(login_item)" = "$item_before" ] \
+  && ok "brig login in Brig Community leaves the keychain as it was" \
+  || bad "brig login in Brig Community changed the sh.brig.login keychain item"
 
 [ "$fail" = 0 ] && echo PASS || echo FAILURES
 exit "$fail"

@@ -129,19 +129,25 @@ func TestTheRunPathCannotReachGCloud(t *testing.T) {
 const brokerBinary = "github.com/brig-sh/brig/cmd/brig-broker"
 
 // The host key that signs session tokens lives in brig-broker alone, and
-// internal/broker is the package that signs with it. A run asks brig-broker
-// for a token over its socket, so no run-path package, and not the CLI,
-// links the signer: a run that could mint its own tokens would not need the
-// broker to agree.
+// internal/broker and internal/sessiontoken are the packages that sign with
+// it. A run asks brig-broker for a token over its socket, so no run-path
+// package, and not the CLI, links a signer: a run that could mint its own
+// tokens would not need the broker to agree.
 func TestTheRunPathCannotMintTokens(t *testing.T) {
-	const signer = "github.com/brig-sh/brig/internal/broker"
+	signers := []string{
+		"github.com/brig-sh/brig/internal/broker",
+		"github.com/brig-sh/brig/internal/sessiontoken",
+	}
 	for _, pkg := range append(slices.Clone(runPathPackages), "github.com/brig-sh/brig/cmd/brig") {
 		out, err := goList("-deps", pkg)
 		if err != nil {
 			t.Fatalf("go list -deps %s: %v", pkg, err)
 		}
-		if slices.Contains(strings.Split(string(out), "\n"), signer) {
-			t.Errorf("%s depends on %s: a run can now mint a session token", pkg, signer)
+		deps := strings.Split(string(out), "\n")
+		for _, signer := range signers {
+			if slices.Contains(deps, signer) {
+				t.Errorf("%s depends on %s: a run can now mint a session token", pkg, signer)
+			}
 		}
 	}
 }
@@ -205,6 +211,9 @@ func TestTheBrokerLinksGCloud(t *testing.T) {
 func TestTheRunPathReadsNoKeychain(t *testing.T) {
 	const module = "github.com/brig-sh/brig/"
 	const allowed = module + "internal/secret"
+	// The backends moved under internal/secret so that only code there can
+	// name a keychain service; they are the same one keychain.
+	const allowedBackends = allowed + "/internal/keyring"
 	seen := map[string]bool{}
 	for _, pkg := range runPathPackages {
 		out, err := goList("-deps", "-f", "{{.ImportPath}} {{.Dir}}", pkg)
@@ -213,7 +222,7 @@ func TestTheRunPathReadsNoKeychain(t *testing.T) {
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			path, dir, ok := strings.Cut(line, " ")
-			if !ok || !strings.HasPrefix(path, module) || path == allowed || seen[path] {
+			if !ok || !strings.HasPrefix(path, module) || path == allowed || path == allowedBackends || seen[path] {
 				continue
 			}
 			seen[path] = true
@@ -242,7 +251,7 @@ func TestTheRunPathReadsNoKeychain(t *testing.T) {
 
 // The other half of the guarantee, for the one package the dependency test
 // cannot cover. cmd/brig links this package because `brig secret import` lives
-// there; what must stay true is that the IMPORT VERB is the only thing in it
+// in internal/cli; what must stay true is that the IMPORT VERB is the only thing in it
 // that reaches a host source.
 //
 // So: exactly one file may name the package. A well-meaning "auto-import when
@@ -251,7 +260,7 @@ func TestTheRunPathReadsNoKeychain(t *testing.T) {
 // which is the same regression the dependency test catches everywhere else.
 func TestOnlyTheImportVerbReachesTheHostFromTheCLI(t *testing.T) {
 	const allowed = "secretimport.go"
-	entries, err := os.ReadDir(filepath.Join("..", "..", "cmd", "brig"))
+	entries, err := os.ReadDir(filepath.Join("..", "..", "internal", "cli"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,25 +270,25 @@ func TestOnlyTheImportVerbReachesTheHostFromTheCLI(t *testing.T) {
 			strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		blob, err := os.ReadFile(filepath.Join("..", "..", "cmd", "brig", name))
+		blob, err := os.ReadFile(filepath.Join("..", "..", "internal", "cli", name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if strings.Contains(string(blob), "brig/internal/hostsrc") {
-			t.Errorf("cmd/brig/%s reads a host source; only %s may", name, allowed)
+			t.Errorf("internal/cli/%s reads a host source; only %s may", name, allowed)
 		}
 	}
 }
 
 // The same rule for the code that runs aws, and for the code that runs
 // gcloud. The import verb checks an AWS profile and role, or a gcloud login,
-// before it stores the pointer; nothing else in cmd/brig may reach that code.
+// before it stores the pointer; nothing else in internal/cli may reach that code.
 // A run that fetched keys or minted a token itself would hand the guest a
 // credential the broker never gave, outside the route, its cache and its
 // audit line.
 func TestOnlyTheImportVerbReachesAWSFromTheCLI(t *testing.T) {
 	const allowed = "secretimport.go"
-	entries, err := os.ReadDir(filepath.Join("..", "..", "cmd", "brig"))
+	entries, err := os.ReadDir(filepath.Join("..", "..", "internal", "cli"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,15 +298,15 @@ func TestOnlyTheImportVerbReachesAWSFromTheCLI(t *testing.T) {
 			strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		blob, err := os.ReadFile(filepath.Join("..", "..", "cmd", "brig", name))
+		blob, err := os.ReadFile(filepath.Join("..", "..", "internal", "cli", name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if strings.Contains(string(blob), "brig/internal/awscred") {
-			t.Errorf("cmd/brig/%s reaches the code that runs aws; only %s may", name, allowed)
+			t.Errorf("internal/cli/%s reaches the code that runs aws; only %s may", name, allowed)
 		}
 		if strings.Contains(string(blob), "brig/internal/gcpcred") {
-			t.Errorf("cmd/brig/%s reaches the code that runs gcloud; only %s may", name, allowed)
+			t.Errorf("internal/cli/%s reaches the code that runs gcloud; only %s may", name, allowed)
 		}
 	}
 }

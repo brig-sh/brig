@@ -19,7 +19,8 @@
 // hold open: it sets ReadHeaderTimeout and IdleTimeout on its http.Server and
 // limits the connections per sandbox. The upstream transport has no
 // ResponseHeaderTimeout, because a model can take minutes before the first
-// byte of an event stream.
+// byte of an event stream. It checks an HTTP/2 connection with a PING
+// instead, so an upstream that vanished does not hold a route.
 package broker
 
 import (
@@ -355,7 +356,8 @@ func (h *Handler) AddSandbox(s Sandbox) error {
 		if _, dup := sb.routes[name]; dup {
 			return fmt.Errorf("sandbox %s: route %s is registered twice", s.ID, name)
 		}
-		if r.Route.Inject == nil || (r.Route.Credential == nil && !r.Route.Inject.CertificateOnly()) {
+		if !r.Route.Passthrough &&
+			(r.Route.Inject == nil || (r.Route.Credential == nil && !r.Route.Inject.CertificateOnly())) {
 			return fmt.Errorf("sandbox %s: route %s is not expanded; pass it through policy.ExpandRoute", s.ID, name)
 		}
 		if m := r.Route.Mode; !m.AtBrigInternal() && !slices.Contains(s.Modes, m) {

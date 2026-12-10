@@ -38,7 +38,7 @@ Brig prints one line per check. The output is in this shape, and the
 versions and paths differ on your host:
 
 ```
-  ok  brig      v0.5.2 (<commit>, <date>, <go version>, darwin/arm64)
+  ok  brig      v0.6.0 (<commit>, <date>, <go version>, darwin/arm64)
   ok  host      macOS 26.7 on arm64
   ok  virtual   Hypervisor.framework available
   ok  runtime   hull <version> at /opt/homebrew/bin/hull, gateway asked by <report or probe>
@@ -47,7 +47,7 @@ versions and paths differ on your host:
           run any agent once to fetch them, or set BRIG_BOOT_ASSETS to a directory that has them
   ok  rootfs    overlay root available
   ok  verify    cosign at /opt/homebrew/bin/cosign, BRIG_VERIFY=warn
-  ok  profiles  9 built in, 0 in /Users/you/.config/brig
+  ok  profiles  10 built in, 0 in /Users/you/.config/brig
   ok  secrets   keychain reachable
   --  brigd     not running (no socket at /Users/you/.brig/brigd.sock)
   --  image     pass an agent to check its image: brig doctor claude

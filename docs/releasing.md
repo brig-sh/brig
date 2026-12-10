@@ -64,9 +64,9 @@ with full history. Without the tag, the output changes:
 2. If a subject reads badly or sits in the wrong section, fix the commit
    now, before the tag exists.
 
-3. If this release is the one that a retired spelling's notice names, such
-   as `flatPolicyGoesIn` in `cmd/brig/policy.go`, remove that spelling first.
-   As an alternative, move that constant and the docs to a later release.
+3. If this release is the one that a retired spelling's notice names,
+   remove that spelling first. As an alternative, move the release in the
+   notice and the docs to a later one.
    v0.3.0 shipped with the retired spellings still in, because no step
    checked.
 
@@ -81,10 +81,17 @@ with full history. Without the tag, the output changes:
 
 The push starts the release workflow. The workflow:
 
-- builds both binaries for every target
+- builds the binaries for every target, for Brig Community and Brig
+  Enterprise
 - signs the checksums with cosign
 - signs and notarizes the macOS binaries
-- opens a **draft** release for the tag
+- opens a **draft** release for the tag, with the archives of both editions
+
+The release holds the Brig Community archives,
+`brig-<version>-<os>-<arch>.tar.gz`, and the Brig Enterprise archives,
+`brig-enterprise-<version>-<os>-<arch>.tar.gz`. One `checksums.txt` lists
+both, and one cosign signature covers it. Every binary in both editions
+reports the same version.
 
 Because of `draft: true`, a tag never publishes a release before someone
 reads the notes.
@@ -152,24 +159,26 @@ the existing draft and opens no second release, because
 
 ## The Homebrew tap
 
-The cask is in `brig-sh/homebrew-brig`, a separate repository. On a stable
-tag, the release job opens a pull request against that repository and does
-not push to it.
+The casks are in `brig-sh/homebrew-brig`, a separate repository: `brig` for
+Brig Community and `brig-enterprise` for Brig Enterprise. On a stable tag,
+the release job opens one pull request for each cask against that
+repository, and does not push to it.
 
-1. Make sure that the cask PR exists.
+1. Make sure that both cask PRs exist.
 
-2. Publish the draft release before you merge the cask PR. The CI of the tap
+2. Publish the draft release before you merge the cask PRs. The CI of the tap
    compares every cask against the published release. A draft is invisible
    to its token, so that check fails until the release is published.
 
-3. If the cask PR needs it, run `brew style --fix Casks/brig.rb` on its
+3. If a cask PR needs it, run `brew style --fix Casks/<cask>.rb` on its
    branch. goreleaser writes the cask with its own indentation. So far, each
    release needed a commit that applies `brew style` to the generated file.
 
-4. Merge the cask PR. A maintainer of the tap reviews and merges it.
+4. Merge the cask PRs. A maintainer of the tap reviews and merges them.
 
-goreleaser generates `Casks/brig.rb` in the tap, and the next stable release
-overwrites it. Make lasting changes in `.goreleaser.yaml`.
+goreleaser generates `Casks/brig.rb` and `Casks/brig-enterprise.rb` in the
+tap, and the next stable release overwrites them. Make lasting changes in
+`.goreleaser.yaml`.
 
 ### When the cask PR opens
 
@@ -192,12 +201,16 @@ a token for that repository:
 
 ## The prerelease channels
 
-`.github/workflows/channel.yml` publishes two casks that are not releases:
+`.github/workflows/channel.yml` publishes four casks that are not releases,
+one for each edition on each channel:
 
 | Cask | Source |
 | --- | --- |
-| `brig@main` | Rebuilt on every merge to `main`. |
-| `brig@experimental` | Promoted by hand from any ref, with a `workflow_dispatch`. |
+| `brig@main`, `brig-enterprise@main` | Rebuilt on every merge to `main`. |
+| `brig@experimental`, `brig-enterprise@experimental` | Promoted by hand from any ref, with a `workflow_dispatch`. |
+
+Both casks of a channel come from the same build and the same channel
+release, which holds the archives of both editions.
 
 With these casks you can try a feature before a release or a release
 candidate has it. See
@@ -251,8 +264,9 @@ ID, from any branch.
 
 ### The channel cask
 
-The workflow pushes the channel cask to the tap directly, with no pull
-request, because the cask is regenerated on every merge.
+The workflow pushes both casks of the channel to the tap directly, in one
+commit, with no pull request, because the casks are regenerated on every
+merge.
 
 - The `main` ruleset of the tap requires a reviewed pull request. So the
   push depends on the `brig-release-bot` App being a bypass actor there.
@@ -261,7 +275,7 @@ request, because the cask is regenerated on every merge.
 - The commit is signed off for the `DCO sign-off` check of the tap.
 - The channel of hull publishes the same way.
 
-`script/render-cask.py` renders the cask. goreleaser does not, because a
+`script/render-cask.py` renders the casks. goreleaser does not, because a
 channel has no version and its cask pipe has nothing to release. The
 renderer emits what `brew style` wants, so a channel cask needs no `--fix`
 pass.
@@ -297,7 +311,7 @@ pass.
 
 There is one record for each backend that enforces a policy, and one for each
 version of what it runs on: hull for `hvi`, the Linux runtime bundle for
-nerdctl.
+nerdctl and for hull on Linux.
 
 1. Use a host with that runtime:
 
@@ -308,6 +322,9 @@ nerdctl.
      `~/.local/share/brig/data/bin` and then `/var/lib/brig/data/bin`. The
      nerdctl that boots has to be the one that bundle ships: the run fails,
      and writes no record, when it is not.
+   - For hull on Linux, the same host. The bundle has to ship hull, and the
+     hull that boots has to be built from the commit the bundle pins. The run
+     fails, and writes no record, when it is not, and when there is no bundle.
 
 2. Run the script:
 
@@ -323,12 +340,24 @@ nerdctl.
    without `-rootless`: the two bundles share a version and reach the network
    on different paths, so each has a record of its own.
 
+   For hull on Linux, name the backend:
+
+   ```bash
+   script/egress-conformance.sh -backend hull-linux
+   ```
+
+   The script asks the bundle's environment for its hull rather than its
+   nerdctl. It writes
+   `docs/manual-tests/egress-conformance-hull-linux-<bundle version>-rootless.md`.
+   The record is filed under the bundle's version, not hull's. The bundle
+   builds hull from a commit, so hull's own version names no release.
+
 3. Read the record:
 
    | Result | Meaning | What to do |
    | --- | --- | --- |
    | `FAIL` | The egress claims in [docs/policies.md](policies.md) and [docs/security.md](security.md) do not hold on that runtime, or the run proved nothing for a case. | Read the reason. Then fix the claims, run the script again or hold the release. |
-   | `unproven` | The case is no evidence for the claim: the guest got no further without a policy. | Only `metadata` can end there: on `hvi` hull resets every connection to 169.254.0.0/16, and on Linux a host outside a cloud has no metadata service. Any other `unproven` case fails the run. |
+   | `unproven` | The case is no evidence for the claim: the guest got no further without a policy. | Only `metadata` can end there: on `hvi` and on hull on Linux, hull's gateway resets every connection to 169.254.0.0/16, and on nerdctl a host outside a cloud has no metadata service. Any other `unproven` case fails the run. |
 
 4. Commit the record.
 
@@ -345,6 +374,24 @@ version.
 When you bump the pin, change the version and all three hashes together.
 Take the hashes from the checksums file on the cosign release.
 
+### The action and goreleaser pins
+
+`release.yml` and `channel.yml` pin every action to a commit, with the
+version in a comment after it. A tag can move, and these jobs hold the
+signing certificate, the notary key and the tap token. The `github-actions`
+updates of Dependabot move the commit and the comment together. Minor and
+patch bumps arrive in one grouped pull request, and a major bump arrives
+alone.
+
+The cosign and syft versions come from the commits of their installers. A
+bump of either pin can change the binary that signs or writes the SBOM, so
+read its release notes before you merge it.
+
+Dependabot does not move the goreleaser `version:`. Bump it by hand, to an
+exact release, in `release.yml`, `channel.yml` and `ci.yml` in one commit.
+`ci.yml` then checks the config against the goreleaser that the release
+runs.
+
 ## Final checks
 
 1. Download a binary and run `brig version`. The line must start with
@@ -358,8 +405,8 @@ Take the hashes from the checksums file on the cosign release.
 2. Make sure that the tag has one release only, and that the release is
    published.
 
-3. On a stable tag, make sure that the cask PR against
-   `brig-sh/homebrew-brig` exists. goreleaser skips the cask silently if
+3. On a stable tag, make sure that both cask PRs against
+   `brig-sh/homebrew-brig` exist. goreleaser skips the casks silently if
    neither tap token resolved.
 
 4. Make sure that the install path in the tap README works for the release

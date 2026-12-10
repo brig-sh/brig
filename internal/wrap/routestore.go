@@ -30,7 +30,7 @@ type routeStore struct {
 // by name. The run never reads a routed secret's value: that is the
 // broker's, on the host. A run with no routed secret opens nothing.
 func (c *Config) checkRouteStore() routeStore {
-	if len(c.routeSkipped) == 0 {
+	if len(c.storeSecrets()) == 0 {
 		return routeStore{}
 	}
 	open := c.OpenStore
@@ -66,12 +66,24 @@ func (c *Config) checkRouteStore() routeStore {
 			st.certExpiry[name] = expiry[name]
 		}
 	}
-	for _, name := range c.routeSkipped {
+	for _, name := range c.storeSecrets() {
 		if !held[name] {
 			st.missing = append(st.missing, name)
 		}
 	}
 	return st
+}
+
+// storeSecrets are the secrets the broker reads from the store: the ones
+// kept on the host, less those a credential source replaces.
+func (c *Config) storeSecrets() []string {
+	var out []string
+	for _, name := range c.routeSkipped {
+		if !slices.Contains(c.unreadSecrets, name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // routeStoreRefusal is why a run with these routes is refused before boot,
@@ -85,10 +97,10 @@ func (c *Config) routeStoreRefusal(st routeStore) error {
 		if errors.Is(st.err, secret.ErrUnsupported) {
 			cause = secret.ErrUnsupported
 			advice = ". On Linux the store is a Secret Service: log in to a desktop session whose keyring " +
-				"(gnome-keyring or KWallet) provides one, then run " + c.routeSecretFix(c.routeSkipped)
+				"(gnome-keyring or KWallet) provides one, then run " + c.routeSecretFix(c.storeSecrets())
 		}
 		return fmt.Errorf("policy %s injects %s, which the broker reads from brig's secret store on the host, "+
-			"and the store is not available: %w%s", c.routedBy(c.routeSkipped), strings.Join(c.routeSkipped, ", "),
+			"and the store is not available: %w%s", c.routedBy(c.storeSecrets()), strings.Join(c.storeSecrets(), ", "),
 			&creds.StoreUnavailableError{Cause: cause}, advice)
 	}
 	if len(st.missing) == 0 {
@@ -193,8 +205,9 @@ func (c *Config) routeCreateCommand(name string) string {
 	return "brig secret create " + name
 }
 
-// routedBy names each route that injects one of names, with the policy that
-// declares it, the way a refusal does.
+// routedBy names each route that injects one of names, and each MCP server
+// whose credential is one of them, with the policy that declares it, the way
+// a refusal does.
 func (c *Config) routedBy(names []string) string {
 	var out []string
 	for _, r := range c.routes {
@@ -204,6 +217,11 @@ func (c *Config) routedBy(names []string) string {
 				out = append(out, fmt.Sprintf("%s (route %s)", c.routePolicy[r.Name], r.Name))
 				break
 			}
+		}
+	}
+	for _, e := range c.mcp {
+		if cr := e.Server.Credential; cr != nil && slices.Contains(names, cr.SecretRef.Name) {
+			out = append(out, fmt.Sprintf("%s (mcp %s)", e.Policy, e.Server.Name))
 		}
 	}
 	return strings.Join(out, ", ")

@@ -16,7 +16,7 @@ credential path, boot a real sandbox before you open it.
 
 On macOS, the tests of `internal/secret` use the real login keychain. They
 create and delete items under service names prefixed `sh.brig.secret.test.`
-(`internal/secret/keychain_darwin_test.go:21`).
+(`internal/secret/internal/keyring/keychain_darwin_test.go:21`).
 
 ## What CI checks
 
@@ -39,6 +39,7 @@ CI does not call `make`. It runs these steps
 - `bash -n`, `shellcheck` and `--self-test` for
   `script/network-isolation-vm.sh`. The self-test checks the guards of the
   script. The comparison on a real VM is a manual run.
+- `sh -n` and `shellcheck` over `script/hull-linux-boot.sh`.
 - A cross-compile for `darwin/arm64` and one for `linux/amd64`.
 - `script/check-tests-kept.sh`. It fails when a test disappears. If your
   pull request renames a test, or removes one on purpose, label it
@@ -46,9 +47,46 @@ CI does not call `make`. It runs these steps
   the only label that CI reads.
 - `goreleaser check` and a full snapshot build. They run the release config
   before a tag depends on it.
+- In `enterprise/`, a separate job: `gofmt -l .`, `go vet ./...`,
+  `go test -race ./...` and `script/smoke.sh`.
 
 `gofmt` and `go vet` are the only static checks. The repository has no
 `golangci-lint` configuration and no lint target in the Makefile.
+
+### hull on Linux
+
+[.github/workflows/hull-linux.yml](.github/workflows/hull-linux.yml) boots
+real sandboxes. It runs on a self-hosted Ubuntu host with KVM and systemd.
+It runs on a push to `main`, on a pull request from a branch of this
+repository, and by hand. A pull request from a fork does not run it.
+
+It runs only when a change touches `internal/runtime`, `internal/wrap`,
+`cmd/brig`, `internal/cli`, `install.sh`, the workflow or its script. It
+installs the runtime bundle that `install.sh` pins, rootless, for the
+runner's user. It boots the `ubuntu` profile under `BRIG_RUNTIME=hull`, with
+the `brig` built from the change. `script/hull-linux-boot.sh` holds the checks:
+
+- `brig doctor` marks nothing `!!`.
+- A sandbox with `--network offline` boots on a kernel of its own and
+  reaches nothing.
+- An isolated sandbox gets a network gateway of its own and reaches the
+  network.
+- Under a deny-by-default policy, a sandbox reaches the one allowed host. A
+  denied name and a denied address both fail.
+- `brig rm` leaves no sandbox, hull instance or gateway behind.
+
+This job does not cover hull on macOS or nerdctl on Linux.
+
+## Brig Community and Brig Enterprise
+
+Everything outside [enterprise/](enterprise/) is Brig Community, under the
+Apache License 2.0 in [LICENSE](LICENSE). `enterprise/` is Brig Enterprise, a
+separate Go module under [enterprise/LICENSE](enterprise/LICENSE). A
+contribution to a file under `enterprise/` is made under that license.
+
+Imports go one way: Brig Enterprise imports the core, and the core never
+imports Brig Enterprise. `go vet ./...` and `go test ./...` at the root do not
+enter `enterprise/`. CI runs its gates in a job of their own.
 
 ## Dependencies
 
@@ -65,6 +103,27 @@ The project keeps this list short. Brig runs `cosign`, `oras` and `security`
 as subprocesses and does not link them. That keeps the attack surface small
 for a tool that handles credentials. Do not add a dependency unless the pull
 request says why a subprocess or the standard library is not sufficient.
+
+The Brig Enterprise module requires three modules directly. `golang.org/x/sys` is
+one of the core's four, at the same version, and Brig Enterprise requires it
+directly for the session
+recorder's pseudo-terminal, terminal-mode and `select` calls. It adds no module
+to the build. The other is `github.com/klauspost/compress`, for the zstd
+compression of the session recorder's upload format. Brig links it and does not
+run a `zstd` subprocess,
+because the recorder compresses a live stream against a fixed dictionary, and
+a subprocess would be a second process that holds the terminal output of a
+run and would need a `zstd` binary on every host. Only `enterprise/go.mod`
+lists `compress`. The core's `go.mod` does not, and an architecture test fails if the
+Brig Community binary links it.
+The third is `github.com/cloudflare/circl`, for the ML-DSA-87 half of the
+signature that the deployment puts on a host lease. The standard library has
+no ML-DSA before Go 1.27, and the check has to run inside Brig on every lease,
+so a subprocess is not an option. Brig uses only its FIPS 204 package
+`sign/mldsa/mldsa87`. Outside test code, one file of
+`enterprise/internal/compsig` uses it, so the move to `crypto/mldsa` changes
+that file only. It adds no other module to the
+build.
 
 ## The two promises
 

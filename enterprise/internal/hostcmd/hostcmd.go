@@ -1,0 +1,502 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+// Package hostcmd is brig host, the commands Brig Enterprise adds to show what
+// this host holds for a NOFire AI deployment: brig host status, which never
+// prints the host key, and brig host env, which prints it only to a pipe or a
+// file.
+package hostcmd
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostagent"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/cli"
+	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+// EnvName is the variable a reporting agent reads the host key from.
+const EnvName = "CONTROL_ROOM_BRIG_AGENT_KEY"
+
+// The seams the tests replace.
+var (
+	// openStore opens the keychain service that holds host records.
+	openStore = hostlease.OpenStore
+	// stdoutIsTerminal reports whether brig's own stdout is a terminal.
+	stdoutIsTerminal = func() bool { return wrap.IsTerminal(os.Stdout) }
+	// getenv reads BRIG_NOFIRE_URL.
+	getenv = os.Getenv
+	// openLeases opens the store of leases in brig's state directory.
+	openLeases = hostlease.DefaultLeaseStore
+	// now is the clock.
+	now = time.Now
+)
+
+// Commands is brig host, for cli.Options. Telemetry counts it like any
+// command a person types.
+func Commands() []cli.Command {
+	return []cli.Command{{
+		Verb: "host",
+		Synopsis: `  brig host status [URL] [--json]                show what this host holds for
+                                                 a NOFire AI deployment
+  brig host env [URL]                            write the host key to a pipe
+                                                 or a file, for a reporting agent
+  brig host verify [URL] [--checkpoint FILE] [--json]
+                                                 check the kept batch receipts
+                                                 against the pinned key
+  brig host introspection status|enable|disable [URL]
+                                                 install the introspection
+                                                 bundle the deployment grants
+`,
+		Usage:    hostUsage,
+		Complete: completeHost,
+		Run:      hostCmd,
+	}}
+}
+
+const hostUsage = `brig host -- the host record of a NOFire AI deployment
+
+usage:
+  brig host status [URL] [--json]
+  brig host env [URL]
+  brig host verify [URL] [--checkpoint FILE] [--json]
+  brig host introspection status [URL] [--json]
+  brig host introspection enable [URL]
+  brig host introspection disable [URL]
+
+brig login enrolls this host with a deployment and keeps a host record in your
+keychain. The deployment is URL, else BRIG_NOFIRE_URL, else
+https://my.nofire.ai.
+
+brig host status prints what the record holds: the deployment, the host name,
+the connector id, the team, whether the host key can only report, when the host
+enrolled, the signing key id with its algorithm and the reporting key id with
+its custody, whether the reporting agent runs, when it last reported and why it
+stopped, your answer to containment at login, the last containment command
+(its op, sandbox, issuer, time and outcome), then the stored lease: its state (current, expired or none), expiry,
+policy scope and policy revision. It shows a lease only after it verifies it
+with the pinned key, and asks no server. It never prints the host key, the
+public key or the reporting key.
+With --json it prints one JSON object with the same fields. With no record it
+says that this host is not enrolled, and exits 0.
+
+brig host env prints one line, CONTROL_ROOM_BRIG_AGENT_KEY=<host key>, for a
+reporting agent to read. It prints the line only when its output goes to a pipe
+or a file, such as:
+
+  brig host env > "$TMPDIR/agent.env"
+
+On a terminal it prints no key, says so, and exits 1. With no record it exits 1.
+
+brig host verify reads the kept journal of batch receipts and reports, without
+asking the deployment: how many batches have a receipt that verifies with the
+pinned key, how many have none, how many have one that fails and why, whether
+the line chain is intact, and the batch sequence range. With --checkpoint FILE,
+a {"statement","signature"} checkpoint the deployment published, it verifies the
+checkpoint with the pinned key, checks its account against the receipts', and
+says which receipts the checkpoint covers. It exits 0 when everything present
+verifies, 1 when anything fails verification or the chain is broken, and 2 on a
+usage error. With --json it prints one apiVersion, kind and data object.
+
+brig host introspection enable makes this host an introspection host when
+the deployment grants it and you accepted introspection at brig login. It
+fetches the deployment's signed description of the bundle, verifies it with the
+pinned key, downloads the bundle and its installer, checks their digests and
+the publisher's cosign signature, backs up the tree it replaces, installs the
+bundle and points the warden's reporting at the deployment. brig host
+introspection disable turns that reporting off and leaves the bundle installed.
+brig host introspection status shows your answer, whether the lease grants it,
+and what is installed, and asks no server.
+
+brig help lists every command, every flag and every setting.
+`
+
+func completeHost(rest []string, cur string) []string {
+	switch {
+	case len(rest) == 0 && !strings.HasPrefix(cur, "-"):
+		return []string{"status", "env", "verify", "introspection"}
+	case len(rest) == 1 && rest[0] == "introspection" && !strings.HasPrefix(cur, "-"):
+		return []string{"status", "enable", "disable"}
+	case len(rest) == 1 && rest[0] == "status" && strings.HasPrefix(cur, "-"):
+		return []string{"--json"}
+	case len(rest) == 1 && rest[0] == "verify" && strings.HasPrefix(cur, "-"):
+		return []string{"--checkpoint", "--json"}
+	}
+	return nil
+}
+
+func hostCmd(out io.Writer, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: brig host status|env|verify|introspection [URL]; brig host --help says more")
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		_, err := io.WriteString(out, hostUsage)
+		return err
+	case "status":
+		return statusCmd(out, args[1:])
+	case "env":
+		return envCmd(out, args[1:])
+	case "verify":
+		return verifyCmd(out, args[1:])
+	case "introspection":
+		return introspectionCmd(out, args[1:])
+	case "report":
+		// Hidden: a run starts the reporting agent, a person has no reason to.
+		// It is not in the usage or the completion, and it never fails.
+		return hostagent.Run(out, args[1:])
+	}
+	return fmt.Errorf("brig host has no %q command; it has status, env, verify and introspection", clean(args[0]))
+}
+
+// clean makes a word safe to put in a message: control characters go.
+func clean(s string) string { return nofireauth.CleanLine(s) }
+
+// parse reads the one optional deployment argument and the flags flags
+// declares on the set, which may come before or after the URL, as with brig
+// login. Every subcommand reads its arguments here, so a bad flag or a second
+// URL is the same usage error, exit 2, whichever subcommand it went to.
+func parse(name string, args []string, flags func(*flag.FlagSet)) (arg string, help bool, err error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if flags != nil {
+		flags(fs)
+	}
+	var rest []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return "", true, nil
+			}
+			return "", false, cli.Usagef("brig host %s: %s", name, clean(err.Error()))
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		rest = append(rest, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(rest) > 1 {
+		return "", false, cli.Usagef("brig host %s takes at most one deployment URL", name)
+	}
+	if len(rest) == 1 {
+		arg = rest[0]
+	}
+	return arg, false, nil
+}
+
+// load resolves the deployment and reads its record. found is false when this
+// host holds none.
+func load(arg string) (d nofireauth.Deployment, rec hostlease.HostRecord, found bool, err error) {
+	d, _, err = nofireauth.ResolveDeployment(arg, getenv(nofireauth.EnvURL))
+	if err != nil {
+		return d, rec, false, errors.New(clean(err.Error()))
+	}
+	store, err := openStore()
+	if err != nil {
+		return d, rec, false, fmt.Errorf("brig host needs a keychain to read the host record: %s", clean(err.Error()))
+	}
+	rec, err = store.Load(d.String())
+	switch {
+	case errors.Is(err, hostlease.ErrNotFound):
+		return d, rec, false, nil
+	case err != nil:
+		return d, rec, false, fmt.Errorf("cannot read the host record for %s: %s", d, clean(err.Error()))
+	}
+	return d, rec, true, nil
+}
+
+// LeaseFields are the parts of status that come from a lease.
+type LeaseFields struct {
+	State          string `json:"state"`
+	Expiry         string `json:"expiry"`
+	PolicyScope    string `json:"policy_scope"`
+	PolicyRevision string `json:"policy_revision"`
+}
+
+const none = "none"
+
+// leaseFields is the stored lease of the record's deployment, verified with the
+// key the record pinned. A lease that is missing or does not verify reads as
+// none: status never shows what a run would not trust. It reads no network.
+func leaseFields(rec hostlease.HostRecord) LeaseFields {
+	var ls *hostlease.LeaseStore
+	if s, err := openLeases(); err == nil {
+		ls = s
+	}
+	st := hostlease.StatusOf(rec, ls, now())
+	f := LeaseFields{State: st.State, Expiry: none, PolicyScope: none, PolicyRevision: none}
+	if !st.ExpiresAt.IsZero() {
+		f.Expiry = st.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	if st.Scope != "" {
+		f.PolicyScope, f.PolicyRevision = clean(st.Scope), strconv.FormatInt(st.Revision, 10)
+	}
+	return f
+}
+
+// statusDTO is the shape of brig host status --json, under data. It has no
+// field for the host key or the public key.
+type statusDTO struct {
+	Enrolled     bool   `json:"enrolled"`
+	Deployment   string `json:"deployment"`
+	Host         string `json:"host,omitempty"`
+	ConnectorID  string `json:"connector_id,omitempty"`
+	Team         string `json:"team,omitempty"`
+	ReportOnly   *bool  `json:"report_only,omitempty"`
+	EnrolledAt   string `json:"enrolled_at,omitempty"`
+	SigningKeyID string `json:"signing_key_id,omitempty"`
+	// SigningAlgorithm is the algorithm of the pinned key. A record written
+	// before Brig pinned it shows ed25519, so the person sees why its leases
+	// are refused.
+	SigningAlgorithm string `json:"signing_algorithm,omitempty"`
+	// ReportingKeyID and ReportingCustody are the host's own signing key, the one
+	// it signs its report batches with. They are empty for a record from a build
+	// before the key was added, which reports nothing until the next brig login.
+	// The private half is never shown.
+	ReportingKeyID   string `json:"reporting_key_id,omitempty"`
+	ReportingCustody string `json:"reporting_custody,omitempty"`
+	RevokedAt        string `json:"revoked_at,omitempty"`
+	// AgentRunning, AgentLastReport and AgentStopped describe the reporting
+	// agent: whether one runs now, when it last wrote its report state, and why
+	// it stopped if a refusal stands.
+	AgentRunning    *bool  `json:"agent_running,omitempty"`
+	AgentLastReport string `json:"agent_last_report,omitempty"`
+	AgentStopped    string `json:"agent_stopped,omitempty"`
+	// Contain is the answer given at login to containment: accepted, declined,
+	// or empty when the deployment granted none to ask about.
+	Contain string `json:"contain,omitempty"`
+	// LastCommand is the last containment command the agent took or refused.
+	LastCommand *CommandFields `json:"last_command,omitempty"`
+	Lease       *LeaseFields   `json:"lease,omitempty"`
+}
+
+// CommandFields is one line of the command journal as status shows it. Of a
+// refused command, Op, Sandbox and IssuedBy are what its statement claimed,
+// which no valid signature may back.
+type CommandFields struct {
+	Op       string `json:"op"`
+	Sandbox  string `json:"sandbox"`
+	IssuedBy string `json:"issued_by"`
+	Time     string `json:"time"`
+	Outcome  string `json:"outcome"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// lastCommand reads the last line of the command journal for deployment since
+// the host enrolled, its text cleaned: a refused command's fields are whatever
+// its sender wrote. The journal names a deployment by its URL, and after a
+// logout and login the URL may serve another deployment, whose status must not
+// show the commands of the one before.
+func lastCommand(deployment string, enrolledAt time.Time) *CommandFields {
+	ls, err := openLeases()
+	if err != nil {
+		return nil
+	}
+	e, ok := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment, enrolledAt)
+	if !ok {
+		return nil
+	}
+	return &CommandFields{
+		Op: clean(e.Op), Sandbox: clean(e.Sandbox), IssuedBy: clean(e.IssuedBy),
+		Time: e.Time.UTC().Format(time.RFC3339), Outcome: clean(e.Outcome), Reason: clean(e.Reason),
+	}
+}
+
+// agentFields reads the reporting agent's state for a deployment: whether an
+// agent holds the lock, when it last wrote its report state, and the reason a
+// stop marker stands. It reads the files under the host directory and no
+// network.
+func agentFields(deployment string) (running bool, lastReport, stopped string) {
+	ls, err := openLeases()
+	if err != nil {
+		return false, "", ""
+	}
+	stateDir := filepath.Dir(ls.Dir())
+	running = hostlease.LockHeld(stateDir, deployment)
+	if fi, err := os.Stat(hostlease.ReportFilesFor(stateDir, deployment).State); err == nil {
+		lastReport = fi.ModTime().UTC().Format(time.RFC3339)
+	}
+	if reason, ok := hostlease.ReadStopMarker(stateDir, deployment); ok {
+		stopped = reason
+	}
+	return running, lastReport, stopped
+}
+
+type statusDocument struct {
+	APIVersion string    `json:"apiVersion"`
+	Kind       string    `json:"kind"`
+	Data       statusDTO `json:"data"`
+}
+
+func statusCmd(out io.Writer, args []string) error {
+	var asJSON bool
+	arg, help, err := parse("status", args, func(fs *flag.FlagSet) { fs.BoolVar(&asJSON, "json", false, "") })
+	if err != nil {
+		return err
+	}
+	if help {
+		_, err := io.WriteString(out, hostUsage)
+		return err
+	}
+	d, rec, found, err := load(arg)
+	if err != nil {
+		return err
+	}
+	dto := statusDTO{Deployment: d.String()}
+	var lf LeaseFields
+	if found {
+		lf = leaseFields(rec)
+		ro := rec.ReportOnly
+		revokedAt, enrolledAt, algorithm := "", "", ""
+		if rec.SigningKeyID != "" || len(rec.SigningPublicKey) != 0 {
+			algorithm = rec.Algorithm()
+		}
+		if !rec.EnrolledAt.IsZero() {
+			enrolledAt = rec.EnrolledAt.UTC().Format(time.RFC3339)
+		}
+		if rec.Revoked {
+			revokedAt = rec.RevokedAt.UTC().Format(time.RFC3339)
+		}
+		running, lastReport, stopped := agentFields(d.String())
+		ar := running
+		dto = statusDTO{
+			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
+			Team: rec.Team, ReportOnly: &ro, EnrolledAt: enrolledAt,
+			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm,
+			ReportingKeyID: rec.ReportingKeyID, ReportingCustody: rec.ReportingCustody,
+			RevokedAt: revokedAt, AgentRunning: &ar, AgentLastReport: lastReport, AgentStopped: clean(stopped),
+			Contain: rec.Contain, LastCommand: lastCommand(d.String(), rec.EnrolledAt),
+			Lease: &lf,
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(statusDocument{APIVersion: policy.APIVersion, Kind: "HostStatus", Data: dto})
+	}
+	if !found {
+		fmt.Fprintf(out, "This host is not enrolled with %s. brig login enrolls it.\n", d)
+		return nil
+	}
+	team := rec.Team
+	if team == "" {
+		team = "none"
+	}
+	row := func(label, v string) { fmt.Fprintf(out, "%-17s %s\n", label+":", v) }
+	row("Deployment", d.String())
+	row("Host", clean(rec.Host))
+	row("Connector", clean(rec.ConnectorID))
+	row("Team", clean(team))
+	if rec.ReportOnly {
+		row("Host key", "can report and nothing else")
+	} else {
+		row("Host key", "not limited to reporting")
+	}
+	if dto.EnrolledAt != "" {
+		row("Enrolled", dto.EnrolledAt)
+	}
+	signing := clean(rec.SigningKeyID)
+	if dto.SigningAlgorithm != "" {
+		signing += " (" + clean(dto.SigningAlgorithm) + ")"
+	}
+	row("Signing key", signing)
+	if rec.ReportingKeyID == "" {
+		// A record from a build before the reporting key, or one whose key was
+		// not minted: the person sees why nothing reports, and that a login fixes it.
+		row("Reporting key", "none; run brig login to mint one")
+	} else {
+		reporting := clean(rec.ReportingKeyID)
+		if rec.ReportingCustody != "" {
+			reporting += " (" + clean(rec.ReportingCustody) + ")"
+		}
+		row("Reporting key", reporting)
+	}
+	if rec.Revoked {
+		row("Revoked", dto.RevokedAt)
+	}
+	if dto.AgentRunning != nil && *dto.AgentRunning {
+		row("Agent", "running")
+	} else {
+		row("Agent", "not running")
+	}
+	if dto.AgentLastReport != "" {
+		row("Last reported", dto.AgentLastReport)
+	} else {
+		row("Last reported", "never")
+	}
+	if dto.AgentStopped != "" {
+		row("Agent stopped", dto.AgentStopped)
+	}
+	if dto.Contain != "" {
+		row("Containment", clean(dto.Contain))
+	}
+	if c := dto.LastCommand; c != nil {
+		outcome := c.Outcome
+		if c.Reason != "" {
+			outcome += " (" + c.Reason + ")"
+		}
+		row("Last command", fmt.Sprintf("%s %s by %s at %s: %s", c.Op, c.Sandbox, c.IssuedBy, c.Time, outcome))
+	}
+	row("Lease state", lf.State)
+	row("Lease expiry", lf.Expiry)
+	row("Policy scope", lf.PolicyScope)
+	row("Policy revision", lf.PolicyRevision)
+	return nil
+}
+
+func envCmd(out io.Writer, args []string) error {
+	arg, help, err := parse("env", args, nil)
+	if err != nil {
+		return err
+	}
+	if help {
+		_, err := io.WriteString(out, hostUsage)
+		return err
+	}
+	// The terminal check comes before the keychain is read, so a terminal
+	// never has the key in this process.
+	if stdoutIsTerminal() {
+		return errors.New("brig host env writes the host key only to a pipe or a file, and this output is a terminal, so it printed no key. Write it to a file, for example: brig host env > \"$TMPDIR/agent.env\"")
+	}
+	d, rec, found, err := load(arg)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("this host is not enrolled with %s, so it has no host key. brig login enrolls it", d)
+	}
+	if !plainKey(rec.HostKey) {
+		return fmt.Errorf("the host record for %s holds no usable host key. Run brig logout %s, then brig login %s", d, d, d)
+	}
+	_, err = fmt.Fprintf(out, "%s=%s\n", EnvName, rec.HostKey)
+	return err
+}
+
+// plainKey reports whether k is one non-empty token with no space or control
+// character, so the line brig host env prints is one line a reader parses as
+// KEY=value.
+func plainKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for _, r := range k {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}

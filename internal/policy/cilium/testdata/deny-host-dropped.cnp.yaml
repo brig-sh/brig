@@ -1,0 +1,35 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: deny-host-dropped
+spec:
+  egress:
+  - toEndpoints:
+    - matchLabels:
+        k8s:io.kubernetes.pod.namespace: kube-system
+        k8s:k8s-app: kube-dns
+    toPorts:
+    - ports:
+      - port: "53"
+        protocol: ANY
+      rules:
+        dns:
+        - matchName: api.anthropic.com
+        - matchPattern: '**.cluster.local'
+        - matchPattern: '*.cluster.local'
+        - matchPattern: '*.*.cluster.local'
+        - matchPattern: '*.*.*.cluster.local'
+        - matchPattern: '*.*.*.*.cluster.local'
+        - matchPattern: '*.*.*.*.*.cluster.local'
+  - toFQDNs:
+    - matchName: api.anthropic.com
+  egressDeny:
+  - toCIDR:
+    - 169.254.0.0/16
+  - toCIDR:
+    - fd00:ec2::/64
+  - toCIDR:
+    - fe80::/10
+  enableDefaultDeny:
+    egress: true
+  endpointSelector: {}

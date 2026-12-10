@@ -12,7 +12,7 @@ import (
 
 // One error of each class maps to its own number, and anything unclassified
 // falls to Failure. The point is the table and the behaviour cannot drift: this
-// is the only producer of these codes for brigd, and cmd/brig/exit.go is the
+// is the only producer of these codes for brigd, and internal/cli/exit.go is the
 // other for the CLI.
 func TestOfClassifiesEachErrorClass(t *testing.T) {
 	// A cause wrapped one layer down, to prove Of reads the class through a wrap
@@ -30,6 +30,11 @@ func TestOfClassifiesEachErrorClass(t *testing.T) {
 		{"a not-found error", &NotFoundError{Err: errors.New("no such profile")}, NotFound},
 		{"a missing runtime", runtime.ErrNoRuntime, Runtime},
 		{"a broken runtime", runtime.ErrBadRuntime, Runtime},
+		{"a hull older than brig needs", &runtime.HullTooOldError{Bin: "/opt/homebrew/bin/hull", Have: "0.2.0"}, Runtime},
+		// Reached inside the boot-asset checks, whose refusals are Verify. The
+		// hull is what has to change, so it is Runtime all the same (#791).
+		{"a hull that boots another bundle, inside a verify refusal",
+			&wrap.VerifyRefusedError{Err: &runtime.HullBundleError{Bin: "/opt/homebrew/bin/hull"}}, Runtime},
 		{"a refused verification", &wrap.VerifyRefusedError{Err: errors.New("bad signature")}, Verify},
 		{"a credential failure", &creds.MissingSecretsError{}, Credentials},
 		{"a run path that cannot enforce a property", capabilityRefusal(runtime.CannotEnforce), 7},

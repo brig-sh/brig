@@ -101,12 +101,26 @@ func DefaultPolicy() Policy {
 // BootAssetsPolicy matches the boot bundle: the kernel and the initrd a
 // genericBoot profile starts, which carry the in-guest agent.
 //
-// A separate policy rather than a second registry on the image one, because
+// A separate policy rather than a second identity on the image one, because
 // the two are separate trust roots. The bundle is published by another
-// repository, under another registry prefix, by another workflow, and running
-// it through DefaultPolicy would land on NotOurs -- a check that inspects
-// nothing and reports success, which is worse than no check because it reads
-// like one.
+// repository and signed by another workflow, and running it through
+// DefaultPolicy would check it against the community-images identity, which
+// never signs a bundle.
+//
+// The prefix is the repository, not the organisation. DefaultPolicy already
+// claims all of ghcr.io/brig-sh/, and a boot policy claiming the same would
+// take a BRIG_BOOT_ASSETS_REF pointed at any image there for a bundle and
+// fail it for want of the bundle's signature, and would leave the two trust
+// roots told apart by nothing but the identity.
+//
+// No separator follows the repository, because one prefix has to cover a tag
+// (":") and a digest ("@"). A reference that only shares the leading bytes,
+// boot-assets-something, is claimed and then fails the identity check: the
+// closed side, not the open one.
+//
+// The bundles brig booted before this one, under ghcr.io/nofireai/hull-assets,
+// are outside the prefix, so an override that still names them is NotOurs and
+// boots unchecked under warn. RetiredBootAssets lets the caller say so.
 //
 // The identity here was read off the signature the published bundle carries
 // rather than written from the repository layout, because a regexp that names
@@ -115,11 +129,25 @@ func DefaultPolicy() Policy {
 // with the dots escaped, for the reason DefaultPolicy gives.
 func BootAssetsPolicy() Policy {
 	return Policy{
-		Registry: "ghcr.io/nofireai/",
-		Identity: `^https://github\.com/NOFireAI/hull-assets/\.github/workflows/build-assets\.yml@refs/heads/main$`,
+		Registry: "ghcr.io/brig-sh/boot-assets",
+		Identity: `^https://github\.com/brig-sh/boot-assets/\.github/workflows/build-assets\.yml@refs/heads/main$`,
 		Issuer:   "https://token.actions.githubusercontent.com",
 		Cosign:   "cosign",
 	}
+}
+
+// retiredBootAssetsRepo is where the boot bundles lived before
+// brig-sh/boot-assets: a private repository whose signatures BootAssetsPolicy
+// no longer accepts.
+const retiredBootAssetsRepo = "ghcr.io/nofireai/hull-assets"
+
+// RetiredBootAssets reports whether ref names a bundle in the repository the
+// boot assets moved away from. Such a reference is NotOurs under
+// BootAssetsPolicy, which is accurate and says nothing about why a pin that
+// used to verify no longer does; the caller adds that.
+func RetiredBootAssets(ref string) bool {
+	rest, ok := strings.CutPrefix(strings.ToLower(normalizeRef(ref)), retiredBootAssetsRepo)
+	return ok && (rest == "" || rest[0] == ':' || rest[0] == '@')
 }
 
 // Replaced reports whether this policy differs from the one brig ships.
@@ -222,6 +250,11 @@ func (r Result) Notice() *notice.Block {
 	return b
 }
 
+// replacedPolicyNote is the clause that tells a reader a result came from a
+// trust policy the host replaced, not from the one brig ships.
+const replacedPolicyNote = "BRIG_VERIFY_REGISTRY, BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER " +
+	"is set, so this is not brig's own check"
+
 // parts is what the user is told about the outcome: a heading that says what
 // the check found, and notes on what brig does about it.
 func (r Result) parts() (head, note string) {
@@ -242,11 +275,18 @@ func (r Result) parts() (head, note string) {
 		}
 		if r.Policy.Replaced() {
 			return fmt.Sprintf("image %s: matched the replaced trust policy, booting %s "+
-				"(BRIG_VERIFY_REGISTRY, BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER is set, "+
-				"so this is not brig's own check)", r.Image, booted), ""
+				"(%s)", r.Image, booted, replacedPolicyNote), ""
 		}
 		return fmt.Sprintf("image %s: signature verified, booting %s", r.Image, booted), ""
 	case NotOurs:
+		if r.Policy.Replaced() {
+			// The prefix test is all that decided, and it ran against the
+			// registry the host set, which may not be brig-sh's. Name it, as
+			// Refusal does.
+			return fmt.Sprintf("image %s is not under %s, the registry this check "+
+					"trusts, so there is no signature to check it against", r.Image, r.Policy.Registry),
+				"boot it only if you trust where it came from"
+		}
 		return fmt.Sprintf("image %s is not published by brig-sh, so there is no "+
 				"signature of ours to check", r.Image),
 			"that is expected for your own image. Boot it only if you trust where it came from"
@@ -264,6 +304,14 @@ func (r Result) parts() (head, note string) {
 		return fmt.Sprintf("cannot reach the registry to verify image %s: %s", r.Image, r.Detail),
 			"the copy on disk could not be checked against what the registry serves"
 	case Mismatch:
+		if r.Ours && r.Policy.Replaced() {
+			// Ours means under the registry of the policy in force, which a host
+			// can have moved off brig-sh. Do not say brig-sh published it.
+			return fmt.Sprintf("image %s matched the replaced trust policy, but the copy "+
+					"in your local store is %s, NOT the %s that verified (%s)",
+					r.Image, r.Local, r.Digest, replacedPolicyNote),
+				"booting the verified digest"
+		}
 		if r.Ours {
 			return fmt.Sprintf("image %s claims to be published by brig-sh, but the copy "+
 					"in your local store is %s, NOT the %s that verified", r.Image, r.Local, r.Digest),
@@ -278,6 +326,11 @@ func (r Result) parts() (head, note string) {
 			// "did not verify" sends the reader after a bad image that is not there.
 			return fmt.Sprintf("cannot verify image %s: %s", r.Image, r.Detail),
 				"its signature was not checked"
+		}
+		if r.Policy.Replaced() {
+			return fmt.Sprintf("image %s is under the registry of the replaced trust policy, "+
+				"but its signature DID NOT VERIFY (%s): %s", r.Image, replacedPolicyNote,
+				r.Detail), ""
 		}
 		return fmt.Sprintf("image %s claims to be published by brig-sh, but its "+
 			"signature DID NOT VERIFY: %s", r.Image, r.Detail), ""

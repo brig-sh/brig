@@ -1,5 +1,7 @@
 # Logging an agent in
 
+This page is about the agent's login. [`brig login`](cli-enterprise.md#brig-login) signs you in to NOFire AI. It does not log an agent in.
+
 An agent in a sandbox starts with no login. This page covers three separate
 needs:
 
@@ -39,7 +41,7 @@ The profile decides where the login is stored:
 | Profiles | Where the login is stored | After `brig stop` |
 | --- | --- | --- |
 | `claude-code`, `herdr` | a memory-backed mount | lost. The next `brig run` asks again |
-| `claude-desktop`, `codex`, `cursor`, `gemini`, `grok`, `opencode` | the guest home, on host disk | kept, until `brig rm` deletes a guest home Brig created |
+| `claude-desktop`, `codex`, `cursor`, `gemini`, `grok`, `opencode`, `pi` | the guest home, on host disk | kept, until `brig rm` deletes a guest home Brig created |
 
 For `claude-code`, the login never reaches host disk.
 
@@ -97,6 +99,8 @@ of `import`.
 > each refresh token once. A refresh in the guest makes the stored copy
 > invalid, and the next Brig command writes that invalid copy over the fresh
 > one in the guest. This behavior can change with the agent or the provider.
+> A refresh on the host spends the stored copy the same way. See
+> [A spent Claude Code login](secrets.md#a-spent-claude-code-login).
 
 ### 3. Live environment bindings
 
@@ -154,8 +158,8 @@ The profile decides where `GH_TOKEN` comes from:
 
 | Profiles | Source of `GH_TOKEN` |
 | --- | --- |
-| `claude-code`, `claude-desktop`, `herdr` | your exported `GH_TOKEN` if you set one, then a stored `gh-token` secret |
-| the other six | your exported `GH_TOKEN` only |
+| `claude-code`, `claude-desktop`, `herdr`, which declare a `gh-token` secret | your exported `GH_TOKEN` if you set one, then a stored `gh-token` secret |
+| a profile that declares no `gh-token` secret | your exported `GH_TOKEN` only |
 
 To store the token once:
 

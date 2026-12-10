@@ -10,8 +10,11 @@ guest with temporary AWS keys. See [Routes that vend](#routes-that-vend).
 `internal/broker` is the request handler, and `brig-broker` the process
 that hosts it. hull on `hvi`, hull on Linux and nerdctl with
 urunc reach a route at `brig.internal`, and a route that vends at
-`169.254.170.2`. A run bound to a policy with routes on any other runtime is
-refused before boot. See [Transports](#transports).
+`169.254.170.2`. A pod on a Kubernetes node reaches a broker that the node's
+shim started with `--listen` at `brig.internal`, over the network. See
+[Running the broker on a node](#running-the-broker-on-a-node). A run bound to
+a policy with routes on any other runtime is refused before boot. See
+[Transports](#transports).
 
 <p align="center">
   <img alt="A request from Claude Code through the claude-code route of the credential broker. The agent in the sandbox holds ANTHROPIC_BASE_URL, the route URL, and CLAUDE_CODE_OAUTH_TOKEN, a session token for the route. It sends its request to brig.internal on a microVM. brig-broker on the host checks the token and the route's request.allow, adds the credential from Brig's secret store, and sends the request to api.anthropic.com on a TLS connection of its own. The response comes back with the credential redacted. The credential stays on the host and never reaches the sandbox, and egress: default: deny refuses a direct connection from the sandbox." src="../assets/credential-broker.svg" width="820">
@@ -121,18 +124,24 @@ error of that step, and the upstream is never dialed.
    socket, only the sandbox of that socket is served. An unknown sandbox or
    route, or another sandbox's path, is a 404. A request on the link-local
    address is served only for a route that vends. Any other route is a 404
-   there, before its token is read.
+   there, before its token is read. A [passthrough
+   route](#passthrough-routes) is served only for a request that arrived on
+   its sandbox's divert socket, or on the address listener from the IP the
+   sandbox registered. On the loopback port it is a 404.
 3. Read the session token from `Authorization: Bearer`, or from another
    carrier of the route that [Placeholder detection](#placeholder-detection)
    lists, such as the basic-auth password that git's credential helper
-   sends.
+   sends. A passthrough route has no session token, and skips this step and
+   the next.
 4. Verify the token: the signature with the sandbox key, the sandbox claim
    against the path, the route claim against the route, and the expiry.
    Any failure is a 401.
 5. Read the body, up to 8 MiB, and check the expiry again: the body can
    take longer to arrive than the token had left. An expired token is a
    401. Then refuse a session token anywhere but its carrier. This is a
-   403. See [Placeholder detection](#placeholder-detection).
+   403. See [Placeholder detection](#placeholder-detection). A passthrough
+   route has no carrier, so a session token of any route of the sandbox is
+   refused wherever it is.
 6. Refuse a `<rest>` that the upstream could read as another path. This is
    a 400. See [Canonical paths](#canonical-paths). A route that vends serves
    `/` alone, and any other `<rest>` is a 404.
@@ -145,15 +154,23 @@ error of that step, and the upstream is never dialed.
    checks the service's `request.allow` against the path after the
    service, and sends the request to the service's host. See [The gcp
    preset](policies.md#the-gcp-preset).
-8. Resolve the credential through the secret broker. A failure is a 502,
+8. On a route with `request.body`, refuse any call but `POST /v1/messages`,
+   `GET /v1/models` and `GET /v1/models/{id}` with 403, and check the body of
+   a `POST /v1/messages`. The `toolResultDeny` patterns read the path and the
+   query of each served call, and `models` reads the `{id}` of a
+   `GET /v1/models/{id}`. A compressed body is a 415. A body that is not JSON
+   is a 400. A miss is a 403 in the Anthropic error shape. No credential has
+   been read yet.
+9. Resolve the credential through the secret broker. A failure is a 502,
    and nothing is cached. A route with no `credential`, such as a
-   [certificate-only](policies.md#client-certificates) route, skips this step.
+   [certificate-only](policies.md#client-certificates) route or a passthrough
+   route, skips this step.
    On a `gcp` route whose secret is a gcloud pointer, the broker mints the
    token. See [Minted tokens](#minted-tokens).
-9. Edit the headers and forward the request. The response streams back as
-   the upstream sends it, with the credential redacted. A route that vends
-   answers with keys instead. See [Routes that vend](#routes-that-vend).
-10. Write the audit line.
+10. Edit the headers and forward the request. The response streams back as
+    the upstream sends it, with the credential redacted. A route that vends
+    answers with keys instead. See [Routes that vend](#routes-that-vend).
+11. Write the audit line.
 
 ### Canonical paths
 
@@ -224,6 +241,10 @@ Before the request goes upstream, the broker removes:
 
 The names are compared in lower case.
 
+A passthrough route has no `inject.headers.set` or `remove`, so the broker
+keeps `Authorization` and every other header that carries the guest's own
+credential. It removes the rest of the list above.
+
 `inject.headers.allow` then keeps only the listed values of its header. A
 header that holds a comma-separated list is filtered item by item, and the
 values that remain are sent as one header. The audit line counts the values
@@ -239,6 +260,23 @@ The broker dials the route's upstream over TLS, verified with the system
 roots, except where a route's `inject.tls.ca` replaces them. It does not use a
 proxy from the environment. A TLS failure is a 502, and there is no retry
 without verification.
+
+An HTTP/2 connection to an upstream that has sent nothing for 30 seconds gets
+a PING, and the broker closes it when no answer comes within 15 seconds. When
+an upstream goes away without closing its connection, such as a killed
+container or a dropped NAT entry, the requests of the route fail for up to 45
+seconds, and then the next request dials again. An HTTP/1.1 connection has no
+such check: a request sent on one that went silent fails at the guest's own
+timeout, and the connection closes with it.
+
+The 30 seconds are fixed, and a PING answered counts as traffic, so while a
+request waits on a silent upstream its connection carries a PING every 30
+seconds. An upstream
+that limits how often a client may ping closes such a connection: a gRPC
+server by default allows one PING per 5 minutes while it sends nothing, and
+answers the fourth with `GOAWAY` (`too_many_pings`), about 2 minutes into the
+wait, failing the request. The broker serves REST APIs and no gRPC client, so
+this matters only for a REST upstream that sets the same kind of limit.
 
 A route with `inject.tls` has a transport of its own for each sandbox. The
 broker builds it from the transport that the routes without `inject.tls` use,
@@ -313,6 +351,11 @@ A string can span two writes of the upstream. The broker holds back the end
 of a write only while it could be the start of an injected string. An
 injected string holds no line break, so the end of an event is never held.
 The response has no `Content-Length`.
+
+On a route with `request.body.toolUse`, a denied `tool_use` block in a 200
+Messages answer is replaced by a refusal text, or dropped under `drop`. The
+broker does this to a JSON answer as a whole, and to a stream event by event.
+A rewritten JSON answer carries `Content-Length`, and a stream does not.
 
 ### Retry after a 401
 
@@ -464,16 +507,18 @@ changes:
 | Status | When | `check=` on the audit line |
 | --- | --- | --- |
 | 400 | The request asks for a protocol upgrade, or is a `CONNECT` | `upgrade` |
-| 404 | The path is not `/<sandbox-id>/r/<route>/…`, names a sandbox or route the broker does not serve, or names a sandbox other than the one whose divert socket the request arrived on. On a route that vends, any `<rest>` but `/`. On the link-local address, a route that does not vend | `path`, `arrival`, `sandbox`, `route`, `route.cleartext` |
+| 404 | The path is not `/<sandbox-id>/r/<route>/…`, names a sandbox or route the broker does not serve, or names a sandbox other than the one whose divert socket the request arrived on, or arrived on the address listener from an IP that sandbox did not register, or from an IP no sandbox registered. On a passthrough route, a request on the loopback port. On a route that vends, any `<rest>` but `/`. On the link-local address, a route that does not vend | `path`, `arrival`, `sandbox`, `route`, `route.cleartext` |
 | 401 | No token, a malformed token, a bad signature, a token of another sandbox or route, or an expired token | `token`, `signature`, `token.sandbox`, `token.route`, `expired` |
 | 400 | The request body could not be read | `body` |
+| 400 | On a route with `request.body`, a `POST /v1/messages` body that is not JSON, or is over 8 MiB. `check=body` is shared with the read failures above, and the `reason` attr, `json` or `size`, tells them apart | `body` |
 | 408 | The part of the body the broker holds did not arrive within `BodyTimeout` | `body` |
 | 503 | The replay budget, or the sandbox's share of it, could not hold the body in time | `budget` |
 | 413 | A compressed body read whole decompresses to more than 8 MiB | `body` |
 | 403 | A session token of the sandbox is in the request outside its carrier | `placeholder` |
-| 415 | The request body has a `Content-Encoding` other than gzip, x-gzip or deflate, more than one, does not decompress, or has bytes after its compressed stream | `content-encoding` |
+| 415 | The request body has a `Content-Encoding` other than gzip, x-gzip or deflate, more than one, does not decompress, or has bytes after its compressed stream. A `POST /v1/messages` body on a route with `request.body` is refused with 415 for any `Content-Encoding` other than identity | `content-encoding` |
 | 400 | `<rest>` is not in canonical form, or on a route with `services` its service segment holds an escape | `path` |
 | 403 | `request.allow` does not cover the request. On a `gcp` route the rule is `spec.routes[<route>].services[<service>].request.allow.<field>` | `request.allow.methods`, `request.allow.paths`, `request.allow.repos` |
+| 403 | A `request.body` rule misses on a `POST /v1/messages`: the model, a tool, `max_tokens`, or a `toolResultDeny` match. A `toolResultDeny` match in the path or the query of a served call, which the audit line withholds. A `GET /v1/models/{id}` for a model `models` does not take. On a route with `request.body`, any call but `POST /v1/messages`, `GET /v1/models` and `GET /v1/models/{id}`, with `reason=path` | `body` |
 | 403 | On a route with `services`, the path names no listed service | `request.services` |
 | 403 | On a route with `services`, the request has a header `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override`, or a query parameter `$httpMethod` or `httpMethod` in any case. The rule is `spec.routes[<route>]` | `request.method-override` |
 | 403 | On a route with `services`, the first path segment after the service is `batch`, in any case and with or without `;parameters`. A segment such as `batchGet` is not refused. The rule is `spec.routes[<route>].services[<service>]` | `request.batch` |
@@ -489,6 +534,7 @@ changes:
 | 502 | The `clientCertificate` secret cannot be resolved, does not parse, is not yet valid, or its key does not match | `tls.certificate` |
 | 502 | The `clientCertificate` has expired | `tls.expired` |
 | 502 | The response body has a `Content-Encoding` the broker cannot read | `response.encoding` |
+| 502 | On a route whose `request.body.toolUse` denies a tool, a JSON answer is over 8 MiB, the most the broker reads to rewrite its tool calls. An event stream is rewritten event by event, with no limit on the whole answer. A single event over 1 MiB ends the stream mid-body, with no status for the audit line to carry | `response.size` |
 | 500 | The broker failed on a bug. `broker.log` has the error. When the response had already started, the connection is closed and the line keeps its status | `panic` |
 
 A 401 body does not say which check failed. The audit line does.
@@ -509,16 +555,12 @@ set must match.
 | --- | --- |
 | `methods` | The request method |
 | `paths` | `<rest>`, without the query. `*` does not match a `/` |
-| `repos` | The `owner/name` that the first two segments of `<rest>` name, with a `.git` suffix removed. A path with fewer than two segments is refused |
+| `repos` | The `owner/name` that the first two segments of `<rest>` name, with a `.git` suffix removed, without ASCII case, as `graphql.repos` is matched. A path with fewer than two segments is refused |
 | `graphql` | The GraphQL operation in the body of a request to `/api/graphql`, on the `github-api` preset alone. See [GraphQL requests](#graphql-requests) |
 
 On a route with `services` each service has its own lists, and the route has
 none. Apart from `graphql`, the broker does not read request bodies for
 this, so a method override in a form-encoded body is not refused.
-
-The `models` and `tools` lists that the Anthropic presets will take read the
-request body. The policy type does not carry them yet, so the broker does not
-enforce them.
 
 A miss returns 403 with this body, as do the refusals of an unlisted
 service, a method override and a batch request on a route with `services`.
@@ -532,6 +574,88 @@ rule:    spec.routes[github].request.allow.repos
 reason:  repo "other-org/repo" is not in the allow list [brig-sh/*]
 sandbox: brig-7f3a
 ```
+
+## `request.body`
+
+`request.body` limits a `POST /v1/messages` on the Anthropic presets. The
+route serves that call, `GET /v1/models` and `GET /v1/models/{id}`, and
+refuses every other call with 403 and `reason=path`. The method of
+`POST /v1/messages` is read in any case, so `post` is checked too. The
+broker reads the request body for the model, the tools and `max_tokens`. It
+matches the `toolResultDeny` patterns against every string in the body. A
+miss is a 403 in the Anthropic error shape, and the upstream is never
+dialed. No credential has been read.
+
+```
+{"type":"error","error":{"type":"permission_error","message":"brig broker refused this request: model \"gpt-4o\" is not in request.body.models [claude-sonnet-4-5]"}}
+```
+
+The audit line carries the policy, the rule and the reason, with `check=body`:
+
+```
+msg=broker sandbox=brig-7f3a route=anthropic method=POST path=/v1/messages status=403 check=body policy=claude-body rule=spec.routes[anthropic].request.body.models reason=model=gpt-4o
+```
+
+The `reason` is `model=<name>`, `max_tokens=<n>`, `tool=<name>`, `text`, or
+`path` for a call the route does not serve. A `text` reason never names the
+text that matched. A body that is not JSON, or is over 8 MiB, is a 400 with
+`check=body`, and the `reason` is `json` or `size`.
+
+On a route with `request.body.tools`, the broker drops the `Anthropic-Beta`
+values `inline-tools-2026-09-15` and `mid-conversation-tool-changes-2026-07-01`
+before it forwards a request. They may carry tools inside `messages`, where
+the `tools` rule does not read. The audit line counts them in
+`dropped.anthropic-beta`.
+
+## Passthrough routes
+
+A route with `passthrough: true` holds no credential. The guest sends its
+own, and the broker forwards it after the request rules. Use it when the
+guest already holds the key, and the broker is there to apply `request.allow`
+and `request.body`, not to keep the key from the guest.
+
+A passthrough route takes no `credential`, and no `inject` but
+`inject.headers.allow`. Its `guest.env` never holds `{session.token}`. On
+the `anthropic-api-key` and `claude-code` presets, the guest gets the route
+URL in `ANTHROPIC_BASE_URL` and keeps its own `ANTHROPIC_API_KEY` or
+`CLAUDE_CODE_OAUTH_TOKEN`. The other presets need a credential of the
+broker's, and refuse `passthrough`.
+
+A passthrough route has no session token, so only where its request arrived
+binds it to the sandbox. The broker serves it for a request on the
+sandbox's divert socket, or on the address listener from the IP the sandbox
+registered. A sandbox with neither is refused at registration, with a 400
+that names the route. The loopback port names no sandbox, and any process on
+the host can send a request there.
+
+The rest of the request path applies as on any route: the arrival, the
+canonical path, `request.allow`, `request.body`, the rewrite of denied tool
+calls in the answer, and the audit line. The response is not redacted, since
+the broker put no credential on the request. The preset's `Anthropic-Beta`
+list still applies, since it is a request rule and not a credential. A beta
+off the list, such as `mcp-client-2025-04-04`, is dropped before the request
+goes upstream.
+
+The request rules of a passthrough route hold only while egress refuses the
+upstream to the guest. Otherwise the guest can send the same key to the
+upstream directly. So Brig refuses a run, and `brig policy check` refuses the
+policies bound to it, when the run's merged egress would let the guest reach
+the upstream's host:
+
+- No bound policy has `spec.egress`.
+- The merged default is `allow`. A host `deny` under it is best effort,
+  because a connection sent straight to an address asks for no name.
+- An `allow` glob covers the host, and no literal `deny` names it. A `deny`
+  glob is not enough: it applies only to the names the guest asks for, and
+  another name the `allow` covers can resolve to an address of the host.
+- Any `allow` cidr is bound. Brig cannot resolve the host before the run, so
+  it cannot tell whether the cidr holds one of its addresses.
+
+A policy whose own `egress.allow` covers the upstream of its passthrough
+route is refused when it is read, with a message that names the host to
+remove. A pod on a node broker is not a Brig run, and Brig does not check its
+egress. Its network policy has to refuse the upstream, or the pod can send
+the same key past the broker.
 
 ## Session tokens
 
@@ -604,6 +728,161 @@ one, and a run that was killed between its registration and its boot. A
 sandbox that is still running gets 404 on its routes until its next exec
 registers it again.
 
+### Revocation
+
+Removing a sandbox lasts until its next exec registers it again. To keep a
+sandbox from its routes for good, revoke it:
+
+```
+brig broker revoke brig-claude-code --reason "unexpected egress"
+brig broker revoked
+brig broker reinstate brig-claude-code
+```
+
+`brig broker revoke` takes the name from the SANDBOX column of `brig ls`.
+It refuses a name that is not a sandbox Brig has a record of, with exit `1`,
+and records nothing, so a mistyped name does not read as a done revocation.
+`--force` records a name anyway, for a sandbox that is already removed. The
+command says whether the sandbox had a route registered, and that the
+sandbox keeps running until you stop it.
+
+A revocation removes the sandbox as `brig stop` does, and drops it from
+every guest service, so its route and service tokens are refused from the
+next request on, and records it in `revoked.json`. The broker flushes the
+file and its directory to disk before it answers, so a host crash after
+the answer does not lose the revocation. If it cannot write the file, it
+answers 500: a new revocation is not held, and a sandbox that was already
+revoked stays revoked under its earlier record. From then on the broker
+refuses every registration of the sandbox with 403, of its routes or of a
+guest service, so `brig run`, `brig sh` and an exec of it fail before the
+guest gets a token, with the broker's words, and exit `1`:
+
+```
+brig: the credential broker refuses the routes of brig-claude-code: sandbox brig-claude-code: its broker access was revoked at 2026-01-02T03:04:05Z (unexpected egress), and stays revoked until `brig broker reinstate brig-claude-code`
+```
+
+The record outlives the broker: `brig stop`, `brig rm` and a broker that
+stops when it is idle keep it, and the next broker reads it at start.
+`brig broker reinstate`, or the control call below, lifts it. Nothing else
+does, except for a revocation scoped to one boot. See
+[A revocation for one boot](#a-revocation-for-one-boot). A broker that
+cannot read `revoked.json` does not start, since reading it as empty would
+serve every sandbox it names. A sandbox with no route never registers, so a
+revocation does not stop it from running. Stop it as well to end the agent.
+
+Each revoke, reinstatement and refused registration writes an
+[audit line](#audit-line): `msg=revoke`, `msg=reinstate` and `msg=register`
+with `status=403 check=revoked`, each with the `sandbox`, and the `by` and
+`reason` of the revocation.
+
+A second `brig broker revoke` of a sandbox that is already revoked changes
+nothing. It says so, with the time and reason of the first record, and the
+reason it was given is not recorded. `brig broker reinstate` and
+`brig broker revoked` ask the running broker, which holds what it loaded at
+start. They read `revoked.json` only when no broker runs. Removing the file
+by hand does not lift a revocation of a running broker: stop the broker
+first.
+
+A tool that manages the host sends the revoke on the control socket, with
+who revoked it and why, and reads the revocations back from `GET /status`.
+
+#### A revocation for one boot
+
+The broker knows a sandbox by its name, and names repeat: a sandbox with no
+name of its own is named after its profile. A tool that contains one boot of
+a sandbox, such as a host agent that acts for one deployment, sends the
+revoke with `"scope": "boot"`. The broker then refuses the sandbox as it
+refuses any revoked one, through `brig stop`, `brig rm` and a broker
+restart, until the next fresh boot of the name. The refusal says so:
+
+```
+brig: the credential broker refuses the routes of brig-claude-code: sandbox brig-claude-code: its broker access was revoked at 2026-01-02T03:04:05Z by deployment (contained) for this boot of it, and stays revoked until `brig stop` ends that boot and it runs again, or `brig broker reinstate brig-claude-code`
+```
+
+A fresh boot is the first run after Brig stopped or removed the sandbox
+because you asked: `brig stop`, `brig rm`, `brig rm --all`, or `brig run
+--target <name> --recreate`. Brig records the end of the boot when it runs
+one of these, in `ended.json` in its state directory. Once the image checks
+pass, and before the run registers anything, the run lifts the revocation
+with `DELETE /revocations/<id>/boot`. It does so after the runtime removed
+the old guest or said that the old guest is gone, and also when the run has
+no route. It says so on stderr. The new guest registers with a new key, so
+the tokens of the revoked boot stay refused. A run that the image checks
+refuse lifts nothing. An exec into the running guest lifts nothing. A run
+on a runtime that cannot say whether the old guest is gone lifts nothing
+either.
+
+A guest that stopped in another way did not have its boot ended by you. A
+guest can power itself off, and its home, which it could write into, is
+mounted again by the next boot. A host agent that stops a contained
+sandbox stops it through the runtime, as does a stop you make with the
+runtime's own tools. A run that finds the sandbox stopped or gone without
+a recorded end of that boot keeps the revocation, and says on stderr how to
+end it:
+
+```
+brig: sandbox brig-claude-code stays revoked for its earlier boot
+brig:   ↳ brig found it stopped or gone, and did not stop it, so that boot may not have ended
+brig:   → to end that boot, stop it and run it again:  brig stop claude-code
+brig:   → or lift the revocation:                      brig broker reinstate brig-claude-code
+```
+
+`brig stop` of a sandbox that is already stopped, or already gone, records
+the end of its boot, and the next run lifts the revocation.
+
+A restart that Brig makes on its own is not a fresh boot either. Brig restarts a
+running guest that does not answer, that no longer mounts its workspace, or
+whose shares, network or posture changed. The guest can cause the first
+two itself, so a restart of a sandbox revoked for its boot lifts nothing.
+A run that has a route or an MCP server to register does not restart the
+guest at all, since the broker would refuse the registration. The run
+fails, and leaves the guest and its boot record as they are:
+
+```
+brig: sandbox brig-claude-code: its broker access was revoked at 2026-01-02T03:04:05Z by deployment (contained) for this boot of it, and a restart brig makes on its own does not end that boot, so brig does not restart it. Run `brig stop` on it and run it again, or `brig broker reinstate brig-claude-code`
+```
+
+A run with nothing to register restarts the guest, says on stderr that the
+sandbox stays revoked for its earlier boot, and lifts nothing.
+
+The lift carries the time Brig ended the boot, or the time the run saw the
+old guest gone if that is earlier, as `?before=<RFC 3339 time>`. The broker
+lifts only a revocation recorded at or before that time. The broker knows a
+sandbox only by its name. Without the time, a run could lift the revocation
+of a newer boot that another run made of the name in the meantime. The
+recorded end also names the boot it ended, by the boot time in Brig's boot
+record, and a run lifts nothing when the boot it finds is another one.
+
+These limits apply:
+
+- The guest home outlives the boot. What the contained guest wrote there,
+  such as a startup file of a shell or of the agent, runs again in the next
+  boot, which gets its credentials after the lift. Look through the home
+  before you run the sandbox again, or `brig rm` it, which deletes a guest
+  home that Brig created.
+- A record of the end of a boot that Brig could not write leaves the
+  revocation in place until you stop the sandbox again.
+
+The lift leaves a lasting revocation in place. A revoke with no scope, of a
+sandbox revoked for one boot, makes the record lasting, with its own `by`
+and `reason`, and is not answered as `already`. A revoke scoped to a boot,
+of a sandbox revoked for good, changes nothing: it is answered as `already`,
+with the lasting record, which has no `scope`. A revoke scoped to a boot, of
+a sandbox already revoked for one boot, is answered as `already`, and the
+record takes its time, `by` and `reason`, so the lift compares the end of a
+boot with the latest revoke. `brig broker revoke` always
+records a lasting revocation, and `brig broker reinstate` lifts either kind.
+`brig broker revoked` shows which kind each one is: `until a fresh boot`
+for one scoped to a boot, and `until reinstated` for a lasting one.
+The audit lines of a revoke and a reinstatement carry the `scope`, a
+revoke that made a record lasting carries `widened=true`, and a boot revoke
+that took the place of another carries `renewed=true`.
+
+A broker older than the scope refuses a revoke that carries one with 400,
+and removes and records nothing. It answers the lift with 404, which Brig
+takes as nothing to lift, since that broker holds no revocation for one
+boot.
+
 When brig's secret store does not open, Brig refuses a run with a route
 before boot, with exit `6`. A store that stops opening after the boot
 reaches the broker instead. Each route then answers 502, ending in "brig's
@@ -634,6 +913,10 @@ While the broker is down, any local process can bind its port, another
 user's included on a host several people use. `brig doctor` then fails its
 `broker` row and names the process that holds the port.
 
+A broker started with `--listen` has no loopback port. It serves the routes
+on the address it was given, and it neither reads nor writes `port`. A `port`
+file left in the directory by an earlier start is left as it is.
+
 `BRIG_BROKER_BIN` names a `brig-broker` to run instead of the one beside
 `brig`, then on `PATH`.
 
@@ -647,11 +930,13 @@ file is created `0600`.
 | File | What it holds |
 | --- | --- |
 | `hostkey` | 32 random bytes, drawn at first start. Each sandbox key is derived from it. Only the broker reads it. It is never on a command line or in a log |
+| `mcpkey` | 32 random bytes, drawn at first start. Each sandbox's MCP key is derived from it. It is not `hostkey`, so an MCP token and a route token each fail where the other is checked. Only the broker reads it |
 | `ca.pem`, `ca.key` | The brig CA of this host. See [Transports](#transports). A `ca.key` that is not the key of `ca.pem` is refused at start. Remove both, and the next start creates a new pair |
 | `control.sock` | The control socket |
 | `broker.pid` | The pid of the running broker and its start time |
 | `broker.lock` | Held by the running broker. A second one exits |
-| `port` | The loopback port, written by the broker at first start and bound at every start after. See [The port](#the-port) |
+| `revoked.json` | The revoked sandboxes, with when, by whom and why. See [Revocation](#revocation) |
+| `port` | The loopback port, written by the broker at first start and bound at every start after. See [The port](#the-port). A broker started with `--listen` neither reads nor writes it |
 | `start.lock` | Held by `brig` while it starts the broker |
 | `audit.log`, `audit.log.1` | The [audit line](#audit-line) of every request and of every diverted connection. Rotated at 64 MiB, one previous file kept |
 | `divert/<hash>.sock` | The divert socket of a sandbox that reaches `brig.internal`, 0600 in a 0700 directory. `<hash>` is the first 12 hex digits of the SHA-256 of the sandbox id. It is removed with the sandbox and when the broker stops |
@@ -666,17 +951,24 @@ underscores. 255 bytes is the longest name of a directory.
 
 | Request | Body | Answer |
 | --- | --- | --- |
-| `POST /sandboxes` | `{id, profile, routes: [{policy, route}], brigInternal}` | `{divertSocket, ca, regions, vends}`. The broker expands each route again, so a credential lifecycle comes only from a preset. `regions` and `vends` name, for each route that vends, the region of its AWS profile and the identity it hands out. A check of such a route that fails is a 424. See [Routes that vend](#routes-that-vend). So is a mint that fails for a `gcp` route whose secret is a gcloud pointer. See [Minted tokens](#minted-tokens). The same registration again changes nothing, so the tokens of a running agent stay valid. Other routes under the same id are a new registration with a new key. `brigInternal` is the address the guest resolves `brig.internal` to. The answer then names the divert socket and the CA certificate. See [Transports](#transports) |
-| `DELETE /sandboxes/<id>` | | `{removed, remaining}`. The divert socket of the sandbox is closed and removed |
+| `POST /sandboxes` | `{id, profile, routes: [{policy, route}], brigInternal, address, uid}` | `{divertSocket, ca, regions, vends}`. A revoked sandbox is refused with 403 and `X-Brig-Refusal: revoked`, before any route is checked. The broker expands each route again, so a credential lifecycle comes only from a preset. `regions` and `vends` name, for each route that vends, the region of its AWS profile and the identity it hands out. A check of such a route that fails is a 424. See [Routes that vend](#routes-that-vend). So is a mint that fails for a `gcp` route whose secret is a gcloud pointer. See [Minted tokens](#minted-tokens). The same registration again changes nothing, so the tokens of a running agent stay valid. Other routes under the same id are a new registration with a new key. `brigInternal` is the address the guest resolves `brig.internal` to. The answer then names the divert socket and the CA certificate. See [Transports](#transports). `address` is the sandbox's own IP, for a broker started with `--listen`. The answer then carries the CA certificate and no divert socket. `uid` is the UID of the pod with that address. A second sandbox with the same address is refused with 409, unless both registrations carry a `uid` and the two differ. Then the second one replaces the first. See [Running the broker on a node](#running-the-broker-on-a-node) |
+| `DELETE /sandboxes/<id>` | | `{removed, remaining}`. The divert socket of the sandbox is closed and removed, unless a guest service holds it. Either way, the route requests and route connections in flight on it end |
+| `DELETE /services/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from every guest service. Its service tokens fail from the next request on. The divert socket is closed when its routes do not hold it. Either way, the service requests in flight on it end. `remaining` counts the sandboxes registered for routes or for a service |
+| `DELETE /services/<kind>/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from the guest service of `kind` and keeps its other services. Its requests in flight end, though the routes keep the socket. A kind the broker does not serve, or a sandbox not registered for it, is a 404 that says which. Brig takes only those two as nothing to revoke |
+| `POST /sandboxes/<id>/revoke` | `{by, reason, scope}`. `by` and `reason` are each at most 256 bytes on one line, and optional. `scope` is empty, for a revocation that lasts until a reinstatement, or `boot`. Any other `scope` is a 400 | `{removed, remaining, already, revocation: {id, at, by, reason, scope}}`. Removes the sandbox as `DELETE` does, drops it from every guest service, and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A request with no `scope`, of a sandbox revoked for one boot, replaces that record with a lasting one, and `already` is absent. A request with `scope` `boot`, of a sandbox revoked for one boot, replaces that record with one of its own time, `by` and `reason`, and `already` is true. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
+| `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
+| `DELETE /revocations/<id>/boot?before=<time>` | | `{reinstated}`. Lifts the revocation only when its `scope` is `boot` and it was recorded at or before `before`, an RFC 3339 time, and is false otherwise. A lasting revocation stays. A missing or malformed `before` is a 400 and lifts nothing. See [A revocation for one boot](#a-revocation-for-one-boot) |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
-| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending}`. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed |
-| `POST /stop` | `{ifIdle}` | `{stopping}`. With `ifIdle`, only when no sandbox is registered |
+| `POST /mcp/sandboxes` | `{id, profile, servers: [{policy, server, source}], brigInternal}` | `{divertSocket, ca}`. Registers the MCP servers of a sandbox, apart from its routes. The broker expands each server again, so a preset's `url` and `inject` come from the preset, and a server that names a different `url` or `inject` beside a preset is a 400. `source`, `{url, args}`, is a credential the build supplies: the broker runs `brig mcp-credential <args...> <url>`, the `brig` beside its own executable, and sends the token it prints to `url` alone. A `source` on a server with no preset, with a `url` a policy could not name, or with no `brig` the broker may run is a 400. A sandbox with no server, a name used twice, or no `brigInternal` is a 400. A first registration of a preset server with neither a credential nor a `source` is a 400. A broker started with `--listen` or `--secret-dir` refuses a `source` with a 400. The same registration again changes nothing, so the token of a running agent stays valid. A `source` is not part of what makes it the same: the same servers with another `source` replace the stored one, and with none keep it, as brigd registers them. Other servers under the same id, or another address, are a 409: Brig then removes the registration, which revokes the old token, and registers again. The address must be the one the sandbox's routes use. A revoked sandbox is a 403 with `X-Brig-Refusal: revoked` |
+| `POST /mcp/tokens` | `{sandbox, session, ttlSeconds}` | `{token}`. At most 12 hours. The token carries `session`, and the broker resolves the credential for it, as for a route. A 404 when the sandbox has no MCP server registered, and a 403 with `X-Brig-Refusal: revoked` when it is revoked |
+| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends, services}`. `port` is 0 for a broker started with `--listen`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. A secret on a read-only store, see [Running the broker on a node](#running-the-broker-on-a-node), is never named, because no write is waiting. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key. `services` maps each guest service to its sandboxes |
+| `POST /stop` | `{ifIdle}` | `{stopping}`. With `ifIdle`, only when no sandbox is registered for routes or for a guest service |
 
 A broker on its way out answers 503 to a registration or a mint. Brig waits
 for it to exit and starts another. It does the same when the broker it found
 is gone by the time it registers. Brig waits 10 seconds for an answer. It
-waits 30 seconds for a registration, and 70 seconds more for each route that vends:
-the broker runs up to two `aws` calls of 30 seconds each for every one. A
+waits 30 seconds for a registration, and 130 seconds more for each route that vends:
+the broker runs up to four `aws` calls of 30 seconds each for every one. A
 token travels only on the control socket to Brig, and from Brig to the guest
 in the environment of one exec.
 
@@ -700,6 +992,9 @@ broker. The cache refreshes it and writes it back, as
 [Renewal on the host](secrets.md#renewal-on-the-host) describes, so two
 sandboxes that share it share one refresh.
 
+A broker on a Kubernetes node reads the files of a mounted Secret instead.
+See [Running the broker on a node](#running-the-broker-on-a-node).
+
 The broker reads the keychain with `security`, from its own session. Measured
 on macOS 26: a process in a new session, whose parent had exited, read a
 keychain item of the login session with no prompt. A broker started from an
@@ -710,6 +1005,189 @@ AWS profile, and the broker runs the host's `aws` CLI. A `gcp` route's
 secret can point at a gcloud configuration in place of a token, and the
 broker runs the host's `gcloud` CLI. See [Routes that vend](#routes-that-vend)
 and [Minted tokens](#minted-tokens).
+
+## Running the broker on a node
+
+On a Kubernetes node the broker has no keychain, no Secret Service and no
+host `aws` CLI. `brig-broker` takes flags for that case. They are for a node
+daemon that a shim of the platform starts and registers sandboxes with. Brig
+does not pass them, and nothing here changes how `brig` starts the broker on
+a workstation.
+
+| Flag | What it does |
+| --- | --- |
+| `--listen <host:port>` | Serves the routes on this TCP address, with TLS, instead of on a loopback port |
+| `--secret-dir <path>` | Reads every credential from the files of this directory, one file per secret, instead of from Brig's secret store |
+
+The flags combine. A node broker is usually started with both.
+
+### The address listener
+
+`--listen` replaces the loopback listener. The broker serves the routes on the
+address, presenting the `brig.internal` certificate its CA signs, the one the
+divert sockets present. It neither reads nor writes `port`, and
+`GET /status` reports `port` 0. The divert sockets keep working beside it: a
+registration with `brigInternal` or a route mode besides `endpoint` still gets
+one.
+
+The broker closes a connection from an IP that no sandbox registered as soon
+as it accepts it, before the TLS handshake. Every pod of the cluster can
+reach the listener, and such a connection would otherwise hold one of the 256
+connections the broker holds open. The TLS handshake runs when the server
+first reads a connection, under the 10 seconds a request header has to
+arrive. A client that never finishes it is closed then.
+
+A pod does not need a divert socket. It resolves `brig.internal` to the
+listener, trusts the CA from the answer to its registration, and sends its
+requests to `https://brig.internal/<sandbox-id>/r/<route>`.
+
+The registration says which pod. `address` is the pod's own IP, and `uid` is
+the pod's UID. A Kubernetes shim knows both from the pod:
+
+```json
+{"id": "pod-7f3a", "profile": "inventory", "address": "10.244.1.17", "uid": "6f1c2a9e-4b7d-4e0a-9c2b-3d5e8f1a7b40", "routes": []}
+```
+
+The broker normalizes the IP, so an IPv4-mapped IPv6 spelling reads as the
+IPv4 address. It refuses, with 400, an address that is not one IP, that is
+unspecified, multicast, loopback or link-local, or that has a zone. A pod
+never has a loopback or a link-local address. A connection from one comes
+from the node's host network namespace, which every `hostNetwork` pod, the
+kubelet and the node's daemons share, so the address would not name one pod.
+It also refuses `address` with `brigInternal` or `modes`, which belong to a
+divert socket, and `address` on a broker started without `--listen`.
+
+The arrival rule is the one a divert socket applies, with the peer IP of the
+connection in place of the socket:
+
+| Request | Answer |
+| --- | --- |
+| The peer IP is the `address` of the sandbox the path names | Served, and the token is checked next |
+| The peer IP is the `address` of another sandbox | 404, `check=arrival`, `arrived=<that sandbox>` |
+| The peer IP is no sandbox's `address` | Closed at accept. A connection whose sandbox was removed while it stayed open gets 404, `check=arrival`, before any token is read |
+
+So a pod that holds the token of another sandbox cannot use it, and cannot
+tell another sandbox from one that does not exist. The address goes back when
+its sandbox registers another one or is removed. The audit line carries the
+sandbox the address bound the request to in `arrived`.
+
+Two sandboxes may not register the same `address`. The CNI gives the IP of a
+pod that is gone to a new pod, and the shim can miss the removal of the
+first, after a crash or a lost watch event. `uid` tells the two pods apart:
+
+| Second registration of an `address` | What the broker does |
+| --- | --- |
+| Both carry a `uid`, and they differ | Removes the first sandbox and registers the second. The first sandbox's tokens stop working, and `broker.log` names both pods |
+| Both carry the same `uid` | Refuses the second with 409 |
+| Either has no `uid` | Refuses the second with 409. The first stays bound to the address until it is removed |
+
+The peer IP is what the network delivers, so the rule holds where the pod
+network does not rewrite or share source addresses. These are its limits:
+
+- A pod network that puts several pods behind one address, such as SNAT, or
+  a pod with `hostNetwork`, cannot be told apart by it.
+- A registration has no lifetime, and a pod IP is reused. A shim that does
+  not send `uid` leaves a stale registration bound to the IP until it removes
+  the sandbox. A token of that sandbox works from the pod that has the IP
+  now, for as long as the token lives. The replacement above needs a shim
+  that sends `uid`.
+- A request carries no client identity besides its token. The TLS is
+  server-only, and the source IP is the only binding to the sandbox.
+
+### The secret directory
+
+`--secret-dir` selects a read-only store of files. Each secret is one regular
+file named after the secret, and its bytes are the value, a trailing newline
+included. The shape is a Kubernetes Secret mounted as a volume: one file per
+key. A route's `credential.secretRef.name` names the file.
+
+```yaml
+volumes:
+  - name: brig-secrets
+    secret:
+      secretName: brig-credentials
+      defaultMode: 0440
+```
+
+The broker checks the files and not the directory. The kubelet mounts a
+Secret as a root-owned `0755` directory whose entries are symlinks through
+`..data`, so no rule about the directory's owner or mode could pass. Each
+entry is followed through its links, and these rules apply to what it
+reaches. On a request, the broker checks the file it opened, so a rule holds
+for the bytes it reads.
+
+When the Secret changes, the kubelet writes the new version, renames
+`..data` to it and removes the old one. A read that the rotation catches
+between those steps follows the links again, so the request gets the old
+value or the new one instead of failing. A broker that starts during a
+rotation that keeps every key still opens the directory. When a rotation
+removes a key, the key's link dangles for a moment before the kubelet
+removes it, and a broker that starts in that moment refuses to start, as for
+any dangling link.
+
+The rules:
+
+| Entry | What the broker does |
+| --- | --- |
+| A regular file that is not world-readable (`mode & 0004 == 0`) | Serves it |
+| A regular file that any user on the node can read | Refuses to start, and the error names the file. Set `defaultMode: 0440` on the volume |
+| A name inside the secret-name grammar whose link dangles, leads out of the directory, or cannot be stat'd | Refuses to start, and the error names it |
+| A regular file the broker's user cannot open | Starts. Each request of a route that needs it fails with 502, and its audit line says `check=credential` |
+| A name outside the grammar, such as `ca.crt` (letters, digits, `-` and `_`, starting with a letter; a dot does not fit) | Skips it, and `broker.log` names it once at start |
+| A directory, or another entry that is not a regular file | Skips it, and `broker.log` names it once at start |
+| A name that starts with a dot, such as `..data` | Ignores it. It is the kubelet's own |
+
+There is no ownership rule. The node broker runs as root, or the Secret's
+`fsGroup` makes the files readable to it. A directory that does not open is
+fatal, and the broker does not start. A secret that has no file is a 502 on
+the route that reads it, with `check=credential`.
+
+The store is read-only. `Create`, `Update` and `Delete` return an error, and
+nothing writes to the directory. A secret with a lifecycle is still renewed,
+as [Renewal on the host](secrets.md#renewal-on-the-host) describes, with one
+difference. The renewed document stays in memory, because there is nowhere to
+write it. The broker logs once per secret that it cannot write the credential
+back, and serves the value it has. `GET /status` does not name the secret in
+`pending`, because no write is waiting. A restart starts from the file again,
+and a changed file replaces the held value at the next recheck, within five
+minutes. See [The renewal journal](secrets.md#the-renewal-journal).
+
+### What a node broker refuses
+
+A node has no host `aws` CLI and no AWS profile. A broker started with
+`--listen` or `--secret-dir` refuses a registration that names a route that
+vends, which is a route on the `aws` preset, with 400 at `POST /sandboxes`:
+
+```
+sandbox pod-7f3a: route aws vends AWS keys through the host's aws CLI and profile, and a broker started with --listen has neither. Use the platform's own credential vending for this workload
+```
+
+The error names the route and the flag. The broker runs no `aws`, keeps no
+state for the sandbox, and does not register its other routes. The platform
+gives a workload on a node its AWS keys by its own means, such as a role
+bound to the pod.
+
+A `gcp` route whose secret is a gcloud pointer is refused the same way, with
+400. It runs the host's `gcloud`, and a node has no user login for it. On
+GKE, `gcloud` there falls back to the node's own service account, an
+identity nobody named for the sandbox:
+
+```
+sandbox pod-7f3a: route gcp mints Google tokens through the host's gcloud CLI and login, and a broker started with --secret-dir has neither. On a node, gcloud would mint as the node's own service account. Store a token the platform mints for this workload instead of a gcloud pointer
+```
+
+A `gcp` route whose secret is a token is served. A mounted Secret can change
+while the broker runs, so a node broker also refuses a pointer at the
+request: the answer is 502, `broker.log` carries the error, and `gcloud` does
+not run.
+
+The rest of the registration checks are the ones everywhere else. A route
+mode the build does not serve, `splice` for one, is refused with 400 and
+`route mode splice is not part of this build of brig`. A sandbox with
+`address` is refused when it also names `brigInternal` or `modes`, and when
+the broker has no `--listen`. `uid` is refused without `address`, or when it
+is not letters, digits and dashes, at most 64 of them. A shared `address` is
+a 409, unless both registrations carry different `uid` values.
 
 ## Routes that vend
 
@@ -746,6 +1224,7 @@ The broker runs the host's `aws` CLI, found on its `PATH`:
 | --- | --- |
 | role | `aws sts assume-role --profile <p> --role-arn <arn> --role-session-name <sandbox-id> [--source-identity <id>] --duration-seconds <s> [--policy-arns arn=<policy>...] --output json` |
 | self | `aws configure export-credentials --profile <p> --format process` |
+| scoped | `aws sts get-scoped-credentials --profile <p> --policy <json> --scoped-session-description <sandbox-id> --duration-seconds <s> --output json` |
 
 The session name is the sandbox id, cut to 64 bytes, with each character
 outside `A-Za-z0-9+=,.@_-` replaced by `-`. The keys come back on stdout. No
@@ -754,18 +1233,26 @@ broker's environment with every `AWS_` variable removed. Each call has 30
 seconds. A credential with no `Expiration` is refused. `<s>` is the secret's
 `--session-duration` in seconds, 1800 by default. `--policy-arns` is passed
 only when the secret names session policies, one `arn=<policy>` for each.
+`<json>` is the scope policy that the secret stores, and the session
+description is the sandbox id, as the session name is. When STS answers
+that your session has less than `<s>` seconds left
+(`InsufficientSessionLifetime`), the broker runs the same scoped command once
+more without `--duration-seconds`, so the keys end with your session. If
+those keys would outlive `<s>` seconds, because your session was renewed
+between the two calls, it runs the first command again and uses its answer.
+No other command fetches the keys of a scoped secret.
 
 The broker holds the keys in memory, per sandbox and route. A request gets
 the keys held while they have at least 20 minutes left. Below that, the
 broker fetches new ones. Requests that arrive during a fetch wait for it, so
 a burst of requests is one call, and each gets the keys as `aws` returned
-them. Self mode can return keys with less than 20 minutes left. The broker
-serves those for one minute after the fetch while they are valid, so it runs
-`aws` at most once a minute per route. A failed fetch is an error even when
-older keys are held, since those are about to expire. After the secret is
-imported again with another profile, mode, role, session length or list of
-session policies, the next request fetches new keys. A sandbox removed from
-the broker takes its keys with it.
+them. Self and scoped mode can return keys with less than 20 minutes left.
+The broker serves those for one minute after the fetch while they are valid,
+so it starts a fetch at most once a minute per route. A failed fetch is an error
+even when older keys are held, since those are about to expire. After the
+secret is imported again with another profile, mode, role, session length,
+list of session policies or scope policy, the next request fetches new keys.
+A sandbox removed from the broker takes its keys with it.
 
 A fetch that fails is a 502 with `check=vend`:
 
@@ -773,6 +1260,8 @@ A fetch that fails is a 502 with `check=vend`:
 | --- | --- |
 | `aws` reports that the profile's SSO login has expired | names the fix, `aws sso login --profile <p>` |
 | No `aws` on the broker's `PATH` | names the AWS CLI v2 install page |
+| A scoped secret and an `aws` older than 2.41.2 | names the upgrade to 2.41.2 or later |
+| A scoped secret and a profile with no region, so the call reaches the STS global endpoint | names `aws configure set region <r> --profile <p>` |
 | Anything else | `brig broker: the credentials of route <route> could not be fetched; see the broker log` |
 
 The error of the last row goes to `broker.log`, with the sandbox and the
@@ -780,6 +1269,10 @@ route, and never to the guest or to the audit log. It can name paths of the
 host.
 
 ### Registration
+
+A broker started with `--listen` or `--secret-dir` refuses a route that vends
+at registration, before any of this. See
+[What a node broker refuses](#what-a-node-broker-refuses).
 
 A registration checks every route that vends before the broker answers,
 also when it is the same registration again. The broker resolves the secret,
@@ -805,8 +1298,14 @@ prints one line per route, which `-q` hides:
 ```
 brig: route aws: AWS role arn:aws:iam::111122223333:role/brig-coding-agent, assumed from your profile dev
 brig: route aws: AWS role arn:aws:iam::111122223333:role/brig-coding-agent with session policies arn:aws:iam::111122223333:policy/brig-read-ec2, assumed from your profile dev
+brig: route aws: AWS as your own identity, narrowed by the scope policy in the secret (profile dev)
 brig: route aws: AWS as your own identity (profile dev); the sandbox can do what you can
 ```
+
+While the sandbox is registered, `brig info` names the same identity in its
+BROKER row, and `brig info --json` in `broker.vends`. It reads them from
+`GET /status`, not from the secret, so it never decrypts the pointer. A
+sandbox that is not running has no entry, and `info` names no role.
 
 ## Minted tokens
 
@@ -821,7 +1320,8 @@ token or the pointer.
 A pointer is minted on a route with `services` alone. On any other route the
 broker answers 502 with `check=credential.gcponly` and sends nothing
 upstream, since the pointer names your gcloud configuration and service
-account.
+account. A broker started with `--listen` or `--secret-dir` mints no pointer.
+See [What a node broker refuses](#what-a-node-broker-refuses).
 
 ### Minting a token
 
@@ -1002,6 +1502,15 @@ takes the `isolated` posture, which gives the sandbox a network of its own.
 hull on `vz` and `qemu` takes its network from vmnet, and docker manages its
 own bridges, so neither has a gateway to answer the name on. A
 run with a route there is refused before boot, with exit `7`.
+
+**The address listener.** A pod has no divert socket. A broker started with
+`--listen` serves the same routes on a TCP address, with TLS and the same
+`brig.internal` certificate. The registration of a sandbox carries `address`,
+the pod's own IP, and the answer carries the CA the pod trusts. The platform
+resolves `brig.internal` to the listener. Each request carries the IP its
+connection came from, and the arrival check binds it to the sandbox registered
+with that IP, as a divert socket binds it to its own sandbox. See
+[Running the broker on a node](#running-the-broker-on-a-node).
 
 **link-local.** Plain HTTP to `169.254.170.2` on port 80, the address of
 the AWS container credential provider. The AWS SDKs need it:
@@ -1309,6 +1818,108 @@ would keep it on the host.
 A run with a route runs isolated. A run with a route and the `offline`
 posture is refused.
 
+## MCP servers
+
+The broker also stands in front of the remote MCP servers of a sandbox. The
+guest reaches one at `https://brig.internal/<sandbox-id>/mcp/<name>`, on the
+same per-sandbox divert socket as its routes. The loopback port and
+`169.254.170.2` never serve it. The code is the `internal/mcpproxy` package,
+which does not import the broker, and the broker serves it as one of its guest
+services. For what a server
+sees and what the tool allowlist does not stop, see
+[MCP servers](security.md#mcp-servers). The policy side is
+[MCP servers](policies.md#mcp-servers).
+
+An MCP server has its own registration, its own key file, `mcpkey`, and its
+own endpoints in the [control protocol](#control-protocol). Revoking it is
+the shared revocation of every guest service.
+
+| Part | What it is |
+| --- | --- |
+| Credential | Read from Brig's store by the secret name of the server's `credential`, and held in the broker's memory. It is sent in the headers that `inject.headers` sets |
+| Token | `typ` is `brig-mcp`. A route checks for `brig-route`, so a route refuses an MCP token and MCP a route's. The sandbox key is derived by HKDF from `mcpkey`, with the info `brig-mcp:<id>:<nonce>`. The nonce is drawn at registration |
+| Revocation | `brig stop`, `brig rm` and a fresh boot remove the sandbox from the broker, routes and services together, with `DELETE /services/sandboxes/<id>`. The next exec after the MCP policy is detached removes the MCP registration alone, with `DELETE /services/mcp/sandboxes/<id>`, and keeps the routes. An exec whose policies name other servers than the registered ones removes the old registration, which revokes its token, and registers again. The next registration draws another nonce, so earlier tokens fail |
+| Delivery | `BRIG_MCP_TOKEN`, in the environment of the exec only, passed to the runtime by name. `/brig/mcp/mcp.json` names the variable and holds no token. It is not in argv and not in the guest home |
+
+A request is checked in this order, and each refusal is one line with no
+host path:
+
+1. It is not an upgrade or a `CONNECT`. If it is, 400.
+2. It arrived over `brig.internal`, on the divert socket of the sandbox in
+   its path. If not, 404.
+3. The sandbox is registered for MCP servers. If not, 404.
+4. It carries a valid MCP token of that sandbox. If not, 401.
+5. The path names a server of that sandbox. If not, 404.
+6. The body arrives within 10 seconds. If not, 400.
+7. The sandbox has fewer than 8 MCP calls in flight. If not, 503 with
+   `Retry-After: 1`.
+
+The proxy then answers a body over 1 MiB with 413, so a body that large can
+get 503 first. It decides on the JSON-RPC method, as
+[the policy page](policies.md#what-the-broker-forwards) lists. It sets the
+headers of the server and sends `Accept-Encoding: identity`, and answers 502
+to a response with any other `Content-Encoding`, because it cannot filter
+one it cannot read. It filters `tools/list` in a JSON or an event-stream
+response, and drops a message that has both a `method` and an `id`, a
+request from the server to the agent. It replaces the credential in a
+response with `[redacted]`, in each of the spellings a JSON string can give it.
+A call ends after 10 minutes, an answer that is still streaming included.
+
+### A credential the build supplies
+
+A server registered with a `source` takes its token from a helper, the
+`brig` in the directory of the broker's resolved executable. The broker runs
+it as `brig mcp-credential <args...> <url>`, with no input and only the
+variables brig passes the broker: those that find your own credentials, and
+`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, their lower case forms,
+`SSL_CERT_FILE` and `SSL_CERT_DIR`. brig passes the proxy and trust-store
+variables to the broker with a `BRIG_HELPER_` prefix, and the broker gives
+them their own names in the helper's environment alone. Under their own
+names, Go would use them for the broker's own connections, which carry route
+credentials. A run is bounded at 30 seconds.
+
+When a run registers, the broker checks the helper. It must be a regular
+executable file, not a link. It, its directory and every directory above it
+must be owned by you or root. None may be writable by other users, except a
+sticky directory that root owns, such as `/tmp`. Group write is accepted only
+for root's group and, on macOS, `admin`, whose members can become root. On
+macOS an ACL entry that allows a write, `append`, `add_file`,
+`add_subdirectory`, `delete`, `delete_child`, `writeattr`, `writeextattr`,
+`writesecurity` or `chown` fails the check. The refusal names the path and
+the reason. Install `brig` and `brig-broker` in a directory that only you or
+root can write, such as `~/.local/bin`.
+
+The broker runs a private copy of the `brig` it verified when the run
+registered from the host. The checks above pass a file the sandbox wrote as
+you, such as `bin/brig` in a checkout mounted read-write, and a file that is
+checked and then run by its path can be swapped in between. So when a
+registration with a source arrives, the broker copies the checked file into
+`helpers/` in its own directory, which has mode `0700`, names the copy by the
+SHA-256 of its bytes and gives it mode `0500`. A run of the helper, which the
+guest can trigger, runs that copy and never the original path, and refuses a
+copy that is not a regular file of yours with mode `0500`. The next
+registration from the host copies the helper in place, so an upgrade works
+after the next `brig run`. A copy no registration uses is removed.
+
+The helper prints one JSON line on stdout and exits 0:
+
+| Answer | Meaning |
+| --- | --- |
+| `{"token": "<t>", "expiresIn": <s>}` | The token, sent in place of `{value}`, and its lifetime in seconds, an integer from 1 to one year. A token with no lifetime, or another one, is an error |
+| `{"action": "<text>"}` | The person must do something on the host first. `initialize` is answered with no tools and the text in its instructions, `tools/list` is empty, and any other call gets a JSON-RPC error with the text |
+
+Any other output, or a non-zero exit, is an error for the broker log, with
+stderr and never stdout. A `brig` that has no `mcp-credential` verb is named
+as a build that does not supply MCP credentials.
+
+The broker keeps a token in memory until 120 seconds before it expires, or
+for half its lifetime when that is 240 seconds or less. It keeps an action
+answer for 5 seconds. After a 401 it asks the helper for a fresh token and
+retries once. Calls refused together share one run, and a token the server
+keeps refusing forces at most one run per 10 seconds. A registration that
+carries a source drops its cached token, and so does the removal or
+revocation of the last sandbox that uses it.
+
 ## Audit line
 
 The broker writes one line per request:
@@ -1325,16 +1936,32 @@ msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refacto
 | `path` | `<rest>`, without the query, cut to 256 bytes |
 | `status` | The status sent to the guest |
 | `dur` | The time from the request to the end of the response |
-| `check` | The check that refused the request |
-| `arrived` | The sandbox whose divert socket the request arrived on. A request on the loopback port has none |
-| `policy`, `rule`, `reason` | The refusal of a `request.allow` miss |
-| `dropped.<header>` | The number of values that `inject.headers.allow` dropped |
+| `check` | The check that refused the request. `body` is a `request.body` refusal or a body that is not JSON, and `tool_use` is a denied tool call that the broker rewrote in the answer |
+| `arrived` | The sandbox whose divert socket the request arrived on, or, on the address listener, the sandbox registered with the IP of its connection. A request on the loopback port has none, and so does one from an IP no sandbox registered |
+| `policy`, `rule`, `reason` | The refusal of a `request.allow` miss, and of a `request.body` refusal, which shares these three fields. A `request.body` refusal has `check=body`, and `reason` is `model=<name>`, `max_tokens=<n>`, `tool=<name>`, `text` or `path`. `check=tool_use` is written once per denied `tool_use` block that the broker rewrites, with `reason=tool=<name>` |
+| `dropped.<header>` | The number of values that `inject.headers.allow` dropped. On a route with `request.body.tools`, `dropped.anthropic-beta` also counts the tool betas the broker drops |
 | `cert` | The fingerprint of the client certificate that the connection of the request presented, `sha256:` and 16 hex digits. Only on a route with `inject.tls.clientCertificate` |
 | `cert.notAfter` | The expiry of that certificate, in UTC. Written with `cert` |
 | `renew` | After an upstream 401: `retried`, `failed`, `interval` when a renewal was forced for the secret less than a minute before, or `body` when the body was not kept for a retry |
 | `where`, `encoding` | Where a [placeholder](#placeholder-detection) was found and how it was spelled. The `path` field of that line is `[redacted]`, and so is `method` when the token was in it |
 | `placeholder` | `partial` when only the start of the body was scanned |
 | `vended` | The access key id a route that vends answered with. Never the secret key or the session token |
+
+An MCP request writes `kind=mcp` in place of `route`, with these fields:
+
+| Field | What it is |
+| --- | --- |
+| `sandbox` | The sandbox whose divert socket the request arrived on, or the one the broker recorded for it |
+| `path` | The sandbox that the request path names, cut to 64 bytes |
+| `server` | The server, from the policy, cut to 64 bytes |
+| `method` | The JSON-RPC method, cut to 64 bytes |
+| `tool` | For `tools/call`, the tool, cut to 64 bytes |
+| `verdict` | `forwarded`, `refused:tool`, `refused:method`, `refused:batch`, `refused:parse`, `refused:params`, `refused:server-request`, `refused:encoding` or `error` |
+| `status`, `dur` | As above |
+| `check` | On a request refused before the proxy: `upgrade`, `arrival`, `sandbox`, `token`, `server`, `read` or `busy` |
+
+An MCP line never holds the arguments or results of a call, a header value
+or the token.
 
 The line never holds a credential, a token, a header value or a body.
 

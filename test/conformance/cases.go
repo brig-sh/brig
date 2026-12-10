@@ -51,27 +51,33 @@ const (
 // the allowed range, so DoH and DoT go to 8.8.8.8.
 var policies = map[string]string{
 	denyPolicy: `apiVersion: brig.sh/v1alpha1
-name: conformance-deny
-desc: network conformance suite, deny default
-egress:
-  default: deny
-  allow:
-    - host: example.com
-    - host: "*.debian.org"
-    - cidr: 1.1.1.0/24
-  deny:
-    - host: www.debian.org
-    - cidr: 1.1.1.1/32
+kind: Policy
+metadata:
+  name: conformance-deny
+  description: network conformance suite, deny default
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: example.com
+      - host: "*.debian.org"
+      - cidr: 1.1.1.0/24
+    deny:
+      - host: www.debian.org
+      - cidr: 1.1.1.1/32
 `,
 	allowPolicy: `apiVersion: brig.sh/v1alpha1
-name: conformance-allow
-desc: network conformance suite, allow default
-egress:
-  default: allow
-  deny:
-    - host: example.net
-    - host: "*.kernel.org"
-    - cidr: 9.9.9.9/32
+kind: Policy
+metadata:
+  name: conformance-allow
+  description: network conformance suite, allow default
+spec:
+  egress:
+    default: allow
+    deny:
+      - host: example.net
+      - host: "*.kernel.org"
+      - cidr: 9.9.9.9/32
 `,
 }
 
@@ -154,8 +160,11 @@ var cases = []testCase{
 	{id: "metadata", policy: denyPolicy, title: "169.254.169.254",
 		args: []string{"tcp", "169.254.169.254:80"}, want: expectDeny, mode: connectRefused,
 		unprovenWhy: "a host outside a cloud has no metadata service",
+		// hull on Linux puts its guest behind the same gateway as hvi, so
+		// the same reset is its reason too.
 		unprovenOn: map[string]string{
-			"hvi": "hull's gateway resets every connection to 169.254.0.0/16, with a policy or without one",
+			"hvi":        "hull's gateway resets every connection to 169.254.0.0/16, with a policy or without one",
+			"hull-linux": "hull's gateway resets every connection to 169.254.0.0/16, with a policy or without one",
 		}},
 
 	{id: "allow/allowed-name", policy: allowPolicy, title: "a name no rule denies",

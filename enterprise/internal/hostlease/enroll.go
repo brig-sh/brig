@@ -1,0 +1,421 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+)
+
+const (
+	// EnrollPath is the route that enrolls a host, relative to the deployment.
+	// It is the one place that names the route.
+	EnrollPath = "/api/v2/control-room/hosts/enroll"
+
+	// DefaultTimeout is how long one enrollment request may take.
+	DefaultTimeout = 10 * time.Second
+
+	// maxBody bounds the response read. A real answer is under 8 KiB, most of
+	// it the composite public key.
+	maxBody = 64 << 10
+
+	// algorithmEd25519 is what a record with no signing algorithm was pinned
+	// to: every record written before the composite key. Brig verifies no lease
+	// with it.
+	algorithmEd25519 = "ed25519"
+)
+
+// Errors a caller tells apart. None of them carries the token or the host key.
+var (
+	// ErrRevoked is a 403 host_revoked: the enrollment of this machine by this
+	// person was revoked.
+	ErrRevoked = errors.New("the server revoked this host's enrollment")
+	// ErrContained is a 403 host_revoked whose reason is contained: the
+	// deployment contained this host after a kill or a credential revoke. An
+	// administrator can release it, so it leaves no revoked marker.
+	ErrContained = errors.New("the server contained this host")
+	// ErrSignInInvalid is a 401: the server does not accept the sign-in.
+	ErrSignInInvalid = errors.New("the server does not accept the sign-in")
+	// ErrSigningKeyChanged is a later enrollment that returned another signing
+	// key than the one pinned at the first.
+	ErrSigningKeyChanged = errors.New("the server's signing key changed")
+)
+
+// Deps are what Enroll needs from the host. A zero field takes its default.
+type Deps struct {
+	// HTTP sends the request. The default sends no redirect on, so the bearer
+	// token never goes to another host.
+	HTTP *http.Client
+	// Timeout bounds the request; the default is DefaultTimeout.
+	Timeout time.Duration
+	// LeaseTimeout bounds one lease request, the whole of it; the default is
+	// DefaultLeaseTimeout.
+	LeaseTimeout time.Duration
+	// Hostname, MachineID and HardwareSerial describe this host.
+	Hostname       func() (string, error)
+	MachineID      func() (string, error)
+	HardwareSerial func() string
+	// Version is the brig version sent with the request.
+	Version string
+	// Now is the clock for EnrolledAt.
+	Now func() time.Time
+	// GenerateReportingKey makes the host's own signing key, the one it signs its
+	// report batches with. The default is compsig.GenerateKey. The public half
+	// goes to the deployment at enrollment and the private half into the record.
+	GenerateReportingKey func() (*compsig.PrivateKey, error)
+}
+
+func (d Deps) withDefaults() Deps {
+	if d.Timeout <= 0 {
+		d.Timeout = DefaultTimeout
+	}
+	if d.LeaseTimeout <= 0 {
+		d.LeaseTimeout = DefaultLeaseTimeout
+	}
+	if d.HTTP == nil {
+		d.HTTP = nofireauth.NewHTTPClient(d.Timeout)
+	}
+	if d.Hostname == nil {
+		d.Hostname = HostName
+	}
+	if d.MachineID == nil {
+		d.MachineID = MachineID
+	}
+	if d.HardwareSerial == nil {
+		d.HardwareSerial = HardwareSerial
+	}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.GenerateReportingKey == nil {
+		d.GenerateReportingKey = compsig.GenerateKey
+	}
+	return d
+}
+
+// HostRecord is one enrollment of this host with one deployment.
+type HostRecord struct {
+	Deployment       string `json:"deployment"`
+	ConnectorID      string `json:"connector_id"`
+	Host             string `json:"host"`
+	MachineID        string `json:"machine_id"`
+	Team             string `json:"team,omitempty"`
+	ReportOnly       bool   `json:"report_only"`
+	HostKey          string `json:"host_key"`
+	SigningKeyID     string `json:"signing_key_id"`
+	SigningPublicKey []byte `json:"signing_public_key"`
+	// SigningAlgorithm is the algorithm of SigningPublicKey. It is empty in a
+	// record written before Brig pinned it, which means ed25519; see
+	// Algorithm.
+	SigningAlgorithm string `json:"signing_algorithm,omitempty"`
+	// ReportingKeyID, ReportingKey and ReportingCustody are the host's own
+	// signing key, the one it signs its report batches with. ReportingKey is the
+	// secret half, kept in the keychain beside the host key; the others are safe
+	// to show. A record written before this field was added holds none, and such
+	// a host reports nothing until the next brig login mints one.
+	ReportingKeyID   string `json:"reporting_key_id,omitempty"`
+	ReportingKey     string `json:"reporting_key,omitempty"`
+	ReportingCustody string `json:"reporting_custody,omitempty"`
+	// Trust is the SSL_CERT_FILE and SSL_CERT_DIR the person accepted at login,
+	// as absolute paths, keyed by the variable name. The reporting agent sends
+	// only when the environment's trust store is unset or equal to these, so it
+	// never reads a trust store the sign-in did not accept, and it never reads
+	// the sign-in itself.
+	Trust      map[string]string `json:"trust,omitempty"`
+	EnrolledAt time.Time         `json:"enrolled_at"`
+	// Revoked is set when the deployment answered host_revoked at enrollment.
+	// The record stays, with its pinned key, so a run is refused instead of
+	// running as if the host were not enrolled. A later enrollment that the
+	// deployment accepts replaces it; brig logout deletes it.
+	Revoked   bool      `json:"revoked,omitempty"`
+	RevokedAt time.Time `json:"revoked_at,omitzero"`
+	// Contain is the person's answer at login when the deployment granted the
+	// contain or the introspect capability: ContainAccepted or ContainDeclined,
+	// or "" when it was not asked. One question covers both: introspection
+	// installs a warden that can hold and kill this host's sandboxes, which is
+	// what contain lets the deployment do. The agent takes containment
+	// commands only when it is ContainAccepted, so a lease that later grants
+	// contain does not reach a host whose person was never asked.
+	Contain string `json:"contain,omitempty"`
+	// Introspection is set by brig host introspection enable and cleared by
+	// disable. On such a host the warden reports the broker's routes, refusals
+	// included, so the reporting agent leaves its broker_decision source out
+	// and a refusal reaches the deployment once.
+	Introspection bool `json:"introspection,omitempty"`
+	// Offered is the capabilities the enrollment answer named. It is not kept:
+	// brig login reads it to ask about contain before the record is stored, and
+	// afterwards only the lease says what the deployment grants.
+	Offered []string `json:"-"`
+}
+
+// The answers HostRecord.Contain holds.
+const (
+	ContainAccepted = "accepted"
+	ContainDeclined = "declined"
+)
+
+// Algorithm is the signing algorithm the record pinned, with an empty field
+// read as ed25519.
+func (r HostRecord) Algorithm() string {
+	if r.SigningAlgorithm == "" {
+		return algorithmEd25519
+	}
+	return r.SigningAlgorithm
+}
+
+type enrollRequest struct {
+	Host           string            `json:"host"`
+	MachineID      string            `json:"machine_id"`
+	HardwareSerial string            `json:"hardware_serial,omitempty"`
+	BrigVersion    string            `json:"brig_version"`
+	SigningKey     *enrollSigningKey `json:"signing_key,omitempty"`
+}
+
+// enrollSigningKey is the host's own signing key as the enroll request carries
+// it: the algorithm, the public half as base64, and the custody grade of how
+// the private half is held. The grade is user-readable, the one an in-memory
+// key reports: the server records with every later batch that the key is a
+// value any process of the user can read.
+type enrollSigningKey struct {
+	Algorithm string `json:"algorithm"`
+	PublicKey string `json:"public_key"`
+	Custody   string `json:"custody"`
+}
+
+type enrollResponse struct {
+	Connector struct {
+		ID         string `json:"id"`
+		Host       string `json:"host"`
+		Team       string `json:"team"`
+		ReportOnly bool   `json:"report_only"`
+	} `json:"connector"`
+	HostKey string `json:"host_key"`
+	// Capabilities is what the deployment grants this host, as a lease names
+	// them. A deployment that does not send it grants nothing here; the first
+	// lease still can.
+	Capabilities []string `json:"capabilities"`
+	Signing      struct {
+		KeyID     string `json:"key_id"`
+		Algorithm string `json:"algorithm"`
+		PublicKey string `json:"public_key"`
+	} `json:"signing"`
+}
+
+type errorResponse struct {
+	Code  string `json:"code"`
+	Error struct {
+		Code string `json:"code"`
+	} `json:"error"`
+	// Holder is the connector that already holds the host name, sent with a
+	// 409 host_connector_taken. An older server does not send it.
+	Holder *struct {
+		ConnectorID string `json:"connector_id"`
+	} `json:"holder"`
+}
+
+// is reports whether the answer carries code, as error.code or as the
+// top-level code.
+func (e errorResponse) is(code string) bool {
+	return e.Code == code || e.Error.Code == code
+}
+
+// Enroll enrolls this host with the deployment d, using the access token of the
+// sign-in. It returns the record to keep. ErrRevoked, ErrContained and
+// ErrSignInInvalid mean the server answered 403 host_revoked, 403
+// host_revoked with the reason contained, or 401. A 409 host_connector_taken
+// means another connector of the account, such as an operator agent, already
+// holds the host name; its error names the host name and, when the server sends
+// it as a UUID, the holder's connector id, and says that an administrator must
+// revoke that connector. Any other error means the enrollment did not happen,
+// and its text is safe to show: it holds no token and no key.
+func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token string) (HostRecord, error) {
+	deps = deps.withDefaults()
+	host, err := deps.Hostname()
+	host = strings.ToLower(strings.TrimSpace(host))
+	if errors.Is(err, ErrInvalidHostName) {
+		return HostRecord{}, err
+	}
+	if err != nil || host == "" {
+		return HostRecord{}, errors.New("cannot read the host name")
+	}
+	mid, err := deps.MachineID()
+	if err != nil {
+		return HostRecord{}, err
+	}
+	// The host's own signing key is minted here so its public half can go in the
+	// enrollment request. Its private half is kept only on a successful
+	// enrollment, below, never written on a request that then fails.
+	reportKey, err := deps.GenerateReportingKey()
+	if err != nil {
+		return HostRecord{}, errors.New("cannot generate the host's signing key")
+	}
+	reportKeyStr, err := reportKey.MarshalString()
+	if err != nil {
+		return HostRecord{}, errors.New("cannot encode the host's signing key")
+	}
+	signing := &enrollSigningKey{
+		Algorithm: compsig.Algorithm,
+		PublicKey: base64.StdEncoding.EncodeToString(reportKey.Public()),
+		Custody:   hoststmt.CustodyUserReadable,
+	}
+	body, err := json.Marshal(enrollRequest{Host: host, MachineID: mid, HardwareSerial: deps.HardwareSerial(), BrigVersion: deps.Version, SigningKey: signing})
+	if err != nil {
+		return HostRecord{}, errors.New("cannot build the enrollment request")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, deps.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.String()+EnrollPath, bytes.NewReader(body))
+	if err != nil {
+		return HostRecord{}, errors.New("the enrollment address is not valid")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "brig/"+deps.Version)
+	resp, err := deps.HTTP.Do(req)
+	if err != nil {
+		// The text of a transport error names the URL, never a header.
+		return HostRecord{}, fmt.Errorf("cannot reach %s: %s", d, nofireauth.CleanLine(redact(err.Error(), token)))
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return HostRecord{}, fmt.Errorf("cannot read the answer of %s", d)
+	}
+	if len(raw) > maxBody {
+		return HostRecord{}, fmt.Errorf("the answer of %s is larger than %d KiB", d, maxBody>>10)
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return HostRecord{}, ErrSignInInvalid
+	case http.StatusForbidden:
+		var e errorResponse
+		if json.Unmarshal(raw, &e) == nil && e.is("host_revoked") {
+			return HostRecord{}, revokedOrContained(raw)
+		}
+		return HostRecord{}, fmt.Errorf("%s refused the enrollment (HTTP 403)", d)
+	case http.StatusConflict:
+		// A laptop enrollment never takes over a host name that another
+		// connector holds, so only an administrator can free it. The text is
+		// Brig's own: of the server's answer only a connector id that parses as
+		// a UUID reaches it, so the server cannot put words on the terminal.
+		var e errorResponse
+		if json.Unmarshal(raw, &e) == nil && e.is("host_connector_taken") {
+			held := ""
+			if e.Holder != nil && isUUID(e.Holder.ConnectorID) {
+				held = " (connector " + e.Holder.ConnectorID + ")"
+			}
+			return HostRecord{}, errors.New(nofireauth.CleanMessage(fmt.Sprintf(
+				"another connector of %s already holds the host name %s%s; an administrator of %s must revoke it before this host can enroll",
+				d, host, held, d)))
+		}
+		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, resp.StatusCode)
+	case http.StatusNotFound:
+		return HostRecord{}, fmt.Errorf("%s does not support host enrollment (HTTP 404)", d)
+	default:
+		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, resp.StatusCode)
+	}
+
+	var r enrollResponse
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid JSON", d)
+	}
+	pub, err := checkAnswer(r)
+	if err != nil {
+		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid: %w", d, err)
+	}
+	rec := HostRecord{
+		Deployment:       d.String(),
+		ConnectorID:      r.Connector.ID,
+		Host:             host,
+		MachineID:        mid,
+		Team:             r.Connector.Team,
+		ReportOnly:       r.Connector.ReportOnly,
+		HostKey:          r.HostKey,
+		SigningKeyID:     r.Signing.KeyID,
+		SigningPublicKey: pub,
+		SigningAlgorithm: compsig.Algorithm,
+		ReportingKeyID:   reportKey.KeyID(),
+		ReportingKey:     reportKeyStr,
+		ReportingCustody: hoststmt.CustodyUserReadable,
+		EnrolledAt:       deps.Now().UTC(),
+		Offered:          r.Capabilities,
+	}
+	if h := strings.ToLower(strings.TrimSpace(r.Connector.Host)); h != "" {
+		rec.Host = h
+	}
+	return rec, nil
+}
+
+// checkAnswer validates a 200 answer and returns the signing public key. The
+// errors name the field, never its value.
+func checkAnswer(r enrollResponse) ([]byte, error) {
+	switch {
+	case r.Connector.ID == "":
+		return nil, errors.New("the connector id is empty")
+	case r.HostKey == "":
+		return nil, errors.New("the host key is empty")
+	case r.Signing.KeyID == "":
+		return nil, errors.New("the signing key id is empty")
+	case r.Signing.Algorithm != compsig.Algorithm:
+		// ed25519 included: the deployment no longer signs with it, and a key
+		// pinned now would have to verify every lease to come.
+		return nil, errors.New("the signing algorithm is not " + compsig.Algorithm)
+	}
+	pub, err := base64.StdEncoding.DecodeString(r.Signing.PublicKey)
+	if err != nil || len(pub) != compsig.PublicKeySize {
+		return nil, fmt.Errorf("the signing public key is not %d bytes of base64", compsig.PublicKeySize)
+	}
+	if _, err := compsig.ParsePublicKey(pub); err != nil {
+		return nil, errors.New("the signing public key is not a valid " + compsig.Algorithm + " key")
+	}
+	if r.Signing.KeyID != compsig.KeyID(pub) {
+		return nil, errors.New("the signing key id does not match the signing public key")
+	}
+	return pub, nil
+}
+
+// isUUID reports whether s is a UUID in its canonical text form: 32 hex digits
+// in groups of 8, 4, 4, 4 and 12, joined by dashes.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case i == 8 || i == 13 || i == 18 || i == 23:
+			if c != '-' {
+				return false
+			}
+		case '0' <= c && c <= '9', 'a' <= c && c <= 'f', 'A' <= c && c <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// redact removes the token from s, for text that comes from a library.
+func redact(s, token string) string {
+	if token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, token, "[token]")
+}

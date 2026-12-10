@@ -354,7 +354,7 @@ func TestParseModeStrictRefusesATypo(t *testing.T) {
 func TestBootAssetsPolicyPinsItsOwnRepoAndWorkflow(t *testing.T) {
 	p := BootAssetsPolicy()
 	for _, want := range []string{
-		"NOFireAI/hull-assets",
+		"brig-sh/boot-assets",
 		`build-assets\.yml`,
 		"token.actions.githubusercontent.com",
 	} {
@@ -371,8 +371,19 @@ func TestBootAssetsPolicyPinsItsOwnRepoAndWorkflow(t *testing.T) {
 	if p.Registry == DefaultPolicy().Registry {
 		t.Error("the boot assets share the image registry prefix, so one policy would check both")
 	}
-	if !strings.HasPrefix("ghcr.io/nofireai/hull-assets:linux-amd64", p.Registry) {
-		t.Errorf("the published bundle is not under the policy's prefix %q", p.Registry)
+	// One prefix covers the bundle by tag and by digest: a pinned
+	// BRIG_BOOT_ASSETS_REF that fell outside it would boot unchecked.
+	for _, ref := range []string{
+		"ghcr.io/brig-sh/boot-assets:0.2.3-linux-amd64",
+		"ghcr.io/brig-sh/boot-assets@sha256:" + strings.Repeat("a", 64),
+	} {
+		if !strings.HasPrefix(ref, p.Registry) {
+			t.Errorf("the published bundle %s is not under the policy's prefix %q", ref, p.Registry)
+		}
+	}
+	// The images share the organisation, and they are not the bundle.
+	if strings.HasPrefix("ghcr.io/brig-sh/community-images/claude:latest", p.Registry) {
+		t.Errorf("the boot-assets prefix %q claims the guest images", p.Registry)
 	}
 }
 
@@ -624,6 +635,78 @@ func TestATimedOutSignatureCheckStaysFailed(t *testing.T) {
 		}
 		if msg := got.Message(); strings.Contains(msg, "DID NOT VERIFY") || !strings.Contains(msg, "did not answer") {
 			t.Errorf("%s: message = %q", what, msg)
+		}
+	}
+}
+
+// The refusal for a signature that does not verify names the policy that
+// decided. Under a replaced policy the image never claimed to come from
+// brig-sh: it matched the registry the host set.
+func TestFailedAndMismatchNameTheReplacedPolicy(t *testing.T) {
+	const note = "BRIG_VERIFY_REGISTRY, BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER " +
+		"is set, so this is not brig's own check"
+	replaced := DefaultPolicy()
+	replaced.Registry = "registry.example.com/team/"
+	replaced.Identity = `^https://example\.com/signer$`
+	replaced.Issuer = "https://issuer.example.com"
+
+	cases := []struct {
+		name string
+		res  Result
+		want string
+	}{
+		{"failed, default policy",
+			Result{Policy: DefaultPolicy(), Outcome: Failed, Image: "img", Detail: "bad sig"},
+			"image img claims to be published by brig-sh, but its signature DID NOT VERIFY: bad sig"},
+		{"failed, replaced policy",
+			Result{Policy: replaced, Outcome: Failed, Image: "img", Detail: "bad sig"},
+			"image img is under the registry of the replaced trust policy, but its signature " +
+				"DID NOT VERIFY (" +
+				note + "): bad sig"},
+		{"not ours, default policy",
+			Result{Policy: DefaultPolicy(), Outcome: NotOurs, Image: "img"},
+			"image img is not published by brig-sh, so there is no signature of ours to check. " +
+				"That is expected for your own image. Boot it only if you trust where it came from"},
+		{"not ours, replaced policy",
+			Result{Policy: replaced, Outcome: NotOurs, Image: "img"},
+			"image img is not under registry.example.com/team/, the registry this check trusts, " +
+				"so there is no signature to check it against. Boot it only if you trust where it came from"},
+		{"mismatch, default policy",
+			Result{Policy: DefaultPolicy(), Outcome: Mismatch, Image: "img", Ours: true,
+				Local: "sha256:aaa", Digest: "sha256:bbb"},
+			"image img claims to be published by brig-sh, but the copy in your local store " +
+				"is sha256:aaa, NOT the sha256:bbb that verified. Booting the verified digest"},
+		{"mismatch, replaced policy",
+			Result{Policy: replaced, Outcome: Mismatch, Image: "img", Ours: true,
+				Local: "sha256:aaa", Digest: "sha256:bbb"},
+			"image img matched the replaced trust policy, but the copy in your local store " +
+				"is sha256:aaa, NOT the sha256:bbb that verified (" + note + "). Booting the verified digest"},
+	}
+	for _, c := range cases {
+		got := c.res.Message()
+		if got != c.want {
+			t.Errorf("%s:\n got  %q\n want %q", c.name, got, c.want)
+		}
+		if c.res.Policy.Replaced() && strings.Contains(got, "brig-sh") {
+			t.Errorf("%s: a replaced policy names brig-sh: %q", c.name, got)
+		}
+	}
+}
+
+// The repository the boot bundles left is named by reference, tag or digest,
+// in any spelling of its host, and a repository that only starts with the
+// same bytes is not it.
+func TestRetiredBootAssetsNamesOnlyTheOldRepository(t *testing.T) {
+	for ref, want := range map[string]bool{
+		"ghcr.io/nofireai/hull-assets:darwin-arm64":                      true,
+		"ghcr.io:443/NOFireAI/hull-assets:0.1.14-linux-amd64":            true,
+		"ghcr.io/nofireai/hull-assets@sha256:" + strings.Repeat("a", 64): true,
+		"ghcr.io/nofireai/hull-assets-mirror:darwin-arm64":               false,
+		"ghcr.io/brig-sh/boot-assets:0.2.3-darwin-arm64":                 false,
+		"ghcr.io/nofireai/urunc-claude-desktop:aarch64":                  false,
+	} {
+		if got := RetiredBootAssets(ref); got != want {
+			t.Errorf("RetiredBootAssets(%q) = %v, want %v", ref, got, want)
 		}
 	}
 }

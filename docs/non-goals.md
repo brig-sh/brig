@@ -1,7 +1,7 @@
 # What Brig will not do
 
 Brig delegates every mechanical operation to a runtime it does not own. It
-keeps its dependencies to four and needs no account. It adds only the
+keeps its dependencies to four and needs no account to run. It adds only the
 things that the runtime has no concept of. The limits below are written
 decisions, so a proposal to cross one has a place to start.
 
@@ -45,7 +45,11 @@ which are the ones an agent performs:
 
 - `git push`
 - a vendor CLI that refreshes its token
-- an MCP server that holds its own connection
+- a `stdio` MCP server, which runs in the guest, or an MCP server that
+  signs in with OAuth
+
+Brig does broker a remote MCP server over HTTP that takes a static token.
+See [MCP servers](policies.md#mcp-servers).
 
 The proxy also has a cost on the host. A process that terminates TLS for the
 guest holds every credential in cleartext, on the host, for the life of the
@@ -68,9 +72,22 @@ pointed at it, and nothing else.
 - A runtime offers a credential broker with a per-request hook, so the
   plaintext lives somewhere other than a Brig process.
 
-## A hosted control plane or account
+## A required account
 
-There is nothing to sign in to. Every piece of state is on your disk:
+Brig Enterprise has an optional NOFire AI account. This replaces the earlier
+non-goal of no hosted control plane or account.
+[`brig login`](cli-enterprise.md#brig-login) signs you in. Nothing in Brig
+needs it, and one optional feature uses it: [session
+recording](cli-enterprise.md#session-recording), which your organization
+turns on at the deployment. A run whose input or output is not a terminal, or
+whose stdin and stdout are different terminals, is not recorded and runs
+exactly as it does without recording, and so is a run on a runtime other than
+hull. A run that could be recorded, with an expired sign-in, pauses before the
+command starts and signs you in again, and runs unrecorded if you do not
+finish. Brig Community has no account. `brig run`, `brig sh` and every other verb
+work without an account.
+
+Every piece of state a run needs is still on your disk:
 
 | State | Location |
 | --- | --- |
@@ -79,18 +96,22 @@ There is nothing to sign in to. Every piece of state is on your disk:
 | Guest homes | `~/.brig/homes` |
 | Sessions | The inventory of `brigd` |
 
-Brig registers nowhere. [Telemetry](telemetry.md) lists the anonymous usage
-events it sends, and how to turn them off.
+The login token is stored in your keychain under its own service, and a
+sandbox never receives it. [The NOFire AI login
+token](security.md#the-nofire-ai-login-token) lists the limits.
+[Telemetry](telemetry.md) stays anonymous when you are logged in.
 
-Nothing we run can be down while you try to boot a sandbox. An account also
-widens the security page. The threat model of Brig then has to include our
-servers, our operators and our outages. Today it has to mention none of
-them.
+A run still boots with no network and no account. A signed-in Brig Enterprise
+run asks the deployment once, with a 3 second timeout, whether to record it,
+and goes on unrecorded on any failure. So an outage on our side cannot stop a
+sandbox from booting. The account adds our servers to the threat model for
+`brig login` and `brig logout`, and for every signed-in run, because a signed-in
+run asks the deployment whether to record it even when the answer is no.
+[Session recording](security.md#session-recording) lists what that sends.
 
-**Reopens when** a feature that people want is impossible without a shared
-service. Even then, it ships as a separate opt-in service and not as a
-requirement. Brig without an account keeps doing everything it does today,
-permanently.
+**Reopens when** a feature requires the account for a run, and not only for a
+service beside it. A required account is still a non-goal. Brig without an
+account keeps doing everything it does today, permanently.
 
 ## SDKs in several languages
 
@@ -130,7 +151,9 @@ early.
 
 A live interface must also stay in the middle of a session, and Brig does
 not. `brig sh` replaces itself with the runtime, so `^C` and the exit status
-belong to the agent. [docs/security.md](security.md) explains that cost and
+belong to the agent. A recorded run of Brig Enterprise is the one exception:
+Brig stays the parent to record the output, and passes the terminal and the
+exit status through. [docs/security.md](security.md) explains that cost and
 accepts it.
 
 **Reopens when** the CLI covers the whole surface and someone shows a task

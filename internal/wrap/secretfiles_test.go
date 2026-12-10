@@ -13,9 +13,9 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
-// guestFake is a guest that answers the four questions delivery asks -- what
-// is mounted, what filesystem a path sits on, what a file looks like and how
-// big it is -- and records every command it was given.
+// guestFake is a guest that answers the questions delivery asks -- what is
+// mounted and what filesystem a path sits on -- and records every command it
+// was given.
 //
 // A recording double rather than a stub, because the ORDER is the design: pin
 // before cover, cover before bind, create before write. A double that answered
@@ -36,12 +36,11 @@ type guestFake struct {
 	fail  map[string]error
 	// fed is the size of every Feed's stdin, in order.
 	fed []int
-	// feedLimit is what MaxFeed answers: hull's bound by default, and 0 for
-	// a runtime that carries any size in one Feed.
+	// feedLimit is what MaxFeed answers: 0 by default, which is a runtime
+	// that carries any size in one Feed.
 	feedLimit int
-	// dropEveryOtherFeed makes odd-numbered feeds report success while
-	// writing nothing, to stand in for a piece that never reached the file.
-	dropEveryOtherFeed bool
+	// dropTail is how many bytes at the end of a Feed never reach the guest.
+	dropTail int
 }
 
 type guestFile struct {
@@ -58,9 +57,6 @@ func newGuestFake() *guestFake {
 		files:  map[string]*guestFile{},
 		swaps:  "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
 		fail:   map[string]error{},
-		// The same bound the hull adapter declares, so the tests below
-		// exercise the piece loop the way a real run does.
-		feedLimit: 2048,
 	}
 }
 
@@ -147,27 +143,15 @@ func (g *guestFake) chown(user, target string) error {
 	return nil
 }
 
+// stat answers the one question delivery still asks by path: what the covered
+// directories sit on. A stat of a credential path is a check of something a
+// root guest can replace before it is opened, so it fails the test.
 func (g *guestFake) stat(argv []string) (string, error) {
 	target := argv[len(argv)-1]
-	if argv[1] == "-f" {
-		return g.fstypeOf(target), nil
+	if argv[1] != "-f" || strings.HasSuffix(target, ".credentials.json") {
+		return "", fmt.Errorf("delivery checked %s by path", target)
 	}
-	f, ok := g.files[target]
-	if !ok {
-		return "", fmt.Errorf("stat on %s, which does not exist", target)
-	}
-	switch argv[2] {
-	case "%s":
-		return fmt.Sprint(len(f.body)), nil
-	default:
-		kind := "regular file"
-		if f.body == "" {
-			// What stat actually says about a file that has just been
-			// created, and the reason the check reads the type as a prefix.
-			kind = "regular empty file"
-		}
-		return fmt.Sprintf("%s|%s|%s", kind, f.owner, f.mode), nil
-	}
+	return g.fstypeOf(target), nil
 }
 
 // fstypeOf walks up to the nearest mount, the way stat -f does.
@@ -180,22 +164,12 @@ func (g *guestFake) fstypeOf(target string) string {
 	return "fuseblk"
 }
 
-// shell handles the two scripts delivery runs: the create, and the touch that
+// shell handles the one script delivery runs without a value: the touch that
 // makes a file-shaped mount target.
 func (g *guestFake) shell(argv []string) error {
 	script, args := argv[2], argv[4:]
-	switch {
-	case strings.Contains(script, "dirname"):
+	if strings.Contains(script, "dirname") {
 		g.files[args[0]] = &guestFile{owner: "root", mode: "600"}
-		return nil
-	case strings.Contains(script, "set -C"):
-		target, user, mode := args[0], args[1], args[2]
-		dir := target[:strings.LastIndex(target, "/")]
-		if owner := g.files[dir]; owner == nil || owner.owner != guestRootUser {
-			return fmt.Errorf("a credential was created in %s while %s owned it, so the "+
-				"sandbox could have planted a symlink at %s", dir, ownerOf(g.files[dir]), target)
-		}
-		g.files[target] = &guestFile{owner: user, mode: strings.TrimLeft(mode, "0")}
 		return nil
 	}
 	return fmt.Errorf("unexpected script %q", script)
@@ -208,27 +182,34 @@ func ownerOf(f *guestFile) string {
 	return f.owner
 }
 
+// Feed answers secretFileScript as a guest nobody is attacking would.
+// TestASwappedCredentialPathNeverTakesTheValue runs the script itself.
 func (g *guestFake) Feed(spec runtime.ExecSpec) error {
 	g.record(spec)
+	if len(spec.Cmd) != 9 || spec.Cmd[2] != secretFileScript {
+		return fmt.Errorf("a value was fed to %q", spec.Cmd)
+	}
+	target, user, mode, size := spec.Cmd[4], spec.Cmd[5], spec.Cmd[7], spec.Cmd[8]
+	if want := strings.TrimLeft(spec.Cmd[6], "0"); mode != want {
+		return fmt.Errorf("the mode is checked as %s and set to %s", mode, want)
+	}
 	body, err := io.ReadAll(spec.Stdin)
 	if err != nil {
 		return err
 	}
 	g.fed = append(g.fed, len(body))
-	if g.dropEveryOtherFeed && len(g.fed)%2 == 0 {
-		return nil
+	dir := target[:strings.LastIndex(target, "/")]
+	if owner := g.files[dir]; owner == nil || owner.owner != guestRootUser {
+		return fmt.Errorf("a credential was created in %s while %s owned it, so the "+
+			"sandbox could have planted a symlink at %s", dir, ownerOf(g.files[dir]), target)
 	}
-	target := spec.Cmd[len(spec.Cmd)-1]
-	f, ok := g.files[target]
-	if !ok {
-		return fmt.Errorf("fed %s, which does not exist", target)
+	if fstype := g.fstypeOf(dir); fstype != "tmpfs" {
+		return fmt.Errorf("its directory sits on %s", fstype)
 	}
-	// `cat >>` appends, `cat >` replaces: the same distinction the guest's
-	// shell makes.
-	if strings.Contains(spec.Cmd[2], ">>") {
-		f.body += string(body)
-	} else {
-		f.body = string(body)
+	body = body[:len(body)-g.dropTail]
+	g.files[target] = &guestFile{owner: user, mode: mode, body: string(body)}
+	if got := fmt.Sprint(len(body)); got != size {
+		return fmt.Errorf("it holds %s bytes after delivery, not the %s written", got, size)
 	}
 	return nil
 }
@@ -565,60 +546,44 @@ func indexOf(t *testing.T, log []string, prefix string) int {
 	return -1
 }
 
-// hull's exec stalls on one stdin frame over about 3.7 KB (brig-sh/hull#82),
-// and a credential document with plugin state is 3846 bytes. A runtime that
-// declares a feed limit gets the value in pieces no larger than it, each
-// its own exec, so no frame can be that large, and delivery checks the
-// whole of it landed.
-func TestDeliveryFeedsTheValueInPiecesHullCanCarry(t *testing.T) {
+// A second Feed is a second exec, which would have to open the path again, so
+// a value over the limit of the runtime is refused and no file is created.
+func TestAValueOverTheFeedLimitIsRefusedBeforeAnythingIsWritten(t *testing.T) {
 	g := newGuestFake()
+	g.feedLimit = 2048
 	c := deliveryConfig(t, g)
-	value := strings.Repeat(`{"claudeAiOauth":"0123456789abcdef"}`, 300) // 10.8 KB
-	c.secrets = creds.Resolution{Values: map[string]string{"cred": value}}
-	if err := c.deliverSecretFiles(); err != nil {
-		t.Fatalf("deliverSecretFiles: %v", err)
+	c.secrets = creds.Resolution{Values: map[string]string{"cred": strings.Repeat("v", g.feedLimit+1)}}
+	err := c.deliverSecretFiles()
+	if err == nil || !strings.Contains(err.Error(), "at most 2048") {
+		t.Fatalf("err = %v, want one that names the limit", err)
 	}
-	cred := g.files["/home/x/.claude/.credentials.json"]
-	if cred == nil || cred.body != value {
-		t.Fatal("the credential did not arrive whole")
+	if len(g.fed) != 0 {
+		t.Errorf("feeds = %v, want none", g.fed)
 	}
-	if len(g.fed) < 2 {
-		t.Fatalf("the value went over in %d feed(s); a frame that size stalls hull", len(g.fed))
-	}
-	total := 0
-	for i, n := range g.fed {
-		if n > g.MaxFeed() {
-			t.Errorf("feed %d carried %d bytes, over the %d-byte limit", i, n, g.MaxFeed())
-		}
-		total += n
-	}
-	if total != len(value) {
-		t.Errorf("the feeds carried %d bytes in total, want %d", total, len(value))
+	if _, ok := g.files["/home/x/.claude/.credentials.json"]; ok {
+		t.Error("a credential file was created")
 	}
 }
 
-// The size check after delivery compares against the value's length, not
-// against zero, so a piece that went missing is caught.
+// The size check compares against the value's length, not against zero, so a
+// tail that went missing is caught.
 func TestDeliveryChecksTheWholeValueLanded(t *testing.T) {
 	g := newGuestFake()
 	c := deliveryConfig(t, g)
-	value := strings.Repeat("v", 3*g.MaxFeed())
-	c.secrets = creds.Resolution{Values: map[string]string{"cred": value}}
-	g.dropEveryOtherFeed = true
+	g.dropTail = 1
 	err := c.deliverSecretFiles()
 	if err == nil {
-		t.Fatal("delivery reported success with pieces missing")
+		t.Fatal("delivery reported success with a byte missing")
 	}
 	if !strings.Contains(err.Error(), "bytes") {
 		t.Errorf("err = %v, want it to say how much landed", err)
 	}
 }
 
-// A runtime that declares no feed limit gets the whole value in one Feed:
-// the piece loop is hull's workaround, not a cost every backend pays.
+// The whole value goes over in one Feed, whatever its size: one exec holds one
+// descriptor.
 func TestARuntimeWithoutAFeedLimitGetsTheValueWhole(t *testing.T) {
 	g := newGuestFake()
-	g.feedLimit = 0
 	c := deliveryConfig(t, g)
 	value := strings.Repeat("v", 10000)
 	c.secrets = creds.Resolution{Values: map[string]string{"cred": value}}

@@ -42,10 +42,15 @@ func (c *Config) Status(set creds.Set) {
 			c.sayf("  %s", n)
 		}
 	}
-	if rcs := c.routeCredentials(); len(rcs) > 0 {
+	rcs := c.routeCredentials()
+	mcpName, mcpServers, mcpOK := c.mcpCredential()
+	if len(rcs) > 0 || mcpOK {
 		c.sayf("through the credential broker, a session token each:")
 		for _, rc := range rcs {
 			c.sayf("  %s(route: %s)", rc.Name, rc.Route)
+		}
+		if mcpOK {
+			c.sayf("  %s(mcp: %s)", mcpName, strings.Join(mcpServers, ", "))
 		}
 	}
 	c.reportDeny(set)

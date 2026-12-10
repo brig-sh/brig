@@ -2,7 +2,7 @@ package wrap
 
 import (
 	"errors"
-	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,6 +30,8 @@ type livenessRuntime struct {
 	boots   int
 	stops   int
 	removes int
+	// onRun, when set, runs at the start of each boot.
+	onRun func()
 }
 
 func (r *livenessRuntime) Kind() string                 { return "hull" }
@@ -37,6 +39,9 @@ func (r *livenessRuntime) Running(string) (bool, error) { return r.running, r.ru
 func (r *livenessRuntime) Stop(string) error            { r.stops++; return nil }
 func (r *livenessRuntime) Remove(string) error          { r.removes++; return nil }
 func (r *livenessRuntime) Run(spec runtime.RunSpec) error {
+	if r.onRun != nil {
+		r.onRun()
+	}
 	r.spec = spec
 	r.boots++
 	return nil
@@ -44,11 +49,21 @@ func (r *livenessRuntime) Run(spec runtime.RunSpec) error {
 func (r *livenessRuntime) Probe(runtime.ExecSpec) bool { return true }
 func (r *livenessRuntime) LogsHint(name string) string { return "hull logs " + name }
 
-// Output stands in for the guest reading its own home: a guest that mounts the
-// workspace reads back the marker brig put there.
-func (r *livenessRuntime) Output(runtime.ExecSpec) (string, error) {
-	b, err := os.ReadFile(filepath.Join(r.workspace, markerFile))
-	return string(b), err
+// Output stands in for the guest reading its own home. It runs the guest's
+// command on this machine, with the guest's path to the marker pointed at the
+// directory the guest mounts: a guest that mounts the workspace reads back the
+// marker brig put there, and one whose home went empty finds no marker, with
+// whatever the command does about that.
+func (r *livenessRuntime) Output(spec runtime.ExecSpec) (string, error) {
+	argv := make([]string, len(spec.Cmd))
+	for i, arg := range spec.Cmd {
+		if strings.HasSuffix(arg, "/"+markerFile) {
+			arg = filepath.Join(r.workspace, markerFile)
+		}
+		argv[i] = arg
+	}
+	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	return string(out), err
 }
 
 // livenessConfig is a run with nothing in its way: no secret files to deliver,

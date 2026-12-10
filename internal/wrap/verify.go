@@ -101,7 +101,10 @@ func (c *Config) verifyImage() error {
 // sees and what the runtime boots, and under the default pull policy those need
 // not be the same bytes -- the limitation documented in docs/security.md.
 func (c *Config) verifyTag() error {
+	end := c.phase("verifying " + c.Image)
 	res := checkTag(c.VerifyPolicy, c.Image)
+	end()
+	c.imageCheck = &res
 
 	switch res.Outcome {
 	case verify.Verified:
@@ -160,8 +163,11 @@ func (c *Config) verifyDigest() error {
 	// What the store already holds for this reference, so the resolve can be
 	// compared against it. A runtime that cannot say returns "", which reads as
 	// "no local copy" and raises no mismatch.
+	end := c.phase("verifying " + c.Image)
 	local, _ := c.Runtime.LocalDigest(c.Image)
 	res := checkDigest(c.VerifyPolicy, c.Image, local)
+	end()
+	c.imageCheck = &res
 
 	switch res.Outcome {
 	case verify.Verified, verify.NotOurs:
@@ -349,15 +355,16 @@ func (c *Config) confirm(question string) bool {
 // verifyBootAssets checks the kernel and initrd a genericBoot profile starts.
 //
 // brig verified the guest image and not the kernel that runs it, which is the
-// more privileged of the two: the initrd carries the in-guest agent, and seven
-// of the nine shipped profiles boot a bundle rather than their own image, so
-// this is the ordinary path rather than an edge case. The bundle is signed;
-// the check was simply never made.
+// more privileged of the two: the initrd carries the in-guest agent, and
+// every one of the hvi profiles (docs/profiles.md) boots a bundle rather
+// than its own image, so this is the ordinary path rather than an edge
+// case. The bundle is signed; the check was simply never made.
 //
 // It is a trust root of its own, so it uses its own policy: another
-// repository, another registry prefix, another workflow. Running it through
-// the image policy would land on NotOurs, which inspects nothing and reports
-// success -- worse than no check, because it reads like one.
+// repository and another workflow, under a prefix of its own. Run through the
+// image policy, it would be checked against the community-images workflow,
+// which never signs a bundle, and every boot would fail. See
+// verify.BootAssetsPolicy.
 //
 // The modes are the image's modes, so a reader has one rule to learn rather
 // than two. The signature covers the bundle's manifest, not the files on
@@ -373,13 +380,23 @@ func (c *Config) verifyBootAssets() error {
 	// and checkBootDigests checks that once the files are resolved, so a
 	// signature on the boot bundle has nothing to say here.
 	// The bundle runs on Linux alone, under nerdctl or under hull on Linux. On
-	// any other runtime, hull on macOS among them, a SHA256SUMS in a named
-	// directory is somebody's build and gets the boot bundle's check. The
-	// runtime says which it is: the name hull covers both.
-	if dir := os.Getenv("BRIG_BOOT_ASSETS"); dir != "" && runtime.BootsLinuxBundle(c.Runtime) {
+	// any other runtime, hull on macOS among them, a SHA256SUMS alone in a
+	// named directory is somebody's build, or hull's own record beside what it
+	// fetched, and gets the boot bundle's check. The runtime says which it is:
+	// the name hull covers both.
+	//
+	// A directory that holds a release's complete signed record, the
+	// checksums.txt and its signature files beside SHA256SUMS, is a release's
+	// on any runtime, and its record is what vouches for it. The macOS
+	// introspection package keeps one beside its telemetry guest, which the
+	// boot bundle does not list, so without this every introspected run on a
+	// Mac warned that nothing vouches for its kernel, and require refused it.
+	if dir := os.Getenv("BRIG_BOOT_ASSETS"); dir != "" {
 		// The runtime resolves the files from the absolute path, so the
 		// record's directory is kept in the same form.
-		if abs, err := filepath.Abs(dir); err == nil && verify.HasBundleRecord(abs) {
+		abs, err := filepath.Abs(dir)
+		if err == nil && (verify.HasSignedRecord(abs) ||
+			runtime.BootsLinuxBundle(c.Runtime) && verify.HasBundleRecord(abs)) {
 			c.bundleRecord = abs
 			return nil
 		}
@@ -392,7 +409,9 @@ func (c *Config) verifyBootAssets() error {
 	// unit test.
 	policy := verify.BootAssetsPolicy()
 	policy.Cosign = c.VerifyPolicy.Cosign
+	end := c.phase("verifying the boot assets " + ref)
 	res := checkDigest(policy, ref, "")
+	end()
 
 	switch res.Outcome {
 	case verify.Verified:
@@ -408,13 +427,31 @@ func (c *Config) verifyBootAssets() error {
 		// The bundle was pointed somewhere else, with BRIG_BOOT_ASSETS_REF or a
 		// mirror. brig has nothing to check there and says so rather than
 		// implying it checked.
-		if c.Verify == verify.Require {
-			return fmt.Errorf("refusing to boot: the boot assets at %s are not published "+
-				"by brig, so their signature cannot be checked (BRIG_VERIFY=require). "+
-				"Set BRIG_VERIFY=warn to boot them unchecked", ref)
+		//
+		// A pin on the repository the bundles moved away from verified before
+		// the move and is unchecked after it, with nothing in the run to say
+		// why. The message for that one names the fix, and under require the fix
+		// replaces the hint to boot unchecked.
+		moved := ""
+		if verify.RetiredBootAssets(ref) {
+			moved = fmt.Sprintf("BRIG_BOOT_ASSETS_REF names a repository that brig no longer "+
+				"verifies. Unset it, or set it to a tag of %s", runtime.BootAssetsRepo)
 		}
-		c.alertf("%s", notice.New("boot assets "+ref+" are not published by brig").
-			Note("nothing was checked about the kernel this sandbox boots"))
+		if c.Verify == verify.Require {
+			hint := "Set BRIG_VERIFY=warn to boot them unchecked"
+			if moved != "" {
+				hint = moved
+			}
+			return fmt.Errorf("refusing to boot: the boot assets at %s are not published "+
+				"by brig, so their signature cannot be checked (BRIG_VERIFY=require). %s",
+				ref, hint)
+		}
+		n := notice.New("boot assets " + ref + " are not published by brig").
+			Note("nothing was checked about the kernel this sandbox boots")
+		if moved != "" {
+			n = n.Note("%s", moved)
+		}
+		c.alertf("%s", n)
 		return nil
 
 	case verify.NoTooling, verify.Unresolved:
@@ -495,17 +532,27 @@ func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
 			fmt.Errorf("this %s finds the kernel and initrd inside its own run", c.Runtime.Kind()))
 	}
 
+	// The registry is asked for the bundle's manifest, which can take seconds.
+	comparing := "checking the kernel and initrd against " + c.bundleRef
+	end := c.phase(comparing)
 	differ, source, fallback, err := compareBootDigests(c.bundleRef, c.bundleDigest, assets)
+	end()
 	// Files an earlier fetch left, of a bundle the tag named before it moved,
 	// are fetched again: brig chose the directory and fetches into it, so
 	// replacing them is its own business. A run after every publish refused
 	// until somebody deleted them by hand.
 	if differ != "" && c.staleBundle(assets) {
 		if rerr := c.refetchBootAssets(assets); rerr != nil {
+			var hull *runtime.HullBundleError
+			if errors.As(rerr, &hull) {
+				return hull
+			}
 			return fmt.Errorf("refusing to boot: the boot assets in %s are an older bundle than the "+
 				"one that verified, %s, and fetching that one failed: %v", filepath.Dir(assets.Kernel), bundle, rerr)
 		}
+		end := c.phase(comparing)
 		differ, source, fallback, err = compareBootDigests(c.bundleRef, c.bundleDigest, assets)
+		end()
 	}
 	switch {
 	case err != nil:
@@ -708,10 +755,12 @@ func (c *Config) linuxBundleNote(assets runtime.BootAssets) string {
 const linuxBundleOld = "the Linux runtime bundle's launcher sets BRIG_BOOT_ASSETS to the kernel " +
 	"and initrd it carries, and a bundle this old keeps no signed record of them"
 
-// checkBundleRecord checks the Linux runtime bundle's kernel and initrd
-// against the record its release signed (#234).
+// checkBundleRecord checks the kernel and initrd in a directory that keeps a
+// release's record against that record, which the release signed (#234): the
+// Linux runtime bundle's, or any directory with a complete signed record, the
+// macOS introspection package's guest among them.
 //
-// The bundle chose these files, not whoever runs brig, so a file the record
+// The release chose these files, not whoever runs brig, so a file the record
 // does not list refuses in every mode but off, as a file in a directory brig
 // chose does. So does a record the release's checksums.txt does not list, and
 // a checksums.txt whose signature does not verify. The files are compared with
@@ -770,7 +819,10 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 		policy = verify.RuntimeBundlePolicy()
 	}
 	policy.Cosign = c.VerifyPolicy.Cosign
-	switch res := policy.Blob(rec.Checksums, rec.Signature, rec.Cert); res.Outcome {
+	end := c.phase("verifying the signed record of " + rec.Release)
+	res := policy.Blob(rec.Checksums, rec.Signature, rec.Cert)
+	end()
+	switch res.Outcome {
 	case verify.Verified:
 	case verify.NoTooling:
 		return c.bundleRecordUnread(dir, errors.New(c.VerifyPolicy.CosignMissing()))
@@ -778,35 +830,55 @@ func (c *Config) checkBundleRecord(assets runtime.BootAssets) error {
 		return c.bundleRecordUnread(dir,
 			fmt.Errorf("cosign could not reach Sigstore to check the release's signature: %s", res.Detail))
 	default:
+		fork := "a bundle released from a fork needs BRIG_VERIFY_RUNTIME_IDENTITY set to its release workflow"
+		if !runtime.BootsLinuxBundle(c.Runtime) {
+			fork = "a release signed by another workflow needs BRIG_VERIFY_RUNTIME_IDENTITY set to it"
+		}
 		return c.bundleRecordDiffers(dir,
-			fmt.Sprintf("the signature on the release's checksums.txt did not verify (%s); a bundle "+
-				"released from a fork needs BRIG_VERIFY_RUNTIME_IDENTITY set to its release workflow", res.Detail))
+			fmt.Sprintf("the signature on the release's checksums.txt did not verify (%s); %s", res.Detail, fork))
 	}
 	c.verified = append(c.verified, "boot assets")
-	c.progressf("boot assets: %s and %s match the runtime bundle's signed record, %s",
-		filepath.Base(assets.Kernel), filepath.Base(assets.Initrd), rec.Release)
+	whose := "the runtime bundle's signed record"
+	if !runtime.BootsLinuxBundle(c.Runtime) {
+		whose = "the signed record of their release"
+	}
+	c.progressf("boot assets: %s and %s match %s, %s",
+		filepath.Base(assets.Kernel), filepath.Base(assets.Initrd), whose, rec.Release)
 	return nil
 }
 
-// bundleRecordDiffers refuses a runtime bundle's kernel or initrd that its
-// signed record does not vouch for.
+// The record's messages name the Linux runtime bundle, and its install.sh as
+// the way to put the files back, only on a runtime that boots that bundle.
+// Elsewhere the record is another release's, the macOS introspection
+// package's among them, and a line about the Linux bundle would send its
+// reader to an installer that has nothing to do with the files.
+
+// bundleRecordDiffers refuses a kernel or initrd that the signed record
+// beside it does not vouch for.
 func (c *Config) bundleRecordDiffers(dir, detail string) error {
+	if !runtime.BootsLinuxBundle(c.Runtime) {
+		return fmt.Errorf("refusing to boot: the kernel and initrd in %s are not the ones the "+
+			"signed record beside them lists: %s. Reinstall the release that put them there, or "+
+			"point BRIG_BOOT_ASSETS at a directory of your own build", dir, detail)
+	}
 	return fmt.Errorf("refusing to boot: the kernel and initrd in %s are not the ones the "+
 		"Linux runtime bundle's signed record lists: %s. Re-run brig's install.sh to "+
 		"reinstall the bundle, or point BRIG_BOOT_ASSETS at a directory of your own build",
 		dir, detail)
 }
 
-// bundleRecordUnread decides a runtime bundle's record that brig cannot
-// check: said under warn, refused under require.
+// bundleRecordUnread decides a signed record that brig cannot check: said
+// under warn, refused under require.
 func (c *Config) bundleRecordUnread(dir string, cause error) error {
-	if c.Verify == verify.Require {
-		return fmt.Errorf("refusing to boot: cannot check the Linux runtime bundle's kernel "+
-			"and initrd in %s against its signed record: %v (BRIG_VERIFY=require). Set "+
-			"BRIG_VERIFY=warn to boot them without the check", dir, cause)
+	what := fmt.Sprintf("the Linux runtime bundle's kernel and initrd in %s against its signed record", dir)
+	if !runtime.BootsLinuxBundle(c.Runtime) {
+		what = fmt.Sprintf("the kernel and initrd in %s against the signed record beside them", dir)
 	}
-	c.alertf("%s", notice.Newf("cannot check the Linux runtime bundle's kernel and initrd in %s "+
-		"against its signed record: %v", dir, cause).
+	if c.Verify == verify.Require {
+		return fmt.Errorf("refusing to boot: cannot check %s: %v (BRIG_VERIFY=require). Set "+
+			"BRIG_VERIFY=warn to boot them without the check", what, cause)
+	}
+	c.alertf("%s", notice.Newf("cannot check %s: %v", what, cause).
 		Note("they boot without the check"))
 	return nil
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/brig-sh/brig/internal/broker"
 	"github.com/brig-sh/brig/internal/gcpcred"
 	"github.com/brig-sh/brig/internal/injector"
+	"github.com/brig-sh/brig/internal/mcpproxy"
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/renew"
 	"github.com/brig-sh/brig/internal/routemode"
@@ -64,6 +65,16 @@ type serverConfig struct {
 	dir string
 	// openStore opens brig's secret store, the keychain on macOS.
 	openStore func() (secret.Store, error)
+	// secretDir, when set, is a directory with one file per secret, and the
+	// broker reads its credentials from it instead of from openStore. It is
+	// the mounted Secret of a broker on a Kubernetes node. The directory is
+	// read-only, and a directory that does not open stops the broker.
+	secretDir string
+	// listen, when set, is the host:port the routes are served on, with
+	// TLS, instead of the loopback port. It is the address a pod of a
+	// Kubernetes node reaches the broker at. No port file is read or
+	// written, and the divert sockets keep working beside it.
+	listen string
 	// transport carries the upstream requests. nil is the broker's own,
 	// with the system roots.
 	transport http.RoundTripper
@@ -93,6 +104,14 @@ type serverConfig struct {
 	// tokens. nil is time.Now. A minted token's expiry comes from the host's
 	// clock, not from now.
 	now func() time.Time
+	// loopbackAddresses lets a test register a sandbox with a loopback
+	// address, because a test can dial from no other. run never sets it. See
+	// canonicalAddr.
+	loopbackAddresses bool
+	// helper returns the checked path of the credential helper. nil is
+	// findHelper, the brig beside the broker's executable; tests point it at
+	// a temporary directory.
+	helper func() (string, error)
 }
 
 // lifecycleRenewer returns the Renewer that keeps a credential of lifecycle
@@ -131,7 +150,9 @@ type server struct {
 	// through TLS, and the link-local ones in plain HTTP, for the route
 	// server that serves them.
 	internal *connListener
-	port     int
+	// port is the loopback port of the routes, or 0 when they are served on
+	// cfg.listen.
+	port int
 	// storeErr is why brig's secret store did not open at start.
 	storeErr error
 
@@ -142,11 +163,36 @@ type server struct {
 	sandboxes map[string]string // id -> the registration, as canonical JSON
 	// diverts are the divert sockets, by sandbox id.
 	diverts map[string]*divertSandbox
+	// addrs are the registered addresses of the sandboxes, by sandbox id,
+	// and byAddr is the same map the other way. A request on the address
+	// listener is bound to the sandbox registered with its peer IP.
+	addrs  map[string]string
+	byAddr map[string]string
+	// uids are the pod UIDs of the sandboxes registered with an address and
+	// a UID, by sandbox id.
+	uids map[string]string
 	// vends are the routes that vend of each sandbox, by sandbox id and
 	// route name, as the last registration checked them.
-	vends    map[string]map[string]vendRoute
+	vends map[string]map[string]vendRoute
+	// revoked are the sandboxes whose broker access is revoked, by id, as
+	// revoked.json records them. A registration of one is refused.
+	revoked  map[string]injector.Revocation
 	stopping bool
 	stop     chan struct{}
+
+	// services are the guest services the broker serves, by kind, and
+	// serviceRegs their registrations, by kind and sandbox id, under mu.
+	// See services.go.
+	services    map[string]*guestService
+	serviceRegs map[string]map[string]*serviceReg
+
+	// mcpProxy forwards the requests of every sandbox's MCP servers, and
+	// mcpGate bounds the MCP calls in flight per sandbox. See mcp.go.
+	mcpProxy *mcpproxy.Proxy
+	mcpGate  mcpGate
+	// helperTokens gets the token of a server with a credential source from
+	// the helper, and caches it. See mcpsource.go.
+	helperTokens *helperTokens
 }
 
 // newServer takes the lock, the keys and both listeners. It returns
@@ -159,8 +205,10 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 		return nil, err
 	}
 	s := &server{cfg: cfg, sandboxes: map[string]string{}, diverts: map[string]*divertSandbox{},
+		addrs: map[string]string{}, byAddr: map[string]string{}, uids: map[string]string{},
 		vends: map[string]map[string]vendRoute{}, stop: make(chan struct{}), internal: newConnListener(),
-		resolve: cfg.resolve, dial: cfg.dial}
+		resolve: cfg.resolve, dial: cfg.dial, services: map[string]*guestService{},
+		serviceRegs: map[string]map[string]*serviceReg{}}
 	if s.resolve == nil {
 		s.resolve = lookupHost
 	}
@@ -175,7 +223,17 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 	if s.lock, err = takeLock(filepath.Join(cfg.dir, injector.LockName)); err != nil {
 		return nil, err
 	}
+	// Read under the lock: the broker that held it may have written it.
+	if s.revoked, err = loadRevoked(cfg.dir); err != nil {
+		return nil, err
+	}
 	hostKey, err := loadOrCreateHostKey(filepath.Join(cfg.dir, injector.HostKeyName))
+	if err != nil {
+		return nil, err
+	}
+	// The MCP key is neither the host key nor any other service's, so the
+	// MCP servers can move to their own process with no other key.
+	mcpKey, err := loadOrCreateKey(filepath.Join(cfg.dir, injector.MCPKeyName), "mcp key")
 	if err != nil {
 		return nil, err
 	}
@@ -201,20 +259,39 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 	s.logger = log.New(out, "brig-broker: ", log.LstdFlags)
 	s.aws = newAWSVendor(cfg.awsBin, cfg.now, s.logger)
 	s.gcp = newGCPMinter(cfg.gcloudBin, cfg.tokenInfoURL, cfg.now, s.logger)
-	// A store that does not open fails the routes that read it, not the
-	// broker: a host with no keyring still registers sandboxes and mints
-	// their tokens.
-	store, err := cfg.openStore()
-	if err != nil {
-		s.storeErr = err
-		store = newLazyStore(cfg.openStore)
+	s.gcp.node = s.nodeFlags()
+	var store secret.Store
+	if cfg.secretDir != "" {
+		// The operator chose this directory, so a file in it that cannot be
+		// served is a mistake to stop on and not a store to retry.
+		files, err := secret.OpenFiles(cfg.secretDir)
+		if err != nil {
+			return nil, err
+		}
+		if skipped := files.Skipped(); len(skipped) > 0 {
+			s.logger.Printf("the secret directory %s holds %q, which are not brig secret names or not files, "+
+				"and brig does not serve them", cfg.secretDir, skipped)
+		}
+		store = files
+	} else {
+		// A store that does not open fails the routes that read it, not the
+		// broker: a host with no keyring still registers sandboxes and mints
+		// their tokens.
+		store, err = cfg.openStore()
+		if err != nil {
+			s.storeErr = err
+			store = newLazyStore(cfg.openStore)
+		}
 	}
 	renewerFor := cfg.renewerFor
 	if renewerFor == nil {
 		renewerFor = lifecycleRenewer
 	}
-	s.creds = newCredentials(store, renewerFor)
+	s.creds = newCredentials(store, renewerFor, s.logger.Printf)
 	s.auditLog = slog.New(slog.NewTextHandler(s.audit, nil))
+	s.helperTokens = newHelperTokens(cfg.helper, cfg.now, filepath.Join(cfg.dir, helperCopyDir))
+	s.mcpProxy = s.newMCPProxy(cfg.transport)
+	s.addService(s.mcpService(mcpKey))
 	s.handler, err = broker.New(broker.Config{
 		HostKey:      hostKey,
 		Credentials:  s.creds,
@@ -231,12 +308,20 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 	if err != nil {
 		return nil, err
 	}
-	ln, err := listenRoutes(cfg.dir)
-	if err != nil {
-		return nil, err
+	if cfg.listen != "" {
+		// The port file is the loopback listener's. A node broker neither
+		// reads nor writes it, so a stale one stays as it is.
+		if s.routes, err = listenAddress(cfg.listen, s.ca, s.registeredAddr); err != nil {
+			return nil, err
+		}
+	} else {
+		ln, err := listenRoutes(cfg.dir)
+		if err != nil {
+			return nil, err
+		}
+		s.routes = newLimitListener(ln, maxConns)
+		s.port = ln.Addr().(*net.TCPAddr).Port
 	}
-	s.routes = newLimitListener(ln, maxConns)
-	s.port = ln.Addr().(*net.TCPAddr).Port
 	// The lock is held, so a socket file here was left by a broker that did
 	// not exit cleanly.
 	sock := filepath.Join(cfg.dir, injector.SocketName)
@@ -263,21 +348,28 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 // for, then closes both listeners and removes the socket and the pid file.
 func (s *server) serve(ctx context.Context) error {
 	logger := s.logger
+	// The routes are on the loopback port, or on the address listener with
+	// TLS. Each marks its connections, and the handler's clear-text check
+	// reads the mark.
+	connContext, where := loopbackContext, fmt.Sprintf("127.0.0.1:%d", s.port)
+	if s.cfg.listen != "" {
+		connContext, where = addressContext, s.routes.Addr().String()+" with TLS"
+	}
 	routes := &http.Server{
 		Handler:           s.handler,
-		ConnContext:       loopbackContext,
+		ConnContext:       connContext,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          logger,
 	}
-	// brig.internal is the same handler, on the connections the divert
-	// sockets hand over, and so is the link-local address of the routes
-	// that vend. Each request's remote address names the socket it arrived
-	// on, and its context marks whether it came in clear text. See
-	// briginternal.go and linklocal.go.
+	// brig.internal is the same route handler, behind the guest services
+	// (services.go), on the connections the divert sockets hand over, and
+	// so is the link-local address of the routes that vend. Each request's
+	// remote address names the socket it arrived on, and its context marks
+	// whether it came in clear text. See briginternal.go and linklocal.go.
 	internal := &http.Server{
-		Handler:           s.handler,
+		Handler:           s.internalMux(),
 		ConnContext:       divertContext,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
@@ -295,7 +387,7 @@ func (s *server) serve(ctx context.Context) error {
 	go func() { errs <- routes.Serve(s.routes) }()
 	go func() { errs <- internal.Serve(s.internal) }()
 	go func() { errs <- control.Serve(s.control) }()
-	logger.Printf("serving routes on 127.0.0.1:%d, control on %s", s.port, s.control.Addr())
+	logger.Printf("serving routes on %s, control on %s", where, s.control.Addr())
 	if s.storeErr != nil {
 		logger.Printf("brig's secret store did not open, and every route answers 502 until it does: %v", s.storeErr)
 	}
@@ -382,7 +474,16 @@ func (s *server) controlMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /sandboxes", s.addSandbox)
 	mux.HandleFunc("DELETE /sandboxes/{id}", s.removeSandbox)
+	mux.HandleFunc("POST /sandboxes/{id}/revoke", s.revokeSandbox)
+	mux.HandleFunc("DELETE /revocations/{id}", s.reinstateSandbox)
+	// A path of its own, not a query: a broker older than the scope would
+	// ignore the query and lift a lasting revocation.
+	mux.HandleFunc("DELETE /revocations/{id}/boot", s.reinstateBoot)
+	mux.HandleFunc("DELETE /services/sandboxes/{id}", s.removeServices)
+	mux.HandleFunc("DELETE /services/{kind}/sandboxes/{id}", s.removeService)
 	mux.HandleFunc("POST /tokens", s.mint)
+	mux.HandleFunc("POST /mcp/sandboxes", s.addMCP)
+	mux.HandleFunc("POST /mcp/tokens", s.mintMCP)
 	mux.HandleFunc("GET /status", s.status)
 	mux.HandleFunc("POST /stop", s.stopRequest)
 	return mux
@@ -428,8 +529,18 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Refused before any check: a check of a route that vends runs aws
+	// with the host's credentials, for a sandbox that is not to have them.
+	if s.refuseRevoked(w, req.ID) {
+		return
+	}
 	sb := broker.Sandbox{ID: req.ID, Profile: req.Profile}
 	internal, err := brigInternalAddr(req.BrigInternal)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
+		return
+	}
+	addr, uid, err := s.sandboxAddr(req)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
 		return
@@ -456,11 +567,21 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		sb.Routes = append(sb.Routes, broker.Route{Policy: rt.Policy, Route: expanded})
 	}
+	if err := s.refuseHostRoutes(r.Context(), sb); err != nil {
+		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
+		return
+	}
+	if err := refuseUnboundPassthrough(sb, addr, internal); err != nil {
+		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
+		return
+	}
 	key, err := json.Marshal(struct {
 		broker.Sandbox
 		BrigInternal string
+		Address      string
+		UID          string
 		Settings     map[v1alpha1.RouteMode]json.RawMessage
-	}{sb, req.BrigInternal, req.Modes})
+	}{sb, req.BrigInternal, addr, uid, req.Modes})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -491,6 +612,43 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	if s.refuseStopping(w) {
 		return
+	}
+	// Again under the lock: a revoke may have landed during the checks.
+	if rev, ok := s.revoked[req.ID]; ok {
+		if _, ok := s.sandboxes[req.ID]; !ok {
+			s.aws.forget(req.ID)
+			s.gcp.forget(req.ID)
+		}
+		s.refuseRevocation(w, rev)
+		return
+	}
+	// The routes and the guest services of a sandbox share its divert
+	// socket, which serves one brig.internal address.
+	if old := s.diverts[req.ID]; old != nil && old.internal != internal {
+		if kinds := old.serviceKinds(); len(kinds) > 0 {
+			if _, ok := s.sandboxes[req.ID]; !ok {
+				s.aws.forget(req.ID)
+				s.gcp.forget(req.ID)
+			}
+			http.Error(w, fmt.Sprintf("sandbox %s: the routes reach brig.internal at %s, and its %s at %s; "+
+				"both must name the same address", req.ID, addrName(internal), kinds[0], addrName(old.internal)),
+				http.StatusConflict)
+			return
+		}
+	}
+	// One address binds the requests of one sandbox. The same sandbox
+	// registered again keeps its own. Pod IPs are reused, so a sandbox whose
+	// pod has another UID than the one registering now held the address for
+	// a pod that is gone, and the new registration replaces it. Without both
+	// UIDs the broker cannot tell a stale registration from a live one.
+	var stale string
+	if other, ok := s.byAddr[addr]; addr != "" && ok && other != req.ID {
+		if uid == "" || s.uids[other] == "" || s.uids[other] == uid {
+			http.Error(w, fmt.Sprintf("sandbox %s: the address %s is registered by another sandbox", req.ID, addr),
+				http.StatusConflict)
+			return
+		}
+		stale = other
 	}
 	if s.sandboxes[req.ID] == string(key) {
 		s.setVends(req.ID, vends)
@@ -536,28 +694,56 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// One socket for brig.internal and every route mode besides endpoint.
 	// The socket path is the sandbox's, so the listener of a registration
-	// this one replaces goes first.
-	if old := s.diverts[req.ID]; old != nil {
+	// this one replaces goes first. A socket that guest services hold stays,
+	// at the address checked above, and only what the routes serve on it
+	// changes: closing it would cut the guest's open connections to those
+	// services on every change of routes.
+	routesHold := internal.IsValid() || len(sb.Modes) > 0
+	old := s.diverts[req.ID]
+	if old != nil && len(old.serviceKinds()) == 0 {
 		old.close()
 		delete(s.diverts, req.ID)
+		old = nil
 	}
-	// One socket for brig.internal and every route mode besides endpoint.
-	if internal.IsValid() || len(sb.Modes) > 0 {
-		l, err := s.openDivert(req.ID, internal, sb.Modes, req.Modes)
+	if old != nil || routesHold {
+		var err error
+		if old != nil {
+			// The old handlers close before the new open, as when the
+			// socket is replaced.
+			old.setRoutes(false, nil)
+			var handlers []divertHandler
+			if handlers, err = s.openHandlers(req.ID, sb.Modes, req.Modes); err == nil {
+				old.setRoutes(routesHold, handlers)
+			}
+		} else {
+			var l *divertSandbox
+			if l, err = s.openDivert(req.ID, internal, true, sb.Modes, req.Modes); err == nil {
+				s.diverts[req.ID] = l
+			}
+		}
 		if err != nil {
 			s.handler.RemoveSandbox(req.ID)
 			delete(s.sandboxes, req.ID)
 			delete(s.vends, req.ID)
+			s.setAddress(req.ID, "", "")
 			s.aws.forget(req.ID)
 			s.gcp.forget(req.ID)
 			untrack()
 			http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusInternalServerError)
 			return
 		}
-		s.diverts[req.ID] = l
+	}
+	if stale != "" {
+		// Its key goes with it, so its tokens stop working, and a request
+		// from the address is bound to the new sandbox from here on.
+		s.logger.Printf("sandbox %s: the address %s is now pod %s, so sandbox %s of pod %s is removed",
+			req.ID, addr, uid, stale, s.uids[stale])
+		s.forget(stale)
 	}
 	s.sandboxes[req.ID] = string(key)
+	s.setAddress(req.ID, addr, uid)
 	s.setVends(req.ID, vends)
 	for _, name := range tracked {
 		s.creds.recover(name)
@@ -570,6 +756,9 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 // it by, and never its key.
 func (s *server) added(id string) injector.AddResponse {
 	var resp injector.AddResponse
+	if s.addrs[id] != "" {
+		resp.CA = string(s.ca.certPEM())
+	}
 	if l := s.diverts[id]; l != nil {
 		resp.DivertSocket = l.path
 		if l.internal.IsValid() {
@@ -631,6 +820,149 @@ func (s *server) setVends(id string, vends map[string]vendRoute) {
 	s.vends[id] = vends
 }
 
+// nodeFlags names the flags that make the broker a node daemon, or "" for a
+// broker on a workstation.
+func (s *server) nodeFlags() string {
+	switch {
+	case s.cfg.listen != "" && s.cfg.secretDir != "":
+		return "--listen and --secret-dir"
+	case s.cfg.listen != "":
+		return "--listen"
+	case s.cfg.secretDir != "":
+		return "--secret-dir"
+	}
+	return ""
+}
+
+// refuseHostRoutes refuses a registration whose routes need the host, when
+// the broker runs as a node daemon. A route that vends runs the host's aws
+// CLI against a profile there, and a node has neither. A gcp route whose
+// secret is a gcloud pointer runs the host's gcloud. A node has no user login
+// for it, and on GKE gcloud falls back to the node's own service account, an
+// identity nobody named for the sandbox. The error names the route and says
+// where the credential comes from instead.
+func (s *server) refuseHostRoutes(ctx context.Context, sb broker.Sandbox) error {
+	flags := s.nodeFlags()
+	if flags == "" {
+		return nil
+	}
+	for _, rt := range sb.Routes {
+		if rt.Route.Vends() {
+			return fmt.Errorf("route %s vends AWS keys through the host's aws CLI and profile, and a broker "+
+				"started with %s has neither. Use the platform's own credential vending for this workload",
+				rt.Route.Name, flags)
+		}
+	}
+	wl := secret.Workload{Sandbox: sb.ID, Profile: sb.Profile}
+	for _, rt := range sb.Routes {
+		if len(rt.Route.Services) == 0 || rt.Route.Credential == nil {
+			continue
+		}
+		// A secret that does not resolve is left to the request, as
+		// checkMints leaves it. gcpMinter refuses a pointer on a node too, so
+		// a file that becomes one later still never reaches gcloud.
+		doc, err := s.creds.Resolve(ctx, rt.Route.Credential.SecretRef.Name, wl)
+		if err == nil && gcpcred.IsPointer(doc) {
+			return gcloudOnNode(rt.Route.Name, flags)
+		}
+	}
+	return nil
+}
+
+// gcloudOnNode is the refusal of a gcp route whose secret is a gcloud
+// pointer, on a broker started with flags.
+func gcloudOnNode(route, flags string) error {
+	return fmt.Errorf("route %s mints Google tokens through the host's gcloud CLI and login, and a broker "+
+		"started with %s has neither. On a node, gcloud would mint as the node's own service account. "+
+		"Store a token the platform mints for this workload instead of a gcloud pointer", route, flags)
+}
+
+// refuseUnboundPassthrough refuses a passthrough route of a sandbox that is
+// bound neither by an address nor by a brig.internal address. A passthrough
+// request carries no session token, so the connection it arrives on is all
+// that ties it to the sandbox. Such a sandbox would reach the route only on
+// the loopback port, where the handler refuses it.
+func refuseUnboundPassthrough(sb broker.Sandbox, addr string, internal netip.Addr) error {
+	if addr != "" || internal.IsValid() {
+		return nil
+	}
+	for _, rt := range sb.Routes {
+		if rt.Route.Passthrough {
+			return fmt.Errorf("route %s is passthrough, and the sandbox has no address and no brig.internal "+
+				"address to bind its requests to", rt.Route.Name)
+		}
+	}
+	return nil
+}
+
+// sandboxAddr reads the address of a registration and the UID of its pod:
+// "" for none, or the canonical spelling of one IP. A broker without --listen
+// has no listener a pod could reach, and a sandbox is bound by its address or
+// by a divert socket and not by both, so the registration is refused in those
+// cases. A UID names the pod that has the address, so it needs one.
+func (s *server) sandboxAddr(req injector.Sandbox) (addr, uid string, err error) {
+	addr, err = canonicalAddr(req.Address, s.cfg.loopbackAddresses)
+	if err != nil {
+		return "", "", err
+	}
+	switch {
+	case addr == "":
+		if req.UID != "" {
+			return "", "", errors.New("it has a pod UID and no address")
+		}
+	case s.cfg.listen == "":
+		return "", "", errors.New("it has an address, and this broker runs without --listen, so no pod can reach it")
+	case req.BrigInternal != "" || len(req.Modes) > 0:
+		return "", "", errors.New("it has an address, and a sandbox on the address listener has no brig.internal " +
+			"address and no route mode besides endpoint")
+	}
+	if !validUID(req.UID) {
+		return "", "", fmt.Errorf("the pod UID %q is not letters, digits and dashes, at most %d of them", req.UID, maxUID)
+	}
+	return addr, req.UID, nil
+}
+
+// maxUID bounds a pod UID. Kubernetes gives a pod a 36-character UUID.
+const maxUID = 64
+
+// validUID reports whether uid is "" or letters, digits and dashes, at most
+// maxUID of them. The broker log names the UID, so nothing else gets in.
+func validUID(uid string) bool {
+	if len(uid) > maxUID {
+		return false
+	}
+	for _, c := range uid {
+		if c != '-' && (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// setAddress records the address of sandbox id and the UID of its pod, or
+// none, and releases the address it had. s.mu is held.
+func (s *server) setAddress(id, addr, uid string) {
+	if old := s.addrs[id]; old != "" {
+		delete(s.byAddr, old)
+	}
+	delete(s.addrs, id)
+	delete(s.uids, id)
+	if addr != "" {
+		s.addrs[id], s.byAddr[addr] = addr, id
+		if uid != "" {
+			s.uids[id] = uid
+		}
+	}
+}
+
+// registeredAddr reports whether a sandbox is registered with ip.
+func (s *server) registeredAddr(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.byAddr[ip]
+	return ok
+}
+
 // brigInternalAddr reads the brig.internal address of a registration: "" for
 // none, or one IP address in its canonical spelling, never unspecified,
 // loopback or multicast. The broker serves brig.internal on connections to
@@ -646,6 +978,14 @@ func brigInternalAddr(s string) (netip.Addr, error) {
 	return a.Unmap(), nil
 }
 
+// addrName spells a brig.internal address in a refusal.
+func addrName(a netip.Addr) string {
+	if !a.IsValid() {
+		return "none"
+	}
+	return a.String()
+}
+
 func (s *server) removeSandbox(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := broker.ValidID(id); err != nil {
@@ -653,19 +993,54 @@ func (s *server) removeSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	removed, remaining := s.forget(id)
+	s.mu.Unlock()
+	reply(w, injector.RemoveResponse{Removed: removed, Remaining: remaining})
+}
+
+// forget drops the registration of sandbox id and what the broker holds for
+// it, so the tokens minted for it are refused from the next request on, and
+// reports whether it had one and how many are left. s.mu is held.
+func (s *server) forget(id string) (bool, int) {
 	_, removed := s.sandboxes[id]
 	s.handler.RemoveSandbox(id)
 	delete(s.sandboxes, id)
+	s.setAddress(id, "", "")
 	delete(s.vends, id)
 	s.aws.forget(id)
 	s.gcp.forget(id)
 	if l := s.diverts[id]; l != nil {
-		l.close()
-		delete(s.diverts, id)
+		// A socket that guest services hold stays for them.
+		if len(l.serviceKinds()) > 0 {
+			l.setRoutes(false, nil)
+		} else {
+			l.close()
+			delete(s.diverts, id)
+		}
 	}
-	remaining := len(s.sandboxes)
+	return removed, s.registered()
+}
+
+// refuseRevoked answers a registration of a revoked sandbox, and reports
+// whether it did.
+func (s *server) refuseRevoked(w http.ResponseWriter, id string) bool {
+	s.mu.Lock()
+	rev, ok := s.revoked[id]
 	s.mu.Unlock()
-	reply(w, injector.RemoveResponse{Removed: removed, Remaining: remaining})
+	if ok {
+		s.refuseRevocation(w, rev)
+	}
+	return ok
+}
+
+// refuseRevocation answers 403 with the revocation, and writes the refusal
+// to the audit log: a revoked sandbox that tries to register again is what
+// whoever revoked it wants to know about.
+func (s *server) refuseRevocation(w http.ResponseWriter, rev injector.Revocation) {
+	s.auditLog.Warn("register", "sandbox", rev.ID, "status", http.StatusForbidden, "check", "revoked",
+		"by", rev.By, "reason", rev.Reason)
+	w.Header().Set(injector.RefusalHeader, injector.RefusalRevoked)
+	http.Error(w, revokedRefusal(rev), http.StatusForbidden)
 }
 
 func (s *server) mint(w http.ResponseWriter, r *http.Request) {
@@ -701,13 +1076,28 @@ func (s *server) status(w http.ResponseWriter, _ *http.Request) {
 	for id := range s.sandboxes {
 		ids = append(ids, id)
 	}
+	revoked := s.revocations()
+	var vends map[string]map[string]injector.VendInfo
+	for id, routes := range s.vends {
+		if vends == nil {
+			vends = map[string]map[string]injector.VendInfo{}
+		}
+		vends[id] = map[string]injector.VendInfo{}
+		for name, v := range routes {
+			vends[id][name] = v.info
+		}
+	}
+	services := s.serviceIDs()
 	s.mu.Unlock()
 	sort.Strings(ids)
 	pending, failing, recovering := s.creds.report()
 	st := injector.Status{PID: os.Getpid(), Port: s.port, Sandboxes: ids,
-		Pending: pending, Failing: failing, Recovering: recovering}
+		Pending: pending, Failing: failing, Recovering: recovering, Vends: vends, Services: services}
 	if n := s.handler.Placeholders(); len(n) > 0 {
 		st.Placeholder = n
+	}
+	if len(revoked) > 0 {
+		st.Revoked = revoked
 	}
 	// A route that vends and a gcp route that mints are named apart: their
 	// names are the routes of one sandbox, which are unique.
@@ -718,14 +1108,15 @@ func (s *server) status(w http.ResponseWriter, _ *http.Request) {
 }
 
 // stopRequest stops the broker. With ifIdle it stops only when no sandbox
-// is registered, and from then on refuses a new one.
+// is registered, for routes or for a guest service, and from then on refuses
+// a new one.
 func (s *server) stopRequest(w http.ResponseWriter, r *http.Request) {
 	var req injector.StopRequest
 	if !decode(w, r, &req) {
 		return
 	}
 	s.mu.Lock()
-	ok := !req.IfIdle || len(s.sandboxes) == 0
+	ok := !req.IfIdle || s.registered() == 0
 	first := ok && !s.stopping
 	if ok {
 		s.stopping = true
@@ -744,6 +1135,9 @@ type credentials struct {
 	store      secret.Store
 	base       secret.Broker
 	renewerFor func(v1alpha1.Lifecycle) (secret.Renewer, error)
+	// logf takes the lines of the caches, such as the one that says a
+	// renewed credential cannot be written back to a read-only store.
+	logf func(format string, args ...any)
 
 	mu     sync.Mutex
 	caches map[string]*renew.Cache
@@ -757,11 +1151,13 @@ type credentials struct {
 
 var _ broker.Renewer = (*credentials)(nil)
 
-func newCredentials(store secret.Store, renewerFor func(v1alpha1.Lifecycle) (secret.Renewer, error)) *credentials {
+func newCredentials(store secret.Store, renewerFor func(v1alpha1.Lifecycle) (secret.Renewer, error),
+	logf func(format string, args ...any)) *credentials {
 	return &credentials{
 		store:      store,
 		base:       secret.StoreBroker(store),
 		renewerFor: renewerFor,
+		logf:       logf,
 		caches:     map[string]*renew.Cache{},
 	}
 }
@@ -782,7 +1178,9 @@ func (c *credentials) track(name string, l v1alpha1.Lifecycle) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	c.caches[name] = renew.NewCache(c.base, c.store, map[string]secret.Renewer{name: r})
+	cache := renew.NewCache(c.base, c.store, map[string]secret.Renewer{name: r})
+	cache.Logf = c.logf
+	c.caches[name] = cache
 	return true, nil
 }
 

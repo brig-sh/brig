@@ -104,15 +104,47 @@ func (c *Config) runtimeOutput() io.Writer {
 // On a terminal at the default level the operation spins instead of printing
 // a line each end; canSpin says which terminals. Under --verbose the runtime's
 // stream follows the notice, and a line redrawn in place would break it up. A
-// caller with no terminal of its own, such as brigd, gets the lines.
+// caller with no terminal of its own, such as brigd, gets the lines, and so
+// does a --json run.
 func (c *Config) runtimeNotice() io.Writer {
 	if c.Verbosity < Normal {
 		return nil
 	}
-	if f, ok := c.Progress.(*os.File); ok && c.Verbosity < Verbose && !c.NoTerminal && canSpin(f) {
-		return newSpinner(f)
+	if s := c.spinner(); s != nil {
+		return s
 	}
 	return c.Progress
+}
+
+// spinner returns the run's one spinner, or nil when this run does not spin.
+//
+// One per run, so phase and the runtime's notices draw on the same line. A
+// pull that starts inside "starting sandbox" then nests in it. Two spinners
+// would redraw over each other.
+func (c *Config) spinner() *spinner {
+	f, ok := c.Progress.(*os.File)
+	if !ok || c.Verbosity != Normal || c.NoTerminal || c.NoSpinner || !canSpin(f) {
+		return nil
+	}
+	if c.spin == nil || c.spin.w != io.Writer(f) {
+		c.spin = newSpinner(f)
+	}
+	return c.spin
+}
+
+// phase shows what on the terminal while a slow step runs, and returns the
+// function that ends it. Off a terminal, and under -q, --verbose or --json, it
+// does nothing, and the run prints what it printed without it.
+//
+// A caller ends the phase before the step prints anything or asks a question.
+// The line is cleared when the last phase ends. So nothing is left on it when
+// the agent takes the terminal, when brig exits on an error, or when -d prints
+// the sandbox's name.
+func (c *Config) phase(what string) (end func()) {
+	if s := c.spinner(); s != nil {
+		return s.Spin(what)
+	}
+	return func() {}
 }
 
 // Marker identifies this workspace by path and inode.

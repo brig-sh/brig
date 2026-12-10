@@ -1,10 +1,7 @@
 // Package policy reads policy documents, binds them to runs, and folds the
 // policies bound to one run into what that run gets.
 //
-// The document itself is api/policy/v1alpha1. This package decodes both of
-// its spellings into that one type: the kind: Policy envelope, and the
-// retired flat form, which has name, desc and egress at the top level. A
-// caller above this package sees one shape.
+// The document itself is api/policy/v1alpha1, the kind: Policy envelope.
 //
 // A policy holds egress rules, brokered routes, or both. This package keeps
 // the presets that routes name, and expands them. Nothing serves a route

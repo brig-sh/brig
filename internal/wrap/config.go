@@ -1,11 +1,14 @@
 package wrap
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,6 +58,11 @@ const NamePrefix = "brig-"
 type Config struct {
 	Profile profile.Profile
 	Runtime runtime.Runtime
+
+	// Relay, when set, runs the attached exec (ExecAttached, ShellAttached)
+	// itself, in place of a child on brig's own terminal. wrap only passes it
+	// on to the runtime and knows nothing about what it does.
+	Relay func(argv, env []string) (int, error)
 
 	// RawName is the session name as typed; Slug is its path-safe form. The
 	// raw name reaches the agent as its display name, so what you typed is
@@ -138,8 +146,9 @@ type Config struct {
 	Verify       verify.Mode
 	VerifyPolicy verify.Policy
 	// RuntimePolicy is who signs the Linux runtime bundle's releases, whose
-	// record vouches for the kernel and initrd the bundle carries. A zero
-	// value is the bundle's own release workflow.
+	// record vouches for the kernel and initrd the bundle carries, and of any
+	// other release whose complete signed record a named boot directory
+	// keeps. A zero value is the bundle's own release workflow.
 	RuntimePolicy verify.Policy
 	// Network is the posture this run was resolved to, which is the one the
 	// next boot gets. Held here so the envelope, the report and the spec
@@ -216,10 +225,15 @@ type Config struct {
 	// verified (#234).
 	bundleRef    string
 	bundleDigest string
-	// bundleRecord is the BRIG_BOOT_ASSETS directory when it holds the Linux
-	// runtime bundle's record. The record, not the boot bundle's signature,
-	// vouches for the files there, so verifyBootAssets leaves the signature
-	// alone and checkBootDigests checks the record instead.
+	// imageCheck is what the guest image check of this run found, nil when
+	// none ran. The boot record reads it; see recordBoot.
+	imageCheck *verify.Result
+	// bundleRecord is the BRIG_BOOT_ASSETS directory when it holds a release's
+	// record of its guest: the Linux runtime bundle's, or a complete signed
+	// record on any runtime, as the macOS introspection package carries. The
+	// record, not the boot bundle's signature, vouches for the files there, so
+	// verifyBootAssets leaves the signature alone and checkBootDigests checks
+	// the record instead.
 	bundleRecord string
 	AllowRefs    bool
 	AllowDenied  bool
@@ -261,9 +275,14 @@ type Config struct {
 	routes      []v1alpha1.Route
 	routePolicy map[string]string
 	routesErr   error
-	// routeSkipped are the secrets the routes inject, which stay on the
-	// host whether or not the profile would have delivered them.
+	// routeSkipped are the secrets the routes inject and the MCP servers'
+	// credentials name, which stay on the host whether or not the profile
+	// would have delivered them.
 	routeSkipped []string
+	// unreadSecrets are the secrets in routeSkipped that a credential source
+	// replaces. They are withheld from the guest and never read, so the
+	// store need not hold them. See sourceReplacedSecrets.
+	unreadSecrets []string
 	// routeDecls are the profile's secret declarations before the routed
 	// ones were dropped, for the command a refusal of a missing one names.
 	routeDecls []profile.SecretDecl
@@ -280,6 +299,25 @@ type Config struct {
 	// routeSetup is the sandbox setup the route modes besides endpoint asked
 	// serveRoutes for, which the boot hands the runtime. See routemode.go.
 	routeSetup []runtime.Setup
+	// services are the guest service kinds this run serves at brig.internal,
+	// from Options.services. A run with one reaches the broker there whatever
+	// its routes. See brigInternal.
+	services []string
+	// mcpEntries are the MCP servers the services add to the guest's MCP
+	// configuration. See mcpconfig.go.
+	mcpEntries []MCPEntry
+	// mcp are the MCP servers of the policies bound to this run, expanded,
+	// with the policy that declares each, and mcpErr is why they could not
+	// be merged. mcpVars are what serveMCP got for this exec: the MCP token
+	// and what goes with it. See mcp.go.
+	mcp     []policy.MCPEntry
+	mcpErr  error
+	mcpVars []runtime.Var
+	// mcpSources are the credential sources of preset servers in mcp, by
+	// name. A server with none reads its credential.secretRef. mcpPrepare
+	// is the build's step before the boot. See MCPCredential.
+	mcpSources map[string]MCPCredentialSource
+	mcpPrepare func(context.Context) error
 	// refusedProject is the remembered project projectRefused is about. See
 	// KeptProject.
 	refusedProject string
@@ -300,6 +338,12 @@ type Config struct {
 	// policyDocs are the policy documents bound to this run, for the
 	// configuration digest.
 	policyDocs []policy.Policy
+	// policySourced is set when the build has a PolicySource. The policies of
+	// such a run are bound when it starts, not part of the configuration the
+	// sandbox was booted from, so ConfigDigest leaves them out.
+	policySourced bool
+	// bootedHook is the build's Booted, nil when it set none.
+	bootedHook func(BootedRun)
 	// admitted is the digest of the approval the gate admitted this run of a
 	// target under, or "". See Admit.
 	admitted string
@@ -310,6 +354,12 @@ type Config struct {
 	// not the client's, so a question asked there is asked of nobody while the
 	// caller waits for an answer that cannot arrive. See confirm.
 	NoTerminal bool
+
+	// NoSpinner keeps the progress line off the terminal. The CLI sets it for
+	// --json, whose caller is a program. See spinner.
+	NoSpinner bool
+	// spin is the run's spinner, made the first time a phase asks for it.
+	spin *spinner
 
 	Out io.Writer
 	Err io.Writer
@@ -391,6 +441,20 @@ type Options struct {
 	// Policies, when set, are the policies of this run, and Load reads no
 	// policy directory. See PolicySet.
 	Policies *PolicySet
+	// PolicySource, when set, is asked for the policies of this run before
+	// Load resolves any. See PolicySource.
+	PolicySource PolicySource
+	// MCPCredential, when set, is asked for the credential sources of the
+	// run's preset MCP servers. A build without it refuses a preset server
+	// that names no credential. See MCPCredential.
+	MCPCredential MCPCredential
+	// Booted, when set, is called once for each boot this run makes, as soon
+	// as the runtime has started the sandbox and before brig waits for the
+	// guest to answer: a guest that never answers is still a sandbox that
+	// runs. It is not called for a sandbox the run found up, nor for a run
+	// refused or failed before the boot. It must not fail the run, and is
+	// given the record even when brig could not write it. See BootedRun.
+	Booted func(BootedRun)
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
 	// BRIG_WORKSPACE do not apply to it, and Workspace must be empty. See
@@ -398,6 +462,72 @@ type Options struct {
 	Identity *Identity
 	// Target is the Brigfile target the run was resolved from, for the plan.
 	Target *Target
+	// services are the guest service kinds this run serves at brig.internal.
+	// A feature adds its kind from its own option, before Load narrows the
+	// network; MCP servers add theirs from the bound policies, and a test
+	// sets them here.
+	services []string
+}
+
+// localPolicies reports whether the run would bind a policy of its own: one
+// the caller resolved, or one named by the profile or an attachment. It reads
+// names only, so a source that replaces them is not held up by a document that
+// would not have parsed.
+func localPolicies(t profile.Profile, slug string, given *PolicySet) bool {
+	if given != nil {
+		return len(given.Docs) > 0
+	}
+	names, _ := policy.EffectivePolicies(t, slug, policy.Dir())
+	return len(names) > 0
+}
+
+// hostKept is what the run's own policies keep off the guest: the secrets
+// their routes inject and their MCP servers' credentials name, and whether a
+// route of theirs reaches GitHub, which keeps GH_TOKEN and GITHUB_TOKEN on
+// the host whatever secret they name (see withoutGitHubToken).
+type hostKept struct {
+	secrets map[string]string
+	github  string
+}
+
+// localBrokered is what the run's own policies keep off the guest, read
+// from the policies as written. given is the set a caller resolved itself,
+// or nil to read the profile's and the attachments' from the policy
+// directory. A bound policy that does not load refuses the run, as it does
+// without a supplied set: its secrets are not known, so none could be kept
+// back.
+func localBrokered(t profile.Profile, slug string, given *PolicySet) (hostKept, error) {
+	var docs []policy.Policy
+	if given != nil {
+		docs = given.Docs
+	} else {
+		var err error
+		if docs, _, err = policy.ResolvePolicies(t, slug, policy.Dir()); err != nil {
+			return hostKept{}, fmt.Errorf("a policy bound to this run does not load, so brig cannot tell which "+
+				"secrets it keeps on the host, and the run did not start: %w", err)
+		}
+	}
+	kept := hostKept{secrets: map[string]string{}}
+	for _, p := range docs {
+		for _, r := range p.Spec.Routes {
+			for _, name := range routeSecretNames(r) {
+				kept.secrets[name] = r.Name
+			}
+		}
+		for _, m := range p.Spec.MCP {
+			if m.Credential != nil && m.Credential.SecretRef.Name != "" {
+				kept.secrets[m.Credential.SecretRef.Name] = m.Name
+			}
+		}
+	}
+	routes, _, err := routesOf(docs)
+	if err != nil {
+		return hostKept{}, fmt.Errorf("the routes of the policies bound to this run do not resolve, so brig cannot "+
+			"tell which secrets they keep on the host, and the run did not start: %w", err)
+	}
+	api, git := githubRoutes(routes)
+	kept.github = firstNonEmpty(git, api)
+	return kept, nil
 }
 
 // Load resolves the configuration for one invocation.
@@ -682,7 +812,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if netValue == "" {
 		netSource = "the default network posture"
 		netOrigin = "default"
-		netFallback = sharedNetworkBackend(rt, env.String("HYPERVISOR", t.Hypervisor))
+		netFallback = sharedNetworkBackend(rt, resolveHypervisor(rt, env.String("HYPERVISOR", t.Hypervisor), t.IsGUI()))
 		if netFallback != "" {
 			netValue, netSource = string(NetShared), "the "+netFallback+" backend's shared default"
 		}
@@ -721,10 +851,41 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	//
 	// A caller that resolved the policies itself hands them over, and the
 	// directory is not read: see PolicySet.
+	// The set a PolicySource supplies stands in for the caller's own, the
+	// profile's and the attachments' alike, and is the one set this run
+	// reads. A source that has no opinion leaves o.Policies as it was.
+	set := o.Policies
+	// keepLocal are the secrets the run's own policies keep on the host,
+	// read only when a supplied set replaces those policies. See
+	// localBrokered.
+	var keepLocal hostKept
+	if o.PolicySource != nil {
+		run := PolicyRun{Profile: t.Name, Session: slug, Sandbox: vmName, Project: o.Project, Verbosity: o.Verbosity}
+		if o.Target != nil {
+			run.Target = o.Target.Name
+		}
+		supplied, err := o.PolicySource(context.Background(), run)
+		if err != nil {
+			var refusal *PolicyRefusal
+			if errors.As(err, &refusal) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("the policy source failed, so the run did not start: %w", err)
+		}
+		if supplied != nil {
+			if o.Verbosity >= Normal && localPolicies(t, slug, o.Policies) {
+				Stderr.Say("the policies you named are not applied: this build supplies the policy of the run")
+			}
+			if keepLocal, err = localBrokered(t, slug, o.Policies); err != nil {
+				return nil, err
+			}
+			set = supplied
+		}
+	}
 	var bound []policy.Policy
 	var policies []string
-	if o.Policies != nil {
-		bound = o.Policies.Docs
+	if set != nil {
+		bound = set.Docs
 		for _, p := range bound {
 			policies = append(policies, p.Metadata.Name)
 		}
@@ -747,24 +908,94 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// By index, not by metadata.name: two documents from two places can
 	// carry one name, and the plan has to say which one a route came from.
 	var routeOrigin map[string]string
-	if o.Policies != nil {
+	if set != nil {
 		routeOrigin = map[string]string{}
 		for i, p := range bound {
 			for _, r := range p.Spec.Routes {
-				if i < len(o.Policies.Origins) {
-					routeOrigin[r.Name] = o.Policies.Origins[i]
+				if i < len(set.Origins) {
+					routeOrigin[r.Name] = set.Origins[i]
 				}
 			}
 		}
 	}
-	var routeSkipped []string
+	// MCP servers are a guest service, served at brig.internal, and take
+	// the posture below as every service does. A secret an MCP server's
+	// credential names stays on the host as a route's does, withheld in the
+	// same step.
+	mcp, mcpErr := policy.MCPServers(bound)
+	if mcpErr == nil && len(mcp) > 0 {
+		o.services = append(slices.Clone(o.services), mcpKind)
+	}
+	// Asked before the secrets are withheld, since a server a source serves
+	// needs no secret in the store. Options has no NoTerminal: brigd, which
+	// sets one on the Config, passes no hook.
+	var mcpCreds MCPCredentials
+	if mcpErr == nil {
+		mcpCreds, err = askMCPCredential(o.MCPCredential, mcp, MCPCredentialRun{Profile: t.Name,
+			Sandbox: vmName, NoTerminal: !IsTerminal(os.Stdin), Verbosity: o.Verbosity})
+		if err != nil {
+			return nil, err
+		}
+	}
+	var routeSkipped, unreadSecrets []string
 	var routeDecls []profile.SecretDecl
-	if routesErr == nil && len(routes) > 0 {
+	if (routesErr == nil && len(routes) > 0) || (mcpErr == nil && len(mcp) > 0) {
 		routeDecls = t.Secrets
-		t, bindings, routeSkipped = withRoutes(t, bindings, routes)
+		brokered := brokeredSecrets(routes)
+		unreadSecrets = sourceReplacedSecrets(brokered, mcp, mcpCreds.Sources)
+		maps.Copy(brokered, brokeredMCPSecrets(mcp))
+		t, bindings, routeSkipped = withBrokered(t, bindings, brokered)
 		if network != NetOffline {
 			network = NetIsolated
 		}
+	}
+	// A supplied set drops the routes and MCP servers of the run's own
+	// policies, and with them the step above that keeps their secrets out of
+	// the guest. The person chose to keep those secrets on the host, and a
+	// set from elsewhere does not change that: they are withheld all the
+	// same, so the guest loses the upstream and never gains the secret. They
+	// are not added to routeSkipped, since no route of this run reads them.
+	if len(keepLocal.secrets) > 0 || keepLocal.github != "" {
+		var kept []string
+		t, bindings, kept = withBrokered(t, bindings, keepLocal.secrets)
+		// A route that reaches GitHub keeps the host's GitHub token out of
+		// the guest whatever secret it names (withoutGitHubToken), and that
+		// holds when the route is not applied too.
+		forwardGH := strict("FORWARD_GITHUB_TOKEN", false)
+		if keepLocal.github != "" && forwardGH {
+			for _, b := range bindings {
+				if slices.Contains(githubTokenVars, b.Name) {
+					envWarnings = append(envWarnings, fmt.Sprintf("forwarding %s because %s is set: the real token is in "+
+						"the guest, and route %s of your policies is not applied", b.Name,
+						env.setting("FORWARD_GITHUB_TOKEN"), keepLocal.github))
+				}
+			}
+		}
+		if keepLocal.github != "" && !forwardGH {
+			drop := func(in []profile.EnvBinding) []profile.EnvBinding {
+				return slices.DeleteFunc(slices.Clone(in), func(b profile.EnvBinding) bool {
+					if slices.Contains(githubTokenVars, b.Name) {
+						kept = append(kept, b.Name)
+						return true
+					}
+					return false
+				})
+			}
+			t.Env = drop(t.Env)
+			bindings = drop(bindings)
+		}
+		slices.Sort(kept)
+		kept = slices.Compact(kept)
+		if o.Verbosity >= Normal && len(kept) > 0 {
+			Stderr.Say("kept on the host, and not given to the agent, because the policies that route them are not applied: " +
+				strings.Join(kept, ", "))
+		}
+	}
+	// A service takes the posture for the reason a route does: the guest
+	// reaches it on the broker's own address. An offline run stays offline,
+	// and the feature refuses it (see brigInternalRefusal).
+	if len(o.services) > 0 && network != NetOffline {
+		network = NetIsolated
 	}
 	if routesErr == nil {
 		var tokenWarnings []string
@@ -801,8 +1032,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		origins.NetworkAsked = string(askedNet)
 	}
 	var policyOrigins []string
-	if o.Policies != nil {
-		policyOrigins = o.Policies.Origins
+	if set != nil {
+		policyOrigins = set.Origins
 	}
 
 	c := &Config{
@@ -831,6 +1062,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		GitIdentity:    env.Bool("GIT_IDENTITY", true),
 		TrustWorkspace: strict("TRUST_WORKSPACE", true),
 		Network:        network,
+		services:       slices.Clone(o.services),
 		needMicroVM:    o.Isolation == IsolationMicroVM,
 		askedNetwork:   askedNet,
 		networkSource:  netSource,
@@ -848,7 +1080,12 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		routePolicy:    routePolicy,
 		routesErr:      routesErr,
 		routeSkipped:   routeSkipped,
+		unreadSecrets:  unreadSecrets,
 		routeDecls:     routeDecls,
+		mcp:            mcp,
+		mcpErr:         mcpErr,
+		mcpSources:     mcpCreds.Sources,
+		mcpPrepare:     mcpCreds.Prepare,
 		Verify:         verifyMode,
 		VerifyPolicy:   verifyPolicy(env),
 		RuntimePolicy:  runtimePolicy(env),
@@ -866,6 +1103,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		policyOrigins:  policyOrigins,
 		routeOrigin:    routeOrigin,
 		policyDocs:     bound,
+		policySourced:  o.PolicySource != nil,
+		bootedHook:     o.Booted,
 	}
 	if strictErr != nil {
 		return nil, strictErr
@@ -942,6 +1181,10 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if err := c.resolveGitIdentity(); err != nil {
 		return nil, err
 	}
+	// The MCP configuration names its servers from the start, so the
+	// arguments a target's approval covers, taken before the boot, are the
+	// ones the agent is started with.
+	c.addMCPServers()
 	return c, nil
 }
 

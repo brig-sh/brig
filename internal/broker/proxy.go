@@ -67,7 +67,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// credential past every later request, and it sets Upgrade again after
 	// Rewrite. CONNECT asks for the same pipe. So both are refused before
 	// anything else.
-	if r.Method == http.MethodConnect || upgrade(r.Header) {
+	if r.Method == http.MethodConnect || Upgrade(r.Header) {
 		a.check = "upgrade"
 		http.Error(rec, "brig broker: a route does not take a protocol upgrade or CONNECT", http.StatusBadRequest)
 		return
@@ -132,6 +132,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(rec, "brig broker: no such route", http.StatusNotFound)
 		return
 	}
+	// A path that a toolResultDeny pattern matches stays out of the audit
+	// line from here on, whichever step refuses the request.
+	if body := bodyRules(&rt.spec); body != nil && checkTarget(body, p.rest, r.URL.RawQuery) != nil {
+		a.path = withheldPath
+	}
 	// A route that does not vend is not served in clear text. The refusal
 	// comes before the token is read, so the token opens nothing there, and
 	// reads as for a route the sandbox does not have.
@@ -149,25 +154,44 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := sessionToken(&rt.spec, r.Header)
-	if token == "" {
-		a.check = errTokenMissing.Error()
-		refuseToken(rec, rt)
+	// A passthrough route has no session token, so only where the request
+	// arrived binds it to the sandbox. The loopback port names no sandbox,
+	// and any process on the host can send a request there.
+	passthrough := rt.spec.Passthrough
+	if passthrough && a.arrived != p.sandbox {
+		a.check = "arrival"
+		http.Error(rec, "brig broker: no such route", http.StatusNotFound)
 		return
 	}
-	c, err := verify(sb.key, token, p.sandbox, p.route, h.now())
-	if err != nil {
-		a.check = err.Error()
-		refuseToken(rec, rt)
-		return
+
+	var (
+		token string
+		exp   time.Time
+		wl    = sb.workload("")
+	)
+	if !passthrough {
+		token = sessionToken(&rt.spec, r.Header)
+		if token == "" {
+			a.check = errTokenMissing.Error()
+			refuseToken(rec, rt)
+			return
+		}
+		c, err := verify(sb.key, token, p.sandbox, p.route, h.now())
+		if err != nil {
+			a.check = err.Error()
+			refuseToken(rec, rt)
+			return
+		}
+		wl = sb.workload(c.Session)
+		exp = time.Unix(c.Exp, 0)
+		sb.remember(token, c.Route, exp)
 	}
-	wl := sb.workload(c.Session)
 	a.workload = workloadID(wl)
-	sb.remember(token, c.Route, time.Unix(c.Exp, 0))
 
 	// A token anywhere but its carrier is refused before anything else reads
 	// the request. The body is held for the scan, and goes upstream from the
-	// copy.
+	// copy. A passthrough route has no carrier, so a token of another route
+	// of the sandbox is refused wherever it is.
 	held, err := h.holdBody(rec, r, p.sandbox)
 	defer held.release()
 	if err != nil {
@@ -194,7 +218,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// as on arrival, and the scan runs at the same instant, so a token that
 	// passes here is still among the live ones the scan looks for.
 	now := h.now()
-	if !now.Before(time.Unix(c.Exp, 0)) {
+	if !passthrough && !now.Before(exp) {
 		a.check = errTokenExpired.Error()
 		refuseToken(rec, rt)
 		return
@@ -293,6 +317,51 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var ok bool
 		if upstream, out, ok = serviceTarget(rec, r, a, rt, p, objects); !ok {
 			return
+		}
+	}
+	// request.body reads a POST /v1/messages after request.allow and before
+	// the credential is resolved, so a refused body never reads it. Every
+	// other call but a listed read is refused, so no path on the route takes
+	// a prompt or tools past the rules.
+	if body := bodyRules(&rt.spec); body != nil {
+		switch callOf(r.Method, p.rest) {
+		case refuseCall:
+			a.check = "body"
+			a.policy, a.rule, a.reason = rt.policy, "spec.routes["+p.route+"].request.body", "path"
+			writeAnthropicError(rec, http.StatusForbidden, "permission_error", refusedCall(r.Method, p.rest))
+			return
+		case readCall:
+			if ref := checkTarget(body, p.rest, r.URL.RawQuery); ref != nil {
+				refuseTarget(rec, a, rt, p, ref)
+				return
+			}
+			if ref := checkModelRead(body, p.rest); ref != nil {
+				a.check = "body"
+				a.policy, a.rule, a.reason = rt.policy, ref.rule(p.route), ref.reason
+				writeAnthropicError(rec, ref.status(), ref.errorType(), ref.message)
+				return
+			}
+		case checkCall:
+			if ref := checkTarget(body, p.rest, r.URL.RawQuery); ref != nil {
+				refuseTarget(rec, a, rt, p, ref)
+				return
+			}
+			// The held buffer is the body as sent: findPlaceholder inflates a
+			// copy for its scan alone. The rules would read compressed bytes,
+			// and the upstream the JSON inside them, so a compressed body is
+			// refused.
+			if encodedRequest(r.Header) {
+				a.check = "content-encoding"
+				http.Error(rec, "brig broker: a request to /v1/messages on a route with request.body rules is plain JSON, not compressed",
+					http.StatusUnsupportedMediaType)
+				return
+			}
+			if ref := checkBody(body, held); ref != nil {
+				a.check = "body"
+				a.policy, a.rule, a.reason = rt.policy, ref.rule(p.route), ref.reason
+				writeAnthropicError(rec, ref.status(), ref.errorType(), ref.message)
+				return
+			}
 		}
 	}
 
@@ -493,6 +562,9 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 	in := rt.spec.Inject
 	trip := &upstreamTrip{h: h, route: rt, cred: rt.spec.Credential, inject: in, workload: wl, doc: doc, audit: a, body: held}
 	trip.addSecret(value)
+	if body := bodyRules(&rt.spec); body != nil && body.ToolUse != nil && callOf(r.Method, p.rest) == checkCall {
+		trip.toolUse = body.ToolUse
+	}
 	// After the response has been copied: a transport that a rotation retired
 	// while this request was on it closes its connections now.
 	defer trip.done()
@@ -510,7 +582,15 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 			// its end before this clone, and the header rules below would
 			// not see them.
 			pr.Out.Trailer = nil
-			a.dropped = dropGuestHeaders(in, pr.Out.Header, token)
+			a.dropped = dropGuestHeaders(&rt.spec, pr.Out.Header, token)
+			if body := bodyRules(&rt.spec); body != nil && body.Tools != nil {
+				if n := dropToolBetas(pr.Out.Header); n > 0 {
+					if a.dropped == nil {
+						a.dropped = map[string]int{}
+					}
+					a.dropped["Anthropic-Beta"] += n
+				}
+			}
 			// The transport asks for gzip, and undoes it, only when the
 			// request has no Range and is not a HEAD. Otherwise the
 			// upstream is asked for the body as it is.
@@ -520,7 +600,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 			injectCredential(in, pr.Out.Header, value)
 		},
 		Transport:      trip,
-		ModifyResponse: trip.redactResponse,
+		ModifyResponse: trip.modifyResponse,
 		// An event stream reaches the guest event by event.
 		FlushInterval: -1,
 		ErrorLog:      log.New(io.Discard, "", 0),
@@ -529,6 +609,12 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 				a.check = "response.encoding"
 				http.Error(w, "brig broker: the upstream of route "+p.route+" sent a body in an encoding the broker cannot read",
 					http.StatusBadGateway)
+				return
+			}
+			if errors.Is(err, errAnswerTooLarge) {
+				a.check = "response.size"
+				http.Error(w, "brig broker: the answer of route "+p.route+" is over 8 MiB, the most the broker reads "+
+					"to check its tool calls", http.StatusBadGateway)
 				return
 			}
 			// The sandbox went between the lookup of the route and the dial.
@@ -562,8 +648,8 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 	rp.ServeHTTP(w, r)
 }
 
-// upgrade reports whether h asks for a protocol upgrade.
-func upgrade(h http.Header) bool {
+// Upgrade reports whether h asks for a protocol upgrade.
+func Upgrade(h http.Header) bool {
 	if len(h.Values("Upgrade")) > 0 {
 		return true
 	}
@@ -599,6 +685,21 @@ type upstreamTrip struct {
 	// same one, and the audit line names the certificate of this transport:
 	// the one the connection carried.
 	tt *tlsTransport
+	// toolUse is request.body.toolUse of a POST /v1/messages, whose answer
+	// has its denied tool calls rewritten, or nil for a response passed on
+	// as the upstream sent it.
+	toolUse *v1alpha1.ToolUseRules
+}
+
+// modifyResponse redacts the response, then rewrites its denied tool calls.
+// The rewrite reads the redacted body, the one the guest would get, so the
+// text it keeps and the refusal it writes never carry the credential, and a
+// tool call the redactor touched is still found by its name.
+func (u *upstreamTrip) modifyResponse(resp *http.Response) error {
+	if err := u.redactResponse(resp); err != nil {
+		return err
+	}
+	return u.rewriteToolUse(resp)
 }
 
 // done ends the request's use of its transport. A transport that a rotation
@@ -676,7 +777,7 @@ func (u *upstreamTrip) prepareTLS(ctx context.Context) error {
 // the transport of its sandbox and route, which presents the certificate it
 // was built with; any other goes through the shared one.
 func (u *upstreamTrip) send(req *http.Request) (*http.Response, error) {
-	if u.inject.TLS == nil {
+	if u.inject == nil || u.inject.TLS == nil {
 		return u.h.transport.RoundTrip(req)
 	}
 	if u.tt == nil {
@@ -993,8 +1094,8 @@ type auditLine struct {
 	arrived string
 	// check names the check that refused the request.
 	check string
-	// policy, rule and reason repeat the refusal body of a request.allow
-	// miss.
+	// policy, rule and reason repeat the refusal of a request.allow or a
+	// request.body miss. A request.body reason holds no body text.
 	policy, rule, reason string
 	// dropped counts the values inject.headers.allow dropped, per header.
 	dropped map[string]int
@@ -1033,6 +1134,23 @@ func clip(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+// auditToolUse writes the line of one tool call the broker refused in an
+// answer. The request's own line is one per request and is written once the
+// response has been copied, so it cannot count the blocks an answer held:
+// each refused block gets a line of its own, before the request's line. It
+// names the tool, never the input the model gave it.
+func (h *Handler) auditToolUse(ctx context.Context, a *auditLine, tool string) {
+	h.audit.LogAttrs(ctx, slog.LevelInfo, "broker",
+		slog.String("workload", a.workload),
+		slog.String("sandbox", a.sandbox),
+		slog.String("route", a.route),
+		slog.String("method", clip(a.method, maxAuditMethod)),
+		slog.String("path", clip(a.path, maxAuditPath)),
+		slog.String("check", "tool_use"),
+		slog.String("reason", "tool="+clip(tool, clipName)),
+	)
 }
 
 func (h *Handler) writeAudit(ctx context.Context, a *auditLine, status int, dur time.Duration) {
@@ -1100,3 +1218,17 @@ func (h *Handler) writeAudit(ctx context.Context, a *auditLine, status int, dur 
 	}
 	h.audit.LogAttrs(ctx, slog.LevelInfo, "broker", attrs...)
 }
+
+// refuseTarget answers a call whose path or query a toolResultDeny pattern
+// matched. The audit line keeps the call and withholds the path, which holds
+// the matched text: the rule keeps that text out of logs as well as upstream.
+func refuseTarget(w http.ResponseWriter, a *auditLine, rt *route, p routePath, ref *bodyRefusal) {
+	a.check = "body"
+	a.policy, a.rule, a.reason = rt.policy, ref.rule(p.route), ref.reason
+	a.path = withheldPath
+	writeAnthropicError(w, ref.status(), ref.errorType(), ref.message)
+}
+
+// withheldPath is the path an audit line records for a call whose path or
+// query a toolResultDeny pattern matched.
+const withheldPath = "(withheld: matches request.body.toolResultDeny)"

@@ -54,13 +54,14 @@ func TestBuiltInKinds(t *testing.T) {
 		"claude-code":    KindAgent,
 		"claude-desktop": KindGUI,
 		"codex":          KindAgent,
+		"pi":             KindAgent,
 		"ubuntu":         KindShell,
 	} {
 		p, ok := Lookup(name)
 		if !ok {
 			t.Fatalf("%s is missing", name)
 		}
-		// The effective kind, not the raw field: seven of the nine built-ins
+		// The effective kind, not the raw field: the agent built-ins
 		// say nothing and rely on the same default kind() applies everywhere
 		// else, so an agent literal's Kind is "" rather than KindAgent.
 		if got := p.kind(); got != want {

@@ -75,7 +75,7 @@ The sandbox is a microVM on macOS and on Linux.
 
 | Host | How the microVM boots |
 | --- | --- |
-| macOS | [hull](https://github.com/brig-sh/hull) boots it. Its `hvi` backend uses Hypervisor.framework, and seven of the nine shipped profiles ask for `hvi`. Its `vz` backend uses Virtualization.framework, and `claude-desktop` and `cursor` run on `vz`. `BRIG_HYPERVISOR` overrides the profile. See [Run paths compared](runtimes.md#run-paths-compared). `brew install --cask brig` installs hull |
+| macOS | [hull](https://github.com/brig-sh/hull) boots it. Its `hvi` backend uses Hypervisor.framework, and [the `hvi` profiles](profiles.md#the-hvi-profiles) ask for it. Its `vz` backend uses Virtualization.framework, and `claude-desktop` runs on `vz`. `cursor` names no backend and gets `hvi`. `BRIG_HYPERVISOR` overrides the profile. See [Run paths compared](runtimes.md#run-paths-compared). `brew install --cask brig` installs hull |
 | Linux | Brig drives `hull` when a `hull` is on `PATH`, and `nerdctl` otherwise. `BRIG_RUNTIME` names either one. Both hand the container to the urunc shim (`io.containerd.urunc.v2`), which on nerdctl is the default. The guest gets its own kernel |
 
 On a Linux host that has another microVM shim, `BRIG_CONTAINERD_RUNTIME` can
@@ -274,7 +274,10 @@ It also has costs:
   not update Brig's copy. A credential *revoked* on the host stays valid in
   Brig's store until you import it again or delete it. Brig warns before boot
   when the stored copy is expired, and names the command that refreshes it.
-  Brig cannot see a revocation.
+  Brig cannot see a revocation. The reverse also happens: when Claude Code on
+  the host or in the sandbox refreshes its login, the copy Brig holds stops
+  working, with no warning. See
+  [A spent Claude Code login](secrets.md#a-spent-claude-code-login).
 
 A `0600` file is still readable by anything that runs as the agent's uid
 inside the sandbox. File delivery narrows the exposure. It does not make a
@@ -335,7 +338,8 @@ proxy (see
 [A TLS-terminating host proxy](non-goals.md#a-tls-terminating-host-proxy)).
 A [route](policies.md#routes) is the exception. There the sandbox sees a
 session token, which works through its route until it expires or the
-sandbox is stopped. On a run with a route, the guest also trusts the brig
+sandbox is stopped or [revoked](broker.md#revocation). On a run with a
+route, the guest also trusts the brig
 CA, for `brig.internal` and its subdomains. The CA's name constraint already
 allowed subdomains, so the trust boundary does not move. The `aws` route is not such an exception: its
 guest holds temporary AWS keys. See [The aws route](#the-aws-route).
@@ -356,6 +360,29 @@ repository must be listed. It does not limit what a query or a mutation's
 response reads by following edges into other repositories, or an issue that
 a closing keyword such as `Fixes other/repo#5` closes on merge. The token's
 scope is the limit there. See [GraphQL requests](broker.md#graphql-requests).
+
+On an Anthropic route, `request.body` checks `POST /v1/messages` for the
+model, the tool names, `max_tokens` and every string in the body. The string
+check skips only a model or a tool name that an allow list of the rule names
+exactly. A model that a `*` entry let through is read as text. The broker
+rewrites a denied `tool_use` block in the answer to that call. The route
+refuses every other call except `GET /v1/models` and `GET /v1/models/{id}`.
+The patterns read the path and the query of every call the route serves as
+well. With `models` set, a `GET /v1/models/{id}` is refused for a model the
+rule does not take. A pattern finds text as it is written, so it does not
+stop an agent that encodes the text first. The rewrite guards against the
+model asking for a tool. It does not stop a process in the guest from
+running that tool itself.
+
+A passthrough route forwards a key that the guest holds. Its `request.allow`
+and `request.body` hold only while egress refuses the upstream to the guest.
+Otherwise the guest can send the same key to the upstream directly. Brig
+refuses a run whose merged egress would let the guest reach the upstream's
+host past the broker. It refuses one with no `spec.egress`, one under
+`default: allow`, one with an `allow` glob that covers the host, and one with
+any `allow` cidr. A pod on a node broker is not a Brig run, so its own
+network policy has to refuse the upstream. See [Passthrough
+routes](broker.md#passthrough-routes).
 
 The `claude-code` credential stays off host disk only while the agent has
 `CLAUDE_CONFIG_DIR`. Brig hands it to every process it starts in the sandbox.
@@ -391,7 +418,9 @@ guest's AWS SDK with temporary keys, and the guest calls AWS itself. See
 session token. They work anywhere AWS answers, outside the sandbox too,
 until they expire. In role mode they last 30 minutes, or 25 minutes to an
 hour with `brig secret import --session-duration`. In self mode they expire
-when the credentials of your AWS profile do. The broker fetches new keys
+when the credentials of your AWS profile do. In scoped mode they last 30
+minutes, or 25 minutes to an hour with `--session-duration`, and never longer
+than the credentials of your AWS profile. The broker fetches new keys
 before the ones it holds run out. It refuses credentials with no expiry,
 such as the long-lived keys of an IAM user.
 
@@ -404,10 +433,14 @@ do. In role mode that is the role's policy, so give the sandbox a role with
 a narrow policy. Session policies from `brig secret import --policy-arns`
 narrow it further: the keys get what both the role and those policies
 allow. In self mode it is your whole identity in that profile: the
-sandbox can do what you can. Self mode is never a default: `brig secret
-import` refuses an import that names neither mode, or both. Each run and
-exec prints a line that names the role and its session policies, or says
-that the sandbox has your own identity.
+sandbox can do what you can. In scoped mode it is your own identity, limited
+to what both your identity and the scope policy in the secret allow. AWS
+enforces the policy. It stays in the broker and is never sent to the guest.
+Self mode is never a default: `brig secret import` refuses an import that
+names no mode, or more than one. Each run and exec prints a line that names
+the role and its session policies, says that the sandbox has your own
+identity narrowed by a scope policy, or says that it has your own identity.
+`brig info` names the same while the sandbox runs.
 
 **Credentials that win over the route.** An AWS SDK reads its environment
 and `~/.aws` before the container credential provider. A run with a route
@@ -433,12 +466,38 @@ CloudTrail cannot tell the sandbox's calls from yours. They last as long as
 the permission set's session, up to 12 hours. Revoking them revokes your own
 host session too.
 
+**Scoped mode.** The broker gets the keys with STS `GetScopedCredentials`,
+which returns keys of your own session narrowed by the scope policy. A scoped
+secret never yields unscoped keys: the broker fetches its keys only with
+`aws sts get-scoped-credentials`, always with the policy, and a call that
+fails hands out nothing. The guest still holds real AWS keys, and these
+limits apply:
+
+- CloudTrail records the sandbox's calls under your own principal. The
+  `GetScopedCredentials` event carries the sandbox id as its session
+  description. The sandbox's later calls carry only the access key id that
+  event returned.
+- The keys cannot be revoked alone. Revoking them revokes your host session.
+- A scope policy that allows `sts:AssumeRole`, or another call that returns
+  credentials, lets the guest take a role and leave the scope.
+- A resource policy in the same account does not grant what the scope policy
+  leaves out.
+- Some services do not accept scoped keys, MemoryDB and CloudSearch among
+  them.
+- The host needs `aws` 2.41.2 or later, and the profile needs a region. With
+  no region the call goes to the STS global endpoint, which refuses it.
+
 **Revocation.** `brig stop` revokes the sandbox's session tokens, so it can
-fetch no more keys. A secret you import again with another role or mode
-takes effect at the next fetch: the broker does not serve keys it fetched
-for the old secret, and fetches again. Keys already handed out stay valid
-until they expire. To cut them off sooner, change the role's policy or
-revoke its sessions in AWS.
+fetch no more keys until its next exec registers it again. `brig broker
+revoke` keeps it from the route until `brig broker reinstate`: every later
+run and exec of it is refused. See [Revocation](broker.md#revocation). A
+revocation for one boot, which a tool that manages the host can send, ends
+sooner. See [A revocation for one boot](#a-revocation-for-one-boot).
+A secret you import again with another role, mode or scope policy takes
+effect at the next fetch: the broker does not serve keys it fetched for the
+old secret, and fetches again. Keys already handed out stay valid until
+they expire. To cut them off sooner, change the role's policy or revoke its
+sessions in AWS.
 
 **The SSO session.** The route keeps working after your SSO login lapses,
 for as long as the credentials the `aws` CLI cached from it last, up to 12
@@ -446,8 +505,8 @@ hours. When `aws` can get no credentials, a new run is refused with exit
 `6`, and a request from a running guest that needs new keys gets a 502. Both
 name the fix: `aws sso login --profile <profile>`, run on the host. The
 guest keeps the keys it holds until they expire. To cut the route off
-sooner, run `aws sso logout` on the host, run `brig stop`, or revoke the
-sessions in AWS.
+sooner, run `aws sso logout` on the host, run `brig broker revoke` on the
+sandbox, or revoke the sessions in AWS.
 
 **The session token.** The guest fetches keys with its session token for the
 route. Brig mints one on every exec, and it lasts 12 hours. An agent process
@@ -461,6 +520,39 @@ in clear text. The token is bound to one sandbox, and only the broker
 accepts it. The request never leaves the virtual link for a network. The
 broker serves only a route that vends on that path, and refuses any other
 route before it reads the token. See [Transports](broker.md#transports).
+
+**The link to a broker on a node.** A broker on a Kubernetes node, started
+with `--listen`, has no virtual link and no divert socket. A pod reaches it
+at `brig.internal` over the pod network, with TLS. That broker refuses this
+route, and a `gcp` route whose secret is a gcloud pointer, because both run a
+CLI on the host. It serves the other routes, with these limits. See
+[Running the broker on a node](broker.md#running-the-broker-on-a-node).
+
+- **The source IP binds a token to its sandbox.** The broker binds each
+  request to the sandbox registered with the IP the connection came from.
+  The rule holds only where the pod network delivers each pod's own address.
+- **The token is the only client credential.** The TLS is server-only. A
+  request carries no identity besides its session token and its source IP.
+- **A shared source address names no pod.** Pods behind one address, such as
+  behind SNAT, cannot be told apart. Neither can a pod with `hostNetwork`,
+  which has the node's address. The broker refuses a loopback or link-local
+  sandbox address for that reason.
+- **A pod IP is reused.** A registration has no lifetime, and the CNI gives
+  the IP of a pod that is gone to a new pod. If the shim misses the removal
+  of the first pod, the new pod's requests are bound to the old sandbox. A
+  token of the old sandbox then works from the new pod while the token
+  lives. A registration that carries the pod UID replaces a registration of
+  the same address with another UID, and the tokens of the old sandbox stop
+  working. That needs a shim that sends the UID.
+- **The secret files are readable by the broker's group.** The files of
+  `--secret-dir` are mounted with `defaultMode: 0440` or the Secret's
+  `fsGroup`. Any process on the node with that group reads every credential
+  the broker serves.
+- **A renewed credential lives in memory only.** The secret directory is
+  read-only, so a credential the broker renews is not written back. A
+  restart starts again from the file. A provider that rotates the refresh
+  token at renewal can leave the file with one that no longer works, and
+  the Secret must then be updated.
 
 **Named, not ambient.** You name the AWS profile when you run
 `brig secret import`. The secret holds that pointer and no key. Brig does
@@ -567,8 +659,13 @@ hosts, it reaches no Google host directly. Brig does not check the image: a
 credential baked into it is not refused.
 
 **Revocation.** `brig stop` revokes the sandbox's session tokens, so its
-requests get no more Google tokens. A secret you import again with another
-configuration, mode or service account takes effect at the next request.
+requests get no more Google tokens until its next exec registers it again.
+`brig broker revoke` keeps it from the route until `brig broker reinstate`:
+every later run and exec of it is refused. See
+[Revocation](broker.md#revocation). A revocation for one boot ends sooner.
+See [A revocation for one boot](#a-revocation-for-one-boot). A secret you
+import again with another configuration, mode or service account takes
+effect at the next request.
 The guest never holds a Google token, so nothing it holds outlives the
 session token. A token the broker has minted stays valid at Google until it
 expires. To cut a service account off sooner, remove its roles or the
@@ -621,6 +718,24 @@ no other host takes. A run does not print which Google identity the sandbox
 acts as, as the aws route does. `brig secret import` prints it. Brig does not
 set a minted token's lifetime.
 
+### A revocation for one boot
+
+A tool that manages the host, such as the host agent of a deployment, can
+revoke a sandbox for one boot of it. The broker refuses the sandbox as it
+refuses any revoked one until that boot ends. The boot ends only when Brig
+stops or removes the sandbox because you asked: `brig stop`, `brig rm`,
+`brig rm --all`, or `brig run --target <name> --recreate`. The first run
+after that lifts the revocation. A guest that powers itself off, a stop
+that the runtime or a host agent makes, and a restart that Brig makes on
+its own do not end the boot, and the revocation stays.
+
+The guest home outlives the boot. What the contained guest wrote there
+runs again in the next boot, which gets its credentials once the
+revocation is lifted. Look through the home before you run the sandbox
+again, or remove the sandbox with `brig rm`, which deletes a guest home
+that Brig created. See
+[A revocation for one boot](broker.md#a-revocation-for-one-boot).
+
 ## The secret store
 
 `brig secret` is the **only** store a run reads, and the one place where Brig
@@ -672,11 +787,13 @@ keychain**. `security list-keychains` shows yours. Nothing is decrypted and
 nothing leaves the process. Names and dates of other applications and of
 the system do pass through Brig before it discards them.
 
-**Brig writes only under its own service.** Brig creates, changes and
-removes items only under `sh.brig.secret`. The service name is a label, not
-an authenticity check. Another process that runs as you can add an item
-under that service, and Brig then reads, updates and deletes that item as
-its own. Two checks limit this. `read` reports a value that is not in Brig's
+**Brig writes only under its own service.** `brig secret` creates, changes
+and removes items only under `sh.brig.secret`. `brig login` uses its own
+service, `sh.brig.login`; see [The NOFire AI login
+token](#the-nofire-ai-login-token). The service name is a label, not an
+authenticity check. Another process that runs as you can add an item under
+that service, and Brig then reads, updates and deletes that item as its own.
+Two checks limit this. `read` reports a value that is not in Brig's
 encoding, and `ls` skips a name outside Brig's grammar. So an item Brig did
 not write is reported or skipped, and is not presented as yours.
 
@@ -918,7 +1035,9 @@ The warning is a look between two brig commands, not a guard:
 
 - A foreground run hands the terminal to the agent, so Brig is not there
   when it ends. Nothing is said until the next brig command for that
-  sandbox, and a git command you run before that runs whatever is there.
+  sandbox, and a git command you run before that runs whatever is there. A
+  recorded run of Brig Enterprise keeps Brig as the parent while it runs, but
+  it makes no look when the run ends either.
 - It does not stop the write, and the guest can write again after the look.
 - It names a change, not who made it. A hook manager or a `git push -u` on
   the host changes the same files.
@@ -978,6 +1097,8 @@ A target can ask for:
   its size and the credential bindings it names
 - policies: egress rules, and routes that send requests to an upstream the
   repository names, with a secret from your store that the repository names
+- MCP servers, through a preset, with a secret from your store that the
+  repository names
 - the arguments the agent gets
 
 A profile the repository wrote cannot name a host path, a host program, the
@@ -989,6 +1110,11 @@ hypervisor. See
 sends to.** A prefix under `guest.git.insteadOf` that names another host is
 refused, so git that the agent addresses to one host does not go, with the
 route's secret, to another.
+
+**A repository policy may not declare a passthrough route.** The broker
+would forward the guest's own credential to an upstream that the repository
+names. See
+[What a repository policy may not set](brigfile.md#what-a-repository-policy-may-not-set).
 
 **A repository policy may not change how a preset sends its secret.** It
 names the secret. It may move `github-token` to another host, and the
@@ -1056,6 +1182,11 @@ other path that boots a sandbox, refuses one.
   address of a service. The row lists the git URLs that the route takes over
   and the guest variables that it sets. Brig holds the git URLs of a
   repository's route to its upstream. It cannot do the same for a variable.
+- **A secret in your store can go to an MCP server preset.** A repository
+  policy may declare an MCP server only through a preset, so the secret goes
+  only to the preset's fixed address. It may name any secret in your store.
+  The plan shows each server with its secret and its tools, and the approval
+  covers each. Read those rows before you approve.
 - **An image named by a tag can change after you approve.** The approval
   covers the reference, not the bytes. The prompt says so when the image is a
   tag. [Image verification](#guest-images) runs at every boot, as for any
@@ -1136,6 +1267,9 @@ If you publish signed images yourself, point `BRIG_VERIFY_REGISTRY`,
 `BRIG_VERIFY_IDENTITY` and `BRIG_VERIFY_ISSUER` at your own registry and
 workflow.
 
+`brig --json ls` keeps, for each sandbox, the digest it booted, the mode, the
+outcome and the trust policy of the check. See [`brig ls`](cli.md#brig-ls).
+
 ### Digest pinning
 
 Brig boots the bytes that cosign checked. Before the check, Brig resolves
@@ -1155,16 +1289,11 @@ Pinning is for images under `ghcr.io/brig-sh/`. An image Brig did not publish
 carries no signature of ours, so Brig makes no cosign call for it. It boots
 by tag, with one line that says whose image it is.
 
-Pinning works on Linux, and on macOS with a current hull (see
+Pinning works on Linux, and on macOS on every hull that Brig boots on. A
+hull too old to boot a digest from its own store, before 0.1.0-rc23, is
+also older than hull 0.3.0, the oldest that Brig boots on, and Brig refuses
+it before it verifies anything (see
 [Every command Brig runs](runtimes.md#every-command-brig-runs)).
-
-With an older hull, Brig verifies and boots the tag, and prints one line
-that says so. The gap remains until you upgrade hull:
-
-- Under the default `missing` pull policy, cosign checks the tag in the
-  registry. That is not necessarily the copy hull already holds.
-  `BRIG_PULL=always` is the workaround.
-- Brig does not name a digest on a boot that did not pin one.
 
 Two things are narrower on macOS than on Linux:
 
@@ -1176,11 +1305,10 @@ Two things are narrower on macOS than on Linux:
 
 ### The kernel, not only the image
 
-Seven of the nine shipped profiles boot a kernel and an initrd that Brig
-downloads: `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode` and
-`ubuntu`. Brig checks that bundle too, under the same
-[`BRIG_VERIFY` mode](#verification-modes), as a second check with its own
-trust root.
+Every one of [the `hvi` profiles](profiles.md#the-hvi-profiles) boots a
+kernel and an initrd that Brig downloads. Brig checks that bundle too, under
+the same [`BRIG_VERIFY` mode](#verification-modes), as a second check with its
+own trust root.
 
 `cursor` and `claude-desktop` boot the kernel in their own image, so nothing
 in this section applies to them. `cursor` has no published image today.
@@ -1189,8 +1317,8 @@ any of these checks.
 
 | Trust root of the bundle | Value |
 | --- | --- |
-| Registry prefix | `ghcr.io/nofireai/` |
-| Signing identity | The `build-assets.yml` workflow in `NOFireAI/hull-assets` |
+| Registry prefix | `ghcr.io/brig-sh/boot-assets` |
+| Signing identity | The `build-assets.yml` workflow in `brig-sh/boot-assets`, on `main` |
 | Issuer | The same issuer as the image check |
 
 The kernel's identity is fixed. `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY`
@@ -1219,8 +1347,9 @@ What a difference does depends on who chose the directory.
 **`BRIG_BOOT_ASSETS` unset.** Brig chose the directory and fetches into it,
 by the digest whose signature verified.
 
-- Files of an older bundle, fetched before the tag moved, are replaced
-  with the verified bundle.
+- Files of an older bundle are replaced with the verified bundle. They come
+  from an earlier Brig, which named an earlier release, or from a
+  `BRIG_BOOT_ASSETS_REF` tag that has moved since.
 - Any other file that differs refuses the run under `warn` and `require`, and
   nothing is fetched over it. The refusal names the file, its digest and the
   digest the bundle lists. To fetch the bundle again, delete the two files.
@@ -1246,16 +1375,20 @@ The cases are:
 - files that match only hull's record
 
 `BRIG_VERIFY=off` skips the signature and the digest checks, and one line
-says so. A `BRIG_BOOT_ASSETS_REF` under `ghcr.io/nofireai/` is checked the
+says so. A `BRIG_BOOT_ASSETS_REF` under `ghcr.io/brig-sh/boot-assets` is checked the
 same way against its own digest. Any other reference has no signature of ours,
-so there is no digest to bind.
+so there is no digest to bind. That includes `ghcr.io/nofireai/hull-assets`,
+where the bundles lived before, and for it the warning or the refusal says to
+unset the variable or point it at `ghcr.io/brig-sh/boot-assets`.
 
 #### The Linux runtime bundle
 
 The Linux runtime bundle ships its own kernel and initrd, and its signed
 release lists their checksums in a `SHA256SUMS`. On Linux, when the
 directory `BRIG_BOOT_ASSETS` names holds a `SHA256SUMS`, Brig checks that
-record instead of the boot bundle's signature:
+record instead of the boot bundle's signature. On any runtime, so does a
+directory that holds a release's complete signed record, as the last
+paragraph of this section says:
 
 1. The kernel and initrd must hash to what `SHA256SUMS` lists.
 2. The release's `checksums.txt` must list that `SHA256SUMS`.
@@ -1276,8 +1409,16 @@ put the files back, reinstall the bundle with `install.sh`.
 The first two checks need no network, so a changed file refuses even where
 the signature cannot be checked.
 
-Only a run through nerdctl, or through hull on Linux, reads the record. On
-hull on macOS a `SHA256SUMS` in a named directory is ignored.
+On nerdctl and on hull on Linux, a `SHA256SUMS` alone takes a named
+directory to this check, so a bundle with a signature file missing is
+reported as one that cannot be checked. On any other runtime, hull on macOS
+among them, Brig reads the record only when all four files are beside the
+kernel, each a regular file: `SHA256SUMS`, `checksums.txt`,
+`checksums.txt.sig` and `checksums.txt.pem`. A `SHA256SUMS` alone, such as
+hull keeps in its own asset directory, is ignored there, and the directory
+gets the boot bundle's check. The macOS introspection package of Brig
+Enterprise keeps a complete record beside its guest; see
+[cli-enterprise.md](cli-enterprise.md).
 
 #### After the check
 
@@ -1329,6 +1470,319 @@ xattr -l "$(which brig)"                 # com.apple.quarantine, still there
 
 A from-source build is neither signed nor notarized. You trust it because you
 built it.
+
+## The NOFire AI login token
+
+`brig login` adds one host credential: a token for a NOFire AI deployment. A
+sandbox never receives it, and nothing in the core's run path reads it. One
+part of Brig Enterprise does read it while a run goes on: the session
+recorder, which [the next section](#session-recording) describes. Only Brig
+Enterprise has `brig login`; Brig Community does not link the login store.
+
+- **Where it is stored.** The token is stored in the OS keychain under the
+  service `sh.brig.login`, one item for each deployment, with the fixed
+  label `brig login`. Brig has no plaintext fallback. With no keychain,
+  `brig login` fails before it contacts the server. If Brig cannot store a
+  token it was issued, or you press Ctrl-C after the server issued it, it
+  revokes the token. If that revocation fails, the token stays valid until it
+  expires, and Brig says so.
+- **A guest never receives it.** Brig does not forward the token to a guest,
+  and does not write it into the guest home. A profile cannot name a
+  keychain service named `sh.brig` or `sh.brig.*` as a source. The run-path
+  packages that the architecture test lists (`internal/wrap`,
+  `internal/creds`, `internal/injector`, `cmd/brigd` and `cmd/brig-broker`)
+  cannot import the login store, and `internal/secret/login/arch_test.go`
+  fails if one does. The same test fails if a file other than
+  `enterprise/internal/login/login.go` imports the store. That file serves
+  the login verbs and one accessor, `AccessToken`, which the recorder calls.
+  A test in `enterprise/internal/recordings` fails if any other code calls it.
+- **Logging in again** replaces the stored token and revokes the previous
+  one. If that revocation fails, the login still succeeds, and Brig prints a
+  note to revoke the earlier token from the dashboard.
+  `brig logout` revokes the token on the server first, then deletes it from
+  the keychain. If the server does not confirm the revocation, Brig still
+  deletes the token, exits `1`, and says to revoke it from the dashboard.
+
+Brig refuses a deployment URL that can look like another host or hide where a
+request goes:
+
+- a URL with user information, a query or a fragment
+- a host that is not ASCII, or that has an `xn--` (punycode) label
+- a host label that starts or ends with `-`
+- a host whose last label is a number, such as `2130706433` or `0x7f.1`. A
+  resolver reads such a host as an IP address. Write an IP address in
+  dotted-decimal form.
+- a path segment with a character other than a letter, a digit, `.`, `_`, `~`
+  or `-`, or with any percent-encoding
+- `http`, except to a loopback IP address
+
+Brig also refuses a server that answers for another deployment. Before it
+opens a browser or prints a code, it checks that:
+
+- the issuer in the server's metadata equals the deployment URL
+- every endpoint and verification URI is on the origin of the deployment
+- the authorization response names the same issuer in its `iss` parameter
+  (RFC 9207), so a response from another server is refused
+- a verification URI holds only printable ASCII with no space, and a user
+  code only 4 to 16 capital letters, digits and hyphens, so neither can
+  carry extra text or a lookalike character
+
+Brig does not put the sign-in URL on a command line. The URL carries the
+state and the PKCE challenge, and on Linux any user of the host can read a
+command line. With both, another user could finish the sign-in with an
+account of their own, and Brig would store a token for that account. Brig
+writes a page that redirects to the URL into a new directory that only you
+can read, opens that page, and removes the directory when the login ends.
+The terminal still shows the URL, so that you can open it yourself when no
+browser opens. Anyone who can read your terminal, or a log of it, can still
+use the URL in the same way.
+
+The device flow has no such protection. Brig checks the
+verification URI it prints, but it cannot see where that page sends your
+browser. A hostile deployment can redirect its page to the real NOFire AI
+page, with a code it requested there for itself. If you approve, the hostile
+deployment gets a token for your account. So Brig prints
+`Approve only on a page at <origin>. If the page is anywhere else, stop.`,
+where the origin is the deployment's. A relayed page is at another address,
+such as `https://my.nofire.ai` when you logged in to another deployment.
+Brig cannot detect this; only you can see which page you approve on.
+
+A deployment from `BRIG_NOFIRE_URL` is the one a repository's `.envrc` can
+set. Unless it is the default, `brig login` asks
+`Continue logging in to <URL>? [y/N]` before it sends anything. Without a
+terminal it refuses, and a script passes the URL as an argument.
+
+Brig talks to the deployment over TLS and trusts the system trust store. A
+deployment behind an internal CA works only when that CA is installed in the
+store. On Linux, Go also reads `SSL_CERT_FILE` and `SSL_CERT_DIR`. A
+repository's `.envrc` can set them as easily as `BRIG_NOFIRE_URL`. With a CA
+of its own, whoever sets them can read the sign-in and the token, and, with a
+proxy, answer a logout's revocation and keep the token valid. So when either
+is set, `brig login` and `brig logout` name it and ask before they contact
+any deployment, and refuse without a terminal. They also ask on macOS, where
+Go ignores the variables, so the rule is the same on both. If you answer yes
+to `brig login`, Brig keeps the name and absolute path of each variable with the
+token, so that [session recording](#session-recording) can tell what you
+accepted from what was set since.
+
+A proxy from `HTTPS_PROXY` or `HTTP_PROXY` gets a notice and no question:
+`brig login` and `brig logout` print `Using the proxy <URL> (from <variable>)`,
+without the proxy's credentials. TLS runs end to end through the proxy, so
+the proxy sees which host Brig connects to and when, but not what Brig sends,
+unless the trust store was also replaced, which Brig confirms. Brig
+never follows a redirect, limits each response body, and shows server text
+only after it removes control characters and cuts it to one line of at most
+200 characters. The same cleaning applies to every error `brig login` and
+`brig logout` print, including network and TLS errors, which can quote a
+response header or the names in a certificate. Such an error is printed as
+one line.
+
+Limits: a process that runs as you can read the token, as it can read your
+other keychain items. The token authenticates you to NOFire AI only. No
+sandbox uses it. A signed-in `brig run` on Brig Enterprise uses it to talk to
+the deployment, as the next section says.
+
+## Session recording
+
+Brig Enterprise can record the terminal output of a run for the organization
+that runs the NOFire AI deployment you signed in to. Brig Community records
+nothing. This section says what is captured, who decides, what leaves the
+machine, and what the recording does not promise.
+
+**What is captured.** The recording holds the bytes the run writes to your
+terminal, the terminal's size when it changes, a marker where Brig dropped
+output it could not keep up with, and the exit status. Brig does not capture
+keystrokes. A terminal echoes most of what you type, though, so most typed
+text is in the output. Text typed where the terminal does not echo, such as a
+password, is not. Anything the agent prints, a credential it prints
+included, is in the recording. A run whose input or output is not a terminal,
+or whose stdin and stdout are different terminals, is not recorded and runs
+exactly as it does without recording. So is a run on a runtime other than hull.
+
+**Where it is captured.** On your host, outside the guest. Brig is the parent
+of the attached command and owns its terminal, so the guest cannot see the
+recorder or turn it off. Brig Community does not link the recorder, and a run
+with no recorder hook has no relay and goes the way it always did.
+
+**Who decides.** The organization's setting at the deployment decides, for a
+person who signed in to that deployment with `brig login`. Brig records no
+run of a person who has not. At the start of every recorded run Brig prints
+`brig: this run is recorded for your organization` to stderr. No flag,
+variable, profile key or Brigfile key exists to turn recording on or off. A
+deployment that is down, slow or says no leaves the run unrecorded, so an outage
+cannot stop a sandbox from booting.
+
+**What leaves the machine, and where to.** Brig sends to the deployment you
+signed in to, over HTTPS, with the login token as a bearer header. `http` works
+only for a loopback address. The first request says what the run is: the
+sandbox name, the agent and the session name, the profile, your host name
+(printable ASCII, at most 128 bytes), the runtime, the Brig version, the
+terminal size, the start time and a random key. After that Brig sends the
+captured output in compressed batches, then the exit status. A run sends your
+token only to the deployment it was stored for. The requests go to that
+deployment's URL, path included: for `https://example.com/nofire` Brig calls
+`https://example.com/nofire/api/v2/control-room/recordings`, never the root of
+the host. If `BRIG_NOFIRE_URL` names a deployment you did not sign in to, Brig
+finds no token for it and sends nothing. If `SSL_CERT_FILE` or `SSL_CERT_DIR`
+is set and was not accepted when you signed in with the same value, Brig does
+not record, because with a CA of its own whoever set the variable could read
+the token, and a run cannot ask you as `brig login` does, except in the pause for an expired sign-in, described below. When `brig login`
+asks about the variable and you answer yes, Brig stores the variable's name and
+value, made an absolute path against the directory you ran it in, in the same
+keychain item as the token. `brig logout` removes them with it, and the next
+`brig login` replaces them. A run makes the variable's value an absolute,
+cleaned path against its own working directory and compares that, so a relative
+path from another directory, such as a cloned repository's own `certs/ca.pem`,
+is not what you accepted. `SSL_CERT_FILE` is one path. Only `SSL_CERT_DIR` is a
+list, split at `:` as Go reads it. A value with a `..` element is never
+accepted, because the kernel resolves `..` through symlinks and a cleaned path
+can name another file: `brig login` does not ask about it and says so, and a
+run treats it as not accepted whatever is stored. Brig does not resolve
+symlinks and does not read the file, so the content of the file is not pinned:
+a certificate file replaced under the same path is still trusted. A signed-in
+terminal run on hull with a variable that was not accepted prints one line to
+stderr at its start that says Brig could not check whether the run is recorded,
+names the variable, never its value, and says that `brig login` accepts it. A
+run that is not a terminal session, and a person who is not signed in, get no
+line.
+
+**An expired sign-in.** The token has a lifetime and there is no refresh
+token. A terminal run on hull whose stored token for the deployment has expired
+pauses before the command starts, prints a line that names the deployment, and
+runs the sign-in `brig login` runs, in the same code: the same flow, the same
+questions about a deployment from `BRIG_NOFIRE_URL` and about a trust store from
+the environment, the same storage and the default lifetime. This pause is the
+one place a run asks about a trust store from the environment: the sign-in
+prints "Trusting certificates from" with the path and asks the question
+`brig login` asks. A yes accepts that value and stores it with the new token,
+and the sign-in trusts it. An answer other than yes ends the sign-in, and the
+run goes unrecorded. That sign-in is the one other place Brig writes the login
+store, and it writes it only for the
+deployment whose token expired. If it succeeds, the run goes on as a signed-in
+run does. If it fails, times out or you press Ctrl-C, Brig prints the sign-in's error,
+cleaned as `brig login` cleans it, then one line that says the sign-in did not
+finish and names `brig login`, sends nothing to the recording routes, and the
+run goes unrecorded. The error can say that a token the deployment issued is
+still valid and must be revoked from the dashboard. Ctrl-C ends the sign-in only: it
+does not end Brig and the command does not receive it. A SIGINT that Brig
+inherited as ignored is ignored again when the sign-in ends. The line says that
+Ctrl-C runs the command without recording. Two runs with the same expired login do not
+undo each other: a sign-in that finds an unexpired stored token, before it
+starts or when it comes to save, keeps that token and revokes only the one it
+obtained, so both runs use the stored token. The sign-in waits at most 30 seconds for each
+keychain call, and Ctrl-C ends the wait. A token that is not stored by then is
+revoked, and the sign-in has failed. A run that cannot be
+recorded for any local reason, such as a pipe, two terminals, another runtime
+or `--json`, does not pause and starts no sign-in. The pause is always on the
+terminal the run uses: when stderr is not that terminal, because it is a file, a
+pipe or another terminal, everything the pause prints goes to stdout instead,
+so a redirected stderr cannot hide a sign-in that waits for you.
+
+**The token.** A recorded run reads the login token. One small package of
+Brig Enterprise reads it and hands it to the recorder as a value. It learns
+that a stored token has expired and nothing else about a login it cannot use.
+The
+recorder cannot open the login store. The token still never reaches a
+sandbox. The token is not in the argv or the environment of the recorded
+command, in the spool, or in anything Brig prints. A recording is sent only to
+the deployment the token was stored for, and Brig does not follow a redirect
+from it. A run waits at most 3 seconds for the keychain to give up the login, so a
+locked keychain that shows an unlock prompt nobody sees cannot hold a run. On
+timeout the run goes on unrecorded, with one line on stderr that says so.
+`brig recordings flush` waits up to 30 seconds.
+
+**The host lease.** On a host enrolled by `brig login`, the same package also
+hands the token to the lease request at the start of `brig run`, `brig sh` and
+`brig exec`, as a value, with the same rules: no token for a trust store that was not <!-- retired-ok -->
+accepted, a bounded wait for the keychain, and no redirect followed. The token
+goes only to the deployment it was stored for, and no line Brig prints holds it
+or the host key. A lease is trusted only when its signature verifies, over the
+bytes as received, with the signing key pinned at enrollment. The signature is
+hybrid, ML-DSA-87 together with ECDSA on P-384 (RFC 10073,
+`mldsa87-ecdsa-p384`), and both halves must verify. Brig verifies no lease
+signed with Ed25519. A host enrolled before this algorithm pinned an Ed25519
+key, and starts no run until you run `brig logout`, then `brig login`. A lease
+kept on disk is verified again each time it is loaded. The policy in a lease replaces
+the host's local policies for the run, so its egress is what the run gets, wider
+or narrower than the local one. It cannot add a route or a credential, so
+promise 2 is unchanged: a route in a lease policy is dropped and reported as not
+enforced. A secret one of your own policies keeps on the host, behind a route or
+as an MCP server's credential, stays on the host under a lease policy too: the
+route is not applied, and the secret is not given to the agent either.
+See [The host lease](cli-enterprise.md#the-host-lease).
+
+**The spool.** Brig writes what it captures to `recordings` in the state
+directory (`~/.brig`, or `BRIG_STATE_DIR`) as the run goes, and uploads it from
+there. The state directory is the one Brig keeps out of every project, so a
+sandbox that mounts a project cannot write the spool. The spool directory is 0700 and its files are
+0600. Brig does not encrypt the spool. Anyone who can read your home as you can
+read it. A spool holds at most 512 MiB. The limit counts all the output of a
+run. A run that writes more is recorded only up to the limit, and the rest is
+not recorded. A sandbox can do this on purpose by printing a lot. At the limit
+Brig adds a marker, stops recording, closes the recording with the end reason
+`spool_cap`, which the deployment can show as cut short, and prints a line to
+stderr when the run ends. A write error on the spool ends the recording the
+same way, with the end reason `recorder_error`. The spool is removed when the
+deployment has the whole recording, or says not to record. A deployment that
+refuses the recording for good while the run goes on stops it at once: Brig
+removes the spool and writes no more of the run's output to disk. What the network did
+not take stays there until the next recorded run, or `brig recordings flush`,
+sends it. Before it sends anything, Brig asks the deployment, with the login
+stored now, whether the recording is that login's. If the deployment says it
+has no such recording, Brig sends nothing and opens no recording, so output
+recorded under one login never goes into a recording of another. A spool is
+removed after 30 days only when the deployment says the recording is not that
+login's, its details file cannot be used, or the deployment names a position
+outside the spool. A spool that only lacks a usable
+login stays however old it is. If Brig is stopped between removing a
+recording's details file and its spool, the spool stays on disk and is never
+sent. A later flush removes it once it is 30 days old. The file with a
+recording's details holds no token.
+
+**What the deployment is trusted with.** Only the decision whether to record.
+A recording id, a batch size or an offset that the deployment sends is checked
+before Brig uses it. An id must be a short token that fits one URL path
+segment. A size past a fixed limit refuses the recording. An offset outside
+what the spool holds, or an answer that claims more than Brig sent, ends the
+upload. A 200 whose body is not the deployment's JSON reply, as a proxy or a
+captive portal can send, counts as no answer: Brig waits and sends again, and
+does not end the upload or remove the spool for it. Brig prints no text the
+deployment sends.
+
+Limits:
+
+- The recorder runs on your own machine. Someone who controls the machine can
+  stop it, kill Brig, edit the spool, or send a false recording. A recording is
+  not tamper-proof evidence of what happened.
+- A run is recorded only when these hold: it is a terminal session, which is
+  `brig run` or `brig sh` on hull with your stdin and stdout on the same
+  terminal; you are signed in to the deployment, or your sign-in expired and
+  you finish the sign-in Brig starts; and no trust-store variable was left
+  unaccepted. These are not recorded: a run whose stdin or stdout is a
+  pipe or a file, or whose stdin and stdout are different terminals; a run on a
+  runtime other than hull, which `BRIG_RUNTIME` can select; a run under
+  `--json`, with `--detach`, or for a GUI agent; `brig exec`, which hands over <!-- retired-ok -->
+  no terminal; a run for a deployment you did not sign in to, such as one that
+  `BRIG_NOFIRE_URL` names; and a run with a trust-store variable that was not
+  accepted. No setting exists to turn recording on or off. These exist for
+  other reasons, and each leaves a run unrecorded.
+- Your stdin and stdout must be the same terminal device. A run started with
+  `</dev/tty` uses a different device that names the same terminal, and is not
+  recorded.
+- A recording can end early. At the spool limit Brig adds a marker to the
+  recording, closes it and says so when the run ends. When the deployment says
+  not to record, Brig says so when the run ends.
+- A recorded run keeps Brig between you and the command, so two things differ
+  from an unrecorded run. If your stderr is not the same terminal as your stdout
+  (a file, a pipe or another terminal), the command's stderr stays that file,
+  pipe or terminal, and it is not recorded. Ctrl-Z does not stop the command:
+  your terminal is in raw mode, so the key reaches the command's own
+  pseudo-terminal as a byte, and the stop signal that terminal raises is
+  discarded because the command is the leader of its own session. In an
+  unrecorded run the terminal itself sends Ctrl-Z to the run's foreground
+  process group, which holds hull, so the signal reaches hull.
+- A process that runs as you can read the token and the spool.
+- Brig Community records nothing.
 
 ## Telemetry
 
@@ -1507,6 +1961,107 @@ The `hvi` answer changed between two measurements, and nothing in Brig
 noticed at the time. Do not treat any answer about `shared` in the table as a
 property of Brig.
 
+### MCP servers
+
+A policy can attach remote MCP servers to a `claude-code` run with
+`spec.mcp`. See [MCP servers](policies.md#mcp-servers). The broker holds the
+credential of each server and the guest holds an MCP token. The plan, and the
+approval prompt of a target, list each server with its upstream, its secret
+and its tools.
+
+What this does to the two promises:
+
+- No host directory is added to the guest. A server is reached over HTTPS at
+  `brig.internal`, and the broker holds its connection.
+- The credential of a server is never in the guest: not in the environment,
+  in argv, in `/brig/mcp/mcp.json`, in the guest home or in a response body
+  that echoes it. A profile that binds the secret of an MCP credential has
+  the binding dropped. The MCP token is a capability for the MCP servers of
+  one sandbox. It is signed with a key of its own, `mcpkey`, so it is no
+  route token, and a route token is no MCP token. It
+  lasts at most 12 hours, travels in the environment of one exec and never
+  in argv, and `brig stop`, `brig rm` and a fresh boot of the sandbox revoke
+  it. So does the next exec after the policy is detached, and an exec whose
+  policies name other servers revokes it before it registers them. See
+  [the broker](broker.md#mcp-servers).
+- A build can supply the credential of a preset server in place of a
+  secret. The broker gets the token by running the `brig` installed beside
+  it, and only if that file, its directory and every directory above it are
+  owned by you or root and no other user can write them. The registration
+  does not name the helper. The broker runs a private copy of the `brig` it
+  verified when the run registered from the host, because a sandbox that can
+  write the original, such as through a checkout mounted read-write, writes
+  it as you. The broker sends the supplied token only to a preset server, never
+  to a server with a `url` you wrote, to another server or to a route. The
+  address it sends to is the build's, and must be one a policy could name.
+  The broker holds the supplied token in memory until shortly before it
+  expires, and drops it when a sandbox registers its source again and when
+  the last sandbox that uses it is removed or revoked. The broker replaces the supplied token in a response, as it does
+  any credential. A secret that a supplied credential replaces stays out of
+  the guest. A run whose build supplies no credential refuses a preset server
+  with no `credential.secretRef`.
+- The plan and the approval show the source's name and its address, with
+  any character a terminal would not show as itself escaped. A step of the
+  build that may ask you something runs only after the approval.
+- In Brig Enterprise, the `nofire` preset sends a token derived from your
+  `brig login` instead of a secret from your store. The helper exchanges the
+  login only for the MCP URL that the deployment publishes. The helper prints
+  only the derived token, and no login token appears in its output or its
+  errors. The broker and the guest cannot open the login store. A
+  deployment's MCP URL that is not printable ASCII is refused. [The NOFire AI
+  login token](#the-nofire-ai-login-token) covers the login.
+- NOFire AI enforces the scope of the derived token and its cutoff at
+  logout. It is scoped to MCP, NOFire AI's API refuses it, and it cannot be
+  exchanged again. NOFire AI checks the login on every MCP call, so `brig
+  logout` ends it on the next call. Brig does not check the scope.
+- The lifetime cap is enforced by both. NOFire AI issues the derived token
+  for at most 168 hours and never beyond the login. Brig holds it for at most
+  168 hours whatever lifetime NOFire AI states.
+- A tool the policy does not name never reaches the server. `tools/call`
+  checks the tool, `tools/list` is cut down to the allowed tools, and the
+  broker refuses any method that could act around the list.
+
+What it does not do:
+
+- **The server sees whatever the agent sends it.** The broker enforces which
+  tools run. It does not read the arguments. An agent that holds a
+  credential, or that a prompt-injected page steers, can send a tool's
+  arguments to the server, and the server's answer goes back to the agent. A
+  tool that an MCP server runs on the data it is given is the server's.
+- **`"*"` allows a tool the server adds later.** `tools.allow: ["*"]` is the
+  one wildcard. It allows every tool the server has at the time of a call,
+  including a tool added after you read the list. `brig policy check` warns
+  for it. Name the tools instead.
+- **Redaction catches an echo, not an encoding.** The broker replaces the
+  credential in a response when the server echoes it back, in the spellings
+  a JSON string gives it. A server that encodes the credential on purpose,
+  such as in base64, is not caught, and it already holds the credential.
+- **A repository policy can name any secret in your store.** It can attach an
+  MCP server only through a preset, and a preset's destination is fixed, so
+  the secret goes only to that address. A credential the build supplies goes
+  to the build's address instead. Which secret it names is the
+  repository's choice. The plan and the approval show the secret's name.
+  [Limits of the approval](#limits-of-the-approval) has the rest.
+- **The helper check trusts root and the admin group.** A directory that
+  root's group, or on macOS the `admin` group, can write passes the check,
+  since their members can become root. Another user who can write the
+  helper, its directory or a directory above it, by mode or by a macOS ACL
+  entry, fails it. Install `brig` and `brig-broker` in a directory that only
+  you or root can write.
+- **What a supplied token grants is not Brig's.** Brig checks where the token
+  goes and that the helper is yours. What the token allows, and how long it
+  lasts, is up to the build and the service that issued it. A process that
+  runs as you can run the helper too.
+- **A process that runs as you can ask for the NOFire AI MCP token.** It can
+  run the helper, or read the login from the keychain, as it can read your
+  other keychain items. The derived token is the weaker of the two: NOFire
+  AI scopes it to the MCP server, and it lasts until you run `brig logout`,
+  up to its 168 hours.
+- **`stdio` and OAuth MCP servers are not supported yet.** A server with
+  `transport: stdio` is refused. A server that signs in with OAuth cannot be
+  given a static token. An MCP server that you add to the guest by hand holds
+  its own credential in the guest, outside both promises.
+
 ### Terminal output
 
 What the agent writes to your terminal can do more than draw. A few escape
@@ -1534,7 +2089,10 @@ tracking, bracketed paste and the alternate screen pass through. It drops
 the sequences that ask the terminal for a reply or reach past the display:
 OSC 52 queries, OSC 1337, palette queries, device and status reports,
 window reports, and DCS, SOS, PM and APC strings. It filters only when the
-output is a terminal. A pipe or a file gets the bytes as they are.
+output is a terminal. A pipe or a file gets the bytes as they are. In a
+recorded run of Brig Enterprise, Brig's relay sits between hull and your
+terminal and copies what hull emits unchanged, so hull's filter still applies
+to what you see and what is recorded.
 
 Two things still pass on macOS:
 

@@ -60,6 +60,15 @@ version, and brigd refuses a version it does not know.
 | Policies | The `policies` directory inside it |
 | A guest home you name with `--home` or `BRIG_WORKSPACE` | Where you put it. It is yours, and Brig never deletes it. |
 | Secrets | Under the service name `sh.brig.secret`: in the login keychain on macOS, and in the default collection of your Secret Service keyring on Linux |
+| The NOFire AI login token | Under the service name `sh.brig.login`, in the same keychain or keyring, one item for each deployment |
+| The host record of a NOFire AI enrollment | Under the service name `sh.brig.hostlease`, in the same keychain or keyring, one item for each deployment |
+
+The host record pins the deployment's signing key with its algorithm, in the
+field `signing_algorithm`. The only algorithm Brig accepts is
+`mldsa87-ecdsa-p384`. A record written before Brig added the field has none,
+counts as `ed25519`, and verifies no lease. On a host with such a record, run
+`brig logout`, then `brig login`. `brig host status --json` shows the
+algorithm as `signing_algorithm`.
 
 How one secret is laid out in that store is Brig's own. See
 [Where a value lives](secrets.md#where-a-value-lives).
@@ -116,8 +125,9 @@ Two exceptions:
   output ([#335](https://github.com/brig-sh/brig/issues/335)). Its notice says
   so. When that lands, its notice will name a release at least one release
   ahead.
-- The flat form of a policy document is removed in v0.6.0. v0.5.0 is the
-  first release that prints its notice, from `brig policy check`. See
+- v0.7.0 removed the flat form of a policy document. v0.5.0 is the first
+  release that printed its notice, from `brig policy check`, and v0.6.0 moved
+  the removal one release on. See
   [Policy documents](migration.md#policy-documents).
 
 ## Breaking changes

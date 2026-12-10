@@ -24,7 +24,7 @@ the same two codes ([Exit codes](cli.md#exit-codes)).
 
 | Line | Exit status |
 |---|---|
-| `runtime`, with a missing or broken runtime | `4` |
+| `runtime`, with a missing or broken runtime, or a hull older than Brig needs | `4` |
 | `secrets`, with a secret store that does not open | `6` |
 | Every other line, a `!!` line included | `0`. The line prints its fix. |
 
@@ -89,6 +89,60 @@ brig doctor
 
 The `runtime` line reads `ok` and names the binary that it found.
 
+## hull is older than this Brig needs
+
+```
+brig: hull at /opt/homebrew/bin/hull is 0.2.0, and this brig needs hull 0.3.0 or later.
+Run `brew upgrade --cask hull`, then run brig again
+```
+
+`brig doctor` prints the same fix on its `runtime` line:
+
+```
+  !!  runtime   hull 0.2.0 at /opt/homebrew/bin/hull, older than the hull 0.3.0 this brig needs
+          run `brew upgrade --cask hull`
+```
+
+**Exit code:** `4`, from `brig run`, `brig sh` and `brig doctor` alike.
+
+**Cause:** Brig boots on hull 0.3.0 or later, on macOS and when Brig drives
+hull on Linux. hull 0.3.0 is the first release that boots the boot bundle
+Brig pins, from `ghcr.io/brig-sh/boot-assets`. The Brig cask depends on the
+hull cask with no version, because Homebrew cannot require a version of a
+cask. So `brew upgrade --cask brig` upgrades Brig and leaves an older hull
+in place. Brig refuses that hull before it verifies, fetches or boots
+anything.
+
+A build of hull from a channel, or from source after a release, counts as
+the release it follows. A build that names no release, such as `hull dev`,
+is not refused. The `brew upgrade` fix is printed when the hull Brig runs
+was installed by a Homebrew cask. Otherwise the fix is
+`install hull 0.3.0 or later`.
+
+**Fix:**
+
+1. On macOS with Homebrew, upgrade the hull cask:
+
+   ```bash
+   brew upgrade --cask hull
+   ```
+
+2. Otherwise install hull 0.3.0 or later ([Install Brig](install.md)), or
+   point `BRIG_RUNTIME_BIN` at a newer build.
+
+**Confirm:**
+
+```bash
+brig doctor
+```
+
+The `runtime` line reads `ok` and names the version.
+
+If the `runtime` line says that hull did not say which version it is, run
+`hull --version`. The first run of a newly installed hull can wait on the
+macOS security scan, so run `brig doctor` again. That line does not change
+the exit status, and a run is not refused over it.
+
 ## unknown BRIG_RUNTIME
 
 ```
@@ -131,8 +185,8 @@ Only `brig doctor` prints this message.
           run any agent once to fetch them, or set BRIG_BOOT_ASSETS to a directory that has them
 ```
 
-**Cause:** Brig has not yet downloaded the kernel and initrd that most
-built-in profiles boot.
+**Cause:** Brig has not yet downloaded the kernel and initrd that
+[the `hvi` profiles](profiles.md#the-hvi-profiles) boot.
 
 **Fix:** None. This is normal before the first boot, and the next
 `brig run` fetches them. A run does not download into a directory that
@@ -522,6 +576,19 @@ or set BRIG_IMAGE to a digest you have checked yourself
 **Cause:** The image is under the Brig registry, and its signature does not
 match the workflow that builds Brig images.
 
+If you set `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or
+`BRIG_VERIFY_ISSUER`, the check is yours, not Brig's. The first line then
+reads:
+
+```
+brig: image registry.example.com/team/app:1 is under the registry of the replaced
+trust policy, but its signature DID NOT VERIFY (BRIG_VERIFY_REGISTRY,
+BRIG_VERIFY_IDENTITY or BRIG_VERIFY_ISSUER is set, so this is not brig's own
+check): <detail>
+```
+
+The signature does not match the registry, identity and issuer that you set.
+
 **Fix:**
 
 1. Pull the image again with `BRIG_PULL=always brig run claude`. The usual
@@ -543,7 +610,7 @@ DID NOT VERIFY prompt.
 
 ```
 brig: refusing to boot: the boot assets in ~/.hull/store/assets are not the
-bundle that verified, ghcr.io/nofireai/hull-assets:darwin-arm64
+bundle that verified, ghcr.io/brig-sh/boot-assets:0.2.3-darwin-arm64
 (sha256:e82a...): container-initrd is sha256:55d2..., not the sha256:05cb...
 it lists. Delete both files there and run again to fetch the bundle, or set
 BRIG_BOOT_ASSETS to that directory if they are your own build
@@ -753,8 +820,8 @@ interrupt controller does not exist here. Set BRIG_HYPERVISOR=vz BRIG_NETWORK=sh
 for this run, or upgrade macOS
 ```
 
-**Cause:** Most built-in profiles use the `hvi` hypervisor backend, which
-needs macOS 15 or newer.
+**Cause:** [the `hvi` profiles](profiles.md#the-hvi-profiles) use the `hvi` hypervisor
+backend, which needs macOS 15 or newer.
 
 **Fix:** Upgrade to macOS 15 or newer and keep `hvi`.
 
@@ -839,7 +906,7 @@ When the resolver did not start, the refusal quotes the start of its log,
 
 ## docker does not carry annotations
 
-Linux only, for most built-in profiles.
+Linux only, for [the `hvi` profiles](profiles.md#the-hvi-profiles).
 
 ```
 brig: could not start the sandbox: this profile boots an unmodified image,
@@ -971,7 +1038,9 @@ brig: the running sandbox is not mounting /Users/alex/work: its share went stale
 ```
 
 **Cause:** A `--home` (or `BRIG_WORKSPACE`) differs from the guest home that
-the running sandbox mounts.
+the running sandbox mounts. The same happens when the directory was renamed,
+or deleted and created again at the same path: the running sandbox still
+mounts the old directory, and its guest home reads back empty.
 
 **Fix:** The `WORKSPACE` column shows which guest home a sandbox mounts:
 
@@ -1059,6 +1128,27 @@ above the warning are the end of its log, and the restart deletes that log.
 
 **Fix:** Read those lines. If the guest fails again on the restart, see
 [The sandbox never became ready](#the-sandbox-never-became-ready).
+
+### The guest did not say which home it mounts
+
+```
+brig: the running sandbox brig-claude-work did not say whether it mounts /Users/alex/work, so brig does not restart it under the sessions using it; run the command again, or `brig stop` the sandbox so the next run boots it
+```
+
+**Cause:** Brig reads the guest home's marker back out of the guest before it
+reuses a running sandbox. The guest did not answer that read: the exec failed
+on every attempt, or ran into its deadline. Brig cannot tell whether the share
+went stale, so it leaves the sandbox running rather than disconnect the other
+sessions on it. This is not a restart. A guest that answers and has no marker
+is a stale share, and Brig restarts it (see
+[Different guest home](#different-guest-home)).
+
+**Fix:** Run the command again. If it fails the same way, stop the sandbox,
+and the next run boots it:
+
+```bash
+brig stop claude
+```
 
 ## Unknown command: trust
 

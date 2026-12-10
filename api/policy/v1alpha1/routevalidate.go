@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -49,6 +50,11 @@ func (r *Route) validate(expanded bool) error {
 	default:
 		return fmt.Errorf("preset %q is not one of %s, %s, %s, %s, %s or %s",
 			r.Preset, PresetClaudeCode, PresetAnthropicAPIKey, PresetGitHubToken, PresetGitHubAPI, PresetAWS, PresetGCP)
+	}
+	if r.Passthrough {
+		if err := r.validatePassthrough(); err != nil {
+			return err
+		}
 	}
 	// Services are what the gcp preset forwards to. On another route they
 	// would read as a restriction that nothing enforces.
@@ -121,9 +127,10 @@ func (r *Route) validate(expanded bool) error {
 		}
 	}
 	// A route that injects only a client certificate has no credential to
-	// resolve; every other route needs one.
+	// resolve, and neither has a passthrough route; every other route needs
+	// one.
 	if r.Credential == nil {
-		if r.Inject == nil || !r.Inject.CertificateOnly() {
+		if !r.Passthrough && (r.Inject == nil || !r.Inject.CertificateOnly()) {
 			return fmt.Errorf("credential.secretRef.name is required")
 		}
 	} else {
@@ -148,11 +155,16 @@ func (r *Route) validate(expanded bool) error {
 		}
 	}
 
-	if r.Inject != nil {
+	if r.Passthrough && r.Inject != nil {
+		// validatePassthrough left only headers.allow, which carries nothing.
+		if err := r.Inject.Headers.validate(false); err != nil {
+			return err
+		}
+	} else if r.Inject != nil {
 		if err := r.Inject.validate(complete, expanded); err != nil {
 			return err
 		}
-	} else if complete {
+	} else if complete && !r.Passthrough {
 		return fmt.Errorf("inject is required: headers.set, basicAuth or tls")
 	}
 
@@ -167,6 +179,50 @@ func (r *Route) validate(expanded bool) error {
 	if r.Request != nil && r.Request.Allow != nil {
 		if err := r.Request.Allow.validate(r.Preset); err != nil {
 			return err
+		}
+	}
+	if r.Request != nil && r.Request.Body != nil {
+		if err := r.Request.Body.validate(r.Preset); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validatePassthrough checks a route that forwards the guest's own
+// credential. The broker holds nothing for such a route. A credential or an
+// inject would name a secret that is never sent. A session token in the guest
+// would take the place of the credential the guest sends. The presets it
+// takes are the ones whose requests the broker can check without a
+// credential: the aws and gcp presets fetch one, and github-api reads
+// GitHub with one to check request.allow.graphql.repos.
+func (r *Route) validatePassthrough() error {
+	switch r.Preset {
+	case "", PresetClaudeCode, PresetAnthropicAPIKey:
+	default:
+		return fmt.Errorf("passthrough takes preset %s or %s, or none, not %s",
+			PresetAnthropicAPIKey, PresetClaudeCode, r.Preset)
+	}
+	if r.Credential != nil {
+		return fmt.Errorf("a passthrough route takes no credential; the guest sends its own")
+	}
+	// headers.allow is a request rule, and stays. The rest of inject says
+	// where the broker's credential goes.
+	if in := r.Inject; in != nil && (in.Headers == nil || len(in.Headers.Set) > 0 || len(in.Headers.Remove) > 0 ||
+		in.BasicAuth != nil || in.TLS != nil) {
+		return fmt.Errorf("a passthrough route takes no inject but inject.headers.allow; " +
+			"the guest's credential goes upstream as sent")
+	}
+	if r.Guest != nil {
+		for name, value := range r.Guest.Env {
+			if value == PlaceholderSessionToken {
+				return fmt.Errorf("guest.env %s is %s, and a passthrough route has no session token",
+					name, PlaceholderSessionToken)
+			}
+		}
+		// brig answers git's credential helper with the session token.
+		if r.Guest.Git != nil {
+			return fmt.Errorf("a passthrough route takes no guest.git; git would send a session token, not its own credential")
 		}
 	}
 	return nil
@@ -582,6 +638,94 @@ func isGraphQLName(s string) bool {
 		}
 	}
 	return s != ""
+}
+
+// validate checks the body rules of a route. They read the Anthropic
+// Messages API, so only the two presets that speak it take them.
+func (b *RequestBody) validate(preset Preset) error {
+	if preset != PresetClaudeCode && preset != PresetAnthropicAPIKey {
+		return fmt.Errorf("request.body needs preset: %s or %s", PresetClaudeCode, PresetAnthropicAPIKey)
+	}
+	// As under request.allow, an empty list would count as unset and let
+	// everything through, while a reader takes it to let nothing through.
+	type list struct {
+		field string
+		list  []string
+	}
+	lists := []list{{"models", b.Models}, {"toolResultDeny", b.ToolResultDeny}}
+	if b.Tools != nil {
+		lists = append(lists, list{"tools.allow", b.Tools.Allow}, list{"tools.deny", b.Tools.Deny})
+	}
+	if b.ToolUse != nil {
+		lists = append(lists, list{"toolUse.deny", b.ToolUse.Deny})
+	}
+	for _, l := range lists {
+		if l.list != nil && len(l.list) == 0 {
+			return fmt.Errorf("request.body.%s is empty; list at least one, or leave the key out", l.field)
+		}
+	}
+	if b.Models == nil && b.Tools == nil && b.MaxTokens == 0 && b.ToolResultDeny == nil && b.ToolUse == nil {
+		return fmt.Errorf("request.body sets nothing; leave it out to forward every body")
+	}
+	for _, m := range b.Models {
+		if m == "" || strings.IndexFunc(m, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("request.body.models %q is not a model name", m)
+		}
+		// * is the one wildcard, so a model name never needs escaping and
+		// a pattern means the same to the broker and to a reader.
+		if strings.ContainsAny(m, "?[]\\") {
+			return fmt.Errorf("request.body.models %q holds a glob character other than *", m)
+		}
+	}
+	if b.Tools != nil {
+		if b.Tools.Allow == nil && b.Tools.Deny == nil {
+			return fmt.Errorf("request.body.tools sets neither allow nor deny")
+		}
+		if err := checkToolNames("tools.allow", b.Tools.Allow); err != nil {
+			return err
+		}
+		if err := checkToolNames("tools.deny", b.Tools.Deny); err != nil {
+			return err
+		}
+	}
+	if b.ToolUse != nil {
+		if err := checkToolNames("toolUse.deny", b.ToolUse.Deny); err != nil {
+			return err
+		}
+	}
+	if b.MaxTokens < 0 {
+		return fmt.Errorf("request.body.maxTokens %d is negative", b.MaxTokens)
+	}
+	// The broker compiles each pattern for every request it checks, so a
+	// pattern that does not compile is refused here, before boot.
+	for _, p := range b.ToolResultDeny {
+		if _, err := regexp.Compile(p); err != nil {
+			return fmt.Errorf("request.body.toolResultDeny %q is not an RE2 pattern: %w", p, err)
+		}
+	}
+	if b.ToolUse != nil {
+		if b.ToolUse.Deny == nil {
+			return fmt.Errorf("request.body.toolUse.deny is required when request.body.toolUse is set")
+		}
+		switch b.ToolUse.Action {
+		case "", ToolUseRefuse, ToolUseDrop:
+		default:
+			return fmt.Errorf("request.body.toolUse.action %q is not %s or %s", b.ToolUse.Action, ToolUseRefuse, ToolUseDrop)
+		}
+	}
+	return nil
+}
+
+// checkToolNames refuses a tool name that is empty or holds a space. A tool
+// name is matched exactly, so a space there is most often a typo that would
+// never match.
+func checkToolNames(field string, names []string) error {
+	for _, n := range names {
+		if n == "" || strings.IndexFunc(n, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("request.body.%s %q is not a tool name", field, n)
+		}
+	}
+	return nil
 }
 
 // checkHeaderName refuses a name that is not an HTTP header name, and a header

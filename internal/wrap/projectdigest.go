@@ -27,7 +27,9 @@ const configDigestVersion = 1
 //
 // It is what a boot is made of: the profile after the target's overrides,
 // the policy documents, the image, the size, the network asked for, and the
-// target's arguments, with the project root that names the session. It leaves
+// target's arguments, with the project root that names the session. In a
+// build with a PolicySource the policy documents are not covered: they are
+// bound at each run. It leaves
 // out what a sandbox does while it runs, the prose a reader sees, and every
 // host path but the root: the guest home is named after the sandbox, and the
 // directory brig was started in changes nothing that boots.
@@ -51,13 +53,33 @@ type configDigestInput struct {
 // the start, and the worst a new prose field costs is a session reported as
 // changed when it is not.
 func (c *Config) ConfigDigest() string {
+	return c.digest(!c.policySourced)
+}
+
+// digestWithPolicies is the digest a build with a PolicySource took before
+// the policy documents left it: the same input, with the documents the run is
+// bound to. A session recorded then carries this form.
+func (c *Config) digestWithPolicies() string {
+	return c.digest(true)
+}
+
+// digest takes the digest, with the policy documents in it or not.
+func (c *Config) digest(withPolicies bool) string {
 	// Without its prose, and with the image and the size covered below as
 	// resolved. See digestProfile.
 	p := digestProfile(c.Profile)
+	policies := c.policyDocs
+	if !withPolicies {
+		// A build with a PolicySource binds each run to what the source
+		// supplies, or to the local policies when it supplies none. That
+		// differs between two runs of one sandbox when a lease changes or
+		// cannot be read, and the sandbox is still the one that was booted.
+		policies = nil
+	}
 	in := configDigestInput{
 		Version:  configDigestVersion,
 		Profile:  p,
-		Policies: c.policyDocs,
+		Policies: policies,
 		Image:    c.Image,
 		Mem:      c.Mem,
 		CPUs:     c.CPUs,
@@ -89,7 +111,16 @@ func (c *Config) ConfigChanged() (changed, recorded bool) {
 	if !ok || ps.ConfigDigest == "" {
 		return false, false
 	}
-	return ps.ConfigDigest != c.ConfigDigest(), true
+	if ps.ConfigDigest == c.ConfigDigest() {
+		return false, true
+	}
+	// A session recorded by an older build with a PolicySource covered its
+	// policy documents. Nothing but the digest's form changed for it, so it
+	// is not a changed session. The run records the new form.
+	if c.policySourced && ps.ConfigDigest == c.digestWithPolicies() {
+		return false, true
+	}
+	return true, true
 }
 
 // ProjectSession is the entry the project index keeps for this run's
@@ -139,5 +170,8 @@ func (c *Config) Recreate() error {
 	}
 	dropSessionEntries(c.VMName)
 	runtime.ForgetBootedNet(c.VMName)
+	ForgetBoot(c.VMName)
+	// The person asked for a new boot, so the old one ended. See EndedBoot.
+	c.markBootEnded()
 	return nil
 }

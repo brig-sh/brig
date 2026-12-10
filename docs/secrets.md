@@ -247,14 +247,15 @@ which it cannot. To declare sources in your own profile, see
 | `--role-arn <arn>` | with `--aws-profile`: the sandbox assumes this role. The recommended answer |
 | `--identity self` | with `--aws-profile` or `--gcloud-configuration`: the sandbox gets your own identity |
 | `--source-identity <id>` | with `--role-arn`: the source identity of the role session, in place of the one Brig reads from the profile |
-| `--session-duration <d>` | with `--role-arn`: the lifetime of the role session, `25m` to `1h`. Default `30m` |
+| `--session-duration <d>` | with `--role-arn` or `--scope-policy`: the lifetime of the session, `25m` to `1h`. Default `30m` |
 | `--policy-arns <arn>[,<arn>...]` | with `--role-arn`: managed policies that narrow the role session; repeat it to add more |
+| `--scope-policy <file>` | with `--aws-profile`: the sandbox gets your own identity, narrowed by the IAM policy in the file. See [A scope policy](#a-scope-policy) |
 | `--gcloud-configuration <c>` | for a secret whose source is `gcloud`: the gcloud configuration on your host that the sandbox's tokens come from. See [A gcloud login behind a route](#a-gcloud-login-behind-a-route) |
 | `--impersonate-service-account <email>` | with `--gcloud-configuration`: the sandbox acts as this service account. The recommended answer |
 
 To import only some secrets, add their names (`[name...]`) after the profile.
 
-Four rules apply:
+Five rules apply:
 
 - **`import` reads the credential stores of your host when you run it, and
   never again.** A later run reads only Brig's own copy, so only `import`
@@ -265,6 +266,8 @@ Four rules apply:
   the copy does not change. If you log out on the host, the copy stays
   valid. To refresh the copy, import it again. `brig secret delete`
   removes the copy permanently.
+- **A Claude Code refresh spends the other copy.** See
+  [A spent Claude Code login](#a-spent-claude-code-login).
 - **`import` does not replace a value that Brig did not write.** A value with
   no provenance is one you created by hand. `import` stops, because it
   cannot recover that value:
@@ -276,6 +279,43 @@ Four rules apply:
 
 - **`import` skips an unchanged value.** As a result, `UPDATED` shows when
   the value last changed, and not when an import last ran.
+
+### A spent Claude Code login
+
+`brig secret import claude-code` copies the host's Claude Code login, refresh
+token included. The provider makes each refresh token single-use, so two
+copies of the login cannot both keep working. When one side refreshes, the
+other side's copy stops working before its `expiresAt`:
+
+- **Claude Code on the host refreshes.** The copy Brig stored is spent.
+- **Claude Code in the sandbox refreshes.** The sandbox holds the new login,
+  and Brig's stored copy is spent. The next Brig command writes that spent
+  copy over the fresh one in the sandbox.
+
+Claude Code in the sandbox then fails at its next request:
+
+```console
+OAuth token revoked · Please run /login
+```
+
+To recover:
+
+1. Make sure Claude Code works on the host. Log in there again if it asks.
+2. Run `brig secret import claude-code`.
+3. Start the run again. The import does not reach a sandbox that is
+   running; the next `brig run` writes the new copy into it. A Claude Code
+   process that is already running in the sandbox keeps the spent login in
+   memory, so restart the agent too.
+
+Brig cannot warn about this before the run. A run reads only Brig's own
+copy and never the host's login, so it cannot see that either side
+refreshed. The [expiry warning](#expiry-warnings) covers only a copy past
+its `expiresAt`. Do not run Claude Code on the host against the same account
+while a sandbox uses the copy.
+
+A run whose [route](#a-secret-behind-a-route) serves the secret renews it on
+the host instead. The same conflict applies there:
+see [Renewal on the host](#renewal-on-the-host).
 
 ### Exit status
 
@@ -587,9 +627,10 @@ brig secret import <profile> aws-creds --aws-profile dev \
 | --- | --- | --- |
 | role | `--role-arn <arn>` | keys of a session of that role, assumed with your profile for 30 minutes at a time (`--session-duration`). The session is named after the sandbox, so CloudTrail shows which sandbox made a call |
 | self | `--identity self` | keys of your own identity in that profile. The sandbox can do what you can |
+| scoped | `--scope-policy <file>` | keys of your own identity in that profile, narrowed by the policy in the file, for 30 minutes at a time (`--session-duration`). The sandbox can do only what both your identity and the policy allow |
 
-`import` refuses a line that names neither mode, or both, so self mode is
-never a default. An `aws` flag on a secret whose source is not `aws` is
+`import` refuses a line that names no mode, or more than one, so self mode
+is never a default. An `aws` flag on a secret whose source is not `aws` is
 refused too. On a profile with other secrets, name the `aws` secret on the
 line. The flags answer for one secret, so a line that selects two `aws`
 secrets is refused. Import each on its own line.
@@ -623,6 +664,8 @@ brig secret import <profile> aws-creds --aws-profile dev \
 Before it stores anything, `import` checks with `aws` that the profile
 works, that it has a region, and in role mode that it can assume the role,
 with any session policies, so a policy that does not exist fails at import.
+In scoped mode it makes one scoped call with the policy, so a policy that
+STS refuses fails at import too.
 The guest gets the region as `AWS_REGION` and `AWS_DEFAULT_REGION`. A
 profile with no region is refused with the command that sets one.
 `--dry-run` runs the same checks and stores nothing. In self mode, `import`
@@ -638,6 +681,45 @@ run is refused with exit `6`. The message names
 `aws sso login --profile <profile>`.
 [The aws route](security.md#the-aws-route) lists what the guest holds and
 how to revoke it.
+
+#### A scope policy
+
+Scoped mode needs no role. The keys are those of your own session, narrowed
+by an IAM policy that you write in a file:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["sts:GetCallerIdentity", "s3:ListAllMyBuckets"],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+```bash
+brig secret import <profile> aws-creds --aws-profile dev \
+  --scope-policy ./scope.json
+```
+
+Brig fetches the keys with STS `GetScopedCredentials`, so the host needs
+`aws` 2.41.2 or later. An older `aws` is refused, at import and at the run,
+with the upgrade named. The profile needs a region: with none, the call
+goes to the STS global endpoint, which refuses it.
+
+The secret stores the policy with its spaces removed. It must be one JSON
+object, at most 2048 characters in that form. `--policy-arns` and
+`--source-identity` are refused with `--scope-policy`: the session takes one
+inline policy and keeps the source identity of your own session. The
+import's scoped call proves that your profile is allowed to make it. The
+keys last 30 minutes, or what `--session-duration` sets, and end earlier if
+your own session ends first. A run prints
+`AWS as your own identity, narrowed by the scope policy in the secret`.
+[The aws route](security.md#the-aws-route) lists what the scope does not
+cover.
 
 ### A gcloud login behind a route
 
@@ -775,6 +857,18 @@ item next to the secret and never a file.
 4. The secret takes the new document.
 5. The broker deletes the journal.
 
+The exception is a store that takes no writes at all: the directory a broker
+on a Kubernetes node reads with `--secret-dir`. See
+[Running the broker on a node](broker.md#running-the-broker-on-a-node). The
+journal cannot be created there, and the refresh is sent without it. The
+broker serves the renewed document from memory, and the file keeps the
+document it had. It logs once per secret that the document cannot be written
+back, and `pending` does not name the secret, because no write is waiting.
+A restart loses the held document and starts from the file again. A provider
+that rotates its refresh tokens has then spent the one in the file, so
+replace the Secret before that happens. A file that changes replaces the held
+document at the next recheck, within five minutes.
+
 A write that fails is retried, and the broker serves the new document from
 memory meanwhile. No other refresh of the secret starts until the journal is
 gone. A refused access token in that window is not renewed again.
@@ -844,7 +938,11 @@ store into.
 | `nothing to import for "x": … held no value` | the sources of the profile exist and none of them held a value. Usually: run the agent on the host once to log in |
 | `"x" is already stored and brig did not put it there, so importing would replace a value you supplied` | you created it by hand. Pass `-y` if you want to replace it |
 | `--from-command fills one secret, so it needs one name` | `--from-command` supplies a value, and nothing in the command says which secret the value is for |
-| `say how the sandbox gets AWS: --role-arn <arn> (recommended) or --identity self` | an import of an `aws` source that names neither mode |
+| `say how the sandbox gets AWS: --role-arn <arn> (recommended) or --identity self, or --scope-policy <file> …` | an import of an `aws` source that names no mode |
+| `--role-arn and --scope-policy are two answers; pass one. …` | an import of an `aws` source that names a role and a scope policy. Narrow a role with `--policy-arns` |
+| `--identity self and --scope-policy are two answers; pass one. …` | `--scope-policy` alone is the mode. Drop `--identity self` |
+| ``the aws CLI on this host has no `sts get-scoped-credentials`; upgrade the AWS CLI to 2.41.2 or later`` | a scoped import or run on a host whose `aws` is older than 2.41.2 |
+| `STS refuses get-scoped-credentials on its global endpoint; …` | the profile of a scoped secret has no region. Set one with `aws configure set region <r> --profile <p>` |
 | `the AWS SSO session for profile x has expired; …` | the SSO login of the profile lapsed. Run the command on the host, then run again |
 | `the aws command was not found; install the AWS CLI v2: …` | the `aws` CLI is not on `PATH`. For the broker, that is the `PATH` of the `brig` that started it |
 | `say how the sandbox gets GCP: --impersonate-service-account <email> (recommended) or --identity self` | an import of a `gcloud` source that names neither mode |
@@ -858,3 +956,4 @@ store into.
 | `your gcloud account cannot impersonate x; it needs roles/iam.serviceAccountTokenCreator on that service account` | your account has no grant to mint tokens for the service account. Grant the role in IAM |
 | `the gcloud command was not found; install the Google Cloud CLI: …` | the `gcloud` CLI is not on `PATH`. For the broker, that is the `PATH` of the `brig` that started it |
 | `the imported credential x (y) expired N ago`, followed by `renew it on the host, then:  brig secret import y` | a run found a stored, imported credential past its `expiryField:`. Log in on the host again and import again |
+| `OAuth token revoked · Please run /login`, from Claude Code in the sandbox | Claude Code refreshed its login on the host or in the sandbox after the import, and the copy the sandbox has is spent. See [A spent Claude Code login](#a-spent-claude-code-login) |

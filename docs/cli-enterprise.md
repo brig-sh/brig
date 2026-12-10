@@ -1,0 +1,760 @@
+# Brig Enterprise command line reference
+
+Brig has two editions, built from the same source. Brig Community is the
+Apache 2.0 edition that [Command line reference](cli.md) documents. Brig
+Enterprise adds the commands on this page, which sign you in to NOFire AI and
+send the recordings your organization asks for. Its source is in
+[enterprise/](../enterprise/), under its own license. To install it, see
+[Brig Enterprise](install.md#brig-enterprise).
+
+`brig version` names the edition you have:
+
+```console
+$ brig version
+brig v0.3.0 (91b0c7b, 2026-09-26, go1.26.0, darwin/arm64, enterprise)
+```
+
+The `nofire` MCP server of a policy also uses your sign-in, with no
+`credential` in the policy. [The nofire MCP
+server](#the-nofire-mcp-server) says how.
+
+All other verbs, flags, exit codes and environment variables are the same in
+both editions. One thing differs for a run: when you are signed in and your
+organization turned recording on, Brig Enterprise records it. [Session
+recording](#session-recording) says when.
+
+## Verbs
+
+### `brig login`
+
+```bash
+brig login [URL] [--browser | --device] [--ttl DURATION]
+```
+
+`brig login` signs you in to a NOFire AI deployment and stores the token in
+your keychain, one token for each deployment. Brig Enterprise reads it for three
+things: `brig logout`, [session recording](#session-recording), and [the nofire
+MCP server](#the-nofire-mcp-server). To log an
+agent in, see [Logging an agent in](authentication.md).
+
+The deployment is the `URL` argument, else `BRIG_NOFIRE_URL`, else
+`https://my.nofire.ai`. A deployment that comes from `BRIG_NOFIRE_URL`, and
+is not the default, is confirmed with `Continue logging in to <URL>? [y/N]`
+before Brig contacts it. Without a terminal, Brig refuses; pass the URL as
+an argument instead.
+
+These environment variables also change where the sign-in goes:
+
+- `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the certificates Brig trusts.
+  Whoever sets them can add a CA and read the sign-in. When either is set,
+  Brig prints
+  `Trusting certificates from <value> (from SSL_CERT_FILE)` and asks the same
+  question for every deployment, including the default. It asks once, even
+  when `BRIG_NOFIRE_URL` also needs confirming. Without a terminal it refuses
+  with
+  `SSL_CERT_FILE is set, and brig login needs a terminal to confirm it. Unset SSL_CERT_FILE, or run brig login from a terminal`. Go reads
+  these variables on Linux only, but Brig asks on macOS too. If you answer
+  yes, Brig keeps the name and value of each variable with the token, as an
+  absolute path, and the question names that path.
+  [Session recording](#session-recording) uses that, and `brig logout`
+  removes it.
+- `HTTPS_PROXY` (or `https_proxy`), and `HTTP_PROXY` for an `http`
+  deployment, send the requests through a proxy. Brig prints
+  `Using the proxy <URL> (from HTTPS_PROXY)`, without the proxy's user name
+  or password, and does not ask. TLS runs end to end through the proxy, so
+  the proxy sees the host Brig connects to, not what it sends.
+  `NO_PROXY` is honoured. `brig logout` prints the same notice.
+
+| Flag | Meaning |
+| --- | --- |
+| `--browser` | signs in through a browser on this host |
+| `--device` | prints a code to enter on another device |
+| `--ttl DURATION` | asks for a token lifetime, in `h` or `d`, such as `12h` or `30d` |
+
+With neither `--browser` nor `--device`, Brig opens a browser. On a headless
+host, an SSH session or Linux with no display, it uses the device code
+instead. The flags override that choice, and cannot be combined.
+
+A deployment can grant a shorter lifetime than `--ttl` asks for. Brig prints
+the lifetime it got and exits `0`.
+
+The token is stored in the OS keychain under the service `sh.brig.login`.
+Brig has no plaintext fallback: with no keychain, `brig login` fails before it
+contacts the deployment. If Brig cannot store the token, or you press Ctrl-C
+after the deployment issued it, Brig revokes the token and does not store
+it. If that revocation fails, the token stays valid until it expires.
+
+A second login to the same deployment replaces the stored token and revokes
+the previous one. If that revocation fails, the login still succeeds, and
+Brig prints a note to revoke the earlier token from the dashboard. See [The
+NOFire AI login token](security.md#the-nofire-ai-login-token) for how the
+token is protected.
+
+After the token is stored, `brig login` enrolls this host with the deployment.
+It sends the host name (the OS host name, or the value of `BRIG_HOST_NAME` when
+set), the OS machine id (and on macOS the hardware serial
+number) and the Brig version, with the new token. The deployment answers with a
+host key, which Brig keeps in the keychain under the service
+`sh.brig.hostlease`, one item for each deployment, together with the host
+record and the deployment's public signing key. The key is an RFC 10073
+ML-DSA-87 and ECDSA P-384 composite (`mldsa87-ecdsa-p384`), and its key id
+must be the first 16 hex characters of the SHA-256 of the public key bytes;
+Brig refuses any other algorithm or key id. Brig pins that signing key at
+the first enrollment. If a later enrollment returns another key, Brig keeps the
+old record and says so. To accept the new key, run `brig logout`, then
+`brig login`.
+
+`BRIG_HOST_NAME` takes 1 to 253 ASCII letters, digits, dots, dashes or
+underscores, and must start with a letter or a digit. Brig lowercases the name
+before it sends it. A value that breaks the rule fails `brig login` before it
+contacts the deployment, and Brig does not fall back to the OS host name.
+
+Enrollment never fails the login. If the deployment has no enrollment route,
+answers with an error or does not answer within 10 seconds, `brig login` prints
+`Host enrollment skipped` with the reason, and you are still signed in. If the
+deployment says it revoked this machine's enrollment, Brig keeps the sign-in
+and keeps a revoked marker in the host record, with the pinned signing key and
+without the host key. While the marker stands, `brig run`, `brig sh` and
+`brig exec` do not start and say the host is revoked, and `brig host status` <!-- retired-ok -->
+shows the lease state `revoked`. A run that gets a `host_revoked` answer to its
+lease request keeps the same marker. An enrollment that the
+deployment accepts later replaces the marker, and `brig logout` deletes it.
+
+A host the deployment contained, after a kill or a credential revoke, is not
+revoked: an administrator of the deployment can release it. If the deployment
+says it contained this host, `brig login` keeps the sign-in and the host record
+as they were, keeps no marker, and says an administrator can release the host,
+after which you run `brig login` again. A run that gets a `host_revoked`
+answer with the reason `contained` to its lease request does not start,
+keeps no marker either, and asks the deployment again at the next run.
+
+## The host lease
+
+A host that `brig login` enrolled asks the deployment for a lease at the start
+of each `brig run`, `brig sh` and `brig exec`. A lease is a statement that the deployment <!-- retired-ok -->
+signed with the key Brig pinned at enrollment. It names this host and this
+machine, says when it was issued and when it expires, and may carry the policy
+this host is bound to. Brig checks the signature over the bytes it received,
+then the connector, the machine id and the times. A policy in the lease
+replaces the policies of the profile, the attachments and the Brigfile for that
+run. The egress of a lease policy is what the run gets,
+wider or narrower than your local policies allow. A lease policy cannot add a
+route or a credential, so the guest still gets only the credentials you name for
+it. A `routes` rule in a lease policy is dropped, and Brig prints a line that
+names it as not enforced. A lease policy of routes only binds nothing, like a
+lease with no policy, and leaves your local policies alone.
+
+The routes and MCP servers of your own policies are not applied under a lease
+policy, but the secrets they keep on the host stay there: the agent gets
+neither the route nor the secret. A route of yours that reaches GitHub also
+keeps `GH_TOKEN` and `GITHUB_TOKEN` on the host, unless
+`BRIG_FORWARD_GITHUB_TOKEN` is set, which Brig warns about. Brig prints a line that names
+what it kept. A run that needs one of those upstreams cannot reach it while the
+lease carries a policy. A policy bound to the run that does not load refuses
+the run, as it does without a lease.
+
+The lease signature is hybrid: ML-DSA-87, a post-quantum signature, together
+with ECDSA on the P-384 curve, as RFC 10073 defines them under the name
+`mldsa87-ecdsa-p384`. A lease verifies only when both signatures verify. Brig
+accepts no other algorithm, at enrollment or on a lease, and in particular no
+Ed25519. A host enrolled before Brig moved to this algorithm keeps an Ed25519
+key in its host record, and no lease verifies with it. On that host,
+`brig run`, `brig sh` and `brig exec` do not start, and `brig login` keeps the <!-- retired-ok -->
+old record and says the signing key changed. To enroll the host again, run
+`brig logout`, then `brig login`.
+
+The request is `POST <deployment>/api/v2/control-room/hosts/<connector id>/lease`
+with the sign-in's access token, and it has 3 seconds. What happens next
+depends on the answer:
+
+| Answer | The run |
+| --- | --- |
+| A lease that verifies | Starts under the lease's policy. Brig keeps the lease. |
+| The deployment cannot be reached, and the kept lease has not expired | Starts under the kept lease. `-v` prints one line. |
+| The deployment cannot be reached, and the kept lease has expired | Starts under the kept lease's policy and says it is out of lease, with the time it expired. |
+| The deployment cannot be reached, and no lease is kept | Starts under your local policies and says no lease is held. |
+| The host is revoked or marked revoked, the sign-in is not valid, the policy was revoked, the host is unknown, or a fresh lease does not verify | Does not start. Brig says why, and to run `brig login` again or ask an administrator. |
+| The host is contained | Does not start. Brig says the deployment contained the host and that an administrator can release it. |
+
+A session of a Brigfile target is not tied to the policy of its lease. A new lease policy, or none, does not stop an existing session from starting: the run is bound to the policy it resolved when it started, and the session's recorded configuration does not cover that policy.
+
+The deployment's refusals are told apart by their JSON error code: `host_revoked` on a 403, `policy_revoked` on a 409, and `unknown_host` on a 404. A 404 with no such code, as from a proxy or a server that has no lease route, is an outage. A contained host is answered `host_revoked` too, with `"reason": "contained"` in the error, so that a Brig that does not read the reason still refuses the run; a `host_revoked` with no reason, or one Brig does not know, is a revocation.
+
+If the host record cannot be read, because the keychain is locked or denies
+access, or the record is damaged or names another deployment, there is no
+pinned key to verify a lease with. The run starts under your local policies and
+Brig prints one line that says the host record could not be read. Only a record
+that is not there means the host is not enrolled. If Brig cannot read the
+machine id, it prints one line and checks the lease against the machine only as
+far as the lease itself allows.
+
+If the sign-in has expired or the keychain does not answer, Brig sends no request and treats it as an outage, and says the sign-in could not be used.
+
+A lease that fails verification is never replaced by the kept one. A host that
+is not enrolled, or a person who is not signed in, gets the stock behavior and
+no output. If the policy has rule kinds this build does not enforce on a host,
+Brig names them in one line.
+
+Brig also refuses a lease whose policy `head_seq` is lower than the highest one
+it accepted for that deployment and scope.
+
+Brig keeps these files, none of them secret, in `host/` under its state
+directory (`~/.brig`, or `BRIG_STATE_DIR`), as 0600 files in a 0700 directory:
+
+| File | Holds |
+| --- | --- |
+| `lease-<id>.json` | The last accepted lease of a deployment: the signed bytes, the signature and the key id. Brig verifies it again each time it loads it. |
+| `floor-<id>.json` | The highest `head_seq` accepted for each policy scope of a deployment. |
+| `runs.jsonl` | One JSON line for each attached run that started on an enrolled host, with the sandbox, the image digest, the policy scope and revision, and the lease state (`current`, `out_of_lease` or `none`). Brig writes it when the run attaches, so a `--detach` run, a `--json` run, a graphical agent and a runtime other than hull write no line. |
+
+`<id>` is the first 16 hex digits of the SHA-256 of the deployment URL. A
+failure to write `runs.jsonl` prints one line and never stops the run. `brig
+logout` deletes the lease and the floors of its deployment. It keeps
+`runs.jsonl`.
+
+### What the lease does not do
+
+The lease binds a cooperating person on an enrolled, signed-in host. It is not
+a control against a person who works against it. Whoever runs Brig on the host
+can reach the stock behavior by setting `BRIG_NOFIRE_URL` to another
+deployment, running `brig logout`, deleting the sign-in token, making the
+machine id unreadable, deleting the floor file, or blocking the network while
+no lease is kept. Brig does not try to stop any of these.
+
+### `brig logout`
+
+```bash
+brig logout [URL]
+```
+
+`brig logout` revokes the token on the deployment, then deletes it from the
+keychain. It picks the deployment as `brig login` does, but it does not ask
+about a deployment from `BRIG_NOFIRE_URL`: it sends a token only to the
+deployment the token was stored for. If the deployment does not confirm the
+revocation, Brig still deletes the token, exits `1`, and says to revoke it
+from the dashboard.
+
+`brig logout` also deletes the host record for that deployment from the
+keychain.
+
+`SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
+`Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the
+revocation with their own CA and keep the token valid. If you answer no, or
+there is no terminal, Brig sends nothing, keeps the token, and exits `1`.
+
+### `brig host`
+
+```bash
+brig host status [URL] [--json]
+brig host env [URL]
+brig host introspection status|enable|disable [URL]
+```
+
+`brig host` shows what the host record that `brig login` keeps holds. The
+deployment is `URL`, else `BRIG_NOFIRE_URL`, else `https://my.nofire.ai`.
+
+`brig host status` prints the deployment, the host name, the connector id, the
+team (or `none`), whether the host key can only report, when the host enrolled
+and the signing key id with its algorithm. It never prints the host key or the
+public signing key.
+With `--json` it prints one object in the `apiVersion`, `kind` and `data`
+envelope, with the same fields and no key. The `--json` flag goes after
+`status`: `brig --json host status` is refused. If this host has no record,
+`brig host status` says that the host is not enrolled and that `brig login`
+enrolls it, and exits `0`. The lease state, lease expiry, policy scope and
+policy revision come from the lease Brig kept. Brig verifies it with the signing
+key the host record pinned before it shows it, and sends no request. The state
+is `current`, `expired`, `none` or `revoked`. A lease that is missing, or does
+not verify, is `none`, and its other fields are `none` too. A lease with no
+policy has `none` for the policy fields.
+
+`brig host env` prints one line, `CONTROL_ROOM_BRIG_AGENT_KEY=<host key>`, for a
+reporting agent to read. It prints the line only when its output is a pipe or a
+file:
+
+```bash
+brig host env > "$TMPDIR/agent.env"
+```
+
+When its output is a terminal, it prints no key, says so, and exits `1`. It
+also exits `1` when this host has no record. The key is never written to
+standard error. Treat the file as a secret: it holds a key that lets this host
+report to the deployment.
+
+### `brig host introspection`
+
+```bash
+brig host introspection status [URL] [--json]
+brig host introspection enable [URL]
+brig host introspection disable [URL]
+```
+
+An introspection host runs a warden beside its sandboxes. The warden watches
+each guest from the host, holds or kills a sandbox that breaks a rule, and
+reports its findings and the guest's model, tool and MCP calls and broker
+routes to the deployment.
+
+`brig host introspection enable` makes this host one, when three things are
+true:
+
+- You accepted the containment question when `brig login` asked. It covers
+  introspection too, because the warden can hold and kill sandboxes. The
+  answer is kept in the host record. With no terminal to answer on, it is
+  declined.
+- The lease this host holds grants the `introspect` capability.
+- The deployment describes a bundle for this host's platform. This build
+  installs the rootless bundle on Linux, `linux/amd64` or `linux/arm64`, and
+  the macOS package on an Apple Silicon Mac, `darwin/arm64`. The bundle's
+  installer must be the one of its platform: `install.sh` on Linux,
+  `install-macos.sh` on macOS. A description that names the other is refused
+  before anything is pulled.
+
+It then:
+
+1. Asks the deployment for the bundle's description, a statement it signed with
+   the key Brig pinned at enrollment, and verifies it as it verifies a lease:
+   the signature over the bytes it received, the connector, the machine id and
+   the times. A description with a field Brig does not know is refused.
+2. Pulls the bundle, an OCI artifact on ghcr.io named by its digest, with
+   `oras`, as Brig pulls its boot assets. The description may carry a
+   short-lived pull token the deployment vended for it; the token goes only to
+   ghcr.io, in a 0600 file, never in an argument or the environment. Your
+   sign-in token never goes to a registry. A description that names another
+   registry is refused.
+3. Checks the publisher's keyless cosign signature on the artifact. Brig pins
+   the signer: the bundle repository's release workflow, run for a release tag.
+   It then checks the size and SHA-256 of the bundle and its installer against
+   the description, and that the artifact's `checksums.txt` lists both.
+4. Backs up the tree the installer replaces to `host/backups/`.
+5. Runs the installer as your user. It gets the paths of the checked files and
+   an environment with no token or key in it.
+6. Makes a fresh composite key (`mldsa87-ecdsa-p384`, the scheme of the host
+   lease) for the warden, and enrolls its public half with the deployment as
+   the warden of this host. The request is signed with this host's reporting
+   key and carries the lease it holds. The deployment answers with the warden
+   connector's own key.
+7. Writes the warden's Control Room settings, `control-room.env`, and its two
+   keys, `control-room.key` and `control-room-signing.key`, each 0600, and
+   restarts `brig-warden`. The warden signs every batch with its signing key;
+   the env file names both keys by path. The host key is not given to the
+   warden.
+
+Running it again with the same description installs nothing and gives the
+warden a fresh key. A new description installs again.
+
+#### On macOS
+
+On an Apple Silicon Mac the bundle is the macOS introspection package, and
+the steps above differ in three places:
+
+- Step 5 unpacks the checked tarball into a new private directory first.
+  Brig unpacks only directories and regular files. It refuses a link, a
+  device, and a path that is absolute or leaves the package, and it writes
+  nothing outside that directory. It then runs the package's own
+  `install-macos.sh` with `bash`, from inside the package, as
+  `install-macos.sh --prefix ~/.brig-introspection`, and only when that file is
+  byte for byte the installer it checked in step 3. The package keeps
+  everything under that prefix. The package carries no brig. It carries hull
+  with the introspection patches, `hvi`, the introspection sidecar, the
+  warden, and the telemetry guest. The prefix is the package's own default,
+  and not under `~/.brig` or `~/.hull`, because the package refuses a prefix
+  inside either. A home directory with a space in its path cannot hold the
+  package, and Brig says so.
+- Step 4 backs up `~/.brig`, the package's `etc` and `share`, and the
+  warden's launchd agent. The package's binaries and guest are left out,
+  because the installer replaces them whole from the signed package.
+- Step 7 writes the settings and keys under
+  `~/.brig-introspection/state/warden/` and restarts the warden, the launchd
+  agent `sh.brig.introspection.warden`, through the package's
+  `bin/brig-introspection-warden restart`. It also records the package in
+  `host/introspection-runtime.json` under the state directory.
+
+From then on, your own `brig run` and `brig sh` are introspected when they
+report to that deployment. There is no second brig to run. Brig
+boots each sandbox on the package's hull, `~/.brig-introspection/libexec/hull`,
+on `hvi`, with the package's guest (`BRIG_BOOT_ASSETS` names its `data/boot`).
+It hands hull `HULL_INTROSPECT=1` and the paths of the sidecar, of the guest's
+`vmlinux` and of the capture directory `state/introspect`, where the warden
+reads the captures. Brig passes hull no `--store-dir`, so hull keeps its
+default store, `~/.hull/store`. The sandboxes you had before stay listed,
+and the warden reads the same instance records. Every verb uses that hull,
+so `brig ls`, `brig doctor` and `brig info` show it as the runtime.
+
+A run is not introspected, and runs as you asked, when you set one of these
+to something other than the package's: `BRIG_RUNTIME` (other than `hull`),
+`BRIG_RUNTIME_BIN`, the hypervisor (other than `hvi`), `BRIG_BOOT_ASSETS` or
+`HULL_BOOT_ASSETS`. With a package that keeps a signed record of its guest,
+as described below, the same holds for `BRIG_VERIFY_RUNTIME_IDENTITY` and
+`BRIG_VERIFY_RUNTIME_ISSUER` set to anything but the package's signer. With
+an older package, it holds for `BRIG_VERIFY=require` instead. These settings
+are read as a run reads them, the agent's own `BRIG_<AGENT>_<KEY>`, such as
+`BRIG_<AGENT>_HYPERVISOR`, before `BRIG_<KEY>`, with `<AGENT>` the profile
+the run resolves: `brig run claude` and `brig claude@refactor` read
+`BRIG_CLAUDE_CODE_HYPERVISOR`. `strict` is `require` under another name.
+Brig does not override them. A verb that boots or joins a
+sandbox says in one line that the run is not introspected, and which setting
+is why. A profile's `runtimeBin` loses to the package's hull, as it loses to
+`BRIG_RUNTIME_BIN`. A profile that boots on `vz`, such as a graphical one, is
+refused by hull while introspection is on, because hull introspects on `hvi`
+only.
+
+If the package is not all there, for example after an uninstall by hand,
+or its guest's signed record no longer matches its release, a run is not
+stopped. It boots on the stock runtime, and one line says that it
+is not introspected, what is missing, and that `enable` installs it again.
+`enable` then installs the package again, even for the same description.
+Brig refuses nothing here because the run is still bound by its lease and its
+policies. Only the warden's view is missing, and every run says so.
+
+The package's guest is the telemetry kernel and its initrd, not Brig's
+signed boot bundle. From rc13 on, the package lists both files in
+`data/boot/SHA256SUMS`, and its release's `checksums.txt` lists that file.
+The artifact carries `checksums.txt` with its keyless signature, made by the
+same release workflow that signs the artifact. `enable` keeps the three
+files beside the guest and checks them there, so a record that does not
+verify fails `enable` and no run meets it. It records the signer, and every
+introspected run hands it to the core as `BRIG_VERIFY_RUNTIME_IDENTITY` and
+`BRIG_VERIFY_RUNTIME_ISSUER`. Before each boot, the core checks the guest
+against that signed record, as it checks the
+[Linux runtime bundle](security.md#the-linux-runtime-bundle). The summary
+then says the boot assets verified, and `BRIG_VERIFY=require` boots the run.
+A kernel or initrd that is not what the record lists, or a signature that
+does not verify, refuses the run in every mode except `off`. When brig cannot
+check the signature, because cosign is not installed or Sigstore cannot be
+reached, `warn` says so and boots, and `require` refuses the run.
+
+A record whose `checksums.txt` no longer lists the `SHA256SUMS` beside it,
+as after the package is reinstalled by hand over an earlier one, is a
+package that is not all there: the run boots on the stock runtime, says
+so, and `enable` installs the package again. Brig reads only the two small
+files for this, on every invocation. It does not hash the kernel on every
+command; the check before each boot does. When `enable` keeps no record, it
+removes any `checksums.txt` and signature files an earlier install left
+beside the guest. A package that an earlier Brig installed without a record
+is installed again by the next `enable`, which keeps the record.
+
+An older package (rc11, rc12) keeps no such record, and neither does one
+installed from an artifact without the signature of its `checksums.txt`. A
+run treats its guest as your own build, as it does for any directory named
+in `BRIG_BOOT_ASSETS`. Under the default `warn`, every run says that nothing
+vouches for the kernel it boots. Under `require`, the run is not
+introspected, as above, because the check would refuse the guest. See
+`BRIG_VERIFY` in [cli.md](cli.md).
+
+`brig host introspection disable` removes the record, so runs boot on the
+stock runtime again. `~/.brig-introspection/share/install-macos.sh
+--uninstall --prefix ~/.brig-introspection` removes the package.
+
+While introspection is on, the warden reports every broker route, refusals
+included, so the reporting agent no longer sends the broker's refusals itself:
+a refusal reaches the deployment once.
+
+Enable and disable restart the reporting agent when one is running, so it
+reads the change at once: it stops leaving refusals to a warden that no longer
+reports, or stops sending them beside one that now does.
+
+`brig host introspection disable` revokes the warden connector at the
+deployment, turns the warden's reporting off and removes both key files. The
+bundle stays installed, and the warden goes on enforcing. On macOS the
+package stays installed too, but runs boot on the stock runtime again, so the
+warden sees no new run. If the deployment
+cannot be reached, the files are still removed, and Brig says the warden's key
+stays valid until an administrator revokes it.
+
+`brig host introspection status` shows your answer to the containment
+question, whether the lease grants introspection, and the version, digest,
+expiry and reported kinds of the installed bundle, on Linux and macOS alike.
+On macOS it also shows the runtime the runs boot on, introspected, or why they
+are not introspected when the package is not all there. It asks no server and
+prints no key.
+
+A link in place of any file or directory these commands write is refused, and
+nothing is written through it.
+
+### `brig recordings`
+
+```bash
+brig recordings flush
+```
+
+`brig recordings flush` sends the recordings that are still waiting on this
+machine and closes them. A recording waits when the network did not take it
+before its run ended. It prints how many it sent and closed, how many wait for
+a login or for a live run, and how many it could not send yet:
+
+```console
+$ brig recordings flush
+recordings: 1 sent and closed, 0 waiting for a login or a live run, 0 not sent yet
+```
+
+When it applies, the line also counts the recordings it removed without
+sending them, because the deployment said not to record them, refused them, or
+their files were gone: `1 removed without being sent`.
+
+Before it sends a recording, Brig asks the deployment whether the recording
+belongs to the login stored now, with an empty request that sends no output.
+If the login that recorded it is gone, for example after you signed out and
+signed in to another organization on the same deployment, the deployment says
+it has no such recording. Brig then sends nothing, opens no recording, and
+leaves the files. The command counts these as `waiting for the login that
+recorded them`. A recording that stays unsent for a reason a later
+sign-in does not fix, because the deployment has no such recording for your
+login, its details file cannot be used, or the deployment names a position
+outside the recording, is removed after 30 days, and the
+command counts it as `removed unsent after 30 days`. A recording that only has
+no usable login now, because you are signed out, the login expired, a
+certificate setting was not accepted or the keychain cannot be opened, is kept
+however old it is, and `brig login` then lets a flush send it.
+
+If the deployment refuses your login, the recordings stay on this machine and
+Brig exits `1`. Run `brig login` again, then `brig recordings flush`. The
+command also finishes a run that continued in a second recording. Telemetry
+does not count it.
+
+If `SSL_CERT_FILE` or `SSL_CERT_DIR` is set and was not accepted when you signed
+in, the command refuses, names the variable and says that `brig login`
+accepts it, because it sends your token. See [the rule for a trust
+store](#session-recording).
+
+## Session recording
+
+Brig Enterprise records the terminal output of a run when all of these are
+true:
+
+- You signed in with `brig login` to the deployment. If the token has expired,
+  Brig signs you in again before the command starts (see [An expired
+  sign-in](#an-expired-sign-in)). The deployment is `BRIG_NOFIRE_URL`, else
+  `https://my.nofire.ai`, as for `brig login` with no argument. A token you
+  stored for another deployment does not count.
+- The runtime is hull. With nerdctl nothing is recorded, and `BRIG_RUNTIME`
+  can select it. Only `brig run`, `brig sh` and `brig exec` are recorded, and <!-- retired-ok -->
+  not under `--json`, with `--detach`, or for a GUI agent. `brig exec` driven <!-- retired-ok -->
+  over a pipe, as a script or another tool's transport runs it, fails the
+  next condition and is not recorded.
+- Your stdin and stdout are the same terminal. A run whose input or output is
+  a pipe or a file, or whose stdin and stdout are two terminals, is not
+  recorded. Brig compares the terminal device, so a run started with
+  `</dev/tty`, which is a different device that names the same terminal, is not
+  recorded.
+- Neither `SSL_CERT_FILE` nor `SSL_CERT_DIR` is set, or each one that is set
+  has the same value that you accepted when `brig login` asked about it. Brig
+  stores what you accepted with the login, and `brig logout` removes it. A run
+  cannot ask, so a variable that was not accepted, or whose value changed,
+  means the run is not recorded. Brig makes a relative value absolute against
+  the working directory, and compares the cleaned absolute path. A relative
+  path from another directory is therefore not what you accepted. A value with
+  a `..` element is never accepted, and `brig login` refuses to ask about it:
+  set an absolute path. `SSL_CERT_FILE` is one path, and only `SSL_CERT_DIR` is
+  a list, split at `:`. Brig does not resolve symlinks and does not read the
+  file.
+- Your organization turned recording on at the deployment. Brig asks the
+  deployment once, with a 3 second timeout.
+
+No setting exists to turn recording on or off. A deployment you did not sign
+in to, such as one `BRIG_NOFIRE_URL` names, `--json`, `brig exec` and <!-- retired-ok -->
+`BRIG_RUNTIME=nerdctl` exist for other reasons, and each leaves a run
+unrecorded.
+
+If any of these fails, or the deployment is down, the run goes on as it always
+does, with no message and no delay beyond the timeout. Three cases print
+lines to stderr at the start of a terminal run on hull. A trust-store variable
+that was not accepted: `brig: could not check whether this run is recorded:
+SSL_CERT_FILE is set and was not accepted when you signed in. Run `brig login`
+to accept it`, which names the variable and never its value. A keychain that
+does not answer within 3 seconds, such as a locked one waiting on an unlock
+prompt: `brig: could not read your login within 3 seconds, so this run is not
+recorded`. A sign-in that expired: see below. A run never needs the deployment to start. Brig Community records
+nothing. `brig recordings flush` waits up to 30 seconds for the keychain,
+because you asked for it and an unlock prompt can need a password.
+
+### An expired sign-in
+
+A token has a lifetime, and Brig has no refresh token. When a run could be
+recorded, and you have a stored token for the deployment that has expired,
+Brig pauses before the command starts and signs you in again, with the same
+sign-in `brig login` runs. First it prints:
+
+```text
+brig: your sign-in to https://my.nofire.ai expired. Signing you in again so this run can be recorded. Ctrl-C runs it without recording
+```
+
+Ctrl-C at this point does not end `brig run`: it skips the sign-in and starts
+the command without recording, as the line says.
+
+Then it behaves as `brig login` with no argument does. It picks the browser or
+the device flow for this host, asks the same questions about a deployment from
+`BRIG_NOFIRE_URL` and about `SSL_CERT_FILE` or `SSL_CERT_DIR`, stores the token
+in your keychain with the default lifetime, and revokes the expired one. The
+run then goes on as a signed-in run does.
+
+If the sign-in fails, times out, or you press Ctrl-C, Brig prints the
+sign-in's error, cleaned as `brig login` cleans it, then one line, and the run
+goes on unrecorded. The error can say that a token is still valid and has to be
+revoked from the dashboard:
+
+```text
+brig: cannot store the token: the keychain is locked. Brig also could not revoke it, so it stays valid until it expires: the deployment is down. Revoke it from the dashboard
+brig: the sign-in did not finish, so this run is not recorded. Run `brig login` to sign in
+```
+
+These lines, the sign-in's own output and its questions go to stderr. When
+stderr is not the terminal the run uses, because it is a file, a pipe or another
+terminal, they go to the terminal the run uses instead, so the pause is always
+on your screen.
+
+If another terminal with the same expired login signs in first, this sign-in
+finds the stored token no longer expired and returns at once, or, if the other
+sign-in finishes while this one is under way, keeps the stored token and
+revokes the one it obtained. Both runs then use the stored token.
+
+The sign-in waits at most 30 seconds for each keychain call, and Ctrl-C ends a
+wait on the keychain. If the keychain does not store the new token in time, the
+sign-in fails and Brig revokes the token the deployment issued.
+
+Ctrl-C ends the sign-in and nothing else. It does not end Brig, and the command
+does not receive it. While a question waits for your answer, Ctrl-C takes effect
+once you answer. Brig does not pause or sign you in for a run that cannot be
+recorded: a pipe or a file for stdin or stdout, two terminals, a runtime other
+than hull, `--json`, `--detach`, or `brig exec`. <!-- retired-ok -->
+
+### The line a recorded run prints
+
+At the start of a recorded run, Brig prints this line to stderr:
+
+```text
+brig: this run is recorded for your organization
+```
+
+In a recorded run Brig stays the parent of the command and relays the
+terminal, instead of handing the terminal over. The command and its exit
+status are unchanged, but Ctrl-Z does not stop the command. If your stderr is
+not the same terminal as your stdout, such as a file, a pipe or another
+terminal, the command's stderr stays that file, pipe or terminal, and it is not
+recorded.
+
+A run whose stdin or stdout is not a terminal, or whose stdin and stdout are two
+different terminals, such as
+`echo 'fix it' | brig run claude -- -p` or `brig run claude -- -p q | jq .`, is
+not recorded. It runs exactly as it does without recording, and Brig asks the
+deployment nothing. So is a run on a runtime other than hull.
+
+Nothing more is printed while the run goes on. When it ends, Brig prints one
+line for each thing that happened:
+
+- `brig: this run's recording was interrupted and continues in a second
+  recording`, with the number of the recording that follows
+- ``brig: the end of this run's recording is still on this machine; the next
+  recorded run or `brig recordings flush` will send it``
+- `brig: recording stopped before the run ended (<reason>); output after
+  <time> is not recorded`, also when the deployment refused the recording
+  while the run went on, or when Brig cannot send the spool it holds
+- `brig: this run is not recorded after all: Brig could not set up the recorder`,
+  when the recorder could not start the command. The run then goes on as an
+  unrecorded run
+- `brig: this run's recording stopped and the rest of it was not sent`, when
+  the deployment refused the recording as the run ended
+- `brig: the deployment refused your login, so the rest of this run's recording
+  was not sent; sign in again with `brig login`, then run `brig recordings
+  flush``, in place of the line about the next recorded run
+- `brig: recording stopped part way through this run because it reached the
+  limit of 512 MiB; the rest of its output is not recorded`, or, for a write
+  error on the spool, `because Brig could not write the recording to disk`
+- `brig: sent the rest of <n> earlier recordings`
+- `brig: removed <n> earlier recordings without sending them`, when the
+  deployment said not to record them, refused them, or their files were gone
+- `brig: removed <n> earlier recordings that were more than 30 days old and
+  could not be sent`
+
+Brig writes the output to a file under `recordings` in the state directory
+(`~/.brig`, or `BRIG_STATE_DIR`) as the run goes, and uploads it to the
+deployment in batches. While a recording is open and
+quiet, Brig sends an empty batch every 45 seconds so the deployment does not
+close it. The deployment closes a recording that hears nothing for 2
+minutes. A recorder that was cut off for longer, because the machine slept or
+the network was down, continues in a new recording, with the terminal's size
+at that time. A run can use more than one recording.
+
+What the network did not take stays in that directory. The next recorded
+run sends it in the background, and so does `brig recordings flush`. When a
+run ends, Brig waits up to 5 seconds for the deployment before it leaves
+the rest on disk. Ctrl-C, or a SIGTERM or SIGHUP, that arrives after the
+command has ended, also while Brig is still reading the last of its output,
+ends the wait at once, leaves the rest on disk, and Brig exits with the
+command's own status. A signal that arrived while the command ran went to the
+command and does not end the wait.
+[Session recording](security.md#session-recording) lists
+what is captured, what leaves the machine, and the limits.
+
+## The nofire MCP server
+
+In Brig Enterprise, a policy's MCP server with `preset: nofire` needs no
+`credential`. It uses the session `brig login` stored:
+
+```yaml
+    - name: nofire
+      preset: nofire
+      tools:
+        allow:
+          - nofire_search_entities
+```
+
+[MCP servers](policies.md#mcp-servers) has the rest of the policy side.
+
+- **The login wins.** If you are signed in, Brig uses the login even when the
+  server names a `credential.secretRef`. It uses the secret only when no
+  login is stored, such as in CI or for a service account. That is decided
+  per server: signed out, a server with a `secretRef` keeps its secret, and
+  only one without gets the login. Brig still keeps the secret out of the
+  guest.
+- **The address is the deployment's.** The URL comes from the
+  `nofire_mcp_resource` field in the OAuth metadata of the deployment you
+  signed in to, not from the preset. If the deployment does not publish the
+  field, or publishes one that is not a valid MCP URL in printable ASCII,
+  Brig refuses the server with `deployment <d> does not publish an MCP
+  server`, unless the server has a `secretRef` to fall back on.
+- **The token is for MCP only.** The broker gets a token that is scoped `mcp`
+  from the Enterprise `brig`, which exchanges your login for it. NOFire AI's
+  API refuses it, and it cannot be exchanged again. It lasts at most 168
+  hours and never longer than the login; Brig also caps what it holds at 168
+  hours. `brig logout` ends it, since the deployment checks the login on
+  every MCP call. The scope and that cutoff are NOFire AI's to enforce.
+- **Only this preset gets it.** Brig sends the token to a server with
+  `preset: nofire`, never to a server with a `url` you wrote, to another
+  server, or to a route.
+- **If you are not signed in,** `brig run` on a terminal offers the sign-in,
+  after the approval of a target and before the boot. Without a terminal it
+  warns `the nofire MCP server will ask you to sign in; run brig login`. When
+  the agent connects with no valid login, the server lists no tools, and its
+  instructions say `Sign in to NOFire AI: run brig login on the host, then
+  retry. Then reconnect the <name> MCP server, for example with /mcp in
+  Claude Code.` After `brig login`, reconnect the server, for example with
+  `/mcp`, and its tools appear. A tool call later in the session with no
+  valid login fails with `Sign in to NOFire AI: run brig login on the host,
+  then retry.`, and works again after `brig login` with no reconnect.
+- **Plan and info do not sign in.** `brig plan` shows `NOFire AI login
+  (<deployment>)` as the server's credential. Neither `brig plan` nor `brig
+  info` prompts. If the deployment cannot be reached, they report the server
+  without the login instead of failing.
+
+A `brigd` session does not use the login, whichever edition started it. It
+refuses a `nofire` server with no `credential`, as Brig Community does.
+
+The broker gets the token from a hidden helper verb, `brig mcp-credential
+<deployment> <url>`. It is not for you to run. It reads the login from the
+keychain, exchanges it for a token scoped to MCP only, and prints that token
+alone. It refuses a `<url>` other than the `nofire_mcp_resource` of the
+deployment. Its errors name the step that failed and never quote the
+deployment's answer, which could hold a token; `brig login` shows the
+deployment's words. The broker runs only the `brig` installed beside
+`brig-broker`, and only if that file and every directory above it pass the
+broker's checks when the run registers. It then runs a private copy of the
+file it checked, never the file itself. [A credential the build
+supplies](broker.md#a-credential-the-build-supplies) lists the checks. See
+[MCP servers](security.md#mcp-servers) for the limits.
+
+## Environment variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BRIG_NOFIRE_URL` | `https://my.nofire.ai` | the NOFire AI deployment `brig login` and `brig logout` use when no URL argument is given, and the one a run asks about recording. A value other than the default is confirmed before `brig login` contacts it. A run sends your token only to a deployment you signed in to (global only) |
+| `BRIG_HOST_NAME` | the OS host name | the name `brig login` enrolls this host under. 1 to 253 ASCII letters, digits, dots, dashes or underscores, starting with a letter or a digit; anything else fails `brig login` before it contacts the deployment (global only) |

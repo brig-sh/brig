@@ -2,14 +2,18 @@ package wrap
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/creds"
@@ -38,6 +42,25 @@ type fakeBroker struct {
 	// regions and vends are what Register reports of the vending routes.
 	regions map[string]string
 	vends   map[string]injector.VendInfo
+	// routesForgotten are the sandboxes whose routes alone were removed.
+	routesForgotten []string
+	// mcp are the MCP registrations it holds, by sandbox. mcpRegistered,
+	// mcpMinted and mcpForgotten are the registrations, the MCP tokens and
+	// the removals of MCP alone asked for, in order.
+	mcp           map[string]injector.MCPSandbox
+	mcpRegistered []injector.MCPSandbox
+	mcpMinted     []injector.MCPMintRequest
+	mcpForgotten  []string
+	// bootLifts are the sandboxes whose boot-scoped revocation was lifted,
+	// in order. onBootLift, when set, runs on each lift.
+	bootLifts  []string
+	onBootLift func(id string)
+	// bootRevoked are the revocations scoped to a boot it holds, by sandbox.
+	// It refuses their registration with 403 revoked, and a lift removes one
+	// recorded at or before the lift's time. bootLiftTimes are the times the
+	// lifts carried, in order.
+	bootRevoked   map[string]injector.Revocation
+	bootLiftTimes []time.Time
 }
 
 const fakeBrokerPort = 47821
@@ -45,6 +68,9 @@ const fakeBrokerPort = 47821
 func (f *fakeBroker) Register(s injector.Sandbox) (int, injector.AddResponse, error) {
 	if f.registerErr != nil {
 		return 0, injector.AddResponse{}, f.registerErr
+	}
+	if err := f.refuseRevoked(s.ID); err != nil {
+		return 0, injector.AddResponse{}, err
 	}
 	f.registered = append(f.registered, s)
 	f.calls = append(f.calls, "register "+s.ID)
@@ -77,7 +103,92 @@ func (f *fakeBroker) Mint(r injector.MintRequest) (string, error) {
 func (f *fakeBroker) Forget(id string) error {
 	f.forgotten = append(f.forgotten, id)
 	f.calls = append(f.calls, "forget "+id)
+	delete(f.mcp, id)
 	return nil
+}
+
+func (f *fakeBroker) ForgetRoutes(id string) error {
+	f.routesForgotten = append(f.routesForgotten, id)
+	f.calls = append(f.calls, "forget routes "+id)
+	return nil
+}
+
+func (f *fakeBroker) ForgetService(kind, id string) error {
+	f.calls = append(f.calls, "forget service "+kind+" "+id)
+	if kind == "mcp" {
+		f.mcpForgotten = append(f.mcpForgotten, id)
+		delete(f.mcp, id)
+	}
+	return nil
+}
+
+func (f *fakeBroker) ReinstateBoot(id string, before time.Time) (bool, error) {
+	f.bootLifts = append(f.bootLifts, id)
+	f.bootLiftTimes = append(f.bootLiftTimes, before)
+	if f.onBootLift != nil {
+		f.onBootLift(id)
+	}
+	rev, ok := f.bootRevoked[id]
+	if !ok || rev.At.After(before) {
+		return false, nil
+	}
+	delete(f.bootRevoked, id)
+	return true, nil
+}
+
+func (f *fakeBroker) BootRevocation(id string) (injector.Revocation, bool, error) {
+	rev, ok := f.bootRevoked[id]
+	return rev, ok, nil
+}
+
+// refuseRevoked is the broker's 403 for a sandbox it holds revoked.
+func (f *fakeBroker) refuseRevoked(id string) error {
+	if rev, ok := f.bootRevoked[id]; ok {
+		return &injector.RefusedError{Status: http.StatusForbidden, Kind: injector.RefusalRevoked,
+			Message: "sandbox " + id + ": " + bootRevocationText(rev)}
+	}
+	return nil
+}
+
+// RegisterMCP refuses other servers for a sandbox it holds with 409, as the
+// broker does: the sandbox's tokens would reach them.
+func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, error) {
+	if f.registerErr != nil {
+		return injector.AddResponse{}, f.registerErr
+	}
+	if err := f.refuseRevoked(s.ID); err != nil {
+		return injector.AddResponse{}, err
+	}
+	f.calls = append(f.calls, "register mcp "+s.ID)
+	if old, ok := f.mcp[s.ID]; ok && !reflect.DeepEqual(old, s) {
+		return injector.AddResponse{}, &injector.RefusedError{Status: http.StatusConflict,
+			Message: "sandbox " + s.ID + " is registered for mcp with other settings"}
+	}
+	f.mcpRegistered = append(f.mcpRegistered, s)
+	f.running = true
+	if f.mcp == nil {
+		f.mcp = map[string]injector.MCPSandbox{}
+	}
+	f.mcp[s.ID] = s
+	var added injector.AddResponse
+	dir, err := injector.Dir()
+	if err != nil {
+		return added, err
+	}
+	if added.DivertSocket, err = injector.DivertSocket(dir, s.ID); err != nil {
+		return added, err
+	}
+	added.CA = cmp.Or(f.ca, testBrigCA())
+	return added, nil
+}
+
+// MintMCP mints only for a sandbox it holds, as the broker does.
+func (f *fakeBroker) MintMCP(r injector.MCPMintRequest) (string, error) {
+	if _, ok := f.mcp[r.Sandbox]; !ok {
+		return "", errors.New("the credential broker refused: sandbox " + r.Sandbox + " is not registered for mcp")
+	}
+	f.mcpMinted = append(f.mcpMinted, r)
+	return "mcp-token-" + r.Sandbox, nil
 }
 
 func (f *fakeBroker) Status() (injector.Status, bool) {
@@ -161,7 +272,7 @@ func TestABrokeredSecretIsNeverDelivered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, bindings, skipped := withRoutes(p, p.Env, routes)
+	got, bindings, skipped := withBrokered(p, p.Env, brokeredSecrets(routes))
 	if !slices.Equal(skipped, []string{"claude-credentials", "gh-token"}) {
 		t.Errorf("skipped %v", skipped)
 	}
@@ -189,7 +300,7 @@ func TestABrokeredSecretIsNeverDelivered(t *testing.T) {
 	}
 	// The profile the caller holds is not changed.
 	if len(p.Files) == 0 || len(p.Volumes) == 0 {
-		t.Error("withRoutes changed the caller's profile")
+		t.Error("withBrokered changed the caller's profile")
 	}
 }
 
@@ -362,6 +473,53 @@ func TestAnExecWithNoRouteLeftForgetsTheSandbox(t *testing.T) {
 	}
 }
 
+// The BROKER row and info --json name the AWS role and session policies of
+// this sandbox's running routes, as the run line does. Another sandbox's role
+// is not this run's to report, and a sandbox the broker does not serve shows
+// none.
+func TestTheBrokerRowNamesThisSandboxsAWSRole(t *testing.T) {
+	c := routedConfig(t, claudeAndGitHub, nil)
+	const role, policy = "arn:aws:iam::111122223333:role/brig-sandbox", "arn:aws:iam::111122223333:policy/brig-read"
+	other := map[string]injector.VendInfo{"aws": {Mode: "role", AWSProfile: "prod",
+		RoleARN: "arn:aws:iam::444455556666:role/other"}}
+	fb := &fakeBroker{running: true, extra: injector.Status{Vends: map[string]map[string]injector.VendInfo{
+		c.VMName: {
+			"aws":  {Mode: "role", AWSProfile: "dev", RoleARN: role, PolicyARNs: []string{policy}},
+			"mine": {Mode: "self", AWSProfile: "dev"},
+		},
+		"brig-other": other,
+	}}}
+	c.broker = fb
+	line := c.brokerLine()
+	for _, want := range []string{
+		"route aws: AWS role " + role + " with session policies " + policy + ", assumed from your profile dev",
+		"route mine: AWS as your own identity (profile dev)",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the BROKER row %q does not carry %q", line, want)
+		}
+	}
+	if strings.Contains(line, "444455556666") || strings.Contains(line, "prod") {
+		t.Errorf("the BROKER row %q names another sandbox's role", line)
+	}
+	d := c.InfoData(creds.Set{})
+	if d.Broker == nil || !reflect.DeepEqual(d.Broker.Vends, fb.extra.Vends[c.VMName]) {
+		t.Errorf("info --json broker = %+v", d.Broker)
+	}
+
+	fb.extra = injector.Status{Vends: map[string]map[string]injector.VendInfo{"brig-other": other}}
+	if line := c.brokerLine(); strings.Contains(line, "AWS") {
+		t.Errorf("the BROKER row of a sandbox with no running AWS route is %q", line)
+	}
+	blob, err := json.Marshal(c.InfoData(creds.Set{}).Broker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blob), "vends") || strings.Contains(string(blob), "444455556666") {
+		t.Errorf("info --json broker of a sandbox with no running AWS route is %s", blob)
+	}
+}
+
 // The BROKER row and info --json name a secret whose renewal journal is not
 // settled, and the placeholder refusals of this sandbox alone. Another
 // sandbox's count is not this run's to report, and a sandbox with none
@@ -483,6 +641,30 @@ func TestServeRoutesMapsCredentialRefusal(t *testing.T) {
 	}
 }
 
+// A sandbox whose broker access is revoked gets no token, and the error
+// carries the broker's words, which name the way to reinstate it.
+func TestServeRoutesRefusesARevokedSandbox(t *testing.T) {
+	t.Setenv("BRIG_HYPERVISOR", "hvi")
+	shortStateDir(t)
+	c := routedConfig(t, claudeEndpoint, &hullRecorder{})
+	shortStateDir(t)
+	msg := "sandbox " + c.VMName + ": its broker access was revoked at 2026-01-02T03:04:05Z, and stays revoked " +
+		"until `brig broker reinstate " + c.VMName + "`"
+	f := &fakeBroker{registerErr: &injector.RefusedError{Status: 403, Kind: injector.RefusalRevoked, Message: msg}}
+	c.broker = f
+	err := c.serveRoutes(creds.Set{})
+	if err == nil || !strings.Contains(err.Error(), "brig broker reinstate "+c.VMName) {
+		t.Fatalf("serveRoutes = %v, want the broker's refusal with the reinstate command", err)
+	}
+	var ce creds.CredentialError
+	if errors.As(err, &ce) {
+		t.Errorf("a revocation became a credential failure: %v", err)
+	}
+	if len(f.minted) != 0 {
+		t.Errorf("a revoked sandbox was minted %d tokens", len(f.minted))
+	}
+}
+
 // Each vending route is named once, with the identity the sandbox gets.
 func TestServeRoutesSaysWhoseAWSIdentity(t *testing.T) {
 	t.Setenv("BRIG_HYPERVISOR", "hvi")
@@ -506,6 +688,29 @@ func TestServeRoutesSaysWhoseAWSIdentity(t *testing.T) {
 		if strings.Count(got, want) != 1 {
 			t.Errorf("want %q once in:\n%s", want, got)
 		}
+	}
+}
+
+// A scoped route is your own identity, narrowed. The line says so, and does
+// not claim the sandbox can do what you can.
+func TestServeRoutesScopedDoesNotClaimYourWholeIdentity(t *testing.T) {
+	t.Setenv("BRIG_HYPERVISOR", "hvi")
+	shortStateDir(t)
+	c := routedConfig(t, claudeEndpoint, &hullRecorder{})
+	shortStateDir(t)
+	c.broker = &fakeBroker{vends: map[string]injector.VendInfo{
+		"aws": {Mode: "scoped", AWSProfile: "p"},
+	}}
+	if err := c.serveRoutes(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	got := c.Err.(*bytes.Buffer).String()
+	want := "route aws: AWS as your own identity, narrowed by the scope policy in the secret (profile p)"
+	if strings.Count(got, want) != 1 {
+		t.Errorf("want %q once in:\n%s", want, got)
+	}
+	if strings.Contains(got, "the sandbox can do what you can") {
+		t.Errorf("a scoped route claims your whole identity:\n%s", got)
 	}
 }
 
@@ -590,7 +795,7 @@ func TestBrokeredSecretsIncludeCertificates(t *testing.T) {
 		t.Fatalf("brokeredSecrets = %v, want %v", got, want)
 	}
 	prof := profile.Profile{Files: []profile.FileBinding{{Ref: "secrets.inv-client"}}}
-	out, _, skipped := withRoutes(prof, nil, certRoutes())
+	out, _, skipped := withBrokered(prof, nil, brokeredSecrets(certRoutes()))
 	if len(out.Files) != 0 {
 		t.Errorf("the certificate file binding stays: %+v", out.Files)
 	}

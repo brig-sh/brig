@@ -1,0 +1,506 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package login
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth/fakeas"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+const enrollHostKey = "hk-SECRET-host-key"
+
+func enrollAnswer(t *testing.T) string {
+	t.Helper()
+	k := compsigtest.GenerateKey(t)
+	b, _ := json.Marshal(map[string]any{
+		"connector": map[string]any{"id": "c1", "host": "test-host", "team": "sre", "report_only": true},
+		"host_key":  enrollHostKey,
+		"signing":   map[string]any{"key_id": k.KeyID(), "algorithm": compsig.Algorithm, "public_key": base64.StdEncoding.EncodeToString(k.Public)},
+	})
+	return string(b)
+}
+
+func enrollRoute(status int, body string, seen *http.Request) map[string]http.HandlerFunc {
+	return map[string]http.HandlerFunc{hostlease.EnrollPath: func(w http.ResponseWriter, r *http.Request) {
+		if seen != nil {
+			*seen = *r
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}}
+}
+
+func TestLoginEnrollsTheHostAndKeepsTheRecord(t *testing.T) {
+	m := loginHost(t)
+	var seen http.Request
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), &seen)})
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	issued := s.Issued()
+	if got := seen.Header.Get("Authorization"); len(issued) != 1 || got != "Bearer "+issued[0] {
+		t.Errorf("enrollment sent %q, want the issued token", got)
+	}
+	rec, err := testHosts.Load(s.URL)
+	if err != nil || rec.HostKey != enrollHostKey || rec.Host != "test-host" || rec.Team != "sre" ||
+		rec.SigningAlgorithm != compsig.Algorithm || rec.SigningKeyID != compsig.KeyID(rec.SigningPublicKey) {
+		t.Fatalf("record = %+v, %v", rec, err)
+	}
+	if !strings.Contains(out.String(), "Host test-host now reports to "+s.URL+".") {
+		t.Errorf("out = %q", out.String())
+	}
+	for _, secret := range []string{enrollHostKey, issued[0]} {
+		if strings.Contains(out.String(), secret) {
+			t.Errorf("out holds a secret: %q", out.String())
+		}
+	}
+	if _, ok := m.items[s.URL]; !ok {
+		t.Error("no sign-in stored")
+	}
+}
+
+// A deployment that does not have the route, or fails, or does not accept the
+// token for it, still gets a sign-in, with one line that says enrollment did
+// not happen.
+func TestLoginSucceedsWhenEnrollmentIsSkipped(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra map[string]http.HandlerFunc
+		want  string
+	}{
+		{"no route", nil, "Host enrollment skipped: "},
+		{"500", enrollRoute(500, "boom", nil), "HTTP 500"},
+		{"401", enrollRoute(401, "{}", nil), "did not accept the new sign-in"},
+		{"bad answer", enrollRoute(200, `{"host_key":"`+enrollHostKey+`"}`, nil), "not valid"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := loginHost(t)
+			s := fakeDeployment(t, fakeas.Options{Extra: c.extra})
+			var out bytes.Buffer
+			if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+				t.Fatalf("login failed: %v", err)
+			}
+			if _, ok := m.items[s.URL]; !ok {
+				t.Error("no sign-in stored")
+			}
+			if _, err := testHosts.Load(s.URL); !errors.Is(err, hostlease.ErrNotFound) {
+				t.Errorf("a host record was kept: %v", err)
+			}
+			text := out.String()
+			if !strings.Contains(text, "Logged in to "+s.URL) || !strings.Contains(text, "Host enrollment skipped: ") ||
+				!strings.Contains(text, c.want) || !strings.Contains(text, "You are still signed in.") {
+				t.Errorf("out = %q, want the skip line with %q", text, c.want)
+			}
+			if strings.Contains(text, enrollHostKey) {
+				t.Errorf("out holds the host key: %q", text)
+			}
+		})
+	}
+}
+
+// A host name that another connector holds is said in Brig's words, on the
+// same skip line, and the sign-in stays.
+func TestLoginSaysWhenAnotherConnectorHoldsTheHostName(t *testing.T) {
+	const id = "3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b"
+	m := loginHost(t)
+	body := `{"error":{"code":"host_connector_taken","message":"x"},"holder":{"connector_id":"` + id + `","report_only":false,"managed":true}}`
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(409, body, nil)})
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if _, ok := m.items[s.URL]; !ok {
+		t.Error("no sign-in stored")
+	}
+	want := "Host enrollment skipped: another connector of " + s.URL + " already holds the host name test-host (connector " + id +
+		"); an administrator of " + s.URL + " must revoke it before this host can enroll. You are still signed in.\n"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("out = %q, want the line %q", out.String(), want)
+	}
+}
+
+// The host name is the server's text. It reaches the terminal cleaned.
+func TestLoginPrintsTheServersHostNameCleaned(t *testing.T) {
+	loginHost(t)
+	body := strings.Replace(enrollAnswer(t), `"test-host"`, `"evil\u001b[2Jhost"`, 1)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, body, nil)})
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsRune(out.String(), 0x1b) || !strings.Contains(out.String(), "now reports to") {
+		t.Errorf("out = %q", out.String())
+	}
+}
+
+func TestLoginKeepsTheSignInAndMarksTheRecordRevoked(t *testing.T) {
+	m := loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(403, `{"error":{"code":"host_revoked"}}`, nil)})
+	// An earlier record for this deployment keeps its pinned key and loses its
+	// host key.
+	if err := testHosts.Save(hostlease.HostRecord{Deployment: s.URL, HostKey: "old", SigningKeyID: "k1", SigningPublicKey: make([]byte, 32)}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if _, ok := m.items[s.URL]; !ok {
+		t.Error("the sign-in was not kept")
+	}
+	got, err := testHosts.Load(s.URL)
+	if err != nil || !got.Revoked || got.RevokedAt.IsZero() || got.SigningKeyID != "k1" || got.HostKey != "" {
+		t.Errorf("record = %+v, %v; want a revoked marker with the pinned key and no host key", got, err)
+	}
+	if !strings.Contains(out.String(), "revoked this machine's enrollment") || !strings.Contains(out.String(), "You are still signed in") {
+		t.Errorf("out = %q", out.String())
+	}
+}
+
+// A contained host keeps the sign-in and its earlier record as it was, with no
+// revoked marker, and is told an administrator can release it.
+func TestLoginKeepsTheRecordWhenTheHostIsContained(t *testing.T) {
+	m := loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(403, `{"error":{"code":"host_revoked","message":"This host is contained. An admin can release it.","reason":"contained"}}`, nil)})
+	before := hostlease.HostRecord{Deployment: s.URL, HostKey: "old", SigningKeyID: "k1", SigningPublicKey: make([]byte, 32)}
+	if err := testHosts.Save(before); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if _, ok := m.items[s.URL]; !ok {
+		t.Error("the sign-in was not kept")
+	}
+	got, err := testHosts.Load(s.URL)
+	if err != nil || got.Revoked || got.SigningKeyID != "k1" || got.HostKey != "old" {
+		t.Errorf("record = %+v, %v; want the earlier record, not a revoked marker", got, err)
+	}
+	for _, want := range []string{"contained this host", "You are still signed in", "can release it", "brig login " + s.URL} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("out = %q, lacks %q", out.String(), want)
+		}
+	}
+	if strings.Contains(out.String(), "revoked") {
+		t.Errorf("out = %q, holds the revoked text", out.String())
+	}
+}
+
+// With no earlier record the marker still exists: the next run must not take
+// a revocation for "not enrolled". brig logout clears it, and so does an
+// enrollment the deployment accepts.
+func TestRevokedMarkerWithNoEarlierRecordIsRefusedUntilLogoutOrRestore(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(403, `{"error":{"code":"host_revoked"}}`, nil)})
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := testHosts.Load(s.URL)
+	if err != nil || !got.Revoked {
+		t.Fatalf("record = %+v, %v; want a revoked marker", got, err)
+	}
+	// The next run is refused, whatever the server would say.
+	d, _ := nofireauth.ParseDeployment(s.URL)
+	r := &hostlease.Runner{
+		Deployment: func() (nofireauth.Deployment, error) { return d, nil },
+		OpenStore:  func(context.Context) (hostlease.Store, error) { return testHosts, nil },
+		Token:      func(nofireauth.Deployment) hostlease.TokenResult { return hostlease.TokenResult{Token: "t"} },
+		Leases:     func() (*hostlease.LeaseStore, error) { return hostlease.NewLeaseStore(t.TempDir()), nil },
+		MachineID:  func() (string, error) { return "m", nil },
+		Out:        io.Discard,
+	}
+	_, err = r.PolicySource(context.Background(), wrap.PolicyRun{Verbosity: wrap.Normal})
+	var refusal *wrap.PolicyRefusal
+	if !errors.As(err, &refusal) || !strings.Contains(refusal.Message, "revoked this host") {
+		t.Fatalf("err = %v, want the revoked refusal", err)
+	}
+	// Logout clears the marker.
+	out.Reset()
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, err := testHosts.Load(s.URL); !errors.Is(err, hostlease.ErrNotFound) {
+		t.Errorf("the marker survived logout: %v", err)
+	}
+}
+
+// An administrator restores the host: the next enrollment the deployment
+// accepts replaces the marker, whether or not it pinned a key.
+func TestEnrollmentReplacesARevokedMarker(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	if err := hostlease.MarkRevoked(testHosts, s.URL, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := testHosts.Load(s.URL)
+	if err != nil || got.Revoked || got.HostKey != enrollHostKey {
+		t.Errorf("record = %+v, %v; want the new enrollment", got, err)
+	}
+}
+
+func TestLoginDoesNotReplacePinnedSigningKey(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	old := hostlease.HostRecord{Deployment: s.URL, HostKey: "old-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32)}
+	if err := testHosts.Save(old); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if got, _ := testHosts.Load(s.URL); got.HostKey != "old-key" {
+		t.Errorf("the pinned record was replaced: %+v", got)
+	}
+	if !strings.Contains(out.String(), "signing key changed") || !strings.Contains(out.String(), "brig logout") {
+		t.Errorf("out = %q", out.String())
+	}
+}
+
+// brig logout writes the reporting stop marker, so no run starts an agent; a
+// later brig login removes it.
+func TestLogoutWritesAndLoginClearsTheStopMarker(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	dir, err := hostStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := nofireauth.ParseDeployment(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A stale marker from an earlier refusal.
+	if err := hostlease.WriteStopMarker(dir, d.String(), "refused", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+		t.Fatal("login did not clear the stop marker")
+	}
+	out.Reset()
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); !stopped {
+		t.Fatal("logout did not write the stop marker")
+	}
+}
+
+func TestLogoutRemovesTheHostRecord(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	other := hostlease.HostRecord{Deployment: "https://other.example", HostKey: "k", SigningKeyID: "k1", SigningPublicKey: make([]byte, 32)}
+	if err := testHosts.Save(other); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testHosts.Load(s.URL); err != nil {
+		t.Fatalf("no record after login: %v", err)
+	}
+	out.Reset()
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, err := testHosts.Load(s.URL); !errors.Is(err, hostlease.ErrNotFound) {
+		t.Errorf("the record survived logout: %v", err)
+	}
+	if _, err := testHosts.Load(other.Deployment); err != nil {
+		t.Errorf("another deployment's record went: %v", err)
+	}
+}
+
+func TestLogoutWithoutARecordIsQuiet(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	var out bytes.Buffer
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "host record") {
+		t.Errorf("out = %q", out.String())
+	}
+}
+
+// Logout deletes the stored lease and the head_seq floors of its deployment,
+// and leaves another deployment's alone.
+func TestLogoutDeletesTheStoredLease(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	const other = "https://other.example"
+	lease := hostlease.Lease{
+		Signed: hostlease.Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k1"},
+		Policy: &hostlease.LeasePolicy{Scope: "team", HeadSeq: 7},
+	}
+	for _, d := range []string{s.URL, other} {
+		if err := testLeases.Accept(d, lease); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, ok := testLeases.Load(s.URL); ok {
+		t.Error("the lease survived logout")
+	}
+	if len(testLeases.Floors(s.URL)) != 0 {
+		t.Error("the floors survived logout")
+	}
+	if _, ok := testLeases.Load(other); !ok || testLeases.Floors(other)["team"] != 7 {
+		t.Error("another deployment's lease went")
+	}
+}
+
+// enrolledHost logs in against a fake deployment whose enroll route records the
+// host name it was sent, with the host reading its name as the real one does.
+func enrolledHost(t *testing.T) (sent string, issued int, err error) {
+	t.Helper()
+	loginHost(t)
+	hostDeps = func() hostlease.Deps {
+		return hostlease.Deps{
+			Hostname:       hostlease.HostName,
+			MachineID:      func() (string, error) { return "TEST-MACHINE-ID", nil },
+			HardwareSerial: func() string { return "" },
+			Version:        "test",
+		}
+	}
+	extra := map[string]http.HandlerFunc{hostlease.EnrollPath: func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Host string `json:"host"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sent = body.Host
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, enrollAnswer(t))
+	}}
+	s := fakeDeployment(t, fakeas.Options{Extra: extra})
+	var out bytes.Buffer
+	err = loginCmd(&out, []string{s.URL, "--device"})
+	return sent, len(s.Issued()), err
+}
+
+func TestLoginEnrollsUnderBrigHostName(t *testing.T) {
+	t.Setenv(hostlease.EnvHostName, "Lab-Box_7.example")
+	sent, _, err := enrolledHost(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent != "lab-box_7.example" {
+		t.Errorf("enrolled as %q, want the lowercased BRIG_HOST_NAME", sent)
+	}
+}
+
+func TestLoginEnrollsUnderTheOSNameWhenBrigHostNameIsUnset(t *testing.T) {
+	t.Setenv(hostlease.EnvHostName, "")
+	osName, err := os.Hostname()
+	if err != nil || osName == "" {
+		t.Skip("no OS host name here")
+	}
+	sent, _, err := enrolledHost(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent != strings.ToLower(strings.TrimSpace(osName)) {
+		t.Errorf("enrolled as %q, want the OS host name %q", sent, osName)
+	}
+}
+
+// An invalid name fails brig login before the deployment is contacted: no
+// sign-in is requested, so no token is issued and none is stored.
+func TestLoginRefusesAnInvalidBrigHostNameBeforeAnyRequest(t *testing.T) {
+	for _, v := range []string{"-bad", "has space", "höst", strings.Repeat("a", 254)} {
+		t.Setenv(hostlease.EnvHostName, v)
+		sent, issued, err := enrolledHost(t)
+		if !errors.Is(err, hostlease.ErrInvalidHostName) {
+			t.Fatalf("%q: err = %v", v, err)
+		}
+		if !strings.Contains(err.Error(), "BRIG_HOST_NAME") {
+			t.Errorf("%q: the error does not name the variable: %v", v, err)
+		}
+		if sent != "" || issued != 0 {
+			t.Errorf("%q: the deployment was contacted (host %q, %d tokens)", v, sent, issued)
+		}
+	}
+}
+
+// A reporting agent still running when the host enrolls again holds a host key
+// the deployment has just replaced. Login stops it before it clears the stop
+// marker, so the agent cannot be refused with the old key and write a marker
+// that leaves the host silent until the next login.
+func TestLoginStopsARunningAgentBeforeItClearsTheMarker(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+	dir, err := hostStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := nofireauth.ParseDeployment(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, ok, err := hostlease.TryLock(dir, d.String())
+	if err != nil || !ok {
+		t.Fatalf("TryLock = %v, %v", ok, err)
+	}
+	// The agent stands for itself: it exits when it sees the stop marker.
+	sawMarker := make(chan bool, 1)
+	go func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+				sawMarker <- true
+				unlock()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		sawMarker <- false
+		unlock()
+	}()
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	if !<-sawMarker {
+		t.Fatal("login did not tell the running agent to stop")
+	}
+	if hostlease.LockHeld(dir, d.String()) {
+		t.Fatal("the agent still holds its lock after login")
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+		t.Fatal("login left the stop marker in place")
+	}
+}

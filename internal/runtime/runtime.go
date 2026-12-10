@@ -79,8 +79,10 @@ type Var struct {
 
 // RunSpec is a request to boot a sandbox.
 type RunSpec struct {
-	Name  string
-	Image string
+	Name string
+	// Hostname is the guest's host name. Empty leaves the runtime's default.
+	Hostname string
+	Image    string
 	// Digest is the registry digest verify resolved and checked for Image, or
 	// "" when none was resolved. A runtime whose store is addressable by digest
 	// boots Image@Digest instead of the tag, so the bytes that boot are the ones
@@ -199,7 +201,18 @@ type ExecSpec struct {
 	// applies it to Probe and Feed as well, since they share one agent call;
 	// nerdctl reads it in Output only.
 	Ctx context.Context
+	// Relay, when set, runs the exec that Attach hands down, in place of
+	// giving the child brig's own terminal. It receives the argv and
+	// environment Replace would have exec'd, and is called only once they are
+	// built. It may return ErrRelayDeclined before it has run anything, and
+	// Attach then hands the process over as Replace does. hull's Attach honours
+	// it; the nerdctl adapter does not, so a caller sets it only for hull.
+	Relay func(argv, env []string) (int, error) `json:"-"`
 }
+
+// ErrRelayDeclined is what a Relay returns, before it has run anything, to say
+// the run goes the way it would with no relay.
+var ErrRelayDeclined = errors.New("runtime: the relay declined the run")
 
 // Egress is a sandbox's outbound rule set as the runtime takes it: a default
 // verdict and the rules that beat it. Deny beats Allow beats Default.
@@ -436,7 +449,7 @@ type Instance struct {
 // Runtime is the container mechanics brig delegates.
 // FeedLimiter is a runtime whose Feed cannot carry more than MaxFeed bytes
 // of stdin in one call. Optional: a runtime without the limit does not
-// implement it, and a caller hands the whole value to one Feed.
+// implement it or answers 0, and a caller hands the whole value to one Feed.
 type FeedLimiter interface {
 	MaxFeed() int
 }

@@ -14,16 +14,23 @@ import (
 	"strings"
 )
 
-// bootAssetsRepo is where the published bundles live. The platform is in the
+// BootAssetsRepo is where the published bundles live. The platform is in the
 // tag rather than in a multi-platform index: an OCI artifact has an empty
 // config, so the descriptors in an index come out carrying no platform and a
 // matching client resolves nothing.
-const bootAssetsRepo = "ghcr.io/nofireai/hull-assets"
+const BootAssetsRepo = "ghcr.io/brig-sh/boot-assets"
+
+// bootAssetsVersion is the boot-assets release brig fetches by default. The
+// initrd and the runtime that boots it are two halves of one contract -- which
+// init runs first and what it expects to find -- so this names a release
+// rather than the moving <os>-<arch> tag, and moves with hull's BundleVersion.
+const bootAssetsVersion = "0.2.3"
 
 // bootAssetsRef is the bundle for this host.
 //
-// The tag names the guest platform. On Linux that is also the host's -- an
-// amd64 box boots an amd64 guest -- so GOOS-GOARCH is the right key.
+// The tag names the release and the guest platform. On Linux the guest
+// platform is also the host's -- an amd64 box boots an amd64 guest -- so
+// GOOS-GOARCH is the right key.
 // BRIG_BOOT_ASSETS_REF overrides it whole, which is how a version gets pinned
 // or a mirror gets used.
 // BootAssetsRef is the bundle this host would boot, exported so the layer that
@@ -36,7 +43,7 @@ func bootAssetsRef() string {
 	if r := bootAssetsRefOverride(); r != "" {
 		return r
 	}
-	return fmt.Sprintf("%s:%s-%s", bootAssetsRepo, goruntime.GOOS, goruntime.GOARCH)
+	return fmt.Sprintf("%s:%s-%s-%s", BootAssetsRepo, bootAssetsVersion, goruntime.GOOS, goruntime.GOARCH)
 }
 
 // bootAssetsRefOverride is BRIG_BOOT_ASSETS_REF, or empty when it is unset.

@@ -85,7 +85,7 @@ func TestARelocatedTmpfsMountsAtItsOwnPathWithNoPin(t *testing.T) {
 	cover := indexOf(t, g.log, "mount -t tmpfs")
 	sessions := indexOf(t, g.log, "mount --bind /home/x/.claude/sessions /brig/claude/sessions")
 	history := indexOf(t, g.log, "mount --bind /home/x/.claude/history.jsonl /brig/claude/history.jsonl")
-	write := indexOf(t, g.log, "sh -c set -e; rm -f")
+	write := indexOf(t, g.log, "sh -c "+secretFileScript)
 	if mkdir >= cover || cover >= sessions || cover >= history || history >= write {
 		t.Errorf("order was mkdir=%d cover=%d sessions=%d history=%d write=%d\n%s",
 			mkdir, cover, sessions, history, write, strings.Join(g.log, "\n"))

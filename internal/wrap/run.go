@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/notice"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/termfilter"
@@ -126,6 +127,9 @@ func (c *Config) sessionRefusal() error {
 	if err := c.routeRefusal(); err != nil {
 		return err
 	}
+	if err := c.mcpRefusal(); err != nil {
+		return err
+	}
 	// The session has no project this run, and every check after this one
 	// that compares the sandbox with this run would read that as a project to
 	// drop, and recreate the sandbox without it. See Load.
@@ -145,13 +149,22 @@ func (c *Config) sessionRefusal() error {
 	return nil
 }
 
-// backendRefusal is what this host and this backend refuse about the run, or
-// nil. EnsureRunning returns it before the workspace is prepared, and Plan
-// reports it, for the reason sessionRefusal gives.
+// backendRefusal is what this host, this runtime and this backend refuse about
+// the run, or nil. EnsureRunning returns it before the workspace is prepared,
+// and Plan reports it, for the reason sessionRefusal gives.
 //
-// Read-only too. preflightHypervisor reads the macOS version, and
-// checkBackend asks the runtime's CanRun, which starts and writes nothing.
+// Read-only too. CheckHull reads hull's version, preflightHypervisor reads
+// the macOS version, and checkBackend asks the runtime's CanRun, which starts
+// and writes nothing.
 func (c *Config) backendRefusal(hypervisor string) error {
+	// First: a hull older than this brig needs boots nothing brig hands it.
+	// It failed at the boot bundle, after the verify and the fetch, as a
+	// refused verification, and named neither version (#791). The version is
+	// the one the run reads for PinsDigest anyway, so asking it here starts no
+	// process of its own. nerdctl is not asked.
+	if err := runtime.CheckHull(c.Runtime); err != nil {
+		return err
+	}
 	// Refuse a backend the host cannot boot before the workspace is prepared
 	// or an image is pulled, so the floor lands as one sentence that names the
 	// way past it rather than as the runtime dying at boot with no name. See
@@ -202,6 +215,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return err
 	}
 	c.warnExpiringCertificates(routeStore)
+	// After the admission and the refusals, and before anything is
+	// prepared: the build may ask the person here, and a run brig refuses,
+	// or a target nobody approved, must not ask anything.
+	if err := c.prepareMCPCredential(); err != nil {
+		return err
+	}
 	// Said on the run, not in BuildEnv: BuildEnv resolves the set for every
 	// verb, brig env included, so a warning from there prints on a preview that
 	// spawns nothing and lands twice on env next to reportArgv. Here it is the
@@ -255,6 +274,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		//
 		// Recreate rather than fail: all persistent state lives in the
 		// workspace on the host, so restarting costs nothing but the boot.
+		//
+		// The guest is asked about its mount only once it answers, so ask
+		// keeps the answer for the case after it.
+		var mount workspaceMount
+		ask := func() workspaceMount { mount = c.guestMountsWorkspace(); return mount }
 		switch stale := c.projectShareStale(); {
 		case c.postureChanged() || c.networkStale():
 			if c.netRecovery == networkRecovered && !c.netExplicit {
@@ -274,24 +298,47 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			c.warnf("%s", notice.New("the running sandbox is not answering").
 				Note("its guest may have failed while booting").
 				Note("brig restarts it, and %s", disconnects))
-		case !c.guestMountsWorkspace():
-			c.warnf("%s", notice.New("the running sandbox is not mounting "+c.Workspace+": its share went stale").
-				Note("the directory was renamed or replaced, or the workspace changed").
-				Note("brig restarts it, and %s", disconnects))
 		case stale != "":
+			// Ahead of the marker read: this restart is owed whatever the
+			// guest says about its home, so a read that fails cannot refuse it.
 			c.warnf("%s", notice.New(stale).
 				Note("a share cannot be attached to a live sandbox, so brig restarts it").
 				Note("%s", disconnects))
+		case ask() == mountUnknown:
+			// Other sessions may be using this sandbox, and a restart
+			// disconnects them. A guest that did not answer has said nothing
+			// about its share, so it is left running.
+			return fmt.Errorf("the running sandbox %s did not say whether it mounts %s, so brig "+
+				"does not restart it under the sessions using it; run the command again, or "+
+				"`brig stop` the sandbox so the next run boots it", c.VMName, c.Workspace)
+		case mount == mountStale:
+			c.warnf("%s", notice.New("the running sandbox is not mounting "+c.Workspace+": its share went stale").
+				Note("the directory was renamed or replaced, or the workspace changed").
+				Note("brig restarts it, and %s", disconnects))
 		default:
 			// The broker has to know the sandbox before its agent sends a
 			// request, and the tokens of this exec are minted here. With no
 			// route left, a policy was detached from the running sandbox,
 			// and its registration goes, so the tokens its agent holds are
-			// refused.
-			if len(c.routes) == 0 {
+			// refused. With no MCP server left, the MCP registration goes
+			// the same way. What is left of the sandbox stays registered:
+			// removing it would refuse the tokens of an agent another exec
+			// started. Every guest service kind needs its case here: the first
+			// case revokes all of them, so a kind left out would lose a live
+			// registration on an exec that still uses it, or keep one after
+			// its policy is detached.
+			switch {
+			case len(c.routes) == 0 && len(c.mcp) == 0:
 				c.forgetRoutes()
+			case len(c.routes) == 0:
+				c.forgetRoutesOnly()
+			case len(c.mcp) == 0:
+				c.forgetMCPOnly()
 			}
 			if err := c.serveRoutes(set); err != nil {
+				return err
+			}
+			if err := c.serveMCP(); err != nil {
 				return err
 			}
 			// The guest has confirmed this workspace, so record it. Nothing has
@@ -321,9 +368,25 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// credential reaches a live session.
 			return c.deliverSecretFiles()
 		}
+		// Before the guest is touched: a restart brig makes on its own does
+		// not end the boot a revocation scoped to a boot was for. See
+		// holdBootRevocation.
+		if err := c.holdBootRevocation(); err != nil {
+			return err
+		}
+	}
+	// The boot this run replaces, read before its guest is removed. Another
+	// run of the name can boot and record its own boot before endOldBoot
+	// drops this one, and that record must stay. See endOldBoot.
+	oldBoot := recordedBoot(c.VMName)
+	if running {
 		_ = c.Runtime.Stop(c.VMName)
 		_ = c.Runtime.Remove(c.VMName)
 	}
+	// Taken before the removal that tells whether the old guest is gone, for
+	// the boot lift below: a revocation recorded after this is for a boot
+	// another run made since.
+	goneAt := time.Now()
 	// Clear a stale stopped instance holding the name.
 	removeErr := c.Runtime.Remove(c.VMName)
 	// The guest booted below is a new one. The guest before it was stopped
@@ -334,7 +397,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	c.forgetRoutes()
 	// After the registration goes, so a guest the runtime keeps holds no
 	// valid token either.
-	if err := c.nameStillHeld(removeErr); err != nil {
+	gone, err := c.oldGuestGone(removeErr)
+	if err != nil {
 		return err
 	}
 	// No sandbox holds the name until the boot below. A run that stops
@@ -342,7 +406,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// when it serves no other, rather than leave it registered for nothing.
 	booted := false
 	defer func() {
-		if err != nil && !booted && len(c.routes) > 0 {
+		if err != nil && !booted && (len(c.routes) > 0 || len(c.mcp) > 0) {
 			c.forgetRoutes()
 		}
 	}()
@@ -378,11 +442,28 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// rather than inside either check, because there is one answer for the step
 	// and two checks that reach it. See sayVerified.
 	c.sayVerified()
+	// After the checks above, so a refused run lifts nothing and starts no
+	// broker for the lift, and before the registration, which the lift lets
+	// through. A guest that was up when this run began was restarted by brig
+	// on its own, which does not end its boot, so only a run that found it
+	// stopped or gone can lift anything, and only after brig stopped or
+	// removed it because a person asked.
+	if gone {
+		c.endOldBoot(!running, oldBoot, goneAt)
+	}
 	// Once the checks above have passed, so a refused run starts no broker.
 	// The broker has to know the sandbox before its agent sends a request,
 	// and the tokens of this exec are minted here.
 	if err := c.serveRoutes(set); err != nil {
 		return err
+	}
+	if err := c.serveMCP(); err != nil {
+		return err
+	}
+	// Said once, at boot, as the image verification is: under brigd a line
+	// on every ensure would warn on every answer.
+	if len(c.mcp) > 0 {
+		c.warnf("mcp: %s", c.mcpNames())
 	}
 
 	// The share below is a path, and the runtime resolves it again on its own
@@ -449,7 +530,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// before the boot cannot disagree about any of them.
 	check := c.backendSpec(hypervisor)
 	spec := runtime.RunSpec{
-		Name: check.Name,
+		Name:     check.Name,
+		Hostname: guestHostname(check.Name, ws.dir),
 		// The tag stays as the image; the resolved digest rides alongside it and
 		// the runtime boots Image@Digest when it can pin one. Empty Digest boots
 		// the tag, which is the hull path and any run that resolved no digest.
@@ -500,10 +582,29 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		Progress: c.runtimeOutput(),
 		Notice:   c.runtimeNotice(),
 	}
-	if err := c.Runtime.Run(spec); err != nil {
+	// hull reports a pull, which nests in this phase. nerdctl does not, so its
+	// pull shows as the boot.
+	end := c.phase("starting sandbox " + c.VMName)
+	err = c.Runtime.Run(spec)
+	end()
+	if err != nil {
 		return fmt.Errorf("could not start the sandbox: %w", err)
 	}
 	booted = true
+	// What booted, and under which check and policies, for `brig ls`. Only
+	// here, once the runtime has started the sandbox, for the reason the
+	// posture below is recorded only here. First, because the sandbox runs
+	// whatever fails after this, and a sandbox with no record is one a build
+	// cannot bind a containment to.
+	rec := c.recordBoot()
+	// The build hears of the boot here, before anything below can fail and
+	// before the readiness wait: a guest that never answers is still a
+	// sandbox, and one the build cannot tell apart from any other is one it
+	// cannot account for or stop. Only here, so a sandbox found up, or a boot
+	// refused or failed, is never reported.
+	if c.bootedHook != nil {
+		c.bootedHook(BootedRun{Sandbox: c.VMName, Ref: c.bootedRef(), Boot: rec})
+	}
 	// Recorded once the boot has installed the ports. The spec already
 	// carried them: Load merges this line's --publish into the record it
 	// read. A run refused before this point, by verification or by the boot
@@ -533,15 +634,25 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 
 // hypervisor is the macOS backend this run wants: BRIG_HYPERVISOR (or
 // BRIG_<PROFILE>_HYPERVISOR) beats what the profile asked for, which is the
-// order every other setting follows. Empty means nothing was asked for, and the
-// runtime's own default applies.
+// order every other setting follows. When neither names one, it is the
+// runtime's default, hvi or vz for a graphical profile, named here so that the
+// plan and the approval name the backend that boots. It is empty where the
+// runtime picks its own monitor.
 //
 // One function rather than a copy per caller, because three of them read it
 // now -- the preflight below, the spec handed to the runtime, and the envelope
 // row naming the isolation boundary. A row reporting a backend other than the
 // one that boots is worse than no row at all.
 func (c *Config) hypervisor() string {
-	return c.env.String("HYPERVISOR", c.Profile.Hypervisor)
+	return resolveHypervisor(c.Runtime, c.env.String("HYPERVISOR", c.Profile.Hypervisor), c.Profile.IsGUI())
+}
+
+// resolveHypervisor is the hypervisor asked for, else the default of rt.
+func resolveHypervisor(rt runtime.Runtime, asked string, gui bool) string {
+	if asked != "" {
+		return asked
+	}
+	return runtime.DefaultHypervisor(rt, gui)
 }
 
 // preflightHypervisor refuses a run whose hypervisor the host cannot boot,
@@ -561,8 +672,8 @@ func (c *Config) hypervisor() string {
 // shipped first in macOS 15. On macOS 14 those symbols are absent and the VMM
 // dies at start with `dyld: missing symbol called` -- a failure with no name
 // on it, which reads like a brig bug rather than an OS floor. That is the
-// report in #4, seen on 14.5. Seven of the nine shipped profiles ask for hvi,
-// so the default first run on macOS 14 hits this, and it is worth catching
+// report in #4, seen on 14.5. Every shipped profile that sets genericBoot also
+// asks for hvi, so the default first run on macOS 14 hits this, and it is worth catching
 // here rather than leaving to an unnamed crash.
 //
 // It refuses rather than quietly falling back to vz. The profile named hvi for
@@ -659,6 +770,10 @@ func (c *Config) warnBundleEnv() {
 // binds its listener a few seconds later. Everything that asks the guest a
 // question waits here first.
 func (c *Config) waitReady() bool {
+	// The last phase of a boot. It ends before the guest's log is printed and
+	// before the agent takes the terminal.
+	end := c.phase("waiting for sandbox " + c.VMName + " to answer")
+	defer end()
 	deadline := time.Now().Add(c.ReadyTimeout)
 	for {
 		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}}) {
@@ -795,33 +910,76 @@ func guestLogLine(line string) string {
 	return line
 }
 
+// workspaceMount is what a running guest said about its home share.
+type workspaceMount int
+
+const (
+	// mountUnknown is a guest that did not answer the marker read.
+	mountUnknown workspaceMount = iota
+	// mountMatches is a guest that read back this workspace's marker.
+	mountMatches
+	// mountStale is a guest that read back another marker or none, or a
+	// workspace whose own marker cannot be read on the host.
+	mountStale
+)
+
+// markerReadScript prints the file at $1, and nothing when the guest cannot
+// read it. hull hands back only stdout and exits 1 both for a dropped agent
+// connection and for a command that failed, so a missing marker has to come
+// back as an answer: an empty one, with the exec succeeding.
+const markerReadScript = `cat -- "$1" 2>/dev/null || :`
+
+// mountReadAttempts is how many times guestMountsWorkspace reads the marker
+// before it gives up. mountReadBackoff times the attempt is the pause after a
+// failed read. Vars for tests.
+var (
+	mountReadAttempts = 3
+	mountReadBackoff  = 500 * time.Millisecond
+)
+
 // guestMountsWorkspace asks the guest which workspace it actually has.
 //
 // Only a reachable guest can answer for its own share, so the caller waits for
 // one first. An exec that cannot land says nothing about the mount, and treating
 // that silence as "stale" is how a second invocation would destroy a VM the first
-// one is still booting.
-func (c *Config) guestMountsWorkspace() bool {
+// one is still booting, or one that other sessions are using.
+//
+// A guest that answers is stale unless it reads back this workspace's marker,
+// and that includes reading back nothing: a directory deleted and created again
+// at the same path leaves the guest bound to the old one, and its home empty.
+// An exec that failed is not an answer. The read is idempotent, and under
+// parallel execs the agent connection can drop while the guest is fine, so it
+// is tried again. A read that ran into the agent call's deadline is not: that
+// guest is not answering, and waiting on it again only holds the run longer.
+func (c *Config) guestMountsWorkspace() workspaceMount {
 	// Through the root like every other workspace access: the marker is read
 	// back out of the guest's own home, and following a symlink there would
 	// compare the guest's answer against some unrelated host file.
 	r, err := c.openWorkspace()
 	if err != nil {
-		return false
+		return mountStale
 	}
 	defer func() { _ = r.Close() }()
 	want, err := r.readFile(markerFile)
 	if err != nil {
-		return false
+		return mountStale
 	}
-	seen, err := c.Runtime.Output(runtime.ExecSpec{
-		Name: c.VMName,
-		Cmd:  []string{"cat", c.Profile.GuestHome + "/" + markerFile},
-	})
-	if err != nil {
-		return false
+	for attempt := 1; ; attempt++ {
+		seen, err := c.Runtime.Output(runtime.ExecSpec{
+			Name: c.VMName,
+			Cmd:  []string{"sh", "-c", markerReadScript, "sh", c.Profile.GuestHome + "/" + markerFile},
+		})
+		if err == nil {
+			if strings.TrimSpace(seen) == strings.TrimSpace(string(want)) {
+				return mountMatches
+			}
+			return mountStale
+		}
+		if errors.Is(err, context.DeadlineExceeded) || attempt >= mountReadAttempts {
+			return mountUnknown
+		}
+		time.Sleep(time.Duration(attempt) * mountReadBackoff)
 	}
-	return strings.TrimSpace(seen) == strings.TrimSpace(string(want))
 }
 
 // shares is the mount set this run hands the runtime: the guest home, the
@@ -918,10 +1076,15 @@ func (c *Config) Stop() error {
 	c.forgetRoutes()
 	err := c.Runtime.Stop(c.VMName)
 	if err == nil {
+		// Only once the sandbox is down: a person asked for this stop, so it
+		// ends the boot a revocation scoped to a boot was for. See
+		// EndedBoot.
+		c.markBootEnded()
 		return nil
 	}
 	running, askErr := c.Runtime.Running(c.VMName)
 	if askErr == nil && !running {
+		c.markBootEnded()
 		return nil
 	}
 	if askErr != nil {
@@ -973,6 +1136,12 @@ func (c *Config) Remove() error {
 	// the one place the sandbox itself goes away.
 	runtime.ForgetPublications(c.VMName)
 	runtime.ForgetBootedNet(c.VMName)
+	ForgetBoot(c.VMName)
+	// After the record goes, and only when the sandbox went: a person asked
+	// for this removal, so it ends the boot. See EndedBoot.
+	if err == nil {
+		c.markBootEnded()
+	}
 	// And the approval of a target's session. A session removed and run again
 	// is a new session, and you approve it again. Dropped whether or not the
 	// runtime removed the sandbox: an approval is never worth keeping by
@@ -983,7 +1152,8 @@ func (c *Config) Remove() error {
 	return err
 }
 
-// nameStillHeld answers the removal that clears the name before a boot. The
+// oldGuestGone answers the removal that clears the name before a boot, and
+// reports whether the runtime said that no guest of the name is left. The
 // removal fails on every first boot, since nothing holds the name, so a
 // failure alone says nothing. A failure that leaves the sandbox there stops
 // the run with the runtime's reason. Ignored, it reached the boot as "instance
@@ -995,16 +1165,149 @@ func (c *Config) Remove() error {
 //
 // When the runtime cannot say whether the sandbox is there, or has no way to
 // say, the boot goes ahead as it did before: the runtime refuses a name that
-// is taken, so the boot cannot take a second sandbox's name.
-func (c *Config) nameStillHeld(removeErr error) error {
+// is taken, so the boot cannot take a second sandbox's name. gone is false
+// then, since the guest before may still be running.
+func (c *Config) oldGuestGone(removeErr error) (gone bool, err error) {
 	if removeErr == nil {
-		return nil
+		return true, nil
 	}
-	if held, err := sandboxExists(c.Runtime, c.VMName); err != nil || !held {
-		return nil
+	held, err := sandboxExists(c.Runtime, c.VMName)
+	if err != nil {
+		return false, nil
 	}
-	return fmt.Errorf("could not start the sandbox: %s is left from an earlier run and could not be removed, "+
-		"so its name is taken: %w", c.VMName, removeErr)
+	if !held {
+		return true, nil
+	}
+	return false, fmt.Errorf("could not start the sandbox: %s is left from an earlier run and could not be "+
+		"removed, so its name is taken: %w", c.VMName, removeErr)
+}
+
+// endOldBoot forgets the boot before this one, once the runtime has said its
+// guest is gone and the checks before the boot have passed. Its record goes
+// first: boots.json keeps it until this boot is recorded, and anything that
+// reads it in between would take the old boot for the current one. It goes
+// only while it is still oldBoot, the boot the run saw before it removed the
+// guest. The removal and the checks can take minutes, and in that time
+// another run of the name can boot and record its boot, which a host agent
+// needs to contain that sandbox.
+//
+// When the run found the guest stopped or gone, foundDown, a broker
+// revocation scoped to the old boot is lifted, since that boot has ended and
+// a sandbox name repeats: a later sandbox of the name, perhaps for another
+// deployment, is not the one that was contained. foundDown is false for a
+// restart brig made on its own, which does not end the boot.
+//
+// A guest stops by itself too. A contained guest can write into its home,
+// which the next boot mounts again, and power itself off, and a lift then
+// would give that home a guest with tokens. So the boot ended only when
+// brig stopped or removed it because a person asked, and an EndedBoot says
+// so for this same boot. Without one the revocation stays, and the run says
+// how to end the boot.
+//
+// The lift is bounded by when brig ended the boot, and by goneAt, when the
+// run saw the old guest gone: a revocation recorded after either is for a
+// later boot, and stays. A lasting revocation stays. The lift is sent whether
+// or not this run has a route, so a revocation does not wait for the first
+// run that has one. A lift that fails is said and does not stop the boot: the
+// revocation then still refuses the registration below.
+func (c *Config) endOldBoot(foundDown bool, oldBoot, goneAt time.Time) {
+	forgetBootOf(c.VMName, oldBoot)
+	if !foundDown {
+		return
+	}
+	end, ok := endedBoot(c.VMName)
+	if !ok || !end.Boot.Equal(oldBoot) {
+		c.sayBootNotEnded()
+		return
+	}
+	before := goneAt
+	if end.At.Before(before) {
+		before = end.At
+	}
+	lifted, err := c.routeBroker().ReinstateBoot(c.VMName, before)
+	switch {
+	case err != nil:
+		c.warnf("the credential broker could not lift the revocation of %s for its earlier boot: %v",
+			c.VMName, err)
+	case lifted:
+		c.warnf("the revocation of %s for its earlier boot is lifted, since brig stopped that boot and this "+
+			"run boots it again", c.VMName)
+	}
+}
+
+// sayBootNotEnded tells the person that a sandbox found stopped or gone
+// stays revoked for its earlier boot, since brig did not end that boot, and
+// how to end it. A broker that cannot say is not worth a line: the
+// registration below reports a revocation that refuses it.
+func (c *Config) sayBootNotEnded() {
+	if _, held, err := c.routeBroker().BootRevocation(c.VMName); err != nil || !held {
+		return
+	}
+	c.warnf("%s", notice.New("sandbox "+c.VMName+" stays revoked for its earlier boot").
+		Note("brig found it stopped or gone, and did not stop it, so that boot may not have ended").
+		Do("to end that boot, stop it and run it again", c.stopCommand()).
+		Do("or lift the revocation", "brig broker reinstate "+c.VMName))
+}
+
+// stopCommand is the brig stop of this sandbox: by the ref brig ls shows for
+// it, or by the target and session of a Brigfile target's sandbox, which has
+// no ref. brig stop does not take a sandbox name.
+func (c *Config) stopCommand() string {
+	if ref := RefOfSandbox(c.VMName); ref != "" {
+		return "brig stop " + ref
+	}
+	if ps, ok := LookupProject(c.VMName); ok {
+		line := "brig stop --target " + ps.Target
+		if ps.Session != "" {
+			line += " --session " + ps.Session
+		}
+		return line
+	}
+	return "brig stop <ref>"
+}
+
+// holdBootRevocation is asked before brig restarts a guest that was up when
+// the run began: one that does not answer, no longer mounts its workspace,
+// or whose shares, network or posture moved. Such a restart does not end the
+// boot a revocation scoped to a boot was for. The guest can make itself
+// unhealthy, and a restart that lifted the revocation would hand it fresh
+// tokens on the next exec without the person asking for a new boot.
+//
+// A run with a route or an MCP server is refused before the guest is
+// touched. Restarted, the broker would refuse its registration all the same,
+// and the guest the revocation was for would be gone with its boot record. A
+// run with neither restarts the guest, says that it stays revoked, and lifts
+// nothing. A broker that cannot say whether the sandbox is revoked refuses a
+// run that would register, for the same reason.
+func (c *Config) holdBootRevocation() error {
+	rev, held, err := c.routeBroker().BootRevocation(c.VMName)
+	registers := len(c.routes) > 0 || len(c.mcp) > 0
+	switch {
+	case err != nil && registers:
+		return fmt.Errorf("sandbox %s: the credential broker could not say whether it is revoked for its boot, "+
+			"which a restart brig makes on its own would not end, so brig does not restart it: %w", c.VMName, err)
+	case held && registers:
+		return fmt.Errorf("sandbox %s: %s, and a restart brig makes on its own does not end that boot, so brig "+
+			"does not restart it. Run `brig stop` on it and run it again, or `brig broker reinstate %s`",
+			c.VMName, bootRevocationText(rev), c.VMName)
+	case held:
+		c.warnf("sandbox %s stays revoked for its earlier boot: brig restarts it on its own, which does not "+
+			"end that boot", c.VMName)
+	}
+	return nil
+}
+
+// bootRevocationText names a revocation scoped to a boot, as the broker's
+// refusal does.
+func bootRevocationText(r injector.Revocation) string {
+	msg := "its broker access was revoked at " + r.At.UTC().Format(time.RFC3339)
+	if r.By != "" {
+		msg += " by " + r.By
+	}
+	if r.Reason != "" {
+		msg += " (" + r.Reason + ")"
+	}
+	return msg + " for this boot of it"
 }
 
 // execSpec is the one request Exec and ExecAttached both hand the runtime, so
@@ -1018,6 +1321,7 @@ func (c *Config) execSpec(set creds.Set, argv []string, tty bool) runtime.ExecSp
 		TTY:     tty,
 		Env:     c.guestEnv(set),
 		Counted: true,
+		Relay:   c.Relay,
 	}
 }
 
@@ -1032,7 +1336,8 @@ const projectVar = "BRIG_PROJECT"
 // through urunc leaves it unset. A HOME the set already carries is kept.
 //
 // The route variables come last, so a route value replaces a profile value of
-// the same name, as the spec of guest.env says.
+// the same name, as the spec of guest.env says. The MCP variables follow
+// them, so the MCP token is the one brig minted whatever else names it.
 //
 // BRIG_PROJECT is where the project is mounted, set only when one is. A
 // process the sandbox did not start through brig -- an SSH session, whose
@@ -1043,7 +1348,7 @@ const projectVar = "BRIG_PROJECT"
 // (withoutProjectVar); the filter here is what holds the promise for a set
 // built any other way.
 func (c *Config) guestEnv(set creds.Set) []runtime.Var {
-	vars := make([]runtime.Var, 0, len(set.Vars)+len(c.routeVars)+1)
+	vars := make([]runtime.Var, 0, len(set.Vars)+len(c.routeVars)+len(c.mcpVars)+1)
 	for _, v := range set.Vars {
 		if v.Name != projectVar {
 			vars = append(vars, v)
@@ -1054,6 +1359,7 @@ func (c *Config) guestEnv(set creds.Set) []runtime.Var {
 			vars = append(vars, v)
 		}
 	}
+	vars = append(vars, c.mcpVars...)
 	if c.GuestProject != "" {
 		vars = append(vars, runtime.Var{Name: projectVar, Value: c.GuestProject})
 	}
@@ -1252,5 +1558,7 @@ func (c *Config) resolveBootAssets() (runtime.BootAssets, error) {
 	if !ok {
 		return runtime.BootAssets{}, nil
 	}
+	// A download inside nests in this phase and shows as the download.
+	defer c.phase("finding the boot assets")()
 	return r.ResolveBootAssets(runtime.BootFetch{Ref: c.verifiedBootRef()}, c.runtimeNotice(), c.runtimeOutput())
 }

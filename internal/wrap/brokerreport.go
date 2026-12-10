@@ -45,6 +45,27 @@ func (c *Config) routeCredentials() []routeCredential {
 	return out
 }
 
+// mcpCredential is the variable this run's MCP servers hand the guest their
+// token in, by name and never by value, with the servers it opens. ok is
+// false for a run that hands none: no server, a clash between the policies,
+// or an agent brig does not serve MCP to, which mcpRefusal refuses.
+func (c *Config) mcpCredential() (name string, servers []string, ok bool) {
+	if len(c.mcp) == 0 || c.mcpErr != nil || !c.mcpWired() {
+		return "", nil, false
+	}
+	return mcpTokenVar, c.mcpServerNames(), true
+}
+
+// mcpServerNames are the names of this run's MCP servers, in the order the
+// policies declare them.
+func (c *Config) mcpServerNames() []string {
+	var names []string
+	for _, e := range c.mcp {
+		names = append(names, e.Server.Name)
+	}
+	return names
+}
+
 // routeTransport is the transport this run's guest reaches its routes by. A
 // run whose routes are all in modes besides endpoint reaches them by the
 // divert.
@@ -56,18 +77,17 @@ func (c *Config) routeTransport() injector.Transport {
 }
 
 // brokerLine is the BROKER row: how the guest reaches the broker, which
-// routes it serves this sandbox, whether it is running, and what it keeps on
-// the host. Empty for a run with no route.
+// routes and MCP servers it serves this sandbox, whether it is running, and
+// what it keeps on the host. Empty for a run with neither.
 func (c *Config) brokerLine() string {
-	if len(c.routes) == 0 && c.routesErr == nil {
+	if !c.usesBroker() {
 		return ""
 	}
 	if c.routesErr != nil {
 		return "refused: " + c.routesErr.Error()
 	}
-	var names []string
-	for _, r := range c.routes {
-		names = append(names, r.Name)
+	if c.mcpErr != nil {
+		return "refused: " + c.mcpErr.Error()
 	}
 	// A route that vends is fetched at the link-local address, which the
 	// SDK uses and brig.internal does not name.
@@ -75,8 +95,21 @@ func (c *Config) brokerLine() string {
 	if c.vends() {
 		transport += " and " + injector.LinkLocalAddr
 	}
-	parts := []string{fmt.Sprintf("transport %s, routes %s", transport, strings.Join(names, ", "))}
+	head := "transport " + transport
+	if len(c.routes) > 0 {
+		var names []string
+		for _, r := range c.routes {
+			names = append(names, r.Name)
+		}
+		head += ", routes " + strings.Join(names, ", ")
+	}
+	if len(c.mcp) > 0 {
+		head += ", mcp servers " + strings.Join(c.mcpServerNames(), ", ")
+	}
+	parts := []string{head}
 	switch st, ok := c.routeBroker().Status(); {
+	case len(c.mcp) > 0 && c.mcpRefusal() != nil:
+		parts = append(parts, "refused: this run cannot serve its MCP servers; brig info --json says why")
 	case c.modeRefusal() != nil:
 		parts = append(parts, "refused: a route is in a mode this run cannot serve; brig info --json says why")
 	case c.routeRefusal() != nil:
@@ -103,6 +136,10 @@ func (c *Config) brokerLine() string {
 		if n := st.Placeholder[c.VMName]; n > 0 {
 			parts = append(parts, fmt.Sprintf("placeholder refusals: %d", n))
 		}
+		// The broker names the role it assumes for this sandbox, so the row
+		// shows it without decrypting the pointer. A sandbox not running
+		// has no entry, and the row names no role.
+		parts = append(parts, vendLines(st.Vends[c.VMName])...)
 	case st.PID != 0:
 		parts = append(parts, fmt.Sprintf("brig-broker pid %d is not answering on its control socket; "+
 			"see %s", st.PID, injector.LogName))
@@ -215,6 +252,12 @@ type InfoBroker struct {
 	// Placeholder is the number of this sandbox's requests the broker
 	// refused for a session token outside its carrier.
 	Placeholder int64 `json:"placeholder,omitempty"`
+	// Vends describes each of this sandbox's routes that vend, as the
+	// running broker reports it: the role and session policies, or your own
+	// identity. Empty when the sandbox is not registered.
+	Vends map[string]injector.VendInfo `json:"vends,omitempty"`
+	// MCP are this run's MCP servers, which the broker serves.
+	MCP []string `json:"mcp,omitempty"`
 	// KeptOnHost are the secrets the routes inject, which stay on the
 	// host.
 	KeptOnHost []string `json:"keptOnHost,omitempty"`
@@ -233,13 +276,20 @@ type InfoBroker struct {
 	Unavailable map[string]string `json:"unavailable,omitempty"`
 }
 
-// infoBroker is the InfoBroker of this run, or nil for a run with no route.
+// usesBroker reports whether this run has routes or MCP servers, refused or
+// not, which the broker serves.
+func (c *Config) usesBroker() bool {
+	return len(c.routes) > 0 || c.routesErr != nil || len(c.mcp) > 0 || c.mcpErr != nil
+}
+
+// infoBroker is the InfoBroker of this run, or nil for a run with no route
+// and no MCP server.
 func (c *Config) infoBroker() *InfoBroker {
-	if len(c.routes) == 0 && c.routesErr == nil {
+	if !c.usesBroker() {
 		return nil
 	}
 	b := &InfoBroker{Transport: string(c.routeTransport()), KeptOnHost: c.routeSkipped,
-		Modes: c.servedModes(), Unavailable: c.unavailableModes()}
+		Modes: c.servedModes(), Unavailable: c.unavailableModes(), MCP: c.mcpServerNames()}
 	for _, r := range c.routes {
 		b.Routes = append(b.Routes, r.Name)
 	}
@@ -248,10 +298,16 @@ func (c *Config) infoBroker() *InfoBroker {
 		b.Refused = err.Error()
 		return b
 	}
+	if len(c.mcp) > 0 || c.mcpErr != nil {
+		if err := c.mcpRefusal(); err != nil {
+			b.Refused = err.Error()
+			return b
+		}
+	}
 	switch st, ok := c.routeBroker().Status(); {
 	case ok:
 		b.Running, b.PID, b.Port, b.Pending, b.Failing = true, st.PID, st.Port, st.Pending, st.Failing
-		b.Recovering, b.Placeholder = st.Recovering, st.Placeholder[c.VMName]
+		b.Recovering, b.Placeholder, b.Vends = st.Recovering, st.Placeholder[c.VMName], st.Vends[c.VMName]
 	case st.PID != 0:
 		// Alive and not answering, which the BROKER row names too. The
 		// pid tells it from no broker, which the next run starts.

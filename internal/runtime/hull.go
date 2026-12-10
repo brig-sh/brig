@@ -52,6 +52,14 @@ type hull struct {
 	versionErr  error
 }
 
+// takesHostname reports whether this hull's run takes --hostname, as its
+// `version --json` says under capabilities.run. An older hull refuses the
+// flag as unknown, and has no such report.
+func (h *hull) takesHostname() bool {
+	r, ok := runReportOf(h.bin)
+	return ok && r.Hostname
+}
+
 // version returns what `hull --version` printed, asked once per process.
 func (h *hull) version() string {
 	h.versionOnce.Do(func() {
@@ -356,19 +364,37 @@ func hullVersionAtLeast(out string, rc int, unknown bool) bool {
 	}
 }
 
-// hypervisor is vz because that is the backend with a graphical console, a
-// virtiofs share per directory and the notarised runner. A profile names
-// another -- hvi for the Hypervisor Virtualization Interface, qemu for a qemu
-// host -- and BRIG_HYPERVISOR beats the profile. Both are resolved before they
-// reach here; see wrap.
-func hypervisor(spec RunSpec) string { return hypervisorOrDefault(spec.Hypervisor) }
+// hypervisor is the backend a run boots on. A profile names one, and
+// BRIG_HYPERVISOR beats the profile; both are resolved before they reach here,
+// see wrap. A spec that names none boots on hvi, the backend with a network
+// gateway of its own, so an isolated network and an egress policy work
+// without a setting. A graphical profile boots on vz, the only backend that
+// opens a window.
+func hypervisor(spec RunSpec) string {
+	if spec.Hypervisor == "" && spec.GUI {
+		return "vz"
+	}
+	return hypervisorOrDefault(spec.Hypervisor)
+}
 
 // hypervisorOrDefault is where the default lives, so the backend that boots and
-// the backend the envelope names are read off one line. Two copies of "vz"
-// would be two things to change, and the one that goes stale is a report about
-// a boundary rather than the boundary itself -- which is the worse half to get
-// wrong, because nothing fails to make it visible.
-func hypervisorOrDefault(hv string) string { return orDefault(hv, "vz") }
+// the backend the envelope names are read off one line.
+func hypervisorOrDefault(hv string) string { return orDefault(hv, "hvi") }
+
+// DefaultHypervisor is the backend a run on rt boots on when neither the
+// profile nor BRIG_HYPERVISOR names one: hvi, or vz for a graphical profile.
+// It is empty where the choice is not a macOS backend: hull on Linux and
+// nerdctl pick their monitor themselves, and with no runtime there is no
+// backend to name.
+func DefaultHypervisor(rt Runtime, gui bool) string {
+	if rt == nil || rt.Kind() != "hull" || IsLinuxHull(rt) {
+		return ""
+	}
+	if gui {
+		return "vz"
+	}
+	return "hvi"
+}
 
 // The kernel and initrd a genericBoot profile needs live in boot.go: both
 // backends take the same two annotations, so resolving them is not hull's
@@ -393,6 +419,14 @@ func (h *hull) pullAssets(dir string, notice, progress io.Writer) error {
 // fetchAssets is pullAssets for the bundle fetch names, over the files there
 // when fetch.Replace asks.
 func (h *hull) fetchAssets(dir string, fetch BootFetch, notice, progress io.Writer) error {
+	// A reference brig chose, rather than one BRIG_BOOT_ASSETS_REF names, is
+	// in brig's repository at brig's release, and only a hull that boots that
+	// release can take it. An override is the user's to pair with their hull.
+	if fetch.Ref != "" && bootAssetsRefOverride() == "" {
+		if err := h.checkHullBundle(fetch.Ref); err != nil {
+			return err
+		}
+	}
 	end := announce(notice, fetchNotice(fetch), "kernel and initrd downloaded")
 	args := []string{"assets", "pull"}
 	if fetch.Replace {
@@ -543,8 +577,9 @@ func (h *hull) Running(name string) (bool, error) {
 // instance out. brig reads it as absence all the same in Load's ordinary
 // discovery of a name the session index has no entry for (its network and
 // its legacy home), in reapOrphanHome and dropUnbootedHome, which delete a
-// home no session owns, and in `brig rm`, which forgets the session of a
-// sandbox the reader asked to remove. Network recovery for a known legacy
+// home no session owns, in `brig rm`, which forgets the session of a
+// sandbox the reader asked to remove, and in releaseUnbooted, which gives back
+// the gateway, address and /30 of a boot that failed. Network recovery for a known legacy
 // session does not. It asks SandboxNetwork, so a posture hull cannot read
 // stays unknown rather than discarded.
 func (h *hull) Exists(name string) (bool, error) {
@@ -613,6 +648,9 @@ func (h *hull) List() ([]Instance, error) {
 }
 
 func (h *hull) Run(spec RunSpec) error {
+	if spec.Hostname != "" && !h.takesHostname() {
+		spec.Hostname = ""
+	}
 	if h.linux {
 		return h.runLinux(spec)
 	}
@@ -641,6 +679,7 @@ func (h *hull) Run(spec RunSpec) error {
 		// gatewayapi.go.
 		if err := reconcilePublications(gatewaySock, addrOf(gatewayCidr), spec.Publish); err != nil {
 			withdrawPublications(spec.Name)
+			h.releaseUnbooted(spec.Name)
 			return fmt.Errorf("cannot publish %s's ports: %w", spec.Name, err)
 		}
 	}
@@ -648,7 +687,12 @@ func (h *hull) Run(spec RunSpec) error {
 	if err != nil {
 		// No guest will boot behind the forwards installed above, and a
 		// sandbox that was never created gives stop and rm nothing to act on.
+		// A boot that joined no gateway took nothing to give back, and a
+		// refused command line starts no runtime process, not even inspect.
 		withdrawPublications(spec.Name)
+		if gatewaySock != "" {
+			h.releaseUnbooted(spec.Name)
+		}
 		return err
 	}
 
@@ -656,6 +700,7 @@ func (h *hull) Run(spec RunSpec) error {
 		// The forwards were installed for a guest that did not boot. On the
 		// shared gateway they would hold the host ports until it restarts.
 		withdrawPublications(spec.Name)
+		h.releaseUnbooted(spec.Name)
 		return err
 	}
 	// A guest that is not behind this sandbox's isolated gateway leaves nothing
@@ -669,6 +714,34 @@ func (h *hull) Run(spec RunSpec) error {
 		shutDownGateway(spec.Name)
 	}
 	return nil
+}
+
+// releaseUnbooted gives back what a boot that failed took for name: the
+// isolated gateway it started, and the address and the /30 it was assigned.
+// It does so only when hull holds no instance under the name. A boot fails
+// here when `hull run` does, and also before it, once the gateway is joined:
+// a port that cannot be published, or boot assets that cannot be fetched.
+//
+// Nothing else would. `brig rm` finds no sandbox, so it never reaches Remove,
+// and the gateway stayed up until `brig rm --all` (#470). A `hull run` that
+// fails can also be one refused because an instance still holds the name,
+// and that guest is still behind the gateway and on the address. So an
+// instance that exists, or a `hull inspect` that cannot say, keeps all of it.
+// hull also says "instance not found" for an instance whose metadata it
+// cannot read (see Exists), so one left half-created by the failed boot reads
+// as absent and is released.
+//
+// The isolated gateway goes whatever posture this boot asked for, as in
+// Remove. One left by an earlier instance whose stop or removal failed would
+// otherwise keep serving the /30 given back below, and the next sandbox
+// assigned that /30 would start a second gateway on it.
+func (h *hull) releaseUnbooted(name string) {
+	if exists, err := h.Exists(name); err != nil || exists {
+		return
+	}
+	shutDownGateway(name)
+	releaseGatewayIP(name)
+	releaseSandboxNet(name)
 }
 
 // joinGateway picks the gateway a networked sandbox joins on net, starting it
@@ -783,6 +856,7 @@ func (h *hull) runLinux(spec RunSpec) error {
 		refuse := func(err error) error { return linuxUnpublishable(err, gatewaySock) }
 		if err := reconcilePublicationsWith(gatewaySock, addrOf(gatewayCidr), spec.Publish, refuse); err != nil {
 			withdrawPublications(spec.Name)
+			h.releaseUnbooted(spec.Name)
 			return fmt.Errorf("cannot publish %s's ports: %w", spec.Name, err)
 		}
 	}
@@ -795,13 +869,18 @@ func (h *hull) runLinux(spec RunSpec) error {
 	if err != nil {
 		// No guest will boot behind the forwards installed above, and a
 		// sandbox that was never created gives stop and rm nothing to act on.
+		// As on macOS, only a boot that joined a gateway has one to give back.
 		withdrawPublications(spec.Name)
+		if gatewaySock != "" {
+			h.releaseUnbooted(spec.Name)
+		}
 		return err
 	}
 	if err := h.boot(spec, args, envVals); err != nil {
 		// The forwards were installed for a guest that did not boot. On the
 		// shared gateway they would hold the host ports until it restarts.
 		withdrawPublications(spec.Name)
+		h.releaseUnbooted(spec.Name)
 		return err
 	}
 	// As on macOS: an isolated gateway still up under a sandbox that is not
@@ -1149,6 +1228,9 @@ func runArgsFor(rootfsMode func(RunSpec, string) (string, error), spec RunSpec, 
 		"--mem", strconv.Itoa(spec.Mem),
 		"--cpus", strconv.Itoa(spec.CPUs),
 	}
+	if spec.Hostname != "" {
+		args = append(args, "--hostname", spec.Hostname)
+	}
 	if spec.RootfsType != "" {
 		args = append(args, "--rootfs-type", spec.RootfsType)
 	}
@@ -1237,6 +1319,9 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 		"--pull", orDefault(spec.Pull, "missing"),
 		"--mem", strconv.Itoa(spec.Mem),
 		"--cpus", strconv.Itoa(spec.CPUs),
+	}
+	if spec.Hostname != "" {
+		args = append(args, "--hostname", spec.Hostname)
 	}
 	if spec.GenericBoot {
 		// The monitor is named, as on nerdctl, because the bundle ships the
@@ -1478,14 +1563,22 @@ func (h *hull) Feed(spec ExecSpec) error {
 	return nil
 }
 
-// maxFeed is the most one Feed carries. hull's guest agent stalls on a
-// stdin frame over about 3.7 KB (brig-sh/hull#82), and the frame is
-// whatever one read of the pipe returns, which brig cannot shape from its
-// end. Bounding what one exec is given is the one way to bound it, and half
-// of the measured limit leaves room for another guest's being lower.
+// maxFeed is the most one Feed carries on a hull before 0.1.0-rc29. The vsock
+// device of the hvi it shipped stalled on a stdin frame over about 3.7 KB
+// (brig-sh/hull#82), and the frame is whatever one read of the pipe returns,
+// which brig cannot shape from its end. Half of the measured limit leaves room
+// for another guest's being lower.
 const maxFeed = 2048
 
-func (h *hull) MaxFeed() int { return maxFeed }
+// MaxFeed is maxFeed on a hull that stalls, and 0, no limit, from 0.1.0-rc29
+// on. An unreadable version is a build from source and gets no limit: if it is
+// old enough to stall, the deadline on the agent call ends the Feed.
+func (h *hull) MaxFeed() int {
+	if hullVersionAtLeast(h.version(), 29, true) {
+		return 0
+	}
+	return maxFeed
+}
 
 // Replace hands the process over. On success it does not return: the agent's
 // TUI gets the real terminal, ^C reaches it rather than brig, and its exit
@@ -1495,6 +1588,11 @@ func (h *hull) Replace(spec ExecSpec) error {
 	if err != nil {
 		return err
 	}
+	return h.handover(argv, env)
+}
+
+// handover replaces brig with the built command. On success it does not return.
+func (h *hull) handover(argv, env []string) error {
 	// brig's process ends at the exec: its command event is queued, and
 	// a process of its own uploads it.
 	telemetry.Handover()
@@ -1513,6 +1611,13 @@ func (h *hull) Attach(spec ExecSpec) (int, error) {
 	argv, env, err := h.replaceCmd(spec)
 	if err != nil {
 		return 0, err
+	}
+	if spec.Relay != nil {
+		code, err := spec.Relay(argv, env)
+		if errors.Is(err, ErrRelayDeclined) {
+			return 0, h.handover(argv, env)
+		}
+		return code, err
 	}
 	return attachHandover(argv, env)
 }

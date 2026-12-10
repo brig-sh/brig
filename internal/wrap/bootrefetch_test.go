@@ -3,6 +3,7 @@ package wrap
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -139,5 +140,24 @@ func TestAFailedFetchOfTheVerifiedBundleRefuses(t *testing.T) {
 	refused(t, "warn", err, rr)
 	if !strings.Contains(err.Error(), "older bundle") || !strings.Contains(err.Error(), "oras pull: 503") {
 		t.Errorf("the refusal does not say the fetch of the verified bundle failed: %v", err)
+	}
+}
+
+// The refusal of a hull that boots another repository reaches the user without
+// the older-bundle refusal around it.
+func TestAHullRefusedOverAnOlderBundleIsNotRefusedTwice(t *testing.T) {
+	registryServes(t, published())
+	assets := writeBootAssets(t, olderKernel, olderInitrd, false)
+	writeRecord(t, assets, olderDigest, olderBundle())
+	c, rr := digestRun(t, verify.Warn, assets)
+	refusal := &runtime.HullBundleError{Bin: "/opt/hull",
+		Have: "ghcr.io/nofireai/hull-assets:darwin-arm64", Want: verifiedRef()}
+	rr.replaced = func() { rr.err = fmt.Errorf("fetching them failed: %w", refusal) }
+
+	err := c.EnsureRunning(creds.Set{})
+
+	refused(t, "warn", err, rr)
+	if err.Error() != refusal.Error() {
+		t.Errorf("the hull refusal was wrapped:\n%v\nwant:\n%v", err, refusal)
 	}
 }

@@ -124,7 +124,7 @@ func TestTheRuntimeBundleBootsWhatItsSignedRecordLists(t *testing.T) {
 			t.Errorf("%s: the summary does not name the boot assets:\n%s", mode, said)
 		}
 		calls := cosignCalls(t, log)
-		if strings.Contains(calls, "hull-assets") {
+		if strings.Contains(calls, "boot-assets") {
 			t.Errorf("%s: cosign was asked about the boot bundle:\n%s", mode, calls)
 		}
 		dir := filepath.Dir(rr.assets.Kernel)
@@ -295,10 +295,18 @@ func TestAChangedKernelRefusesWhereTheSignatureCannotBeChecked(t *testing.T) {
 }
 
 // The runtime bundle runs on Linux alone. On hull, a named directory that
-// holds a SHA256SUMS is somebody's build, and it gets the boot bundle's
-// check, not the runtime bundle's.
+// holds a SHA256SUMS and no release beside it, as hull's own asset directory
+// does, is somebody's build, and it gets the boot bundle's check, not the
+// runtime bundle's. A complete signed record is another matter; see
+// TestASignedRecordVouchesOnAMacHull.
 func TestASHA256SUMSOnHullIsNotTheRuntimeBundle(t *testing.T) {
-	c, rr, log := bundleRecordRun(t, verify.Warn, runtimeBundleDir(t, publishedKernel), "ok")
+	assets := runtimeBundleDir(t, publishedKernel)
+	for _, name := range []string{"checksums.txt", "checksums.txt.sig", "checksums.txt.pem"} {
+		if err := os.Remove(filepath.Join(filepath.Dir(assets.Kernel), name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, rr, log := bundleRecordRun(t, verify.Warn, assets, "ok")
 	rr.kind = "hull"
 	registryServes(t, published())
 
@@ -308,7 +316,7 @@ func TestASHA256SUMSOnHullIsNotTheRuntimeBundle(t *testing.T) {
 	if strings.Contains(said, "Linux runtime bundle") {
 		t.Errorf("a hull run took the runtime bundle's check:\n%s", said)
 	}
-	if calls := cosignCalls(t, log); strings.Contains(calls, "verify-blob") || !strings.Contains(calls, "hull-assets") {
+	if calls := cosignCalls(t, log); strings.Contains(calls, "verify-blob") || !strings.Contains(calls, "boot-assets") {
 		t.Errorf("a hull run did not check the boot bundle's signature:\n%s", calls)
 	}
 }
@@ -330,7 +338,7 @@ func TestTheRuntimeBundleRecordVouchesOnALinuxHull(t *testing.T) {
 			t.Errorf("%s: the summary does not name the boot assets:\n%s", mode, said)
 		}
 		calls := cosignCalls(t, log)
-		if strings.Contains(calls, "hull-assets") {
+		if strings.Contains(calls, "boot-assets") {
 			t.Errorf("%s: cosign was asked about the boot bundle:\n%s", mode, calls)
 		}
 		if !strings.Contains(calls, "verify-blob") || !strings.Contains(calls, "brig-standalone-linux") {

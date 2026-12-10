@@ -10,8 +10,8 @@ them, they win, and this file must be corrected.
 
 ## What Brig is
 
-Brig runs coding agents in a microVM sandbox. `cmd/brig` is the CLI and
-`cmd/brigd` is the session daemon. Everything else is under `internal/`, one
+Brig runs coding agents in a microVM sandbox. `cmd/brig` is the CLI, a main
+around `internal/cli`, and `cmd/brigd` is the session daemon. Everything else is under `internal/`, one
 package per concern. Each package states its job in its `// Package`
 comment. Read that comment before you change a package.
 
@@ -57,6 +57,17 @@ script/smoke.sh
 `gofmt -l .` must print nothing. `script/smoke.sh` runs the real binary
 against a stub runtime, so it runs anywhere and needs no VM.
 
+`enterprise/` is a separate Go module, and the commands above do not enter
+it. For a change to it, or to a core package it imports, also run in
+`enterprise/`:
+
+```bash
+gofmt -l .
+go vet ./...
+go test -race ./...
+script/smoke.sh
+```
+
 For a documentation change, also run:
 
 ```bash
@@ -94,7 +105,10 @@ rename, say why in the pull request and ask a maintainer for the
 Brig keeps its direct dependencies to four. It runs `cosign`, `oras` and
 `security` as subprocesses and does not link them. Do not add a module to
 `go.mod` unless the pull request says why the standard library or a
-subprocess is not sufficient.
+subprocess is not sufficient. The Brig Enterprise module has two dependencies
+of its own: a zstd library for the session recorder, and `circl` for the ML-DSA
+half of the host lease signature. [CONTRIBUTING.md](CONTRIBUTING.md) says why
+each is linked.
 
 ## Commits and pull requests
 

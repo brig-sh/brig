@@ -65,8 +65,27 @@ func listenRoutes(dir string) (net.Listener, error) {
 	return ln, nil
 }
 
+// syncFile flushes f to the disk. It is a variable so a test can see which
+// files writeReplace flushes.
+var syncFile = func(f *os.File) error { return f.Sync() }
+
+// syncDir flushes the directory entry of a rename.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := syncFile(d); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
+}
+
 // writeReplace writes path whole, 0600, through a temporary file and a
-// rename, so a reader never sees half of it.
+// rename, so a reader never sees half of it. It returns when the data and the
+// rename have reached the disk: a revocation the broker has answered must
+// survive a host crash, since losing it lets the sandbox register again.
 func writeReplace(path string, data []byte) error {
 	tmp := path + ".tmp"
 	_ = os.Remove(tmp)
@@ -79,11 +98,19 @@ func writeReplace(path string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	if err := syncFile(f); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 // rotatingFile is a log that is renamed to <path>.1 when the next write would

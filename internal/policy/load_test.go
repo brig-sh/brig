@@ -31,7 +31,7 @@ func TestLoadAllIgnoresAMissingDirectory(t *testing.T) {
 func TestLoadAllNameWinsOverFilename(t *testing.T) {
 	dir := t.TempDir()
 	writePolicy(t, dir, "whatever.yaml", "apiVersion: "+APIVersion+"\n"+
-		"name: no-net\negress:\n  default: deny\n")
+		"kind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n")
 
 	entries, err := LoadAll(dir)
 	if err != nil {
@@ -50,9 +50,9 @@ func TestLoadAllNameWinsOverFilename(t *testing.T) {
 func TestLoadAllSkipsAFileThatFailsToParse(t *testing.T) {
 	dir := t.TempDir()
 	writePolicy(t, dir, "good.yaml", "apiVersion: "+APIVersion+"\n"+
-		"name: no-net\negress:\n  default: deny\n")
+		"kind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n")
 	writePolicy(t, dir, "bad.yaml", "apiVersion: "+APIVersion+"\n"+
-		"name: broken\nunexpected: true\negress:\n  default: deny\n")
+		"kind: Policy\nmetadata:\n  name: broken\nunexpected: true\nspec:\n  egress:\n    default: deny\n")
 
 	entries, err := LoadAll(dir)
 	if err == nil {
@@ -71,9 +71,9 @@ func TestLoadAllSkipsAFileThatFailsToParse(t *testing.T) {
 func TestLoadAllReportsADuplicateName(t *testing.T) {
 	dir := t.TempDir()
 	writePolicy(t, dir, "a.yaml", "apiVersion: "+APIVersion+"\n"+
-		"name: no-net\negress:\n  default: allow\n")
+		"kind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: allow\n")
 	writePolicy(t, dir, "b.yaml", "apiVersion: "+APIVersion+"\n"+
-		"name: no-net\negress:\n  default: deny\n")
+		"kind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n")
 
 	entries, err := LoadAll(dir)
 	if err == nil {
@@ -94,7 +94,7 @@ func TestLoadAllIgnoresNonPolicyFiles(t *testing.T) {
 	dir := t.TempDir()
 	writePolicy(t, dir, "README.md", "not a policy\n")
 	writePolicy(t, dir, "no-net.yaml", "apiVersion: "+APIVersion+"\n"+
-		"name: no-net\negress:\n  default: deny\n")
+		"kind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n")
 
 	entries, err := LoadAll(dir)
 	if err != nil {
@@ -115,7 +115,7 @@ func TestLoadAllIgnoresTheAttachmentsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	writePolicy(t, dir, "no-net.yaml", "apiVersion: "+APIVersion+"\n"+
-		"name: no-net\negress:\n  default: deny\n")
+		"kind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n")
 
 	entries, err := LoadAll(dir)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -56,6 +57,9 @@ func TestASessionOfATargetLeavesYourProfileSessionAlone(t *testing.T) {
 	}
 	if refs := SessionRefs(); len(refs) != 1 || refs[0] != "claude-code" {
 		t.Errorf("SessionRefs = %q, want only your claude-code: no @p/ key is a ref", refs)
+	}
+	if names := SessionSandboxes(); !slices.Equal(names, []string{c.VMName, yours.VMName}) {
+		t.Errorf("SessionSandboxes = %q, want the target's sandbox and yours, sorted", names)
 	}
 	if ref := RefOfSandbox(c.VMName); ref != "" {
 		t.Errorf("RefOfSandbox(%s) = %q: the key of a target is not a ref", c.VMName, ref)

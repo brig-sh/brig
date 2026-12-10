@@ -2,9 +2,8 @@
 
 Brig v0.5.0 removed the retired spellings, with two exceptions. `brig exec`
 stays until `brig sh` can pipe the output of a command, and its notice says
-that instead of a release. The flat form of a
-[policy document](#policy-documents) still parses, prints a notice, and is
-removed in v0.6.0. `brig run` is never removed.
+that instead of a release. v0.7.0 removed the flat form of a
+[policy document](#policy-documents). `brig run` is never removed.
 [Stability](stability.md#retired-spellings) has the rule.
 
 Brig refuses a removed command or subcommand as a usage error, with exit code
@@ -22,7 +21,7 @@ To find removed spellings in a script, run
 [`script/check-retired-spellings.sh`](../script/check-retired-spellings.sh)
 over it.
 
-Three changes are not spellings:
+Four changes are not spellings:
 
 - A word on the `brig run` line
   [changed meaning](#one-word-whose-meaning-changed), and Brig prints no
@@ -31,6 +30,7 @@ Three changes are not spellings:
 - `brig sh` passes its words to the guest command as arguments, so a script
   typed as one quoted word does not run. See
   [A quoted script on `brig sh`](#a-quoted-script-on-brig-sh).
+- The [boot bundle moved](#boot-assets) to another repository.
 
 ## Verbs
 
@@ -325,7 +325,7 @@ The shipped profiles name these postures:
 
 | Profile | Posture |
 | --- | --- |
-| the seven `hvi` profiles | `isolated`, named explicitly |
+| [the `hvi` profiles](profiles.md#the-hvi-profiles) | `isolated`, named explicitly |
 | the graphical `claude-desktop` profile | `shared`, for `vz` |
 | the unpublished `cursor` profile | unset. It isolates on Linux and `hvi`, and takes the shared fallback on `vz` or `qemu` |
 | any profile without a network choice | falls back to `shared` on `vz` or `qemu`, and `brig info` reports why |
@@ -363,24 +363,23 @@ including the ambiguity of stale specs left beside old shared overrides.
 ## Policy documents
 
 A policy document uses the Kubernetes envelope: `kind: Policy`, `metadata:`
-and `spec:`. The flat form, with `name:`, `desc:` and `egress:` at the top
-level, still parses until v0.6.0. Brig converts it into the envelope as it
-loads it.
-
-`brig policy check` prints a notice for each bound policy that a file still
-writes in the flat form:
+and `spec:`. v0.7.0 removed the flat form, with `name:`, `desc:` and
+`egress:` at the top level. Brig refuses a file in the flat form, and a run
+bound to it does not start:
 
 ```
-brig: /home/you/.config/brig/policies/locked-down.yaml uses the flat policy form, which is now `kind: Policy` with `metadata:` and `spec:`
-  ↳ the old spelling is removed in v0.6.0
-  → to print it in the new form:  brig policy show locked-down
+brig: ignoring 1 unusable policy file(s):
+  locked-down.yaml: the flat policy form, a document with no `kind:`, was removed in v0.7.0; use `kind: Policy` with `metadata:` and `spec:`, and move `name:` to `metadata.name`, `desc:` to `metadata.description` and `egress:` to `spec.egress`
 ```
+
+v0.5.0 to v0.6.x read the flat form and printed a notice from
+`brig policy check`.
 
 | Flat form | Envelope |
 | --- | --- |
 | no `kind:` | `kind: Policy` |
 | `name:` | `metadata.name:` |
-| `desc:` | `metadata.description:`, which is one line. Brig joins the lines of a longer `desc:` with spaces |
+| `desc:` | `metadata.description:`, which is one line. Join the lines of a longer `desc:` with spaces |
 | `egress:` | `spec.egress:` |
 
 `apiVersion:` does not change. For instance, this flat document:
@@ -410,11 +409,9 @@ spec:
       - host: api.anthropic.com
 ```
 
-`brig policy show <name>` prints any policy in the envelope form. For a
-policy in the flat form, its output is a valid policy file.
-
-The flat form outlives the spellings v0.5.0 removed by one release, because
-v0.5.0 is the first release that prints its notice.
+`brig policy show <name>` no longer reads a flat file. Convert it by hand
+with the table, or run `brig policy show <name>` with v0.6.x and save its
+output over the file.
 
 ### A preset on another upstream
 
@@ -456,6 +453,24 @@ Brig refuses to start while `BRIG_TEMPLATE_DIR` is set and
 the directory it named. Set `BRIG_PROFILE_DIR` to the same directory. Beside
 `BRIG_PROFILE_DIR`, which always won, it is ignored. Brig refuses a run that
 still sets `BRIG_CREDENTIALS_CMD`.
+
+## Boot assets
+
+The boot bundle moved from `ghcr.io/nofireai/hull-assets` to
+`ghcr.io/brig-sh/boot-assets`. Brig's default names a release,
+`<version>-<os>-<arch>`, and no longer the moving `<os>-<arch>` tag.
+
+- A `BRIG_BOOT_ASSETS_REF` that names `ghcr.io/nofireai/hull-assets` is no
+  longer verified, because the trust policy for the bundle covers the new
+  repository only. Under `warn` that bundle boots unchecked, and under
+  `require` the run is refused. Both messages say to unset the variable, or
+  to point it at a tag of `ghcr.io/brig-sh/boot-assets`.
+- hull v0.2.0, and the main-channel builds that predate the move, boot the
+  old repository. Brig refuses such a hull by its version before it fetches
+  or boots anything, and says which hull it needs: 0.3.0 or later, with
+  `brew upgrade --cask hull` for a hull Homebrew installed. See
+  [hull is older than this Brig needs](troubleshooting.md#hull-is-older-than-this-brig-needs).
+  `hull assets show` names the repository a hull boots.
 
 ## The words `agent` and `profile`
 

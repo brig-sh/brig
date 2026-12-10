@@ -50,10 +50,17 @@ const (
 	// HostKeyName is the host key, 32 random bytes the tokens are signed
 	// with. Only the broker reads it.
 	HostKeyName = "hostkey"
+	// MCPKeyName is the MCP key, 32 random bytes the MCP tokens are signed
+	// with. It is separate from the host key, so the MCP servers can move to
+	// their own process with no other key. Only the broker reads it.
+	MCPKeyName = "mcpkey"
 	// CACertName and CAKeyName are the brig CA, which signs only
 	// brig.internal. Only the broker reads the key.
 	CACertName = "ca.pem"
 	CAKeyName  = "ca.key"
+	// RevokedName holds the sandboxes whose broker access is revoked. It
+	// outlives the broker, so a revocation holds until it is reinstated.
+	RevokedName = "revoked.json"
 )
 
 // TokenTTL is the lifetime of a session token minted for one exec.
@@ -125,6 +132,22 @@ type Sandbox struct {
 	// divert socket, and the broker serves brig.internal there, with TLS. A
 	// sandbox registered with it is refused over loopback.
 	BrigInternal string `json:"brigInternal,omitempty"`
+	// Address is the sandbox's own IP, which a Kubernetes shim knows from
+	// the pod, or "" for a sandbox that reaches the broker some other way.
+	// It is only for a broker started with --listen. The broker binds each
+	// request that arrives on that listener to the sandbox registered with
+	// the IP the connection came from, and refuses a token of another
+	// sandbox the way a divert socket does. Two sandboxes may not share one,
+	// and it cannot be combined with BrigInternal or Modes. The answer to the
+	// registration carries the CA to trust for brig.internal.
+	Address string `json:"address,omitempty"`
+	// UID is the Kubernetes UID of the sandbox's pod, or "". It is only for
+	// a sandbox with an Address. The CNI gives a pod's IP to another pod
+	// once the first is gone, and a shim can miss the removal of the first.
+	// A registration whose Address another sandbox holds under a different
+	// UID replaces that sandbox, whose tokens then stop working. Without a
+	// UID on both registrations, the second one is refused instead.
+	UID string `json:"uid,omitempty"`
 	// Modes holds the settings of the sandbox's routes in each route mode
 	// besides endpoint, by mode, or is nil. The broker refuses a route in
 	// such a mode without them, and hands them to the mode's divert handler.
@@ -161,7 +184,8 @@ type AddResponse struct {
 	// connection.
 	DivertSocket string `json:"divertSocket,omitempty"`
 	// CA is the brig CA certificate, in PEM, for a sandbox with a
-	// BrigInternal address. The guest trusts it for brig.internal. Its key
+	// BrigInternal address or an Address. The guest trusts it for
+	// brig.internal. Its key
 	// never leaves the broker.
 	CA string `json:"ca,omitempty"`
 	// Regions maps each vending route to the AWS region the guest gets as
@@ -176,6 +200,8 @@ type AddResponse struct {
 // VendInfo is what a run prints of a vending route: whose credentials the
 // sandbox gets. It names the identity and holds no key.
 type VendInfo struct {
+	// Mode is the pointer's: role, self or scoped. It is a string here so
+	// that the run path links nothing of awscred.
 	Mode       string `json:"mode"`
 	AWSProfile string `json:"awsProfile"`
 	RoleARN    string `json:"roleArn,omitempty"`
@@ -206,6 +232,109 @@ type RemoveResponse struct {
 	Remaining int `json:"remaining"`
 }
 
+// RevokeRequest is the body of revoke-sandbox. By and Reason are free text
+// the broker records with the revocation, and may be empty.
+type RevokeRequest struct {
+	// By names who revoked the sandbox.
+	By string `json:"by,omitempty"`
+	// Reason says why.
+	Reason string `json:"reason,omitempty"`
+	// Scope is "" for a revocation that holds until it is reinstated, or
+	// ScopeBoot for one that a fresh boot of the sandbox also lifts: the
+	// first run after brig stopped or removed it because a person asked. A
+	// sandbox id is a name, and names repeat: a containment asked for one
+	// boot must not refuse a later sandbox that takes the same name. A
+	// broker older than the field refuses the request with 400 and records
+	// nothing.
+	Scope string `json:"scope,omitempty"`
+}
+
+// ScopeBoot is the Scope of a revocation that ends with the boot it was
+// for: the next fresh boot of the sandbox lifts it, as Reinstate does.
+const ScopeBoot = "boot"
+
+// BootLiftBefore is the query parameter of the boot lift that carries when
+// the old boot ended, in RFC 3339 form. The broker lifts only a
+// revocation recorded at or before it, and refuses a lift without it.
+const BootLiftBefore = "before"
+
+// Revocation is a sandbox whose broker access is revoked.
+type Revocation struct {
+	ID     string    `json:"id"`
+	At     time.Time `json:"at"`
+	By     string    `json:"by,omitempty"`
+	Reason string    `json:"reason,omitempty"`
+	// Scope is the Scope of the revoke that recorded it.
+	Scope string `json:"scope,omitempty"`
+}
+
+// RevokeResponse is the answer to revoke-sandbox.
+type RevokeResponse struct {
+	// Removed is whether the sandbox was registered.
+	Removed bool `json:"removed"`
+	// Remaining is the number of sandboxes still registered.
+	Remaining int `json:"remaining"`
+	// Already is whether the sandbox was revoked before. Revocation is then
+	// the first record, and the By and Reason of this request were not
+	// recorded.
+	Already bool `json:"already,omitempty"`
+	// Revocation is what the broker holds for the sandbox. A sandbox revoked
+	// before keeps its first record.
+	Revocation Revocation `json:"revocation"`
+}
+
+// ReinstateResponse is the answer to reinstate-sandbox.
+type ReinstateResponse struct {
+	// Reinstated is whether the sandbox was revoked.
+	Reinstated bool `json:"reinstated"`
+}
+
+// MCPServer is one MCP server of a sandbox and the policy that declared it.
+type MCPServer struct {
+	Policy string             `json:"policy"`
+	Server v1alpha1.MCPServer `json:"server"`
+	// Source, if set, is where the broker gets the server's token in place
+	// of the secret the server names. The broker accepts it on a preset
+	// server alone.
+	Source *MCPSource `json:"source,omitempty"`
+}
+
+// MCPSource is a credential a build supplies for a preset server. The broker
+// runs the brig installed beside it as `brig mcp-credential <Args...> <URL>`,
+// and sends the token it prints to URL alone. The registration names no
+// binary: whoever can send one must not choose what the broker runs.
+type MCPSource struct {
+	// URL is where the token goes, in place of the preset's url.
+	URL string `json:"url"`
+	// Args are the helper's arguments before URL. They mean something to the
+	// build that supplied the source, and nothing to the broker.
+	Args []string `json:"args,omitempty"`
+}
+
+// MCPSandbox is a sandbox's MCP servers, the body of add-mcp. It is a
+// registration of its own, apart from the sandbox's routes.
+type MCPSandbox struct {
+	ID      string `json:"id"`
+	Profile string `json:"profile"`
+	// No session: a token's session is the one it was minted for, which
+	// the broker reads from the verified token.
+	// Servers are the sandbox's MCP servers. The broker expands each again
+	// and refuses one it cannot.
+	Servers []MCPServer `json:"servers"`
+	// BrigInternal is the address the sandbox's guest resolves
+	// brig.internal to, as in Sandbox. MCP is served there alone, so it is
+	// required.
+	BrigInternal string `json:"brigInternal"`
+}
+
+// MCPMintRequest is the body of mint-mcp.
+type MCPMintRequest struct {
+	Sandbox string `json:"sandbox"`
+	Session string `json:"session,omitempty"`
+	// TTLSeconds is the token's lifetime. The broker caps it at TokenTTL.
+	TTLSeconds int64 `json:"ttlSeconds"`
+}
+
 // StopRequest is the body of stop.
 type StopRequest struct {
 	// IfIdle stops the broker only when no sandbox is registered, so a
@@ -226,7 +355,9 @@ type Status struct {
 	// Sandboxes are the registered sandbox ids, sorted.
 	Sandboxes []string `json:"sandboxes"`
 	// Pending are the secrets whose refreshed value is held in memory and
-	// not yet written back to the store.
+	// not yet written back to the store. A secret on a read-only store
+	// (--secret-dir) is not named: its refreshed value stays in memory for
+	// good, and no write is waiting.
 	Pending []string `json:"pending,omitempty"`
 	// Failing are the secrets whose last refresh failed.
 	Failing []string `json:"failing,omitempty"`
@@ -240,4 +371,14 @@ type Status struct {
 	// Vending lists "<sandbox>/<route>" of a route that vends whose last
 	// fetch failed, and of a gcp route whose last mint failed.
 	Vending []string `json:"vending,omitempty"`
+	// Revoked are the sandboxes whose broker access is revoked, by id.
+	Revoked []Revocation `json:"revoked,omitempty"`
+	// Vends describes, per sandbox id, each registered route that vends:
+	// the identity its keys come from, never a key. brig info reads its own
+	// sandbox's entry, so it names the role without decrypting the pointer.
+	// A sandbox with none is left out.
+	Vends map[string]map[string]VendInfo `json:"vends,omitempty"`
+	// Services maps each guest service with a sandbox registered for it to
+	// those sandbox ids, sorted.
+	Services map[string][]string `json:"services,omitempty"`
 }

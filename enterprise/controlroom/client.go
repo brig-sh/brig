@@ -1,0 +1,426 @@
+package controlroom
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Base is the Control Room API prefix.
+const Base = "/api/v2/control-room"
+
+// The router's CSRF double-submit check and the agent's credential.
+const (
+	csrfCookie   = "CSRF-TOKEN"
+	csrfHeader   = "X-CSRFToken"
+	apiKeyHeader = "X-API-Key"
+)
+
+// maxResponseBytes bounds what is read of an answer.
+const maxResponseBytes = 1 << 20
+
+// ErrUnreachable is a request that got no answer.
+var ErrUnreachable = errors.New("controlroom: the Control Room did not answer")
+
+// StatusError is a non-2xx answer.
+type StatusError struct {
+	Status  int
+	Message string
+	// Code is the deployment's error code, as in {"error":{"code":...}} or
+	// {"code":...}, or "".
+	Code string
+	// RetryAfter is the wait a 429 or 503 asked for in Retry-After, or 0.
+	RetryAfter time.Duration
+}
+
+func (e *StatusError) Error() string {
+	if e.Message == "" {
+		return fmt.Sprintf("controlroom: HTTP %d", e.Status)
+	}
+	return fmt.Sprintf("controlroom: HTTP %d: %s", e.Status, e.Message)
+}
+
+// A Batcher signs each agent request as one statement of a chain and reads the
+// deployment's answer to it. controlroom defines the interface and calls it;
+// the reporting agent (enterprise/internal/hostagent) implements it with
+// internal/hoststmt. The signing lives there and not here, so this package
+// keeps to the standard library and the warden still links it without linking
+// brig (see arch_test.go).
+//
+// The Client calls a Batcher for one sealed post at a time: Seal builds the
+// next statement, and the Client calls Accept or Resume before the next Seal,
+// even when the reports and the command results are sent from two goroutines.
+type Batcher interface {
+	// Seal wraps payload, the JSON body of a post to route ("sandboxes",
+	// "events" or "result"), into the signed request body and its content type,
+	// which the Client sends in place of the plain JSON.
+	Seal(route string, payload []byte) (body []byte, contentType string, err error)
+	// Accept advances the chain once the deployment accepted the sealed batch, and
+	// is given the answer body so the Batcher can keep the receipt the deployment
+	// signed for the batch. The bytes are the response as read, or empty.
+	Accept(response []byte) error
+	// Resume adopts the head the deployment named in a 409 batch_head_mismatch,
+	// so the next Seal of the same payload follows the server's record.
+	Resume(seq int64, digest string) error
+}
+
+// Client posts to the agent routes of one Control Room deployment.
+type Client struct {
+	base  string
+	key   string
+	hc    *http.Client
+	batch Batcher
+	// sealMu holds one sealed post from Seal to Accept. The chain's next batch
+	// is built from a head that moves only on Accept, so two posts sealed at
+	// once would carry the same sequence number and the deployment would refuse
+	// the second as a fork.
+	sealMu sync.Mutex
+}
+
+// UseBatcher sets the hook that signs each agent request as a chained batch. A
+// nil Batcher, the default, sends plain JSON. It is set once, before the client
+// is used.
+func (c *Client) UseBatcher(b Batcher) { c.batch = b }
+
+// ValidCommandID reports whether id can name a command in a path: letters,
+// digits, '-', '_' and '.', at most 128 of them, and not a dot segment. An id
+// with a '/' or a '%' could address another route under the same key.
+func ValidCommandID(id string) bool {
+	if id == "" || len(id) > 128 || id == "." || id == ".." {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// NewClient returns a client for the deployment at base (scheme and host,
+// e.g. https://my.nofire.ai) that authenticates with an agent key.
+func NewClient(base, key string, hc *http.Client) (*Client, error) {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if !strings.HasPrefix(base, "https://") && !strings.HasPrefix(base, "http://") {
+		return nil, fmt.Errorf("controlroom: %q is not an http(s) URL", base)
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, errors.New("controlroom: no agent key")
+	}
+	var cp http.Client
+	if hc != nil {
+		cp = *hc
+	} else {
+		cp.Timeout = 30 * time.Second
+	}
+	if cp.CheckRedirect == nil {
+		// An agent key goes to the deployment it was minted for and nowhere
+		// a redirect points. A caller's client is copied, so its own
+		// redirect policy, if it has one, is left as it is.
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	return &Client{base: base, key: key, hc: &cp}, nil
+}
+
+// URL is the deployment the client talks to.
+func (c *Client) URL() string { return c.base }
+
+// postJSON posts in to path and decodes the answer into out. route is the
+// batch route the post is sealed on when a Batcher is set: "sandboxes",
+// "events" or "result". It is "" for a post that is never sealed, as the
+// command poll is; the caller names it, so no path is read for it.
+func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) error {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return fmt.Errorf("controlroom: encode %s: %w", path, err)
+	}
+	sealed := c.batch != nil && route != ""
+	if sealed {
+		c.sealMu.Lock()
+		defer c.sealMu.Unlock()
+	}
+	// A sealed batch that the server says follows the wrong head is resent once,
+	// after the chain resumes from the head the server named. One retry is
+	// enough: the second batch follows the server's own record, so a second
+	// mismatch would be the server disagreeing with itself.
+	for attempt := 0; ; attempt++ {
+		body, contentType := payload, "application/json"
+		if sealed {
+			b, ct, err := c.batch.Seal(route, payload)
+			if err != nil {
+				return fmt.Errorf("controlroom: seal %s: %w", path, err)
+			}
+			body, contentType = b, ct
+		}
+		resp, data, err := c.send(ctx, path, body, contentType)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			if sealed {
+				if err := c.batch.Accept(data); err != nil {
+					return fmt.Errorf("controlroom: record %s batch: %w", path, err)
+				}
+			}
+			if out != nil && len(data) > 0 {
+				if err := json.Unmarshal(data, out); err != nil {
+					return fmt.Errorf("controlroom: decode %s: %w", path, err)
+				}
+			}
+			return nil
+		}
+		if sealed && attempt == 0 {
+			if seq, digest, ok := headMismatch(resp.StatusCode, data); ok {
+				if err := c.batch.Resume(seq, digest); err != nil {
+					return fmt.Errorf("controlroom: resume %s chain: %w", path, err)
+				}
+				continue
+			}
+		}
+		se := &StatusError{Status: resp.StatusCode, Message: errorText(data), Code: errorCode(data)}
+		if se.Status == http.StatusTooManyRequests || se.Status == http.StatusServiceUnavailable {
+			se.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), time.Now())
+		}
+		return se
+	}
+}
+
+// send posts one request and reads its answer. The response is returned with
+// its body already read and closed, so the caller reads headers and the bytes
+// without holding the connection.
+func (c *Client) send(ctx context.Context, path string, body []byte, contentType string) (*http.Response, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+Base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, nil, fmt.Errorf("controlroom: build %s: %w", path, err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set(apiKeyHeader, c.key)
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, nil, fmt.Errorf("controlroom: csrf token: %w", err)
+	}
+	tok := hex.EncodeToString(b[:])
+	req.AddCookie(&http.Cookie{Name: csrfCookie, Value: tok})
+	req.Header.Set(csrfHeader, tok)
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, ErrUnreachable
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, nil, ErrUnreachable
+	}
+	return resp, data, nil
+}
+
+// headMismatch reads a 409 batch_head_mismatch and the head it names to resume
+// from. The code may sit at the top level or under an error object, as the
+// deployment's other answers do (see errorCode).
+func headMismatch(status int, data []byte) (seq int64, digest string, ok bool) {
+	if status != http.StatusConflict {
+		return 0, "", false
+	}
+	if errorCode(data) != "batch_head_mismatch" {
+		return 0, "", false
+	}
+	var m struct {
+		Head *struct {
+			Seq    int64  `json:"seq"`
+			Digest string `json:"digest"`
+		} `json:"head"`
+	}
+	if json.Unmarshal(data, &m) != nil || m.Head == nil {
+		return 0, "", false
+	}
+	return m.Head.Seq, m.Head.Digest, true
+}
+
+// retryAfter reads a Retry-After header, in seconds or as an HTTP date.
+func retryAfter(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(v); err == nil {
+		if n < 0 {
+			return 0
+		}
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil && t.After(now) {
+		return t.Sub(now)
+	}
+	return 0
+}
+
+// errorText reads the Control Room's {"error":{"code","message"}} or a short
+// plain body.
+func errorText(data []byte) string {
+	var e struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &e) == nil && (e.Error.Code != "" || e.Error.Message != "") {
+		return strings.TrimSpace(e.Error.Code + " " + e.Error.Message)
+	}
+	s := strings.TrimSpace(string(data))
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+// errorCode reads the code of an error answer, under an error object or at the
+// top level.
+func errorCode(data []byte) string {
+	var e struct {
+		Code  string `json:"code"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &e) != nil {
+		return ""
+	}
+	if e.Error.Code != "" {
+		return e.Error.Code
+	}
+	return e.Code
+}
+
+// Sandbox is one sandbox as R20 takes it.
+type Sandbox struct {
+	Sandbox string `json:"sandbox"`
+	Ref     string `json:"ref"`
+	Agent   string `json:"agent"`
+	Label   string `json:"label"`
+	State   string `json:"state"`
+	Runtime string `json:"runtime"`
+	// BootReported is the reporter's signal that it holds a boot record for the
+	// sandbox and so the three fields below carry meaning. It is omitted when
+	// false so the node reporter, which fills none of these, sends the same
+	// bytes it sent before this field existed.
+	BootReported bool `json:"boot_reported,omitempty"`
+	// ImageDigest is the digest of the image the sandbox booted. The server
+	// keeps it only when it is "sha256:" plus 64 lowercase hex and drops any
+	// other value, so a reporter that cannot vouch for the shape still sends it
+	// and the server decides.
+	ImageDigest string `json:"image_digest,omitempty"`
+	// ImageVerificationOutcome is Brig's word for what the image signature check
+	// found: verified, not-ours, no-tooling, unresolved, mismatch, failed or
+	// unchecked.
+	ImageVerificationOutcome string `json:"image_verification_outcome,omitempty"`
+	// ImageVerificationMode is the mode the check ran under: off, warn or
+	// require.
+	ImageVerificationMode string `json:"image_verification_mode,omitempty"`
+}
+
+// ReportSandboxes is R20 without a snapshot: it adds or updates the sandboxes
+// given and leaves the host's others alone, so it can run beside brainctl's
+// agent, which reports full snapshots.
+func (c *Client) ReportSandboxes(ctx context.Context, sb []Sandbox) error {
+	return c.postJSON(ctx, "/agent/sandboxes", "sandboxes", struct {
+		Snapshot  bool      `json:"snapshot"`
+		Sandboxes []Sandbox `json:"sandboxes"`
+	}{false, sb}, nil)
+}
+
+// ReportSnapshot is R20 with a snapshot: sb is every sandbox the host runs,
+// each with its state. The Control Room reads a sandbox left out of two
+// snapshots at least 10 s apart as gone, so a caller sends one only when it
+// read the whole list.
+func (c *Client) ReportSnapshot(ctx context.Context, sb []Sandbox) error {
+	if sb == nil {
+		sb = []Sandbox{}
+	}
+	return c.postJSON(ctx, "/agent/sandboxes", "sandboxes", struct {
+		Snapshot  bool      `json:"snapshot"`
+		Sandboxes []Sandbox `json:"sandboxes"`
+	}{true, sb}, nil)
+}
+
+// Event is one event as R21 takes it.
+type Event struct {
+	Kind    string         `json:"kind"`
+	Sandbox string         `json:"sandbox"`
+	File    string         `json:"file"`
+	Offset  int64          `json:"offset"`
+	Line    string         `json:"line"`
+	Parsed  map[string]any `json:"parsed,omitempty"`
+}
+
+// EventsResult is R21's answer.
+type EventsResult struct {
+	Accepted   int `json:"accepted"`
+	Duplicates int `json:"duplicates"`
+	Rejected   int `json:"rejected"`
+}
+
+// IngestEvents is R21.
+func (c *Client) IngestEvents(ctx context.Context, evs []Event) (EventsResult, error) {
+	var out EventsResult
+	err := c.postJSON(ctx, "/agent/events", "events", struct {
+		Events []Event `json:"events"`
+	}{evs}, &out)
+	return out, err
+}
+
+// PollWait is how long a command poll asks the deployment to hold the request
+// open when it has no command. It is under the agent's 30 s request timeout, so
+// an answer at the end of the wait still arrives.
+const PollWait = 25
+
+// Command is one command as the poll delivers it: an id and a statement and
+// signature, each standard base64, as sent. Nothing in it is trusted until the
+// agent has verified the signature.
+type Command struct {
+	ID        string `json:"id"`
+	Statement string `json:"statement"`
+	Signature string `json:"signature"`
+}
+
+// PollCommands asks the deployment for the commands it holds for this host,
+// waiting up to PollWait seconds for one. It is plain JSON, authenticated as the
+// other agent routes are; the commands themselves are signed.
+func (c *Client) PollCommands(ctx context.Context) ([]Command, error) {
+	var out struct {
+		Commands []Command `json:"commands"`
+	}
+	err := c.postJSON(ctx, "/agent/commands/poll", "", struct {
+		WaitS int `json:"wait_s"`
+	}{PollWait}, &out)
+	return out.Commands, err
+}
+
+// ErrCommandID is a command id that cannot name a command in a path.
+var ErrCommandID = errors.New("controlroom: the command id is not valid")
+
+// PostCommandResult sends the result of command id as a batch on the result
+// route, on the same chain as the reports.
+func (c *Client) PostCommandResult(ctx context.Context, id string, result any) error {
+	if !ValidCommandID(id) {
+		return ErrCommandID
+	}
+	return c.postJSON(ctx, "/agent/commands/"+url.PathEscape(id)+"/result", "result", result, nil)
+}

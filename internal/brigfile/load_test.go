@@ -44,10 +44,13 @@ spec:
 `
 
 const githubPolicy = `apiVersion: brig.sh/v1alpha1
-name: github-read
-egress:
-  default: deny
-  allow: [{host: api.github.com}]
+kind: Policy
+metadata:
+  name: github-read
+spec:
+  egress:
+    default: deny
+    allow: [{host: api.github.com}]
 `
 
 const toolProfile = `name: tool
@@ -122,7 +125,6 @@ func TestLoadResolvesEveryAlias(t *testing.T) {
 	if got := l.Policies["agent"].Policy.Metadata.Name; got != "claude-api" {
 		t.Errorf("policies.agent resolved to %q", got)
 	}
-	// The flat form of a policy loads too: Load parses with policy.Parse.
 	if got := l.Policies["github"].Policy.Metadata.Name; got != "github-read" {
 		t.Errorf("policies.github resolved to %q", got)
 	}
