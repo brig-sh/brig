@@ -4,6 +4,7 @@
 package hoststmt_test
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -253,6 +254,72 @@ func TestAPendingFileThatDoesNotParseFailsTheOpen(t *testing.T) {
 	}
 	if _, err := hoststmt.NewChain(dir, "conn-1", "MACHINE-1", sk.signer); err == nil {
 		t.Fatal("a pending file that does not parse opened as a chain")
+	}
+}
+
+// A pending batch is resent with the host key to the path its file names, so a
+// file edited to name another path, or another content type, fails the open
+// rather than sending the signed batch to another route under that key.
+func TestAPendingFileNamingAnotherPathFailsTheOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value string
+	}{
+		{"another route's path", "path", "/agent/sandboxes"},
+		{"a path outside the agent routes", "path", "/admin/keys"},
+		{"a dot segment", "path", "/agent/commands/../keys/result"},
+		{"an escaped slash", "path", "/agent/commands/a%2Fb/result"},
+		{"another content type", "content_type", "application/json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sk := newSignerKey(t)
+			dir := t.TempDir()
+			c := newChain(t, dir, sk)
+			if _, _, err := c.Next(hoststmt.RouteEvents, "/agent/events", []byte(`{}`), testNow); err != nil {
+				t.Fatal(err)
+			}
+			blob, err := os.ReadFile(pendingFile(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var st map[string]any
+			if err := json.Unmarshal(blob, &st); err != nil {
+				t.Fatal(err)
+			}
+			st[tc.key] = tc.value
+			if blob, err = json.Marshal(st); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(pendingFile(dir), blob, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hoststmt.NewChain(dir, "conn-1", "MACHINE-1", sk.signer); err == nil {
+				t.Fatalf("a pending file with %s %q opened as a chain", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+// Next signs nothing for a path that is not its route's, so no such path is
+// ever written to the pending file.
+func TestNextRefusesAPathThatIsNotTheRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		route hoststmt.Route
+		path  string
+	}{
+		{hoststmt.RouteEvents, "/agent/sandboxes"},
+		{hoststmt.RouteSandboxes, ""},
+		{hoststmt.RouteResult, "/agent/commands//result"},
+		{hoststmt.RouteResult, "/agent/commands/a/b/result"},
+	} {
+		sk := newSignerKey(t)
+		dir := t.TempDir()
+		c := newChain(t, dir, sk)
+		if _, _, err := c.Next(tc.route, tc.path, []byte(`{}`), testNow); err == nil {
+			t.Errorf("Next signed %s for path %q", tc.route, tc.path)
+		}
+		if pendingFile(dir) != "" {
+			t.Errorf("a refused Next for path %q left a pending file", tc.path)
+		}
 	}
 }
 
