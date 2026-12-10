@@ -59,13 +59,22 @@ func (e *StatusError) Error() string {
 // brig (see arch_test.go).
 //
 // The Client calls a Batcher for one sealed post at a time: Seal builds the
-// next statement, and the Client calls Accept or Resume before the next Seal,
-// even when the reports and the command results are sent from two goroutines.
+// next statement, and the Client settles it with Accept, Resume or Discard
+// before the next Seal, even when the reports and the command results are sent
+// from two goroutines. A batch that got no answer, a 5xx, a 408 or a 429 is not
+// settled: the deployment may hold it, so the Client resends its exact bytes
+// before it seals anything new, and the Batcher never signs a second statement
+// for its seq.
 type Batcher interface {
-	// Seal wraps payload, the JSON body of a post to route ("sandboxes",
-	// "events" or "result"), into the signed request body and its content type,
-	// which the Client sends in place of the plain JSON.
-	Seal(route string, payload []byte) (body []byte, contentType string, err error)
+	// Seal wraps payload, the JSON body of a post to path on route
+	// ("sandboxes", "events" or "result"), into the signed request body and its
+	// content type, which the Client sends in place of the plain JSON. It keeps
+	// the batch pending until it is settled, and refuses while one is.
+	Seal(route, path string, payload []byte) (body []byte, contentType string, err error)
+	// Pending is the batch Seal signed that is not yet settled, if one stands,
+	// with the path and the exact bytes and content type it was sent with,
+	// including one kept from before a restart.
+	Pending() (path string, body []byte, contentType string, ok bool)
 	// Accept advances the chain once the deployment accepted the sealed batch, and
 	// is given the answer body so the Batcher can keep the receipt the deployment
 	// signed for the batch. The bytes are the response as read, or empty.
@@ -73,6 +82,10 @@ type Batcher interface {
 	// Resume adopts the head the deployment named in a 409 batch_head_mismatch,
 	// so the next Seal of the same payload follows the server's record.
 	Resume(seq int64, digest string) error
+	// Discard drops the pending batch after a 4xx other than 408, 409 and 429,
+	// which the deployment writes nothing for, so the next Seal signs a new
+	// batch at the same seq.
+	Discard() error
 }
 
 // Client posts to the agent routes of one Control Room deployment.
@@ -81,10 +94,10 @@ type Client struct {
 	key   string
 	hc    *http.Client
 	batch Batcher
-	// sealMu holds one sealed post from Seal to Accept. The chain's next batch
-	// is built from a head that moves only on Accept, so two posts sealed at
-	// once would carry the same sequence number and the deployment would refuse
-	// the second as a fork.
+	// sealMu holds one sealed post from Seal until the batch is settled or left
+	// pending. The chain's next batch is built from a head that moves only on
+	// Accept, so two posts sealed at once would carry the same sequence number
+	// and the deployment would refuse the second as a fork.
 	sealMu sync.Mutex
 }
 
@@ -152,6 +165,13 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 	if sealed {
 		c.sealMu.Lock()
 		defer c.sealMu.Unlock()
+		// A batch left pending by an earlier post, or by a run before a
+		// restart, goes first, as it was signed: the deployment may already
+		// hold it, and only these bytes are not a fork for its seq. Nothing new
+		// is sealed until it is settled.
+		if err := c.resendPending(ctx); err != nil {
+			return err
+		}
 	}
 	// A sealed batch that the server says follows the wrong head is resent once,
 	// after the chain resumes from the head the server named. One retry is
@@ -160,7 +180,7 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 	for attempt := 0; ; attempt++ {
 		body, contentType := payload, "application/json"
 		if sealed {
-			b, ct, err := c.batch.Seal(route, payload)
+			b, ct, err := c.batch.Seal(route, path, payload)
 			if err != nil {
 				return fmt.Errorf("controlroom: seal %s: %w", path, err)
 			}
@@ -191,12 +211,72 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 				continue
 			}
 		}
-		se := &StatusError{Status: resp.StatusCode, Message: errorText(data), Code: errorCode(data)}
-		if se.Status == http.StatusTooManyRequests || se.Status == http.StatusServiceUnavailable {
-			se.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), time.Now())
+		if sealed && discards(resp.StatusCode) {
+			if err := c.batch.Discard(); err != nil {
+				return fmt.Errorf("controlroom: discard %s batch: %w", path, err)
+			}
 		}
-		return se
+		return statusError(resp, data)
 	}
+}
+
+// resendPending sends the Batcher's pending batch, if one stands, to its own
+// path with its exact bytes, and settles it by the answer: a 2xx accepts it, a
+// 409 batch_head_mismatch resumes from the named head, and a 4xx the
+// deployment writes nothing for discards it. Anything else leaves it pending
+// and is returned. The deployment answers a resend of its head with its first
+// answer and counts events it already has as duplicates, so a resend stores
+// nothing twice; the answer is for the earlier post and is not decoded here.
+func (c *Client) resendPending(ctx context.Context) error {
+	path, body, contentType, ok := c.batch.Pending()
+	if !ok {
+		return nil
+	}
+	resp, data, err := c.send(ctx, path, body, contentType)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+		if err := c.batch.Accept(data); err != nil {
+			return fmt.Errorf("controlroom: record %s batch: %w", path, err)
+		}
+		return nil
+	}
+	if seq, digest, ok := headMismatch(resp.StatusCode, data); ok {
+		if err := c.batch.Resume(seq, digest); err != nil {
+			return fmt.Errorf("controlroom: resume %s chain: %w", path, err)
+		}
+		return nil
+	}
+	if discards(resp.StatusCode) {
+		if err := c.batch.Discard(); err != nil {
+			return fmt.Errorf("controlroom: discard %s batch: %w", path, err)
+		}
+		return nil
+	}
+	return statusError(resp, data)
+}
+
+// discards reports whether a status settles a sealed batch as refused: a 4xx
+// other than 408, 409 and 429. The deployment writes nothing for these, so a
+// new statement for the seq is not a fork. A 408 or a 429 may come after the
+// batch was taken, and a 409 other than a head mismatch is the deployment's
+// record of the seq, so each of those keeps the batch to resend.
+func discards(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
+		return false
+	}
+	return status >= 400 && status <= 499
+}
+
+// statusError is the StatusError of a non-2xx answer.
+func statusError(resp *http.Response, data []byte) *StatusError {
+	se := &StatusError{Status: resp.StatusCode, Message: errorText(data), Code: errorCode(data)}
+	if se.Status == http.StatusTooManyRequests || se.Status == http.StatusServiceUnavailable {
+		se.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), time.Now())
+	}
+	return se
 }
 
 // send posts one request and reads its answer. The response is returned with

@@ -128,12 +128,21 @@ func Open(path string) (*Batcher, error) {
 	return &Batcher{chain: chain, now: time.Now}, nil
 }
 
-// Seal builds and signs the next batch on route over payload. The head moves
-// only on Accept.
-func (b *Batcher) Seal(route string, payload []byte) ([]byte, string, error) {
+// Seal builds and signs the next batch on route over payload, for a post to
+// path. The head moves only on Accept, and the batch stays pending, on disk,
+// until it is settled.
+func (b *Batcher) Seal(route, path string, payload []byte) ([]byte, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.chain.Next(hoststmt.Route(route), payload, b.now())
+	return b.chain.Next(hoststmt.Route(route), path, payload, b.now())
+}
+
+// Pending is the batch Seal signed that is not yet settled, to resend as it is.
+func (b *Batcher) Pending() (string, []byte, string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.chain.PendingBatch()
+	return p.Path, p.Body, p.ContentType, ok
 }
 
 // Accept advances the chain after the deployment took the sealed batch.
@@ -148,4 +157,12 @@ func (b *Batcher) Resume(seq int64, digest string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.chain.Resume(hoststmt.Head{Seq: seq, Digest: digest})
+}
+
+// Discard drops the pending batch after a refusal the deployment wrote nothing
+// for.
+func (b *Batcher) Discard() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.chain.Discard()
 }

@@ -76,14 +76,15 @@ func open(t *testing.T, body []byte, pub []byte) (statement, []byte) {
 
 // A sealed batch names the key file's connector, machine and key, at
 // user-readable custody, verifies with its key, and chains: the second batch
-// follows the first only after Accept.
+// follows the first only after Accept, and no second batch is signed while the
+// first is pending.
 func TestABatchIsSignedAndChained(t *testing.T) {
 	p, key := writeKeyFile(t, 0o600, nil)
 	b, err := Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, ct, err := b.Seal("events", []byte(`{"events":[]}`))
+	body, ct, err := b.Seal("events", "/agent/events", []byte(`{"events":[]}`))
 	if err != nil || ct != hoststmt.ContentType {
 		t.Fatalf("seal: %v %q", err, ct)
 	}
@@ -93,33 +94,39 @@ func TestABatchIsSignedAndChained(t *testing.T) {
 		string(payload) != `{"events":[]}` {
 		t.Fatalf("first statement %+v payload %s", s, payload)
 	}
-	again, _, err := b.Seal("events", []byte(`{"events":[]}`))
-	if err != nil {
-		t.Fatal(err)
+	if _, _, err := b.Seal("events", "/agent/events", []byte(`{"events":[]}`)); !errors.Is(err, hoststmt.ErrBatchPending) {
+		t.Fatalf("a second seal while the first is pending: err = %v", err)
 	}
-	if s2, _ := open(t, again, key.Public()); s2.Seq != 1 {
-		t.Fatalf("an unaccepted batch moved the chain: seq %d", s2.Seq)
+	if path, again, _, ok := b.Pending(); !ok || path != "/agent/events" || string(again) != string(body) {
+		t.Fatalf("the pending batch is not the one sealed: %q %v", path, ok)
 	}
 	if err := b.Accept(nil); err != nil {
 		t.Fatal(err)
 	}
-	next, _, err := b.Seal("events", []byte(`{"events":[]}`))
+	next, _, err := b.Seal("events", "/agent/events", []byte(`{"events":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s3, _ := open(t, next, key.Public()); s3.Seq != 2 || s3.Prev == "" {
 		t.Fatalf("the accepted batch did not chain: %+v", s3)
 	}
-	// A restart continues the chain from the head kept beside the key.
+	// A restart continues the chain from the head kept beside the key, with
+	// the pending batch kept there too, to resend as it was signed.
 	b2, err := Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cont, _, err := b2.Seal("events", []byte(`{}`))
+	if _, kept, _, ok := b2.Pending(); !ok || string(kept) != string(next) {
+		t.Fatal("a restart lost the pending batch")
+	}
+	if err := b2.Accept(nil); err != nil {
+		t.Fatal(err)
+	}
+	cont, _, err := b2.Seal("events", "/agent/events", []byte(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s4, _ := open(t, cont, key.Public()); s4.Seq != 2 {
+	if s4, _ := open(t, cont, key.Public()); s4.Seq != 3 {
 		t.Fatalf("a restart forked the chain: seq %d", s4.Seq)
 	}
 }

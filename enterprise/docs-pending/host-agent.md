@@ -133,7 +133,7 @@ same per-deployment id the lease files use:
 | File | What it holds |
 | --- | --- |
 | `host/report-<id>.lock` | the lock a single live agent holds |
-| `host/report-<id>.chain/` | the signed batch chain's head |
+| `host/report-<id>.chain/` | the signed batch chain's head, and a batch sent but not yet answered, which the agent resends as it is before it signs another |
 | `host/report-<id>.state` | how far each log was sent, and the sandboxes last seen |
 | `host/report-<id>.log` | one line per notable event |
 | `host/report-<id>.stopped` | why the agent stopped, when a refusal stands |

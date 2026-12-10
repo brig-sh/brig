@@ -84,7 +84,7 @@ func TestBatcherKeepsVerifiedReceipt(t *testing.T) {
 	journal := filepath.Join(t.TempDir(), "report-x.receipts.jsonl")
 	b := newTestBatcher(t, k, journal)
 
-	if _, _, err := b.Seal("events", []byte(`{"events":[]}`)); err != nil {
+	if _, _, err := b.Seal("events", "/agent/events", []byte(`{"events":[]}`)); err != nil {
 		t.Fatal(err)
 	}
 	h, ok := b.chain.Pending()
@@ -117,7 +117,7 @@ func TestBatcherKeepsForgedReceipt(t *testing.T) {
 	journal := filepath.Join(t.TempDir(), "report-x.receipts.jsonl")
 	b := newTestBatcher(t, k, journal)
 
-	if _, _, err := b.Seal("sandboxes", []byte(`{}`)); err != nil {
+	if _, _, err := b.Seal("sandboxes", "/agent/sandboxes", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	h, _ := b.chain.Pending()
@@ -139,7 +139,7 @@ func TestBatcherKeepsReceiptForAnotherBatchAsFailed(t *testing.T) {
 	k := compsigtest.GenerateKey(t)
 	journal := filepath.Join(t.TempDir(), "report-x.receipts.jsonl")
 	b := newTestBatcher(t, k, journal)
-	if _, _, err := b.Seal("events", []byte(`{"events":[]}`)); err != nil {
+	if _, _, err := b.Seal("events", "/agent/events", []byte(`{"events":[]}`)); err != nil {
 		t.Fatal(err)
 	}
 	h, _ := b.chain.Pending()
@@ -160,7 +160,7 @@ func TestBatcherKeepsNoneWhenNoReceipt(t *testing.T) {
 	k := compsigtest.GenerateKey(t)
 	journal := filepath.Join(t.TempDir(), "report-x.receipts.jsonl")
 	b := newTestBatcher(t, k, journal)
-	if _, _, err := b.Seal("events", []byte(`{"events":[]}`)); err != nil {
+	if _, _, err := b.Seal("events", "/agent/events", []byte(`{"events":[]}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Accept([]byte(`{"accepted":0,"duplicates":0,"rejected":0}`)); err != nil {
