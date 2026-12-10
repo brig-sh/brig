@@ -98,6 +98,10 @@ func TestDecide(t *testing.T) {
 			want: Refused, refusal: []string{"contained this host", "did not start", "administrator", "release"}},
 		{name: "host contained beside a good stored lease", in: Input{Record: &rec, FetchErr: ErrContained, Stored: ptr(good), Now: testNow},
 			want: Refused, refusal: []string{"contained this host"}},
+		{name: "host key off", in: Input{Record: &rec, FetchErr: ErrKeyOff, Now: testNow},
+			want: Refused, refusal: []string{"turned this host's key off", "did not start", "administrator", "brig login"}},
+		{name: "host key off beside a good stored lease", in: Input{Record: &rec, FetchErr: ErrKeyOff, Stored: ptr(good), Now: testNow},
+			want: Refused, refusal: []string{"turned this host's key off"}},
 		{name: "sign-in invalid", in: Input{Record: &rec, FetchErr: ErrSignInInvalid, Stored: ptr(good), Now: testNow},
 			want: Refused, refusal: []string{"no longer accepts your sign-in", "brig login"}},
 		{name: "policy revoked", in: Input{Record: &rec, FetchErr: ErrPolicyRevoked, Stored: ptr(good), Now: testNow},
@@ -177,7 +181,7 @@ func TestDecideRefusalsAreNeverOutages(t *testing.T) {
 	s := newSigner(t)
 	rec := s.record()
 	good := s.signMap(t, statementMap(policyMap("team", 5, docYAML)))
-	for _, err := range []error{ErrRevoked, ErrContained, ErrSignInInvalid, ErrPolicyRevoked, ErrUnknownHost} {
+	for _, err := range []error{ErrRevoked, ErrContained, ErrKeyOff, ErrSignInInvalid, ErrPolicyRevoked, ErrUnknownHost} {
 		for _, stored := range []*Signed{nil, &good} {
 			if d := Decide(Input{Record: &rec, FetchErr: err, Stored: stored, Now: testNow}); d.Outcome != Refused || d.Refusal == "" {
 				t.Errorf("%v with stored %v: outcome %s", err, stored != nil, d.Outcome)
@@ -207,6 +211,18 @@ func TestDecideContainedIsNotRevoked(t *testing.T) {
 	want := rec.Deployment + " revoked this host, so this run did not start. Ask an administrator of " + rec.Deployment + " to restore it"
 	if revoked != want {
 		t.Errorf("revoked refusal = %q, want %q", revoked, want)
+	}
+}
+
+// A host whose key is off is not told it was revoked, nor to have it revoked:
+// the administrator finds nothing revoked to restore, and a revoke is final
+// for that person and machine.
+func TestDecideKeyOffIsNotRevoked(t *testing.T) {
+	s := newSigner(t)
+	rec := s.record()
+	keyOff := Decide(Input{Record: &rec, FetchErr: ErrKeyOff, Now: testNow}).Refusal
+	if strings.Contains(keyOff, "revoke") || strings.Contains(keyOff, "restore") {
+		t.Errorf("key-off refusal = %q, holds the revoked text", keyOff)
 	}
 }
 

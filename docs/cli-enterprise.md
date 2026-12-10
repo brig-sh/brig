@@ -128,6 +128,14 @@ after which you run `brig login` again. A run that gets a `host_revoked`
 answer with the reason `contained` to its lease request does not start,
 keeps no marker either, and asks the deployment again at the next run.
 
+A host whose key the deployment turned off, by an administrator or because
+two batch chains were signed with one key, is not revoked either, and there
+is nothing for an administrator to restore. The deployment answers
+`host_revoked` with the reason `key_off`. `brig login` keeps the sign-in and
+the host record as they were, keeps no marker, and says to ask an
+administrator. A run does not start, keeps no marker, and says to run
+`brig login` again and to ask an administrator if that is refused.
+
 ## The host lease
 
 A host that `brig login` enrolled asks the deployment for a lease at the start
