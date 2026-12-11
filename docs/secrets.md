@@ -302,10 +302,10 @@ To recover:
 
 1. Make sure Claude Code works on the host. Log in there again if it asks.
 2. Run `brig secret import claude-code`.
-3. Start the run again. The import does not reach a sandbox that is
-   running; the next `brig run` writes the new copy into it. A Claude Code
-   process that is already running in the sandbox keeps the spent login in
-   memory, so restart the agent too.
+3. The import does not update a running sandbox on its own. The new copy
+   is delivered the next time you run the agent, open a shell, or execute a
+   command in that sandbox. Restart any Claude Code process that is already
+   running there, since it keeps the old login in memory.
 
 Brig cannot warn about this before the run. A run reads only Brig's own
 copy and never the host's login, so it cannot see that either side
@@ -839,7 +839,9 @@ The import copies the host's own refresh token. Brig and Claude Code on the
 host then hold the same pair, and whichever side refreshes first invalidates
 the copy the other holds. Brig's write-back keeps its own store current. It
 does not reach the host's Claude Code. Do not run Claude Code on the host
-against the same account during a brokered run.
+against the same account during a brokered run. See
+[A spent Claude Code login](#a-spent-claude-code-login) for the non-brokered
+case and recovery steps.
 
 ### The renewal journal
 
