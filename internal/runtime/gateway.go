@@ -59,10 +59,12 @@ import (
 //
 // vz needs none of this: it gets NAT from vmnet directly.
 
+// gatewayReadyTimeout bounds the wait for a gateway we just started. It is a
+// local process opening two unix sockets, so this is generous. A variable so a
+// test can shorten it.
+var gatewayReadyTimeout = 10 * time.Second
+
 const (
-	// gatewayReadyTimeout bounds the wait for a gateway we just started. It
-	// is a local process opening two unix sockets, so this is generous.
-	gatewayReadyTimeout = 10 * time.Second
 	gatewayPollInterval = 100 * time.Millisecond
 
 	// gatewayStopTimeout bounds the wait for one to go away. Nothing is
@@ -654,6 +656,12 @@ func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec strin
 		}
 		time.Sleep(gatewayPollInterval)
 	}
+	// The child may still come up after we gave up on it, and it would then
+	// serve the socket with no record beside it, where no stop could find it.
+	// The argv check keeps a pid that changed hands out of reach.
+	if pid != 0 && ownsGateway(pid, sock) {
+		signalGateway(pid, func() bool { return ownsGateway(pid, sock) || listensOn(pid, sock) })
+	}
 	return "", fmt.Errorf("the network gateway did not come up at %s within %s; see %s",
 		sock, gatewayReadyTimeout, logPath)
 }
@@ -1062,6 +1070,18 @@ func shutDownGateway(name string) {
 func stopGatewayAt(sock string) bool {
 	pid, ok := gatewayPID(sock)
 	if !ok || !ownsGateway(pid, sock) {
+		// A gateway can still be running without its record: one that came
+		// up after its start gave up on it, or one whose record was lost.
+		// Without this fallback nothing could stop it, and every later run
+		// of the sandbox was refused. The listener on brig's own socket is
+		// that gateway when its argv names the socket -- the argument
+		// listensOn makes -- and anything else listening there is not
+		// brig's to signal.
+		if pid, ok := listenerPID(qemuGatewaySocket(sock)); ok && ownsGateway(pid, sock) {
+			if !signalGateway(pid, func() bool { return ownsGateway(pid, sock) || listensOn(pid, sock) }) {
+				return false
+			}
+		}
 		// Nothing of ours is running: either it never was, or the pid now
 		// belongs to something else, which is not brig's to signal. The record
 		// is stale either way, and keeping it would have every later sweep
