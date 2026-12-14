@@ -135,9 +135,11 @@ func TestAGatewayThatMissesItsStartIsStopped(t *testing.T) {
 	gatewayReadyTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { gatewayReadyTimeout = old })
 	// A gateway that never answers: the shell's argv reads as a gateway on
-	// sock, and it only sleeps.
+	// sock, and it only sleeps. Not exec: that would drop the argv the stop
+	// matches on. The trap takes the sleep down with the shell.
 	bin := filepath.Join(t.TempDir(), "hull")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 60\n"), 0o700); err != nil {
+	script := "#!/bin/sh\ntrap 'kill $! 2>/dev/null; exit 0' TERM\nsleep 60 &\nwait\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

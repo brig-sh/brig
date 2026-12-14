@@ -642,19 +642,30 @@ func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec strin
 		go func() { _ = cmd.Wait() }()
 	}
 
+	// Recorded only once something is answering, and only for the process
+	// that is answering: a record written before the wait would claim a
+	// gateway that never came up, and one written for a pid that lost the
+	// race would name a process that has exited.
+	ready := func() {
+		if spec != "" && pid != 0 && ownsGateway(pid, sock) {
+			writeGatewayRecord(sock, pid, spec)
+		}
+	}
 	deadline := time.Now().Add(gatewayReadyTimeout)
 	for time.Now().Before(deadline) {
 		if gatewayReachable(sock) {
-			// Recorded only once something is answering, and only for the
-			// process that is answering: a record written before the wait
-			// would claim a gateway that never came up, and one written for a
-			// pid that lost the race would name a process that has exited.
-			if spec != "" && pid != 0 && ownsGateway(pid, sock) {
-				writeGatewayRecord(sock, pid, spec)
-			}
+			ready()
 			return sock, nil
 		}
 		time.Sleep(gatewayPollInterval)
+	}
+	// One last look before giving up. A gateway that came up just after the
+	// deadline is a working gateway, and a concurrent brig polling the same
+	// socket may already have taken it as its own; stopping it would take the
+	// network from that brig's guest.
+	if gatewayReachable(sock) {
+		ready()
+		return sock, nil
 	}
 	// The child may still come up after we gave up on it, and it would then
 	// serve the socket with no record beside it, where no stop could find it.
@@ -1077,15 +1088,20 @@ func stopGatewayAt(sock string) bool {
 		// that gateway when its argv names the socket -- the argument
 		// listensOn makes -- and anything else listening there is not
 		// brig's to signal.
+		//
+		// A listener that survives the kill keeps the record, stale or not:
+		// PruneNetworks sweeps by the .pid files, and the record is what
+		// keeps this socket in that sweep's sight.
 		if pid, ok := listenerPID(qemuGatewaySocket(sock)); ok && ownsGateway(pid, sock) {
 			if !signalGateway(pid, func() bool { return ownsGateway(pid, sock) || listensOn(pid, sock) }) {
 				return false
 			}
 		}
-		// Nothing of ours is running: either it never was, or the pid now
-		// belongs to something else, which is not brig's to signal. The record
-		// is stale either way, and keeping it would have every later sweep
-		// re-examine a process it must not touch.
+		// Nothing of ours is running now: either it never was, it was just
+		// stopped above, or the pid now belongs to something else, which is
+		// not brig's to signal. The record is stale either way, and keeping
+		// it would have every later sweep re-examine a process it must not
+		// touch.
 		clearGatewayRecord(sock)
 		return !gatewayReachable(sock)
 	}
