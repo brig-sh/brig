@@ -87,7 +87,8 @@ enrolled, the signing key id with its algorithm and the reporting key id with
 its custody, whether the reporting agent runs, when it last reported and why it
 stopped, your answer to containment at login, the last containment command
 (its op, sandbox, issuer, time and outcome), then the stored lease: its state (current, expired or none), expiry,
-policy scope and policy revision. It shows a lease only after it verifies it
+policy scope and policy revision, or none for a policy that binds nothing,
+such as one of routes only. It shows a lease only after it verifies it
 with the pinned key, and asks no server. It never prints the host key, the
 public key or the reporting key.
 With --json it prints one JSON object with the same fields. With no record it

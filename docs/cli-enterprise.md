@@ -205,7 +205,7 @@ directory (`~/.brig`, or `BRIG_STATE_DIR`), as 0600 files in a 0700 directory:
 | --- | --- |
 | `lease-<id>.json` | The last accepted lease of a deployment: the signed bytes, the signature and the key id. Brig verifies it again each time it loads it. |
 | `floor-<id>.json` | The highest `head_seq` accepted for each policy scope of a deployment. |
-| `runs.jsonl` | One JSON line for each attached run that started on an enrolled host, with the sandbox, the image digest, the policy scope and revision, and the lease state (`current`, `out_of_lease` or `none`). Brig writes it when the run attaches, so a `--detach` run, a `--json` run, a graphical agent and a runtime other than hull write no line. |
+| `runs.jsonl` | One JSON line for each attached run that started on an enrolled host, with the sandbox, the image digest, the policy scope and revision, and the lease state (`current`, `out_of_lease` or `none`). The policy scope and revision are empty when the lease carries no policy, or one that binds nothing, such as a policy of routes only: that run went under your local policies. Brig writes it when the run attaches, so a `--detach` run, a `--json` run, a graphical agent and a runtime other than hull write no line. |
 
 `<id>` is the first 16 hex digits of the SHA-256 of the deployment URL. A
 failure to write `runs.jsonl` prints one line and never stops the run. `brig
@@ -266,7 +266,8 @@ policy revision come from the lease Brig kept. Brig verifies it with the signing
 key the host record pinned before it shows it, and sends no request. The state
 is `current`, `expired`, `none` or `revoked`. A lease that is missing, or does
 not verify, is `none`, and its other fields are `none` too. A lease with no
-policy has `none` for the policy fields.
+policy, or with a policy that binds nothing, such as one of routes only, has
+`none` for the policy fields.
 
 `brig host env` prints one line, `CONTROL_ROOM_BRIG_AGENT_KEY=<host key>`, for a
 reporting agent to read. It prints the line only when its output is a pipe or a
