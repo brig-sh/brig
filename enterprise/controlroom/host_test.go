@@ -227,19 +227,21 @@ func TestNoServedRequestReachesTheRoom(t *testing.T) {
 func TestBrokerLinesTheRoomReceives(t *testing.T) {
 	f, r, h := setupHost(t, true)
 	const at = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker "
-	route := at + "workload=w sandbox=brig-7f3a route=anthropic method=POST path=/v1/messages dur=1ms "
-	mcp := at + "sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear method=tools/call tool=t "
+	// Fields in the order writeAudit, auditToolUse, writeMCPRecord and
+	// writeMCPAudit write them.
+	route := at + "workload=w sandbox=brig-7f3a route=anthropic method=POST path=/v1/messages "
+	mcp := at + "sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear "
 	lines := []string{
-		route + "status=429",                                                    // upstream 429, no check
-		route + "status=500",                                                    // upstream 500, no check
-		route + "status=401 renew=failed",                                       // upstream 401 after a failed renewal
-		route + "status=403 check=body policy=p rule=r reason=x",                // request.body refusal
-		route + "status=401 check=expired",                                      // session token refusal
-		route + "status=502 check=upstream",                                     // the broker could not reach the upstream
-		route + "check=tool_use reason=tool=Bash",                               // a tool call rewritten in the answer, no status
-		mcp + "verdict=forwarded status=502 dur=1ms",                            // MCP upstream 502
-		mcp + "verdict=refused:method status=405 dur=1ms",                       // MCP proxy refusal
-		at + "sandbox=brig-7f3a path=brig-7f3a kind=mcp status=401 check=token", // MCP token refusal before the proxy
+		route + "status=429 dur=1ms",                                               // upstream 429, no check
+		route + "status=500 dur=1ms",                                               // upstream 500, no check
+		route + "status=401 dur=1ms renew=failed",                                  // upstream 401 after a failed renewal
+		route + "status=403 dur=1ms check=body policy=p rule=r reason=x",           // request.body refusal
+		route + "status=401 dur=1ms check=expired",                                 // session token refusal
+		route + "status=502 dur=1ms check=upstream",                                // the broker could not reach the upstream
+		route + "check=tool_use reason=tool=Bash",                                  // a tool call rewritten in the answer, no status
+		mcp + "method=tools/call tool=t verdict=forwarded status=502 dur=1ms",      // MCP upstream 502
+		mcp + "method=tools/call tool=t verdict=refused:method status=405 dur=1ms", // MCP proxy refusal
+		mcp + "status=401 check=token",                                             // MCP token refusal before the proxy
 	}
 	writeFile(t, h.audit(), strings.Join(lines, "\n")+"\n")
 	tick(r, 2)
@@ -261,8 +263,8 @@ func TestBrokerLinesTheRoomReceives(t *testing.T) {
 func TestABrokerProbeCountedAsNothingKeepsTheKind(t *testing.T) {
 	f, r, h := setupHost(t, true)
 	const route = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=w sandbox=brig-7f3a " +
-		"route=anthropic method=POST path=/v1/messages dur=1ms "
-	forwarded, refusal := route+"status=429", route+"status=403 check=body policy=p rule=r reason=x"
+		"route=anthropic method=POST path=/v1/messages "
+	forwarded, refusal := route+"status=429 dur=1ms", route+"status=403 dur=1ms check=body policy=p rule=r reason=x"
 	f.mu.Lock()
 	f.ignores = map[string]bool{forwarded: true}
 	f.mu.Unlock()
@@ -285,7 +287,7 @@ func TestABrokerProbeCountedAsNothingKeepsTheKind(t *testing.T) {
 		t.Fatalf("offset = %d, want %d, past both lines", off, fi.Size())
 	}
 	// A refusal written later is sent too.
-	later := route + "status=401 check=expired"
+	later := route + "status=401 dur=1ms check=expired"
 	appendLines(t, h.audit(), later+"\n")
 	tick(r, 2)
 	if got := f.all(); len(got) != 3 || got[2].Line != later {
