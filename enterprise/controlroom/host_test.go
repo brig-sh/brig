@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -216,6 +217,79 @@ func TestNoServedRequestReachesTheRoom(t *testing.T) {
 	fi, _ := os.Stat(h.audit())
 	if r.offsets[KindBrokerDecision+":audit.log"] != fi.Size() {
 		t.Fatalf("offset = %d, want past the served lines too", r.offsets[KindBrokerDecision+":audit.log"])
+	}
+}
+
+// The host agent picks a broker line by its status and check alone, so an
+// error status the upstream sent goes out beside the broker's refusals. Only
+// the check and the MCP verdict on the line tell them apart, so each line
+// must arrive as the broker wrote it.
+func TestBrokerLinesTheRoomReceives(t *testing.T) {
+	f, r, h := setupHost(t, true)
+	const at = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker "
+	route := at + "workload=w sandbox=brig-7f3a route=anthropic method=POST path=/v1/messages dur=1ms "
+	mcp := at + "sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear method=tools/call tool=t "
+	lines := []string{
+		route + "status=429",                                                    // upstream 429, no check
+		route + "status=500",                                                    // upstream 500, no check
+		route + "status=401 renew=failed",                                       // upstream 401 after a failed renewal
+		route + "status=403 check=body policy=p rule=r reason=x",                // request.body refusal
+		route + "status=401 check=expired",                                      // session token refusal
+		route + "status=502 check=upstream",                                     // the broker could not reach the upstream
+		route + "check=tool_use reason=tool=Bash",                               // a tool call rewritten in the answer, no status
+		mcp + "verdict=forwarded status=502 dur=1ms",                            // MCP upstream 502
+		mcp + "verdict=refused:method status=405 dur=1ms",                       // MCP proxy refusal
+		at + "sandbox=brig-7f3a path=brig-7f3a kind=mcp status=401 check=token", // MCP token refusal before the proxy
+	}
+	writeFile(t, h.audit(), strings.Join(lines, "\n")+"\n")
+	tick(r, 2)
+	all := f.all()
+	if len(all) != len(lines) {
+		t.Fatalf("sent %d events, want %d", len(all), len(lines))
+	}
+	for i, e := range all {
+		if e.Kind != KindBrokerDecision || e.Line != lines[i] {
+			t.Errorf("event %d = %s %q, want %s %q", i, e.Kind, e.Line, KindBrokerDecision, lines[i])
+		}
+	}
+}
+
+// A deployment may drop a line it does not keep and answer it counted as
+// nothing. When that line is the broker kind's probe, the kind must stay on:
+// a probe answered all rejected stops the kind, and the lines after it would
+// never be sent.
+func TestABrokerProbeCountedAsNothingKeepsTheKind(t *testing.T) {
+	f, r, h := setupHost(t, true)
+	const route = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=w sandbox=brig-7f3a " +
+		"route=anthropic method=POST path=/v1/messages dur=1ms "
+	forwarded, refusal := route+"status=429", route+"status=403 check=body policy=p rule=r reason=x"
+	f.mu.Lock()
+	f.ignores = map[string]bool{forwarded: true}
+	f.mu.Unlock()
+	writeFile(t, h.audit(), forwarded+"\n"+refusal+"\n")
+	tick(r, 3)
+	f.mu.Lock()
+	batches := slices.Clone(f.events)
+	f.mu.Unlock()
+	if len(batches) < 2 || len(batches[0]) != 1 || batches[0][0].Line != forwarded {
+		t.Fatalf("batches = %v, want the forwarded line alone as the probe, then the refusal", batches)
+	}
+	if got := f.all(); len(got) != 2 || got[1].Line != refusal {
+		t.Fatalf("sent %v, want the forwarded line, then the refusal", got)
+	}
+	if s := r.Stats(); len(s.Refused) != 0 || s.Accepted != 1 || s.Rejected != 0 {
+		t.Fatalf("refused = %v, accepted = %d, rejected = %d; want none, 1, 0", s.Refused, s.Accepted, s.Rejected)
+	}
+	fi, _ := os.Stat(h.audit())
+	if off := r.offsets[KindBrokerDecision+":audit.log"]; off != fi.Size() {
+		t.Fatalf("offset = %d, want %d, past both lines", off, fi.Size())
+	}
+	// A refusal written later is sent too.
+	later := route + "status=401 check=expired"
+	appendLines(t, h.audit(), later+"\n")
+	tick(r, 2)
+	if got := f.all(); len(got) != 3 || got[2].Line != later {
+		t.Fatalf("sent %v, want the later refusal last", got)
 	}
 }
 

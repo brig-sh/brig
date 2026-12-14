@@ -24,6 +24,7 @@ type fakeRoom struct {
 	sandboxes [][]Sandbox
 	events    [][]Event
 	takes     map[string]bool // kinds it stores as themselves
+	ignores   map[string]bool // lines it drops and counts as nothing, as a deployment drops a line it ignores
 	status    int
 	retry     string // Retry-After sent with status
 	seenKeys  map[string]bool
@@ -80,6 +81,7 @@ func (f *fakeRoom) handler(t *testing.T) http.Handler {
 			for _, e := range body.Events {
 				k := fmt.Sprintf("%s:%d:%s", e.File, e.Offset, e.Line)
 				switch {
+				case f.ignores[e.Line]:
 				case !f.takes[e.Kind]:
 					rej++
 				case f.seenKeys[k]:
