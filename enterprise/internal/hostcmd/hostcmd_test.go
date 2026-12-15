@@ -84,6 +84,10 @@ func canon(t *testing.T, raw string) string {
 
 func TestStatus(t *testing.T) {
 	def, oth := canon(t, signedIn), canon(t, other)
+	accepted := rec(def, true, "sre")
+	accepted.Contain = hostlease.ContainAccepted
+	declined := rec(def, true, "sre")
+	declined.Contain = hostlease.ContainDeclined
 	tests := []struct {
 		name    string
 		recs    []hostlease.HostRecord
@@ -101,6 +105,10 @@ func TestStatus(t *testing.T) {
 			[]string{"Signing key:      k-7 (ed25519)"}, nil},
 		{"not report only", []hostlease.HostRecord{rec(def, false, "sre")}, []string{"status"},
 			[]string{"not limited to reporting"}, []string{"can report and nothing else"}},
+		{"containment accepted", []hostlease.HostRecord{accepted}, []string{"status"},
+			[]string{"report-only; takes a signed kill or credential revoke"}, []string{"can report and nothing else"}},
+		{"containment declined", []hostlease.HostRecord{declined}, []string{"status"},
+			[]string{"can report and nothing else"}, []string{"takes a signed kill"}},
 		{"named deployment differs", []hostlease.HostRecord{rec(def, true, "sre"), rec(oth, true, "ops")}, []string{"status", other},
 			[]string{oth, "ops"}, []string{"sre"}},
 		{"not enrolled", nil, []string{"status"},
