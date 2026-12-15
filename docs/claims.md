@@ -308,6 +308,9 @@ the guest has none.
 | "The broker holds the supplied token in memory until shortly before it expires, and drops it when a sandbox registers its source again and when the last sandbox that uses it is removed or revoked." | MCP servers | `go:TestHelperTokensCachesUntilNearExpiry` `go:TestMCPSourceCacheClearedByRegistrationAndRemoval` |
 | "The broker replaces the supplied token in a response, as it does any credential." | MCP servers | `go:TestProxySourceTokenRedacted` |
 | "A secret that a supplied credential replaces stays out of the guest." | MCP servers | `go:TestSourceReplacedSecretStillWithheld` |
+| "No other server gets the header: not another preset, and not a server with a `url` you wrote." | MCP servers | `go:TestMCPNofirePresetSendsTheSandboxName` `go:TestMCPPresetSendsSandboxName` `go:TestServeNeverForwardsGuestSandboxHeader` |
+| "No policy field turns it on." | MCP servers | `go:TestParseRefusesSendSandboxNameInAPolicy` |
+| "The broker never forwards a `Brig-Sandbox` that the guest sends, on any server, whatever `inject.headers.allow` says." | MCP servers | `go:TestServeNeverForwardsGuestSandboxHeader` `go:TestServeSendsSandboxNameWhenTargetAsks` `go:TestMCPNofirePresetSendsTheSandboxName` |
 | "A run whose build supplies no credential refuses a preset server with no `credential.secretRef`." | MCP servers | `go:TestCommunityRefusesNoFireWithoutCredential` `smoke:brig refuses a preset MCP server with no credential when the build supplies none` |
 | "The plan and the approval show the source's name and its address, with any character a terminal would not show as itself escaped." | MCP servers | `go:TestPlanMCPSourceTextIsPrintable` `go:TestApprovalDigestChangesWithCredentialSource` |
 | "A step of the build that may ask you something runs only after the approval." | MCP servers | `go:TestMCPCredentialPrepareWaitsForTheApproval` `go:TestMCPCredentialPrepareRunsBeforeTheBoot` |

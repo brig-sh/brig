@@ -102,10 +102,12 @@ type mcpServers struct {
 // never does, so the same servers can arrive with another source or none. A
 // registration of the same servers with a source replaces the stored one in
 // place, and one without keeps it, so neither revokes the running agent's
-// token. source holds nil for a server with no source.
+// token. source holds nil for a server with no source. sendSandboxName
+// follows from the server's preset, so sameMCP need not compare it.
 type mcpServer struct {
-	server v1alpha1.MCPServer
-	source *atomic.Pointer[mcpproxy.Source]
+	server          v1alpha1.MCPServer
+	source          *atomic.Pointer[mcpproxy.Source]
+	sendSandboxName bool
 }
 
 // sameMCP reports whether two registrations name the same workload and the
@@ -325,7 +327,10 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 			source.Store(&mcpproxy.Source{URL: src.URL, Args: slices.Clone(src.Args)})
 			sources = append(sources, *source.Load())
 		}
-		servers[e.Name] = mcpServer{server: e, source: source}
+		// Read from the preset the broker expanded, not from the
+		// registration, so neither brig nor a policy turns it on.
+		servers[e.Name] = mcpServer{server: e, source: source,
+			sendSandboxName: policy.MCPPresetSendsSandboxName(e.Preset)}
 	}
 	data := mcpServers{workload: secret.Workload{Sandbox: req.ID, Profile: req.Profile}, servers: servers}
 	resp, status, err := s.registerService(mcpKind, req.ID, internal, data)
@@ -467,7 +472,8 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 	// resolved for it, as a route of that session resolves.
 	wl := reg.workload
 	wl.Session = session
-	s.mcpProxy.Serve(w, r.WithContext(ctx), mcpproxy.Target{Sandbox: wl, Server: srv.server, Source: srv.source.Load()})
+	s.mcpProxy.Serve(w, r.WithContext(ctx), mcpproxy.Target{Sandbox: wl, Server: srv.server, Source: srv.source.Load(),
+		SendSandboxName: srv.sendSandboxName})
 }
 
 // writeMCPAudit writes the line of one MCP request refused before the proxy.
