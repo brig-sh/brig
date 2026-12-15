@@ -82,9 +82,9 @@ keychain. The deployment is URL, else BRIG_NOFIRE_URL, else
 https://my.nofire.ai.
 
 brig host status prints what the record holds: the deployment, the host name,
-the connector id, the team, whether the host key can only report, when the host
-enrolled, the signing key id with its algorithm and the reporting key id with
-its custody, whether the reporting agent runs, when it last reported and why it
+the connector id, the teams as of the last brig login, whether the host key
+can only report, when the host enrolled, the signing key id with its algorithm
+and the reporting key id with its custody, whether the reporting agent runs, when it last reported and why it
 stopped, your answer to containment at login, the last containment command
 (its op, sandbox, issuer, time and outcome), then the stored lease: its state (current, expired or none), expiry,
 policy scope and policy revision. It shows a lease only after it verifies it
@@ -251,14 +251,17 @@ func leaseFields(rec hostlease.HostRecord) LeaseFields {
 // statusDTO is the shape of brig host status --json, under data. It has no
 // field for the host key or the public key.
 type statusDTO struct {
-	Enrolled     bool   `json:"enrolled"`
-	Deployment   string `json:"deployment"`
-	Host         string `json:"host,omitempty"`
-	ConnectorID  string `json:"connector_id,omitempty"`
-	Team         string `json:"team,omitempty"`
-	ReportOnly   *bool  `json:"report_only,omitempty"`
-	EnrolledAt   string `json:"enrolled_at,omitempty"`
-	SigningKeyID string `json:"signing_key_id,omitempty"`
+	Enrolled    bool   `json:"enrolled"`
+	Deployment  string `json:"deployment"`
+	Host        string `json:"host,omitempty"`
+	ConnectorID string `json:"connector_id,omitempty"`
+	Team        string `json:"team,omitempty"`
+	// Teams is every team of the host as of the last brig login. Team stays
+	// for a reader written before the list.
+	Teams        []string `json:"teams,omitempty"`
+	ReportOnly   *bool    `json:"report_only,omitempty"`
+	EnrolledAt   string   `json:"enrolled_at,omitempty"`
+	SigningKeyID string   `json:"signing_key_id,omitempty"`
 	// SigningAlgorithm is the algorithm of the pinned key. A record written
 	// before Brig pinned it shows ed25519, so the person sees why its leases
 	// are refused.
@@ -375,7 +378,7 @@ func statusCmd(out io.Writer, args []string) error {
 		ar := running
 		dto = statusDTO{
 			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
-			Team: rec.Team, ReportOnly: &ro, EnrolledAt: enrolledAt,
+			Team: rec.Team, Teams: rec.TeamList(), ReportOnly: &ro, EnrolledAt: enrolledAt,
 			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm,
 			ReportingKeyID: rec.ReportingKeyID, ReportingCustody: rec.ReportingCustody,
 			RevokedAt: revokedAt, AgentRunning: &ar, AgentLastReport: lastReport, AgentStopped: clean(stopped),
@@ -392,15 +395,21 @@ func statusCmd(out io.Writer, args []string) error {
 		fmt.Fprintf(out, "This host is not enrolled with %s. brig login enrolls it.\n", d)
 		return nil
 	}
-	team := rec.Team
-	if team == "" {
-		team = "none"
+	// A host is in every team of its owner, so status shows them all, as the
+	// last brig login saw them.
+	teams := "none"
+	if list := rec.TeamList(); len(list) != 0 {
+		cleaned := make([]string, len(list))
+		for i, t := range list {
+			cleaned[i] = clean(t)
+		}
+		teams = strings.Join(cleaned, ", ")
 	}
 	row := func(label, v string) { fmt.Fprintf(out, "%-17s %s\n", label+":", v) }
 	row("Deployment", d.String())
 	row("Host", clean(rec.Host))
 	row("Connector", clean(rec.ConnectorID))
-	row("Team", clean(team))
+	row("Teams", teams)
 	if rec.ReportOnly {
 		row("Host key", "can report and nothing else")
 	} else {

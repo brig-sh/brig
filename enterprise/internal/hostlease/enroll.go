@@ -115,15 +115,20 @@ func (d Deps) withDefaults() Deps {
 
 // HostRecord is one enrollment of this host with one deployment.
 type HostRecord struct {
-	Deployment       string `json:"deployment"`
-	ConnectorID      string `json:"connector_id"`
-	Host             string `json:"host"`
-	MachineID        string `json:"machine_id"`
-	Team             string `json:"team,omitempty"`
-	ReportOnly       bool   `json:"report_only"`
-	HostKey          string `json:"host_key"`
-	SigningKeyID     string `json:"signing_key_id"`
-	SigningPublicKey []byte `json:"signing_public_key"`
+	Deployment  string `json:"deployment"`
+	ConnectorID string `json:"connector_id"`
+	Host        string `json:"host"`
+	MachineID   string `json:"machine_id"`
+	Team        string `json:"team,omitempty"`
+	// Teams is every team the signed-in person was in at the last brig login.
+	// A host belongs to all the teams of its owner, not to one of them, so
+	// Team alone cannot describe it. A record written before Brig kept the
+	// list has only Team; TeamList reads either.
+	Teams            []string `json:"teams,omitempty"`
+	ReportOnly       bool     `json:"report_only"`
+	HostKey          string   `json:"host_key"`
+	SigningKeyID     string   `json:"signing_key_id"`
+	SigningPublicKey []byte   `json:"signing_public_key"`
 	// SigningAlgorithm is the algorithm of SigningPublicKey. It is empty in a
 	// record written before Brig pinned it, which means ed25519; see
 	// Algorithm.
@@ -204,10 +209,13 @@ type enrollSigningKey struct {
 
 type enrollResponse struct {
 	Connector struct {
-		ID         string `json:"id"`
-		Host       string `json:"host"`
-		Team       string `json:"team"`
-		ReportOnly bool   `json:"report_only"`
+		ID   string `json:"id"`
+		Host string `json:"host"`
+		Team string `json:"team"`
+		// Teams is nil when an older server does not send it, and empty when
+		// the person is in no team.
+		Teams      []string `json:"teams"`
+		ReportOnly bool     `json:"report_only"`
 	} `json:"connector"`
 	HostKey string `json:"host_key"`
 	// Capabilities is what the deployment grants this host, as a lease names
@@ -353,6 +361,7 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		Host:             host,
 		MachineID:        mid,
 		Team:             r.Connector.Team,
+		Teams:            answerTeams(r),
 		ReportOnly:       r.Connector.ReportOnly,
 		HostKey:          r.HostKey,
 		SigningKeyID:     r.Signing.KeyID,
@@ -368,6 +377,30 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		rec.Host = h
 	}
 	return rec, nil
+}
+
+// answerTeams is the team list of an enrollment answer. An older server sends
+// only team, which then is the one team the host is known to be in.
+func answerTeams(r enrollResponse) []string {
+	if r.Connector.Teams != nil {
+		return r.Connector.Teams
+	}
+	if r.Connector.Team != "" {
+		return []string{r.Connector.Team}
+	}
+	return nil
+}
+
+// TeamList is the teams of the record as of the last brig login. A record
+// written before Brig kept the list holds only Team, which is then the list.
+func (r HostRecord) TeamList() []string {
+	if len(r.Teams) != 0 {
+		return r.Teams
+	}
+	if r.Team != "" {
+		return []string{r.Team}
+	}
+	return nil
 }
 
 // checkAnswer validates a 200 answer and returns the signing public key. The

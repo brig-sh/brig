@@ -120,6 +120,69 @@ func TestEnrollSendsTheRequestAndReturnsTheRecord(t *testing.T) {
 	}
 }
 
+// The answer names every team of the person. An older server sends only
+// team, which is then the one team the record keeps; with neither, none.
+func TestEnrollKeepsTheTeams(t *testing.T) {
+	tests := []struct {
+		name string
+		mod  func(m map[string]any)
+		team string
+		want []string
+	}{
+		{"teams", func(m map[string]any) {
+			m["connector"].(map[string]any)["teams"] = []string{"sre", "payments"}
+		}, "sre", []string{"sre", "payments"}},
+		{"only team, from an older server", nil, "sre", []string{"sre"}},
+		{"neither", func(m map[string]any) { delete(m["connector"].(map[string]any), "team") }, "", nil},
+		{"an empty list", func(m map[string]any) {
+			c := m["connector"].(map[string]any)
+			delete(c, "team")
+			c["teams"] = []string{}
+		}, "", nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := testPub(t)
+			d := serve(t, reply(200, answer(pub, tc.mod)))
+			rec, err := Enroll(context.Background(), testDeps(), d, testToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Team != tc.team || len(rec.Teams) != len(tc.want) || strings.Join(rec.Teams, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("team %q teams %q, want %q %q", rec.Team, rec.Teams, tc.team, tc.want)
+			}
+			// The record survives the keychain's JSON with the list intact.
+			b, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var back HostRecord
+			if err := json.Unmarshal(b, &back); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(back.TeamList(), ",") != strings.Join(tc.want, ",") {
+				t.Errorf("after a round trip TeamList = %q, want %q", back.TeamList(), tc.want)
+			}
+		})
+	}
+}
+
+// A record written before Brig kept the list has only Team.
+func TestTeamListOfAnOldRecord(t *testing.T) {
+	for _, tc := range []struct {
+		rec  HostRecord
+		want string
+	}{
+		{HostRecord{Team: "sre"}, "sre"},
+		{HostRecord{}, ""},
+		{HostRecord{Team: "sre", Teams: []string{"ops", "sre"}}, "ops,sre"},
+	} {
+		if got := strings.Join(tc.rec.TeamList(), ","); got != tc.want {
+			t.Errorf("TeamList of %+v = %q, want %q", tc.rec, got, tc.want)
+		}
+	}
+}
+
 func TestEnrollSendsAndKeepsTheHostSigningKey(t *testing.T) {
 	pub := testPub(t)
 	var sent struct {
