@@ -102,7 +102,8 @@ type mcpServers struct {
 // never does, so the same servers can arrive with another source or none. A
 // registration of the same servers with a source replaces the stored one in
 // place, and one without keeps it, so neither revokes the running agent's
-// token. source holds nil for a server with no source.
+// token. source holds nil for a server with no source. sendSandboxName
+// follows from the server's preset, so sameMCP need not compare it.
 //
 // supplied is what the registration that carried the stored source said of
 // the server: the injector.MCPSupplied of a server of a supplied set, or nil
@@ -111,9 +112,10 @@ type mcpServers struct {
 // stored with source and read by keepMCP, both under s.mu. On the data of a
 // registration that is being judged, it is what that registration names.
 type mcpServer struct {
-	server   v1alpha1.MCPServer
-	source   *atomic.Pointer[mcpproxy.Source]
-	supplied *atomic.Pointer[injector.MCPSupplied]
+	server          v1alpha1.MCPServer
+	source          *atomic.Pointer[mcpproxy.Source]
+	supplied        *atomic.Pointer[injector.MCPSupplied]
+	sendSandboxName bool
 }
 
 // sameMCP reports whether two registrations name the same workload and the
@@ -405,7 +407,10 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 		if sup := sv.Supplied; sup != nil {
 			supplied.Store(&injector.MCPSupplied{Deployment: sup.Deployment})
 		}
-		servers[e.Name] = mcpServer{server: e, source: source, supplied: supplied}
+		// sendSandboxName is read from the preset the broker expanded, not
+		// from the registration, so neither brig nor a policy turns it on.
+		servers[e.Name] = mcpServer{server: e, source: source, supplied: supplied,
+			sendSandboxName: policy.MCPPresetSendsSandboxName(e.Preset)}
 	}
 	data := mcpServers{workload: secret.Workload{Sandbox: req.ID, Profile: req.Profile}, servers: servers}
 	resp, status, err := s.registerService(mcpKind, req.ID, internal, data)
@@ -553,7 +558,8 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 	// resolved for it, as a route of that session resolves.
 	wl := reg.workload
 	wl.Session = session
-	s.mcpProxy.Serve(w, r.WithContext(ctx), mcpproxy.Target{Sandbox: wl, Server: srv.server, Source: srv.source.Load()})
+	s.mcpProxy.Serve(w, r.WithContext(ctx), mcpproxy.Target{Sandbox: wl, Server: srv.server, Source: srv.source.Load(),
+		SendSandboxName: srv.sendSandboxName})
 }
 
 // writeMCPAudit writes the line of one MCP request refused before the proxy.
