@@ -15,8 +15,11 @@ import (
 var lookNFT = func() (string, error) { return lookSbin("nft") }
 
 // ProbeBrigInternal reports whether this host routes brig.internal on
-// nerdctl: the runtime is nerdctl, not docker, and nft is installed. The
-// sandbox's table diverts brig.internal with nftables.
+// nerdctl: the runtime is nerdctl, not docker, nft is installed, and the
+// container network takes a table like the sandbox's, which diverts
+// brig.internal. The last is the probe a boot runs before it installs that
+// table, so brig policy check refuses a route on a kernel the run would refuse
+// it on.
 func (n *nerdctl) ProbeBrigInternal() error {
 	path := RunPath{n.driver(), containerdRuntime()}
 	refuse := func(why, remedy string) error {
@@ -30,7 +33,7 @@ func (n *nerdctl) ProbeBrigInternal() error {
 		return refuse("brig diverts brig.internal to the broker with nftables, and nft is not installed",
 			"Install nftables, or detach the policy")
 	}
-	return nil
+	return egressProbe(Egress{Divert: Divert{BrigInternal: true}})
 }
 
 // BrigInternalAddr is the address of the bridge of the sandbox's own

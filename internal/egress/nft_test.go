@@ -236,6 +236,72 @@ func TestProbeTimeScript(t *testing.T) {
 	}
 }
 
+// The probe stands for the sandbox's table, so it holds every chain type,
+// hook and verdict the table can, and the set elements the resolver adds. It
+// ends by deleting the table, so the one transaction leaves nothing, and its
+// name is none a sweep of sandbox tables would take.
+func TestProbeScriptCoversTheTable(t *testing.T) {
+	script, err := ProbeScript()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"type nat hook prerouting priority dstnat - 10;",
+		"type filter hook forward priority filter - 10;",
+		"type filter hook input priority filter - 10;",
+		"dnat ip to ",
+		"reject with tcp reset",
+		"ct mark set ",
+		"ct status dnat accept",
+		"add element inet " + ProbeTable + " " + setAlive + " ",
+		"add element inet " + ProbeTable + " " + SetAllowIP + " ",
+		"add element inet " + ProbeTable + " " + DivertSet(0) + " ",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("the probe lacks %q:\n%s", want, script)
+		}
+	}
+	for _, name := range []string{"dns", "divert", "divert_fwd", "guest_in", "egress", "admit", "refuse"} {
+		chain(t, script, name)
+	}
+	if !strings.HasSuffix(script, "\ndelete table inet "+ProbeTable+"\n") {
+		t.Errorf("the probe does not end by deleting its table:\n%s", script)
+	}
+	if strings.HasPrefix(ProbeTable, TablePrefix) {
+		t.Errorf("the probe table %s reads as a sandbox's", ProbeTable)
+	}
+}
+
+// The probe loads in a real nft, and the namespace holds no table after it.
+// CI hosts often refuse an unprivileged network namespace, and the test skips
+// there.
+func TestProbeScriptLeavesNothing(t *testing.T) {
+	unshare, err := exec.LookPath("unshare")
+	if err != nil {
+		t.Skip("no unshare")
+	}
+	nft, err := exec.LookPath("nft")
+	if err != nil {
+		t.Skip("no nft")
+	}
+	if err := exec.Command(unshare, "-rn", "true").Run(); err != nil {
+		t.Skipf("no unprivileged network namespace: %v", err)
+	}
+	script, err := ProbeScript()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(unshare, "-rn", "sh", "-c", `"$0" -f - && "$0" list tables`, nft)
+	cmd.Stdin = strings.NewReader(script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("nft refused the probe: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "" {
+		t.Errorf("the probe left tables behind: %q", got)
+	}
+}
+
 func TestTableName(t *testing.T) {
 	if got, err := TableName("brig-ubuntu-egpoc"); err != nil || got != "brig_egress_ubuntu-egpoc" {
 		t.Errorf("TableName = %q, %v", got, err)

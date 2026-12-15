@@ -1835,7 +1835,7 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `a policy applies to this sandbox, and hull on vz cannot enforce the egress policy: …` | a policy on a run path whose answer is `cannot enforce`: hull's `vz` or `qemu` backend, or docker. See [Where a policy is enforced](#where-a-policy-is-enforced-and-where-it-is-not) |
 | `a policy applies to this sandbox, and whether nerdctl on <shim> enforces the egress policy is unknown: brig cannot find the network namespace of the container network: …` | rootless containerd is not running, `XDG_RUNTIME_DIR` is not set, or `nsenter` is not installed |
 | `… is unknown: brig puts the sandbox's rules in place with nftables: nft is not installed` | `nft` is not installed |
-| ``… is unknown: the probe `<nsenter …> /usr/sbin/nft list tables` failed: …`` | nft ran in the namespace and failed, for instance on a kernel without nftables |
+| ``… is unknown: the probe `<nsenter …> /usr/sbin/nft -f -` could not install a scratch copy of the sandbox's nftables table brig_probe: …`` | nft ran in the namespace and the kernel refused the table, for instance a kernel without nftables' `inet` family (`CONFIG_NF_TABLES_INET`), which reports `Operation not supported`. `brig policy check` runs the same probe, so it refuses the run too |
 | `… is unknown: brig could not start the egress resolver: …` | the resolver cannot install the table or bind the bridge address. The error quotes its log |
 | `… is unknown: the sandbox's bridge is not where brig put the rules: …` | `BRIG_RUNTIME_BIN` reaches a containerd other than the rootless one Brig found. Brig removes the container |
 | `a policy applies to this sandbox, and whether nerdctl on <shim> enforces the route mode endpoint is unknown: …` | a run with routes and no egress policy, whose [brig.internal routing](#routing-briginternal) Brig could not put in place. The reasons are those of the egress policy rows above |
@@ -1917,8 +1917,9 @@ refuses the boot. The refusal names the binary and the error.
 
 On nerdctl, Brig enforces a policy itself. A sandbox under a policy always
 has its own network. Before it boots, Brig puts an nftables table and a
-DNS resolver on the bridge of that network. If `nft` or `nsenter` is missing or fails, Brig
-refuses the boot with exit code `7`.
+DNS resolver on the bridge of that network. If `nft` or `nsenter` is missing or fails, or
+the kernel refuses the table, Brig refuses the boot with exit code `7`. `brig policy check`
+runs the same probe, so it reports the refusal before a run.
 
 | Policy default | What the resolver does |
 | --- | --- |

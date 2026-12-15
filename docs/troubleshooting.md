@@ -929,6 +929,24 @@ On nerdctl, when Brig cannot put the rules in place, the refusal reads
 1. Install `nftables` and the `nsenter` of util-linux.
 2. For a rootless install, make sure that rootless containerd runs:
    `$XDG_RUNTIME_DIR/containerd-rootless/child_pid` exists.
+3. When the refusal says that the probe could not install a scratch copy of
+   the table, and quotes `Operation not supported`, the kernel lacks
+   nftables' `inet` family (`CONFIG_NF_TABLES_INET`). Distribution kernels
+   have it, and custom kernels and small boards can lack it. Try it in the
+   namespace of the containers:
+
+   ```bash
+   nsenter -U --preserve-credentials -n \
+     -t "$(cat "$XDG_RUNTIME_DIR/containerd-rootless/child_pid")" \
+     nft add table inet brig_probe
+   ```
+
+   Delete the table again with `nft delete table inet brig_probe` in the same
+   namespace. Use a kernel with `CONFIG_NF_TABLES_INET`, `CONFIG_NFT_NAT` and
+   `CONFIG_NFT_REJECT_INET`.
+
+`brig policy check` runs the same probe as the run, so it reports these
+refusals before a run is tried.
 
 When the resolver did not start, the refusal quotes the start of its log,
 `~/.brig/egress/<sandbox>.log`.
