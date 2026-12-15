@@ -563,11 +563,17 @@ brig host leave [URL] [--unreadable]
 deployment is `URL`, else `BRIG_NOFIRE_URL`, else `https://my.nofire.ai`.
 
 `brig host status` prints the deployment, the host name, the connector id, the
-team (or `none`), whether the host key can only report, when the host enrolled
+teams (or `none`), whether the host key can only report, when the host enrolled
 and the signing key id with its algorithm. It never prints the host key or the
-public signing key.
+public signing key. A host is in every team of the person who signed in, so
+`Teams:` lists them all, separated by `, `. The list is as of the last
+`brig login`: a change of team on the deployment shows after the next login. A
+record written by an older Brig, or enrolled with an older deployment, holds one
+team, and status shows that one. A managed host has no owner and is in one team,
+which status shows as `Team:`.
 With `--json` it prints one object in the `apiVersion`, `kind` and `data`
-envelope, with the same fields and no key. The `--json` flag goes after
+envelope, with the same fields and no key. `teams` is the list as an array;
+`team` stays for readers written before the list. The `--json` flag goes after
 `status`: `brig --json host status` is refused. If this host has no record,
 `brig host status` says that the host is not enrolled and that `brig login`
 enrolls it, and exits `0`. The lease state, lease expiry, policy scope and

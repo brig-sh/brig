@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,6 +76,17 @@ func noReportKey(dep string) hostlease.HostRecord {
 	return r
 }
 
+// withTeams is rec as a login that kept the team list writes it. Team holds
+// what the server sent as the one team, which the list supersedes.
+func withTeams(dep string, teams ...string) hostlease.HostRecord {
+	r := rec(dep, true, "")
+	if len(teams) != 0 {
+		r.Team = teams[0]
+	}
+	r.Teams = teams
+	return r
+}
+
 func canon(t *testing.T, raw string) string {
 	t.Helper()
 	d, err := nofireauth.ParseDeployment(raw)
@@ -102,7 +114,17 @@ func TestStatus(t *testing.T) {
 		{"no reporting key", []hostlease.HostRecord{noReportKey(def)}, []string{"status"},
 			[]string{"Reporting key:    none; run brig login to mint one"}, nil},
 		{"no team", []hostlease.HostRecord{rec(def, true, "")}, []string{"status"},
-			[]string{"Team:             none"}, nil},
+			[]string{"Teams:            none"}, []string{"Team:"}},
+		{"two teams", []hostlease.HostRecord{withTeams(def, "sre", "payments")}, []string{"status"},
+			[]string{"Teams:            sre, payments"}, nil},
+		{"one team", []hostlease.HostRecord{withTeams(def, "sre")}, []string{"status"},
+			[]string{"Teams:            sre\n"}, nil},
+		{"no teams in the list", []hostlease.HostRecord{withTeams(def)}, []string{"status"},
+			[]string{"Teams:            none"}, nil},
+		{"an old record with only a team", []hostlease.HostRecord{rec(def, true, "sre")}, []string{"status"},
+			[]string{"Teams:            sre\n"}, []string{"Team:"}},
+		{"a team slug with a control character", []hostlease.HostRecord{withTeams(def, "sre\x1b[2J", "ops")}, []string{"status"},
+			[]string{"Teams:            sre", ", ops"}, []string{"\x1b"}},
 		{"enrolled before the composite key", []hostlease.HostRecord{ed25519Rec(def)}, []string{"status"},
 			[]string{"Signing key:      k-7 (ed25519)"}, nil},
 		{"not report only", []hostlease.HostRecord{rec(def, false, "sre")}, []string{"status"},
@@ -285,6 +307,38 @@ func TestStatusJSON(t *testing.T) {
 		}
 		if l, _ := d["lease"].(map[string]any); l["state"] != "none" || l["expiry"] != "none" || l["policy_scope"] != "none" || l["policy_revision"] != "none" {
 			t.Errorf("lease = %v", d["lease"])
+		}
+	}
+	// The team list, and the one team of a record from before the list.
+	for _, tc := range []struct {
+		name string
+		rec  hostlease.HostRecord
+		team any
+		want []any
+	}{
+		{"two teams", withTeams(def, "sre", "payments"), "sre", []any{"sre", "payments"}},
+		{"an old record with only a team", rec(def, true, "sre"), "sre", []any{"sre"}},
+		{"no team", rec(def, true, ""), nil, nil},
+	} {
+		setup(t, false, tc.rec)
+		var out bytes.Buffer
+		if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var doc struct{ Data map[string]any }
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got, has := doc.Data["teams"]
+		if tc.want == nil {
+			if has {
+				t.Errorf("%s: teams = %v, want it omitted", tc.name, got)
+			}
+		} else if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%s: teams = %v, want %v", tc.name, got, tc.want)
+		}
+		if doc.Data["team"] != tc.team {
+			t.Errorf("%s: team = %v, want %v", tc.name, doc.Data["team"], tc.team)
 		}
 	}
 	// Not enrolled, in JSON.
