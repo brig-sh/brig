@@ -60,6 +60,21 @@ func TestEnrollManagedSendsTheRequestAndReturnsTheRecord(t *testing.T) {
 	}
 }
 
+// A managed host has no owner, so its record keeps the one team of the answer
+// and no list, even when the answer carries one.
+func TestEnrollManagedKeepsOneTeam(t *testing.T) {
+	body := answer(testPub(t), func(m map[string]any) {
+		m["connector"] = map[string]any{"id": "c1", "host": "web-1", "team": "sre", "teams": []string{"payments", "sre"}, "environment": "prod"}
+	})
+	rec, err := EnrollManaged(context.Background(), testDeps(), serve(t, reply(201, body)), testEnrollToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Team != "sre" || rec.Teams != nil || !slices.Equal(rec.TeamList(), []string{"sre"}) {
+		t.Errorf("team = %q, teams = %q, list = %q", rec.Team, rec.Teams, rec.TeamList())
+	}
+}
+
 func TestEnrollManagedRefusals(t *testing.T) {
 	pub := testPub(t)
 	for _, tc := range []struct {
