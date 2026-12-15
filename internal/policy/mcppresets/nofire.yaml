@@ -8,3 +8,7 @@ inject:
     set:
       - name: Authorization
         value: "Bearer {value}"
+# The service records which sandbox made each call, and may match the name
+# to the sandboxes the host reports to it. The proxy sends the name the host
+# gives the sandbox, in Brig-Sandbox; the guest cannot set it.
+sendSandboxName: true

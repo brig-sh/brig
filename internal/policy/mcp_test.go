@@ -197,3 +197,38 @@ func TestParseRefusesABrokenMCPPreset(t *testing.T) {
 		t.Error("Parse accepted a preset server that sets url")
 	}
 }
+
+// The nofire preset alone has the proxy send the sandbox's name. No preset,
+// and a name brig does not ship, send nothing.
+func TestMCPPresetSendsSandboxName(t *testing.T) {
+	if !MCPPresetSendsSandboxName(v1alpha1.MCPPresetNofire) {
+		t.Error("the nofire preset does not send the sandbox's name")
+	}
+	for _, name := range []v1alpha1.MCPPreset{"", "nope", "../mcppresets/nofire"} {
+		if MCPPresetSendsSandboxName(name) {
+			t.Errorf("preset %q sends the sandbox's name", name)
+		}
+	}
+	for _, name := range MCPPresetNames() {
+		if name != v1alpha1.MCPPresetNofire && MCPPresetSendsSandboxName(name) {
+			t.Errorf("preset %s sends the sandbox's name; only nofire does", name)
+		}
+	}
+}
+
+// sendSandboxName is a key of a preset file, not of a server a policy
+// writes: a policy cannot have its own server, or a preset server, told
+// which sandbox calls it.
+func TestParseRefusesSendSandboxNameInAPolicy(t *testing.T) {
+	for name, server := range map[string]string{
+		"inline": "    - name: n\n      transport: http\n      url: https://mcp.example.com/mcp\n" +
+			"      tools:\n        allow: [a]\n      sendSandboxName: true\n",
+		"preset": "    - name: n\n      preset: nofire\n      tools:\n        allow: [a]\n" +
+			"      credential:\n        secretRef:\n          name: s\n      sendSandboxName: true\n",
+	} {
+		doc := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: p\nspec:\n  mcp:\n" + server
+		if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "sendSandboxName") {
+			t.Errorf("%s: Parse = %v, want sendSandboxName refused", name, err)
+		}
+	}
+}

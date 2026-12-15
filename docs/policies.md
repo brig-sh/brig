@@ -1157,12 +1157,23 @@ see [The nofire MCP server](cli-enterprise.md#the-nofire-mcp-server). The [NOFir
 its tools, all read-only. The example names all nine. Name only the ones
 the agent needs.
 
+### The nofire preset
+
+The `nofire` preset sends the server two things from the host: the
+credential, as `Authorization: Bearer {value}`, and the name of the sandbox
+that makes the call, as `Brig-Sandbox`, such as `Brig-Sandbox: brig-7f3a`.
+The name is the one in the `SANDBOX` column of `brig ls`. It lets NOFire AI
+tell which sandbox made each call. No other server gets `Brig-Sandbox`, and
+no policy field turns it on: the preset fixes it, as it fixes the url. The
+broker never forwards a `Brig-Sandbox` that the guest sends. The name is one
+the host states, not proof. See [MCP servers](security.md#mcp-servers).
+
 ### MCP server fields
 
 | field | required | what it is |
 | --- | --- | --- |
 | `name` | yes | The name of the server. It is the last segment of the guest's URL, and unique across the policies bound to a run. `brig-memory` is reserved |
-| `preset` | no | `nofire`. Sets `transport`, `url` and `inject`. The preset fixes where the credential goes, so a server with a `preset` may not set `url` or `inject` |
+| `preset` | no | `nofire`. Sets `transport`, `url` and `inject`. The preset fixes where the credential goes, so a server with a `preset` may not set `url` or `inject`. The `nofire` preset also sends the sandbox's name in a `Brig-Sandbox` header. See [The nofire preset](#the-nofire-preset) |
 | `transport` | with no preset | `http`, the only value. `stdio` is refused |
 | `url` | with no preset | The upstream, `https://`, with no userinfo and no query string, as the upstream of a route |
 | `credential.secretRef.name` | with a preset, unless the build supplies the credential, or when `inject` uses `{value}` | The secret in your store that the broker sends. The whole secret: `credential.field` is refused, and so is a secret that is a JSON document, as on a route without `credential.field`, since it would send every token in it. Brig refuses a header that holds `{value}` when the server names no credential |

@@ -427,6 +427,62 @@ func TestMCPServesAllowedCall(t *testing.T) {
 	}
 }
 
+// A server on the nofire preset is told the name of the sandbox that calls
+// it, the one the broker registered and writes on its audit line, never the
+// one the guest sends. A server a policy writes is told none, even when its
+// policy allows the guest's Brig-Sandbox.
+func TestMCPNofirePresetSendsTheSandboxName(t *testing.T) {
+	rig := newMCPRig(t, nil)
+	preset := injector.MCPServer{Policy: "nofire", Server: v1alpha1.MCPServer{Name: "nofire",
+		Preset:     v1alpha1.MCPPresetNofire,
+		Credential: &v1alpha1.CredentialRef{SecretRef: v1alpha1.SecretRef{Name: mcpSecretName}},
+		Tools:      &v1alpha1.MCPTools{Allow: []string{"search"}}}}
+	written := nofireMCP()
+	written.Server.Inject.Headers.Allow = []v1alpha1.HeaderAllow{{Name: "Brig-Sandbox", Values: []string{"brig-a", "other"}}}
+	for _, tc := range []struct {
+		id, internal string
+		server       injector.MCPServer
+		want         []string
+	}{
+		{"brig-a", internalA, preset, []string{"brig-a"}},
+		{"brig-b", internalB, written, nil},
+	} {
+		added := rig.addMCP(t, tc.id, tc.internal, tc.server)
+		tok := rig.mcpToken(t, tc.id)
+		c := guestClient(added.DivertSocket, tc.internal+":443", caPool(t, added))
+		req, err := http.NewRequest(http.MethodPost, "https://"+injector.BrigInternal+"/"+tc.id+"/mcp/nofire",
+			strings.NewReader(rpcCallSearch))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Brig-Sandbox", "other")
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.id, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, want 200", tc.id, resp.StatusCode)
+		}
+		seen := rig.upstream()
+		if len(seen) == 0 {
+			t.Fatalf("%s: the call did not reach the upstream", tc.id)
+		}
+		if got := seen[len(seen)-1].Header.Values("Brig-Sandbox"); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: the upstream got Brig-Sandbox %q, want %q", tc.id, got, tc.want)
+		}
+	}
+	if n := len(rig.upstream()); n != 2 {
+		t.Errorf("the upstream saw %d requests, want 2", n)
+	}
+	if lines := auditWith(t, rig.dir, "kind=mcp", "sandbox=brig-a", "server=nofire", "verdict=forwarded"); len(lines) != 1 {
+		t.Errorf("the audit lines of brig-a's call: %q", lines)
+	}
+}
+
 // A guest's method name cannot write a line of its own or a field of its
 // own into the audit log: it is quoted, and clipped.
 func TestMCPAuditQuotesGuestStrings(t *testing.T) {

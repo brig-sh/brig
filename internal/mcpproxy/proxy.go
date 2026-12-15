@@ -88,7 +88,20 @@ type Target struct {
 	// the request goes, in place of the server's credential and url. The
 	// broker sets it on a preset server alone.
 	Source *Source
+	// SendSandboxName, if set, sends Sandbox.Sandbox upstream in
+	// SandboxHeader, which says who can set it.
+	SendSandboxName bool
 }
+
+// SandboxHeader carries the name of the sandbox that made a call, for a
+// preset whose upstream records it. The upstream may match the name to the
+// sandboxes the host reports, so a name that a policy or the guest chose
+// would put a call on another sandbox. Two rules follow. The value is the
+// name the host gives the sandbox, never one the guest sent, so the proxy
+// owns the header on every server. And only a preset turns it on: the broker
+// sets Target.SendSandboxName from the server's preset alone, so no policy
+// can have a server of its own told which sandbox calls it.
+const SandboxHeader = "Brig-Sandbox"
 
 // forwardedRequestHeaders are the guest headers the upstream sees. Anything
 // else, the guest's Authorization first, is dropped: a header the policy did
@@ -105,12 +118,13 @@ var returnedResponseHeaders = []string{"Content-Type", "Mcp-Session-Id", "MCP-Pr
 
 // proxyOwnsHeader reports whether the upstream gets name only from the
 // proxy, never from the guest, whatever inject.headers.allow says: the
-// credential, the body's type and encoding, and the headers a route drops as
-// telling a server where the request came from.
+// credential, the body's type and encoding, the name of the sandbox, and the
+// headers a route drops as telling a server where the request came from.
 func proxyOwnsHeader(name string) bool {
 	f := strings.ToLower(name)
 	switch f {
-	case "authorization", "content-type", "content-length", "accept-encoding", "host", "forwarded", "via", "x-real-ip":
+	case "authorization", "content-type", "content-length", "accept-encoding", "host", "forwarded", "via", "x-real-ip",
+		"brig-sandbox":
 		return true
 	}
 	return strings.HasPrefix(f, "x-forwarded-") || strings.HasPrefix(f, "x-brig-") || strings.HasPrefix(f, "proxy-")
@@ -330,6 +344,12 @@ func (x *exchange) send(r *http.Request, method string, body []byte, value []byt
 	// the upstream decodes the body under.
 	if body != nil {
 		up.Header.Set("Content-Type", "application/json")
+	}
+	// After injectHeaders too, so that a set entry cannot name a sandbox.
+	// See SandboxHeader.
+	up.Header.Del(SandboxHeader)
+	if x.t.SendSandboxName {
+		up.Header.Set(SandboxHeader, x.t.Sandbox.Sandbox)
 	}
 	// Last, so that no set header can ask for an encoding the filter cannot
 	// read.
