@@ -242,7 +242,7 @@ which it cannot. To declare sources in your own profile, see
 | --- | --- |
 | `--dry-run` | preview the action: **read the sources** to check them, but write nothing |
 | `-y` | replace a value Brig did not write, without asking |
-| `--from-command '<sh>'` | take one named secret's value from a command's stdout instead of from its declared sources |
+| `--from-command '<sh>'` | take one named secret's value from a command's stdout instead of from its declared sources. It does not combine with the `aws` or `gcloud` flags: the output of the command is what Brig stores |
 | `--aws-profile <p>` | for a secret whose source is `aws`: the AWS profile on your host that the sandbox's keys come from. See [An AWS profile behind a route](#an-aws-profile-behind-a-route) |
 | `--role-arn <arn>` | with `--aws-profile`: the sandbox assumes this role. The recommended answer |
 | `--identity self` | with `--aws-profile` or `--gcloud-configuration`: the sandbox gets your own identity |
@@ -952,6 +952,7 @@ store into.
 | `gcloud minted a token for x, not the service account y` | an impersonate-mode mint returned a token that tokeninfo says belongs to another identity, or to none |
 | `the gcloud configuration x minted a token for y, not z, the account it was imported with; …` | the configuration's account changed after a self-mode import. Import the secret again to use the new account |
 | `the aws and gcloud flags fill different secrets; import each on its own line` | one import line carries an `aws`-only flag and a `gcloud` flag |
+| `--policy-arns does not combine with --from-command: …` | one import line carries `--from-command` and an `aws` or `gcloud` flag. The output of the command is the value that Brig stores, so the flag would not reach it. The message names the flag |
 | `the gcloud login of configuration x has expired; …` | the gcloud login lapsed. Run the command on the host, then run again |
 | `your gcloud account cannot impersonate x; it needs roles/iam.serviceAccountTokenCreator on that service account` | your account has no grant to mint tokens for the service account. Grant the role in IAM |
 | `the gcloud command was not found; install the Google Cloud CLI: …` | the `gcloud` CLI is not on `PATH`. For the broker, that is the `PATH` of the `brig` that started it |
