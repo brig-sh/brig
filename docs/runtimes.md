@@ -86,7 +86,8 @@ comes from one table, shown in
 | hull on `hvi`, with no report | `enforced` | `network-gateway --help` exits zero within 30 seconds and lists `--egress-default` |
 | hull on `hvi`, with no report | `cannot enforce` | the gateway does not take `--egress-default`, so it cannot apply the rules |
 | hull on `hvi`, with no report | `unknown` | the probe fails: the binary does not run, it exits non-zero, or it gives no answer within 30 seconds |
-| nerdctl on any shim | `enforced` | `nft list tables` runs in the network namespace that holds its bridges. Brig enters that namespace with `nsenter` when nerdctl is rootless |
+| nerdctl on any shim | `enforced` | In the network namespace that holds its bridges, nft installs a scratch copy of the sandbox's table and removes it in the same transaction. Brig enters that namespace with `nsenter` when nerdctl is rootless. `brig policy check` runs the same probe |
+| nerdctl on any shim | `unknown` | the probe fails: `nft` or `nsenter` is missing, rootless containerd is not running, or the kernel refuses the table, as one without nftables' `inet` family does |
 | hull on `vz` or `qemu` | `cannot enforce` | no probe runs |
 | hull on Linux, on `hvi` (its default) | `enforced` | the same probe as hull on `hvi`, for the same gateway: the capability report, or else `network-gateway --help` listing `--egress-default`. A gateway that fails it answers `cannot enforce` or `unknown`, and the refusal names `hull on io.containerd.urunc.v2`. Measured on 2026-11-18 (hull `4bf76a6`, urunc `5c6bc70`, hvi 0.1.0-rc.3): `example.com` and `www.example.com` answered 200, while `github.com` and `one.one.one.one` failed with curl rc 6 and the gateway logged the refused queries. See [the manual test](manual-tests/egress-policy-hull-linux.md) |
 | hull on Linux, on another monitor | `cannot enforce` | no probe runs: urunc joins only `hvi` to a network gateway |
@@ -133,7 +134,7 @@ transport where the mode is served.
 | hull on `qemu` | `cannot enforce`, as on `vz` |
 | hull on Linux, on `hvi` (its default) | `enforced` over `brig.internal`, as on `hvi`: the same gateway, the same probe for `--divert`, and the run has a network. A run on 2026-11-18 showed it. See [the record](manual-tests/hull-linux-gateway-2026-11-18.md) |
 | hull on Linux, on another monitor | `cannot enforce`: urunc joins only `hvi` to a network gateway, so Brig refuses a networked run with a route there with exit 7 |
-| nerdctl on urunc | `enforced` over `brig.internal`, when `nft` is installed. A run with a route takes the `isolated` posture |
+| nerdctl on urunc | `enforced` over `brig.internal`, when `nft` is installed and the network namespace takes the sandbox's table, by the probe of the egress table above. A run with a route takes the `isolated` posture |
 | nerdctl on runc | `cannot enforce`: Brig boots no shim that gives the guest the host's own kernel |
 | docker | `cannot enforce`: docker manages its own bridges and firewall |
 | hull on a backend, or nerdctl on a shim, that the table does not name | `unknown` |
@@ -470,9 +471,10 @@ sandbox has no kernel to boot on it, and Brig refuses the profile.
 
 Under an egress policy, nerdctl must also report the bridge of a sandbox
 network in `network inspect --mode native` and take `--dns`. The host must
-have `nft` and `nsenter`. Brig probes `nft` in the network namespace that
-holds the bridge, and starts its own resolver there, which installs the
-rules. See
+have `nft` and `nsenter`, and a kernel with nftables' `inet` family. Brig
+probes `nft` in the network namespace that holds the bridge: it installs a
+scratch copy of the sandbox's table and removes it in one transaction. Then
+it starts its own resolver there, which installs the rules. See
 [How nerdctl enforces a policy](policies.md#how-nerdctl-enforces-a-policy).
 
 A guest that reaches `brig.internal` needs the same, with or without a

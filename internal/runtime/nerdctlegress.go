@@ -215,9 +215,21 @@ func egressRefusal(e Egress, why, fix string, err error) error {
 
 const egressSetupFix = "Install nftables and util-linux's nsenter"
 
-// egressEnforces confirms, at boot, the table's answer for this runtime: that
-// nft runs in the namespace the bridges live in. A probe that fails answers
-// unknown and refuses the boot, as the gateway probe does on hvi.
+// egressKernelFix is the remedy of a probe that ran nft and failed. nft and
+// nsenter are there by then, so what is most often missing is in the kernel.
+const egressKernelFix = "Use a kernel with nftables' inet family, NAT and reject " +
+	"(CONFIG_NF_TABLES_INET, CONFIG_NFT_NAT, CONFIG_NFT_REJECT_INET)"
+
+// egressEnforces confirms the table's answer for this runtime on this host:
+// that the namespace the bridges live in takes a table like the sandbox's.
+// The boot asks it, and so does brig policy check, through egressProbe. A
+// probe that fails answers unknown and refuses, as the gateway probe does on
+// hvi.
+//
+// The probe installs a scratch copy of the table and deletes it in one
+// transaction (see egress.ProbeScript). `nft list tables` was the probe once,
+// and it succeeds on a kernel that cannot hold the table: check said
+// enforced, and the run then exited 7.
 func egressEnforces(e Egress) (containerNetns, error) {
 	ns, err := findContainerNetns()
 	if err != nil {
@@ -229,9 +241,15 @@ func egressEnforces(e Egress) (containerNetns, error) {
 		return containerNetns{}, egressRefusal(e, "brig puts the sandbox's rules in place with nftables",
 			egressSetupFix, err)
 	}
+	script, err := egress.ProbeScript()
+	if err != nil {
+		return containerNetns{}, egressRefusal(e, "brig cannot write the scratch table it probes nftables with",
+			"Report this as a bug in brig", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], "list", "tables")...)
+	cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], "-f", "-")...)
+	cmd.Stdin = strings.NewReader(script)
 	cmd.WaitDelay = time.Second
 	if out, err := cmd.CombinedOutput(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -239,10 +257,31 @@ func egressEnforces(e Egress) (containerNetns, error) {
 		} else if msg := strings.TrimSpace(string(out)); msg != "" {
 			err = fmt.Errorf("%w: %s", err, firstLines(msg, 3))
 		}
-		return containerNetns{}, egressRefusal(e, fmt.Sprintf("the probe `%s list tables` failed", strings.Join(argv, " ")),
-			egressSetupFix, err)
+		return containerNetns{}, egressRefusal(e,
+			fmt.Sprintf("the probe `%s -f -` could not install a scratch copy of the sandbox's nftables table %s",
+				strings.Join(argv, " "), egress.ProbeTable),
+			egressKernelFix, err)
 	}
 	return ns, nil
+}
+
+// egressProbe is egressEnforces for a caller that wants the answer alone:
+// ProbeEgress, which brig policy check asks, and ProbeBrigInternal, which the
+// check and a boot with a route ask. A variable so a test can ask without
+// nftables.
+var egressProbe = func(e Egress) error {
+	_, err := egressEnforces(e)
+	return err
+}
+
+// ProbeEgress reports whether this host can put the rules of e in place for a
+// sandbox on nerdctl, with the probe a boot runs. docker answers nil here: the
+// capability table refuses it first, and brig puts no table on its bridges.
+func (n *nerdctl) ProbeEgress(e Egress) error {
+	if n.isDocker() {
+		return nil
+	}
+	return egressProbe(e)
 }
 
 // bridgeOf reads the bridge and its address from the CNI configuration of a
