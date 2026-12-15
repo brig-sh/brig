@@ -612,9 +612,7 @@ func TestAnAgentRefusedAfterAReEnrollmentWritesNoStopMarker(t *testing.T) {
 	cfg.Heartbeat = 300 * time.Millisecond
 	done := make(chan struct{})
 	go func() { cfg.run(context.Background()); close(done) }()
-	for !hostlease.LockHeld(e.stateDir, e.deployment) {
-		time.Sleep(time.Millisecond)
-	}
+	waitUntilReporting(t, e, done)
 	e.rec.HostKey = "a-key-from-a-later-login"
 	e.save(t)
 	select {
@@ -640,14 +638,7 @@ func TestTheAgentSeesTheStopMarkerBetweenTicks(t *testing.T) {
 	cfg.ReportInterval = time.Hour
 	done := make(chan struct{})
 	go func() { cfg.run(context.Background()); close(done) }()
-	for !hostlease.LockHeld(e.stateDir, e.deployment) {
-		select {
-		case <-done:
-			log, _ := os.ReadFile(hostlease.ReportFilesFor(e.stateDir, e.deployment).Log)
-			t.Fatalf("the agent exited before the marker was written:\n%s", log)
-		case <-time.After(time.Millisecond):
-		}
-	}
+	waitUntilReporting(t, e, done)
 	if err := hostlease.WriteStopMarker(e.stateDir, e.deployment, "enrolled again", testNow); err != nil {
 		t.Fatal(err)
 	}
@@ -655,5 +646,31 @@ func TestTheAgentSeesTheStopMarkerBetweenTicks(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the agent did not see the stop marker before its next tick")
+	}
+}
+
+// waitUntilReporting waits for the agent's log to say it is reporting, which
+// it writes after it holds the lock and has read the host record.
+//
+// It reads the log rather than probing with hostlease.LockHeld. The probe takes
+// the agent's lock for a moment, and an agent whose TryLock lands in that
+// moment exits at once without a log line (#807).
+func waitUntilReporting(t *testing.T, e *env, done <-chan struct{}) {
+	t.Helper()
+	path := hostlease.ReportFilesFor(e.stateDir, e.deployment).Log
+	deadline := time.After(10 * time.Second)
+	for {
+		log, _ := os.ReadFile(path)
+		if strings.Contains(string(log), "reporting this host's sandboxes") {
+			return
+		}
+		select {
+		case <-done:
+			log, _ = os.ReadFile(path)
+			t.Fatalf("the agent exited before it started reporting:\n%s", log)
+		case <-deadline:
+			t.Fatalf("the agent did not start reporting in 10s:\n%s", log)
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
