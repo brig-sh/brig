@@ -2020,6 +2020,15 @@ What this does to the two promises:
 - A tool the policy does not name never reaches the server. `tools/call`
   checks the tool, `tools/list` is cut down to the allowed tools, and the
   broker refuses any method that could act around the list.
+- The `nofire` preset sends NOFire AI the name of the sandbox that makes each
+  call, in a `Brig-Sandbox` header, such as `Brig-Sandbox: brig-7f3a`. It is
+  the name in the `SANDBOX` column of `brig ls`, which the broker writes on
+  the sandbox's audit lines. It lets NOFire AI tell which sandbox made a
+  call, and match it to the sandboxes Brig Enterprise reports. No other
+  server gets the header: not another preset, and not a server with a `url`
+  you wrote. No policy field turns it on. The broker never forwards a
+  `Brig-Sandbox` that the guest sends, on any server, whatever
+  `inject.headers.allow` says.
 
 What it does not do:
 
@@ -2028,6 +2037,11 @@ What it does not do:
   credential, or that a prompt-injected page steers, can send a tool's
   arguments to the server, and the server's answer goes back to the agent. A
   tool that an MCP server runs on the data it is given is the server's.
+- **The sandbox name is a name the host states, not proof.** The broker
+  takes it from the sandbox's registration, never from the guest, and signs
+  nothing. It tells NOFire AI which sandbox the host says made a call. It
+  does not prove that the host told the truth: a process that runs as you
+  can register a sandbox under a name of its choosing and call through it.
 - **`"*"` allows a tool the server adds later.** `tools.allow: ["*"]` is the
   one wildcard. It allows every tool the server has at the time of a call,
   including a tool added after you read the list. `brig policy check` warns

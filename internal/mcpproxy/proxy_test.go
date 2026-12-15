@@ -967,6 +967,66 @@ func TestServeForwardsAllowedGuestHeader(t *testing.T) {
 	}
 }
 
+// sandboxHeaderTarget is tgt with a policy that tries every way to put a
+// Brig-Sandbox of its own or the guest's upstream: it allows the guest's
+// value and sets one.
+func sandboxHeaderTarget(tgt Target) Target {
+	tgt.Server.Inject.Headers.Allow = []v1alpha1.HeaderAllow{{Name: "Brig-Sandbox", Values: []string{"other"}}}
+	tgt.Server.Inject.Headers.Set = append(tgt.Server.Inject.Headers.Set,
+		v1alpha1.Header{Name: "Brig-Sandbox", Value: "{value}"})
+	return tgt
+}
+
+// guestSandboxHeader is a request of method whose guest names another
+// sandbox, twice.
+func guestSandboxHeader(method string) *http.Request {
+	r := post(callEcho)
+	if method == http.MethodDelete {
+		r = httptest.NewRequest(http.MethodDelete, "https://brig.internal/sb1/mcp/nf", nil)
+	}
+	r.Header.Add("Brig-Sandbox", "other")
+	r.Header.Add("Brig-Sandbox", "other")
+	return r
+}
+
+// A target that asks for the sandbox's name sends the one the host gave the
+// sandbox, alone: not the guest's, and not the one a set entry names.
+func TestServeSendsSandboxNameWhenTargetAsks(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		u := newUpstream(t, jsonResult(`{}`))
+		p, tgt, _ := setup(u, defaultCreds())
+		tgt = sandboxHeaderTarget(tgt)
+		tgt.SendSandboxName = true
+		p.Serve(httptest.NewRecorder(), guestSandboxHeader(method), tgt)
+
+		reqs := u.requests()
+		if len(reqs) != 1 {
+			t.Fatalf("%s: upstream received %d requests, want 1", method, len(reqs))
+		}
+		if got := reqs[0].header.Values(SandboxHeader); len(got) != 1 || got[0] != "sb1" {
+			t.Errorf("%s: upstream %s = %q, want the sandbox's name sb1 alone", method, SandboxHeader, got)
+		}
+	}
+}
+
+// A target that does not ask for the sandbox's name sends no Brig-Sandbox,
+// whatever the guest sends and whatever the policy allows or sets.
+func TestServeNeverForwardsGuestSandboxHeader(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		u := newUpstream(t, jsonResult(`{}`))
+		p, tgt, _ := setup(u, defaultCreds())
+		p.Serve(httptest.NewRecorder(), guestSandboxHeader(method), sandboxHeaderTarget(tgt))
+
+		reqs := u.requests()
+		if len(reqs) != 1 {
+			t.Fatalf("%s: upstream received %d requests, want 1", method, len(reqs))
+		}
+		if got := reqs[0].header.Values(SandboxHeader); len(got) != 0 {
+			t.Errorf("%s: upstream %s = %q, want none", method, SandboxHeader, got)
+		}
+	}
+}
+
 // roundTripFunc is an http.RoundTripper over a function.
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
