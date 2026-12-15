@@ -401,9 +401,14 @@ func statusCmd(out io.Writer, args []string) error {
 	row("Host", clean(rec.Host))
 	row("Connector", clean(rec.ConnectorID))
 	row("Team", clean(team))
-	if rec.ReportOnly {
+	switch {
+	case rec.ReportOnly && rec.Contain == hostlease.ContainAccepted:
+		// The agent takes a containment command only after the person
+		// accepted it at login, so the key takes more than reports only then.
+		row("Host key", "report-only; takes a signed kill or credential revoke")
+	case rec.ReportOnly:
 		row("Host key", "can report and nothing else")
-	} else {
+	default:
 		row("Host key", "not limited to reporting")
 	}
 	if dto.EnrolledAt != "" {
