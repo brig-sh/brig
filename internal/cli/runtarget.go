@@ -182,7 +182,7 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	if showsEnvelope("run", verbosity) {
 		cfg.PrintPreRunEnvelope(set)
 	}
-	if err := cfg.EnsureRunning(set); err != nil {
+	if err := cfg.EnsureAgent(set); err != nil {
 		return err
 	}
 	// Here, between the boot and the handover, which does not return. The

@@ -1355,6 +1355,10 @@ func checkPolicy(args []string) error {
 	if err := wrap.MCPServed(p, mcpRT, servers, mcpCredentialHook != nil); err != nil {
 		return fmt.Errorf("brig refuses the run of %s before boot: %w", p.Name, err)
 	}
+	// And plugins the egress rules keep the guest from fetching.
+	if err := wrap.PluginsServed(p, loaded); err != nil {
+		return fmt.Errorf("brig refuses the run of %s before boot: %w", p.Name, err)
+	}
 	// A route or an MCP server is served on the sandbox's own gateway
 	// address, so a run with one needs a network of its own. The line states
 	// that plan, on stderr with the route rows, so stdout stays one policy

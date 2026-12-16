@@ -3262,3 +3262,30 @@ spec:
 		t.Errorf("stderr = %q", stderr)
 	}
 }
+
+// check refuses a plugin the run would refuse before boot, in the run's words.
+func TestCheckRefusesAPluginTheRunRefuses(t *testing.T) {
+	t.Setenv("BRIG_HYPERVISOR", "hvi")
+	stubDetectRuntimeFor(t, func(runtime.Preference) (runtime.Runtime, error) {
+		return routingRuntime{doctorRuntime{bin: "hull"}, nil}, nil
+	})
+	loadTestProfiles(t)
+	dir := t.TempDir()
+	t.Setenv("BRIG_POLICY_DIR", dir)
+	writePolicyFile(t, dir, "closed", "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: closed\n"+
+		"spec:\n  egress:\n    default: deny\n")
+	body := "name: plugged\nbinary: x\nimage: example.com/x:1\nguestHome: /root\nmem: 1024\ncpus: 1\npolicy: [closed]\n" +
+		"pluginInstall: \"true\"\nplugins: [{name: nofire, repo: NOFireAI/skills}]\n"
+	if err := os.WriteFile(filepath.Join(profile.Dir(), "plugged.yaml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := profile.Load(profile.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	captureStderr(t, func() { _, err = captureStdout(t, func() error { return checkPolicy([]string{"plugged"}) }) })
+	want := `brig refuses the run of plugged before boot: plugin "nofire" needs github.com. Allow it in policy "closed"`
+	if err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %s", err, want)
+	}
+}

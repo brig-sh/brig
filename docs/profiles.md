@@ -353,6 +353,8 @@ one, import a profile of the same name.
 | `rootfsType` | no | How the guest root reaches the microVM: `block`, `virtiofs` or `9pfs`. Set `block` when the sandbox installs packages and needs a writable disk. Left unset or set to `virtiofs`, a `genericBoot` profile boots an overlay root where the host can build one. `BRIG_ROOTFS_MODE=virtiofs` turns the overlay off. See [the guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot) |
 | `genericBoot` | no | The image is a plain OCI image with no kernel and no urunc metadata. Brig supplies the kernel and boots the image unmodified, on macOS and Linux alike. See [`genericBoot`](#genericboot) |
 | `hostConfigDir`, `projectPaths` | no | Where the user's own agent configuration lives on the host, and which subdirectories of it to seed into the guest home. Brig seeds them only when the run passes `--skills` or sets `BRIG_SKILLS=1`. Both must be set for either to take effect. Only `claude-code` and `herdr` declare them |
+| `plugins` | no | The agent plugins Brig installs in the guest. Needs `pluginInstall`. See [`plugins`](#plugins) |
+| `pluginInstall` | no | A script that installs an agent plugin in the guest. See [`pluginInstall`](#plugininstall) |
 | `onboarding` | no | A first-run state file to seed. See [`onboarding`](#onboarding) |
 | `reserved` | no | Marks a profile that owns the guest home a session name can otherwise slug onto. See [`reserved`](#reserved) |
 | `unpublished` | no | Brig ships the profile but no image for it. `brig run` says so and stops before the pull. Pass `--image` with one you built. `cursor` is the one that carries it |
@@ -713,6 +715,68 @@ profile:
 | --- | --- | --- |
 | `claude-code` | Include `.claude/skills`, `.claude/plugins` and `.claude/.claude.json` | A `--skills` copy there survives a stop, and so does the agent's global state |
 | `claude-desktop` | Stop at `settings.json`, `CLAUDE.md`, `sessions`, `projects`, `plugins` and `history.jsonl` | `.claude/skills` is not among them, so anything the bundled desktop app writes there is lost at shutdown |
+
+## `plugins`
+
+`plugins:` lists agent plugins that `brig run` installs in the guest before
+the agent starts:
+
+```yaml
+plugins:
+  - name: nofire
+    repo: NOFireAI/skills
+    ref: main
+```
+
+| Field | Required | What it is |
+| --- | --- | --- |
+| `name` | yes | The plugin's name in its repository. Unique within the profile |
+| `repo` | yes | The GitHub repository that holds the plugin, as `owner/name` |
+| `ref` | no | The branch, tag or full commit SHA to install from. The default branch when absent |
+
+No profile Brig ships lists a plugin. To add one, make a profile of your own
+[from a built-in](#make-one-from-a-built-in).
+
+- **The guest fetches the plugin, so it must reach `github.com`.** Brig
+  refuses the run before boot when a policy does not let it, or when the run
+  is offline, even for a plugin the guest has. The error names the policy to
+  change. A
+  [route](policies.md#routes) that takes over git for GitHub, such as
+  `github-token`, needs no egress rule, but its `request.allow.repos` must
+  allow the plugin's repository.
+- **A private repository** needs such a route, or git credentials in the
+  guest.
+- **A plugin is installed once for each guest home.** Brig does not update it
+  later, and does not remove it when you take it off the list. Use the
+  agent's own plugin command for both.
+- **A failed install does not stop the agent.** Brig prints a warning with the
+  end of the installer's output, and tries again on the next run. One plugin
+  can take 3 minutes, and all the plugins of a run 5.
+- **Only `brig run` installs plugins.** `brig sh`, `brig exec` and `brigd` <!-- retired-ok -->
+  start a sandbox without them.
+- **Without `ref`, the version is not pinned.** The agent gets what the
+  default branch holds at the time of the install. A branch or a tag can move
+  too. A full commit SHA pins the repository, but not code it fetches from
+  another one. See [Agent plugins](security.md#agent-plugins).
+- **Another `ref` is installed again on the next run.**
+
+## `pluginInstall`
+
+`pluginInstall:` is a `sh` script that installs one of the
+[`plugins`](#plugins) with the agent's own installer:
+
+```yaml
+pluginInstall: |
+  claude plugin install "$1" --marketplace "$2${3:+@$3}"
+```
+
+`$1` is the plugin's name, `$2` its GitHub repository, as `owner/name`, and
+`$3` the ref to install from, or empty. Brig runs the script in the guest, as
+the agent's user, in the guest home and with the agent's environment, for at
+most 3 minutes. The script stops at the first command that fails. It must
+succeed when the plugin is already there.
+
+Brig refuses a profile that lists plugins and has no `pluginInstall`.
 
 ## `onboarding`
 

@@ -2062,6 +2062,29 @@ What it does not do:
   given a static token. An MCP server that you add to the guest by hand holds
   its own credential in the guest, outside both promises.
 
+### Agent plugins
+
+A profile can list agent plugins. See
+[`plugins`](profiles.md#plugins). A plugin is code and instructions from a
+repository that someone else may control. Brig runs the agent's installer in
+the guest and never downloads or reads the repository on the host, so a
+plugin reaches what the agent reaches and no more. Neither promise moves.
+
+What it does not do:
+
+- **Brig does not check what a plugin contains.** A plugin can carry hooks
+  that run commands and instructions that steer the agent. It can use every
+  credential and route that the agent can.
+- **A full commit SHA in `ref` pins the repository, not all of its code.** A
+  repository can be a marketplace whose entries point at other repositories,
+  and the installer takes those at the version they have then. With no ref, a
+  branch or a tag, the repository itself can change too. Whoever can push to
+  any of them changes what the next new guest home gets.
+- **The plan and the approval show the repository and the ref**, not the other
+  repositories. A profile can also bring its own install script, which need
+  not install from the repository it is given. The plan says so, and the
+  approval covers the script.
+
 ### Terminal output
 
 What the agent writes to your terminal can do more than draw. A few escape

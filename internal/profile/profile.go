@@ -176,6 +176,19 @@ type Profile struct {
 	// real skills.
 	HostConfigDir string   `json:"hostConfigDir,omitempty"`
 	ProjectPaths  []string `json:"projectPaths,omitempty"`
+	// Plugins are the agent plugins brig installs in the guest with
+	// PluginInstall, before the agent starts. See Plugin.
+	Plugins []Plugin `json:"plugins,omitempty"`
+	// PluginInstall is a sh script that installs one agent plugin in the
+	// guest with the agent's own installer. $1 is the plugin's name, $2 its
+	// GitHub repository, as owner/name, and $3 the branch, tag or commit to
+	// install from, or empty. With no script brig cannot install a
+	// plugin for this agent, and a run with one is refused.
+	//
+	// It may run again for a plugin that is already there, and must then
+	// succeed: brig's record that it ran is in the guest home, which the
+	// guest can delete.
+	PluginInstall string `json:"pluginInstall,omitempty"`
 	// Unpublished marks a profile whose image we do not publish, so brig
 	// can say why up front instead of letting the pull fail with a registry
 	// 404. Build it yourself and pass --image, or import your own profile.
@@ -234,6 +247,7 @@ func (p Profile) clone() Profile {
 	p.ProjectPaths = slices.Clone(p.ProjectPaths)
 	p.StaleCredentialFiles = slices.Clone(p.StaleCredentialFiles)
 	p.Policy = slices.Clone(p.Policy)
+	p.Plugins = slices.Clone(p.Plugins)
 	if p.Onboarding != nil {
 		o := *p.Onboarding
 		o.Seed = maps.Clone(o.Seed)
