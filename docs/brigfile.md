@@ -63,7 +63,7 @@ A target has these fields:
 | --- | --- | --- |
 | `profile` | yes | A profile alias |
 | `policies` | no | Policy aliases, each at most once |
-| `overrides` | no | `cpus`, `mem` (in MB) or `image`, in place of the profile's value |
+| `overrides` | no | `cpus`, `mem` (in MB) or `image`, in place of the profile's value, and `plugins`, added to the profile's |
 | `args` | no | The arguments the agent gets. Arguments after `--` on the run line replace them |
 
 An alias or a target name uses lowercase letters, digits, `.`, `-` and `_`,
@@ -103,6 +103,23 @@ A profile document is the same format as your own profiles. See
 A value in a target's `overrides` replaces the profile's value. A field the
 target does not override comes from the profile. `brig config --target`
 shows the origin of each value.
+
+`plugins` is added to the profile's own list. A plugin with the name of one in
+the profile replaces it. This installs a plugin in an agent Brig ships,
+without a copy of its profile:
+
+```yaml
+targets:
+  dev:
+    profile: claude
+    overrides:
+      plugins:
+        - name: nofire
+          repo: NOFireAI/skills
+          ref: main
+```
+
+See [`plugins`](profiles.md#plugins) for the fields and what each agent gets.
 
 An `image` override on a `builtin:` profile keeps what that profile binds.
 The image the repository names then receives the credentials Brig binds for
@@ -282,6 +299,7 @@ needs that is not in your store.
 - the egress rules
 - each route: where it sends requests, which secrets in your store it uses,
   and whether it hands the guest cloud keys
+- each agent plugin, with the GitHub repository and the ref it comes from
 - the image reference, and whether a digest pins it
 - the memory and the vCPUs
 - the network that a flag or a setting asked for, and the network the

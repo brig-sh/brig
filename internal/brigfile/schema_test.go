@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/brig-sh/brig/internal/profile"
 )
 
 // schemaPath is the JSON Schema an editor reads. It sits under api/ because
@@ -67,6 +69,7 @@ func TestTheSchemaMatchesTheTypes(t *testing.T) {
 		"policyAlias":  {defs["policyAlias"], reflect.TypeOf(PolicyAlias{})},
 		"target":       {defs["target"], reflect.TypeOf(Target{})},
 		"overrides":    {defs["overrides"], reflect.TypeOf(Overrides{})},
+		"plugin":       {defs["plugin"], reflect.TypeOf(profile.Plugin{})},
 	} {
 		node := object(t, c.node, where)
 		props := object(t, node["properties"], where+".properties")

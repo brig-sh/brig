@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -238,8 +239,16 @@ type resolvedTargetJSON struct {
 	CPUs     intSettingJSON    `json:"cpus"`
 	Mem      intSettingJSON    `json:"mem"`
 	Image    stringSettingJSON `json:"image"`
+	Plugins  []pluginJSON      `json:"plugins,omitempty"`
 	Policies []sourceJSON      `json:"policies"`
 	Args     []string          `json:"args"`
+}
+
+// pluginJSON is one agent plugin, and whether the profile or the target names
+// it.
+type pluginJSON struct {
+	profile.Plugin
+	From string `json:"from"`
 }
 
 // configJSON is the Config payload: the project, and with --target the one
@@ -451,6 +460,13 @@ func resolvedTarget(l *brigfile.Loaded, rt brigfile.ResolvedTarget) *resolvedTar
 	if o := rt.Overrides; o.Image != nil {
 		out.Image = stringSettingJSON{Value: *o.Image, From: "target"}
 	}
+	for _, pl := range profile.MergePlugins(p.Plugins, rt.Overrides.Plugins) {
+		from := "profile"
+		if slices.Contains(rt.Overrides.Plugins, pl) {
+			from = "target"
+		}
+		out.Plugins = append(out.Plugins, pluginJSON{Plugin: pl, From: from})
+	}
 	for _, pol := range rt.Policies {
 		out.Policies = append(out.Policies, sourceJSON{Alias: pol.Alias, Source: pol.Source.String()})
 	}
@@ -524,6 +540,13 @@ func printResolvedTarget(w io.Writer, l *brigfile.Loaded, t *resolvedTargetJSON)
 		{"cpus", strconv.Itoa(t.CPUs.Value), from(t.CPUs.From)},
 		{"mem", strconv.Itoa(t.Mem.Value), from(t.Mem.From)},
 		{"image", shown(t.Image.Value), from(t.Image.From)},
+	}
+	for i, pl := range t.Plugins {
+		name := ""
+		if i == 0 {
+			name = "plugins"
+		}
+		values = append(values, [3]string{name, pl.Name + " (" + pl.Source() + ")", from(pl.From)})
 	}
 	width := 0
 	for _, v := range values {

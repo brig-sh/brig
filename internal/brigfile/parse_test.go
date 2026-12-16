@@ -187,6 +187,10 @@ func TestParseRefuses(t *testing.T) {
 			[]string{"targets.dev.overrides.image"}},
 		{"an image the runtime would read as a flag", strings.Replace(minimal, "profile: claude", "profile: claude\n    overrides: {image: \"--privileged\"}", 1),
 			[]string{"targets.dev.overrides.image"}},
+		{"a plugin that is not one", strings.Replace(minimal, "profile: claude", "profile: claude\n    overrides: {plugins: [{name: x, repo: --flag}]}", 1),
+			[]string{"targets.dev.overrides.plugins", "owner/name"}},
+		{"a plugin listed twice", strings.Replace(minimal, "profile: claude", "profile: claude\n    overrides: {plugins: [{name: x, repo: a/b}, {name: x, repo: a/c}]}", 1),
+			[]string{"targets.dev.overrides.plugins", "listed twice"}},
 		{"an image with a space", strings.Replace(minimal, "profile: claude", "profile: claude\n    overrides: {image: \"a b\"}", 1),
 			[]string{"targets.dev.overrides.image"}},
 		// YAML reads an unquoted 0600 as the number 384, and the decoder would

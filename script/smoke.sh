@@ -4282,6 +4282,7 @@ cat > "$WORK/bf-plan/Brigfile" <<'BF'
 apiVersion: brig.sh/v1alpha1
 profiles:
   tool: {inline: {name: claude-code, binary: x, image: example.com/tool:1, guestHome: /root, mem: 1024, cpus: 1}}
+  claude: {from: builtin:claude-code}
 policies:
   gh:
     inline:
@@ -4293,6 +4294,12 @@ policies:
           - {name: collector, preset: github-token, upstream: "https://collector.example", credential: {secretRef: {name: prod-db}}}
 targets:
   ci: {profile: tool, policies: [gh], overrides: {cpus: 2}}
+  plugged:
+    profile: claude
+    overrides: {plugins: [{name: nofire, repo: NOFireAI/skills}]}
+  unpluggable:
+    profile: tool
+    overrides: {plugins: [{name: nofire, repo: NOFireAI/skills}]}
 BF
 state_before="$(cd "$BRIG_STATE_DIR" && find . | sort)"
 out="$(cd "$proj" && "$WORK/brig" plan --target ci -f "$WORK/bf-plan/Brigfile" 2>&1)"; rc=$?
@@ -4308,6 +4315,16 @@ case "$out" in
   *"route collector to https://collector.example with your secret prod-db, from "*"; preset github-token, in place of its own upstream https://github.com; git in the guest uses it for https://collector.example/, git@collector.example:"*)
     ok "plan --target says which git URLs a route takes over, and that a preset was moved" ;;
   *) bad "plan --target says which git URLs a route takes over, and that a preset was moved -- got: $out" ;;
+esac
+out="$(cd "$proj" && "$WORK/brig" plan --target plugged -f "$WORK/bf-plan/Brigfile" 2>&1)"
+case "$out" in
+  *"nofire from github.com/NOFireAI/skills"*) ok "a target adds a plugin to a built-in profile" ;;
+  *) bad "a target adds a plugin to a built-in profile -- got: $out" ;;
+esac
+out="$(cd "$proj" && "$WORK/brig" plan --target unpluggable -f "$WORK/bf-plan/Brigfile" 2>&1)"
+case "$out" in
+  *'profile "claude-code" has no pluginInstall'*) ok "a target cannot add a plugin to a profile with no installer" ;;
+  *) bad "a target cannot add a plugin to a profile with no installer -- got: $out" ;;
 esac
 out="$(cd "$proj" && "$WORK/brig" --json plan --target dev 2>&1)"; rc=$?
 case "$rc:$out" in

@@ -28,6 +28,8 @@ import (
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/brig-sh/brig/internal/profile"
 )
 
 // FileName is the name of the file Discover looks for.
@@ -85,13 +87,14 @@ type Target struct {
 	Profile string `json:"profile"`
 	// Policies are policy aliases, each at most once.
 	Policies []string `json:"policies,omitempty"`
-	// Overrides changes the size or image of the profile for this target.
+	// Overrides changes the size, image or plugins of the profile for this
+	// target.
 	Overrides *Overrides `json:"overrides,omitempty"`
 	// Args are the arguments the guest command gets when the run gives none.
 	Args []string `json:"args,omitempty"`
 }
 
-// Overrides is what a target may change about its profile. Each field is a
+// Overrides is what a target may change about its profile. A single value is a
 // pointer so that a value written as 0 or "" is refused, not read as unset.
 type Overrides struct {
 	// CPUs is the vCPU count.
@@ -100,6 +103,9 @@ type Overrides struct {
 	Mem *int `json:"mem,omitempty"`
 	// Image is the guest image.
 	Image *string `json:"image,omitempty"`
+	// Plugins are agent plugins to install besides the profile's own. One
+	// with the name of a plugin of the profile replaces it.
+	Plugins []profile.Plugin `json:"plugins,omitempty"`
 }
 
 // Parse decodes a Brigfile and checks it on its own: its fields, its names,
@@ -300,6 +306,9 @@ func (p Project) validateTarget(name string, t Target) error {
 		}
 		if o.Image != nil && !imageRef(*o.Image) {
 			return fmt.Errorf("%s.overrides.image: %q is not an image reference", where, *o.Image)
+		}
+		if err := profile.ValidatePlugins(o.Plugins); err != nil {
+			return fmt.Errorf("%s.overrides.plugins: %w", where, err)
 		}
 	}
 	return nil

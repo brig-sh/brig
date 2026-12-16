@@ -1099,6 +1099,7 @@ A target can ask for:
   repository names, with a secret from your store that the repository names
 - MCP servers, through a preset, with a secret from your store that the
   repository names
+- agent plugins, from a GitHub repository that the repository names
 - the arguments the agent gets
 
 A profile the repository wrote cannot name a host path, a host program, the
@@ -2064,7 +2065,7 @@ What it does not do:
 
 ### Agent plugins
 
-A profile can list agent plugins. See
+A profile or a Brigfile target can list agent plugins. See
 [`plugins`](profiles.md#plugins). A plugin is code and instructions from a
 repository that someone else may control. Brig runs the agent's installer in
 the guest and never downloads or reads the repository on the host, so a
