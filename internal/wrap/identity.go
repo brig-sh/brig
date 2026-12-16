@@ -102,15 +102,24 @@ type PolicyRun struct {
 	Verbosity Verbosity
 }
 
-// PolicySource lets a program that embeds brig choose the policies a run is
-// bound to. Load calls it once, before it resolves any policy of its own.
+// PolicySource lets a program that embeds brig supply policies for a run from
+// outside the host. Load calls it once, before it resolves any policy of its
+// own.
 //
-// Returning a set replaces the policies the profile, the attachments and a
-// Brigfile would bind: they are not merged with it, because a union could only
-// widen what the source meant to narrow. Returning nil with no error leaves
-// the local policies as they are. Returning an error stops the run before it
-// boots; a *PolicyRefusal carries a message written for the person running it.
-// An empty, non-nil set binds no policy.
+// A set it returns is laid over the policies the profile, the attachments
+// and a Brigfile bind. It owns what it carries: with egress, the egress of
+// the run is the set's and the local egress rules do not apply, because a
+// union could only widen what the source meant to narrow. For each MCP preset
+// it names, the local servers of that preset do not apply. The local routes,
+// the other local MCP servers, and the local egress when the set has none,
+// stay as in a run with no source. A set may hold egress and preset MCP
+// servers with no credential, and nothing else: one with a route, or with a
+// server that names an upstream or a secret, stops the run. See supplied.go.
+//
+// Returning nil with no error leaves the local policies as they are, and so
+// does an empty, non-nil set, which owns nothing. Returning an error stops
+// the run before it boots; a *PolicyRefusal carries a message written for the
+// person running it.
 type PolicySource func(ctx context.Context, run PolicyRun) (*PolicySet, error)
 
 // PolicyRefusal is the error a PolicySource returns to refuse a run with a
