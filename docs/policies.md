@@ -1023,6 +1023,17 @@ is isolated as a run with a route is. On hull on Linux that is the `hvi`
 monitor: Brig refuses the run before boot on another. `brig policy check`
 refuses the same runs, with the same words, before a run is tried.
 
+In Brig Enterprise, the organization of an enrolled host can add one MCP
+server to your runs through the host lease: the `nofire` preset, with the
+tools the lease lists. A server from a lease differs from one of yours in
+three ways. It names no secret, because its credential is your `brig login`.
+It takes the place of a `nofire` server of your own, and leaves your other
+servers and your routes as they are. A run of another profile starts without
+it, where a server of your own refuses that run. See
+[What Brig takes from a lease policy](cli-enterprise.md#what-brig-takes-from-a-lease-policy)
+and, for what it means for your credentials,
+[The host lease](security.md#the-host-lease).
+
 ```yaml
 apiVersion: brig.sh/v1alpha1
 kind: Policy
