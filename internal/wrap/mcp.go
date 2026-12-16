@@ -43,6 +43,10 @@ type MCPCredentialServer struct {
 	Preset v1alpha1.MCPPreset
 	// SecretRef is the secret the server names, or "" when it names none.
 	SecretRef string
+	// Supplied says the server is of the set the build's PolicySource
+	// supplied, not of a policy of the person's. Such a server names no
+	// secret, so a build that serves it must say whose credential it gets.
+	Supplied bool
 }
 
 // MCPCredentialRun describes the run an MCPCredential is asked about. It
@@ -85,6 +89,10 @@ type MCPCredentials struct {
 	// It may ask the person and wait on them, which Load must not: Load
 	// also serves a target run before its approval. An error stops the run.
 	Prepare func(ctx context.Context) error
+	// Unserved says why the build has no source for a supplied server, by
+	// server name, in words for the person. Load leaves such a server out of
+	// the run and prints the reason. It is read for no other server.
+	Unserved map[string]string
 }
 
 // MCPCredential lets a build supply the credential of a run's preset MCP
@@ -113,9 +121,9 @@ func mcpSourceFor(e policy.MCPEntry, sources map[string]MCPCredentialSource) *MC
 }
 
 // askMCPCredential asks hook for the sources of the preset servers among
-// mcp, and checks its answer. It returns nothing when there is no hook or
-// no such server.
-func askMCPCredential(hook MCPCredential, mcp []policy.MCPEntry, run MCPCredentialRun) (MCPCredentials, error) {
+// mcp, and checks its answer. supplied names the servers of a supplied set.
+// It returns nothing when there is no hook or no such server.
+func askMCPCredential(hook MCPCredential, mcp []policy.MCPEntry, supplied []string, run MCPCredentialRun) (MCPCredentials, error) {
 	if hook == nil {
 		return MCPCredentials{}, nil
 	}
@@ -123,7 +131,8 @@ func askMCPCredential(hook MCPCredential, mcp []policy.MCPEntry, run MCPCredenti
 		if e.Server.Preset == "" {
 			continue
 		}
-		sv := MCPCredentialServer{Name: e.Server.Name, Preset: e.Server.Preset}
+		sv := MCPCredentialServer{Name: e.Server.Name, Preset: e.Server.Preset,
+			Supplied: slices.Contains(supplied, e.Server.Name)}
 		if c := e.Server.Credential; c != nil {
 			sv.SecretRef = c.SecretRef.Name
 		}
@@ -280,20 +289,40 @@ func (c *Config) addMCPServers() {
 // claude-code profile, or a target whose Brigfile runs the claude-code brig
 // ships. A repository can call its own profile claude-code, so a target's
 // name says nothing.
-func (c *Config) mcpWired() bool {
-	if c.target != nil {
-		return c.target.ProfileSource == "builtin:claude-code"
+func (c *Config) mcpWired() bool { return mcpWiredTo(c.target, c.Profile.Name) }
+
+// mcpWiredTo is mcpWired for a run of the profile named name, of target or
+// of no target, before its Config exists.
+func mcpWiredTo(target *Target, name string) bool {
+	if target != nil {
+		return target.ProfileSource == "builtin:claude-code"
 	}
-	return c.Profile.Name == "claude-code"
+	return name == "claude-code"
 }
 
 // mcpAgent names the agent of this run in an MCP message: the profile, and
 // for a target where the Brigfile took it from.
-func (c *Config) mcpAgent() string {
-	if c.target != nil {
-		return "the profile " + c.Profile.Name + " (" + c.target.ProfileSource + ")"
+func (c *Config) mcpAgent() string { return mcpAgentOf(c.target, c.Profile.Name) }
+
+// mcpAgentOf is mcpAgent before the Config exists.
+func mcpAgentOf(target *Target, name string) string {
+	if target != nil {
+		return "the profile " + name + " (" + target.ProfileSource + ")"
 	}
-	return "the profile " + c.Profile.Name
+	return "the profile " + name
+}
+
+// suppliedMCPNote opens a line about the MCP servers names of the supplied
+// set label: "the MCP server x of <label> is", or "are" for several.
+func suppliedMCPNote(names []string, label string) string {
+	shown := make([]string, len(names))
+	for i, n := range names {
+		shown[i] = printable(n)
+	}
+	if len(names) == 1 {
+		return "the MCP server " + shown[0] + " of " + label + " is"
+	}
+	return "the MCP servers " + strings.Join(shown, ", ") + " of " + label + " are"
 }
 
 // mcpList names each policy with its MCP servers, the way a refusal does:
