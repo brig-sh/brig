@@ -96,16 +96,19 @@ type LeasePolicy struct {
 	Digest  string
 	HeadSeq int64
 	// Document is the policy, parsed. Fields of a rule kind this build does
-	// not enforce are dropped from it and named in Unenforced.
+	// not enforce are dropped from it and named in Unenforced. It holds
+	// egress, MCP servers of a preset in leasePresets, or both, and never a
+	// route, a credential or an upstream.
 	Document policy.Policy
-	// Unenforced names the keys of the document that this build does not
-	// enforce on a host, sorted: unknown keys under spec and unknown
-	// top-level keys.
+	// Unenforced names what of the document this build does not enforce on a
+	// host, sorted: unknown keys under spec, unknown top-level keys, and
+	// each mcp entry a lease may not carry, as mcp[<index>] (<why>).
 	Unenforced []string
 	// Empty is true when nothing was left of the spec to enforce, as when it
-	// held only routes. Such a policy binds nothing and the local policies
-	// stay as they are, as for a lease with no policy. It still holds its
-	// scope and head_seq, so the floor and the status see it.
+	// held only routes, or only mcp entries a lease may not carry. Such a
+	// policy binds nothing and the local policies stay as they are, as for a
+	// lease with no policy. It still holds its scope and head_seq, so the
+	// floor and the status see it.
 	Empty bool
 }
 
@@ -374,15 +377,32 @@ func specEnvelope(scope string, text []byte) ([]byte, bool) {
 	return b, true
 }
 
-// enforcedSpec are the keys of a policy's spec that a host takes from a lease.
-// It is egress only. The egress of a lease policy replaces the host's local
-// policies for the run, so it may be wider or narrower than the local one, and
-// it cannot add a route or a credential. Routes are left out on purpose: a route carries a credential, and
-// the guest gets only the credentials the person names for it. A repository
-// policy's routes are held to rules (internal/brigfile), and a lease route has
-// none yet, so a route in a lease policy would bind a host secret to an
-// upstream the person never named. It is dropped and reported as not enforced.
-var enforcedSpec = map[string]bool{"egress": true}
+// enforcedSpec are the keys of a policy's spec that a host takes from a lease:
+// egress, and mcp for the entries leaseMCP keeps. The lease owns the egress of
+// the run and each MCP preset it names; the person's own routes and other MCP
+// servers stay as they are (see wrap.PolicySource). Routes are left out on
+// purpose: a route carries a credential, and the guest gets only the
+// credentials the person names for it. A repository policy's routes are held
+// to rules (internal/brigfile), and a lease route has none yet, so a route in
+// a lease policy would bind a host secret to an upstream the person never
+// named. It is dropped and reported as not enforced.
+var enforcedSpec = map[string]bool{"egress": true, "mcp": true}
+
+// leasePresets are the MCP presets a lease may name. The list is fixed here
+// and is not the list of presets brig ships: a preset decides where a
+// credential goes, and the one a lease server gets is the person's own
+// sign-in to the deployment that signed the lease. A preset brig ships later
+// is not a lease's to name until it is added here on purpose.
+var leasePresets = map[v1alpha1.MCPPreset]bool{v1alpha1.MCPPresetNofire: true}
+
+// leaseMCPKeys are the keys of an mcp entry a lease may set, spelled exactly.
+// The loader matches a key in any case, so a key is compared here as written:
+// "URL" is not one of them.
+var leaseMCPKeys = map[string]bool{"name": true, "preset": true, "tools": true}
+
+// maxDroppedWord is how much of a key or a preset the deployment wrote is
+// quoted when its entry is named as not enforced.
+const maxDroppedWord = 40
 
 // documentKeys are the top-level keys of a policy document.
 var documentKeys = map[string]bool{"apiVersion": true, "kind": true, "metadata": true, "spec": true}
@@ -418,15 +438,27 @@ func parseDocument(text []byte) (policy.Policy, []string, bool, error) {
 			delete(spec, k)
 		}
 	}
-	if len(extra) == 0 {
+	sort.Strings(extra)
+	// The mcp list is rebuilt from the entries a lease may carry, so what the
+	// loader reads below holds nothing of an entry that was dropped.
+	raw, hasMCP := spec["mcp"]
+	if hasMCP {
+		kept, dropped := leaseMCP(raw)
+		if kept == nil {
+			delete(spec, "mcp")
+		} else {
+			spec["mcp"] = kept
+		}
+		extra = withDroppedMCP(extra, dropped)
+	}
+	if len(extra) == 0 && !hasMCP {
 		p, err := policy.Parse(text)
 		return p, nil, false, err
 	}
-	sort.Strings(extra)
 	if len(spec) == 0 {
 		// Nothing of the spec is enforced here, for instance a spec of routes
-		// only. The loader would refuse an empty spec, and that is not a bad
-		// lease: it binds nothing.
+		// only, or of mcp entries a lease may not carry. The loader would
+		// refuse an empty spec, and that is not a bad lease: it binds nothing.
 		return policy.Policy{}, extra, true, nil
 	}
 	var err error
@@ -439,4 +471,121 @@ func parseDocument(text []byte) (policy.Policy, []string, bool, error) {
 	}
 	p, err := policy.Parse(cleaned)
 	return p, extra, false, err
+}
+
+// withDroppedMCP is extra, sorted, with the dropped mcp entries where the key
+// mcp sorts, in the order the list has them.
+func withDroppedMCP(extra, dropped []string) []string {
+	if len(dropped) == 0 {
+		return extra
+	}
+	at := sort.SearchStrings(extra, "mcp")
+	out := append([]string{}, extra[:at]...)
+	out = append(out, dropped...)
+	return append(out, extra[at:]...)
+}
+
+// leaseMCP is the mcp list of a lease policy with only the entries a lease may
+// carry, rebuilt from the fields read here, and the name of each entry that
+// was dropped, with why. A list with no entry left is nil.
+//
+// An entry is taken only when it is a preset entry for a preset in
+// leasePresets whose allowlist names its tools one by one. It sets name,
+// preset and tools.allow and nothing else. So a lease cannot bind a host
+// secret (credential), choose how one is sent (inject), name an upstream (url)
+// or open every tool the server has now or adds later (the wildcard). Such an
+// entry is not a failed lease: it is dropped and named, as routes is, and the
+// rest of the policy applies.
+func leaseMCP(raw json.RawMessage) (json.RawMessage, []string) {
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		// Not a list, so nothing in it reads as a server.
+		return nil, []string{"mcp"}
+	}
+	var kept []v1alpha1.MCPServer
+	var dropped []string
+	names := map[string]bool{}
+	for i, e := range entries {
+		s, why := leaseMCPEntry(e)
+		// The loader refuses a document with two servers of one name, and a
+		// lease is not refused for an entry it could not carry.
+		if why == "" && names[s.Name] {
+			why = "a second server named " + s.Name
+		}
+		if why != "" {
+			dropped = append(dropped, "mcp["+strconv.Itoa(i)+"] ("+why+")")
+			continue
+		}
+		names[s.Name] = true
+		kept = append(kept, s)
+	}
+	if len(kept) == 0 {
+		return nil, dropped
+	}
+	b, err := json.Marshal(kept)
+	if err != nil {
+		return nil, append(dropped, "mcp")
+	}
+	return b, dropped
+}
+
+// leaseMCPEntry is one mcp entry of a lease as the server the run is handed,
+// or why the entry is not taken. The server holds a name, a preset and a tool
+// list, and no other field is ever set on it.
+func leaseMCPEntry(raw json.RawMessage) (v1alpha1.MCPServer, string) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return v1alpha1.MCPServer{}, "is not a server"
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if !leaseMCPKeys[k] {
+			return v1alpha1.MCPServer{}, "sets " + clipWord(k)
+		}
+	}
+	var e struct {
+		Name   string             `json:"name"`
+		Preset v1alpha1.MCPPreset `json:"preset"`
+		Tools  *struct {
+			Allow []string `json:"allow"`
+		} `json:"tools"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&e); err != nil {
+		return v1alpha1.MCPServer{}, "is not a valid server"
+	}
+	switch {
+	case e.Preset == "":
+		return v1alpha1.MCPServer{}, "names no preset"
+	case !leasePresets[e.Preset]:
+		return v1alpha1.MCPServer{}, "preset " + clipWord(string(e.Preset))
+	case e.Tools == nil || len(e.Tools.Allow) == 0:
+		return v1alpha1.MCPServer{}, "lists no tools"
+	}
+	for _, tool := range e.Tools.Allow {
+		if tool == v1alpha1.MCPAllTools {
+			return v1alpha1.MCPServer{}, "allows every tool"
+		}
+	}
+	s := v1alpha1.MCPServer{Name: e.Name, Preset: e.Preset, Tools: &v1alpha1.MCPTools{Allow: e.Tools.Allow}}
+	// Checked alone, as the loader will check it in the document, so an entry
+	// with a bad name or an empty tool is dropped here and does not fail the
+	// lease there.
+	if _, err := policy.ExpandMCP(s); err != nil {
+		return v1alpha1.MCPServer{}, "is not a valid server"
+	}
+	return s, ""
+}
+
+// clipWord is a word the deployment wrote, cut to maxDroppedWord runes.
+func clipWord(s string) string {
+	if r := []rune(s); len(r) > maxDroppedWord {
+		return string(r[:maxDroppedWord])
+	}
+	return s
 }

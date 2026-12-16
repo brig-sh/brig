@@ -21,6 +21,10 @@
 // server, and its Prepare offers brig login's sign-in when brig run starts
 // without a login, after core approved the run.
 //
+// CredentialFor does the same for a build that hands a run the nofire server
+// of a host lease. The deployment it names for that server is the one of the
+// host record the lease was verified against, never one resolved here.
+//
 // The answer is one JSON line on stdout, which the broker in
 // cmd/brig-broker/mcpsource.go decodes:
 //
