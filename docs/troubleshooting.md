@@ -829,15 +829,14 @@ To stay on the older macOS, use the `vz` backend (Virtualization.framework).
 For one run:
 
 ```bash
-BRIG_HYPERVISOR=vz brig run --network shared claude
+BRIG_HYPERVISOR=vz brig run claude
 ```
 
-`vz` cannot give a sandbox an isolated network, so this command uses a
-shared one. Brig does not promise that sandboxes on a shared network are
-separated.
+hull joins a `vz` guest to the same network gateway as an `hvi` one, so the
+profile keeps its isolated network and its policies. The refusal also names
+`BRIG_NETWORK=shared`, which `vz` no longer needs.
 
-For later runs, put both `BRIG_HYPERVISOR=vz` and `BRIG_NETWORK=shared` in
-your shell profile.
+For later runs, put `BRIG_HYPERVISOR=vz` in your shell profile.
 
 **Confirm:**
 
@@ -845,35 +844,37 @@ your shell profile.
 brig run claude
 ```
 
-With both settings applied, or on macOS 15 or newer with `hvi`, the run
+With that setting applied, or on macOS 15 or newer with `hvi`, the run
 reaches the agent prompt.
 
-## Refused on vz or qemu
+## Refused on qemu
 
 ```
-brig: a policy applies to this sandbox, and hull on vz cannot enforce the egress
-policy: vz takes its network from vmnet, which brig does not filter. brig
-enforces a policy at the user-mode network gateway that only the hvi backend
-uses. Run it on hvi (BRIG_HYPERVISOR=hvi), or detach the policy. brig will not
-boot a sandbox under a policy nothing enforces
+brig: a policy applies to this sandbox, and hull on qemu cannot enforce the
+egress policy: qemu takes its network from vmnet, which brig does not filter.
+brig enforces a policy at the user-mode network gateway that only the hvi and
+vz backends use. Run it on hvi (BRIG_HYPERVISOR=hvi), or detach the policy.
+brig will not boot a sandbox under a policy nothing enforces
 ```
 
 **Exit code:** `7`
 
-An isolated network also needs `hvi`. With no policy bound, its refusal
-exits `1`:
+An isolated network also needs `hvi` or `vz`. With no policy bound, its
+refusal exits `1`:
 
 ```
 brig: --network isolated gives the sandbox a network of its own, which brig can
-only do on the hvi backend, where it owns the gateway (BRIG_HYPERVISOR is "vz");
-vmnet decides what a vz sandbox shares. Run it on hvi, or run sandboxes that
-must not reach each other on separate hosts (see docs/security.md)
+only do on the hvi and vz backends, where it owns the gateway (BRIG_HYPERVISOR
+is "qemu"); vmnet decides what a qemu sandbox shares. Run it on hvi, or run
+sandboxes that must not reach each other on separate hosts (see
+docs/security.md)
 ```
 
 **Cause:** Brig enforces an egress policy and an isolated network only on
-the `hvi` backend. On `vz` and `qemu`, Brig does not filter the network.
+the `hvi` and `vz` backends, where the sandbox is behind a network gateway
+Brig starts. On `qemu`, Brig does not filter the network.
 
-**Fix:** Run the sandbox on `hvi`. To stay on `vz` or `qemu`, detach the
+**Fix:** Run the sandbox on `hvi` or `vz`. To stay on `qemu`, detach the
 policy and pass `--network shared`. `brig policy check` names what is bound:
 
 ```bash

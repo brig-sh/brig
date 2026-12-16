@@ -53,10 +53,10 @@ use a delivered credential, as any holder can, for as long as it holds it.
 
 | Case | Posture |
 | --- | --- |
-| New sandbox on `hvi`, or on Linux with nerdctl or hull | `isolated` |
+| New sandbox on `hvi` or `vz`, or on Linux with nerdctl or hull | `isolated` |
 | The graphical `claude-desktop` profile | `shared`, set explicitly in the profile |
-| The unpublished `cursor` profile, which leaves its posture unset | `isolated` on nerdctl, `hvi` and hull on Linux. The backend fallback on `vz` or `qemu` |
-| Custom profile without a network choice, on `vz` or `qemu` | `shared`. `brig info` names that fallback |
+| The unpublished `cursor` profile, which leaves its posture unset | `isolated` on nerdctl, `hvi`, `vz` and hull on Linux. The backend fallback on `qemu` |
+| Custom profile without a network choice, on `qemu` | `shared`. `brig info` names that fallback |
 | Existing sandbox | Its recorded posture |
 | Existing sandbox from an older session with no record | The actual posture, inspected from the runtime |
 
@@ -1822,7 +1822,7 @@ If you find an excluded item in a payload, that is a bug. Report it as
 
 ### Network egress
 
-To restrict egress, attach a policy on `hvi`, or on Linux with hull or nerdctl.
+To restrict egress, attach a policy on `hvi` or `vz`, or on Linux with hull or nerdctl.
 `--network offline` is the one posture with no route out at all, on every
 backend.
 
@@ -1832,9 +1832,9 @@ A sandbox with no policy has unrestricted egress, and that is what
 
 | Backend | Where a policy is enforced |
 | --- | --- |
-| `hvi`, hull on Linux | At the network gateway Brig gives that sandbox |
+| `hvi`, `vz`, hull on Linux | At the network gateway Brig gives that sandbox |
 | Linux with nerdctl | In nftables on the sandbox's own bridge, with a resolver of Brig's that answers the guest's DNS |
-| `vz`, `qemu`, docker | No policy is available. Outbound traffic is whatever the runtime allows |
+| `qemu`, docker | No policy is available. Outbound traffic is whatever the runtime allows |
 
 Both enforcement points are outside the guest's kernel.
 
@@ -1857,7 +1857,7 @@ Brig's resolver:
 
 ### Host services
 
-The one control is an egress policy on `hvi` or on nerdctl, with
+The one control is an egress policy on `hvi`, `vz` or nerdctl, with
 `default: deny` and no `cidr` allow for the host's own ranges.
 
 Brig does not say whether the guest can reach services bound on the host
@@ -1876,23 +1876,23 @@ run with a route.
 | Rootful | The host's | The policy covers every address of the host |
 | Rootless | rootlesskit's | The rules judge the host's own addresses like any other |
 
-There is no equivalent on `vz`, `qemu` or docker.
+There is no equivalent on `qemu` or docker.
 
 A run with a route reaches one host service by design: the credential
 broker, at `brig.internal` on port 443. A run with a route that vends also
 reaches the broker at `169.254.170.2` on port 80. Brig adds no `allow`
-rule for it. The rest of `169.254.0.0/16` is refused on `hvi`, and on
-nerdctl under a policy with a default. A connection to `169.254.170.2`
+rule for it. The rest of `169.254.0.0/16` is refused on `hvi` and `vz`, and
+on nerdctl under a policy with a default. A connection to `169.254.170.2`
 reaches only the broker. See [Transports](broker.md#transports).
 
 ### Sandbox to sandbox
 
 If two agents must not reach each other, run both with `--network isolated`
-on `hvi`, or on Linux with nerdctl or hull. On `vz` and on `qemu`, where that
+on `hvi` or `vz`, or on Linux with nerdctl or hull. On `qemu`, where that
 posture is refused, run them on separate hosts.
 
-`isolated` is the guarantee. It is the default for new `hvi`, nerdctl and
-hull on Linux sandboxes unless another posture is named (see
+`isolated` is the guarantee. It is the default for new `hvi`, `vz`, nerdctl
+and hull on Linux sandboxes unless another posture is named (see
 [Network posture](#network-posture)). `--network isolated` also moves an
 existing shared sandbox onto it.
 
@@ -1900,10 +1900,17 @@ existing shared sandbox onto it.
 that network, whatever the backend does with a shared one. A sandbox that
 carries an egress policy is isolated whether or not it asked to be.
 
-`isolated` is **refused** on `vz` and on `qemu`, where Brig owns no network
-to give. A run that asks for it there is stopped and told which backend
+`isolated` is **refused** on `qemu`, where Brig owns no network to give. A run that asks for it there is stopped and told which backend
 implements it. It is never booted onto the shared network under a row that
 claims otherwise.
+
+On macOS, `vz` takes the same gateway as `hvi`. hull joins the gateway
+itself and hands `vz-runner` its datagram socket, so the guest has no other
+NIC: a hull that networks `vz` only through the gateway refuses a networked
+`vz` run without one, and an older hull attaches no Apple NAT NIC when it is
+given one. The rules, the diverts, `brig.internal` and the published ports
+live in the gateway process, whatever backend is behind it. This is not
+measured on a real `vz` guest yet.
 
 hull on Linux gives each networked sandbox a hull network gateway, as `hvi`
 does on macOS: one of its own when it is isolated, and one shared gateway for
@@ -1938,7 +1945,7 @@ network. A sandbox gets `shared` in these cases:
 - A flag, a setting or a profile chooses it.
 - An older sandbox keeps it, if it was recorded or recovered from the
   runtime.
-- `vz` and `qemu` use it when no posture is named.
+- `qemu` uses it when no posture is named.
 
 Whether the shared network forwards traffic from one guest to another is the
 runtime's behaviour, not Brig's. The measurements are in
@@ -1947,8 +1954,8 @@ runtime's behaviour, not Brig's. The measurements are in
 | backend | can one sandbox reach another? |
 | --- | --- |
 | `hvi` on macOS | **yes.** Measured on 2026-09-27 with brig v0.3.0 ([#364](https://github.com/brig-sh/brig/issues/364)): one sandbox fetched a file over HTTP that only the other served. With `--network isolated` on both, the same request timed out. An earlier hull release gave "no" on the shared network. What changed the answer is not known |
-| `vz` on macOS | not measured on a current hull |
-| `qemu` on macOS | not measured. It takes its network from vmnet, as `vz` does |
+| `vz` on macOS | not measured. It joins the same shared gateway as `hvi` |
+| `qemu` on macOS | not measured. It takes its network from vmnet |
 | Linux, hull/urunc microVMs | **yes** on `shared`. Measured on 2026-11-16 with hull `28f4238`, urunc `5c6bc70` and the `hvi` of brig-standalone-linux v0.1.0-rc21: one microVM fetched the other's marker over the shared gateway. With each on a gateway of its own, the same request timed out while an outbound connection and the listener's self-check passed. Before Brig moved hull on Linux to the gateway, a sandbox was on hull's CNI bridge, where one sandbox reached another's listener whatever posture either had |
 | Linux, nerdctl/urunc microVMs | **yes** on `shared`. On 2026-09-30, one microVM fetched the other's HTTP marker. On separate isolated networks, the same request timed out while connection controls passed. The [ARM run](manual-tests/sandbox-reachability.md#2026-09-30-linux-arm64-under-qemu) used documented console and runtime setup workarounds. The [amd64 run](manual-tests/sandbox-reachability.md#2026-10-02-linux-amd64-with-the-stock-runtime) on 2026-10-02 gave the same results with the shipped runtime, unmodified |
 

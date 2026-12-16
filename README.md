@@ -30,7 +30,7 @@ the only host files it can change are that project and its own home.
 | Host | Supported |
 | --- | --- |
 | Mac, Apple silicon, macOS 15 or newer | Yes |
-| Mac, Apple silicon, macOS 14 | Yes, with `BRIG_HYPERVISOR=vz BRIG_NETWORK=shared` set for each run |
+| Mac, Apple silicon, macOS 14 | Yes, with `BRIG_HYPERVISOR=vz` set for each run |
 | Intel Mac | No |
 | Linux, x86-64 or arm64, with KVM | Yes |
 

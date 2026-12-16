@@ -78,9 +78,9 @@ lists them under
 
 - Brig does not sandbox the agent from the network by default.
 - Brig does not isolate one sandbox from another on the `shared` network.
-  That includes an older session that kept `shared`, and a `vz` or `qemu`
-  backend fallback. The postures that do isolate are `isolated` (the default
-  for new `hvi` and Linux sandboxes) and `offline`.
+  That includes an older session that kept `shared`, and the `qemu` backend
+  fallback. The postures that do isolate are `isolated` (the default for new
+  `hvi`, `vz` and Linux sandboxes) and `offline`.
 - Brig does not filter terminal escape sequences the agent writes.
 - Brig does not stop an agent misusing a credential you delivered to it.
 

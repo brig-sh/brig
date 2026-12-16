@@ -300,7 +300,7 @@ drops it persists what it did before. `volumes:` is the list Brig acts on.
 
 ## Network defaults
 
-A new sandbox on `hvi` or Linux defaults to `isolated`, which is its own
+A new sandbox on `hvi`, `vz` or Linux defaults to `isolated`, which is its own
 network. It still reaches the internet. This change separates sandbox
 networks. It adds no egress policy and makes no new claim about access to
 host services.
@@ -326,17 +326,22 @@ The shipped profiles name these postures:
 | Profile | Posture |
 | --- | --- |
 | [the `hvi` profiles](profiles.md#the-hvi-profiles) | `isolated`, named explicitly |
-| the graphical `claude-desktop` profile | `shared`, for `vz` |
-| the unpublished `cursor` profile | unset. It isolates on Linux and `hvi`, and takes the shared fallback on `vz` or `qemu` |
-| any profile without a network choice | falls back to `shared` on `vz` or `qemu`, and `brig info` reports why |
+| the graphical `claude-desktop` profile | `shared` |
+| the unpublished `cursor` profile | unset. It isolates on Linux, `hvi` and `vz`, and takes the shared fallback on `qemu` |
+| any profile without a network choice | falls back to `shared` on `qemu`, and `brig info` reports why |
 
-Brig still refuses an explicit `isolated` on `vz` and `qemu`. If you override
-an `hvi` profile to `vz` or `qemu`, also override its explicit isolated
-posture. For example, on macOS 14:
+Brig still refuses an explicit `isolated` on `qemu`. If you override an
+`hvi` profile to `qemu`, also override its explicit isolated posture:
 
 ```bash
-BRIG_HYPERVISOR=vz brig run claude --network shared
+BRIG_HYPERVISOR=qemu brig run claude --network shared
 ```
+
+`vz` joins the same network gateway as `hvi`, so an `hvi` profile
+overridden to `vz` keeps its isolated posture. Before, `vz` took its network
+from vmnet, fell back to `shared`, and refused `isolated`, a policy, a
+published port and a route. A `vz` sandbox started then keeps its recorded
+`shared` posture. `--network isolated` moves it onto a network of its own.
 
 An exported profile is a copy, and it keeps the `network:` that it names. To
 make a custom profile keep a posture for new sessions, add that field.

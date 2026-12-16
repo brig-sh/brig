@@ -1442,7 +1442,7 @@ broker:
 | Where | What is refused |
 | --- | --- |
 | `brig policy check` | a route that the run would refuse, on the runtime and hypervisor the run would use. It prints a row per run path and exits non-zero |
-| `brig run`, `brig sh` and `brig plan` | a route on hull on `vz` or `qemu`, on docker, on hull or nerdctl with no network, or on a hull whose gateway takes no `--divert`. A route that vends on a hull whose gateway cannot divert `169.254.170.2`. Nothing is started, and Brig exits `7`. See [Route mode answers](runtimes.md#route-mode-answers) |
+| `brig run`, `brig sh` and `brig plan` | a route on hull on `qemu`, on docker, on hull or nerdctl with no network, or on a hull whose gateway takes no `--divert`. A route that vends on a hull whose gateway cannot divert `169.254.170.2`. Nothing is started, and Brig exits `7`. See [Route mode answers](runtimes.md#route-mode-answers) |
 
 `brig info` names the modes the run path serves in its `BROKER` row.
 
@@ -1499,8 +1499,9 @@ has. An image with none gets the CA alone.
 `brig.internal` needs a network of the sandbox's own. hull starts a gateway
 for the sandbox whatever the posture. On nerdctl, a run with a route always
 takes the `isolated` posture, which gives the sandbox a network of its own.
-hull on `vz` and `qemu` takes its network from vmnet, and docker manages its
-own bridges, so neither has a gateway to answer the name on. A
+hull on `qemu` takes its network from vmnet, and docker manages its own
+bridges, so neither has a gateway to answer the name on. hull on `vz` joins
+the same gateway as `hvi`, which answers the name. A
 run with a route there is refused before boot, with exit `7`.
 
 **The address listener.** A pod has no divert socket. A broker started with
