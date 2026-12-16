@@ -285,6 +285,7 @@ func applyOverrides(rt brigfile.ResolvedTarget) (profile.Profile, wrap.Origins) 
 	if o := rt.Overrides; o.CPUs != nil {
 		p.CPUs, base.CPUs = *o.CPUs, byTarget
 	}
+	p.Plugins = profile.MergePlugins(p.Plugins, rt.Overrides.Plugins)
 	return p, base
 }
 

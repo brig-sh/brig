@@ -799,3 +799,55 @@ func TestRunTargetReadsNoSecretBeforeTheApproval(t *testing.T) {
 		t.Error("the approved run read no value, so this test proves nothing")
 	}
 }
+
+// pluginRuntime is targetRuntime that keeps the arguments of each plugin
+// install, as the plugin, its repository and its ref.
+type pluginRuntime struct {
+	*targetRuntime
+	installs []string
+}
+
+func (r *pluginRuntime) Output(spec runtime.ExecSpec) (string, error) {
+	if len(spec.Cmd) == 8 && strings.Contains(spec.Cmd[2], ".brig-plugins") {
+		r.installs = append(r.installs, strings.Join(spec.Cmd[5:], "|"))
+		return "installed\n", nil
+	}
+	return r.targetRuntime.Output(spec)
+}
+
+// A run of a target and a run of a profile each install the plugins, on the
+// first run and on the next. A shell in the sandbox installs none.
+func TestARunInstallsItsPlugins(t *testing.T) {
+	body := strings.Replace(runBrigfile, "    args: [\"--default\"]\n",
+		"    overrides: {plugins: [{name: nofire, repo: NOFireAI/skills, ref: v1}]}\n", 1)
+	rt := &pluginRuntime{targetRuntime: runHost(t, map[string]string{brigfile.FileName: body,
+		".brig/agent.yaml":  runAgentProfile + "pluginInstall: \"true\"\n",
+		".brig/egress.yaml": egressPolicy("github.com")})}
+	swap(t, &detectRuntimeFor, func(runtime.Preference) (runtime.Runtime, error) { return rt, nil })
+	withRuntime(t, rt)
+	answer(t, strings.NewReader("y\n"))
+	installed := func(want int, line ...string) {
+		t.Helper()
+		rt.installs = nil
+		if _, stderr, err := runQuiet(t, line...); err != nil {
+			t.Fatalf("%q: %v\n%s", line, err, stderr)
+		}
+		if len(rt.installs) != want || want > 0 && rt.installs[0] != "nofire|NOFireAI/skills|v1" {
+			t.Errorf("%q installed %q, want %d", line, rt.installs, want)
+		}
+	}
+	installed(1, "run", "--target", "dev")
+	installed(1, "run", "--target", "dev")
+
+	loadTestProfiles(t)
+	if err := os.WriteFile(filepath.Join(profile.Dir(), "plugged.yaml"), []byte(strings.Replace(runAgentProfile,
+		"name: agent", "name: plugged", 1)+"pluginInstall: \"true\"\n"+
+		"plugins: [{name: nofire, repo: NOFireAI/skills, ref: v1}]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := profile.Load(profile.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	installed(1, "run", "plugged")
+	installed(0, "sh", "plugged", "--", "true")
+}

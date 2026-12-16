@@ -1069,7 +1069,8 @@ brig config [--target <name>] [-f <path>] [--json]
 `-f` (or `--file`) reads that Brigfile instead of looking for one. `--json`
 prints `kind: Config`. With `--target` the payload also has a `target`
 object, whose `cpus`, `mem` and `image` each carry a `value` and a `from`
-(`target` or `profile`). A name that is not a target exits `3` and lists the
+(`target` or `profile`). `plugins`, absent when there are none, lists each
+agent plugin with the same `from`. A name that is not a target exits `3` and lists the
 targets there are.
 
 ### `brig init`

@@ -1,13 +1,17 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/brig-sh/brig/internal/brigfile"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/secret"
 )
 
@@ -29,9 +33,10 @@ type targetPlanDoc struct {
 		Image struct {
 			Ref string `json:"ref"`
 		} `json:"image"`
-		Posture  string   `json:"posture"`
-		Policies []string `json:"policies"`
-		NoPolicy bool     `json:"noPolicy"`
+		Posture  string           `json:"posture"`
+		Policies []string         `json:"policies"`
+		Plugins  []profile.Plugin `json:"plugins"`
+		NoPolicy bool             `json:"noPolicy"`
 		Egress   *struct {
 			Default string `json:"default"`
 			Allow   []struct {
@@ -279,6 +284,50 @@ func TestBRIGNameMayNotTakeATargetsName(t *testing.T) {
 	_, err := captureStdout(t, func() error { return run([]string{"plan", "planned"}) })
 	if err == nil || !strings.Contains(err.Error(), "Brigfile target") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// A target adds plugins to its profile's, and one of the same name replaces
+// it. The plan and brig config agree.
+func TestPlanTargetPlugins(t *testing.T) {
+	targetHost(t, map[string]string{
+		brigfile.FileName: `apiVersion: brig.sh/v1alpha1
+profiles:
+  mine: {file: .brig/tool.yaml}
+targets:
+  dev:
+    profile: mine
+    overrides:
+      plugins:
+        - {name: shared, repo: theirs/shared, ref: v2}
+        - {name: added, repo: theirs/added}
+`,
+		".brig/tool.yaml": "name: tool\nbinary: x\nimage: example.com/repo:1\nguestHome: /root\nmem: 1024\ncpus: 1\n" +
+			"pluginInstall: \"true\"\nplugins: [{name: shared, repo: mine/shared}, {name: kept, repo: mine/kept}]\n",
+	})
+	want := []profile.Plugin{{Name: "added", Repo: "theirs/added"}, {Name: "kept", Repo: "mine/kept"},
+		{Name: "shared", Repo: "theirs/shared", Ref: "v2"}}
+	if got := planTargetJSON(t, "--target", "dev").Data.Plugins; !slices.Equal(got, want) {
+		t.Errorf("plugins = %+v, want %+v", got, want)
+	}
+	l, err := loadBrigfile("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := l.Target("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	printResolvedTarget(&out, l, resolvedTarget(l, rt))
+	for _, re := range []string{
+		`plugins +shared \(theirs/shared@v2\) +from target dev`,
+		`kept \(mine/kept\) +from profile mine`,
+		`added \(theirs/added\) +from target dev`,
+	} {
+		if !regexp.MustCompile(re).MatchString(out.String()) {
+			t.Errorf("brig config does not say %q:\n%s", re, out.String())
+		}
 	}
 }
 

@@ -505,5 +505,6 @@ func (o *Overrides) clone() Overrides {
 		v := *o.Image
 		out.Image = &v
 	}
+	out.Plugins = slices.Clone(o.Plugins)
 	return out
 }
