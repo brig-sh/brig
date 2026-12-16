@@ -149,25 +149,122 @@ deletes a managed host's record.
 A host that `brig login` enrolled asks the deployment for a lease at the start
 of each `brig run`, `brig sh` and `brig exec`. A lease is a statement that the deployment <!-- retired-ok -->
 signed with the key Brig pinned at enrollment. It names this host and this
-machine, says when it was issued and when it expires, and may carry the policy
-this host is bound to. Brig checks the signature over the bytes it received,
-then the connector, the machine id and the times. A policy in the lease
-replaces the policies of the profile, the attachments and the Brigfile for that
-run. The egress of a lease policy is what the run gets,
-wider or narrower than your local policies allow. A lease policy cannot add a
-route or a credential, so the guest still gets only the credentials you name for
-it. A `routes` rule in a lease policy is dropped, and Brig prints a line that
-names it as not enforced. A lease policy of routes only binds nothing, like a
-lease with no policy, and leaves your local policies alone.
+machine, says when it was issued and when it expires, and may carry a policy
+from the organization. Brig checks the signature over the bytes it received,
+then the connector, the machine id and the times.
 
-The routes and MCP servers of your own policies are not applied under a lease
-policy, but the secrets they keep on the host stay there: the agent gets
-neither the route nor the secret. A route of yours that reaches GitHub also
-keeps `GH_TOKEN` and `GITHUB_TOKEN` on the host, unless
-`BRIG_FORWARD_GITHUB_TOKEN` is set, which Brig warns about. Brig prints a line that names
-what it kept. A run that needs one of those upstreams cannot reach it while the
-lease carries a policy. A policy bound to the run that does not load refuses
-the run, as it does without a lease.
+### What Brig takes from a lease policy
+
+Brig takes two keys from the policy in a lease, and drops the rest:
+
+| In the lease policy | What Brig does |
+| --- | --- |
+| `egress` | Takes it. The egress of the run is the lease's, wider or narrower than your local policies allow. |
+| An `mcp` entry with `preset: nofire`, a `name`, and `tools.allow` that names each tool | Takes it. The run gets the NOFire AI MCP server with those tools. |
+| An `mcp` entry with a `url`, an `inject`, a `credential`, a `transport`, another preset, or `*` in `tools.allow` | Drops it, and names it as not enforced. |
+| `routes`, and any other key | Drops it, and names it as not enforced. |
+
+An organization can give the agent your NOFire AI identity for the tools it
+lists. That is the one thing a lease adds to a run. It cannot add a route,
+bind a secret of your host or name an upstream, so every other credential the
+guest gets is still one you named for it. The presets a lease may name are a
+list in Brig, and `nofire` is the only one on it.
+
+An `mcp` entry is taken only in this form, with no other key:
+
+```yaml
+mcp:
+  - name: nofire
+    preset: nofire
+    tools:
+      allow:
+        - nofire_search_entities
+        - nofire_get_cluster_summary
+```
+
+The server uses your own sign-in to the deployment that signed the lease, as
+[the nofire MCP server](#the-nofire-mcp-server) of a policy of yours does. Brig
+takes the deployment from the host record it verified the lease against. It
+does not read `BRIG_NOFIRE_URL` or another login for it, so a lease from one
+deployment cannot use your sign-in to another.
+
+If the policy has anything Brig dropped, Brig names it in one line. An `mcp`
+entry is named by its place in the list, with the reason:
+
+```
+brig: the policy lease:team@12 has rules this build does not enforce on a host: mcp[1] (sets url), routes
+```
+
+A lease policy with nothing Brig takes, such as one of `routes` only, or one
+whose `mcp` entries were all dropped, binds nothing. It is like a lease with
+no policy, and leaves your local policies alone. A lease policy with only an
+`mcp` entry that Brig takes is a policy: its server applies.
+
+### Your local policies under a lease
+
+The lease owns the egress of the run when it carries one, and each MCP preset
+it names. Everything else in your local policies stays: those of the profile,
+the attachments and the Brigfile.
+
+| In your local policies | Under a lease |
+| --- | --- |
+| Egress rules | Not applied when the lease carries `egress`. Applied when it carries none. |
+| A `nofire` MCP server | Not applied when the lease names the `nofire` preset. The lease's server applies, with the lease's tools. A server of yours that has the same name as the lease's is not applied either. |
+| Routes | Applied as in a run with no lease. The broker holds their secrets on the host. |
+| Other MCP servers | Applied as in a run with no lease, each with its own credential on the host. |
+
+A secret that a route or an MCP server of yours names never reaches the guest
+under a lease. That holds for your own `nofire` server too when the lease's
+takes its place: Brig does not apply the server, and still keeps its secret
+on the host. A policy bound to the run that does not load refuses the run, as
+it does without a lease.
+
+When a run has local policies, Brig prints one line that says what the lease
+decides and what stays yours:
+
+```
+brig: lease:team@12 decides the egress and the nofire MCP server of this run, and your policies apply for the rest: mine. Not applied: the egress of mine; the MCP server nofire of mine, whose secret nofire-mcp stays on the host
+```
+
+A run with no local policy prints no such line.
+
+### The lease's MCP server and the agent
+
+Only `claude-code` takes MCP servers, and a run with one is on an isolated
+network, because the agent reaches the server through the broker. A lease
+that brings the server does the same to a `claude-code` run, as a local
+policy with an MCP server does. When nothing in your own policies isolates
+the run, Brig prints one line that says why it is isolated:
+
+```
+brig: the network of this run is isolated, because the MCP server nofire of lease:team@12 is served by the credential broker, which the agent reaches only from an isolated network
+```
+
+In the cases below, Brig leaves the lease's server out of the run, says so in
+one line, and starts the run. The egress of the lease still applies, and the
+server does not isolate the run.
+
+| Case | The line |
+| --- | --- |
+| The run is of another profile | `brig: the MCP server nofire of lease:team@12 is not applied: brig serves MCP servers only to claude-code, and this run is of the profile codex` |
+| The run is offline (`--network offline`) | `brig: the MCP server nofire of lease:team@12 is not applied: an offline run reaches no MCP server` |
+| The deployment cannot be reached for the address of its MCP server | `brig: the MCP server nofire of lease:team@12 is not applied: <deployment> could not be reached` |
+| The deployment publishes no MCP server | `brig: the MCP server nofire of lease:team@12 is not applied: deployment <deployment> does not publish an MCP server` |
+
+Your own `nofire` server stays out of the run in these cases too, so the run
+does not fall back to a wider tool list. A local policy of yours that names
+an MCP server still refuses a run of another profile, as it does without a
+lease: you can detach it.
+
+A `claude-code` run on a runtime that cannot route `brig.internal` to the
+broker is refused under a lease with the `nofire` server, as it is with a
+local MCP policy. [MCP servers](policies.md#mcp-servers) says where a run
+with an MCP server runs.
+
+`brig plan` and `brig info` do not ask for the lease. They show your local
+policies as they apply with no lease.
+
+### The signature and the answers
 
 The lease signature is hybrid: ML-DSA-87, a post-quantum signature, together
 with ECDSA on the P-384 curve, as RFC 10073 defines them under the name
@@ -185,7 +282,7 @@ depends on the answer:
 
 | Answer | The run |
 | --- | --- |
-| A lease that verifies | Starts under the lease's policy. Brig keeps the lease. |
+| A lease that verifies | Starts with the lease's policy laid over your local policies. Brig keeps the lease. |
 | The deployment cannot be reached, and the kept lease has not expired | Starts under the kept lease. `-v` prints one line. |
 | The deployment cannot be reached, and the kept lease has expired | Starts under the kept lease's policy and says it is out of lease, with the time it expired. |
 | The deployment cannot be reached, and no lease is kept | Starts under your local policies and says no lease is held. |
@@ -208,8 +305,7 @@ If the sign-in has expired or the keychain does not answer, Brig sends no reques
 
 A lease that fails verification is never replaced by the kept one. A host that
 is not enrolled, or a person who is not signed in, gets the stock behavior and
-no output. If the policy has rule kinds this build does not enforce on a host,
-Brig names them in one line.
+no output.
 
 Brig also refuses a lease whose policy `head_seq` is lower than the highest one
 it accepted for that deployment and scope. At that same `head_seq`, it refuses
@@ -963,7 +1059,9 @@ In Brig Enterprise, a policy's MCP server with `preset: nofire` needs no
           - nofire_search_entities
 ```
 
-[MCP servers](policies.md#mcp-servers) has the rest of the policy side.
+[MCP servers](policies.md#mcp-servers) has the rest of the policy side. On an
+enrolled host, the organization can add this server to your runs through the
+lease. See [What Brig takes from a lease policy](#what-brig-takes-from-a-lease-policy).
 
 - **The login wins.** If you are signed in, Brig uses the login even when the
   server names a `credential.secretRef`. It uses the secret only when no
