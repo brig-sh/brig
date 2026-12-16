@@ -1,0 +1,406 @@
+package egress
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// A swap replaces the egress policy of a running sandbox until a deadline,
+// and the resolver puts the base policy back at that deadline by itself.
+//
+// The resolver holds the deadline and the base, so the revert needs no other
+// process, no network and no lease fetch. A host that went offline, or a host
+// agent that crashed after asking for the swap, still reverts. The control
+// socket is only how a swap is asked for, and nothing has to answer on it for
+// the revert to happen.
+//
+// A swap is one nft transaction: the table of the new policy, the pins the
+// new policy still allows, and the heartbeat. nftables applies a transaction
+// whole or not at all, so no packet meets a moment with no table, or with the
+// rules of both policies.
+//
+// Each swap also gives the table a new connection mark. A tracked connection
+// skips the rules only while it carries the mark of the table in force (see
+// Ruleset), so after a swap every connection is judged again on its next
+// packet from the guest. One the new policy refuses is reset or dropped
+// there. That is how a flow opened under a relaxation does not outlive it:
+// the revert judges it again under the base.
+
+// Swap is a whole egress policy, in the spelling Parse takes, and the
+// deadline it holds until. A second swap before the deadline replaces the
+// first, deadline and all. hull's gateway takes the same JSON on its API.
+type Swap struct {
+	Default string    `json:"default"`
+	Allow   []string  `json:"allow,omitempty"`
+	Deny    []string  `json:"deny,omitempty"`
+	Until   time.Time `json:"until"`
+}
+
+// Control is one request on the resolver's control socket: a swap, or a
+// revert to the base policy now. The socket takes one JSON request per
+// connection and answers one Reply. It is not HTTP: this package is linked
+// by the Brigfile loader, which links no net/http (see
+// internal/brigfile/arch_test.go).
+type Control struct {
+	Swap   *Swap `json:"swap,omitempty"`
+	Revert bool  `json:"revert,omitempty"`
+}
+
+// Reply is the resolver's answer to a Control. An empty Error is success.
+type Reply struct {
+	Error string `json:"error,omitempty"`
+}
+
+// controlTimeout bounds one request on the control socket, either side.
+const controlTimeout = 15 * time.Second
+
+// SwapOn asks the resolver whose control socket is sock to put sw in force.
+func SwapOn(sock string, sw Swap) error { return ask(sock, Control{Swap: &sw}) }
+
+// RevertOn asks the resolver whose control socket is sock to put its base
+// policy back now.
+func RevertOn(sock string) error { return ask(sock, Control{Revert: true}) }
+
+func ask(sock string, c Control) error {
+	conn, err := net.DialTimeout("unix", sock, controlTimeout)
+	if err != nil {
+		return fmt.Errorf("the egress resolver at %s did not answer: %w", sock, err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(controlTimeout))
+	if err := json.NewEncoder(conn).Encode(c); err != nil {
+		return fmt.Errorf("the egress resolver at %s: %w", sock, err)
+	}
+	var r Reply
+	if err := json.NewDecoder(io.LimitReader(conn, maxSwapBody)).Decode(&r); err != nil {
+		return fmt.Errorf("the egress resolver at %s did not answer: %w", sock, err)
+	}
+	if r.Error != "" {
+		return errors.New("the egress resolver refused: " + r.Error)
+	}
+	return nil
+}
+
+// swapTick is how often the resolver compares the clock with the deadline.
+// The comparison reads the wall clock, so a host that slept past the
+// deadline reverts on its first tick awake. A variable so a test can shorten
+// it.
+var swapTick = time.Second
+
+// maxSwapBody bounds a request or a reply on the control socket.
+const maxSwapBody = 1 << 20
+
+// swapper swaps the policy of one sandbox's table and reverts it.
+type swapper struct {
+	k *tableKeeper
+	r *Resolver
+	n Network
+	// refresh is the resolver's refresh interval, which sets the lifetime of
+	// the host pins a swap carries.
+	refresh time.Duration
+	// path is the control socket.
+	path string
+	log  *log.Logger
+
+	// mu orders the swaps, the reverts and the deadline check.
+	mu sync.Mutex
+	// mark is the connection mark of the table in force.
+	mark uint16
+	// until is the deadline of the swap in force, zero under the base.
+	until time.Time
+}
+
+// listen binds the control socket. Only its owner can connect, and the
+// directory it is in is brig's own.
+func (s *swapper) listen() (net.Listener, error) {
+	if fi, err := os.Lstat(s.path); err == nil && fi.Mode()&os.ModeSocket != 0 {
+		_ = os.Remove(s.path)
+	}
+	ln, err := net.Listen("unix", s.path)
+	if err != nil {
+		return nil, fmt.Errorf("the control socket: %w", err)
+	}
+	if err := os.Chmod(s.path, 0o600); err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("the control socket: %w", err)
+	}
+	return ln, nil
+}
+
+// serve answers swaps on ln, and reverts at the deadline, until ctx is done.
+// One request at a time: each holds s.mu while it applies anyway.
+func (s *swapper) serve(ctx context.Context, ln net.Listener) {
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go s.watch(ctx)
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.log.Printf("egress: the control socket: %v", err)
+			return
+		}
+		s.handle(ctx, conn)
+	}
+}
+
+func (s *swapper) handle(ctx context.Context, conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(controlTimeout))
+	var c Control
+	dec := json.NewDecoder(io.LimitReader(conn, maxSwapBody))
+	// A field this resolver does not know could be a rule it would drop.
+	dec.DisallowUnknownFields()
+	var reply Reply
+	if err := dec.Decode(&c); err != nil {
+		reply.Error = "the request is not readable: " + err.Error()
+	} else if err := s.do(ctx, c); err != nil {
+		reply.Error = err.Error()
+	}
+	_ = json.NewEncoder(conn).Encode(reply)
+}
+
+// do carries out one request.
+func (s *swapper) do(ctx context.Context, c Control) error {
+	switch {
+	case c.Revert && c.Swap == nil:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.apply(ctx, s.r.Policy, time.Time{}); err != nil {
+			return err
+		}
+		s.log.Printf("egress: reverted to the base policy on request")
+		return nil
+	case c.Swap != nil && !c.Revert:
+	default:
+		return errors.New("a request is a swap or a revert")
+	}
+	sw := c.Swap
+	p, err := Parse(sw.Default, sw.Allow, sw.Deny)
+	if err != nil {
+		return err
+	}
+	if !sw.Until.After(time.Now()) {
+		return fmt.Errorf("the deadline %s has passed", sw.Until.Format(time.RFC3339))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.apply(ctx, p, sw.Until); err != nil {
+		return err
+	}
+	s.log.Printf("egress: swapped to default %s (%d allow, %d deny) until %s",
+		p.Default, len(sw.Allow), len(sw.Deny), sw.Until.Format(time.RFC3339))
+	return nil
+}
+
+// watch reverts at the deadline, until ctx is done.
+func (s *swapper) watch(ctx context.Context) {
+	ticker := time.NewTicker(swapTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.expire(ctx)
+		}
+	}
+}
+
+// expire reverts a swap whose deadline has passed. A revert that fails is
+// tried again on the next tick, and until one works the heartbeat stops, so
+// the table refuses every new connection once the bridge lapses. A swap
+// past its deadline must not keep admitting what the base refuses.
+func (s *swapper) expire(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.until.IsZero() || time.Now().Before(s.until) {
+		return
+	}
+	if err := s.apply(ctx, s.r.Policy, time.Time{}); err != nil {
+		if !s.k.overdue.Swap(true) {
+			s.log.Printf("egress: could not revert at the deadline, refusing new connections until it does: %v", err)
+		}
+		return
+	}
+	s.log.Printf("egress: the swap reached its deadline, reverted to the base policy")
+}
+
+// apply puts p in force until until, or for good when until is zero. The
+// caller holds s.mu.
+func (s *swapper) apply(ctx context.Context, p *Policy, until time.Time) error {
+	mark := nextMark(s.mark)
+	table, err := Ruleset(s.k.table, s.n, p, mark)
+	if err != nil {
+		return err
+	}
+	// k.mu before pinMu, as nowhere takes them the other way round.
+	s.k.mu.Lock()
+	defer s.k.mu.Unlock()
+	s.r.pinMu.Lock()
+	defer s.r.pinMu.Unlock()
+	extra := s.r.carried(s.k.table, p, s.refresh, time.Now()) +
+		HeartbeatScript(s.k.table, s.k.bridge, HeartbeatLapse)
+	if err := s.k.replace(ctx, table, extra); err != nil {
+		return fmt.Errorf("could not swap the table %s: %w", s.k.table, err)
+	}
+	s.r.live.Store(p)
+	s.k.overdue.Store(false)
+	s.mark, s.until = mark, until
+	// The literal hosts of p get fresh addresses. What the swap carried is
+	// enough until then, so the revert does not wait on the network.
+	go s.r.RefreshHosts(ctx, s.refresh)
+	return nil
+}
+
+// nextMark returns a connection mark that is neither zero nor cur.
+func nextMark(cur uint16) uint16 {
+	for {
+		var b [2]byte
+		_, _ = rand.Read(b[:])
+		if m := binary.BigEndian.Uint16(b[:]); m != 0 && m != cur {
+			return m
+		}
+	}
+}
+
+// maxSeen bounds the names the resolver remembers. A name past it is not
+// remembered, and a swap does not carry its pins: its next query pins it
+// again.
+const maxSeen = 4096
+
+// seenName is what the resolver last learned of one name.
+type seenName struct {
+	// answer is the addresses of the last answer, which the guest may hold
+	// until until.
+	answer []netip.Addr
+	until  time.Time
+	// host is the addresses the last refresh of a literal host rule found.
+	host []netip.Addr
+}
+
+// remember records the addresses an answer, or a refresh when host is set,
+// gave name.
+func (r *Resolver) remember(name string, addrs []netip.Addr, host bool) {
+	name = normalizeName(name)
+	now := time.Now()
+	r.memMu.Lock()
+	defer r.memMu.Unlock()
+	if r.seen == nil {
+		r.seen = map[string]seenName{}
+	}
+	e, ok := r.seen[name]
+	if !ok && len(r.seen) >= maxSeen {
+		for n, old := range r.seen {
+			if len(old.host) == 0 && !now.Before(old.until) {
+				delete(r.seen, n)
+			}
+		}
+		if len(r.seen) >= maxSeen {
+			return
+		}
+	}
+	if host {
+		e.host = slices.Clone(addrs)
+	} else {
+		e.answer, e.until = slices.Clone(addrs), now.Add(PinTTL+PinGrace)
+	}
+	r.seen[name] = e
+}
+
+// carried returns the nft script that puts into a new table the pins p
+// allows: the addresses of each answer the guest may still hold, in the set
+// p puts that name in, and the last addresses of p's literal host rules. A
+// pin p does not allow is not carried, so a host a swap allowed is refused
+// once the base is back. The caller holds pinMu.
+//
+// A connection to an address the base allows only through an answer that
+// has expired is cut too: the table cannot tell it from one the swap
+// opened. The guest asks again and reconnects.
+func (r *Resolver) carried(table string, p *Policy, refresh time.Duration, now time.Time) string {
+	r.memMu.Lock()
+	defer r.memMu.Unlock()
+	pins := map[string]map[netip.Addr]int{}
+	add := func(set string, addrs []netip.Addr, secs int) {
+		for _, a := range addrs {
+			if !a.Is4() {
+				continue
+			}
+			if pins[set] == nil {
+				pins[set] = map[netip.Addr]int{}
+			}
+			pins[set][a] = max(pins[set][a], secs)
+		}
+	}
+	for name, e := range r.seen {
+		left := e.until.Sub(now)
+		if left <= 0 || !p.AllowsQuery(name) {
+			continue
+		}
+		if set, ok := pinSet(p, name); ok {
+			add(set, e.answer, int((left+time.Second-1)/time.Second))
+		}
+	}
+	if refresh > 0 {
+		lifetime := int(refreshRetention * refresh / time.Second)
+		for _, h := range p.allow.literalHosts() {
+			add(SetAllowHost, r.seen[h].host, lifetime)
+		}
+		for _, h := range p.deny.literalHosts() {
+			add(SetDenyHost, r.seen[h].host, lifetime)
+		}
+	}
+	var b strings.Builder
+	sets := make([]string, 0, len(pins))
+	for set := range pins {
+		sets = append(sets, set)
+	}
+	sort.Strings(sets)
+	for _, set := range sets {
+		addrs := make([]netip.Addr, 0, len(pins[set]))
+		for a := range pins[set] {
+			addrs = append(addrs, a)
+		}
+		slices.SortFunc(addrs, netip.Addr.Compare)
+		elems := make([]string, len(addrs))
+		for i, a := range addrs {
+			elems[i] = fmt.Sprintf("%s timeout %ds", a, pins[set][a])
+		}
+		fmt.Fprintf(&b, "add element inet %s %s { %s }\n", table, set, strings.Join(elems, ", "))
+	}
+	return b.String()
+}
+
+// namesHost reports whether p has a literal host rule for host on the side
+// of set.
+func namesHost(p *Policy, set, host string) bool {
+	switch set {
+	case SetAllowHost:
+		return slices.Contains(p.allow.literalHosts(), host)
+	case SetDenyHost:
+		return slices.Contains(p.deny.literalHosts(), host)
+	}
+	return false
+}
+
+// errOverdue is the heartbeat's refusal while a swap is past its deadline
+// and could not be reverted.
+var errOverdue = errors.New("a swap is past its deadline and could not be reverted")

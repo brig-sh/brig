@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +41,10 @@ import (
 //
 // The rules are read once, when the sandbox boots, as on hull's gateway. The
 // record beside the resolver says what it was started with, and NetworkStale
-// compares it with what a run asks for.
+// compares it with what a run asks for. A swap (egressswap.go) can replace
+// them until a deadline, through the resolver's control socket, and the
+// resolver puts the rules it was started with back by itself. The record
+// keeps the rules of the boot.
 //
 // While the sandbox runs, its table is all that filters it. Removing the
 // table opens the network, where stopping hull's gateway cuts it. So the
@@ -516,6 +521,11 @@ func startResolver(name, table string, bridge egress.Network, mark uint16, ns co
 	}
 	args = append(args, e.args()...)
 	args = append(args, e.Divert.args(bridge.Gateway)...)
+	// A directory too deep for the socket costs the sandbox its swaps, and
+	// not its boot. SwapEgress says why.
+	if ctl, err := egressControl(name); err == nil {
+		args = append(args, "--control", ctl)
+	}
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	// The resolver needs nothing from brig's environment, which can hold the
@@ -610,7 +620,52 @@ func stopEgress(name string) bool {
 			_ = os.Remove(p)
 		}
 	}
+	// The resolver removes its socket on the way out, and one that was killed
+	// leaves it.
+	if p, err := egressControl(name); err == nil {
+		_ = os.Remove(p)
+	}
 	return true
+}
+
+// egressControl is the control socket of the sandbox's resolver, which takes
+// a swap of its rules. A name too long for a unix socket is hashed, as
+// isolatedSocket does.
+func egressControl(name string) (string, error) {
+	dir, err := egressDir()
+	if err != nil {
+		return "", err
+	}
+	sock := filepath.Join(dir, name+".api")
+	if len(sock) <= sockaddrUnMax {
+		return sock, nil
+	}
+	sum := sha256.Sum256([]byte(name))
+	sock = filepath.Join(dir, "ctl-"+hex.EncodeToString(sum[:4])+".api")
+	if len(sock) > sockaddrUnMax {
+		return "", fmt.Errorf("the egress directory %s is too deep for a unix socket. Set "+
+			"BRIG_GATEWAY_DIR to somewhere shorter", dir)
+	}
+	return sock, nil
+}
+
+// resolverControl returns the control socket of the sandbox's running
+// resolver. The caller holds the sandbox's egress lock.
+func resolverControl(name string) (string, error) {
+	pid, ok := resolverPID(name)
+	if !ok {
+		return "", fmt.Errorf("no egress resolver runs for %s, so it has no egress rules to swap", name)
+	}
+	sock, err := egressControl(name)
+	if err != nil {
+		return "", err
+	}
+	// A resolver started by a brig from before the swap has no socket, and
+	// takes one at the sandbox's next boot.
+	if argv, ok := procArgv(pid); !ok || !strings.Contains(argv, "--control "+sock) {
+		return "", fmt.Errorf("the egress resolver of %s was started without a control socket: %w", name, ErrNoSwapAPI)
+	}
+	return sock, nil
 }
 
 // hasEgressRecord reports whether a resolver was recorded for the sandbox.

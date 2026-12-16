@@ -12,6 +12,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -52,6 +54,7 @@ func Main(args []string, stderr io.Writer) int {
 	refresh := fs.Duration("egress-refresh", RefreshInterval, "how often to re-resolve the rules that name one host; 0 disables")
 	divertSocket := fs.String("divert-socket", "", "the injector's unix socket")
 	divertPort := fs.Uint("divert-port", uint(DivertPort), "the relay's port on the bridge address")
+	control := fs.String("control", "", "the unix socket a swap of the policy is asked for on; empty takes none")
 	var upstream, redirect, allow, deny, diverts, hosts listFlag
 	fs.Var(&diverts, "divert", "a host:port whose connections go to the injector (repeatable)")
 	fs.Var(&hosts, "host", "a name=ip the resolver answers itself, whatever the policy (repeatable)")
@@ -103,9 +106,16 @@ func Main(args []string, stderr io.Writer) int {
 			k.diverts = r.Diverts
 			rl = &divert.Relay{Socket: *divertSocket, Set: r.Diverts.Set, Log: r.logGuest}
 		}
+		var s *swapper
+		if *control != "" {
+			if !filepath.IsAbs(*control) {
+				return fmt.Errorf("--control %q is not an absolute path", *control)
+			}
+			s = &swapper{k: k, r: r, n: n, refresh: *refresh, path: *control, log: logger, mark: uint16(*mark)}
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 		defer stop()
-		return serve(ctx, k, r, rl, n, *refresh, len(allow), len(deny), logger)
+		return serve(ctx, k, r, rl, n, *refresh, len(allow), len(deny), logger, s)
 	}()
 	if err != nil {
 		logger.Printf("egress resolver: %v", err)
@@ -187,7 +197,10 @@ func divertOf(routes []string, socket string, port uint) (Divert, error) {
 //
 // The hosts of the divert routes are resolved before the table goes in, and
 // a host that does not resolve fails the start.
-func serve(ctx context.Context, k *tableKeeper, r *Resolver, rl *divert.Relay, n Network, refresh time.Duration, nAllow, nDeny int, logger *log.Logger) error {
+//
+// With s, the control socket is bound before that line too, so a sandbox
+// that is up can be swapped. Nil takes no swaps.
+func serve(ctx context.Context, k *tableKeeper, r *Resolver, rl *divert.Relay, n Network, refresh time.Duration, nAllow, nDeny int, logger *log.Logger, s *swapper) error {
 	if r.Diverts != nil {
 		if err := r.Diverts.Resolve(ctx, r.netResolver(), false); err != nil {
 			return err
@@ -210,6 +223,17 @@ func serve(ctx context.Context, k *tableKeeper, r *Resolver, rl *divert.Relay, n
 			return fmt.Errorf("the divert relay: %w", err)
 		}
 	}
+	var cln net.Listener
+	if s != nil {
+		if cln, err = s.listen(); err != nil {
+			_ = pc.Close()
+			_ = ln.Close()
+			if rln != nil {
+				_ = rln.Close()
+			}
+			return err
+		}
+	}
 	def := r.Policy.Default
 	if def == "" {
 		def = "none"
@@ -224,6 +248,9 @@ func serve(ctx context.Context, k *tableKeeper, r *Resolver, rl *divert.Relay, n
 		logger.Printf("egress: diverting %d routes through %s to %s", len(n.Divert.Routes), rln.Addr(), rl.Socket)
 		go func() { errc <- rl.Serve(ctx, rln) }()
 		go r.Diverts.watch(ctx, r.netResolver(), refresh, r.logf)
+	}
+	if s != nil {
+		go s.serve(ctx, cln)
 	}
 	go r.WatchHosts(ctx, refresh)
 	go k.run(ctx, HeartbeatEvery)
@@ -268,6 +295,14 @@ type tableKeeper struct {
 	// diverts puts its addresses in the table with each install. Nil
 	// diverts nothing.
 	diverts *Diverts
+
+	// mu orders an install against a swap, which replaces script. See
+	// swap.go.
+	mu sync.Mutex
+	// overdue is set while a swap is past its deadline and could not be
+	// reverted. The heartbeat stops, so the table refuses every new
+	// connection once the bridge lapses.
+	overdue atomic.Bool
 }
 
 // install installs the table, pins the hosts and starts the heartbeat, in
@@ -275,14 +310,10 @@ type tableKeeper struct {
 // connection. A connection admitted while a denied host had no address in
 // the table would keep its mark, and skip the deny sets for its whole life.
 func (k *tableKeeper) install(ctx context.Context) error {
-	run := func() error { return RunNFT(ctx, k.nft, k.script) }
-	if k.diverts != nil {
-		// A table that went away took its divert sets with it. The addresses
-		// go back in the same transaction as the table, so no connection to
-		// one is routed directly in between.
-		run = func() error { return k.diverts.install(ctx, k.nft, k.script) }
-	}
-	if err := run(); err != nil {
+	k.mu.Lock()
+	err := k.run1(ctx, k.script)
+	k.mu.Unlock()
+	if err != nil {
 		return fmt.Errorf("could not install the table %s: %w", k.table, err)
 	}
 	if k.pin != nil {
@@ -291,7 +322,32 @@ func (k *tableKeeper) install(ctx context.Context) error {
 	return k.beat(ctx)
 }
 
+// run1 runs script, which installs the table, in one transaction. The
+// caller holds mu.
+func (k *tableKeeper) run1(ctx context.Context, script string) error {
+	if k.diverts != nil {
+		// A table that went away took its divert sets with it. The addresses
+		// go back in the same transaction as the table, so no connection to
+		// one is routed directly in between.
+		return k.diverts.install(ctx, k.nft, script)
+	}
+	return RunNFT(ctx, k.nft, script)
+}
+
+// replace installs table, with extra in the same transaction, and keeps
+// table as the script a later install runs. The caller holds mu.
+func (k *tableKeeper) replace(ctx context.Context, table, extra string) error {
+	if err := k.run1(ctx, table+extra); err != nil {
+		return err
+	}
+	k.script = table
+	return nil
+}
+
 func (k *tableKeeper) beat(ctx context.Context) error {
+	if k.overdue.Load() {
+		return errOverdue
+	}
 	return RunNFT(ctx, k.nft, HeartbeatScript(k.table, k.bridge, HeartbeatLapse))
 }
 
@@ -308,7 +364,9 @@ func (k *tableKeeper) run(ctx context.Context, every time.Duration) {
 		case <-ticker.C:
 		}
 		err := k.beat(ctx)
-		if err == nil || ctx.Err() != nil {
+		// An overdue swap stops the heartbeat on purpose, and the swapper
+		// installs the base table, gone or not, on its next try.
+		if err == nil || ctx.Err() != nil || errors.Is(err, errOverdue) {
 			continue
 		}
 		// A heartbeat that failed on a table still in place lets the bridge

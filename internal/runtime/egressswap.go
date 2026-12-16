@@ -1,0 +1,168 @@
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/brig-sh/brig/internal/egress"
+)
+
+// A swap of a running sandbox's egress.
+//
+// A host lease can relax a sandbox's egress for a while: a whole egress
+// section and a deadline. The sandbox keeps running through the swap and
+// through the revert. The enforcer, which is the egress resolver that keeps
+// the sandbox's nftables table on nerdctl, and the network gateway on hull,
+// holds the deadline and the base egress itself. It reverts at the deadline
+// with no other process, no network and no lease fetch, so a host that went
+// offline, or a host agent that crashed after the swap, still reverts.
+//
+// Both enforcers take an egress.Swap. hull's gateway takes it as a PUT to
+// gatewaySwapPath on the API socket it publishes ports through, and a DELETE
+// there reverts at once; that half lives in hull. The resolver takes it on a
+// control socket of its own, in internal/egress.
+//
+// A swap on hull reaches the gateway that serves the sandbox. An isolated
+// sandbox, which every sandbox under a policy is, has a gateway of its own.
+// A sandbox on the shared network shares the one gateway ensureSharedGateway
+// starts with every sandbox on that network, and its rules cover all of
+// them: a swap of one of those sandboxes swaps the egress of every sandbox on
+// the shared gateway, until the same deadline.
+
+// gatewaySwapPath is the swap on the gateway's API.
+const gatewaySwapPath = "/egress"
+
+// ErrNoSwapAPI is what an enforcer too old to swap its egress answers with.
+var ErrNoSwapAPI = errors.New("this sandbox's egress enforcer cannot swap its rules while it runs")
+
+// EgressSwapper is a runtime that can replace the egress rules of a running
+// sandbox until a deadline, without restarting it.
+//
+// Optional, like Publisher. A runtime without it cannot swap.
+type EgressSwapper interface {
+	// SwapEgress puts relaxed in force on the running sandbox until until,
+	// when the enforcer puts the rules the sandbox booted with back by
+	// itself. A second call before the deadline replaces the first, deadline
+	// and all. relaxed carries rules and a default, and no divert: the
+	// diverts stay as the sandbox booted with them.
+	//
+	// Every connection is judged again under the rules in force on its next
+	// packet, so a connection opened under relaxed and refused by the base is
+	// cut at the revert.
+	SwapEgress(name string, relaxed Egress, until time.Time) error
+	// RevertEgress puts the rules the sandbox booted with back now.
+	RevertEgress(name string) error
+}
+
+// swapOf is relaxed as the enforcers take it.
+func swapOf(relaxed Egress, until time.Time) (egress.Swap, error) {
+	if !relaxed.Filtered() {
+		return egress.Swap{}, errors.New("a swap of the egress rules needs a default of allow or deny")
+	}
+	if relaxed.Divert.Requested() {
+		return egress.Swap{}, errors.New("a swap replaces the egress rules alone; the diverts stay as the sandbox booted with them")
+	}
+	if !until.After(time.Now()) {
+		return egress.Swap{}, fmt.Errorf("the deadline %s has passed", until.Format(time.RFC3339))
+	}
+	sw := egress.Swap{Default: relaxed.Default, Until: until.UTC()}
+	for _, r := range relaxed.Allow {
+		sw.Allow = append(sw.Allow, r.arg())
+	}
+	for _, r := range relaxed.Deny {
+		sw.Deny = append(sw.Deny, r.arg())
+	}
+	return sw, nil
+}
+
+// putSwap asks the gateway on apiSock to put sw in force.
+func putSwap(apiSock string, sw egress.Swap) error {
+	body, status, err := gatewayAPI(apiSock, http.MethodPut, gatewaySwapPath, sw)
+	if errors.Is(err, ErrNoForwardAPI) {
+		return ErrNoSwapAPI
+	}
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("the network gateway refused the swap: %s", message(body, status))
+	}
+	return nil
+}
+
+// deleteSwap asks the gateway on apiSock to put its base rules back now.
+// gatewayAPI does not read a 404 to a DELETE as a missing endpoint, and the
+// swap never answers one, so this does.
+func deleteSwap(apiSock string) error {
+	body, status, err := gatewayAPI(apiSock, http.MethodDelete, gatewaySwapPath, nil)
+	if err != nil {
+		return err
+	}
+	switch status {
+	case http.StatusOK:
+		return nil
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return ErrNoSwapAPI
+	}
+	return fmt.Errorf("the network gateway refused the revert: %s", message(body, status))
+}
+
+// SwapEgress swaps the egress of the gateway that serves the sandbox. On the
+// shared gateway that is every sandbox on the shared network. See the top of
+// this file.
+func (h *hull) SwapEgress(name string, relaxed Egress, until time.Time) error {
+	sw, err := swapOf(relaxed, until)
+	if err != nil {
+		return err
+	}
+	sock, _, err := sandboxGateway(name)
+	if err != nil {
+		return err
+	}
+	return putSwap(gatewayAPISocket(sock), sw)
+}
+
+// RevertEgress reverts the gateway that serves the sandbox, the shared one
+// included.
+func (h *hull) RevertEgress(name string) error {
+	sock, _, err := sandboxGateway(name)
+	if err != nil {
+		return err
+	}
+	return deleteSwap(gatewayAPISocket(sock))
+}
+
+// SwapEgress swaps the table of the sandbox's egress resolver. It holds the
+// sandbox's egress lock, so no boot or stop replaces the resolver meanwhile.
+func (n *nerdctl) SwapEgress(name string, relaxed Egress, until time.Time) error {
+	sw, err := swapOf(relaxed, until)
+	if err != nil {
+		return err
+	}
+	unlock, err := egressLock(name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	sock, err := resolverControl(name)
+	if err != nil {
+		return err
+	}
+	return egress.SwapOn(sock, sw)
+}
+
+// RevertEgress reverts the table of the sandbox's egress resolver now.
+func (n *nerdctl) RevertEgress(name string) error {
+	unlock, err := egressLock(name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	sock, err := resolverControl(name)
+	if err != nil {
+		return err
+	}
+	return egress.RevertOn(sock)
+}

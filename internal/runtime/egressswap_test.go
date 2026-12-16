@@ -1,0 +1,215 @@
+package runtime
+
+import (
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/internal/egress"
+)
+
+var (
+	_ EgressSwapper = (*hull)(nil)
+	_ EgressSwapper = (*nerdctl)(nil)
+)
+
+func TestSwapOfSpellsTheRulesAndRefuses(t *testing.T) {
+	until := time.Now().Add(time.Hour)
+	sw, err := swapOf(Egress{Default: "deny", Allow: []Rule{{Host: "example.com"}, {CIDR: "10.0.0.0/8"}},
+		Deny: []Rule{{Host: "evil.example"}}}, until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := egress.Swap{Default: "deny", Allow: []string{"host=example.com", "cidr=10.0.0.0/8"},
+		Deny: []string{"host=evil.example"}, Until: until.UTC()}
+	if sw.Default != want.Default || strings.Join(sw.Allow, ",") != strings.Join(want.Allow, ",") ||
+		strings.Join(sw.Deny, ",") != strings.Join(want.Deny, ",") || !sw.Until.Equal(want.Until) {
+		t.Errorf("swapOf = %+v, want %+v", sw, want)
+	}
+	for name, e := range map[string]Egress{
+		"no default": {Allow: []Rule{{Host: "example.com"}}},
+		"a divert":   {Default: "allow", Divert: Divert{Socket: "/s", BrigInternal: true}},
+	} {
+		if _, err := swapOf(e, until); err == nil {
+			t.Errorf("%s: swapOf accepted it", name)
+		}
+	}
+	if _, err := swapOf(Egress{Default: "allow"}, time.Now().Add(-time.Second)); err == nil {
+		t.Error("swapOf accepted a deadline that has passed")
+	}
+}
+
+// A sandbox on the shared network is swapped through the shared gateway,
+// which serves every sandbox on that network. Two sandboxes on it are
+// swapped by one request to the one gateway.
+func TestHullSwapsTheGatewayServingTheSandbox(t *testing.T) {
+	const sandbox, other = "brig-claude-web", "brig-claude-api"
+	g := sharedGatewayAt(t, sandbox, 5)
+	alloc, err := sharedIPs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := alloc.write(map[string]int{sandbox: 5, other: 6}); err != nil {
+		t.Fatal(err)
+	}
+	h := &hull{bin: "hull"}
+	until := time.Now().Add(time.Hour).Truncate(time.Second)
+	if err := h.SwapEgress(sandbox, Egress{Default: "allow", Deny: []Rule{{Host: "evil.example"}}}, until); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.RevertEgress(other); err != nil {
+		t.Fatal(err)
+	}
+	g.mu.Lock()
+	swaps := append([]string(nil), g.swaps...)
+	g.mu.Unlock()
+	if len(swaps) != 2 || !strings.HasPrefix(swaps[0], "PUT ") || swaps[1] != "DELETE" {
+		t.Fatalf("the gateway got %q", swaps)
+	}
+	var sw egress.Swap
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(swaps[0], "PUT ")), &sw); err != nil {
+		t.Fatal(err)
+	}
+	if sw.Default != "allow" || len(sw.Deny) != 1 || sw.Deny[0] != "host=evil.example" || !sw.Until.Equal(until) {
+		t.Errorf("the gateway was asked for %+v", sw)
+	}
+}
+
+// A gateway that predates the swap answers 404, and the caller is told it
+// cannot swap rather than shown the status.
+func TestAGatewayWithoutTheSwapSaysSo(t *testing.T) {
+	g := newFakeGateway(t, true)
+	sw, err := swapOf(Egress{Default: "allow"}, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := putSwap(gatewayAPISocket(g.sock), sw); !errors.Is(err, ErrNoSwapAPI) {
+		t.Errorf("PUT: %v, want ErrNoSwapAPI", err)
+	}
+	if err := deleteSwap(gatewayAPISocket(g.sock)); !errors.Is(err, ErrNoSwapAPI) {
+		t.Errorf("DELETE: %v, want ErrNoSwapAPI", err)
+	}
+}
+
+func TestEgressControlFitsAUnixSocket(t *testing.T) {
+	scratchIsolatedDir(t)
+	short, err := egressControl("brig-x")
+	if err != nil || filepath.Base(short) != "brig-x.api" {
+		t.Errorf("egressControl(brig-x) = %q, %v", short, err)
+	}
+	long := "brig-" + strings.Repeat("a", 120)
+	sock, err := egressControl(long)
+	if err != nil || len(sock) > sockaddrUnMax {
+		t.Errorf("egressControl of a long name = %q (%d bytes), %v", sock, len(sock), err)
+	}
+	if again, _ := egressControl(long); again != sock {
+		t.Errorf("a long name maps to %q, then %q", sock, again)
+	}
+}
+
+// fakeResolver records a process as the sandbox's resolver, with argv as its
+// command line after the resolver's own.
+func fakeResolver(t *testing.T, name string, argv ...string) {
+	t.Helper()
+	table, err := egress.TableName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The command after sleep keeps sh from exec'ing it, which would take
+	// the resolver's argv away.
+	args := append([]string{"-c", "sleep 30; :", egress.Verb, "--table", table, "--nft", "nft"}, argv...)
+	cmd := exec.Command("sh", args...)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if a, ok := procArgv(cmd.Process.Pid); ok && strings.Contains(a, egress.Verb) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the fake resolver never started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	dir, _ := egressDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := egressFile(name, ".pid")
+	if err := os.WriteFile(pid, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// nerdctl swaps through the control socket of the sandbox's own resolver.
+func TestNerdctlSwapsThroughTheResolver(t *testing.T) {
+	// A unix socket path is capped, which t.TempDir's test-named
+	// directories exceed.
+	dir, err := os.MkdirTemp("/tmp", "brig-swap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	scratchIsolatedDir(t)
+	t.Setenv("BRIG_GATEWAY_DIR", dir)
+	const name = "brig-x"
+	n := &nerdctl{bin: "nerdctl"}
+	until := time.Now().Add(time.Hour)
+
+	if err := n.SwapEgress(name, Egress{Default: "allow"}, until); err == nil ||
+		!strings.Contains(err.Error(), "no egress resolver runs") {
+		t.Errorf("a sandbox with no resolver: %v", err)
+	}
+
+	sock, err := egressControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeResolver(t, name)
+	if err := n.SwapEgress(name, Egress{Default: "allow"}, until); !errors.Is(err, ErrNoSwapAPI) {
+		t.Errorf("a resolver started without a control socket: %v, want ErrNoSwapAPI", err)
+	}
+
+	fakeResolver(t, name, "--control", sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	got := make(chan egress.Control, 2)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var c egress.Control
+			_ = json.NewDecoder(conn).Decode(&c)
+			got <- c
+			_ = json.NewEncoder(conn).Encode(egress.Reply{})
+			_ = conn.Close()
+		}
+	}()
+	if err := n.SwapEgress(name, Egress{Default: "deny", Allow: []Rule{{Host: "example.com"}}}, until); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RevertEgress(name); err != nil {
+		t.Fatal(err)
+	}
+	swap, revert := <-got, <-got
+	if swap.Swap == nil || swap.Revert || swap.Swap.Default != "deny" || len(swap.Swap.Allow) != 1 ||
+		swap.Swap.Allow[0] != "host=example.com" || !swap.Swap.Until.Equal(until) {
+		t.Errorf("the resolver was asked for %+v", swap)
+	}
+	if !revert.Revert || revert.Swap != nil {
+		t.Errorf("the resolver was asked for %+v, want a revert", revert)
+	}
+}

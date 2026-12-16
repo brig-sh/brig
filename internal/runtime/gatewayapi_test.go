@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -32,6 +33,8 @@ type forwardAPI struct {
 	members []map[string]any
 	// membersStatus, when set, is the status GET /members fails with.
 	membersStatus int
+	// swaps is every request to the egress swap, as "METHOD body".
+	swaps []string
 }
 
 func newFakeGateway(t *testing.T, missing bool) *forwardAPI {
@@ -62,6 +65,11 @@ func (g *forwardAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if r.URL.Path == gatewaySwapPath {
+		body, _ := io.ReadAll(r.Body)
+		g.swaps = append(g.swaps, strings.TrimSpace(r.Method+" "+string(body)))
+		return
+	}
 	if r.URL.Path == "/members" {
 		if g.membersStatus != 0 {
 			http.Error(w, "the gateway failed", g.membersStatus)
