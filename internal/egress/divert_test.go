@@ -372,7 +372,7 @@ func TestServeIsUpOnlyOnceTheDivertIsReady(t *testing.T) {
 	rl := &divert.Relay{Socket: "/nonexistent/s.sock", Set: d.Set}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, k, r, rl, n, RefreshInterval, 0, 0, logger) }()
+	go func() { served <- serve(ctx, k, r, rl, n, RefreshInterval, 0, 0, logger, nil) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(logged.String(), "egress resolver on ") {
 		if time.Now().After(deadline) {
@@ -417,7 +417,7 @@ func TestServeRefusesABoundHostThatDoesNotResolve(t *testing.T) {
 		log: log.New(&bytes.Buffer{}, "", 0), diverts: d}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	err := serve(ctx, k, r, &divert.Relay{Set: d.Set}, n, RefreshInterval, 0, 0, log.New(&bytes.Buffer{}, "", 0))
+	err := serve(ctx, k, r, &divert.Relay{Set: d.Set}, n, RefreshInterval, 0, 0, log.New(&bytes.Buffer{}, "", 0), nil)
 	if err == nil || !strings.Contains(err.Error(), "divert api.anthropic.com:443") {
 		t.Errorf("serve = %v; want a refusal naming the route", err)
 	}

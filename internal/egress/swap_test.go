@@ -1,0 +1,419 @@
+package egress
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// scriptNFT writes an nft that keeps every script it is given, each ended by
+// a line of dashes, and fails while the file it returns as broken exists.
+func scriptNFT(t *testing.T) (bin, scripts, broken string) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, scripts, broken = filepath.Join(dir, "nft"), filepath.Join(dir, "scripts"), filepath.Join(dir, "broken")
+	sh := "#!/bin/sh\n" +
+		"s=$(cat)\n" +
+		"[ -e '" + broken + "' ] && exit 1\n" +
+		"printf '%s\\n----\\n' \"$s\" >> '" + scripts + "'\n" +
+		"exit 0\n"
+	if err := os.WriteFile(bin, []byte(sh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return bin, scripts, broken
+}
+
+// tables returns the scripts that installed a table, in order.
+func tables(t *testing.T, scripts string) []string {
+	t.Helper()
+	blob, _ := os.ReadFile(scripts)
+	var out []string
+	for _, s := range strings.Split(string(blob), "\n----\n") {
+		if strings.HasPrefix(s, "add table inet t\n") {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+var markRe = regexp.MustCompile(`ct mark and 0xffff0000 == (0x[0-9a-f]{4})0000`)
+
+func markOf(script string) string {
+	if m := markRe.FindStringSubmatch(script); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// swapRig is a resolver under a deny default that allows allowed.test, with
+// its keeper and swapper on a fake nft. Its upstream answers nothing, so
+// nothing it does at a revert can lean on the network.
+type swapRig struct {
+	s       *swapper
+	r       *Resolver
+	k       *tableKeeper
+	scripts string
+	broken  string
+	logged  *syncBuffer
+}
+
+func newSwapRig(t *testing.T, base *Policy) *swapRig {
+	t.Helper()
+	bin, scripts, broken := scriptNFT(t)
+	logged := &syncBuffer{}
+	logger := log.New(logged, "", 0)
+	n := Network{Bridge: "br-t", Gateway: netip.MustParseAddr("127.0.0.1"), Subnet: netip.MustParsePrefix("127.0.0.0/24")}
+	r := &Resolver{Policy: base, Upstream: []string{"127.0.0.1:1"}, Pins: NFT{Bin: bin, Table: "t"}, Log: logger}
+	script, err := Ruleset("t", n, base, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := &tableKeeper{nft: []string{bin}, table: "t", script: script, bridge: n.Bridge, log: logger,
+		pin: func(ctx context.Context) { r.RefreshHosts(ctx, RefreshInterval) }}
+	// A short directory, so the socket path fits.
+	dir, err := os.MkdirTemp("", "swap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	s := &swapper{k: k, r: r, n: n, refresh: RefreshInterval, path: filepath.Join(dir, "c.api"), log: logger, mark: 7}
+	return &swapRig{s: s, r: r, k: k, scripts: scripts, broken: broken, logged: logged}
+}
+
+// serve runs the resolver with the rig's swapper until the test ends.
+func (g *swapRig) serve(t *testing.T) {
+	t.Helper()
+	defer func(prev uint16) { dnsPort = prev }(dnsPort)
+	dnsPort = 0
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, g.k, g.r, nil, g.s.n, RefreshInterval, 1, 0, log.New(g.logged, "", 0), g.s)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-served; err != nil {
+			t.Errorf("serve returned %v", err)
+		}
+	})
+	g.waitLog(t, "egress resolver on ")
+}
+
+func (g *swapRig) waitLog(t *testing.T, line string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(g.logged.String(), line) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %q in the log:\n%s", line, g.logged.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func shortTick(t *testing.T) {
+	t.Helper()
+	prev := swapTick
+	swapTick = 10 * time.Millisecond
+	t.Cleanup(func() { swapTick = prev })
+}
+
+const (
+	denyTail  = "\t\tgoto refuse\n\t}\n\tchain admit"
+	allowTail = "\t\tgoto admit\n\t}\n\tchain admit"
+)
+
+// A swap puts the relaxed table in, with a mark of its own and the heartbeat
+// in the same transaction, and the resolver puts the base back at the
+// deadline by itself.
+func TestSwapThenRevertAtTheDeadline(t *testing.T) {
+	shortTick(t)
+	g := newSwapRig(t, mustParse(t, "deny", []string{"host=allowed.test"}, nil))
+	g.serve(t)
+
+	if err := SwapOn(g.s.path, Swap{Default: "allow", Until: time.Now().Add(400 * time.Millisecond)}); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	all := tables(t, g.scripts)
+	if len(all) != 2 {
+		t.Fatalf("%d tables installed after the swap, want 2", len(all))
+	}
+	relaxed := all[1]
+	if !strings.Contains(relaxed, allowTail) {
+		t.Errorf("the swap did not install the relaxed table:\n%s", relaxed)
+	}
+	if !strings.Contains(relaxed, strings.TrimSuffix(HeartbeatScript("t", "br-t", HeartbeatLapse), "\n")) {
+		t.Errorf("the heartbeat is not in the swap's transaction, so the swap refuses every new connection for a moment:\n%s", relaxed)
+	}
+	if markOf(relaxed) == "" || markOf(relaxed) == markOf(all[0]) {
+		t.Errorf("the swap kept the mark %s, so no connection is judged again", markOf(relaxed))
+	}
+	if !g.r.policy().AllowsQuery("anything.test") {
+		t.Error("the resolver still answers under the base policy")
+	}
+
+	g.waitLog(t, "reached its deadline")
+	all = tables(t, g.scripts)
+	reverted := all[len(all)-1]
+	if !strings.Contains(reverted, denyTail) {
+		t.Errorf("the revert did not install the base table:\n%s", reverted)
+	}
+	if markOf(reverted) == markOf(relaxed) {
+		t.Errorf("the revert kept the swap's mark %s, so a connection the swap admitted outlives it", markOf(relaxed))
+	}
+	if g.r.policy().AllowsQuery("anything.test") || !g.r.policy().AllowsQuery("allowed.test") {
+		t.Error("the resolver does not answer under the base policy after the revert")
+	}
+	// The table a later install puts back is the base's.
+	g.k.mu.Lock()
+	again := g.k.script
+	g.k.mu.Unlock()
+	if !strings.Contains(again, denyTail) {
+		t.Error("a table installed again after the revert would be the swap's")
+	}
+}
+
+// The process that asked for the swap is killed with SIGKILL right after,
+// and the upstream answers nothing. The resolver still reverts at the
+// deadline.
+func TestSwapRevertsWithTheAgentKilled(t *testing.T) {
+	if os.Getenv("BRIG_EGRESS_SWAP_AGENT") != "" {
+		return
+	}
+	shortTick(t)
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	g.serve(t)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSwapAgentHelper$")
+	cmd.Env = append(os.Environ(), "BRIG_EGRESS_SWAP_AGENT="+g.s.path,
+		"BRIG_EGRESS_SWAP_UNTIL="+time.Now().Add(500*time.Millisecond).Format(time.RFC3339Nano))
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, _ := bufio.NewReader(out).ReadString('\n')
+	if strings.TrimSpace(line) != "swapped" {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("the agent did not swap: %q", line)
+	}
+	if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	if got := tables(t, g.scripts); !strings.Contains(got[len(got)-1], allowTail) {
+		t.Fatal("the agent's swap is not in force")
+	}
+
+	g.waitLog(t, "reached its deadline")
+	got := tables(t, g.scripts)
+	if !strings.Contains(got[len(got)-1], denyTail) {
+		t.Errorf("the revert did not install the base table:\n%s", got[len(got)-1])
+	}
+}
+
+// TestSwapAgentHelper is the agent of TestSwapRevertsWithTheAgentKilled. It
+// swaps, says so, and waits to be killed.
+func TestSwapAgentHelper(t *testing.T) {
+	path := os.Getenv("BRIG_EGRESS_SWAP_AGENT")
+	if path == "" {
+		t.Skip("the agent of TestSwapRevertsWithTheAgentKilled")
+	}
+	until, err := time.Parse(time.RFC3339Nano, os.Getenv("BRIG_EGRESS_SWAP_UNTIL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SwapOn(path, Swap{Default: "allow", Until: until}); err != nil {
+		fmt.Printf("failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("swapped")
+	time.Sleep(time.Minute)
+}
+
+// A connection opened while relaxed is cut at the revert. The kernel judges
+// it again on its next packet, because the mark changed, and the address
+// it went to is in no set the base admits through. The pins the base allows
+// are carried into the base's table, so what it admitted before the swap
+// still reaches the same addresses.
+func TestRevertCarriesOnlyWhatTheBaseAllows(t *testing.T) {
+	answers := map[string]string{
+		"allowed.test": "192.0.2.1", "relaxed.test": "192.0.2.2", "blocked.test": "192.0.2.3",
+	}
+	upstream := func(_ context.Context, _, _ string, msg []byte) ([]byte, error) {
+		q, err := parseQuery(msg)
+		if err != nil {
+			return nil, err
+		}
+		return buildResponse(msg, []rr{aRecord(answers[q.name], 300)}, nil), nil
+	}
+	ask := func(t *testing.T, r *Resolver, name string) {
+		t.Helper()
+		resp := r.Answer(context.Background(), buildQuery(1, name, typeA), "udp", guest)
+		if rcode(resp) != 0 {
+			t.Fatalf("%s: rcode %d", name, rcode(resp))
+		}
+	}
+
+	t.Run("deny default", func(t *testing.T) {
+		g := newSwapRig(t, mustParse(t, "deny", []string{"host=allowed.test"}, nil))
+		g.r.exchange = upstream
+		ask(t, g.r, "allowed.test")
+		g.s.mu.Lock()
+		defer g.s.mu.Unlock()
+		if err := g.s.apply(context.Background(), mustParse(t, "deny", []string{"host=allowed.test", "host=relaxed.test"}, nil), time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		ask(t, g.r, "relaxed.test")
+		if err := g.s.apply(context.Background(), g.r.Policy, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		all := tables(t, g.scripts)
+		relaxed, reverted := all[len(all)-2], all[len(all)-1]
+		if !strings.Contains(reverted, "add element inet t allow_ip { 192.0.2.1 timeout ") {
+			t.Errorf("the revert dropped the pin the base allows:\n%s", reverted)
+		}
+		if strings.Contains(reverted, "192.0.2.2") {
+			t.Errorf("the revert carried the pin only the swap allowed:\n%s", reverted)
+		}
+		if markOf(reverted) == markOf(relaxed) {
+			t.Error("the revert kept the swap's mark")
+		}
+	})
+
+	// Under an allow default the base refuses by the deny pins. A name the
+	// swap answered without a pin is pinned as denied at the revert.
+	t.Run("allow default", func(t *testing.T) {
+		g := newSwapRig(t, mustParse(t, "allow", nil, []string{"host=blocked.test"}))
+		g.r.exchange = upstream
+		g.s.mu.Lock()
+		defer g.s.mu.Unlock()
+		if err := g.s.apply(context.Background(), mustParse(t, "allow", nil, nil), time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		ask(t, g.r, "blocked.test")
+		if err := g.s.apply(context.Background(), g.r.Policy, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		all := tables(t, g.scripts)
+		if !strings.Contains(all[len(all)-1], "add element inet t deny_ip { 192.0.2.3 timeout ") {
+			t.Errorf("the revert did not deny what the swap reached:\n%s", all[len(all)-1])
+		}
+	})
+}
+
+// A query upstream while the swap reverts is judged under the base when its
+// answer comes back. Its address must not be pinned into the base's table.
+func TestAQueryInFlightAcrossARevertIsJudgedAgain(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	g.s.mu.Lock()
+	if err := g.s.apply(context.Background(), mustParse(t, "deny", []string{"host=relaxed.test"}, nil), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	g.s.mu.Unlock()
+	asked, release := make(chan struct{}), make(chan struct{})
+	g.r.exchange = func(_ context.Context, _, _ string, msg []byte) ([]byte, error) {
+		close(asked)
+		<-release
+		return buildResponse(msg, []rr{aRecord("192.0.2.2", 300)}, nil), nil
+	}
+	got := make(chan []byte, 1)
+	go func() { got <- g.r.Answer(context.Background(), buildQuery(1, "relaxed.test", typeA), "udp", guest) }()
+	<-asked
+	g.s.mu.Lock()
+	if err := g.s.apply(context.Background(), g.r.Policy, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	g.s.mu.Unlock()
+	close(release)
+	if resp := <-got; rcode(resp) != rcodeRefused {
+		t.Errorf("rcode %d, want REFUSED", rcode(resp))
+	}
+	if blob, _ := os.ReadFile(g.scripts); strings.Contains(string(blob[strings.LastIndex(string(blob), "add table inet t\n"):]), "192.0.2.2") {
+		t.Error("the answer was pinned into the base's table")
+	}
+}
+
+// A revert that fails is tried again, and until it works the heartbeat
+// stops, so the table refuses new connections once the bridge lapses.
+func TestAFailedRevertStopsTheHeartbeat(t *testing.T) {
+	shortTick(t)
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	g.serve(t)
+	if err := SwapOn(g.s.path, Swap{Default: "allow", Until: time.Now().Add(200 * time.Millisecond)}); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	if err := os.WriteFile(g.broken, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.waitLog(t, "could not revert at the deadline")
+	if err := g.k.beat(context.Background()); err != errOverdue {
+		t.Errorf("the heartbeat of an overdue swap returned %v", err)
+	}
+	if err := os.Remove(g.broken); err != nil {
+		t.Fatal(err)
+	}
+	g.waitLog(t, "reached its deadline")
+	if err := g.k.beat(context.Background()); err != nil {
+		t.Errorf("the heartbeat did not come back after the revert: %v", err)
+	}
+}
+
+func TestSwapRefusesWhatItCannotApply(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	g.serve(t)
+	future := time.Now().Add(time.Hour)
+	for name, c := range map[string]any{
+		"a deadline passed": Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(-time.Second)}},
+		"no deadline":       Control{Swap: &Swap{Default: "allow"}},
+		"a bad default":     Control{Swap: &Swap{Default: "maybe", Until: future}},
+		"a bad rule":        Control{Swap: &Swap{Default: "deny", Allow: []string{"port=443"}, Until: future}},
+		"swap and revert":   Control{Swap: &Swap{Default: "allow", Until: future}, Revert: true},
+		"nothing":           Control{},
+		"an unknown field":  map[string]any{"swap": map[string]any{"default": "allow", "until": future, "divert": "x"}},
+	} {
+		if err := askRaw(g.s.path, c); err == nil || !strings.Contains(err.Error(), "refused") {
+			t.Errorf("%s: %v, want a refusal", name, err)
+		}
+	}
+	if n := len(tables(t, g.scripts)); n != 1 {
+		t.Errorf("%d tables installed, want the boot's alone", n)
+	}
+}
+
+// askRaw sends c, whatever its type, as one request on the control socket.
+func askRaw(sock string, c any) error {
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := json.NewEncoder(conn).Encode(c); err != nil {
+		return err
+	}
+	var r Reply
+	if err := json.NewDecoder(conn).Decode(&r); err != nil {
+		return err
+	}
+	if r.Error != "" {
+		return errors.New("refused: " + r.Error)
+	}
+	return nil
+}
