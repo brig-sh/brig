@@ -36,8 +36,10 @@ func main() {
 		},
 	}
 	cli.Main(cli.Options{
-		Edition:  "enterprise",
-		Commands: slices.Concat(login.Commands(), hostcmd.Commands(), recordings.Commands(), mcplogin.Commands()),
+		Edition: "enterprise",
+		// hostcmd.PolicyCommands adds brig policy relax, and hands every other
+		// brig policy subcommand to the core.
+		Commands: slices.Concat(login.Commands(), hostcmd.Commands(), hostcmd.PolicyCommands(), recordings.Commands(), mcplogin.Commands()),
 		// Each boot binds its sandbox to the deployment of the run's lease
 		// decision, on every runtime and whether or not the run attaches.
 		Booted: host.RecordBoot,

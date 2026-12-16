@@ -1374,3 +1374,8 @@ func checkPolicy(args []string) error {
 	}
 	return nil
 }
+
+// Policy runs brig policy with args. A build that adds a subcommand to brig
+// policy registers the verb itself, and hands every other subcommand here so
+// that they stay the core's.
+func Policy(args []string) error { return policyCmd(args) }
