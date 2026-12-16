@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/brig-sh/brig/internal/brigfile"
+	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
@@ -64,8 +65,9 @@ func TestPolicySourceIsAskedByEachVerbThatStartsARun(t *testing.T) {
 	}
 }
 
-// The Brigfile path reads the same hook: run --target asks, and the set it
-// returns replaces the one the Brigfile names. plan --target does not ask.
+// The Brigfile path reads the same hook: run --target asks, and the egress of
+// the set it returns stands in place of the egress the Brigfile's policy
+// names. plan --target does not ask.
 func TestPolicySourceIsAskedOnTheTargetPath(t *testing.T) {
 	_, pol := targetHost(t, map[string]string{
 		brigfile.FileName: `apiVersion: brig.sh/v1alpha1
@@ -81,14 +83,19 @@ targets:
 	})
 	_ = pol
 	swap(t, &detectRuntimeFor, func(runtime.Preference) (runtime.Runtime, error) { return nil, nil })
-	supplied := &wrap.PolicySet{Docs: nil, Origins: nil}
+	var doc policy.Policy
+	doc.APIVersion, doc.Kind = policy.APIVersion, "Policy"
+	doc.Metadata.Name = "supplied"
+	doc.Spec.Egress = &policy.Egress{Default: "deny", Allow: []policy.Rule{{Host: "supplied.example"}}}
+	supplied := &wrap.PolicySet{Docs: []policy.Policy{doc}, Origins: []string{"the build"}}
 	for _, tc := range []struct {
 		verb      string
 		asks      int
 		wantNames []string
+		wantHost  string
 	}{
-		{"run", 1, nil},
-		{"plan", 0, []string{"claude-api"}},
+		{"run", 1, []string{"supplied"}, "supplied.example"},
+		{"plan", 0, []string{"claude-api"}, "api.anthropic.com"},
 	} {
 		t.Run(tc.verb, func(t *testing.T) {
 			var runs []wrap.PolicyRun
@@ -109,6 +116,9 @@ targets:
 			got := tr.cfg.Policies
 			if len(got) != len(tc.wantNames) || (len(got) == 1 && got[0] != tc.wantNames[0]) {
 				t.Errorf("%s --target binds %v, want %v", tc.verb, got, tc.wantNames)
+			}
+			if allow := tr.cfg.Egress.Allow; len(allow) != 1 || allow[0].Host != tc.wantHost {
+				t.Errorf("%s --target allows %+v, want %s alone", tc.verb, allow, tc.wantHost)
 			}
 		})
 	}
