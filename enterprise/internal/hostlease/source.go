@@ -138,12 +138,34 @@ func (r *Runner) remember(d Decision) {
 	r.mu.Unlock()
 }
 
+// MCPDeployment is the deployment the MCP servers of the last decision's lease
+// policy sign in at: the one of the host record the lease was verified
+// against. It reports false when that lease handed the run no MCP server, so a
+// caller that supplies the credential of a lease's server has this deployment
+// or none. It is never resolved again from the environment or a login: a
+// lease that one deployment signed must not spend the person's sign-in to
+// another.
+func (r *Runner) MCPDeployment() (string, bool) {
+	d := r.Decision()
+	if d == nil || (d.Outcome != Current && d.Outcome != Cached) || d.Lease == nil {
+		return "", false
+	}
+	p := d.Lease.Policy
+	if p == nil || p.Empty || len(p.Document.Spec.MCP) == 0 || d.Deployment == "" {
+		return "", false
+	}
+	return d.Deployment, true
+}
+
 // PolicySource is the wrap.PolicySource of an enrolled host. It asks the
-// deployment for a lease, decides (see Decide) and binds the run to the policy
+// deployment for a lease, decides (see Decide) and hands the run the policy
 // of the lease: a set with the document and the origin lease:<scope>@<revision>.
-// It returns nil, with no error, when the host is not enrolled, when the lease
-// carries no policy, and when an outage left no lease. It returns a
-// *wrap.PolicyRefusal when the run must not start.
+// The set owns the egress of the run when the document carries one, and each
+// MCP preset the document names; the run's own policies stay for the rest
+// (see wrap.PolicySource). It returns nil, with no error, when the host is not
+// enrolled, when the lease carries no policy or one with nothing a host takes,
+// and when an outage left no lease. It returns a *wrap.PolicyRefusal when the
+// run must not start.
 func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.PolicySet, error) {
 	out := r.out()
 	// say prints one notice line at the normal level and above.

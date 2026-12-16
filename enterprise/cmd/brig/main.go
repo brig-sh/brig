@@ -69,6 +69,9 @@ func main() {
 			}
 			return ps, err
 		},
-		MCPCredential: mcplogin.Credential,
+		// A server the lease handed the run signs in at the deployment of the
+		// host record that lease was verified against, which the decision
+		// holds, and nowhere else.
+		MCPCredential: mcplogin.CredentialFor(host.MCPDeployment),
 	})
 }
