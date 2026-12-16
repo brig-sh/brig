@@ -1,0 +1,135 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostlease
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"testing"
+	"time"
+)
+
+// relaxedFixture is the deployment's pinned lease with a relaxation, byte for
+// byte as it signs it. Its digest is over the egress bytes as they stand here.
+const relaxedFixture = `{"account":"6f1c2a7e-9b3d-4c55-8e21-3a9d7b0c4f10","connector":"conn-1","expires_at":"2026-11-29T12:15:00Z","host":"laptop","issued_at":"2026-11-29T11:59:00Z","machine_id":"MACHINE-1","policy":{"digest":"91d8d88582e6844349008aab13edae90d20ed1dcc62ea288db8c15f7a8e741b5","document":{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"laptops"},"spec":{"egress":{"allow":[{"host":"api.example.com"}],"default":"deny"}}},"head_seq":5,"revision":3,"scope":"policy:laptops"},"relaxation":{"digest":"sha256:f0a35dfbac63c8ecba16b04b153475a03ef54bf5ad9d39df9a08b5d6bb7419bc","egress":{"allow":[{"host":"api.example.com"},{"host":"pypi.org"}],"default":"deny"},"id":"7e1a0000-0000-4000-8000-000000000041","not_after":"2026-11-29T12:30:00Z"},"type":"brig.host-lease/v0","user":"user:7"}`
+
+func verifyBytes(t *testing.T, s signer, b []byte) (Lease, error) {
+	t.Helper()
+	sg := s.signBytes(b)
+	return VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil)
+}
+
+// The deployment's fixture verifies, and its digest is the one of the egress
+// bytes as signed.
+func TestTheRelaxedLeaseFixtureVerifies(t *testing.T) {
+	l, err := verifyBytes(t, newSigner(t), []byte(relaxedFixture))
+	if err != nil {
+		t.Fatalf("the fixture did not verify: %v", err)
+	}
+	r := l.Relaxation
+	if r == nil {
+		t.Fatal("the fixture's relaxation was not read")
+	}
+	if r.ID != "7e1a0000-0000-4000-8000-000000000041" ||
+		r.Digest != "sha256:f0a35dfbac63c8ecba16b04b153475a03ef54bf5ad9d39df9a08b5d6bb7419bc" ||
+		!r.NotAfter.Equal(time.Date(2026, 11, 29, 12, 30, 0, 0, time.UTC)) {
+		t.Errorf("relaxation = %+v", r)
+	}
+	if string(r.Egress.Default) != "deny" || len(r.Egress.Allow) != 2 || r.Egress.Allow[1].Host != "pypi.org" {
+		t.Errorf("relaxed egress = %+v", r.Egress)
+	}
+	// The policy stays the base.
+	if e := l.Policy.Document.Spec.Egress; e == nil || len(e.Allow) != 1 {
+		t.Errorf("the base egress changed: %+v", e)
+	}
+	// The relaxation outlives the lease: the host renews it.
+	if l.ActiveRelaxation(testNow) != r || l.ActiveRelaxation(r.NotAfter) != nil {
+		t.Error("the relaxation is not active exactly before not_after")
+	}
+}
+
+// Egress bytes that differ from the ones the digest names fail, even when
+// they mean the same rules: the digest is over the bytes, never a re-encoding.
+func TestARelaxationWhoseEgressBytesChangedFails(t *testing.T) {
+	for name, repl := range map[string][2]string{
+		"another host":           {`{"host":"pypi.org"}`, `{"host":"evil.org"}`},
+		"same rules, re-encoded": {`],"default":"deny"},"id"`, `], "default":"deny"},"id"`},
+		"another digest":         {`sha256:f0a35dfb`, `sha256:00a35dfb`},
+		"no prefix":              {`"sha256:f0a35dfb`, `"f0a35dfb`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := []byte(relaxedFixture)
+			if !bytes.Contains(b, []byte(repl[0])) {
+				t.Fatalf("the fixture has no %s", repl[0])
+			}
+			b = bytes.Replace(b, []byte(repl[0]), []byte(repl[1]), 1)
+			if _, err := verifyBytes(t, newSigner(t), b); !errors.Is(err, ErrPolicy) {
+				t.Errorf("err = %v, want ErrPolicy", err)
+			}
+		})
+	}
+}
+
+// A relaxation with no base policy has nothing to relax or revert to.
+func TestARelaxationWithNoPolicyFails(t *testing.T) {
+	m := statementMap(nil)
+	m["relaxation"] = map[string]any{"id": "r1", "digest": "sha256:x", "not_after": testNow.Add(time.Hour).Format(time.RFC3339),
+		"egress": map[string]any{"default": "allow"}}
+	if _, err := verifyBytes(t, newSigner(t), []byte(mustJSON(m))); !errors.Is(err, ErrPolicy) {
+		t.Errorf("err = %v, want ErrPolicy", err)
+	}
+}
+
+// The relaxation is a known field now; any other unknown top-level field is
+// still refused.
+func TestAnUnknownTopLevelFieldIsStillRefusedBesideARelaxation(t *testing.T) {
+	b := bytes.Replace([]byte(relaxedFixture), []byte(`"type":`), []byte(`"widen":true,"type":`), 1)
+	if _, err := verifyBytes(t, newSigner(t), b); !errors.Is(err, ErrStatement) {
+		t.Errorf("err = %v, want ErrStatement", err)
+	}
+}
+
+// A relaxation whose egress the policy loader refuses makes the lease invalid,
+// as does a block missing its id or not_after, or one with a field this build
+// does not know.
+func TestARelaxationThatDoesNotParseFails(t *testing.T) {
+	for name, block := range map[string]map[string]any{
+		"no default":    {"id": "r1", "not_after": "2026-11-29T12:30:00Z", "egress": map[string]any{"allow": []any{}}},
+		"bad default":   {"id": "r1", "not_after": "2026-11-29T12:30:00Z", "egress": map[string]any{"default": "maybe"}},
+		"unknown rule":  {"id": "r1", "not_after": "2026-11-29T12:30:00Z", "egress": map[string]any{"default": "deny", "allow": []any{map[string]any{"port": 1}}}},
+		"no id":         {"not_after": "2026-11-29T12:30:00Z", "egress": map[string]any{"default": "deny"}},
+		"no not_after":  {"id": "r1", "egress": map[string]any{"default": "deny"}},
+		"no egress":     {"id": "r1", "not_after": "2026-11-29T12:30:00Z"},
+		"unknown field": {"id": "r1", "not_after": "2026-11-29T12:30:00Z", "egress": map[string]any{"default": "deny"}, "scope": "all"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if eg, ok := block["egress"]; ok {
+				block["digest"] = digestOf(mustJSON(eg))
+			}
+			m := statementMap(policyMap("policy:team-egress", 1, docObject))
+			m["relaxation"] = block
+			if _, err := verifyBytes(t, newSigner(t), []byte(mustJSON(m))); !errors.Is(err, ErrPolicy) {
+				t.Errorf("err = %v, want ErrPolicy", err)
+			}
+		})
+	}
+}
+
+// A relaxation of null is no relaxation.
+func TestANullRelaxationIsNone(t *testing.T) {
+	m := statementMap(policyMap("policy:team-egress", 1, docObject))
+	m["relaxation"] = nil
+	l, err := verifyBytes(t, newSigner(t), []byte(mustJSON(m)))
+	if err != nil || l.Relaxation != nil {
+		t.Fatalf("lease = %+v, err = %v", l.Relaxation, err)
+	}
+}
+
+// digestOf is the digest of a relaxation's egress bytes.
+func digestOf(egress string) string {
+	sum := sha256.Sum256([]byte(egress))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
