@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -63,7 +64,9 @@ type Pinner interface {
 // Resolver answers a sandbox's DNS under a policy.
 type Resolver struct {
 	// Policy decides which names are answered and where their addresses are
-	// pinned.
+	// pinned. It is the base policy the sandbox booted with. A swap puts
+	// another in force for a while (see swap.go), and Policy stays the one
+	// the revert goes back to.
 	Policy *Policy
 	// Upstream is the servers queries are forwarded to, as host:port, tried
 	// in order.
@@ -85,12 +88,33 @@ type Resolver struct {
 	// Nil means exchangeNet. Tests replace it.
 	exchange func(ctx context.Context, network, server string, msg []byte) ([]byte, error)
 
+	// live is the policy in force after a swap, nil until the first one.
+	live atomic.Pointer[Policy]
+	// pinMu orders a pin against a swap. A query or a refresh judges and
+	// pins under the read lock, and a swap replaces the table under the write
+	// lock, so no address a policy no longer allows is pinned into the table
+	// that replaced it.
+	pinMu sync.RWMutex
+	// seen remembers the addresses each answer and each refresh gave, so a
+	// swap can carry into the new table the pins the new policy still
+	// allows, and only those. memMu guards it.
+	memMu sync.Mutex
+	seen  map[string]seenName
+
 	mu         sync.Mutex
 	logged     map[string]time.Time
 	window     time.Time
 	inWindow   int
 	suppressed int
 	loggedSize int
+}
+
+// policy returns the policy in force: the swapped one, or the base.
+func (r *Resolver) policy() *Policy {
+	if p := r.live.Load(); p != nil {
+		return p
+	}
+	return r.Policy
 }
 
 func (r *Resolver) logf(format string, args ...any) {
@@ -161,7 +185,7 @@ func (r *Resolver) Answer(ctx context.Context, query []byte, network string, gue
 	if addr, ok := r.Hosts[strings.TrimSuffix(strings.ToLower(q.name), ".")]; ok {
 		return localAnswer(query, q, addr)
 	}
-	if !r.Policy.AllowsQuery(q.name) {
+	if !r.policy().AllowsQuery(q.name) {
 		r.logGuest(q.name, "egress: refused the query %s from %s", q.name, guest)
 		return reply(query, q, rcodeRefused)
 	}
@@ -173,8 +197,11 @@ func (r *Resolver) Answer(ctx context.Context, query []byte, network string, gue
 		r.logGuest(q.name, "egress: %s: %v", q.name, err)
 		return reply(query, q, rcodeServFail)
 	}
+	// The base policy counts too. An answer given under a swap is judged
+	// again when the base comes back, and a guest that cached it for longer
+	// would outlive what the resolver remembers of it.
 	var ttl uint32
-	if r.Policy.HasHostRules() {
+	if r.policy().HasHostRules() || r.Policy.HasHostRules() {
 		ttl = uint32(PinTTL / time.Second)
 	}
 	resp, addrs, err := inspectAnswer(resp, query, q, ttl)
@@ -189,7 +216,19 @@ func (r *Resolver) Answer(ctx context.Context, query []byte, network string, gue
 			return reply(query, q, rcodeServFail)
 		}
 	}
-	if set, ok := r.pinSet(q); ok && len(addrs) > 0 {
+	if q.qtype != typeA {
+		return resp
+	}
+	// The policy is read again under the pin lock. A swap while the query was
+	// upstream decides it now.
+	r.pinMu.RLock()
+	defer r.pinMu.RUnlock()
+	p := r.policy()
+	if !p.AllowsQuery(q.name) {
+		r.logGuest(q.name, "egress: refused the query %s from %s", q.name, guest)
+		return reply(query, q, rcodeRefused)
+	}
+	if set, ok := pinSet(p, q.name); ok && len(addrs) > 0 {
 		// The guest must not get an address before the set that governs it
 		// does. A failed pin fails the query.
 		if err := r.Pins.Pin(set, addrs, PinTTL+PinGrace); err != nil {
@@ -197,20 +236,21 @@ func (r *Resolver) Answer(ctx context.Context, query []byte, network string, gue
 			return reply(query, q, rcodeServFail)
 		}
 	}
+	r.remember(q.name, addrs, false)
 	return resp
 }
 
-// pinSet returns the set the addresses of an answer go in, and false when
-// they need none. Under an allow default, an address no deny glob covers is
-// reachable without a pin.
-func (r *Resolver) pinSet(q question) (string, bool) {
-	if q.qtype != typeA || !r.Policy.HasHostRules() {
+// pinSet returns the set the addresses of an A answer for name go in under
+// p, and false when they need none. Under an allow default, an address no
+// deny glob covers is reachable without a pin.
+func pinSet(p *Policy, name string) (string, bool) {
+	if !p.HasHostRules() {
 		return "", false
 	}
-	if r.Policy.DeniesQuery(q.name) {
+	if p.DeniesQuery(name) {
 		return SetDenyIP, true
 	}
-	if r.Policy.Default == "allow" {
+	if p.Default == "allow" {
 		return "", false
 	}
 	return SetAllowIP, true
@@ -380,7 +420,8 @@ func addrOf(a net.Addr) netip.Addr {
 // be let through. Globs cannot be resolved ahead of a query, so they stay
 // query-driven.
 func (r *Resolver) RefreshHosts(ctx context.Context, interval time.Duration) {
-	allow, deny := r.Policy.allow.literalHosts(), r.Policy.deny.literalHosts()
+	p := r.policy()
+	allow, deny := p.allow.literalHosts(), p.deny.literalHosts()
 	if interval <= 0 || len(allow)+len(deny) == 0 {
 		return
 	}
@@ -418,9 +459,11 @@ func (r *Resolver) netResolver() *net.Resolver {
 }
 
 // WatchHosts calls RefreshHosts every interval until ctx is done. The first
-// call is the caller's, before the guest can connect.
+// call is the caller's, before the guest can connect. A swap can bring host
+// rules to a sandbox that booted with none, so it runs whatever the base
+// policy names.
 func (r *Resolver) WatchHosts(ctx context.Context, interval time.Duration) {
-	if interval <= 0 || len(r.Policy.allow.literalHosts())+len(r.Policy.deny.literalHosts()) == 0 {
+	if interval <= 0 {
 		return
 	}
 	ticker := time.NewTicker(interval)
@@ -443,7 +486,16 @@ func (r *Resolver) refreshHost(ctx context.Context, res *net.Resolver, host, set
 		r.logf("egress: cannot resolve %s, keeping its current addresses: %v", host, err)
 		return
 	}
+	r.pinMu.RLock()
+	defer r.pinMu.RUnlock()
+	// A swap while the lookup ran can have taken the rule away, or moved it
+	// to the other side.
+	if !namesHost(r.policy(), set, host) {
+		return
+	}
 	if err := r.Pins.Pin(set, addrs, lifetime); err != nil {
 		r.logf("egress: could not pin %s %v: %v", host, addrs, err)
+		return
 	}
+	r.remember(host, addrs, true)
 }

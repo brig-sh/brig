@@ -514,7 +514,8 @@ func listensOn(pid int, sock string) bool {
 //
 // A gateway already running to serve something else is replaced rather than
 // reused. Its network and its rules are both read once, when it starts, so a
-// running one cannot be told a new rule or moved to another subnet -- and
+// running one cannot be moved to another subnet or given new base rules. A
+// swap (egressswap.go) changes its rules only until a deadline -- and
 // reusing it would enforce the policy as it stood when the sandbox last
 // booted, or route guests on a network the process on the other end does not
 // serve. Restarting is safe here because this runs before the guest attaches.
