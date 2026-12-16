@@ -46,10 +46,10 @@ func main() {
 			// line from Booted; one that found it up gets a line that binds no
 			// boot.
 			host.RecordRun(hostlease.RunInfo{Sandbox: run.Sandbox, Ref: run.Ref})
-			// exec attaches without a lease decision, so it probes the lock and,
-			// if none runs, starts an agent for the deployment it would resolve.
-			// run and sh already started one from PolicySource; the lock probe
-			// makes this a no-op for them.
+			// The attach probes the lock and, if no agent runs, starts one for
+			// the deployment it would resolve. A run, sh or exec that decided
+			// the host is enrolled already started one from PolicySource; the
+			// lock probe makes this a no-op for it.
 			ensureAgent(resolveDeployment(), false, os.Stderr)
 			// The lease decision already read the host record, and names the
 			// enrolled host the recording carries.
