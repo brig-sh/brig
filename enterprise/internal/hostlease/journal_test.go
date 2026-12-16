@@ -94,7 +94,7 @@ func TestAppendJournal(t *testing.T) {
 	// Every field of the format is on every line, in this order.
 	blob, _ := os.ReadFile(filepath.Join(state, "host", "runs.jsonl"))
 	first := strings.SplitN(string(blob), "\n", 2)[0]
-	want := `{"v":1,"started_at":"2026-11-29T12:00:00Z","sandbox":"one","ref":"","image_digest":"","policy_scope":"","policy_revision":"","lease_state":"none","lease_expires_at":""}`
+	want := `{"v":1,"started_at":"2026-11-29T12:00:00Z","sandbox":"one","ref":"","image_digest":"","policy_scope":"","policy_revision":"","lease_state":"none","lease_expires_at":"","relaxation_id":""}`
 	if first != want {
 		t.Errorf("line = %s\nwant   %s", first, want)
 	}
