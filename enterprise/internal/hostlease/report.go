@@ -32,6 +32,12 @@ type ReportFiles struct {
 	Stopped   string
 	Announced string
 	Receipts  string
+	// Relaxations is the journal of the relaxation lines the agent sends:
+	// one per sandbox each time it applied or reverted a relaxation.
+	// RelaxPending holds the id of a relaxation brig policy relax filed on
+	// this host that the deployment has not decided yet.
+	Relaxations  string
+	RelaxPending string
 }
 
 // ReportFilesFor returns the agent's file paths for a deployment under stateDir.
@@ -45,6 +51,9 @@ func ReportFilesFor(stateDir, deployment string) ReportFiles {
 		Stopped:   base + ".stopped",
 		Announced: base + ".announced",
 		Receipts:  base + ".receipts.jsonl",
+
+		Relaxations:  base + ".relaxations.jsonl",
+		RelaxPending: base + ".relax-pending",
 	}
 }
 
