@@ -1,0 +1,214 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostcmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/cli"
+)
+
+const testRelaxID = "7e1a0000-0000-4000-8000-000000000041"
+
+// Every way the arguments can be wrong is a usage error, before anything is
+// read or sent; the right ones build the body the deployment takes.
+func TestRelaxArguments(t *testing.T) {
+	long := strings.Repeat("x", 501)
+	for _, tc := range []struct {
+		args []string
+		ok   bool
+		body string
+	}{
+		{[]string{"--lift", "all", "--reason", "deploy"}, true, `{"lift":"all","ttl_s":3600,"reason":"deploy"}`},
+		{[]string{"--allow-host", "pypi.org", "--allow-cidr", "10.0.0.0/8", "--allow-host", "x.org", "--ttl", "30m", "--reason", "r"}, true,
+			`{"egress_allow":[{"host":"pypi.org"},{"host":"x.org"},{"cidr":"10.0.0.0/8"}],"ttl_s":1800,"reason":"r"}`},
+		{[]string{"https://my.nofire.ai", "--lift", "all", "--reason", "r"}, true, `{"lift":"all","ttl_s":3600,"reason":"r"}`},
+		{[]string{"--reason", "r"}, false, ""},
+		{[]string{"--lift", "all", "--allow-host", "pypi.org", "--reason", "r"}, false, ""},
+		{[]string{"--lift", "some", "--reason", "r"}, false, ""},
+		{[]string{"--lift", "all"}, false, ""},
+		{[]string{"--lift", "all", "--reason", "  "}, false, ""},
+		{[]string{"--lift", "all", "--reason", long}, false, ""},
+		{[]string{"--lift", "all", "--reason", "a\x1bb"}, false, ""},
+		{[]string{"--lift", "all", "--reason", "r", "--ttl", "30s"}, false, ""},
+		{[]string{"--lift", "all", "--reason", "r", "--ttl", "9h"}, false, ""},
+		{[]string{"--lift", "all", "--reason", "r", "--ttl", "90500ms"}, false, ""},
+		{[]string{"--allow-host", "a b", "--reason", "r"}, false, ""},
+		{[]string{"--allow-host", "", "--reason", "r"}, false, ""},
+		{[]string{"--allow-cidr", "10.0.0.0", "--reason", "r"}, false, ""},
+		{[]string{"--lift", "all", "--reason", "r", "one", "two"}, false, ""},
+		{[]string{"--bogus"}, false, ""},
+	} {
+		a, err := parseRelax(tc.args)
+		if !tc.ok {
+			if cli.ExitCode(err) != 2 {
+				t.Errorf("%q: err = %v, want a usage error", tc.args, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", tc.args, err)
+			continue
+		}
+		b, _ := json.Marshal(a.request())
+		if string(b) != tc.body {
+			t.Errorf("%q: body = %s, want %s", tc.args, b, tc.body)
+		}
+	}
+}
+
+// relaxServer is a deployment's relaxation routes. The request is pending
+// until decideAfter reads, then active.
+type relaxServer struct {
+	t           *testing.T
+	mu          sync.Mutex
+	decideAfter int
+	gets        int
+	filed       []string
+	ended       int
+	endStatus   int
+}
+
+func (s *relaxServer) record(state string) map[string]any {
+	return map[string]any{"id": testRelaxID, "connector_id": "c-42", "invocation_id": "inv-9", "state": state,
+		"lift": "all", "ttl_s": 3600, "reason": "deploy", "decided_as": "policy", "not_after": "2026-11-29T13:00:00Z",
+		"can_end": true}
+}
+
+func (s *relaxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer tok" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v2/control-room/hosts/c-42/relaxations":
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(r.Body)
+		s.filed = append(s.filed, b.String())
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"relaxation": s.record("pending"),
+			"invocation": map[string]any{"id": "inv-9", "state": "waiting"}})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v2/control-room/hosts/c-42/relaxations/"+testRelaxID:
+		s.gets++
+		state := "pending"
+		if s.gets > s.decideAfter {
+			state = "active"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"relaxation": s.record(state)})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v2/control-room/relaxations/"+testRelaxID+"/end":
+		s.ended++
+		if s.endStatus != 0 {
+			w.WriteHeader(s.endStatus)
+			_, _ = w.Write([]byte(`{"error":{"code":"forbidden","message":"not for this token"}}`))
+			return
+		}
+		rec := s.record("ended")
+		rec["end_reason"] = "ended by the requester"
+		_ = json.NewEncoder(w).Encode(map[string]any{"relaxation": rec})
+	default:
+		s.t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// relaxSetup enrolls the host with a fake deployment and signs it in.
+func relaxSetup(t *testing.T) (*relaxServer, string, string) {
+	t.Helper()
+	s := &relaxServer{t: t, decideAfter: 2}
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	r := rec(srv.URL, true, "")
+	setup(t, false, r)
+	ol, op, ot := leaseToken, relaxPoll, relaxDeps
+	t.Cleanup(func() { leaseToken, relaxPoll, relaxDeps = ol, op, ot })
+	leaseToken = func(nofireauth.Deployment) hostlease.TokenResult { return hostlease.TokenResult{Token: "tok"} }
+	relaxPoll = 5 * time.Millisecond
+	relaxDeps = func() hostlease.Deps { return hostlease.Deps{HTTP: srv.Client()} }
+	ls, _ := openLeases()
+	return s, srv.URL, filepath.Dir(ls.Dir())
+}
+
+// brig policy relax files the request, prints both ids, keeps the id as
+// pending while it waits, polls until the decision and prints it, and then
+// forgets the pending id. status and end read and end it by that id.
+func TestRelaxRoundTrip(t *testing.T) {
+	s, url, stateDir := relaxSetup(t)
+	var out bytes.Buffer
+	if err := policyCmd(&out, []string{"relax", "--lift", "all", "--reason", "deploy", url}); err != nil {
+		t.Fatalf("relax: %v\n%s", err, out.String())
+	}
+	got := out.String()
+	for _, want := range []string{"Relaxation:  " + testRelaxID, "Invocation:  inv-9", "Waiting for a decision", "State:       active", "Not after:   2026-11-29T13:00:00Z"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output lacks %q:\n%s", want, got)
+		}
+	}
+	if len(s.filed) != 1 || s.filed[0] != `{"lift":"all","ttl_s":3600,"reason":"deploy"}` || s.gets != 3 {
+		t.Errorf("filed %q, %d reads", s.filed, s.gets)
+	}
+	if _, ok := hostlease.PendingRelaxation(stateDir, url); ok {
+		t.Error("a decided request is still pending")
+	}
+
+	out.Reset()
+	if err := policyCmd(&out, []string{"relax", "status", testRelaxID, url}); err != nil || !strings.Contains(out.String(), "State:       active") {
+		t.Errorf("status: %v\n%s", err, out.String())
+	}
+	out.Reset()
+	if err := policyCmd(&out, []string{"relax", "end", url, testRelaxID}); err != nil || !strings.Contains(out.String(), "State:       ended") {
+		t.Errorf("end: %v\n%s", err, out.String())
+	}
+	// A refusal of the end route is the deployment's words, not a crash.
+	s.endStatus = http.StatusForbidden
+	if err := policyCmd(&out, []string{"relax", "end", testRelaxID, url}); err == nil || !strings.Contains(err.Error(), "not for this token") {
+		t.Errorf("a refused end: %v", err)
+	}
+}
+
+// Ctrl-C stops the waiting and leaves the request filed and pending, so the
+// agent keeps renewing every minute and status finds it with no id.
+func TestRelaxInterruptedLeavesTheRequestPending(t *testing.T) {
+	s, url, stateDir := relaxSetup(t)
+	s.decideAfter = 1 << 30
+	oi := interrupted
+	t.Cleanup(func() { interrupted = oi })
+	interrupted = func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 50*time.Millisecond)
+	}
+	var out bytes.Buffer
+	if err := policyCmd(&out, []string{"relax", "--allow-host", "pypi.org", "--reason", "r", url}); err != nil {
+		t.Fatalf("relax: %v", err)
+	}
+	if !strings.Contains(out.String(), "The request stays filed") {
+		t.Errorf("output:\n%s", out.String())
+	}
+	if id, ok := hostlease.PendingRelaxation(stateDir, url); !ok || id != testRelaxID {
+		t.Fatalf("pending = %q, %t", id, ok)
+	}
+	out.Reset()
+	if err := policyCmd(&out, []string{"relax", "status", url}); err != nil || !strings.Contains(out.String(), testRelaxID) {
+		t.Errorf("status with no id: %v\n%s", err, out.String())
+	}
+}
+
+// Anything but relax goes to the core brig policy.
+func TestPolicyHandsOtherSubcommandsToTheCore(t *testing.T) {
+	err := policyCmd(&bytes.Buffer{}, []string{"no-such-subcommand"})
+	if err == nil || strings.Contains(err.Error(), "relax") {
+		t.Errorf("err = %v, want the core's refusal", err)
+	}
+}
