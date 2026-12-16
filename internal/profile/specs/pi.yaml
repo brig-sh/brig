@@ -31,3 +31,11 @@ env:
 headless: true
 mem: 4096
 cpus: 4
+
+# Installs one plugin of plugins: $1 is its name, $2 its GitHub
+# repository and $3 the ref to install from, or empty. It can run again for a
+# plugin that is there.
+#
+# pi has no plugin names: it takes the repository whole, so $1 is not used.
+pluginInstall: |
+  pi install "git:github.com/$2${3:+@$3}"

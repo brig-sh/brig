@@ -197,6 +197,17 @@ func TestPlanListsPlugins(t *testing.T) {
 	}
 }
 
+// The agents whose installer brig ships. A profile that loses its script
+// would refuse every plugin.
+func TestShippedAgentsInstallPlugins(t *testing.T) {
+	for _, name := range []string{"claude-code", "codex", "gemini", "grok", "herdr", "opencode", "pi"} {
+		p, ok := profile.Lookup(name)
+		if !ok || p.PluginInstall == "" {
+			t.Errorf("%s has no pluginInstall", name)
+		}
+	}
+}
+
 // runPluginScript runs the guest's command here, with home as its home.
 func runPluginScript(home string, argv []string) (string, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -379,5 +390,67 @@ func TestPlanSaysTheInstallerIsTheProfilesOwn(t *testing.T) {
 	}
 	if got := plan(shipped.PluginInstall); strings.Contains(got, own) {
 		t.Errorf("the plan says %q of brig's script:\n%s", own, got)
+	}
+}
+
+// fakeGrok keeps one marketplace and its plugins in $HOME, and answers as grok
+// does: a marketplace it has is an error to add, and removing one removes its
+// plugins.
+const fakeGrok = `#!/bin/sh
+case "$1 $2 $3" in
+"plugin marketplace add")
+	[ ! -e "$HOME/ref" ] || { echo "Marketplace source already configured" >&2; exit 1; }
+	[ "${6:-}" != missing ] || exit 1
+	printf '%s' "${6:-}" >"$HOME/ref" ;;
+"plugin marketplace remove") rm -f "$HOME/ref" "$HOME/plugins" ;;
+"plugin marketplace list")
+	[ -e "$HOME/ref" ] || { echo '[]'; exit 0; }
+	ref=$(cat "$HOME/ref")
+	printf '[\n  {\n "gitUrl": "https://github.com/o/r.git",\n%s "scope": "local"\n}\n]\n' "${ref:+ \"gitRef\": \"$ref\",}" ;;
+"plugin uninstall "*) ;;
+"plugin install "*) echo "$3" >>"$HOME/plugins" ;;
+*) echo "unexpected: $*" >&2; exit 9 ;;
+esac
+`
+
+// Two plugins of one repository are both there after the install, and a ref
+// grok cannot move to leaves them.
+func TestGrokKeepsTheOtherPluginsOfARepository(t *testing.T) {
+	p, _, ok := profile.BuiltIn("grok")
+	if !ok {
+		t.Fatal("no grok")
+	}
+	home, bin := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "grok"), []byte(fakeGrok), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	install := func(name, ref string) error {
+		cmd := exec.Command("sh", "-ec", p.PluginInstall, "sh", name, "o/r", ref)
+		cmd.Env = []string{"HOME=" + home, "PATH=" + bin + ":" + os.Getenv("PATH")}
+		out, err := cmd.CombinedOutput()
+		t.Logf("%s@%s: %v\n%s", name, ref, err, out)
+		return err
+	}
+	for _, name := range []string{"one", "two"} {
+		if err := install(name, "v1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ref := range []string{"missing", "v2", ""} {
+		if err := install("one", ref); err == nil {
+			t.Errorf("grok has the repository at v1, and the install of %q passed", ref)
+		}
+	}
+	plugins := filepath.Join(home, "plugins")
+	if got, _ := os.ReadFile(plugins); string(got) != "one@o/r\ntwo@o/r\n" {
+		t.Errorf("installed %q, want both plugins", got)
+	}
+	if err := os.Remove(filepath.Join(home, "ref")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"three", "four"} {
+		if err := install(name, ""); err != nil {
+			t.Errorf("no ref: %v", err)
+		}
 	}
 }

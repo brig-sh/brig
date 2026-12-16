@@ -255,3 +255,10 @@ onboarding:
     hasCompletedOnboarding: true
     hasTrustDialogAccepted: true
   trustKey: [projects, hasTrustDialogAccepted]
+
+# Installs one plugin of plugins: $1 is its name, $2 its GitHub
+# repository and $3 the ref to install from, or empty. It can run again for a
+# plugin that is there.
+pluginInstall: |
+  export CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1
+  claude plugin install "$1" --marketplace "$2${3:+@$3}"
