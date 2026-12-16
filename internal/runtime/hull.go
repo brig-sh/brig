@@ -1480,7 +1480,13 @@ func (h *hull) agentCall(spec ExecSpec) (*exec.Cmd, context.CancelFunc, []string
 	if parent == nil {
 		parent = context.Background()
 	}
-	ctx, cancel := agentCallDeadline(parent)
+	deadline := agentCallDeadline
+	if spec.Timeout > 0 {
+		deadline = func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(parent, spec.Timeout)
+		}
+	}
+	ctx, cancel := deadline(parent)
 	cmd := exec.CommandContext(ctx, h.bin, args...)
 	cmd.WaitDelay = agentCallWaitDelay
 	if h.linux {

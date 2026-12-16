@@ -747,6 +747,11 @@ func (n *nerdctl) Output(spec ExecSpec) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if spec.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
+		defer cancel()
+	}
 	cmd := exec.CommandContext(ctx, n.bin, args...)
 	// The same reason as agentCallWaitDelay on hull: a killed exec can leave
 	// a child holding the output pipe, and Run would wait on it.

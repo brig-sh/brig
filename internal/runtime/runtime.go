@@ -201,6 +201,12 @@ type ExecSpec struct {
 	// applies it to Probe and Feed as well, since they share one agent call;
 	// nerdctl reads it in Output only.
 	Ctx context.Context
+	// Timeout, when set, is how long Output waits for the command, in place of
+	// the bound the runtime keeps of its own. That bound is sized for a
+	// question the guest answers at once, and a command that does work, such
+	// as an install, outlasts it. Ctx still ends the call sooner. Only Output
+	// reads it.
+	Timeout time.Duration `json:",omitempty"`
 	// Relay, when set, runs the exec that Attach hands down, in place of
 	// giving the child brig's own terminal. It receives the argv and
 	// environment Replace would have exec'd, and is called only once they are
