@@ -735,7 +735,9 @@ plugins:
 | `ref` | no | The branch, tag or full commit SHA to install from. The default branch when absent |
 
 No profile Brig ships lists a plugin. To add one, make a profile of your own
-[from a built-in](#make-one-from-a-built-in).
+[from a built-in](#make-one-from-a-built-in), or set
+[`overrides.plugins`](brigfile.md#overrides-and-policy-order) on a Brigfile
+target.
 
 Brig runs the agent's own installer. What the agent gets depends on it:
 
@@ -786,7 +788,8 @@ the agent's user, in the guest home and with the agent's environment, for at
 most 3 minutes. The script stops at the first command that fails. It must
 succeed when the plugin is already there.
 
-Brig refuses a profile that lists plugins and has no `pluginInstall`.
+Brig refuses a profile that lists plugins and has no `pluginInstall`, and a
+Brigfile target that adds one to such a profile.
 
 ## `onboarding`
 

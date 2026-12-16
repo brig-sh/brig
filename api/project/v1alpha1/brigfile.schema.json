@@ -104,13 +104,40 @@
         }
       }
     },
+    "plugin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "repo"],
+      "properties": {
+        "name": {
+          "description": "The plugin's name in its repository.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+        },
+        "repo": {
+          "description": "The GitHub repository that holds the plugin, as owner/name.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$"
+        },
+        "ref": {
+          "description": "The branch, tag or full commit SHA to install from. The default branch when absent.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"
+        }
+      }
+    },
     "overrides": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "cpus": { "type": "integer", "minimum": 1 },
         "mem": { "description": "Guest memory in MB.", "type": "integer", "minimum": 1 },
-        "image": { "type": "string", "minLength": 1, "pattern": "^[^-\\s]\\S*$" }
+        "image": { "type": "string", "minLength": 1, "pattern": "^[^-\\s]\\S*$" },
+        "plugins": {
+          "description": "Agent plugins to install besides the profile's own. One with the name of a plugin of the profile replaces it.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/plugin" }
+        }
       }
     }
   }
