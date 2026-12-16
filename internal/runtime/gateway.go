@@ -64,9 +64,12 @@ import (
 // test can shorten it.
 var gatewayReadyTimeout = 10 * time.Second
 
-const (
-	gatewayPollInterval = 100 * time.Millisecond
+// gatewayPollInterval is how often a wait on a gateway looks again. A
+// variable so a test can make a gateway answer between the last poll of a
+// start and its final look.
+var gatewayPollInterval = 100 * time.Millisecond
 
+const (
 	// gatewayStopTimeout bounds the wait for one to go away. Nothing is
 	// flushed on the way out, so this only covers process teardown.
 	gatewayStopTimeout = 3 * time.Second

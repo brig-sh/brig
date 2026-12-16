@@ -151,6 +151,45 @@ func TestAGatewayThatMissesItsStartIsStopped(t *testing.T) {
 	}
 }
 
+// A gateway that answers only after the start's deadline is taken, not
+// stopped: a concurrent brig polling the same socket may already be using it.
+// The poll interval outlasts the deadline, so the one poll inside the wait
+// misses the gateway and only the final look can find it.
+func TestAGatewayThatAnswersJustAfterItsStartIsKept(t *testing.T) {
+	scratchIsolatedDir(t)
+	sock := mustSocket(t, "brig-tardy")
+	t.Cleanup(func() { killGatewaysOn(sock) })
+	oldReady, oldPoll := gatewayReadyTimeout, gatewayPollInterval
+	gatewayReadyTimeout, gatewayPollInterval = 300*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { gatewayReadyTimeout, gatewayPollInterval = oldReady, oldPoll })
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The shell's argv reads as a gateway on sock while it sleeps past the
+	// deadline, and the exec keeps the pid and an argv that still does.
+	bin := filepath.Join(t.TempDir(), "hull")
+	script := "#!/bin/sh\nsleep 0.5\n" +
+		"BRIG_TEST_GATEWAY_HELPER=1 exec '" + self + "' -test.run='^TestGatewayHelperProcess$' -- \"$@\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := startGateway(bin, sock, gatewaySubnet, gatewayAddr, Egress{}, gatewaySpec(0, Egress{})); err != nil {
+		t.Fatalf("a gateway that answered after the deadline was refused: %v", err)
+	}
+	if !gatewayReachable(sock) {
+		t.Fatal("the gateway that answered late was stopped")
+	}
+	pid, ok := gatewayPID(sock)
+	if !ok {
+		t.Fatal("the gateway that answered late has no record")
+	}
+	if !ownsGateway(pid, sock) || !listensOn(pid, sock) {
+		t.Errorf("the record names pid %d, which is not the gateway serving %s", pid, sock)
+	}
+}
+
 // Negative: an isolated gateway that is replaced counts as stopped only once
 // it no longer listens. Its argv goes before its sockets do. A stop that took
 // the argv as the answer found the socket still accepting, and refused the
