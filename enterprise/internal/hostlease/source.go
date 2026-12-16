@@ -16,6 +16,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -85,6 +86,10 @@ type Runner struct {
 	// reads brig's boot record. RecordRun reads it; RecordBoot is handed the
 	// digest of the boot.
 	BootDigest func(sandbox string) string
+	// Runtime finds the runtime a relaxation is swapped in through; the
+	// default is the one brig ls drives. It is asked only when the lease of
+	// the run carries a relaxation in force.
+	Runtime func() (any, error)
 	// Now is the clock; the default is time.Now.
 	Now func() time.Time
 	// Out is where lines go; the default is os.Stderr.
@@ -385,6 +390,7 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 		if !bootedAt.IsZero() {
 			e.BootedAt = FormatBootedAt(bootedAt)
 		}
+		e.RelaxationID = r.relax(sandbox, *d)
 		err = AppendJournal(dir, e)
 	}
 	if err != nil {
@@ -392,4 +398,34 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 			fmt.Fprintf(r.out(), "brig: could not write the run journal: %v\n", err)
 		})
 	}
+}
+
+// relax puts the relaxation of the run's lease in force on its sandbox, when
+// one is in force now, and returns its id, or "" when none was put in force.
+// The sandbox booted under the base policy; the swap gives the enforcer the
+// deadline, so the base comes back at not_after with no process of brig's
+// alive. A runtime that cannot swap leaves the run on the base policy and
+// says so: a run never gets relaxed egress the host could not revert.
+func (r *Runner) relax(sandbox string, d Decision) string {
+	if d.Lease == nil {
+		return ""
+	}
+	rel := d.Lease.ActiveRelaxation(r.now())
+	if rel == nil {
+		return ""
+	}
+	find := r.Runtime
+	if find == nil {
+		find = func() (any, error) { return runtime.Detect() }
+	}
+	rt, err := find()
+	if err == nil {
+		err = SwapRelaxation(rt, sandbox, rel)
+	}
+	if err != nil {
+		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s (%s), so it runs under the base policy\n",
+			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
+		return ""
+	}
+	return rel.ID
 }

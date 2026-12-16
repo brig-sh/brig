@@ -8,8 +8,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/brig-sh/brig/internal/egress"
+	"github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // relaxedFixture is the deployment's pinned lease with a relaxation, byte for
@@ -132,4 +138,78 @@ func TestANullRelaxationIsNone(t *testing.T) {
 func digestOf(egress string) string {
 	sum := sha256.Sum256([]byte(egress))
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// fakeSwapper is a runtime that swaps egress, or refuses with err.
+type fakeSwapper struct {
+	err     error
+	swapped map[string]time.Time
+	egress  runtime.Egress
+}
+
+func (f *fakeSwapper) SwapEgress(name string, relaxed runtime.Egress, until time.Time) error {
+	if f.err != nil {
+		return f.err
+	}
+	if f.swapped == nil {
+		f.swapped = map[string]time.Time{}
+	}
+	f.swapped[name], f.egress = until, relaxed
+	return nil
+}
+
+func (f *fakeSwapper) RevertEgress(string) error { return f.err }
+
+// A run under a lease with a relaxation in force boots on the base policy,
+// gets the relaxation swapped in until not_after, and its journal line names
+// the relaxation. Where the swap is refused, or the lease has none, the line
+// says "" and the sandbox stays on the base.
+func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
+	s := newSigner(t)
+	relaxed, err := verifyBytes(t, s, []byte(relaxedFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := s.verified(t, statementMap(policyMap("policy:team-egress", 1, docObject)), testNow, nil)
+	for name, tc := range map[string]struct {
+		lease   Lease
+		now     time.Time
+		rt      any
+		want    string
+		swapped bool
+	}{
+		"relaxed":                    {relaxed, testNow, &fakeSwapper{}, "7e1a0000-0000-4000-8000-000000000041", true},
+		"past not_after":             {relaxed, testNow.Add(31 * time.Minute), &fakeSwapper{}, "", false},
+		"no relaxation":              {plain, testNow, &fakeSwapper{}, "", false},
+		"no swap API":                {relaxed, testNow, &fakeSwapper{err: runtime.ErrNoSwapAPI}, "", false},
+		"no kernel deadline":         {relaxed, testNow, &fakeSwapper{err: fmt.Errorf("refused: %w", egress.ErrNoKernelDeadline)}, "", false},
+		"a runtime that cannot swap": {relaxed, testNow, struct{}{}, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			var out strings.Builder
+			r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return tc.now },
+				Runtime: func() (any, error) { return tc.rt, nil }, Out: &out}
+			l := tc.lease
+			r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &l})
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: tc.now}})
+			got := readJournal(t, state)
+			if len(got) != 1 || got[0]["relaxation_id"] != tc.want {
+				t.Fatalf("lines = %v, want relaxation_id %q", got, tc.want)
+			}
+			f, _ := tc.rt.(*fakeSwapper)
+			if tc.swapped {
+				if until := f.swapped["brig-x"]; !until.Equal(l.Relaxation.NotAfter) || len(f.egress.Allow) != 2 {
+					t.Errorf("swapped until %v with %+v", until, f.egress)
+				}
+				return
+			}
+			if f != nil && len(f.swapped) != 0 {
+				t.Errorf("a swap was made: %v", f.swapped)
+			}
+			if tc.lease.Relaxation.Active(tc.now) && !strings.Contains(out.String(), "runs under the base policy") {
+				t.Errorf("a refused swap said %q", out.String())
+			}
+		})
+	}
 }
