@@ -1,0 +1,367 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/internal/egress"
+	"github.com/brig-sh/brig/internal/runtime"
+)
+
+const (
+	relaxID      = "7e1a0000-0000-4000-8000-000000000041"
+	otherRelaxID = "7e1a0000-0000-4000-8000-000000000042"
+)
+
+// relaxBlock is a relaxation block allowing extra besides the base host, until
+// notAfter, with its digest over the egress bytes as they are signed.
+func relaxBlock(id, extra string, notAfter time.Time) map[string]any {
+	eg := fmt.Sprintf(`{"allow":[{"host":"api.example.com"},{"host":%q}],"default":"deny"}`, extra)
+	sum := sha256.Sum256([]byte(eg))
+	return map[string]any{"id": id, "digest": "sha256:" + hex.EncodeToString(sum[:]),
+		"egress": json.RawMessage(eg), "not_after": notAfter.UTC().Format(time.RFC3339)}
+}
+
+// relaxedStatement is a lease statement for e with a base policy, and the
+// relaxation block relax beside it when it is not nil.
+func relaxedStatement(e *env, issued, expires time.Time, relax map[string]any) []byte {
+	stmt := map[string]any{
+		"type": hostlease.LeaseType, "account": "a", "connector": e.rec.ConnectorID, "host": e.rec.Host,
+		"machine_id": e.rec.MachineID, "user": "u",
+		"issued_at":  issued.Format(time.RFC3339),
+		"expires_at": expires.Format(time.RFC3339),
+		"policy": map[string]any{"scope": "policy:laptops", "revision": 3, "digest": "d", "head_seq": 5,
+			"document": map[string]any{"egress": map[string]any{"default": "deny",
+				"allow": []any{map[string]any{"host": "api.example.com"}}}}},
+		"capabilities": []string{hostlease.CapabilityReport},
+	}
+	if relax != nil {
+		stmt["relaxation"] = relax
+	}
+	b, _ := json.Marshal(stmt)
+	return b
+}
+
+// keepRelaxed keeps a lease issued at issued, an hour long, with relax.
+func (e *env) keepRelaxed(t *testing.T, issued time.Time, relax map[string]any) {
+	t.Helper()
+	b := relaxedStatement(e, issued, issued.Add(time.Hour), relax)
+	l, err := hostlease.VerifyLease(e.rec, b, e.signer.Sign(b), e.rec.SigningKeyID, issued, nil)
+	if err != nil {
+		t.Fatalf("the test lease did not verify: %v", err)
+	}
+	if err := e.leases.Accept(e.deployment, l); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// swapRuntime records the swaps and reverts the relaxer asks for, and
+// refuses with err while it is set.
+type swapRuntime struct {
+	err     error
+	swaps   []string
+	reverts []string
+}
+
+func (s *swapRuntime) SwapEgress(name string, relaxed runtime.Egress, until time.Time) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.swaps = append(s.swaps, fmt.Sprintf("%s:%d:%s", name, len(relaxed.Allow), until.Format(time.RFC3339)))
+	return nil
+}
+
+func (s *swapRuntime) RevertEgress(name string) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.reverts = append(s.reverts, name)
+	return nil
+}
+
+type relaxEnv struct {
+	*env
+	rt   *swapRuntime
+	rx   *relaxer
+	logs []string
+}
+
+func newRelaxEnv(t *testing.T) *relaxEnv {
+	t.Helper()
+	r := &relaxEnv{env: newEnv(t), rt: &swapRuntime{}}
+	r.rx = &relaxer{deployment: r.deployment, leases: r.leases, rt: r.rt,
+		journal: hostlease.ReportFilesFor(r.stateDir, r.deployment).Relaxations,
+		logf:    func(f string, a ...any) { r.logs = append(r.logs, fmt.Sprintf(f, a...)) }}
+	return r
+}
+
+// lines is the relaxation journal, as relaxation_id/sandbox/state.
+func (r *relaxEnv) lines(t *testing.T) []string {
+	t.Helper()
+	var out []string
+	_, err := hostlease.ScanLines(r.rx.journal, 0, func(b []byte) bool {
+		var l RelaxationLine
+		if err := json.Unmarshal(b, &l); err != nil || l.V != 1 || l.At == "" {
+			t.Errorf("a bad line: %s", b)
+		}
+		out = append(out, l.RelaxationID[len(l.RelaxationID)-2:]+"/"+l.Sandbox+"/"+l.State)
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+var twoRunning = map[string]string{"brig-a": "brig-a", "brig-b": "brig-b"}
+
+// A lease that gains a relaxation applies it to each running sandbox once,
+// with not_after as the deadline, and one applied line goes per sandbox. The
+// same block in a renewed lease applies nothing again. When a fresh lease
+// loses it before not_after, each sandbox is reverted at once and one
+// reverted line goes per sandbox.
+func TestTheRelaxerAppliesOnGainAndRevertsOnEarlyLoss(t *testing.T) {
+	r := newRelaxEnv(t)
+	notAfter := testNow.Add(30 * time.Minute)
+	r.keepRelaxed(t, testNow, nil)
+	r.rx.step(testNow, r.rec, twoRunning)
+	if len(r.rt.swaps) != 0 {
+		t.Fatalf("swaps with no relaxation: %v", r.rt.swaps)
+	}
+
+	r.keepRelaxed(t, testNow.Add(time.Minute), relaxBlock(relaxID, "pypi.org", notAfter))
+	r.rx.step(testNow.Add(time.Minute), r.rec, twoRunning)
+	want := "brig-a:2:" + notAfter.Format(time.RFC3339)
+	if len(r.rt.swaps) != 2 || !strings.Contains(strings.Join(r.rt.swaps, " "), want) {
+		t.Fatalf("swaps = %v, want both sandboxes until not_after", r.rt.swaps)
+	}
+
+	// A renewal with the same block, and steps in between: nothing again.
+	r.keepRelaxed(t, testNow.Add(2*time.Minute), relaxBlock(relaxID, "pypi.org", notAfter))
+	for i := 2; i < 5; i++ {
+		r.rx.step(testNow.Add(time.Duration(i)*time.Minute), r.rec, twoRunning)
+	}
+	if len(r.rt.swaps) != 2 {
+		t.Fatalf("an unchanged block was applied again: %v", r.rt.swaps)
+	}
+
+	// Ended early: the fresh lease has no block, before not_after.
+	r.keepRelaxed(t, testNow.Add(5*time.Minute), nil)
+	r.rx.step(testNow.Add(5*time.Minute), r.rec, twoRunning)
+	if fmt.Sprint(sortStrings(r.rt.reverts)) != "[brig-a brig-b]" {
+		t.Fatalf("reverts = %v, want both sandboxes", r.rt.reverts)
+	}
+	got := sortStrings(r.lines(t))
+	wantLines := []string{"41/brig-a/applied", "41/brig-a/reverted", "41/brig-b/applied", "41/brig-b/reverted"}
+	if fmt.Sprint(got) != fmt.Sprint(wantLines) {
+		t.Errorf("lines = %v, want %v", got, wantLines)
+	}
+	r.rx.step(testNow.Add(6*time.Minute), r.rec, twoRunning)
+	if len(r.rt.reverts) != 2 {
+		t.Errorf("reverted again: %v", r.rt.reverts)
+	}
+}
+
+// A relaxation that ran to its not_after was reverted by the enforcer: the
+// agent asks for no revert and sends no line. A changed block is applied
+// again, and a sandbox that starts while one is in force gets it too.
+func TestTheRelaxerLeavesTheDeadlineToTheEnforcer(t *testing.T) {
+	r := newRelaxEnv(t)
+	notAfter := testNow.Add(10 * time.Minute)
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", notAfter))
+	r.rx.step(testNow, r.rec, map[string]string{"brig-a": "brig-a"})
+	r.rx.step(testNow.Add(time.Minute), r.rec, twoRunning)
+	if len(r.rt.swaps) != 2 {
+		t.Fatalf("swaps = %v, want the new sandbox relaxed too", r.rt.swaps)
+	}
+	r.keepRelaxed(t, testNow.Add(2*time.Minute), relaxBlock(otherRelaxID, "files.pythonhosted.org", notAfter))
+	r.rx.step(testNow.Add(2*time.Minute), r.rec, twoRunning)
+	if len(r.rt.swaps) != 4 {
+		t.Fatalf("swaps = %v, want a changed block applied again", r.rt.swaps)
+	}
+	r.rx.step(notAfter, r.rec, twoRunning)
+	r.rx.step(notAfter.Add(time.Minute), r.rec, twoRunning)
+	if len(r.rt.reverts) != 0 {
+		t.Errorf("reverted past not_after: %v", r.rt.reverts)
+	}
+	for _, l := range r.lines(t) {
+		if strings.HasSuffix(l, "reverted") {
+			t.Errorf("a reverted line for a relaxation that ran out: %v", r.lines(t))
+		}
+	}
+}
+
+// A runtime that cannot swap, or whose kernel cannot hold the deadline,
+// leaves the sandbox on the base policy: one log line per sandbox, no line
+// sent, and it is not asked again. A failure that may pass sends nothing and
+// is tried at the next step.
+func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err   error
+		retry bool
+	}{
+		"no swap API":        {runtime.ErrNoSwapAPI, false},
+		"no kernel deadline": {fmt.Errorf("the egress resolver refused: %w: nft 0.9.3", egress.ErrNoKernelDeadline), false},
+		"transient":          {errors.New("the resolver did not answer"), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRelaxEnv(t)
+			r.rt.err = tc.err
+			r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(time.Hour)))
+			running := map[string]string{"brig-a": "brig-a"}
+			for i := 0; i < 3; i++ {
+				r.rx.step(testNow.Add(time.Duration(i)*10*time.Second), r.rec, running)
+			}
+			if got := r.lines(t); len(got) != 0 {
+				t.Errorf("lines after a failed swap: %v", got)
+			}
+			wantLogs := 1
+			if tc.retry {
+				wantLogs = 3
+			}
+			if len(r.logs) != wantLogs {
+				t.Errorf("logs = %q, want %d", r.logs, wantLogs)
+			}
+			if !tc.retry && !strings.Contains(r.logs[0], "stays on the base policy") {
+				t.Errorf("log = %q", r.logs[0])
+			}
+			// Once it passes, the next step applies.
+			r.rt.err = nil
+			r.rx.step(testNow.Add(time.Minute), r.rec, running)
+			if tc.retry != (len(r.rt.swaps) == 1) {
+				t.Errorf("swaps after the failure passed = %v", r.rt.swaps)
+			}
+		})
+	}
+}
+
+// A runtime that is no swapper is the same as one with no swap API.
+func TestTheRelaxerWithNoSwapperKeepsTheBase(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.rx.rt = nil
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(time.Hour)))
+	r.rx.step(testNow, r.rec, map[string]string{"brig-a": "brig-a"})
+	r.rx.step(testNow.Add(time.Minute), r.rec, map[string]string{"brig-a": "brig-a"})
+	if len(r.logs) != 1 || len(r.lines(t)) != 0 {
+		t.Errorf("logs = %q, lines = %v", r.logs, r.lines(t))
+	}
+}
+
+// The relaxation source sends each journal line as written, under kind
+// relaxation and its sandbox.
+func TestTheRelaxationSourceSendsTheLineAsWritten(t *testing.T) {
+	src := relaxationSource(t.TempDir(), testDeployment)
+	line := `{"v":1,"relaxation_id":"` + relaxID + `","sandbox":"brig-a","state":"applied","at":"2026-11-29T12:00:00Z"}`
+	ev, ok := src.Parse(line, "", "")
+	if !ok || ev.Kind != "relaxation" || ev.Sandbox != "brig-a" || ev.Line != line {
+		t.Fatalf("event = %+v, %t", ev, ok)
+	}
+	if _, ok := src.Match(strings.TrimPrefix(hostlease.ReportFilesFor("/s", testDeployment).Relaxations, "/s/host/")); !ok {
+		t.Error("the source does not match the deployment's relaxation journal")
+	}
+	if _, ok := src.Match("runs.jsonl"); ok {
+		t.Error("the source matches the run journal")
+	}
+}
+
+// While the kept lease carries a relaxation the renewer renews every minute,
+// and at half-life again once it is gone.
+func TestTheRenewerRenewsEveryMinuteWhileRelaxed(t *testing.T) {
+	r := newRenewEnv(t)
+	r.rn.stateDir = r.stateDir
+	relaxedUntil := testNow.Add(10 * time.Minute)
+	r.server.relaxation = func(now time.Time) map[string]any {
+		if now.Before(relaxedUntil) {
+			return relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute))
+		}
+		return nil
+	}
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+	const tick = 10 * time.Second
+	for ; r.clock.Before(testNow.Add(50 * time.Minute)); r.clock = r.clock.Add(tick) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+	}
+	asked := r.server.requests()
+	var relaxed, after []time.Time
+	for _, at := range asked {
+		if at.Before(relaxedUntil.Add(time.Minute)) {
+			relaxed = append(relaxed, at)
+		} else {
+			after = append(after, at)
+		}
+	}
+	if len(relaxed) < 10 {
+		t.Fatalf("%d renewals in the ten relaxed minutes, want one a minute: %v", len(relaxed), asked)
+	}
+	for i := 1; i < len(relaxed); i++ {
+		if gap := relaxed[i].Sub(relaxed[i-1]); gap < time.Minute || gap > time.Minute+tick {
+			t.Errorf("a gap of %s while relaxed, want a minute", gap)
+		}
+	}
+	// The last relaxed-cadence renewal fetched a lease with no relaxation; the
+	// next is at its half-life, 30 minutes on.
+	if len(after) != 1 || after[0].Sub(relaxed[len(relaxed)-1]) < 30*time.Minute {
+		t.Errorf("renewals after the relaxation = %v, want one at half-life", after)
+	}
+}
+
+// A request filed with brig policy relax and still pending also renews every
+// minute. Once the deployment reports it decided, the pending id is forgotten
+// and the cadence is half-life again.
+func TestTheRenewerRenewsEveryMinuteWhileARequestIsPending(t *testing.T) {
+	r := newRenewEnv(t)
+	r.rn.stateDir = r.stateDir
+	state := hostlease.RelaxPending
+	var gets int
+	r.server.other = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != "/api/v2/control-room/hosts/"+testConnector+"/relaxations/"+relaxID {
+			t.Errorf("unexpected %s %s", req.Method, req.URL.Path)
+		}
+		gets++
+		_ = json.NewEncoder(w).Encode(map[string]any{"relaxation": map[string]any{"id": relaxID, "state": state}})
+	})
+	if err := hostlease.WritePendingRelaxation(r.stateDir, r.deployment, relaxID, testNow); err != nil {
+		t.Fatal(err)
+	}
+	const tick = 10 * time.Second
+	for ; r.clock.Before(testNow.Add(5 * time.Minute)); r.clock = r.clock.Add(tick) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+	}
+	if n := len(r.server.requests()); n < 5 || gets != n {
+		t.Fatalf("%d renewals and %d reads in five pending minutes, want one of each a minute", n, gets)
+	}
+	state = hostlease.RelaxRejected
+	for ; r.clock.Before(testNow.Add(20 * time.Minute)); r.clock = r.clock.Add(tick) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+	}
+	if _, ok := hostlease.PendingRelaxation(r.stateDir, r.deployment); ok {
+		t.Error("a rejected request is still pending")
+	}
+	if n := len(r.server.requests()); n > 7 {
+		t.Errorf("%d renewals, want the cadence back at half-life after the rejection", n)
+	}
+}
+
+func sortStrings(s []string) []string {
+	out := append([]string(nil), s...)
+	for i := range out {
+		for j := i + 1; j < len(out); j++ {
+			if out[j] < out[i] {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
+}
