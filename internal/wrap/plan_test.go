@@ -147,7 +147,7 @@ func TestPlanMarksAMissingRequiredSecretUnresolved(t *testing.T) {
 //
 // Through Load and the real hull adapter over a stub binary, because the
 // network sentence is built from what Load resolved and what the runtime
-// says: the vz fallback, a profile's isolated network the backend refuses,
+// says: the qemu fallback, a profile's isolated network the backend refuses,
 // and a running sandbox whose next boot differs. A Config built by hand has
 // none of that, and agreed with info while the command did not.
 func TestPlanAgreesWithInfo(t *testing.T) {
@@ -157,11 +157,11 @@ func TestPlanAgreesWithInfo(t *testing.T) {
 		running                bool
 		want                   string
 	}{
-		{name: "a profile's isolated network on vz", hypervisor: "vz", body: "network: isolated\n",
-			want: "the x profile sets network: isolated, and the vz backend cannot"},
-		{name: "vz with no posture named", hypervisor: "vz", body: "",
-			want: "vz does not support isolated networking"},
-		{name: "a running shared sandbox whose next boot is offline", hypervisor: "vz",
+		{name: "a profile's isolated network on qemu", hypervisor: "qemu", body: "network: isolated\n",
+			want: "the x profile sets network: isolated, and the qemu backend cannot"},
+		{name: "qemu with no posture named", hypervisor: "qemu", body: "",
+			want: "qemu does not support isolated networking"},
+		{name: "a running shared sandbox whose next boot is offline", hypervisor: "qemu",
 			opts: Options{Network: "offline"}, running: true, want: "offline from its next boot"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -360,15 +360,11 @@ func TestPlanReportsWhatTheBackendRefuses(t *testing.T) {
 		opts                   Options
 		want                   string
 	}{
-		{name: "a policy on vz", hypervisor: "vz", body: "policy:\n  - no-net\n",
-			want: "cannot enforce the egress policy"},
 		{name: "a policy on qemu", hypervisor: "qemu", body: "policy:\n  - no-net\n",
 			want: "cannot enforce the egress policy"},
-		{name: "a profile's isolated network on vz", hypervisor: "vz", body: "network: isolated\n",
-			want: "the x profile sets network: isolated"},
 		{name: "a profile's isolated network on qemu", hypervisor: "qemu", body: "network: isolated\n",
 			want: "the x profile sets network: isolated"},
-		{name: "--network isolated on vz", hypervisor: "vz", opts: Options{Network: "isolated"},
+		{name: "--network isolated on qemu", hypervisor: "qemu", opts: Options{Network: "isolated"},
 			want: "--network isolated gives the sandbox a network of its own"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,13 +399,17 @@ func TestPlanReportsWhatTheBackendRefuses(t *testing.T) {
 	}
 }
 
-// The other side: a run the backend takes is not marked refused. hvi enforces
-// a policy and gives a sandbox its own network, and vz runs a shared one.
+// The other side: a run the backend takes is not marked refused. hvi and vz
+// enforce a policy and give a sandbox its own network, and qemu runs a shared
+// one.
 func TestPlanDoesNotRefuseARunTheBackendTakes(t *testing.T) {
 	for _, tc := range []struct{ name, hypervisor, body string }{
 		{"a policy on hvi", "hvi", "policy:\n  - no-net\n"},
 		{"a profile's isolated network on hvi", "hvi", "network: isolated\n"},
-		{"the shared default on vz", "vz", ""},
+		{"a policy on vz", "vz", "policy:\n  - no-net\n"},
+		{"a profile's isolated network on vz", "vz", "network: isolated\n"},
+		{"the isolated default on vz", "vz", ""},
+		{"the shared default on qemu", "qemu", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateState(t)

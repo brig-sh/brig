@@ -40,7 +40,7 @@ func TestAPullIsAnnouncedFromHullsOwnLines(t *testing.T) {
 	h := &hull{bin: stubRuntimeBin(t, said, 0)}
 
 	var notice bytes.Buffer
-	if err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "vz", Notice: &notice}); err != nil {
+	if err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "qemu", Notice: &notice}); err != nil {
 		t.Fatalf("boot: %v", err)
 	}
 	if want := "brig: pulling img...\nbrig: img pulled\n"; notice.String() != want {
@@ -53,7 +53,7 @@ func TestABootFromTheStoreAnnouncesNothing(t *testing.T) {
 	h := &hull{bin: stubRuntimeBin(t, "booted", 0)}
 
 	var notice bytes.Buffer
-	if err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "vz", Notice: &notice}); err != nil {
+	if err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "qemu", Notice: &notice}); err != nil {
 		t.Fatalf("boot: %v", err)
 	}
 	if notice.Len() != 0 {
@@ -68,7 +68,7 @@ func TestAFailedPullGetsNoEndLine(t *testing.T) {
 	h := &hull{bin: stubRuntimeBin(t, said, 1)}
 
 	var notice bytes.Buffer
-	err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "vz", Notice: &notice})
+	err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "qemu", Notice: &notice})
 	if err == nil || !strings.Contains(err.Error(), "no space left on device") {
 		t.Fatalf("the failure does not carry what hull said: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestVerboseLeavesThePullToTheStream(t *testing.T) {
 	h := &hull{bin: stubRuntimeBin(t, hullPullLayer+"\n"+hullPullSummary, 0)}
 
 	var notice, progress bytes.Buffer
-	spec := RunSpec{Name: "brig-x", Image: "img", Hypervisor: "vz", Notice: &notice, Progress: &progress}
+	spec := RunSpec{Name: "brig-x", Image: "img", Hypervisor: "qemu", Notice: &notice, Progress: &progress}
 	if err := h.Run(spec); err != nil {
 		t.Fatalf("boot: %v", err)
 	}

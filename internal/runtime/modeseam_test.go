@@ -11,13 +11,13 @@ import (
 )
 
 // relayRows registers a route mode served on hull on hvi alone, with a note
-// on its vz row, and returns a function that removes it again.
+// on its qemu row, and returns a function that removes it again.
 func relayRows() (unregister func()) {
 	mode := routemode.Register(routemode.Mode{Name: "relay"})
 	rows := RegisterModeRecords(
 		ModeRecord{Mode: "relay", Path: RunPath{"hull", "hvi"}, State: Enforced, Why: "the gateway relays it",
 			Transport: "divert"},
-		ModeRecord{Mode: "relay", Path: RunPath{"hull", "vz"}, State: CannotEnforce, Why: "vz has no gateway",
+		ModeRecord{Mode: "relay", Path: RunPath{"hull", "qemu"}, State: CannotEnforce, Why: "qemu has no gateway",
 			Note: "relay needs one", Remedy: otherModeRemedy},
 	)
 	return func() { rows(); mode() }
@@ -27,8 +27,8 @@ func relayRows() (unregister func()) {
 // reason that says so. A registered mode adds its rows to the table, and is
 // answered by them. Its rows go when it is removed.
 func TestARegisteredModeAddsItsRows(t *testing.T) {
-	vz, hvi := RunPath{"hull", "vz"}, RunPath{"hull", "hvi"}
-	for _, p := range []RunPath{vz, hvi} {
+	qemu, hvi := RunPath{"hull", "qemu"}, RunPath{"hull", "hvi"}
+	for _, p := range []RunPath{qemu, hvi} {
 		err := RequireRouteMode("relay", p)
 		var ce *CapabilityError
 		if !errors.As(err, &ce) || ce.State != CannotEnforce || ce.Property != "route mode relay" ||
@@ -50,11 +50,11 @@ func TestARegisteredModeAddsItsRows(t *testing.T) {
 		if got := ServedModes(hvi); len(got) < 2 || got[0] != v1alpha1.ModeEndpoint || !slices.Contains(got, "relay") {
 			t.Errorf("hvi serves %v", got)
 		}
-		if got := ModeAnswer("relay", vz).Line(); got != "cannot enforce: vz has no gateway; relay needs one" {
-			t.Errorf("the vz row is %q", got)
+		if got := ModeAnswer("relay", qemu).Line(); got != "cannot enforce: qemu has no gateway; relay needs one" {
+			t.Errorf("the qemu row is %q", got)
 		}
-		if err := RequireRouteMode("relay", vz); err == nil || !strings.Contains(err.Error(), "vz has no gateway; relay needs one") {
-			t.Errorf("relay on vz: %v", err)
+		if err := RequireRouteMode("relay", qemu); err == nil || !strings.Contains(err.Error(), "qemu has no gateway; relay needs one") {
+			t.Errorf("relay on qemu: %v", err)
 		}
 		if r := ModeAnswer("relay", RunPath{"docker", anyBackend}); r.State != Unknown || r.Remedy != otherModeRemedy {
 			t.Errorf("relay on a path with no row: %+v", r)
@@ -126,9 +126,9 @@ func TestADivertIsRefusedAsItsRouteMode(t *testing.T) {
 	spec := RunSpec{Name: "s", Image: "img", Net: "isolated", Egress: Egress{Divert: Divert{
 		Routes: []DivertRoute{{Host: "api.example.com", Port: 443, Mode: "relay"}}, Socket: "/x.sock"}}}
 	var ce *CapabilityError
-	if err := supports(spec, "vz"); !errors.As(err, &ce) || ce.Property != "route mode relay" ||
-		!strings.Contains(err.Error(), "vz has no gateway") {
-		t.Errorf("vz: %v", err)
+	if err := supports(spec, "qemu"); !errors.As(err, &ce) || ce.Property != "route mode relay" ||
+		!strings.Contains(err.Error(), "qemu has no gateway") {
+		t.Errorf("qemu: %v", err)
 	}
 	offline := spec
 	offline.Net = "none"

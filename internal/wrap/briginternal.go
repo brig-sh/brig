@@ -14,7 +14,7 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
-// A guest of hull on hvi or of nerdctl reaches its endpoint routes at
+// A guest of hull on hvi or vz or of nerdctl reaches its endpoint routes at
 // https://brig.internal/<sandbox>/r/<route>. The runtime answers the name
 // with the sandbox gateway's own address and diverts its port 443 to the
 // broker's divert socket, where the broker serves TLS with a certificate the

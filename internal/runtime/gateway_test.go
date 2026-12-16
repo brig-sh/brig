@@ -593,7 +593,7 @@ func fakeHull(t *testing.T, help string) string {
 func TestSupportsRefusesAPolicyOffHvi(t *testing.T) {
 	spec := RunSpec{Name: "s", Image: "img", Egress: Egress{Default: "deny"}}
 
-	for _, hv := range []string{"vz", "qemu"} {
+	for _, hv := range []string{"qemu"} {
 		err := supports(spec, hv)
 		if err == nil {
 			t.Fatalf("a policy was accepted on %s, which cannot enforce it", hv)
@@ -602,8 +602,11 @@ func TestSupportsRefusesAPolicyOffHvi(t *testing.T) {
 			t.Errorf("the error does not say which backend enforces it: %v", err)
 		}
 	}
-	if err := supports(spec, "hvi"); err != nil {
-		t.Errorf("a policy was refused on the backend that enforces it: %v", err)
+	// vz boots on the same gateway as hvi, where the rules are enforced.
+	for _, hv := range []string{"hvi", "vz"} {
+		if err := supports(spec, hv); err != nil {
+			t.Errorf("a policy was refused on %s, which enforces it: %v", hv, err)
+		}
 	}
 	// And a sandbox with no policy is unaffected on every backend.
 	for _, hv := range []string{"vz", "hvi", "qemu"} {

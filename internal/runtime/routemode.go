@@ -57,14 +57,16 @@ func (r ModeRecord) Line() string {
 
 // The reasons the route mode table quotes.
 const (
-	// EndpointHviWhy is why hull on hvi serves a route in mode endpoint.
+	// EndpointHviWhy is why hull on hvi serves a route in mode endpoint. hull
+	// on vz serves it for the same reason: the guest is behind the same
+	// gateway.
 	EndpointHviWhy = "hull's gateway answers brig.internal with its own address and diverts port 443 of it " +
 		"to the broker, which serves it with TLS under the brig CA"
 	// EndpointNerdctlWhy is why nerdctl serves a route in mode endpoint.
 	EndpointNerdctlWhy = "the sandbox's resolver answers brig.internal with its bridge's own address, and its " +
 		"nftables table diverts port 443 of it to the broker, which serves it with TLS under the brig CA"
 	endpointVmnetWhy = "%s takes its network from vmnet, and brig routes brig.internal at the user-mode network " +
-		"gateway that only the hvi backend uses"
+		"gateway that only the hvi and vz backends use"
 	endpointVmnetRemedy = "Run it on hvi (BRIG_HYPERVISOR=hvi), or detach the policy"
 	endpointDockerWhy   = "brig routes brig.internal with nftables on nerdctl's bridge, and docker manages its own " +
 		"bridges and firewall"
@@ -82,14 +84,14 @@ const runcBackend = "runc"
 
 // modeRecords is the one table of route mode answers. The endpoint rows say
 // where a guest reaches the broker: a guest behind a gateway brig owns at
-// brig.internal, which hull on vz and qemu and docker do not have. brig boots
-// no runc guest at all. The rows of hull on hvi, hull on Linux and nerdctl on
+// brig.internal, which hull on qemu and docker do not have. brig boots no runc
+// guest at all. The rows of hull on hvi and vz, hull on Linux and nerdctl on
 // urunc hold only when CheckBrigInternal does.
 var modeRecords = []ModeRecord{
 	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"hull", "hvi"}, State: Enforced, Why: EndpointHviWhy,
 		Transport: transportBrigInternal, Remedy: endpointVmnetRemedy},
-	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"hull", "vz"}, State: CannotEnforce,
-		Why: fmt.Sprintf(endpointVmnetWhy, "vz"), Remedy: endpointVmnetRemedy},
+	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"hull", "vz"}, State: Enforced, Why: EndpointHviWhy,
+		Transport: transportBrigInternal, Remedy: endpointVmnetRemedy},
 	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"hull", "qemu"}, State: CannotEnforce,
 		Why: fmt.Sprintf(endpointVmnetWhy, "qemu"), Remedy: endpointVmnetRemedy},
 	{Mode: v1alpha1.ModeEndpoint, Path: linuxHullPath, State: Enforced, Why: endpointLinuxHullWhy,
@@ -269,9 +271,26 @@ func CheckBrigInternal(rt Runtime, path RunPath, net string) error {
 			endpointGuestRemedy)
 	}
 	if p, ok := rt.(BrigInternalProber); ok {
-		return p.ProbeBrigInternal()
+		return onPath(p.ProbeBrigInternal(), path)
 	}
 	return nil
+}
+
+// onPath is err with the run path it names set to path, when it is a
+// CapabilityError. A probe's answer is kept per binary, and the macOS hull
+// starts the same gateway on hvi and vz, so the answer holds for both; the
+// refusal names the backend the run asked for. A copy, so the kept answer is
+// never changed.
+func onPath(err error, path RunPath) error {
+	// The probe's own error only. One wrapped in more context is left as it
+	// is, rather than lose the context.
+	ce, ok := err.(*CapabilityError)
+	if !ok || ce.Path == path {
+		return err
+	}
+	named := *ce
+	named.Path = path
+	return &named
 }
 
 // RoutePath is the run path a route mode is answered for: the runtime, and

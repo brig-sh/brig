@@ -30,7 +30,7 @@ func TestRunQuotesWhatTheRuntimeSaidWhenItFails(t *testing.T) {
 	scratchHome(t)
 	h := &hull{bin: stubRuntimeBin(t, "pulling ghcr.io/x\nError: no space left on device", 1)}
 
-	err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "vz"})
+	err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "qemu"})
 	if err == nil {
 		t.Fatal("a runtime that exited non-zero must fail the boot")
 	}
@@ -45,7 +45,7 @@ func TestRunSaysNothingWhenItWorks(t *testing.T) {
 	scratchHome(t)
 	h := &hull{bin: stubRuntimeBin(t, "pulling ghcr.io/x", 0)}
 
-	if err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "vz"}); err != nil {
+	if err := h.Run(RunSpec{Name: "brig-x", Image: "img", Hypervisor: "qemu"}); err != nil {
 		t.Fatalf("boot: %v", err)
 	}
 }
@@ -57,7 +57,7 @@ func TestRunStreamsTheRuntimeOutputWhenItIsAskedFor(t *testing.T) {
 	h := &hull{bin: stubRuntimeBin(t, "pulling ghcr.io/x", 0)}
 
 	var progress bytes.Buffer
-	spec := RunSpec{Name: "brig-x", Image: "img", Hypervisor: "vz", Progress: &progress}
+	spec := RunSpec{Name: "brig-x", Image: "img", Hypervisor: "qemu", Progress: &progress}
 	if err := h.Run(spec); err != nil {
 		t.Fatalf("boot: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestRunDoesNotQuoteOutputItAlreadyPrinted(t *testing.T) {
 	h := &hull{bin: stubRuntimeBin(t, "Error: no space left on device", 1)}
 
 	var progress bytes.Buffer
-	spec := RunSpec{Name: "brig-x", Image: "img", Hypervisor: "vz", Progress: &progress}
+	spec := RunSpec{Name: "brig-x", Image: "img", Hypervisor: "qemu", Progress: &progress}
 	err := h.Run(spec)
 	if err == nil {
 		t.Fatal("a runtime that exited non-zero must fail the boot")

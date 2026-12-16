@@ -86,13 +86,21 @@ func (h *hull) SandboxNetwork(name string) (string, error) {
 		}
 		return "none", nil
 	case "vz":
-		if hasArg(args, "--net-fd") || hasArg(args, "--net-gateway") || hasArg(args, "--net") {
-			// An inherited descriptor does not identify its gateway in argv.
+		if hasArg(args, "--net-gateway") || hasArg(args, "--net") {
 			return "", unknown
+		}
+		if hasArg(args, "--net-fd") {
+			if hasArg(args, "--no-net") {
+				return "", unknown
+			}
+			return inspectedVzGateway(name)
 		}
 		if hasArg(args, "--no-net") {
 			return "none", nil
 		}
+		// Neither flag is Apple NAT, which vz-runner attached before hull
+		// networked vz through the gateway alone. Every sandbox on it
+		// shares vmnet.
 		return "shared", nil
 	case "qemu":
 		netdev, hasNetdev := argvValue(args, "-netdev")
@@ -115,6 +123,39 @@ func (h *hull) SandboxNetwork(name string) (string, error) {
 		}
 	}
 	return "", unknown
+}
+
+// inspectedVzGateway reads the network of a vz guest on a hull network
+// gateway. hull joins the gateway itself and hands vz-runner the datagram
+// socket as --net-fd 3, so the VMM's argv names a descriptor and no socket,
+// and hull inspect records no gateway on macOS. What is left is brig's own
+// bookkeeping, which is written only for a gateway brig asked hull to join:
+// an address on the shared network, or a network of the sandbox's own. Both
+// are kept until `brig rm`.
+//
+// Exactly one of them decides it. The shared address alone is shared. The
+// network alone is isolated, confirmed as hvi's is, by the spec its gateway
+// recorded. Both, from a sandbox that moved between postures, or neither,
+// from a gateway brig did not start, is unknown: neither is evidence of a
+// shared network.
+func inspectedVzGateway(name string) (string, error) {
+	_, isolated := lookupSandboxNet(name)
+	shared := false
+	if alloc, err := sharedIPs(); err == nil {
+		_, shared = alloc.lookup(name)
+	}
+	switch {
+	case shared && !isolated:
+		return "shared", nil
+	case isolated && !shared:
+		control, err := isolatedSocket(name)
+		if err != nil {
+			return "", fmt.Errorf("inspect network of %s: %w", name, err)
+		}
+		return inspectedGatewayControl(name, control)
+	}
+	return "", fmt.Errorf("inspect network of %s: vz joined a gateway through an inherited descriptor, "+
+		"and brig holds no single record of which one", name)
 }
 
 // linuxHullSandboxNetwork reads the network of a sandbox on hull on Linux.

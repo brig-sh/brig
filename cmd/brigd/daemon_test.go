@@ -445,8 +445,8 @@ func TestACleanColdBootWarnsAboutNothing(t *testing.T) {
 	// so itself, which is a warning a client should get: it is a control the
 	// user turned off, not something the run did along the way.
 	t.Setenv("BRIG_VERIFY", "off")
-	// vz, which starts no network gateway for the stub hull to answer.
-	t.Setenv("BRIG_HYPERVISOR", "vz")
+	// qemu, which starts no network gateway for the stub hull to answer.
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
 
 	socket := filepath.Join(shortDir(t), "brigd.sock")
 	startDaemon(t, socket)
@@ -706,10 +706,11 @@ func TestAMissingRuntimeIsTheRuntimeCode(t *testing.T) {
 // A policy the backend cannot enforce is the capability code through the
 // daemon, as it is through the CLI. ensure reaches the refusal through
 // EnsureRunning, a path of its own, and a wrap there that flattens the error to
-// its words turns the 7 into a 1.
+// its words turns the 7 into a 1. The name is from when vz could not enforce
+// a policy; qemu is the backend that still cannot.
 func TestAPolicyVzCannotEnforceIsTheCapabilityCode(t *testing.T) {
 	stubRuntime(t)
-	agent := testProfile(t, "policyvz", "hypervisor: vz")
+	agent := testProfile(t, "policyqemu", "hypervisor: qemu")
 	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 	t.Setenv("BRIG_VERIFY", "off")
 	dir := shortDir(t)
@@ -727,18 +728,18 @@ func TestAPolicyVzCannotEnforceIsTheCapabilityCode(t *testing.T) {
 
 	resp := ask(t, socket, `{"op":"ensure","agent":"`+agent+`"}`)
 	if resp.OK {
-		t.Fatalf("a policy vz cannot enforce was booted: %+v", resp)
+		t.Fatalf("a policy qemu cannot enforce was booted: %+v", resp)
 	}
 	if resp.Code != 7 {
-		t.Errorf("a policy vz cannot enforce was not the capability code 7: %+v", resp)
+		t.Errorf("a policy qemu cannot enforce was not the capability code 7: %+v", resp)
 	}
 }
 
 // The same refusal for a profile that sets network: isolated, as most shipped
-// profiles do. vz and qemu refuse that network too, and the policy refusal is
-// the one the response carries, with code 7.
+// profiles do. qemu refuses that network too, and the policy refusal is the
+// one the response carries, with code 7.
 func TestAPolicyOnAProfileThatSetsIsolatedIsTheCapabilityCode(t *testing.T) {
-	for _, hv := range []string{"vz", "qemu"} {
+	for _, hv := range []string{"qemu"} {
 		t.Run(hv, func(t *testing.T) {
 			stubRuntime(t)
 			agent := testProfile(t, "policyiso"+hv, "hypervisor: "+hv, "network: isolated")

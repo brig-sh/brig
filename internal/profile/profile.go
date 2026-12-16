@@ -131,9 +131,9 @@ type Profile struct {
 	// Ignored on Linux, where the shim decides.
 	Hypervisor string `json:"hypervisor,omitempty"`
 	// Network is the posture this workload wants: shared, isolated or offline.
-	// Empty defaults to isolated, a network of this sandbox's own. The vz and
-	// qemu backends cannot honour that and fall back to shared only when no
-	// posture was set. An explicit isolated choice on either is refused.
+	// Empty defaults to isolated, a network of this sandbox's own. The qemu
+	// backend cannot honour that and falls back to shared only when no
+	// posture was set. An explicit isolated choice on it is refused.
 	// Shared is one network for sandboxes on the host; whether peers can reach
 	// each other depends on the backend. Offline has no route out.
 	// See docs/security.md.

@@ -9,9 +9,10 @@ import (
 	"github.com/brig-sh/brig/internal/verify"
 )
 
-// Cursor names no backend, and vz cannot isolate, but that must not put its
-// Linux guests on the shared bridge. Exercise the shipped profile through the
-// boot request: testing an otherwise empty profile would miss this regression.
+// Cursor names no backend, and qemu cannot isolate, but that must not put its
+// Linux guests on the shared bridge. vz isolates on the gateway, as hvi does.
+// Exercise the shipped profile through the boot request: testing an otherwise
+// empty profile would miss this regression.
 func TestCursorUsesTheBackendNetworkDefault(t *testing.T) {
 	for _, tc := range []struct {
 		kind, hypervisor, want string
@@ -20,7 +21,7 @@ func TestCursorUsesTheBackendNetworkDefault(t *testing.T) {
 		{"nerdctl", "vz", "isolated"},
 		{"hull", "", "isolated"},
 		{"hull", "hvi", "isolated"},
-		{"hull", "vz", "shared"},
+		{"hull", "vz", "isolated"},
 		{"hull", "qemu", "shared"},
 	} {
 		t.Run(tc.kind+"/"+tc.hypervisor, func(t *testing.T) {

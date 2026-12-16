@@ -185,7 +185,7 @@ func streamLogs(rt runtime.Runtime, name string, o logsOptions, out io.Writer) e
 }
 
 // gatewayLogs prints the shared gateway's own log. brig starts that gateway for
-// the hvi backend and writes its output to a file beside the socket; a network
+// the hvi and vz backends and writes its output to a file beside the socket; a network
 // failure at boot lands there and nothing pointed at it until now.
 //
 // That gateway is per host: it serves every sandbox that asked for the shared

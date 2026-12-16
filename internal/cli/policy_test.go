@@ -2257,7 +2257,8 @@ func TestCheckListsRoutesAndPosture(t *testing.T) {
 	for _, want := range []string{
 		"    hull on hvi  enforced: " + runtime.EndpointHviWhy + "; transport: brig.internal\n",
 		"    nerdctl on io.containerd.urunc.v2  enforced: " + runtime.EndpointNerdctlWhy + "; transport: brig.internal\n",
-		"    hull on vz  cannot enforce: vz takes its network from vmnet",
+		"    hull on vz  enforced: " + runtime.EndpointHviWhy + "; transport: brig.internal\n",
+		"    hull on qemu  cannot enforce: qemu takes its network from vmnet",
 	} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("stderr does not carry %q:\n%s", want, stderr)
@@ -2316,12 +2317,14 @@ func (routingRuntime) BrigInternalAddr(string) (netip.Addr, error) {
 func (r routingRuntime) ProbeBrigInternal() error { return r.err }
 
 // An endpoint route its run path cannot serve is refused at check, before a
-// run is tried: hull on vz, and hull on hvi whose gateway takes no --divert.
+// run is tried: hull on qemu, and hull on hvi or vz whose gateway takes no
+// --divert.
 // No posture is planned for a run that cannot happen.
 func TestCheckRefusesAnEndpointRouteItCannotServe(t *testing.T) {
 	for _, c := range []struct{ name, hv, want string }{
-		{"vz", "vz", "vz takes its network from vmnet"},
+		{"qemu", "qemu", "qemu takes its network from vmnet"},
 		{"an old hull", "hvi", "has no --divert"},
+		{"an old hull on vz", "vz", "has no --divert"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -2628,12 +2631,12 @@ func TestCheckRefusesEgressTheRunCannotEnforce(t *testing.T) {
 	for _, c := range []struct {
 		name, kind, hv, network, want string
 	}{
-		{"hull on vz", "hull", "vz", "", "vz takes its network from vmnet"},
 		{"hull on qemu", "hull", "qemu", "", "qemu takes its network from vmnet"},
 		{"docker", "docker", "", "", "does not filter docker's"},
 		{"nerdctl", "nerdctl", "", "", ""},
 		{"hull on hvi", "hull", "hvi", "", ""},
-		{"offline on vz", "hull", "vz", "offline", ""},
+		{"hull on vz", "hull", "vz", "", ""},
+		{"offline on qemu", "hull", "qemu", "offline", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()

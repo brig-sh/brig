@@ -659,15 +659,16 @@ func (h *hull) Run(spec RunSpec) error {
 		return err
 	}
 	net := orDefault(spec.Net, "shared")
-	// hvi has no egress without the gateway, so brig guarantees one rather
-	// than booting a sandbox whose network silently swallows every
-	// connection. See gateway.go.
+	// hvi and vz have no egress without the gateway, so brig guarantees one
+	// rather than booting a sandbox whose network silently swallows every
+	// connection. See gateway.go and gatewayBackend.
 	gatewaySock, gatewayCidr := "", ""
 	usedIsolated := false
-	if hv == "hvi" && net != "none" {
+	if gatewayBackend(hv) && net != "none" {
 		var release func()
 		var err error
-		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress)
+		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress,
+			RunPath{"hull", hv})
 		if err != nil {
 			return err
 		}
@@ -751,8 +752,10 @@ func (h *hull) releaseUnbooted(name string) {
 //
 // hull takes the socket and the address together and configures the guest
 // statically, so both are ours to assign. Both hulls join a gateway the same
-// way, so both ask this.
-func (h *hull) joinGateway(name, net string, policy Egress) (sock, cidr string, isolated bool, release func(), err error) {
+// way, so both ask this. path is the run path a refusal of the gateway's
+// probes names: the backend the run boots on, since hvi and vz start the same
+// gateway and a user is told the one they asked for.
+func (h *hull) joinGateway(name, net string, policy Egress, path RunPath) (sock, cidr string, isolated bool, release func(), err error) {
 	if isolatedNet(net, policy) {
 		// A network of this sandbox's own, which is also the only place a
 		// policy can be enforced: the rules go on this gateway, and no
@@ -761,7 +764,7 @@ func (h *hull) joinGateway(name, net string, policy Egress) (sock, cidr string, 
 		if err != nil {
 			return "", "", false, nil, err
 		}
-		sock, err := ensureIsolatedGateway(h.bin, h.gatewayPath(), name, index, policy)
+		sock, err := ensureIsolatedGateway(h.bin, path, name, index, policy)
 		if err != nil {
 			return "", "", false, nil, err
 		}
@@ -842,7 +845,8 @@ func (h *hull) runLinux(spec RunSpec) error {
 	if net != "none" {
 		var release func()
 		var err error
-		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress)
+		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress,
+			linuxHullPath)
 		if err != nil {
 			return err
 		}
@@ -941,9 +945,24 @@ func (h *hull) CanRun(spec RunSpec) error {
 // does, and never reads a row of hull's macOS backends.
 var linuxHullPath = RunPath{"hull", uruncShim}
 
-// macGatewayPath is the run path of the macOS hull's gateway. hvi is the only
-// macOS backend that boots on a gateway brig owns.
+// macGatewayPath is the run path the macOS hull's gateway probes name when
+// they are asked with no run in hand: ProbeBrigInternal and ProbeLinkLocal,
+// whose answers are kept per binary. hvi and vz boot on the same gateway, so
+// the answer holds for both. A run names its own backend; see joinGateway and
+// CheckBrigInternal.
 var macGatewayPath = RunPath{"hull", "hvi"}
+
+// gatewayBackend reports whether the macOS backend hv boots its guest on a
+// hull network gateway brig owns. hvi does, and so does vz: hull joins the
+// gateway itself and hands vz-runner the datagram socket as --net-fd. The
+// egress rules, the DNS records, the diverts and the forwards all live in the
+// gateway process, so everything brig enforces there holds on either. qemu
+// takes its network from vmnet, which brig does not filter.
+//
+// A hull that networks vz through the gateway alone refuses a networked vz
+// run without --gateway-sock. Older hulls take the flags on vz as well, and
+// attach no vmnet NIC when they do.
+func gatewayBackend(hv string) bool { return hv == "hvi" || hv == "vz" }
 
 // gatewayPath returns the run path the gateway probes name in a refusal: the
 // probe for the rules, the one for the diverts and the link-local one. A hull
@@ -958,7 +977,7 @@ func (h *hull) gatewayPath() RunPath {
 }
 
 // IsLinuxHull reports whether rt is hull on Linux. wrap asks so that a hull
-// on Linux never takes the macOS hull's vz fallback to shared: BRIG_HYPERVISOR
+// on Linux never takes the macOS hull's qemu fallback to shared: BRIG_HYPERVISOR
 // names a macOS backend there, and the sandbox boots on hvi and its gateway
 // whatever it says.
 func IsLinuxHull(rt Runtime) bool {
@@ -1084,8 +1103,8 @@ func supports(spec RunSpec, hv string) error {
 			"(BRIG_HYPERVISOR is %q); unset it to run this profile", hv)
 	}
 	// Refused rather than ignored. The rules are enforced at the user-mode
-	// gateway, which only hvi uses: vz and qemu take their network from vmnet,
-	// which brig does not filter. Booting anyway would give a sandbox that
+	// gateway, which hvi and vz use: qemu takes its network from vmnet, which
+	// brig does not filter. Booting anyway would give a sandbox that
 	// reports a policy and enforces nothing -- worse than no policy, because
 	// someone would rely on it.
 	//
@@ -1095,16 +1114,16 @@ func supports(spec RunSpec, hv string) error {
 	if err := requireEgress(spec, RunPath{"hull", hv}); err != nil {
 		return err
 	}
-	// A divert is the gateway's, which is hvi's alone. A run elsewhere would
-	// reach the diverted destinations directly. wrap refuses the run first,
+	// A divert is the gateway's, which only hvi and vz join. A run elsewhere
+	// would reach the diverted destinations directly. wrap refuses the run first,
 	// with the route mode table; this is the same answer for a caller that
 	// did not ask it.
 	if err := requireDiverts(spec, RunPath{"hull", hv}); err != nil {
 		return err
 	}
-	if len(spec.Egress.Divert.Routes) > 0 && hv != "hvi" {
+	if len(spec.Egress.Divert.Routes) > 0 && !gatewayBackend(hv) {
 		return fmt.Errorf("brig diverts a sandbox's connections at hull's network gateway, which only the hvi "+
-			"backend uses, and this run asks for %s. Run it on hvi (BRIG_HYPERVISOR=hvi)", hv)
+			"and vz backends use, and this run asks for %s. Run it on hvi (BRIG_HYPERVISOR=hvi)", hv)
 	}
 	if err := checkSetup(spec, RunPath{"hull", hv}); err != nil {
 		return err
@@ -1124,14 +1143,14 @@ func supports(spec RunSpec, hv string) error {
 				State: CannotEnforce, Why: endpointOfflineWhy, Remedy: "Run it with a network, or detach the policy"}
 		}
 	}
-	// Published on the gateway, which is the hvi backend's alone. vz takes its
+	// Published on the gateway, which only hvi and vz join. qemu takes its
 	// network from vmnet, where brig has nothing to ask. Refused rather than
 	// ignored, for the reason a policy is: the envelope would name a port the
 	// host cannot reach, and the person in front of it would go looking at
 	// their dev server.
-	if len(spec.Publish) > 0 && hv != "hvi" {
+	if len(spec.Publish) > 0 && !gatewayBackend(hv) {
 		return fmt.Errorf("this sandbox publishes %s, and brig opens a guest port at the "+
-			"user-mode network gateway that only the hvi backend uses (BRIG_HYPERVISOR is "+
+			"user-mode network gateway that only the hvi and vz backends use (BRIG_HYPERVISOR is "+
 			"%q); run it on hvi, or withdraw the port with `brig network unpublish`. "+
 			"A publication outlives the run that made it, so this applies whether or not "+
 			"--publish is on this line", spec.Publish[0], hv)
@@ -1140,17 +1159,17 @@ func supports(spec RunSpec, hv string) error {
 		return offlinePublishError(spec.Publish)
 	}
 	// The isolated posture is the same promise in a weaker form, and it was
-	// silently unkept on these backends: brig owns no network there, so the
-	// sandbox joined vmnet with every other one while the envelope reported a
-	// network of its own. Refused for the same reason a policy is -- a posture
-	// nothing implements is worse than one the user was told they cannot have.
-	if spec.Net == "isolated" && hv != "hvi" {
+	// silently unkept on qemu: brig owns no network there, so the sandbox
+	// joined vmnet with every other one while the envelope reported a network
+	// of its own. Refused for the same reason a policy is -- a posture nothing
+	// implements is worse than one the user was told they cannot have.
+	if spec.Net == "isolated" && !gatewayBackend(hv) {
 		return fmt.Errorf("--network isolated gives the sandbox a network of its own, which "+
-			"brig can only do on the hvi backend, where it owns the gateway (BRIG_HYPERVISOR "+
+			"brig can only do on the hvi and vz backends, where it owns the gateway (BRIG_HYPERVISOR "+
 			"is %q); vmnet decides what a %s sandbox shares. Run it on hvi, or run sandboxes "+
 			"that must not reach each other on separate hosts (see docs/security.md)", hv, hv)
 	}
-	if hv == "hvi" && spec.Net != "none" {
+	if gatewayBackend(hv) && spec.Net != "none" {
 		// Validate before wrap can stop a guest to apply a network change.
 		if _, err := gatewaySocket(); err != nil {
 			return err
@@ -1809,8 +1828,8 @@ func publishError(err error, p Publication) error {
 // unfiltered while it denies traffic, and a report nobody can trust in one
 // direction is not trusted in the other either.
 func (h *hull) NetworkStale(name, hypervisor, net string, e Egress) bool {
-	if net == "none" || (!h.linux && hypervisorOrDefault(hypervisor) != "hvi") {
-		// No gateway either way, so nothing here can differ. vz takes its
+	if net == "none" || (!h.linux && !gatewayBackend(hypervisorOrDefault(hypervisor))) {
+		// No gateway either way, so nothing here can differ. qemu takes its
 		// network from vmnet, which brig neither chose nor can inspect. hull
 		// on Linux puts every networked sandbox on a gateway, whatever
 		// BRIG_HYPERVISOR names.
@@ -1920,6 +1939,15 @@ func (h *hull) PruneNetworks(inUse []string) int {
 // booted from another hull store, which only GET /members would show. A
 // gateway whose answer fails in any other way is still kept: that failure
 // says nothing about whether it was ever able to answer.
+//
+// The macOS hull asks GET /members too, ahead of the process table, because
+// a vz guest is not in it by the socket: hull joins the gateway itself and
+// hands vz-runner the datagram socket as --net-fd 3, so no argv names it. The
+// gateway lists the guest from that join, which is before `hull run`
+// returns and the boot's lease is released. A gateway that will never answer
+// is decided by the process table alone, as before: one with no API was
+// started by a brig from before port publishing, which put no vz guest on a
+// gateway. Every hull brig supports answers /members.
 func (h *hull) PruneSharedNetwork() bool {
 	sock, err := gatewaySocket()
 	if err != nil {
@@ -1935,14 +1963,12 @@ func (h *hull) PruneSharedNetwork() bool {
 	if bootsInFlight(sock, "") {
 		return false
 	}
-	if h.linux {
-		guests, err := gatewayMemberCount(sock)
-		if err == nil && guests > 0 || err != nil && !noForwardAPI(err) {
-			return false
-		}
-		if h.onSharedGateway(sock) {
-			return false
-		}
+	guests, err := gatewayMemberCount(sock)
+	if err == nil && guests > 0 || err != nil && !noForwardAPI(err) {
+		return false
+	}
+	if h.linux && h.onSharedGateway(sock) {
+		return false
 	}
 	procs, err := listProcesses()
 	if err != nil {

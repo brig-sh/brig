@@ -144,12 +144,12 @@ spec:
       credential: {secretRef: {name: claude-credentials}}
 `
 
-// A route in mode endpoint on hull on hvi and on nerdctl reaches its guest at
-// brig.internal. The broker is told the address the runtime answers the name
-// with, and its socket is the one the runtime diverts that address to. The
-// guest gets the route URL at brig.internal, its session token marked
-// Secret, and the CA variables, and the CA the broker handed over is held
-// for delivery.
+// A route in mode endpoint on hull on hvi or vz and on nerdctl reaches its
+// guest at brig.internal. The broker is told the address the runtime answers
+// the name with, and its socket is the one the runtime diverts that address
+// to. The guest gets the route URL at brig.internal, its session token marked
+// Secret, and the CA variables, and the CA the broker handed over is held for
+// delivery.
 func TestAnEndpointRunOnHviReachesBrigInternal(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -157,6 +157,7 @@ func TestAnEndpointRunOnHviReachesBrigInternal(t *testing.T) {
 		hv   string
 	}{
 		{"hull on hvi", &hullRecorder{}, "hvi"},
+		{"hull on vz", &hullRecorder{}, "vz"},
 		{"nerdctl", &nerdctlRecorder{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -445,9 +446,9 @@ func recorded(rt runtime.Runtime) *hullRecorder {
 }
 
 // A run with a route that vends diverts the link-local address to the
-// broker's socket beside brig.internal, on hull on hvi and on nerdctl. The
-// aws route's pointer is plain HTTP to that address, and the endpoint route
-// beside it keeps brig.internal.
+// broker's socket beside brig.internal, on hull on hvi or vz and on nerdctl.
+// The aws route's pointer is plain HTTP to that address, and the endpoint
+// route beside it keeps brig.internal.
 func TestAVendingRunDivertsTheLinkLocalAddress(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -455,6 +456,7 @@ func TestAVendingRunDivertsTheLinkLocalAddress(t *testing.T) {
 		hv   string
 	}{
 		{"hull on hvi", &hullRecorder{}, "hvi"},
+		{"hull on vz", &hullRecorder{}, "vz"},
 		{"nerdctl", &nerdctlRecorder{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -566,6 +568,7 @@ func TestAVendingRunAllowsNoLinkLocalAddress(t *testing.T) {
 		hv   string
 	}{
 		{"hull on hvi", &hullRecorder{}, "hvi"},
+		{"hull on vz", &hullRecorder{}, "vz"},
 		{"nerdctl", &nerdctlRecorder{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {

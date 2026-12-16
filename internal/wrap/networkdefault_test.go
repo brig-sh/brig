@@ -52,7 +52,10 @@ func TestANewSandboxBootsOnItsOwnNetworkByDefault(t *testing.T) {
 	}
 }
 
-func TestTheVZDefaultIsSharedAndExplained(t *testing.T) {
+// vz joins hull's network gateway as hvi does, so it takes the isolated
+// default with no fallback to explain. It used to fall back to shared, when
+// vz took its network from vmnet.
+func TestTheVZDefaultIsIsolated(t *testing.T) {
 	isolateState(t)
 	t.Setenv("BRIG_HYPERVISOR", "vz")
 	rt := &networkDefaultRuntime{livenessRuntime: &livenessRuntime{}, kind: "hull"}
@@ -60,21 +63,21 @@ func TestTheVZDefaultIsSharedAndExplained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Network != NetShared || !strings.Contains(c.networkLine(), "vz does not support isolated networking") {
-		t.Errorf("vz fallback must name its limitation: %s", c.networkLine())
+	if c.Network != NetIsolated || strings.Contains(c.networkLine(), "does not support isolated networking") {
+		t.Errorf("vz resolved %q: %s", c.Network, c.networkLine())
 	}
 }
 
 // A profile that names no hypervisor boots on hvi on macOS, and gets the
 // isolated network hvi gives. A graphical one boots on vz, the only backend
-// with a window, and keeps vz's shared default.
+// with a window, and gets the same isolated network on the gateway.
 func TestHviIsTheMacOSDefault(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, backend string
 		net                 Network
 	}{
 		{"agent", "", "hvi", NetIsolated},
-		{"gui", "kind: gui\n", "vz", NetShared},
+		{"gui", "kind: gui\n", "vz", NetIsolated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateState(t)
@@ -170,12 +173,14 @@ func TestARecordedSharedSandboxKeepsItsNetworkAfterTheDefaultChanges(t *testing.
 	}
 }
 
-func TestVZRefusesExplicitIsolationFromEverySource(t *testing.T) {
+// qemu takes its network from vmnet and refuses an isolated network, however
+// it was asked for. vz, behind the gateway, takes it from every source.
+func TestQEMURefusesExplicitIsolationFromEverySource(t *testing.T) {
 	for _, source := range []string{"flag", "setting", "profile", "recorded"} {
 		t.Run(source, func(t *testing.T) {
 			isolateState(t)
 			t.Setenv("BRIG_RUNTIME", "hull")
-			t.Setenv("BRIG_HYPERVISOR", "vz")
+			t.Setenv("BRIG_HYPERVISOR", "qemu")
 			bin := filepath.Join(t.TempDir(), "hull")
 			if err := os.WriteFile(bin, []byte(hullstub.MacOS("#!/bin/sh\nexit 99\n")), 0o700); err != nil {
 				t.Fatal(err)
@@ -209,20 +214,22 @@ func TestVZRefusesExplicitIsolationFromEverySource(t *testing.T) {
 				t.Fatalf("explicit isolated from %s silently became %s", source, c.Network)
 			}
 			if err := c.checkBackend(c.hypervisor()); err == nil || !strings.Contains(err.Error(), "isolated") {
-				t.Errorf("vz did not refuse explicit isolation: %v", err)
+				t.Errorf("qemu did not refuse explicit isolation: %v", err)
+			}
+			if err := c.checkBackend("vz"); err != nil {
+				t.Errorf("vz refused explicit isolation from %s: %v", source, err)
 			}
 		})
 	}
 }
 
-// The profile's network: is not a flag. BRIG_HYPERVISOR=vz, which is the
-// macOS 14 advice, must say so and name the shared-network way through.
-// brig info reports the same sentence, because it otherwise shows isolated
-// for a run checkBackend will refuse.
-func TestProfileIsolationOnVZNamesTheProfileNotTheFlag(t *testing.T) {
+// The profile's network: is not a flag. BRIG_HYPERVISOR=qemu must say so and
+// name the shared-network way through. brig info reports the same sentence,
+// because it otherwise shows isolated for a run checkBackend will refuse.
+func TestProfileIsolationOnQEMUNamesTheProfileNotTheFlag(t *testing.T) {
 	isolateState(t)
 	t.Setenv("BRIG_RUNTIME", "hull")
-	t.Setenv("BRIG_HYPERVISOR", "vz")
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
 	bin := filepath.Join(t.TempDir(), "hull")
 	// Absent, not a failed inspect. A failing stub leaves the posture unknown,
 	// and info then has no isolated row to attach the fix to.
@@ -242,16 +249,16 @@ func TestProfileIsolationOnVZNamesTheProfileNotTheFlag(t *testing.T) {
 	}
 	err = c.checkBackend(c.hypervisor())
 	if err == nil {
-		t.Fatal("vz accepted the profile's isolated network")
+		t.Fatal("qemu accepted the profile's isolated network")
 	}
 	got := err.Error()
 	for _, want := range []string{
 		"the x profile sets network: isolated",
-		"the vz backend cannot",
-		`BRIG_HYPERVISOR is "vz"`,
+		"the qemu backend cannot",
+		`BRIG_HYPERVISOR is "qemu"`,
 		"--network shared",
 		"BRIG_NETWORK=shared",
-		"run it on hvi",
+		"run it on hvi or vz",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("refusal missing %q:\n%s", want, got)
@@ -260,8 +267,10 @@ func TestProfileIsolationOnVZNamesTheProfileNotTheFlag(t *testing.T) {
 	if strings.Contains(got, "--network isolated gives") {
 		t.Errorf("refusal blames a flag the user did not type:\n%s", got)
 	}
-	if other := c.profileIsolationOnFallback("hvi"); other != "" {
-		t.Errorf("hvi was given the vz refusal: %s", other)
+	for _, hv := range []string{"hvi", "vz"} {
+		if other := c.profileIsolationOnFallback(hv); other != "" {
+			t.Errorf("%s was given the qemu refusal: %s", hv, other)
+		}
 	}
 	row := ""
 	for _, e := range c.envelope(creds.Set{}) {
@@ -294,7 +303,7 @@ func TestProfileIsolationOnVZNamesTheProfileNotTheFlag(t *testing.T) {
 func TestProfileIsolationRefusalDoesNotReadTheSourceWording(t *testing.T) {
 	isolateState(t)
 	t.Setenv("BRIG_RUNTIME", "hull")
-	t.Setenv("BRIG_HYPERVISOR", "vz")
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
 	bin := filepath.Join(t.TempDir(), "hull")
 	script := "#!/bin/sh\necho \"instance not found: $2\" >&2\nexit 1\n"
 	if err := os.WriteFile(bin, []byte(hullstub.MacOS(script)), 0o700); err != nil {
@@ -311,7 +320,7 @@ func TestProfileIsolationRefusalDoesNotReadTheSourceWording(t *testing.T) {
 		t.Fatal(err)
 	}
 	fromProfile.networkSource = "reworded"
-	if fromProfile.profileIsolationOnFallback("vz") == "" {
+	if fromProfile.profileIsolationOnFallback("qemu") == "" {
 		t.Error("rewording the profile source turned its refusal off")
 	}
 
@@ -321,7 +330,7 @@ func TestProfileIsolationRefusalDoesNotReadTheSourceWording(t *testing.T) {
 		t.Fatal(err)
 	}
 	fromSetting.networkSource = "the profile's network:"
-	if msg := fromSetting.profileIsolationOnFallback("vz"); msg != "" {
+	if msg := fromSetting.profileIsolationOnFallback("qemu"); msg != "" {
 		t.Errorf("BRIG_NETWORK=isolated got the profile refusal: %s", msg)
 	}
 
@@ -342,7 +351,7 @@ func TestProfileIsolationRefusalDoesNotReadTheSourceWording(t *testing.T) {
 		t.Fatalf("the recorded posture did not win over the profile: %q", fromRecord.askedNetwork)
 	}
 	fromRecord.networkSource = "the profile's network:"
-	if msg := fromRecord.profileIsolationOnFallback("vz"); msg != "" {
+	if msg := fromRecord.profileIsolationOnFallback("qemu"); msg != "" {
 		t.Errorf("a recorded isolated posture got the profile refusal: %s", msg)
 	}
 }
@@ -354,7 +363,7 @@ func TestProfileIsolationRefusalDoesNotReadTheSourceWording(t *testing.T) {
 func TestARecoveredPostureIsNotCreditedToTheProfile(t *testing.T) {
 	isolateState(t)
 	t.Setenv("BRIG_POLICY_DIR", t.TempDir())
-	t.Setenv("BRIG_HYPERVISOR", "vz")
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
 	home := t.TempDir()
 	if err := writeSessionIndex(map[string]sessionEntry{
 		sessionKey("x", ""): {Home: home, Sandbox: NamePrefix + "x"},
@@ -370,19 +379,19 @@ func TestARecoveredPostureIsNotCreditedToTheProfile(t *testing.T) {
 		t.Fatalf("the recovered posture did not win over the profile: asked %q, recovery %v", c.askedNetwork, c.netRecovery)
 	}
 	c.networkSource = "the profile's network:"
-	if msg := c.profileIsolationOnFallback("vz"); msg != "" {
+	if msg := c.profileIsolationOnFallback("qemu"); msg != "" {
 		t.Errorf("a recovered isolated posture got the profile refusal: %s", msg)
 	}
 }
 
-// vz and qemu refuse a policy and an isolated network alike. When both apply,
+// qemu refuses a policy and an isolated network alike. When both apply,
 // the policy refusal answers, as the CapabilityError a caller reads exit 7
 // from, whatever chose the network. Most shipped profiles set network:
 // isolated, so the profile refusal answering first turned the common
 // policy-bound run into an exit 1. With no policy, the profile refusal still
 // answers, and it names the profile.
 func TestAPolicyRefusalOutranksTheProfileIsolationRefusal(t *testing.T) {
-	for _, hv := range []string{"vz", "qemu"} {
+	for _, hv := range []string{"qemu"} {
 		t.Run(hv, func(t *testing.T) {
 			isolateState(t)
 			t.Setenv("BRIG_RUNTIME", "hull")

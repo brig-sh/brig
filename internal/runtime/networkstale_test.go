@@ -42,22 +42,26 @@ func TestNetworkStale(t *testing.T) {
 				listenAt(t, sock)
 				writeGatewayRecord(sock, os.Getpid(), gatewaySpec(index, *tt.booted))
 			}
+			// vz is behind the same gateway as hvi, so it answers the same.
 			h := &hull{bin: "hull"}
-			if got := h.NetworkStale(name, "hvi", tt.net, tt.asked); got != tt.want {
-				t.Errorf("NetworkStale = %t, want %t", got, tt.want)
+			for _, hv := range []string{"hvi", "vz"} {
+				if got := h.NetworkStale(name, hv, tt.net, tt.asked); got != tt.want {
+					t.Errorf("%s: NetworkStale = %t, want %t", hv, got, tt.want)
+				}
 			}
 		})
 	}
 }
 
-// Only hvi has a gateway brig owns. On vz the network comes from vmnet, which
-// brig neither chose nor can inspect, so it has nothing to compare and must
-// not answer "stale" -- that would restart a healthy sandbox on every run.
+// Only hvi and vz have a gateway brig owns. On qemu the network comes from
+// vmnet, which brig neither chose nor can inspect, so it has nothing to compare
+// and must not answer "stale" -- that would restart a healthy sandbox on every
+// run.
 func TestNetworkStaleSaysNoWhereBrigOwnsNoNetwork(t *testing.T) {
 	scratchIsolatedDir(t)
 	h := &hull{bin: "hull"}
 
-	for _, hv := range []string{"vz", "qemu"} {
+	for _, hv := range []string{"qemu"} {
 		if h.NetworkStale("brig-s", hv, "shared", Egress{Default: "deny"}) {
 			t.Errorf("hypervisor %q: reported stale with no network of brig's to compare", hv)
 		}
@@ -100,7 +104,7 @@ func TestSupportsAllowsAPolicyOnAnOfflineSandbox(t *testing.T) {
 	}
 	// With a network, the refusal stands.
 	spec.Net = "shared"
-	if err := supports(spec, "vz"); err == nil {
-		t.Error("a networked sandbox with a policy was accepted on vz")
+	if err := supports(spec, "qemu"); err == nil {
+		t.Error("a networked sandbox with a policy was accepted on qemu")
 	}
 }

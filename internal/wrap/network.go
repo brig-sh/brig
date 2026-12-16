@@ -63,8 +63,9 @@ func ParseNetworkStrict(s, source string) (Network, error) {
 }
 
 // sharedNetworkBackend names the backends that need shared as their unset
-// default: vz and qemu use vmnet, which cannot honour isolated. An empty
-// hypervisor is hvi, the macOS default, which needs none. Load asks only
+// default: qemu uses vmnet, which cannot honour isolated. An empty hypervisor
+// is hvi, the macOS default, which needs none, and vz joins the same gateway
+// hvi does, so it needs none either. Load asks only
 // when no posture was named, so an explicit isolated choice is still refused.
 // It also answers for info when no runtime is installed. The selected kind
 // follows DetectFor; a Linux run must never inherit the macOS fallback just
@@ -73,7 +74,7 @@ func ParseNetworkStrict(s, source string) (Network, error) {
 // hull on Linux needs none. It gives a networked sandbox a hull network
 // gateway on hvi, one of its own when it is isolated, as hvi does on macOS,
 // whatever BRIG_HYPERVISOR says: vz is a macOS backend, and a Linux host
-// boots it on hvi. Its unset posture is isolated, as on hvi and nerdctl.
+// boots it on hvi. Its unset posture is isolated, as on hvi, vz and nerdctl.
 func sharedNetworkBackend(rt runtime.Runtime, hypervisor string) string {
 	kind := os.Getenv("BRIG_RUNTIME")
 	if rt != nil {
@@ -84,13 +85,8 @@ func sharedNetworkBackend(rt runtime.Runtime, hypervisor string) string {
 	if runtime.IsLinuxHull(rt) || (rt == nil && kind == "hull" && goruntime.GOOS == "linux") {
 		return ""
 	}
-	if kind == "hull" {
-		switch hypervisor {
-		case "vz":
-			return "vz"
-		case "qemu":
-			return "qemu"
-		}
+	if kind == "hull" && hypervisor == "qemu" {
+		return "qemu"
 	}
 	return ""
 }
@@ -263,17 +259,16 @@ func (c *Config) checkBackend(hypervisor string) error {
 	// the network. Its exit code is 7, and a script reads that code to tell
 	// this refusal from every other one. Every shipped profile that asks for
 	// hvi also sets network: isolated, so the profile refusal below would otherwise answer first on
-	// vz and qemu, and the policy refusal would exit 1.
+	// qemu, and the policy refusal would exit 1.
 	var refusal *runtime.CapabilityError
 	if errors.As(err, &refusal) {
 		return err
 	}
 	// Ahead of CanRun's other refusals. Its isolated refusal names --network
 	// isolated, which is what the user typed when the flag or BRIG_NETWORK
-	// said so. A profile's network: is not that: BRIG_HYPERVISOR=vz, the
-	// macOS 14 advice, then refuses a flag that is not on the command line
-	// and never says that --network shared or BRIG_NETWORK=shared is the way
-	// through.
+	// said so. A profile's network: is not that: BRIG_HYPERVISOR=qemu then
+	// refuses a flag that is not on the command line and never says that
+	// --network shared or BRIG_NETWORK=shared is the way through.
 	if msg := c.profileIsolationOnFallback(hypervisor); msg != "" {
 		return errors.New(msg)
 	}
@@ -285,7 +280,7 @@ func (c *Config) checkBackend(hypervisor string) error {
 //
 // sharedNetworkBackend is the same test Load uses for the unset-posture
 // fallback, so this fires only where that fallback would have replaced an
-// empty network: and does not fire for hvi. The sentence is also what the
+// empty network: and does not fire for hvi or vz. The sentence is also what the
 // NETWORK row appends, so info and the refusal name one fix.
 func (c *Config) profileIsolationOnFallback(hypervisor string) string {
 	if c.askedNetwork != NetIsolated || !c.netFromProfile {
@@ -303,7 +298,7 @@ func (c *Config) profileIsolationOnFallback(hypervisor string) string {
 	}
 	return fmt.Sprintf("%s sets network: isolated, and the %s backend cannot "+
 		"give a sandbox its own network (BRIG_HYPERVISOR is %q). Pass --network shared "+
-		"or set BRIG_NETWORK=shared to run it on the shared network, or run it on hvi",
+		"or set BRIG_NETWORK=shared to run it on the shared network, or run it on hvi or vz",
 		c.profileNoun(), backend, shown)
 }
 
@@ -328,9 +323,9 @@ func (c *Config) CanPublish(add []runtime.Publication) error {
 // from what this run resolved to.
 //
 // Asked of the runtime, because the runtime is what knows: brig owns the
-// network on hvi and can compare what the sandbox is behind against what these
-// rules ask for, and owns none of it on a backend that takes its network from
-// somewhere else. A runtime that cannot answer is treated as current -- a
+// network on hvi and vz and can compare what the sandbox is behind against
+// what these rules ask for, and owns none of it on a backend that takes its
+// network from somewhere else. A runtime that cannot answer is treated as current -- a
 // restart nobody needed costs a boot, and this is not the check that should be
 // deciding to spend one on a guess.
 func (c *Config) networkStale() bool {
@@ -344,9 +339,9 @@ func (c *Config) networkStale() bool {
 // postureChanged reports whether this run asks for a different posture than
 // the one the running sandbox was booted with.
 //
-// Decided from the record or recovered legacy configuration. hull on hvi can compare
-// an isolated gateway, but it has no answer for offline, vz has none at all, and
-// nerdctl is not asked. A running sandbox kept on any of them would leave this
+// Decided from the record or recovered legacy configuration. hull on hvi and vz
+// can compare an isolated gateway, but it has no answer for offline, qemu has
+// none at all, and nerdctl is not asked. A running sandbox kept on any of them would leave this
 // run reporting a posture the sandbox does not have. If legacy inspection
 // failed, an explicit choice authorizes recreation without guessing its old
 // posture; a flagless run is refused before this check.
@@ -380,10 +375,10 @@ func (c *Config) recordPosture() {
 // The record holds the posture that was asked for, and a policy narrows shared
 // to isolated without changing it (see recordPosture). So a shared record is
 // checked against the runtime: asked about shared with no rules, hull on hvi
-// reports stale exactly when an isolated gateway is up for this sandbox. That
+// or vz reports stale exactly when an isolated gateway is up for this sandbox. That
 // is the "the policy detached" case of runtime's TestNetworkStale. nerdctl
 // answers the same way from its egress records. A policy narrows the posture
-// on hvi and nerdctl alone, because every other backend refuses one unless the
+// on hvi, vz and nerdctl alone, because every other backend refuses one unless the
 // sandbox is offline, so a runtime that cannot answer leaves the record as it
 // is. A gateway left up by a sandbox that died without a stop
 // answers the same way, but nothing reads that answer. networkLine asks
@@ -487,7 +482,7 @@ func (c *Config) networkChange() string {
 }
 
 // postureChange is networkChange, and whether keepsPosture holds, from one
-// look at the running sandbox. On hvi each look dials the sandbox's gateway,
+// look at the running sandbox. On hvi and vz each look dials the sandbox's gateway,
 // and one restart warning needs both answers.
 func (c *Config) postureChange() (string, bool) {
 	now := c.askedNetwork

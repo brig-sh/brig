@@ -85,7 +85,7 @@ func TestExitCodeThroughWrapping(t *testing.T) {
 
 func capabilityRefusal(state runtime.Capability) error {
 	return &runtime.CapabilityError{Property: runtime.EgressPolicy,
-		Path: runtime.RunPath{Runtime: "hull", Backend: "vz"}, State: state,
+		Path: runtime.RunPath{Runtime: "hull", Backend: "qemu"}, State: state,
 		Why: "vmnet", Remedy: "Run it on hvi"}
 }
 
@@ -123,7 +123,6 @@ func TestAPolicyNothingEnforcesExits7(t *testing.T) {
 	for _, c := range []struct {
 		kind, name, hv string
 	}{
-		{"hull", "hull", "vz"},
 		{"hull", "hull", "qemu"},
 		{"hull", "hull", "krun"}, // no record, so unknown
 		{"nerdctl", "docker", ""},
@@ -137,16 +136,16 @@ func TestAPolicyNothingEnforcesExits7(t *testing.T) {
 			}
 		})
 	}
-	// brig network publish asks CanRun with the port added. vz refuses the
+	// brig network publish asks CanRun with the port added. qemu refuses the
 	// port too, and the policy is the refusal it reports.
-	t.Run("hull vz with a port", func(t *testing.T) {
+	t.Run("hull qemu with a port", func(t *testing.T) {
 		rt := stubRuntime(t, "hull", "hull")
 		pub, err := runtime.ParsePublication("8080")
 		if err != nil {
 			t.Fatal(err)
 		}
 		err = rt.(runtime.RunChecker).CanRun(runtime.RunSpec{Name: "brig-exit",
-			Hypervisor: "vz", Net: "isolated", Egress: policy, Publish: []runtime.Publication{pub}})
+			Hypervisor: "qemu", Net: "isolated", Egress: policy, Publish: []runtime.Publication{pub}})
 		if got := exitCode(err); got != 7 {
 			t.Fatalf("exitCode = %d, want 7, for %v", got, err)
 		}
@@ -203,16 +202,16 @@ func TestAFailedNFTProbeExits7(t *testing.T) {
 }
 
 func TestOtherRefusalsAndBootFailuresDoNotExit7(t *testing.T) {
-	t.Run("a port on vz", func(t *testing.T) {
+	t.Run("a port on qemu", func(t *testing.T) {
 		rt := stubRuntime(t, "hull", "hull")
 		pub, err := runtime.ParsePublication("8080")
 		if err != nil {
 			t.Fatal(err)
 		}
 		err = rt.(runtime.RunChecker).CanRun(runtime.RunSpec{Name: "brig-exit",
-			Hypervisor: "vz", Net: "shared", Publish: []runtime.Publication{pub}})
+			Hypervisor: "qemu", Net: "shared", Publish: []runtime.Publication{pub}})
 		if err == nil {
-			t.Fatal("vz took a published port")
+			t.Fatal("qemu took a published port")
 		}
 		if got := exitCode(err); got != 1 {
 			t.Errorf("exitCode = %d, want 1, for %v", got, err)
@@ -232,7 +231,7 @@ func TestOtherRefusalsAndBootFailuresDoNotExit7(t *testing.T) {
 	// not a property it cannot enforce.
 	t.Run("a boot the runtime fails", func(t *testing.T) {
 		rt := stubRuntime(t, "hull", "hull")
-		err := rt.Run(runtime.RunSpec{Name: "brig-exit", Image: "img", Hypervisor: "vz", Net: "shared"})
+		err := rt.Run(runtime.RunSpec{Name: "brig-exit", Image: "img", Hypervisor: "qemu", Net: "shared"})
 		if err == nil {
 			t.Fatal("a runtime that exits 1 booted")
 		}
@@ -253,7 +252,7 @@ func TestOtherRefusalsAndBootFailuresDoNotExit7(t *testing.T) {
 // A refusal brig reaches before the policy keeps its own code. A backend with
 // no window refuses a graphical profile over the window first, so the run
 // exits 1 under a policy too. That refusal names the first change to make:
-// on vz the same run then gets the policy refusal, and exit 7.
+// on vz, the backend it names, the same run then boots under the policy.
 func TestAWindowRefusalAnswersBeforeThePolicy(t *testing.T) {
 	policy := runtime.Egress{Default: "deny", Allow: []runtime.Rule{{Host: "example.com"}}}
 	for _, c := range []struct {
@@ -293,7 +292,8 @@ func bindPolicy(t *testing.T, profile string) {
 }
 
 // brig network publish asks the backend through CanPublish, a path of its own
-// that never reaches Run. A wrap on that path that flattens the error to its
+// that never reaches Run. The name is from when vz could not enforce a policy;
+// qemu is the backend that still cannot. A wrap on that path that flattens the error to its
 // words turns the 7 back into a 1. The refusal also has to land before the
 // port is recorded, or the next boot opens a port on a sandbox whose policy
 // nothing filters.
@@ -301,7 +301,7 @@ func TestNetworkPublishUnderAPolicyVzCannotEnforceExits7(t *testing.T) {
 	rt := stubRuntime(t, "hull", "hull")
 	jsonRunHost(t, rt)
 	bindPolicy(t, "faker")
-	t.Setenv("BRIG_HYPERVISOR", "vz")
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
 	t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
 
 	_, err := captureStdout(t, func() error {
@@ -356,12 +356,12 @@ func isolatedFaker(t *testing.T) {
 	}
 }
 
-// vz and qemu refuse an isolated network as well as a policy, and the profile
-// is what chose isolated here. The policy refusal is the one a script has to
+// qemu refuses an isolated network as well as a policy, and the profile is
+// what chose isolated here. The policy refusal is the one a script has to
 // act on, so it answers first and exits 7, under --json too. The profile
 // refusal used to answer first and exit 1.
 func TestAPolicyOnAProfileThatSetsIsolatedExits7(t *testing.T) {
-	for _, hv := range []string{"vz", "qemu"} {
+	for _, hv := range []string{"qemu"} {
 		t.Run(hv, func(t *testing.T) {
 			rt, log := absentHull(t)
 			jsonRunHost(t, rt)
@@ -405,11 +405,11 @@ func TestAPolicyOnAProfileThatSetsIsolatedExits7(t *testing.T) {
 	}
 }
 
-// With no policy bound, the same profile on vz or qemu gets the isolated
+// With no policy bound, the same profile on qemu gets the isolated
 // network refusal. That one names the profile and exits 1: no policy is
 // involved, and 7 would send a script looking for one.
 func TestTheProfileIsolationRefusalWithNoPolicyExits1(t *testing.T) {
-	for _, hv := range []string{"vz", "qemu"} {
+	for _, hv := range []string{"qemu"} {
 		t.Run(hv, func(t *testing.T) {
 			rt, _ := absentHull(t)
 			jsonRunHost(t, rt)
