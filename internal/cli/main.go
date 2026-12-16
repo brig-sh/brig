@@ -1018,7 +1018,7 @@ func runAgent(cfg *wrap.Config, set creds.Set, t profile.Profile, tail []string,
 		return fmt.Errorf("%s is a graphical agent, so it takes no arguments "+
 			"(use `brig sh %s` or `brig stop %s`)", t.Name, t.Name, t.Name)
 	}
-	if err := cfg.EnsureRunning(set); err != nil {
+	if err := cfg.EnsureAgent(set); err != nil {
 		return err
 	}
 	return handOver(cfg, set, t, tail, detach, wantJSON)

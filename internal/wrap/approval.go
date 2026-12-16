@@ -58,6 +58,9 @@ type ApprovalSubject struct {
 	// secrets it reads and which tools it allows. Omitted when empty, so a
 	// run without one keeps its digest.
 	MCP []PlanMCP `json:"mcp,omitempty"`
+	// Plugins is every agent plugin brig installs in the guest, with the
+	// repository it comes from. Omitted when empty, as MCP is.
+	Plugins []profile.Plugin `json:"plugins,omitempty"`
 	// KeptOnHost are the secrets the routes and the MCP servers keep on the
 	// host.
 	KeptOnHost []string      `json:"keptOnHost"`
@@ -193,6 +196,7 @@ func (c *Config) ApprovalSubject(in ApprovalInput) (ApprovalSubject, bool) {
 		Policies:    []ApprovalPolicy{},
 		Routes:      c.planRoutes(),
 		MCP:         c.planMCP(),
+		Plugins:     c.planPlugins(),
 		KeptOnHost:  sortedCopy(c.routeSkipped),
 		Image:       ApprovalImage{Ref: c.Image, Pinned: strings.Contains(c.Image, "@sha256:"), Pull: c.Pull},
 		Limits:      PlanLimits{Mem: c.Mem, CPUs: c.CPUs},
@@ -264,6 +268,11 @@ func digestProfile(p profile.Profile) profile.Profile {
 	p.Secrets = append([]profile.SecretDecl(nil), p.Secrets...)
 	for i := range p.Secrets {
 		p.Secrets[i].Hint = ""
+	}
+	// It runs only for a plugin. Without one, a build that ships or changes
+	// the script changes nothing about the run.
+	if len(p.Plugins) == 0 {
+		p.PluginInstall = ""
 	}
 	return p
 }
@@ -475,6 +484,12 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 			if a.Policy != b.Policy || a.Preset != b.Preset {
 				add("%s changed its policy or preset", k)
 			}
+		})
+	diffKeyed(was.Plugins, now.Plugins, func(p profile.Plugin) string { return "plugin " + p.Name },
+		func(p profile.Plugin) string { return jsonSHA256(p) },
+		func(k string) { add("%s is new", k) }, func(k string) { add("%s is gone", k) },
+		func(k string, a, b profile.Plugin) {
+			add("%s comes from %s, and came from %s", k, printable(b.Source()), printable(a.Source()))
 		})
 	if !slices.Equal(was.KeptOnHost, now.KeptOnHost) {
 		add("the secrets kept on the host: %s, and were %s", listOr(now.KeptOnHost), listOr(was.KeptOnHost))

@@ -570,6 +570,7 @@ changed.
 | `egress` | object, omitted when no policy is bound | `default` (`allow` or `deny`), and the `allow` and `deny` lists. Each rule has a `host` or a `cidr` |
 | `broker` | object, omitted for a run with no route and no MCP server | the `broker` of `brig info --json`, less what only a running broker knows: whether it runs, its pid and port, and the state of its refreshes. The text form prints it as the `BROKER` row, with `refused: see REFUSED` in place of that state |
 | `mcp` | list, omitted for a run with no MCP server | one entry per MCP server, sorted by name, below |
+| `plugins` | list, omitted for a run with no agent plugin | one entry per [agent plugin](profiles.md#plugins), sorted by name: its `name`, its `repo` on GitHub, and its `ref` when one is set |
 | `credentials` | list | one entry per credential, below |
 | `argvExposed` | list of strings, omitted when empty | the variables whose values `BRIG_ENV_ARGV=1` puts on the runtime's command line, by name, sorted |
 | `limits` | object | `mem` in MB and `cpus` |

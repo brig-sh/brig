@@ -183,6 +183,12 @@ case "$verb" in
       cat "$(cat "$STUB_STATE.share")/.brig-workspace" 2>/dev/null || :
       exit 0
     fi
+    # The plugin installer, which says how it went in its last line.
+    if [ "$1" = sh ] && case "${3:-}" in *.brig-plugins*) true ;; *) false ;; esac; then
+      printf 'env-plugin:%s|%s|%s\n' "${6:-}" "${7:-}" "${8:-}" >> "$STUB_LOG"
+      echo installed
+      exit 0
+    fi
     case "$1" in
       /bin/true) exit 0 ;;
       cat)
@@ -1517,6 +1523,58 @@ printf '%s\n' "$out" | grep -q '^REFUSED .*policy nofire-mcp (mcp nofire)' \
 "$WORK/brig" policy detach nofire-mcp claude-code > /dev/null 2>&1
 rm -f "$WORK/policies/nofire-mcp.yaml"
 rm -rf "$mcp_state"
+
+# A profile with an agent plugin. The run has the guest install it, with the
+# plugin, its repository and its ref as arguments of their own, and the plan
+# names all three. A policy that keeps the guest from github.com is refused
+# before boot.
+mkdir -p "$BRIG_PROFILE_DIR"
+cat > "$BRIG_PROFILE_DIR/plugged.yaml" <<'YAML'
+name: plugged
+binary: x
+image: example.com/plugged:1
+guestHome: /root
+mem: 1024
+cpus: 1
+plugins:
+  - { name: nofire, repo: NOFireAI/skills, ref: v1 }
+pluginInstall: "true"
+YAML
+cat > "$WORK/policies/no-github.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: no-github
+spec:
+  egress:
+    default: deny
+YAML
+plug_state="$(mktemp -d "${TMPDIR:-/tmp}/bs.XXXXXX")"
+out="$(BRIG_STATE_DIR="$plug_state" "$WORK/brig" plan plugged 2>&1)"
+case "$out" in
+  *"nofire from github.com/NOFireAI/skills@v1"*) ok "brig plan names a plugin, its repository and its ref" ;;
+  *) bad "brig plan names a plugin, its repository and its ref -- got: $out" ;;
+esac
+: > "$STUB_LOG"
+out="$(BRIG_STATE_DIR="$plug_state" "$WORK/brig" run plugged -d 2>&1)"; rc=$?
+if [ "$rc" = 0 ] && grep -qx 'env-plugin:nofire|NOFireAI/skills|v1' "$STUB_LOG"; then
+  ok "a run installs the plugins of its profile in the guest"
+else
+  bad "a run installs the plugins of its profile in the guest (exit $rc) -- got: $out"
+fi
+BRIG_STATE_DIR="$plug_state" "$WORK/brig" rm --all -y > /dev/null 2>&1
+"$WORK/brig" policy attach no-github plugged > /dev/null 2>&1
+: > "$STUB_LOG"
+out="$(BRIG_STATE_DIR="$plug_state" "$WORK/brig" run plugged -d 2>&1)"; rc=$?
+if [ "$rc" != 0 ] && printf '%s' "$out" | grep -qF 'plugin "nofire" needs github.com. Allow it in policy "no-github"' \
+  && ! grep -q '^argv: run ' "$STUB_LOG"; then
+  ok "a plugin the egress rules keep out is refused before boot"
+else
+  bad "a plugin the egress rules keep out is refused before boot (exit $rc) -- got: $out"
+fi
+"$WORK/brig" policy detach no-github plugged > /dev/null 2>&1
+rm -f "$WORK/policies/no-github.yaml" "$BRIG_PROFILE_DIR/plugged.yaml"
+rm -rf "$plug_state"
 
 # The nofire preset with no credential. A build may supply it, and this one
 # supplies none, so the run is refused before boot, naming the secret it

@@ -15,6 +15,7 @@ import (
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
@@ -75,7 +76,7 @@ func (c *Config) Plan() PlanDocument {
 	// collides and backendRefusal refuses too, the run names the collision
 	// and the plan the backend. A runtime that is not there has nothing to
 	// answer for the backend, and the RUNTIME row already says it is missing.
-	refusal := c.sessionRefusal()
+	refusal := c.agentRefusal()
 	if refusal == nil && c.Runtime != nil {
 		refusal = c.backendRefusal(c.hypervisor())
 	}
@@ -108,6 +109,7 @@ func (c *Config) Plan() PlanDocument {
 	}
 	d.Broker = c.planBroker(routeStore)
 	d.MCP = c.planMCP()
+	d.Plugins = c.planPlugins()
 	d.Target = c.planTarget()
 	d.Credentials = []PlanCredential{}
 	for _, p := range creds.Preview(c.Profile, c.Env, stored, os.LookupEnv, creds.Options{
@@ -219,7 +221,10 @@ type PlanDocument struct {
 	Broker   *PlanBroker `json:"broker,omitempty"`
 	// MCP is each MCP server the run attaches, and absent when it has none,
 	// so the plan of a run without one is unchanged.
-	MCP         []PlanMCP        `json:"mcp,omitempty"`
+	MCP []PlanMCP `json:"mcp,omitempty"`
+	// Plugins is each agent plugin brig installs in the guest, and absent
+	// when the run has none.
+	Plugins     []profile.Plugin `json:"plugins,omitempty"`
 	Credentials []PlanCredential `json:"credentials"`
 	// ArgvExposed names what the Info payload's field of the same name
 	// names: the values BRIG_ENV_ARGV would put on the runtime's command
@@ -721,6 +726,7 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 			rows = append(rows, envelopeRow{"", mcpText(m)})
 		}
 	}
+	rows = append(rows, c.pluginRows(d.Plugins)...)
 	if len(d.Credentials) == 0 {
 		rows = append(rows, envelopeRow{"CREDENTIALS", "(none)"})
 	}
