@@ -26,6 +26,12 @@ type leaseServer struct {
 	now      func() time.Time
 	lifetime time.Duration
 
+	// relaxation, when set, is the relaxation block of the lease it signs at
+	// now, with the base policy beside it; nil signs a lease with none.
+	relaxation func(now time.Time) map[string]any
+	// other, when set, answers every request that is not for the lease.
+	other http.Handler
+
 	mu     sync.Mutex
 	status int
 	body   string
@@ -33,6 +39,10 @@ type leaseServer struct {
 }
 
 func (l *leaseServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if l.other != nil && !strings.HasSuffix(r.URL.Path, "/lease") {
+		l.other.ServeHTTP(w, r)
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -53,6 +63,9 @@ func (l *leaseServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"policy":       nil,
 		"capabilities": []string{hostlease.CapabilityReport},
 	})
+	if l.relaxation != nil {
+		stmt = relaxedStatement(l.e, now, now.Add(l.lifetime), l.relaxation(now))
+	}
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"statement": base64.StdEncoding.EncodeToString(stmt),
 		"signature": base64.StdEncoding.EncodeToString(l.e.signer.Sign(stmt)),

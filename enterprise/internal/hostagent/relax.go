@@ -1,0 +1,166 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+)
+
+// KindRelaxation is the event kind of a relaxation line: a relaxation the
+// agent applied to a sandbox, or reverted on it.
+const KindRelaxation = "relaxation"
+
+// The states a relaxation line reports.
+const (
+	relaxApplied  = "applied"
+	relaxReverted = "reverted"
+)
+
+// RelaxationLine is one line of the relaxation journal, sent as written.
+type RelaxationLine struct {
+	V            int    `json:"v"`
+	RelaxationID string `json:"relaxation_id"`
+	Sandbox      string `json:"sandbox"`
+	State        string `json:"state"`
+	At           string `json:"at"`
+}
+
+// relaxer puts the relaxation of the kept lease in force on each running
+// sandbox of this deployment, and takes it off when the lease loses it before
+// its not_after. It reads the kept lease each step, so a lease a run fetched
+// counts as much as one the renewer fetched.
+//
+// The enforcer of each sandbox holds the deadline, so nothing here has to act
+// at not_after: a relaxation that ran out reverted by itself, and only one
+// that ended early needs a revert from here.
+type relaxer struct {
+	deployment string
+	leases     *hostlease.LeaseStore
+	// rt is the runtime the agent found, or nil. hostlease.SwapRelaxation
+	// asks it for runtime.EgressSwapper.
+	rt any
+	// journal is the relaxation journal the relaxation source sends.
+	journal string
+	logf    func(string, ...any)
+
+	// applied is the relaxation in force on each sandbox, as this agent put
+	// it there.
+	applied map[string]*hostlease.Relaxation
+	// refused is each sandbox whose enforcer cannot hold a relaxation. It
+	// was logged once, and is not asked again while it runs.
+	refused map[string]bool
+	// last is the relaxation of the kept lease at the last step.
+	last *hostlease.Relaxation
+}
+
+// step brings each sandbox in running to the relaxation the kept lease holds
+// at now. A swap or a revert that fails for a reason that may pass is logged
+// and tried again at the next step, and sends nothing; a line goes only for a
+// call that returned nil.
+func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[string]string) {
+	if x.applied == nil {
+		x.applied, x.refused = map[string]*hostlease.Relaxation{}, map[string]bool{}
+	}
+	for name := range x.applied {
+		if _, ok := running[name]; !ok {
+			delete(x.applied, name)
+		}
+	}
+	for name := range x.refused {
+		if _, ok := running[name]; !ok {
+			delete(x.refused, name)
+		}
+	}
+	kept, err := x.leases.Verified(rec, now)
+	if err != nil {
+		// No lease to act on. What is in force stays; the gate decides what
+		// an unverifiable lease means for the agent.
+		return
+	}
+	want := kept.ActiveRelaxation(now)
+	// The kept relaxation ended or changed early. A run may have swapped it
+	// into a sandbox this agent has not seen yet; that sandbox is put back too.
+	endedEarly := x.last.Active(now) && !x.last.Same(want)
+	x.last = want
+
+	for name := range running {
+		cur := x.applied[name]
+		switch {
+		case x.refused[name]:
+		case want != nil && !cur.Same(want):
+			x.swap(now, name, want)
+		case want == nil && cur != nil && cur.Active(now):
+			x.revert(now, name, cur)
+		case want == nil && cur != nil:
+			// Past its not_after: the enforcer put the base back itself.
+			delete(x.applied, name)
+		case want == nil && endedEarly:
+			// Not applied by this agent, so no applied line went for it, and
+			// no reverted line goes either. A sandbox with no swap in force
+			// is put back to what it already has.
+			_ = hostlease.RevertRelaxation(x.rt, name)
+		}
+	}
+}
+
+func (x *relaxer) swap(now time.Time, name string, want *hostlease.Relaxation) {
+	err := hostlease.SwapRelaxation(x.rt, name, want)
+	switch {
+	case err == nil:
+		x.applied[name] = want
+		x.line(now, want.ID, name, relaxApplied)
+	case hostlease.CannotSwap(err):
+		x.refused[name] = true
+		x.logf("not relaxing %s: %s; it stays on the base policy", name, cleanReason(err))
+	default:
+		x.logf("could not relax %s: %s; trying again", name, cleanReason(err))
+	}
+}
+
+func (x *relaxer) revert(now time.Time, name string, cur *hostlease.Relaxation) {
+	if err := hostlease.RevertRelaxation(x.rt, name); err != nil {
+		x.logf("could not end the relaxation of %s: %s; trying again, and its enforcer ends it at %s",
+			name, cleanReason(err), cur.NotAfter.Format(time.RFC3339))
+		return
+	}
+	delete(x.applied, name)
+	x.line(now, cur.ID, name, relaxReverted)
+}
+
+// line appends one relaxation line to the journal the relaxation source
+// sends, so it goes through the batching, the signing and the back-off every
+// host line goes through.
+func (x *relaxer) line(now time.Time, id, sandbox, state string) {
+	b, err := json.Marshal(RelaxationLine{V: 1, RelaxationID: id, Sandbox: sandbox, State: state,
+		At: now.UTC().Format(time.RFC3339)})
+	if err == nil {
+		err = hostlease.AppendLine(x.journal, b)
+	}
+	if err != nil {
+		x.logf("could not write the relaxation journal: %v", err)
+	}
+}
+
+// relaxationSource sends each line of the deployment's relaxation journal as
+// one relaxation event, the line as written. The journal is the deployment's
+// own file, so it needs no deployment filter.
+func relaxationSource(stateDir, deployment string) controlroom.Source {
+	name := filepath.Base(hostlease.ReportFilesFor(stateDir, deployment).Relaxations)
+	return controlroom.Source{
+		Kind: KindRelaxation, Root: stateDir, Dir: hostlease.HostDirName,
+		Match: func(n string) (string, bool) { return "", n == name },
+		Parse: func(line, _, _ string) (controlroom.Event, bool) {
+			var l RelaxationLine
+			if json.Unmarshal([]byte(line), &l) != nil || !controlroom.ValidName(l.Sandbox) {
+				return controlroom.Event{}, false
+			}
+			return controlroom.Event{Kind: KindRelaxation, Sandbox: l.Sandbox, Line: line}, true
+		},
+	}
+}
