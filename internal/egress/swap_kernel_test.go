@@ -12,7 +12,9 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -27,6 +29,176 @@ import (
 // BRIG_EGRESS_KERNEL_TEST is set. It changes the network namespace it runs
 // in: run it in a container or a VM of its own.
 func TestSwapCutsAFlowAtTheRevertInTheKernel(t *testing.T) {
+	nft, do := kernelRig(t)
+
+	logger := log.New(os.Stderr, "", 0)
+	n := Network{Bridge: "br-brigt", Gateway: netip.MustParseAddr("10.77.0.1"), Subnet: netip.MustParsePrefix("10.77.0.0/24")}
+	base := mustParse(t, "deny", []string{"cidr=10.88.0.3/32"}, nil)
+	r := &Resolver{Policy: base, Upstream: []string{"127.0.0.1:1"}, Pins: NFT{Bin: nft, Table: "brig_egress_kt"}, Log: logger}
+	script, err := Ruleset("brig_egress_kt", n, base, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := &tableKeeper{nft: []string{nft}, table: "brig_egress_kt", script: script, bridge: n.Bridge, log: logger}
+	s := &swapper{k: k, r: r, n: n, refresh: 0, log: logger, mark: 7, lead: 20 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	t.Cleanup(func() { _ = RunNFT(context.Background(), []string{nft}, DeleteScript("brig_egress_kt")) })
+	if err := k.install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	shortTick(t)
+	go s.watch(ctx)
+
+	if got := do("dial base 10.88.0.3:7777"); got != "ok" {
+		t.Fatalf("the base refused the address it allows: %s", got)
+	}
+	if got := do("dial relaxed 10.88.0.2:7777"); got == "ok" {
+		t.Fatal("the base admitted an address it does not allow")
+	}
+
+	s.mu.Lock()
+	err = s.apply(ctx, mustParse(t, "deny", []string{"cidr=10.88.0.2/32", "cidr=10.88.0.3/32"}, nil), time.Now().Truncate(time.Second).Add(2*time.Second))
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := do("ping base"); got != "ok" {
+		t.Fatalf("the swap cut a flow the swap allows: %s", got)
+	}
+	if got := do("dial relaxed 10.88.0.2:7777"); got != "ok" {
+		t.Fatalf("the swap did not admit the address it allows: %s", got)
+	}
+	if got := do("ping relaxed"); got != "ok" {
+		t.Fatalf("a flow the swap opened does not carry: %s", got)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.mu.Lock()
+		reverted := s.until.IsZero()
+		s.mu.Unlock()
+		if reverted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no revert at the deadline")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := do("ping relaxed"); got == "ok" {
+		t.Error("a flow opened under the swap outlived it")
+	}
+	if got := do("ping base"); got != "ok" {
+		t.Errorf("the revert cut a flow the base allows: %s", got)
+	}
+	if got := do("dial again 10.88.0.2:7777"); got == "ok" {
+		t.Error("the revert still admits a new connection the base refuses")
+	}
+}
+
+// TestAKilledResolverStillCutsTheFlowAtTheDeadlineInTheKernel runs the
+// resolver as a process of its own, swaps through its control socket, and
+// kills it with SIGKILL during the relaxation. No process is left to revert
+// the table. The kernel's deadline cuts the flow only the relaxation
+// allowed, and refuses a new one, while the heartbeat has not yet lapsed: so
+// the deadline in the table did it, and not the heartbeat.
+//
+// Same needs as TestSwapCutsAFlowAtTheRevertInTheKernel.
+func TestAKilledResolverStillCutsTheFlowAtTheDeadlineInTheKernel(t *testing.T) {
+	nft, do := kernelRig(t)
+	t.Cleanup(func() { _ = RunNFT(context.Background(), []string{nft}, DeleteScript("brig_egress_kt")) })
+
+	sock := filepath.Join(t.TempDir(), "c.api")
+	res := exec.Command(os.Args[0], "-test.run=^TestKernelResolverHelper$")
+	res.Env = append(os.Environ(), "BRIG_EGRESS_RESOLVER="+strings.Join([]string{
+		"--table", "brig_egress_kt", "--listen", "10.77.0.1", "--bridge", "br-brigt",
+		"--subnet", "10.77.0.0/24", "--mark", "7", "--nft", nft, "--upstream", "127.0.0.1:1",
+		"--egress-default", "deny", "--egress-allow", "cidr=10.88.0.3/32",
+		"--egress-refresh", "0", "--control", sock,
+	}, "\n"))
+	// A pipe of the test's own, which Wait does not close under a reader.
+	resErr, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Stderr = w
+	err = res.Start()
+	_ = w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = res.Process.Kill(); _ = res.Wait(); _ = resErr.Close() })
+	logs := bufio.NewScanner(resErr)
+	for {
+		if !logs.Scan() {
+			t.Fatal("the resolver exited before it served")
+		}
+		fmt.Fprintln(os.Stderr, logs.Text())
+		if strings.Contains(logs.Text(), "egress resolver on ") {
+			break
+		}
+	}
+	go func() {
+		for logs.Scan() {
+			fmt.Fprintln(os.Stderr, logs.Text())
+		}
+	}()
+
+	if got := do("dial base 10.88.0.3:7777"); got != "ok" {
+		t.Fatalf("the base refused the address it allows: %s", got)
+	}
+	if got := do("dial relaxed 10.88.0.2:7777"); got == "ok" {
+		t.Fatal("the base admitted an address it does not allow")
+	}
+	// Past the resolver's lead before the deadline, which is two seconds.
+	until := time.Now().Truncate(time.Second).Add(4 * time.Second)
+	if err := SwapOn(sock, Swap{Default: "deny", Allow: []string{"cidr=10.88.0.2/32", "cidr=10.88.0.3/32"}, Until: until}); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	if got := do("dial relaxed 10.88.0.2:7777"); got != "ok" {
+		t.Fatalf("the swap did not admit the address it allows: %s", got)
+	}
+	if err := res.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := res.Process.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := do("ping relaxed"); got != "ok" {
+		t.Fatalf("the flow was cut before the deadline: %s", got)
+	}
+
+	time.Sleep(time.Until(KernelDeadline(until).Add(500 * time.Millisecond)))
+	out, err := exec.Command(nft, "list", "set", "inet", "brig_egress_kt", "alive").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), `"br-brigt"`) {
+		t.Fatalf("the heartbeat lapsed before the deadline, so it cannot tell what cut the flow: %v\n%s", err, out)
+	}
+	if got := do("ping relaxed"); got == "ok" {
+		t.Error("a flow opened under the swap outlived its deadline with the resolver dead")
+	}
+	if got := do("dial again 10.88.0.2:7777"); got == "ok" {
+		t.Error("past the deadline, with the resolver dead, the table admits a new connection the base refuses")
+	}
+}
+
+// TestKernelResolverHelper is the resolver of
+// TestAKilledResolverStillCutsTheFlowAtTheDeadlineInTheKernel.
+func TestKernelResolverHelper(t *testing.T) {
+	args := os.Getenv("BRIG_EGRESS_RESOLVER")
+	if args == "" {
+		t.Skip("the resolver of TestAKilledResolverStillCutsTheFlowAtTheDeadlineInTheKernel")
+	}
+	os.Exit(Main(strings.Split(args, "\n"), os.Stderr))
+}
+
+// kernelRig builds a guest namespace behind a bridge and a server namespace
+// beyond it, with an echo server on 10.88.0.2 and 10.88.0.3 port 7777, and
+// returns the nft binary and a function that runs one command of the guest
+// of TestKernelEchoHelper. It skips unless BRIG_EGRESS_KERNEL_TEST is set,
+// as root.
+func kernelRig(t *testing.T) (string, func(string) string) {
+	t.Helper()
 	if os.Getenv("BRIG_EGRESS_KERNEL_TEST") == "" {
 		t.Skip("set BRIG_EGRESS_KERNEL_TEST, as root in a namespace of its own, to run against the kernel")
 	}
@@ -111,71 +283,7 @@ func TestSwapCutsAFlowAtTheRevertInTheKernel(t *testing.T) {
 		}
 		return strings.TrimSpace(line)
 	}
-
-	logger := log.New(os.Stderr, "", 0)
-	n := Network{Bridge: "br-brigt", Gateway: netip.MustParseAddr("10.77.0.1"), Subnet: netip.MustParsePrefix("10.77.0.0/24")}
-	base := mustParse(t, "deny", []string{"cidr=10.88.0.3/32"}, nil)
-	r := &Resolver{Policy: base, Upstream: []string{"127.0.0.1:1"}, Pins: NFT{Bin: nft, Table: "brig_egress_kt"}, Log: logger}
-	script, err := Ruleset("brig_egress_kt", n, base, 7)
-	if err != nil {
-		t.Fatal(err)
-	}
-	k := &tableKeeper{nft: []string{nft}, table: "brig_egress_kt", script: script, bridge: n.Bridge, log: logger}
-	s := &swapper{k: k, r: r, n: n, refresh: 0, log: logger, mark: 7}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	t.Cleanup(func() { _ = RunNFT(context.Background(), []string{nft}, DeleteScript("brig_egress_kt")) })
-	if err := k.install(ctx); err != nil {
-		t.Fatal(err)
-	}
-	shortTick(t)
-	go s.watch(ctx)
-
-	if got := do("dial base 10.88.0.3:7777"); got != "ok" {
-		t.Fatalf("the base refused the address it allows: %s", got)
-	}
-	if got := do("dial relaxed 10.88.0.2:7777"); got == "ok" {
-		t.Fatal("the base admitted an address it does not allow")
-	}
-
-	s.mu.Lock()
-	err = s.apply(ctx, mustParse(t, "deny", []string{"cidr=10.88.0.2/32", "cidr=10.88.0.3/32"}, nil), time.Now().Add(1500*time.Millisecond))
-	s.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := do("ping base"); got != "ok" {
-		t.Fatalf("the swap cut a flow the swap allows: %s", got)
-	}
-	if got := do("dial relaxed 10.88.0.2:7777"); got != "ok" {
-		t.Fatalf("the swap did not admit the address it allows: %s", got)
-	}
-	if got := do("ping relaxed"); got != "ok" {
-		t.Fatalf("a flow the swap opened does not carry: %s", got)
-	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.mu.Lock()
-		reverted := s.until.IsZero()
-		s.mu.Unlock()
-		if reverted {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("no revert at the deadline")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got := do("ping relaxed"); got == "ok" {
-		t.Error("a flow opened under the swap outlived it")
-	}
-	if got := do("ping base"); got != "ok" {
-		t.Errorf("the revert cut a flow the base allows: %s", got)
-	}
-	if got := do("dial again 10.88.0.2:7777"); got == "ok" {
-		t.Error("the revert still admits a new connection the base refuses")
-	}
+	return nft, do
 }
 
 // TestKernelEchoHelper is the server and the guest of
