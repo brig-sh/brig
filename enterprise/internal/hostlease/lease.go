@@ -5,6 +5,8 @@ package hostlease
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -71,6 +73,51 @@ type Lease struct {
 	// that this build does not know is dropped, not a failed lease. Absent or
 	// empty grants nothing.
 	Capabilities []string
+	// Relaxation is the relaxation of the policy's egress the deployment
+	// granted this host, or nil when none is active. A lease with one always
+	// has a Policy.
+	Relaxation *Relaxation
+}
+
+// Relaxation is a relaxed egress section a lease carries beside its policy.
+// The policy stays the base: the relaxation is put in force on a sandbox
+// until NotAfter through a swap whose deadline the enforcer holds, so the
+// base comes back without the host agent or the network.
+type Relaxation struct {
+	// ID is the deployment's id of the relaxation, carried into the run
+	// journal and the relaxation report lines.
+	ID string
+	// Digest is "sha256:" and the hex SHA-256 of the egress bytes exactly as
+	// the statement holds them. VerifyLease checked it.
+	Digest string
+	// NotAfter is when the relaxation ends. It may be later than the lease's
+	// expiry, since the host renews the lease while it lasts.
+	NotAfter time.Time
+	// Egress is the whole relaxed egress section, parsed with the loader the
+	// base policy is parsed with.
+	Egress policy.Egress
+}
+
+// Active reports whether the relaxation is in force at now.
+func (r *Relaxation) Active(now time.Time) bool { return r != nil && now.Before(r.NotAfter) }
+
+// Same reports whether r and o are the same relaxation, deadline included,
+// so a renewal that carries it again applies nothing.
+func (r *Relaxation) Same(o *Relaxation) bool {
+	if r == nil || o == nil {
+		return r == o
+	}
+	return r.ID == o.ID && r.Digest == o.Digest && r.NotAfter.Equal(o.NotAfter)
+}
+
+// ActiveRelaxation is the relaxation of the lease when it is in force at now,
+// and nil otherwise. A policy that binds nothing has no egress to relax, so a
+// relaxation beside it is not put in force either.
+func (l Lease) ActiveRelaxation(now time.Time) *Relaxation {
+	if l.Policy == nil || l.Policy.Empty || !l.Relaxation.Active(now) {
+		return nil
+	}
+	return l.Relaxation
 }
 
 // Expired reports whether the lease is past its expiry at now.
@@ -157,6 +204,18 @@ type statement struct {
 	ExpiresAt    time.Time       `json:"expires_at"`
 	Policy       json.RawMessage `json:"policy"`
 	Capabilities []string        `json:"capabilities"`
+	Relaxation   json.RawMessage `json:"relaxation"`
+}
+
+// statementRelaxation is the relaxation block. Egress stays raw: its digest
+// is over the bytes as signed, never over a re-encoding. Unknown fields are
+// refused, as at the top level: a field an older host ignored could narrow
+// what the deployment meant to relax.
+type statementRelaxation struct {
+	ID       string          `json:"id"`
+	Digest   string          `json:"digest"`
+	NotAfter time.Time       `json:"not_after"`
+	Egress   json.RawMessage `json:"egress"`
 }
 
 type statementPolicy struct {
@@ -183,6 +242,9 @@ type statementPolicy struct {
 //  6. expires_at is after issued_at (ErrTimes)
 //  7. a policy has a scope, a revision, a digest and a document that parses,
 //     and a head_seq not below the floor of its scope (ErrPolicy, ErrOlderLease)
+//  8. a relaxation comes with a policy, has an id, a not_after and an egress
+//     whose digest is that of its bytes as signed, and the egress parses as
+//     an egress section of a policy (ErrPolicy)
 //
 // An expired lease is valid: expiry is a fact the caller reports, not a
 // failure. The bytes are never re-encoded before the signature is checked.
@@ -243,7 +305,13 @@ func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string,
 		Capabilities: knownCapabilities(st.Capabilities),
 	}
 	raw := bytes.TrimSpace(st.Policy)
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+	relaxed := !absent(st.Relaxation)
+	if absent(raw) {
+		if relaxed {
+			// A relaxation is of a base policy's egress; with no base there
+			// is nothing it relaxes and nothing to revert to.
+			return Lease{}, ErrPolicy
+		}
 		return l, nil
 	}
 	p, err := parseLeasePolicy(raw)
@@ -254,7 +322,60 @@ func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string,
 		return Lease{}, ErrOlderLease
 	}
 	l.Policy = p
+	if relaxed {
+		if l.Relaxation, err = parseRelaxation(st.Relaxation, p); err != nil {
+			return Lease{}, err
+		}
+	}
 	return l, nil
+}
+
+// absent reports whether a member of the statement is missing or null.
+func absent(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	return len(raw) == 0 || bytes.Equal(raw, []byte("null"))
+}
+
+// relaxationDigestPrefix is the algorithm prefix of a relaxation's digest.
+const relaxationDigestPrefix = "sha256:"
+
+// parseRelaxation reads the relaxation block of a lease whose base policy is
+// base. The digest is checked over the egress bytes exactly as they are in
+// the signed statement: json.RawMessage keeps them as they came. The egress
+// is parsed as the spec of a policy named as the base, with the same loader,
+// so a relaxed rule this build would refuse in a policy is refused here too.
+func parseRelaxation(raw json.RawMessage, base *LeasePolicy) (*Relaxation, error) {
+	var sr statementRelaxation
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&sr); err != nil {
+		return nil, ErrPolicy
+	}
+	if sr.ID == "" || sr.NotAfter.IsZero() || absent(sr.Egress) {
+		return nil, ErrPolicy
+	}
+	sum := sha256.Sum256(sr.Egress)
+	if sr.Digest != relaxationDigestPrefix+hex.EncodeToString(sum[:]) {
+		return nil, ErrPolicy
+	}
+	name := base.Document.Metadata.Name
+	if name == "" {
+		name, _ = strings.CutPrefix(base.Scope, policyScope)
+	}
+	doc, err := json.Marshal(map[string]any{
+		"apiVersion": v1alpha1.APIVersion,
+		"kind":       v1alpha1.Kind,
+		"metadata":   map[string]string{"name": name},
+		"spec":       map[string]json.RawMessage{"egress": sr.Egress},
+	})
+	if err != nil {
+		return nil, ErrPolicy
+	}
+	p, err := policy.Parse(doc)
+	if err != nil || p.Spec.Egress == nil {
+		return nil, ErrPolicy
+	}
+	return &Relaxation{ID: sr.ID, Digest: sr.Digest, NotAfter: sr.NotAfter.UTC(), Egress: *p.Spec.Egress}, nil
 }
 
 // CheckMachine is the machine check on its own: want, the machine id a record
