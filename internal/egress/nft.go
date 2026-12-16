@@ -124,6 +124,47 @@ var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
 // A policy with no default filters nothing, and the table then has no egress
 // chain. Only a divert asks for such a table.
 func Ruleset(table string, n Network, p *Policy, mark uint16) (string, error) {
+	return ruleset(table, n, p, mark, time.Time{})
+}
+
+// RelaxedRuleset is Ruleset for a relaxation that ends at until. The kernel
+// holds the deadline too: from KernelDeadline(until) on, the egress chain
+// refuses every packet from the guest before the rule that lets a marked
+// connection skip the rules, and before every rule that admits. So a flow
+// opened under the relaxation is cut at the deadline even when no process is
+// left to revert the table. The resolver reverts first, before the kernel's
+// deadline (see swapper.expire), so on a host where it runs the kernel's
+// deadline never fires.
+//
+// Past the deadline the chain refuses rather than judging by the base rules.
+// The base's verdict on a name rests on pins that only a running resolver
+// keeps, and a table whose resolver is gone refuses new connections anyway
+// once the heartbeat lapses. Refusing all is never more than the base admits.
+//
+// It needs nft 0.9.4 and Linux 5.4, which added the meta time match. See
+// ProbeTimeScript.
+func RelaxedRuleset(table string, n Network, p *Policy, mark uint16, until time.Time) (string, error) {
+	if until.IsZero() {
+		return "", fmt.Errorf("a relaxation needs a deadline")
+	}
+	if !p.Filters() {
+		return "", fmt.Errorf("a relaxation needs a default of allow or deny")
+	}
+	return ruleset(table, n, p, mark, until)
+}
+
+// KernelDeadline is the moment a relaxed table stops admitting: until,
+// rounded down to the second, as the rule spells it.
+func KernelDeadline(until time.Time) time.Time { return time.Unix(until.Unix(), 0) }
+
+// ProbeTimeScript returns an nft script that succeeds where nft and the
+// kernel both take the meta time match of RelaxedRuleset, and leaves table as
+// it was. table must exist.
+func ProbeTimeScript(table string) string {
+	return fmt.Sprintf("add chain inet %[1]s time_probe\nadd rule inet %[1]s time_probe meta time < 0 drop\ndelete chain inet %[1]s time_probe\n", table)
+}
+
+func ruleset(table string, n Network, p *Policy, mark uint16, until time.Time) (string, error) {
 	if !ifaceRe.MatchString(n.Bridge) {
 		return "", fmt.Errorf("%q is not an interface name", n.Bridge)
 	}
@@ -250,6 +291,12 @@ func Ruleset(table string, n Network, p *Policy, mark uint16) (string, error) {
 		w("\t\tiifname != %s return", br)
 		w("\t\tmeta nfproto ipv6 goto refuse")
 		w("\t\tip saddr != %s drop", subnet)
+		// The deadline of a relaxation, in seconds since the epoch. nft reads a
+		// date string in the local time zone of the nft process, and a number
+		// in none.
+		if !until.IsZero() {
+			w("\t\tmeta time >= %d goto refuse", KernelDeadline(until).Unix())
+		}
 		w("\t\tct state established,related ct mark and 0xffff0000 == 0x%04x0000 accept", mark)
 		w("\t\tiifname != @%s goto refuse", setAlive)
 		w("\t\tmeta l4proto != { tcp, udp, icmp } goto refuse")

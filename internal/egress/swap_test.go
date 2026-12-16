@@ -89,7 +89,8 @@ func newSwapRig(t *testing.T, base *Policy) *swapRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	s := &swapper{k: k, r: r, n: n, refresh: RefreshInterval, path: filepath.Join(dir, "c.api"), log: logger, mark: 7}
+	s := &swapper{k: k, r: r, n: n, refresh: RefreshInterval, path: filepath.Join(dir, "c.api"), log: logger, mark: 7,
+		lead: 20 * time.Millisecond}
 	return &swapRig{s: s, r: r, k: k, scripts: scripts, broken: broken, logged: logged}
 }
 
@@ -130,6 +131,11 @@ func shortTick(t *testing.T) {
 	t.Cleanup(func() { swapTick = prev })
 }
 
+// soon returns a deadline between one and two seconds away, on a whole
+// second. The kernel holds a deadline to the second, so a sooner one would be
+// rounded down to a moment already past.
+func soon() time.Time { return time.Now().Truncate(time.Second).Add(2 * time.Second) }
+
 const (
 	denyTail  = "\t\tgoto refuse\n\t}\n\tchain admit"
 	allowTail = "\t\tgoto admit\n\t}\n\tchain admit"
@@ -143,7 +149,8 @@ func TestSwapThenRevertAtTheDeadline(t *testing.T) {
 	g := newSwapRig(t, mustParse(t, "deny", []string{"host=allowed.test"}, nil))
 	g.serve(t)
 
-	if err := SwapOn(g.s.path, Swap{Default: "allow", Until: time.Now().Add(400 * time.Millisecond)}); err != nil {
+	until := soon()
+	if err := SwapOn(g.s.path, Swap{Default: "allow", Until: until}); err != nil {
 		t.Fatalf("swap: %v", err)
 	}
 	all := tables(t, g.scripts)
@@ -157,6 +164,9 @@ func TestSwapThenRevertAtTheDeadline(t *testing.T) {
 	if !strings.Contains(relaxed, strings.TrimSuffix(HeartbeatScript("t", "br-t", HeartbeatLapse), "\n")) {
 		t.Errorf("the heartbeat is not in the swap's transaction, so the swap refuses every new connection for a moment:\n%s", relaxed)
 	}
+	if guard := fmt.Sprintf("meta time >= %d goto refuse", until.Unix()); !strings.Contains(relaxed, guard) {
+		t.Errorf("the relaxed table does not hold the deadline in the kernel, so it outlives a resolver that dies:\n%s", relaxed)
+	}
 	if markOf(relaxed) == "" || markOf(relaxed) == markOf(all[0]) {
 		t.Errorf("the swap kept the mark %s, so no connection is judged again", markOf(relaxed))
 	}
@@ -169,6 +179,9 @@ func TestSwapThenRevertAtTheDeadline(t *testing.T) {
 	reverted := all[len(all)-1]
 	if !strings.Contains(reverted, denyTail) {
 		t.Errorf("the revert did not install the base table:\n%s", reverted)
+	}
+	if strings.Contains(reverted, "meta time") {
+		t.Errorf("the base table has a deadline:\n%s", reverted)
 	}
 	if markOf(reverted) == markOf(relaxed) {
 		t.Errorf("the revert kept the swap's mark %s, so a connection the swap admitted outlives it", markOf(relaxed))
@@ -198,7 +211,7 @@ func TestSwapRevertsWithTheAgentKilled(t *testing.T) {
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSwapAgentHelper$")
 	cmd.Env = append(os.Environ(), "BRIG_EGRESS_SWAP_AGENT="+g.s.path,
-		"BRIG_EGRESS_SWAP_UNTIL="+time.Now().Add(500*time.Millisecond).Format(time.RFC3339Nano))
+		"BRIG_EGRESS_SWAP_UNTIL="+soon().Format(time.RFC3339Nano))
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -356,7 +369,7 @@ func TestAFailedRevertStopsTheHeartbeat(t *testing.T) {
 	shortTick(t)
 	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
 	g.serve(t)
-	if err := SwapOn(g.s.path, Swap{Default: "allow", Until: time.Now().Add(200 * time.Millisecond)}); err != nil {
+	if err := SwapOn(g.s.path, Swap{Default: "allow", Until: soon()}); err != nil {
 		t.Fatalf("swap: %v", err)
 	}
 	if err := os.WriteFile(g.broken, nil, 0o600); err != nil {
@@ -375,18 +388,82 @@ func TestAFailedRevertStopsTheHeartbeat(t *testing.T) {
 	}
 }
 
+// The resolver reverts ahead of the kernel's deadline, so a host whose
+// resolver runs has the base back before the relaxed table refuses every
+// flow, the ones the base allows too.
+func TestTheResolverRevertsBeforeTheKernelDeadline(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	g.s.lead = time.Hour
+	until := func() time.Time {
+		g.s.mu.Lock()
+		defer g.s.mu.Unlock()
+		return g.s.until
+	}
+	g.s.mu.Lock()
+	err := g.s.apply(context.Background(), mustParse(t, "allow", nil, nil), time.Now().Add(2*time.Hour))
+	g.s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.s.expire(context.Background())
+	if until().IsZero() {
+		t.Fatal("a swap more than its lead from the deadline was reverted")
+	}
+	g.s.mu.Lock()
+	g.s.until = time.Now().Add(30 * time.Minute)
+	g.s.mu.Unlock()
+	g.s.expire(context.Background())
+	if !until().IsZero() {
+		t.Error("a swap within its lead of the deadline was not reverted")
+	}
+}
+
+// A host whose nft or kernel cannot hold the deadline refuses the swap with
+// a typed error, and the base stays in force: no relaxation runs there with
+// nothing to end it but the resolver.
+func TestSwapRefusedWithoutTheTimeMatch(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	sh := "#!/bin/sh\n" +
+		"s=$(cat)\n" +
+		"case \"$s\" in *'meta time'*) echo 'Error: syntax error, unexpected time' >&2; exit 1;; esac\n" +
+		"printf '%s\\n----\\n' \"$s\" >> '" + g.scripts + "'\n"
+	if err := os.WriteFile(g.k.nft[0], []byte(sh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g.serve(t)
+	err := SwapOn(g.s.path, Swap{Default: "allow", Until: time.Now().Add(time.Hour)})
+	if !errors.Is(err, ErrNoKernelDeadline) {
+		t.Fatalf("swap: %v, want ErrNoKernelDeadline", err)
+	}
+	if !strings.Contains(err.Error(), "unexpected time") {
+		t.Errorf("the refusal does not carry nft's reason: %v", err)
+	}
+	if n := len(tables(t, g.scripts)); n != 1 {
+		t.Errorf("%d tables installed, want the boot's alone", n)
+	}
+	if g.r.policy().AllowsQuery("anything.test") {
+		t.Error("the resolver answers under the refused relaxation")
+	}
+	g.s.mu.Lock()
+	defer g.s.mu.Unlock()
+	if !g.s.until.IsZero() {
+		t.Error("the swapper holds the deadline of a refused swap")
+	}
+}
+
 func TestSwapRefusesWhatItCannotApply(t *testing.T) {
 	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
 	g.serve(t)
 	future := time.Now().Add(time.Hour)
 	for name, c := range map[string]any{
-		"a deadline passed": Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(-time.Second)}},
-		"no deadline":       Control{Swap: &Swap{Default: "allow"}},
-		"a bad default":     Control{Swap: &Swap{Default: "maybe", Until: future}},
-		"a bad rule":        Control{Swap: &Swap{Default: "deny", Allow: []string{"port=443"}, Until: future}},
-		"swap and revert":   Control{Swap: &Swap{Default: "allow", Until: future}, Revert: true},
-		"nothing":           Control{},
-		"an unknown field":  map[string]any{"swap": map[string]any{"default": "allow", "until": future, "divert": "x"}},
+		"a deadline passed":   Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(-time.Second)}},
+		"no deadline":         Control{Swap: &Swap{Default: "allow"}},
+		"a deadline too near": Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(time.Millisecond)}},
+		"a bad default":       Control{Swap: &Swap{Default: "maybe", Until: future}},
+		"a bad rule":          Control{Swap: &Swap{Default: "deny", Allow: []string{"port=443"}, Until: future}},
+		"swap and revert":     Control{Swap: &Swap{Default: "allow", Until: future}, Revert: true},
+		"nothing":             Control{},
+		"an unknown field":    map[string]any{"swap": map[string]any{"default": "allow", "until": future, "divert": "x"}},
 	} {
 		if err := askRaw(g.s.path, c); err == nil || !strings.Contains(err.Error(), "refused") {
 			t.Errorf("%s: %v, want a refusal", name, err)

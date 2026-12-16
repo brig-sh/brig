@@ -17,7 +17,11 @@ import (
 // the sandbox's nftables table on nerdctl, and the network gateway on hull,
 // holds the deadline and the base egress itself. It reverts at the deadline
 // with no other process, no network and no lease fetch, so a host that went
-// offline, or a host agent that crashed after the swap, still reverts.
+// offline, or a host agent that crashed after the swap, still reverts. On
+// nerdctl the kernel holds the deadline too: the relaxed table refuses every
+// packet from the guest past it, so a relaxed flow is cut there even if the
+// resolver died. A host whose nftables cannot do that refuses the swap with
+// egress.ErrNoKernelDeadline.
 //
 // Both enforcers take an egress.Swap. hull's gateway takes it as a PUT to
 // gatewaySwapPath on the API socket it publishes ports through, and a DELETE
@@ -51,6 +55,10 @@ type EgressSwapper interface {
 	// Every connection is judged again under the rules in force on its next
 	// packet, so a connection opened under relaxed and refused by the base is
 	// cut at the revert.
+	//
+	// On nerdctl, a host whose nft or kernel cannot hold the deadline in the
+	// table refuses the swap with an error that wraps
+	// egress.ErrNoKernelDeadline, and the base stays in force.
 	SwapEgress(name string, relaxed Egress, until time.Time) error
 	// RevertEgress puts the rules the sandbox booted with back now.
 	RevertEgress(name string) error
