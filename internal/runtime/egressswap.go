@@ -52,6 +52,14 @@ type EgressSwapper interface {
 	// and all. relaxed carries rules and a default, and no divert: the
 	// diverts stay as the sandbox booted with them.
 	//
+	// Under a deny default the sandbox booted with an allow for the host of
+	// each diverted route (see allowDiverted in internal/wrap). The enforcer
+	// keeps those allows under a relaxed deny default too, as it knows the
+	// diverts it was started with, so neither relaxed nor the swap request
+	// carries them: not the control socket's on nerdctl, and not the PUT
+	// body to hull's gateway, which knows its own diverts. A deny rule in
+	// relaxed that names a diverted host still wins.
+	//
 	// Every connection is judged again under the rules in force on its next
 	// packet, so a connection opened under relaxed and refused by the base is
 	// cut at the revert.

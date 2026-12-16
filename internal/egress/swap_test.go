@@ -12,11 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/brig-sh/brig/internal/divert"
 )
 
 // scriptNFT writes an nft that keeps every script it is given, each ended by
@@ -493,4 +496,104 @@ func askRaw(sock string, c any) error {
 		return errors.New("refused: " + r.Error)
 	}
 	return nil
+}
+
+// The sandbox booted under a deny default with an allow for the host of each
+// diverted route, as wrap adds them. A swap carries no divert, so the
+// resolver adds the same allows to a swap under a deny default. Without them
+// the relaxation would refuse the broker's credentialed routes until it
+// reverted.
+func TestASwapKeepsTheDivertAllows(t *testing.T) {
+	boot := []string{"host=api.example.test", "cidr=203.0.113.9/32"}
+	g := newSwapRig(t, mustParse(t, "deny", boot, nil))
+	g.s.n.Divert = Divert{Port: DivertPort, Routes: []divert.Route{
+		{Host: "api.example.test", Port: 443},
+		{Host: "203.0.113.9", Port: 8443},
+		{Host: "169.254.170.2", Port: 80},
+		// brig.internal, on the bridge's own address.
+		{Host: g.s.n.Gateway.String(), Port: 443},
+	}}
+	g.r.exchange = func(_ context.Context, _, _ string, msg []byte) ([]byte, error) {
+		return buildResponse(msg, []rr{aRecord("192.0.2.7", 300)}, nil), nil
+	}
+	ctx := context.Background()
+	until := time.Now().Add(time.Hour).Truncate(time.Second)
+	swap := func(t *testing.T, deny []string) string {
+		t.Helper()
+		if err := g.s.do(ctx, Control{Swap: &Swap{Default: "deny", Allow: []string{"host=relaxed.test"}, Deny: deny, Until: until}}); err != nil {
+			t.Fatalf("swap: %v", err)
+		}
+		all := tables(t, g.scripts)
+		return all[len(all)-1]
+	}
+	allowNet := func(script string) string {
+		for _, l := range strings.Split(script, "\n") {
+			if strings.Contains(l, "set "+setAllowNet+" ") {
+				return l
+			}
+		}
+		return ""
+	}
+
+	t.Run("allowed", func(t *testing.T) {
+		relaxed := swap(t, nil)
+		resp := g.r.Answer(ctx, buildQuery(1, "api.example.test", typeA), "udp", guest)
+		if rcode(resp) != 0 {
+			t.Fatalf("the diverted host was refused under the relaxation: rcode %d", rcode(resp))
+		}
+		blob, _ := os.ReadFile(g.scripts)
+		if !strings.Contains(string(blob), "add element inet t "+SetAllowIP+" { 192.0.2.7 ") {
+			t.Errorf("the diverted host's answer was not pinned as allowed, so the guest cannot connect:\n%s", blob)
+		}
+		nets := allowNet(relaxed)
+		if !strings.Contains(nets, "203.0.113.9") {
+			t.Errorf("the diverted address is not allowed under the relaxation: %q", nets)
+		}
+		if strings.Contains(nets, "169.254.") {
+			t.Errorf("the link-local divert got an allow, which covers every port of it: %q", nets)
+		}
+		if strings.Contains(nets, g.s.n.Gateway.String()) {
+			t.Errorf("brig.internal's divert got an allow the boot did not give it: %q", nets)
+		}
+		if guard := fmt.Sprintf("meta time >= %d goto refuse", until.Unix()); !strings.Contains(relaxed, guard) {
+			t.Errorf("the kernel's deadline does not cover the swap:\n%s", relaxed)
+		}
+		if !g.r.policy().AllowsQuery("relaxed.test") {
+			t.Error("the swap's own allow is not in force")
+		}
+	})
+
+	t.Run("a deny rule wins", func(t *testing.T) {
+		relaxed := swap(t, []string{"host=api.example.test", "cidr=203.0.113.9/32"})
+		if resp := g.r.Answer(ctx, buildQuery(1, "api.example.test", typeA), "udp", guest); rcode(resp) != rcodeRefused {
+			t.Errorf("rcode %d for a diverted host the swap denies, want REFUSED", rcode(resp))
+		}
+		if !strings.Contains(relaxed, "set "+setDenyNet+" ") || !strings.Contains(relaxed[strings.Index(relaxed, "set "+setDenyNet+" "):], "203.0.113.9") {
+			t.Errorf("the swap's deny of the diverted address is not in the table:\n%s", relaxed)
+		}
+	})
+
+	t.Run("revert", func(t *testing.T) {
+		swap(t, nil)
+		if err := g.s.do(ctx, Control{Revert: true}); err != nil {
+			t.Fatal(err)
+		}
+		if g.r.policy() != g.r.Policy {
+			t.Fatal("the revert did not put the base back")
+		}
+		if want := mustParse(t, "deny", boot, nil); !reflect.DeepEqual(g.r.Policy, want) {
+			t.Errorf("the base is %+v after the swaps, want the booted %+v", g.r.Policy, want)
+		}
+		all := tables(t, g.scripts)
+		g.s.mu.Lock()
+		mark := g.s.mark
+		g.s.mu.Unlock()
+		want, err := Ruleset("t", g.s.n, mustParse(t, "deny", boot, nil), mark)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := all[len(all)-1]; !strings.HasPrefix(got, want) {
+			t.Errorf("the reverted table is not the booted one:\n%s\nwant:\n%s", got, want)
+		}
+	})
 }

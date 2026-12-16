@@ -236,7 +236,11 @@ func (s *swapper) do(ctx context.Context, c Control) error {
 		return errors.New("a request is a swap or a revert")
 	}
 	sw := c.Swap
-	p, err := Parse(sw.Default, sw.Allow, sw.Deny)
+	allow := sw.Allow
+	if sw.Default == "deny" {
+		allow = s.allowDiverted(allow)
+	}
+	p, err := Parse(sw.Default, allow, sw.Deny)
 	if err != nil {
 		return err
 	}
@@ -257,6 +261,38 @@ func (s *swapper) do(ctx context.Context, c Control) error {
 	s.log.Printf("egress: swapped to default %s (%d allow, %d deny) until %s",
 		p.Default, len(sw.Allow), len(sw.Deny), sw.Until.Format(time.RFC3339))
 	return nil
+}
+
+// allowDiverted returns allow with the rule DivertAllow gives the host of
+// each route this resolver diverts, where allow lacks it. The sandbox booted
+// with these rules under a deny default (see allowDiverted in internal/wrap),
+// and a swap carries no divert, so without them a relaxation would refuse
+// the diverted hosts, the broker's credentialed routes among them, until it
+// reverted. A deny rule in the swap that names a host still wins, as deny
+// beats allow. The base is left as it was, so the revert is to the rules the
+// sandbox booted with.
+//
+// The divert of brig.internal, to the bridge's own address, gets none: wrap
+// adds none for it at boot either, and the table handles that address itself.
+func (s *swapper) allowDiverted(allow []string) []string {
+	out := slices.Clone(allow)
+	for _, r := range s.n.Divert.Routes {
+		if a, err := netip.ParseAddr(r.Host); err == nil && a == s.n.Gateway {
+			continue
+		}
+		name, cidr, ok := DivertAllow(r.Host)
+		if !ok {
+			continue
+		}
+		rule := "host=" + name
+		if cidr.IsValid() {
+			rule = "cidr=" + cidr.String()
+		}
+		if !slices.Contains(out, rule) {
+			out = append(out, rule)
+		}
+	}
+	return out
 }
 
 // watch reverts at the deadline, until ctx is done.
