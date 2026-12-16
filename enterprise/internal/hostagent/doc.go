@@ -25,7 +25,15 @@
 // start its next run under. It reads the sign-in for that the way a run does;
 // with no usable sign-in it logs one line and does not try again until it next
 // starts. A failed renewal is retried after 30 s, then twice as long each time
-// up to 10 min, until the lease expires.
+// up to 10 min, until the lease expires. While the kept lease carries a
+// relaxation, or a relaxation brig policy relax filed on this host is pending,
+// it renews every minute instead.
+//
+// It puts the kept lease's relaxation in force on each running sandbox of the
+// deployment through the runtime's egress swap, with the relaxation's
+// not_after as the deadline the enforcer holds, and puts the base back at once
+// when a fresh lease loses it before then. Each swap or revert that took is one
+// relaxation line, sent as the run journal's lines are.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
@@ -35,6 +43,8 @@
 //	<state>/host/report-<id>.state   the reporter's offsets and seen sandboxes
 //	<state>/host/report-<id>.log     one line per notable event, 0600
 //	<state>/host/report-<id>.stopped a refusal that no run may restart through
+//	<state>/host/report-<id>.relaxations.jsonl  the relaxation lines
+//	<state>/host/report-<id>.relax-pending      a relaxation filed, not decided
 //
 // where <id> is the per-deployment id the lease files use. It is part of Brig
 // Enterprise and carries no compatibility promise.

@@ -300,7 +300,8 @@ func (c Config) run(ctx context.Context) {
 	// The loop decides when the agent ends; a command in flight is let finish so
 	// its journal line and result are not cut off half written.
 	defer func() { stopCommands(); <-commandsDone }()
-	c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(g.Leases, logf), logf)
+	rx := &relaxer{deployment: c.Deployment, leases: g.Leases, rt: rt, journal: files.Relaxations, logf: logf}
+	c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(stateDir, g.Leases, logf), rx, logf)
 }
 
 // commander builds the command loop, or returns nil when this host takes no
@@ -339,9 +340,10 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 }
 
 // renewer builds the lease renewer from the config.
-func (c Config) renewer(leases *hostlease.LeaseStore, logf func(string, ...any)) *renewer {
+func (c Config) renewer(stateDir string, leases *hostlease.LeaseStore, logf func(string, ...any)) *renewer {
 	return &renewer{
 		deployment: c.Deployment,
+		stateDir:   stateDir,
 		leases:     leases,
 		deps:       c.LeaseDeps,
 		token:      func() hostlease.TokenResult { return c.Token(c.Deployment) },
@@ -389,6 +391,8 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	// filter, and a refused command for a sandbox no run journal owns is still
 	// heard.
 	sources = append(sources, commandSource(stateDir, c.Deployment))
+	// The relaxation journal is this deployment's own file.
+	sources = append(sources, relaxationSource(stateDir, c.Deployment))
 	r := &controlroom.Reporter{
 		Client:    client,
 		Dir:       stateDir, // no capture sources here; host sources name their own directories
@@ -422,7 +426,7 @@ type reporterState struct {
 
 // loop reports until a gate fails, a refusal stands, or the host has been idle
 // for idleStop.
-func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, logf func(string, ...any)) {
+func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, rx *relaxer, logf func(string, ...any)) {
 	hb, ge, idle := c.Heartbeat, c.GateEvery, c.IdleStop
 	t := time.NewTicker(c.ReportInterval)
 	defer t.Stop()
@@ -456,6 +460,10 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			c.markRevoked(p.rec.Deployment, logf)
 			return
 		}
+		// After the renewal, so a relaxation the fresh lease gained or lost
+		// is applied in the same tick, and before the report, so its lines
+		// go in it.
+		rx.step(now, p.rec, rs.view.Running())
 		before := rs.r.Stats().Sent
 		rs.r.Tick(ctx, now)
 		rs.scannedOnce.Do(func() { close(rs.scanned) })

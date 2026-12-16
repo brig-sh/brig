@@ -6,6 +6,7 @@ package hostagent
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
@@ -31,14 +32,21 @@ func leaseToken(deployment string) hostlease.TokenResult {
 	return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired}
 }
 
+// relaxedRenew is the renewal cadence while the kept lease carries a
+// relaxation or a relaxation filed on this host is pending, so an approval or
+// an early end reaches the host within a minute.
+const relaxedRenew = time.Minute
+
 // renewer keeps the lease fresh while a sandbox is live. A run refuses to start
 // once the kept lease has expired and no fresh one can be fetched, so a host
 // that boots a sandbox and then works offline for longer than the lease would
 // find its next run refused although the deployment was reachable for most of
 // that time. Renewing at half the lifetime leaves the other half to ride out an
-// outage.
+// outage. While a relaxation is in the kept lease or pending, it renews every
+// relaxedRenew instead.
 type renewer struct {
 	deployment string
+	stateDir   string
 	leases     *hostlease.LeaseStore
 	deps       hostlease.Deps
 	// token reads the sign-in.
@@ -51,10 +59,13 @@ type renewer struct {
 	off     bool
 	backoff time.Duration
 	nextTry time.Time
+	// lastFetch is when the last renewal was answered with a lease.
+	lastFetch time.Time
 }
 
 // step renews the kept lease when a sandbox is live and half its lifetime has
-// passed, unless a failed attempt set a later time to try again. It reports
+// passed, or a minute after the last renewal while a relaxation is kept or
+// pending, unless a failed attempt set a later time to try again. It reports
 // revoked when the deployment answered host_revoked; the caller stops.
 func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRecord, live bool) (revoked bool) {
 	if r.off || !live || now.Before(r.nextTry) {
@@ -68,11 +79,19 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 		return false
 	}
 	half := kept.IssuedAt.Add(kept.ExpiresAt.Sub(kept.IssuedAt) / 2)
-	if now.Before(half) {
-		// Nothing is due before half the lifetime, so the lease is not read or
-		// verified again until then. A lease a run renews meanwhile is found at
-		// that time, and its own half is the next.
-		r.backoff, r.nextTry = 0, half
+	pending, isPending := "", false
+	if r.stateDir != "" {
+		pending, isPending = hostlease.PendingRelaxation(r.stateDir, r.deployment)
+	}
+	due := half
+	if isPending || kept.Relaxation != nil {
+		due = minTime(half, r.lastFetch.Add(relaxedRenew))
+	}
+	if now.Before(due) {
+		// Nothing is due yet. The lease is read again each step: a request
+		// filed meanwhile, or a lease a run renewed with a relaxation, moves
+		// the next renewal to a minute after the last.
+		r.backoff = 0
 		return false
 	}
 
@@ -92,8 +111,11 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 	}
 	switch {
 	case err == nil:
-		r.backoff, r.nextTry = 0, fresh.IssuedAt.Add(fresh.ExpiresAt.Sub(fresh.IssuedAt)/2)
+		r.backoff, r.nextTry, r.lastFetch = 0, time.Time{}, now
 		r.logf("renewed the lease until %s", fresh.ExpiresAt.UTC().Format(time.RFC3339))
+		if isPending {
+			r.settlePending(ctx, rec, tok.Token, pending, fresh)
+		}
 		return false
 	case errors.Is(err, hostlease.ErrRevoked):
 		return true
@@ -116,6 +138,36 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 	r.nextTry = now.Add(r.backoff)
 	r.logf("could not renew the lease: %s; trying again in %s", cleanReason(err), r.backoff)
 	return false
+}
+
+// settlePending forgets the pending relaxation once the deployment decided
+// it: the fresh lease carries it, or the deployment reports it in another
+// state than pending, or does not know it. Any other failure keeps it, and
+// the next renewal asks again.
+func (r *renewer) settlePending(ctx context.Context, rec hostlease.HostRecord, token, id string, fresh hostlease.Lease) {
+	decided := fresh.Relaxation != nil && fresh.Relaxation.ID == id
+	if !decided {
+		got, err := hostlease.GetRelaxation(ctx, r.deps, rec, token, id)
+		var re *hostlease.RelaxError
+		switch {
+		case err == nil:
+			decided = got.State != hostlease.RelaxPending
+		case errors.As(err, &re) && re.Status == http.StatusNotFound:
+			decided = true
+		}
+	}
+	if decided {
+		if err := hostlease.RemovePendingRelaxation(r.stateDir, r.deployment, id); err != nil {
+			r.logf("could not forget the pending relaxation: %v", err)
+		}
+	}
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // signInReason says why a sign-in gave no token, in words fit for the log.
