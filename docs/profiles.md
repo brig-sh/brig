@@ -737,6 +737,14 @@ plugins:
 No profile Brig ships lists a plugin. To add one, make a profile of your own
 [from a built-in](#make-one-from-a-built-in).
 
+Brig runs the agent's own installer. What the agent gets depends on it:
+
+| Profile | What the agent gets |
+| --- | --- |
+| `claude-code`, `herdr`, `codex`, `grok` | The plugin |
+| `pi` | The whole repository, as a pi package. `name` is not used |
+| `gemini`, `opencode` | The repository's `skills/` directory only. `name` is not used |
+
 - **The guest fetches the plugin, so it must reach `github.com`.** Brig
   refuses the run before boot when a policy does not let it, or when the run
   is offline, even for a plugin the guest has. The error names the policy to
@@ -758,7 +766,9 @@ No profile Brig ships lists a plugin. To add one, make a profile of your own
   default branch holds at the time of the install. A branch or a tag can move
   too. A full commit SHA pins the repository, but not code it fetches from
   another one. See [Agent plugins](security.md#agent-plugins).
-- **Another `ref` is installed again on the next run.**
+- **Another `ref` is installed again on the next run.** `claude-code`, `herdr`,
+  `codex` and `grok` refuse to move a marketplace they have to another ref, and the
+  warning says so. Start from a new guest home for those.
 
 ## `pluginInstall`
 
