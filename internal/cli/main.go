@@ -207,14 +207,16 @@ type Options struct {
 	// function may return ErrRelayDeclined before it runs anything.
 	// Brig Community sets none.
 	Attach func(AttachedRun) func(argv, env []string) (int, error)
-	// PolicySource, when set, supplies the policies of each run that starts
-	// a sandbox: brig run and brig sh, with a profile or with --target. It
-	// is called once per run, before the sandbox boots or is reused, and
-	// the set it returns replaces the policies the profile, the attachments
-	// and the Brigfile name; the two are never merged. A nil set leaves
-	// them as they are, and an error stops the run. See wrap.PolicySource.
-	// brig plan, info and the other verbs do not call it. Brig Community
-	// sets none.
+	// PolicySource, when set, supplies policies for each run that starts a
+	// sandbox: brig run, brig sh and brig exec, with a profile or with
+	// --target. It is called once per run, before the sandbox boots or is
+	// reused. The set it returns owns the egress it carries and each MCP
+	// preset it names, in place of the egress and the servers of that
+	// preset in the policies the profile, the attachments and the Brigfile
+	// name; their routes and other MCP servers stay. A nil set leaves them
+	// as they are, and an error stops the run. See wrap.PolicySource. brig
+	// plan, info and the other verbs do not call it. Brig Community sets
+	// none.
 	PolicySource wrap.PolicySource
 	// MCPCredential, when set, supplies the credential of a run's preset MCP
 	// servers. brig run, sh and exec, with a profile or with --target, call
