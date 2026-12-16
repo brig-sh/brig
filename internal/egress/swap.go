@@ -39,6 +39,12 @@ import (
 // packet from the guest. One the new policy refuses is reset or dropped
 // there. That is how a flow opened under a relaxation does not outlive it:
 // the revert judges it again under the base.
+//
+// The kernel holds the deadline as well, for a resolver that dies during a
+// relaxation. A relaxed table refuses every packet from the guest from the
+// deadline on (see RelaxedRuleset), with no process alive. A host whose nft
+// or kernel lacks that match refuses the swap with
+// ErrNoKernelDeadline, rather than relax with no such backstop.
 
 // Swap is a whole egress policy, in the spelling Parse takes, and the
 // deadline it holds until. A second swap before the deadline replaces the
@@ -61,9 +67,20 @@ type Control struct {
 }
 
 // Reply is the resolver's answer to a Control. An empty Error is success.
+// Code names a refusal a caller can tell apart, and is empty for the rest.
 type Reply struct {
 	Error string `json:"error,omitempty"`
+	Code  string `json:"code,omitempty"`
 }
+
+// codeNoKernelDeadline is the Code of ErrNoKernelDeadline.
+const codeNoKernelDeadline = "no-kernel-deadline"
+
+// ErrNoKernelDeadline is the refusal of a swap on a host whose nft or kernel
+// cannot hold the deadline in the table: nft before 0.9.4, or Linux before
+// 5.4. Without it a flow opened under the relaxation would outlive the
+// deadline if the resolver died, so the base stays in force.
+var ErrNoKernelDeadline = errors.New("this host's nftables cannot hold a swap's deadline in the kernel (the meta time match needs nft 0.9.4 and Linux 5.4)")
 
 // controlTimeout bounds one request on the control socket, either side.
 const controlTimeout = 15 * time.Second
@@ -89,6 +106,9 @@ func ask(sock string, c Control) error {
 	if err := json.NewDecoder(io.LimitReader(conn, maxSwapBody)).Decode(&r); err != nil {
 		return fmt.Errorf("the egress resolver at %s did not answer: %w", sock, err)
 	}
+	if r.Code == codeNoKernelDeadline {
+		return fmt.Errorf("the egress resolver refused: %w: %s", ErrNoKernelDeadline, r.Error)
+	}
 	if r.Error != "" {
 		return errors.New("the egress resolver refused: " + r.Error)
 	}
@@ -100,6 +120,12 @@ func ask(sock string, c Control) error {
 // deadline reverts on its first tick awake. A variable so a test can shorten
 // it.
 var swapTick = time.Second
+
+// defaultRevertLead is how long before the kernel's deadline the resolver
+// reverts. Two ticks, so the revert lands before the relaxed table starts to
+// refuse, and a flow the base allows is not cut by the kernel's deadline on
+// a host whose resolver runs.
+const defaultRevertLead = 2 * time.Second
 
 // maxSwapBody bounds a request or a reply on the control socket.
 const maxSwapBody = 1 << 20
@@ -122,6 +148,19 @@ type swapper struct {
 	mark uint16
 	// until is the deadline of the swap in force, zero under the base.
 	until time.Time
+	// timeOK is set once the host has taken the meta time match.
+	timeOK bool
+	// lead is how long before the kernel's deadline the resolver reverts.
+	// Zero is defaultRevertLead. A field, not a read of swapTick, so a test
+	// can shorten it with no race against a watch that outlives the test.
+	lead time.Duration
+}
+
+func (s *swapper) revertLead() time.Duration {
+	if s.lead > 0 {
+		return s.lead
+	}
+	return defaultRevertLead
 }
 
 // listen binds the control socket. Only its owner can connect, and the
@@ -174,6 +213,9 @@ func (s *swapper) handle(ctx context.Context, conn net.Conn) {
 		reply.Error = "the request is not readable: " + err.Error()
 	} else if err := s.do(ctx, c); err != nil {
 		reply.Error = err.Error()
+		if errors.Is(err, ErrNoKernelDeadline) {
+			reply.Code = codeNoKernelDeadline
+		}
 	}
 	_ = json.NewEncoder(conn).Encode(reply)
 }
@@ -201,6 +243,12 @@ func (s *swapper) do(ctx context.Context, c Control) error {
 	if !sw.Until.After(time.Now()) {
 		return fmt.Errorf("the deadline %s has passed", sw.Until.Format(time.RFC3339))
 	}
+	// The resolver reverts revertLead before the kernel's deadline. A swap
+	// that ends sooner would be reverted at once, or refuse every flow until
+	// it was.
+	if !KernelDeadline(sw.Until).Add(-s.revertLead()).After(time.Now()) {
+		return fmt.Errorf("the deadline %s is too near to swap to", sw.Until.Format(time.RFC3339))
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.apply(ctx, p, sw.Until); err != nil {
@@ -225,14 +273,16 @@ func (s *swapper) watch(ctx context.Context) {
 	}
 }
 
-// expire reverts a swap whose deadline has passed. A revert that fails is
-// tried again on the next tick, and until one works the heartbeat stops, so
-// the table refuses every new connection once the bridge lapses. A swap
-// past its deadline must not keep admitting what the base refuses.
+// expire reverts a swap revertLead before its deadline in the kernel, so the
+// base is back before the relaxed table starts to refuse every flow. A
+// revert that fails is tried again on the next tick, and until one works the
+// heartbeat stops, so the table refuses every new connection once the bridge
+// lapses. Past the deadline the relaxed table refuses every packet anyway.
+// A swap past its deadline must not keep admitting what the base refuses.
 func (s *swapper) expire(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.until.IsZero() || time.Now().Before(s.until) {
+	if s.until.IsZero() || time.Now().Before(KernelDeadline(s.until).Add(-s.revertLead())) {
 		return
 	}
 	if err := s.apply(ctx, s.r.Policy, time.Time{}); err != nil {
@@ -248,7 +298,16 @@ func (s *swapper) expire(ctx context.Context) {
 // caller holds s.mu.
 func (s *swapper) apply(ctx context.Context, p *Policy, until time.Time) error {
 	mark := nextMark(s.mark)
-	table, err := Ruleset(s.k.table, s.n, p, mark)
+	var table string
+	var err error
+	if until.IsZero() {
+		table, err = Ruleset(s.k.table, s.n, p, mark)
+	} else {
+		if err := s.probeTime(ctx); err != nil {
+			return err
+		}
+		table, err = RelaxedRuleset(s.k.table, s.n, p, mark, until)
+	}
 	if err != nil {
 		return err
 	}
@@ -268,6 +327,23 @@ func (s *swapper) apply(ctx context.Context, p *Policy, until time.Time) error {
 	// The literal hosts of p get fresh addresses. What the swap carried is
 	// enough until then, so the revert does not wait on the network.
 	go s.r.RefreshHosts(ctx, s.refresh)
+	return nil
+}
+
+// probeTime returns ErrNoKernelDeadline when nft or the kernel refuses the
+// meta time match. The probe adds a chain to the table and deletes it in the
+// same transaction, so it changes nothing. The caller holds s.mu.
+func (s *swapper) probeTime(ctx context.Context) error {
+	if s.timeOK {
+		return nil
+	}
+	s.k.mu.Lock()
+	err := RunNFT(ctx, s.k.nft, ProbeTimeScript(s.k.table))
+	s.k.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrNoKernelDeadline, err)
+	}
+	s.timeOK = true
 	return nil
 }
 

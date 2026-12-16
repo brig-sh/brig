@@ -164,13 +164,75 @@ func TestRulesetLoadsInNFT(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		relaxed, err := RelaxedRuleset("brig_egress_test", testNet, p, testMark+1, time.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
 		script += HeartbeatScript("brig_egress_test", testNet.Bridge, HeartbeatLapse)
 		script += PinScript("brig_egress_test", SetAllowIP, []netip.Addr{netip.MustParseAddr("1.2.3.4")}, time.Minute)
+		script += ProbeTimeScript("brig_egress_test") + relaxed
 		cmd := exec.Command(unshare, "-rn", nft, "-f", "-")
 		cmd.Stdin = strings.NewReader(script)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Errorf("%s: nft refused the ruleset: %v\n%s", def, err, out)
 		}
+	}
+}
+
+// A relaxed table refuses every packet from the guest from its deadline on,
+// ahead of the rule that lets a marked connection skip the rules and of
+// every rule that admits. So with no resolver left to revert it, a flow the
+// relaxation opened is cut at the deadline.
+func TestRelaxedRulesetHoldsTheDeadline(t *testing.T) {
+	until := time.Date(2026, 12, 16, 10, 0, 0, 900_000_000, time.FixedZone("", 5*3600))
+	for _, def := range []string{"allow", "deny"} {
+		p := mustParse(t, def, []string{"host=example.com", "cidr=1.1.1.0/24"}, nil)
+		script, err := RelaxedRuleset("t", testNet, p, testMark, until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		egress := chain(t, script, "egress")
+		// Rounded down to the second, and a number of seconds since the
+		// epoch, which nft reads in no time zone.
+		guard := "\t\tmeta time >= 1797397200 goto refuse\n"
+		at := strings.Index(egress, guard)
+		if at < 0 {
+			t.Fatalf("%s: the egress chain does not refuse past the deadline:\n%s", def, egress)
+		}
+		for _, admits := range []string{"ct state established,related", "goto admit", " accept\n"} {
+			if i := strings.Index(egress, admits); i >= 0 && i < at {
+				t.Errorf("%s: %q comes before the deadline, so a flow outlives it:\n%s", def, admits, egress)
+			}
+		}
+		if n := strings.Count(script, "meta time"); n != 1 {
+			t.Errorf("%s: %d time matches, want the egress chain's alone", def, n)
+		}
+		base, err := Ruleset("t", testNet, p, testMark)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(base, "meta time") {
+			t.Errorf("%s: the base table has a deadline:\n%s", def, base)
+		}
+		if strings.Replace(script, guard, "", 1) != base {
+			t.Errorf("%s: the relaxed table differs from the same policy's table by more than the deadline", def)
+		}
+	}
+	if got := KernelDeadline(until); !got.Equal(time.Unix(1797397200, 0)) || got.After(until) {
+		t.Errorf("KernelDeadline = %s, want %s rounded down", got, until)
+	}
+	if _, err := RelaxedRuleset("t", testNet, mustParse(t, "allow", nil, nil), testMark, time.Time{}); err == nil {
+		t.Error("a relaxed table with no deadline was rendered")
+	}
+	if _, err := RelaxedRuleset("t", testNet, Unfiltered(), testMark, until); err == nil {
+		t.Error("a relaxed table with no default was rendered")
+	}
+}
+
+func TestProbeTimeScript(t *testing.T) {
+	want := "add chain inet t time_probe\nadd rule inet t time_probe meta time < 0 drop\ndelete chain inet t time_probe\n"
+	if got := ProbeTimeScript("t"); got != want {
+		t.Errorf("ProbeTimeScript = %q, want %q", got, want)
 	}
 }
 
