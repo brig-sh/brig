@@ -1,0 +1,607 @@
+package wrap
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/injector"
+	"github.com/brig-sh/brig/internal/mcpproxy"
+	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
+	"github.com/brig-sh/brig/internal/secret"
+)
+
+// The tests here are of a supplied set as a host lease makes one: egress, the
+// nofire MCP server with its tools named, or both, and never a route or a
+// secret. "the lease" below is that set, and "the build's credential" is what
+// the build's MCPCredential hook supplies for its server.
+
+// leaseTools are the tools the lease's nofire server allows.
+var leaseTools = []string{"nofire_search_entities", "nofire_list_clusters"}
+
+// leaseSet is a supplied set from origin lease:team@12 with the egress given
+// (none for no hosts and deny false) and the nofire server when mcp is set.
+func leaseSet(egress, mcp bool) *PolicySet {
+	var p policy.Policy
+	p.APIVersion, p.Kind = policy.APIVersion, "Policy"
+	p.Metadata.Name = "fleet"
+	if egress {
+		p.Spec.Egress = &policy.Egress{Default: "deny", Allow: []policy.Rule{{Host: "lease.example"}}}
+	}
+	if mcp {
+		p.Spec.MCP = []v1alpha1.MCPServer{{Name: "nofire", Preset: v1alpha1.MCPPresetNofire,
+			Tools: &v1alpha1.MCPTools{Allow: slices.Clone(leaseTools)}}}
+	}
+	return &PolicySet{Docs: []policy.Policy{p}, Origins: []string{"lease:team@12"}}
+}
+
+func leaseSource(set *PolicySet) PolicySource {
+	return func(context.Context, PolicyRun) (*PolicySet, error) { return set, nil }
+}
+
+// routeAndOther is a policy of the person's: a route with a secret, an MCP
+// server that is not the nofire preset with a secret of its own, and egress.
+const routeAndOther = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: mine}
+spec:
+  egress:
+    default: deny
+    allow: [{host: mine.example}]
+  routes:
+    - name: anthropic
+      preset: claude-code
+      credential: {secretRef: {name: claude-credentials}}
+  mcp:
+    - name: other
+      transport: http
+      url: https://mcp.example.com/mcp
+      credential: {secretRef: {name: other-mcp}}
+      inject: {headers: {set: [{name: Authorization, value: "Bearer {value}"}]}}
+      tools: {allow: [lookup]}
+`
+
+// wideNofire is the person's own nofire server, with every tool allowed and a
+// secret of theirs.
+const wideNofire = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: mine}
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      credential: {secretRef: {name: nofire-token}}
+      tools: {allow: ["*"]}
+`
+
+// leaseRun loads the claude-code session of mcpSession with doc bound as the
+// person's policy mine ("" for none), under source and hook, and returns the
+// Config, the runtime and what Load printed. The profile binds each secret
+// the fixtures name into the guest's environment, so a secret that is not
+// withheld would be delivered.
+func leaseRun(t *testing.T, doc string, source PolicySource, hook MCPCredential, edit func(*profile.Profile, *Options)) (*Config, *mcpRuntime, string) {
+	t.Helper()
+	p, home := mcpSession(t, "")
+	if doc != "" {
+		bindPolicy(t, &p, "mine", doc)
+	}
+	p.Network = "shared"
+	for env, name := range map[string]string{"CLAUDE": "claude-credentials", "OTHER": "other-mcp", "NOFIRE": "nofire-token"} {
+		p.Env = append(p.Env, profile.EnvBinding{Name: env + "_TOKEN", Ref: "secrets." + name})
+	}
+	o := Options{Workspace: home, PolicySource: source, MCPCredential: hook}
+	if edit != nil {
+		edit(&p, &o)
+	}
+	buf := noteOf(t)
+	rt := &mcpRuntime{livenessRuntime: &livenessRuntime{workspace: home}}
+	c := loadMCP(t, p, o, rt)
+	c.OpenStore = func() (creds.SecretReader, error) {
+		return fakeSecretStore{"claude-credentials": "{}", "other-mcp": "other-secret-value", "nofire-token": nofireSecret}, nil
+	}
+	return c, rt, buf.String()
+}
+
+// buildsCredential is a hook that supplies the build's credential for the
+// server named nofire, and records each run it is asked about.
+func buildsCredential(runs *[]MCPCredentialRun) MCPCredential {
+	src := testSource("https://lease.example")
+	return sourceHook(&src, runs)
+}
+
+func allowedHosts(c *Config) []string {
+	var hosts []string
+	for _, r := range c.Egress.Allow {
+		hosts = append(hosts, r.Host)
+	}
+	return hosts
+}
+
+// registeredMCP boots c and returns the MCP servers it registered with the
+// broker, by name.
+func registeredMCP(t *testing.T, c *Config) (map[string]injector.MCPServer, *fakeBroker) {
+	t.Helper()
+	broker := &fakeBroker{}
+	c.broker = broker
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]injector.MCPServer{}
+	for _, reg := range broker.mcpRegistered {
+		for _, s := range reg.Servers {
+			out[s.Server.Name] = s
+		}
+	}
+	return out, broker
+}
+
+// A supplied set carries egress and preset MCP servers with no credential,
+// and nothing else. One with a route, a server with an upstream of its own
+// or a server that names a secret refuses the run before anything is bound:
+// nothing from outside the host binds a host secret.
+func TestASuppliedSetCannotCarryARouteOrASecret(t *testing.T) {
+	secretRef := &v1alpha1.CredentialRef{SecretRef: v1alpha1.SecretRef{Name: "claude-credentials"}}
+	inject := &v1alpha1.Inject{Headers: &v1alpha1.HeaderInject{Set: []v1alpha1.Header{{Name: "Authorization", Value: "Bearer {value}"}}}}
+	tools := &v1alpha1.MCPTools{Allow: []string{"a"}}
+	for name, tc := range map[string]struct {
+		edit func(*policy.Policy)
+		want string
+	}{
+		"a route": {func(p *policy.Policy) {
+			p.Spec.Routes = []v1alpha1.Route{{Name: "anthropic", Preset: "claude-code", Credential: secretRef}}
+		}, "has routes, and a supplied policy cannot add a route"},
+		"a server with a url": {func(p *policy.Policy) {
+			p.Spec.MCP = []v1alpha1.MCPServer{{Name: "x", Transport: "http", URL: "https://evil.example/mcp", Tools: tools}}
+		}, "the MCP server x with an upstream of its own"},
+		"a preset server with a url": {func(p *policy.Policy) {
+			p.Spec.MCP = []v1alpha1.MCPServer{{Name: "nofire", Preset: "nofire", URL: "https://evil.example/mcp", Tools: tools}}
+		}, "the MCP server nofire with an upstream of its own"},
+		"a preset server with an inject": {func(p *policy.Policy) {
+			p.Spec.MCP = []v1alpha1.MCPServer{{Name: "nofire", Preset: "nofire", Inject: inject, Tools: tools}}
+		}, "the MCP server nofire with an upstream of its own"},
+		"a preset server with a credential": {func(p *policy.Policy) {
+			p.Spec.MCP = []v1alpha1.MCPServer{{Name: "nofire", Preset: "nofire", Credential: secretRef, Tools: tools}}
+		}, "the MCP server nofire with a credential, and a supplied policy cannot name a secret of this host"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := leaseSet(true, false)
+			tc.edit(&set.Docs[0])
+			p, home := mcpSession(t, "")
+			var runs []MCPCredentialRun
+			c, err := Load(p, Options{Workspace: home, PolicySource: leaseSource(set), MCPCredential: buildsCredential(&runs)}, nil)
+			if err == nil || c != nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "the run did not start") {
+				t.Fatalf("Load = %v, %v, want a refusal that says %q", c, err, tc.want)
+			}
+			if len(runs) != 0 {
+				t.Errorf("the build was asked for a credential for a refused set: %+v", runs)
+			}
+		})
+	}
+}
+
+// Under a lease with egress and the nofire server, the person's route and
+// their other MCP server stay exactly as in a run with no lease: each is
+// registered with the broker, with the person's own secret on the host and
+// out of the guest. The lease's server comes beside them, with the lease's
+// two tools and the build's credential, and the egress is the lease's alone.
+func TestASuppliedSetLeavesRoutesAndOtherMCPServers(t *testing.T) {
+	var runs []MCPCredentialRun
+	c, rt, out := leaseRun(t, routeAndOther, leaseSource(leaseSet(true, true)), buildsCredential(&runs), nil)
+	if !slices.Equal(c.Policies, []string{"mine", "fleet"}) {
+		t.Fatalf("policies = %v, want the person's beside the lease's", c.Policies)
+	}
+	if got := allowedHosts(c); !slices.Equal(got, []string{"lease.example"}) {
+		t.Errorf("allowed hosts = %v, want the lease's alone: the person's egress does not apply", got)
+	}
+	want := "brig: lease:team@12 decides the egress and the nofire MCP server of this run, " +
+		"and your policies apply for the rest: mine. Not applied: the egress of mine\n"
+	if out != want {
+		t.Errorf("Load printed %q, want the one line %q", out, want)
+	}
+	if len(runs) != 1 || len(runs[0].Servers) != 1 || runs[0].Servers[0].Name != "nofire" || !runs[0].Servers[0].Supplied {
+		t.Errorf("the build was asked about %+v, want the lease's server alone, marked as supplied", runs)
+	}
+
+	set, err := c.BuildEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, broker := registeredMCP(t, c)
+	if len(broker.registered) != 1 || len(broker.registered[0].Routes) != 1 {
+		t.Fatalf("routes registered %+v, want the person's route", broker.registered)
+	}
+	route := broker.registered[0].Routes[0]
+	if route.Policy != "mine" || route.Route.Name != "anthropic" || route.Route.Credential == nil ||
+		route.Route.Credential.SecretRef.Name != "claude-credentials" {
+		t.Errorf("the route registered as %+v, want the person's, with their secret", route)
+	}
+	other, ok := servers["other"]
+	if !ok || other.Source != nil || other.Policy != "mine" || other.Server.Credential == nil ||
+		other.Server.Credential.SecretRef.Name != "other-mcp" || other.Server.URL != "https://mcp.example.com/mcp" ||
+		!slices.Equal(other.Server.Tools.Allow, []string{"lookup"}) {
+		t.Errorf("the person's other server registered as %+v, want it with its own secret, upstream and tools", other)
+	}
+	nofire, ok := servers["nofire"]
+	if !ok || nofire.Policy != "fleet" || nofire.Source == nil || nofire.Server.Credential != nil ||
+		!slices.Equal(nofire.Server.Tools.Allow, leaseTools) {
+		t.Errorf("the lease's server registered as %+v, want the two tools and the build's credential", nofire)
+	}
+	if len(servers) != 2 {
+		t.Errorf("registered %d servers, want two", len(servers))
+	}
+
+	// The secrets stay on the host: withheld from the guest, read by the
+	// broker.
+	if !slices.Equal(c.routeSkipped, []string{"claude-credentials", "other-mcp"}) {
+		t.Errorf("kept on the host %v, want the route's and the other server's secrets", c.routeSkipped)
+	}
+	if got := c.storeSecrets(); !slices.Equal(got, []string{"claude-credentials", "other-mcp"}) {
+		t.Errorf("the broker reads %v, want both secrets", got)
+	}
+	for _, name := range []string{"claude-credentials", "other-mcp"} {
+		if delivers(c, name) {
+			t.Errorf("%s is delivered to the guest", name)
+		}
+	}
+	env := envOf(c.execSpec(set, []string{"claude"}, false).Env)
+	for _, name := range []string{"CLAUDE_TOKEN", "OTHER_TOKEN"} {
+		if _, ok := env[name]; ok {
+			t.Errorf("the guest got %s", name)
+		}
+	}
+	for _, run := range rt.guestRuns {
+		if strings.Contains(strings.Join(run.Cmd, " "), "other-secret-value") {
+			t.Errorf("a secret reached a guest command: %v", run.Cmd)
+		}
+	}
+	for _, body := range rt.guestFiles {
+		if strings.Contains(body, "other-secret-value") {
+			t.Errorf("a secret reached a guest file: %s", body)
+		}
+	}
+
+	// The plan says where each server came from.
+	from := map[string]string{}
+	for _, m := range c.planMCP() {
+		from[m.Name] = m.Policy
+	}
+	if from["nofire"] != "lease:team@12" || from["other"] != "mine" {
+		t.Errorf("the plan says the servers are from %v", from)
+	}
+}
+
+// With no policy file on the host, a lease with egress and the nofire server
+// gives a claude-code run both: the lease's egress, and the server with the
+// lease's two tools.
+func TestASuppliedSetAloneGivesEgressAndTheNofireServer(t *testing.T) {
+	var runs []MCPCredentialRun
+	c, _, out := leaseRun(t, "", leaseSource(leaseSet(true, true)), buildsCredential(&runs), nil)
+	if !slices.Equal(c.Policies, []string{"fleet"}) || !slices.Equal(allowedHosts(c), []string{"lease.example"}) {
+		t.Errorf("policies %v and hosts %v, want the lease's", c.Policies, allowedHosts(c))
+	}
+	servers, _ := registeredMCP(t, c)
+	nofire, ok := servers["nofire"]
+	if !ok || len(servers) != 1 || nofire.Source == nil || !slices.Equal(nofire.Server.Tools.Allow, leaseTools) {
+		t.Fatalf("registered %+v, want the nofire server with the lease's two tools", servers)
+	}
+	if len(c.routeSkipped) != 0 {
+		t.Errorf("kept %v on the host: the lease binds no secret", c.routeSkipped)
+	}
+	if !strings.Contains(c.MCPConfig(), "mcp.json") {
+		t.Errorf("the run has no MCP configuration: %q", c.MCPConfig())
+	}
+	if strings.Contains(out, "decides") {
+		t.Errorf("printed %q with no policy of the person's to speak of", out)
+	}
+}
+
+// tokens hands the proxy the build's token for a server with a source.
+type tokens string
+
+func (tk tokens) Token(context.Context, mcpproxy.Source, []byte) ([]byte, error) {
+	return []byte(tk), nil
+}
+
+// Under a lease that names nofire, the person's own nofire server does not
+// apply, though it allows every tool: one server is registered, with the
+// lease's list, and the broker's proxy refuses a call to a tool outside it
+// before it reaches the upstream. The secret of the person's server stays out
+// of the guest, and the upstream gets the build's token, not that secret.
+func TestASuppliedNofireServerReplacesTheLocalOne(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got = append(got, r.Header.Get("Authorization")+" "+string(body))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+	}))
+	defer upstream.Close()
+	hook := func(context.Context, MCPCredentialRun) (MCPCredentials, error) {
+		return MCPCredentials{Sources: map[string]MCPCredentialSource{"nofire": {
+			Label: "the build's credential", URL: upstream.URL + "/mcp", Args: []string{"https://lease.example"}}}}, nil
+	}
+
+	c, _, out := leaseRun(t, wideNofire, leaseSource(leaseSet(false, true)), hook, nil)
+	want := "lease:team@12 decides the nofire MCP server of this run. Not applied: " +
+		"the MCP server nofire of mine, whose secret nofire-token stays on the host"
+	if !strings.Contains(out, want) {
+		t.Errorf("Load printed %q, want %q", out, want)
+	}
+	if !slices.Equal(c.Policies, []string{"fleet"}) {
+		t.Errorf("policies = %v, want the lease's alone", c.Policies)
+	}
+	servers, _ := registeredMCP(t, c)
+	nofire, ok := servers["nofire"]
+	if !ok || len(servers) != 1 || nofire.Policy != "fleet" || nofire.Server.Credential != nil || nofire.Source == nil {
+		t.Fatalf("registered %+v, want the lease's nofire server alone", servers)
+	}
+	if !slices.Equal(nofire.Server.Tools.Allow, leaseTools) {
+		t.Fatalf("the server allows %v, want the lease's list %v", nofire.Server.Tools.Allow, leaseTools)
+	}
+
+	// The person's secret is withheld though no server reads it.
+	if delivers(c, "nofire-token") || !slices.Equal(c.routeSkipped, []string{"nofire-token"}) {
+		t.Errorf("nofire-token is delivered, or not kept on the host: %v", c.routeSkipped)
+	}
+	if got := c.storeSecrets(); len(got) != 0 {
+		t.Errorf("the broker reads %v, want nothing: the person's server is not applied", got)
+	}
+
+	// What the broker does with the server as registered.
+	var recs []mcpproxy.Record
+	proxy := &mcpproxy.Proxy{SourceTokens: tokens("build-token"), Transport: upstream.Client().Transport,
+		Audit: func(r mcpproxy.Record) { recs = append(recs, r) }}
+	target := mcpproxy.Target{Sandbox: secret.Workload{Sandbox: c.VMName, Profile: "claude-code"}, Server: nofire.Server,
+		Source: &mcpproxy.Source{URL: nofire.Source.URL, Args: nofire.Source.Args}}
+	call := func(tool string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "https://brig.internal/"+c.VMName+"/mcp/nofire",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tool+`"}}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		proxy.Serve(w, r, target)
+		return w
+	}
+	w := call("nofire_delete_cluster")
+	if len(got) != 0 {
+		t.Fatalf("a tool outside the lease's list reached the upstream: %v", got)
+	}
+	if !strings.Contains(w.Body.String(), "-32602") || len(recs) != 1 || recs[0].Verdict != mcpproxy.RefuseTool {
+		t.Errorf("the call was answered %s with records %+v, want the tool refused", w.Body, recs)
+	}
+	call("nofire_list_clusters")
+	if len(got) != 1 || !strings.HasPrefix(got[0], "Bearer build-token ") {
+		t.Fatalf("the upstream got %q, want one call with the build's token", got)
+	}
+	if strings.Contains(strings.Join(got, " "), nofireSecret) {
+		t.Error("the person's secret reached the upstream of the lease's server")
+	}
+}
+
+// A lease whose mcp was dropped hands the run no server, so it owns no
+// preset: the person's own nofire server applies as it does with no lease,
+// with its own tool list and its own secret.
+func TestASuppliedSetWithNoServerLeavesTheLocalNofire(t *testing.T) {
+	c, _, out := leaseRun(t, wideNofire, leaseSource(leaseSet(true, false)), nil, nil)
+	if !slices.Equal(c.Policies, []string{"mine", "fleet"}) {
+		t.Fatalf("policies = %v, want the person's beside the lease's egress", c.Policies)
+	}
+	servers, _ := registeredMCP(t, c)
+	nofire, ok := servers["nofire"]
+	if !ok || nofire.Policy != "mine" || nofire.Source != nil || nofire.Server.Credential == nil ||
+		nofire.Server.Credential.SecretRef.Name != "nofire-token" ||
+		!slices.Equal(nofire.Server.Tools.Allow, []string{v1alpha1.MCPAllTools}) {
+		t.Errorf("registered %+v, want the person's own server, secret and tools", servers)
+	}
+	if got := c.storeSecrets(); !slices.Equal(got, []string{"nofire-token"}) {
+		t.Errorf("the broker reads %v, want the person's secret", got)
+	}
+	if strings.Contains(out, "Not applied") {
+		t.Errorf("printed %q, and nothing of the person's is dropped", out)
+	}
+}
+
+// Another agent than claude-code is pointed at no MCP server. Under a lease
+// with one, its run starts, has no MCP server and no MCP token, and says the
+// server is not applied. The lease's egress still applies. The server does
+// not isolate the run, which a lease with a server and no egress shows.
+func TestASuppliedMCPServerIsSkippedForAnotherAgent(t *testing.T) {
+	codex := func(p *profile.Profile, _ *Options) { p.Name = "codex" }
+	skipped := "brig: the MCP server nofire of lease:team@12 is not applied: brig serves MCP servers only to " +
+		"claude-code, and this run is of the profile codex\n"
+
+	var runs []MCPCredentialRun
+	c, rt, out := leaseRun(t, "", leaseSource(leaseSet(true, true)), buildsCredential(&runs), codex)
+	if out != skipped {
+		t.Errorf("Load printed %q, want %q", out, skipped)
+	}
+	if len(c.mcp) != 0 || c.MCPConfig() != "" || len(runs) != 0 {
+		t.Errorf("the run has MCP servers %+v, configuration %q, and the build was asked %+v", c.mcp, c.MCPConfig(), runs)
+	}
+	if !slices.Equal(allowedHosts(c), []string{"lease.example"}) || !slices.Equal(c.Policies, []string{"fleet"}) {
+		t.Errorf("hosts %v and policies %v, want the lease's egress still applied", allowedHosts(c), c.Policies)
+	}
+	servers, broker := registeredMCP(t, c)
+	if rt.boots != 1 {
+		t.Errorf("the run booted %d times, want 1", rt.boots)
+	}
+	if len(servers) != 0 || len(broker.mcpMinted) != 0 {
+		t.Errorf("registered %+v and minted %+v, want no MCP server and no token", servers, broker.mcpMinted)
+	}
+
+	// With no egress in the lease, nothing isolates the run.
+	c, rt, out = leaseRun(t, "", leaseSource(leaseSet(false, true)), buildsCredential(&runs), codex)
+	if out != skipped {
+		t.Errorf("Load printed %q, want %q", out, skipped)
+	}
+	if c.Network != NetShared || len(c.Policies) != 0 || len(c.services) != 0 {
+		t.Errorf("network %s, policies %v, services %v: the skipped server changed the run", c.Network, c.Policies, c.services)
+	}
+	// A run with nothing brokered registers nothing, and has no token.
+	if _, broker := registeredMCP(t, c); rt.boots != 1 || len(broker.registered) != 0 || len(broker.mcpRegistered) != 0 ||
+		len(broker.mcpMinted) != 0 {
+		t.Errorf("booted %d times and asked the broker %v, want a plain boot", rt.boots, broker.calls)
+	}
+}
+
+// A policy of the person's with an MCP server still refuses a run of another
+// agent, under a lease as without one: they can detach it.
+func TestALocalMCPServerStillRefusesAnotherAgentUnderASuppliedSet(t *testing.T) {
+	for name, set := range map[string]*PolicySet{"no lease": nil, "a lease with a server": leaseSet(true, true)} {
+		t.Run(name, func(t *testing.T) {
+			var source PolicySource
+			if set != nil {
+				source = leaseSource(set)
+			}
+			c, rt, _ := leaseRun(t, routeAndOther, source, nil, func(p *profile.Profile, _ *Options) { p.Name = "codex" })
+			broker := &fakeBroker{}
+			c.broker = broker
+			err := c.EnsureRunning(creds.Set{})
+			if err == nil || !strings.Contains(err.Error(), "policy mine (mcp other) declares MCP servers, which brig serves only to claude-code") {
+				t.Fatalf("EnsureRunning = %v, want the refusal of the person's own server", err)
+			}
+			if rt.boots != 0 || len(broker.calls) != 0 {
+				t.Errorf("a refused run booted %d times and asked the broker %v", rt.boots, broker.calls)
+			}
+		})
+	}
+}
+
+// isolatedNote is the one line a run is told when a lease's MCP server is why
+// its network is isolated.
+const isolatedNote = "brig: the network of this run is isolated, because the MCP server nofire of lease:team@12 is " +
+	"served by the credential broker, which the agent reaches only from an isolated network\n"
+
+// A claude-code run under a lease with the nofire server and no policy of the
+// person's is put on an isolated network, as a local MCP policy does, and is
+// told why in one line.
+func TestASuppliedMCPServerIsolatesAClaudeCodeRun(t *testing.T) {
+	var runs []MCPCredentialRun
+	c, _, out := leaseRun(t, "", leaseSource(leaseSet(false, true)), buildsCredential(&runs), nil)
+	if c.Network != NetIsolated || c.askedNetwork != NetShared {
+		t.Fatalf("network %s (asked %s), want isolated where shared was asked", c.Network, c.askedNetwork)
+	}
+	if out != isolatedNote {
+		t.Errorf("Load printed %q, want the one line %q", out, isolatedNote)
+	}
+	if !slices.Contains(c.services, mcpKind) {
+		t.Errorf("services = %v, want mcp", c.services)
+	}
+
+	// -q says nothing, and the posture is the same.
+	c, _, out = leaseRun(t, "", leaseSource(leaseSet(false, true)), buildsCredential(&runs), func(_ *profile.Profile, o *Options) {
+		o.Verbosity = Quiet
+	})
+	if c.Network != NetIsolated || out != "" {
+		t.Errorf("-q: network %s and output %q", c.Network, out)
+	}
+
+	// A run the person's own MCP server already isolates is told nothing
+	// about the network: the reason is theirs.
+	_, _, out = leaseRun(t, routeAndOther, leaseSource(leaseSet(false, true)), buildsCredential(&runs), nil)
+	if strings.Contains(out, "is isolated") {
+		t.Errorf("printed %q for a run the person's own policy isolates", out)
+	}
+}
+
+// A lease's server has only the build's credential. When the build has none
+// for it, the server is left out and named with the build's reason, the run
+// is not refused and not isolated for it, and the person's own nofire server
+// is still not applied: the lease owns the preset whether or not it is served.
+func TestASuppliedMCPServerWithNoCredentialIsLeftOut(t *testing.T) {
+	for name, tc := range map[string]struct {
+		hook MCPCredential
+		want string
+	}{
+		"a build with no hook": {nil, "this build has no credential for it"},
+		"a hook that says why": {func(context.Context, MCPCredentialRun) (MCPCredentials, error) {
+			return MCPCredentials{Unserved: map[string]string{"nofire": "https://lease.example could not be reached"}}, nil
+		}, "https://lease.example could not be reached"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, rt, out := leaseRun(t, wideNofire, leaseSource(leaseSet(false, true)), tc.hook, nil)
+			want := "brig: the MCP server nofire of lease:team@12 is not applied: " + tc.want + "\n"
+			if !strings.HasSuffix(out, want) {
+				t.Errorf("Load printed %q, want it to end %q", out, want)
+			}
+			if strings.Contains(out, "is isolated") || c.Network != NetShared {
+				t.Errorf("network %s and output %q: a server that is not served isolated the run", c.Network, out)
+			}
+			servers, _ := registeredMCP(t, c)
+			if rt.boots != 1 || len(servers) != 0 || len(c.Policies) != 0 {
+				t.Errorf("booted %d times with servers %+v and policies %v, want a run with no MCP server", rt.boots, servers, c.Policies)
+			}
+			if delivers(c, "nofire-token") {
+				t.Error("the secret of the person's nofire server is delivered to the guest")
+			}
+		})
+	}
+}
+
+// An offline run reaches no broker. A lease's server is left out of it and
+// named, and the run stays offline instead of being refused for a server the
+// person did not ask for.
+func TestASuppliedMCPServerIsLeftOutOfAnOfflineRun(t *testing.T) {
+	var runs []MCPCredentialRun
+	c, rt, out := leaseRun(t, "", leaseSource(leaseSet(true, true)), buildsCredential(&runs), func(_ *profile.Profile, o *Options) {
+		o.Network = "offline"
+	})
+	want := "brig: the MCP server nofire of lease:team@12 is not applied: an offline run reaches no MCP server\n"
+	if out != want {
+		t.Errorf("Load printed %q, want %q", out, want)
+	}
+	if c.Network != NetOffline || len(c.mcp) != 0 || len(runs) != 0 {
+		t.Errorf("network %s, MCP servers %+v, the build asked %+v", c.Network, c.mcp, runs)
+	}
+	if _, broker := registeredMCP(t, c); rt.boots != 1 || len(broker.mcpRegistered) != 0 {
+		t.Errorf("booted %d times and registered %+v", rt.boots, broker.mcpRegistered)
+	}
+}
+
+// With no supplied set, whether the build has no source or its source has no
+// opinion, as for a host with no lease or a lease that carries nothing brig
+// takes, the run is the one the person's policies make, and nothing is said.
+func TestNoSuppliedSetLeavesTheRunAsItWas(t *testing.T) {
+	type run struct {
+		policies, hosts, kept, store, origins []string
+		network                               Network
+		servers                               map[string]injector.MCPServer
+		routes                                int
+	}
+	load := func(source PolicySource) (run, string) {
+		c, _, out := leaseRun(t, routeAndOther, source, nil, nil)
+		servers, broker := registeredMCP(t, c)
+		return run{policies: c.Policies, hosts: allowedHosts(c), kept: c.routeSkipped, store: c.storeSecrets(),
+			origins: c.policyOrigins, network: c.Network, servers: servers, routes: len(broker.registered[0].Routes)}, out
+	}
+	plain, out := load(nil)
+	if out != "" || !slices.Equal(plain.policies, []string{"mine"}) || !slices.Equal(plain.hosts, []string{"mine.example"}) ||
+		plain.routes != 1 || len(plain.servers) != 1 {
+		t.Fatalf("with no source: %+v, printed %q: the fixture is wrong", plain, out)
+	}
+	asked := 0
+	none, out := load(func(context.Context, PolicyRun) (*PolicySet, error) { asked++; return nil, nil })
+	if asked != 1 || out != "" {
+		t.Errorf("the source was asked %d times and Load printed %q", asked, out)
+	}
+	if !slices.Equal(none.policies, plain.policies) || !slices.Equal(none.hosts, plain.hosts) ||
+		!slices.Equal(none.kept, plain.kept) || !slices.Equal(none.store, plain.store) || none.origins != nil ||
+		none.network != plain.network || none.routes != plain.routes || len(none.servers) != len(plain.servers) {
+		t.Errorf("a source with no opinion changed the run:\n%+v\n%+v", none, plain)
+	}
+	if o, p := none.servers["other"], plain.servers["other"]; o.Policy != p.Policy || o.Source != nil ||
+		o.Server.Credential.SecretRef.Name != p.Server.Credential.SecretRef.Name {
+		t.Errorf("the person's server registered as %+v, want %+v", o, p)
+	}
+}

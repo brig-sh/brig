@@ -413,7 +413,9 @@ func (c *Config) conflictRoutes() []PlanRoute {
 	out := []PlanRoute{}
 	for i, doc := range c.policyDocs {
 		from := doc.Metadata.Name
-		if i < len(c.policyOrigins) {
+		// A policy read from the policy directory has no origin, beside a
+		// supplied one that has.
+		if i < len(c.policyOrigins) && c.policyOrigins[i] != "" {
 			from = c.policyOrigins[i]
 		}
 		routes, err := policy.Routes([]policy.Policy{doc})

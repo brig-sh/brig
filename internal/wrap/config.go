@@ -466,67 +466,6 @@ type Options struct {
 	services []string
 }
 
-// localPolicies reports whether the run would bind a policy of its own: one
-// the caller resolved, or one named by the profile or an attachment. It reads
-// names only, so a source that replaces them is not held up by a document that
-// would not have parsed.
-func localPolicies(t profile.Profile, slug string, given *PolicySet) bool {
-	if given != nil {
-		return len(given.Docs) > 0
-	}
-	names, _ := policy.EffectivePolicies(t, slug, policy.Dir())
-	return len(names) > 0
-}
-
-// hostKept is what the run's own policies keep off the guest: the secrets
-// their routes inject and their MCP servers' credentials name, and whether a
-// route of theirs reaches GitHub, which keeps GH_TOKEN and GITHUB_TOKEN on
-// the host whatever secret they name (see withoutGitHubToken).
-type hostKept struct {
-	secrets map[string]string
-	github  string
-}
-
-// localBrokered is what the run's own policies keep off the guest, read
-// from the policies as written. given is the set a caller resolved itself,
-// or nil to read the profile's and the attachments' from the policy
-// directory. A bound policy that does not load refuses the run, as it does
-// without a supplied set: its secrets are not known, so none could be kept
-// back.
-func localBrokered(t profile.Profile, slug string, given *PolicySet) (hostKept, error) {
-	var docs []policy.Policy
-	if given != nil {
-		docs = given.Docs
-	} else {
-		var err error
-		if docs, _, err = policy.ResolvePolicies(t, slug, policy.Dir()); err != nil {
-			return hostKept{}, fmt.Errorf("a policy bound to this run does not load, so brig cannot tell which "+
-				"secrets it keeps on the host, and the run did not start: %w", err)
-		}
-	}
-	kept := hostKept{secrets: map[string]string{}}
-	for _, p := range docs {
-		for _, r := range p.Spec.Routes {
-			for _, name := range routeSecretNames(r) {
-				kept.secrets[name] = r.Name
-			}
-		}
-		for _, m := range p.Spec.MCP {
-			if m.Credential != nil && m.Credential.SecretRef.Name != "" {
-				kept.secrets[m.Credential.SecretRef.Name] = m.Name
-			}
-		}
-	}
-	routes, _, err := routesOf(docs)
-	if err != nil {
-		return hostKept{}, fmt.Errorf("the routes of the policies bound to this run do not resolve, so brig cannot "+
-			"tell which secrets they keep on the host, and the run did not start: %w", err)
-	}
-	api, git := githubRoutes(routes)
-	kept.github = firstNonEmpty(git, api)
-	return kept, nil
-}
-
 // Load resolves the configuration for one invocation.
 func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	envAgent := t.Name
@@ -845,20 +784,18 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	//
 	// A caller that resolved the policies itself hands them over, and the
 	// directory is not read: see PolicySet.
-	// The set a PolicySource supplies stands in for the caller's own, the
-	// profile's and the attachments' alike, and is the one set this run
-	// reads. A source that has no opinion leaves o.Policies as it was.
 	set := o.Policies
-	// keepLocal are the secrets the run's own policies keep on the host,
-	// read only when a supplied set replaces those policies. See
-	// localBrokered.
-	var keepLocal hostKept
+	// The set a PolicySource supplies is laid over those policies: it owns
+	// the egress it carries and each MCP preset it names, and the rest of the
+	// run's own policies stays. A source that has no opinion supplies none.
+	// See supplied.go.
+	var supplied *PolicySet
 	if o.PolicySource != nil {
 		run := PolicyRun{Profile: t.Name, Session: slug, Sandbox: vmName, Project: o.Project, Verbosity: o.Verbosity}
 		if o.Target != nil {
 			run.Target = o.Target.Name
 		}
-		supplied, err := o.PolicySource(context.Background(), run)
+		supplied, err = o.PolicySource(context.Background(), run)
 		if err != nil {
 			var refusal *PolicyRefusal
 			if errors.As(err, &refusal) {
@@ -867,27 +804,106 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 			return nil, fmt.Errorf("the policy source failed, so the run did not start: %w", err)
 		}
 		if supplied != nil {
-			if o.Verbosity >= Normal && localPolicies(t, slug, o.Policies) {
-				Stderr.Say("the policies you named are not applied: this build supplies the policy of the run")
-			}
-			if keepLocal, err = localBrokered(t, slug, o.Policies); err != nil {
+			if err := checkSupplied(supplied); err != nil {
 				return nil, err
 			}
-			set = supplied
 		}
 	}
 	var bound []policy.Policy
-	var policies []string
+	var policies, policyOrigins []string
 	if set != nil {
-		bound = set.Docs
-		for _, p := range bound {
-			policies = append(policies, p.Metadata.Name)
-		}
+		bound, policyOrigins = set.Docs, set.Origins
+		policies = policyNames(bound)
 	} else {
 		bound, policies, err = policy.ResolvePolicies(t, slug, policy.Dir())
 		if err != nil && strictErr == nil {
 			strictErr = err
 		}
+	}
+	// over is the supplied set over the run's own policies. The steps below
+	// may still take an MCP server of the set out of the run.
+	var over *overlay
+	if supplied != nil {
+		l := lay(bound, policyOrigins, supplied)
+		over = &l
+		if o.Verbosity >= Normal && over.note != "" {
+			Stderr.Say(over.note)
+		}
+		// Only claude-code is pointed at MCP servers. A policy of the
+		// person's that names one for another agent refuses the run (see
+		// mcpRefusal), since they can detach it. They cannot detach a
+		// supplied one, so it is left out and named, and the run starts with
+		// everything else the set carries. An offline run is left as it was
+		// asked for on the same ground: it reaches no broker, and the set's
+		// server is an addition, not a rule the run would escape.
+		if names := over.suppliedMCP(); len(names) > 0 {
+			why := ""
+			switch {
+			case !mcpWiredTo(o.Target, t.Name):
+				why = "brig serves MCP servers only to claude-code, and this run is of " + mcpAgentOf(o.Target, t.Name)
+			case network == NetOffline:
+				why = "an offline run reaches no MCP server"
+			}
+			if why != "" {
+				over.dropMCP(func(string) bool { return true })
+				if o.Verbosity >= Normal {
+					Stderr.Say(suppliedMCPNote(names, over.label) + " not applied: " + why)
+				}
+			}
+		}
+		bound, policyOrigins = over.docs, over.origins
+	}
+	// MCP servers are a guest service, served at brig.internal, and take
+	// the posture below as every service does. A secret an MCP server's
+	// credential names stays on the host as a route's does, withheld in the
+	// same step.
+	mcp, mcpErr := policy.MCPServers(bound)
+	// Asked before the secrets are withheld, since a server a source serves
+	// needs no secret in the store. Options has no NoTerminal: brigd, which
+	// sets one on the Config, passes no hook.
+	var mcpCreds MCPCredentials
+	if mcpErr == nil {
+		var ofSet []string
+		if over != nil {
+			ofSet = over.suppliedMCP()
+		}
+		mcpCreds, err = askMCPCredential(o.MCPCredential, mcp, ofSet, MCPCredentialRun{Profile: t.Name,
+			Sandbox: vmName, NoTerminal: !IsTerminal(os.Stdin), Verbosity: o.Verbosity})
+		if err != nil {
+			return nil, err
+		}
+		// A supplied server names no secret, so the build's credential is
+		// the only one it can have. Without it the server is left out and
+		// named. The run is not refused, as it is for a server of the
+		// person's that they can give a secretRef.
+		var unserved []string
+		for _, e := range mcp {
+			if slices.Contains(ofSet, e.Server.Name) && mcpSourceFor(e, mcpCreds.Sources) == nil {
+				unserved = append(unserved, e.Server.Name)
+			}
+		}
+		if len(unserved) > 0 {
+			over.dropMCP(func(name string) bool { return slices.Contains(unserved, name) })
+			bound, policyOrigins = over.docs, over.origins
+			mcp, mcpErr = policy.MCPServers(bound)
+			for _, name := range unserved {
+				why := mcpCreds.Unserved[name]
+				if why == "" {
+					why = "this build has no credential for it"
+				}
+				if o.Verbosity >= Normal {
+					Stderr.Say(suppliedMCPNote([]string{name}, over.label) + " not applied: " + printable(why))
+				}
+			}
+		}
+	}
+	if over != nil {
+		policies = policyNames(bound)
+	}
+	// otherServices are the services the run has whatever its policies say.
+	otherServices := len(o.services)
+	if mcpErr == nil && len(mcp) > 0 {
+		o.services = append(slices.Clone(o.services), mcpKind)
 	}
 	egress := policy.Merge(bound)
 	askedNet := network
@@ -902,87 +918,53 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// By index, not by metadata.name: two documents from two places can
 	// carry one name, and the plan has to say which one a route came from.
 	var routeOrigin map[string]string
-	if set != nil {
+	if set != nil || over != nil {
 		routeOrigin = map[string]string{}
 		for i, p := range bound {
 			for _, r := range p.Spec.Routes {
-				if i < len(set.Origins) {
-					routeOrigin[r.Name] = set.Origins[i]
+				if i < len(policyOrigins) {
+					routeOrigin[r.Name] = policyOrigins[i]
 				}
 			}
 		}
 	}
-	// MCP servers are a guest service, served at brig.internal, and take
-	// the posture below as every service does. A secret an MCP server's
-	// credential names stays on the host as a route's does, withheld in the
-	// same step.
-	mcp, mcpErr := policy.MCPServers(bound)
-	if mcpErr == nil && len(mcp) > 0 {
-		o.services = append(slices.Clone(o.services), mcpKind)
-	}
-	// Asked before the secrets are withheld, since a server a source serves
-	// needs no secret in the store. Options has no NoTerminal: brigd, which
-	// sets one on the Config, passes no hook.
-	var mcpCreds MCPCredentials
-	if mcpErr == nil {
-		mcpCreds, err = askMCPCredential(o.MCPCredential, mcp, MCPCredentialRun{Profile: t.Name,
-			Sandbox: vmName, NoTerminal: !IsTerminal(os.Stdin), Verbosity: o.Verbosity})
-		if err != nil {
-			return nil, err
-		}
+	// A server of the person's that a supplied set stands in for is not
+	// applied, and the secret it names stays on the host all the same: the
+	// person chose to keep it there, and a set from elsewhere does not change
+	// that. It is withheld in the step below with the others. No server of
+	// this run reads it, so the store need not hold it.
+	var withheld map[string]string
+	if over != nil {
+		withheld = over.withheld
 	}
 	var routeSkipped, unreadSecrets []string
 	var routeDecls []profile.SecretDecl
-	if (routesErr == nil && len(routes) > 0) || (mcpErr == nil && len(mcp) > 0) {
+	served := (routesErr == nil && len(routes) > 0) || (mcpErr == nil && len(mcp) > 0)
+	if served || len(withheld) > 0 {
 		routeDecls = t.Secrets
 		brokered := brokeredSecrets(routes)
 		unreadSecrets = sourceReplacedSecrets(brokered, mcp, mcpCreds.Sources)
 		maps.Copy(brokered, brokeredMCPSecrets(mcp))
+		for name, server := range withheld {
+			if _, read := brokered[name]; !read {
+				brokered[name] = server
+				unreadSecrets = append(unreadSecrets, name)
+			}
+		}
+		slices.Sort(unreadSecrets)
 		t, bindings, routeSkipped = withBrokered(t, bindings, brokered)
-		if network != NetOffline {
+		if served && network != NetOffline {
 			network = NetIsolated
 		}
 	}
-	// A supplied set drops the routes and MCP servers of the run's own
-	// policies, and with them the step above that keeps their secrets out of
-	// the guest. The person chose to keep those secrets on the host, and a
-	// set from elsewhere does not change that: they are withheld all the
-	// same, so the guest loses the upstream and never gains the secret. They
-	// are not added to routeSkipped, since no route of this run reads them.
-	if len(keepLocal.secrets) > 0 || keepLocal.github != "" {
-		var kept []string
-		t, bindings, kept = withBrokered(t, bindings, keepLocal.secrets)
-		// A route that reaches GitHub keeps the host's GitHub token out of
-		// the guest whatever secret it names (withoutGitHubToken), and that
-		// holds when the route is not applied too.
-		forwardGH := strict("FORWARD_GITHUB_TOKEN", false)
-		if keepLocal.github != "" && forwardGH {
-			for _, b := range bindings {
-				if slices.Contains(githubTokenVars, b.Name) {
-					envWarnings = append(envWarnings, fmt.Sprintf("forwarding %s because %s is set: the real token is in "+
-						"the guest, and route %s of your policies is not applied", b.Name,
-						env.setting("FORWARD_GITHUB_TOKEN"), keepLocal.github))
-				}
-			}
-		}
-		if keepLocal.github != "" && !forwardGH {
-			drop := func(in []profile.EnvBinding) []profile.EnvBinding {
-				return slices.DeleteFunc(slices.Clone(in), func(b profile.EnvBinding) bool {
-					if slices.Contains(githubTokenVars, b.Name) {
-						kept = append(kept, b.Name)
-						return true
-					}
-					return false
-				})
-			}
-			t.Env = drop(t.Env)
-			bindings = drop(bindings)
-		}
-		slices.Sort(kept)
-		kept = slices.Compact(kept)
-		if o.Verbosity >= Normal && len(kept) > 0 {
-			Stderr.Say("kept on the host, and not given to the agent, because the policies that route them are not applied: " +
-				strings.Join(kept, ", "))
+	// The person asked for another posture, and nothing they wrote isolates
+	// the run: the set's MCP server does. Said once, so the posture in the
+	// envelope has a reason they can see.
+	if over != nil && mcpErr == nil && network == NetIsolated && askedNet != NetIsolated && !over.ownIsolates() &&
+		otherServices == 0 && o.Verbosity >= Normal {
+		if names := over.suppliedMCP(); len(names) > 0 {
+			Stderr.Say("the network of this run is isolated, because " + suppliedMCPNote(names, over.label) +
+				" served by the credential broker, which the agent reaches only from an isolated network")
 		}
 	}
 	// A service takes the posture for the reason a route does: the guest
@@ -1025,11 +1007,6 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if network != askedNet {
 		origins.NetworkAsked = string(askedNet)
 	}
-	var policyOrigins []string
-	if set != nil {
-		policyOrigins = set.Origins
-	}
-
 	c := &Config{
 		Profile:        t,
 		Runtime:        rt,
