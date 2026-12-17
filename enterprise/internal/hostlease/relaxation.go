@@ -51,8 +51,11 @@ func RevertRelaxation(rt any, sandbox string) error {
 }
 
 // CannotSwap reports whether err is the sandbox's enforcer saying it cannot
-// hold a relaxation at all: no swap API, or no deadline in the kernel. Asking
-// again will not help, and the sandbox stays on the base policy.
+// hold a relaxation at all: no swap API, no deadline in the kernel, or no
+// enforcer to swap (a sandbox run with --network offline, or one whose
+// resolver is gone). Asking again will not help, and the sandbox stays on the
+// base policy.
 func CannotSwap(err error) bool {
-	return errors.Is(err, runtime.ErrNoSwapAPI) || errors.Is(err, egress.ErrNoKernelDeadline)
+	return errors.Is(err, runtime.ErrNoSwapAPI) || errors.Is(err, egress.ErrNoKernelDeadline) ||
+		errors.Is(err, runtime.ErrNoEgressEnforcer)
 }
