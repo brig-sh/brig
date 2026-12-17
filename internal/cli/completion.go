@@ -277,6 +277,19 @@ func complete(words []string) (string, []string) {
 	return dirNone, nil
 }
 
+// CompletePolicy is what completion offers after brig policy, for a build
+// that stands in for brig policy to add a subcommand: a registered verb's
+// Complete is asked instead of the core's table, so without this the build
+// offers nothing there. A Complete returns names only, so where the core
+// would complete a path (the file of brig policy render-cilium) this offers
+// nothing.
+func CompletePolicy(rest []string, cur string) []string {
+	if directive, words := completeGroup("policy", rest, cur); directive == dirNames {
+		return words
+	}
+	return nil
+}
+
 // completeRunLine answers for a lifecycle verb: flags, then the ref, then
 // run's project directory. Past that the tokens are the agent's.
 func completeRunLine(verb string, rest []string, cur string) (string, []string) {

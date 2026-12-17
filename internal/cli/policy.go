@@ -1379,3 +1379,7 @@ func checkPolicy(args []string) error {
 // policy registers the verb itself, and hands every other subcommand here so
 // that they stay the core's.
 func Policy(args []string) error { return policyCmd(args) }
+
+// PolicyUsage is the core's text for brig policy --help, for a build that
+// stands in for brig policy to add to it.
+func PolicyUsage() string { return policyUsage }
