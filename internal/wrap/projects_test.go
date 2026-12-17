@@ -183,3 +183,47 @@ func TestAProjectAndTheStateDirectoryMayNotContainEachOther(t *testing.T) {
 		t.Errorf("a sibling state directory: %v", err)
 	}
 }
+
+// The egress resolver's control socket, which takes a swap that relaxes a
+// sandbox's egress, lives in the egress directory under the gateway
+// directory. A host directory a guest mounts may not hold the gateway
+// directory, nor lie inside the egress directory: the guest runs as you, and
+// the socket's mode does not keep it out. The project is checked with the
+// gateway directory moved away from the state directory, and the guest home
+// and the project are checked at the boot.
+func TestAMountMayNotReachTheGatewayDirectory(t *testing.T) {
+	isolateState(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := filepath.Join(base, "home", "gw")
+	t.Setenv("BRIG_GATEWAY_DIR", gw)
+	t.Setenv("BRIG_STATE_DIR", filepath.Join(base, "state"))
+	home := filepath.Join(base, "home")
+
+	if err := CheckProjectState(home); err == nil || !strings.Contains(err.Error(), "gateway directory") {
+		t.Errorf("CheckProjectState of a project holding the gateway directory: %v", err)
+	}
+	for name, c := range map[string]*Config{
+		"a guest home holding the gateway directory": {Workspace: home},
+		"a project holding the gateway directory":    {Workspace: filepath.Join(base, "w"), Project: home, ProjectReal: home},
+		"a guest home that is the gateway directory": {Workspace: gw},
+		"a guest home inside the egress directory":   {Workspace: filepath.Join(gw, "egress", "x")},
+		"a project inside the egress directory":      {Workspace: filepath.Join(base, "w"), Project: filepath.Join(gw, "egress"), ProjectReal: filepath.Join(gw, "egress")},
+	} {
+		if err := c.mountRefusal(); err == nil {
+			t.Errorf("%s was not refused", name)
+		}
+	}
+	// A guest home brig chose lies inside the gateway directory by default,
+	// under homes/, and is fine. So is a sibling.
+	for name, c := range map[string]*Config{
+		"a home beside the egress directory": {Workspace: filepath.Join(gw, "homes", "brig-x")},
+		"a sibling":                          {Workspace: filepath.Join(base, "home2"), Project: filepath.Join(base, "repo"), ProjectReal: filepath.Join(base, "repo")},
+	} {
+		if err := c.mountRefusal(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

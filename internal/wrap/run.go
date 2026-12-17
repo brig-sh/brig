@@ -179,6 +179,20 @@ func (c *Config) backendRefusal(hypervisor string) error {
 	return c.checkBackend(hypervisor)
 }
 
+// mountRefusal refuses a guest home or a project that reaches brig's gateway
+// directory. See checkMountGateway.
+func (c *Config) mountRefusal() error {
+	if c.Workspace != "" {
+		if err := checkMountGateway(c.Workspace, "the guest home"); err != nil {
+			return err
+		}
+	}
+	if c.Project != "" {
+		return checkMountGateway(c.ProjectReal, "the project")
+	}
+	return nil
+}
+
 // EnsureRunning brings the sandbox up if it is not already, and makes sure
 // the one that is up is mounting this workspace.
 func (c *Config) EnsureRunning(set creds.Set) (err error) {
@@ -199,6 +213,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// sandbox another name already owns is refused here rather than dropped
 	// into that sandbox's home directory. See slugclaim.go.
 	if err := c.claimSlug(); err != nil {
+		return err
+	}
+	// Before anything is prepared or booted: the guest home and the project
+	// are mounted read-write, and neither may reach the egress resolvers'
+	// control sockets. See checkMountGateway.
+	if err := c.mountRefusal(); err != nil {
 		return err
 	}
 	// Read once, so the preflight below and the spec built later cannot
