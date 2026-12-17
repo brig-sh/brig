@@ -57,7 +57,15 @@ type relaxer struct {
 	refused map[string]bool
 	// last is the relaxation of the kept lease at the last step.
 	last *hostlease.Relaxation
+	// stepped is set once a step has read a verified lease. Before that,
+	// last says nothing: it is nil on every agent start.
+	stepped bool
 }
+
+// releaseBudget bounds how long release waits for the reverts, so an
+// enforcer that does not answer cannot hold an exiting agent. A variable so
+// the tests can shorten it.
+var releaseBudget = 10 * time.Second
 
 // step brings each sandbox in running to the relaxation the kept lease holds
 // at now. A swap or a revert that fails for a reason that may pass is logged
@@ -87,6 +95,14 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 	// The kept relaxation ended or changed early. A run may have swapped it
 	// into a sandbox this agent has not seen yet; that sandbox is put back too.
 	endedEarly := x.last.Active(now) && !x.last.Same(want)
+	// The first step of an agent knows nothing of what an earlier agent put
+	// in force: one that died, and whose relaxation ended early while no
+	// agent ran, left the sandboxes relaxed until not_after. With nothing to
+	// want, every running sandbox is put back once.
+	if !x.stepped && want == nil {
+		endedEarly = true
+	}
+	x.stepped = true
 	x.last = want
 
 	for name := range running {
@@ -105,6 +121,55 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 			// no reverted line goes either. A sandbox with no swap in force
 			// is put back to what it already has.
 			_ = hostlease.RevertRelaxation(x.rt, name)
+		}
+	}
+}
+
+// release puts the base back on each sandbox this agent relaxed whose
+// relaxation is still before its not_after. It is for an agent that exits
+// because the host was logged out, failed its gate, or was refused or
+// revoked: what this agent put in force is known only to it, and no agent is
+// left to end it early. It is best effort and waits at most releaseBudget; a
+// sandbox it could not put back keeps the relaxation until its enforcer ends
+// it at not_after.
+func (x *relaxer) release(now time.Time) {
+	type result struct {
+		name string
+		cur  *hostlease.Relaxation
+		err  error
+	}
+	var todo []result
+	for name, cur := range x.applied {
+		if cur.Active(now) {
+			todo = append(todo, result{name: name, cur: cur})
+		}
+	}
+	// One at a time: sandboxes on hull's shared network share one gateway.
+	// The channel holds every result, so the goroutine ends even after a
+	// timeout.
+	results := make(chan result, len(todo))
+	go func() {
+		for _, r := range todo {
+			r.err = hostlease.RevertRelaxation(x.rt, r.name)
+			results <- r
+		}
+	}()
+	n := len(todo)
+	timeout := time.NewTimer(releaseBudget)
+	defer timeout.Stop()
+	for ; n > 0; n-- {
+		select {
+		case r := <-results:
+			if r.err != nil {
+				x.logf("could not end the relaxation of %s on exit: %s; its enforcer ends it at %s",
+					r.name, cleanReason(r.err), r.cur.NotAfter.Format(time.RFC3339))
+				continue
+			}
+			delete(x.applied, r.name)
+			x.line(now, r.cur.ID, r.name, relaxReverted)
+		case <-timeout.C:
+			x.logf("gave up ending %d relaxations on exit after %s; their enforcers end them at not_after", n, releaseBudget)
+			return
 		}
 	}
 }
