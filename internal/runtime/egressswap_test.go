@@ -382,3 +382,31 @@ func TestNerdctlSwapToADeadControlSocketCannotSwap(t *testing.T) {
 		t.Errorf("revert: %v, want a plain error to try again", err)
 	}
 }
+
+// A sandbox with no egress enforcer answers a swap and a revert with an error
+// that reads as ErrNoEgressEnforcer, on both runtimes, so the host agent can
+// refuse it once instead of asking every step for a relaxation's life.
+func TestSwapOfASandboxWithNoEnforcerIsRecognisable(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "brig-swap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	scratchIsolatedDir(t)
+	t.Setenv("BRIG_GATEWAY_DIR", dir)
+	until := time.Now().Add(time.Hour)
+
+	n := &nerdctl{bin: "nerdctl"}
+	if err := n.SwapEgress("brig-gone", Egress{Default: "allow"}, until); !errors.Is(err, ErrNoEgressEnforcer) {
+		t.Errorf("nerdctl, no resolver: %v, want ErrNoEgressEnforcer", err)
+	}
+	if err := n.RevertEgress("brig-gone"); !errors.Is(err, ErrNoEgressEnforcer) {
+		t.Errorf("nerdctl revert, no resolver: %v, want ErrNoEgressEnforcer", err)
+	}
+	h := &hull{}
+	if err := h.SwapEgress("brig-offline", Egress{Default: "allow"}, until); !errors.Is(err, ErrNoEgressEnforcer) {
+		t.Errorf("hull, on no network brig owns: %v, want ErrNoEgressEnforcer", err)
+	} else if !strings.Contains(err.Error(), "--network offline") {
+		t.Errorf("hull: the message changed: %v", err)
+	}
+}

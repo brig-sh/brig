@@ -671,7 +671,7 @@ func egressControl(name string) (string, error) {
 func resolverControl(name string) (string, error) {
 	pid, ok := resolverPID(name)
 	if !ok {
-		return "", fmt.Errorf("no egress resolver runs for %s, so it has no egress rules to swap", name)
+		return "", noEnforcerf("no egress resolver runs for %s, so it has no egress rules to swap", name)
 	}
 	sock, err := egressControl(name)
 	if err != nil {
