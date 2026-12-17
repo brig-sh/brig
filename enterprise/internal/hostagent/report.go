@@ -425,7 +425,9 @@ type reporterState struct {
 }
 
 // loop reports until a gate fails, a refusal stands, or the host has been idle
-// for idleStop.
+// for idleStop. When it ends because the host is logged out, failed its gate,
+// or was refused or revoked, it first takes the relaxations it put in force off
+// the sandboxes, as no agent is left to end them early.
 func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, rx *relaxer, logf func(string, ...any)) {
 	hb, ge, idle := c.Heartbeat, c.GateEvery, c.IdleStop
 	t := time.NewTicker(c.ReportInterval)
@@ -438,6 +440,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		// brig logout, which writes it, frees the lock without waiting a minute.
 		if _, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
 			logf("a stop marker was written; exiting")
+			rx.release(c.Now())
 			return
 		}
 		if now.Sub(lastGate) >= ge {
@@ -445,6 +448,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			np, ok, reason := g.check()
 			if !ok {
 				logf("stopping: %s", reason)
+				rx.release(c.Now())
 				return
 			}
 			p = np
@@ -458,6 +462,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		live := len(rs.view.Running()) > 0
 		if rn.step(ctx, now, p.rec, live) {
 			c.markRevoked(p.rec.Deployment, logf)
+			rx.release(c.Now())
 			return
 		}
 		// After the renewal, so a relaxation the fresh lease gained or lost
@@ -483,6 +488,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 					return
 				}
 				c.markStopped(stateDir, reason, logf)
+				rx.release(c.Now())
 				return
 			}
 		}
@@ -492,6 +498,9 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		}
 		if !c.waitTick(ctx, t, stateDir) {
 			logf("a stop marker was written; exiting")
+			if ctx.Err() == nil {
+				rx.release(c.Now())
+			}
 			return
 		}
 	}
