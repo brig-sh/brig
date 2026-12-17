@@ -214,6 +214,24 @@ func TestPolicyHandsOtherSubcommandsToTheCore(t *testing.T) {
 	}
 }
 
+// The usage and the --ttl refusal spell the bounds the command checks, so a
+// change to hostlease.RelaxMaxTTL cannot leave the help naming the old one.
+func TestTheTTLTextFollowsItsBounds(t *testing.T) {
+	for d, s := range map[time.Duration]string{time.Minute: "1m", 8 * time.Hour: "8h", 90 * time.Minute: "1h30m", 90 * time.Second: "1m30s"} {
+		if got := shortDuration(d); got != s {
+			t.Errorf("shortDuration(%s) = %q, want %q", d, got, s)
+		}
+	}
+	want := ttlRange()
+	if !strings.Contains(strings.Join(strings.Fields(relaxUsage), " "), want+", "+shortDuration(relaxDefaultTTL)+" when omitted") {
+		t.Errorf("the usage does not say --ttl is %s, %s when omitted:\n%s", want, shortDuration(relaxDefaultTTL), relaxUsage)
+	}
+	_, err := parseRelax([]string{"--lift", "all", "--reason", "r", "--ttl", (relaxMaxTTL + time.Hour).String()})
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("--ttl past the bound: err = %v, want it to say %s", err, want)
+	}
+}
+
 // brig policy is registered here, so completion asks this command, not the
 // core's table: it offers the core's subcommands and relax beside them, and
 // relax's own words after it.
