@@ -238,7 +238,7 @@ func TestPolicySourceOutage(t *testing.T) {
 			if tc.held != nil {
 				// An earlier run held this lease. Build it at the time it was issued.
 				sg := e.signer.signMap(t, tc.held)
-				l, err := VerifyLease(e.rec, sg.Statement, sg.Signature, sg.KeyID, testNow, nil)
+				l, err := VerifyLease(e.rec, sg.Statement, sg.Signature, sg.KeyID, testNow, nil, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
