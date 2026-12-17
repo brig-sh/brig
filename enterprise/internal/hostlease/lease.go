@@ -166,6 +166,13 @@ func (p LeasePolicy) Origin() string {
 // one deployment.
 type Floors map[string]int64
 
+// FloorIssued is, by policy scope, the issued_at of the newest lease this host
+// accepted at the scope's head_seq floor, for one deployment. A scope with
+// none has the zero time. The deployment may end a relaxation without raising
+// head_seq, so the floor alone lets an earlier lease of the same head_seq,
+// one that still carries the ended relaxation, verify again.
+type FloorIssued map[string]time.Time
+
 // ErrLeaseInvalid is what every verification failure matches with errors.Is.
 // A caller that must tell a bad lease from an outage tests for it.
 var ErrLeaseInvalid = errors.New("the lease did not verify")
@@ -247,11 +254,15 @@ type statementPolicy struct {
 //     issued_at plus egress.MaxSwapSpan, and an egress whose digest is that of
 //     its bytes as signed, and the egress parses as an egress section of a
 //     policy (ErrPolicy)
+//  9. a lease that carries a relaxation, at the head_seq floor of its scope,
+//     was issued no earlier than the issued_at kept for that floor
+//     (ErrOlderLease); a lease with no relaxation is not held to it, since
+//     replaying one can only take a relaxation away
 //
 // An expired lease is valid: expiry is a fact the caller reports, not a
 // failure. The bytes are never re-encoded before the signature is checked.
 // Every error matches ErrLeaseInvalid.
-func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string, now time.Time, floors Floors) (Lease, error) {
+func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string, now time.Time, floors Floors, issued FloorIssued) (Lease, error) {
 	// A record pinned to ed25519 verifies nothing: the deployment no longer
 	// signs with that key, so whatever verifies with it is not from the
 	// deployment of today.
@@ -327,6 +338,11 @@ func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string,
 	if relaxed {
 		if l.Relaxation, err = parseRelaxation(st.Relaxation, p, l.IssuedAt); err != nil {
 			return Lease{}, err
+		}
+		if floor, ok := floors[p.Scope]; ok && p.HeadSeq == floor && l.IssuedAt.Before(issued[p.Scope]) {
+			// An earlier lease of the floor's head_seq, replayed: the newer one
+			// this host accepted may have dropped the relaxation it carries.
+			return Lease{}, ErrOlderLease
 		}
 	}
 	return l, nil

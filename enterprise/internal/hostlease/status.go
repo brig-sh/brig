@@ -94,13 +94,13 @@ func (s *LeaseStore) Verified(rec HostRecord, now time.Time) (Lease, error) {
 	if leaseBlob == nil {
 		return Lease{}, ErrNoLease
 	}
-	floors, floorBlob := s.floors(rec.Deployment)
+	floors, issued, floorBlob := s.floors(rec.Deployment)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.verified.matches(leaseBlob, floorBlob, rec) {
 		return s.verified.l, nil
 	}
-	l, err := VerifyLease(rec, stored.Statement, stored.Signature, stored.KeyID, now, floors)
+	l, err := VerifyLease(rec, stored.Statement, stored.Signature, stored.KeyID, now, floors, issued)
 	if err != nil {
 		return Lease{}, err
 	}

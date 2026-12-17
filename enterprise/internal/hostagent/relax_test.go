@@ -59,7 +59,7 @@ func relaxedStatement(e *env, issued, expires time.Time, relax map[string]any) [
 func (e *env) keepRelaxed(t *testing.T, issued time.Time, relax map[string]any) {
 	t.Helper()
 	b := relaxedStatement(e, issued, issued.Add(time.Hour), relax)
-	l, err := hostlease.VerifyLease(e.rec, b, e.signer.Sign(b), e.rec.SigningKeyID, issued, nil)
+	l, err := hostlease.VerifyLease(e.rec, b, e.signer.Sign(b), e.rec.SigningKeyID, issued, nil, nil)
 	if err != nil {
 		t.Fatalf("the test lease did not verify: %v", err)
 	}

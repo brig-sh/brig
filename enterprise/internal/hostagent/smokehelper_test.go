@@ -176,7 +176,7 @@ func agentHelper(out io.Writer, args []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	l, err := hostlease.VerifyLease(rec, lease, leaseSig, rec.SigningKeyID, now, nil)
+	l, err := hostlease.VerifyLease(rec, lease, leaseSig, rec.SigningKeyID, now, nil, nil)
 	if err != nil {
 		return fail(err)
 	}
