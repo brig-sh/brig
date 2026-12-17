@@ -690,3 +690,29 @@ func TestTheResolverBootsWithoutItsControlSocket(t *testing.T) {
 		t.Error("a control socket exists after its listen failed")
 	}
 }
+
+// A swap that brings a deny rule for a literal host has that host's address
+// in deny_host before the heartbeat lets a new connection through. The pin
+// goes in the transaction that installs the relaxed table, ahead of the
+// heartbeat, so a guest that dials a known address of the host is refused
+// from the first packet.
+func TestASwapPinsItsDeniedHostsBeforeTheHeartbeat(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	g.r.Upstream = []string{fakeUpstream(t, "198.51.100.7")}
+	g.s.mu.Lock()
+	defer g.s.mu.Unlock()
+	if err := g.s.apply(context.Background(), mustParse(t, "allow", nil, []string{"host=blocked.test"}), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	blob, _ := os.ReadFile(g.scripts)
+	all := string(blob)
+	pin := strings.Index(all, "add element inet t deny_host { 198.51.100.7 timeout ")
+	beat := strings.LastIndex(all, strings.SplitN(HeartbeatScript("t", "br-t", HeartbeatLapse), "\n", 2)[0])
+	if pin < 0 || beat < 0 || pin > beat {
+		t.Errorf("the denied host was not in deny_host before the heartbeat (pin at %d, heartbeat at %d):\n%s", pin, beat, all)
+	}
+	swap := tables(t, g.scripts)
+	if last := swap[len(swap)-1]; !strings.Contains(last, "deny_host { 198.51.100.7 ") {
+		t.Errorf("the swap's transaction does not hold the denied host's address:\n%s", last)
+	}
+}

@@ -479,11 +479,8 @@ func (r *Resolver) WatchHosts(ctx context.Context, interval time.Duration) {
 }
 
 func (r *Resolver) refreshHost(ctx context.Context, res *net.Resolver, host, set string, lifetime time.Duration) {
-	ctx, cancel := context.WithTimeout(ctx, upstreamTimeout)
-	defer cancel()
-	addrs, err := res.LookupNetIP(ctx, "ip4", host)
-	if err != nil {
-		r.logf("egress: cannot resolve %s, keeping its current addresses: %v", host, err)
+	addrs, ok := r.lookupHost(ctx, res, host)
+	if !ok {
 		return
 	}
 	r.pinMu.RLock()
@@ -498,4 +495,36 @@ func (r *Resolver) refreshHost(ctx context.Context, res *net.Resolver, host, set
 		return
 	}
 	r.remember(host, addrs, true)
+}
+
+// lookupHost resolves host within upstreamTimeout. A host that does not
+// resolve in time is logged, and keeps the addresses it had.
+func (r *Resolver) lookupHost(ctx context.Context, res *net.Resolver, host string) ([]netip.Addr, bool) {
+	ctx, cancel := context.WithTimeout(ctx, upstreamTimeout)
+	defer cancel()
+	addrs, err := res.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		r.logf("egress: cannot resolve %s, keeping its current addresses: %v", host, err)
+		return nil, false
+	}
+	return addrs, true
+}
+
+// lookupHosts resolves the rules of p that name exactly one host, once, and
+// records what each resolved to without pinning it. carried then puts those
+// addresses into the table a swap installs. It waits for every lookup, each
+// bounded by upstreamTimeout.
+func (r *Resolver) lookupHosts(ctx context.Context, p *Policy) {
+	res := r.netResolver()
+	var wg sync.WaitGroup
+	for _, h := range append(p.allow.literalHosts(), p.deny.literalHosts()...) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if addrs, ok := r.lookupHost(ctx, res, h); ok {
+				r.remember(h, addrs, true)
+			}
+		}()
+	}
+	wg.Wait()
 }
