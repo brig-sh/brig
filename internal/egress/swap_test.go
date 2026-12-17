@@ -597,3 +597,96 @@ func TestASwapKeepsTheDivertAllows(t *testing.T) {
 		}
 	})
 }
+
+// A revert with no swap in force leaves the table alone. Putting the base in
+// again would draw a new mark, so every connection would be judged again, and
+// one whose answer's pin had expired would be cut though the base allows it.
+func TestARevertWithNoSwapIsANoOp(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", []string{"host=allowed.test"}, nil))
+	if err := g.s.do(context.Background(), Control{Revert: true}); err != nil {
+		t.Fatalf("revert: %v", err)
+	}
+	if n := len(tables(t, g.scripts)); n != 0 {
+		t.Errorf("a revert with no swap in force installed %d tables", n)
+	}
+	g.s.mu.Lock()
+	defer g.s.mu.Unlock()
+	if g.s.mark != 7 {
+		t.Errorf("a revert with no swap in force changed the mark to %#x", g.s.mark)
+	}
+}
+
+// A probe that fails for a reason other than the time match is not the
+// lasting refusal ErrNoKernelDeadline says it is, and the next swap probes
+// again. nft echoes the failing line, which names the match, whatever the
+// error.
+func TestAFailedProbeIsNotAMissingTimeMatch(t *testing.T) {
+	for name, c := range map[string]struct {
+		stderr string
+		typed  bool
+	}{
+		"a missing table": {"Error: Could not process rule: No such file or directory\\nadd rule inet t time_probe meta time < 0 drop", false},
+		"an old kernel":   {"Error: Could not process rule: Operation not supported\\nadd rule inet t time_probe meta time < 0 drop", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+			sh := "#!/bin/sh\n" +
+				"s=$(cat)\n" +
+				"case \"$s\" in *'meta time < 0'*) [ -e '" + g.broken + "' ] && { printf '" + c.stderr + "\\n' >&2; exit 1; };; esac\n" +
+				"printf '%s\\n----\\n' \"$s\" >> '" + g.scripts + "'\n"
+			if err := os.WriteFile(g.k.nft[0], []byte(sh), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(g.broken, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			sw := Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(time.Hour)}}
+			err := g.s.do(ctx, sw)
+			if err == nil {
+				t.Fatal("the swap went in though the probe failed")
+			}
+			if got := errors.Is(err, ErrNoKernelDeadline); got != c.typed {
+				t.Fatalf("swap: %v, ErrNoKernelDeadline %v, want %v", err, got, c.typed)
+			}
+			if c.typed {
+				return
+			}
+			if err := os.Remove(g.broken); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.s.do(ctx, sw); err != nil {
+				t.Errorf("the swap after the failure passed: %v", err)
+			}
+		})
+	}
+}
+
+// A deadline far out would render a table that never refuses, so the
+// resolver refuses a swap more than a day long.
+func TestSwapRefusesADeadlineTooFar(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	ctx := context.Background()
+	err := g.s.do(ctx, Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(maxSwapSpan + time.Minute)}})
+	if err == nil || !strings.Contains(err.Error(), "away") {
+		t.Fatalf("swap a day and a minute out: %v, want a refusal", err)
+	}
+	if n := len(tables(t, g.scripts)); n != 0 {
+		t.Errorf("%d tables installed for a refused swap", n)
+	}
+	if err := g.s.do(ctx, Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(maxSwapSpan - time.Minute)}}); err != nil {
+		t.Errorf("swap just under a day out: %v", err)
+	}
+}
+
+// A control socket that cannot be bound costs the sandbox its swaps, and not
+// its boot: the resolver still comes up.
+func TestTheResolverBootsWithoutItsControlSocket(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	g.s.path = filepath.Join(t.TempDir(), "missing", "c.api")
+	g.serve(t)
+	g.waitLog(t, "swaps are off for this sandbox")
+	if _, err := os.Stat(g.s.path); err == nil {
+		t.Error("a control socket exists after its listen failed")
+	}
+}
