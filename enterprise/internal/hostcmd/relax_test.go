@@ -237,6 +237,20 @@ func TestPolicyCompletionOffersTheCoreSubcommandsAndRelax(t *testing.T) {
 	if got := c.Complete([]string{"relax"}, "--"); !slices.Contains(got, "--lift") || !slices.Contains(got, "--reason") {
 		t.Errorf("brig policy relax --<TAB> = %v", got)
 	}
+	// The flags go on after a word that is not a subcommand, such as the
+	// value of --lift or a deployment URL.
+	if got := c.Complete([]string{"relax", "--lift", "all"}, "--"); !slices.Contains(got, "--reason") {
+		t.Errorf("brig policy relax --lift all --<TAB> = %v", got)
+	}
+	// status and end take no flag.
+	for _, sub := range []string{"status", "end"} {
+		if got := c.Complete([]string{"relax", sub}, "--"); len(got) != 0 {
+			t.Errorf("brig policy relax %s --<TAB> = %v, want nothing", sub, got)
+		}
+		if got := c.Complete([]string{"relax", sub, testRelaxID}, "-"); len(got) != 0 {
+			t.Errorf("brig policy relax %s ID -<TAB> = %v, want nothing", sub, got)
+		}
+	}
 }
 
 // brig policy --help, -h and brig help policy answer from the usage before the
