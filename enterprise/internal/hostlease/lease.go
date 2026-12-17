@@ -343,7 +343,12 @@ const relaxationDigestPrefix = "sha256:"
 // base. The digest is checked over the egress bytes exactly as they are in
 // the signed statement: json.RawMessage keeps them as they came. The egress
 // is parsed as the spec of a policy named as the base, with the same loader,
-// so a relaxed rule this build would refuse in a policy is refused here too.
+// so an egress section this build would refuse on its own is refused here
+// too: an unknown field, a default other than allow or deny, a rule without
+// exactly one of host and cidr, a CIDR that does not parse. The
+// document carries no routes, so the checks that read the routes beside the
+// egress (that a passthrough route's upstream is not also allowed, see
+// refuseOwnAllow in internal/policy) have nothing to check and pass.
 func parseRelaxation(raw json.RawMessage, base *LeasePolicy) (*Relaxation, error) {
 	var sr statementRelaxation
 	dec := json.NewDecoder(bytes.NewReader(raw))
