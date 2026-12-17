@@ -363,6 +363,21 @@ func (s *swapper) apply(ctx context.Context, p *Policy, until time.Time) error {
 	if err != nil {
 		return err
 	}
+	// The literal hosts of a swap's policy are resolved before its table goes
+	// in, and carried into it in the same transaction as the heartbeat, as
+	// install pins them before its first heartbeat. A deny rule the swap
+	// brings would otherwise have no address in deny_host while the table
+	// admits: a connection to that host would take the new mark and skip the
+	// deny sets for its whole life. The pins go in the same transaction rather
+	// than between the table and the heartbeat, because a table with no
+	// heartbeat refuses every packet that does not carry its mark, and every
+	// established connection would be reset in between. The revert does not
+	// wait on the network: the base's hosts are kept fresh during a swap (see
+	// RefreshHosts). A host that does not resolve in time keeps what it had,
+	// as at install.
+	if !until.IsZero() && s.refresh > 0 {
+		s.r.lookupHosts(ctx, p)
+	}
 	// k.mu before pinMu, as nowhere takes them the other way round.
 	s.k.mu.Lock()
 	defer s.k.mu.Unlock()
