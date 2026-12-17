@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -521,16 +522,11 @@ func TestTheGuestStopsAnInstallAtTheLimit(t *testing.T) {
 func TestAnInstallStillRunningIsNotStartedAgain(t *testing.T) {
 	c, r, said := pluginSession(t, `echo ran >>"$HOME/ran"`)
 	lock := filepath.Join(r.home, ".brig-plugins", ".locks", "nofire")
-	if err := os.MkdirAll(lock, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// The owner is this boot and this process, which is alive. A host with no
-	// boot id is "none" to the script.
-	boot := "none"
-	if b, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
-		boot = strings.TrimSpace(string(b))
-	}
-	if err := os.WriteFile(filepath.Join(lock, "owner"), []byte(boot+" "+strconv.Itoa(os.Getpid())), 0o600); err != nil {
+	// The owner is this boot and this process, which is alive.
+	if err := os.Symlink(pluginOwner(t, os.Getpid()), lock); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.EnsureAgent(creds.Set{}); err != nil {
@@ -549,10 +545,72 @@ func TestAnInstallStillRunningIsNotStartedAgain(t *testing.T) {
 func TestALockWhoseOwnerIsGoneIsTakenOver(t *testing.T) {
 	c, r, _ := pluginSession(t, `echo ran >>"$HOME/ran"`)
 	lock := filepath.Join(r.home, ".brig-plugins", ".locks", "nofire")
-	if err := os.MkdirAll(lock, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(lock, "owner"), []byte("an-earlier-boot 1"), 0o600); err != nil {
+	if err := os.Symlink("an-earlier-boot none 1", lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.EnsureAgent(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(r.home, "ran")); string(got) != "ran\n" {
+		t.Errorf("the installer ran %q, want once", got)
+	}
+}
+
+// pluginOwner is the owner a lock of this process has, as the script spells
+// it: the boot, the pid namespace and the pid. A host without /proc has
+// neither, which the script calls "none".
+func pluginOwner(t *testing.T, pid int) string {
+	t.Helper()
+	boot, ns := "none", "none"
+	if b, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
+		boot = strings.TrimSpace(string(b))
+	}
+	if n, err := os.Readlink("/proc/self/ns/pid"); err == nil {
+		ns = n
+	}
+	return boot + " " + ns + " " + strconv.Itoa(pid)
+}
+
+// Two runs that start together install once. The lock is whole when it
+// appears, so neither can read it half written and take it over, and the
+// first run's exit does not remove the second's lock.
+func TestTwoInstallsStartedTogetherInstallOnce(t *testing.T) {
+	home := t.TempDir()
+	argv := func() []string {
+		return []string{"sh", "-c", pluginScript, "sh", `sleep 0.3; echo x >>"$HOME/ran"`, "nofire", "o/r", "v1", "5"}
+	}
+	for i := range 20 {
+		_ = os.Remove(filepath.Join(home, "ran"))
+		_ = os.RemoveAll(filepath.Join(home, ".brig-plugins"))
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Add(1)
+			go func() { defer wg.Done(); _, _ = runPluginScript(home, "", argv()) }()
+		}
+		wg.Wait()
+		if got, _ := os.ReadFile(filepath.Join(home, "ran")); string(got) != "x\n" {
+			t.Fatalf("pair %d installed %q, want once", i, got)
+		}
+		if _, err := os.Lstat(filepath.Join(home, ".brig-plugins", ".locks", "nofire")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pair %d left the lock: %v", i, err)
+		}
+	}
+}
+
+// A pid from another pid namespace is not this one's process, however alive
+// a process of that number is here: after a restart the container gets a new
+// namespace and a boot id that is the host's.
+func TestALockFromAnotherPidNamespaceIsTakenOver(t *testing.T) {
+	c, r, _ := pluginSession(t, `echo ran >>"$HOME/ran"`)
+	owner := strings.Fields(pluginOwner(t, os.Getpid()))
+	lock := filepath.Join(r.home, ".brig-plugins", ".locks", "nofire")
+	if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(owner[0]+" pid:[1] "+owner[2], lock); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.EnsureAgent(creds.Set{}); err != nil {
