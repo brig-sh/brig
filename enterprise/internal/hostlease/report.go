@@ -120,6 +120,22 @@ func WaitForUnlock(stateDir, deployment string, timeout time.Duration) bool {
 	}
 }
 
+// The reasons of a stop marker written only to restart the agent: brig host
+// introspection enable or disable, and a fresh enrollment. The agent that
+// sees one exits without reverting its relaxations, as they are still
+// granted: the next agent's first step reverts what its lease no longer
+// holds and swaps in what it does.
+const (
+	StopIntrospectionChanged = "introspection changed"
+	StopEnrolledAgain        = "enrolled again"
+)
+
+// RestartOnly reports whether a stop marker's reason is one written only to
+// restart the agent.
+func RestartOnly(reason string) bool {
+	return reason == StopIntrospectionChanged || reason == StopEnrolledAgain
+}
+
 // stopMarker is what the stop file holds: why the agent stopped and when.
 type stopMarker struct {
 	Reason string    `json:"reason"`
