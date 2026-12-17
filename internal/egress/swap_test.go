@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -726,5 +727,64 @@ func TestTheControlTimeoutOutlastsASwap(t *testing.T) {
 	}
 	if want := nftTimeout + upstreamTimeout + 2*nftTimeout; swapWorst < want {
 		t.Errorf("swapWorst %s leaves out part of the %s a swap can take", swapWorst, want)
+	}
+}
+
+// flakyListener fails its first Accepts with errs, then hands out the
+// connections sent on conns, until it is closed.
+type flakyListener struct {
+	errs   []error
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (f *flakyListener) Accept() (net.Conn, error) {
+	if len(f.errs) > 0 {
+		err := f.errs[0]
+		f.errs = f.errs[1:]
+		return nil, err
+	}
+	select {
+	case c := <-f.conns:
+		return c, nil
+	case <-f.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (f *flakyListener) Close() error   { f.once.Do(func() { close(f.closed) }); return nil }
+func (f *flakyListener) Addr() net.Addr { return &net.UnixAddr{Name: "flaky", Net: "unix"} }
+
+// An Accept that fails for a while, as on EMFILE, does not stop the control
+// socket. A swap or a revert asked for after it is still answered.
+func TestTheControlSocketOutlivesAFailedAccept(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	emfile := &net.OpError{Op: "accept", Net: "unix", Err: os.NewSyscallError("accept", syscall.EMFILE)}
+	ln := &flakyListener{errs: []error{emfile, emfile}, conns: make(chan net.Conn), closed: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { g.s.serve(ctx, ln); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	select {
+	case ln.conns <- server:
+	case <-done:
+		t.Fatal("the control socket stopped at a failed Accept")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the control socket never accepted again")
+	}
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := json.NewEncoder(client).Encode(Control{Revert: true}); err != nil {
+		t.Fatal(err)
+	}
+	var r Reply
+	if err := json.NewDecoder(client).Decode(&r); err != nil || r.Error != "" {
+		t.Errorf("the revert was answered %+v, %v", r, err)
+	}
+	if !strings.Contains(g.logged.String(), "too many open files") {
+		t.Errorf("the failed Accept was not logged:\n%s", g.logged.String())
 	}
 }
