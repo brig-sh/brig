@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,25 +47,17 @@ func TestSwapOfSpellsTheRulesAndRefuses(t *testing.T) {
 	}
 }
 
-// A sandbox on the shared network is swapped through the shared gateway,
-// which serves every sandbox on that network. Two sandboxes on it are
-// swapped by one request to the one gateway.
+// An isolated sandbox is swapped and reverted through the gateway of its
+// own.
 func TestHullSwapsTheGatewayServingTheSandbox(t *testing.T) {
-	const sandbox, other = "brig-claude-web", "brig-claude-api"
-	g := sharedGatewayAt(t, sandbox, 5)
-	alloc, err := sharedIPs()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := alloc.write(map[string]int{sandbox: 5, other: 6}); err != nil {
-		t.Fatal(err)
-	}
+	const sandbox = "brig-claude-web"
+	g := isolatedGatewayAt(t, sandbox)
 	h := &hull{bin: "hull"}
 	until := time.Now().Add(time.Hour).Truncate(time.Second)
 	if err := h.SwapEgress(sandbox, Egress{Default: "allow", Deny: []Rule{{Host: "evil.example"}}}, until); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.RevertEgress(other); err != nil {
+	if err := h.RevertEgress(sandbox); err != nil {
 		t.Fatal(err)
 	}
 	g.mu.Lock()
@@ -79,6 +72,69 @@ func TestHullSwapsTheGatewayServingTheSandbox(t *testing.T) {
 	}
 	if sw.Default != "allow" || len(sw.Deny) != 1 || sw.Deny[0] != "host=evil.example" || !sw.Until.Equal(until) {
 		t.Errorf("the gateway was asked for %+v", sw)
+	}
+}
+
+// isolatedGatewayAt makes the forward endpoint reachable as the gateway of
+// sandbox alone, with the network that sandbox holds recorded.
+func isolatedGatewayAt(t *testing.T, sandbox string) *forwardAPI {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "brig-iso-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("BRIG_GATEWAY_DIR", dir)
+	if _, err := sandboxNet(sandbox); err != nil {
+		t.Fatal(err)
+	}
+	sock, err := isolatedSocket(sandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &forwardAPI{sock: sock}
+	api, err := net.Listen("unix", gatewayAPISocket(sock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: g, ReadHeaderTimeout: time.Second}
+	go func() { _ = srv.Serve(api) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	qemu, err := net.Listen("unix", qemuGatewaySocket(sock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = qemu.Close() })
+	return g
+}
+
+// A sandbox on the shared network shares its gateway, and the rules on it,
+// with every other sandbox there. A swap or a revert aimed at it would
+// change or cancel theirs too, so hull refuses both with ErrNoSwapAPI, and
+// no request reaches the gateway.
+func TestHullRefusesToSwapTheSharedGateway(t *testing.T) {
+	const sandbox, other = "brig-claude-web", "brig-claude-api"
+	g := sharedGatewayAt(t, sandbox, 5)
+	alloc, err := sharedIPs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := alloc.write(map[string]int{sandbox: 5, other: 6}); err != nil {
+		t.Fatal(err)
+	}
+	h := &hull{bin: "hull"}
+	err = h.SwapEgress(sandbox, Egress{Default: "allow"}, time.Now().Add(time.Hour))
+	if !errors.Is(err, ErrNoSwapAPI) || !strings.Contains(err.Error(), "shared network") {
+		t.Errorf("swap: %v, want ErrNoSwapAPI naming the shared network", err)
+	}
+	err = h.RevertEgress(other)
+	if !errors.Is(err, ErrNoSwapAPI) || !strings.Contains(err.Error(), "shared network") {
+		t.Errorf("revert: %v, want ErrNoSwapAPI naming the shared network", err)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.swaps) != 0 {
+		t.Errorf("the shared gateway got %q", g.swaps)
 	}
 }
 
