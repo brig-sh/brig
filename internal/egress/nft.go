@@ -428,10 +428,13 @@ func (n NFT) Pin(set string, addrs []netip.Addr, lifetime time.Duration) error {
 	return RunNFT(context.Background(), []string{n.Bin}, script)
 }
 
+// nftTimeout bounds one run of nft.
+const nftTimeout = 10 * time.Second
+
 // RunNFT runs an nft script through argv, which is nft itself or a command
 // that enters a namespace and then runs nft.
 func RunNFT(ctx context.Context, argv []string, script string) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, nftTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], "-f", "-")...)
 	cmd.Stdin = strings.NewReader(script)

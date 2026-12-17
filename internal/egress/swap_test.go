@@ -716,3 +716,15 @@ func TestASwapPinsItsDeniedHostsBeforeTheHeartbeat(t *testing.T) {
 		t.Errorf("the swap's transaction does not hold the denied host's address:\n%s", last)
 	}
 }
+
+// The caller of a swap waits longer than the resolver can take to apply it.
+// A caller that gave up first would report a failure while the relaxed table
+// went in.
+func TestTheControlTimeoutOutlastsASwap(t *testing.T) {
+	if controlTimeout <= swapWorst {
+		t.Errorf("controlTimeout %s is not above the %s a swap can take", controlTimeout, swapWorst)
+	}
+	if want := nftTimeout + upstreamTimeout + 2*nftTimeout; swapWorst < want {
+		t.Errorf("swapWorst %s leaves out part of the %s a swap can take", swapWorst, want)
+	}
+}
