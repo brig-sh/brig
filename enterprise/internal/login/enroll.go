@@ -175,11 +175,13 @@ func firstLease(ctx context.Context, rec hostlease.HostRecord, token string) (ho
 		return hostlease.Lease{}, false
 	}
 	var floors hostlease.Floors
+	var issued hostlease.FloorIssued
 	if dir, err := hostStateDir(); err == nil {
-		floors = hostlease.NewLeaseStore(dir).Floors(rec.Deployment)
+		ls := hostlease.NewLeaseStore(dir)
+		floors, issued = ls.Floors(rec.Deployment), ls.FloorIssued(rec.Deployment)
 	}
 	now := time.Now()
-	l, err = hostlease.VerifyLease(rec, l.Statement, l.Signature, l.KeyID, now, floors)
+	l, err = hostlease.VerifyLease(rec, l.Statement, l.Signature, l.KeyID, now, floors, issued)
 	if err != nil || l.Expired(now) {
 		return hostlease.Lease{}, false
 	}

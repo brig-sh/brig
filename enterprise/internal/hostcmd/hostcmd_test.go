@@ -433,7 +433,7 @@ func signedLease(t *testing.T, r hostlease.HostRecord, key compsigtest.Key, issu
 
 func keep(t *testing.T, r hostlease.HostRecord, sg hostlease.Signed) {
 	t.Helper()
-	l, err := hostlease.VerifyLease(r, sg.Statement, sg.Signature, sg.KeyID, leaseNow, nil)
+	l, err := hostlease.VerifyLease(r, sg.Statement, sg.Signature, sg.KeyID, leaseNow, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

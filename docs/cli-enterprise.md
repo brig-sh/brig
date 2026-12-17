@@ -204,7 +204,10 @@ no output. If the policy has rule kinds this build does not enforce on a host,
 Brig names them in one line.
 
 Brig also refuses a lease whose policy `head_seq` is lower than the highest one
-it accepted for that deployment and scope.
+it accepted for that deployment and scope. At that same `head_seq`, it refuses
+a lease that carries a relaxation and was issued before the newest lease it
+accepted there, so a replayed lease cannot bring back a relaxation the
+deployment ended.
 
 Brig keeps these files, none of them secret, in `host/` under its state
 directory (`~/.brig`, or `BRIG_STATE_DIR`), as 0600 files in a 0700 directory:
@@ -212,7 +215,7 @@ directory (`~/.brig`, or `BRIG_STATE_DIR`), as 0600 files in a 0700 directory:
 | File | Holds |
 | --- | --- |
 | `lease-<id>.json` | The last accepted lease of a deployment: the signed bytes, the signature and the key id. Brig verifies it again each time it loads it. |
-| `floor-<id>.json` | The highest `head_seq` accepted for each policy scope of a deployment. |
+| `floor-<id>.json` | The highest `head_seq` accepted for each policy scope of a deployment, and the `issued_at` of the newest lease accepted at it. A file without `issued_at`, written by an earlier Brig, still loads. |
 | `runs.jsonl` | One JSON line for each attached run that started on an enrolled host, with the sandbox, the image digest, the policy scope and revision, and the lease state (`current`, `out_of_lease` or `none`). Brig writes it when the run attaches, so a `--detach` run, a `--json` run, a graphical agent and a runtime other than hull write no line. |
 
 `<id>` is the first 16 hex digits of the SHA-256 of the deployment URL. A
