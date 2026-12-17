@@ -195,24 +195,48 @@ func (s *swapper) listen() (net.Listener, error) {
 
 // serve answers swaps on ln, and reverts at the deadline, until ctx is done.
 // One request at a time: each holds s.mu while it applies anyway.
+//
+// Only a closed listener or a done ctx ends it. Any other Accept error, such
+// as EMFILE, can pass, and returning on it would leave every later swap and
+// revert to time out until the resolver restarted. So it waits and accepts
+// again, backing off as net/http's Server does.
 func (s *swapper) serve(ctx context.Context, ln net.Listener) {
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
 	go s.watch(ctx)
+	var delay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			s.log.Printf("egress: the control socket: %v", err)
-			return
+			if delay == 0 {
+				delay = acceptRetryFirst
+			} else {
+				delay = min(2*delay, acceptRetryMax)
+			}
+			s.log.Printf("egress: the control socket: %v; accepting again in %s", err, delay)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			continue
 		}
+		delay = 0
 		s.handle(ctx, conn)
 	}
 }
+
+// The wait before serve accepts again after an Accept error: the first, and
+// the most it doubles to.
+const (
+	acceptRetryFirst = 5 * time.Millisecond
+	acceptRetryMax   = time.Second
+)
 
 func (s *swapper) handle(ctx context.Context, conn net.Conn) {
 	defer func() { _ = conn.Close() }()
