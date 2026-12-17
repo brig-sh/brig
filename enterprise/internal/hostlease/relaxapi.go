@@ -42,6 +42,16 @@ const (
 	RelaxExpired  = "expired"
 )
 
+// RelaxTerminal reports whether state is one a relaxation never leaves:
+// rejected, ended or expired. Only then is the pending id forgotten. An
+// active relaxation keeps it until a lease that carries the relaxation is
+// kept, as forgetting it at the approval drops the agent back to renewing at
+// half-life, and the running sandboxes would wait that long for the
+// relaxation the person was told is active.
+func RelaxTerminal(state string) bool {
+	return state == RelaxRejected || state == RelaxEnded || state == RelaxExpired
+}
+
 // RelaxMaxTTL is the longest relaxation a request may ask for, the bound the
 // deployment holds a request to. A request filed on this host and still
 // pending this long after it was filed is forgotten (see PendingRelaxationAt),
