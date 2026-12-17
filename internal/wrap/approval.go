@@ -318,6 +318,7 @@ var approvalExempt = map[string]string{
 	"READY_TIMEOUT":   "how long to wait for the guest, which grants nothing",
 	"TITLE":           "the title of a graphical agent's window",
 	"STATE_DIR":       "where approvals.json is; an approval is read from the state directory it names",
+	"SECRET_STORE":    "where brig keeps secrets on a host with no keyring; it decides storage, and grants the sandbox nothing a keyring would not",
 	"PROFILE_DIR":     "a target reads its profile from the Brigfile or the built-ins, not your directory",
 	"TEMPLATE_DIR":    "profile templates for brig agent new, which a run does not read",
 	"POLICY_DIR":      "the policies read from it are in the subject by their content",
