@@ -82,8 +82,16 @@ const codeNoKernelDeadline = "no-kernel-deadline"
 // deadline if the resolver died, so the base stays in force.
 var ErrNoKernelDeadline = errors.New("this host's nftables cannot hold a swap's deadline in the kernel (the meta time match needs nft 0.9.4 and Linux 5.4)")
 
-// controlTimeout bounds one request on the control socket, either side.
-const controlTimeout = 15 * time.Second
+// swapWorst is the longest the resolver can take to answer a swap: a revert
+// at the deadline that holds s.mu first, which is one nft run, then the
+// lookup of the swap's literal hosts, the probe of the meta time match and
+// the transaction that installs the table, each bounded by its own timeout.
+const swapWorst = nftTimeout + upstreamTimeout + nftTimeout + nftTimeout
+
+// controlTimeout bounds one request on the control socket, either side. It
+// is above swapWorst, so a caller does not give up and report a failure
+// while the swap it asked for still goes in.
+const controlTimeout = swapWorst + 5*time.Second
 
 // SwapOn asks the resolver whose control socket is sock to put sw in force.
 func SwapOn(sock string, sw Swap) error { return ask(sock, Control{Swap: &sw}) }
