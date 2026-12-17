@@ -360,7 +360,6 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		ConnectorID:      r.Connector.ID,
 		Host:             host,
 		MachineID:        mid,
-		Team:             r.Connector.Team,
 		Teams:            answerTeams(r),
 		ReportOnly:       r.Connector.ReportOnly,
 		HostKey:          r.HostKey,
@@ -372,6 +371,13 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		ReportingCustody: hoststmt.CustodyUserReadable,
 		EnrolledAt:       deps.Now().UTC(),
 		Offered:          r.Capabilities,
+	}
+	// A server that puts a laptop in every team of its owner sends an empty
+	// team beside the list. Team then takes the first of the list, so a reader
+	// of the team field, written before the list, still finds one.
+	rec.Team = r.Connector.Team
+	if rec.Team == "" && len(rec.Teams) != 0 {
+		rec.Team = rec.Teams[0]
 	}
 	if h := strings.ToLower(strings.TrimSpace(r.Connector.Host)); h != "" {
 		rec.Host = h

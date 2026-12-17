@@ -121,7 +121,9 @@ func TestEnrollSendsTheRequestAndReturnsTheRecord(t *testing.T) {
 }
 
 // The answer names every team of the person. An older server sends only
-// team, which is then the one team the record keeps; with neither, none.
+// team, which is then the one team the record keeps; with neither, none. A
+// server that sends the list with an empty team still leaves Team set, so
+// status --json keeps its team field.
 func TestEnrollKeepsTheTeams(t *testing.T) {
 	tests := []struct {
 		name string
@@ -132,6 +134,11 @@ func TestEnrollKeepsTheTeams(t *testing.T) {
 		{"teams", func(m map[string]any) {
 			m["connector"].(map[string]any)["teams"] = []string{"sre", "payments"}
 		}, "sre", []string{"sre", "payments"}},
+		{"teams with an empty team", func(m map[string]any) {
+			c := m["connector"].(map[string]any)
+			c["team"] = ""
+			c["teams"] = []string{"payments", "sre"}
+		}, "payments", []string{"payments", "sre"}},
 		{"only team, from an older server", nil, "sre", []string{"sre"}},
 		{"neither", func(m map[string]any) { delete(m["connector"].(map[string]any), "team") }, "", nil},
 		{"an empty list", func(m map[string]any) {
