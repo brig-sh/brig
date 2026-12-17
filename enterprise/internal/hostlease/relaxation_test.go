@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -189,10 +190,14 @@ func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			state := t.TempDir()
 			var out strings.Builder
+			rec, ls := s.record(), NewLeaseStore(state)
+			if err := ls.Accept(rec.Deployment, tc.lease); err != nil {
+				t.Fatal(err)
+			}
 			r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return tc.now },
-				Runtime: func() (any, error) { return tc.rt, nil }, Out: &out}
+				Runtime: func() (any, error) { return tc.rt, nil }, Leases: func() (*LeaseStore, error) { return ls, nil }, Out: &out}
 			l := tc.lease
-			r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &l})
+			r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &l, record: &rec})
 			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: tc.now}})
 			got := readJournal(t, state)
 			if len(got) != 1 {
@@ -242,5 +247,61 @@ func TestARunThatAttachesIsNotRelaxed(t *testing.T) {
 	}
 	if len(f.swapped) != 0 {
 		t.Errorf("an attached sandbox was relaxed: %v", f.swapped)
+	}
+}
+
+// The decision is made before the image pull and the boot. A relaxation that
+// ended in that window, or was replaced by another, is gone from the lease
+// kept since, and the boot is not relaxed: the agent's one revert for the
+// early end may already have run, and nothing else would put the base back
+// before not_after.
+func TestARelaxationEndedDuringTheBootIsNotSwappedIn(t *testing.T) {
+	s := newSigner(t)
+	relaxed, err := verifyBytes(t, s, []byte(relaxedFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := func(relaxation any) map[string]any {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(relaxedFixture), &m); err != nil {
+			t.Fatal(err)
+		}
+		m["issued_at"] = "2026-11-29T11:59:30Z"
+		m["relaxation"] = relaxation
+		return m
+	}
+	other := map[string]any{"id": "7e1a0000-0000-4000-8000-000000000042",
+		"digest": digestOf(`{"default":"allow"}`), "egress": json.RawMessage(`{"default":"allow"}`),
+		"not_after": "2026-11-29T12:30:00Z"}
+	for name, kept := range map[string]Lease{
+		"ended":    s.verified(t, later(nil), testNow, nil),
+		"replaced": s.verified(t, later(other), testNow, nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			rec, ls := s.record(), NewLeaseStore(state)
+			if err := ls.Accept(rec.Deployment, kept); err != nil {
+				t.Fatal(err)
+			}
+			f := &fakeSwapper{}
+			var out strings.Builder
+			r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+				Runtime: func() (any, error) { return f, nil }, Leases: func() (*LeaseStore, error) { return ls, nil }, Out: &out}
+			r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &relaxed, record: &rec})
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: testNow}})
+			if len(f.swapped) != 0 {
+				t.Errorf("a relaxation the kept lease no longer holds was swapped in: %v", f.swapped)
+			}
+			got := readJournal(t, state)
+			if len(got) != 1 {
+				t.Fatalf("lines = %v, want one", got)
+			}
+			if id, has := got[0]["relaxation_id"]; has {
+				t.Errorf("the line names relaxation %v", id)
+			}
+			if !strings.Contains(out.String(), "runs under the base policy") {
+				t.Errorf("output = %q", out.String())
+			}
+		})
 	}
 }
