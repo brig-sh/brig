@@ -235,6 +235,26 @@ func TestTheFirstStepRetriesARevertThatFailed(t *testing.T) {
 	}
 }
 
+// A first-step revert that keeps failing for a reason that may pass is not
+// asked forever: the relaxation it would end is not known, and no enforcer
+// holds a swap longer than egress.MaxSwapSpan, so past that the base is back.
+func TestTheFirstStepStopsRetryingPastTheLongestSwap(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.keepRelaxed(t, testNow, nil)
+	running := map[string]string{"brig-a": relaxScope}
+	r.rt.err = errors.New("the resolver did not answer")
+	r.rx.step(testNow, r.rec, running)
+	r.rx.step(testNow.Add(egress.MaxSwapSpan-time.Minute), r.rec, running)
+	if len(r.logs) != 2 {
+		t.Fatalf("logs = %q, want the revert asked again before the longest swap ends", r.logs)
+	}
+	r.rx.step(testNow.Add(egress.MaxSwapSpan), r.rec, running)
+	r.rx.step(testNow.Add(egress.MaxSwapSpan+time.Minute), r.rec, running)
+	if len(r.logs) != 2 {
+		t.Errorf("logs = %q, want no revert asked past the longest swap", r.logs)
+	}
+}
+
 // A sandbox this agent relaxed that leaves running, as when a run attaches to
 // it for another deployment, is put back while its relaxation is in force,
 // with a reverted line. A failure that may pass is asked again; one from a

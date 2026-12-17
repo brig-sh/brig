@@ -11,6 +11,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/egress"
 )
 
 // KindRelaxation is the event kind of a relaxation line: a relaxation the
@@ -72,11 +73,14 @@ type relaxer struct {
 // pendingRevert is a revert to ask again. rel is the relaxation it ends, or
 // nil when it is not known, as for one an earlier agent left; once rel is past
 // its not_after the enforcer has put the base back and nothing is asked.
-// line is set when this agent applied rel, so a reverted line goes once the
-// revert is done.
+// With rel nil, until bounds the asking instead: no enforcer holds a swap
+// longer than egress.MaxSwapSpan, so by then the base is back. line is set
+// when this agent applied rel, so a reverted line goes once the revert is
+// done.
 type pendingRevert struct {
-	rel  *hostlease.Relaxation
-	line bool
+	rel   *hostlease.Relaxation
+	until time.Time
+	line  bool
 }
 
 // releaseBudget bounds how long release waits for the reverts, so an
@@ -154,8 +158,9 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 		case ok && want != nil && scope == kept.Policy.Scope:
 			// The loop below puts the relaxation in force now on it.
 			delete(x.unreverted, name)
-		case p.rel != nil && !p.rel.Active(now):
-			// Past its not_after: the enforcer put the base back itself.
+		case p.rel != nil && !p.rel.Active(now), p.rel == nil && !now.Before(p.until):
+			// Past its not_after, or past the longest swap an enforcer
+			// holds: the enforcer put the base back itself.
 			delete(x.unreverted, name)
 		default:
 			x.putBack(now, name, p)
@@ -184,7 +189,7 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 			// is put back to what it already has. A failure that may pass is
 			// asked again at the next step: endedEarly is not set then, and
 			// the sandbox would otherwise keep the relaxation until not_after.
-			x.putBack(now, name, pendingRevert{rel: ended})
+			x.putBack(now, name, pendingRevert{rel: ended, until: now.Add(egress.MaxSwapSpan)})
 		}
 	}
 }
