@@ -785,7 +785,8 @@ pluginInstall: |
 `$1` is the plugin's name, `$2` its GitHub repository, as `owner/name`, and
 `$3` the ref to install from, or empty. Brig runs the script in the guest, as
 the agent's user, in the guest home and with the agent's environment, for at
-most 3 minutes. The script stops at the first command that fails. It must
+most 3 minutes. An install that is still running when the next run starts is
+left to finish, and that run does not start another. The script stops at the first command that fails. It must
 succeed when the plugin is already there.
 
 Brig refuses a profile that lists plugins and has no `pluginInstall`, and a

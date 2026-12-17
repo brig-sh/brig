@@ -808,8 +808,8 @@ type pluginRuntime struct {
 }
 
 func (r *pluginRuntime) Output(spec runtime.ExecSpec) (string, error) {
-	if len(spec.Cmd) == 8 && strings.Contains(spec.Cmd[2], ".brig-plugins") {
-		r.installs = append(r.installs, strings.Join(spec.Cmd[5:], "|"))
+	if len(spec.Cmd) == 9 && strings.Contains(spec.Cmd[2], ".brig-plugins") {
+		r.installs = append(r.installs, strings.Join(spec.Cmd[5:8], "|"))
 		return "installed\n", nil
 	}
 	return r.targetRuntime.Output(spec)
