@@ -33,7 +33,7 @@ func leaseToken(deployment string) hostlease.TokenResult {
 }
 
 // relaxedRenew is the renewal cadence while the kept lease carries a
-// relaxation or a relaxation filed on this host is pending, so an approval or
+// relaxation in force or a relaxation filed on this host is pending, so an approval or
 // an early end reaches the host within a minute.
 const relaxedRenew = time.Minute
 
@@ -64,7 +64,7 @@ type renewer struct {
 }
 
 // step renews the kept lease when a sandbox is live and half its lifetime has
-// passed, or a minute after the last renewal while a relaxation is kept or
+// passed, or a minute after the last renewal while a relaxation is in force or
 // pending, unless a failed attempt set a later time to try again. It reports
 // revoked when the deployment answered host_revoked; the caller stops.
 func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRecord, live bool) (revoked bool) {
@@ -89,7 +89,10 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 		}
 	}
 	due := half
-	if isPending || kept.Relaxation != nil {
+	// The relaxation in force, as the relaxer reads it: one past its
+	// not_after, or beside a policy that binds nothing, has nothing left to
+	// end early, and does not hold the minute cadence.
+	if isPending || kept.ActiveRelaxation(now) != nil {
 		due = minTime(half, r.lastFetch.Add(relaxedRenew))
 	}
 	if now.Before(due) {
