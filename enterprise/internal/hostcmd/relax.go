@@ -381,9 +381,13 @@ func waitDecision(ctx context.Context, h relaxHost, r hostlease.RelaxationRecord
 	}
 }
 
-// settle forgets the pending id once r is decided.
+// settle forgets the pending id once r is in a terminal state. An active
+// relaxation keeps it: the agent renews every minute while it is kept, and
+// forgets it itself once a lease that carries the relaxation arrives.
+// Forgetting it here would leave the running sandboxes on the base policy
+// until the agent's next half-life renewal.
 func (h relaxHost) settle(r hostlease.RelaxationRecord) {
-	if h.stateDir != "" && r.State != hostlease.RelaxPending {
+	if h.stateDir != "" && hostlease.RelaxTerminal(r.State) {
 		_ = hostlease.RemovePendingRelaxation(h.stateDir, h.d.String(), r.ID)
 	}
 }

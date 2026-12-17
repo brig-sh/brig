@@ -497,6 +497,44 @@ func TestTheRenewerRenewsEveryMinuteWhileARequestIsPending(t *testing.T) {
 	}
 }
 
+// An approval reaches the deployment before a lease carries it. The renewer
+// keeps the pending id, and the minute cadence, while the deployment reports
+// the relaxation active and the fresh lease does not carry it yet, and
+// forgets it only once a lease that carries it is kept.
+func TestTheRenewerKeepsAnApprovedRequestUntilALeaseCarriesIt(t *testing.T) {
+	r := newRenewEnv(t)
+	r.rn.stateDir = r.stateDir
+	r.server.other = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"relaxation": map[string]any{"id": relaxID, "state": hostlease.RelaxActive}})
+	})
+	carried := testNow.Add(3 * time.Minute)
+	r.server.relaxation = func(now time.Time) map[string]any {
+		if now.Before(carried) {
+			return nil
+		}
+		return relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute))
+	}
+	if err := hostlease.WritePendingRelaxation(r.stateDir, r.deployment, relaxID, testNow); err != nil {
+		t.Fatal(err)
+	}
+	const tick = 10 * time.Second
+	for ; r.clock.Before(carried); r.clock = r.clock.Add(tick) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+	}
+	if n := len(r.server.requests()); n < 3 {
+		t.Fatalf("%d renewals in three approved minutes, want one a minute", n)
+	}
+	if _, ok := hostlease.PendingRelaxation(r.stateDir, r.deployment); !ok {
+		t.Fatal("the approval forgot the pending id before a lease carried the relaxation")
+	}
+	for ; r.clock.Before(carried.Add(2 * time.Minute)); r.clock = r.clock.Add(tick) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+	}
+	if _, ok := hostlease.PendingRelaxation(r.stateDir, r.deployment); ok {
+		t.Error("the pending id is kept after a lease carried the relaxation")
+	}
+}
+
 // A request still pending longer than the longest relaxation it could ask
 // for counts as settled: the renewer forgets it, logs that once, and renews
 // at half-life rather than every minute, though the deployment would still

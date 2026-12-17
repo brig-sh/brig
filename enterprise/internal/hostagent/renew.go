@@ -145,10 +145,12 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 	return false
 }
 
-// settlePending forgets the pending relaxation once the deployment decided
-// it: the fresh lease carries it, or the deployment reports it in another
-// state than pending, or does not know it. Any other failure keeps it, and
-// the next renewal asks again.
+// settlePending forgets the pending relaxation once it has reached the host
+// or never will: the fresh lease carries it, or the deployment reports it in
+// a terminal state, or does not know it. An approved relaxation the fresh
+// lease does not carry yet is kept, so the next renewal is a minute on and
+// not at half-life. Any other failure keeps it, and the next renewal asks
+// again.
 func (r *renewer) settlePending(ctx context.Context, rec hostlease.HostRecord, token, id string, fresh hostlease.Lease) {
 	decided := fresh.Relaxation != nil && fresh.Relaxation.ID == id
 	if !decided {
@@ -156,7 +158,7 @@ func (r *renewer) settlePending(ctx context.Context, rec hostlease.HostRecord, t
 		var re *hostlease.RelaxError
 		switch {
 		case err == nil:
-			decided = got.State != hostlease.RelaxPending
+			decided = hostlease.RelaxTerminal(got.State)
 		case errors.As(err, &re) && re.Status == http.StatusNotFound:
 			decided = true
 		}
