@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -210,5 +211,44 @@ func TestPolicyHandsOtherSubcommandsToTheCore(t *testing.T) {
 	err := policyCmd(&bytes.Buffer{}, []string{"no-such-subcommand"})
 	if err == nil || strings.Contains(err.Error(), "relax") {
 		t.Errorf("err = %v, want the core's refusal", err)
+	}
+}
+
+// brig policy is registered here, so completion asks this command, not the
+// core's table: it offers the core's subcommands and relax beside them, and
+// relax's own words after it.
+func TestPolicyCompletionOffersTheCoreSubcommandsAndRelax(t *testing.T) {
+	c := PolicyCommands()[0]
+	if c.Complete == nil {
+		t.Fatal("brig policy has no completion")
+	}
+	got := c.Complete(nil, "")
+	for _, want := range []string{"attach", "check", "create", "edit", "ls", "render-cilium", "rm", "show", "relax"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("brig policy <TAB> = %v, want %s", got, want)
+		}
+	}
+	if got := c.Complete([]string{"show"}, "--"); !slices.Contains(got, "--json") {
+		t.Errorf("brig policy show --<TAB> = %v, want the core's --json", got)
+	}
+	if got := c.Complete([]string{"relax"}, ""); !slices.Equal(got, []string{"end", "status"}) {
+		t.Errorf("brig policy relax <TAB> = %v", got)
+	}
+	if got := c.Complete([]string{"relax"}, "--"); !slices.Contains(got, "--lift") || !slices.Contains(got, "--reason") {
+		t.Errorf("brig policy relax --<TAB> = %v", got)
+	}
+}
+
+// brig policy --help, -h and brig help policy answer from the usage before the
+// command runs, so the usage is the core's with relax added.
+func TestPolicyUsageIsTheCoresWithRelax(t *testing.T) {
+	u := PolicyCommands()[0].Usage
+	if !strings.HasPrefix(u, cli.PolicyUsage()) || !strings.Contains(u, "brig policy relax") {
+		t.Errorf("usage = %q, want the core's and relax", u)
+	}
+	var out bytes.Buffer
+	_ = policyCmd(&out, []string{"help"})
+	if !strings.Contains(out.String(), "brig policy relax") {
+		t.Errorf("brig policy help = %q, want relax named", out.String())
 	}
 }
