@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -140,6 +141,9 @@ func TestTheRelaxerAppliesOnGainAndRevertsOnEarlyLoss(t *testing.T) {
 	if len(r.rt.swaps) != 0 {
 		t.Fatalf("swaps with no relaxation: %v", r.rt.swaps)
 	}
+	// The first step put each sandbox back once, for what an earlier agent
+	// may have left; that is not this test's subject.
+	r.rt.reverts = nil
 
 	r.keepRelaxed(t, testNow.Add(time.Minute), relaxBlock(relaxID, "pypi.org", notAfter))
 	r.rx.step(testNow.Add(time.Minute), r.rec, twoRunning)
@@ -171,6 +175,100 @@ func TestTheRelaxerAppliesOnGainAndRevertsOnEarlyLoss(t *testing.T) {
 	r.rx.step(testNow.Add(6*time.Minute), r.rec, twoRunning)
 	if len(r.rt.reverts) != 2 {
 		t.Errorf("reverted again: %v", r.rt.reverts)
+	}
+}
+
+// An agent that starts after a relaxation ended early while no agent ran
+// knows nothing of it: on its first step with no relaxation to want, it puts
+// every running sandbox back once, and sends no line for what it did not
+// apply. Later steps do not ask again.
+func TestTheFirstStepPutsBackARelaxationThatEndedWhileNoAgentRan(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.keepRelaxed(t, testNow, nil)
+	r.rx.step(testNow, r.rec, twoRunning)
+	if fmt.Sprint(sortStrings(r.rt.reverts)) != "[brig-a brig-b]" {
+		t.Fatalf("reverts = %v, want both sandboxes put back on the first step", r.rt.reverts)
+	}
+	if got := r.lines(t); len(got) != 0 {
+		t.Errorf("lines for reverts this agent did not apply: %v", got)
+	}
+	r.rx.step(testNow.Add(time.Minute), r.rec, twoRunning)
+	if len(r.rt.reverts) != 2 {
+		t.Errorf("reverted again after the first step: %v", r.rt.reverts)
+	}
+}
+
+// An agent that exits puts the base back on each sandbox it relaxed, with one
+// reverted line each, so a logged-out or revoked host does not keep a relaxed
+// egress until not_after. A revert that fails is logged and left to the
+// enforcer.
+func TestReleaseRevertsWhatTheAgentApplied(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+	r.rx.step(testNow, r.rec, twoRunning)
+	if len(r.rt.swaps) != 2 {
+		t.Fatalf("swaps = %v", r.rt.swaps)
+	}
+	r.rx.release(testNow.Add(time.Minute))
+	if fmt.Sprint(sortStrings(r.rt.reverts)) != "[brig-a brig-b]" {
+		t.Fatalf("reverts = %v, want both sandboxes", r.rt.reverts)
+	}
+	got := sortStrings(r.lines(t))
+	want := []string{"41/brig-a/applied", "41/brig-a/reverted", "41/brig-b/applied", "41/brig-b/reverted"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("lines = %v, want %v", got, want)
+	}
+
+	// A relaxation past its not_after was reverted by its enforcer.
+	r2 := newRelaxEnv(t)
+	r2.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(10*time.Minute)))
+	r2.rx.step(testNow, r2.rec, twoRunning)
+	r2.rx.release(testNow.Add(time.Hour))
+	if len(r2.rt.reverts) != 0 {
+		t.Errorf("reverted past not_after: %v", r2.rt.reverts)
+	}
+
+	// A revert that fails is logged, once, and sends no line.
+	r3 := newRelaxEnv(t)
+	r3.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+	r3.rx.step(testNow, r3.rec, map[string]string{"brig-a": "brig-a"})
+	r3.rt.err = errors.New("the resolver did not answer")
+	r3.rx.release(testNow.Add(time.Minute))
+	if len(r3.logs) != 1 || !strings.Contains(r3.logs[0], "on exit") {
+		t.Errorf("logs = %q", r3.logs)
+	}
+	if got := r3.lines(t); len(got) != 1 {
+		t.Errorf("lines = %v, want only the applied one", got)
+	}
+}
+
+// blockingRuntime swaps at once and never answers a revert.
+type blockingRuntime struct{ block chan struct{} }
+
+func (blockingRuntime) SwapEgress(string, runtime.Egress, time.Time) error { return nil }
+func (b blockingRuntime) RevertEgress(string) error                        { <-b.block; return nil }
+
+// An enforcer that does not answer cannot hold an exiting agent past
+// releaseBudget.
+func TestReleaseGivesUpAfterItsBudget(t *testing.T) {
+	old := releaseBudget
+	releaseBudget = 20 * time.Millisecond
+	t.Cleanup(func() { releaseBudget = old })
+	r := newRelaxEnv(t)
+	b := blockingRuntime{block: make(chan struct{})}
+	t.Cleanup(func() { close(b.block) })
+	r.rx.rt = b
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+	r.rx.step(testNow, r.rec, twoRunning)
+	done := make(chan struct{})
+	go func() { r.rx.release(testNow.Add(time.Minute)); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("release waited on an enforcer that does not answer")
+	}
+	if len(r.logs) != 1 || !strings.Contains(r.logs[0], "gave up") {
+		t.Errorf("logs = %q", r.logs)
 	}
 }
 
@@ -365,4 +463,66 @@ func sortStrings(s []string) []string {
 		}
 	}
 	return out
+}
+
+// swappingBrig is brigRuntime that also swaps, recording what it is asked,
+// for tests that run the whole agent.
+type swappingBrig struct {
+	brigRuntime
+	mu      sync.Mutex
+	swaps   []string
+	reverts []string
+}
+
+func (s *swappingBrig) SwapEgress(name string, _ runtime.Egress, _ time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.swaps = append(s.swaps, name)
+	return nil
+}
+
+func (s *swappingBrig) RevertEgress(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reverts = append(s.reverts, name)
+	return nil
+}
+
+func (s *swappingBrig) seen() (swaps, reverts []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.swaps...), append([]string(nil), s.reverts...)
+}
+
+// brig logout writes the stop marker. The agent that sees it puts the base
+// back on the sandbox it relaxed before it exits, rather than leaving the
+// logged-out host relaxed until not_after.
+func TestTheAgentRevertsItsRelaxationsWhenItIsStopped(t *testing.T) {
+	e, _, srv := startAgentRoom(t)
+	defer srv.Close()
+	journal(t, e.stateDir, "brig-a", e.deployment)
+	e.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+
+	rt := &swappingBrig{brigRuntime: func() map[string]bool { return map[string]bool{"brig-a": true} }}
+	cfg := e.config(srv, rt.brigRuntime)
+	cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+	done := make(chan struct{})
+	go func() { cfg.run(context.Background()); close(done) }()
+	if !waitFor(t, func() bool { s, _ := rt.seen(); return len(s) > 0 }) {
+		t.Fatal("the agent never relaxed the sandbox")
+	}
+	if err := hostlease.WriteStopMarker(e.stateDir, e.deployment, "logged out", testNow); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the agent did not stop after the stop marker")
+	}
+	swaps, reverts := rt.seen()
+	if len(swaps) != 1 || fmt.Sprint(reverts) != "[brig-a]" {
+		t.Fatalf("swaps = %v, reverts = %v, want brig-a put back on exit", swaps, reverts)
+	}
 }
