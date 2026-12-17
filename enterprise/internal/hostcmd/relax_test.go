@@ -144,8 +144,11 @@ func relaxSetup(t *testing.T) (*relaxServer, string, string) {
 }
 
 // brig policy relax files the request, prints both ids, keeps the id as
-// pending while it waits, polls until the decision and prints it, and then
-// forgets the pending id. status and end read and end it by that id.
+// pending while it waits, polls until the decision and prints it. An
+// approval keeps the pending id, so the agent renews every minute until a
+// lease carries the relaxation; status of the active relaxation keeps it
+// too, and only end, a terminal state, forgets it. status and end read and
+// end it by that id.
 func TestRelaxRoundTrip(t *testing.T) {
 	s, url, stateDir := relaxSetup(t)
 	var out bytes.Buffer
@@ -161,17 +164,23 @@ func TestRelaxRoundTrip(t *testing.T) {
 	if len(s.filed) != 1 || s.filed[0] != `{"lift":"all","ttl_s":3600,"reason":"deploy"}` || s.gets != 3 {
 		t.Errorf("filed %q, %d reads", s.filed, s.gets)
 	}
-	if _, ok := hostlease.PendingRelaxation(stateDir, url); ok {
-		t.Error("a decided request is still pending")
+	if id, ok := hostlease.PendingRelaxation(stateDir, url); !ok || id != testRelaxID {
+		t.Errorf("the approval forgot the pending id before a lease carried it: %q, %t", id, ok)
 	}
 
 	out.Reset()
 	if err := policyCmd(&out, []string{"relax", "status", testRelaxID, url}); err != nil || !strings.Contains(out.String(), "State:       active") {
 		t.Errorf("status: %v\n%s", err, out.String())
 	}
+	if _, ok := hostlease.PendingRelaxation(stateDir, url); !ok {
+		t.Error("status of an active relaxation forgot the pending id")
+	}
 	out.Reset()
 	if err := policyCmd(&out, []string{"relax", "end", url, testRelaxID}); err != nil || !strings.Contains(out.String(), "State:       ended") {
 		t.Errorf("end: %v\n%s", err, out.String())
+	}
+	if _, ok := hostlease.PendingRelaxation(stateDir, url); ok {
+		t.Error("an ended relaxation is still pending")
 	}
 	// A refusal of the end route is the deployment's words, not a crash.
 	s.endStatus = http.StatusForbidden
