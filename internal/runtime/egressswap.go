@@ -32,8 +32,10 @@ import (
 // sandbox, which every sandbox under a policy is, has a gateway of its own.
 // A sandbox on the shared network shares the one gateway ensureSharedGateway
 // starts with every sandbox on that network, and its rules cover all of
-// them: a swap of one of those sandboxes swaps the egress of every sandbox on
-// the shared gateway, until the same deadline.
+// them. A swap or a revert aimed at one of those sandboxes would change or
+// cancel the egress of every other, so hull refuses both for a sandbox on the
+// shared gateway, with ErrNoSwapAPI, before any request is sent. nerdctl
+// refuses the same call too: a sandbox there has no resolver of its own.
 
 // gatewaySwapPath is the swap on the gateway's API.
 const gatewaySwapPath = "/egress"
@@ -143,29 +145,45 @@ func deleteSwap(apiSock string) error {
 	return fmt.Errorf("the network gateway refused the revert: %s", message(body, status))
 }
 
-// SwapEgress swaps the egress of the gateway that serves the sandbox. On the
-// shared gateway that is every sandbox on the shared network. See the top of
-// this file.
+// SwapEgress swaps the egress of the sandbox's own gateway. A sandbox on the
+// shared gateway is refused, as a swap there would be every sandbox's. See
+// the top of this file.
 func (h *hull) SwapEgress(name string, relaxed Egress, until time.Time) error {
 	sw, err := swapOf(relaxed, until)
 	if err != nil {
 		return err
 	}
-	sock, _, err := sandboxGateway(name)
+	sock, err := ownGateway(name)
 	if err != nil {
 		return err
 	}
 	return putSwap(gatewayAPISocket(sock), sw)
 }
 
-// RevertEgress reverts the gateway that serves the sandbox, the shared one
-// included.
+// RevertEgress reverts the sandbox's own gateway. A sandbox on the shared
+// gateway is refused, as a revert there would cancel a swap of another
+// sandbox, if one could be made.
 func (h *hull) RevertEgress(name string) error {
-	sock, _, err := sandboxGateway(name)
+	sock, err := ownGateway(name)
 	if err != nil {
 		return err
 	}
 	return deleteSwap(gatewayAPISocket(sock))
+}
+
+// ownGateway returns the control socket of the gateway that serves the
+// sandbox alone. A sandbox on the shared gateway gets an error that wraps
+// ErrNoSwapAPI: it cannot swap, and a caller stops asking rather than retry.
+func ownGateway(name string) (string, error) {
+	sock, _, err := sandboxGateway(name)
+	if err != nil {
+		return "", err
+	}
+	if own, err := isolatedSocket(name); err != nil || sock != own {
+		return "", fmt.Errorf("%s is on the shared network, whose gateway serves other "+
+			"sandboxes too, so its egress cannot be swapped or reverted alone: %w", name, ErrNoSwapAPI)
+	}
+	return sock, nil
 }
 
 // SwapEgress swaps the table of the sandbox's egress resolver. It holds the
