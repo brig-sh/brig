@@ -31,7 +31,9 @@ line or a log that names a sandbox the deployment cannot take, such as a name
 with a capital letter. For each sandbox the agent sends:
 
 - the sandbox's run journal line, which holds names, digests and times only;
-- the credential broker's refusals, with the path and cause of each redacted;
+- the credential broker's refusals, with secrets in the path, cause, method and
+  tool of each redacted. An MCP message the broker refused is one of them, also
+  when the broker answered it with a JSON-RPC error under status 200;
 - the egress refusals in the logs of the gateways and, on Linux, the
   resolvers.
 

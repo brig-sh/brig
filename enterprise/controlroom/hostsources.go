@@ -26,8 +26,8 @@ const (
 
 // BrokerAuditSource sends the refusals in the credential broker's audit log,
 // <stateDir>/host/broker/audit.log, which the broker rotates to audit.log.1.
-// A line goes as the broker wrote it, with secret shapes in path and cause
-// redacted.
+// A line goes as the broker wrote it, with secret shapes in path, cause,
+// method and tool redacted.
 func BrokerAuditSource(stateDir string) Source {
 	return Source{
 		Kind: KindBrokerDecision, Root: stateDir, Dir: "host/broker", Rotated: ".1",
@@ -163,21 +163,27 @@ func logfmtValue(s string) string {
 }
 
 // redactedFields are the fields of a broker line that can hold what a
-// request carried: the path a guest asked for, and an upstream's error.
-var redactedFields = map[string]bool{"path": true, "cause": true}
+// request carried: the path a guest asked for, an upstream's error, and the
+// method and the tool of an MCP message, which are names the guest wrote.
+var redactedFields = map[string]bool{"path": true, "cause": true, "method": true, "tool": true}
 
-// parseBroker keeps a refusal: a line with a status of 400 or more, or one
-// with a check and no status, which the broker writes for a tool call it
-// rewrote and a diverted connection it did not serve. A request served is
-// most of the log and none of the ledger's business, so it does not leave
-// the host.
+// mcpRefused starts the verdict of an MCP message the broker's proxy refused.
+const mcpRefused = "refused:"
+
+// parseBroker keeps a refusal: a line with a status of 400 or more, one with
+// a check and no status, which the broker writes for a tool call it rewrote
+// and a diverted connection it did not serve, or an MCP line with a refused
+// verdict. The MCP proxy answers most of what it refuses with a JSON-RPC
+// error under status 200, so the status alone would pass a refused tool for
+// a call served. A request served is most of the log and none of the
+// ledger's business, so it does not leave the host.
 func parseBroker(line, _, _ string) (Event, bool) {
 	fields, ok := logfmtFields(line)
 	if !ok {
 		// Not read, so not redacted either: it does not leave.
 		return Event{}, false
 	}
-	status, check, sandbox, arrived := "", "", "", ""
+	status, check, sandbox, arrived, kind, verdict := "", "", "", "", "", ""
 	for _, f := range fields {
 		switch f.key {
 		case "status":
@@ -188,12 +194,17 @@ func parseBroker(line, _, _ string) (Event, bool) {
 			sandbox = f.value
 		case "arrived":
 			arrived = f.value
+		case "kind":
+			kind = f.value
+		case "verdict":
+			verdict = f.value
 		}
 	}
 	parsed := map[string]any{}
 	if status != "" {
 		n, err := strconv.Atoi(status)
-		if err != nil || n < 400 {
+		refused := kind == "mcp" && strings.HasPrefix(verdict, mcpRefused)
+		if err != nil || (n < 400 && !refused) {
 			return Event{}, false
 		}
 		parsed["status"] = n

@@ -220,8 +220,9 @@ func TestNoServedRequestReachesTheRoom(t *testing.T) {
 	}
 }
 
-// The host agent picks a broker line by its status and check alone, so an
-// error status the upstream sent goes out beside the broker's refusals. Only
+// The host agent picks a broker line by its status, its check and a refused
+// MCP verdict, so an error status the upstream sent goes out beside the
+// broker's refusals. Only
 // the check and the MCP verdict on the line tell them apart, so each line
 // must arrive as the broker wrote it.
 func TestBrokerLinesTheRoomReceives(t *testing.T) {
@@ -241,6 +242,7 @@ func TestBrokerLinesTheRoomReceives(t *testing.T) {
 		route + "check=tool_use reason=tool=Bash",                                  // a tool call rewritten in the answer, no status
 		mcp + "method=tools/call tool=t verdict=forwarded status=502 dur=1ms",      // MCP upstream 502
 		mcp + "method=tools/call tool=t verdict=refused:method status=405 dur=1ms", // MCP proxy refusal
+		mcp + "method=tools/call tool=t verdict=refused:tool status=200 dur=1ms",   // MCP proxy refusal as a JSON-RPC error
 		mcp + "status=401 check=token",                                             // MCP token refusal before the proxy
 	}
 	writeFile(t, h.audit(), strings.Join(lines, "\n")+"\n")
@@ -341,6 +343,24 @@ func TestABrokerPathHoldingATokenIsRedacted(t *testing.T) {
 	}
 	if all[2].Line != lines[2] {
 		t.Fatalf("a line with nothing to redact changed: %s", all[2].Line)
+	}
+}
+
+// The guest writes the method and the tool of an MCP message, so a refused
+// one can hold a secret as a path can.
+func TestAnMCPRefusalHoldingATokenIsRedacted(t *testing.T) {
+	token := "ghp_" + strings.Repeat("A1b2", 9)
+	const mcp = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear "
+	for _, tc := range []struct{ line, want string }{
+		{mcp + "method=tools/call tool=" + token + " verdict=refused:tool status=200 dur=1ms",
+			mcp + "method=tools/call tool=[REDACTED:github-token] verdict=refused:tool status=200 dur=1ms redacted=true"},
+		{mcp + "method=" + token + " verdict=refused:method status=200 dur=1ms",
+			mcp + "method=[REDACTED:github-token] verdict=refused:method status=200 dur=1ms redacted=true"},
+	} {
+		ev, ok := parseBroker(tc.line, "", "")
+		if !ok || ev.Line != tc.want || ev.Parsed["redacted"] != true {
+			t.Errorf("parseBroker = %+v, %v, want the line %q", ev, ok, tc.want)
+		}
 	}
 }
 
