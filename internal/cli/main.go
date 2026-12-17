@@ -253,7 +253,11 @@ type Command struct {
 	Uncounted bool
 	// Hidden keeps the command out of brig help and completion, and gives it
 	// no brig help <verb> text; dispatch still runs it. It is for a command
-	// that another program runs, which a person has no reason to type.
+	// that another program runs, which a person has no reason to type. A
+	// hidden command whose verb is one every build has, which a build adds
+	// to stand in for that verb, may set Usage to replace the verb's text:
+	// without it, brig <verb> --help and brig help <verb> answer with the
+	// core's text before the command runs, and never say what it added.
 	Hidden bool
 }
 
@@ -304,6 +308,9 @@ func register(o Options) {
 	for _, c := range o.Commands {
 		commands[c.Verb] = c
 		if c.Hidden {
+			if _, core := verbUsages[c.Verb]; core && c.Usage != "" {
+				verbUsages[c.Verb] = c.Usage
+			}
 			continue
 		}
 		verbs = append(verbs, c.Verb)
