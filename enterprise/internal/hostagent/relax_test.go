@@ -533,9 +533,10 @@ func (s *swappingBrig) seen() (swaps, reverts []string) {
 
 // brig logout writes the stop marker. The agent that sees it puts the base
 // back on the sandbox it relaxed before it exits, rather than leaving the
-// logged-out host relaxed until not_after.
+// logged-out host relaxed until not_after, and sends the reverted line before
+// it exits: logout deletes the host record, so no later agent would send it.
 func TestTheAgentRevertsItsRelaxationsWhenItIsStopped(t *testing.T) {
-	e, _, srv := startAgentRoom(t)
+	e, room, srv := startAgentRoom(t)
 	defer srv.Close()
 	journal(t, e.stateDir, "brig-a", e.deployment)
 	e.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
@@ -561,5 +562,17 @@ func TestTheAgentRevertsItsRelaxationsWhenItIsStopped(t *testing.T) {
 	swaps, reverts := rt.seen()
 	if len(swaps) != 1 || fmt.Sprint(reverts) != "[brig-a]" {
 		t.Fatalf("swaps = %v, reverts = %v, want brig-a put back on exit", swaps, reverts)
+	}
+	_, events, _ := room.snapshot()
+	var reverted bool
+	for _, ev := range events {
+		var l RelaxationLine
+		if ev.Kind == KindRelaxation && json.Unmarshal([]byte(ev.Line), &l) == nil &&
+			l.State == relaxReverted && l.Sandbox == "brig-a" {
+			reverted = true
+		}
+	}
+	if !reverted {
+		t.Errorf("the reverted line was not sent before the agent exited; events = %+v", events)
 	}
 }
