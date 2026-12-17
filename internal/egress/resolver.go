@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -419,15 +420,38 @@ func addrOf(a net.Addr) netip.Addr {
 // allows. A guest that dials a denied host's address without asking would
 // be let through. Globs cannot be resolved ahead of a query, so they stay
 // query-driven.
+//
+// During a swap the base policy's literal hosts are looked up as well, and
+// recorded without a pin unless the swapped policy names them too. The
+// revert carries what was recorded into the base's table with a fresh
+// lifetime, so an address the swap stopped refreshing would otherwise come
+// back up to MaxSwapSpan old.
 func (r *Resolver) RefreshHosts(ctx context.Context, interval time.Duration) {
 	p := r.policy()
 	allow, deny := p.allow.literalHosts(), p.deny.literalHosts()
-	if interval <= 0 || len(allow)+len(deny) == 0 {
+	var baseOnly []string
+	if p != r.Policy {
+		for _, h := range append(r.Policy.allow.literalHosts(), r.Policy.deny.literalHosts()...) {
+			if !slices.Contains(allow, h) && !slices.Contains(deny, h) && !slices.Contains(baseOnly, h) {
+				baseOnly = append(baseOnly, h)
+			}
+		}
+	}
+	if interval <= 0 || len(allow)+len(deny)+len(baseOnly) == 0 {
 		return
 	}
 	res := r.netResolver()
 	lifetime := refreshRetention * interval
 	var wg sync.WaitGroup
+	for _, h := range baseOnly {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if addrs, ok := r.lookupHost(ctx, res, h); ok {
+				r.remember(h, addrs, true)
+			}
+		}()
+	}
 	for _, h := range allow {
 		wg.Add(1)
 		go func() { defer wg.Done(); r.refreshHost(ctx, res, h, SetAllowHost, lifetime) }()

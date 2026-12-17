@@ -311,3 +311,32 @@ func TestHostsOfReadsNameEqualsIP(t *testing.T) {
 		}
 	}
 }
+
+// During a swap that names none of the base's literal hosts, a refresh
+// still looks them up and records what they resolve to, so the revert
+// carries current addresses. It pins none of them into the swapped table.
+func TestARefreshDuringASwapKeepsTheBaseHostsFresh(t *testing.T) {
+	pins := &fakePins{}
+	r := &Resolver{
+		Policy:   mustParse(t, "allow", nil, []string{"host=blocked.test"}),
+		Upstream: []string{fakeUpstream(t, "198.51.100.7")},
+		Pins:     pins,
+	}
+	r.remember("blocked.test", []netip.Addr{netip.MustParseAddr("192.0.2.9")}, true)
+	r.live.Store(mustParse(t, "allow", nil, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r.RefreshHosts(ctx, time.Hour)
+	r.memMu.Lock()
+	got := r.seen["blocked.test"].host
+	r.memMu.Unlock()
+	if len(got) != 1 || got[0] != netip.MustParseAddr("198.51.100.7") {
+		t.Errorf("the base's host is remembered at %v, want the address the refresh found", got)
+	}
+	pins.mu.Lock()
+	defer pins.mu.Unlock()
+	if len(pins.sets) != 0 {
+		t.Errorf("a host only the base names was pinned into the swapped table: %v", pins.sets)
+	}
+}
