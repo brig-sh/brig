@@ -58,11 +58,25 @@ type relaxer struct {
 	// foreign is each sandbox left unrelaxed because it did not boot under
 	// the lease's policy. It was logged once while it runs.
 	foreign map[string]bool
+	// unreverted is each sandbox whose revert failed for a reason that may
+	// pass, while a relaxation may still be in force on it. Each step asks
+	// again, until a revert returns nil or an error CannotSwap matches.
+	unreverted map[string]pendingRevert
 	// last is the relaxation of the kept lease at the last step.
 	last *hostlease.Relaxation
 	// stepped is set once a step has read a verified lease. Before that,
 	// last says nothing: it is nil on every agent start.
 	stepped bool
+}
+
+// pendingRevert is a revert to ask again. rel is the relaxation it ends, or
+// nil when it is not known, as for one an earlier agent left; once rel is past
+// its not_after the enforcer has put the base back and nothing is asked.
+// line is set when this agent applied rel, so a reverted line goes once the
+// revert is done.
+type pendingRevert struct {
+	rel  *hostlease.Relaxation
+	line bool
 }
 
 // releaseBudget bounds how long release waits for the reverts, so an
@@ -87,6 +101,7 @@ var releaseBudget = 2 * time.Second
 func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[string]string) {
 	if x.applied == nil {
 		x.applied, x.refused, x.foreign = map[string]*hostlease.Relaxation{}, map[string]bool{}, map[string]bool{}
+		x.unreverted = map[string]pendingRevert{}
 	}
 	for name := range x.applied {
 		if _, ok := running[name]; !ok {
@@ -113,6 +128,7 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 	// The kept relaxation ended or changed early. A run may have swapped it
 	// into a sandbox this agent has not seen yet; that sandbox is put back too.
 	endedEarly := x.last.Active(now) && !x.last.Same(want)
+	ended := x.last
 	// The first step of an agent knows nothing of what an earlier agent put
 	// in force: one that died, and whose relaxation ended early while no
 	// agent ran, left the sandboxes relaxed until not_after. With nothing to
@@ -122,6 +138,19 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 	}
 	x.stepped = true
 	x.last = want
+
+	for name, p := range x.unreverted {
+		switch scope, ok := running[name]; {
+		case ok && want != nil && scope == kept.Policy.Scope:
+			// The loop below puts the relaxation in force now on it.
+			delete(x.unreverted, name)
+		case p.rel != nil && !p.rel.Active(now):
+			// Past its not_after: the enforcer put the base back itself.
+			delete(x.unreverted, name)
+		default:
+			x.putBack(now, name, p)
+		}
+	}
 
 	for name, scope := range running {
 		cur := x.applied[name]
@@ -142,9 +171,31 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 		case want == nil && endedEarly:
 			// Not applied by this agent, so no applied line went for it, and
 			// no reverted line goes either. A sandbox with no swap in force
-			// is put back to what it already has.
-			_ = hostlease.RevertRelaxation(x.rt, name)
+			// is put back to what it already has. A failure that may pass is
+			// asked again at the next step: endedEarly is not set then, and
+			// the sandbox would otherwise keep the relaxation until not_after.
+			x.putBack(now, name, pendingRevert{rel: ended})
 		}
+	}
+}
+
+// putBack reverts a sandbox whose relaxation this agent does not hold in
+// applied. A failure that may pass keeps it in unreverted, and the next step
+// asks again; one that CannotSwap matches is logged and not asked again.
+func (x *relaxer) putBack(now time.Time, name string, p pendingRevert) {
+	err := hostlease.RevertRelaxation(x.rt, name)
+	switch {
+	case err == nil:
+		delete(x.unreverted, name)
+		if p.line {
+			x.line(now, p.rel.ID, name, relaxReverted)
+		}
+	case hostlease.CannotSwap(err):
+		delete(x.unreverted, name)
+		x.logf("could not put the base back on %s: %s; not asking again", name, cleanReason(err))
+	default:
+		x.unreverted[name] = p
+		x.logf("could not put the base back on %s: %s; trying again", name, cleanReason(err))
 	}
 }
 

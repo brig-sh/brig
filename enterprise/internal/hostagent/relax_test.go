@@ -201,6 +201,40 @@ func TestTheFirstStepPutsBackARelaxationThatEndedWhileNoAgentRan(t *testing.T) {
 	}
 }
 
+// The first step's revert of what an earlier agent may have left is asked
+// again after a failure that may pass, and logged each time, until it is
+// done. No line goes for it, as this agent applied nothing.
+func TestTheFirstStepRetriesARevertThatFailed(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.keepRelaxed(t, testNow, nil)
+	running := map[string]string{"brig-a": relaxScope}
+	r.rt.err = errors.New("the resolver did not answer")
+	r.rx.step(testNow, r.rec, running)
+	r.rx.step(testNow.Add(time.Minute), r.rec, running)
+	if len(r.logs) != 2 || !strings.Contains(r.logs[0], "trying again") {
+		t.Fatalf("logs = %q, want each failed revert logged", r.logs)
+	}
+	r.rt.err = nil
+	r.rx.step(testNow.Add(2*time.Minute), r.rec, running)
+	r.rx.step(testNow.Add(3*time.Minute), r.rec, running)
+	if fmt.Sprint(r.rt.reverts) != "[brig-a]" {
+		t.Errorf("reverts = %v, want brig-a put back once the failure passed", r.rt.reverts)
+	}
+	if got := r.lines(t); len(got) != 0 {
+		t.Errorf("lines for a revert this agent did not apply: %v", got)
+	}
+	// A revert that cannot be done is logged once and not asked again.
+	r2 := newRelaxEnv(t)
+	r2.keepRelaxed(t, testNow, nil)
+	r2.rt.err = fmt.Errorf("could not revert: %w", runtime.ErrNoEgressEnforcer)
+	for i := 0; i < 3; i++ {
+		r2.rx.step(testNow.Add(time.Duration(i)*time.Minute), r2.rec, running)
+	}
+	if len(r2.logs) != 1 || !strings.Contains(r2.logs[0], "not asking again") {
+		t.Errorf("logs = %q, want one", r2.logs)
+	}
+}
+
 // An agent that exits puts the base back on each sandbox it relaxed, with one
 // reverted line each, so a logged-out or revoked host does not keep a relaxed
 // egress until not_after. A revert that fails is logged and left to the
