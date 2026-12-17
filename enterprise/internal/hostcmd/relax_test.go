@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -80,6 +81,9 @@ type relaxServer struct {
 	filed       []string
 	ended       int
 	endStatus   int
+	// getStatus, when set, is the HTTP status of each read in turn, with its
+	// error body; a 0, or a read past its end, answers as usual.
+	getStatus []int
 }
 
 func (s *relaxServer) record(state string) map[string]any {
@@ -105,6 +109,11 @@ func (s *relaxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"invocation": map[string]any{"id": "inv-9", "state": "waiting"}})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v2/control-room/hosts/c-42/relaxations/"+testRelaxID:
 		s.gets++
+		if i := s.gets - 1; i < len(s.getStatus) && s.getStatus[i] != 0 {
+			w.WriteHeader(s.getStatus[i])
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"no such relaxation"}}`))
+			return
+		}
 		state := "pending"
 		if s.gets > s.decideAfter {
 			state = "active"
@@ -291,5 +300,75 @@ func TestPolicyUsageIsTheCoresWithRelax(t *testing.T) {
 	_ = policyCmd(&out, []string{"help"})
 	if !strings.Contains(out.String(), "brig policy relax") {
 		t.Errorf("brig policy help = %q, want relax named", out.String())
+	}
+}
+
+// failOnce is a transport whose first read fails as a network error would.
+type failOnce struct {
+	mu   sync.Mutex
+	done bool
+	next http.RoundTripper
+}
+
+func (f *failOnce) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	first := !f.done && r.Method == http.MethodGet
+	f.done = f.done || first
+	f.mu.Unlock()
+	if first {
+		return nil, errors.New("connection reset")
+	}
+	return f.next.RoundTrip(r)
+}
+
+// While it waits, brig policy relax asks again after a network error or a
+// 5xx, and stops with the reason on an answer that asking again cannot
+// change: a refused sign-in, a relaxation the deployment does not know, or
+// another refusal. It does not poll on as if the request were pending.
+func TestRelaxWaitStopsOnAnAnswerThatCannotChange(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status  []int
+		network bool
+		want    string
+	}{
+		"a refused sign-in": {status: []int{http.StatusUnauthorized}, want: "Run `brig login"},
+		"not found":         {status: []int{http.StatusNotFound}, want: "no such relaxation"},
+		"forbidden":         {status: []int{http.StatusForbidden}, want: "no such relaxation"},
+		"a 5xx":             {status: []int{http.StatusBadGateway}},
+		"a network error":   {network: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, url, _ := relaxSetup(t)
+			s.decideAfter = 1
+			if tc.network {
+				s.decideAfter = 0
+			}
+			s.getStatus = tc.status
+			if tc.network {
+				srvClient := relaxDeps().HTTP
+				c := *srvClient
+				c.Transport = &failOnce{next: srvClient.Transport}
+				relaxDeps = func() hostlease.Deps { return hostlease.Deps{HTTP: &c} }
+			}
+			oi := interrupted
+			t.Cleanup(func() { interrupted = oi })
+			interrupted = func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 2*time.Second)
+			}
+			var out bytes.Buffer
+			err := policyCmd(&out, []string{"relax", "--lift", "all", "--reason", "r", url})
+			if tc.want == "" {
+				if err != nil || !strings.Contains(out.String(), "State:       active") {
+					t.Errorf("a failure that may pass was not asked again: %v\n%s", err, out.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want %q\n%s", err, tc.want, out.String())
+			}
+			if strings.Contains(out.String(), "Stopped waiting") {
+				t.Errorf("it polled on until interrupted:\n%s", out.String())
+			}
+		})
 	}
 }
