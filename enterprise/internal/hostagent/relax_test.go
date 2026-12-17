@@ -214,6 +214,7 @@ func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
 	}{
 		"no swap API":        {runtime.ErrNoSwapAPI, false},
 		"no kernel deadline": {fmt.Errorf("the egress resolver refused: %w: nft 0.9.3", egress.ErrNoKernelDeadline), false},
+		"no egress enforcer": {fmt.Errorf("could not swap: %w", runtime.ErrNoEgressEnforcer), false},
 		"transient":          {errors.New("the resolver did not answer"), true},
 	} {
 		t.Run(name, func(t *testing.T) {
