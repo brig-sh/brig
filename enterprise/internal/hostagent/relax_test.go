@@ -235,6 +235,47 @@ func TestTheFirstStepRetriesARevertThatFailed(t *testing.T) {
 	}
 }
 
+// A sandbox this agent relaxed that leaves running, as when a run attaches to
+// it for another deployment, is put back while its relaxation is in force,
+// with a reverted line. A failure that may pass is asked again; one from a
+// sandbox that is gone is logged once and dropped.
+func TestASandboxThatLeftRunningIsPutBack(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(time.Hour)))
+	r.rx.step(testNow, r.rec, twoRunning)
+	if len(r.rt.swaps) != 2 {
+		t.Fatalf("swaps = %v", r.rt.swaps)
+	}
+	onlyA := map[string]string{"brig-a": relaxScope}
+	r.rt.err = errors.New("the resolver did not answer")
+	r.rx.step(testNow.Add(time.Minute), r.rec, onlyA)
+	r.rt.err = nil
+	r.rx.step(testNow.Add(2*time.Minute), r.rec, onlyA)
+	r.rx.step(testNow.Add(3*time.Minute), r.rec, onlyA)
+	if fmt.Sprint(r.rt.reverts) != "[brig-b]" {
+		t.Errorf("reverts = %v, want brig-b put back once", r.rt.reverts)
+	}
+	got := sortStrings(r.lines(t))
+	if want := []string{"41/brig-a/applied", "41/brig-b/applied", "41/brig-b/reverted"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("lines = %v, want %v", got, want)
+	}
+
+	// A sandbox that is gone cannot be put back: logged once, no line.
+	r2 := newRelaxEnv(t)
+	r2.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(time.Hour)))
+	r2.rx.step(testNow, r2.rec, twoRunning)
+	r2.rt.err = fmt.Errorf("could not revert: %w", runtime.ErrNoEgressEnforcer)
+	for i := 1; i <= 3; i++ {
+		r2.rx.step(testNow.Add(time.Duration(i)*time.Minute), r2.rec, onlyA)
+	}
+	if len(r2.logs) != 1 || !strings.Contains(r2.logs[0], "brig-b") {
+		t.Errorf("logs = %q, want one for brig-b", r2.logs)
+	}
+	if got := r2.lines(t); len(got) != 2 {
+		t.Errorf("lines = %v, want only the applied ones", got)
+	}
+}
+
 // An agent that exits puts the base back on each sandbox it relaxed, with one
 // reverted line each, so a logged-out or revoked host does not keep a relaxed
 // egress until not_after. A revert that fails is logged and left to the
