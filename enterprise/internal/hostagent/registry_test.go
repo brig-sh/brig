@@ -47,7 +47,7 @@ func journal(t *testing.T, stateDir, sandbox, deployment string) {
 func journalBoot(t *testing.T, stateDir, sandbox, deployment, bootedAt string) {
 	t.Helper()
 	e := hostlease.JournalEntry{V: 1, StartedAt: testNow.Format("2006-01-02T15:04:05Z"), Sandbox: sandbox,
-		Deployment: deployment, BootedAt: bootedAt, LeaseState: "current"}
+		Deployment: deployment, BootedAt: bootedAt, LeaseState: "current", PolicyScope: relaxScope}
 	if err := hostlease.AppendJournal(stateDir, e); err != nil {
 		t.Fatal(err)
 	}
@@ -143,6 +143,30 @@ func TestRegistryHoldsOnlyThisDeploymentsLiveSandboxes(t *testing.T) {
 	got := v.Running()
 	if len(got) != 2 || got["brig-a"] != "brig-a" || got["brig-booting"] != "brig-booting" {
 		t.Fatalf("running = %v, want brig-a and brig-booting: not another deployment's, a removed or a stopped one", got)
+	}
+}
+
+// RunningScopes names the policy scope each live sandbox booted under, from
+// the journal line that bound its boot. A line of a run that attached binds
+// nothing and leaves it, and a boot under no lease policy has none.
+func TestRunningScopesIsThePolicyEachBootRanUnder(t *testing.T) {
+	dir := t.TempDir()
+	journal(t, dir, "brig-a", testDeployment)
+	e := hostlease.JournalEntry{V: 1, StartedAt: testNow.Format(time.RFC3339), Sandbox: "brig-b",
+		Deployment: testDeployment, BootedAt: hostlease.FormatBootedAt(testBoot), LeaseState: "none"}
+	if err := hostlease.AppendJournal(dir, e); err != nil {
+		t.Fatal(err)
+	}
+	e.BootedAt, e.PolicyScope = "", "policy:other"
+	if err := hostlease.AppendJournal(dir, e); err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeRuntime{list: []string{"brig-a running", "brig-b running"}}
+	v := newSandboxView(dir, testDeployment, rt, bootsListed(rt))
+	v.refresh()
+	got := v.RunningScopes()
+	if len(got) != 2 || got["brig-a"] != relaxScope || got["brig-b"] != "" {
+		t.Errorf("scopes = %v, want brig-a under %s and brig-b under none", got, relaxScope)
 	}
 }
 

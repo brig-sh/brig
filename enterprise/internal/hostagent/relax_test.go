@@ -24,6 +24,9 @@ import (
 const (
 	relaxID      = "7e1a0000-0000-4000-8000-000000000041"
 	otherRelaxID = "7e1a0000-0000-4000-8000-000000000042"
+	// relaxScope is the scope of the base policy of the test leases, and
+	// the policy_scope the test journal lines carry.
+	relaxScope = "policy:laptops"
 )
 
 // relaxBlock is a relaxation block allowing extra besides the base host, until
@@ -43,7 +46,7 @@ func relaxedStatement(e *env, issued, expires time.Time, relax map[string]any) [
 		"machine_id": e.rec.MachineID, "user": "u",
 		"issued_at":  issued.Format(time.RFC3339),
 		"expires_at": expires.Format(time.RFC3339),
-		"policy": map[string]any{"scope": "policy:laptops", "revision": 3, "digest": "d", "head_seq": 5,
+		"policy": map[string]any{"scope": relaxScope, "revision": 3, "digest": "d", "head_seq": 5,
 			"document": map[string]any{"egress": map[string]any{"default": "deny",
 				"allow": []any{map[string]any{"host": "api.example.com"}}}}},
 		"capabilities": []string{hostlease.CapabilityReport},
@@ -126,7 +129,7 @@ func (r *relaxEnv) lines(t *testing.T) []string {
 	return out
 }
 
-var twoRunning = map[string]string{"brig-a": "brig-a", "brig-b": "brig-b"}
+var twoRunning = map[string]string{"brig-a": relaxScope, "brig-b": relaxScope}
 
 // A lease that gains a relaxation applies it to each running sandbox once,
 // with not_after as the deadline, and one applied line goes per sandbox. The
@@ -231,7 +234,7 @@ func TestReleaseRevertsWhatTheAgentApplied(t *testing.T) {
 	// A revert that fails is logged, once, and sends no line.
 	r3 := newRelaxEnv(t)
 	r3.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
-	r3.rx.step(testNow, r3.rec, map[string]string{"brig-a": "brig-a"})
+	r3.rx.step(testNow, r3.rec, map[string]string{"brig-a": relaxScope})
 	r3.rt.err = errors.New("the resolver did not answer")
 	r3.rx.release(testNow.Add(time.Minute))
 	if len(r3.logs) != 1 || !strings.Contains(r3.logs[0], "on exit") {
@@ -279,7 +282,7 @@ func TestTheRelaxerLeavesTheDeadlineToTheEnforcer(t *testing.T) {
 	r := newRelaxEnv(t)
 	notAfter := testNow.Add(10 * time.Minute)
 	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", notAfter))
-	r.rx.step(testNow, r.rec, map[string]string{"brig-a": "brig-a"})
+	r.rx.step(testNow, r.rec, map[string]string{"brig-a": relaxScope})
 	r.rx.step(testNow.Add(time.Minute), r.rec, twoRunning)
 	if len(r.rt.swaps) != 2 {
 		t.Fatalf("swaps = %v, want the new sandbox relaxed too", r.rt.swaps)
@@ -319,7 +322,7 @@ func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
 			r := newRelaxEnv(t)
 			r.rt.err = tc.err
 			r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(time.Hour)))
-			running := map[string]string{"brig-a": "brig-a"}
+			running := map[string]string{"brig-a": relaxScope}
 			for i := 0; i < 3; i++ {
 				r.rx.step(testNow.Add(time.Duration(i)*10*time.Second), r.rec, running)
 			}
@@ -360,7 +363,7 @@ func TestARevertErrorThatCannotPassIsNotRetried(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRelaxEnv(t)
 			notAfter := testNow.Add(time.Hour)
-			running := map[string]string{"brig-a": "brig-a"}
+			running := map[string]string{"brig-a": relaxScope}
 			r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", notAfter))
 			r.rx.step(testNow, r.rec, running)
 			if len(r.rt.swaps) != 1 {
@@ -395,10 +398,31 @@ func TestTheRelaxerWithNoSwapperKeepsTheBase(t *testing.T) {
 	r := newRelaxEnv(t)
 	r.rx.rt = nil
 	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(time.Hour)))
-	r.rx.step(testNow, r.rec, map[string]string{"brig-a": "brig-a"})
-	r.rx.step(testNow.Add(time.Minute), r.rec, map[string]string{"brig-a": "brig-a"})
+	r.rx.step(testNow, r.rec, map[string]string{"brig-a": relaxScope})
+	r.rx.step(testNow.Add(time.Minute), r.rec, map[string]string{"brig-a": relaxScope})
 	if len(r.logs) != 1 || len(r.lines(t)) != 0 {
 		t.Errorf("logs = %q, lines = %v", r.logs, r.lines(t))
+	}
+}
+
+// The relaxer swaps the lease's relaxation only into a sandbox whose boot ran
+// under the lease's policy. One that booted under no lease policy, or under
+// another scope, stays as it booted, sends no line, and is logged once.
+func TestTheRelaxerSkipsASandboxThatDidNotBootUnderTheLeasePolicy(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(time.Hour)))
+	running := map[string]string{"brig-a": relaxScope, "brig-b": "", "brig-c": "policy:servers"}
+	for i := 0; i < 3; i++ {
+		r.rx.step(testNow.Add(time.Duration(i)*time.Minute), r.rec, running)
+	}
+	if len(r.rt.swaps) != 1 || !strings.HasPrefix(r.rt.swaps[0], "brig-a:") {
+		t.Errorf("swaps = %v, want only brig-a", r.rt.swaps)
+	}
+	if got := r.lines(t); fmt.Sprint(got) != "[41/brig-a/applied]" {
+		t.Errorf("lines = %v, want only brig-a applied", got)
+	}
+	if len(r.logs) != 2 {
+		t.Errorf("logs = %q, want one for each skipped sandbox", r.logs)
 	}
 }
 
