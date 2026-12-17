@@ -788,3 +788,44 @@ func TestTheControlSocketOutlivesAFailedAccept(t *testing.T) {
 		t.Errorf("the failed Accept was not logged:\n%s", g.logged.String())
 	}
 }
+
+// A table never takes a mark an earlier table of the resolver had, the
+// boot's included. A revert that drew the mark of an earlier relaxation
+// would let the flows that relaxation admitted skip the base's rules.
+func TestASwapNeverReusesAMark(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	var draws [][2]byte
+	g.s.random = func(b []byte) {
+		copy(b, draws[0][:])
+		draws = draws[1:]
+	}
+	g.s.mu.Lock()
+	defer g.s.mu.Unlock()
+	draws = [][2]byte{{0, 7}, {0, 9}}
+	if err := g.s.apply(context.Background(), mustParse(t, "allow", nil, nil), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if g.s.mark != 9 {
+		t.Fatalf("the swap took the mark %d, want 9 past the boot's 7", g.s.mark)
+	}
+	draws = [][2]byte{{0, 7}, {0, 9}, {0, 0}, {0, 11}}
+	if err := g.s.apply(context.Background(), g.r.Policy, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if g.s.mark != 11 {
+		t.Errorf("the revert took the mark %d, want 11 past every mark used before", g.s.mark)
+	}
+	if len(draws) != 0 {
+		t.Errorf("%d draws left over", len(draws))
+	}
+	if _, err := nextMark(map[uint16]bool{}, func(b []byte) { b[0], b[1] = 0, 1 }); err != nil {
+		t.Errorf("nextMark with none used: %v", err)
+	}
+	all := map[uint16]bool{}
+	for m := 1; m <= 0xffff; m++ {
+		all[uint16(m)] = true
+	}
+	if _, err := nextMark(all, nil); err == nil {
+		t.Error("nextMark returned a mark with every mark used")
+	}
+}
