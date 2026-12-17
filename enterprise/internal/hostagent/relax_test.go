@@ -460,6 +460,23 @@ func TestTheRenewerRenewsEveryMinuteWhileRelaxed(t *testing.T) {
 	}
 }
 
+// A kept lease whose relaxation is past its not_after has nothing in force
+// to end early: the renewer renews at half-life, not every minute.
+func TestTheRenewerRenewsAtHalfLifePastTheRelaxation(t *testing.T) {
+	r := newRenewEnv(t)
+	r.rn.stateDir = r.stateDir
+	block := relaxBlock(relaxID, "pypi.org", testNow.Add(-time.Minute))
+	r.server.relaxation = func(time.Time) map[string]any { return block }
+	r.keepRelaxed(t, testNow, block)
+	const tick = 10 * time.Second
+	for ; r.clock.Before(testNow.Add(20 * time.Minute)); r.clock = r.clock.Add(tick) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+	}
+	if asked := r.server.requests(); len(asked) != 0 {
+		t.Errorf("renewals before half-life with an expired relaxation: %v", asked)
+	}
+}
+
 // A request filed with brig policy relax and still pending also renews every
 // minute. Once the deployment reports it decided, the pending id is forgotten
 // and the cadence is half-life again.
