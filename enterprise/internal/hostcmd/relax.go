@@ -112,6 +112,24 @@ func lastWord(rest []string) string {
 	return rest[len(rest)-1]
 }
 
+// ttlRange is the --ttl bounds as the usage and the refusal spell them,
+// "from 1m to 8h". The usage is a constant, so a test holds it to this.
+func ttlRange() string {
+	return "from " + shortDuration(relaxMinTTL) + " to " + shortDuration(relaxMaxTTL)
+}
+
+// shortDuration is d as a person types it for --ttl: 8h, not 8h0m0s.
+func shortDuration(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
+}
+
 const relaxUsage = `brig policy relax -- ask the deployment to relax this host's egress for a while
 
 usage:
@@ -220,7 +238,7 @@ func parseRelax(args []string) (relaxArgs, error) {
 		}
 	}
 	if a.ttl < relaxMinTTL || a.ttl > relaxMaxTTL || a.ttl%time.Second != 0 {
-		return a, cli.Usagef("brig policy relax: --ttl is from 1m to 8h in whole seconds, not %s", a.ttl)
+		return a, cli.Usagef("brig policy relax: --ttl is %s in whole seconds, not %s", ttlRange(), a.ttl)
 	}
 	switch {
 	case strings.TrimSpace(a.reason) == "":
