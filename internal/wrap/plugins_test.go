@@ -524,8 +524,13 @@ func TestAnInstallStillRunningIsNotStartedAgain(t *testing.T) {
 	if err := os.MkdirAll(lock, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// This process is alive, and this host has no boot id for the script to read.
-	if err := os.WriteFile(filepath.Join(lock, "owner"), []byte("none "+strconv.Itoa(os.Getpid())), 0o600); err != nil {
+	// The owner is this boot and this process, which is alive. A host with no
+	// boot id is "none" to the script.
+	boot := "none"
+	if b, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
+		boot = strings.TrimSpace(string(b))
+	}
+	if err := os.WriteFile(filepath.Join(lock, "owner"), []byte(boot+" "+strconv.Itoa(os.Getpid())), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.EnsureAgent(creds.Set{}); err != nil {
