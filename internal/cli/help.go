@@ -66,6 +66,7 @@ const shUsage = `brig sh -- a login shell or one command inside the sandbox
 usage:
   brig sh <ref> [command...]
   brig sh <ref> -c '<script>' [args...]
+  brig sh --target NAME [--session NAME] [-f PATH] [-- command...]
 
 With no command brig starts the sandbox if it is not running and opens a login
 shell. With a command it runs the command under a login shell, and each word
@@ -77,7 +78,17 @@ come before it.
 To run a script, put -c in front of it, as with sh -c. The login shell parses
 the script in the guest. -ec, -xc and -uc work as they do with sh -c.
 
+With --target it runs in a session of a target of this repository's Brigfile,
+and the command goes after --. It does not read the Brigfile, and it starts
+nothing: a session that is not running exits 3, and brig run --target starts
+it. The command starts in the project. brig hands it BRIG_PROJECT and HOME
+and no credential; it still sees what the sandbox was booted with. The flags
+that shape a boot are refused.
+
 flags:
+      --target NAME   run in a session of this target
+      --session NAME  with --target: the named session, not the default one
+  -f, --file PATH     with --target: the project is the directory of PATH
       --image IMAGE   guest image to boot
       --home PATH     host directory to mount as the guest home
       --mem MB        guest memory
@@ -145,12 +156,18 @@ const logsUsage = `brig logs -- stream a sandbox's log
 
 usage:
   brig logs <ref> [--follow] [--tail N] [--raw]
+  brig logs --target NAME [--session NAME] [-f PATH] [--follow] [--tail N] [--raw]
   brig logs --gateway [<ref>]
 
 Streams the sandbox's log. Given --gateway it reads the gateway's log instead:
-the shared one, or with a ref the gateway serving that sandbox alone.
+the shared one, or with a ref the gateway serving that sandbox alone. With
+--target it reads the log of a session of a target of this repository's
+Brigfile, running or stopped, without reading the Brigfile.
 
 flags:
+      --target NAME   read the log of a session of this target
+      --session NAME  with --target: the named session, not the default one
+  -f, --file PATH     with --target: the project is the directory of PATH
       --follow   keep the stream open and print lines as they appear
       --tail N   print the last N lines (all of them by default)
       --raw      print the runtime's bytes without filtering terminal control
@@ -164,13 +181,22 @@ const infoUsage = `brig info -- print the execution envelope and the environment
 
 usage:
   brig info <ref>
+  brig info --target NAME [--session NAME] [-f PATH]
 
 Prints what a run would boot and which credential variables it would forward,
 by name, without booting anything. It fails if a declared secret is missing.
 The run-line flags below change the envelope the same way they would change a
 run, so brig info --image IMAGE claude previews that image.
 
+With --target it reports a session of a target of this repository's Brigfile:
+its sandbox, whether it is running, its project and its guest home. It does
+not read the Brigfile; brig plan --target shows what a run of the target gets.
+A session brig has no record of, and no sandbox for, exits 3.
+
 flags:
+      --target NAME   report on a session of this target
+      --session NAME  with --target: the named session, not the default one
+  -f, --file PATH     with --target: the project is the directory of PATH
       --image IMAGE   guest image to boot
       --home PATH     host directory to mount as the guest home
       --network MODE  shared, isolated or offline (or BRIG_NETWORK)

@@ -142,6 +142,8 @@ func (c *Config) ProjectSession() (ProjectSession, bool) {
 		Home:         c.Workspace,
 		ConfigDigest: c.ConfigDigest(),
 		Brigfile:     c.target.Brigfile,
+		GuestHome:    c.Profile.GuestHome,
+		Profile:      c.Profile.Name,
 	}, true
 }
 

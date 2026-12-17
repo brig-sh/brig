@@ -71,15 +71,15 @@ func checkTargetLine(verb string, args []string) error {
 var lifecycleVerbs = map[string]string{"stop": "stops", "rm": "removes"}
 
 // refuseTarget refuses --target and --session on a verb that reaches a
-// session by its ref alone. Only the flags before the first bare word are
-// read: after the ref of sh they are the guest command's.
+// session by its ref alone: the network verbs. A target's published ports
+// are part of what its run is approved for, so they change only through a
+// run of it. Only the flags before the first bare word are read.
 func refuseTarget(verb string, args []string) error {
 	var advice string
 	switch verb {
-	case "info":
-		advice = "`brig plan --target <name>` shows what a run of a target gets"
-	case "sh", "exec", "network ls", "network publish", "network unpublish":
-		advice = "`brig stop --target` and `brig rm --target` reach a session of a target"
+	case "network ls", "network publish", "network unpublish":
+		advice = "A target's ports are part of the run you approve, so `brig run --target <name> " +
+			"--publish <port>` publishes one. `brig sh --target` and `brig info --target` reach a session of a target"
 	default:
 		return nil
 	}

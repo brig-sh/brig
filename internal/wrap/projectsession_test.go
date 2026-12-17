@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/brig-sh/brig/internal/creds"
 )
 
 // loadProject loads the session of target in root that a run would, with
@@ -244,5 +246,38 @@ func TestLoadRefusesATargetWhoseProjectHoldsTheState(t *testing.T) {
 	_, err := Load(repoClaude(t), Options{Identity: &id, Policies: &PolicySet{}, Target: tg}, nil)
 	if err == nil || !strings.Contains(err.Error(), "inside the project") {
 		t.Errorf("Load: %v", err)
+	}
+}
+
+// The entry a run of a target records carries the guest home and the
+// profile's name, and the Config built back from it alone, with no
+// Brigfile, hands a command the project as its working directory,
+// BRIG_PROJECT and that HOME, and nothing more. An entry with no guest home
+// gives no HOME.
+func TestAProjectConfigRunsInTheProjectWithTheRecordedHome(t *testing.T) {
+	isolateHome(t)
+	c := loadProject(t, "/src/a", "dev", "")
+	ps, ok := c.ProjectSession()
+	if !ok || ps.GuestHome != "/root" || ps.Profile != "claude-code" {
+		t.Fatalf("recorded %+v", ps)
+	}
+
+	pc := ProjectConfig(ps, nil, Quiet)
+	if pc.GuestProject != "/work/a" || pc.GuestCwd != "/work/a" {
+		t.Errorf("project %q, cwd %q, want /work/a", pc.GuestProject, pc.GuestCwd)
+	}
+	spec := pc.execSpec(creds.Set{}, []string{"true"}, false)
+	var env []string
+	for _, v := range spec.Env {
+		env = append(env, v.Name+"="+v.Value)
+	}
+	if want := []string{"HOME=/root", "BRIG_PROJECT=/work/a"}; !slices.Equal(env, want) {
+		t.Errorf("env %q, want %q", env, want)
+	}
+
+	ps.GuestHome = ""
+	spec = ProjectConfig(ps, nil, Quiet).execSpec(creds.Set{}, []string{"true"}, false)
+	if len(spec.Env) != 1 || spec.Env[0].Name != "BRIG_PROJECT" {
+		t.Errorf("an entry with no guest home gave env %+v", spec.Env)
 	}
 }

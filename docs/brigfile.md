@@ -414,8 +414,51 @@ Brigfile is deleted, and after the target is gone from it.
 - `brig rm --all` removes the sandboxes of targets too, with their guest
   homes.
 
-`brig info`, `brig sh` and `brig logs` take a ref only. They refuse
-`--target`.
+### Reach a running session
+
+```bash
+brig sh --target dev -- make test
+brig sh --target dev --session fix
+brig sh --target ci -f ci/Brigfile.ci -- sh -c 'echo hi'
+brig logs --target dev --follow
+brig info --target dev
+```
+
+`brig sh`, `brig info` and `brig logs` take the same `--target`,
+`--session` and `-f` as `stop` and `rm`. They find the session the same way
+and do not read the Brigfile, so they work after the Brigfile is deleted or
+the target is gone from it.
+
+- `brig sh --target` runs a command in a session that is running. The
+  command goes after `--`. With no command it opens a login shell. A word
+  before `--` that is not one of Brig's flags is a usage error. The exit code
+  and the output are the command's, as with `brig sh <ref>`.
+- `brig sh --target` starts nothing. Booting a target needs your approval,
+  and only `brig run --target` asks for it. A session that is stopped, or
+  that Brig has no record of, exits `3` and names `brig run --target`.
+- The command starts in the project. Brig hands it `BRIG_PROJECT` and the
+  `HOME` of the profile the run booted, and no credential: it reads no
+  binding from your host, and mints no route token and no MCP token. The
+  profile that names them is in the Brigfile, which `sh` does not read. A
+  session that an older Brig started has no `HOME` on record, so the
+  runtime sets it.
+- The sandbox keeps the environment that the run booted it with. On
+  nerdctl every process in it sees that environment, so the command sees
+  the values the run bound, such as `GH_TOKEN`, as `brig sh <ref>` does.
+  It sees the value from the boot, not the one in your shell now. Nothing
+  reaches the guest that the approved run did not give it.
+- `brig sh --target` refuses the flags that only shape a boot, such as
+  `--image`, `--mem`, `--network` and `--publish`.
+- `brig logs --target` reads the log of a session, running or stopped. It
+  refuses `--gateway`.
+- `brig info --target` prints the session's sandbox, whether it is running,
+  its runtime, its profile, its project, its guest home and the Brigfile it
+  was started from. `--json` prints `kind: TargetSession`. It does not show
+  what a run of the target gets: `brig plan --target` does.
+
+`brig network` takes a ref only and refuses `--target`. A target's published
+ports are part of the run you approve, so `brig run --target <name>
+--publish <port>` publishes one.
 
 ### What `brig ls` shows
 
@@ -455,9 +498,9 @@ removes the sandbox and boots a new one. The guest home stays.
 
 Brig keeps its record of the sessions of targets, and your approvals, in its
 state directory, `~/.brig`. The project of a target is mounted read-write in
-the guest. So `run`, `plan`, `stop` and `rm --target` refuse a project that
-holds the state directory, and a project inside it, before they ask
-anything. Set `BRIG_STATE_DIR` to a directory outside the project.
+the guest. So `run`, `plan`, `stop`, `rm`, `sh`, `info` and `logs --target`
+refuse a project that holds the state directory, and a project inside it,
+before they ask anything. Set `BRIG_STATE_DIR` to a directory outside the project.
 
 ## What a repository profile may not set
 
