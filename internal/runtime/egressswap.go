@@ -99,10 +99,18 @@ func swapOf(relaxed Egress, until time.Time) (egress.Swap, error) {
 }
 
 // putSwap asks the gateway on apiSock to put sw in force.
+//
+// A gateway with no API socket, or one that refuses the connection, has no
+// swap to offer, the same as one that answers 404: hull started it without
+// --api. That is ErrNoSwapAPI, so a caller stops asking. deleteSwap does not
+// read those two the same way; see there.
 func putSwap(apiSock string, sw egress.Swap) error {
 	body, status, err := gatewayAPI(apiSock, http.MethodPut, gatewaySwapPath, sw)
 	if errors.Is(err, ErrNoForwardAPI) {
 		return ErrNoSwapAPI
+	}
+	if noForwardAPI(err) {
+		return fmt.Errorf("%w: %w", ErrNoSwapAPI, err)
 	}
 	if err != nil {
 		return err
@@ -116,6 +124,11 @@ func putSwap(apiSock string, sw egress.Swap) error {
 // deleteSwap asks the gateway on apiSock to put its base rules back now.
 // gatewayAPI does not read a 404 to a DELETE as a missing endpoint, and the
 // swap never answers one, so this does.
+//
+// A socket that is missing or refuses the connection stays a plain error
+// here, unlike in putSwap. A caller reads ErrNoSwapAPI as "this sandbox
+// cannot swap, stop trying", and a revert must be tried again until it
+// lands: a gateway that restarts, or comes back, may still hold a swap.
 func deleteSwap(apiSock string) error {
 	body, status, err := gatewayAPI(apiSock, http.MethodDelete, gatewaySwapPath, nil)
 	if err != nil {
@@ -171,10 +184,21 @@ func (n *nerdctl) SwapEgress(name string, relaxed Egress, until time.Time) error
 	if err != nil {
 		return err
 	}
-	return egress.SwapOn(sock, sw)
+	// A resolver whose control socket failed to bind took no swaps, and
+	// logged that it would take none. It cannot swap, as putSwap reads a
+	// gateway with no API socket. RevertEgress keeps these errors plain, so
+	// a revert is tried again.
+	if err := egress.SwapOn(sock, sw); noForwardAPI(err) {
+		return fmt.Errorf("%w: %w", ErrNoSwapAPI, err)
+	} else if err != nil {
+		return err
+	}
+	return nil
 }
 
-// RevertEgress reverts the table of the sandbox's egress resolver now.
+// RevertEgress reverts the table of the sandbox's egress resolver now. A
+// control socket that is missing or refuses the connection is returned as it
+// is, not as ErrNoSwapAPI, so the caller tries the revert again.
 func (n *nerdctl) RevertEgress(name string) error {
 	unlock, err := egressLock(name)
 	if err != nil {
