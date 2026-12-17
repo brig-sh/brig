@@ -420,6 +420,12 @@ func (e enrollment) record(deps Deps, d nofireauth.Deployment, raw []byte, manag
 		// A managed host has no owner, so it is in the one team its token
 		// names and keeps no list.
 		rec.Teams = answerTeams(r)
+		// A server that puts a laptop in every team of its owner sends an empty
+		// team beside the list. Team then takes the first of the list, so a
+		// reader of the team field, written before the list, still finds one.
+		if rec.Team == "" && len(rec.Teams) != 0 {
+			rec.Team = rec.Teams[0]
+		}
 	}
 	if h := strings.ToLower(strings.TrimSpace(r.Connector.Host)); h != "" {
 		rec.Host = h
