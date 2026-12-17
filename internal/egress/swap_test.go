@@ -667,14 +667,14 @@ func TestAFailedProbeIsNotAMissingTimeMatch(t *testing.T) {
 func TestSwapRefusesADeadlineTooFar(t *testing.T) {
 	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
 	ctx := context.Background()
-	err := g.s.do(ctx, Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(maxSwapSpan + time.Minute)}})
+	err := g.s.do(ctx, Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(MaxSwapSpan + time.Minute)}})
 	if err == nil || !strings.Contains(err.Error(), "away") {
 		t.Fatalf("swap a day and a minute out: %v, want a refusal", err)
 	}
 	if n := len(tables(t, g.scripts)); n != 0 {
 		t.Errorf("%d tables installed for a refused swap", n)
 	}
-	if err := g.s.do(ctx, Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(maxSwapSpan - time.Minute)}}); err != nil {
+	if err := g.s.do(ctx, Control{Swap: &Swap{Default: "allow", Until: time.Now().Add(MaxSwapSpan - time.Minute)}}); err != nil {
 		t.Errorf("swap just under a day out: %v", err)
 	}
 }

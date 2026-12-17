@@ -82,6 +82,34 @@ func TestHullSwapsTheGatewayServingTheSandbox(t *testing.T) {
 	}
 }
 
+// A deadline past egress.MaxSwapSpan is refused before any request reaches
+// the gateway, which may be one too old to refuse it itself.
+func TestAFarDeadlineReachesNoEnforcer(t *testing.T) {
+	const sandbox = "brig-claude-web"
+	g := sharedGatewayAt(t, sandbox, 5)
+	alloc, err := sharedIPs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := alloc.write(map[string]int{sandbox: 5}); err != nil {
+		t.Fatal(err)
+	}
+	h := &hull{bin: "hull"}
+	until := time.Now().Add(egress.MaxSwapSpan + time.Hour)
+	if err := h.SwapEgress(sandbox, Egress{Default: "allow"}, until); err == nil {
+		t.Error("hull accepted a deadline more than egress.MaxSwapSpan away")
+	}
+	g.mu.Lock()
+	swaps := append([]string(nil), g.swaps...)
+	g.mu.Unlock()
+	if len(swaps) != 0 {
+		t.Errorf("the gateway got %q", swaps)
+	}
+	if _, err := swapOf(Egress{Default: "allow"}, until); err == nil {
+		t.Error("swapOf accepted a deadline more than egress.MaxSwapSpan away")
+	}
+}
+
 // A gateway that predates the swap answers 404, and the caller is told it
 // cannot swap rather than shown the status.
 func TestAGatewayWithoutTheSwapSaysSo(t *testing.T) {
