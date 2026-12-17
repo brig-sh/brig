@@ -3,6 +3,7 @@ package wrap
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,33 +27,60 @@ import (
 // not answer cannot hold the agent back for ever.
 const pluginInstallTimeout = 3 * time.Minute
 
+// pluginExecGrace is how much longer brig waits for the exec than the guest
+// lets the install run, so it reads why the guest stopped it.
+const pluginExecGrace = 15 * time.Second
+
 // pluginInstallsTimeout bounds all the installs of one run, since a Brigfile
 // can list any number of plugins. A variable so a test can shorten it.
 var pluginInstallsTimeout = 5 * time.Minute
 
 // pluginScript installs one plugin, once for each guest home. $1 is the
-// profile's script, $2 the plugin, $3 its repository and $4 the ref, or empty.
+// profile's script, $2 the plugin, $3 its repository, $4 the ref, or empty,
+// and $5 how many seconds the install may take.
 //
 // The plugin, the repository and the ref reach the profile's script as
 // arguments and are never part of its text, so no shell parses them.
 //
 // The marker holds the repository and the ref, so another one of either
 // installs again. It goes before the install, which may fail with the old
-// plugin half replaced. It is the guest's to delete or forge. Either one changes only whether the guest has its own
-// plugin, so nothing on the host trusts it.
+// plugin half replaced. It is the guest's to delete or forge. Either one
+// changes only whether the guest has its own plugin, so nothing on the host
+// trusts it.
+//
+// The guest bounds the install itself, with timeout, which stops the
+// installer's children too. A runtime that stops waiting does not stop the
+// command in the guest, and the installer would go on beside the next run's.
+// The lock keeps that next run from starting a second one. Its owner is the
+// boot and the pid, so a lock left by a sandbox that stopped is taken over:
+// after a restart, the pid may be another process's.
 //
 // It exits 0 when the install fails, and says so in its last line: Output
 // returns nothing of a command that failed, and the installer's own words are
 // what tells a reader why.
 const pluginScript = `mark="$HOME/.brig-plugins/$2"
 [ -e "$mark" ] && [ "$(cat "$mark")" = "$3@$4" ] && { echo present; exit 0; }
+lock="$HOME/.brig-plugins/.locks/$2"
+boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot=none
+mkdir -p "${lock%/*}"
+if ! mkdir "$lock" 2>/dev/null; then
+	read -r was pid <"$lock/owner" 2>/dev/null
+	[ "$was" = "$boot" ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && { echo busy; exit 0; }
+	rm -rf "$lock"
+	mkdir "$lock" 2>/dev/null || { echo busy; exit 0; }
+fi
+trap 'rm -rf "$lock"' EXIT
+printf '%s %s\n' "$boot" "$$" >"$lock/owner"
 rm -f "$mark"
-if out=$(sh -ec "$1" sh "$2" "$3" "$4" 2>&1 </dev/null); then
-	mkdir -p "${mark%/*}" && printf '%s' "$3@$4" >"$mark"
+limit=
+command -v timeout >/dev/null && limit="timeout $5"
+if out=$($limit sh -ec "$1" sh "$2" "$3" "$4" 2>&1 </dev/null); then
+	printf '%s' "$3@$4" >"$mark"
 	echo installed
 else
 	code=$?
 	printf '%s\n' "$out" | tail -n 20
+	[ "$code" = 124 ] && [ -n "$limit" ] && echo "the install took longer than $5 seconds"
 	echo "failed $code"
 fi`
 
@@ -177,10 +205,11 @@ func (c *Config) installPlugins(set creds.Set) {
 			continue
 		}
 		end := c.phase("installing plugin " + name)
+		limit := max(min(pluginInstallTimeout, left), time.Second)
 		spec := c.execSpec(set, []string{"sh", "-c", pluginScript, "sh", c.Profile.PluginInstall, name,
-			pl.Repo, pl.Ref}, false)
+			pl.Repo, pl.Ref, strconv.Itoa(int(limit.Seconds()))}, false)
 		spec.Cwd, spec.Counted, spec.Relay = c.Profile.GuestHome, false, nil
-		spec.Timeout = min(pluginInstallTimeout, left)
+		spec.Timeout = limit + pluginExecGrace
 		out, err := c.Runtime.Output(spec)
 		end()
 		if err != nil {
@@ -190,6 +219,8 @@ func (c *Config) installPlugins(set creds.Set) {
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 		switch last := strings.TrimSpace(lines[len(lines)-1]); last {
 		case "present":
+		case "busy":
+			c.warnf("%s", pluginFailed(name, from, "another install of it is still running in the guest"))
 		case "installed":
 			c.progressf("installed plugin %q from %s", name, from)
 		default:
