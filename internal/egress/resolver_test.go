@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sync"
@@ -338,5 +339,38 @@ func TestARefreshDuringASwapKeepsTheBaseHostsFresh(t *testing.T) {
 	defer pins.mu.Unlock()
 	if len(pins.sets) != 0 {
 		t.Errorf("a host only the base names was pinned into the swapped table: %v", pins.sets)
+	}
+}
+
+// An answer with no address is not remembered. A guest that asks for many
+// names that do not exist does not fill the names a swap carries, and a
+// name that resolves is still remembered after them.
+func TestEmptyAnswersDoNotFillTheRememberedNames(t *testing.T) {
+	r := &Resolver{Policy: mustParse(t, "allow", nil, nil), Upstream: []string{"127.0.0.1:1"}, Pins: &fakePins{}}
+	r.exchange = func(_ context.Context, _, _ string, msg []byte) ([]byte, error) {
+		q, err := parseQuery(msg)
+		if err != nil {
+			return nil, err
+		}
+		if q.name == "real.test" {
+			return buildResponse(msg, []rr{aRecord("192.0.2.1", 300)}, nil), nil
+		}
+		return buildResponse(msg, nil, nil), nil
+	}
+	ctx := context.Background()
+	for i := range maxSeen + 1 {
+		r.Answer(ctx, buildQuery(1, fmt.Sprintf("missing%d.test", i), typeA), "udp", guest)
+	}
+	r.memMu.Lock()
+	empty := len(r.seen)
+	r.memMu.Unlock()
+	if empty != 0 {
+		t.Errorf("%d answers with no address were remembered", empty)
+	}
+	r.Answer(ctx, buildQuery(1, "real.test", typeA), "udp", guest)
+	r.memMu.Lock()
+	defer r.memMu.Unlock()
+	if len(r.seen["real.test"].answer) != 1 {
+		t.Error("a name that resolves was not remembered after the empty answers")
 	}
 }
