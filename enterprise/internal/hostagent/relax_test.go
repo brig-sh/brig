@@ -453,6 +453,43 @@ func TestTheRenewerRenewsEveryMinuteWhileARequestIsPending(t *testing.T) {
 	}
 }
 
+// A request still pending longer than the longest relaxation it could ask
+// for counts as settled: the renewer forgets it, logs that once, and renews
+// at half-life rather than every minute, though the deployment would still
+// answer pending.
+func TestTheRenewerForgetsARequestPendingLongerThanTheLongestRelaxation(t *testing.T) {
+	r := newRenewEnv(t)
+	r.rn.stateDir = r.stateDir
+	var gets int
+	r.server.other = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gets++
+		_ = json.NewEncoder(w).Encode(map[string]any{"relaxation": map[string]any{"id": relaxID, "state": hostlease.RelaxPending}})
+	})
+	filed := testNow.Add(-hostlease.RelaxMaxTTL - time.Minute)
+	if err := hostlease.WritePendingRelaxation(r.stateDir, r.deployment, relaxID, filed); err != nil {
+		t.Fatal(err)
+	}
+	const tick = 10 * time.Second
+	for ; r.clock.Before(testNow.Add(5 * time.Minute)); r.clock = r.clock.Add(tick) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+	}
+	if _, ok := hostlease.PendingRelaxation(r.stateDir, r.deployment); ok {
+		t.Error("a request pending past the longest relaxation is still kept")
+	}
+	if n := len(r.server.requests()); n != 0 || gets != 0 {
+		t.Errorf("%d renewals and %d reads in five minutes, want the half-life cadence", n, gets)
+	}
+	var forgot int
+	for _, l := range r.logs {
+		if strings.Contains(l, "forgot a relaxation request") {
+			forgot++
+		}
+	}
+	if forgot != 1 {
+		t.Errorf("logs = %q, want the request forgotten once", r.logs)
+	}
+}
+
 func sortStrings(s []string) []string {
 	out := append([]string(nil), s...)
 	for i := range out {
