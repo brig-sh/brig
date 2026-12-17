@@ -103,9 +103,19 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 		x.applied, x.refused, x.foreign = map[string]*hostlease.Relaxation{}, map[string]bool{}, map[string]bool{}
 		x.unreverted = map[string]pendingRevert{}
 	}
-	for name := range x.applied {
-		if _, ok := running[name]; !ok {
-			delete(x.applied, name)
+	for name, cur := range x.applied {
+		if _, ok := running[name]; ok {
+			continue
+		}
+		delete(x.applied, name)
+		// A sandbox leaves running when it stops, and also when a run
+		// attaches to it for another deployment. That one is still up with
+		// the relaxation this agent put in force, and no agent of this
+		// deployment would end it early, so it is put back below, and asked
+		// again until that is done. A sandbox that is gone answers with an
+		// error CannotSwap matches and is dropped.
+		if cur.Active(now) {
+			x.unreverted[name] = pendingRevert{rel: cur, line: true}
 		}
 	}
 	for name := range x.refused {
