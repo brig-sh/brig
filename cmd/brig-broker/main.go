@@ -33,18 +33,22 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/brig-sh/brig/internal/buildinfo"
 	"github.com/brig-sh/brig/internal/secret"
 )
 
-func main() { os.Exit(run(os.Args[1:], os.Stderr, serverConfig{openStore: secret.Open})) }
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, serverConfig{openStore: secret.Open}))
+}
 
 // run parses the command line and serves cfg on the directory it names until
 // stopped. It returns the exit status. cfg carries everything but the
 // directory: main passes brig's secret store, and the tests a memory store
 // and an upstream of their own.
-func run(args []string, stderr io.Writer, cfg serverConfig) int {
+func run(args []string, stdout, stderr io.Writer, cfg serverConfig) int {
 	fs := flag.NewFlagSet("brig-broker", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	version := fs.Bool("version", false, "print build version and exit")
 	dir := fs.String("dir", "", "the broker directory, ~/.brig/host/broker (required)")
 	listen := fs.String("listen", "", "serve the routes on this host:port with TLS instead of on a loopback port; "+
 		"the port file is neither read nor written")
@@ -53,8 +57,13 @@ func run(args []string, stderr io.Writer, cfg serverConfig) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if *version && fs.NArg() == 0 {
+		// Inspecting an installed build must not start a broker.
+		_, _ = fmt.Fprintf(stdout, "brig-broker %s\n", buildinfo.Read())
+		return 0
+	}
 	if *dir == "" || fs.NArg() > 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: brig-broker --dir <dir> [--listen <host:port>] [--secret-dir <dir>]; brig starts it, there is no need to run it by hand")
+		_, _ = fmt.Fprintln(stderr, "usage: brig-broker --version | --dir <dir> [--listen <host:port>] [--secret-dir <dir>]; brig starts it, there is no need to run it by hand")
 		return 2
 	}
 	// Every file the broker creates is its own: the host key, the CA key,
