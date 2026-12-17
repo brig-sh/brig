@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -215,5 +216,31 @@ func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
 				t.Errorf("a refused swap said %q", out.String())
 			}
 		})
+	}
+}
+
+// A run that attaches to a sandbox it did not boot binds nothing, so it is
+// not relaxed either: that sandbox never ran this lease's base policy as
+// this deployment's, and the agent would not put its base back.
+func TestARunThatAttachesIsNotRelaxed(t *testing.T) {
+	relaxed, err := verifyBytes(t, newSigner(t), []byte(relaxedFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	f := &fakeSwapper{}
+	r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+		Runtime: func() (any, error) { return f, nil }, BootDigest: func(string) string { return "sha256:img" }, Out: io.Discard}
+	r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &relaxed})
+	r.RecordRun(RunInfo{Sandbox: "brig-x", Ref: "claude-code"})
+	got := readJournal(t, state)
+	if len(got) != 1 {
+		t.Fatalf("lines = %v, want one", got)
+	}
+	if id, has := got[0]["relaxation_id"]; has {
+		t.Errorf("the attached run names relaxation %v", id)
+	}
+	if len(f.swapped) != 0 {
+		t.Errorf("an attached sandbox was relaxed: %v", f.swapped)
 	}
 }

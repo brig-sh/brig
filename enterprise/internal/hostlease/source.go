@@ -389,8 +389,13 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 		e := NewJournalEntry(r.now(), sandbox, ref, digest, *d)
 		if !bootedAt.IsZero() {
 			e.BootedAt = FormatBootedAt(bootedAt)
+			// Only a boot this process made is relaxed. A run that attaches
+			// binds nothing: its sandbox booted earlier, maybe under no lease
+			// policy or another deployment's, and the agent never lists it as
+			// this deployment's, so no early end, logout or revocation would
+			// put its base back.
+			e.RelaxationID = r.relax(sandbox, *d)
 		}
-		e.RelaxationID = r.relax(sandbox, *d)
 		err = AppendJournal(dir, e)
 	}
 	if err != nil {
