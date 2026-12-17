@@ -347,8 +347,8 @@ func TestAnUnusedInstallerKeepsTheDigests(t *testing.T) {
 		t.Errorf("an unused installer changed a digest: approval %v, config %v", a != approval, b != config)
 	}
 	pl := profile.Plugin{Name: "nofire", Repo: "NOFireAI/skills"}
-	approval, config = with("true", pl)
-	if a, b := with("false", pl); a == approval || b == config {
+	approval, _ = with("true", pl)
+	if a, _ := with("false", pl); a == approval {
 		t.Error("another installer for a plugin asks for no approval")
 	}
 }
@@ -452,5 +452,25 @@ func TestGrokKeepsTheOtherPluginsOfARepository(t *testing.T) {
 		if err := install(name, ""); err != nil {
 			t.Errorf("no ref: %v", err)
 		}
+	}
+}
+
+// A plugin is installed after the boot, so it is not part of what boots, and
+// the configuration digest stays. The approval digest covers it.
+func TestAChangedPluginKeepsTheConfigDigest(t *testing.T) {
+	digestHost(t)
+	with := func(ref string) (string, string) {
+		c := approvalConfig(t)
+		c.Profile.PluginInstall = "true"
+		c.Profile.Plugins = []profile.Plugin{{Name: "nofire", Repo: "NOFireAI/skills", Ref: ref}}
+		return ApprovalDigest(subjectOf(t, c)), c.ConfigDigest()
+	}
+	approval, config := with("v1")
+	if a, b := with("v2"); a == approval || b != config {
+		t.Errorf("a new ref: approval changed %v (want true), config changed %v (want false)", a != approval, b != config)
+	}
+	c := approvalConfig(t)
+	if c.ConfigDigest() != config {
+		t.Error("a profile with plugins has another configuration digest than one without")
 	}
 }
