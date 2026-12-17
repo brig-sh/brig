@@ -851,3 +851,31 @@ func TestARunInstallsItsPlugins(t *testing.T) {
 	installed(1, "run", "plugged")
 	installed(0, "sh", "plugged", "--", "true")
 }
+
+// Plugins are installed by an exec after the boot, so a changed ref asks for
+// the approval again and installs. It is not refused as a sandbox booted with
+// another configuration.
+func TestATargetsChangedPluginAsksAgainAndInstalls(t *testing.T) {
+	brigfileWith := func(ref string) string {
+		return strings.Replace(runBrigfile, "    args: [\"--default\"]\n",
+			"    overrides: {plugins: [{name: nofire, repo: NOFireAI/skills, ref: "+ref+"}]}\n", 1)
+	}
+	rt := &pluginRuntime{targetRuntime: runHost(t, map[string]string{brigfile.FileName: brigfileWith("v1"),
+		".brig/agent.yaml":  runAgentProfile + "pluginInstall: \"true\"\n",
+		".brig/egress.yaml": egressPolicy("github.com")})}
+	swap(t, &detectRuntimeFor, func(runtime.Preference) (runtime.Runtime, error) { return rt, nil })
+	withRuntime(t, rt)
+	approveDev(t)
+	if err := os.WriteFile(brigfile.FileName, []byte(brigfileWith("v2")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt.installs = nil
+	_, _, err := runQuiet(t, "run", "--target", "dev")
+	digest := digestIn(t, err)
+	if _, stderr, err := runQuiet(t, "run", "--target", "dev", "--approve", digest); err != nil {
+		t.Fatalf("the approved run: %v\n%s", err, stderr)
+	}
+	if want := []string{"nofire|NOFireAI/skills|v2"}; !slices.Equal(rt.installs, want) {
+		t.Errorf("installed %q, want %q", rt.installs, want)
+	}
+}
