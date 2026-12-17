@@ -42,6 +42,13 @@ const (
 	RelaxExpired  = "expired"
 )
 
+// RelaxMaxTTL is the longest relaxation a request may ask for, the bound the
+// deployment holds a request to. A request filed on this host and still
+// pending this long after it was filed is forgotten (see PendingRelaxationAt),
+// so a deployment that keeps answering pending cannot hold the agent at the
+// relaxed renewal cadence forever.
+const RelaxMaxTTL = 8 * time.Hour
+
 // RelaxRule is one destination a relaxation request allows: a host or a CIDR.
 type RelaxRule struct {
 	Host string `json:"host,omitempty"`
@@ -250,6 +257,21 @@ func PendingRelaxation(stateDir, deployment string) (string, bool) {
 		return "", false
 	}
 	return p.ID, true
+}
+
+// PendingRelaxationAt is PendingRelaxation as the agent reads it at now: a
+// request filed more than RelaxMaxTTL before now counts as settled, and is
+// forgotten. aged reports that it was.
+func PendingRelaxationAt(stateDir, deployment string, now time.Time) (id string, ok, aged bool) {
+	var p pendingRelax
+	if !readJSON(ReportFilesFor(stateDir, deployment).RelaxPending, &p) || !isUUID(p.ID) {
+		return "", false, false
+	}
+	if now.Sub(p.FiledAt) > RelaxMaxTTL {
+		_ = RemovePendingRelaxation(stateDir, deployment, p.ID)
+		return "", false, true
+	}
+	return p.ID, true, false
 }
 
 // RemovePendingRelaxation forgets the pending relaxation when it is id, so a
