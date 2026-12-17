@@ -237,7 +237,11 @@ func (r *Resolver) Answer(ctx context.Context, query []byte, network string, gue
 			return reply(query, q, rcodeServFail)
 		}
 	}
-	r.remember(q.name, addrs, false)
+	// An answer with no address, NXDOMAIN or an empty one, has nothing for a
+	// swap to carry, and would only take a place among the maxSeen names.
+	if len(addrs) > 0 {
+		r.remember(q.name, addrs, false)
+	}
 	return resp
 }
 
