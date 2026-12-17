@@ -774,3 +774,47 @@ func TestTheAgentRevertsItsRelaxationsWhenItIsStopped(t *testing.T) {
 		t.Errorf("the reverted line was not sent before the agent exited; events = %+v", events)
 	}
 }
+
+// A stop marker written only to restart the agent, by brig host
+// introspection enable or disable or by a fresh enrollment, leaves the
+// relaxations in force: they are still granted, and the next agent's first
+// step reconciles them. No revert is asked and no reverted line goes.
+func TestARestartStopMarkerKeepsTheRelaxations(t *testing.T) {
+	for _, reason := range []string{hostlease.StopIntrospectionChanged, hostlease.StopEnrolledAgain} {
+		t.Run(reason, func(t *testing.T) {
+			e, room, srv := startAgentRoom(t)
+			defer srv.Close()
+			journal(t, e.stateDir, "brig-a", e.deployment)
+			e.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+
+			rt := &swappingBrig{brigRuntime: func() map[string]bool { return map[string]bool{"brig-a": true} }}
+			cfg := e.config(srv, rt.brigRuntime)
+			cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+			start := time.Now()
+			cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+			done := make(chan struct{})
+			go func() { cfg.run(context.Background()); close(done) }()
+			if !waitFor(t, func() bool { s, _ := rt.seen(); return len(s) > 0 }) {
+				t.Fatal("the agent never relaxed the sandbox")
+			}
+			if err := hostlease.WriteStopMarker(e.stateDir, e.deployment, reason, testNow); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatal("the agent did not stop after the stop marker")
+			}
+			if _, reverts := rt.seen(); len(reverts) != 0 {
+				t.Errorf("reverts = %v, want none on a restart", reverts)
+			}
+			_, events, _ := room.snapshot()
+			for _, ev := range events {
+				var l RelaxationLine
+				if ev.Kind == KindRelaxation && json.Unmarshal([]byte(ev.Line), &l) == nil && l.State == relaxReverted {
+					t.Errorf("a reverted line went on a restart: %s", ev.Line)
+				}
+			}
+		})
+	}
+}

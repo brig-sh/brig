@@ -219,7 +219,7 @@ func stopRunningAgent(d nofireauth.Deployment) {
 	if err != nil || !hostlease.LockHeld(dir, d.String()) {
 		return
 	}
-	if hostlease.WriteStopMarker(dir, d.String(), "enrolled again", time.Now()) == nil {
+	if hostlease.WriteStopMarker(dir, d.String(), hostlease.StopEnrolledAgain, time.Now()) == nil {
 		hostlease.WaitForUnlock(dir, d.String(), agentStopWait)
 	}
 }
