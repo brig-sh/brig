@@ -438,9 +438,9 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		now := c.Now()
 		// The stop marker is checked every tick, not only with the full gate, so
 		// brig logout, which writes it, frees the lock without waiting a minute.
-		if _, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
+		if reason, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
 			logf("a stop marker was written; exiting")
-			c.releaseAndSend(ctx, rs, rx)
+			c.releaseOnStop(ctx, reason, rs, rx)
 			return
 		}
 		if now.Sub(lastGate) >= ge {
@@ -499,7 +499,8 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		if !c.waitTick(ctx, t, stateDir) {
 			logf("a stop marker was written; exiting")
 			if ctx.Err() == nil {
-				c.releaseAndSend(ctx, rs, rx)
+				reason, _ := hostlease.ReadStopMarker(stateDir, c.Deployment)
+				c.releaseOnStop(ctx, reason, rs, rx)
 			}
 			return
 		}
@@ -526,6 +527,19 @@ func (c Config) releaseAndSend(ctx context.Context, rs *reporterState, rx *relax
 	sctx, cancel := context.WithTimeout(ctx, finalSendBudget)
 	defer cancel()
 	rs.r.Tick(sctx, c.Now())
+}
+
+// releaseOnStop is releaseAndSend for an agent that saw the stop marker,
+// except for a marker written only to restart it (see hostlease.RestartOnly).
+// A restart would otherwise revert every relaxation still granted and send
+// reverted lines for them, and the next agent would swap them back in. That
+// agent's first step reconciles instead: it reverts a sandbox its lease holds
+// no relaxation for, and swaps in the one it holds.
+func (c Config) releaseOnStop(ctx context.Context, reason string, rs *reporterState, rx *relaxer) {
+	if hostlease.RestartOnly(reason) {
+		return
+	}
+	c.releaseAndSend(ctx, rs, rx)
 }
 
 // stopCheck is how often the agent looks for the stop marker between ticks.
