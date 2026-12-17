@@ -27,7 +27,7 @@ const relaxedFixture = `{"account":"6f1c2a7e-9b3d-4c55-8e21-3a9d7b0c4f10","conne
 func verifyBytes(t *testing.T, s signer, b []byte) (Lease, error) {
 	t.Helper()
 	sg := s.signBytes(b)
-	return VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil)
+	return VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, nil, nil)
 }
 
 // The deployment's fixture verifies, and its digest is the one of the egress
@@ -331,5 +331,91 @@ func TestARelaxationPastTheLongestSwapFails(t *testing.T) {
 				t.Errorf("err = %v, want ErrPolicy", err)
 			}
 		})
+	}
+}
+
+// relaxedAt is a statement of scope team at head_seq 5, issued at issued,
+// with a relaxation when relaxed.
+func relaxedAt(issued time.Time, relaxed bool) map[string]any {
+	m := statementMap(policyMap("team", 5, docObject))
+	m["issued_at"] = issued.Format(time.RFC3339)
+	if relaxed {
+		eg := `{"default":"allow"}`
+		m["relaxation"] = map[string]any{"id": "r1", "digest": digestOf(eg), "egress": json.RawMessage(eg),
+			"not_after": testNow.Add(time.Hour).Format(time.RFC3339)}
+	}
+	return m
+}
+
+// The deployment may end a relaxation without raising head_seq. A lease of
+// the same head_seq issued before the newest one this host accepted, and that
+// still carries a relaxation, is a replay and is refused; one of the same
+// age is the same lease and verifies. A replayed lease with no relaxation
+// verifies, as it can only take a relaxation away.
+func TestAnOlderRelaxedLeaseAtTheFloorIsRefused(t *testing.T) {
+	s := newSigner(t)
+	older, newer := testNow.Add(-10*time.Minute), testNow.Add(-time.Minute)
+	floors, issued := Floors{"team": 5}, FloorIssued{"team": newer}
+	for name, tc := range map[string]struct {
+		m    map[string]any
+		want error
+	}{
+		"an older relaxed lease":          {relaxedAt(older, true), ErrOlderLease},
+		"a relaxed lease of the same age": {relaxedAt(newer, true), nil},
+		"an older lease with none":        {relaxedAt(older, false), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sg := s.signMap(t, tc.m)
+			_, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, testNow, floors, issued)
+			if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+				t.Errorf("err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// The store keeps the issued_at of the newest lease accepted at each floor,
+// so a replay of the earlier relaxed lease fails against what is on disk
+// after a newer lease of the same head_seq dropped the relaxation. A higher
+// head_seq resets it to that lease's issued_at. Accept does not store the
+// replay either.
+func TestTheStoreKeepsTheIssuedAtOfTheFloor(t *testing.T) {
+	s := newSigner(t)
+	st := NewLeaseStore(t.TempDir())
+	relaxed := s.verified(t, relaxedAt(testNow.Add(-10*time.Minute), true), testNow, nil)
+	ended := s.verified(t, relaxedAt(testNow.Add(-time.Minute), false), testNow, nil)
+	for _, l := range []Lease{relaxed, ended} {
+		if err := st.Accept(testDeployment, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := st.FloorIssued(testDeployment)["team"]; !got.Equal(ended.IssuedAt) {
+		t.Fatalf("issued_at = %v, want %v", got, ended.IssuedAt)
+	}
+	if _, err := VerifyLease(s.record(), relaxed.Statement, relaxed.Signature, relaxed.KeyID, testNow,
+		st.Floors(testDeployment), st.FloorIssued(testDeployment)); !errors.Is(err, ErrOlderLease) {
+		t.Errorf("the replayed relaxed lease: err = %v, want ErrOlderLease", err)
+	}
+	if err := st.Accept(testDeployment, relaxed); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := st.Verified(s.record(), testNow); err != nil || l.Relaxation != nil {
+		t.Errorf("after a replayed Accept, Verified = %+v, %v; want the lease with no relaxation", l.Relaxation, err)
+	}
+	// An older lease with no relaxation leaves the issued_at where it is.
+	if err := st.Accept(testDeployment, s.verified(t, relaxedAt(testNow.Add(-20*time.Minute), false), testNow, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.FloorIssued(testDeployment)["team"]; !got.Equal(ended.IssuedAt) {
+		t.Errorf("issued_at = %v after an older lease, want %v", got, ended.IssuedAt)
+	}
+	m := relaxedAt(testNow.Add(-30*time.Minute), false)
+	m["policy"] = policyMap("team", 6, docObject)
+	raised := s.verified(t, m, testNow, nil)
+	if err := st.Accept(testDeployment, raised); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.FloorIssued(testDeployment)["team"]; !got.Equal(raised.IssuedAt) || st.Floors(testDeployment)["team"] != 6 {
+		t.Errorf("after a higher head_seq: floor %v, issued_at %v", st.Floors(testDeployment), got)
 	}
 }

@@ -249,7 +249,7 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 			nofireauth.CleanLine(merr.Error()))
 	}
 	if ls, err := r.leases(); err == nil {
-		in.Floors = ls.Floors(rec.Deployment)
+		in.Floors, in.FloorIssued = ls.Floors(rec.Deployment), ls.FloorIssued(rec.Deployment)
 		if s, ok := ls.Load(rec.Deployment); ok {
 			in.Stored = &s
 		}

@@ -117,7 +117,7 @@ func responseJSON(sg Signed) string {
 func (s signer) verified(t *testing.T, m map[string]any, now time.Time, floors Floors) Lease {
 	t.Helper()
 	sg := s.signMap(t, m)
-	l, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, now, floors)
+	l, err := VerifyLease(s.record(), sg.Statement, sg.Signature, sg.KeyID, now, floors, nil)
 	if err != nil {
 		t.Fatalf("VerifyLease: %v", err)
 	}

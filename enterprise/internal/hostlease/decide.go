@@ -43,8 +43,10 @@ type Input struct {
 	FetchErr error
 	// Stored is the last lease this host accepted from the deployment, or nil.
 	Stored *Signed
-	// Floors are the head_seq floors of the deployment.
-	Floors Floors
+	// Floors are the head_seq floors of the deployment, and FloorIssued the
+	// issued_at kept beside each.
+	Floors      Floors
+	FloorIssued FloorIssued
 	// CurrentMachineID is the machine id read now, or "" when it could not be
 	// read, in which case only the lease's own machine check applies.
 	CurrentMachineID string
@@ -120,7 +122,7 @@ func Decide(in Input) Decision {
 
 	switch err := in.FetchErr; {
 	case err == nil:
-		l, verr := VerifyLease(rec, in.Fetched.Statement, in.Fetched.Signature, in.Fetched.KeyID, in.Now, in.Floors)
+		l, verr := VerifyLease(rec, in.Fetched.Statement, in.Fetched.Signature, in.Fetched.KeyID, in.Now, in.Floors, in.FloorIssued)
 		if verr != nil {
 			if errors.Is(verr, ErrOlderLease) {
 				return refuse("%s sent a lease older than one this host already accepted, so this run did not start. Ask an administrator of %s", rec.Deployment, rec.Deployment)
@@ -160,7 +162,7 @@ func Decide(in Input) Decision {
 		why = "your sign-in could not be used (run `brig login`)"
 	}
 	if in.Stored != nil {
-		l, verr := VerifyLease(rec, in.Stored.Statement, in.Stored.Signature, in.Stored.KeyID, in.Now, in.Floors)
+		l, verr := VerifyLease(rec, in.Stored.Statement, in.Stored.Signature, in.Stored.KeyID, in.Now, in.Floors, in.FloorIssued)
 		if verr == nil {
 			if l.Expired(in.Now) {
 				return refuse("%s", expiredRefusal(rec.Deployment, l, in.FetchErr))

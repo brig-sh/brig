@@ -109,7 +109,7 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 	}
 	fresh, err := hostlease.FetchLease(ctx, r.deps, rec, tok.Token)
 	if err == nil {
-		fresh, err = hostlease.VerifyLease(rec, fresh.Statement, fresh.Signature, fresh.KeyID, now, r.leases.Floors(r.deployment))
+		fresh, err = hostlease.VerifyLease(rec, fresh.Statement, fresh.Signature, fresh.KeyID, now, r.leases.Floors(r.deployment), r.leases.FloorIssued(r.deployment))
 	}
 	if err == nil {
 		err = r.leases.Accept(r.deployment, fresh)
