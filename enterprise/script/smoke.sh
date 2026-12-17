@@ -53,6 +53,22 @@ out="$("$WORK/brig" __complete -- login - 2>/dev/null | tr '\n' ' ')"
 [ "$out" = ":names --browser --device --ttl " ] && ok "completion offers brig login's flags" \
   || bad "completion offers brig login's flags -- got: $out"
 
+# --- brig policy relax ---
+# brig policy is registered by Brig Enterprise, so its help and completion are
+# the build's: the core's text and subcommands, with relax added.
+for spelling in "policy --help" "policy -h" "help policy" "policy help"; do
+  out="$("$WORK/brig" $spelling 2>&1)"
+  case "$out" in
+    "brig policy -- manage egress policies"*"brig policy relax ..."*) ok "brig $spelling names relax" ;;
+    *) bad "brig $spelling names relax -- got: $out" ;;
+  esac
+done
+out="$("$WORK/brig" __complete -- policy "" 2>/dev/null | tr '\n' ' ')"
+case "$out" in
+  ":names "*" ls "*"relax "*) ok "completion offers the core's policy subcommands and relax" ;;
+  *) bad "completion offers the core's policy subcommands and relax -- got: $out" ;;
+esac
+
 # --- brig recordings ---
 out="$("$WORK/brig" help 2>&1)"
 case "$out" in

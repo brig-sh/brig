@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -52,14 +53,58 @@ const (
 
 // PolicyCommands is brig policy as Brig Enterprise has it: brig policy relax
 // here, and every other subcommand handed to the core brig policy. The verb
-// is hidden so that brig help and the completion keep the core's own text
-// for it; brig policy relax --help says the rest.
+// is hidden so that brig help keeps the core's own line for it. Its usage is
+// the core's with relax added, since brig policy --help and brig help policy
+// answer from it before the command runs. Its completion is the core's with
+// relax added, since completion asks a registered verb instead of the core.
 func PolicyCommands() []cli.Command {
 	return []cli.Command{{
-		Verb:   "policy",
-		Hidden: true,
-		Run:    policyCmd,
+		Verb:     "policy",
+		Usage:    cli.PolicyUsage() + policyRelaxHint,
+		Hidden:   true,
+		Complete: completePolicy,
+		Run:      policyCmd,
 	}}
+}
+
+// policyRelaxHint is what brig policy's help says Brig Enterprise adds.
+const policyRelaxHint = "\nBrig Enterprise adds:\n  brig policy relax ...    ask the deployment to relax this host's egress; brig policy relax --help\n"
+
+// completePolicy is the core's completion of brig policy, with relax among
+// the subcommands, and relax's own words after it.
+func completePolicy(rest []string, cur string) []string {
+	var words []string
+	for _, w := range rest {
+		if !strings.HasPrefix(w, "-") {
+			words = append(words, w)
+		}
+	}
+	switch {
+	case len(words) == 0 && !strings.HasPrefix(cur, "-"):
+		out := append(cli.CompletePolicy(rest, cur), "relax")
+		slices.Sort(out)
+		return out
+	case len(words) > 0 && words[0] == "relax":
+		if strings.HasPrefix(cur, "-") {
+			return []string{"--allow-cidr", "--allow-host", "--lift", "--reason", "--ttl"}
+		}
+		if lastWord(rest) == "--lift" {
+			return []string{"all"}
+		}
+		if len(words) == 1 && !strings.HasPrefix(lastWord(rest), "-") {
+			return []string{"end", "status"}
+		}
+		return nil
+	}
+	return cli.CompletePolicy(rest, cur)
+}
+
+// lastWord is the last of rest, or "".
+func lastWord(rest []string) string {
+	if len(rest) == 0 {
+		return ""
+	}
+	return rest[len(rest)-1]
 }
 
 const relaxUsage = `brig policy relax -- ask the deployment to relax this host's egress for a while
@@ -94,8 +139,10 @@ func policyCmd(out io.Writer, args []string) error {
 		return relaxCmd(out, args[1:])
 	}
 	err := cli.Policy(args)
+	// brig policy --help and -h are answered from the usage before this runs;
+	// brig policy help reaches here.
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-		fmt.Fprintf(out, "\nBrig Enterprise adds:\n  brig policy relax ...    ask the deployment to relax this host's egress; brig policy relax --help\n")
+		fmt.Fprint(out, policyRelaxHint)
 	}
 	return err
 }
