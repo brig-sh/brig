@@ -102,7 +102,7 @@ type relaxEnv struct {
 func newRelaxEnv(t *testing.T) *relaxEnv {
 	t.Helper()
 	r := &relaxEnv{env: newEnv(t), rt: &swapRuntime{}}
-	r.rx = &relaxer{deployment: r.deployment, leases: r.leases, rt: r.rt,
+	r.rx = &relaxer{leases: r.leases, rt: r.rt,
 		journal: hostlease.ReportFilesFor(r.stateDir, r.deployment).Relaxations,
 		logf:    func(f string, a ...any) { r.logs = append(r.logs, fmt.Sprintf(f, a...)) }}
 	return r
