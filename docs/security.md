@@ -957,6 +957,16 @@ of sessions and their guest homes there, and the guest could change them.
 Brig does not check this for a project that you name on the run line of a
 profile.
 
+No guest home and no project may hold Brig's gateway directory (`~/.brig`,
+or `BRIG_GATEWAY_DIR`), or lie inside its `egress` directory. That directory
+holds the control socket of each sandbox's egress resolver, which takes a
+request to relax the sandbox's egress for up to a day. The socket's file
+mode keeps other users out, but the guest writes as you. Brig checks this
+before the boot of every run, for a project of a target and for one you name
+on the run line, and for a guest home you name with `--home`. A guest home
+that Brig chose, under `homes` in `~/.brig`, is outside the `egress`
+directory.
+
 The `PROJECT` row in the run envelope reports the directory the path resolved
 to, not the path as typed. On macOS a project under `/tmp` prints as
 `/private/tmp`, the directory the sandbox gets.
