@@ -305,3 +305,31 @@ func TestARelaxationEndedDuringTheBootIsNotSwappedIn(t *testing.T) {
 		})
 	}
 }
+
+// The enforcer refuses a swap deadline more than egress.MaxSwapSpan away, so
+// a relaxation whose not_after is further than that from the lease's
+// issued_at is refused with the lease. Exactly MaxSwapSpan is accepted.
+func TestARelaxationPastTheLongestSwapFails(t *testing.T) {
+	issued := testNow.Add(-time.Minute)
+	eg := `{"default":"deny"}`
+	for name, tc := range map[string]struct {
+		notAfter time.Time
+		ok       bool
+	}{
+		"exactly the longest swap": {issued.Add(egress.MaxSwapSpan), true},
+		"a second more":            {issued.Add(egress.MaxSwapSpan + time.Second), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := statementMap(policyMap("policy:team-egress", 1, docObject))
+			m["relaxation"] = map[string]any{"id": "r1", "digest": digestOf(eg), "egress": json.RawMessage(eg),
+				"not_after": tc.notAfter.Format(time.RFC3339)}
+			_, err := verifyBytes(t, newSigner(t), []byte(mustJSON(m)))
+			if tc.ok && err != nil {
+				t.Errorf("err = %v, want the lease accepted", err)
+			}
+			if !tc.ok && !errors.Is(err, ErrPolicy) {
+				t.Errorf("err = %v, want ErrPolicy", err)
+			}
+		})
+	}
+}

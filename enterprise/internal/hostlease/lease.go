@@ -17,6 +17,7 @@ import (
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/internal/egress"
 	"github.com/brig-sh/brig/internal/policy"
 )
 
@@ -242,9 +243,10 @@ type statementPolicy struct {
 //  6. expires_at is after issued_at (ErrTimes)
 //  7. a policy has a scope, a revision, a digest and a document that parses,
 //     and a head_seq not below the floor of its scope (ErrPolicy, ErrOlderLease)
-//  8. a relaxation comes with a policy, has an id, a not_after and an egress
-//     whose digest is that of its bytes as signed, and the egress parses as
-//     an egress section of a policy (ErrPolicy)
+//  8. a relaxation comes with a policy, has an id, a not_after no later than
+//     issued_at plus egress.MaxSwapSpan, and an egress whose digest is that of
+//     its bytes as signed, and the egress parses as an egress section of a
+//     policy (ErrPolicy)
 //
 // An expired lease is valid: expiry is a fact the caller reports, not a
 // failure. The bytes are never re-encoded before the signature is checked.
@@ -323,7 +325,7 @@ func VerifyLease(rec HostRecord, statementBytes, signature []byte, keyID string,
 	}
 	l.Policy = p
 	if relaxed {
-		if l.Relaxation, err = parseRelaxation(st.Relaxation, p); err != nil {
+		if l.Relaxation, err = parseRelaxation(st.Relaxation, p, l.IssuedAt); err != nil {
 			return Lease{}, err
 		}
 	}
@@ -349,7 +351,12 @@ const relaxationDigestPrefix = "sha256:"
 // document carries no routes, so the checks that read the routes beside the
 // egress (that a passthrough route's upstream is not also allowed, see
 // refuseOwnAllow in internal/policy) have nothing to check and pass.
-func parseRelaxation(raw json.RawMessage, base *LeasePolicy) (*Relaxation, error) {
+//
+// A not_after later than issuedAt plus egress.MaxSwapSpan is refused too: the
+// enforcer refuses a swap whose deadline is that far away, with an error that
+// may pass, so the agent would ask again every step until not_after. The
+// whole lease is refused, as for any other malformed relaxation.
+func parseRelaxation(raw json.RawMessage, base *LeasePolicy, issuedAt time.Time) (*Relaxation, error) {
 	var sr statementRelaxation
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -357,6 +364,9 @@ func parseRelaxation(raw json.RawMessage, base *LeasePolicy) (*Relaxation, error
 		return nil, ErrPolicy
 	}
 	if sr.ID == "" || sr.NotAfter.IsZero() || absent(sr.Egress) {
+		return nil, ErrPolicy
+	}
+	if sr.NotAfter.After(issuedAt.Add(egress.MaxSwapSpan)) {
 		return nil, ErrPolicy
 	}
 	sum := sha256.Sum256(sr.Egress)
