@@ -120,7 +120,7 @@ func (r *renewEnv) kept(t *testing.T) (hostlease.Lease, error) {
 	if !ok {
 		t.Fatal("no lease is kept")
 	}
-	l, err := hostlease.VerifyLease(r.rec, s.Statement, s.Signature, s.KeyID, r.clock, r.leases.Floors(r.deployment))
+	l, err := hostlease.VerifyLease(r.rec, s.Statement, s.Signature, s.KeyID, r.clock, r.leases.Floors(r.deployment), r.leases.FloorIssued(r.deployment))
 	if err == nil && l.Expired(r.clock) {
 		err = fmt.Errorf("the lease expired at %s", l.ExpiresAt.Sub(testNow))
 	}
