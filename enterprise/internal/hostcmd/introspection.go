@@ -195,7 +195,7 @@ func restartAgent(out io.Writer, stateDir, deployment string) {
 	if !hostlease.LockHeld(stateDir, deployment) {
 		return
 	}
-	if err := hostlease.WriteStopMarker(stateDir, deployment, "introspection changed", now()); err != nil {
+	if err := hostlease.WriteStopMarker(stateDir, deployment, hostlease.StopIntrospectionChanged, now()); err != nil {
 		fmt.Fprintf(out, "Could not restart the reporting agent: %s. It picks up the change when it next starts.\n", clean(err.Error()))
 		return
 	}
