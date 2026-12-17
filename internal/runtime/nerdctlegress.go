@@ -532,7 +532,7 @@ func startResolver(name, table string, bridge egress.Network, mark uint16, ns co
 	args = append(args, e.Divert.args(bridge.Gateway)...)
 	// A directory too deep for the socket costs the sandbox its swaps, and
 	// not its boot. SwapEgress says why.
-	if ctl, err := egressControl(name); err == nil {
+	if ctl, err := egressControl(name); err == nil && os.MkdirAll(filepath.Dir(ctl), 0o700) == nil {
 		args = append(args, "--control", ctl)
 	}
 	cmd := exec.Command(args[0], args[1:]...)
@@ -637,14 +637,22 @@ func stopEgress(name string) bool {
 	return true
 }
 
+// egressControlDir is the subdirectory of the egress directory that holds
+// the resolvers' control sockets. The egress directory itself holds each
+// sandbox's lock file under the sandbox's bare name, and a name may contain
+// dots: a socket named <name>.api beside it would be the lock file of a
+// sandbox called <name>.api, and removing one would remove the other.
+const egressControlDir = "ctl"
+
 // egressControl is the control socket of the sandbox's resolver, which takes
 // a swap of its rules. A name too long for a unix socket is hashed, as
 // isolatedSocket does.
 func egressControl(name string) (string, error) {
-	dir, err := egressDir()
+	eg, err := egressDir()
 	if err != nil {
 		return "", err
 	}
+	dir := filepath.Join(eg, egressControlDir)
 	sock := filepath.Join(dir, name+".api")
 	if len(sock) <= sockaddrUnMax {
 		return sock, nil

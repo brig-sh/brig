@@ -182,6 +182,29 @@ func TestAGatewayWithoutTheSwapSaysSo(t *testing.T) {
 	}
 }
 
+// A sandbox's control socket is never another sandbox's lock file: names may
+// contain dots, so the socket of x must not be the lock of x.api, which
+// stopping x would remove without holding its lock.
+func TestEgressControlIsNoOtherSandboxesLock(t *testing.T) {
+	scratchIsolatedDir(t)
+	sock, err := egressControl("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{"x.api", "ctl-x.api"} {
+		lock, err := egressFile(other, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sock == lock {
+			t.Errorf("the control socket of x is %q, the lock file of %s", sock, other)
+		}
+	}
+	if dir, _ := egressDir(); filepath.Dir(sock) == dir {
+		t.Errorf("the control socket %q sits beside the lock files in %s", sock, dir)
+	}
+}
+
 func TestEgressControlFitsAUnixSocket(t *testing.T) {
 	scratchIsolatedDir(t)
 	short, err := egressControl("brig-x")
@@ -263,6 +286,9 @@ func TestNerdctlSwapsThroughTheResolver(t *testing.T) {
 	}
 
 	fakeResolver(t, name, "--control", sock)
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
