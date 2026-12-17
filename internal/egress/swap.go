@@ -127,8 +127,10 @@ var swapTick = time.Second
 // a host whose resolver runs.
 const defaultRevertLead = 2 * time.Second
 
-// maxSwapSpan bounds how far away a swap's deadline may be.
-const maxSwapSpan = 24 * time.Hour
+// MaxSwapSpan bounds how far away a swap's deadline may be. The runtime
+// refuses a swap past it before it reaches either enforcer, so hull's gateway
+// is held to it too; the resolver's own check is the backstop.
+const MaxSwapSpan = 24 * time.Hour
 
 // maxSwapBody bounds a request or a reply on the control socket.
 const maxSwapBody = 1 << 20
@@ -258,8 +260,8 @@ func (s *swapper) do(ctx context.Context, c Control) error {
 	}
 	// A deadline far out would render a table that never refuses. The lease
 	// layer caps a relaxation well below this; this is the backstop.
-	if sw.Until.After(time.Now().Add(maxSwapSpan)) {
-		return fmt.Errorf("the deadline %s is more than %s away", sw.Until.Format(time.RFC3339), maxSwapSpan)
+	if sw.Until.After(time.Now().Add(MaxSwapSpan)) {
+		return fmt.Errorf("the deadline %s is more than %s away", sw.Until.Format(time.RFC3339), MaxSwapSpan)
 	}
 	// The resolver reverts revertLead before the kernel's deadline. A swap
 	// that ends sooner would be reverted at once, or refuse every flow until

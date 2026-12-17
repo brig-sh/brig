@@ -83,6 +83,11 @@ func swapOf(relaxed Egress, until time.Time) (egress.Swap, error) {
 	if !until.After(time.Now()) {
 		return egress.Swap{}, fmt.Errorf("the deadline %s has passed", until.Format(time.RFC3339))
 	}
+	// The resolver refuses a deadline this far out, but a hull gateway that
+	// predates the bound would take it and hold the relaxed rules for as long.
+	if until.After(time.Now().Add(egress.MaxSwapSpan)) {
+		return egress.Swap{}, fmt.Errorf("the deadline %s is more than %s away", until.Format(time.RFC3339), egress.MaxSwapSpan)
+	}
 	sw := egress.Swap{Default: relaxed.Default, Until: until.UTC()}
 	for _, r := range relaxed.Allow {
 		sw.Allow = append(sw.Allow, r.arg())
