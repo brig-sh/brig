@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ spec:
 type pluginRuntime struct {
 	*mcpRuntime
 	home  string
+	bin   string
 	err   error
 	execs []runtime.ExecSpec
 }
@@ -42,7 +44,7 @@ func (r *pluginRuntime) Output(spec runtime.ExecSpec) (string, error) {
 	if r.err != nil {
 		return "", r.err
 	}
-	return runPluginScript(r.home, spec.Cmd)
+	return runPluginScript(r.home, r.bin, spec.Cmd)
 }
 
 // pluginSession is a run of a sandbox that is up, whose profile names
@@ -84,8 +86,8 @@ func TestPluginIsInstalledOnce(t *testing.T) {
 	if len(r.execs) != 3 {
 		t.Fatalf("%d execs, want one for each run", len(r.execs))
 	}
-	if got := r.execs[0].Timeout; got != pluginInstallTimeout {
-		t.Errorf("the install may take %v, want %v", got, pluginInstallTimeout)
+	if got := r.execs[0].Timeout; got != pluginInstallTimeout+pluginExecGrace {
+		t.Errorf("brig waits %v for the install, want %v", got, pluginInstallTimeout+pluginExecGrace)
 	}
 	if e := r.execs[0]; e.User != "" || e.Cwd != c.Profile.GuestHome {
 		t.Errorf("the installer ran as %q in %q, want the agent's user in the guest home", e.User, e.Cwd)
@@ -130,7 +132,7 @@ func TestAPluginInstallStopsAtTheFirstFailure(t *testing.T) {
 	if err := c.EnsureAgent(creds.Set{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(r.home, ".brig-plugins")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(r.home, ".brig-plugins", "nofire")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a failed install left a marker: %v", err)
 	}
 }
@@ -209,9 +211,13 @@ func TestShippedAgentsInstallPlugins(t *testing.T) {
 }
 
 // runPluginScript runs the guest's command here, with home as its home.
-func runPluginScript(home string, argv []string) (string, error) {
+func runPluginScript(home, bin string, argv []string) (string, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+	path := os.Getenv("PATH")
+	if bin != "" {
+		path = bin + ":" + path
+	}
+	cmd.Env = []string{"HOME=" + home, "PATH=" + path}
 	out, err := cmd.Output()
 	return string(out), err
 }
@@ -472,5 +478,82 @@ func TestAChangedPluginKeepsTheConfigDigest(t *testing.T) {
 	c := approvalConfig(t)
 	if c.ConfigDigest() != config {
 		t.Error("a profile with plugins has another configuration digest than one without")
+	}
+}
+
+// pluginBin puts a program named name, with body, first on the PATH that the
+// guest's command gets.
+func pluginBin(t *testing.T, r *pluginRuntime, name, body string) {
+	t.Helper()
+	if r.bin == "" {
+		r.bin = t.TempDir()
+	}
+	if err := os.WriteFile(filepath.Join(r.bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The guest bounds the installer too: a runtime that stops waiting does not
+// stop a command in the guest, and the installer would keep running beside
+// the next run's. The warning says why it stopped.
+func TestTheGuestStopsAnInstallAtTheLimit(t *testing.T) {
+	c, r, said := pluginSession(t, `echo ran >>"$HOME/ran"`)
+	pluginBin(t, r, "timeout", `echo "$1" >"$HOME/limit"; exit 124`)
+	if err := c.EnsureAgent(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(r.home, "limit")); strings.TrimSpace(string(got)) != "180" {
+		t.Errorf("the guest's limit is %q seconds, want 180", got)
+	}
+	if !strings.Contains(said.String(), "the install took longer than 180 seconds") {
+		t.Errorf("the warning does not say why:\n%s", said)
+	}
+	if got := r.execs[0].Timeout; got <= pluginInstallTimeout {
+		t.Errorf("brig waits %v, want longer than the guest's limit, so the guest says why", got)
+	}
+	if _, err := os.Stat(filepath.Join(r.home, ".brig-plugins", ".locks", "nofire")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the lock outlived the install: %v", err)
+	}
+}
+
+// An install of the plugin that is still running in the guest is not started
+// a second time beside it. The run says so and goes on.
+func TestAnInstallStillRunningIsNotStartedAgain(t *testing.T) {
+	c, r, said := pluginSession(t, `echo ran >>"$HOME/ran"`)
+	lock := filepath.Join(r.home, ".brig-plugins", ".locks", "nofire")
+	if err := os.MkdirAll(lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// This process is alive, and this host has no boot id for the script to read.
+	if err := os.WriteFile(filepath.Join(lock, "owner"), []byte("none "+strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.EnsureAgent(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.home, "ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Error("a second installer ran beside the first")
+	}
+	if !strings.Contains(said.String(), "another install of it is still running in the guest") {
+		t.Errorf("said:\n%s", said)
+	}
+}
+
+// A lock whose owner is gone, as after a restart, does not keep the plugin
+// out for good.
+func TestALockWhoseOwnerIsGoneIsTakenOver(t *testing.T) {
+	c, r, _ := pluginSession(t, `echo ran >>"$HOME/ran"`)
+	lock := filepath.Join(r.home, ".brig-plugins", ".locks", "nofire")
+	if err := os.MkdirAll(lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lock, "owner"), []byte("an-earlier-boot 1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.EnsureAgent(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(r.home, "ran")); string(got) != "ran\n" {
+		t.Errorf("the installer ran %q, want once", got)
 	}
 }
