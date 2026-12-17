@@ -62,9 +62,10 @@ type relaxer struct {
 }
 
 // releaseBudget bounds how long release waits for the reverts, so an
-// enforcer that does not answer cannot hold an exiting agent. A variable so
-// the tests can shorten it.
-var releaseBudget = 10 * time.Second
+// enforcer that does not answer cannot hold an exiting agent. With
+// finalSendBudget it stays under the five seconds brig logout waits for the
+// agent's lock. A variable so the tests can shorten it.
+var releaseBudget = 2 * time.Second
 
 // step brings each sandbox in running to the relaxation the kept lease holds
 // at now. A swap or a revert that fails for a reason that may pass is logged
@@ -130,8 +131,8 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 // revoked: what this agent put in force is known only to it, and no agent is
 // left to end it early. It is best effort and waits at most releaseBudget; a
 // sandbox it could not put back keeps the relaxation until its enforcer ends
-// it at not_after.
-func (x *relaxer) release(now time.Time) {
+// it at not_after. It returns how many reverted lines it wrote.
+func (x *relaxer) release(now time.Time) (written int) {
 	type result struct {
 		name string
 		cur  *hostlease.Relaxation
@@ -166,11 +167,13 @@ func (x *relaxer) release(now time.Time) {
 			}
 			delete(x.applied, r.name)
 			x.line(now, r.cur.ID, r.name, relaxReverted)
+			written++
 		case <-timeout.C:
 			x.logf("gave up ending %d relaxations on exit after %s; their enforcers end them at not_after", n, releaseBudget)
-			return
+			return written
 		}
 	}
+	return written
 }
 
 func (x *relaxer) swap(now time.Time, name string, want *hostlease.Relaxation) {
