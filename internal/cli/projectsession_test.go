@@ -15,14 +15,19 @@ import (
 )
 
 // projectRuntime holds a set of sandboxes by name and state, answers for one
-// name as hull inspect does, and records what it was asked to stop and
-// remove. Everything else it embeds is nil and panics: stop and rm have no
-// business booting anything.
+// name as hull inspect does, and records what it was asked to stop, remove,
+// exec and read the log of. Everything else it embeds is nil and panics: none
+// of the verbs on a session of a target has any business booting anything.
 type projectRuntime struct {
 	runtime.Runtime
 	have    map[string]string
 	stopped []string
 	removed []string
+	// execs are the commands sh and exec handed over, and logs the log
+	// requests. attachCode is the status an attached command exits with.
+	execs      []runtime.ExecSpec
+	logs       []runtime.LogsSpec
+	attachCode int
 	// unlisted are sandboxes the listing leaves out though they exist, as
 	// hull's plain ps leaves out a stopped one.
 	unlisted map[string]bool
@@ -54,6 +59,18 @@ func (r *projectRuntime) Remove(name string) error {
 	return nil
 }
 func (r *projectRuntime) LogsHint(name string) string { return "hull logs " + name }
+func (r *projectRuntime) Replace(spec runtime.ExecSpec) error {
+	r.execs = append(r.execs, spec)
+	return nil
+}
+func (r *projectRuntime) Attach(spec runtime.ExecSpec) (int, error) {
+	r.execs = append(r.execs, spec)
+	return r.attachCode, nil
+}
+func (r *projectRuntime) Logs(spec runtime.LogsSpec) error {
+	r.logs = append(r.logs, spec)
+	return nil
+}
 
 // projectsHost is the demo project with the given runtime wired into both
 // detection seams, and scratch gateway and policy directories. It returns
@@ -394,8 +411,10 @@ func TestTheTargetLineOfStopAndRemove(t *testing.T) {
 	}
 }
 
-// The verbs that take a ref alone refuse --target by name, and none of them
-// misreads the key or the sandbox name of a target's session as a ref.
+// The network verbs, which take a ref alone, refuse --target by name. A line
+// of sh, info or logs with --session and no --target is refused as one that
+// left --target off. None of them misreads the key or the sandbox name of a
+// target's session as a ref.
 func TestRefVerbsRefuseATargetAndItsNames(t *testing.T) {
 	rt := &projectRuntime{have: map[string]string{}}
 	root := projectsHost(t, rt)
@@ -408,8 +427,9 @@ func TestRefVerbsRefuseATargetAndItsNames(t *testing.T) {
 	}
 
 	for _, args := range [][]string{
-		{"info", "--target", "dev"}, {"sh", "--target=dev"}, {"logs", "--target", "dev"},
-		{"info", "--session", "x", "claude"}, {"network", "ls", "--target", "dev"},
+		{"info", "--session", "x", "claude"}, {"sh", "--session", "x", "claude"},
+		{"logs", "--session", "x"}, {"network", "ls", "--target", "dev"},
+		{"network", "publish", "--target", "dev", "3000"},
 	} {
 		_, _, err := runQuiet(t, args...)
 		exitOf(t, err, exitUsage)

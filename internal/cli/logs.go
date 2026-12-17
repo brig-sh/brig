@@ -38,6 +38,16 @@ func logsCmd(args []string) error {
 	o := logsOptions{tail: -1}
 	var gateway bool
 	ref := ""
+	// --target, --session and -f name a session of a target, as they do on
+	// stop and rm. Read here, since logs parses its own line.
+	var t options
+	value := func(i *int, name string) (string, error) {
+		*i++
+		if *i >= len(args) {
+			return "", usagef("%s needs a value", name)
+		}
+		return args[*i], nil
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -64,12 +74,16 @@ func logsCmd(args []string) error {
 				return usagef("--tail needs a number, not %q", raw)
 			}
 			o.tail = n
-		case a == "--target" || strings.HasPrefix(a, "--target=") ||
-			a == "--session" || strings.HasPrefix(a, "--session="):
-			// Named rather than called unknown: --target is a flag of stop
-			// and rm, and a reader reaching for it here wants a target's log.
-			return usagef("`brig logs` takes a ref and does not read a Brigfile target. " +
-				"`brig ls` names the sandbox of a target's session")
+		case a == "--target" || a == "--session" || a == "-f" || a == "--file":
+			v, err := value(&i, a)
+			if err != nil {
+				return err
+			}
+			setTargetFlag(&t, a, v)
+		case strings.HasPrefix(a, "--target=") || strings.HasPrefix(a, "--session=") ||
+			strings.HasPrefix(a, "-f=") || strings.HasPrefix(a, "--file="):
+			name, v, _ := strings.Cut(a, "=")
+			setTargetFlag(&t, name, v)
 		case strings.HasPrefix(a, "-"):
 			return usagef("unknown flag %q for `brig logs`", a)
 		default:
@@ -78,6 +92,35 @@ func logsCmd(args []string) error {
 			}
 			ref = a
 		}
+	}
+
+	if t.targetGiven || t.sessionGiven || t.fileGiven {
+		switch {
+		case !t.targetGiven && t.sessionGiven:
+			return usagef("--session names a session of a Brigfile target; `brig logs --session <name>` " +
+				"needs --target <name> too. A session of a profile is <profile>@<name>")
+		case !t.targetGiven:
+			return usagef("-f names the Brigfile of --target; `brig logs -f <path>` needs --target <name> too")
+		case ref != "":
+			return usagef("unexpected argument %q; `brig logs --target` reads the log of a session of a "+
+				"target of the Brigfile, so it takes no ref. Drop --target to read a profile's", ref)
+		case gateway:
+			// The session's network is in its Brigfile, which is not read,
+			// so which gateway it is on is not known here.
+			return usagef("--gateway takes a ref, not --target. `brig logs --gateway` reads the shared " +
+				"gateway's log")
+		}
+		if t.sessionGiven {
+			if err := checkTargetSession(t.session); err != nil {
+				return err
+			}
+		}
+		at, err := findProjectSession(t, true)
+		if err != nil {
+			return err
+		}
+		// A stopped sandbox still has a log, and reading it boots nothing.
+		return logsFor(at.cfg.Runtime, at.cfg.VMName, at.ref.String(), o, os.Stdout)
 	}
 
 	// Which gateway is asked for is the ref: bare --gateway is the shared one,
@@ -304,4 +347,16 @@ func filtered(out io.Writer, raw bool) io.Writer {
 		return out
 	}
 	return termfilter.New(out)
+}
+
+// setTargetFlag records one of --target, --session and -f on a logs line.
+func setTargetFlag(o *options, name, v string) {
+	switch name {
+	case "--target":
+		o.target, o.targetGiven = v, true
+	case "--session":
+		o.session, o.sessionGiven = v, true
+	default:
+		o.file, o.fileGiven = v, true
+	}
 }
