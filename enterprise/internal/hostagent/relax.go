@@ -10,6 +10,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 )
 
 // KindRelaxation is the event kind of a relaxation line: a relaxation the
@@ -54,6 +55,9 @@ type relaxer struct {
 	// refused is each sandbox whose enforcer cannot hold a relaxation. It
 	// was logged once, and is not asked again while it runs.
 	refused map[string]bool
+	// foreign is each sandbox left unrelaxed because it did not boot under
+	// the lease's policy. It was logged once while it runs.
+	foreign map[string]bool
 	// last is the relaxation of the kept lease at the last step.
 	last *hostlease.Relaxation
 	// stepped is set once a step has read a verified lease. Before that,
@@ -68,12 +72,21 @@ type relaxer struct {
 var releaseBudget = 2 * time.Second
 
 // step brings each sandbox in running to the relaxation the kept lease holds
-// at now. A swap or a revert that fails for a reason that may pass is logged
-// and tried again at the next step, and sends nothing; a line goes only for a
-// call that returned nil.
+// at now. running maps each live sandbox of this deployment to the policy
+// scope its journaled boot ran under (see sandboxView.RunningScopes). A swap
+// or a revert that fails for a reason that may pass is logged and tried again
+// at the next step, and sends nothing; a line goes only for a call that
+// returned nil.
+//
+// A relaxation is swapped only into a sandbox that booted under the lease's
+// policy. One that booted under no lease policy, or under a local policy, or
+// another scope, never ran this base, and an applied line for it would tell
+// the deployment otherwise. The revision need not match: the relaxed egress
+// is a whole egress section, and a revert puts back the sandbox's own boot
+// policy.
 func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[string]string) {
 	if x.applied == nil {
-		x.applied, x.refused = map[string]*hostlease.Relaxation{}, map[string]bool{}
+		x.applied, x.refused, x.foreign = map[string]*hostlease.Relaxation{}, map[string]bool{}, map[string]bool{}
 	}
 	for name := range x.applied {
 		if _, ok := running[name]; !ok {
@@ -83,6 +96,11 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 	for name := range x.refused {
 		if _, ok := running[name]; !ok {
 			delete(x.refused, name)
+		}
+	}
+	for name := range x.foreign {
+		if _, ok := running[name]; !ok {
+			delete(x.foreign, name)
 		}
 	}
 	kept, err := x.leases.Verified(rec, now)
@@ -105,10 +123,15 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 	x.stepped = true
 	x.last = want
 
-	for name := range running {
+	for name, scope := range running {
 		cur := x.applied[name]
 		switch {
 		case x.refused[name]:
+		case want != nil && scope != kept.Policy.Scope:
+			if !x.foreign[name] {
+				x.foreign[name] = true
+				x.logf("not relaxing %s: it did not boot under the lease policy %s", name, nofireauth.CleanLine(kept.Policy.Scope))
+			}
 		case want != nil && !cur.Same(want):
 			x.swap(now, name, want)
 		case want == nil && cur != nil && cur.Active(now):
