@@ -44,8 +44,9 @@ type JournalEntry struct {
 	LeaseState     string `json:"lease_state"`
 	LeaseExpiresAt string `json:"lease_expires_at"`
 	// RelaxationID is the id of the lease's relaxation when it was put in
-	// force on the run's sandbox, and "" when none was.
-	RelaxationID string `json:"relaxation_id"`
+	// force on the run's sandbox. It is left out when none was, so the line
+	// of a run with no relaxation is the line it was before relaxations.
+	RelaxationID string `json:"relaxation_id,omitempty"`
 }
 
 // NewJournalEntry is the line for a run that started at now, under d. The

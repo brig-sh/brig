@@ -91,10 +91,11 @@ func TestAppendJournal(t *testing.T) {
 	if len(lines) != 3 || lines[0]["sandbox"] != "one" || lines[2]["sandbox"] != "three" {
 		t.Fatalf("lines = %v", lines)
 	}
-	// Every field of the format is on every line, in this order.
+	// Every field of the format is on every line, in this order, but
+	// relaxation_id, which only a run with a relaxation in force has.
 	blob, _ := os.ReadFile(filepath.Join(state, "host", "runs.jsonl"))
 	first := strings.SplitN(string(blob), "\n", 2)[0]
-	want := `{"v":1,"started_at":"2026-11-29T12:00:00Z","sandbox":"one","ref":"","image_digest":"","policy_scope":"","policy_revision":"","lease_state":"none","lease_expires_at":"","relaxation_id":""}`
+	want := `{"v":1,"started_at":"2026-11-29T12:00:00Z","sandbox":"one","ref":"","image_digest":"","policy_scope":"","policy_revision":"","lease_state":"none","lease_expires_at":""}`
 	if first != want {
 		t.Errorf("line = %s\nwant   %s", first, want)
 	}

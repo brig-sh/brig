@@ -40,8 +40,7 @@ type RelaxationLine struct {
 // at not_after: a relaxation that ran out reverted by itself, and only one
 // that ended early needs a revert from here.
 type relaxer struct {
-	deployment string
-	leases     *hostlease.LeaseStore
+	leases *hostlease.LeaseStore
 	// rt is the runtime the agent found, or nil. hostlease.SwapRelaxation
 	// asks it for runtime.EgressSwapper.
 	rt any
