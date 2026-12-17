@@ -19,6 +19,7 @@ New to Brig? Read [the README](../README.md), then follow the
 | Run my own agent or my own image | [Writing an agent profile](profiles.md) and [Guest images](guest-image.md) |
 | Describe how a repository runs under Brig | [The Brigfile](brigfile.md) |
 | Run many sandboxes from one herdr client | [herdr](herdr.md) |
+| Run brig inside a sandbox | [Running brig inside brig](nested.md) |
 | Fix an error | [Troubleshooting](troubleshooting.md) |
 | Turn on shell completion | [Completions](completions.md) |
 | Turn off telemetry | [Telemetry](telemetry.md#turn-it-off) |

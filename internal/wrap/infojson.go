@@ -31,6 +31,7 @@ func (c *Config) InfoData(set creds.Set) InfoDocument {
 		Sandbox:     c.VMName,
 		Runtime:     c.infoRuntime(),
 		Isolation:   c.isolationLine(),
+		Nested:      c.infoNested(),
 		Workspace:   c.Workspace,
 		Image:       InfoImage{Ref: c.Image, Pull: c.Pull},
 		Verify:      c.infoVerify(),
@@ -59,11 +60,14 @@ func (c *Config) InfoData(set creds.Set) InfoDocument {
 // InfoDocument is the Info payload. Every field is a fact the text report
 // already prints; none carries a credential value.
 type InfoDocument struct {
-	Session     string           `json:"session,omitempty"`
-	Profile     string           `json:"profile"`
-	Sandbox     string           `json:"sandbox"`
-	Runtime     InfoRuntime      `json:"runtime"`
-	Isolation   string           `json:"isolation"`
+	Session   string      `json:"session,omitempty"`
+	Profile   string      `json:"profile"`
+	Sandbox   string      `json:"sandbox"`
+	Runtime   InfoRuntime `json:"runtime"`
+	Isolation string      `json:"isolation"`
+	// Nested is the backend a nested run boots on and what asked for it.
+	// Omitted on a run that is not nested.
+	Nested      *InfoNested      `json:"nested,omitempty"`
 	Workspace   string           `json:"workspace"`
 	Project     *InfoProject     `json:"project,omitempty"`
 	Image       InfoImage        `json:"image"`

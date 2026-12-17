@@ -139,6 +139,7 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
    "GUI": false,
    "GUITitle": "",
    "Hypervisor": "hvi",
+   "Nested": false,
    "RootfsType": "",
    "RootfsMode": "",
    "Tmpfs": null,

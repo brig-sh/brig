@@ -378,7 +378,7 @@ func (n *nerdctl) ResolveBootAssets(fetch BootFetch, notice, progress io.Writer)
 	}
 	return resolveBootAssets(nil, func(dir string) error {
 		return orasPull(dir, fetch, notice, progress)
-	}, fetch.Replace)
+	}, fetch.Replace, fetch.Dir)
 }
 
 // RootfsType is ignored here, deliberately: it selects how a VM reaches its
@@ -411,6 +411,13 @@ func (n *nerdctl) CanRun(spec RunSpec) error {
 	// provides, so brig will not boot it.
 	if err := refuseSharedKernel(); err != nil {
 		return err
+	}
+	// The request reaches the monitor through hull's --nested-virt, and
+	// nerdctl has no such flag. Refused rather than booted without it: the
+	// guest would come up with no /dev/kvm and brig inside it would fail.
+	if spec.Nested {
+		return fmt.Errorf("a nested sandbox boots through hull, and this run uses %s; "+
+			"install hull, or set BRIG_RUNTIME=hull", n.driver())
 	}
 	if spec.GUI {
 		return fmt.Errorf("this profile opens a graphical window, which the container runtime cannot "+

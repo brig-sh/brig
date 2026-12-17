@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"time"
@@ -116,6 +117,24 @@ type Config struct {
 	// sees without running on the OS in question; Load sets it to the real
 	// host reader. See preflightHypervisor.
 	MacOSVersion func() string
+	// Nested is set when this run asks for a sandbox that can run brig inside
+	// it, and NestedSource says what asked. See nestedRequest.
+	Nested       bool
+	NestedSource string
+	// NestedHost reports whether this host can give a guest virtualization
+	// of its own. A field so a test can pin the host; Load sets it to the
+	// real reader. See nestedHostRefusal.
+	NestedHost func() runtime.NestedHost
+	// nestedBackend is the backend a nested run boots on, nestedNote why it
+	// is not the run's own when it is not, and nestedErr why the run cannot
+	// have it. See nestedHypervisor.
+	nestedBackend string
+	nestedNote    string
+	nestedErr     error
+	// nestedBootDir is the directory a nested run on hull on Linux boots its
+	// kernel and initrd from, in place of BRIG_BOOT_ASSETS, or "". See
+	// runtime.NestedBootAssetsDir and bootAssetsEnv.
+	nestedBootDir string
 	// envWarnings are what building Env decided to drop, held until BuildEnv
 	// has somewhere to print them: Load has no writer yet.
 	envWarnings []string
@@ -563,6 +582,24 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 
 	rawName := o.Name
+
+	// Before anything reads the hypervisor or the image, so every reader
+	// below sees the nested run's. See nestedRequest and nestedHypervisor.
+	nested, nestedSource := nestedRequest(t)
+	nestedBackend, nestedNote := "", ""
+	var nestedErr error
+	nestedBootDir := ""
+	if nested {
+		t, nestedBackend, nestedNote, nestedErr = nestedHypervisor(t, env, rt, goruntime.GOOS, askHvi(rt))
+		// The ordinary guest kernel on Linux has no KVM, so a nested run
+		// boots the bundle's nested one. A host with none is refused with
+		// the rest of what refuses a nested run.
+		dir, err := nestedBootAssets(t.GenericBoot, runtime.IsLinuxHull(rt), runtime.NestedBootAssetsDir)
+		if err != nil && nestedErr == nil {
+			nestedErr = err
+		}
+		nestedBootDir = dir
+	}
 
 	slug := ""
 	if rawName != "" {
@@ -1022,6 +1059,26 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	case env.Int("CPUS", 0) > 0:
 		origins.CPUs = "env " + env.SettingName("CPUS")
 	}
+	image := firstNonEmpty(o.Image, env.String("IMAGE", t.Image))
+	mem := firstPositive(o.Mem, env.Int("MEM", t.Mem))
+	cpus := firstPositive(o.CPUs, env.Int("CPUS", t.CPUs))
+	if nested {
+		image, origins.Image = nestedImage(o.Image, env, t, baseFrom)
+		// The floor covers the profile's own mem and cpus too. Every profile
+		// declares both, and a nested one is most often a copy of an agent
+		// made with brig agent new --from, which carries the 4096 MiB the
+		// agent's ordinary runs get. Only --mem, --cpus or their settings
+		// name a limit for this run below the floor.
+		var raised bool
+		if mem, raised = nestedFloor(mem, nestedMinMem,
+			o.Mem > 0 || env.Int("MEM", 0) > 0); raised {
+			origins.Mem = "the nested floor"
+		}
+		if cpus, raised = nestedFloor(cpus, nestedMinCPUs,
+			o.CPUs > 0 || env.Int("CPUS", 0) > 0); raised {
+			origins.CPUs = "the nested floor"
+		}
+	}
 	if network != askedNet {
 		origins.NetworkAsked = string(askedNet)
 	}
@@ -1041,10 +1098,17 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		homeRemembered: remembered,
 		homeGiven:      given,
 		VMName:         vmName,
-		Image:          firstNonEmpty(o.Image, env.String("IMAGE", t.Image)),
+		Image:          image,
 		Pull:           env.String("PULL", "missing"),
-		Mem:            firstPositive(o.Mem, env.Int("MEM", t.Mem)),
-		CPUs:           firstPositive(o.CPUs, env.Int("CPUS", t.CPUs)),
+		Mem:            mem,
+		CPUs:           cpus,
+		Nested:         nested,
+		NestedSource:   nestedSource,
+		NestedHost:     runtime.NestedSupport,
+		nestedBackend:  nestedBackend,
+		nestedNote:     nestedNote,
+		nestedErr:      nestedErr,
+		nestedBootDir:  nestedBootDir,
 		ReadyTimeout:   time.Duration(env.Int("READY_TIMEOUT", 30)) * time.Second,
 		Env:            bindings,
 		envWarnings:    envWarnings,

@@ -144,7 +144,18 @@ type assetLocator func() (string, error)
 // the variable's value, so the caller can tell a directory the user chose from
 // one brig found.
 func bootAssetsDir(locate assetLocator) (dir, explicit string, err error) {
-	explicit = os.Getenv("BRIG_BOOT_ASSETS")
+	return bootAssetsDirIn(locate, "")
+}
+
+// bootAssetsDirIn is bootAssetsDir with a directory the run chose in place
+// of BRIG_BOOT_ASSETS: the nested guest kernel's, for a nested run on Linux.
+// It is taken as BRIG_BOOT_ASSETS is, a directory somebody named, so nothing
+// is fetched into it.
+func bootAssetsDirIn(locate assetLocator, override string) (dir, explicit string, err error) {
+	explicit = override
+	if explicit == "" {
+		explicit = os.Getenv("BRIG_BOOT_ASSETS")
+	}
 	if explicit != "" {
 		// brig hashes the files from its own working directory and the runtime
 		// opens them from another, urunc's shim among them, so both get the
@@ -164,14 +175,14 @@ func bootAssetsDir(locate assetLocator) (dir, explicit string, err error) {
 }
 
 func bootArtifacts(locate assetLocator, fetch assetFetcher) (kernel, initrd string, err error) {
-	return replaceBootArtifacts(locate, fetch, false)
+	return replaceBootArtifacts(locate, fetch, false, "")
 }
 
 // replaceBootArtifacts is bootArtifacts that, with replace, fetches over files
 // that are there, in a directory brig chose. A directory named in
 // BRIG_BOOT_ASSETS keeps what it holds.
-func replaceBootArtifacts(locate assetLocator, fetch assetFetcher, replace bool) (kernel, initrd string, err error) {
-	dir, explicit, err := bootAssetsDir(locate)
+func replaceBootArtifacts(locate assetLocator, fetch assetFetcher, replace bool, override string) (kernel, initrd string, err error) {
+	dir, explicit, err := bootAssetsDirIn(locate, override)
 	if err != nil {
 		return "", "", err
 	}
@@ -259,6 +270,10 @@ type BootFetch struct {
 	// Replace fetches even when both files are there, over them. wrap asks for
 	// it when the files are an older bundle's, in a directory brig chose.
 	Replace bool
+	// Dir is the directory to resolve from in place of BRIG_BOOT_ASSETS, or
+	// "". A nested run on Linux names the nested guest kernel's. Nothing is
+	// fetched into it. See NestedBootAssetsDir.
+	Dir string
 }
 
 // BootResolver is a runtime that finds the kernel and initrd a GenericBoot
@@ -287,14 +302,15 @@ var (
 
 // resolveBootAssets is bootArtifacts in the shape BootResolver returns, for
 // the adapters' ResolveBootAssets.
-func resolveBootAssets(locate assetLocator, fetch assetFetcher, replace bool) (BootAssets, error) {
-	kernel, initrd, err := replaceBootArtifacts(locate, fetch, replace)
+func resolveBootAssets(locate assetLocator, fetch assetFetcher, replace bool, override string) (BootAssets, error) {
+	kernel, initrd, err := replaceBootArtifacts(locate, fetch, replace, override)
 	if err != nil {
 		return BootAssets{}, err
 	}
 	// bootAssetsDir takes BRIG_BOOT_ASSETS whenever it is set, so the same
 	// test says who chose the directory.
-	return BootAssets{Kernel: kernel, Initrd: initrd, Named: os.Getenv("BRIG_BOOT_ASSETS") != ""}, nil
+	return BootAssets{Kernel: kernel, Initrd: initrd,
+		Named: override != "" || os.Getenv("BRIG_BOOT_ASSETS") != ""}, nil
 }
 
 // bootAnnotations are the annotations that carry those artifacts, in the form

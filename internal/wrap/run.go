@@ -165,6 +165,11 @@ func (c *Config) backendRefusal(hypervisor string) error {
 	if err := runtime.CheckHull(c.Runtime); err != nil {
 		return err
 	}
+	// A nested run on a backend or a host that cannot nest, before the
+	// hypervisor floor below names a backend the run was never going to get.
+	if err := c.nestedRefusal(); err != nil {
+		return err
+	}
 	// Refuse a backend the host cannot boot before the workspace is prepared
 	// or an image is pulled, so the floor lands as one sentence that names the
 	// way past it rather than as the runtime dying at boot with no name. See
@@ -574,6 +579,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// Resolved once at the top of EnsureRunning, where the preflight also
 		// read it, so the backend this spec boots is the one that was checked.
 		Hypervisor: check.Hypervisor,
+		Nested:     check.Nested,
 		Counted:    true,
 		// Where the runtime's own words go. Empty unless --verbose asked for
 		// them, which is what tells the adapter to hold them for the failure
@@ -1560,5 +1566,17 @@ func (c *Config) resolveBootAssets() (runtime.BootAssets, error) {
 	}
 	// A download inside nests in this phase and shows as the download.
 	defer c.phase("finding the boot assets")()
-	return r.ResolveBootAssets(runtime.BootFetch{Ref: c.verifiedBootRef()}, c.runtimeNotice(), c.runtimeOutput())
+	return r.ResolveBootAssets(runtime.BootFetch{Ref: c.verifiedBootRef(), Dir: c.nestedBootDir},
+		c.runtimeNotice(), c.runtimeOutput())
+}
+
+// bootAssetsEnv is the boot asset directory somebody named for this run:
+// the nested guest kernel's on a nested run on Linux, else BRIG_BOOT_ASSETS.
+// The check of the files reads it, so it checks the directory the runtime
+// boots from.
+func (c *Config) bootAssetsEnv() string {
+	if c.nestedBootDir != "" {
+		return c.nestedBootDir
+	}
+	return os.Getenv("BRIG_BOOT_ASSETS")
 }

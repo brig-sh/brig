@@ -130,6 +130,18 @@ type Profile struct {
 	// than whichever the host defaults to -- hvi for its introspection, say.
 	// Ignored on Linux, where the shim decides.
 	Hypervisor string `json:"hypervisor,omitempty"`
+	// Nested asks for every run of this profile to boot a sandbox that can
+	// run brig inside it: on hvi, or on vz where the hvi on the host cannot
+	// nest, on macOS, and on hvi on Linux. It is the only thing that asks
+	// for one: a session label is a name, so claude@nested is an ordinary
+	// session. A nested run keeps the profile's hypervisor, and gets at
+	// least 6144 MiB and 4 vCPUs unless --mem, --cpus or their settings
+	// name less.
+	Nested bool `json:"nested,omitempty"`
+	// NestedImage is the image a nested run boots in place of Image: one that
+	// carries a runtime of its own. Empty boots Image. BRIG_NESTED_IMAGE
+	// replaces it.
+	NestedImage string `json:"nestedImage,omitempty"`
 	// Network is the posture this workload wants: shared, isolated or offline.
 	// Empty defaults to isolated, a network of this sandbox's own. The qemu
 	// backend cannot honour that and falls back to shared only when no

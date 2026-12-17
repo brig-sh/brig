@@ -297,7 +297,7 @@ func (c *Config) approvalSettings() []ApprovalSetting {
 // one more value an approval ignores.
 var approvalAgentSettings = []string{
 	"ALLOW_DENIED", "ALLOW_REFS", "COSIGN_BIN", "CPUS", "FORWARD_ENV", "FORWARD_GITHUB_TOKEN",
-	"GIT_CONFIG", "GIT_EMAIL", "GIT_HOSTS", "GIT_IDENTITY", "GIT_NAME", "GIT_USER", "HYPERVISOR", "IMAGE", "MEM", "NETWORK", "PULL",
+	"GIT_CONFIG", "GIT_EMAIL", "GIT_HOSTS", "GIT_IDENTITY", "GIT_NAME", "GIT_USER", "HYPERVISOR", "IMAGE", "MEM", "NESTED_IMAGE", "NETWORK", "PULL",
 	"ROOTFS_MODE", "ROOTFS_TYPE", "SKILLS", "TRUST_WORKSPACE", "VERIFY", "VERIFY_IDENTITY",
 	"VERIFY_ISSUER", "VERIFY_REGISTRY", "VERIFY_RUNTIME_IDENTITY", "VERIFY_RUNTIME_ISSUER",
 }
@@ -307,6 +307,7 @@ var approvalAgentSettings = []string{
 // boots, the shim that decides the boundary, or what reaches a command line.
 var approvalGlobalSettings = []string{
 	"BOOT_ASSETS", "BOOT_ASSETS_REF", "BROKER_BIN", "CONTAINERD_RUNTIME", "ENV_ARGV", "GATEWAY_SOCK",
+	"NESTED_BOOT_ASSETS",
 	"RUNTIME", "RUNTIME_BIN",
 }
 
