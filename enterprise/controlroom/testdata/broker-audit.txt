@@ -22,6 +22,18 @@ time=2026-12-04T10:00:00.000Z level=INFO msg=divert sandbox=brig-7f3a dst=198.18
 time=2026-12-04T10:00:00.000Z level=INFO msg=divert sandbox=brig-7f3a dst=198.18.1.1:443 transport=brig.internal dur=41s
 # broker_decision brig-7f3a
 time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a kind=mcp path=brig-7f3a server=linear method=tools/call tool=delete_issue verdict=refused:tool status=403 dur=4ms
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear method=tools/call tool=delete_issue verdict=refused:tool status=200 dur=4ms
+# broker_decision brig-7f3a
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear method=resources/list verdict=refused:method status=202 dur=1ms
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear method=tools/call tool=get_issue verdict=forwarded status=200 dur=40ms
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear method=tools/call tool="x verdict=refused:tool" verdict=forwarded status=200 dur=40ms
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear method=tools/call tool=get_issue verdict=error status=200 dur=40ms
+# - -
+time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a verdict=refused:tool status=200 dur=1ms
 # - -
 time=2026-12-04T10:00:00.000Z level=INFO msg=broker method=GET status=401 dur=2ms check=token
 # - -
