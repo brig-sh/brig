@@ -51,9 +51,15 @@ var pluginInstallsTimeout = 5 * time.Minute
 // The guest bounds the install itself, with timeout, which stops the
 // installer's children too. A runtime that stops waiting does not stop the
 // command in the guest, and the installer would go on beside the next run's.
-// The lock keeps that next run from starting a second one. Its owner is the
-// boot and the pid, so a lock left by a sandbox that stopped is taken over:
-// after a restart, the pid may be another process's.
+// The lock keeps that next run from starting a second one. It is a symlink
+// whose target is its owner, so it is whole when it appears: a run never reads
+// a lock whose owner is not written yet. The owner is the boot, the pid
+// namespace and the pid, so a lock left by a sandbox that stopped is taken
+// over. After a restart the pid may be another process's, and on nerdctl the
+// boot id is the host's, so the namespace is what tells them apart. A lock
+// is taken over by renaming it to a name of this run's first, so of two runs
+// that find it, one wins. A run removes the lock at exit only while it is
+// still its own.
 //
 // It exits 0 when the install fails, and says so in its last line: Output
 // returns nothing of a command that failed, and the installer's own words are
@@ -62,15 +68,25 @@ const pluginScript = `mark="$HOME/.brig-plugins/$2"
 [ -e "$mark" ] && [ "$(cat "$mark")" = "$3@$4" ] && { echo present; exit 0; }
 lock="$HOME/.brig-plugins/.locks/$2"
 boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot=none
+ns=$(readlink /proc/self/ns/pid 2>/dev/null) || ns=none
+me="$boot $ns $$"
 mkdir -p "${lock%/*}"
-if ! mkdir "$lock" 2>/dev/null; then
-	read -r was pid <"$lock/owner" 2>/dev/null
-	[ "$was" = "$boot" ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && { echo busy; exit 0; }
-	rm -rf "$lock"
-	mkdir "$lock" 2>/dev/null || { echo busy; exit 0; }
+if ! ln -s "$me" "$lock" 2>/dev/null; then
+	was=$(readlink "$lock" 2>/dev/null)
+	pid=${was##* }
+	[ "${was% *}" = "$boot $ns" ] && kill -0 "$pid" 2>/dev/null && { echo busy; exit 0; }
+	gone="$lock.gone.$$"
+	mv "$lock" "$gone" 2>/dev/null || { echo busy; exit 0; }
+	if [ "$(readlink "$gone" 2>/dev/null)" != "$was" ]; then
+		ln -s "$(readlink "$gone")" "$lock" 2>/dev/null
+		rm -rf "$gone"
+		echo busy
+		exit 0
+	fi
+	rm -rf "$gone"
+	ln -s "$me" "$lock" 2>/dev/null || { echo busy; exit 0; }
 fi
-trap 'rm -rf "$lock"' EXIT
-printf '%s %s\n' "$boot" "$$" >"$lock/owner"
+trap '[ "$(readlink "$lock" 2>/dev/null)" = "$me" ] && rm -f "$lock"' EXIT
 rm -f "$mark"
 limit=
 command -v timeout >/dev/null && limit="timeout $5"
