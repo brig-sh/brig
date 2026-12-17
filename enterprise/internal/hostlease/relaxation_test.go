@@ -194,7 +194,11 @@ func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
 			r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &l})
 			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: tc.now}})
 			got := readJournal(t, state)
-			if len(got) != 1 || got[0]["relaxation_id"] != tc.want {
+			if len(got) != 1 {
+				t.Fatalf("lines = %v, want one", got)
+			}
+			// A run with no relaxation in force has no relaxation_id at all.
+			if id, has := got[0]["relaxation_id"]; (tc.want == "" && has) || (tc.want != "" && id != tc.want) {
 				t.Fatalf("lines = %v, want relaxation_id %q", got, tc.want)
 			}
 			f, _ := tc.rt.(*fakeSwapper)
