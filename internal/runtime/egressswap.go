@@ -41,6 +41,26 @@ const gatewaySwapPath = "/egress"
 // ErrNoSwapAPI is what an enforcer too old to swap its egress answers with.
 var ErrNoSwapAPI = errors.New("this sandbox's egress enforcer cannot swap its rules while it runs")
 
+// ErrNoEgressEnforcer is what a swap or a revert of a sandbox with no egress
+// enforcer answers with: one run with --network offline, which is on no
+// network brig owns, or one whose resolver is gone. Like ErrNoSwapAPI,
+// asking again while it runs does not help, so the host agent refuses it
+// once rather than retrying it for the life of a relaxation.
+var ErrNoEgressEnforcer = errors.New("this sandbox has no egress enforcer")
+
+// noEnforcerError is a message that errors.Is reads as ErrNoEgressEnforcer.
+// The message stays as written: the same text answers brig network publish,
+// which has nothing to do with a swap.
+type noEnforcerError struct{ msg string }
+
+func (e *noEnforcerError) Error() string { return e.msg }
+func (e *noEnforcerError) Unwrap() error { return ErrNoEgressEnforcer }
+
+// noEnforcerf formats a message that errors.Is reads as ErrNoEgressEnforcer.
+func noEnforcerf(format string, a ...any) error {
+	return &noEnforcerError{msg: fmt.Sprintf(format, a...)}
+}
+
 // EgressSwapper is a runtime that can replace the egress rules of a running
 // sandbox until a deadline, without restarting it.
 //
