@@ -322,6 +322,15 @@ func egressDir() (string, error) {
 	return filepath.Join(dir, "egress"), nil
 }
 
+// EgressDir is the directory of the egress resolvers' records and control
+// sockets. A control socket takes a swap that relaxes a sandbox's egress, so
+// wrap keeps every directory a guest mounts from reaching it.
+func EgressDir() (string, error) { return egressDir() }
+
+// GatewayDir is the directory of the gateways' sockets and records, the
+// egress directory among them.
+func GatewayDir() (string, error) { return gatewayDir() }
+
 func egressFile(name, ext string) (string, error) {
 	dir, err := egressDir()
 	if err != nil {
