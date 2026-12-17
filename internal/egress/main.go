@@ -199,7 +199,8 @@ func divertOf(routes []string, socket string, port uint) (Divert, error) {
 // a host that does not resolve fails the start.
 //
 // With s, the control socket is bound before that line too, so a sandbox
-// that is up can be swapped. Nil takes no swaps.
+// that is up can be swapped. Nil takes no swaps, and neither does an s whose
+// socket cannot be bound: that is logged and the start goes on.
 func serve(ctx context.Context, k *tableKeeper, r *Resolver, rl *divert.Relay, n Network, refresh time.Duration, nAllow, nDeny int, logger *log.Logger, s *swapper) error {
 	if r.Diverts != nil {
 		if err := r.Diverts.Resolve(ctx, r.netResolver(), false); err != nil {
@@ -225,13 +226,11 @@ func serve(ctx context.Context, k *tableKeeper, r *Resolver, rl *divert.Relay, n
 	}
 	var cln net.Listener
 	if s != nil {
+		// A sandbox with no control socket takes no swaps, and keeps its
+		// base. That costs it its swaps, and not its boot.
 		if cln, err = s.listen(); err != nil {
-			_ = pc.Close()
-			_ = ln.Close()
-			if rln != nil {
-				_ = rln.Close()
-			}
-			return err
+			logger.Printf("egress: swaps are off for this sandbox: %v", err)
+			s = nil
 		}
 	}
 	def := r.Policy.Default

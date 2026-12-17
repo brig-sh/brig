@@ -127,6 +127,9 @@ var swapTick = time.Second
 // a host whose resolver runs.
 const defaultRevertLead = 2 * time.Second
 
+// maxSwapSpan bounds how far away a swap's deadline may be.
+const maxSwapSpan = 24 * time.Hour
+
 // maxSwapBody bounds a request or a reply on the control socket.
 const maxSwapBody = 1 << 20
 
@@ -226,6 +229,12 @@ func (s *swapper) do(ctx context.Context, c Control) error {
 	case c.Revert && c.Swap == nil:
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		// With no swap in force the base already is. Applying it again would
+		// draw a new mark and judge every connection again, and one whose
+		// answer's pin has expired would be cut though the base allows it.
+		if s.until.IsZero() {
+			return nil
+		}
 		if err := s.apply(ctx, s.r.Policy, time.Time{}); err != nil {
 			return err
 		}
@@ -246,6 +255,11 @@ func (s *swapper) do(ctx context.Context, c Control) error {
 	}
 	if !sw.Until.After(time.Now()) {
 		return fmt.Errorf("the deadline %s has passed", sw.Until.Format(time.RFC3339))
+	}
+	// A deadline far out would render a table that never refuses. The lease
+	// layer caps a relaxation well below this; this is the backstop.
+	if sw.Until.After(time.Now().Add(maxSwapSpan)) {
+		return fmt.Errorf("the deadline %s is more than %s away", sw.Until.Format(time.RFC3339), maxSwapSpan)
 	}
 	// The resolver reverts revertLead before the kernel's deadline. A swap
 	// that ends sooner would be reverted at once, or refuse every flow until
@@ -369,6 +383,11 @@ func (s *swapper) apply(ctx context.Context, p *Policy, until time.Time) error {
 // probeTime returns ErrNoKernelDeadline when nft or the kernel refuses the
 // meta time match. The probe adds a chain to the table and deletes it in the
 // same transaction, so it changes nothing. The caller holds s.mu.
+//
+// Any other failure, such as the table flushed a moment before or nft not
+// there to run, is returned as it is, and the next swap probes again. Only a
+// refusal of the match itself is a property of the host a caller may treat
+// as lasting.
 func (s *swapper) probeTime(ctx context.Context) error {
 	if s.timeOK {
 		return nil
@@ -377,10 +396,25 @@ func (s *swapper) probeTime(ctx context.Context) error {
 	err := RunNFT(ctx, s.k.nft, ProbeTimeScript(s.k.table))
 	s.k.mu.Unlock()
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrNoKernelDeadline, err)
+		if timeUnsupported(err) {
+			return fmt.Errorf("%w: %v", ErrNoKernelDeadline, err)
+		}
+		return fmt.Errorf("could not probe for the meta time match: %w", err)
 	}
 	s.timeOK = true
 	return nil
+}
+
+// timeUnsupported reports whether err, from the probe, is nft or the kernel
+// refusing the meta time match: nft before 0.9.4 fails to parse it ("syntax
+// error, unexpected time"), and a kernel before 5.4 refuses the meta key
+// ("Operation not supported"). nft echoes the failing line, which names the
+// match, after any error, so the kind of error is what tells them apart: a
+// missing table is "No such file or directory".
+func timeUnsupported(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "time") &&
+		(strings.Contains(msg, "syntax error") || strings.Contains(msg, "not supported"))
 }
 
 // nextMark returns a connection mark that is neither zero nor cur.
