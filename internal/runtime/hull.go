@@ -489,11 +489,11 @@ func (h *hull) ResolveBootAssets(fetch BootFetch, notice, progress io.Writer) (B
 	if h.linux {
 		return resolveBootAssets(nil, func(dir string) error {
 			return orasPull(dir, fetch, notice, progress)
-		}, fetch.Replace)
+		}, fetch.Replace, fetch.Dir)
 	}
 	return resolveBootAssets(h.assetDir, func(dir string) error {
 		return h.fetchAssets(dir, fetch, notice, progress)
-	}, fetch.Replace)
+	}, fetch.Replace, fetch.Dir)
 }
 
 // assetDir asks hull where its boot assets live.
@@ -1063,6 +1063,14 @@ func linuxSupports(spec RunSpec) error {
 				"or qemu, and this run shares %s on %s; unset BRIG_HYPERVISOR to boot on hvi, or name one of those",
 				shared, monitor)
 		}
+		// A nested run boots on hvi alone, and is told so before the network
+		// refusal below. wrap refuses one on another monitor before it
+		// reaches here; this is the same answer for a caller that did not.
+		if _, nests := NestedLinuxMonitor(monitor); spec.Nested && !nests {
+			return fmt.Errorf("a nested sandbox on Linux boots on hvi, the only monitor brig gives "+
+				"virtualization of its own to there, and this run asks for %s; unset BRIG_HYPERVISOR "+
+				"to boot on hvi", monitor)
+		}
 		// After the share, which names what firecracker lacks first. urunc
 		// joins only hvi to a gateway, and hull refuses a gateway run
 		// on any other monitor. brig never falls back to hull's CNI bridge
@@ -1098,6 +1106,12 @@ var linuxHullShareMonitors = map[string]bool{"hvi": true, "cloud-hypervisor": tr
 // naming the variable that caused it -- and the user who set BRIG_HYPERVISOR
 // is the only one who can undo it.
 func supports(spec RunSpec, hv string) error {
+	// wrap puts a nested run on hvi or vz before it reaches here; this is
+	// the same answer for a caller that did not.
+	if spec.Nested && hv != "hvi" && hv != NestedMacFallback {
+		return fmt.Errorf("a nested sandbox needs the hvi or the vz backend, the ones on macOS that give a "+
+			"guest virtualization of its own, and this run asks for %s", hv)
+	}
 	if spec.GUI && hv != "vz" {
 		return fmt.Errorf("this profile opens a graphical window, which only the vz backend provides "+
 			"(BRIG_HYPERVISOR is %q); unset it to run this profile", hv)
@@ -1282,6 +1296,12 @@ func runArgsFor(rootfsMode func(RunSpec, string) (string, error), spec RunSpec, 
 		return nil, nil, err
 	}
 	args = append(args, setup...)
+	// hull hands it to vz-runner or hvi. vz-runner refuses a host that
+	// cannot nest, and hull asks hvi caps before an hvi boot. supports has
+	// refused every other backend already.
+	if spec.Nested {
+		args = append(args, "--nested-virt")
+	}
 	if spec.GUI {
 		args = append(args, "--gui")
 		if spec.GUITitle != "" {
@@ -1376,6 +1396,14 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 	// join, the CIDR says which address to take on it.
 	if net != "none" {
 		args = append(args, "--gateway-sock", gatewaySock, "--gateway-cidr", gatewayCidr)
+	}
+	// hvi hands the guest the host's SVM or VMX. The kernel is the other
+	// half of a nested run on Linux, and is not here: wrap resolves the
+	// boot assets from NestedBootAssetsDir before the run, so the files it
+	// checks are the files this command line names. linuxSupports has
+	// refused every monitor but hvi already.
+	if spec.Nested {
+		args = append(args, "--nested-virt")
 	}
 	// The snapshotter brig decided the rootfs mode by, so the snapshot urunc
 	// builds the overlay from is the one brig checked. hull on Linux would

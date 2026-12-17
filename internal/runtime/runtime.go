@@ -101,6 +101,11 @@ type RunSpec struct {
 	// means the runtime's own default. Already resolved by the caller, which
 	// is where a setting beats a profile; see wrap.
 	Hypervisor string
+	// Nested asks for a guest that can run a hypervisor of its own, so brig
+	// runs inside the sandbox. hull takes it as --nested-virt; the caller has
+	// already put the run on a backend that can give it (see NestedOnMac and
+	// NestedLinuxMonitor). A runtime that cannot refuses the run.
+	Nested bool
 	// RootfsType is how the guest root reaches the VM: block (an ext4 image
 	// the guest writes to), virtiofs or 9pfs. Empty leaves the runtime's own
 	// default, which is what almost every profile wants; a profile sets it

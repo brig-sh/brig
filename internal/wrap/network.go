@@ -168,6 +168,7 @@ func (c *Config) backendSpec(hypervisor string) runtime.RunSpec {
 		RootfsType:  c.env.String("ROOTFS_TYPE", c.Profile.RootfsType),
 		RootfsMode:  c.env.String("ROOTFS_MODE", ""),
 		GenericBoot: c.Profile.GenericBoot,
+		Nested:      c.Nested,
 	}
 }
 

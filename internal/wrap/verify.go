@@ -391,7 +391,7 @@ func (c *Config) verifyBootAssets() error {
 	// introspection package keeps one beside its telemetry guest, which the
 	// boot bundle does not list, so without this every introspected run on a
 	// Mac warned that nothing vouches for its kernel, and require refused it.
-	if dir := os.Getenv("BRIG_BOOT_ASSETS"); dir != "" {
+	if dir := c.bootAssetsEnv(); dir != "" {
 		// The runtime resolves the files from the absolute path, so the
 		// record's directory is kept in the same form.
 		abs, err := filepath.Abs(dir)
@@ -641,7 +641,7 @@ func (c *Config) refetchBootAssets(assets runtime.BootAssets) error {
 	}
 	c.progressf("boot assets in %s are an older bundle; fetching %s",
 		filepath.Dir(assets.Kernel), c.verifiedBootRef())
-	fresh, err := r.ResolveBootAssets(runtime.BootFetch{Ref: c.verifiedBootRef(), Replace: true},
+	fresh, err := r.ResolveBootAssets(runtime.BootFetch{Ref: c.verifiedBootRef(), Replace: true, Dir: c.nestedBootDir},
 		c.runtimeNotice(), c.runtimeOutput())
 	if err != nil {
 		return err

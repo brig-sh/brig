@@ -172,15 +172,15 @@ func TestAReplaceFetchesOnlyWhereBrigChoseTheDirectory(t *testing.T) {
 	fetch := func(string) error { fetched++; return nil }
 	locate := func() (string, error) { return dir, nil }
 
-	if _, _, err := replaceBootArtifacts(locate, fetch, false); err != nil || fetched != 0 {
+	if _, _, err := replaceBootArtifacts(locate, fetch, false, ""); err != nil || fetched != 0 {
 		t.Fatalf("files that are there were fetched without a replace (%d, %v)", fetched, err)
 	}
-	if _, _, err := replaceBootArtifacts(locate, fetch, true); err != nil || fetched != 1 {
+	if _, _, err := replaceBootArtifacts(locate, fetch, true, ""); err != nil || fetched != 1 {
 		t.Fatalf("a replace did not fetch over the files brig chose (%d, %v)", fetched, err)
 	}
 
 	t.Setenv("BRIG_BOOT_ASSETS", dir)
-	if _, _, err := replaceBootArtifacts(locate, fetch, true); err != nil || fetched != 1 {
+	if _, _, err := replaceBootArtifacts(locate, fetch, true, ""); err != nil || fetched != 1 {
 		t.Fatalf("a replace fetched over a directory BRIG_BOOT_ASSETS named (%d, %v)", fetched, err)
 	}
 }

@@ -61,6 +61,13 @@ func (c *Config) envelope(set creds.Set) []envelopeRow {
 		// install and not of every run, and this is the row that tells the two
 		// apart for the person in front of it.
 		envelopeRow{"ISOLATION", c.isolationLine()},
+	)
+	// Under the isolation, which it qualifies, and only on a nested run: the
+	// guest can run a hypervisor of its own.
+	if line := c.nestedLine(); line != "" {
+		rows = append(rows, envelopeRow{"NESTED", line})
+	}
+	rows = append(rows,
 		// The workspace is mounted as the guest's home, read-write. The
 		// annotation is here rather than implied so a later read-only mount has
 		// a place to say so in the row it already has, instead of needing a new

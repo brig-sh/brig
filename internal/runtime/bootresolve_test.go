@@ -122,7 +122,7 @@ func TestResolveBootAssetsReturnsThePair(t *testing.T) {
 // brig's own turns a refusal into a warning (#234).
 func TestResolveBootAssetsSaysWhoChoseTheDirectory(t *testing.T) {
 	stageBootAssets(t)
-	got, err := resolveBootAssets(nil, nil, false)
+	got, err := resolveBootAssets(nil, nil, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestResolveBootAssetsSaysWhoChoseTheDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err = resolveBootAssets(func() (string, error) { return dir, nil }, nil, false)
+	got, err = resolveBootAssets(func() (string, error) { return dir, nil }, nil, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}

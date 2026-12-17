@@ -407,6 +407,9 @@ The isolation row names the backend and the guest root. The network row
 gives the posture of the running sandbox, and that of the next boot when it
 differs.
 
+A nested run adds a `NESTED` row under it, with the backend and what asked
+for it. See [Running brig inside brig](nested.md).
+
 If Brig cannot resolve a required secret, `info` fails with exit `6`. For a
 secret marked `required: false`, it prints a warning and exits `0`. Both
 secrets of `claude-code` are optional, so `brig info claude` with neither
@@ -556,6 +559,7 @@ changed.
 | `refused` | object, omitted when nothing refuses the run | `reason`: the message `brig run` prints when it refuses this run |
 | `runtime` | object | `kind`, `bin` and `available`, as in `brig info --json`, and `backend`: the hypervisor the profile or `BRIG_HYPERVISOR` names, omitted for the runtime's own default |
 | `isolation` | string | what the sandbox stands on, as a sentence |
+| `nested` | object, omitted for a run that is not nested | `backend`: the backend a nested run boots on, `source`: what asked for it, and `reason`, present only when the backend is not the run's own: why, such as `on vz: this hvi cannot nest (...)`. `brig info --json` carries the same object |
 | `home` | mount | the guest home |
 | `project` | mount, omitted when the run has none | the project |
 | `projectRefused` | string, omitted when nothing was refused | why the project this session remembers is not mounted. `refused` carries the same reason |
@@ -717,6 +721,13 @@ With an agent, the `image` line checks that agent's image. Without one, the
 line is `--` and says how to name an agent. When the agent's profile names a
 `runtimeBin`, the runtime and boot lines report on that binary, not the one
 on `PATH`. An unknown agent exits `3`.
+
+The `nested` line says whether a nested sandbox can run on this host:
+macOS 15 or later on an Apple M3 or later, or Linux with KVM's nested
+parameter on. On a Mac that can, it names the backend a nested run boots
+on: `hvi` when `hvi caps --json` says it can nest, else `vz` and why. It
+does not change the exit status. See
+[Running brig inside brig](nested.md).
 
 A `bundle` line appears when `brig` runs from the bin directory of the runtime
 bundle without its launcher. See
@@ -1539,6 +1550,8 @@ them "global only".
 | `BRIG_SKILLS` | `0` | `1` copies your own `~/.claude` skills and plugins into the guest home. Same as `--skills` |
 | `BRIG_FORWARD_ENV` | (unset) | a space-separated list of environment variable names to carry into the guest, read live on every run |
 | `BRIG_TITLE` | the agent's own | window title for a graphical agent |
+| `BRIG_NESTED_BOOT_ASSETS` | the runtime bundle's `share/guest-nested` | Linux: the directory of the kernel and initrd a nested run boots. See [Running brig inside brig](nested.md#requirements) |
+| `BRIG_NESTED_IMAGE` | the profile's `nestedImage` | the image a run of a profile with `nested: true` boots. `--image` wins over it, and it wins over `BRIG_IMAGE` on a nested run |
 
 `BRIG_FORWARD_ENV` replaces only the profile's `env:` bindings that use the
 singular `ref: env.<name>` form. A `refs:` chain stays, even when it

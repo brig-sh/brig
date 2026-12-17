@@ -50,6 +50,7 @@ func (c *Config) Plan() PlanDocument {
 			Backend:     c.planBackend(),
 		},
 		Isolation: c.isolationLine(),
+		Nested:    c.infoNested(),
 		Home:      PlanMount{Host: c.Workspace, Guest: c.Profile.GuestHome, Mode: "read-write"},
 		Skills:    c.planSkills(),
 		Image:     InfoImage{Ref: c.Image, Pull: c.Pull},
@@ -195,8 +196,11 @@ type PlanDocument struct {
 	Refused   *PlanRefusal `json:"refused,omitempty"`
 	Runtime   PlanRuntime  `json:"runtime"`
 	Isolation string       `json:"isolation"`
-	Home      PlanMount    `json:"home"`
-	Project   *PlanMount   `json:"project,omitempty"`
+	// Nested is as in the Info payload, and omitted on a run that is not
+	// nested, so the plan and digest of any other run are unchanged.
+	Nested  *InfoNested `json:"nested,omitempty"`
+	Home    PlanMount   `json:"home"`
+	Project *PlanMount  `json:"project,omitempty"`
 	// ProjectRefused is why the project this session remembers is not
 	// mounted, as in the Info payload. Refused carries the same reason,
 	// because the run stops on it.
@@ -658,6 +662,11 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 		envelopeRow{"SANDBOX", d.Sandbox},
 		envelopeRow{"RUNTIME", runtimeLine},
 		envelopeRow{"ISOLATION", d.Isolation},
+	)
+	if d.Nested != nil {
+		rows = append(rows, envelopeRow{"NESTED", c.nestedLine()})
+	}
+	rows = append(rows,
 		envelopeRow{"HOME", fmt.Sprintf("%s (%s, mounted at %s)", d.Home.Host, d.Home.Mode, d.Home.Guest)},
 	)
 	if d.Project != nil {

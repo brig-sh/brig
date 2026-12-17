@@ -8,6 +8,11 @@ image: ghcr.io/brig-sh/claude-code-stock:root
 hypervisor: hvi
 network: isolated
 genericBoot: true
+# What a copy of this profile with nested: true boots: the same agent with a
+# brig runtime inside it, so brig runs in the sandbox. Built locally and
+# served by a local registry for now; it is not published. BRIG_NESTED_IMAGE
+# replaces it.
+nestedImage: localhost:5055/brig/claude-code-nested:root
 # The root account, which is what makes this work on a rootless Linux install:
 # rootlesskit maps container uid 0 to the invoking user, so a root guest IS
 # that user -- it opens /dev/kvm and owns the workspace it writes. A guest on

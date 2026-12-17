@@ -200,6 +200,12 @@ func (p Profile) Validate() error {
 	default:
 		return fmt.Errorf("hypervisor %q is not one of vz, hvi or qemu", p.Hypervisor)
 	}
+	// An image reference has no whitespace in it, and a value that does is a
+	// line the YAML folded, which would reach the runtime as two arguments.
+	if p.NestedImage != "" && (strings.TrimSpace(p.NestedImage) != p.NestedImage ||
+		strings.ContainsAny(p.NestedImage, " \t\n") || strings.HasPrefix(p.NestedImage, "-")) {
+		return fmt.Errorf("nestedImage %q is not an image reference", p.NestedImage)
+	}
 	switch p.Network {
 	case "", "shared", "isolated", "offline":
 	default:
@@ -345,6 +351,11 @@ const exportHeader = firstHeaderLine + ` Edit it, then: brig agent import <this 
 #              token belongs here
 #   hypervisor macOS backend to boot on: vz (the default, the one with a
 #              graphical console), hvi or qemu. BRIG_HYPERVISOR wins over it
+#   nested     true boots every run of this profile as a nested sandbox, one
+#              that can run brig inside it. Nothing else asks for one
+#   nestedImage
+#              the image a nested run boots in place of image: one with a
+#              runtime inside it. BRIG_NESTED_IMAGE wins over it
 #   runtimeBin the runtime binary to drive instead of the one on PATH. About
 #              your machine rather than the workload, so it does not travel
 #              usefully to anyone else

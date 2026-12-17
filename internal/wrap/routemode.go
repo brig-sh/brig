@@ -146,7 +146,7 @@ func RouteModeServed(p profile.Profile, rt runtime.Runtime, m v1alpha1.RouteMode
 	if env.String("NETWORK", p.Network) == string(NetOffline) {
 		net = NetOffline.RuntimeNet()
 	}
-	hypervisor := env.String("HYPERVISOR", p.Hypervisor)
+	hypervisor := nestedPolicyHypervisor(p, env, rt)
 	path := runtime.RoutePath(rt, hypervisor)
 	if err := runtime.RequireGatewayMonitor(runtime.RouteModeProperty(m), rt, hypervisor, net); err != nil {
 		return err
@@ -172,7 +172,7 @@ func EgressServed(p profile.Profile, rt runtime.Runtime, bound []policy.Policy) 
 		net = NetOffline.RuntimeNet()
 	}
 	spec := runtime.RunSpec{Net: net, Egress: runtimeEgress(policy.Merge(bound))}
-	return runtime.EgressServed(rt, env.String("HYPERVISOR", p.Hypervisor), spec)
+	return runtime.EgressServed(rt, nestedPolicyHypervisor(p, env, rt), spec)
 }
 
 // MCPServed returns why a run of p on rt would be refused for the MCP servers

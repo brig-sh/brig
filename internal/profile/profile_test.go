@@ -248,8 +248,10 @@ func TestHerdrHandlesCredentialsLikeClaudeCode(t *testing.T) {
 	if !ok {
 		t.Fatal("herdr profile is missing")
 	}
-	// What herdr is meant to differ in.
+	// What herdr is meant to differ in. The nested image is an image too, and
+	// herdr has none of its own yet.
 	herdr.Name, herdr.Desc, herdr.Image = claude.Name, claude.Desc, claude.Image
+	herdr.NestedImage = claude.NestedImage
 	if !reflect.DeepEqual(claude, herdr) {
 		t.Errorf("herdr differs from claude-code beyond name, desc and image:\nclaude-code: %+v\nherdr:       %+v", claude, herdr)
 	}

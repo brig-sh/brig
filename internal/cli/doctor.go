@@ -207,6 +207,7 @@ func doctorChecks(agent *profile.Profile, loadErr error, secrets func() check) [
 		brigCheck(),
 		hostCheck(),
 		rootlessKVM(virtualCheck(), rt),
+		nestedCheck(rt),
 		rtCheck,
 	}
 	bundle, bypassed := bundleCheck()
@@ -391,6 +392,38 @@ func virtualCheck() check {
 	}
 	return check{Name: "virtual", State: stateFail, Finding: detail,
 		Fix: "a sandbox needs hardware virtualization; this host reports it cannot"}
+}
+
+// nestedSupport and nestedHvi are seams for the reason virtualization is one.
+var (
+	nestedSupport = runtime.NestedSupport
+	nestedHvi     = runtime.HviNests
+)
+
+// nestedCheck reports whether this host can give a guest virtualization of
+// its own, which a nested sandbox (a profile with nested: true) needs: macOS
+// 15 on an M3 or later, or Linux with KVM's nested parameter on. On a Mac that can, it adds
+// the backend a nested run boots on: hvi when the hvi hull boots on rt says
+// it can nest, else vz. Informational, as the virtual row is: most runs
+// never ask for it, and a nested run refuses the host itself with the same
+// words.
+func nestedCheck(rt runtime.Runtime) check {
+	h := nestedSupport()
+	switch {
+	case h.OK:
+		finding := "a nested sandbox can run here: " + h.Detail
+		if goruntime.GOOS == "darwin" && rt != nil && runtime.NestedOnMac(rt, goruntime.GOOS) {
+			if hvi := nestedHvi(rt); hvi.OK {
+				finding += "; on hvi"
+			} else {
+				finding += "; on vz: this hvi cannot nest (" + hvi.Detail + ")"
+			}
+		}
+		return check{Name: "nested", State: statePass, Finding: finding}
+	case h.Known:
+		return check{Name: "nested", State: stateInfo, Finding: "no nested sandbox here: " + h.Detail}
+	}
+	return check{Name: "nested", State: stateInfo, Finding: "cannot tell whether a nested sandbox runs here: " + h.Detail}
 }
 
 // runtimeCheck detects the runtime the way a run does, through the same seam,

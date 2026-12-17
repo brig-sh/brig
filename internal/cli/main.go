@@ -184,6 +184,7 @@ settings (BRIG_<AGENT>_<KEY> wins over BRIG_<KEY>; docs/cli.md has them all):
   BRIG_GIT_CONFIG      1 to write the guest git-over-HTTPS files
   BRIG_VERIFY          warn (default) | require | off: guest image signature
   BRIG_PROFILE_DIR     where your own profiles live
+  BRIG_NESTED_IMAGE    the image a run of a nested: true profile boots
   BRIG_RUNTIME         hull | nerdctl
   BRIG_CONTAINERD_RUNTIME
                        Linux: the containerd shim, io.containerd.urunc.v2
