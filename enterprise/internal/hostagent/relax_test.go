@@ -346,6 +346,50 @@ func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
 	}
 }
 
+// A revert the enforcer can never do, as when the sandbox's resolver is gone,
+// is logged once and not asked again: the enforcer's own deadline ends the
+// relaxation. A revert that may pass is logged and tried at each step.
+func TestARevertErrorThatCannotPassIsNotRetried(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err   error
+		retry bool
+	}{
+		"no egress enforcer": {fmt.Errorf("could not revert: %w", runtime.ErrNoEgressEnforcer), false},
+		"transient":          {errors.New("the resolver did not answer"), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRelaxEnv(t)
+			notAfter := testNow.Add(time.Hour)
+			running := map[string]string{"brig-a": "brig-a"}
+			r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", notAfter))
+			r.rx.step(testNow, r.rec, running)
+			if len(r.rt.swaps) != 1 {
+				t.Fatalf("swaps = %v", r.rt.swaps)
+			}
+			// Ended early, and the revert fails.
+			r.keepRelaxed(t, testNow.Add(time.Minute), nil)
+			r.rt.err = tc.err
+			for i := 1; i <= 3; i++ {
+				r.rx.step(testNow.Add(time.Duration(i)*time.Minute), r.rec, running)
+			}
+			wantLogs := 1
+			if tc.retry {
+				wantLogs = 3
+			}
+			if len(r.logs) != wantLogs {
+				t.Errorf("logs = %q, want %d", r.logs, wantLogs)
+			}
+			if got := r.lines(t); len(got) != 1 {
+				t.Errorf("lines = %v, want only the applied one", got)
+			}
+			_, applied := r.rx.applied["brig-a"]
+			if applied != tc.retry {
+				t.Errorf("still applied = %t, want %t", applied, tc.retry)
+			}
+		})
+	}
+}
+
 // A runtime that is no swapper is the same as one with no swap API.
 func TestTheRelaxerWithNoSwapperKeepsTheBase(t *testing.T) {
 	r := newRelaxEnv(t)
