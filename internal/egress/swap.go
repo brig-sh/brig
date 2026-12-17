@@ -33,7 +33,8 @@ import (
 // whole or not at all, so no packet meets a moment with no table, or with the
 // rules of both policies.
 //
-// Each swap also gives the table a new connection mark. A tracked connection
+// Each swap also gives the table a new connection mark, one no table of this
+// resolver has carried since it started. A tracked connection
 // skips the rules only while it carries the mark of the table in force (see
 // Ruleset), so after a swap every connection is judged again on its next
 // packet from the guest. One the new policy refuses is reset or dropped
@@ -159,6 +160,13 @@ type swapper struct {
 	mu sync.Mutex
 	// mark is the connection mark of the table in force.
 	mark uint16
+	// used is every mark a table of this resolver has carried, the boot's
+	// included. A tracked connection keeps the mark it was admitted under,
+	// so a table that drew a mark an earlier one had would let the flows
+	// that earlier table admitted skip its rules.
+	used map[uint16]bool
+	// random fills b with random bytes. Nil is crypto/rand. A test sets it.
+	random func(b []byte)
 	// until is the deadline of the swap in force, zero under the base.
 	until time.Time
 	// timeOK is set once the host has taken the meta time match.
@@ -381,9 +389,14 @@ func (s *swapper) expire(ctx context.Context) {
 // apply puts p in force until until, or for good when until is zero. The
 // caller holds s.mu.
 func (s *swapper) apply(ctx context.Context, p *Policy, until time.Time) error {
-	mark := nextMark(s.mark)
+	if s.used == nil {
+		s.used = map[uint16]bool{s.mark: true}
+	}
+	mark, err := nextMark(s.used, s.random)
+	if err != nil {
+		return err
+	}
 	var table string
-	var err error
 	if until.IsZero() {
 		table, err = Ruleset(s.k.table, s.n, p, mark)
 	} else {
@@ -423,6 +436,7 @@ func (s *swapper) apply(ctx context.Context, p *Policy, until time.Time) error {
 	s.r.live.Store(p)
 	s.k.overdue.Store(false)
 	s.mark, s.until = mark, until
+	s.used[mark] = true
 	// The literal hosts of p get fresh addresses. What the swap carried is
 	// enough until then, so the revert does not wait on the network.
 	go s.r.RefreshHosts(ctx, s.refresh)
@@ -466,13 +480,26 @@ func timeUnsupported(err error) bool {
 		(strings.Contains(msg, "syntax error") || strings.Contains(msg, "not supported"))
 }
 
-// nextMark returns a connection mark that is neither zero nor cur.
-func nextMark(cur uint16) uint16 {
+// nextMark returns a random connection mark that is not zero and not in
+// used. random fills its argument with random bytes; nil is crypto/rand.
+// Once every mark has been used it refuses, as a table that reused one would
+// let the flows an earlier table admitted skip its rules.
+func nextMark(used map[uint16]bool, random func(b []byte)) (uint16, error) {
+	n := len(used)
+	if used[0] {
+		n--
+	}
+	if n >= 0xffff {
+		return 0, errors.New("every connection mark has been used since the resolver started; restart the sandbox to swap again")
+	}
+	if random == nil {
+		random = func(b []byte) { _, _ = rand.Read(b) }
+	}
 	for {
 		var b [2]byte
-		_, _ = rand.Read(b[:])
-		if m := binary.BigEndian.Uint16(b[:]); m != 0 && m != cur {
-			return m
+		random(b[:])
+		if m := binary.BigEndian.Uint16(b[:]); m != 0 && !used[m] {
+			return m, nil
 		}
 	}
 }
