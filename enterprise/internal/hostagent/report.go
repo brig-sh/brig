@@ -440,7 +440,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		// brig logout, which writes it, frees the lock without waiting a minute.
 		if _, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
 			logf("a stop marker was written; exiting")
-			rx.release(c.Now())
+			c.releaseAndSend(ctx, rs, rx)
 			return
 		}
 		if now.Sub(lastGate) >= ge {
@@ -448,7 +448,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			np, ok, reason := g.check()
 			if !ok {
 				logf("stopping: %s", reason)
-				rx.release(c.Now())
+				c.releaseAndSend(ctx, rs, rx)
 				return
 			}
 			p = np
@@ -462,7 +462,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		live := len(rs.view.Running()) > 0
 		if rn.step(ctx, now, p.rec, live) {
 			c.markRevoked(p.rec.Deployment, logf)
-			rx.release(c.Now())
+			c.releaseAndSend(ctx, rs, rx)
 			return
 		}
 		// After the renewal, so a relaxation the fresh lease gained or lost
@@ -488,7 +488,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 					return
 				}
 				c.markStopped(stateDir, reason, logf)
-				rx.release(c.Now())
+				c.releaseAndSend(ctx, rs, rx)
 				return
 			}
 		}
@@ -499,11 +499,33 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		if !c.waitTick(ctx, t, stateDir) {
 			logf("a stop marker was written; exiting")
 			if ctx.Err() == nil {
-				rx.release(c.Now())
+				c.releaseAndSend(ctx, rs, rx)
 			}
 			return
 		}
 	}
+}
+
+// finalSendBudget bounds the one report an exiting agent sends after
+// release, so a deployment that does not answer cannot hold the exit. With
+// releaseBudget it stays under the five seconds brig logout waits for the
+// agent's lock; past that, logout prints that the agent is still stopping.
+// A variable so the tests can shorten it.
+var finalSendBudget = 2 * time.Second
+
+// releaseAndSend takes the relaxations this agent put in force off the sandboxes,
+// then sends the reverted lines it wrote. The loop's only send is the report
+// of each tick, and an agent that exits sends nothing more: after brig logout
+// the host record is gone, so no later agent would send them either, and the
+// deployment would show the sandboxes relaxed until not_after. The send is
+// best effort; what it could not send stays in the journal for the next agent.
+func (c Config) releaseAndSend(ctx context.Context, rs *reporterState, rx *relaxer) {
+	if rx.release(c.Now()) == 0 {
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, finalSendBudget)
+	defer cancel()
+	rs.r.Tick(sctx, c.Now())
 }
 
 // stopCheck is how often the agent looks for the stop marker between ticks.
