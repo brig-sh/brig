@@ -85,6 +85,11 @@ func completePolicy(rest []string, cur string) []string {
 		slices.Sort(out)
 		return out
 	case len(words) > 0 && words[0] == "relax":
+		// relaxCmd takes status or end only as the word right after relax,
+		// and neither takes a flag.
+		if i := slices.Index(rest, "relax"); i+1 < len(rest) && (rest[i+1] == "status" || rest[i+1] == "end") {
+			return nil
+		}
 		if strings.HasPrefix(cur, "-") {
 			return []string{"--allow-cidr", "--allow-host", "--lift", "--reason", "--ttl"}
 		}
