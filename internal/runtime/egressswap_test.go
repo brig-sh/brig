@@ -241,3 +241,62 @@ func TestNerdctlSwapsThroughTheResolver(t *testing.T) {
 		t.Errorf("the resolver was asked for %+v, want a revert", revert)
 	}
 }
+
+// A gateway with no API socket cannot swap, and the swap says so with
+// ErrNoSwapAPI, so a caller stops asking. A revert to the same gateway stays
+// a plain error that a caller tries again: the gateway may come back holding
+// a swap.
+func TestASwapToAGatewayWithNoSocketCannotSwap(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "brig-swap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sw, err := swapOf(Egress{Default: "allow"}, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "gone.api")
+	refused := filepath.Join(dir, "dead.api")
+	ln, err := net.Listen("unix", refused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closing a unix listener removes its socket; keep the file so a dial
+	// meets ECONNREFUSED rather than ENOENT.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = ln.Close()
+	for _, sock := range []string{missing, refused} {
+		if err := putSwap(sock, sw); !errors.Is(err, ErrNoSwapAPI) {
+			t.Errorf("PUT to %s: %v, want ErrNoSwapAPI", filepath.Base(sock), err)
+		}
+		if err := deleteSwap(sock); err == nil || errors.Is(err, ErrNoSwapAPI) {
+			t.Errorf("DELETE to %s: %v, want a plain error to try again", filepath.Base(sock), err)
+		}
+	}
+}
+
+// A resolver whose control socket is not there cannot swap, and says so
+// with ErrNoSwapAPI. Its revert stays a plain error, tried again.
+func TestNerdctlSwapToADeadControlSocketCannotSwap(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "brig-swap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	scratchIsolatedDir(t)
+	t.Setenv("BRIG_GATEWAY_DIR", dir)
+	const name = "brig-x"
+	n := &nerdctl{bin: "nerdctl"}
+	sock, err := egressControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeResolver(t, name, "--control", sock)
+	if err := n.SwapEgress(name, Egress{Default: "allow"}, time.Now().Add(time.Hour)); !errors.Is(err, ErrNoSwapAPI) {
+		t.Errorf("swap: %v, want ErrNoSwapAPI", err)
+	}
+	if err := n.RevertEgress(name); err == nil || errors.Is(err, ErrNoSwapAPI) {
+		t.Errorf("revert: %v, want a plain error to try again", err)
+	}
+}
