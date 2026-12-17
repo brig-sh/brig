@@ -95,28 +95,47 @@ func (p projectRef) notFound(sandbox string) error {
 		"and the runtime has none. `brig ls` lists the sessions brig knows", p, p.root, sandbox)
 }
 
-// projectLifecycle is `brig stop --target` and `brig rm --target`.
-func projectLifecycle(verb string, opts options, dryRun, forget bool) error {
+// notStarted is notFound for a verb that reaches into a session: sh, exec,
+// info and logs. None of them boots one, so it names the line that does.
+func (p projectRef) notStarted(sandbox string) error {
+	return notFoundf("no %s in the project %s: brig has no record of its sandbox %s, and the runtime "+
+		"has none. `%s` starts it, after you approve what it runs", p, p.root, sandbox, p.command("run"))
+}
+
+// projectSessionAt is a session of a target found from the line, as
+// findProjectSession finds it.
+type projectSessionAt struct {
+	cfg *wrap.Config
+	ref projectRef
+}
+
+// findProjectSession finds the session of a target the line names, from the
+// project root, the target and the session name. It does not read the
+// Brigfile. A session the project index has no record of is still found when
+// the runtime has its sandbox, running or stopped; one neither has is a
+// not-found. A verb that reaches into the session says, in that not-found,
+// how to start one; stop and rm have no use for one that is not there.
+func findProjectSession(opts options, reaching bool) (projectSessionAt, error) {
 	switch {
 	case opts.target == "":
-		return usagef("--target needs a target name")
+		return projectSessionAt{}, usagef("--target needs a target name")
 	case v1alpha1.CheckName(opts.target) != nil:
 		// The Brigfile is not read here, so this is the one check on the
 		// name: a word no Brigfile accepts as a target names no session.
-		return usagef("--target %q is not a target name. Target names use lowercase letters, digits, "+
-			"dot, dash and underscore, and start with a letter or digit", opts.target)
+		return projectSessionAt{}, usagef("--target %q is not a target name. Target names use lowercase "+
+			"letters, digits, dot, dash and underscore, and start with a letter or digit", opts.target)
 	case opts.load.Workspace != "":
-		return usagef("--home and --target ask for different things: a target's guest home is " +
-			"brig's own, named after the project and the target")
+		return projectSessionAt{}, usagef("--home and --target ask for different things: a target's " +
+			"guest home is brig's own, named after the project and the target")
 	}
 	root, err := projectRoot(opts.file)
 	if err != nil {
-		return err
+		return projectSessionAt{}, err
 	}
 	// The index and the homes are what these verbs act on. With brig's state
 	// inside the project the guest could have written either.
 	if err := wrap.CheckProjectState(root); err != nil {
-		return err
+		return projectSessionAt{}, err
 	}
 	ref := projectRef{root: root, target: opts.target, session: opts.session, file: opts.file}
 	id := wrap.ProjectIdentity(root, opts.target, opts.session, "")
@@ -130,7 +149,7 @@ func projectLifecycle(verb string, opts options, dryRun, forget bool) error {
 	// on PATH, the one a run of the target uses.
 	rt, err := detectRuntimeFor(runtime.Preference{})
 	if err != nil {
-		return err
+		return projectSessionAt{}, err
 	}
 	sayFallback(rt)
 	cfg := wrap.ProjectConfig(entry, rt, verbosity)
@@ -138,15 +157,28 @@ func projectLifecycle(verb string, opts options, dryRun, forget bool) error {
 	if !indexed {
 		present, err := projectSandboxPresent(rt, id.Sandbox)
 		if err != nil {
-			return err
+			return projectSessionAt{}, err
 		}
 		if !present {
-			return ref.notFound(id.Sandbox)
+			if reaching {
+				return projectSessionAt{}, ref.notStarted(id.Sandbox)
+			}
+			return projectSessionAt{}, ref.notFound(id.Sandbox)
 		}
 	}
+	return projectSessionAt{cfg: cfg, ref: ref}, nil
+}
+
+// projectLifecycle is `brig stop --target` and `brig rm --target`.
+func projectLifecycle(verb string, opts options, dryRun, forget bool) error {
+	at, err := findProjectSession(opts, false)
+	if err != nil {
+		return err
+	}
+	cfg, ref := at.cfg, at.ref
 	// As `brig stop <ref>` and `brig rm <ref>` do: a change the guest made to
 	// the project's .git is named before the reader follows with git.
-	wrap.CheckSandboxGit(id.Sandbox, verbosity)
+	wrap.CheckSandboxGit(cfg.VMName, verbosity)
 	if verb == "stop" {
 		return cfg.Stop()
 	}

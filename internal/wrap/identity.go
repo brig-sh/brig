@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
@@ -160,9 +161,18 @@ type Target struct {
 }
 
 // ProjectConfig is the Config of a recorded session of a Brigfile target, for
-// the verbs that stop or remove its sandbox. It names the sandbox, the
-// runtime, the guest home and the project, and nothing a boot needs: those
-// verbs must reach a session whose Brigfile is gone or has lost the target.
+// the verbs that reach its sandbox without booting it: stop, rm, sh, exec,
+// info and logs. It names the sandbox, the runtime, the guest home and the
+// project, and nothing a boot needs: those verbs must reach a session whose
+// Brigfile is gone or has lost the target.
+//
+// A command run in the sandbox through it starts in the project, where a run
+// of a target mounts it, and gets BRIG_PROJECT and the HOME the entry
+// recorded. It is handed no credential: the profile that names them is in
+// the Brigfile, which nothing here reads. What the sandbox's own environment
+// holds from its boot is the run's, and the runtime decides whether a command
+// sees it. An entry an older build wrote has no guest home, and HOME is then
+// the runtime's to set.
 func ProjectConfig(ps ProjectSession, rt runtime.Runtime, v Verbosity) *Config {
 	id := ProjectIdentity(ps.Root, ps.Target, ps.Session, "")
 	id.Sandbox = ps.Sandbox
@@ -179,6 +189,9 @@ func ProjectConfig(ps ProjectSession, rt runtime.Runtime, v Verbosity) *Config {
 		EphemeralHome: true,
 		Project:       ps.Root,
 		ProjectReal:   ps.Root,
+		GuestProject:  GuestProject(ps.Root),
+		GuestCwd:      GuestProject(ps.Root),
+		Profile:       profile.Profile{Name: ps.Profile, GuestHome: ps.GuestHome},
 		identity:      &id,
 		target:        &Target{Name: ps.Target, Session: ps.Session, Root: ps.Root, Brigfile: ps.Brigfile},
 		Out:           os.Stdout,

@@ -64,6 +64,15 @@ type ProjectSession struct {
 	// Brigfile is the file the session was last started from. It is for a
 	// reader of `brig ls`; nothing finds the session through it.
 	Brigfile string `json:"brigfile,omitempty"`
+	// GuestHome is where the profile the session booted mounts its home in
+	// the guest. `brig sh --target` reads no Brigfile, so this is the only
+	// place it can learn the HOME the agent was given. An entry an older
+	// build wrote has none.
+	GuestHome string `json:"guestHome,omitempty"`
+	// Profile is the name of the profile the session booted, which a
+	// recorded `brig sh --target` names as its run did. An entry an older
+	// build wrote has none.
+	Profile string `json:"profile,omitempty"`
 }
 
 // projectIndexFile is the file as written.

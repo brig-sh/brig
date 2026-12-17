@@ -314,6 +314,9 @@ func completeRunLine(verb string, rest []string, cur string) (string, []string) 
 	// otherwise be matched against flag names, which it cannot match.
 	if flag, prefix, ok := inlineValue(cur); ok {
 		mine, takesValue := oursFor(verb, flag, verbPosition(verb))
+		if !mine && reachesTarget(verb) && !line.refGiven {
+			mine, takesValue = ours(flag, posTarget)
+		}
 		if !mine || !takesValue {
 			return dirNone, nil
 		}
@@ -331,8 +334,9 @@ func completeRunLine(verb string, rest []string, cur string) (string, []string) 
 		// `brig run claude --mem 4096` is a line brig parses.
 		flags := flagSpellings(verbPosition(verb), verb)
 		// plan, stop and rm name a target of the Brigfile in place of a
-		// ref, so they offer --target, --session and -f until a ref is named.
-		if readsTarget(verb) && !line.refGiven {
+		// ref, and sh and info reach a session of one, so they offer
+		// --target, --session and -f until a ref is named.
+		if (readsTarget(verb) || reachesTarget(verb)) && !line.refGiven {
 			flags = append(flags, flagSpellings(posTarget, verb)...)
 			sort.Strings(flags)
 		}
@@ -351,7 +355,7 @@ func completeRunLine(verb string, rest []string, cur string) (string, []string) 
 
 	if !line.refGiven {
 		// A line that names a target takes no ref, and no project.
-		if readsTarget(verb) && hasTargetFlag(rest) {
+		if (readsTarget(verb) || reachesTarget(verb)) && hasTargetFlag(rest) {
 			return dirNone, nil
 		}
 		return names(cur, refsFor(verb))
@@ -408,6 +412,10 @@ func walkRunLine(verb string, args []string) runLine {
 			return line
 		default:
 			mine, takesValue := oursFor(verb, a, at)
+			// Before the ref of sh, exec and info, as split reads them.
+			if !mine && reachesTarget(verb) && !line.refGiven {
+				mine, takesValue = ours(a, posTarget)
+			}
 			if !mine {
 				if line.refGiven {
 					line.tailBegun = true
@@ -446,6 +454,9 @@ func pendingFlag(verb string, args []string) string {
 		last = args[len(args)-2]
 	}
 	mine, takesValue := oursFor(verb, last, posRun)
+	if !mine && reachesTarget(verb) {
+		mine, takesValue = ours(last, posTarget)
+	}
 	if !mine || !takesValue || strings.Contains(last, "=") {
 		return ""
 	}

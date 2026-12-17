@@ -207,6 +207,17 @@ A single word with a space or a shell operator in it, such as
 `brig sh claude 'ls | wc -l'`, is read as the name of a command. Brig prints
 a hint that names `-c` before the command runs.
 
+```bash
+brig sh --target dev [--session <name>] [-f <path>] [-- command...]
+```
+
+With `--target`, `sh` runs in a session of a target of the repository's
+[Brigfile](brigfile.md#reach-a-running-session). The command goes after
+`--`. It does not read the Brigfile, and it starts nothing: a session that
+is not running exits `3`. The command starts in the project. Brig hands it
+`BRIG_PROJECT` and `HOME` and no credential, and it sees the environment the
+sandbox was booted with.
+
 ### `brig stop`
 
 ```bash
@@ -372,8 +383,13 @@ brig logs claude --follow
 
 ```
 brig logs <ref> [--follow] [--tail N] [--raw]
+brig logs --target <name> [--session <name>] [-f <path>] [--follow] [--tail N] [--raw]
 brig logs --gateway [<ref>]
 ```
+
+With `--target`, `logs` reads the log of a session of a target of the
+repository's [Brigfile](brigfile.md#reach-a-running-session), running or
+stopped. It does not read the Brigfile. It refuses `--gateway`.
 
 | Flag | Meaning |
 | --- | --- |
@@ -411,6 +427,18 @@ If Brig cannot resolve a required secret, `info` fails with exit `6`. For a
 secret marked `required: false`, it prints a warning and exits `0`. Both
 secrets of `claude-code` are optional, so `brig info claude` with neither
 set exits `0`.
+
+```bash
+brig info --target dev [--session <name>] [-f <path>]
+```
+
+With `--target`, `info` reports a session of a target of the repository's
+[Brigfile](brigfile.md#reach-a-running-session): its sandbox, whether it is
+running, its runtime, its profile, its project, its guest home and the
+Brigfile it was started from. It does not read the Brigfile, so it does not
+show what a run of the target gets: `brig plan --target` does. `--json`
+prints `kind: TargetSession`. A session that Brig has no record of, and no
+sandbox for, exits `3`.
 
 ### `brig plan`
 
@@ -1312,7 +1340,7 @@ Which verbs accept `--json` depends on its position.
 | Verb | Where `--json` is accepted | Shape |
 | --- | --- | --- |
 | `ls` | global, or local after `ls` | envelope |
-| `info` | global, or local on the run line | envelope |
+| `info` | global, or local on the run line | envelope; `kind: TargetSession` with `--target` |
 | `plan` | global, or local on the run line | envelope, `kind: Plan` |
 | `doctor` | global, or local after `doctor` | envelope |
 | `version` | global, or local after `version` | envelope |

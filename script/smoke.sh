@@ -4349,8 +4349,8 @@ sb="$(cd "$proj" && "$WORK/brig" --json plan --target dev 2>/dev/null |
 bf_home="$BRIG_STATE_DIR/homes/$sb"
 bf_inst="$WORK/bf-instance"
 mkdir -p "$bf_home" && : > "$bf_home/agent-state"
-printf '{"version": 1, "sessions": {"%s": {"root": "%s", "target": "dev", "home": "%s"}}}\n' \
-  "$sb" "$proj" "$bf_home" > "$BRIG_STATE_DIR/projects.json"
+printf '{"version": 1, "sessions": {"%s": {"root": "%s", "target": "dev", "home": "%s", "guestHome": "%s"}}}\n' \
+  "$sb" "$proj" "$bf_home" "$GUEST_HOME" > "$BRIG_STATE_DIR/projects.json"
 printf '%s' "$sb" > "$bf_inst"
 mv "$proj/Brigfile" "$WORK/bf-moved"
 out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" ls 2>&1)"; rc=$?
@@ -4363,10 +4363,61 @@ case "$out" in
   *brig--*) bad "ls -q prints a target's session, which has no ref: $out" ;;
   *) ok "ls -q prints no line for a target's session" ;;
 esac
+# sh, info and logs --target reach the running session the same way, with
+# the Brigfile gone. sh runs the command under the login shell in the
+# project, with the HOME the run recorded and none of your credentials,
+# though the host has them set. The command's exit status is sh's.
+mark="$(wc -l < "$STUB_LOG")"
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" CLAUDE_CODE_OAUTH_TOKEN=sh-target-secret \
+  "$WORK/brig" sh --target dev -- make test 2>&1)"; rc=$?
+seen="$(tail -n +"$((mark + 1))" "$STUB_LOG")"
+case "$rc:$seen" in
+  "0:"*"argv: exec "*"$sb"*' -- bash -lc "$@" bash make test'*) ok "sh --target runs the command in the session with its Brigfile gone" ;;
+  *) bad "sh --target runs the command in the session with its Brigfile gone -- got $rc: $out / $seen" ;;
+esac
+# hull itself runs with your environment, as on every run, and passes into
+# the guest only the variables named with --env. So the exec's own words are
+# what reaches the guest, and those are what is checked.
+words="$(printf '%s\n' "$seen" | grep '^words:\[exec\]' | grep -F '[make][test]')"
+case "$words" in
+  *CLAUDE_CODE_OAUTH_TOKEN*|*sh-target-secret*) bad "sh --target handed the guest a credential: $words" ;;
+  *"[--cwd][/work/$(basename "$proj")]"*"[--env][HOME=$GUEST_HOME]"*"[--env][BRIG_PROJECT]"*)
+    ok "sh --target hands the guest the recorded HOME and no credential" ;;
+  *) bad "sh --target hands the guest the recorded HOME and no credential -- got: $words" ;;
+esac
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" STUB_EXEC_EXIT=7 "$WORK/brig" sh --target dev -- false 2>&1)"; rc=$?
+[ "$rc" = 7 ] && ok "sh --target exits with the command's status" \
+  || bad "sh --target exits with the command's status -- got $rc: $out"
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" sh --target dev make test 2>&1)"; rc=$?
+case "$rc:$out" in
+  "2:"*"goes after --"*) ok "sh --target with the command before -- is a usage error" ;;
+  *) bad "sh --target with the command before -- is a usage error -- got $rc: $out" ;;
+esac
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" info --target dev 2>&1)"; rc=$?
+case "$rc:$out" in
+  "0:"*"SANDBOX"*"$sb"*"STATE"*"running"*) ok "info --target reports the running session" ;;
+  *) bad "info --target reports the running session -- got $rc: $out" ;;
+esac
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" logs --target dev 2>&1)"; rc=$?
+[ "$rc" = 0 ] && grep -q "^argv: logs.* $sb" "$STUB_LOG" \
+  && ok "logs --target reads the session's log" \
+  || bad "logs --target reads the session's log -- got $rc: $out"
 out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" stop --target dev 2>&1)"; rc=$?
 [ "$rc" = 0 ] && grep -q "^argv: stop $sb\$" "$STUB_LOG" \
   && ok "stop --target stops the session with its Brigfile gone" \
   || bad "stop --target stops the session with its Brigfile gone -- got $rc: $out"
+# A stopped session is not booted by sh: booting a target needs an approval.
+mark="$(wc -l < "$STUB_LOG")"
+out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" sh --target dev -- true 2>&1)"; rc=$?
+seen="$(tail -n +"$((mark + 1))" "$STUB_LOG")"
+case "$rc:$out" in
+  "3:"*"is not running"*"brig run --target dev"*) ok "sh --target of a stopped session exits 3 and names brig run --target" ;;
+  *) bad "sh --target of a stopped session exits 3 and names brig run --target -- got $rc: $out" ;;
+esac
+case "$seen" in
+  *"argv: run "*|*"argv: start "*|*"argv: exec "*) bad "sh --target of a stopped session reached the runtime: $seen" ;;
+  *) ok "sh --target of a stopped session booted and ran nothing" ;;
+esac
 out="$(cd "$proj/sub" && STUB_STATE="$bf_inst" "$WORK/brig" rm --target dev 2>&1)"; rc=$?
 case "$rc:$out" in
   "0:"*"removed target dev and its guest home $bf_home"*) ok "rm --target removes the session and its home" ;;

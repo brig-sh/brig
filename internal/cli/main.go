@@ -751,8 +751,13 @@ func dispatch(args []string) error {
 		return runTarget(opts, tail, wantJSON)
 	}
 	if opts.targetGiven {
-		if verb == "plan" {
+		switch verb {
+		case "plan":
 			return planTarget(opts, wantJSON)
+		case "sh", "exec":
+			return shTarget(verb, opts, tail, wantJSON)
+		case "info":
+			return infoTarget(opts, wantJSON)
 		}
 		return projectLifecycle(verb, opts, rmDryRun, rmForget)
 	}
@@ -1412,6 +1417,65 @@ func runTargetLine(args []string) bool {
 	return true
 }
 
+// reachesTarget reports whether verb reads --target, --session and -f when
+// --target stands before its first bare word: sh and exec, which run a
+// command in a running session of a target, and info, which reports one.
+// None of them reads the Brigfile. See findProjectSession.
+func reachesTarget(verb string) bool { return verb == "sh" || verb == "exec" || verb == "info" }
+
+// namesTarget reports whether --target stands before the first bare word or
+// --. It walks the line as runTargetLine does. Unlike a run line, a line of
+// sh with neither a ref nor --target names no target: there is no default
+// session of a target to open a shell in. And a --target after the ref is
+// the guest command's, so `brig sh claude --target x` still hands it on.
+func namesTarget(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || !strings.HasPrefix(a, "-") {
+			return false
+		}
+		name, _, inline := strings.Cut(a, "=")
+		if name == "--target" {
+			return true
+		}
+		mine, takesValue := ours(a, posRun)
+		if !mine {
+			mine, takesValue = ours(a, posTarget)
+		}
+		if mine && takesValue && !inline {
+			i++
+		}
+	}
+	return false
+}
+
+// targetWordf refuses a bare word on a line that names a target. The target
+// and the session say which sandbox, and the Brigfile's directory is the
+// project, so a word there is a second answer to one of them, or a command
+// that was meant to follow --.
+func targetWordf(verb, word string) error {
+	switch verb {
+	case "run":
+		return usagef("unexpected argument %q; `brig run --target` runs a target of the Brigfile, whose "+
+			"directory is the project, so it takes no profile and no project. The agent's arguments go "+
+			"after --, or drop --target to run a profile", word)
+	case "info":
+		return usagef("unexpected argument %q; `brig info --target` reports a session of a target of the "+
+			"Brigfile, so it takes no profile. Drop --target to report on a profile", word)
+	}
+	return usagef("unexpected argument %q; `brig %s --target` runs a command in a session of a target of "+
+		"the Brigfile, so it takes no profile. The command goes after --, as in `brig %s --target <name> "+
+		"-- make test`, or drop --target to reach a profile's session", word, verb, verb)
+}
+
+// tailNoun is what follows -- on a line that names a target.
+func tailNoun(verb string) string {
+	if verb == "run" {
+		return "the agent's arguments"
+	}
+	return "the command's words"
+}
+
 // oursAt is ours with the position the match was found in, which only matters
 // when the search was posAny: a flag brig read nowhere on this line still has a
 // place it belongs, and that is what the tail notice has to name.
@@ -1597,8 +1661,9 @@ func split(verb string, args []string) (mine []string, ref session.Ref, word str
 	}
 	passed := false
 	// A run line that names a target has no ref, no project and no tail
-	// before --. See runTargetLine.
-	target := verb == "run" && runTargetLine(args)
+	// before --. See runTargetLine. Nor has a line of sh, exec or info that
+	// names one: see namesTarget.
+	target := (verb == "run" && runTargetLine(args)) || (reachesTarget(verb) && namesTarget(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -1615,9 +1680,7 @@ func split(verb string, args []string) (mine []string, ref session.Ref, word str
 			return mine, ref, word, append(tail, args[i+1:]...), nil
 		case !strings.HasPrefix(a, "-"):
 			if target {
-				return nil, session.Ref{}, "", nil, usagef("unexpected argument %q; `brig run --target` runs a "+
-					"target of the Brigfile, whose directory is the project, so it takes no profile and no "+
-					"project. The agent's arguments go after --, or drop --target to run a profile", a)
+				return nil, session.Ref{}, "", nil, targetWordf(verb, a)
 			}
 			if !passed {
 				if ref, err = session.ParseRef(a); err != nil {
@@ -1663,12 +1726,18 @@ func split(verb string, args []string) (mine []string, ref session.Ref, word str
 				}
 			}
 			isOurs, takesValue := oursFor(verb, a, at)
-			if !isOurs && target {
+			// Before the ref of sh, exec or info, --session and -f are read
+			// even with no --target, so the line is refused as one that left
+			// --target off rather than as one with an unknown flag.
+			if !isOurs && (target || (reachesTarget(verb) && !passed)) {
 				isOurs, takesValue = ours(a, posTarget)
 			}
 			if !isOurs && target {
-				return nil, session.Ref{}, "", nil, usagef("unknown flag %q; `brig run --target` reads brig's "+
-					"own flags, and the agent's arguments go after --", a)
+				if verb == "info" {
+					return nil, session.Ref{}, "", nil, usagef("unknown flag %q for `brig info --target`", a)
+				}
+				return nil, session.Ref{}, "", nil, usagef("unknown flag %q; `brig %s --target` reads brig's "+
+					"own flags, and %s go after --", a, verb, tailNoun(verb))
 			}
 			if !isOurs {
 				// An unknown flag once the ref is named is the agent's:
