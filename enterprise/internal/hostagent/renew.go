@@ -81,7 +81,12 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 	half := kept.IssuedAt.Add(kept.ExpiresAt.Sub(kept.IssuedAt) / 2)
 	pending, isPending := "", false
 	if r.stateDir != "" {
-		pending, isPending = hostlease.PendingRelaxation(r.stateDir, r.deployment)
+		var aged bool
+		pending, isPending, aged = hostlease.PendingRelaxationAt(r.stateDir, r.deployment, now)
+		if aged {
+			r.logf("forgot a relaxation request still pending %s after it was filed; renewing at half-life again",
+				hostlease.RelaxMaxTTL)
+		}
 	}
 	due := half
 	if isPending || kept.Relaxation != nil {

@@ -45,7 +45,7 @@ var (
 // mistyped flag is a usage error and not a round trip.
 const (
 	relaxMinTTL     = time.Minute
-	relaxMaxTTL     = 8 * time.Hour
+	relaxMaxTTL     = hostlease.RelaxMaxTTL
 	relaxDefaultTTL = time.Hour
 	relaxMaxReason  = 500
 )
