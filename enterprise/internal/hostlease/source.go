@@ -166,7 +166,7 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 	// The deployment the run reports under, for the journal line, and the host
 	// name a recording carries come from the record and not from Decide, which
 	// reads only what it is given.
-	d.Deployment, d.Host = in.Record.Deployment, in.Record.Host
+	d.Deployment, d.Host, d.record = in.Record.Deployment, in.Record.Host, in.Record
 	if d.Outcome == Current && d.Save {
 		r.keep(in.Record.Deployment, *d.Lease, say)
 	}
@@ -411,12 +411,21 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 // deadline, so the base comes back at not_after with no process of brig's
 // alive. A runtime that cannot swap leaves the run on the base policy and
 // says so: a run never gets relaxed egress the host could not revert.
+//
+// The lease of the decision was read before the image pull and the boot. A
+// relaxation ended in that window is gone from the lease kept since, and the
+// agent's one revert for the early end may already have run, so a swap made
+// from the decision would stay until not_after. The kept lease is read again
+// here, and only a relaxation it still holds under the same id is swapped in.
 func (r *Runner) relax(sandbox string, d Decision) string {
-	if d.Lease == nil {
+	if d.Lease == nil || d.Lease.ActiveRelaxation(r.now()) == nil {
 		return ""
 	}
-	rel := d.Lease.ActiveRelaxation(r.now())
-	if rel == nil {
+	id := d.Lease.Relaxation.ID
+	rel := r.keptRelaxation(d)
+	if rel == nil || rel.ID != id {
+		fmt.Fprintf(r.out(), "brig: the relaxation %s ended before %s booted, so it runs under the base policy\n",
+			nofireauth.CleanLine(id), sandbox)
 		return ""
 	}
 	find := r.Runtime
@@ -433,4 +442,23 @@ func (r *Runner) relax(sandbox string, d Decision) string {
 		return ""
 	}
 	return rel.ID
+}
+
+// keptRelaxation is the relaxation in force now in the lease kept for the
+// deployment of d, verified against the record d read, or nil when there is
+// none or the kept lease does not verify.
+func (r *Runner) keptRelaxation(d Decision) *Relaxation {
+	if d.record == nil {
+		return nil
+	}
+	ls, err := r.leases()
+	if err != nil {
+		return nil
+	}
+	now := r.now()
+	kept, err := ls.Verified(*d.record, now)
+	if err != nil {
+		return nil
+	}
+	return kept.ActiveRelaxation(now)
 }

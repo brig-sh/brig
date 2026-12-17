@@ -71,6 +71,11 @@ type Decision struct {
 	Verbose string
 	// Refusal is the message for the person when Outcome is Refused.
 	Refusal string
+
+	// record is the host record the decision read, set by PolicySource with
+	// Deployment. A boot verifies the kept lease against it again before it
+	// swaps a relaxation in.
+	record *HostRecord
 }
 
 // Decide is the decision at the start of a run. It reads no clock, disk or
