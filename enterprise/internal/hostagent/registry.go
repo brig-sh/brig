@@ -25,6 +25,9 @@ import (
 type binding struct {
 	at  time.Time
 	ref string
+	// scope is the policy_scope of the line that bound the boot: the scope of
+	// the lease policy the sandbox booted under, or "" for none.
+	scope string
 }
 
 // runJournal is the boot of each sandbox the run journal binds to one
@@ -63,6 +66,7 @@ func (j *runJournal) read() map[string]binding {
 			Deployment string  `json:"deployment"`
 			BootedAt   *string `json:"booted_at"`
 			Ref        string  `json:"ref"`
+			Scope      string  `json:"policy_scope"`
 		}
 		if json.Unmarshal(line, &e) != nil || !controlroom.ValidName(e.Sandbox) {
 			return true
@@ -73,7 +77,7 @@ func (j *runJournal) read() map[string]binding {
 		case e.BootedAt == nil:
 		default:
 			if at, ok := hostlease.ParseBootedAt(*e.BootedAt); ok {
-				j.set[e.Sandbox] = binding{at: at, ref: e.Ref}
+				j.set[e.Sandbox] = binding{at: at, ref: e.Ref, scope: e.Scope}
 			} else {
 				delete(j.set, e.Sandbox)
 			}
@@ -118,6 +122,8 @@ type sandboxView struct {
 	// owned is each sandbox of this deployment with the boot that makes it so,
 	// as the last refresh read them.
 	owned map[string]time.Time
+	// scopes is the policy scope each owned sandbox booted under.
+	scopes map[string]string
 	// listed is this deployment's sandboxes as the last listing that read
 	// them, each in hull's words, and fresh says whether the last refresh read
 	// one. A listing that fails keeps the one before: a runtime that cannot be
@@ -137,10 +143,10 @@ func (v *sandboxView) refresh() {
 	defer v.mu.Unlock()
 	bound := v.journal.read()
 	boots := v.boots()
-	v.owned = map[string]time.Time{}
+	v.owned, v.scopes = map[string]time.Time{}, map[string]string{}
 	for name, b := range bound {
 		if rec, ok := boots[name]; ok && !rec.BootedAt.IsZero() && rec.BootedAt.Equal(b.at) {
-			v.owned[name] = b.at
+			v.owned[name], v.scopes[name] = b.at, b.scope
 		}
 	}
 	v.fresh = false
@@ -204,6 +210,20 @@ func (v *sandboxView) Running() map[string]string {
 	out := map[string]string{}
 	for name := range v.running() {
 		out[name] = name
+	}
+	return out
+}
+
+// RunningScopes is Running with each sandbox's value the policy scope of the
+// lease its journaled boot ran under, "" for a boot under no lease policy.
+// The relaxer swaps a lease's relaxation only into a sandbox that booted
+// under that lease's policy.
+func (v *sandboxView) RunningScopes() map[string]string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := map[string]string{}
+	for name := range v.running() {
+		out[name] = v.scopes[name]
 	}
 	return out
 }

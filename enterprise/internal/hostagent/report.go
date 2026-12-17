@@ -468,7 +468,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		// After the renewal, so a relaxation the fresh lease gained or lost
 		// is applied in the same tick, and before the report, so its lines
 		// go in it.
-		rx.step(now, p.rec, rs.view.Running())
+		rx.step(now, p.rec, rs.view.RunningScopes())
 		before := rs.r.Stats().Sent
 		rs.r.Tick(ctx, now)
 		rs.scannedOnce.Do(func() { close(rs.scanned) })
