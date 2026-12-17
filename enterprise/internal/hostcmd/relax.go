@@ -346,7 +346,10 @@ func relaxFileCmd(out io.Writer, args []string) error {
 		}
 		fmt.Fprintln(out, "Waiting for a decision. Ctrl-C stops waiting and leaves the request filed.")
 		var waited bool
-		if r, waited = waitDecision(ctx, h, r); !waited {
+		if r, waited, err = waitDecision(ctx, h, r); err != nil {
+			return relaxFailed(h.d, err)
+		}
+		if !waited {
 			fmt.Fprintf(out, "Stopped waiting. The request stays filed: brig policy relax status %s\n", clean(r.ID))
 			return nil
 		}
@@ -360,23 +363,29 @@ func relaxFileCmd(out io.Writer, args []string) error {
 }
 
 // waitDecision asks for r every relaxPoll until it is no longer pending, and
-// returns it. It reports false when ctx ended first. A failed read is asked
-// again at the next poll.
-func waitDecision(ctx context.Context, h relaxHost, r hostlease.RelaxationRecord) (hostlease.RelaxationRecord, bool) {
+// returns it. It reports false when ctx ended first. A read that failed for a
+// reason that may pass, a network error or a 5xx, is asked again at the next
+// poll. Any other failure is returned: a refused sign-in or a request the
+// deployment does not know will not change by asking again, and polling on
+// would look like a request still pending until Ctrl-C.
+func waitDecision(ctx context.Context, h relaxHost, r hostlease.RelaxationRecord) (hostlease.RelaxationRecord, bool, error) {
 	t := time.NewTicker(relaxPoll)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return r, false
+			return r, false, nil
 		case <-t.C:
 		}
 		got, err := hostlease.GetRelaxation(ctx, relaxDeps(), h.rec, h.token, r.ID)
-		if err != nil {
+		if errors.Is(err, hostlease.ErrUnreachable) {
 			continue
 		}
+		if err != nil {
+			return r, false, err
+		}
 		if r = got; r.State != hostlease.RelaxPending {
-			return r, true
+			return r, true, nil
 		}
 	}
 }
