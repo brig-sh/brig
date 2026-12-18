@@ -504,9 +504,12 @@ func nextMark(used map[uint16]bool, random func(b []byte)) (uint16, error) {
 	}
 }
 
-// maxSeen bounds the names the resolver remembers. A name past it is not
-// remembered, and a swap does not carry its pins: its next query pins it
-// again.
+// maxSeen bounds the names the guest's queries make the resolver remember. A
+// name past it is not remembered, and a swap does not carry its pins: its
+// next query pins it again. The literal hosts of a policy are not held to
+// it: a guest that filled the map with answers would otherwise keep a swap's
+// new deny host out of deny_host, and a connection to its address would skip
+// the deny sets for its whole life.
 const maxSeen = 4096
 
 // seenName is what the resolver last learned of one name.
@@ -517,10 +520,15 @@ type seenName struct {
 	until  time.Time
 	// host is the addresses the last refresh of a literal host rule found.
 	host []netip.Addr
+	// literal is set once a lookup of a policy's literal host recorded the
+	// name. Such an entry is never evicted to make room for an answer.
+	literal bool
 }
 
-// remember records the addresses an answer, or a refresh when host is set,
-// gave name.
+// remember records the addresses an answer, or a lookup of a policy's
+// literal host when host is set, gave name. Only an answer is held to
+// maxSeen: host is set by the lookups of the hosts a policy names, never by
+// a guest's query, so a guest cannot grow the map past maxSeen through it.
 func (r *Resolver) remember(name string, addrs []netip.Addr, host bool) {
 	name = normalizeName(name)
 	now := time.Now()
@@ -530,9 +538,9 @@ func (r *Resolver) remember(name string, addrs []netip.Addr, host bool) {
 		r.seen = map[string]seenName{}
 	}
 	e, ok := r.seen[name]
-	if !ok && len(r.seen) >= maxSeen {
+	if !ok && !host && len(r.seen) >= maxSeen {
 		for n, old := range r.seen {
-			if len(old.host) == 0 && !now.Before(old.until) {
+			if !old.literal && !now.Before(old.until) {
 				delete(r.seen, n)
 			}
 		}
@@ -541,7 +549,7 @@ func (r *Resolver) remember(name string, addrs []netip.Addr, host bool) {
 		}
 	}
 	if host {
-		e.host = slices.Clone(addrs)
+		e.host, e.literal = slices.Clone(addrs), true
 	} else {
 		e.answer, e.until = slices.Clone(addrs), now.Add(PinTTL+PinGrace)
 	}
