@@ -143,8 +143,10 @@ flags (before the agent's own arguments; -- ends brig's parsing):
       --offline          shorthand for --network offline: the agent runs, the
                          workspace is there, nothing leaves
       --isolation MODE   microvm: refuse the run unless brig can show the guest
-                         gets a kernel of its own. No variable sets it, so
-                         none can weaken it
+                         gets a kernel of its own; no variable sets it.
+                         process: run the sandbox as a host process through
+                         hull (shared kernel; also BRIG_ISOLATION=process or
+                         the profile's isolation: field)
       --publish PORT     open a guest port on the host. Repeatable. No short
                          form: -p belongs to the agents
 
@@ -1069,7 +1071,7 @@ func handOver(cfg *wrap.Config, set creds.Set, t profile.Profile, tail []string,
 		}
 		return cfg.Shell(set, tail)
 	}
-	argv := append([]string{t.Binary}, agentArgs(cfg, t, tail)...)
+	argv := agentArgv(cfg, t, tail)
 	if wantJSON {
 		code, err := cfg.ExecAttached(set, argv, isTerminal())
 		if err != nil {
@@ -1777,20 +1779,22 @@ func networkSub(rest []string) (string, error) {
 }
 
 // checkIsolation is the refusal of an --isolation value brig does not offer.
-// Only microvm is: a shim that shares the host kernel is refused without being
-// asked, so container would accept the flag and refuse the one thing it could
-// mean. It is added when something can use it. Anything else is refused by name
-// and never read as no requirement.
+// microvm is the requirement: refuse the run unless brig can show a kernel of
+// the guest's own. process is the weaker boundary chosen by name: hull runs
+// the sandbox as a host process. A shim that shares the host kernel is refused
+// without being asked, so container would accept the flag and refuse the one
+// thing it could mean. Anything else is refused by name and never read as no
+// requirement.
 func checkIsolation(v string) error {
 	switch v {
-	case wrap.IsolationMicroVM:
+	case wrap.IsolationMicroVM, wrap.IsolationProcess:
 		return nil
 	case "container":
 		return usagef("--isolation %q is not offered: brig already refuses a shim that "+
 			"shares the host kernel without being asked, so there is nothing for it to allow. "+
-			"The one value is %s", v, wrap.IsolationMicroVM)
+			"The values are %s and %s", v, wrap.IsolationMicroVM, wrap.IsolationProcess)
 	}
-	return usagef("--isolation needs %s, not %q", wrap.IsolationMicroVM, v)
+	return usagef("--isolation needs %s or %s, not %q", wrap.IsolationMicroVM, wrap.IsolationProcess, v)
 }
 
 // refuseRequirementInTail refuses --isolation in the tail brig ended itself.
@@ -1817,8 +1821,8 @@ func refuseRequirementInTail(verb string, tail []string) error {
 		if name, _, _ := strings.Cut(a, "="); name == "--isolation" {
 			return usagef("--isolation is brig's flag and stands here in the agent's arguments, "+
 				"where brig would not read it and the run would boot without the requirement. "+
-				"Put it before the profile: brig %s --isolation %s <profile> ...",
-				verb, wrap.IsolationMicroVM)
+				"Put it before the profile: brig %s --isolation %s|%s <profile> ...",
+				verb, wrap.IsolationMicroVM, wrap.IsolationProcess)
 		}
 	}
 	return nil
@@ -2361,6 +2365,7 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 	for _, ps := range wrap.ProjectSessions() {
 		projects[ps.Sandbox] = ps
 	}
+	boots := wrap.BootRecords()
 	for _, inst := range list {
 		if !strings.HasPrefix(inst.Name, sandboxPrefix) {
 			continue
@@ -2379,6 +2384,7 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 			name:      inst.Name,
 			state:     inst.State,
 			workspace: workspaceOf(inst.Name, rt),
+			isolation: boots[inst.Name].Isolation,
 		})
 	}
 	// The sessions the index records on another runtime, which this one
@@ -2477,6 +2483,9 @@ type sandboxRow struct {
 	// only for a session of another runtime than the one listing. Its state
 	// is stateOtherRuntime. See wrap.OtherRuntimeSessions.
 	runtime string
+	// isolation is what the boot record remembers: "process" for a process
+	// sandbox, empty otherwise.
+	isolation string
 }
 
 // stateOtherRuntime is the state of a session the index records on another
@@ -2627,6 +2636,19 @@ func printSandboxes(w io.Writer, rows []sandboxRow) {
 		if len(r.name) > name {
 			name = len(r.name)
 		}
+	}
+	withIsolation := slices.ContainsFunc(rows, func(r sandboxRow) bool { return r.isolation != "" })
+	if withIsolation {
+		_, _ = fmt.Fprintf(w, "%-*s %-*s %-10s %-9s %s\n", ref, "REF", name, "SANDBOX", "STATE", "ISOLATION", "WORKSPACE")
+		for _, r := range rows {
+			iso := r.isolation
+			if iso == "" {
+				iso = wrap.IsolationMicroVM
+			}
+			_, _ = fmt.Fprintf(w, "%-*s %-*s %-10s %-9s %s\n",
+				ref, refCell(r.ref), name, r.name, stateCell(r), iso, r.workspace)
+		}
+		return
 	}
 	fmt.Fprintf(w, "%-*s %-*s %-10s %s\n", ref, "REF", name, "SANDBOX", "STATE", "WORKSPACE")
 	for _, r := range rows {
@@ -4774,4 +4796,11 @@ func printPorts(w io.Writer, rows []portRow) {
 		}
 		fmt.Fprintf(w, "%-*s %-6d %-6s %s\n", host, r.Host, r.Guest, r.Protocol, state)
 	}
+}
+
+// agentArgv is the command the guest runs for the agent: the binary the run
+// execs (the profile's process.execHost on a macOS process run, its binary
+// otherwise) and the arguments brig adds.
+func agentArgv(cfg *wrap.Config, t profile.Profile, tail []string) []string {
+	return append([]string{cfg.AgentBinary()}, agentArgs(cfg, t, tail)...)
 }

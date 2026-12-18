@@ -843,9 +843,9 @@ func flagValue(flag string) operand {
 // wrap.ParseNetwork, which maps strings to values without exposing the list.
 var networkModes = []string{"isolated", "offline", "shared"}
 
-// isolationModes is the value set --isolation accepts, which is the one value
+// isolationModes is the value set --isolation accepts, which is the set
 // checkIsolation does.
-var isolationModes = []string{wrap.IsolationMicroVM}
+var isolationModes = []string{wrap.IsolationMicroVM, wrap.IsolationProcess}
 
 // flagSpellings returns brig's own flags legal at one position, as typed.
 //

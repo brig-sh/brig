@@ -77,13 +77,20 @@ type workspaceRoot struct {
 type fileOwner struct{ uid, gid int }
 
 // workspaceOwner is who the workspace and what brig writes in it belong to,
-// when that is not who brig runs as, or nil. A process sandbox on Linux runs
-// as a uid of the host, with no user namespace: under sudo, hull runs it as
-// the user sudo ran for, from SUDO_UID and SUDO_GID. brig run as root there
-// would leave the workspace root's, and the agent could not write its own
-// HOME, so brig gives the user what it creates. A user whose image names a
-// USER of its own runs as that one; brig cannot read the image, and owns its
-// files by the user hull falls back to.
+// when that is not who brig runs as, or nil. Under sudo, hull runs a process
+// sandbox on Linux for the user sudo ran for, from SUDO_UID and SUDO_GID.
+// brig run as root there would leave the workspace root's, and the agent
+// could not write its own HOME, so brig gives that user what it creates.
+//
+// The same holds under a user namespace, and brig does not ask whether the
+// run got one. hull's id-mapped share maps only the invoking user's uid to
+// the image's user, so a file of root's in the workspace reads as unmapped
+// in the sandbox and the agent cannot write it; the user's file reads as the
+// agent's own. Without a namespace the sandbox runs as that uid outright.
+// Either way the owner is SUDO_UID's. A user whose image names a USER of its
+// own runs as that one; brig cannot read the image, and owns its files by
+// the user hull falls back to. What brig delivers into the container is
+// written as the container's user, not by this.
 func (c *Config) workspaceOwner() *fileOwner {
 	if !c.linuxProcess() || os.Geteuid() != 0 {
 		return nil

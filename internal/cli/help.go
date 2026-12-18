@@ -46,7 +46,8 @@ flags:
       --network MODE  shared, isolated or offline (or BRIG_NETWORK)
       --offline       shorthand for --network offline
       --isolation MODE
-                      microvm: refuse a run not shown to be a microVM
+                      microvm: refuse a run not shown to be a microVM;
+                      process: run as a host process through hull
       --publish PORT  open a guest port on the host; repeatable
       --json          run the agent as a child and print one JSON line after it
 
@@ -86,7 +87,8 @@ flags:
       --network MODE  shared, isolated or offline (or BRIG_NETWORK)
       --offline       shorthand for --network offline
       --isolation MODE
-                      microvm: refuse a run not shown to be a microVM
+                      microvm: refuse a run not shown to be a microVM;
+                      process: run as a host process through hull
       --publish PORT  open a guest port on the host; repeatable
       --json          run the command as a child and print one JSON line after it
 
@@ -176,7 +178,8 @@ flags:
       --network MODE  shared, isolated or offline (or BRIG_NETWORK)
       --offline       shorthand for --network offline
       --isolation MODE
-                      microvm: refuse a run not shown to be a microVM
+                      microvm: refuse a run not shown to be a microVM;
+                      process: run as a host process through hull
       --publish PORT  open a guest port on the host; repeatable
       --json          print the envelope as JSON
 
@@ -215,7 +218,8 @@ flags:
       --network MODE  shared, isolated or offline (or BRIG_NETWORK)
       --offline       shorthand for --network offline
       --isolation MODE
-                      microvm: refuse a run not shown to be a microVM
+                      microvm: refuse a run not shown to be a microVM;
+                      process: run as a host process through hull
       --publish PORT  open a guest port on the host; repeatable
       --json          print the plan as JSON
 

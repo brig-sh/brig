@@ -464,7 +464,7 @@ func runtimeCheck(agent *profile.Profile) (check, runtime.Runtime) {
 		// when it is there and left out when it is not.
 		finding = fmt.Sprintf("%s %s at %s", rt.Kind(), shortVersion(v), bin)
 	}
-	return check{Name: "runtime", State: statePass, Finding: finding + gatewayNote(rt) + notTheBundle(rt)}, rt
+	return check{Name: "runtime", State: statePass, Finding: finding + gatewayNote(rt) + processNote(rt) + notTheBundle(rt)}, rt
 }
 
 // hullVersionCheck is the runtime row for a hull that brig holds to
@@ -516,6 +516,50 @@ func gatewayNote(rt runtime.Runtime) string {
 		return ", gateway asked by probe"
 	}
 	return ""
+}
+
+// processNote says whether a hull offers process isolation, from its own
+// report, and what its process sandbox does there: the capabilities
+// processCapsNote names. Nothing for a runtime that is not a hull.
+func processNote(rt runtime.Runtime) string {
+	available, isHull := runtime.ProcessIsolationAvailable(rt)
+	switch {
+	case !isHull:
+		return ""
+	case available:
+		return ", process isolation available" + processCapsNote(runtime.IsLinuxHull(rt), runtime.ProcessCapabilities(rt))
+	}
+	return ", no process isolation in this hull"
+}
+
+// processCapsNote names, in parentheses, what a hull's process sandbox does
+// beyond running: hull's init and its idle mode, which brig takes together,
+// and on macOS the gateway's proxy, each only when the hull reports it. On Linux it also says whether
+// this host maps a user namespace, which is the one key hull reads off the
+// host; one run can still go without, and `brig info` says so for it. A
+// hull that reports none of the keys, which is every hull before them, gets
+// no parentheses, so the row reads as it always did.
+func processCapsNote(linux bool, caps runtime.ProcessCaps) string {
+	var named []string
+	if caps.Init {
+		named = append(named, "init", "idle")
+	}
+	if linux {
+		if len(named) == 0 && !caps.Userns {
+			return ""
+		}
+		if caps.Userns {
+			named = append(named, "user namespaces")
+		} else {
+			named = append(named, "no user namespaces on this host")
+		}
+	} else if caps.Proxy {
+		named = append(named, "proxy")
+	}
+	if len(named) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(named, ", ") + ")"
 }
 
 // shortVersion is the version out of a `--version` line, read the way

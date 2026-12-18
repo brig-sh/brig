@@ -66,7 +66,7 @@ func TestParseRefusesAnyOtherIsolation(t *testing.T) {
 		if !errors.As(err, &ue) {
 			t.Errorf("%v: %T, want a usage error, which exits 2", tc.args, err)
 		}
-		for _, want := range []string{"--isolation", tc.want, "microvm"} {
+		for _, want := range []string{"--isolation", tc.want, "microvm", "process"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%v: the error does not say %s: %v", tc.args, want, err)
 			}
@@ -158,7 +158,7 @@ func TestUsagesTeachIsolation(t *testing.T) {
 		"brig help": usage, "brig run": runUsage, "brig sh": shUsage,
 		"brig info": infoUsage, "brig plan": planUsage,
 	} {
-		for _, want := range []string{"--isolation", "microvm"} {
+		for _, want := range []string{"--isolation", "microvm", "process"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s does not say %q:\n%s", name, want, text)
 			}
@@ -174,11 +174,10 @@ func TestCompleteIsolation(t *testing.T) {
 	for _, words := range [][]string{
 		{"run", "claude", "--isolation", ""},
 		{"run", "--isolation", "="},
-		{"run", "--isolation", "=", "mi"},
 	} {
 		directive, got := complete(words)
-		if directive != dirNames || !equal(got, []string{"microvm"}) {
-			t.Errorf("brig %s: %q %v, want microvm", strings.Join(words, " "), directive, got)
+		if directive != dirNames || !equal(got, []string{"microvm", "process"}) {
+			t.Errorf("brig %s: %q %v, want microvm and process", strings.Join(words, " "), directive, got)
 		}
 	}
 	if _, got := complete([]string{"run", "--is"}); !has(got, "--isolation") {
@@ -277,5 +276,34 @@ func TestInfoRefusesWhatARunWouldRefuseForItsIsolation(t *testing.T) {
 				t.Errorf("info printed no ISOLATION row:\n%s", out)
 			}
 		})
+	}
+}
+
+// process is the second value: the run asks hull for a host process.
+func TestParseIsolationProcess(t *testing.T) {
+	for _, args := range [][]string{
+		{"--isolation", "process", "claude"},
+		{"--isolation=process", "claude"},
+		{"claude", "--isolation", "process"},
+	} {
+		o, _, _, err := parse("run", args)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if o.load.Isolation != "process" {
+			t.Errorf("%v: isolation = %q, want process", args, o.load.Isolation)
+		}
+	}
+	_, _, _, err := parse("run", []string{"--isolation", "container", "claude"})
+	if err == nil || !strings.Contains(err.Error(), "microvm and process") {
+		t.Errorf("the refusal of container does not list both values: %v", err)
+	}
+}
+
+func TestCompleteIsolationOffersProcess(t *testing.T) {
+	completionHost(t)
+	_, got := complete([]string{"run", "--isolation", "=", "pr"})
+	if !equal(got, []string{"process"}) {
+		t.Errorf("--isolation=pr offers %v, want process", got)
 	}
 }

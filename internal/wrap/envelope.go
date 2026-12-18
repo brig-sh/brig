@@ -36,6 +36,13 @@ type envelopeRow struct {
 // or the renderer changing. A new row appends here and nothing downstream
 // moves.
 func (c *Config) envelope(set creds.Set) []envelopeRow {
+	return c.envelopeWith(set, c.isolationLine())
+}
+
+// envelopeWith is the envelope with isolation as its ISOLATION row: the
+// capability-based isolationLine before a run, and infoIsolationLine in
+// `brig info`, which may say what the running sandbox got.
+func (c *Config) envelopeWith(set creds.Set, isolation string) []envelopeRow {
 	var rows []envelopeRow
 	// Only when named. An unnamed run has no session of its own to report, and
 	// the profile and the sandbox rows below already carry everything a bare
@@ -60,7 +67,7 @@ func (c *Config) envelope(set creds.Set) []envelopeRow {
 		// sandbox is a microVM on both operating systems -- is true of a default
 		// install and not of every run, and this is the row that tells the two
 		// apart for the person in front of it.
-		envelopeRow{"ISOLATION", c.isolationLine()},
+		envelopeRow{"ISOLATION", isolation},
 		// The workspace is mounted as the guest's home, read-write. The
 		// annotation is here rather than implied so a later read-only mount has
 		// a place to say so in the row it already has, instead of needing a new
@@ -170,6 +177,71 @@ func (c *Config) isolationLine() string {
 	}
 	return c.Runtime.Isolation(c.backendSpec(c.hypervisor())).Line()
 }
+
+// infoIsolationLine is the ISOLATION row as `brig info` and `info --json`
+// print it: isolationLine, and for a process sandbox on Linux that is
+// running, whether this run of it got a user namespace, as hull's inspect
+// record says. The capabilities say only that the host can map one; a share
+// on a file system that takes no id-mapped mount, or an old runc, sends one
+// run without, and the record is where that shows.
+//
+// Only here. The plan and the block before a run describe a sandbox that may
+// not be up, are read before any boot, and stay what the capabilities say,
+// so the plan's digest does not move with a run's fallback. A record brig
+// cannot read leaves the row as the runtime computed it. Nothing of the
+// record but the user namespace is added: the proxy and loopback addresses it
+// carries are never shown.
+func (c *Config) infoIsolationLine() string {
+	if c.Runtime == nil {
+		return c.isolationLine()
+	}
+	iso := c.Runtime.Isolation(c.backendSpec(c.hypervisor()))
+	if ns := c.runningUserns(); ns != "" {
+		iso.Detail += "; " + ns
+	}
+	return iso.Line()
+}
+
+// runningUserns is what the running process sandbox on Linux got: "user
+// namespace on", or "no user namespace: <reason>" with hull's reason, or
+// empty when the sandbox is not a Linux process one, is not running, its
+// runtime keeps no record, or the record does not say.
+func (c *Config) runningUserns() string {
+	if !c.linuxProcess() {
+		return ""
+	}
+	inspector, ok := c.Runtime.(runtime.ProcessInspector)
+	if !ok {
+		return ""
+	}
+	if up, err := c.Runtime.Running(c.VMName); err != nil || !up {
+		return ""
+	}
+	rec, err := inspector.ProcessRecord(c.VMName)
+	if err != nil {
+		return ""
+	}
+	switch rec.Userns {
+	case "on":
+		return "user namespace on"
+	case "off":
+		if why := hullReason(rec.UsernsFallback); why != "" {
+			return "no user namespace: " + why
+		}
+		return "no user namespace"
+	}
+	return ""
+}
+
+// oneLine is s with its runs of white space, line breaks among them, read as
+// one space, so a reason hull wrote over lines stays on its row.
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// hullReason is a reason hull printed, as brig quotes it on its own output:
+// on one line, and with every rune that does not print written as a \u
+// escape, so a control sequence in it, from a path hull quoted, never reaches
+// the terminal as brig's.
+func hullReason(s string) string { return printable(oneLine(s)) }
 
 // verifyLine is the VERIFY row: whether the guest image and the kernel it boots
 // are checked before they run, and whose policy says so.
@@ -306,6 +378,6 @@ func (c *Config) Info(set creds.Set) {
 	if c.projectRefused != nil {
 		c.warnf("%v", c.projectRefused)
 	}
-	c.renderEnvelope(c.Out, set)
+	writeRows(c.Out, c.envelopeWith(set, c.infoIsolationLine()))
 	c.Status(set)
 }

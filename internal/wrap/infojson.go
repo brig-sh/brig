@@ -30,7 +30,7 @@ func (c *Config) InfoData(set creds.Set) InfoDocument {
 		Profile:     c.Profile.Name,
 		Sandbox:     c.VMName,
 		Runtime:     c.infoRuntime(),
-		Isolation:   c.isolationLine(),
+		Isolation:   c.infoIsolationLine(),
 		Workspace:   c.Workspace,
 		Image:       InfoImage{Ref: c.Image, Pull: c.Pull},
 		Verify:      c.infoVerify(),

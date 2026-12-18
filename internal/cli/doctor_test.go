@@ -597,3 +597,31 @@ func TestDoctorRootfsRowFollowsTheMonitor(t *testing.T) {
 		t.Errorf("a monitor without the overlay: %q %q", c.State, c.Finding)
 	}
 }
+
+// The runtime row says whether a hull offers process isolation, from the
+// capabilities its version report carries.
+func TestDoctorSaysWhetherHullOffersProcessIsolation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stub string
+		want string
+	}{
+		"a hull that reports run.isolation": {hullstub.MacOSProcess("#!/bin/sh\necho hull version 0.0.0-test\n"), ", process isolation available"},
+		"a hull that does not":              {hullstub.MacOS("#!/bin/sh\necho hull version 0.0.0-test\n"), ", no process isolation in this hull"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			healthyHost(t)
+			t.Setenv("BRIG_RUNTIME", "hull")
+			t.Setenv("BRIG_RUNTIME_BIN", "")
+			bin := filepath.Join(t.TempDir(), "hull")
+			if err := os.WriteFile(bin, []byte(tc.stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			agent := fakeProfile
+			agent.RuntimeBin = bin
+			rt := findCheck(t, runDoctor(&agent, nil), "runtime")
+			if !strings.Contains(rt.Finding, tc.want) {
+				t.Errorf("the runtime row reports %q, want it to say %q", rt.Finding, tc.want)
+			}
+		})
+	}
+}

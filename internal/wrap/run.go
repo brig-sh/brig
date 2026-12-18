@@ -693,6 +693,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			}
 		}()
 	}
+	// A process sandbox on Linux that hull could have put in a user
+	// namespace and did not is said here, once, at its boot. See
+	// noticeUsernsFallback.
+	if c.linuxProcess() {
+		c.noticeUsernsFallback()
+	}
 	// What booted, and under which check and policies, for `brig ls`. Only
 	// here, once the runtime has started the sandbox, for the reason the
 	// posture below is recorded only here. First, because the sandbox runs
@@ -746,6 +752,36 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		focusWindow()
 	}
 	return c.deliverSecretFiles()
+}
+
+// noticeUsernsFallback warns, once a process sandbox on Linux has booted,
+// when its hull reports user namespaces on this host (run.processUserns) and
+// inspect says this run went without one, with hull's reason: a share on a
+// file system that takes no id-mapped mount, or a runc too old, sends a run
+// to the uids of the host. The sandbox runs; the notice is what tells the
+// person it is not the boundary the doctor row led them to expect. A hull
+// that does not report the namespace, or a record brig cannot read or that
+// gives no reason, says nothing: there was no namespace to expect. It runs
+// at the boot only, so a run that joins the sandbox does not say it again;
+// `brig info` says it for as long as the sandbox runs.
+func (c *Config) noticeUsernsFallback() {
+	if !c.processCaps().Userns {
+		return
+	}
+	inspector, ok := c.Runtime.(runtime.ProcessInspector)
+	if !ok {
+		return
+	}
+	rec, err := inspector.ProcessRecord(c.VMName)
+	if err != nil || rec.Userns != "off" {
+		return
+	}
+	why := hullReason(rec.UsernsFallback)
+	if why == "" {
+		return
+	}
+	c.warnf("%s", notice.Newf("the sandbox runs without a user namespace: %s", why).
+		Note("its processes run as uids of the host, as on a host that maps no user namespace"))
 }
 
 // hypervisor is the macOS backend this run wants: BRIG_HYPERVISOR (or
@@ -1502,8 +1538,8 @@ func (c *Config) hostPathArgv(argv []string) []string {
 
 // agentCommand is command with the profile's binary as its first word
 // replaced by the binary the run execs as the agent, process.execHost on a
-// process sandbox on macOS, so `brig sh <ref> claude` runs the agent that
-// `brig run` runs. Any other command is left as it is.
+// process sandbox that names one (see AgentBinary), so `brig sh <ref> claude`
+// runs the agent that `brig run` runs. Any other command is left as it is.
 func (c *Config) agentCommand(command []string) []string {
 	if len(command) == 0 || command[0] != c.Profile.Binary || c.AgentBinary() == c.Profile.Binary {
 		return command
