@@ -169,21 +169,27 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 
 	for name, scope := range running {
 		cur := x.applied[name]
+		// The scope gates only a swap in. A relaxation this agent applied
+		// is ended whatever scope the lease has moved to: checked after the
+		// scope, a lease of another scope with a relaxation of its own left
+		// the old one in force until not_after, and no reverted line went.
+		inScope := want != nil && scope == kept.Policy.Scope
 		switch {
 		case x.refused[name]:
-		case want != nil && scope != kept.Policy.Scope:
+		case inScope && !cur.Same(want):
+			x.swap(now, name, want)
+		case inScope:
+		case cur != nil && cur.Active(now):
+			x.revert(now, name, cur)
+		case cur != nil:
+			// Past its not_after: the enforcer put the base back itself.
+			delete(x.applied, name)
+		case want != nil:
 			if !x.foreign[name] {
 				x.foreign[name] = true
 				x.logf("not relaxing %s: it did not boot under the lease policy %s", name, nofireauth.CleanLine(kept.Policy.Scope))
 			}
-		case want != nil && !cur.Same(want):
-			x.swap(now, name, want)
-		case want == nil && cur != nil && cur.Active(now):
-			x.revert(now, name, cur)
-		case want == nil && cur != nil:
-			// Past its not_after: the enforcer put the base back itself.
-			delete(x.applied, name)
-		case want == nil && endedEarly:
+		case endedEarly:
 			// Not applied by this agent, so no applied line went for it, and
 			// no reverted line goes either. A sandbox with no swap in force
 			// is put back to what it already has. A failure that may pass is
