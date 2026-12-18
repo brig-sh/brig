@@ -39,25 +39,27 @@ func TestGatewayArgsRouteBrigInternalToTheGatewayAddress(t *testing.T) {
 }
 
 // hull refuses brig.internal where its gateway is not the guest's way out,
-// as the endpoint mode, and on hvi with no network.
+// as the endpoint mode, and on hvi or vz with no network.
 func TestHullRefusesBrigInternalOffTheGateway(t *testing.T) {
 	scratchIsolatedDir(t)
 	spec := RunSpec{Name: "s", Net: "isolated", Egress: Egress{Divert: Divert{Socket: "/b/x.sock", BrigInternal: true}}}
-	for _, hv := range []string{"vz", "qemu"} {
-		err := supports(spec, hv)
-		var ce *CapabilityError
-		if !errors.As(err, &ce) || ce.Property != RouteModeProperty(v1alpha1.ModeEndpoint) ||
-			!strings.Contains(err.Error(), "vmnet") {
+	err := supports(spec, "qemu")
+	var ce *CapabilityError
+	if !errors.As(err, &ce) || ce.Property != RouteModeProperty(v1alpha1.ModeEndpoint) ||
+		!strings.Contains(err.Error(), "vmnet") {
+		t.Errorf("qemu: %v", err)
+	}
+	// vz is behind the same gateway as hvi, so both serve it and both refuse
+	// it offline.
+	for _, hv := range []string{"hvi", "vz"} {
+		offline := spec
+		offline.Net = "none"
+		if err := supports(offline, hv); err == nil || !strings.Contains(err.Error(), "BRIG_NETWORK=offline") {
+			t.Errorf("%s offline: %v", hv, err)
+		}
+		if err := supports(spec, hv); err != nil {
 			t.Errorf("%s: %v", hv, err)
 		}
-	}
-	offline := spec
-	offline.Net = "none"
-	if err := supports(offline, "hvi"); err == nil || !strings.Contains(err.Error(), "BRIG_NETWORK=offline") {
-		t.Errorf("hvi offline: %v", err)
-	}
-	if err := supports(spec, "hvi"); err != nil {
-		t.Errorf("hvi: %v", err)
 	}
 }
 

@@ -366,7 +366,7 @@ spctl -a -vv -t install "$(which brig)"   # source=Notarized Developer ID
 | Host | Supported |
 | --- | --- |
 | Mac, Apple silicon, macOS 15 or newer | Yes |
-| Mac, Apple silicon, macOS 14 | Yes, with `BRIG_HYPERVISOR=vz BRIG_NETWORK=shared` |
+| Mac, Apple silicon, macOS 14 | Yes, with `BRIG_HYPERVISOR=vz` |
 | Intel Mac | No |
 | Linux, x86-64 or arm64 | Yes, with the runtime bundle `install.sh` installs |
 
@@ -376,15 +376,13 @@ The project tests on macOS 26. Brig also runs on macOS 15.
 
 The `hvi` backend needs macOS 15. On an older macOS, Brig refuses a run
 on `hvi`. To run one of [the `hvi` profiles](profiles.md#the-hvi-profiles)
-on macOS 14, set two variables:
+on macOS 14, set `BRIG_HYPERVISOR=vz`. It selects the `vz` backend, so the
+run does not hit the `hvi` minimum.
 
-| Setting | Why |
-| --- | --- |
-| `BRIG_HYPERVISOR=vz` | Selects the `vz` backend, so the run does not hit the `hvi` minimum |
-| `BRIG_NETWORK=shared`, or `--network shared` on each run | Those profiles ask for isolated networking, which `vz` cannot provide |
-
-A `shared` network does not promise to separate sandboxes. See
-[Network postures](policies.md#network-postures).
+hull joins a `vz` guest to the same network gateway as an `hvi` one, so
+those profiles keep their isolated network and their policies on `vz`. The
+refusal on macOS 14 also names `BRIG_NETWORK=shared`, which `vz` no longer
+needs. See [Network postures](policies.md#network-postures).
 
 ### Intel Mac
 

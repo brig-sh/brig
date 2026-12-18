@@ -241,12 +241,12 @@ func bareHost(t *testing.T) {
 	t.Setenv("BRIG_NETWORK", "")
 }
 
-// A policy on vz is refused by `brig run`, because nothing on vz enforces it.
+// A policy on qemu is refused by `brig run`, because nothing on qemu enforces it.
 // The plan of that run says so, in the run's own words, and still exits 0:
 // it printed what was asked for.
 func TestPlanSaysARunIsRefusedAndStillExitsZero(t *testing.T) {
 	bareHost(t)
-	t.Setenv("BRIG_HYPERVISOR", "vz")
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
 	dir := t.TempDir()
 	t.Setenv("BRIG_POLICY_DIR", dir)
 	writePolicyFile(t, dir, "no-net", noNetBody)

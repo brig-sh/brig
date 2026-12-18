@@ -60,21 +60,24 @@ const anyBackend = ""
 
 // records is the one table of answers. supports and the nerdctl adapter read
 // it, so the two refusals cannot come to different answers about the same
-// question. hvi and nerdctl read Enforced here, and a probe confirms it at
-// boot: the gateway probe against the binary that starts the gateway on hvi,
-// and an nft probe in the bridges' network namespace on nerdctl. See
+// question. hvi, vz and nerdctl read Enforced here, and a probe confirms it at
+// boot: the gateway probe against the binary that starts the gateway on hvi
+// and vz, and an nft probe in the bridges' network namespace on nerdctl. See
 // gatewayEnforces and egressEnforces.
 var records = []Record{
 	{EgressPolicy, RunPath{"hull", "hvi"}, Enforced,
 		"brig puts the rules on the user-mode network gateway that is this sandbox's only way out",
 		""},
-	{EgressPolicy, RunPath{"hull", "vz"}, CannotEnforce,
-		"vz takes its network from vmnet, which brig does not filter. brig enforces a policy " +
-			"at the user-mode network gateway that only the hvi backend uses",
-		"Run it on hvi (BRIG_HYPERVISOR=hvi), or detach the policy"},
+	// hull joins a vz guest to the same gateway, and hands vz-runner the
+	// gateway's datagram socket in place of a vmnet NIC. The rules live in
+	// the gateway process, whatever backend is behind it.
+	{EgressPolicy, RunPath{"hull", "vz"}, Enforced,
+		"brig puts the rules on the user-mode network gateway that hull joins the vz guest to, " +
+			"its only way out",
+		""},
 	{EgressPolicy, RunPath{"hull", "qemu"}, CannotEnforce,
 		"qemu takes its network from vmnet, which brig does not filter. brig enforces a policy " +
-			"at the user-mode network gateway that only the hvi backend uses",
+			"at the user-mode network gateway that only the hvi and vz backends use",
 		"Run it on hvi (BRIG_HYPERVISOR=hvi), or detach the policy"},
 	// hull on Linux boots its guest through urunc on a network gateway of
 	// its own, the same binary as the macOS gateway, on hvi only: on another

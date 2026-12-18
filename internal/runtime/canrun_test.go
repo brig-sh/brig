@@ -55,7 +55,7 @@ func TestBothAdaptersAnswerCanRun(t *testing.T) {
 		rt   RunChecker
 		hv   string
 	}{
-		{"hull on vz", &hull{bin: "hull"}, "vz"},
+		{"hull on qemu", &hull{bin: "hull"}, "qemu"},
 		{"docker", &nerdctl{bin: "docker"}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -66,13 +66,15 @@ func TestBothAdaptersAnswerCanRun(t *testing.T) {
 			}
 		})
 	}
-	// nerdctl and hull on hvi can, and must not refuse it.
+	// nerdctl and hull on hvi and vz can, and must not refuse it.
 	if err := (&nerdctl{bin: "nerdctl"}).CanRun(policied); err != nil {
 		t.Errorf("nerdctl refused a policy it can enforce: %v", err)
 	}
-	policied.Hypervisor = "hvi"
-	if err := (&hull{bin: "hull"}).CanRun(policied); err != nil {
-		t.Errorf("hvi refused a policy it can enforce: %v", err)
+	for _, hv := range []string{"hvi", "vz"} {
+		policied.Hypervisor = hv
+		if err := (&hull{bin: "hull"}).CanRun(policied); err != nil {
+			t.Errorf("%s refused a policy it can enforce: %v", hv, err)
+		}
 	}
 }
 
@@ -83,7 +85,7 @@ func TestBothAdaptersAnswerCanRun(t *testing.T) {
 func TestIsolatedIsRefusedWhereBrigOwnsNoNetwork(t *testing.T) {
 	spec := RunSpec{Name: "brig-s", Image: "img", Net: "isolated"}
 
-	for _, hv := range []string{"vz", "qemu"} {
+	for _, hv := range []string{"qemu"} {
 		err := supports(spec, hv)
 		if err == nil {
 			t.Fatalf("--network isolated was accepted on %s, which cannot give one", hv)
@@ -98,8 +100,10 @@ func TestIsolatedIsRefusedWhereBrigOwnsNoNetwork(t *testing.T) {
 			t.Errorf("the error does not name separate hosts as the other way out: %v", err)
 		}
 	}
-	if err := supports(spec, "hvi"); err != nil {
-		t.Errorf("isolated was refused on the backend that implements it: %v", err)
+	for _, hv := range []string{"hvi", "vz"} {
+		if err := supports(spec, hv); err != nil {
+			t.Errorf("isolated was refused on %s, which joins a gateway brig owns: %v", hv, err)
+		}
 	}
 	// The shared and offline postures are unaffected everywhere.
 	for _, net := range []string{"", "shared", "none"} {

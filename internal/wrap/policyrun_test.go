@@ -343,15 +343,15 @@ func (r *kindRecorder) Kind() string { return r.kind }
 // A route in mode endpoint reaches a microVM or a container guest at
 // brig.internal, which only a gateway brig owns can answer. A run whose path
 // has none is refused before anything boots, and never comes up without the
-// route on a network nobody chose: hull on vz, a runtime that cannot say
+// route on a network nobody chose: hull on qemu, a runtime that cannot say
 // where its guest reaches the name, and a run with no network. The served
 // run on hvi is TestAnEndpointRunOnHviReachesBrigInternal.
 func TestARunBoundToARouteIsRefusedBeforeBoot(t *testing.T) {
 	for _, c := range []struct{ name, kind, hv, net, spec, want string }{
-		{"hull on vz", "hull", "vz", "", "  routes:\n    - name: github\n      preset: github-token\n" +
-			"      credential: {secretRef: {name: gh-token}}\n", "vz takes its network from vmnet"},
-		{"routes and egress on vz", "hull", "vz", "", "  egress: {default: deny}\n  routes:\n    - name: github\n      preset: github-token\n" +
-			"      credential: {secretRef: {name: gh-token}}\n", "vz takes its network from vmnet"},
+		{"hull on qemu", "hull", "qemu", "", "  routes:\n    - name: github\n      preset: github-token\n" +
+			"      credential: {secretRef: {name: gh-token}}\n", "qemu takes its network from vmnet"},
+		{"routes and egress on qemu", "hull", "qemu", "", "  egress: {default: deny}\n  routes:\n    - name: github\n      preset: github-token\n" +
+			"      credential: {secretRef: {name: gh-token}}\n", "qemu takes its network from vmnet"},
 		{"nerdctl that reports no address", "nerdctl", "", "", "  routes:\n    - name: github\n      preset: github-token\n" +
 			"      credential: {secretRef: {name: gh-token}}\n", "cannot ask this runtime where its guest reaches brig.internal"},
 		{"hull on hvi offline", "hull", "hvi", "offline", "  routes:\n    - name: github\n      preset: github-token\n" +
@@ -413,7 +413,7 @@ func TestAHostRouteRunIsRefusedBeforeBootWhereBrigInternalCannotBeServed(t *test
 		t.Fatal(err)
 	}
 	t.Setenv("BRIG_POLICY_DIR", dir)
-	t.Setenv("BRIG_HYPERVISOR", "vz")
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
 	t.Setenv("BRIG_NETWORK", "")
 
 	cfg := loadWithPolicy(t, "hostonly")
@@ -424,7 +424,7 @@ func TestAHostRouteRunIsRefusedBeforeBootWhereBrigInternalCannotBeServed(t *test
 	if err == nil {
 		t.Fatal("a run with only a host route went ahead")
 	}
-	for _, want := range []string{"a route in mode endpoint or host", "vz takes its network from vmnet"} {
+	for _, want := range []string{"a route in mode endpoint or host", "qemu takes its network from vmnet"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not say %q: %v", want, err)
 		}

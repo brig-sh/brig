@@ -10,13 +10,13 @@ import (
 )
 
 // The endpoint mode is served over brig.internal on the run paths that give
-// the guest a gateway brig owns: hull on hvi and nerdctl on urunc. Every
-// other path is refused with its reason and serves no mode: hull on vz and
-// qemu take their network from vmnet, docker manages its own bridges,
+// the guest a gateway brig owns: hull on hvi and vz, and nerdctl on urunc.
+// Every other path is refused with its reason and serves no mode: hull on
+// qemu takes its network from vmnet, docker manages its own bridges,
 // nerdctl on runc gives the guest the host's own kernel, and a backend the
 // table does not know has no answer.
 func TestEndpointIsServedOverBrigInternalAndRefusedElsewhere(t *testing.T) {
-	for _, p := range []RunPath{{"hull", "hvi"}, {"nerdctl", uruncShim}} {
+	for _, p := range []RunPath{{"hull", "hvi"}, {"hull", "vz"}, {"nerdctl", uruncShim}} {
 		r := ModeAnswer(v1alpha1.ModeEndpoint, p)
 		if r.State != Enforced || r.Transport != transportBrigInternal ||
 			!strings.Contains(r.Line(), "transport: brig.internal") {
@@ -30,7 +30,6 @@ func TestEndpointIsServedOverBrigInternalAndRefusedElsewhere(t *testing.T) {
 		}
 	}
 	for p, want := range map[RunPath]string{
-		{"hull", "vz"}:                       "vz takes its network from vmnet",
 		{"hull", "qemu"}:                     "qemu takes its network from vmnet",
 		{"docker", anyBackend}:               "docker manages its own bridges",
 		{"nerdctl", "io.containerd.runc.v2"}: "brig boots no shim that gives the guest the host's own kernel",
@@ -55,8 +54,11 @@ func TestEndpointIsServedOverBrigInternalAndRefusedElsewhere(t *testing.T) {
 // whose probe passes.
 func TestCheckBrigInternal(t *testing.T) {
 	hvi := RunPath{"hull", "hvi"}
-	if err := CheckBrigInternal(kindOnly{kind: "hull"}, RunPath{"hull", "vz"}, "isolated"); err == nil {
-		t.Error("vz was checked past the table")
+	if err := CheckBrigInternal(kindOnly{kind: "hull"}, RunPath{"hull", "qemu"}, "isolated"); err == nil {
+		t.Error("qemu was checked past the table")
+	}
+	if err := CheckBrigInternal(routerOnly{kindOnly{kind: "hull"}, nil}, RunPath{"hull", "vz"}, "isolated"); err != nil {
+		t.Errorf("vz, behind the same gateway as hvi: %v", err)
 	}
 	err := CheckBrigInternal(kindOnly{kind: "hull"}, hvi, "none")
 	var ce *CapabilityError
@@ -85,6 +87,27 @@ func TestCheckBrigInternal(t *testing.T) {
 	}
 	if err := CheckBrigInternal(routerOnly{kindOnly{kind: "nerdctl"}, nil}, urunc, "isolated"); err != nil {
 		t.Errorf("nerdctl isolated: %v", err)
+	}
+}
+
+// The macOS hull's probe answers for the binary, and names hull on hvi. On
+// vz, which starts the same gateway, the refusal names the backend the run
+// asked for, and the probe's kept answer is not changed. hvi reads as before.
+func TestCheckBrigInternalNamesThePathAsked(t *testing.T) {
+	probe := &CapabilityError{Property: RouteModeProperty(v1alpha1.ModeEndpoint), Path: macGatewayPath,
+		State: CannotEnforce, Why: "no --divert", Remedy: "Upgrade hull, or detach the policy"}
+	rt := routerOnly{kindOnly{kind: "hull"}, probe}
+	vz := RunPath{"hull", "vz"}
+	var ce *CapabilityError
+	if err := CheckBrigInternal(rt, vz, "isolated"); !errors.As(err, &ce) || ce.Path != vz ||
+		ce.State != CannotEnforce || !strings.Contains(err.Error(), "hull on vz") {
+		t.Errorf("vz: %v", err)
+	}
+	if probe.Path != macGatewayPath {
+		t.Errorf("the probe's own answer now names %s", probe.Path)
+	}
+	if err := CheckBrigInternal(rt, macGatewayPath, "isolated"); err != error(probe) {
+		t.Errorf("hvi: %v, want the probe's own answer", err)
 	}
 }
 

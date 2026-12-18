@@ -155,8 +155,8 @@ Each profile sets the network default for a new sandbox. See
 | case | network |
 | --- | --- |
 | [The `hvi` profiles](#the-hvi-profiles) | `network: isolated` |
-| `claude-desktop` | `network: shared`, because its GUI requires `vz` |
-| `cursor` | Unset. Linux and `hvi` isolate. `vz` and `qemu` fall back to `shared` |
+| `claude-desktop` | `network: shared` |
+| `cursor` | Unset. Linux, `hvi` and `vz` isolate. `qemu` falls back to `shared` |
 | An existing session | Keeps its posture |
 
 ## Export and import
@@ -188,8 +188,9 @@ Limits on the destination:
 Both refusals say what the collision is. Pick another name.
 
 An exported built-in carries its `network:` choice. If you copy a profile
-that names `isolated` and change its backend to `vz` or `qemu`, change the
-network to `shared` too. Brig refuses `isolated` on those backends.
+that names `isolated` and change its backend to `qemu`, change the network
+to `shared` too. Brig refuses `isolated` on `qemu`. On `vz` it keeps
+`isolated`.
 
 ## `kind`
 
@@ -347,7 +348,7 @@ one, import a profile of the same name.
 | `staleCredentialFiles` | no | Paths where an older wrapper wrote a credential. Brig warns when it finds one and does not delete it |
 | `headless` | no | The agent supports a non-interactive run |
 | `guiTitle` | no | Window title, for a `kind: gui` profile |
-| `network` | no | The network posture of the sandbox: `shared` (one network for sandboxes using it), `isolated` (a network for this sandbox alone) or `offline` (no route out at all). A new sandbox defaults to `isolated`. When no posture is named, the `vz` and `qemu` backends fall back to `shared` and report it. Brig refuses an explicit `isolated` on `vz` and `qemu`. An existing sandbox keeps its posture. `BRIG_NETWORK`, `--network` and `--offline` win over both |
+| `network` | no | The network posture of the sandbox: `shared` (one network for sandboxes using it), `isolated` (a network for this sandbox alone) or `offline` (no route out at all). A new sandbox defaults to `isolated`. When no posture is named, the `qemu` backend falls back to `shared` and reports it. Brig refuses an explicit `isolated` on `qemu`. An existing sandbox keeps its posture. `BRIG_NETWORK`, `--network` and `--offline` win over both |
 | `hypervisor` | no | macOS backend to boot on: `vz` (the only one with a graphical console, and the default for a `gui` profile), `hvi` (the default for any other profile) or `qemu`. [The `hvi` profiles](#the-hvi-profiles) say `hvi`; `claude-desktop` and `cursor` name none. `BRIG_HYPERVISOR` wins over it. On Linux, for a `genericBoot` profile, an absent field or `vz` means `hvi`, and the runtime bundle does not ship `qemu`. See [`BRIG_HYPERVISOR`](cli.md#environment-variables) |
 | `runtimeBin` | no | The runtime binary to drive instead of the one on `PATH`, `~` expanded. It describes your machine, so it is of no use to a person you share the profile with. `BRIG_RUNTIME_BIN` wins over it |
 | `rootfsType` | no | How the guest root reaches the microVM: `block`, `virtiofs` or `9pfs`. Set `block` when the sandbox installs packages and needs a writable disk. Left unset or set to `virtiofs`, a `genericBoot` profile boots an overlay root where the host can build one. `BRIG_ROOTFS_MODE=virtiofs` turns the overlay off. See [the guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot) |

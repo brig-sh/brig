@@ -12,11 +12,10 @@ to your files, then stop and remove the sandbox.
 - Brig is installed. See [Install Brig](install.md).
 - You have an Anthropic account, to log Claude Code in. With no account, use
   the [ubuntu shell](#no-anthropic-account) instead.
-- On macOS 14, set these two variables in the terminal you use for every
-  step:
+- On macOS 14, set this variable in the terminal you use for every step:
 
   ```bash
-  export BRIG_HYPERVISOR=vz BRIG_NETWORK=shared
+  export BRIG_HYPERVISOR=vz
   ```
 
   [macOS 14](install.md#macos-14) explains why.

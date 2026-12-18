@@ -207,12 +207,20 @@ func TestPublicationRecordIsPerSandbox(t *testing.T) {
 // setting that put the run there.
 func TestPublishingIsRefusedOffTheGatewayBackend(t *testing.T) {
 	p, _ := ParsePublication("3000")
-	err := supports(RunSpec{Publish: []Publication{p}, Net: "shared"}, "vz")
+	err := supports(RunSpec{Publish: []Publication{p}, Net: "shared"}, "qemu")
 	if err == nil {
-		t.Fatal("publishing on vz was accepted")
+		t.Fatal("publishing on qemu was accepted")
 	}
 	if !strings.Contains(err.Error(), "hvi") {
 		t.Fatalf("%v does not name the backend that can", err)
+	}
+	// vz is on the same gateway as hvi, which publishes the port.
+	for _, hv := range []string{"hvi", "vz"} {
+		for _, net := range []string{"shared", "isolated"} {
+			if err := supports(RunSpec{Publish: []Publication{p}, Net: net}, hv); err != nil {
+				t.Errorf("publishing on %s, %s: %v", hv, net, err)
+			}
+		}
 	}
 	// And an offline sandbox has no network to publish from.
 	err = supports(RunSpec{Publish: []Publication{p}, Net: "none"}, "hvi")
@@ -220,8 +228,8 @@ func TestPublishingIsRefusedOffTheGatewayBackend(t *testing.T) {
 		t.Fatalf("offline with a published port: %v", err)
 	}
 	// Nothing published is nothing to refuse.
-	if err := supports(RunSpec{Net: "shared"}, "vz"); err != nil {
-		t.Fatalf("a run with no ports on vz: %v", err)
+	if err := supports(RunSpec{Net: "shared"}, "qemu"); err != nil {
+		t.Fatalf("a run with no ports on qemu: %v", err)
 	}
 }
 

@@ -19,7 +19,8 @@ func TestEgressContractAnswersEveryRunPath(t *testing.T) {
 		want Capability
 	}{
 		{RunPath{"hull", "hvi"}, Enforced},
-		{RunPath{"hull", "vz"}, CannotEnforce},
+		// vz: hull joins the guest to the same gateway as hvi.
+		{RunPath{"hull", "vz"}, Enforced},
 		{RunPath{"hull", "qemu"}, CannotEnforce},
 		// hull on Linux: the same gateway as hvi, shown to refuse on 2026-11-18.
 		{RunPath{"hull", "io.containerd.urunc.v2"}, Enforced},
@@ -88,7 +89,11 @@ func TestEgressContractDecidesTheBootOnEveryBackend(t *testing.T) {
 		{"hvi with a gateway that takes rules", "hvi", egressHelp, "0", Enforced, true},
 		{"hvi with a gateway too old for rules", "hvi", "   --socket string\n", "0", CannotEnforce, true},
 		{"hvi with a probe that fails", "hvi", egressHelp, "2", Unknown, true},
-		{"vz", "vz", egressHelp, "0", CannotEnforce, false},
+		// vz boots on the same gateway, so the same probe decides, and a
+		// refusal names vz, the backend the run asked for.
+		{"vz with a gateway that takes rules", "vz", egressHelp, "0", Enforced, true},
+		{"vz with a gateway too old for rules", "vz", "   --socket string\n", "0", CannotEnforce, true},
+		{"vz with a probe that fails", "vz", egressHelp, "2", Unknown, true},
 		{"qemu", "qemu", egressHelp, "0", CannotEnforce, false},
 		{"a backend with no record", "krun", egressHelp, "0", Unknown, false},
 	} {
@@ -138,7 +143,7 @@ func TestEgressContractDecidesTheBootOnEveryBackend(t *testing.T) {
 				t.Errorf("a refused run reached the runtime: %q, want %q", calls, want)
 			}
 			// The join path asks CanRun, which reads the same table. Only the
-			// probe is left to the boot on hvi.
+			// probe is left to the boot on hvi and vz.
 			if !tt.probe && canRunRefusal(h, spec) == nil {
 				t.Error("CanRun waved through what Run refused")
 			}

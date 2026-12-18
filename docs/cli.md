@@ -505,7 +505,7 @@ The plan reports these refusals:
 2. a sandbox the runtime holds whose network Brig cannot determine
 3. a hypervisor this host cannot boot, such as `hvi` on macOS 14
 4. what the backend cannot honor: a policy or a published port it cannot
-   enforce, an isolated network on `vz` or `qemu`, or a graphical profile on
+   enforce, an isolated network on `qemu`, or a graphical profile on
    a backend with no display
 5. a [route](policies.md#routes) whose secret is not in the store, or a store
    that does not open. The run stops with exit `6`
@@ -700,7 +700,7 @@ of `brig network ls` works as printed, so
 `brig network unpublish claude 0.0.0.0:8080` closes the port on that address
 only.
 
-On macOS, publishing needs the `hvi` backend. On `vz` and `qemu`, Brig
+On macOS, publishing needs the `hvi` or `vz` backend. On `qemu`, Brig
 refuses a run that publishes a port. hull on Linux publishes as `hvi` does,
 on the sandbox's network gateway, so `brig network publish` works on a
 running sandbox there too. On nerdctl, ports are set only when the sandbox
@@ -1322,7 +1322,7 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `--no-project` | (none) | off | mount no project this run, even one this session ran with before. On any verb but `run` and `plan`, refused by name as a usage error |
 | `-d`, `--detach` | (none) | off | start the sandbox, print its name and exit, without attaching. Only `run` acts on it. `sh`, `stop`, `rm`, `info` and `plan` accept it and ignore it |
 | `--skills` | (none) | off | copy your own `~/.claude` skills and plugins into the guest home. The host copy is never written. Same as `BRIG_SKILLS=1` |
-| `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
+| `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
 | `--offline` | (none) | off | shorthand for `--network offline`: the agent runs with its guest home, and nothing leaves the sandbox. Refused together with a different `--network` value. `pi` has its own `--offline`, which Brig reads first, so `brig run pi -- --offline` is how to pass it through |
 | `--isolation MODE` | `microvm` | off | require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container`, an `unknown` boundary and docker are all refused, and the refusal names the setting to change. It has no variable and no profile field, so nothing a run inherits can weaken it. It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `container` is not a value: a shim that shares the host kernel is refused without being asked. See [Exit 7 cases](#exit-7-cases) |
 | `--publish PORT` | `3000`, `8080:80`, `127.0.0.1:8080:80`, `5353:53/udp` | nothing published | open a guest port on the host. Repeatable. Binds to `127.0.0.1` unless the address says otherwise. There is no `-p`, which stays the agent's flag. See [`brig network`](#brig-network) |
@@ -1459,16 +1459,17 @@ anything else means it is one of the classes in the table.
 An egress policy is one such property. `brig run` and `brig sh`, and the
 retired spelling of `brig sh`, refuse a policy with `7`:
 
-- on `vz` or `qemu`
+- on `qemu`
 - on docker
-- on `hvi`, when the runtime is too old to enforce it or Brig cannot check
+- on `hvi` or `vz`, when the runtime is too old to enforce it or Brig cannot
+  check
 - on hull on Linux, when the gateway is too old to enforce it or Brig cannot
   check; the refusal names `hull on io.containerd.urunc.v2`
 - on nerdctl, when Brig cannot check that the host enforces it
 - on a macOS backend that Brig does not know
 
 `brig policy check` refuses the policy with `7` before a run is tried: on
-`vz` or `qemu` and on docker. It does not run the probes a
+`qemu` and on docker. It does not run the probes a
 run makes, so it passes the cases above that need one.
 
 The code is `7` whether a flag, `BRIG_NETWORK` or the profile's `network:`
@@ -1496,16 +1497,16 @@ comes before a run. `brig plan --isolation microvm` shows the refusal as a
 `REFUSED` row and exits `0`.
 
 A [route](broker.md#route-modes) is refused with `7` too, where the run
-cannot serve it: on `vz` or `qemu`, on docker, with no network, and on an
-`hvi` runtime too old to serve routes. So is a route in a mode this build of
+cannot serve it: on `qemu`, on docker, with no network, and on an `hvi` or
+`vz` runtime too old to serve routes. So is a route in a mode this build of
 Brig does not serve.
 
-`brig network publish` refuses with `7` on `vz`, `qemu`, docker and a macOS
-backend that Brig does not know. On `hvi` and hull on Linux it records the
-port, and the next run refuses with `7` if Brig cannot check the gateway.
+`brig network publish` refuses with `7` on `qemu`, docker and a macOS
+backend that Brig does not know. On `hvi`, `vz` and hull on Linux it records
+the port, and the next run refuses with `7` if Brig cannot check the gateway.
 
-Two refusals exit `1`. With no policy bound, an isolated network on `vz`
-or `qemu` is a different refusal. A refusal that Brig reaches first keeps
+Two refusals exit `1`. With no policy bound, an isolated network on `qemu`
+is a different refusal. A refusal that Brig reaches first keeps
 its own code: a graphical profile on a backend with no window exits `1`,
 under a policy or not.
 
@@ -1565,7 +1566,7 @@ them "global only".
 | `BRIG_MEM` | the agent's own | guest memory, MB. A value that is not a positive whole number is ignored |
 | `BRIG_CPUS` | the agent's own | guest vCPUs. A value that is not a positive whole number is ignored |
 | `BRIG_READY_TIMEOUT` | `30` | seconds to wait for the in-guest agent once the runtime reports the sandbox running |
-| `BRIG_NETWORK` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture, which `brig info` reports) | `shared`, `isolated` or `offline`. Wins over the posture an existing sandbox was started with. An unrecognized value refuses the run. See [policies.md](policies.md) |
+| `BRIG_NETWORK` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `qemu` when nothing names a posture, which `brig info` reports) | `shared`, `isolated` or `offline`. Wins over the posture an existing sandbox was started with. An unrecognized value refuses the run. See [policies.md](policies.md) |
 | `BRIG_SKILLS` | `0` | `1` copies your own `~/.claude` skills and plugins into the guest home. Same as `--skills` |
 | `BRIG_FORWARD_ENV` | (unset) | a space-separated list of environment variable names to carry into the guest, read live on every run |
 | `BRIG_TITLE` | the agent's own | window title for a graphical agent |
@@ -1630,16 +1631,19 @@ does and does not catch.
 | `BRIG_ROOTFS_TYPE` | the agent's own `rootfsType:` field | `block`, `virtiofs` or `9pfs`, how the guest root reaches the microVM on macOS. `block` and `9pfs` keep the runtime's own root, and unset or `virtiofs` takes the overlay root where `BRIG_ROOTFS_MODE` allows it. Brig refuses a profile's `rootfsType:` outside that set, but does not check this variable |
 | `BRIG_CONTAINERD_RUNTIME` (global only) | `io.containerd.urunc.v2` | Linux only, on the `nerdctl` runtime: the containerd shim that boots the sandbox as a microVM. Another microVM shim is accepted. A shim that Brig knows shares the host kernel, such as `runc`, `crun`, `containerd-shim-runc-v2` or `io.containerd.runc.v2`, is refused, by name or by path. The `ISOLATION` row names the variable when it is set. hull does not read it, and says so when it is set |
 
-On macOS, `hvi` is the only backend that enforces an attached egress policy
-or `--network isolated`, and it needs macOS 15 or newer. Linux supports the
-isolated posture too, and enforces egress policies with nerdctl. `vz` is the
-only backend with a graphical console. See [Runtimes](runtimes.md).
+On macOS, `hvi` and `vz` enforce an attached egress policy and
+`--network isolated`: hull joins both to the network gateway Brig starts for
+the sandbox. `vz` needs a hull that takes `--gateway-sock` on `vz`, which
+every hull Brig supports does. `hvi` needs macOS 15 or newer. Linux supports
+the isolated posture too, and enforces egress policies with nerdctl. `vz` is
+the only backend with a graphical console. See [Runtimes](runtimes.md).
 
 <details><summary>macOS 14</summary>
 
-For [the `hvi` profiles](profiles.md#the-hvi-profiles), set `BRIG_HYPERVISOR=vz` and
-`BRIG_NETWORK=shared`. Brig refuses an `hvi` run on macOS 14, and `vz` cannot
-satisfy the isolated posture of those profiles.
+For [the `hvi` profiles](profiles.md#the-hvi-profiles), set `BRIG_HYPERVISOR=vz`.
+Brig refuses an `hvi` run on macOS 14. On `vz` those profiles keep their
+isolated network and their policies. The refusal also names
+`BRIG_NETWORK=shared`, which `vz` no longer needs.
 
 </details>
 

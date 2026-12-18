@@ -50,8 +50,8 @@ backend.
 
 | run path | how it reaches the hypervisor | when Brig uses it | graphical console (`kind: gui`) | `--network isolated` |
 | --- | --- | --- | --- | --- |
-| hull on `vz` | Virtualization.framework, through the `vz-runner` helper | macOS, when the profile or `BRIG_HYPERVISOR` names it, and for a graphical profile that names no backend | yes. It is the only backend that can show a graphical console | refused |
-| hull on `hvi` | Hypervisor.framework directly, through the `hvi` microVM monitor | macOS, by default: when the profile or `BRIG_HYPERVISOR` names it, and when neither names a backend | refused | yes. It is the only backend that runs a network gateway of its own |
+| hull on `vz` | Virtualization.framework, through the `vz-runner` helper | macOS, when the profile or `BRIG_HYPERVISOR` names it, and for a graphical profile that names no backend | yes. It is the only backend that can show a graphical console | yes. hull joins the guest to the network gateway Brig starts for the sandbox, as on `hvi` |
+| hull on `hvi` | Hypervisor.framework directly, through the `hvi` microVM monitor | macOS, by default: when the profile or `BRIG_HYPERVISOR` names it, and when neither names a backend | refused | yes. Brig starts a network gateway for each isolated sandbox |
 | hull on `qemu` | see the hull documentation. The source of Brig does not say which framework `qemu` uses, or what it needs on the host | macOS, when the profile or `BRIG_HYPERVISOR` names it | refused | refused |
 | nerdctl with urunc | the containerd shim `io.containerd.urunc.v2`, which boots the container as a microVM | Linux, when no `hull` is on `PATH`, or with `BRIG_RUNTIME=nerdctl` | refused | yes. Brig creates a network for each sandbox |
 | hull on Linux | the containerd shim `io.containerd.urunc.v2`, as nerdctl does. A networked sandbox boots on the `hvi` monitor | Linux, by default when a `hull` is on `PATH`. brig-standalone-linux carries one from v0.1.0-rc22 | refused | yes. Brig starts a network gateway for each isolated sandbox, as on `hvi` |
@@ -61,12 +61,21 @@ The built-in profiles use these defaults on macOS:
 | profiles | backend | network |
 | --- | --- | --- |
 | [The `hvi` profiles](profiles.md#the-hvi-profiles) | `hypervisor: hvi` | `network: isolated`, so each new sandbox has a network of its own |
-| `claude-desktop` | none named, and graphical, so `vz` | `shared` |
+| `claude-desktop` | none named, and graphical, so `vz` | `network: shared` |
 | `cursor` | none named, so `hvi` | none named, so `isolated` |
 
-A profile with no network choice falls back to `shared` on `vz` or `qemu`.
-The `NETWORK` row in `brig info` names the reason. `vz` and `qemu` still
-refuse an explicit `isolated`.
+A profile with no network choice falls back to `shared` on `qemu`. The
+`NETWORK` row in `brig info` names the reason. `qemu` still refuses an
+explicit `isolated`.
+
+On `vz`, Brig networks the guest through hull's network gateway, as on
+`hvi`: it passes `--gateway-sock` and `--gateway-cidr`, and hull hands
+`vz-runner` the gateway's datagram socket in place of a vmnet NIC. The egress
+rules, the `brig.internal` record, the diverts and the published ports live
+in the gateway process, so they hold on `vz` as they do on `hvi`. A hull that
+networks `vz` only through the gateway refuses a networked `vz` run without
+`--gateway-sock`. Older hulls take the same flags on `vz`, so this works with
+them too.
 
 The `Hypervisor.framework available` line in `brig doctor` reports on none of
 the three backends. It reads the `kern.hv_support` sysctl, which says only
@@ -81,13 +90,13 @@ comes from one table, shown in
 
 | run path | answer | condition |
 | --- | --- | --- |
-| hull on `hvi`, with a capability report | `enforced` | `hull version --json` says `capabilities.gateway.egressDefault` is true |
-| hull on `hvi`, with a capability report | `cannot enforce` | the report says false, or has no such key |
-| hull on `hvi`, with no report | `enforced` | `network-gateway --help` exits zero within 30 seconds and lists `--egress-default` |
-| hull on `hvi`, with no report | `cannot enforce` | the gateway does not take `--egress-default`, so it cannot apply the rules |
-| hull on `hvi`, with no report | `unknown` | the probe fails: the binary does not run, it exits non-zero, or it gives no answer within 30 seconds |
+| hull on `hvi` or `vz`, with a capability report | `enforced` | `hull version --json` says `capabilities.gateway.egressDefault` is true |
+| hull on `hvi` or `vz`, with a capability report | `cannot enforce` | the report says false, or has no such key |
+| hull on `hvi` or `vz`, with no report | `enforced` | `network-gateway --help` exits zero within 30 seconds and lists `--egress-default` |
+| hull on `hvi` or `vz`, with no report | `cannot enforce` | the gateway does not take `--egress-default`, so it cannot apply the rules |
+| hull on `hvi` or `vz`, with no report | `unknown` | the probe fails: the binary does not run, it exits non-zero, or it gives no answer within 30 seconds |
 | nerdctl on any shim | `enforced` | `nft list tables` runs in the network namespace that holds its bridges. Brig enters that namespace with `nsenter` when nerdctl is rootless |
-| hull on `vz` or `qemu` | `cannot enforce` | no probe runs |
+| hull on `qemu` | `cannot enforce` | no probe runs |
 | hull on Linux, on `hvi` (its default) | `enforced` | the same probe as hull on `hvi`, for the same gateway: the capability report, or else `network-gateway --help` listing `--egress-default`. A gateway that fails it answers `cannot enforce` or `unknown`, and the refusal names `hull on io.containerd.urunc.v2`. Measured on 2026-11-18 (hull `4bf76a6`, urunc `5c6bc70`, hvi 0.1.0-rc.3): `example.com` and `www.example.com` answered 200, while `github.com` and `one.one.one.one` failed with curl rc 6 and the gateway logged the refused queries. See [the manual test](manual-tests/egress-policy-hull-linux.md) |
 | hull on Linux, on another monitor | `cannot enforce` | no probe runs: urunc joins only `hvi` to a network gateway |
 | docker on any shim | `cannot enforce` | no probe runs |
@@ -129,8 +138,8 @@ transport where the mode is served.
 | run path | `endpoint` |
 | --- | --- |
 | hull on `hvi` | `enforced` over `brig.internal`, when its gateway takes `--divert` and the run has a network |
-| hull on `vz` | `cannot enforce`: vz takes its network from vmnet, and Brig routes `brig.internal` at the gateway only `hvi` uses |
-| hull on `qemu` | `cannot enforce`, as on `vz` |
+| hull on `vz` | `enforced` over `brig.internal`, as on `hvi`: the same gateway, the same probe for `--divert`, and the run has a network |
+| hull on `qemu` | `cannot enforce`: qemu takes its network from vmnet, and Brig routes `brig.internal` at the gateway that only `hvi` and `vz` use |
 | hull on Linux, on `hvi` (its default) | `enforced` over `brig.internal`, as on `hvi`: the same gateway, the same probe for `--divert`, and the run has a network. A run on 2026-11-18 showed it. See [the record](manual-tests/hull-linux-gateway-2026-11-18.md) |
 | hull on Linux, on another monitor | `cannot enforce`: urunc joins only `hvi` to a network gateway, so Brig refuses a networked run with a route there with exit 7 |
 | nerdctl on urunc | `enforced` over `brig.internal`, when `nft` is installed. A run with a route takes the `isolated` posture |
@@ -441,8 +450,8 @@ and otherwise drops one feature at a time:
 The `hvi` profiles also set `genericBoot: true`
 (`internal/profile/specs`). So the default macOS path needs the `hvi`
 binary beside hull, a working gateway and the boot bundle.
-`BRIG_HYPERVISOR=vz` with `BRIG_NETWORK=shared` moves those profiles to
-`vz`, and overrides the isolation that `vz` cannot provide.
+`BRIG_HYPERVISOR=vz` moves those profiles to `vz`, which keeps their
+isolated network on the same gateway.
 
 <details><summary>A gateway that cannot publish a port</summary>
 

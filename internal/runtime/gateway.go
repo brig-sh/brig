@@ -57,7 +57,8 @@ import (
 // it, and a sandbox that never runs again has its gateway stopped by the
 // `brig rm` that removes it.
 //
-// vz needs none of this: it gets NAT from vmnet directly.
+// vz joins the same gateways as hvi: hull hands vz-runner the gateway's
+// datagram socket. Only qemu gets NAT from vmnet directly.
 
 const (
 	// gatewayReadyTimeout bounds the wait for a gateway we just started. It

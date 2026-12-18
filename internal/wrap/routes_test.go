@@ -372,7 +372,7 @@ func TestEnvelopeHasABrokerRow(t *testing.T) {
 }
 
 // The BROKER row and info --json name the route modes the run path serves.
-// hull on hvi serves endpoint and host routes, and hull on vz serves none.
+// hull on hvi serves endpoint and host routes, and hull on qemu serves none.
 func TestTheBrokerRowNamesTheModes(t *testing.T) {
 	t.Setenv("BRIG_HYPERVISOR", "hvi")
 	c := routedConfig(t, claudeAndGitHub, &hullRecorder{})
@@ -385,17 +385,17 @@ func TestTheBrokerRowNamesTheModes(t *testing.T) {
 		t.Errorf("info --json broker on hvi = %+v", d.Broker)
 	}
 
-	t.Setenv("BRIG_HYPERVISOR", "vz")
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
 	c.Runtime = fakeRuntime{}
 	if got := c.brokerLine(); !strings.Contains(got, "; modes none") {
-		t.Errorf("the BROKER row on vz is %q", got)
+		t.Errorf("the BROKER row on qemu is %q", got)
 	}
 	blob, err := json.Marshal(c.InfoData(creds.Set{}).Broker)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(blob), `"modes":[]`) {
-		t.Errorf("info --json broker on vz = %s", blob)
+		t.Errorf("info --json broker on qemu = %s", blob)
 	}
 }
 

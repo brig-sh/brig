@@ -191,7 +191,7 @@ func TestALinuxHullBootKeepsAnOldSharedGateway(t *testing.T) {
 // hull on Linux puts a networked sandbox on a gateway whatever BRIG_HYPERVISOR
 // says, so a sandbox whose isolated gateway is up reads as isolated with no
 // hypervisor named, and as stale when shared is asked for. The macOS hull
-// with no hypervisor is on vz, where there is no gateway to compare.
+// compares the gateway on hvi and vz, and on qemu has none to compare.
 func TestLinuxHullNetworkStaleWhateverTheHypervisor(t *testing.T) {
 	scratchIsolatedDir(t)
 	isolatedGatewayUp(t, "brig-s")
@@ -203,8 +203,13 @@ func TestLinuxHullNetworkStaleWhateverTheHypervisor(t *testing.T) {
 			t.Errorf("%q: a sandbox on its own gateway reads as shared", hv)
 		}
 	}
-	if (&hull{bin: "hull"}).NetworkStale("brig-s", "vz", "shared", Egress{}) {
-		t.Error("the macOS hull on vz compared a gateway it does not use")
+	if (&hull{bin: "hull"}).NetworkStale("brig-s", "qemu", "shared", Egress{}) {
+		t.Error("the macOS hull on qemu compared a gateway it does not use")
+	}
+	for _, hv := range []string{"", "hvi", "vz"} {
+		if !(&hull{bin: "hull"}).NetworkStale("brig-s", hv, "shared", Egress{}) {
+			t.Errorf("the macOS hull on %q: a sandbox on its own gateway reads as shared", hv)
+		}
 	}
 }
 
@@ -264,8 +269,11 @@ func TestEgressServedOnHullOnLinuxOnlyOnHvi(t *testing.T) {
 		t.Errorf("the macOS hull on hvi: %v", err)
 	}
 	var refusal *CapabilityError
-	if err := EgressServed(&hull{bin: "hull"}, "vz", spec); !errors.As(err, &refusal) {
-		t.Errorf("the macOS hull on vz: %v, want a capability refusal", err)
+	if err := EgressServed(&hull{bin: "hull"}, "qemu", spec); !errors.As(err, &refusal) {
+		t.Errorf("the macOS hull on qemu: %v, want a capability refusal", err)
+	}
+	if err := EgressServed(&hull{bin: "hull"}, "vz", spec); err != nil {
+		t.Errorf("the macOS hull on vz: %v", err)
 	}
 	if err := EgressServed(&hull{bin: "hull"}, "hvi", spec); err != nil {
 		t.Errorf("the macOS hull on hvi: %v", err)

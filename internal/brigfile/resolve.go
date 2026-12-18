@@ -393,8 +393,8 @@ func refuseHostFields(p profile.Profile) error {
 		return fmt.Errorf("network: shared puts the sandbox on a network it shares with others; " +
 			"a repository profile may ask for isolated or offline, and shared is yours to choose with --network")
 	}
-	// Which hypervisor exists is a fact about the reader's machine, and vz
-	// and qemu fall back to a shared network where hvi gives an isolated one.
+	// Which hypervisor exists is a fact about the reader's machine, and qemu
+	// falls back to a shared network where hvi and vz give an isolated one.
 	if p.Hypervisor != "" {
 		return fmt.Errorf("hypervisor names the hypervisor on your host, and decides which network " +
 			"the sandbox can get; a repository profile may not set it")

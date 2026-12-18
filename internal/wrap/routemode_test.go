@@ -140,8 +140,8 @@ func registerRelay(t *testing.T, f *fakeMode) {
 	t.Cleanup(runtime.RegisterModeRecords(
 		runtime.ModeRecord{Mode: "relay", Path: runtime.RunPath{Runtime: "hull", Backend: "hvi"},
 			State: runtime.Enforced, Why: "the gateway diverts it", Transport: "divert"},
-		runtime.ModeRecord{Mode: "relay", Path: runtime.RunPath{Runtime: "hull", Backend: "vz"},
-			State: runtime.CannotEnforce, Why: "vz has no gateway brig owns", Remedy: "Use mode: endpoint"},
+		runtime.ModeRecord{Mode: "relay", Path: runtime.RunPath{Runtime: "hull", Backend: "qemu"},
+			State: runtime.CannotEnforce, Why: "qemu has no gateway brig owns", Remedy: "Use mode: endpoint"},
 	))
 	t.Cleanup(registerRouteMode("relay", f))
 }
@@ -225,8 +225,8 @@ func TestARegisteredRouteModeRunsThroughItsHooks(t *testing.T) {
 	if u := cfg.unavailableModes(); !strings.Contains(u["relay"], "relay is off") {
 		t.Errorf("unavailable = %v", u)
 	}
-	t.Setenv("BRIG_HYPERVISOR", "vz")
-	if err := cfg.routeRefusal(); err == nil || !strings.Contains(err.Error(), "vz has no gateway brig owns") {
-		t.Errorf("routeRefusal on vz = %v", err)
+	t.Setenv("BRIG_HYPERVISOR", "qemu")
+	if err := cfg.routeRefusal(); err == nil || !strings.Contains(err.Error(), "qemu has no gateway brig owns") {
+		t.Errorf("routeRefusal on qemu = %v", err)
 	}
 }

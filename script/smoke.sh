@@ -357,10 +357,12 @@ printf 'stand-in\n' > "$WORK/assets/bzImage"
 printf 'stand-in\n' > "$WORK/assets/container-initrd"
 export BRIG_BOOT_ASSETS="$WORK/assets"
 # The built-in profiles ask for hvi, and brig starts a network gateway for it
-# before booting anything. Most cases here are about what reaches argv and have
-# no use for one, so those fixtures explicitly select vz and shared. The
-# default-network and egress cases override these settings per command, and
-# the stub answers as a gateway for them.
+# before booting anything. Most cases here are about what reaches argv, so
+# those fixtures explicitly select vz and shared: vz is the backend every
+# profile here boots on, the graphical one included, and shared puts every run
+# on the one shared gateway, which the stub answers as. The default-network
+# and egress cases override these settings per command; qemu is the backend
+# with no gateway, where brig refuses what only a gateway can give.
 export BRIG_HYPERVISOR=vz
 export BRIG_NETWORK=shared
 # Your own profiles go in a scratch directory, never the caller's own.
@@ -751,10 +753,35 @@ grep -q '^NETWORK .*offline' "$WORK/off.out" \
 
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 : > "$STUB_LOG"
-# An unset posture on vz still takes its documented shared fallback. Use a
+# An unset posture on qemu still takes its documented shared fallback. Use a
 # profile that leaves the field unset and remove the fixture's override, so
 # this proves the fallback instead of merely echoing BRIG_NETWORK=shared.
 mkdir -p "$BRIG_PROFILE_DIR"
+cat > "$BRIG_PROFILE_DIR/qemu-default.yaml" <<'YAML'
+name: qemu-default
+image: smoke/image:latest
+binary: sh
+guestHome: /root
+mem: 256
+cpus: 1
+hypervisor: qemu
+YAML
+env -u BRIG_NETWORK BRIG_HYPERVISOR=qemu "$WORK/brig" --verbose run qemu-default -d > "$WORK/on.out" 2>&1
+grep -q -- '--net shared' "$STUB_LOG" \
+  && ok "a default run still asks for the shared network" \
+  || bad "a default run still asks for the shared network -- got: $(grep '^argv: run' "$STUB_LOG")"
+grep -q '^NETWORK .*shared' "$WORK/on.out" \
+  && ok "the envelope names the shared posture" \
+  || bad "the envelope names the shared posture -- got: $(cat "$WORK/on.out")"
+grep -q '^NETWORK .*qemu does not support isolated networking' "$WORK/on.out" \
+  && ok "the qemu default explains why its network is shared" \
+  || bad "the qemu default did not explain its fallback -- got: $(cat "$WORK/on.out")"
+"$WORK/brig" rm qemu-default > /dev/null 2>&1
+rm -f "$BRIG_PROFILE_DIR/qemu-default.yaml"
+
+# vz joins hull's network gateway as hvi does, so an unset posture there is
+# isolated: the sandbox's own gateway, handed to hull on the run line.
+: > "$STUB_LOG"
 cat > "$BRIG_PROFILE_DIR/vz-default.yaml" <<'YAML'
 name: vz-default
 image: smoke/image:latest
@@ -765,19 +792,17 @@ cpus: 1
 hypervisor: vz
 YAML
 env -u BRIG_NETWORK "$WORK/brig" --verbose run vz-default -d > "$WORK/on.out" 2>&1
-grep -q -- '--net shared' "$STUB_LOG" \
-  && ok "a default run still asks for the shared network" \
-  || bad "a default run still asks for the shared network -- got: $(grep '^argv: run' "$STUB_LOG")"
-grep -q '^NETWORK .*shared' "$WORK/on.out" \
-  && ok "the envelope names the shared posture" \
-  || bad "the envelope names the shared posture -- got: $(cat "$WORK/on.out")"
-grep -q '^NETWORK .*vz does not support isolated networking' "$WORK/on.out" \
-  && ok "the vz default explains why its network is shared" \
-  || bad "the vz default did not explain its fallback -- got: $(cat "$WORK/on.out")"
+grep -q '^NETWORK .*isolated' "$WORK/on.out" \
+  && ok "the vz default is a network of the sandbox's own" \
+  || bad "the vz default is a network of the sandbox's own -- got: $(cat "$WORK/on.out")"
+grep '^argv: run ' "$STUB_LOG" | grep -q -- '--hypervisor vz .*--gateway-sock [^ ]*sandbox-brig-vz-default.sock --gateway-cidr ' \
+  && ok "a vz run joins the sandbox's own gateway" \
+  || bad "a vz run joins the sandbox's own gateway -- got: $(grep '^argv: run' "$STUB_LOG")"
+"$WORK/brig" rm vz-default > /dev/null 2>&1
 rm -f "$BRIG_PROFILE_DIR/vz-default.yaml"
 
 # isolated gives the sandbox a network of its own, which brig can only do where
-# it owns the gateway. This run is pinned to vz, where the network comes from
+# it owns the gateway. This run is pinned to qemu, where the network comes from
 # vmnet, so the posture is refused rather than accepted and dropped -- it was
 # accepted and dropped before, and the envelope reported a network of the
 # sandbox's own over a sandbox on the shared one. The negative half is the half
@@ -786,7 +811,7 @@ rm -f "$BRIG_PROFILE_DIR/vz-default.yaml"
 # real-runtime fact, recorded in docs/manual-tests.
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 : > "$STUB_LOG"
-if "$WORK/brig" run claude --network isolated -d > "$WORK/iso.out" 2>&1; then
+if BRIG_HYPERVISOR=qemu "$WORK/brig" run claude --network isolated -d > "$WORK/iso.out" 2>&1; then
   bad "--network isolated was accepted on a backend that cannot give one"
 else
   grep -q 'hvi' "$WORK/iso.out" \
@@ -798,8 +823,8 @@ grep -q '^argv: run' "$STUB_LOG" \
   || ok "nothing reached the runtime for isolated"
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 
-# A policy is enforced at the user-mode gateway, which only the hvi backend
-# uses. This run is pinned to vz, so the boot must be refused rather than
+# A policy is enforced at the user-mode gateway, which only the hvi and vz
+# backends use. This run is pinned to qemu, so the boot must be refused rather than
 # started with the rules dropped: a sandbox that reports a policy and enforces
 # nothing is worse than one with no policy. The negative half is the half worth
 # testing -- "it booted" would pass with the whole feature deleted.
@@ -820,7 +845,7 @@ export BRIG_POLICY_DIR="$WORK/policies"
   && ok "a policy attaches to a profile" \
   || bad "a policy attaches to a profile"
 : > "$STUB_LOG"
-if "$WORK/brig" run claude -d > "$WORK/pol.out" 2>&1; then
+if BRIG_HYPERVISOR=qemu "$WORK/brig" run claude -d > "$WORK/pol.out" 2>&1; then
   bad "a policy on a backend that cannot enforce it was booted anyway"
 else
   grep -q 'hvi' "$WORK/pol.out" \
@@ -835,7 +860,7 @@ grep -q '^argv: run' "$STUB_LOG" \
 # A route in mode endpoint reaches a hull guest at brig.internal on hvi, where
 # brig owns the gateway, and on no other backend. The binary is held to what
 # it prints: the preset a route expands to, a row per run path with the
-# transport, and the posture check plans for a run with one. On vz, check
+# transport, and the posture check plans for a run with one. On qemu, check
 # and run refuse the route before the runtime is asked anything. The served
 # run on hvi is in the gateway cases below.
 cat > "$WORK/policies/claude-only.yaml" <<'YAML'
@@ -865,22 +890,26 @@ if [ "$(cat "$WORK/routes.out")" = "claude-only" ] \
 else
   bad "policy check lists a route with its transport and plans the isolated posture -- got: $(cat "$WORK/routes.out" "$WORK/routes.err")"
 fi
-if BRIG_HYPERVISOR=vz "$WORK/brig" policy check claude-code > /dev/null 2> "$WORK/routes.err"; then
-  bad "policy check passed an endpoint route on vz"
+if BRIG_HYPERVISOR=qemu "$WORK/brig" policy check claude-code > /dev/null 2> "$WORK/routes.err"; then
+  bad "policy check passed an endpoint route on qemu"
 else
-  grep -q 'declares a route in mode endpoint, and brig refuses the run before boot: .*vz takes its network from vmnet' "$WORK/routes.err" \
-    && ok "policy check refuses an endpoint route on vz, naming why" \
-    || bad "policy check refuses an endpoint route on vz, naming why -- got: $(cat "$WORK/routes.err")"
+  grep -q 'declares a route in mode endpoint, and brig refuses the run before boot: .*qemu takes its network from vmnet' "$WORK/routes.err" \
+    && ok "policy check refuses an endpoint route on qemu, naming why" \
+    || bad "policy check refuses an endpoint route on qemu, naming why -- got: $(cat "$WORK/routes.err")"
 fi
+BRIG_HYPERVISOR=vz "$WORK/brig" policy check claude-code > /dev/null 2> "$WORK/routes.err"
+grep -q '^    hull on vz  enforced: .*; transport: brig.internal$' "$WORK/routes.err" \
+  && ok "policy check serves an endpoint route on vz over brig.internal" \
+  || bad "policy check serves an endpoint route on vz over brig.internal -- got: $(cat "$WORK/routes.err")"
 : > "$STUB_LOG"
-env BRIG_HYPERVISOR=vz "$WORK/brig" run claude -d > "$WORK/routes-run.out" 2>&1
+env BRIG_HYPERVISOR=qemu "$WORK/brig" run claude -d > "$WORK/routes-run.out" 2>&1
 rc=$?
 if [ "$rc" = 0 ]; then
-  bad "a run bound to a route was booted on vz, which has no gateway to answer brig.internal"
+  bad "a run bound to a route was booted on qemu, which has no gateway to answer brig.internal"
 else
-  [ "$rc" = 7 ] && grep -q 'declares a route in mode endpoint or host, which the guest reaches at brig.internal: .*vz takes its network from vmnet' "$WORK/routes-run.out" \
-    && ok "a run bound to a route on vz is refused with exit 7, naming why" \
-    || bad "the route refusal on vz does not say why -- got $rc: $(cat "$WORK/routes-run.out")"
+  [ "$rc" = 7 ] && grep -q 'declares a route in mode endpoint or host, which the guest reaches at brig.internal: .*qemu takes its network from vmnet' "$WORK/routes-run.out" \
+    && ok "a run bound to a route on qemu is refused with exit 7, naming why" \
+    || bad "the route refusal on qemu does not say why -- got $rc: $(cat "$WORK/routes-run.out")"
 fi
 [ -e "$BRIG_STATE_DIR/host/broker/broker.pid" ] \
   && bad "a refused run started the credential broker" \
@@ -943,9 +972,9 @@ export BRIG_POLICY_DIR="$WORK/no-policies"
 # And the other half of it: on a backend that can enforce a policy, the rules
 # have to arrive. The case above proves brig refuses what it cannot enforce,
 # which would still pass with the whole feature deleted -- an attach that
-# writes a file and a boot that reads nothing would refuse on vz just the same.
-# This one proves the rules travel. It and the default-network case below
-# need a gateway, so they leave the vz fixture behind.
+# writes a file and a boot that reads nothing would refuse on qemu just the
+# same. This one proves the rules travel. It and the default-network case
+# below need an isolated gateway, so they leave the shared fixture behind.
 #
 # The stub gateway is a python listener, so a runner without python3 would
 # otherwise skip the only automated proof of #15 and stay green. In CI that is
@@ -1997,23 +2026,23 @@ d2="$("$WORK/brig" plan claude --json 2>/dev/null | grep '"digest"')"
 d3="$("$WORK/brig" --json plan claude --mem 1234 2>/dev/null | grep '"digest"')"
 [ -n "$d3" ] && [ "$d3" != "$d1" ] \
   && ok "the plan digest moves with the limits" || bad "the plan digest moves with the limits -- got '$d3'"
-# A run brig refuses: the ubuntu profile asks for a network of its own, and vz
+# A run brig refuses: the ubuntu profile asks for a network of its own, and qemu
 # cannot give one. BRIG_NETWORK is unset for these two, because this script
 # exports shared, and shared is the way past the refusal. The plan says the
 # run is refused and still exits 0, and the run then refuses with the same
 # sentence and boots nothing.
 : > "$STUB_LOG"
-out="$(env -u BRIG_NETWORK BRIG_HYPERVISOR=vz "$WORK/brig" --json plan ubuntu 2>&1)"; rc=$?
+out="$(env -u BRIG_NETWORK BRIG_HYPERVISOR=qemu "$WORK/brig" --json plan ubuntu 2>&1)"; rc=$?
 [ "$rc" = 0 ] && ok "plan of a refused run exits 0" || bad "plan of a refused run exits 0 -- got $rc: $out"
 case "$out" in
-  *'"refused"'*'"reason": "the ubuntu profile sets network: isolated, and the vz backend cannot'*)
+  *'"refused"'*'"reason": "the ubuntu profile sets network: isolated, and the qemu backend cannot'*)
     ok "plan says the run is refused" ;;
   *) bad "plan says the run is refused -- got: $out" ;;
 esac
-out="$(env -u BRIG_NETWORK BRIG_HYPERVISOR=vz "$WORK/brig" run ubuntu -d 2>&1)"; rc=$?
+out="$(env -u BRIG_NETWORK BRIG_HYPERVISOR=qemu "$WORK/brig" run ubuntu -d 2>&1)"; rc=$?
 case "$rc:$out" in
   0:*) bad "the run the plan called refused was not refused -- got: $out" ;;
-  *"the ubuntu profile sets network: isolated, and the vz backend cannot"*)
+  *"the ubuntu profile sets network: isolated, and the qemu backend cannot"*)
     ok "the run refuses what the plan said it would" ;;
   *) bad "the run refuses what the plan said it would -- got $rc: $out" ;;
 esac
@@ -2449,7 +2478,7 @@ if env -u BRIG_NETWORK "$WORK/brig" --verbose run vz-lost -d > "$WORK/lost.out" 
 else
   bad "a flagless run after rm of a lost sandbox was refused: $(cat "$WORK/lost.out")"
 fi
-grep -q '^NETWORK .*shared' "$WORK/lost.out" && grep -q -- '--net shared' "$STUB_LOG" \
+grep -q '^NETWORK .*isolated' "$WORK/lost.out" && grep -q -- '--net shared .*--gateway-sock ' "$STUB_LOG" \
   && ok "and it takes the default network, not the lost sandbox's offline" \
   || bad "the run after rm kept the lost sandbox's posture: $(grep '^NETWORK' "$WORK/lost.out")"
 "$WORK/brig" rm vz-lost > /dev/null 2>&1
@@ -3241,8 +3270,8 @@ YAML
   || bad "an unresolved required secret exits 6 -- got $rc"
 rm -f "$BRIG_PROFILE_DIR/needsecret.yaml"
 # A policy the backend cannot enforce is 7, kept apart from a boot that failed
-# for any other reason. claude-code sets network: isolated, which vz and qemu
-# refuse as well. The first runs leave BRIG_NETWORK unset, so the profile
+# for any other reason. claude-code sets network: isolated, which qemu
+# refuses as well. The first runs leave BRIG_NETWORK unset, so the profile
 # chooses the posture the way it does on a default run, and the policy refusal
 # has to answer all the same.
 mkdir -p "$WORK/cap-policies"
@@ -3261,37 +3290,37 @@ export BRIG_POLICY_DIR="$WORK/cap-policies"
 "$WORK/brig" policy attach no-net claude-code > /dev/null 2>&1 \
   || bad "a policy attaches to a profile for the exit 7 cases"
 : > "$STUB_LOG"
-for hv in vz qemu; do
+for hv in qemu; do
   out="$(env -u BRIG_NETWORK BRIG_HYPERVISOR=$hv "$WORK/brig" run claude -d 2>&1)"; rc=$?
   [ "$rc" = 7 ] && ok "a policy $hv cannot enforce exits 7" \
     || bad "a policy $hv cannot enforce exits 7 -- got $rc: $(printf '%s\n' "$out" | tail -n 1)"
 done
-env -u BRIG_NETWORK "$WORK/brig" run --json claude -d > "$WORK/cap.json" 2> /dev/null; rc=$?
+env -u BRIG_NETWORK BRIG_HYPERVISOR=qemu "$WORK/brig" run --json claude -d > "$WORK/cap.json" 2> /dev/null; rc=$?
 last="$(tail -n1 "$WORK/cap.json")"
 case "$rc:$last" in
-  '7:'*'"stage":"brig","exit":7'*) ok "run --json reports a policy vz cannot enforce as stage brig, exit 7" ;;
-  *) bad "run --json reports a policy vz cannot enforce as stage brig, exit 7 -- got $rc: $last" ;;
+  '7:'*'"stage":"brig","exit":7'*) ok "run --json reports a policy qemu cannot enforce as stage brig, exit 7" ;;
+  *) bad "run --json reports a policy qemu cannot enforce as stage brig, exit 7 -- got $rc: $last" ;;
 esac
 # The same refusal when a setting chose the network, and on the verb that only
 # records a port.
-"$WORK/brig" run claude -d > /dev/null 2>&1; rc=$?
-[ "$rc" = 7 ] && ok "a policy vz cannot enforce exits 7 under BRIG_NETWORK=shared" \
-  || bad "a policy vz cannot enforce exits 7 under BRIG_NETWORK=shared -- got $rc"
-env -u BRIG_NETWORK "$WORK/brig" network publish claude 3000 > /dev/null 2>&1; rc=$?
-[ "$rc" = 7 ] && ok "network publish under a policy vz cannot enforce exits 7" \
-  || bad "network publish under a policy vz cannot enforce exits 7 -- got $rc"
+BRIG_HYPERVISOR=qemu "$WORK/brig" run claude -d > /dev/null 2>&1; rc=$?
+[ "$rc" = 7 ] && ok "a policy qemu cannot enforce exits 7 under BRIG_NETWORK=shared" \
+  || bad "a policy qemu cannot enforce exits 7 under BRIG_NETWORK=shared -- got $rc"
+env -u BRIG_NETWORK BRIG_HYPERVISOR=qemu "$WORK/brig" network publish claude 3000 > /dev/null 2>&1; rc=$?
+[ "$rc" = 7 ] && ok "network publish under a policy qemu cannot enforce exits 7" \
+  || bad "network publish under a policy qemu cannot enforce exits 7 -- got $rc"
 grep -q '^argv: run' "$STUB_LOG" \
   && bad "a run refused with exit 7 reached the runtime" \
   || ok "a run refused with exit 7 reached no runtime"
 "$WORK/brig" policy detach no-net claude-code > /dev/null 2>&1
 export BRIG_POLICY_DIR="$WORK/no-policies"
-# With no policy, the isolated network vz cannot give is a separate refusal,
+# With no policy, the isolated network qemu cannot give is a separate refusal,
 # and it stays a 1: no policy is involved, and 7 would send a script looking
 # for one.
-out="$(env -u BRIG_NETWORK "$WORK/brig" run claude -d 2>&1)"; rc=$?
+out="$(env -u BRIG_NETWORK BRIG_HYPERVISOR=qemu "$WORK/brig" run claude -d 2>&1)"; rc=$?
 case "$rc:$out" in
-  '1:'*'sets network: isolated'*) ok "an isolated network vz cannot give, with no policy, exits 1" ;;
-  *) bad "an isolated network vz cannot give, with no policy, exits 1 -- got $rc: $(printf '%s\n' "$out" | tail -n 1)" ;;
+  '1:'*'sets network: isolated'*) ok "an isolated network qemu cannot give, with no policy, exits 1" ;;
+  *) bad "an isolated network qemu cannot give, with no policy, exits 1 -- got $rc: $(printf '%s\n' "$out" | tail -n 1)" ;;
 esac
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 
@@ -3900,9 +3929,10 @@ printf 'stand-in\n' > "$WORK/assets/bzImage"
 printf 'stand-in\n' > "$WORK/assets/container-initrd"
 export BRIG_BOOT_ASSETS="$WORK/assets"
 # The built-in profiles ask for hvi, and brig starts a network gateway for it
-# before booting anything. Most cases here are about what reaches argv and have
-# no use for one, so the fixture explicitly uses vz and shared. The network
-# cases above exercise the isolated default and policy gateway separately.
+# before booting anything. Most cases here are about what reaches argv, so the
+# fixture explicitly uses vz and shared, which puts every run on the one shared
+# gateway the stub answers as. The network cases above exercise the isolated
+# default and policy gateway separately.
 export BRIG_HYPERVISOR=vz
 export BRIG_NETWORK=shared
 
