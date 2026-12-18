@@ -43,9 +43,12 @@ type JournalEntry struct {
 	PolicyRevision string `json:"policy_revision"`
 	LeaseState     string `json:"lease_state"`
 	LeaseExpiresAt string `json:"lease_expires_at"`
-	// RelaxationID is the id of the lease's relaxation when it was put in
-	// force on the run's sandbox. It is left out when none was, so the line
-	// of a run with no relaxation is the line it was before relaxations.
+	// RelaxationID is the id of the lease's relaxation when the run was to
+	// put it in force on its sandbox. The line is written before the swap, so
+	// it names the relaxation even when the swap then failed and the sandbox
+	// stayed on the base policy. It is left out when the run had none to put
+	// in force, so the line of a run with no relaxation is the line it was
+	// before relaxations.
 	RelaxationID string `json:"relaxation_id,omitempty"`
 }
 

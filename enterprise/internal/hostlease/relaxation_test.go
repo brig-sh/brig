@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -177,8 +179,10 @@ func relaxedReporting(t *testing.T, s signer) Lease {
 
 // A run under a lease with a relaxation in force boots on the base policy,
 // gets the relaxation swapped in until not_after, and its journal line names
-// the relaxation. Where the swap is refused, or the lease has none, the line
-// says "" and the sandbox stays on the base.
+// the relaxation. The line is written before the swap, so where the runtime
+// refuses the swap the line still names it while the sandbox stays on the
+// base: the agent's revert of it is harmless. Where the lease has none in
+// force, the line says "".
 func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
 	s := newSigner(t)
 	relaxed := relaxedReporting(t, s)
@@ -193,9 +197,9 @@ func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
 		"relaxed":                    {relaxed, testNow, &fakeSwapper{}, "7e1a0000-0000-4000-8000-000000000041", true},
 		"past not_after":             {relaxed, testNow.Add(31 * time.Minute), &fakeSwapper{}, "", false},
 		"no relaxation":              {plain, testNow, &fakeSwapper{}, "", false},
-		"no swap API":                {relaxed, testNow, &fakeSwapper{err: runtime.ErrNoSwapAPI}, "", false},
-		"no kernel deadline":         {relaxed, testNow, &fakeSwapper{err: fmt.Errorf("refused: %w", egress.ErrNoKernelDeadline)}, "", false},
-		"a runtime that cannot swap": {relaxed, testNow, struct{}{}, "", false},
+		"no swap API":                {relaxed, testNow, &fakeSwapper{err: runtime.ErrNoSwapAPI}, "7e1a0000-0000-4000-8000-000000000041", false},
+		"no kernel deadline":         {relaxed, testNow, &fakeSwapper{err: fmt.Errorf("refused: %w", egress.ErrNoKernelDeadline)}, "7e1a0000-0000-4000-8000-000000000041", false},
+		"a runtime that cannot swap": {relaxed, testNow, struct{}{}, "7e1a0000-0000-4000-8000-000000000041", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			state := t.TempDir()
@@ -481,5 +485,70 @@ func TestARelaxationIsNotAppliedWithoutAnAgentToEndIt(t *testing.T) {
 				t.Errorf("output = %q, want %q", out.String(), tc.want)
 			}
 		})
+	}
+}
+
+// The run journals the relaxation before it swaps it in, so an agent always
+// learns of a sandbox that may hold it. A journal that cannot be written
+// would leave the swap unknown to every agent, so nothing is swapped and the
+// run says why.
+func TestARelaxationIsNotSwappedWhenTheJournalCannotBeWritten(t *testing.T) {
+	s := newSigner(t)
+	relaxed := relaxedReporting(t, s)
+	state := t.TempDir()
+	rec, ls := s.record(), NewLeaseStore(state)
+	if err := ls.Accept(rec.Deployment, relaxed); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the journal file goes: the append fails.
+	if err := os.Mkdir(filepath.Join(state, HostDirName, JournalName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeSwapper{}
+	var out strings.Builder
+	r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+		Runtime: func() (any, error) { return f, nil }, Leases: func() (*LeaseStore, error) { return ls, nil }, Out: &out}
+	r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &relaxed, record: &rec})
+	r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: testNow}})
+	if len(f.swapped) != 0 {
+		t.Errorf("a relaxation with no journal line was swapped in: %v", f.swapped)
+	}
+	if !strings.Contains(out.String(), "because the run journal could not be written") {
+		t.Errorf("output = %q", out.String())
+	}
+}
+
+// journalAtSwap is a runtime that, when asked to swap, reads the run journal
+// as it stands then.
+type journalAtSwap struct {
+	t     *testing.T
+	state string
+	seen  []map[string]any
+}
+
+func (j *journalAtSwap) SwapEgress(string, runtime.Egress, time.Time) error {
+	j.seen = readJournal(j.t, j.state)
+	return nil
+}
+
+func (j *journalAtSwap) RevertEgress(string) error { return nil }
+
+// The journal line that names the relaxation is on disk before the swap is
+// asked for, so no sandbox holds a relaxation no line names.
+func TestTheRelaxationIsJournaledBeforeTheSwap(t *testing.T) {
+	s := newSigner(t)
+	relaxed := relaxedReporting(t, s)
+	state := t.TempDir()
+	rec, ls := s.record(), NewLeaseStore(state)
+	if err := ls.Accept(rec.Deployment, relaxed); err != nil {
+		t.Fatal(err)
+	}
+	j := &journalAtSwap{t: t, state: state}
+	r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+		Runtime: func() (any, error) { return j, nil }, Leases: func() (*LeaseStore, error) { return ls, nil }, Out: io.Discard}
+	r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &relaxed, record: &rec})
+	r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: testNow}})
+	if len(j.seen) != 1 || j.seen[0]["relaxation_id"] != relaxed.Relaxation.ID {
+		t.Errorf("the journal at the swap = %v, want the line naming %s", j.seen, relaxed.Relaxation.ID)
 	}
 }
