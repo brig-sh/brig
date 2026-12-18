@@ -456,3 +456,30 @@ func TestSwapOfASandboxWithNoEnforcerIsRecognisable(t *testing.T) {
 		t.Errorf("hull: the message changed: %v", err)
 	}
 }
+
+// A sandbox with a gateway of its own that does not answer, and no slot on
+// the shared network, is not read as one with no enforcer. The host agent
+// stops asking for good on ErrNoEgressEnforcer, and a revert there has to be
+// asked again until the gateway answers.
+func TestAnUnansweringOwnGatewayIsNotNoEnforcer(t *testing.T) {
+	const sandbox = "brig-claude-web"
+	dir, err := os.MkdirTemp("/tmp", "brig-own-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	scratchIsolatedDir(t)
+	t.Setenv("BRIG_GATEWAY_DIR", dir)
+	if _, err := sandboxNet(sandbox); err != nil {
+		t.Fatal(err)
+	}
+	h := &hull{bin: "hull"}
+	for what, err := range map[string]error{
+		"swap":   h.SwapEgress(sandbox, Egress{Default: "allow"}, time.Now().Add(time.Hour)),
+		"revert": h.RevertEgress(sandbox),
+	} {
+		if err == nil || errors.Is(err, ErrNoEgressEnforcer) || errors.Is(err, ErrNoSwapAPI) {
+			t.Errorf("%s: %v, want a plain error, asked again", what, err)
+		}
+	}
+}
