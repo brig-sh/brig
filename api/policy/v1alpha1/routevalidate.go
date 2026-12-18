@@ -561,17 +561,37 @@ func (a *RequestAllow) validate(preset Preset) error {
 			return fmt.Errorf("request.allow.%s is empty; list at least one, or leave the key out", l.field)
 		}
 	}
-	if len(a.Methods) == 0 && len(a.Paths) == 0 && len(a.Repos) == 0 && a.GraphQL == nil {
+	if a.Rules != nil && len(a.Rules) == 0 {
+		return fmt.Errorf("request.allow.rules is empty; list at least one, or leave the key out")
+	}
+	if len(a.Methods) == 0 && len(a.Paths) == 0 && len(a.Rules) == 0 && len(a.Repos) == 0 && a.GraphQL == nil {
 		return fmt.Errorf("request.allow lists nothing; leave it out to allow every request")
 	}
-	for _, m := range a.Methods {
-		if m == "" || strings.ToUpper(m) != m || !isToken(m) {
-			return fmt.Errorf("request.allow.methods %q is not an HTTP method in upper case", m)
-		}
+	// Methods beside rules would read as a default for each rule to one
+	// reader and as a further list every request must match to another.
+	if len(a.Rules) > 0 && (a.Methods != nil || a.Paths != nil) {
+		return fmt.Errorf("request.allow sets rules and methods or paths; move methods and paths into the rules")
 	}
-	for _, p := range a.Paths {
-		if !strings.HasPrefix(p, "/") || strings.IndexFunc(p, unicode.IsSpace) >= 0 {
-			return fmt.Errorf("request.allow.paths %q does not start with / or holds a space", p)
+	if err := validateMethodsPaths("request.allow", a.Methods, a.Paths); err != nil {
+		return err
+	}
+	for i, rule := range a.Rules {
+		field := fmt.Sprintf("request.allow.rules[%d]", i)
+		for _, l := range []struct {
+			field string
+			list  []string
+		}{{"methods", rule.Methods}, {"paths", rule.Paths}} {
+			if l.list != nil && len(l.list) == 0 {
+				return fmt.Errorf("%s.%s is empty; list at least one, or leave the key out", field, l.field)
+			}
+		}
+		// A rule with no list would match every request, and so open every
+		// other rule's paths to every method.
+		if len(rule.Methods) == 0 && len(rule.Paths) == 0 {
+			return fmt.Errorf("%s lists no methods and no paths; list at least one", field)
+		}
+		if err := validateMethodsPaths(field, rule.Methods, rule.Paths); err != nil {
+			return err
 		}
 	}
 	if len(a.Repos) > 0 && preset != PresetGitHubToken {
@@ -620,6 +640,22 @@ func (a *RequestAllow) validate(preset Preset) error {
 					return fmt.Errorf("request.allow.graphql.queries %q bypasses repos; with repos, list only repository and rateLimit", f)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// validateMethodsPaths checks the methods and paths of field, a request.allow
+// or one of its rules.
+func validateMethodsPaths(field string, methods, paths []string) error {
+	for _, m := range methods {
+		if m == "" || strings.ToUpper(m) != m || !isToken(m) {
+			return fmt.Errorf("%s.methods %q is not an HTTP method in upper case", field, m)
+		}
+	}
+	for _, p := range paths {
+		if !strings.HasPrefix(p, "/") || strings.IndexFunc(p, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("%s.paths %q does not start with / or holds a space", field, p)
 		}
 	}
 	return nil

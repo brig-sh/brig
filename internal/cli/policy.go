@@ -851,6 +851,16 @@ func printAllow(indent string, req *v1alpha1.RequestPolicy) {
 	if row != "" {
 		fmt.Fprintf(os.Stderr, "%sallow%s\n", indent, row)
 	}
+	for _, rule := range a.Rules {
+		row := ""
+		if len(rule.Methods) > 0 {
+			row += "  methods " + strings.Join(rule.Methods, ",")
+		}
+		if len(rule.Paths) > 0 {
+			row += "  paths " + strings.Join(rule.Paths, ",")
+		}
+		fmt.Fprintf(os.Stderr, "%sallow rule%s\n", indent, row)
+	}
 	if g := a.GraphQL; g != nil {
 		row := "  queries " + listOrNone(g.Queries) + "  mutations " + listOrNone(g.Mutations)
 		if len(g.Repos) > 0 {

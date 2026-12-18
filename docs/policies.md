@@ -345,6 +345,7 @@ A policy needs `spec.egress`, `spec.routes`, or both.
 | `guest.git.insteadOf` | no | URL prefixes that git in the guest rewrites to the route |
 | `request.allow.methods` | no | HTTP methods, in upper case |
 | `request.allow.paths` | no | Globs on the path after the route prefix, or on the whole path on a `host` route. Each starts with `/` |
+| `request.allow.rules` | no | A list of `{methods, paths}`, each with at least one of the two. A request must match one rule. It replaces `methods` and `paths`, and Brig refuses it beside either. See [Rules](#rules) |
 | `request.allow.repos` | no | `owner/name` globs, matched without ASCII case, as GitHub matches names. The glob is lowered too, so `[A-Z]` reads as `[a-z]`. Only the `github-token` preset takes them, and the `github-api` preset refuses them |
 | `request.allow.graphql.queries` | no | Top-level fields a GraphQL query may select, such as `repository`. `*` allows any. Only the `github-api` preset takes `graphql` |
 | `request.allow.graphql.mutations` | no | Mutations a GraphQL request may call, such as `addComment`. `*` allows any |
@@ -362,6 +363,28 @@ Brig refuses one on the route itself.
 
 Each `request.allow` list that is set must match. Brig refuses an empty
 list, such as `repos: []`. Leave the key out to allow any.
+
+#### Rules
+
+`methods` applies to every path of `paths`. To give paths their own
+methods, list `rules` instead. A request must match the `methods` and
+`paths` of one rule, and every other list of `request.allow`, such as
+`repos`, as before:
+
+```yaml
+request:
+  allow:
+    rules:
+      - methods: [GET]
+        paths: [/v1/items, /v1/items/*]
+      - methods: [POST]
+        paths: [/v1/items]
+```
+
+This allows `GET` on an item and `POST` to `/v1/items`, and refuses
+`POST /v1/items/1`. A request that matches no rule gets a 403 with the
+check `request.allow.rules`. Brig refuses a rule with neither list, which
+would match every request.
 
 `inject` sets one of `headers.set` and `basicAuth`, unless
 `tls.clientCertificate` stands alone. `tls` can also sit beside one of them.
@@ -852,7 +875,8 @@ the list does not name gets a 403. The broker refuses a method override
 `request.allow` matches methods and paths, and `*` also matches a `:verb`
 suffix. A service that allows `POST` has to list paths that name their verb
 exactly, such as `/v2/entries:list`. `methods: [GET, POST]` with
-`/v1/projects/*` also allows `POST /v1/projects/x:setIamPolicy`. See
+`/v1/projects/*` also allows `POST /v1/projects/x:setIamPolicy`; give `POST`
+its own [rule](#rules) instead. See
 [The gcp route](security.md#the-gcp-route).
 
 Brig refuses a second route with `services` across the policies bound to a
@@ -946,30 +970,39 @@ method on one of these, is a 404, as before.
               /download/storage/v1/b/my-bucket/o/*]
 ```
 
-To let `gcloud storage cp` upload too, add `POST` and `PUT`, the listing
-and the upload paths:
+To let `gcloud storage cp` upload too, add the listing, and give `POST`
+and `PUT` the upload paths alone in their own [rule](#rules):
 
 ```yaml
 - name: storage
   request:
     allow:
-      methods: [GET, POST, PUT]
-      paths: [/storage/v1/b/my-bucket/storageLayout,
-              /storage/v1/b/my-bucket/o, /storage/v1/b/my-bucket/o/*,
-              /download/storage/v1/b/my-bucket/o/*,
-              /upload/storage/v1/b/my-bucket/o,
-              /resumable/upload/storage/v1/b/my-bucket/o]
+      rules:
+        - methods: [GET]
+          paths: [/storage/v1/b/my-bucket/storageLayout,
+                  /storage/v1/b/my-bucket/o, /storage/v1/b/my-bucket/o/*,
+                  /download/storage/v1/b/my-bucket/o/*]
+        - methods: [POST, PUT]
+          paths: [/upload/storage/v1/b/my-bucket/o,
+                  /resumable/upload/storage/v1/b/my-bucket/o]
 ```
 
-`methods` applies to every path of the list, so this list also allows
-`PUT` on `/storage/v1/b/my-bucket/o/*`, the object update, which can change
-an object's ACL. Only the IAM of the credential, or uniform bucket-level
-access on the bucket, stops that. Leave the bucket's own path,
-`/storage/v1/b/my-bucket`, out of a list with `PUT`: there it allows the
-bucket update, which can change the bucket's ACLs, lifecycle rules and
-retention. `gcloud storage cp` does not need it. It reads the bucket only
-before it retries a resumable upload, and before a parallel composite
-upload, and goes on without it after a 403.
+This refuses `PUT` on `/storage/v1/b/my-bucket/o/*`, the object update,
+which can change an object's ACL, and on `/storage/v1/b/my-bucket`, the
+bucket update. One `methods: [GET, POST, PUT]` list with the same paths
+would allow the object update. Do not list the bucket's own path,
+`/storage/v1/b/my-bucket`, beside `PUT`: there it allows the bucket
+update, which can change the bucket's ACLs, lifecycle rules and retention.
+`gcloud storage cp` does not need it. It reads the bucket only before it
+retries a resumable upload, and before a parallel composite upload, and
+goes on without it after a 403.
+
+The upload rule doesn't stop an upload from setting the new object's ACL,
+either with the `predefinedAcl` query parameter or with an `acl` field in a
+multipart request body. It also doesn't stop an upload from replacing an
+existing object that has the same name. To block ACL changes, enable
+uniform bucket-level access on the bucket. To block replacements, grant
+the credential `storage.objects.create` without `storage.objects.delete`.
 
 The broker takes an escaped slash only in an object name of the JSON API,
 and refuses a name with a `.`, `..` or empty piece, such as `a/../b` or
@@ -1036,7 +1069,8 @@ A run with a route needs the `isolated` posture. The `posture:` line is that
 plan.
 
 A route with `request.allow` has a row for its rules: `allow` with its
-`methods`, `paths` and `repos`, and `allow graphql` with its `queries`,
+`methods`, `paths` and `repos`, `allow rule` for each of its `rules`, and
+`allow graphql` with its `queries`,
 `mutations` and `repos`. A GraphQL list that is left out allows nothing and
 prints as `(none)`. A route with `services` has a row for each service with
 rules:
