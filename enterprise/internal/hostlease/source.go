@@ -386,6 +386,8 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 		}
 	}
 	if err == nil {
+		var rel *Relaxation
+		var rt any
 		e := NewJournalEntry(r.now(), sandbox, ref, digest, *d)
 		if !bootedAt.IsZero() {
 			e.BootedAt = FormatBootedAt(bootedAt)
@@ -394,9 +396,24 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 			// policy or another deployment's, and the agent never lists it as
 			// this deployment's, so no early end, logout or revocation would
 			// put its base back.
-			e.RelaxationID = r.relax(dir, sandbox, *d)
+			rel, rt = r.relaxation(dir, sandbox, *d)
+			if rel != nil {
+				e.RelaxationID = rel.ID
+			}
 		}
 		err = AppendJournal(dir, e)
+		// The line names the relaxation before the swap, so an agent that
+		// reads it always knows the sandbox may hold it: one that read its
+		// view before the line and then saw the relaxation end is told at
+		// its next step, and reverts it. A line that could not be written
+		// would leave the swap unknown to every agent, so there is no swap.
+		switch {
+		case rel != nil && err != nil:
+			fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s because the run journal could not be written, so it runs under the base policy\n",
+				nofireauth.CleanLine(rel.ID), sandbox)
+		case rel != nil:
+			r.swap(rt, sandbox, rel)
+		}
 	}
 	if err != nil {
 		r.journalErr.Do(func() {
@@ -405,12 +422,12 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 	}
 }
 
-// relax puts the relaxation of the run's lease in force on its sandbox, when
-// one is in force now, and returns its id, or "" when none was put in force.
-// The sandbox booted under the base policy; the swap gives the enforcer the
-// deadline, so the base comes back at not_after with no process of brig's
-// alive. A runtime that cannot swap leaves the run on the base policy and
-// says so: a run never gets relaxed egress the host could not revert.
+// relaxation is the relaxation of the run's lease to put in force on its
+// sandbox, and the runtime to swap it in through, or nil when there is none
+// to put in force, having said why. record journals it, then swaps it (see
+// swap). The sandbox booted under the base policy; the swap gives the
+// enforcer the deadline, so the base comes back at not_after with no process
+// of brig's alive.
 //
 // The lease of the decision was read before the image pull and the boot. A
 // relaxation ended in that window is gone from the lease kept since, and the
@@ -423,9 +440,9 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 // that keeps the agent from starting, leaves no agent to do either, and the
 // relaxation would hold until not_after whatever the deployment decides. The
 // run stays on the base policy then.
-func (r *Runner) relax(stateDir, sandbox string, d Decision) string {
+func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, any) {
 	if d.Lease == nil || d.Lease.ActiveRelaxation(r.now()) == nil {
-		return ""
+		return nil, nil
 	}
 	id := d.Lease.Relaxation.ID
 	kept, ok := r.keptLease(d)
@@ -436,32 +453,43 @@ func (r *Runner) relax(stateDir, sandbox string, d Decision) string {
 	if rel == nil || rel.ID != id {
 		fmt.Fprintf(r.out(), "brig: the relaxation %s ended before %s booted, so it runs under the base policy\n",
 			nofireauth.CleanLine(id), sandbox)
-		return ""
+		return nil, nil
 	}
 	if !kept.Grants(CapabilityReport) {
 		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s because the lease does not grant the report capability, so no agent could end it early; it runs under the base policy\n",
 			nofireauth.CleanLine(rel.ID), sandbox)
-		return ""
+		return nil, nil
 	}
 	if reason, stopped := ReadStopMarker(stateDir, d.Deployment); stopped {
 		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s because the reporting agent is stopped (%s), so no agent could end it early; it runs under the base policy\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(reason))
-		return ""
+		return nil, nil
 	}
 	find := r.Runtime
 	if find == nil {
 		find = func() (any, error) { return runtime.Detect() }
 	}
+	// The runtime is found before the line is written, as finding it runs
+	// its binary: the time between the line and the swap stays short.
 	rt, err := find()
-	if err == nil {
-		err = SwapRelaxation(rt, sandbox, rel)
-	}
 	if err != nil {
 		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s (%s), so it runs under the base policy\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
-		return ""
+		return nil, nil
 	}
-	return rel.ID
+	return rel, rt
+}
+
+// swap puts rel in force on sandbox through rt, after its journal line was
+// written. A runtime that cannot swap leaves the run on the base policy and
+// says so: a run never gets relaxed egress the host could not revert. The
+// line then names a relaxation the sandbox does not hold, and the agent's
+// revert of it puts back the base the sandbox already has.
+func (r *Runner) swap(rt any, sandbox string, rel *Relaxation) {
+	if err := SwapRelaxation(rt, sandbox, rel); err != nil {
+		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s (%s), so it runs under the base policy\n",
+			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
+	}
 }
 
 // keptLease is the lease kept for the deployment of d, verified against the
