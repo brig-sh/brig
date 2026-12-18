@@ -207,6 +207,9 @@ type Config struct {
 	// allowed to reach: the broker's, once serveRoutes has registered the
 	// run. hull fixes them into the sandbox's Seatbelt profile at boot.
 	routePorts []int
+	// recordedPorts are the loopback ports the sandbox's boot record says
+	// its Seatbelt profile allows. See loopbackStale.
+	recordedPorts []int
 	// instanceTmp is hull's tmp of a process sandbox on macOS, on the host:
 	// TMPDIR of every process in the sandbox, and the private directory
 	// brig delivers into (see processfiles.go). Empty until the sandbox
@@ -592,6 +595,16 @@ func (c *Config) macProcess() bool {
 	return c.processIsolation() && !processOnLinux(c.Runtime)
 }
 
+// processCaps is what this run's runtime says its process sandbox does, and
+// nothing for a runtime that says nothing.
+func (c *Config) processCaps() runtime.ProcessCaps { return runtime.ProcessCapabilities(c.Runtime) }
+
+// macProxy reports whether this run is a process sandbox on macOS whose hull
+// joins it to a gateway of its own as a proxy member (run.processProxy).
+// Every site that treats a macOS process sandbox as having no network asks
+// this first, so a hull without the proxy keeps that behaviour.
+func (c *Config) macProxy() bool { return c.macProcess() && c.processCaps().Proxy }
+
 // processOnLinux reports whether rt is hull on Linux, which is where a
 // process sandbox runs under runc rather than Seatbelt. A var so a test on
 // macOS can stand a fake runtime in for the Linux hull, which brig marks as
@@ -713,6 +726,26 @@ func (c *Config) mismatchError(running string) error {
 // reading anything that is not a process as a microVM.
 func sameIsolation(a, b string) bool {
 	return (a == IsolationProcess) == (b == IsolationProcess)
+}
+
+// loopbackStale says why a running process sandbox on macOS must be booted
+// again for the loopback ports this run hands its agent, or "" when it need
+// not. hull fixes the ports into the Seatbelt profile at boot, so a route on
+// a port the boot did not allow answers connection refused for ever. Read
+// after serveRoutes, which is what settles routePorts. A sandbox with no
+// boot record is not restarted for it: brig does not know what it was booted
+// with, and a join must not cost a boot.
+func (c *Config) loopbackStale() string {
+	if !c.macProcess() || c.recordedIsolation != IsolationProcess {
+		return ""
+	}
+	for _, p := range c.routePorts {
+		if !slices.Contains(c.recordedPorts, p) {
+			return fmt.Sprintf("the sandbox %s was booted without loopback port %d, which this run's routes use",
+				c.VMName, p)
+		}
+	}
+	return ""
 }
 
 // isolationWord is an isolation mode as a sentence names it.
@@ -997,8 +1030,10 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// chooses nothing for a boot: a sandbox that is stopped or gone boots
 	// fresh, as a microVM unless this line names a process.
 	recordedIsolation := ""
+	var recordedPorts []int
 	if rec, ok := BootRecords()[vmName]; ok {
 		recordedIsolation = orIsolation(rec.Isolation)
+		recordedPorts = rec.LoopbackPorts
 	}
 	joinsRecorded := ""
 	if recordedIsolation == IsolationProcess && rt != nil {
@@ -1046,11 +1081,12 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 	// A posture recorded under the other isolation belongs to that boundary,
 	// not to this run's: a microVM's shared default would refuse a process
-	// run, and a process sandbox's isolated means no network at all. Such a
-	// run resolves its posture as a fresh one does. A sandbox with no boot
-	// record counts as a microVM, which every sandbox before process
-	// isolation was. A running sandbox of the other isolation is refused
-	// before the posture matters; see isolationMismatch.
+	// run, and a process sandbox's isolated on macOS means a gateway reached
+	// through its proxy alone, or on a hull without the proxy no network at
+	// all. Such a run resolves its posture as a fresh one does. A sandbox
+	// with no boot record counts as a microVM, which every sandbox before
+	// process isolation was. A running sandbox of the other isolation is
+	// refused before the posture matters; see isolationMismatch.
 	ownPosture := sameIsolation(isolationMode, orIsolation(recordedIsolation))
 	if !ownPosture && recordedNet != NetOffline {
 		// Offline means no network under either boundary, so it carries
@@ -1402,6 +1438,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	c.isolationMode, c.isolationSetting = isolationMode, isolationSetting
 	c.isolationFromRecord = fromRecord
 	c.recordedIsolation = recordedIsolation
+	c.recordedPorts = recordedPorts
 	if strictErr != nil {
 		return nil, strictErr
 	}
@@ -1866,6 +1903,13 @@ func (c *Config) processRefusal() error {
 	if c.Profile.IsGUI() {
 		return fmt.Errorf("%s asks for a process sandbox, and %s opens a graphical window, which a process "+
 			"sandbox cannot show; run it as a microVM", c.isolationSetting, c.profileNoun())
+	}
+	// A proxy member joins a gateway of its own and never the shared one.
+	// On a hull without the proxy the sandbox has no IP network at all.
+	if c.macProxy() && c.Network == NetShared {
+		return fmt.Errorf("%s asks for the shared network, and %s asks for a process sandbox: a process "+
+			"sandbox on macOS joins a gateway of its own, never the shared network; use isolated or offline",
+			c.networkSource, c.isolationSetting)
 	}
 	if c.macProcess() && c.Network == NetShared {
 		return fmt.Errorf("%s asks for the shared network, and %s asks for a process sandbox: a process "+

@@ -1336,6 +1336,13 @@ func checkPolicy(args []string) error {
 			}
 		}
 	}
+	// A route the loopback transport of a process sandbox on macOS cannot
+	// carry is refused by the run route by route, so check says so too.
+	if detectErr == nil {
+		if err := wrap.RoutesServed(p, rt, routes); err != nil {
+			return fmt.Errorf("brig refuses the run of %s before boot: %w", p.Name, err)
+		}
+	}
 	// A boot refuses egress rules its run path does not enforce, with exit 7,
 	// so check refuses them too rather than print its note and exit 0. With
 	// no runtime here there is no run path to ask, and the note stands.

@@ -163,10 +163,13 @@ func (n Network) Line() string {
 // runtime does not know.
 func (c *Config) backendSpec(hypervisor string) runtime.RunSpec {
 	net := c.Network.RuntimeNet()
-	// A process sandbox on macOS has no IP network whatever the posture: hull
-	// gives it none, and the broker's loopback port is the one address it
-	// reaches. isolated and offline both mean that there.
-	if c.macProcess() {
+	// On a hull without run.processProxy, a process sandbox on macOS has no
+	// IP network whatever the posture: hull gives it none, and the broker's
+	// loopback port is the one address it reaches, so isolated and offline
+	// both mean that there. On one with it, an isolated run joins a gateway
+	// of its own as a proxy member, which carries the run's rules, and the
+	// posture is handed over as it is.
+	if c.macProcess() && !c.macProxy() {
 		net = NetOffline.RuntimeNet()
 	}
 	return runtime.RunSpec{
@@ -373,17 +376,52 @@ func (c *Config) CanPublish(add []runtime.Publication) error {
 // restart nobody needed costs a boot, and this is not the check that should be
 // deciding to spend one on a guess.
 //
-// A process sandbox on macOS has no network to be stale: hull gives it none
-// and no gateway, whatever the posture asked.
+// A process sandbox on macOS is decided by its own record, never by what
+// hull's version report says now: a `hull version` that failed or was late
+// reads as a hull without the proxy, and would have a proxy member reused
+// under the rules it booted with. A record that names the gateway's proxy is
+// a proxy member, which is asked like any other sandbox: its rules are on a
+// gateway of its own, recorded with ProxyMemberEgress of the egress of its
+// run, and compared against the same of this one's. A record that names none
+// has no network to be stale, unless this hull would give its next boot one.
+// A record brig cannot read is asked as a proxy member's on a hull that
+// reports the proxy: a sandbox whose rules brig cannot confirm is restarted
+// rather than kept. On a hull without the proxy there are no rules to
+// confirm, and a failed or late `hull inspect` keeps the sandbox, with its
+// sessions, as it did before the proxy.
 func (c *Config) networkStale() bool {
-	if c.macProcess() {
-		return false
-	}
 	checker, ok := c.Runtime.(runtime.NetworkChecker)
 	if !ok {
 		return false
 	}
-	return checker.NetworkStale(c.VMName, c.hypervisor(), c.Network.RuntimeNet(), c.runtimeEgress())
+	e := c.runtimeEgress()
+	net := c.Network.RuntimeNet()
+	if c.macProcess() {
+		member, known := c.runningProxyMember()
+		if !member && !c.macProxy() {
+			return false
+		}
+		if (member || !known) && net == "isolated" {
+			e = runtime.ProxyMemberEgress(e)
+		}
+	}
+	return checker.NetworkStale(c.VMName, c.hypervisor(), net, e)
+}
+
+// runningProxyMember reports whether the process sandbox on macOS that is up
+// joined a gateway of its own as a proxy member, from its record: hull's
+// inspect names the gateway's proxy for one, and for no other. known is
+// false when the runtime keeps no record or the record cannot be read.
+func (c *Config) runningProxyMember() (member, known bool) {
+	inspector, ok := c.Runtime.(runtime.ProcessInspector)
+	if !ok {
+		return false, false
+	}
+	rec, err := inspector.ProcessRecord(c.VMName)
+	if err != nil {
+		return false, false
+	}
+	return rec.ProxyAddr != "", true
 }
 
 // postureChanged reports whether this run asks for a different posture than
@@ -483,12 +521,10 @@ func (c *Config) networkLine() string {
 		}
 		return line
 	}
-	line := c.Network.Line()
-	// isolated means something else for a process sandbox on macOS: not a
-	// network of its own but none, with the broker's port as the one way out.
-	if c.macProcess() && c.Network == NetIsolated {
-		return "isolated (no IP network: the sandbox reaches only the broker's loopback port)"
+	if c.macProcess() {
+		return c.macProcessNetworkLine()
 	}
+	line := c.Network.Line()
 	if c.Network == NetShared && c.netFallback != "" {
 		line += "; " + c.netFallback + " does not support isolated networking"
 	}
@@ -509,6 +545,58 @@ func (c *Config) networkLine() string {
 		return line
 	}
 	return fmt.Sprintf("%s; %s from its next boot", now.Line(), c.Network)
+}
+
+// macProcessNetworkLine is the NETWORK row of a process sandbox on macOS,
+// where isolated means something else. A proxy member reaches a gateway of
+// its own through its HTTP proxy alone. A sandbox that is not one has no
+// network but the broker's port.
+//
+// The next boot is a proxy member when this hull says it joins one. The
+// sandbox that is up is one when its record names the gateway's proxy, so a
+// hull that reports something else now, or does not answer, does not
+// change what the row says the running sandbox has. When the two differ,
+// the row says both, as networkLine does for any other sandbox.
+func (c *Config) macProcessNetworkLine() string {
+	next := macProcessLine(c.Network, c.macProxy())
+	if c.Runtime == nil {
+		return next
+	}
+	if up, err := c.Runtime.Running(c.VMName); err != nil || !up {
+		return next
+	}
+	member, known := c.runningProxyMember()
+	if !known {
+		return next
+	}
+	nowNet := c.runningNet()
+	if member {
+		nowNet = NetIsolated
+	}
+	if nowNet == "" {
+		return next
+	}
+	now := macProcessLine(nowNet, member)
+	switch {
+	case now == next:
+		return next
+	case nowNet != c.Network:
+		return fmt.Sprintf("%s; %s from its next boot", now, c.Network)
+	}
+	return fmt.Sprintf("%s; from its next boot %s", now, next)
+}
+
+// macProcessLine is what posture net means for a process sandbox on macOS
+// that is, or is not, a proxy member.
+func macProcessLine(net Network, member bool) string {
+	switch {
+	case net == NetIsolated && member:
+		return "isolated (a gateway of this sandbox's own, reached through its HTTP proxy; a connection " +
+			"that skips the proxy is refused)"
+	case net == NetIsolated:
+		return "isolated (no IP network: the sandbox reaches only the broker's loopback port)"
+	}
+	return net.Line()
 }
 
 // networkChange is the first half of the warning printed when a running

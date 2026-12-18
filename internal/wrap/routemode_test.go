@@ -5,13 +5,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/hullstub"
 	"github.com/brig-sh/brig/internal/injector"
+	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/routemode"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/verify"
@@ -228,5 +232,170 @@ func TestARegisteredRouteModeRunsThroughItsHooks(t *testing.T) {
 	t.Setenv("BRIG_HYPERVISOR", "vz")
 	if err := cfg.routeRefusal(); err == nil || !strings.Contains(err.Error(), "vz has no gateway brig owns") {
 		t.Errorf("routeRefusal on vz = %v", err)
+	}
+}
+
+// brig policy check answers a profile with isolation: process for the process
+// path of its host, as the run does: on macOS hull on seatbelt serves an
+// endpoint route over loopback whatever BRIG_HYPERVISOR says, and refuses a
+// route in mode host and a mode this build does not serve; a runtime besides
+// hull runs no process sandbox at all. On Linux the answer is hull on runc's,
+// which BRIG_HYPERVISOR does not reach either.
+func TestPolicyCheckAnswersForTheProcessPath(t *testing.T) {
+	p, ok := profile.Lookup("claude-code")
+	if !ok {
+		t.Fatal("no claude-code profile")
+	}
+	t.Setenv("BRIG_ISOLATION", "")
+	if err := os.Unsetenv("BRIG_ISOLATION"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIG_NETWORK", "")
+	process := p
+	process.Isolation = profile.IsolationProcess
+
+	t.Run("macOS", func(t *testing.T) {
+		rt, _ := processHull(t, hullstub.MacOSProcess)
+		// vz serves no endpoint route, so a microVM run of the profile is
+		// refused, and the process run must not read it.
+		t.Setenv("BRIG_HYPERVISOR", "vz")
+		if err := RouteModeServed(p, rt, v1alpha1.ModeEndpoint); err == nil {
+			t.Fatal("a microVM on vz was answered as serving an endpoint route")
+		}
+		if err := RouteModeServed(process, rt, v1alpha1.ModeEndpoint); err != nil {
+			t.Errorf("endpoint on a process sandbox on macOS: %v", err)
+		}
+		// The variable chooses the process as the profile does.
+		t.Setenv("BRIG_ISOLATION", "process")
+		if err := RouteModeServed(p, rt, v1alpha1.ModeEndpoint); err != nil {
+			t.Errorf("endpoint under BRIG_ISOLATION=process: %v", err)
+		}
+		t.Setenv("BRIG_ISOLATION", "")
+		var ce *runtime.CapabilityError
+		err := RouteModeServed(process, rt, v1alpha1.ModeHost)
+		if !errors.As(err, &ce) || ce.Path != (runtime.RunPath{Runtime: "hull", Backend: "seatbelt"}) ||
+			!strings.Contains(err.Error(), "process sandbox on macOS") {
+			t.Errorf("host on a process sandbox on macOS: %v", err)
+		}
+		if err := RouteModeServed(process, rt, "relay"); err == nil {
+			t.Error("a mode this build does not serve was answered as served")
+		}
+		// The loopback port carries neither a route that vends nor one that
+		// is passthrough, so check refuses them as the run does, by route.
+		routes := []v1alpha1.Route{
+			{Name: "ok", Mode: v1alpha1.ModeEndpoint},
+			{Name: "pt", Mode: v1alpha1.ModeEndpoint, Passthrough: true},
+		}
+		err = RoutesServed(process, rt, routes)
+		if !errors.As(err, &ce) || !strings.Contains(err.Error(), "route pt is passthrough") {
+			t.Errorf("a passthrough route on a process sandbox on macOS: %v", err)
+		}
+		if err := RoutesServed(process, rt, routes[:1]); err != nil {
+			t.Errorf("an endpoint route on a process sandbox on macOS: %v", err)
+		}
+		if err := RoutesServed(p, rt, routes); err != nil {
+			t.Errorf("a microVM run was refused for its routes by the loopback check: %v", err)
+		}
+		err = RouteModeServed(process, &kindRecorder{kind: "nerdctl"}, v1alpha1.ModeEndpoint)
+		if err == nil || !strings.Contains(err.Error(), "runs no process sandbox") {
+			t.Errorf("a process run on nerdctl: %v", err)
+		}
+	})
+
+	t.Run("Linux", func(t *testing.T) {
+		if goruntime.GOOS != "linux" {
+			t.Skip("brig marks a hull as the Linux one only on a Linux host")
+		}
+		rt, _ := processHull(t, linuxProcessStub)
+		// urunc joins qemu to no gateway, so a microVM run of the profile
+		// is refused; a process sandbox joins one whatever is named.
+		t.Setenv("BRIG_HYPERVISOR", "qemu")
+		if err := RouteModeServed(p, rt, v1alpha1.ModeEndpoint); err == nil {
+			t.Fatal("a microVM on qemu was answered as serving an endpoint route")
+		}
+		for _, m := range []v1alpha1.RouteMode{v1alpha1.ModeEndpoint, v1alpha1.ModeHost} {
+			if err := RouteModeServed(process, rt, m); err != nil {
+				t.Errorf("%s on a process sandbox on Linux: %v", m, err)
+			}
+		}
+	})
+}
+
+// egressOnlyDeny and egressAllowHost are the Claude route under a deny
+// default, alone and with an allow rule that names a host.
+const (
+	egressOnlyDeny  = claudeEndpoint + "  egress:\n    default: deny\n"
+	egressAllowHost = claudeEndpoint + "  egress:\n    default: deny\n    allow:\n      - host: example.com\n"
+)
+
+// brig policy check and the run come to one answer on the egress of a
+// process run: a deny default with routes is taken on both hosts; an allow
+// rule that names a host is refused on macOS, where Seatbelt matches
+// loopback ports alone, and enforced on Linux, where the process's network
+// namespace reaches the host through hull's gateway.
+func TestPolicyCheckAndRunAgreeOnEgressForAProcessRun(t *testing.T) {
+	for _, host := range []struct {
+		name  string
+		stub  func(string) string
+		linux bool
+	}{
+		{"macOS", hullstub.MacOSProcess, false},
+		{"Linux", linuxProcessStub, true},
+	} {
+		t.Run(host.name, func(t *testing.T) {
+			if host.linux && goruntime.GOOS != "linux" {
+				t.Skip("brig marks a hull as the Linux one only on a Linux host")
+			}
+			for _, c := range []struct {
+				name, doc string
+				refused   bool
+			}{
+				{"deny only", egressOnlyDeny, false},
+				{"a host allowed", egressAllowHost, !host.linux},
+			} {
+				t.Run(c.name, func(t *testing.T) {
+					cfg, _, _ := processConfig(t, c.doc, host.stub)
+					if !cfg.processIsolation() {
+						t.Fatal("the run is not a process run")
+					}
+					skipUnwiredProcess(t, cfg)
+					checked := EgressServed(cfg.Profile, cfg.Runtime, []policy.Policy{mustPolicy(t, c.doc)})
+					run := cfg.checkBackend(cfg.hypervisor())
+					var ce *runtime.CapabilityError
+					if errors.As(run, &ce) && ce.Property != runtime.EgressPolicy {
+						t.Fatalf("the run was refused for %s, not its egress: %v", ce.Property, run)
+					}
+					if !c.refused {
+						if checked != nil || run != nil {
+							t.Errorf("policy check says %v, and the run %v; want both to take it", checked, run)
+						}
+						return
+					}
+					if checked == nil || run == nil || checked.Error() != run.Error() {
+						t.Fatalf("policy check says %v, and the run %v; want one refusal", checked, run)
+					}
+					if !errors.As(checked, &ce) || ce.Property != runtime.EgressPolicy ||
+						!strings.Contains(ce.Why, "Seatbelt matches loopback ports only") {
+						t.Errorf("the refusal does not quote Seatbelt: %v", checked)
+					}
+				})
+			}
+		})
+	}
+}
+
+// skipUnwiredProcess skips a test of what hull's CanRun answers for a
+// process run while the runtime's process checks are not built: they land
+// beside this test in the change that adds process isolation, and until then
+// every process run is refused with errProcessNotWired's words.
+func skipUnwiredProcess(t *testing.T, cfg *Config) {
+	t.Helper()
+	checker, ok := cfg.Runtime.(runtime.RunChecker)
+	if !ok {
+		return
+	}
+	err := checker.CanRun(runtime.RunSpec{Name: cfg.VMName, Isolation: IsolationProcess, Net: "none"})
+	if err != nil && strings.Contains(err.Error(), "process isolation is not wired yet") {
+		t.Skip("hull's process checks are not built in this tree yet")
 	}
 }

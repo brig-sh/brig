@@ -173,7 +173,8 @@ func routesOf(bound []policy.Policy) ([]v1alpha1.Route, map[string]string, error
 // routeRefusal is why this run cannot serve its routes, or nil. A route in a
 // mode besides endpoint is checked first (see modeRefusal). A microVM or a
 // container reaches an endpoint route at brig.internal, which hull on hvi and
-// nerdctl route to the broker; on any other run path, a run with a route is
+// nerdctl route to the broker, and a process sandbox on macOS reaches it on
+// the broker's loopback port; on any other run path, a run with a route is
 // refused rather than booted without the routes its policy names (see
 // endpointCheck).
 //
@@ -198,8 +199,8 @@ func (c *Config) routeRefusal() error {
 	// words: this refusal names the endpoint routes, and needs one.
 	if len(c.endpointRoutes()) > 0 {
 		if err := c.endpointCheck(); err != nil {
-			return fmt.Errorf("policy %s declares a route in mode endpoint or host, which the guest reaches at %s: %w",
-				c.endpointList(), injector.BrigInternal, err)
+			return fmt.Errorf("policy %s declares a route in mode endpoint or host, which the guest reaches %s: %w",
+				c.endpointList(), c.endpointWhere(), err)
 		}
 	}
 	if err := c.awsShadowRefusal(); err != nil {
@@ -214,7 +215,16 @@ func (c *Config) routeRefusal() error {
 	if err := c.gcpHomeRefusal(); err != nil {
 		return err
 	}
-	if c.Network == NetOffline {
+	// A process sandbox on macOS would reach its routes on the broker's
+	// loopback port, which leaves an offline run a way out. It is refused
+	// like any other offline run with routes. A hull without run.processProxy
+	// runs every process sandbox there with no network, isolated or offline
+	// alike, so an offline posture read back off it says nothing about which
+	// the run asked for, and refuses nothing: the loopback ports the boot
+	// allowed decide, see loopbackStale. A proxy member's record names its
+	// proxy, so offline read back off it is offline.
+	readBack := c.macProcess() && !c.macProxy() && c.netRecovery == networkRecovered && !c.netExplicit
+	if c.Network == NetOffline && !readBack {
 		return fmt.Errorf("policy %s declares routes, and this run has no network (BRIG_NETWORK=none) to "+
 			"reach them on; refusing the run rather than booting without them", c.routeList())
 	}
@@ -235,9 +245,11 @@ func (c *Config) routeRefusal() error {
 // brig.internal: a run with a route in mode endpoint, or with a service. A
 // run with a service registers its routes at the brig.internal address
 // whatever their modes, because the broker refuses routes at no address
-// beside a service that holds the divert socket at one.
+// beside a service that holds the divert socket at one. A process sandbox on
+// macOS never does: it reaches its routes on the broker's loopback port, and
+// a proxy member's gateway answers no name for it.
 func (c *Config) brigInternal() bool {
-	return c.Runtime != nil && (len(c.endpointRoutes()) > 0 || len(c.services) > 0)
+	return c.Runtime != nil && !c.macProcess() && (len(c.endpointRoutes()) > 0 || len(c.services) > 0)
 }
 
 // awsShadowVars are the variables an AWS SDK reads before the container
@@ -301,8 +313,59 @@ func (c *Config) endpointRoutes() []v1alpha1.Route {
 
 // endpointCheck is why this run's runtime cannot route brig.internal from its
 // guest to the broker, or nil.
+//
+// A process sandbox on macOS reaches no brig.internal: the broker serves its
+// endpoint routes over loopback, on the host port its Seatbelt profile
+// allows. A proxy member too: hull keeps 127.0.0.1 in its NO_PROXY, so its
+// gateway never sees broker traffic. The route mode table answers for that
+// path, and then each route the loopback port cannot carry is refused by
+// name (see injector.LoopbackRefusal), before anything is pulled or booted.
+// Nothing is probed: no gateway of hull's stands between that sandbox and
+// the broker.
 func (c *Config) endpointCheck() error {
-	return runtime.CheckBrigInternal(c.Runtime, c.routePath(), c.Network.RuntimeNet())
+	if !c.macProcess() {
+		return runtime.CheckBrigInternal(c.Runtime, c.routePath(), c.Network.RuntimeNet())
+	}
+	if err := runtime.RequireRouteMode(v1alpha1.ModeEndpoint, c.routePath()); err != nil {
+		return err
+	}
+	return c.loopbackRefusal()
+}
+
+// loopbackRefusal refuses the first route of this run, in name order, that
+// the broker's loopback port cannot carry to a process sandbox on macOS. It
+// is a CapabilityError of the route's mode on this run's path, so brig exits
+// 7, as for any route a run path cannot serve.
+func (c *Config) loopbackRefusal() error {
+	routes := slices.Clone(c.routes)
+	slices.SortFunc(routes, func(a, b v1alpha1.Route) int { return strings.Compare(a.Name, b.Name) })
+	for _, r := range routes {
+		err := injector.LoopbackRefusal(r)
+		if err == nil {
+			continue
+		}
+		mode := r.Mode
+		if mode == "" {
+			mode = v1alpha1.ModeEndpoint
+		}
+		return &runtime.CapabilityError{Property: runtime.RouteModeProperty(mode), Path: c.routePath(),
+			State: runtime.CannotEnforce, Why: err.Error(), Remedy: loopbackRemedy}
+	}
+	return nil
+}
+
+// loopbackRemedy is what to do about a route a process sandbox on macOS
+// cannot reach.
+const loopbackRemedy = "Run it as a microVM (drop --isolation process), or detach the policy"
+
+// endpointWhere is where this run's guest reaches its endpoint routes, as a
+// refusal says it: on the broker's loopback port for a process sandbox on
+// macOS, a proxy member among them, and at brig.internal for every other.
+func (c *Config) endpointWhere() string {
+	if c.macProcess() {
+		return "on the broker's loopback port"
+	}
+	return "at " + injector.BrigInternal
 }
 
 // endpointList names each route in mode endpoint, with the policy that
@@ -315,9 +378,11 @@ func (c *Config) endpointList() string {
 	return strings.Join(names, ", ")
 }
 
-// routePath is the run path this run's route modes are answered for.
+// routePath is the run path this run's route modes are answered for. A
+// process run on hull is answered for the process path of its host, whatever
+// hypervisor is named.
 func (c *Config) routePath() runtime.RunPath {
-	return runtime.RoutePath(c.Runtime, c.hypervisor())
+	return runtime.RoutePathFor(c.Runtime, c.hypervisor(), c.isolationMode)
 }
 
 // routeList names each policy with its routes, the way a refusal does.
@@ -383,7 +448,7 @@ func (c *Config) serveRoutes(set creds.Set) error {
 	}
 	// The broker may have to start first.
 	end := c.phase("registering " + c.VMName + " with the credential broker")
-	_, added, err := b.Register(s)
+	port, added, err := b.Register(s)
 	end()
 	if err != nil {
 		// A credential the broker could not vend is the user's to fix on
@@ -434,12 +499,17 @@ func (c *Config) serveRoutes(set creds.Set) error {
 		}
 		tokens[r.Name] = token
 	}
-	ep := injector.HostEndpoint{Transport: injector.TransportBrigInternal}
+	// A process sandbox on macOS reaches the broker on the port it serves
+	// routes on, which hull is told to allow; every other guest reaches
+	// brig.internal. A proxy member stays on that port: hull keeps 127.0.0.1
+	// in its NO_PROXY, so route traffic never goes through its gateway.
+	ep := injector.EndpointFor(c.macProcess(), port)
 	vars, err := ep.GuestEnv(c.VMName, c.routes, tokens, added.Regions, set.Vars)
 	if err != nil {
 		return err
 	}
 	c.routeVars = vars
+	c.routePorts = ep.LoopbackPorts()
 	return nil
 }
 

@@ -64,6 +64,10 @@ type BootRecord struct {
 	// boot. Every exec checks the file against it. Nil when the agent is the
 	// image's.
 	AgentBinary *BootAgentBinary `json:"agentBinary,omitempty"`
+	// LoopbackPorts are the host loopback ports hull allowed a process
+	// sandbox on macOS to reach, which its Seatbelt profile fixes at boot. A
+	// later line whose routes use another port restarts the sandbox.
+	LoopbackPorts []int `json:"loopbackPorts,omitempty"`
 }
 
 // BootAgentBinary is the agent binary a process sandbox was booted to exec,
@@ -160,6 +164,9 @@ func (c *Config) bootRecord(now time.Time) BootRecord {
 	// and its record says what it is, so a later line joins it as one.
 	if c.processIsolation() {
 		rec.Isolation = IsolationProcess
+		if c.macProcess() {
+			rec.LoopbackPorts = slices.Clone(c.routePorts)
+		}
 		rec.AgentBinary = c.agentPin
 		if rec.AgentBinary == nil {
 			// A record built without EnsureRunning's read, as a test builds

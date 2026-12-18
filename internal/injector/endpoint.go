@@ -2,6 +2,7 @@ package injector
 
 import (
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,11 @@ const (
 	// broker's divert socket by its destination, for the divert handler of
 	// a route mode a build registers besides endpoint.
 	TransportDivert Transport = "divert"
+	// TransportLoopback is plain HTTP to the broker's loopback port. It
+	// serves a process sandbox on macOS, whose Seatbelt profile allows that
+	// one host port and no other address, so there is no brig.internal to
+	// reach and no CA to hand it.
+	TransportLoopback Transport = "loopback"
 )
 
 // BrigInternal is the name a microVM guest reaches the broker by.
@@ -51,11 +57,57 @@ const GuestCABundlePath = "/brig/ca/bundle.pem"
 // a guest is handed to use a route.
 type HostEndpoint struct {
 	Transport Transport
+	// Port is the broker's loopback port, for the loopback transport.
+	Port int
+}
+
+// EndpointFor returns where a sandbox reaches the broker: over loopback on
+// port, for a process sandbox on macOS, a proxy member among them, and
+// through brig.internal for every other sandbox.
+func EndpointFor(loopback bool, port int) HostEndpoint {
+	if loopback {
+		return HostEndpoint{Transport: TransportLoopback, Port: port}
+	}
+	return HostEndpoint{Transport: TransportBrigInternal}
 }
 
 // Base is the origin a route URL starts with.
 func (e HostEndpoint) Base() string {
+	if e.Transport == TransportLoopback {
+		return "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(e.Port))
+	}
 	return "https://" + BrigInternal
+}
+
+// LoopbackPorts are the host loopback ports a sandbox of this endpoint must
+// be allowed to reach: the broker's on loopback, and none through
+// brig.internal, which the gateway serves.
+func (e HostEndpoint) LoopbackPorts() []int {
+	if e.Transport == TransportLoopback {
+		return []int{e.Port}
+	}
+	return nil
+}
+
+// LoopbackRefusal refuses a route a process sandbox on macOS cannot use over
+// the loopback port, or returns nil. Only an endpoint route is served there:
+// the loopback port carries the sandbox and the route in its path, and the
+// sandbox reaches the broker at no other address, through its gateway's
+// proxy or otherwise. GuestEnv asks it on loopback, and a run asks it before anything
+// boots, so the two refuse the same routes.
+func LoopbackRefusal(r v1alpha1.Route) error {
+	switch {
+	case r.Mode == v1alpha1.ModeHost:
+		return fmt.Errorf("route %s is in mode host, which a process sandbox on macOS cannot reach: it "+
+			"reaches its routes only on the broker's loopback port", r.Name)
+	case r.Vends():
+		return fmt.Errorf("route %s vends, and the link-local address it is fetched from is not reachable "+
+			"from a process sandbox on macOS", r.Name)
+	case r.Passthrough:
+		return fmt.Errorf("route %s is passthrough, which the broker binds to the sandbox by where the "+
+			"request arrived; the loopback port names no sandbox, so it is not served there", r.Name)
+	}
+	return nil
 }
 
 // URL is the URL of one route of one sandbox.
@@ -144,6 +196,12 @@ func TokenVar(route string) string {
 // regions maps a route name to the region {route.region} stands for; a route
 // that uses it and has none is refused.
 //
+// Over loopback, the transport of a process sandbox on macOS, {route.url} is
+// the broker's loopback URL and no CA is named, since the URL is plain HTTP.
+// A route in mode host, one that vends and one that is passthrough are
+// refused by name before any variable is built: none of them is reachable
+// on the loopback port.
+//
 // Nothing is written into the guest home. A session token is marked Secret,
 // so it never goes on a command line. tokens maps a route name to its token.
 // forwarded is what the guest already gets: git entries of its own through
@@ -156,6 +214,13 @@ func (e HostEndpoint) GuestEnv(sandbox string, routes []v1alpha1.Route, tokens m
 	gcloud := false
 	sorted := append([]v1alpha1.Route(nil), routes...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	if e.Transport == TransportLoopback {
+		for _, r := range sorted {
+			if err := LoopbackRefusal(r); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for _, r := range sorted {
 		// The name goes into a URL path and a shell variable name. The
 		// policy grammar refuses one that maps to another route's

@@ -349,6 +349,15 @@ func (c *Config) mcpRefusal() error {
 		return fmt.Errorf("%s %s MCP servers, which brig serves only to claude-code, so %s "+
 			"would get none; run claude-code, or %s", list, declares, c.mcpAgent(), wayOut)
 	}
+	// Ahead of brigInternalRefusal, in words of its own: the servers are
+	// what the user named, and no network setting would bring them back.
+	// A process sandbox on macOS reaches the broker only on its loopback
+	// port, which serves routes alone, a proxy member among them.
+	if c.Runtime != nil && c.macProcess() {
+		return fmt.Errorf("%s %s MCP servers, and the MCP servers of this run are served at %s, which a "+
+			"process sandbox on macOS does not reach: it reaches the broker only on its loopback port, which "+
+			"serves routes alone; run it as a microVM or %s", list, declares, injector.BrigInternal, wayOut)
+	}
 	return c.brigInternalRefusal("each MCP server of " + list)
 }
 

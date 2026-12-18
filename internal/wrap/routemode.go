@@ -139,24 +139,95 @@ func checkMode(m v1alpha1.RouteMode, env Env, rt runtime.Runtime, path runtime.R
 // RouteModeServed returns why a run of p on rt cannot serve a route in mode m,
 // or nil. It is the check a boot makes, for brig policy check: the runtime
 // and hypervisor the run would use, and the network a route takes.
+//
+// The isolation is the run's: BRIG_ISOLATION, then the profile's isolation:.
+// A process run is answered for the process path of its host, and names no
+// hypervisor, which hull does not read for one. On macOS the broker serves
+// an endpoint route over loopback and nothing is probed, and a route in mode
+// host, which is reached at a name under brig.internal, is refused there.
 func RouteModeServed(p profile.Profile, rt runtime.Runtime, m v1alpha1.RouteMode) error {
 	env := NewEnv(p.Name, nil)
+	isolation, _, _, err := resolveIsolation("", env, p, "")
+	if err != nil {
+		return err
+	}
 	// A route takes the isolated posture, unless the run is offline.
 	net := NetIsolated.RuntimeNet()
 	if env.String("NETWORK", p.Network) == string(NetOffline) {
 		net = NetOffline.RuntimeNet()
 	}
-	hypervisor := env.String("HYPERVISOR", p.Hypervisor)
-	path := runtime.RoutePath(rt, hypervisor)
+	hypervisor := servedHypervisor(env, p, isolation)
+	path := runtime.RoutePathFor(rt, hypervisor, isolation)
 	if err := runtime.RequireGatewayMonitor(runtime.RouteModeProperty(m), rt, hypervisor, net); err != nil {
 		return err
 	}
+	// A runtime besides hull runs no process sandbox. runtime.EgressServed
+	// refuses one in the words the run's CanRun uses, and asks nothing
+	// else of a spec that carries no rule.
+	if isolation == IsolationProcess {
+		if err := runtime.EgressServed(rt, "", runtime.RunSpec{Isolation: isolation}); err != nil {
+			return err
+		}
+	}
+	loopback := isolation == IsolationProcess && !runtime.IsLinuxHull(rt)
 	switch {
+	case loopback && m == v1alpha1.ModeHost:
+		return &runtime.CapabilityError{Property: runtime.RouteModeProperty(m), Path: path,
+			State: runtime.CannotEnforce, Why: hostOverLoopbackWhy, Remedy: loopbackRemedy}
+	case loopback && m.AtBrigInternal():
+		return runtime.RequireRouteMode(m, path)
 	case m.AtBrigInternal():
 		return runtime.CheckBrigInternal(rt, path, net)
 	default:
 		return checkMode(m, env, rt, path, net)
 	}
+}
+
+// RoutesServed returns why a run of p on rt cannot carry the routes the bound
+// policies declare, beyond what their modes allow: on macOS a process sandbox
+// reaches the broker over its loopback port alone, which cannot carry a route
+// that vends or is passthrough. It is the check the run's endpointCheck makes
+// route by route, for brig policy check, or nil.
+func RoutesServed(p profile.Profile, rt runtime.Runtime, routes []v1alpha1.Route) error {
+	env := NewEnv(p.Name, nil)
+	isolation, _, _, err := resolveIsolation("", env, p, "")
+	if err != nil {
+		return err
+	}
+	if isolation != IsolationProcess || runtime.IsLinuxHull(rt) {
+		return nil
+	}
+	routes = slices.Clone(routes)
+	slices.SortFunc(routes, func(a, b v1alpha1.Route) int { return strings.Compare(a.Name, b.Name) })
+	path := runtime.RoutePathFor(rt, "", isolation)
+	for _, r := range routes {
+		rerr := injector.LoopbackRefusal(r)
+		if rerr == nil {
+			continue
+		}
+		mode := r.Mode
+		if mode == "" {
+			mode = v1alpha1.ModeEndpoint
+		}
+		return &runtime.CapabilityError{Property: runtime.RouteModeProperty(mode), Path: path,
+			State: runtime.CannotEnforce, Why: rerr.Error(), Remedy: loopbackRemedy}
+	}
+	return nil
+}
+
+// hostOverLoopbackWhy is why a process sandbox on macOS cannot reach a route
+// in mode host, in the words injector.LoopbackRefusal uses for one route.
+const hostOverLoopbackWhy = "a route in mode host is reached at a name of its own under brig.internal, which " +
+	"a process sandbox on macOS cannot reach: it reaches its routes only on the broker's loopback port"
+
+// servedHypervisor is the hypervisor brig policy check answers a run of p
+// for: BRIG_HYPERVISOR, then the profile's, and none for a process run, which
+// hull runs on no hypervisor.
+func servedHypervisor(env Env, p profile.Profile, isolation string) string {
+	if isolation == IsolationProcess {
+		return ""
+	}
+	return env.String("HYPERVISOR", p.Hypervisor)
 }
 
 // EgressServed returns why a run of p on rt would be refused for the egress
@@ -165,14 +236,24 @@ func RouteModeServed(p profile.Profile, rt runtime.Runtime, m v1alpha1.RouteMode
 // otherwise printed its general note and exited 0 for a policy the run then
 // refused with exit 7. A policy takes the isolated posture, unless the run is
 // offline, which reaches no network and so satisfies any rules.
+//
+// A process run is answered for the process path of its host, as the run's
+// CanRun answers it: on macOS a proxy member's gateway enforces a rule that
+// names a host or a range, and Seatbelt alone, on a hull without
+// run.processProxy, admits none; on Linux the gateway the process joins
+// enforces them.
 func EgressServed(p profile.Profile, rt runtime.Runtime, bound []policy.Policy) error {
 	env := NewEnv(p.Name, nil)
+	isolation, _, _, err := resolveIsolation("", env, p, "")
+	if err != nil {
+		return err
+	}
 	net := NetIsolated.RuntimeNet()
 	if env.String("NETWORK", p.Network) == string(NetOffline) {
 		net = NetOffline.RuntimeNet()
 	}
-	spec := runtime.RunSpec{Net: net, Egress: runtimeEgress(policy.Merge(bound))}
-	return runtime.EgressServed(rt, env.String("HYPERVISOR", p.Hypervisor), spec)
+	spec := runtime.RunSpec{Net: net, Egress: runtimeEgress(policy.Merge(bound)), Isolation: isolation}
+	return runtime.EgressServed(rt, servedHypervisor(env, p, isolation), spec)
 }
 
 // MCPServed returns why a run of p on rt would be refused for the MCP servers
@@ -186,11 +267,16 @@ func EgressServed(p profile.Profile, rt runtime.Runtime, bound []policy.Policy) 
 // hooked such a server is not refused for its missing credential.
 func MCPServed(p profile.Profile, rt runtime.Runtime, servers []policy.MCPEntry, hooked bool) error {
 	env := NewEnv(p.Name, nil)
+	isolation, setting, _, err := resolveIsolation("", env, p, "")
+	if err != nil {
+		return err
+	}
 	net := NetIsolated
 	if env.String("NETWORK", p.Network) == string(NetOffline) {
 		net = NetOffline
 	}
-	c := &Config{Profile: p, Runtime: rt, Network: net, env: env, mcp: servers}
+	c := &Config{Profile: p, Runtime: rt, Network: net, env: env, mcp: servers,
+		isolationMode: isolation, isolationSetting: setting}
 	if hooked {
 		c.mcpSources = map[string]MCPCredentialSource{}
 		for _, e := range servers {

@@ -68,10 +68,14 @@ func (c *Config) mcpServerNames() []string {
 
 // routeTransport is the transport this run's guest reaches its routes by. A
 // run whose routes are all in modes besides endpoint reaches them by the
-// divert.
+// divert. A process sandbox on macOS reaches its endpoint routes over
+// loopback, on the broker's port, a proxy member among them.
 func (c *Config) routeTransport() injector.Transport {
 	if len(c.routes) > 0 && len(c.endpointRoutes()) == 0 {
 		return injector.TransportDivert
+	}
+	if c.macProcess() && len(c.endpointRoutes()) > 0 {
+		return injector.TransportLoopback
 	}
 	return injector.TransportBrigInternal
 }
@@ -116,7 +120,7 @@ func (c *Config) brokerLine() string {
 		// A run that vends may be refused by the link-local probe, not by
 		// brig.internal, so it does not name one of them.
 		what := injector.BrigInternal
-		if c.vends() {
+		if c.vends() || c.macProcess() {
 			what = "this run's routes"
 		}
 		parts = append(parts, "refused: this run cannot route "+what+" to the broker; brig info --json says why")
@@ -161,6 +165,11 @@ func (c *Config) servedModes() []string {
 	}
 	for _, m := range runtime.ServedModes(c.routePath()) {
 		switch {
+		// A host route is reached at its own name under brig.internal,
+		// which a process sandbox on macOS does not reach: it reaches its
+		// routes only on the broker's loopback port.
+		case m == v1alpha1.ModeHost && c.macProcess():
+			continue
 		case m.AtBrigInternal():
 			if c.endpointAnswer().State != runtime.Enforced {
 				continue
@@ -178,7 +187,10 @@ func (c *Config) servedModes() []string {
 // CheckBrigInternal has the last word.
 func (c *Config) endpointAnswer() runtime.ModeRecord {
 	r := runtime.ModeAnswer(v1alpha1.ModeEndpoint, c.routePath())
-	if r.State != runtime.Enforced {
+	// A process sandbox on macOS reaches the broker over loopback, and the
+	// table has the last word: what endpointCheck adds there refuses one
+	// route by name, not the mode.
+	if r.State != runtime.Enforced || c.macProcess() {
 		return r
 	}
 	var ce *runtime.CapabilityError

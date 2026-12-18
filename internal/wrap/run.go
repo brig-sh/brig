@@ -385,6 +385,17 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			if err := c.serveMCP(); err != nil {
 				return err
 			}
+			// A third thing a live process sandbox cannot change: the
+			// loopback ports its Seatbelt profile allows. serveRoutes has
+			// just settled the port this run's routes use, and a sandbox
+			// booted without it would refuse every request of the agent.
+			// Restarted by falling out of the switch to the boot below.
+			if why := c.loopbackStale(); why != "" {
+				c.warnf("%s", notice.New(why).
+					Note("a process sandbox's loopback ports are fixed when it boots, so brig restarts it").
+					Note("%s", disconnects))
+				break
+			}
 			// The guest has confirmed this workspace, so record it. Nothing has
 			// changed for a session brig already knows about; for one created
 			// before the index existed, this is where its entry appears.
@@ -1509,10 +1520,35 @@ func (c *Config) execSpec(set creds.Set, argv []string, tty bool) runtime.ExecSp
 		Cmd:     c.hostPathArgv(c.agentCommand(argv)),
 		Cwd:     c.GuestCwd,
 		TTY:     tty,
-		Env:     c.guestEnv(set),
+		Env:     c.withClaudeTmpdir(c.guestEnv(set)),
 		Counted: true,
 		Relay:   c.Relay,
 	}
+}
+
+// claudeTmpdirVar names the directory Claude Code keeps its temporary files
+// and its messaging sockets in: claude-<uid> and cc-socks/<pid>.sock under
+// it. Unset, both go under /tmp.
+const claudeTmpdirVar = "CLAUDE_CODE_TMPDIR"
+
+// withClaudeTmpdir adds CLAUDE_CODE_TMPDIR, set to hull's instance tmp, to
+// vars on a process sandbox on macOS, unless vars name it already.
+//
+// The sandbox cannot write /tmp, and it must not: Claude Code sessions
+// outside any sandbox keep their sockets there. hull allows the instance its
+// own unix sockets under its tmp. Only an exec takes it, since the instance
+// tmp is known once the sandbox exists. A Linux process sandbox has a /tmp
+// of its own and needs none.
+func (c *Config) withClaudeTmpdir(vars []runtime.Var) []runtime.Var {
+	if !c.macProcess() || c.instanceTmp == "" {
+		return vars
+	}
+	for _, v := range vars {
+		if v.Name == claudeTmpdirVar {
+			return vars
+		}
+	}
+	return append(vars, runtime.Var{Name: claudeTmpdirVar, Value: c.instanceTmp})
 }
 
 // projectVar names the guest variable that carries GuestProject.

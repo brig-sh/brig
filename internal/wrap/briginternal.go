@@ -177,15 +177,28 @@ func (c *Config) brigInternalRefusal(what string) error {
 	if c.Runtime == nil {
 		return nil
 	}
+	// No gateway answers brig.internal to a process sandbox on macOS: it
+	// reaches the broker only on its loopback port, which serves routes
+	// alone, and a proxy member's gateway diverts nothing.
+	if c.macProcess() {
+		return fmt.Errorf("%s: a guest service is served at %s, which a process sandbox on macOS does not "+
+			"reach: it reaches the broker only on its loopback port, which serves routes alone; run it as a "+
+			"microVM (drop --isolation process)", what, injector.BrigInternal)
+	}
 	if c.Network == NetOffline {
 		return fmt.Errorf("%s is served to the guest at %s, which an offline run cannot reach; "+
 			"run with --network isolated", what, injector.BrigInternal)
 	}
 	// hull on Linux routes brig.internal only on hvi. Asked here, as brig
 	// policy check asks it, or hull refuses the boot as a policy nothing
-	// enforces, on a run that has none.
+	// enforces, on a run that has none. A process sandbox there joins the
+	// gateway whatever hypervisor is named, so none is.
+	hypervisor := c.hypervisor()
+	if c.processIsolation() {
+		hypervisor = ""
+	}
 	err := runtime.RequireGatewayMonitor(runtime.RouteModeProperty(v1alpha1.ModeEndpoint), c.Runtime,
-		c.hypervisor(), c.Network.RuntimeNet())
+		hypervisor, c.Network.RuntimeNet())
 	if err == nil {
 		err = c.endpointCheck()
 	}

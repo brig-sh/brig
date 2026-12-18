@@ -308,9 +308,25 @@ type processRuntime struct {
 	probes           [][]string
 	replaced         int
 	resolved         int
+	// caps is what ProcessCaps reports, none by default, and rec the record
+	// ProcessRecord reads back for the running sandbox.
+	caps runtime.ProcessCaps
+	rec  runtime.ProcessRecord
+	// lastSpec is the spec the last Run received, which a case asserts on
+	// rather than on what wrap meant to hand it.
+	lastSpec runtime.RunSpec
 }
 
 func (r *processRuntime) Bin() string { return "hull" }
+
+func (r *processRuntime) Run(spec runtime.RunSpec) error {
+	r.lastSpec = spec
+	return r.livenessRuntime.Run(spec)
+}
+
+func (r *processRuntime) ProcessCaps() runtime.ProcessCaps { return r.caps }
+
+func (r *processRuntime) ProcessRecord(string) (runtime.ProcessRecord, error) { return r.rec, nil }
 
 func (r *processRuntime) Isolation(spec runtime.RunSpec) runtime.Isolation {
 	if spec.Isolation == runtime.IsolationModeProcess {
@@ -1167,5 +1183,26 @@ func TestAProcessRefusalDoesNotStopLoadReachingTheSandbox(t *testing.T) {
 	}
 	if err := c.sessionRefusal(); err == nil || !strings.Contains(err.Error(), "graphical window") {
 		t.Errorf("the boot's refusal: %v", err)
+	}
+}
+
+// A running process sandbox's Seatbelt profile allows the ports it booted
+// with, so a route on another port restarts it.
+func TestALoopbackPortTheBootDidNotAllowRestartsAProcessSandbox(t *testing.T) {
+	isolateHome(t)
+	c := mustLoadProcess(t, testProfile(t, ""), Options{Isolation: IsolationProcess}, newProcessRuntime(t))
+	c.recordedIsolation = IsolationProcess
+	c.routePorts = []int{4100}
+	if c.loopbackStale() == "" {
+		t.Error("a sandbox booted with no port was kept for a route on 4100")
+	}
+	c.recordedPorts = []int{4100}
+	if got := c.loopbackStale(); got != "" {
+		t.Errorf("a sandbox booted with 4100 was restarted: %s", got)
+	}
+	c.recordedIsolation = ""
+	c.recordedPorts = nil
+	if got := c.loopbackStale(); got != "" {
+		t.Errorf("a sandbox with no boot record was restarted: %s", got)
 	}
 }
