@@ -448,6 +448,12 @@ type Event struct {
 	Offset  int64          `json:"offset"`
 	Line    string         `json:"line"`
 	Parsed  map[string]any `json:"parsed,omitempty"`
+	// NewForm is a line of a form that a deployment older than the form
+	// rejects though it takes the kind. Rejected as a probe, it says nothing
+	// of the kind, so the kind goes on and the line is let go: the older
+	// deployment could never store it, and held, it would hold every line
+	// of the kind behind it. It is not sent.
+	NewForm bool `json:"-"`
 }
 
 // EventsResult is R21's answer.
