@@ -25,7 +25,8 @@ type ORASPuller struct {
 }
 
 // Pull implements Puller. A credential goes to oras in a 0600 registry config
-// file in its own 0700 directory, removed when the pull ends.
+// file in its own 0700 directory, removed when the pull ends. An anonymous
+// pull gets an empty one, so the host's Docker config is never read.
 func (p ORASPuller) Pull(ctx context.Context, ref string, cred Credential, dir string) error {
 	bin := p.Bin
 	if bin == "" {
@@ -40,9 +41,7 @@ func (p ORASPuller) Pull(ctx context.Context, ref string, cred Credential, dir s
 		return err
 	}
 	defer cleanup()
-	if cfgDir != "" {
-		args = append(args, "--registry-config", filepath.Join(cfgDir, "config.json"))
-	}
+	args = append(args, "--registry-config", filepath.Join(cfgDir, "config.json"))
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = toolEnv("")
 	return runTool(p.Run, cmd, "oras pull")
@@ -59,7 +58,8 @@ type CosignVerifier struct {
 }
 
 // VerifyImage implements ImageVerifier. A credential reaches cosign through
-// DOCKER_CONFIG, which names a 0700 directory holding a 0600 config.json.
+// DOCKER_CONFIG, which names a 0700 directory holding a 0600 config.json. An
+// anonymous check gets an empty one, so the host's Docker config is never read.
 func (c CosignVerifier) VerifyImage(ctx context.Context, ref string, signer Signer, cred Credential) error {
 	bin := c.Bin
 	if bin == "" {
@@ -120,22 +120,30 @@ func writeSignerKey(b64 string) (string, func(), error) {
 }
 
 // registryConfig writes a docker-style registry config holding cred, in a
-// fresh 0700 directory, and returns the directory and its cleanup. With no
-// token it writes nothing and returns "".
+// fresh 0700 directory, and returns the directory and its cleanup.
 //
 // The token goes in registrytoken, which oras and cosign send as the bearer
 // token. ghcr.io refuses the same token as a basic-auth password, because a
 // basic credential is exchanged at its token endpoint again.
+//
+// With no token the config is "{}", and it is still written. An anonymous pull
+// that wrote nothing left oras and cosign to read ~/.docker/config.json, as
+// HOME is in toolEnv, and to run the credential helper named there before any
+// request. A credsStore left by a Docker Desktop that was removed failed the
+// pull, and one whose app was not running hung it. "{}" and not an empty
+// directory, because with no config.json cosign's keychain reads podman's
+// auth.json next.
 func registryConfig(cred Credential) (string, func(), error) {
-	if cred.Token == "" {
-		return "", func() {}, nil
-	}
 	dir, err := os.MkdirTemp("", "brig-introspection-auth-")
 	if err != nil {
 		return "", nil, err
 	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
-	b, err := json.Marshal(map[string]any{"auths": map[string]any{cred.Registry: map[string]string{"registrytoken": cred.Token}}})
+	cfg := map[string]any{}
+	if cred.Token != "" {
+		cfg["auths"] = map[string]any{cred.Registry: map[string]string{"registrytoken": cred.Token}}
+	}
+	b, err := json.Marshal(cfg)
 	if err != nil {
 		cleanup()
 		return "", nil, err
@@ -148,7 +156,8 @@ func registryConfig(cred Credential) (string, func(), error) {
 }
 
 // toolEnv is the environment oras and cosign run with: an allowlist of the
-// caller's, plus DOCKER_CONFIG when a credential directory is given.
+// caller's, plus DOCKER_CONFIG when a config directory is given. oras is given
+// none and reads --registry-config instead.
 func toolEnv(dockerConfig string) []string {
 	var env []string
 	for _, kv := range os.Environ() {

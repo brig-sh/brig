@@ -770,3 +770,66 @@ func TestTheWardenEnrollmentIsVouchedByTheHost(t *testing.T) {
 		t.Fatal("a key file was written")
 	}
 }
+
+// With no vended token the pull is anonymous, and the host's Docker config
+// must not take part. It names a credential helper that is not installed, the
+// leftover of a Docker Desktop that was removed, and oras and cosign run that
+// helper before any request when they read it. Both get an empty config of
+// their own, and it is gone when the call returns.
+func TestAnAnonymousPullNeverReadsTheHostDockerConfig(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".docker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	host := `{"credsStore":"brigtestnosuchhelper","auths":{"ghcr.io":{"auth":"c2VjcmV0"}}}`
+	if err := os.WriteFile(filepath.Join(home, ".docker", "config.json"), []byte(host), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("DOCKER_CONFIG", filepath.Join(home, ".docker"))
+
+	var configs []string
+	capture := func(c *exec.Cmd) ([]byte, error) {
+		var path string
+		for _, kv := range c.Env {
+			if v, ok := strings.CutPrefix(kv, "DOCKER_CONFIG="); ok {
+				path = filepath.Join(v, "config.json")
+			}
+		}
+		for i, a := range c.Args {
+			if a == "--registry-config" {
+				path = c.Args[i+1]
+			}
+		}
+		if path == "" {
+			t.Errorf("%s ran with no config of its own, so it reads ~/.docker:\n%s",
+				filepath.Base(c.Path), strings.Join(append(c.Args, c.Env...), "\n"))
+			return nil, nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Errorf("%s: %v", filepath.Base(c.Path), err)
+			return nil, nil
+		}
+		if got := strings.TrimSpace(string(raw)); got != "{}" {
+			t.Errorf("%s got config %s, want {}", filepath.Base(c.Path), got)
+		}
+		configs = append(configs, path)
+		return nil, nil
+	}
+	ref := testRepo + "@" + testManifest
+	if err := (ORASPuller{Run: capture}).Pull(context.Background(), ref, Credential{}, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := (CosignVerifier{Run: capture}).VerifyImage(context.Background(), ref, Signer{IdentityRegexp: testIdentity, Issuer: testIssuer}, Credential{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(configs) != 2 {
+		t.Fatalf("saw %d configs, want 2 (oras, cosign)", len(configs))
+	}
+	for _, p := range configs {
+		if _, err := os.Stat(filepath.Dir(p)); !os.IsNotExist(err) {
+			t.Errorf("the config made for the call is still there: %s (%v)", p, err)
+		}
+	}
+}
