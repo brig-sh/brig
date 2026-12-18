@@ -33,7 +33,11 @@
 // deployment through the runtime's egress swap, with the relaxation's
 // not_after as the deadline the enforcer holds, and puts the base back at once
 // when a fresh lease loses it before then. Each swap or revert that took is one
-// relaxation line, sent as the run journal's lines are.
+// relaxation line, sent as the run journal's lines are. An early end reaches
+// the host only through a renewal: while the agent cannot renew, as with an
+// expired sign-in or the deployment out of reach, the relaxation stays until
+// the kept lease expires, when the gate stops the agent and it puts the base
+// back, or until the relaxation's not_after, whichever comes first.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
