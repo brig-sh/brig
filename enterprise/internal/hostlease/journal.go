@@ -56,8 +56,17 @@ func NewJournalEntry(now time.Time, sandbox, ref, imageDigest string, d Decision
 		Deployment: d.Deployment, Ref: ref, ImageDigest: imageDigest, LeaseState: d.LeaseState()}
 	if d.Lease != nil {
 		e.LeaseExpiresAt = d.Lease.ExpiresAt.UTC().Format(time.RFC3339)
-		if d.Lease.Policy != nil {
-			e.PolicyScope, e.PolicyRevision = d.Lease.Policy.Scope, strconv.FormatInt(d.Lease.Policy.Revision, 10)
+		if p := d.Lease.Policy; p != nil {
+			e.PolicyRevision = strconv.FormatInt(p.Revision, 10)
+			// An Empty policy binds nothing, so the run went under the local
+			// rules, not the lease's base. Its scope is left out: the agent
+			// swaps a relaxation only into a sandbox journaled under the
+			// lease's scope, and a later revision of the same scope that is
+			// not Empty would otherwise swap over the local rules and report
+			// it applied.
+			if !p.Empty {
+				e.PolicyScope = p.Scope
+			}
 		}
 	}
 	return e
