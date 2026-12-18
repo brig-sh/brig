@@ -40,14 +40,8 @@ func (p Policy) timeoutDetail(ref string) string {
 // Docker Desktop that is no longer installed failed every check with "error
 // getting credentials", reported as a registry that cannot be reached, and a
 // Docker Desktop that is installed but not running hung each one for
-// cosignTimeout. So under a shipped policy cosign gets a Docker config of its
-// own, empty, and the check does not depend on Docker being set up on the
-// host at all.
-//
-// The directory holds a config.json of "{}", not nothing. With no config.json
-// in DOCKER_CONFIG and none in ~/.docker, cosign's keychain looks for podman's
-// auth.json next, and that is host state too. It is made with MkdirTemp, mode
-// 0700, so no other user of the machine can put a config.json in it first.
+// cosignTimeout. So under a shipped policy cosign gets an empty Docker config,
+// and the check does not depend on Docker being set up on the host at all.
 //
 // A replaced policy keeps the host's config: it can point at a private
 // registry, and the credentials for that live there.
@@ -55,14 +49,26 @@ func (p Policy) cosignEnv() (env []string, cleanup func(), err error) {
 	if p.Replaced() {
 		return nil, func() {}, nil
 	}
-	dir, err := os.MkdirTemp("", "brig-cosign-docker-")
+	return EmptyDockerConfig()
+}
+
+// EmptyDockerConfig makes a Docker config that names no credentials and no
+// credential helper, for a client that fetches a public package. It returns
+// the environment that points a client at it, and a function that removes it.
+//
+// The directory holds a config.json of "{}", not nothing. With no config.json
+// in DOCKER_CONFIG and none in ~/.docker, cosign's keychain looks for podman's
+// auth.json next, and that is host state too. It is made with MkdirTemp, mode
+// 0700, so no other user of the machine can put a config.json in it first.
+func EmptyDockerConfig() (env []string, cleanup func(), err error) {
+	dir, err := os.MkdirTemp("", "brig-docker-config-")
 	if err != nil {
-		return nil, nil, fmt.Errorf("make an empty Docker config for cosign: %w", err)
+		return nil, nil, fmt.Errorf("make an empty Docker config: %w", err)
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}\n"), 0o600); err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("make an empty Docker config for cosign: %w", err)
+		return nil, nil, fmt.Errorf("make an empty Docker config: %w", err)
 	}
 	return []string{"DOCKER_CONFIG=" + dir}, cleanup, nil
 }
