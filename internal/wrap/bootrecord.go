@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"time"
 
@@ -154,11 +156,97 @@ func (c *Config) bootRecord(now time.Time) BootRecord {
 		rec.Image.Verification.Trust = &BootTrust{Registry: p.Registry, Identity: p.Identity,
 			Issuer: p.Issuer, Replaced: p.Replaced()}
 	}
+	// A process sandbox boots no kernel, so it has no boot assets to record,
+	// and its record says what it is, so a later line joins it as one.
+	if c.processIsolation() {
+		rec.Isolation = IsolationProcess
+		rec.AgentBinary = c.agentPin
+		if rec.AgentBinary == nil {
+			// A record built without EnsureRunning's read, as a test builds
+			// one. A file that cannot be read is pinned to nothing, which no
+			// exec matches.
+			pin, err := c.agentBinaryPin()
+			if err != nil {
+				pin = &BootAgentBinary{Path: c.execHost()}
+			}
+			rec.AgentBinary = pin
+		}
+		return rec
+	}
 	if c.Profile.GenericBoot && c.Verify != verify.Off {
 		rec.BootAssets = &BootAssets{Verified: slices.Contains(c.verified, "boot assets"),
 			Digest: c.bundleDigest}
 	}
 	return rec
+}
+
+// agentBinaryPin reads the agent binary a process sandbox on macOS execs from
+// the host, the profile's process.execHost, and returns it with its sha256:
+// what the boot record keeps and every exec checks. Nil when the run names
+// none.
+func (c *Config) agentBinaryPin() (*BootAgentBinary, error) {
+	bin := c.execHost()
+	if bin == "" {
+		return nil, nil
+	}
+	sum, err := fileSHA256(bin)
+	if err != nil {
+		return nil, fmt.Errorf("process.execHost names %s, and brig cannot read it to pin it: %w", bin, err)
+	}
+	return &BootAgentBinary{Path: bin, SHA256: sum}, nil
+}
+
+// fileSHA256 is the sha256 of the file at p, in hex.
+func fileSHA256(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// checkAgentBinary refuses an exec into a sandbox whose agent binary is not
+// the file it was booted to run: the boot record pinned the sha256 of
+// process.execHost, and the file on the host now has another. nil when the
+// record pins none, which is every sandbox but a process one on macOS that
+// names its agent.
+func (c *Config) checkAgentBinary() error {
+	rec, ok := BootRecords()[c.VMName]
+	// The binary the exec runs is the profile's today, and the pin is of the
+	// one the sandbox was booted with: a profile edited to name another
+	// binary since would otherwise run it unpinned.
+	if want := c.execHost(); want != "" {
+		if !ok || rec.AgentBinary == nil || rec.AgentBinary.Path != want {
+			pinned := "no agent binary"
+			if ok && rec.AgentBinary != nil {
+				pinned = rec.AgentBinary.Path
+			}
+			return fmt.Errorf("process.execHost names %s, and the sandbox %s was booted pinning %s; "+
+				"`%s` and run again, which pins it anew", want, c.VMName, pinned, c.stopCommand())
+		}
+	}
+	if !ok || rec.AgentBinary == nil {
+		return nil
+	}
+	pin := rec.AgentBinary
+	now, err := fileSHA256(pin.Path)
+	if err != nil {
+		now = "unreadable: " + err.Error()
+	}
+	if pin.SHA256 != "" && now == pin.SHA256 {
+		return nil
+	}
+	recorded := pin.SHA256
+	if recorded == "" {
+		recorded = "none"
+	}
+	return fmt.Errorf("the agent binary %s changed since the sandbox was booted (recorded %s, now %s); "+
+		"`%s` and run again, which pins it anew", pin.Path, recorded, now, c.stopCommand())
 }
 
 // policyDigests names each bound policy with the digest of its document.
@@ -186,7 +274,9 @@ func (c *Config) recordBoot() BootRecord {
 	})
 	if err != nil {
 		c.warnf("could not record what %s was booted with: %v", c.VMName, err)
+		return rec
 	}
+	c.bootRecordedAt = rec.BootedAt
 	return rec
 }
 

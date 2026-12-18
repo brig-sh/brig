@@ -2,6 +2,8 @@ package wrap
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/verify"
 )
 
@@ -293,5 +296,35 @@ func TestABootsFileThatDoesNotReadIsNotRewritten(t *testing.T) {
 				t.Errorf("boots.json is now %q, %v; want it left as %q", got, err, want)
 			}
 		})
+	}
+}
+
+// A process boot records that it was one, so a later line joins it as one,
+// and no boot assets, since it booted no kernel, whatever the profile and the
+// verify mode say. With process.execHost it pins the agent binary's sha256.
+func TestAProcessBootRecordsItsIsolationAndNoBootAssets(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "agent")
+	if err := os.WriteFile(bin, []byte("agent"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := verifyConfig(t, "ghcr.io/brig-sh/claude-code:arm64", verify.Require)
+	c.Profile.GenericBoot = true
+	c.isolationMode = IsolationProcess
+	rec := c.bootRecord(time.Now())
+	if rec.Isolation != IsolationProcess || rec.BootAssets != nil || rec.AgentBinary != nil {
+		t.Errorf("a process boot is recorded as %+v", rec)
+	}
+
+	c.Profile.Process = &profile.ProcessSpec{ExecHost: bin}
+	rec = c.bootRecord(time.Now())
+	sum := sha256.Sum256([]byte("agent"))
+	if want := hex.EncodeToString(sum[:]); rec.AgentBinary == nil || rec.AgentBinary.SHA256 != want ||
+		rec.AgentBinary.Path != bin {
+		t.Errorf("the pin is %+v, want %s at %s", rec.AgentBinary, want, bin)
+	}
+
+	c.isolationMode = ""
+	if rec := c.bootRecord(time.Now()); rec.Isolation != "" || rec.AgentBinary != nil || rec.BootAssets == nil {
+		t.Errorf("a microVM boot of the same profile is recorded as %+v", rec)
 	}
 }

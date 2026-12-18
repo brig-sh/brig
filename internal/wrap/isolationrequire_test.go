@@ -188,6 +188,38 @@ func TestARunRequiringAMicroVMThatGetsOneIsNotRefused(t *testing.T) {
 	})
 }
 
+// processBoundary is a runtime whose every sandbox is a host process, as hull
+// answers for a run of process isolation.
+type processBoundary struct{ hullRecorder }
+
+func (processBoundary) Isolation(spec runtime.RunSpec) runtime.Isolation {
+	return runtime.Isolation{Boundary: runtime.BoundaryProcess, Setting: "BRIG_ISOLATION=process",
+		Detail: "hull, a host process under Seatbelt (sandbox-exec): the process shares the host kernel"}
+}
+
+// A process is not a microVM, and a run that requires one is refused on it
+// with exit 7's error, which says the process shares the host kernel and what
+// to change. The microVM hull boots otherwise is not refused.
+func TestARunRequiringAMicroVMIsRefusedOnAProcessBoundary(t *testing.T) {
+	c := envelopeConfig()
+	c.Runtime = &processBoundary{}
+	c.needMicroVM = true
+	err := c.checkBackend("")
+	var refusal *runtime.IsolationError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("checkBackend = %v, want the isolation refusal", err)
+	}
+	for _, want := range []string{"a process that shares the host kernel", "Change BRIG_ISOLATION=process"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	c.Runtime = &hullRecorder{}
+	if err := c.checkBackend("hvi"); err != nil {
+		t.Errorf("a microVM was refused: %v", err)
+	}
+}
+
 // Nothing in the environment can weaken the requirement: it has one source, the
 // command line, and a variable that looks like a way to say otherwise is not
 // read. A shell profile that sets one cannot turn a refusal into a boot.

@@ -409,11 +409,14 @@ func TrustKey(cwd, workspace, guestHome string) string {
 // home's walk stops at the workspace -- and the key is the project's guest
 // path whether or not it is a git repository. Routed through TrustKey anyway,
 // so one function decides what a trust key is.
+//
+// The guest home is the workspace's own path on a process sandbox on macOS,
+// where the agent starts in it as well.
 func (c *Config) trustKey() string {
 	if c.Project != "" {
 		return TrustKey(c.Project, c.Project, c.GuestProject)
 	}
-	return TrustKey(c.Cwd, c.Workspace, c.Profile.GuestHome)
+	return TrustKey(c.Cwd, c.Workspace, c.guestHome())
 }
 
 func under(cwd, workspace string) bool {

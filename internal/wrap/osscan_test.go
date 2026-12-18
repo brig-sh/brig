@@ -479,6 +479,32 @@ var osPathAllowlist = []osPathAllow{
 	{"fdroot.go", "rootFromFile", "os.OpenRoot", "fmt.Sprintf(\"%s/%d\", dir, f.Fd())",
 		"names a descriptor brig already holds, so no name is resolved again"},
 
+	// A process sandbox. The agent binary is a host path the profile names,
+	// read to hash it, never written. The instance's tmp is hull's, under its
+	// store: the sandbox writes inside it and not the directory that holds
+	// it, so the root is opened at a path it cannot replace, and every
+	// removal under it goes through the root.
+	{"bootrecord.go", "fileSHA256", "os.Open", "p",
+		"reads the host binary process.execHost names, to hash it; nothing is written through it"},
+	// Giving the sudo user the workspace of a Linux process sandbox. Each
+	// name is one component, opened O_NOFOLLOW relative to a directory
+	// descriptor brig holds, and the chown is of the descriptor read with
+	// fstat, never of a name.
+	{"rootown_linux.go", "workspaceRoot.ownPath", "unix.Openat", "dir, name",
+		"one component, O_NOFOLLOW, relative to a directory descriptor brig holds"},
+	{"rootown_linux.go", "workspaceRoot.ownBelow", "unix.Fstatat", "dir, name",
+		"AT_SYMLINK_NOFOLLOW, relative to a held descriptor, and only picks what to open; the open decides"},
+	{"rootown_linux.go", "workspaceRoot.ownBelow", "unix.Openat", "dir, name",
+		"one component, O_NOFOLLOW, relative to a directory descriptor brig holds"},
+	{"rootown_linux.go", "workspaceRoot.ownFd", "unix.Fchownat", "fd, \"\"",
+		"AT_EMPTY_PATH: the chown is of the descriptor fstat just read, never of a name"},
+	{"bootlock.go", "lockBoot", "os.MkdirAll", "dir",
+		"brig's state directory, which no sandbox mounts; it holds the lock files and nothing of the guest's"},
+	{"bootlock.go", "lockBoot", "os.OpenFile", "p",
+		"a lock file in brig's state directory, opened O_NOFOLLOW and never written"},
+	{"processfiles.go", "Config.removeDelivered", "os.OpenRoot", "tmp",
+		"hull's instance tmp, whose parent the sandbox cannot write; the manifest and every removal go through the root"},
+
 	// The look at a project's .git. Both ask only whether the project path is
 	// still there, to say nothing about one that was deleted; nothing is read
 	// through the path, and the look that follows reaches the project through

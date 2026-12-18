@@ -60,6 +60,12 @@ func (c *Config) deliverSecretFiles() error {
 	if err := c.deliverMCPConfig(); err != nil {
 		return err
 	}
+	// A process sandbox has no kernel of its own to mount a tmpfs in, and no
+	// root to mount as. Its files go into hull's instance directories
+	// instead. See deliverProcessFiles.
+	if c.processIsolation() {
+		return c.deliverProcessFiles()
+	}
 	if len(c.Profile.Volumes) == 0 && len(c.Profile.Files) == 0 {
 		return nil
 	}
@@ -137,6 +143,11 @@ func (c *Config) ensureVolumeTargets(r *workspaceRoot) error {
 		return nil
 	}
 	for _, v := range profile.MountOrder(c.Profile.Volumes) {
+		// A process sandbox has a private tmpfs in its private directory,
+		// and nothing of it in the workspace, not even a mountpoint.
+		if c.processIsolation() && v.Kind == profile.VolumeTmpfs && c.privateTmpfs(v) {
+			continue
+		}
 		wantFile := v.Kind == profile.VolumeHostMount && v.File
 		if err := ensureTarget(r, v.Path, wantFile); err != nil {
 			return err
@@ -608,6 +619,21 @@ func (c *Config) guestPath(rel string) string { return path(c.Profile.GuestHome,
 // relative paths mean the same thing wherever its tmpfs lives. The deepest
 // relocated tmpfs wins, so a path is translated by the mount it really sits on.
 func (c *Config) mountTarget(rel string) string {
+	if at, ok := c.relocated(rel); ok {
+		return at
+	}
+	return c.guestPath(rel)
+}
+
+// relocated is where a profile path lands under the deepest tmpfs with an
+// at: that covers it, and whether one does.
+func (c *Config) relocated(rel string) (string, bool) {
+	_, at, ok := c.relocatedIn(rel)
+	return at, ok
+}
+
+// relocatedIn is relocated, and the tmpfs that moves the path.
+func (c *Config) relocatedIn(rel string) (profile.Volume, string, bool) {
 	var best profile.Volume
 	for _, t := range c.Profile.Tmpfs() {
 		if t.At == "" || (rel != t.Path && !profile.Under(rel, t.Path)) {
@@ -618,12 +644,12 @@ func (c *Config) mountTarget(rel string) string {
 		}
 	}
 	if best.At == "" {
-		return c.guestPath(rel)
+		return profile.Volume{}, "", false
 	}
 	if rel == best.Path {
-		return best.At
+		return best, best.At, true
 	}
-	return best.At + strings.TrimPrefix(slashClean(rel), slashClean(best.Path))
+	return best, best.At + strings.TrimPrefix(slashClean(rel), slashClean(best.Path)), true
 }
 
 // slashClean and slashDir are the two path helpers this file needs, spelled

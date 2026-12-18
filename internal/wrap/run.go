@@ -124,11 +124,19 @@ func (c *Config) sessionRefusal() error {
 	if err := c.runtimeRefusal(); err != nil {
 		return err
 	}
+	if c.processRefused != nil {
+		return c.processRefused
+	}
 	if err := c.routeRefusal(); err != nil {
 		return err
 	}
 	if err := c.mcpRefusal(); err != nil {
 		return err
+	}
+	// After the routes, whose refusal names what the policy asks, and which
+	// decide whether a credential is a file at all.
+	if c.processFilesRefused != nil {
+		return c.processFilesRefused
 	}
 	// The session has no project this run, and every check after this one
 	// that compares the sandbox with this run would read that as a project to
@@ -257,10 +265,28 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// dangerous direction: it starts a second sandbox on a workspace the first
 	// is still holding, two guests writing the same home. Stopping here costs a
 	// run that might have been fine; proceeding costs the state of one that was.
+	//
+	// Asked under the shared boot lock, so a process boot of the name that is
+	// still between its boot and its end is waited for, and never joined: it
+	// may yet be taken down. A lock that cannot be taken waits for nothing.
+	// See lockBoot.
+	unlockLook, lockErr := lockBoot(c.VMName, false)
 	running, err := c.Runtime.Running(c.VMName)
+	if lockErr == nil {
+		unlockLook()
+	}
 	if err != nil {
 		return fmt.Errorf("cannot tell whether the sandbox %s is already running, so "+
 			"refusing to start a second one over it: %w", c.VMName, err)
+	}
+	// The record of a process sandbox chose this run's isolation because the
+	// sandbox was up when Load looked, and only a join takes it from there.
+	// One that has gone since would be booted as a process by nothing on
+	// this line.
+	if !running && c.isolationFromRecord {
+		return fmt.Errorf("the process sandbox %s stopped after brig looked at it, and its boot record "+
+			"chooses nothing for a new boot; run the command again, and name --isolation process "+
+			"to boot it as one", c.VMName)
 	}
 	if running {
 		if c.netRecovery == networkAbsent {
@@ -279,7 +305,22 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// keeps the answer for the case after it.
 		var mount workspaceMount
 		ask := func() workspaceMount { mount = c.guestMountsWorkspace(); return mount }
-		switch stale := c.projectShareStale(); {
+		// What a sandbox stands on is fixed at its boot, and brig does not
+		// restart one under the sessions using it to change it: a sandbox
+		// recorded with another isolation than this run's is refused, as
+		// backendRefusal refused it already unless it came up since.
+		if c.recordedIsolation != "" && !sameIsolation(c.recordedIsolation, orIsolation(c.isolationMode)) {
+			return c.mismatchError(c.recordedIsolation)
+		}
+		// A process sandbox on macOS keeps what brig delivers in hull's
+		// instance tmp, and its environment names paths there. Read off hull
+		// before either.
+		var dirsErr error
+		if c.macProcess() {
+			dirsErr = c.fillInstanceDirs()
+		}
+		stale := c.projectShareStale()
+		switch {
 		case c.postureChanged() || c.networkStale():
 			if c.netRecovery == networkRecovered && !c.netExplicit {
 				return fmt.Errorf("cannot reuse the recovered network of sandbox %s with the current gateway configuration; "+
@@ -298,6 +339,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			c.warnf("%s", notice.New("the running sandbox is not answering").
 				Note("its guest may have failed while booting").
 				Note("brig restarts it, and %s", disconnects))
+		case dirsErr != nil:
+			return fmt.Errorf("the running sandbox %s is a process sandbox and brig cannot find its "+
+				"tmp: %w", c.VMName, dirsErr)
 		case stale != "":
 			// Ahead of the marker read: this restart is owed whatever the
 			// guest says about its home, so a read that fails cannot refuse it.
@@ -383,6 +427,10 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		_ = c.Runtime.Stop(c.VMName)
 		_ = c.Runtime.Remove(c.VMName)
 	}
+	// What brig delivered into a stopped process instance on macOS, which
+	// hull removes with the instance below; brig's removal comes first in
+	// case that removal fails. See removeDelivered.
+	c.removeDelivered()
 	// Taken before the removal that tells whether the old guest is gone, for
 	// the boot lift below: a revocation recorded after this is for a boot
 	// another run made since.
@@ -529,9 +577,23 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// that derives them, so the spec that boots and the spec that was checked
 	// before the boot cannot disagree about any of them.
 	check := c.backendSpec(hypervisor)
+	// The agent binary a process sandbox on macOS execs from the host, read
+	// before the boot so a file brig cannot hash boots nothing. Every exec
+	// checks the file against this. See checkAgentBinary.
+	pin, err := c.agentBinaryPin()
+	if err != nil {
+		return err
+	}
+	c.agentPin = pin
+	hostname := guestHostname(check.Name, ws.dir)
+	// A process sandbox on macOS is a host process: the name it sees is the
+	// host's, and hull takes no hostname for one.
+	if c.macProcess() {
+		hostname = ""
+	}
 	spec := runtime.RunSpec{
 		Name:     check.Name,
-		Hostname: guestHostname(check.Name, ws.dir),
+		Hostname: hostname,
 		// The tag stays as the image; the resolved digest rides alongside it and
 		// the runtime boots Image@Digest when it can pin one. Empty Digest boots
 		// the tag, which is the hull path and any run that resolved no digest.
@@ -574,13 +636,31 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// Resolved once at the top of EnsureRunning, where the preflight also
 		// read it, so the backend this spec boots is the one that was checked.
 		Hypervisor: check.Hypervisor,
-		Counted:    true,
+		// The isolation this run resolved, and what a process sandbox
+		// takes besides: the loopback ports it may reach and the host
+		// binary it runs. From check, which the ISOLATION row read.
+		Isolation:        check.Isolation,
+		IsolationSetting: check.IsolationSetting,
+		LoopbackPorts:    c.routePorts,
+		ExecHost:         check.ExecHost,
+		Counted:          true,
 		// Where the runtime's own words go. Empty unless --verbose asked for
 		// them, which is what tells the adapter to hold them for the failure
 		// instead; the one line each end of a long download is separate and
 		// stays in the default output. See runtimeOutput and runtimeNotice.
 		Progress: c.runtimeOutput(),
 		Notice:   c.runtimeNotice(),
+	}
+	// A process boot holds the boot lock from here until this returns, the
+	// teardown below included, so no other run joins the sandbox before it
+	// is either ready or gone. Released after the teardown: defers run last
+	// first. See lockBoot.
+	if c.processIsolation() {
+		unlock, err := lockBoot(c.VMName, true)
+		if err != nil {
+			return fmt.Errorf("cannot hold the boot of the process sandbox %s against other runs: %w", c.VMName, err)
+		}
+		defer unlock()
 	}
 	// hull reports a pull, which nests in this phase. nerdctl does not, so its
 	// pull shows as the boot.
@@ -591,12 +671,30 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return fmt.Errorf("could not start the sandbox: %w", err)
 	}
 	booted = true
+	// A process sandbox that booted and then failed any step below is taken
+	// down again, so a failed run leaves nothing running: it boots in a
+	// moment, so nothing is lost but the boot, and there is no guest log to
+	// read in it afterwards. Installed before anything else can fail.
+	if c.processIsolation() {
+		defer func() {
+			if err != nil {
+				c.teardownFailedBoot()
+			}
+		}()
+	}
 	// What booted, and under which check and policies, for `brig ls`. Only
 	// here, once the runtime has started the sandbox, for the reason the
 	// posture below is recorded only here. First, because the sandbox runs
 	// whatever fails after this, and a sandbox with no record is one a build
 	// cannot bind a containment to.
 	rec := c.recordBoot()
+	// The record pins the host binary a process sandbox on macOS execs as
+	// its agent, and every exec checks the file against it: a sandbox booted
+	// without one would refuse every exec. See checkAgentBinary.
+	if rec.AgentBinary != nil && c.bootRecordedAt.IsZero() {
+		return fmt.Errorf("the process sandbox %s booted and brig could not record the agent binary it pins, "+
+			"so no exec into it could be checked; it is taken down again", c.VMName)
+	}
 	// The build hears of the boot here, before anything below can fail and
 	// before the readiness wait: a guest that never answers is still a
 	// sandbox, and one the build cannot tell apart from any other is one it
@@ -622,6 +720,13 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// still has this workspace, and the next command has to resolve the same one
 	// to find out.
 	c.rememberSession()
+	// hull made the instance's tmp with the sandbox, and it is where brig
+	// delivers its files.
+	if c.macProcess() {
+		if err := c.fillInstanceDirs(); err != nil {
+			return fmt.Errorf("the process sandbox %s booted and brig cannot find its tmp: %w", c.VMName, err)
+		}
+	}
 	if !c.waitReady() {
 		c.warnGuestLog()
 		return fmt.Errorf("sandbox did not become ready; check '%s'", c.logHint())
@@ -643,7 +748,13 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 // now -- the preflight below, the spec handed to the runtime, and the envelope
 // row naming the isolation boundary. A row reporting a backend other than the
 // one that boots is worse than no row at all.
+//
+// A process sandbox has none: hull runs it on the host's kernel, and a
+// BRIG_HYPERVISOR or a profile's hypervisor: names a backend it does not use.
 func (c *Config) hypervisor() string {
+	if c.processIsolation() {
+		return ""
+	}
 	return resolveHypervisor(c.Runtime, c.env.String("HYPERVISOR", c.Profile.Hypervisor), c.Profile.IsGUI())
 }
 
@@ -775,8 +886,15 @@ func (c *Config) waitReady() bool {
 	end := c.phase("waiting for sandbox " + c.VMName + " to answer")
 	defer end()
 	deadline := time.Now().Add(c.ReadyTimeout)
+	// A process sandbox runs on the host's own userland, and true is not at
+	// /bin/true on every host (macOS keeps it in /usr/bin), so it is found
+	// on PATH there. A guest image has it at /bin/true.
+	probe := []string{"/bin/true"}
+	if c.processIsolation() {
+		probe = []string{"true"}
+	}
 	for {
-		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}}) {
+		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: probe}) {
 			return true
 		}
 		if time.Now().After(deadline) {
@@ -967,7 +1085,7 @@ func (c *Config) guestMountsWorkspace() workspaceMount {
 	for attempt := 1; ; attempt++ {
 		seen, err := c.Runtime.Output(runtime.ExecSpec{
 			Name: c.VMName,
-			Cmd:  []string{"sh", "-c", markerReadScript, "sh", c.Profile.GuestHome + "/" + markerFile},
+			Cmd:  []string{"sh", "-c", markerReadScript, "sh", c.guestHome() + "/" + markerFile},
 		})
 		if err == nil {
 			if strings.TrimSpace(seen) == strings.TrimSpace(string(want)) {
@@ -998,7 +1116,23 @@ func (c *Config) guestMountsWorkspace() workspaceMount {
 // The project is held for the same reason the home is. The guest has it
 // read-write for as long as the sandbox is up, so it can swap a component and
 // redirect the next run that names a path through it.
+//
+// A process sandbox differs. On macOS hull mounts a volume at its own path
+// only, so the workspace and the project are each at the path they have on
+// the host, and HOME names the workspace there. On Linux hull mounts them
+// where a microVM has them. Neither mounts the profile's volumes: a process
+// sandbox has its hostmounts at their paths in the workspace already.
 func (c *Config) shares(home, project string, volumes []runtime.Share) []runtime.Share {
+	if c.processIsolation() {
+		volumes = nil
+	}
+	if c.macProcess() {
+		shares := []runtime.Share{{Host: home, Guest: home}}
+		if project != "" {
+			shares = append(shares, runtime.Share{Host: project, Guest: project})
+		}
+		return shares
+	}
 	shares := []runtime.Share{{Host: home, Guest: c.Profile.GuestHome}}
 	if project != "" {
 		shares = append(shares, runtime.Share{Host: project, Guest: c.GuestProject})
@@ -1075,6 +1209,10 @@ func (c *Config) Stop() error {
 	// First, so a sandbox that will not stop holds no token that still works.
 	c.forgetRoutes()
 	err := c.Runtime.Stop(c.VMName)
+	// A stopped process instance on macOS keeps its tmp, with what brig
+	// delivered there, until it is removed. Taken away once the agent is
+	// down, so nothing it rewrites in between is left. See removeDelivered.
+	c.removeDelivered()
 	if err == nil {
 		// Only once the sandbox is down: a person asked for this stop, so it
 		// ends the boot a revocation scoped to a boot was for. See
@@ -1096,6 +1234,30 @@ func (c *Config) Stop() error {
 	}
 	return fmt.Errorf("the sandbox %s is still running and would not stop (%s): %w",
 		c.VMName, c.logHint(), err)
+}
+
+// teardownFailedBoot stops and removes a process sandbox this run booted and
+// then could not finish, and drops its registration with the broker, so a
+// run that fails leaves nothing running. The boot record and the network
+// posture this run wrote go with it, so the next run of the name boots from
+// what its own line says rather than from a boot that never finished. The
+// workspace, the session and the publications stay, as for any failed run.
+//
+// It runs under the exclusive boot lock EnsureRunning took before the boot,
+// so no other run has joined the sandbox: a run that looks while the lock is
+// held waits, and finds the sandbox gone. See lockBoot.
+func (c *Config) teardownFailedBoot() {
+	c.forgetRoutes()
+	_ = c.Runtime.Stop(c.VMName)
+	c.removeDelivered()
+	if err := c.Runtime.Remove(c.VMName); err != nil {
+		c.warnf("the process sandbox %s failed after it booted and brig could not remove it: %v; "+
+			"remove it with `%s`", c.VMName, err, strings.Replace(c.stopCommand(), "brig stop", "brig rm", 1))
+	}
+	forgetBootOf(c.VMName, c.bootRecordedAt)
+	if c.postureRecorded {
+		runtime.ForgetBootedNet(c.VMName)
+	}
 }
 
 // Remove stops the sandbox and clears the instance holding its name. A guest
@@ -1121,6 +1283,9 @@ func (c *Config) Remove() error {
 	}
 	c.forgetRoutes()
 	_ = c.Runtime.Stop(c.VMName)
+	// As Stop. hull removes the instance's tmp with it; this comes first in
+	// case that removal fails.
+	c.removeDelivered()
 	err := c.Runtime.Remove(c.VMName)
 	if err == nil {
 		c.RemovedHome, c.HomeErr = DropEphemeralHome(c.VMName)
@@ -1310,13 +1475,38 @@ func bootRevocationText(r injector.Revocation) string {
 	return msg + " for this boot of it"
 }
 
+// hostPathArgv is argv as a process sandbox on macOS runs it. hull reads an
+// absolute command of an image instance under the image's root, while every
+// path the command itself names is the host's, since there is no chroot.
+// brig sh runs its words through a shell hull finds by name, so an absolute
+// path there is the host's; an exec takes the same way, through sh, so
+// `brig exec <ref> /bin/echo` runs what `brig sh <ref> /bin/echo` runs. An
+// instance of process.execHost has no image, and nothing to map.
+func (c *Config) hostPathArgv(argv []string) []string {
+	if !c.macProcess() || c.execHost() != "" || len(argv) == 0 || !strings.HasPrefix(argv[0], "/") {
+		return argv
+	}
+	return append([]string{"sh", "-c", `exec "$@"`, "sh"}, argv...)
+}
+
+// agentCommand is command with the profile's binary as its first word
+// replaced by the binary the run execs as the agent, process.execHost on a
+// process sandbox on macOS, so `brig sh <ref> claude` runs the agent that
+// `brig run` runs. Any other command is left as it is.
+func (c *Config) agentCommand(command []string) []string {
+	if len(command) == 0 || command[0] != c.Profile.Binary || c.AgentBinary() == c.Profile.Binary {
+		return command
+	}
+	return append([]string{c.AgentBinary()}, command[1:]...)
+}
+
 // execSpec is the one request Exec and ExecAttached both hand the runtime, so
 // the terminal handover and the --json child are the same exec asked for two
 // ways rather than two specs that can disagree.
 func (c *Config) execSpec(set creds.Set, argv []string, tty bool) runtime.ExecSpec {
 	return runtime.ExecSpec{
 		Name:    c.VMName,
-		Cmd:     argv,
+		Cmd:     c.hostPathArgv(c.agentCommand(argv)),
 		Cwd:     c.GuestCwd,
 		TTY:     tty,
 		Env:     c.guestEnv(set),
@@ -1363,7 +1553,14 @@ func (c *Config) guestEnv(set creds.Set) []runtime.Var {
 	if c.GuestProject != "" {
 		vars = append(vars, runtime.Var{Name: projectVar, Value: c.GuestProject})
 	}
-	if c.Profile.GuestHome == "" {
+	// A path a process sandbox keeps somewhere else, under its private
+	// directory or in the workspace. See rewritePrivateEnv.
+	vars = c.rewritePrivateEnv(vars)
+	// On a process sandbox on macOS too, where hull would set HOME to its
+	// instance home: the workspace is the agent's home there as everywhere,
+	// and hull applies a HOME it is handed over its own.
+	home := c.guestHome()
+	if home == "" {
 		return vars
 	}
 	for _, v := range set.Vars {
@@ -1371,12 +1568,15 @@ func (c *Config) guestEnv(set creds.Set) []runtime.Var {
 			return vars
 		}
 	}
-	return append([]runtime.Var{{Name: "HOME", Value: c.Profile.GuestHome}}, vars...)
+	return append([]runtime.Var{{Name: "HOME", Value: home}}, vars...)
 }
 
 // Exec hands the terminal to a command inside the sandbox. It does not return
 // on success.
 func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
+	if err := c.checkAgentBinary(); err != nil {
+		return err
+	}
 	return c.Runtime.Replace(c.execSpec(set, argv, tty))
 }
 
@@ -1386,6 +1586,9 @@ func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
 // Replace cannot. The spec is Exec's own, so the child inherits everything the
 // handover would have carried.
 func (c *Config) ExecAttached(set creds.Set, argv []string, tty bool) (int, error) {
+	if err := c.checkAgentBinary(); err != nil {
+		return 0, err
+	}
 	return c.Runtime.Attach(c.execSpec(set, argv, tty))
 }
 
@@ -1476,7 +1679,7 @@ func (c *Config) Shell(set creds.Set, command []string) error {
 	if err := ShellCommandError(command); err != nil {
 		return err
 	}
-	return c.Exec(set, shellArgv(command), true)
+	return c.Exec(set, shellArgv(c.agentCommand(command)), true)
 }
 
 // ShellAttached is Shell down the child path, so a shell profile under --json
@@ -1486,7 +1689,7 @@ func (c *Config) ShellAttached(set creds.Set, command []string) (int, error) {
 	if err := ShellCommandError(command); err != nil {
 		return 0, err
 	}
-	return c.ExecAttached(set, shellArgv(command), true)
+	return c.ExecAttached(set, shellArgv(c.agentCommand(command)), true)
 }
 
 // recordPublications writes what this command line asked to publish, so the
@@ -1550,8 +1753,11 @@ func (c *Config) publishLive() error {
 // A download is the bundle whose signature verified, by its digest, so the
 // files that arrive are the ones checked rather than whatever the tag names
 // by then.
+//
+// A process sandbox boots no kernel, so it asks for none, whatever the
+// profile says about the microVM it would otherwise be.
 func (c *Config) resolveBootAssets() (runtime.BootAssets, error) {
-	if !c.Profile.GenericBoot {
+	if !c.Profile.GenericBoot || c.processIsolation() {
 		return runtime.BootAssets{}, nil
 	}
 	r, ok := c.Runtime.(runtime.BootResolver)

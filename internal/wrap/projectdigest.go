@@ -165,6 +165,8 @@ func (c *Config) Recreate() error {
 	}
 	c.forgetRoutes()
 	_ = c.Runtime.Stop(c.VMName)
+	// As Remove. See removeDelivered.
+	c.removeDelivered()
 	if err := c.Runtime.Remove(c.VMName); err != nil {
 		// The removal fails when there was no sandbox to remove. Only a
 		// sandbox that is still there, or a runtime that cannot say, is a

@@ -32,18 +32,19 @@ var caBundleSources = []string{
 }
 
 // caCreateScript creates the CA file $2 empty, root's and 0644, in the
-// directory $1, root's and 0755, and removes the bundle $3. A link at $1 or
+// directory $1, root's and 0755, and removes the bundle $3. Run as another
+// user, as in a process sandbox, both are that user's. A link at $1 or
 // its parent is refused rather than followed. set -C makes the shell's >
 // create the file new, so nothing that reappeared between the rm and the
 // create is written through.
 const caCreateScript = `set -e; for d in "$(dirname "$1")" "$1"; do [ ! -L "$d" ] || { echo "$d is a link" >&2; exit 1; }; done; ` +
-	`mkdir -p -m 0755 "$1"; chown root "$1"; chmod 0755 "$1"; rm -f -- "$2" "$3" "$3.new"; umask 022; set -C; : > "$2"`
+	`mkdir -p -m 0755 "$1"; [ "$(id -u)" != 0 ] || chown root "$1"; chmod 0755 "$1"; rm -f -- "$2" "$3" "$3.new"; umask 022; set -C; : > "$2"`
 
 // guestFileCreateScript creates the file $2 empty, root's and 0644, in the
 // directory $1, root's and 0755, as caCreateScript does for the CA, with no
 // bundle beside it.
 const guestFileCreateScript = `set -e; for d in "$(dirname "$1")" "$1"; do [ ! -L "$d" ] || { echo "$d is a link" >&2; exit 1; }; done; ` +
-	`mkdir -p -m 0755 "$1"; chown root "$1"; chmod 0755 "$1"; rm -f -- "$2"; umask 022; set -C; : > "$2"`
+	`mkdir -p -m 0755 "$1"; [ "$(id -u)" != 0 ] || chown root "$1"; chmod 0755 "$1"; rm -f -- "$2"; umask 022; set -C; : > "$2"`
 
 // guestFileReplaceScript renames the file $1 over $2, in one step, so a
 // reader of $2 sees the old file or the new one whole, never a part. A
@@ -98,23 +99,50 @@ func checkBrigCA(ca string) (string, error) {
 // exec: the CA is the broker's, and a broker that started again since the
 // boot may have made a new one. The certificate goes in on stdin, as a
 // credential does, though it is public: one way of writing into the guest.
+//
+// A process sandbox on Linux has no root to write as: hull refuses a root
+// exec into a process instance with shares. Its files are the instance
+// user's, in its private directory, at the same paths under it (see
+// privatePath), and the variables name them there. The agent can change
+// them, which hands it nothing: they are its own trust in brig.internal.
 func (c *Config) deliverBrigCA() error {
 	if c.brigCA == "" {
 		return nil
 	}
-	dir := pathpkg.Dir(injector.GuestCAPath)
-	if err := c.guestRoot("sh", "-c", caCreateScript, "sh", dir, injector.GuestCAPath, injector.GuestCABundlePath); err != nil {
-		return fmt.Errorf("could not create %s in the sandbox: %w", injector.GuestCAPath, err)
+	ca, bundle := c.privatePath(injector.GuestCAPath), c.privatePath(injector.GuestCABundlePath)
+	dir := pathpkg.Dir(ca)
+	if c.processIsolation() {
+		if err := c.makePrivateDirs(dir); err != nil {
+			return err
+		}
 	}
-	if err := c.feedGuestFile(injector.GuestCAPath, c.brigCA); err != nil {
+	if err := c.deliverExec("sh", "-c", caCreateScript, "sh", dir, ca, bundle); err != nil {
+		return fmt.Errorf("could not create %s in the sandbox: %w", ca, err)
+	}
+	if err := c.feedGuestFile(ca, c.brigCA); err != nil {
 		return err
 	}
-	args := append([]string{"sh", "-c", caBundleScript, "sh", injector.GuestCABundlePath, injector.GuestCAPath},
-		caBundleSources...)
-	if err := c.guestRoot(args...); err != nil {
-		return fmt.Errorf("could not write %s in the sandbox: %w", injector.GuestCABundlePath, err)
+	args := append([]string{"sh", "-c", caBundleScript, "sh", bundle, ca}, caBundleSources...)
+	if err := c.deliverExec(args...); err != nil {
+		return fmt.Errorf("could not write %s in the sandbox: %w", bundle, err)
 	}
 	return nil
+}
+
+// deliverUser is who brig writes its own files in the guest as: root, except
+// in a process sandbox, where it is the instance's own user. See
+// deliverBrigCA.
+func (c *Config) deliverUser() string {
+	if c.processIsolation() {
+		return ""
+	}
+	return guestRootUser
+}
+
+// deliverExec runs argv in the guest as deliverUser.
+func (c *Config) deliverExec(argv ...string) error {
+	_, err := c.Runtime.Output(runtime.ExecSpec{Name: c.VMName, User: c.deliverUser(), Cmd: argv})
+	return err
 }
 
 // feedGuestFile appends body to the guest file path, which exists, on stdin
@@ -127,12 +155,12 @@ func (c *Config) feedGuestFile(path, body string) error {
 	}
 	for start := 0; start < len(body); start += piece {
 		end := min(start+piece, len(body))
-		if err := c.Runtime.Feed(runtime.ExecSpec{Name: c.VMName, User: guestRootUser,
+		if err := c.Runtime.Feed(runtime.ExecSpec{Name: c.VMName, User: c.deliverUser(),
 			Cmd: []string{"sh", "-c", `cat >> "$1"`, "sh", path}, Stdin: strings.NewReader(body[start:end])}); err != nil {
 			return fmt.Errorf("could not write %s in the sandbox: %w", path, err)
 		}
 	}
-	if err := c.guestRoot("sh", "-c", caSizeScript, "sh", path, fmt.Sprint(len(body))); err != nil {
+	if err := c.deliverExec("sh", "-c", caSizeScript, "sh", path, fmt.Sprint(len(body))); err != nil {
 		return fmt.Errorf("%s does not hold the %d bytes written: %w", path, len(body), err)
 	}
 	return nil

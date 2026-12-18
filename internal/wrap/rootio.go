@@ -8,8 +8,11 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/brig-sh/brig/internal/notice"
 )
 
 // errPlantedSymlink marks a refusal because the workspace, or the path to it,
@@ -65,6 +68,62 @@ var betweenLstatAndOpen = func(name string) {}
 // one fails until someone adds it.
 type workspaceRoot struct {
 	heldDir
+	// owner is who what brig creates here belongs to, when that is not who
+	// brig runs as; nil otherwise. See Config.workspaceOwner.
+	owner *fileOwner
+}
+
+// fileOwner is a numeric owner and group on the host.
+type fileOwner struct{ uid, gid int }
+
+// workspaceOwner is who the workspace and what brig writes in it belong to,
+// when that is not who brig runs as, or nil. A process sandbox on Linux runs
+// as a uid of the host, with no user namespace: under sudo, hull runs it as
+// the user sudo ran for, from SUDO_UID and SUDO_GID. brig run as root there
+// would leave the workspace root's, and the agent could not write its own
+// HOME, so brig gives the user what it creates. A user whose image names a
+// USER of its own runs as that one; brig cannot read the image, and owns its
+// files by the user hull falls back to.
+func (c *Config) workspaceOwner() *fileOwner {
+	if !c.linuxProcess() || os.Geteuid() != 0 {
+		return nil
+	}
+	uid, err := strconv.Atoi(os.Getenv("SUDO_UID"))
+	if err != nil || uid <= 0 {
+		return nil
+	}
+	gid, err := strconv.Atoi(os.Getenv("SUDO_GID"))
+	if err != nil || gid < 0 {
+		return nil
+	}
+	return &fileOwner{uid: uid, gid: gid}
+}
+
+// own gives f, which brig just created or opened to write, to the owner,
+// when it is root's. A file with a second name is left: the agent could have
+// linked a file of root's from elsewhere on the disk into the workspace.
+func (r *workspaceRoot) own(f *os.File) error {
+	if r.owner == nil {
+		return nil
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !rootOwnedOnce(fi) {
+		return nil
+	}
+	return f.Chown(r.owner.uid, r.owner.gid)
+}
+
+// rootOwnedOnce reports whether fi is root's and, unless it is a directory,
+// has one name.
+func rootOwnedOnce(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != 0 {
+		return false
+	}
+	return fi.IsDir() || st.Nlink == 1
 }
 
 // pathSubject is the role a descent opens a directory for, in the words its
@@ -191,8 +250,37 @@ func (c *Config) openWorkspace() (*workspaceRoot, error) {
 	// opened, not the name it was reached by.
 	afterWorkspaceCheck()
 
-	return &workspaceRoot{heldDir{root: root, dir: c.Workspace, ident: want,
-		subj: workspaceSubject}}, nil
+	r := &workspaceRoot{heldDir: heldDir{root: root, dir: c.Workspace, ident: want,
+		subj: workspaceSubject}, owner: c.workspaceOwner()}
+	// The workspace itself, which MkdirAll made root's under sudo, and what
+	// an earlier microVM run of the sandbox left root's in it. Once a run:
+	// what brig creates after this it gives away as it creates it.
+	if r.owner != nil && !c.workspaceOwned {
+		left, err := r.ownTree()
+		if err != nil {
+			_ = r.Close()
+			return nil, err
+		}
+		c.workspaceOwned = true
+		if len(left) > 0 {
+			c.warnf("%s", rootLeftNotice(c.Workspace, r.owner.uid, left))
+		}
+	}
+	return r, nil
+}
+
+// rootLeftNotice names the entries of root's ownTree left in the workspace,
+// a few of them, and why.
+func rootLeftNotice(ws string, uid int, left []string) *notice.Block {
+	const shown = 5
+	names := strings.Join(left[:min(len(left), shown)], ", ")
+	if len(left) > shown {
+		names += fmt.Sprintf(" and %d more", len(left)-shown)
+	}
+	return notice.Newf("the workspace %s holds entries of root's that brig does not give to uid %d: %s",
+		ws, uid, names).
+		Note("each has a second name or is not a file, a directory or a link, so the agent cannot write it").
+		Note("remove them, or change their owner yourself once you know what they are")
 }
 
 // openWorkspaceHandle opens the workspace and hands back the directory it
@@ -722,6 +810,10 @@ func (r *workspaceRoot) writeFile(rel string, blob []byte, mode os.FileMode) err
 			return err
 		}
 	}
+	if err := r.own(f); err != nil {
+		_ = f.Close()
+		return r.refuse("write", rel, err)
+	}
 	if _, err := f.Write(blob); err != nil {
 		_ = f.Close()
 		return r.refuse("write", rel, err)
@@ -736,7 +828,7 @@ func (r *workspaceRoot) mkdirAll(rel string, mode os.FileMode) error {
 	if err := r.root.MkdirAll(rel, mode); err != nil {
 		return r.refuse("create", rel, err)
 	}
-	return nil
+	return r.ownPath(rel)
 }
 
 // lstat reports on the entry itself, symlink included, without following it.
@@ -776,13 +868,19 @@ func (r *workspaceRoot) symlink(target, rel string) error {
 	if err := r.root.Symlink(target, rel); err != nil {
 		return r.refuse("create", rel, err)
 	}
-	return nil
+	return r.ownPath(rel)
 }
 
 func (r *workspaceRoot) openFile(rel string, flag int, mode os.FileMode) (*os.File, error) {
 	f, err := r.root.OpenFile(rel, flag, mode)
 	if err != nil {
 		return nil, r.refuse("write", rel, err)
+	}
+	if flag&os.O_CREATE != 0 {
+		if err := r.own(f); err != nil {
+			_ = f.Close()
+			return nil, r.refuse("write", rel, err)
+		}
 	}
 	return f, nil
 }
@@ -820,6 +918,11 @@ func (r *workspaceRoot) createTemp(prefix string) (*os.File, string, error) {
 		name := fmt.Sprintf("%s%08x", prefix, rand.Uint32())
 		f, err := r.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
+			if err := r.own(f); err != nil {
+				_ = f.Close()
+				_ = r.root.Remove(name)
+				return nil, "", r.refuse("write", name, err)
+			}
 			return f, name, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {

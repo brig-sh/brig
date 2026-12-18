@@ -57,7 +57,9 @@ func (c *Config) mcpConfig() (string, error) {
 // GuestMCPConfigPath, for a run with an entry, the way deliverBrigCA writes
 // the CA: root's and 0644 in a directory of root's, outside the guest home,
 // on stdin, on every exec. The agent reads it and cannot change it, so it
-// cannot point itself at another server with a token.
+// cannot point itself at another server with a token. A process sandbox on
+// Linux has it in its private directory as the instance user's, as it has
+// the CA: the agent can change it there, and the token it names is its own.
 //
 // Another exec may start the agent while this one writes, so the file is
 // written under a name of this exec's own beside it and renamed into place.
@@ -75,27 +77,34 @@ func (c *Config) deliverMCPConfig() error {
 	if _, err := rand.Read(suffix); err != nil {
 		return err
 	}
-	tmp := GuestMCPConfigPath + "." + hex.EncodeToString(suffix) + ".new"
-	dir := pathpkg.Dir(GuestMCPConfigPath)
-	if err := c.guestRoot("sh", "-c", guestFileCreateScript, "sh", dir, tmp); err != nil {
-		return fmt.Errorf("could not create %s in the sandbox: %w", GuestMCPConfigPath, err)
+	file := c.MCPConfig()
+	tmp := file + "." + hex.EncodeToString(suffix) + ".new"
+	dir := pathpkg.Dir(file)
+	if c.processIsolation() {
+		if err := c.makePrivateDirs(dir); err != nil {
+			return err
+		}
+	}
+	if err := c.deliverExec("sh", "-c", guestFileCreateScript, "sh", dir, tmp); err != nil {
+		return fmt.Errorf("could not create %s in the sandbox: %w", file, err)
 	}
 	if err := c.feedGuestFile(tmp, body); err != nil {
-		_ = c.guestRoot("sh", "-c", guestFileDropScript, "sh", tmp)
+		_ = c.deliverExec("sh", "-c", guestFileDropScript, "sh", tmp)
 		return err
 	}
-	if err := c.guestRoot("sh", "-c", guestFileReplaceScript, "sh", tmp, GuestMCPConfigPath); err != nil {
-		_ = c.guestRoot("sh", "-c", guestFileDropScript, "sh", tmp)
-		return fmt.Errorf("could not write %s in the sandbox: %w", GuestMCPConfigPath, err)
+	if err := c.deliverExec("sh", "-c", guestFileReplaceScript, "sh", tmp, file); err != nil {
+		_ = c.deliverExec("sh", "-c", guestFileDropScript, "sh", tmp)
+		return fmt.Errorf("could not write %s in the sandbox: %w", file, err)
 	}
 	return nil
 }
 
 // MCPConfig is the guest path of this run's MCP configuration, or "" when no
-// service added an entry to it.
+// service added an entry to it: GuestMCPConfigPath, in the private
+// directory of a process sandbox.
 func (c *Config) MCPConfig() string {
 	if len(c.mcpEntries) == 0 {
 		return ""
 	}
-	return GuestMCPConfigPath
+	return c.privatePath(GuestMCPConfigPath)
 }

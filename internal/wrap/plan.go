@@ -51,7 +51,7 @@ func (c *Config) Plan() PlanDocument {
 			Backend:     c.planBackend(),
 		},
 		Isolation: c.isolationLine(),
-		Home:      PlanMount{Host: c.Workspace, Guest: c.Profile.GuestHome, Mode: "read-write"},
+		Home:      c.planHome(),
 		Skills:    c.planSkills(),
 		Image:     InfoImage{Ref: c.Image, Pull: c.Pull},
 		Verify:    c.infoVerify(),
@@ -123,6 +123,25 @@ func (c *Config) Plan() PlanDocument {
 	return d
 }
 
+// planHome is the home mount the plan names. A process sandbox on macOS has
+// the workspace at its own path.
+func (c *Config) planHome() PlanMount {
+	if c.macProcess() {
+		return PlanMount{Host: c.Workspace, Guest: c.Workspace, Mode: "read-write"}
+	}
+	return PlanMount{Host: c.Workspace, Guest: c.Profile.GuestHome, Mode: "read-write"}
+}
+
+// planHomeLine is the HOME row of the plan: the envelope's WORKSPACE row on
+// a process sandbox, which says how the sandbox has it, and the mount
+// otherwise.
+func (c *Config) planHomeLine(home PlanMount) string {
+	if c.processIsolation() {
+		return c.workspaceLine()
+	}
+	return fmt.Sprintf("%s (%s, mounted at %s)", home.Host, home.Mode, home.Guest)
+}
+
 // planSkills is every host directory --skills or BRIG_SKILLS copies into the
 // guest home, sorted, never nil. It is host data the guest receives, so it
 // belongs in the plan and its digest beside the mounts.
@@ -131,7 +150,7 @@ func (c *Config) planSkills() []PlanMount {
 	for _, s := range c.HostConfig {
 		out = append(out, PlanMount{
 			Host:  s.Host,
-			Guest: path(c.Profile.GuestHome, s.Rel),
+			Guest: path(c.guestHome(), s.Rel),
 			Mode:  "copy",
 		})
 	}
@@ -663,7 +682,7 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 		envelopeRow{"SANDBOX", d.Sandbox},
 		envelopeRow{"RUNTIME", runtimeLine},
 		envelopeRow{"ISOLATION", d.Isolation},
-		envelopeRow{"HOME", fmt.Sprintf("%s (%s, mounted at %s)", d.Home.Host, d.Home.Mode, d.Home.Guest)},
+		envelopeRow{"HOME", c.planHomeLine(d.Home)},
 	)
 	if d.Project != nil {
 		rows = append(rows, envelopeRow{"PROJECT",

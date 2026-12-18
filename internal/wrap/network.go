@@ -162,10 +162,17 @@ func (n Network) Line() string {
 // The check reads the rootfs mode as well, so the join path refuses a mode the
 // runtime does not know.
 func (c *Config) backendSpec(hypervisor string) runtime.RunSpec {
+	net := c.Network.RuntimeNet()
+	// A process sandbox on macOS has no IP network whatever the posture: hull
+	// gives it none, and the broker's loopback port is the one address it
+	// reaches. isolated and offline both mean that there.
+	if c.macProcess() {
+		net = NetOffline.RuntimeNet()
+	}
 	return runtime.RunSpec{
 		Name:        c.VMName,
 		Hypervisor:  hypervisor,
-		Net:         c.Network.RuntimeNet(),
+		Net:         net,
 		Egress:      c.runtimeEgress(),
 		Publish:     c.Publish,
 		GUI:         c.Profile.IsGUI(),
@@ -182,10 +189,11 @@ func (c *Config) backendSpec(hypervisor string) runtime.RunSpec {
 	}
 }
 
-// execHost is the host binary a process sandbox on macOS runs as its agent,
-// from the profile's process.execHost, or "".
+// execHost is the host binary a process sandbox runs as its agent, from the
+// profile's process.execHost, or "". On Linux the run refuses it, so it is
+// handed over rather than dropped.
 func (c *Config) execHost() string {
-	if c.macProcess() && c.Profile.Process != nil {
+	if c.processIsolation() && c.Profile.Process != nil {
 		return c.Profile.Process.ExecHost
 	}
 	return ""
@@ -316,8 +324,10 @@ func (c *Config) checkBackend(hypervisor string) error {
 // fallback, so this fires only where that fallback would have replaced an
 // empty network: and does not fire for hvi. The sentence is also what the
 // NETWORK row appends, so info and the refusal name one fix.
+//
+// A process sandbox has no backend to fall back on, so it never applies.
 func (c *Config) profileIsolationOnFallback(hypervisor string) string {
-	if c.askedNetwork != NetIsolated || !c.netFromProfile {
+	if c.processIsolation() || c.askedNetwork != NetIsolated || !c.netFromProfile {
 		return ""
 	}
 	backend := sharedNetworkBackend(c.Runtime, hypervisor)
@@ -362,7 +372,13 @@ func (c *Config) CanPublish(add []runtime.Publication) error {
 // somewhere else. A runtime that cannot answer is treated as current -- a
 // restart nobody needed costs a boot, and this is not the check that should be
 // deciding to spend one on a guess.
+//
+// A process sandbox on macOS has no network to be stale: hull gives it none
+// and no gateway, whatever the posture asked.
 func (c *Config) networkStale() bool {
+	if c.macProcess() {
+		return false
+	}
 	checker, ok := c.Runtime.(runtime.NetworkChecker)
 	if !ok {
 		return false
@@ -400,7 +416,9 @@ func (c *Config) recordPosture() {
 	if err := runtime.RecordBootedNet(c.VMName, c.askedNetwork.RuntimeNet()); err != nil {
 		c.warnf("%s", notice.Newf("could not record that %s was started %s: %v", c.VMName, c.askedNetwork, err).
 			Note("a later command must inspect its actual network and cannot recover the posture before a policy narrowed it"))
+		return
 	}
+	c.postureRecorded = true
 }
 
 // runningNet is the posture the sandbox that is up now runs with, or "" when
@@ -466,6 +484,11 @@ func (c *Config) networkLine() string {
 		return line
 	}
 	line := c.Network.Line()
+	// isolated means something else for a process sandbox on macOS: not a
+	// network of its own but none, with the broker's port as the one way out.
+	if c.macProcess() && c.Network == NetIsolated {
+		return "isolated (no IP network: the sandbox reaches only the broker's loopback port)"
+	}
 	if c.Network == NetShared && c.netFallback != "" {
 		line += "; " + c.netFallback + " does not support isolated networking"
 	}

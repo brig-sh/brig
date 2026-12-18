@@ -65,7 +65,7 @@ func (c *Config) envelope(set creds.Set) []envelopeRow {
 		// annotation is here rather than implied so a later read-only mount has
 		// a place to say so in the row it already has, instead of needing a new
 		// one.
-		envelopeRow{"WORKSPACE", fmt.Sprintf("%s (read-write)", c.Workspace)},
+		envelopeRow{"WORKSPACE", c.workspaceLine()},
 	)
 	// Directly under the home, because it is the same subject read twice: two
 	// host directories this run is about to hand a sandbox read-write. Only
@@ -136,6 +136,19 @@ func (c *Config) policyLine() string {
 		return strings.Join(c.Policies, ", ")
 	}
 	return strings.Join(c.Policies, ", ") + " (egress default: " + string(c.Egress.Default) + ")"
+}
+
+// workspaceLine is the WORKSPACE row, and the plan's HOME row: the host
+// directory that is the sandbox's home, and how the sandbox has it.
+//
+// A process sandbox on macOS differs, and the row says how: hull mounts the
+// workspace at its own path, which is the agent's HOME there. On Linux hull
+// mounts it at the guest home, as for a microVM.
+func (c *Config) workspaceLine() string {
+	if c.macProcess() {
+		return fmt.Sprintf("%s (read-write, mounted at its own path, which is HOME)", c.Workspace)
+	}
+	return fmt.Sprintf("%s (read-write)", c.Workspace)
 }
 
 // isolationLine is the ISOLATION row: what the sandbox this run would boot

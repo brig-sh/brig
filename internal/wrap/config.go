@@ -190,6 +190,19 @@ type Config struct {
 	isolationMode     string
 	isolationSetting  string
 	recordedIsolation string
+	// isolationFromRecord is set when the process isolation came from the
+	// boot record of a sandbox that was running when Load looked, which only
+	// a join may take. A boot refuses it. See EnsureRunning.
+	isolationFromRecord bool
+	// bootRecordedAt is the BootedAt of the boot record this run wrote, and
+	// zero until it wrote one; postureRecorded is set once it recorded the
+	// network posture. A process boot torn down after a failure drops what
+	// this run wrote, and nothing another run wrote. See teardownFailedBoot.
+	bootRecordedAt  time.Time
+	postureRecorded bool
+	// workspaceOwned is set once this run gave the sudo user what was
+	// root's in the workspace of a Linux process sandbox. See openWorkspace.
+	workspaceOwned bool
 	// routePorts are the host loopback ports a process sandbox on macOS is
 	// allowed to reach: the broker's, once serveRoutes has registered the
 	// run. hull fixes them into the sandbox's Seatbelt profile at boot.
@@ -199,6 +212,10 @@ type Config struct {
 	// brig delivers into (see processfiles.go). Empty until the sandbox
 	// exists.
 	instanceTmp string
+	// agentPin is the agent binary a process sandbox on macOS is booted to
+	// exec, with its sha256, read just before the boot and kept in its boot
+	// record. See checkAgentBinary.
+	agentPin *BootAgentBinary
 	// Publish is every guest port this sandbox offers on the host: what
 	// --publish asked for on this line, and what the sandbox was already
 	// publishing. PublishAsked is the first half alone.
@@ -287,6 +304,15 @@ type Config struct {
 	// returns it, so a verb that never boots or joins the sandbox can still
 	// reach the session.
 	projectRefused error
+	// processRefused is why this run cannot be a process sandbox: what a
+	// host process cannot be given, or a project hull on Linux cannot
+	// mount. Load records it and sessionRefusal returns it, so stop, rm,
+	// info and logs still reach a sandbox that BRIG_ISOLATION=process or a
+	// profile's isolation: process would otherwise lock out.
+	// processFilesRefused is the same for a files: binding a process sandbox
+	// could only write to the workspace. See processFileRefusal.
+	processRefused      error
+	processFilesRefused error
 	// routes are the routes of the policies bound to this run, expanded and
 	// merged, and routePolicy names the policy that declares each. routesErr
 	// is why they could not be merged. See routes.go.
@@ -505,9 +531,11 @@ type Options struct {
 // process chooses it. Then BRIG_ISOLATION, which takes process alone: the
 // requirement is the command line's, so a variable that says microvm is an
 // error rather than a requirement nothing set. Then the profile's
-// isolation:, then recorded, the isolation the sandbox was booted with, so a
-// line that names none joins it as what it is. A caller that has no sandbox
-// in hand, such as brig policy check, passes "".
+// isolation:, then recorded, the isolation a running sandbox was booted
+// with, so a line that names none joins it as what it is. Load passes it only
+// for a sandbox the runtime reports running: a boot never takes its isolation
+// from a record. A caller that has no sandbox in hand, such as brig policy
+// check, passes "".
 //
 // mode is IsolationProcess or empty, and setting is empty unless mode is. A
 // process the record chose has settingFromRecord as its setting, which Load
@@ -561,13 +589,19 @@ func (c *Config) processIsolation() bool { return c.isolationMode == IsolationPr
 // Seatbelt. Any runtime that is not hull on Linux counts, so a test's fake
 // runtime stands for the macOS hull.
 func (c *Config) macProcess() bool {
-	return c.processIsolation() && !runtime.IsLinuxHull(c.Runtime)
+	return c.processIsolation() && !processOnLinux(c.Runtime)
 }
+
+// processOnLinux reports whether rt is hull on Linux, which is where a
+// process sandbox runs under runc rather than Seatbelt. A var so a test on
+// macOS can stand a fake runtime in for the Linux hull, which brig marks as
+// one only on a Linux host.
+var processOnLinux = runtime.IsLinuxHull
 
 // linuxProcess reports whether this run is a process sandbox on hull on
 // Linux, under runc.
 func (c *Config) linuxProcess() bool {
-	return c.processIsolation() && runtime.IsLinuxHull(c.Runtime)
+	return c.processIsolation() && processOnLinux(c.Runtime)
 }
 
 // guestHome is where the guest sees the workspace, which is the agent's
@@ -955,6 +989,32 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		strictErr = err
 	}
 
+	// The isolation, before the posture, which reads it: a process sandbox
+	// has no hypervisor, so the shared default of vz and qemu is not its own.
+	// What this line asks for, else, for a line that joins a running
+	// sandbox, what that sandbox was booted with, so a line that names none
+	// joins a process sandbox as one rather than restarting it. The record
+	// chooses nothing for a boot: a sandbox that is stopped or gone boots
+	// fresh, as a microVM unless this line names a process.
+	recordedIsolation := ""
+	if rec, ok := BootRecords()[vmName]; ok {
+		recordedIsolation = orIsolation(rec.Isolation)
+	}
+	joinsRecorded := ""
+	if recordedIsolation == IsolationProcess && rt != nil {
+		if up, err := rt.Running(vmName); err == nil && up {
+			joinsRecorded = recordedIsolation
+		}
+	}
+	isolationMode, isolationSetting, needMicroVM, err := resolveIsolation(o.Isolation, env, t, joinsRecorded)
+	if err != nil && strictErr == nil {
+		strictErr = err
+	}
+	fromRecord := isolationSetting == settingFromRecord
+	if fromRecord {
+		isolationSetting = "the isolation sandbox " + vmName + " was booted with"
+	}
+
 	// Flag beats setting beats profile, the order every other setting follows.
 	// Resolved once here so the envelope row and the spec cannot disagree. The
 	// source travels with the value so a refusal names what was actually typed.
@@ -984,9 +1044,22 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if err != nil && strictErr == nil {
 		strictErr = err
 	}
+	// A posture recorded under the other isolation belongs to that boundary,
+	// not to this run's: a microVM's shared default would refuse a process
+	// run, and a process sandbox's isolated means no network at all. Such a
+	// run resolves its posture as a fresh one does. A sandbox with no boot
+	// record counts as a microVM, which every sandbox before process
+	// isolation was. A running sandbox of the other isolation is refused
+	// before the posture matters; see isolationMismatch.
+	ownPosture := sameIsolation(isolationMode, orIsolation(recordedIsolation))
+	if !ownPosture && recordedNet != NetOffline {
+		// Offline means no network under either boundary, so it carries
+		// across; dropping it would widen what the sandbox was started with.
+		recordedNet = ""
+	}
 	netRecovery := networkNoRecovery
 	var netInspectErr error
-	if strictErr == nil && recordedNet == "" && !knownSandbox {
+	if ownPosture && strictErr == nil && recordedNet == "" && !knownSandbox {
 		// The session index is bookkeeping, not an inventory. A runtime can
 		// still own this name after the entry is lost or changes profile.
 		if exister, ok := rt.(runtime.Exister); ok {
@@ -998,7 +1071,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 			}
 		}
 	}
-	if strictErr == nil && recordedNet == "" && knownSandbox && netInspectErr == nil {
+	if ownPosture && strictErr == nil && recordedNet == "" && knownSandbox && netInspectErr == nil {
 		// The old default was shared, but an old run could deliberately ask
 		// for isolated or offline. Only the runtime can distinguish them.
 		netRecovery = networkUnknown
@@ -1030,7 +1103,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if netValue == "" {
 		netSource = "the default network posture"
 		netOrigin = "default"
-		netFallback = sharedNetworkBackend(rt, resolveHypervisor(rt, env.String("HYPERVISOR", t.Hypervisor), t.IsGUI()))
+		if isolationMode != IsolationProcess {
+			netFallback = sharedNetworkBackend(rt, resolveHypervisor(rt, env.String("HYPERVISOR", t.Hypervisor), t.IsGUI()))
+		}
 		if netFallback != "" {
 			netValue, netSource = string(NetShared), "the "+netFallback+" backend's shared default"
 		}
@@ -1038,21 +1113,6 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	network, err := ParseNetworkStrict(netValue, netSource)
 	if err != nil && strictErr == nil {
 		strictErr = err
-	}
-
-	// The isolation, after the posture and by the same rule: what this line
-	// asks for, else what the sandbox was booted with, so a line that names
-	// none joins a process sandbox as one rather than restarting it.
-	recordedIsolation := ""
-	if rec, ok := BootRecords()[vmName]; ok {
-		recordedIsolation = orIsolation(rec.Isolation)
-	}
-	isolationMode, isolationSetting, needMicroVM, err := resolveIsolation(o.Isolation, env, t, recordedIsolation)
-	if err != nil && strictErr == nil {
-		strictErr = err
-	}
-	if isolationSetting == settingFromRecord {
-		isolationSetting = "the isolation sandbox " + vmName + " was booted with"
 	}
 
 	// Read, never written. Load answers for `brig info` and `brig env` too,
@@ -1340,11 +1400,19 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		bootedHook:     o.Booted,
 	}
 	c.isolationMode, c.isolationSetting = isolationMode, isolationSetting
+	c.isolationFromRecord = fromRecord
 	c.recordedIsolation = recordedIsolation
 	if strictErr != nil {
 		return nil, strictErr
 	}
-	c.GuestCwd = GuestCwd(cwd, c.Workspace, t.GuestHome)
+	c.processRefused = c.processRefusal()
+	if c.processIsolation() {
+		c.processFilesRefused = c.processFileRefusal()
+	}
+	// Under the guest home, which on a process sandbox on macOS is the
+	// workspace at its own path: the agent starts in the workspace, never in
+	// hull's instance home, which goes with the instance.
+	c.GuestCwd = GuestCwd(cwd, c.Workspace, c.guestHome())
 	// And then the project, which replaces that derivation: it is a directory
 	// of its own, mounted beside the home, so the cwd-under-home rule has
 	// nothing to say about it. Resolved after the Config exists because it
@@ -1772,9 +1840,42 @@ func (c *Config) mountProject(dir string) error {
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		c.ProjectReal = real
 	}
+	// A process sandbox on macOS mounts a volume at its own path only, so the
+	// project is where it is on the host. The resolved path, which is what
+	// the row prints and what hull's Seatbelt profile names.
+	if c.macProcess() {
+		c.GuestProject = c.ProjectReal
+	}
 	// The point of naming a directory: the agent starts in it. The cwd-under-
 	// home derivation above still decides this for a run that names none.
 	c.GuestCwd = c.GuestProject
+	return nil
+}
+
+// processRefusal is what a process run refuses at Load, by name and before
+// anything is pulled: what a host process cannot be given, and a process:
+// block on a run that is not one.
+func (c *Config) processRefusal() error {
+	if c.Profile.Process != nil && !c.processIsolation() {
+		return fmt.Errorf("%s sets process.execHost, and process.execHost applies to process isolation only, "+
+			"and this run requires a microVM", c.profileNoun())
+	}
+	if !c.processIsolation() {
+		return nil
+	}
+	if c.Profile.IsGUI() {
+		return fmt.Errorf("%s asks for a process sandbox, and %s opens a graphical window, which a process "+
+			"sandbox cannot show; run it as a microVM", c.isolationSetting, c.profileNoun())
+	}
+	if c.macProcess() && c.Network == NetShared {
+		return fmt.Errorf("%s asks for the shared network, and %s asks for a process sandbox: a process "+
+			"sandbox on macOS has no IP network; use isolated or offline", c.networkSource, c.isolationSetting)
+	}
+	if c.linuxProcess() && c.Profile.Process != nil && c.Profile.Process.ExecHost != "" {
+		return fmt.Errorf("%s sets process.execHost, and process.execHost is macOS only: hull on Linux runs "+
+			"the image, so %s asks for a process sandbox that would ignore it; remove process.execHost or run "+
+			"it as a microVM", c.profileNoun(), c.isolationSetting)
+	}
 	return nil
 }
 

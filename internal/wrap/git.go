@@ -196,6 +196,9 @@ func openHostFile(path string) (*os.File, error) {
 // written host-side. Both files are regenerated on every run so an upgrade
 // takes effect, and are wired in by an [include] appended once to .gitconfig
 // -- your own .gitconfig is never rewritten.
+//
+// A process sandbox on macOS has the workspace at its own path, which is
+// its HOME, so the helper is named by that path there.
 func (c *Config) SetupGit(set *creds.Set) error {
 	if !c.GitConfig {
 		return nil
@@ -256,8 +259,8 @@ func (c *Config) managedGitconfig() string {
 		// strings and does not derive one from the other.
 		fmt.Fprintf(&b, "\n[url \"https://%s/\"]\n\tinsteadOf = git@%s:\n\tinsteadOf = ssh://git@%s/\n",
 			host, host, host)
-		fmt.Fprintf(&b, "[credential \"https://%s\"]\n\thelper = %s/%s\n",
-			host, c.Profile.GuestHome, credentialHelper)
+		fmt.Fprintf(&b, "[credential \"https://%s\"]\n\thelper = %s\n",
+			host, path(c.guestHome(), credentialHelper))
 	}
 	return b.String()
 }
