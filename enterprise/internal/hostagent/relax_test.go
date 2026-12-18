@@ -960,3 +960,63 @@ func TestAScopeChangeRevertsTheOldRelaxation(t *testing.T) {
 		t.Errorf("lines = %s", got)
 	}
 }
+
+// A run journals its relaxation after the agent read its view, and the
+// renewal in that same tick drops the relaxation: the step that saw it end
+// did not know the sandbox. The next step finds the sandbox with a journaled
+// relaxation the lease no longer holds, reverts it and sends the reverted
+// line, once. No sandbox stays relaxed past one tick after its relaxation
+// stopped being the lease's.
+func TestARunJournaledAfterTheViewIsRevertedAtTheNextStep(t *testing.T) {
+	r := newRelaxEnv(t)
+	journaled := map[string]journaledRelaxation{}
+	r.rx.journaled = func() map[string]journaledRelaxation { return journaled }
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+	r.rx.step(testNow, r.rec, map[string]string{})
+
+	// The view of the next tick is read before the run's line; the renewal
+	// then drops the relaxation, and the run swaps it in.
+	r.keepRelaxed(t, testNow.Add(time.Minute), nil)
+	r.rx.step(testNow.Add(time.Minute), r.rec, map[string]string{})
+	if len(r.rt.reverts) != 0 {
+		t.Fatalf("reverts = %v before the sandbox was seen", r.rt.reverts)
+	}
+	journaled["brig-a"] = journaledRelaxation{ID: relaxID, Boot: testBoot}
+	running := map[string]string{"brig-a": relaxScope}
+	for i := 2; i < 5; i++ {
+		r.rx.step(testNow.Add(time.Duration(i)*time.Minute), r.rec, running)
+	}
+	if fmt.Sprint(r.rt.reverts) != "[brig-a]" || len(r.rt.swaps) != 0 {
+		t.Errorf("swaps = %v, reverts = %v, want brig-a put back once", r.rt.swaps, r.rt.reverts)
+	}
+	if got := fmt.Sprint(r.lines(t)); got != "[41/brig-a/reverted]" {
+		t.Errorf("lines = %s", got)
+	}
+}
+
+// A journaled relaxation that is not the lease's active one is ended on any
+// step: in a sandbox outside the lease's scope it is reverted with its line;
+// in one inside it the lease's own relaxation is swapped over it. One that
+// is still the lease's is left to the swap as before, and nothing is
+// reverted.
+func TestAJournaledRelaxationTheLeaseNoLongerHoldsIsEnded(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.rx.journaled = func() map[string]journaledRelaxation {
+		return map[string]journaledRelaxation{
+			"brig-a": {ID: relaxID, Boot: testBoot},
+			"brig-b": {ID: relaxID, Boot: testBoot},
+			"brig-c": {ID: otherRelaxID, Boot: testBoot},
+		}
+	}
+	r.keepRelaxed(t, testNow, relaxBlock(otherRelaxID, "x.org", testNow.Add(30*time.Minute)))
+	running := map[string]string{"brig-a": "policy:other", "brig-b": relaxScope, "brig-c": relaxScope}
+	r.rx.step(testNow, r.rec, running)
+	r.rx.step(testNow.Add(time.Minute), r.rec, running)
+	if fmt.Sprint(r.rt.reverts) != "[brig-a]" || len(r.rt.swaps) != 2 {
+		t.Errorf("swaps = %v, reverts = %v, want brig-a put back and brig-b, brig-c swapped", r.rt.swaps, r.rt.reverts)
+	}
+	got := sortStrings(r.lines(t))
+	if fmt.Sprint(got) != "[41/brig-a/reverted 42/brig-b/applied 42/brig-c/applied]" {
+		t.Errorf("lines = %v", got)
+	}
+}

@@ -535,3 +535,23 @@ func TestAnAttachLineDoesNotChangeTheBoundRef(t *testing.T) {
 		t.Fatalf("ref = %q, want claude-code@first: an attach line with no booted_at keeps the bound ref", sb.Ref)
 	}
 }
+
+// RunningRelaxations is each live sandbox whose boot line names a
+// relaxation, with that boot. A sandbox whose line names none is left out.
+func TestRunningRelaxationsIsWhatEachBootLineNames(t *testing.T) {
+	dir := t.TempDir()
+	journal(t, dir, "brig-a", testDeployment)
+	e := hostlease.JournalEntry{V: 1, StartedAt: testNow.Format(time.RFC3339), Sandbox: "brig-b",
+		Deployment: testDeployment, BootedAt: hostlease.FormatBootedAt(testBoot), LeaseState: "current",
+		PolicyScope: relaxScope, RelaxationID: relaxID}
+	if err := hostlease.AppendJournal(dir, e); err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeRuntime{list: []string{"brig-a running", "brig-b running"}}
+	v := newSandboxView(dir, testDeployment, rt, bootsListed(rt))
+	v.refresh()
+	got := v.RunningRelaxations()
+	if len(got) != 1 || got["brig-b"].ID != relaxID || !got["brig-b"].Boot.Equal(testBoot) {
+		t.Errorf("relaxations = %v, want brig-b's %s only", got, relaxID)
+	}
+}
