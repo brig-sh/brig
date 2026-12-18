@@ -233,7 +233,10 @@ func CheckProjectState(root string) error {
 		return fmt.Errorf("the project %s is inside brig's state directory %s. Run a target "+
 			"of a project outside it", r, s)
 	}
-	return checkMountGateway(root, "the project")
+	// Whether the project may hold brig's gateway directory depends on how
+	// the backend mounts it, which is not known here. EnsureRunning checks it
+	// once it is; see mountRefusal.
+	return nil
 }
 
 // checkMountGateway refuses a host directory a guest mounts, named what,

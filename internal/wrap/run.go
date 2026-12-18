@@ -180,8 +180,19 @@ func (c *Config) backendRefusal(hypervisor string) error {
 }
 
 // mountRefusal refuses a guest home or a project that reaches brig's gateway
-// directory. See checkMountGateway.
+// directory, on a runtime that bind-mounts them. See checkMountGateway.
+//
+// hull shares a directory into its microVM over virtio-fs or 9p (see
+// --shared-dir in internal/runtime/hull.go). A unix socket is a host kernel
+// object, and a guest kernel that finds the socket file on such a mount has
+// nothing to connect to, so a guest there cannot reach a control socket
+// through its mount. nerdctl and docker bind-mount with -v, and a container
+// that shares the host kernel connects through a bind mount as the host
+// would. A runtime brig cannot name is held to the refusal.
 func (c *Config) mountRefusal() error {
+	if c.Runtime != nil && c.Runtime.Kind() == "hull" {
+		return nil
+	}
 	if c.Workspace != "" {
 		if err := checkMountGateway(c.Workspace, "the guest home"); err != nil {
 			return err
@@ -215,15 +226,16 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	if err := c.claimSlug(); err != nil {
 		return err
 	}
-	// Before anything is prepared or booted: the guest home and the project
-	// are mounted read-write, and neither may reach the egress resolvers'
-	// control sockets. See checkMountGateway.
-	if err := c.mountRefusal(); err != nil {
-		return err
-	}
 	// Read once, so the preflight below and the spec built later cannot
 	// disagree about which backend this run wants. See hypervisor.
 	hypervisor := c.hypervisor()
+	// Before anything is prepared or booted, and once the backend is known:
+	// the guest home and the project are mounted read-write, and on a
+	// runtime that bind-mounts them neither may reach the egress resolvers'
+	// control sockets. See mountRefusal.
+	if err := c.mountRefusal(); err != nil {
+		return err
+	}
 	if err := c.backendRefusal(hypervisor); err != nil {
 		return err
 	}
