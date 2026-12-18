@@ -700,12 +700,27 @@ the credential is read. Every other check applies as to the same path with
 the prefix, the `storage` service's `request.allow` included, so the path
 without the prefix reaches nothing the path with it does not.
 
+The broker passes the `Location` of a resumable upload to the guest as
+Cloud Storage sent it. Its `upload_id` authorizes the rest of that one
+upload without a credential, so a guest that reaches
+`storage.googleapis.com` directly can finish the upload without the broker.
+With `egress: default: deny` and no `allow` for Google's hosts, it can send
+the upload only through the broker.
+
 **What `request.allow` does not narrow.**
 
 - `request.allow` matches methods and paths, and `*` also matches a `:verb`
   suffix. A service that allows `POST` has to list paths that name their verb
   exactly, such as `/v2/entries:list`. `methods: [GET, POST]` with
   `/v1/projects/*` also allows `POST /v1/projects/x:setIamPolicy`.
+- Every method of a `request.allow` applies to every path of it. A
+  `storage` list that allows `PUT` for uploads and lists
+  `/storage/v1/b/<bucket>/o/*` for reads also allows the object update,
+  which can change an object's ACL. With `/storage/v1/b/<bucket>` it also
+  allows the bucket update, which can change the bucket's ACLs, lifecycle
+  rules and retention. Only the IAM of the credential stops either call.
+  Uniform bucket-level access turns ACLs off, so neither call can change
+  one.
 - The logging read names its project in the JSON body, so only the IAM of the
   credential narrows which project's logs are read.
 - The broker does not read request bodies, so a method override in a
