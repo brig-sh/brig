@@ -227,12 +227,19 @@ func TestATimeoutUnderTheShippedPolicyNamesNoHelper(t *testing.T) {
 // because a stubbed run cannot see the child's environment.
 func fakeCosign(t *testing.T) (bin, seen string) {
 	t.Helper()
+	return recordingCosign(t, "echo 'ghcr.io/brig-sh/claude-code:sha256-"+strings.Repeat("a", 64)+".sig'\n")
+}
+
+// recordingCosign is a cosign that records the Docker config it was run with,
+// then runs answer, a line of shell.
+func recordingCosign(t *testing.T, answer string) (bin, seen string) {
+	t.Helper()
 	dir := t.TempDir()
 	seen = filepath.Join(dir, "seen")
 	bin = filepath.Join(dir, "cosign")
 	script := "#!/bin/sh\n" +
 		"{ echo \"DOCKER_CONFIG=$DOCKER_CONFIG\"; cat \"$DOCKER_CONFIG/config.json\"; echo; } >> '" + seen + "'\n" +
-		"echo 'ghcr.io/brig-sh/claude-code:sha256-" + strings.Repeat("a", 64) + ".sig'\n"
+		answer
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -304,5 +311,58 @@ func TestAReplacedPolicyRunsCosignWithTheHostDockerConfig(t *testing.T) {
 	if out := string(b); !strings.Contains(out, "DOCKER_CONFIG="+host+"\n") ||
 		!strings.Contains(out, "brigtesthelper") {
 		t.Errorf("cosign did not run with the host's Docker config:\n%s", out)
+	}
+}
+
+// ghcr answers a private package and one that does not exist with the same
+// DENIED. Trying again with the host's config would run the credential helper
+// for every mistyped image, so a denial under a shipped policy is final: cosign
+// runs once per step, and never with the host's config.
+func TestADenialUnderTheShippedPolicyRunsCosignOnceWithoutTheHostDockerConfig(t *testing.T) {
+	host := isolateDocker(t)
+	writeDockerConfig(t, host, `{"credsStore":"brigtestnosuchhelper","auths":{"ghcr.io":{"auth":"c2VjcmV0"}}}`)
+	bin, seen := recordingCosign(t, "echo '"+denied+"' >&2\nexit 1\n")
+	p := DefaultPolicy()
+	p.Cosign = bin
+	ref := "ghcr.io/brig-sh/claude-code:arm64"
+
+	recorded := func() string {
+		t.Helper()
+		b, err := os.ReadFile(seen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if got := p.Verify(ref, ""); got.Outcome != Unresolved || got.TimedOut {
+		t.Fatalf("Verify = %v, TimedOut %v; want Unresolved, not timed out", got.Outcome, got.TimedOut)
+	}
+	if n := strings.Count(recorded(), "DOCKER_CONFIG="); n != 1 {
+		t.Fatalf("a denied resolve ran cosign %d times, want 1:\n%s", n, recorded())
+	}
+	if got := p.Image(ref); got.Outcome != Failed || got.TimedOut {
+		t.Fatalf("Image = %v, TimedOut %v; want Failed, not timed out", got.Outcome, got.TimedOut)
+	}
+	out := recorded()
+	if n := strings.Count(out, "DOCKER_CONFIG="); n != 2 {
+		t.Fatalf("a denied check ran cosign %d times in all, want 2:\n%s", n, out)
+	}
+	for _, leak := range []string{host, "brigtestnosuchhelper", "c2VjcmV0", "credsStore"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("cosign saw %q from the host's Docker config:\n%s", leak, out)
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		dir, ok := strings.CutPrefix(line, "DOCKER_CONFIG=")
+		if !ok {
+			continue
+		}
+		if dir == "" {
+			t.Errorf("cosign ran with DOCKER_CONFIG unset, so it read ~/.docker:\n%s", out)
+			continue
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("the Docker config made for cosign is still there: %s (%v)", dir, err)
+		}
 	}
 }

@@ -186,3 +186,82 @@ func TestOrasPullOfAnotherRegistryKeepsTheHostDockerConfig(t *testing.T) {
 		})
 	}
 }
+
+// deniedOras is an oras that records the Docker config it ran with, appending
+// so every run shows, and answers as a registry that refused the pull.
+func deniedOras(t *testing.T) (seen string) {
+	t.Helper()
+	dir := t.TempDir()
+	seen = filepath.Join(dir, "seen")
+	bin := filepath.Join(dir, "oras")
+	script := "#!/bin/sh\n" +
+		"{ echo \"DOCKER_CONFIG=$DOCKER_CONFIG\"; cat \"$DOCKER_CONFIG/config.json\"; echo; } >> '" + seen + "'\n" +
+		"echo 'Error response from registry: denied: requested access to the resource is denied' >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := lookPath
+	t.Cleanup(func() { lookPath = orig })
+	lookPath = func(string) (string, error) { return bin, nil }
+	return seen
+}
+
+// A denied pull of the published bundle is final. No login is read for it, so
+// the error suggests none, and oras is not run again with the host's config.
+func TestADeniedPullOfAPublishedBundleRunsOrasOnceAndSuggestsNoLogin(t *testing.T) {
+	t.Setenv("BRIG_BOOT_ASSETS_REF", "")
+	host := hostDockerConfig(t)
+	seen := deniedOras(t)
+
+	err := orasPull(t.TempDir(), BootFetch{}, nil, nil)
+	if err == nil {
+		t.Fatal("a denied pull was not reported")
+	}
+	for _, want := range []string{"oras pull " + BootAssetsRepo, "denied"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error does not contain %q: %v", want, err)
+		}
+	}
+	for _, not := range []string{"oras login", "private"} {
+		if strings.Contains(err.Error(), not) {
+			t.Errorf("the error suggests %q for a bundle no login is read for: %v", not, err)
+		}
+	}
+	b, rerr := os.ReadFile(seen)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	out := string(b)
+	if n := strings.Count(out, "DOCKER_CONFIG="); n != 1 {
+		t.Errorf("a denied pull ran oras %d times, want 1:\n%s", n, out)
+	}
+	for _, leak := range []string{host, "brigtestnosuchhelper", "c2VjcmV0"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("oras saw %q from the host's Docker config:\n%s", leak, out)
+		}
+	}
+}
+
+// A pull from another registry ran with the host's config, so a login is what
+// can change the answer, and the error says so.
+func TestAFailedPullFromAnotherRegistrySuggestsALogin(t *testing.T) {
+	host := hostDockerConfig(t)
+	seen := deniedOras(t)
+
+	err := orasPull(t.TempDir(), BootFetch{Ref: "registry.example.com/team/assets:v9-linux-amd64"}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "oras login") {
+		t.Fatalf("the error does not suggest oras login: %v", err)
+	}
+	b, rerr := os.ReadFile(seen)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	out := string(b)
+	if n := strings.Count(out, "DOCKER_CONFIG="); n != 1 {
+		t.Errorf("the pull ran oras %d times, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "DOCKER_CONFIG="+host+"\n") {
+		t.Errorf("oras did not run with the host's Docker config:\n%s", out)
+	}
+}

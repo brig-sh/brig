@@ -114,6 +114,10 @@ func orasPull(dir string, fetch BootFetch, notice, progress io.Writer) error {
 	// exec error. So a published bundle is pulled with an empty config. A
 	// BRIG_BOOT_ASSETS_REF that names another registry keeps the host's, where
 	// the credentials for a private mirror live.
+	//
+	// A denial is not tried again with the host's config either. The package is
+	// public as a whole, and verify.BundleDigests reads its manifest with no
+	// credentials, so a login never made a private bundle there checkable.
 	public := publishedBootAssets(ref)
 	if public {
 		env, cleanup, err := verify.EmptyDockerConfig()

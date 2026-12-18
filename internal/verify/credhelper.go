@@ -45,6 +45,14 @@ func (p Policy) timeoutDetail(ref string) string {
 //
 // A replaced policy keeps the host's config: it can point at a private
 // registry, and the credentials for that live there.
+//
+// A denial is not tried again with the host's config. ghcr answers a package
+// that is private and one that does not exist with the same DENIED, so a
+// second try would run the credential helper for every mistyped image and for
+// `brig doctor cursor`, and a helper that hangs would hold each for
+// cosignTimeout. A private package under ghcr.io/brig-sh is checked with
+// BRIG_VERIFY_REGISTRY set to that package: the identity and the issuer stay,
+// the policy reads as replaced, and cosign gets the host's config.
 func (p Policy) cosignEnv() (env []string, cleanup func(), err error) {
 	if p.Replaced() {
 		return nil, func() {}, nil

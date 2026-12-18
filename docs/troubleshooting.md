@@ -456,6 +456,13 @@ boot the cached copy unchecked
 **Cause:** Brig did not reach the registry, so nothing was checked. The
 usual cause is an offline host, or a captive portal.
 
+If the detail ends in `DENIED`, the registry answered and refused: no public
+image has that name. Check the image reference. Brig checks images under
+`ghcr.io/brig-sh/` without your Docker login, so `docker login` does not
+change the answer. To check a private package there, set
+`BRIG_VERIFY_REGISTRY` to that package, for example
+`ghcr.io/brig-sh/<name>`. Brig then uses your Docker login.
+
 **Fix:** Reconnect and run again. If you trust the copy on disk enough to
 boot it once unverified, answer `y` at the prompt.
 
@@ -585,6 +592,9 @@ or set BRIG_IMAGE to a digest you have checked yourself
 
 **Cause:** The image is under the Brig registry, and its signature does not
 match the workflow that builds Brig images.
+
+If the detail ends in `DENIED`, no signature was read. See
+[Cannot reach the registry](#cannot-reach-the-registry).
 
 If you set `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or
 `BRIG_VERIFY_ISSUER`, the check is yours, not Brig's. The first line then
