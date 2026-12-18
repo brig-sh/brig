@@ -70,9 +70,11 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 #
 # v0.1.0-rc7 is the floor: it is the first release carrying the rootless
 # bundle, so BRIG_INSTALL_ROOTLESS against anything older fails naming the
-# asset it wanted. rc25 is the pin. It carries hull v0.3.2, built from its
-# tagged commit, hvi 0.1.0-rc.5, boot-assets 0.2.3 and brig v0.7.1, and makes
-# hull the runtime when it carries one;
+# asset it wanted. rc26 is the pin. It carries hull dfb8f96, built from that
+# commit on main, hvi 0.1.0-rc.5, boot-assets 0.2.6 and brig v0.7.1, and makes
+# hull the runtime when it carries one. Its urunc asks for /dev/vhost-vsock
+# only when the monitor is qemu, so a host without vhost_vsock, WSL2 with the
+# module unloaded or a nested guest, boots hvi, where rc25 refused it;
 # BRIG_RUNTIME still names nerdctl. It carries the urunc that reads hull's
 # gateway annotations, so a sandbox on hull on Linux joins a network gateway;
 # its kernel and initrd are the hull-assets release signed for that urunc,
@@ -80,7 +82,7 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 # cannot use the gateway socket, where the one before booted the guest with no
 # network. It records the sha256 of its kernel and initrd, and keeps that
 # record with the release's signed checksums.txt where brig checks it before a
-# boot. Its guest kernel is 6.18.64, the 6.18 LTS with Landlock,
+# boot. Its guest kernel is 6.18.68, the 6.18 LTS with Landlock,
 # its amd64 kernel brings up every vCPU --cpus asks for, and its urunc boots
 # arm64 guests under cloud-hypervisor. Its cloud-hypervisor is v54.0, which
 # keeps the virtio-net offloads off by default. It ships hvi, the monitor brig
@@ -91,7 +93,7 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 # model is. A user install makes the host packages and the subuid range itself
 # when the user has sudo.
 RUNTIME_REPO=NOFireAI/brig-standalone-linux
-RUNTIME_VERSION=v0.1.0-rc25
+RUNTIME_VERSION=v0.1.0-rc26
 RUNTIME_SIG_IDENTITY='^https://github.com/NOFireAI/brig-standalone-linux/.github/workflows/release.yml@refs/tags/'
 RUNTIME_SIG_ISSUER=https://token.actions.githubusercontent.com
 
