@@ -338,12 +338,16 @@ func relaxFileCmd(out io.Writer, args []string) error {
 		inv = filed.Invocation.ID
 	}
 	fmt.Fprintf(out, "Relaxation:  %s\nInvocation:  %s\n", clean(r.ID), clean(inv))
-	if r.State == hostlease.RelaxPending {
-		if h.stateDir != "" {
-			if err := hostlease.WritePendingRelaxation(h.stateDir, h.d.String(), r.ID, now()); err != nil {
-				fmt.Fprintf(out, "brig: could not keep the pending request, so the agent learns of an approval at its next renewal: %s\n", clean(err.Error()))
-			}
+	// The marker is kept for any state that is not terminal, not only
+	// pending: a request a policy approves at filing comes back active, and
+	// without the marker the agent would keep its half-life cadence, so the
+	// running sandboxes could wait up to half a lease life for it.
+	if !hostlease.RelaxTerminal(r.State) && h.stateDir != "" {
+		if err := hostlease.WritePendingRelaxation(h.stateDir, h.d.String(), r.ID, now()); err != nil {
+			fmt.Fprintf(out, "brig: could not keep the pending request, so the agent learns of an approval at its next renewal: %s\n", clean(err.Error()))
 		}
+	}
+	if r.State == hostlease.RelaxPending {
 		fmt.Fprintln(out, "Waiting for a decision. Ctrl-C stops waiting and leaves the request filed.")
 		var waited bool
 		if r, waited, err = waitDecision(ctx, h, r); err != nil {

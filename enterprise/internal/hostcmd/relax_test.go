@@ -81,6 +81,9 @@ type relaxServer struct {
 	filed       []string
 	ended       int
 	endStatus   int
+	// fileState, when set, is the state the filing answer carries; the
+	// default is pending.
+	fileState string
 	// getStatus, when set, is the HTTP status of each read in turn, with its
 	// error body; a 0, or a read past its end, answers as usual.
 	getStatus []int
@@ -105,7 +108,11 @@ func (s *relaxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = b.ReadFrom(r.Body)
 		s.filed = append(s.filed, b.String())
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"relaxation": s.record("pending"),
+		state := "pending"
+		if s.fileState != "" {
+			state = s.fileState
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"relaxation": s.record(state),
 			"invocation": map[string]any{"id": "inv-9", "state": "waiting"}})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v2/control-room/hosts/c-42/relaxations/"+testRelaxID:
 		s.gets++
@@ -150,6 +157,25 @@ func relaxSetup(t *testing.T) (*relaxServer, string, string) {
 	relaxDeps = func() hostlease.Deps { return hostlease.Deps{HTTP: srv.Client()} }
 	ls, _ := openLeases()
 	return s, srv.URL, filepath.Dir(ls.Dir())
+}
+
+// A request a policy approves at filing comes back active. It keeps the
+// pending id as one still pending does, so the agent renews every minute
+// until a lease carries the relaxation instead of keeping its half-life
+// cadence. No decision is waited for.
+func TestRelaxActiveAtFilingKeepsPending(t *testing.T) {
+	s, url, stateDir := relaxSetup(t)
+	s.fileState = "active"
+	var out bytes.Buffer
+	if err := policyCmd(&out, []string{"relax", "--lift", "all", "--reason", "deploy", url}); err != nil {
+		t.Fatalf("relax: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "State:       active") || strings.Contains(out.String(), "Waiting") || s.gets != 0 {
+		t.Errorf("%d reads:\n%s", s.gets, out.String())
+	}
+	if id, ok := hostlease.PendingRelaxation(stateDir, url); !ok || id != testRelaxID {
+		t.Errorf("an active answer at filing kept no pending id: %q, %t", id, ok)
+	}
 }
 
 // brig policy relax files the request, prints both ids, keeps the id as
