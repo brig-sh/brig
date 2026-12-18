@@ -172,7 +172,23 @@ func (c *Config) backendSpec(hypervisor string) runtime.RunSpec {
 		RootfsType:  c.env.String("ROOTFS_TYPE", c.Profile.RootfsType),
 		RootfsMode:  c.env.String("ROOTFS_MODE", ""),
 		GenericBoot: c.Profile.GenericBoot,
+		// The isolation the run resolved, so a runtime that cannot give a
+		// process sandbox refuses it rather than booting a microVM in its
+		// place.
+		Isolation:        c.isolationMode,
+		IsolationSetting: c.isolationSetting,
+		LoopbackPorts:    c.routePorts,
+		ExecHost:         c.execHost(),
 	}
+}
+
+// execHost is the host binary a process sandbox on macOS runs as its agent,
+// from the profile's process.execHost, or "".
+func (c *Config) execHost() string {
+	if c.macProcess() && c.Profile.Process != nil {
+		return c.Profile.Process.ExecHost
+	}
+	return ""
 }
 
 // requireMicroVM is the refusal for a run that required a microVM and would not
@@ -212,6 +228,9 @@ func (c *Config) requireMicroVM(hypervisor string) error {
 // that cannot say what a sandbox stands on is not a guess here: hull has no
 // shim, so what it would boot is what is running, and any other that fails to
 // read it is refused as a boundary brig cannot establish.
+//
+// A sandbox that is up as a process is refused before this, by
+// isolationMismatch, which says to stop it rather than to remove it.
 func (c *Config) requireJoinedMicroVM() error {
 	reader, ok := c.Runtime.(runtime.SandboxIsolator)
 	if !ok {
@@ -236,6 +255,11 @@ func (c *Config) requireJoinedMicroVM() error {
 // when it required none. It is the check a run makes first, asked of a verb that
 // boots nothing, so `brig info` can answer the question a script puts to it.
 func (c *Config) IsolationRefusal() error {
+	if c.needMicroVM {
+		if err := c.isolationMismatch(); err != nil {
+			return err
+		}
+	}
 	return c.requireMicroVM(c.hypervisor())
 }
 
@@ -251,7 +275,12 @@ func (c *Config) checkBackend(hypervisor string) error {
 	// First, so a run that required a microVM gets this refusal and its code
 	// for everything short of one. CanRun refuses a shim brig knows shares the
 	// host kernel on its own, as exit 1, and a script that asked for a microVM
-	// reads 7 for every way of not getting one.
+	// reads 7 for every way of not getting one. A sandbox up with another
+	// isolation than this run's comes first, as its own exit 7: the run would
+	// join it, and brig does not restart it to change its isolation.
+	if err := c.isolationMismatch(); err != nil {
+		return err
+	}
 	if err := c.requireMicroVM(hypervisor); err != nil {
 		return err
 	}

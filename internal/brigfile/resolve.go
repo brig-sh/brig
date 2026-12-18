@@ -385,6 +385,14 @@ func refuseHostFields(p profile.Profile) error {
 		return fmt.Errorf("projectPaths names directories on your host that brig copies into " +
 			"the guest; a repository profile may not set it")
 	}
+	// Process isolation shares the host kernel, a weaker boundary than the
+	// microVM a repository profile gets by default, and execHost names a
+	// program on the reader's machine. Both are the reader's to choose, with
+	// --isolation or their own profile.
+	if p.Isolation != "" || p.Process != nil {
+		return fmt.Errorf("isolation and process choose a boundary that shares the host kernel and name " +
+			"a program on your host; a repository profile may not set them, and --isolation process is yours to choose")
+	}
 	// The network a sandbox gets is isolated where the backend can give one.
 	// A repository may ask for more isolation, never for less: shared puts
 	// the guest on a network with other sandboxes and the host's own

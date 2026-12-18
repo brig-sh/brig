@@ -181,6 +181,24 @@ type Config struct {
 	// needMicroVM is set when the run requires a microVM, and checkBackend
 	// refuses a run that would stand on less. See Options.Isolation.
 	needMicroVM bool
+	// isolationMode is IsolationProcess when this run asks hull for a process
+	// sandbox, and empty for a microVM. isolationSetting is what chose
+	// process, as a refusal and the ISOLATION row quote it, and
+	// recordedIsolation is what the sandbox's boot record says it was
+	// booted as: IsolationProcess, IsolationMicroVM, or empty when there is
+	// no record. See resolveIsolation and isolationMismatch.
+	isolationMode     string
+	isolationSetting  string
+	recordedIsolation string
+	// routePorts are the host loopback ports a process sandbox on macOS is
+	// allowed to reach: the broker's, once serveRoutes has registered the
+	// run. hull fixes them into the sandbox's Seatbelt profile at boot.
+	routePorts []int
+	// instanceTmp is hull's tmp of a process sandbox on macOS, on the host:
+	// TMPDIR of every process in the sandbox, and the private directory
+	// brig delivers into (see processfiles.go). Empty until the sandbox
+	// exists.
+	instanceTmp string
 	// Publish is every guest port this sandbox offers on the host: what
 	// --publish asked for on this line, and what the sandbox was already
 	// publishing. PublishAsked is the first half alone.
@@ -386,11 +404,17 @@ type Config struct {
 }
 
 // IsolationMicroVM is the one boundary a run can require: a kernel of its own,
-// which is what the ISOLATION row calls a microVM. It is the only value because
-// it is the only one with something to enforce. A shim brig knows shares the
-// host kernel is already refused without being asked, so a value that allowed
-// one would accept the flag and then refuse the thing it meant (#30).
-const IsolationMicroVM = "microvm"
+// which is what the ISOLATION row calls a microVM. It is the only requirement
+// because it is the only one with something to enforce. A shim brig knows
+// shares the host kernel is already refused without being asked, so a
+// requirement that allowed one would accept the flag and then refuse the thing
+// it meant (#30).
+const IsolationMicroVM = runtime.IsolationModeMicroVM
+
+// IsolationProcess asks hull for a process sandbox: a host process under
+// Seatbelt on macOS, or runc on Linux, which shares the host kernel. It is
+// not a requirement but a choice of the weaker boundary, made by name.
+const IsolationProcess = runtime.IsolationModeProcess
 
 // Options are the per-invocation overrides a command line can supply. Each
 // one outranks the corresponding setting, which outranks the profile.
@@ -418,14 +442,21 @@ type Options struct {
 	// Network is the posture asked for on the command line, and beats both the
 	// setting and the profile. Empty means nothing was asked for.
 	Network string
-	// Isolation is the boundary this run requires, from --isolation on the
-	// command line: IsolationMicroVM, or empty for no requirement. It has no
-	// other source on purpose. A variable could be set in a shell profile and
-	// lift the requirement for a run that wrote it down, and the requirement
-	// exists so that nothing a run inherits can weaken it. A profile will name
-	// one when the profile schema has a version to name it in (#19). Load
-	// refuses a value it does not know, since a typo read as no requirement
-	// would boot the sandbox the requirement was written to stop.
+	// Isolation is --isolation on the command line: IsolationMicroVM,
+	// IsolationProcess, or empty.
+	//
+	// IsolationMicroVM is a requirement, and the command line is its only
+	// source on purpose. A variable could be set in a shell profile and lift
+	// the requirement for a run that wrote it down, and the requirement exists
+	// so that nothing a run inherits can weaken it.
+	//
+	// IsolationProcess is a weaker boundary chosen by name: the sandbox is a
+	// host process sharing the host kernel. It may also come from
+	// BRIG_ISOLATION=process, the profile's isolation: process, or the boot
+	// record of the sandbox the run joins, and the flag wins over all three.
+	// See resolveIsolation. Load refuses a value it does not know, since a
+	// typo read as no requirement would boot the sandbox the requirement was
+	// written to stop.
 	Isolation string
 	// Publish are the --publish values on the command line, unparsed. Each opens
 	// a guest port on the host; see runtime.ParsePublication for the grammar.
@@ -464,6 +495,198 @@ type Options struct {
 	// network; MCP servers add theirs from the bound policies, and a test
 	// sets them here.
 	services []string
+}
+
+// resolveIsolation decides the isolation of a run: the mode asked of hull,
+// what chose it, and whether the run requires a microVM.
+//
+// The flag wins: --isolation microvm sets the requirement and asks for no
+// process, over a profile or a variable that says process, and --isolation
+// process chooses it. Then BRIG_ISOLATION, which takes process alone: the
+// requirement is the command line's, so a variable that says microvm is an
+// error rather than a requirement nothing set. Then the profile's
+// isolation:, then recorded, the isolation the sandbox was booted with, so a
+// line that names none joins it as what it is. A caller that has no sandbox
+// in hand, such as brig policy check, passes "".
+//
+// mode is IsolationProcess or empty, and setting is empty unless mode is. A
+// process the record chose has settingFromRecord as its setting, which Load
+// names the sandbox in.
+func resolveIsolation(flag string, env Env, t profile.Profile, recorded string) (
+	mode, setting string, needMicroVM bool, err error) {
+	switch flag {
+	case IsolationMicroVM:
+		return "", "", true, nil
+	case IsolationProcess:
+		return IsolationProcess, "--isolation process", false, nil
+	case "":
+	default:
+		return "", "", false, fmt.Errorf("unknown isolation %q: the only requirement brig can enforce is %s, "+
+			"and the only boundary a run can choose instead is %s", flag, IsolationMicroVM, IsolationProcess)
+	}
+	if v, ok := env.Get("ISOLATION"); ok && v != "" {
+		if v != IsolationProcess {
+			return "", "", false, fmt.Errorf("unknown isolation %q in %s: the only value is %s. The microvm "+
+				"requirement is set on the command line alone (--isolation microvm)", v,
+				env.SettingName("ISOLATION"), IsolationProcess)
+		}
+		return IsolationProcess, env.SettingName("ISOLATION") + "=" + IsolationProcess, false, nil
+	}
+	if t.Isolation == profile.IsolationProcess {
+		return IsolationProcess, "isolation: process in profile " + t.Name, false, nil
+	}
+	if recorded == IsolationProcess {
+		return IsolationProcess, settingFromRecord, false, nil
+	}
+	return "", "", false, nil
+}
+
+// settingFromRecord is the setting of a process isolation the sandbox's boot
+// record chose.
+const settingFromRecord = "the isolation the sandbox was booted with"
+
+// orIsolation is the isolation a boot record names, with the microVM a
+// record without one stands for.
+func orIsolation(recorded string) string {
+	if recorded == "" {
+		return IsolationMicroVM
+	}
+	return recorded
+}
+
+// processIsolation reports whether this run asks hull for a process sandbox.
+func (c *Config) processIsolation() bool { return c.isolationMode == IsolationProcess }
+
+// macProcess reports whether this run is a process sandbox on macOS, under
+// Seatbelt. Any runtime that is not hull on Linux counts, so a test's fake
+// runtime stands for the macOS hull.
+func (c *Config) macProcess() bool {
+	return c.processIsolation() && !runtime.IsLinuxHull(c.Runtime)
+}
+
+// linuxProcess reports whether this run is a process sandbox on hull on
+// Linux, under runc.
+func (c *Config) linuxProcess() bool {
+	return c.processIsolation() && runtime.IsLinuxHull(c.Runtime)
+}
+
+// guestHome is where the guest sees the workspace, which is the agent's
+// HOME: the profile's guestHome, where the workspace is mounted, and on a
+// process sandbox on macOS the workspace's own path, since hull mounts a
+// volume at its own path there. brig hands HOME to every process it starts.
+func (c *Config) guestHome() string {
+	if c.macProcess() {
+		return c.Workspace
+	}
+	return c.Profile.GuestHome
+}
+
+// AgentBinary is the binary brig execs as the agent: the profile's
+// process.execHost on a process sandbox on macOS that names one, and the
+// profile's binary otherwise.
+func (c *Config) AgentBinary() string {
+	if c.macProcess() && c.Profile.Process != nil && c.Profile.Process.ExecHost != "" {
+		return c.Profile.Process.ExecHost
+	}
+	return c.Profile.Binary
+}
+
+// IsolationMismatchError refuses a run that would join a running sandbox
+// booted with another isolation than the one the run resolved. brig does not
+// restart a running sandbox to change its isolation: the restart would cut
+// every other session using it. The exit code is 7, the class for a run path
+// that cannot give what the run asks for.
+type IsolationMismatchError struct {
+	// Sandbox is the running sandbox, and Running and Asked are the
+	// isolation it was booted with and the one this run resolved, each
+	// IsolationProcess or IsolationMicroVM.
+	Sandbox, Running, Asked string
+	// Setting is what chose Asked, or "" for the default microVM.
+	Setting string
+	// Stop is the brig stop line of the sandbox.
+	Stop string
+}
+
+func (e *IsolationMismatchError) Error() string {
+	asked := "a " + isolationWord(e.Asked)
+	if e.Setting != "" {
+		asked += " (" + e.Setting + ")"
+	}
+	return fmt.Sprintf("sandbox %s is running as a %s, and this run asks for %s; brig does not restart a "+
+		"running sandbox to change its isolation, since that would cut every session using it. Stop it "+
+		"first with `%s`, and this run then boots it as a %s", e.Sandbox, isolationWord(e.Running), asked,
+		e.Stop, isolationWord(e.Asked))
+}
+
+// isolationMismatch refuses a run that would join a running sandbox booted
+// with another isolation, or returns nil. The sandbox's isolation is its
+// boot record's; one with no record is asked of hull, the one runtime that
+// runs both, and a runtime that cannot say leaves the run to the other
+// checks. A sandbox that is not running is booted fresh with the isolation
+// this run resolved, so nothing is refused for it.
+func (c *Config) isolationMismatch() error {
+	if c.Runtime == nil {
+		return nil
+	}
+	asked := orIsolation(c.isolationMode)
+	running := c.recordedIsolation
+	if running != "" && sameIsolation(running, asked) {
+		return nil
+	}
+	var reader runtime.SandboxIsolator
+	if running == "" {
+		r, ok := c.Runtime.(runtime.SandboxIsolator)
+		if !ok || c.Runtime.Kind() != "hull" {
+			return nil
+		}
+		reader = r
+	}
+	if up, err := c.Runtime.Running(c.VMName); err != nil || !up {
+		return nil
+	}
+	if reader != nil {
+		got, err := reader.SandboxIsolation(c.VMName)
+		if err != nil {
+			return nil
+		}
+		switch got.Boundary {
+		case runtime.BoundaryProcess:
+			running = IsolationProcess
+		case runtime.BoundaryVM:
+			running = IsolationMicroVM
+		default:
+			return nil
+		}
+		if sameIsolation(running, asked) {
+			return nil
+		}
+	}
+	return c.mismatchError(running)
+}
+
+// mismatchError is the refusal of a join to a sandbox running as running.
+func (c *Config) mismatchError(running string) error {
+	asked := orIsolation(c.isolationMode)
+	setting := c.isolationSetting
+	if asked == IsolationMicroVM && c.needMicroVM {
+		setting = "--isolation microvm"
+	}
+	return &IsolationMismatchError{Sandbox: c.VMName, Running: running, Asked: asked, Setting: setting,
+		Stop: c.stopCommand()}
+}
+
+// sameIsolation reports whether two isolation modes name the same boundary,
+// reading anything that is not a process as a microVM.
+func sameIsolation(a, b string) bool {
+	return (a == IsolationProcess) == (b == IsolationProcess)
+}
+
+// isolationWord is an isolation mode as a sentence names it.
+func isolationWord(mode string) string {
+	if mode == IsolationProcess {
+		return "process sandbox"
+	}
+	return "microVM"
 }
 
 // localPolicies reports whether the run would bind a policy of its own: one
@@ -535,8 +758,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 	env := NewEnv(envAgent, os.LookupEnv)
 
-	if o.Isolation != "" && o.Isolation != IsolationMicroVM {
-		return nil, fmt.Errorf("unknown isolation %q: the only requirement brig can enforce is %s", o.Isolation, IsolationMicroVM)
+	if o.Isolation != "" && o.Isolation != IsolationMicroVM && o.Isolation != IsolationProcess {
+		return nil, fmt.Errorf("unknown isolation %q: the only requirement brig can enforce is %s, and the "+
+			"only boundary a run can choose instead is %s", o.Isolation, IsolationMicroVM, IsolationProcess)
 	}
 
 	// BRIG_CREDENTIALS_CMD is gone, and a run that still sets it fails here
@@ -816,6 +1040,21 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		strictErr = err
 	}
 
+	// The isolation, after the posture and by the same rule: what this line
+	// asks for, else what the sandbox was booted with, so a line that names
+	// none joins a process sandbox as one rather than restarting it.
+	recordedIsolation := ""
+	if rec, ok := BootRecords()[vmName]; ok {
+		recordedIsolation = orIsolation(rec.Isolation)
+	}
+	isolationMode, isolationSetting, needMicroVM, err := resolveIsolation(o.Isolation, env, t, recordedIsolation)
+	if err != nil && strictErr == nil {
+		strictErr = err
+	}
+	if isolationSetting == settingFromRecord {
+		isolationSetting = "the isolation sandbox " + vmName + " was booted with"
+	}
+
 	// Read, never written. Load answers for `brig info` and `brig env` too,
 	// and asking what a sandbox publishes must not change it; EnsureRunning is
 	// where a --publish on this line is recorded.
@@ -1057,7 +1296,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		TrustWorkspace: strict("TRUST_WORKSPACE", true),
 		Network:        network,
 		services:       slices.Clone(o.services),
-		needMicroVM:    o.Isolation == IsolationMicroVM,
+		needMicroVM:    needMicroVM,
 		askedNetwork:   askedNet,
 		networkSource:  netSource,
 		recordedNet:    recordedNet,
@@ -1100,6 +1339,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		policySourced:  o.PolicySource != nil,
 		bootedHook:     o.Booted,
 	}
+	c.isolationMode, c.isolationSetting = isolationMode, isolationSetting
+	c.recordedIsolation = recordedIsolation
 	if strictErr != nil {
 		return nil, strictErr
 	}

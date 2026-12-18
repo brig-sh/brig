@@ -197,11 +197,33 @@ type Profile struct {
 	// otherwise slug onto. See the Reserved function. Exported so a file can
 	// set it, and so it survives export and import.
 	Reserved bool `json:"reserved,omitempty"`
+	// Isolation is the boundary this workload asks hull for: empty for a
+	// microVM, or "process" for a host process that shares the host kernel,
+	// under Seatbelt on macOS and runc on Linux. A profile can choose the
+	// weaker boundary by name; it cannot set the microvm requirement, which
+	// is the command line's alone (--isolation microvm), so nothing a run
+	// inherits can lift it.
+	Isolation string `json:"isolation,omitempty"`
+	// Process is what a process sandbox takes besides the image. Only with
+	// isolation: process.
+	Process *ProcessSpec `json:"process,omitempty"`
 	// Policy names the policies attached to this profile: every run of it
 	// carries all of them, unioned with whatever is attached separately by
 	// name rather than declared here. A name, not a document -- this
 	// package does not read what a policy says, only that one is claimed.
 	Policy []string `json:"policy,omitempty"`
+}
+
+// IsolationProcess is the one value isolation: takes.
+const IsolationProcess = "process"
+
+// ProcessSpec is the process: block of a profile with isolation: process.
+type ProcessSpec struct {
+	// ExecHost is an absolute host path to the agent binary, which a process
+	// sandbox on macOS runs instead of an image: hull runs /bin/sleep as the
+	// instance and brig execs this path, pinning its sha256 when the sandbox
+	// boots and checking it before every exec.
+	ExecHost string `json:"execHost,omitempty"`
 }
 
 // clone returns a copy that shares nothing mutable with the original.
@@ -252,6 +274,10 @@ func (p Profile) clone() Profile {
 		o := *p.Onboarding
 		o.Seed = maps.Clone(o.Seed)
 		p.Onboarding = &o
+	}
+	if p.Process != nil {
+		proc := *p.Process
+		p.Process = &proc
 	}
 	return p
 }

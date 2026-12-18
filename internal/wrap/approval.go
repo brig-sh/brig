@@ -152,10 +152,14 @@ type ApprovalCredential struct {
 	Required bool   `json:"required,omitempty"`
 }
 
-// ApprovalRuntime is the runtime and the backend a run boots on.
+// ApprovalRuntime is the runtime and the backend a run boots on, and the
+// isolation it asks for: process for a host process sandbox, and empty for a
+// microVM, so the subject of a microVM run keeps the digest it had before
+// the field existed.
 type ApprovalRuntime struct {
-	Kind    string `json:"kind"`
-	Backend string `json:"backend,omitempty"`
+	Kind      string `json:"kind"`
+	Backend   string `json:"backend,omitempty"`
+	Isolation string `json:"isolation,omitempty"`
 }
 
 // ApprovalSource is one document of the Brigfile as the caller read it, for
@@ -205,7 +209,7 @@ func (c *Config) ApprovalSubject(in ApprovalInput) (ApprovalSubject, bool) {
 		Credentials: c.approvalCredentials(),
 		Forwarded:   c.forwardedNames(),
 		Ports:       []string{},
-		Runtime:     ApprovalRuntime{Backend: c.hypervisor()},
+		Runtime:     ApprovalRuntime{Backend: c.hypervisor(), Isolation: c.isolationMode},
 		Binary:      c.Profile.Binary,
 		Args:        append([]string{}, in.Args...),
 	}
@@ -233,7 +237,7 @@ func (c *Config) ApprovalSubject(in ApprovalInput) (ApprovalSubject, bool) {
 	if c.netExplicit {
 		s.Network.Asked, s.Network.AskedBy = string(c.askedNetwork), c.networkSource
 	}
-	s.Mounts = append(s.Mounts, PlanMount{Host: c.Workspace, Guest: c.Profile.GuestHome, Mode: "read-write"})
+	s.Mounts = append(s.Mounts, PlanMount{Host: c.Workspace, Guest: c.guestHome(), Mode: "read-write"})
 	if c.Project != "" {
 		s.Mounts = append(s.Mounts, PlanMount{Host: c.ProjectReal, Guest: c.GuestProject, Mode: "read-write"})
 	}
@@ -306,7 +310,7 @@ func (c *Config) approvalSettings() []ApprovalSetting {
 // one more value an approval ignores.
 var approvalAgentSettings = []string{
 	"ALLOW_DENIED", "ALLOW_REFS", "COSIGN_BIN", "CPUS", "FORWARD_ENV", "FORWARD_GITHUB_TOKEN",
-	"GIT_CONFIG", "GIT_EMAIL", "GIT_HOSTS", "GIT_IDENTITY", "GIT_NAME", "GIT_USER", "HYPERVISOR", "IMAGE", "MEM", "NETWORK", "PULL",
+	"GIT_CONFIG", "GIT_EMAIL", "GIT_HOSTS", "GIT_IDENTITY", "GIT_NAME", "GIT_USER", "HYPERVISOR", "IMAGE", "ISOLATION", "MEM", "NETWORK", "PULL",
 	"ROOTFS_MODE", "ROOTFS_TYPE", "SKILLS", "TRUST_WORKSPACE", "VERIFY", "VERIFY_IDENTITY",
 	"VERIFY_ISSUER", "VERIFY_REGISTRY", "VERIFY_RUNTIME_IDENTITY", "VERIFY_RUNTIME_ISSUER",
 }
@@ -615,10 +619,14 @@ func netAsked(n ApprovalNet) string {
 }
 
 func runtimeWords(r ApprovalRuntime) string {
-	if r.Backend == "" {
-		return r.Kind
+	words := r.Kind
+	if r.Backend != "" {
+		words += " " + r.Backend
 	}
-	return r.Kind + " " + r.Backend
+	if r.Isolation != "" {
+		words += " (" + r.Isolation + " isolation)"
+	}
+	return words
 }
 
 func argsWords(args []string) string {

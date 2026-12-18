@@ -88,6 +88,12 @@ func exitCode(err error) int {
 	if errors.As(err, &isolation) {
 		return exitCapability
 	}
+	// A run that would join a sandbox up with another isolation than its
+	// own, which brig does not restart to change. The same class.
+	var mismatch *wrap.IsolationMismatchError
+	if errors.As(err, &mismatch) {
+		return exitCapability
+	}
 	// Missing and broken are one class to a script: both mean "fix the runtime
 	// before this can run", and neither is something the command itself did
 	// wrong.

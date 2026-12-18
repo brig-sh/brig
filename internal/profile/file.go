@@ -216,6 +216,23 @@ func (p Profile) Validate() error {
 	default:
 		return fmt.Errorf("rootfsType %q is not one of block, virtiofs or 9pfs", p.RootfsType)
 	}
+	// A profile may choose the weaker boundary by name, and nothing else: a
+	// microvm here would read as a requirement a file can set, and the
+	// requirement exists so that nothing a run inherits can weaken it.
+	switch p.Isolation {
+	case "", IsolationProcess:
+	default:
+		return fmt.Errorf("isolation %q is not process; the microvm requirement is the command line's "+
+			"alone (--isolation microvm)", p.Isolation)
+	}
+	if p.Process != nil {
+		if p.Isolation != IsolationProcess {
+			return fmt.Errorf("process.execHost needs isolation: process")
+		}
+		if p.Process.ExecHost == "" || !filepath.IsAbs(p.Process.ExecHost) {
+			return fmt.Errorf("process.execHost must be an absolute host path")
+		}
+	}
 	// A policy name ends up in a file path wherever it is resolved, so it
 	// has to be safe there.
 	for _, name := range p.Policy {
@@ -364,6 +381,14 @@ const exportHeader = firstHeaderLine + ` Edit it, then: brig agent import <this 
 #   reserved   marks a profile that owns the workspace a session name could
 #              otherwise slug onto. The trailing word is reserved too, so
 #              claude-desktop reserves "desktop" as well as its own name
+#   isolation  process runs the sandbox as a host process through hull,
+#              under Seatbelt on macOS and runc on Linux: it shares the host
+#              kernel, a weaker boundary than the microVM you get unset. The
+#              microvm requirement is the command line's alone
+#              (--isolation microvm), so a profile cannot set it
+#   process    {execHost: /abs/path} names the agent binary on the host for
+#              a process sandbox on macOS, which then runs no image. Only
+#              with isolation: process
 #   policy     names of policies attached to this profile inline, e.g.
 #              [no-net]. Every run carries all of them, unioned with
 #              whatever is attached separately by name

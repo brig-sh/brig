@@ -52,6 +52,23 @@ type BootRecord struct {
 	// Policies are the policies bound to the sandbox when it booted, in the
 	// order they were merged. Empty, never null, when none was.
 	Policies []BootPolicy `json:"policies"`
+	// Isolation is IsolationProcess for a sandbox booted as a host process,
+	// and empty for a microVM, so the record of a microVM boot, and every
+	// record an older release wrote, keeps its bytes. A later line that
+	// names no isolation reads it and joins the sandbox as what it is.
+	Isolation string `json:"isolation,omitempty"`
+	// AgentBinary is the host binary a process sandbox on macOS execs as its
+	// agent, from the profile's process.execHost, with the sha256 it had at
+	// boot. Every exec checks the file against it. Nil when the agent is the
+	// image's.
+	AgentBinary *BootAgentBinary `json:"agentBinary,omitempty"`
+}
+
+// BootAgentBinary is the agent binary a process sandbox was booted to exec,
+// and its sha256 at boot, in hex.
+type BootAgentBinary struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
 }
 
 // BootImage is the guest image as it was checked and booted.

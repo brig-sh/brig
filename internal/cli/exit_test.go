@@ -43,6 +43,8 @@ func TestExitCode(t *testing.T) {
 		}, 6},
 		{"a run path that cannot enforce a property", capabilityRefusal(runtime.CannotEnforce), 7},
 		{"a run path whose answer is unknown", capabilityRefusal(runtime.Unknown), 7},
+		{"a join to a sandbox up with another isolation", &wrap.IsolationMismatchError{Sandbox: "brig-x",
+			Running: wrap.IsolationProcess, Asked: wrap.IsolationMicroVM, Stop: "brig stop x"}, 7},
 		{"a run of a target with no approval", &wrap.ApprovalRequiredError{Err: errors.New("approve it")}, 8},
 	}
 	for _, c := range cases {

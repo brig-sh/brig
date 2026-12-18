@@ -75,7 +75,9 @@ func TestARepositoryProfileMayNotReachTheHost(t *testing.T) {
 		"an env ref to the host": {"env: [{name: GH_TOKEN, ref: env.GITHUB_TOKEN}]\n", "env[0]"},
 		"an env refs chain to the host": {"secrets: [tok]\nenv: [{name: GH_TOKEN, refs: [secrets.tok, env.GITHUB_TOKEN]}]\n",
 			"env[0]"},
-		"a hostmount": {"volumes: [{kind: tmpfs, path: .tool}, {kind: hostmount, path: .tool/state}]\n", "volumes[1]"},
+		"isolation":        {"isolation: process\n", "isolation"},
+		"process execHost": {"isolation: process\nprocess: {execHost: /usr/bin/python3}\n", "isolation"},
+		"a hostmount":      {"volumes: [{kind: tmpfs, path: .tool}, {kind: hostmount, path: .tool/state}]\n", "volumes[1]"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

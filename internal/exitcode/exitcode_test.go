@@ -79,3 +79,16 @@ func TestAnIsolationRefusalIsClass7(t *testing.T) {
 		t.Errorf("the refusal's words without its type are %d, want %d", got, Failure)
 	}
 }
+
+// A run that would join a sandbox up with another isolation than its own is
+// refused in the same class, wrapped or not.
+func TestAnIsolationMismatchIsClass7(t *testing.T) {
+	refusal := &wrap.IsolationMismatchError{Sandbox: "brig-x", Running: wrap.IsolationMicroVM,
+		Asked: wrap.IsolationProcess, Setting: "--isolation process", Stop: "brig stop x"}
+	if got := Of(refusal); got != Capability {
+		t.Errorf("Of(refusal) = %d, want %d", got, Capability)
+	}
+	if got := Of(fmt.Errorf("context: %w", refusal)); got != Capability {
+		t.Errorf("a wrapped refusal is %d, want %d", got, Capability)
+	}
+}
