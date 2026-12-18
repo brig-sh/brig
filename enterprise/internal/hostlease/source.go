@@ -394,7 +394,7 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 			// policy or another deployment's, and the agent never lists it as
 			// this deployment's, so no early end, logout or revocation would
 			// put its base back.
-			e.RelaxationID = r.relax(sandbox, *d)
+			e.RelaxationID = r.relax(dir, sandbox, *d)
 		}
 		err = AppendJournal(dir, e)
 	}
@@ -417,15 +417,35 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 // agent's one revert for the early end may already have run, so a swap made
 // from the decision would stay until not_after. The kept lease is read again
 // here, and only a relaxation it still holds under the same id is swapped in.
-func (r *Runner) relax(sandbox string, d Decision) string {
+//
+// Only the reporting agent ends a relaxation early, or puts the base back at
+// logout. A lease that does not grant the report capability, or a stop marker
+// that keeps the agent from starting, leaves no agent to do either, and the
+// relaxation would hold until not_after whatever the deployment decides. The
+// run stays on the base policy then.
+func (r *Runner) relax(stateDir, sandbox string, d Decision) string {
 	if d.Lease == nil || d.Lease.ActiveRelaxation(r.now()) == nil {
 		return ""
 	}
 	id := d.Lease.Relaxation.ID
-	rel := r.keptRelaxation(d)
+	kept, ok := r.keptLease(d)
+	var rel *Relaxation
+	if ok {
+		rel = kept.ActiveRelaxation(r.now())
+	}
 	if rel == nil || rel.ID != id {
 		fmt.Fprintf(r.out(), "brig: the relaxation %s ended before %s booted, so it runs under the base policy\n",
 			nofireauth.CleanLine(id), sandbox)
+		return ""
+	}
+	if !kept.Grants(CapabilityReport) {
+		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s because the lease does not grant the report capability, so no agent could end it early; it runs under the base policy\n",
+			nofireauth.CleanLine(rel.ID), sandbox)
+		return ""
+	}
+	if reason, stopped := ReadStopMarker(stateDir, d.Deployment); stopped {
+		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s because the reporting agent is stopped (%s), so no agent could end it early; it runs under the base policy\n",
+			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(reason))
 		return ""
 	}
 	find := r.Runtime
@@ -444,21 +464,17 @@ func (r *Runner) relax(sandbox string, d Decision) string {
 	return rel.ID
 }
 
-// keptRelaxation is the relaxation in force now in the lease kept for the
-// deployment of d, verified against the record d read, or nil when there is
-// none or the kept lease does not verify.
-func (r *Runner) keptRelaxation(d Decision) *Relaxation {
+// keptLease is the lease kept for the deployment of d, verified against the
+// record d read at now. It reports false when there is none or it does not
+// verify.
+func (r *Runner) keptLease(d Decision) (Lease, bool) {
 	if d.record == nil {
-		return nil
+		return Lease{}, false
 	}
 	ls, err := r.leases()
 	if err != nil {
-		return nil
+		return Lease{}, false
 	}
-	now := r.now()
-	kept, err := ls.Verified(*d.record, now)
-	if err != nil {
-		return nil
-	}
-	return kept.ActiveRelaxation(now)
+	kept, err := ls.Verified(*d.record, r.now())
+	return kept, err == nil
 }
