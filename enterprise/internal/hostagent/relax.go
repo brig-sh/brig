@@ -70,6 +70,11 @@ type relaxer struct {
 	// pass, while a relaxation may still be in force on it. Each step asks
 	// again, until a revert returns nil or an error CannotSwap matches.
 	unreverted map[string]pendingRevert
+	// revertFailed is the reason last logged for each sandbox whose revert
+	// failed and is asked again. A failure is logged once, and again only
+	// when its reason changes: a sandbox whose gateway has no API socket was
+	// logged every tick until its bound, thousands of lines a sandbox.
+	revertFailed map[string]string
 	// last is the relaxation of the kept lease at the last step.
 	last *hostlease.Relaxation
 	// stepped is set once a step has read a verified lease. Before that,
@@ -124,6 +129,7 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 	if x.applied == nil {
 		x.applied, x.refused, x.foreign = map[string]*hostlease.Relaxation{}, map[string]bool{}, map[string]bool{}
 		x.unreverted, x.settled = map[string]pendingRevert{}, map[string]journaledRelaxation{}
+		x.revertFailed = map[string]string{}
 	}
 	for name, cur := range x.applied {
 		if _, ok := running[name]; ok {
@@ -189,6 +195,8 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 			// Past its not_after, or past the longest swap an enforcer
 			// holds: the enforcer put the base back itself.
 			delete(x.unreverted, name)
+			delete(x.revertFailed, name)
+			x.logf("stopped asking to put the base back on %s: its enforcer has put the base back by now", name)
 		default:
 			x.putBack(now, name, p)
 		}
@@ -223,6 +231,7 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 		case cur != nil:
 			// Past its not_after: the enforcer put the base back itself.
 			delete(x.applied, name)
+			delete(x.revertFailed, name)
 		case stale:
 			// Put back, and a reverted line names the relaxation: the run's
 			// line told the deployment of it. A sandbox whose swap failed
@@ -255,16 +264,31 @@ func (x *relaxer) putBack(now time.Time, name string, p pendingRevert) {
 	switch {
 	case err == nil:
 		delete(x.unreverted, name)
+		delete(x.revertFailed, name)
 		if p.line {
 			x.line(now, p.lineID(), name, relaxReverted)
 		}
 	case hostlease.CannotSwap(err):
 		delete(x.unreverted, name)
+		delete(x.revertFailed, name)
 		x.logf("could not put the base back on %s: %s; not asking again", name, cleanReason(err))
 	default:
 		x.unreverted[name] = p
-		x.logf("could not put the base back on %s: %s; trying again", name, cleanReason(err))
+		if x.failedAgain(name, err) {
+			x.logf("could not put the base back on %s: %s; trying again", name, cleanReason(err))
+		}
 	}
+}
+
+// failedAgain records that the revert of name failed with err, and reports
+// whether to log it: on the first failure, and when the reason changed.
+func (x *relaxer) failedAgain(name string, err error) bool {
+	reason := cleanReason(err)
+	if last, ok := x.revertFailed[name]; ok && last == reason {
+		return false
+	}
+	x.revertFailed[name] = reason
+	return true
 }
 
 // release puts the base back on each sandbox this agent relaxed whose
@@ -345,17 +369,21 @@ func (x *relaxer) revert(now time.Time, name string, cur *hostlease.Relaxation) 
 		// the relaxation, so it is logged once and not asked again while it
 		// runs. No reverted line goes, as nothing was reverted.
 		delete(x.applied, name)
+		delete(x.revertFailed, name)
 		x.refused[name] = true
 		x.logf("could not end the relaxation of %s: %s; its enforcer ends it at %s",
 			name, cleanReason(err), cur.NotAfter.Format(time.RFC3339))
 		return true
 	}
 	if err != nil {
-		x.logf("could not end the relaxation of %s: %s; trying again, and its enforcer ends it at %s",
-			name, cleanReason(err), cur.NotAfter.Format(time.RFC3339))
+		if x.failedAgain(name, err) {
+			x.logf("could not end the relaxation of %s: %s; trying again, and its enforcer ends it at %s",
+				name, cleanReason(err), cur.NotAfter.Format(time.RFC3339))
+		}
 		return false
 	}
 	delete(x.applied, name)
+	delete(x.revertFailed, name)
 	x.line(now, cur.ID, name, relaxReverted)
 	return true
 }
