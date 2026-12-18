@@ -829,3 +829,71 @@ func TestASwapNeverReusesAMark(t *testing.T) {
 		t.Error("nextMark returned a mark with every mark used")
 	}
 }
+
+// fillSeen makes the resolver remember maxSeen live answers to the guest's
+// queries, as a guest that asked for that many wildcard names would.
+func fillSeen(t *testing.T, r *Resolver) {
+	t.Helper()
+	for i := range maxSeen {
+		r.remember(fmt.Sprintf("n%d.wild.test", i), []netip.Addr{netip.MustParseAddr("203.0.113.9")}, false)
+	}
+	r.memMu.Lock()
+	defer r.memMu.Unlock()
+	if len(r.seen) != maxSeen {
+		t.Fatalf("remembered %d names, want %d", len(r.seen), maxSeen)
+	}
+}
+
+// A guest that filled the resolver's memory with answers cannot keep a
+// swap's new deny host out of the transaction that installs the swap. Its
+// address must be in deny_host with the table and the heartbeat, or a
+// connection to it would skip the deny sets for its whole life.
+func TestASwapPinsItsDeniedHostsWithTheMemoryFull(t *testing.T) {
+	g := newSwapRig(t, mustParse(t, "deny", nil, nil))
+	g.r.Upstream = []string{fakeUpstream(t, "198.51.100.7")}
+	fillSeen(t, g.r)
+	g.s.mu.Lock()
+	defer g.s.mu.Unlock()
+	if err := g.s.apply(context.Background(), mustParse(t, "allow", nil, []string{"host=blocked.test"}), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	swap := tables(t, g.scripts)
+	last := swap[len(swap)-1]
+	beat := strings.SplitN(HeartbeatScript("t", "br-t", HeartbeatLapse), "\n", 2)[0]
+	if !strings.Contains(last, "add element inet t deny_host { 198.51.100.7 timeout ") || !strings.Contains(last, beat) {
+		t.Errorf("the swap's transaction does not hold the denied host's address and the heartbeat:\n%s", last)
+	}
+}
+
+// A refresh during a swap records the literal hosts of the swap and of the
+// base though the guest filled the resolver's memory first, so a later swap
+// or the revert carries them. A guest's answer evicts neither.
+func TestARefreshRecordsTheLiteralHostsWithTheMemoryFull(t *testing.T) {
+	base := mustParse(t, "deny", []string{"host=allowed.test"}, nil)
+	g := newSwapRig(t, base)
+	g.r.Upstream = []string{fakeUpstream(t, "198.51.100.7")}
+	fillSeen(t, g.r)
+	swap := mustParse(t, "allow", nil, []string{"host=blocked.test"})
+	g.r.live.Store(swap)
+	g.r.RefreshHosts(context.Background(), RefreshInterval)
+	// Answers that have lapsed may be evicted for a new one, a literal host's
+	// entry may not.
+	g.r.memMu.Lock()
+	for n, e := range g.r.seen {
+		if !e.literal {
+			e.until = time.Time{}
+			g.r.seen[n] = e
+		}
+	}
+	g.r.memMu.Unlock()
+	g.r.remember("late.wild.test", []netip.Addr{netip.MustParseAddr("203.0.113.10")}, false)
+
+	g.r.pinMu.Lock()
+	defer g.r.pinMu.Unlock()
+	if got := g.r.carried("t", swap, RefreshInterval, time.Now()); !strings.Contains(got, "add element inet t deny_host { 198.51.100.7 timeout ") {
+		t.Errorf("the swap's denied host is not carried:\n%s", got)
+	}
+	if got := g.r.carried("t", base, RefreshInterval, time.Now()); !strings.Contains(got, "add element inet t allow_host { 198.51.100.7 timeout ") {
+		t.Errorf("the base's allowed host is not carried:\n%s", got)
+	}
+}
