@@ -1,0 +1,17 @@
+# The policy of the live process-isolation tests: the claude-code route, as
+# `brig secret import claude-code` and the shipped preset make it, with no
+# egress allowed but the route. The broker of those tests serves every
+# upstream from a local TLS server (cmd/brig-broker's
+# TestBrokerHelperProcess), so nothing leaves the host.
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: process-claude-shaped
+spec:
+  egress:
+    default: deny
+  routes:
+    - name: anthropic
+      preset: claude-code
+      credential:
+        secretRef: { name: claude-credentials }

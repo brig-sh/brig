@@ -1,0 +1,22 @@
+# The policy of the live proxy tests of process isolation on macOS
+# (processlive_darwin_test.go): the claude-code route of
+# process-claude-shaped-policy.yaml, and one cidr allow rule under a deny
+# default. The test replaces 192.0.2.1/32 with the /32 of the Mac's own
+# non-loopback address, where it serves an HTTP upstream, so the rule names
+# that upstream and nothing else. On a hull that reports run.processProxy,
+# the sandbox reaches the upstream through its gateway's HTTP proxy, and the
+# route stays on the broker's loopback port.
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: process-egress
+spec:
+  egress:
+    default: deny
+    allow:
+      - cidr: 192.0.2.1/32
+  routes:
+    - name: anthropic
+      preset: claude-code
+      credential:
+        secretRef: { name: claude-credentials }

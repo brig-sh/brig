@@ -1,0 +1,30 @@
+# The profile of the live process-isolation tests (processlive_darwin_test.go).
+# localhost:5055/agent-test:latest is an index whose darwin/arm64 entry holds
+# /opt/agent/bin/probe and no ENTRYPOINT, so hull runs brig's keep-alive as
+# the instance's command. The run is a process sandbox by the profile alone.
+name: process-test
+desc: Probe of a process sandbox (live tests only)
+image: localhost:5055/agent-test:latest
+binary: probe
+guestHome: /root
+isolation: process
+mem: 512
+cpus: 1
+
+# One secret, delivered as a file into a tmpfs relocated with at:, so the run
+# shows where a process sandbox on macOS puts both: under hull's instance tmp.
+secrets:
+  - name: probe-token
+    required: true
+files:
+  - ref: secrets.probe-token
+    path: .probe/token
+    mode: "0600"
+volumes:
+  - kind: tmpfs
+    path: .probe
+    at: /brig/probe
+    size: 1m
+env:
+  - name: PROBE_DIR
+    value: /brig/probe

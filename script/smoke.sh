@@ -32,6 +32,9 @@ export HULL_TELEMETRY_DISABLED=1
 unset VISUAL
 export STUB_LOG="$WORK/argv.log"
 export STUB_STATE="$WORK/instance"
+# Where the stub keeps each instance's home and tmp, as hull keeps them under
+# its store; see the stub's run and inspect.
+export STUB_INSTANCES="$WORK/instances"
 WS="$WORK/ws"
 
 # The guest home the claude-code profile mounts the workspace at, spelled once
@@ -78,16 +81,43 @@ case "$verb" in
     # STUB_HULL_HOSTNAME is a hull whose run takes --hostname, and says so
     # under capabilities.run; its gateway has no report, so brig still probes
     # it the way it probes an older hull.
+    # STUB_HULL_ISOLATION is a hull whose run takes --isolation process, and
+    # says so under capabilities.run beside whatever else it reports.
+    iso=""
+    [ -n "${STUB_HULL_ISOLATION:-}" ] && iso=', "isolation": true'
+    # STUB_HULL_PROCESS_INIT is a hull r2: its process sandbox runs under an
+    # init that takes --idle, which runs no command at all, and on darwin
+    # behind a gateway proxy. hull reports processInit and processIdle
+    # together.
+    if [ -n "${STUB_HULL_PROCESS_INIT:-}" ]; then
+      iso="$iso"', "processInit": true, "processIdle": true'
+      case "${STUB_HULL_VERSION:-}" in *linux/*) ;; *) iso="$iso"', "processProxy": true' ;; esac
+      # STUB_HULL_PROCESS_EXECHOST is a hull whose --idle takes --exec-host:
+      # it binds and pins the binary, and runs nothing.
+      [ -n "${STUB_HULL_PROCESS_EXECHOST:-}" ] && iso="$iso"', "processIdleExecHost": true'
+    fi
     if [ -n "${STUB_HULL_REPORT:-}" ]; then
-      printf '{"version": "v0.2.0", "capabilities": {"gateway": {"api": true, "egressDefault": true, "divert": true, "divertLinkLocal": true}, "run": {"hostname": true}}}\n'
+      printf '{"version": "v0.2.0", "capabilities": {"gateway": {"api": true, "egressDefault": true, "divert": true, "divertLinkLocal": true}, "run": {"hostname": true%s}}}\n' "$iso"
     elif [ -n "${STUB_HULL_HOSTNAME:-}" ]; then
-      printf '{"version": "v0.2.0", "capabilities": {"run": {"hostname": true}}}\n'
+      printf '{"version": "v0.2.0", "capabilities": {"run": {"hostname": true%s}}}\n' "$iso"
+    elif [ -n "$iso" ]; then
+      printf '{"version": "v0.4.0", "capabilities": {"run": {"hostname": true%s}}}\n' "$iso"
     else
       printf '{"version": "v0.1.0"}\n'
     fi
     ;;
   ps)
-    # `ps -a` also lists an instance that is merely holding its name.
+    # `ps -a` also lists an instance that is merely holding its name. A hull
+    # that takes --isolation prints its table as hull does, with the
+    # instance's isolation in the last column.
+    if [ -n "${STUB_HULL_ISOLATION:-}" ]; then
+      iso="$(cat "$STUB_STATE.isolation" 2>/dev/null || echo microvm)"
+      printf 'ID  STATUS  EXIT  PID  IP  CREATED  ISOLATION\n'
+      [ -f "$STUB_STATE" ] && printf '%s  running  -  4242  -  2026-12-11 09:00:00  %s\n' "$(cat "$STUB_STATE")" "$iso"
+      [ "${1:-}" = -a ] && [ -f "$STUB_STATE.stopped" ] && \
+        printf '%s  stopped  0  -  -  2026-12-11 09:00:00  %s\n' "$(cat "$STUB_STATE.stopped")" "$iso"
+      exit 0
+    fi
     [ -f "$STUB_STATE" ] && printf '%s running\n' "$(cat "$STUB_STATE")"
     [ "${1:-}" = -a ] && [ -f "$STUB_STATE.stopped" ] && \
       printf '%s stopped\n' "$(cat "$STUB_STATE.stopped")"
@@ -114,11 +144,22 @@ case "$verb" in
     # Every share is logged, and the FIRST one is the home: brig puts the
     # workspace first and a project after it, and it is the home the marker is
     # read back out of below.
-    name=""; share=""
+    #
+    # The isolation is kept too, for ps and inspect: a process run's
+    # --isolation process, and microvm for every other. hull keeps a
+    # process instance's home and tmp beside its log, so the stub makes both
+    # under STUB_INSTANCES for every instance, as inspect's logFile names.
+    name=""; share=""; iso=microvm; idle=""
     : > "$STUB_STATE.shares"
+    # What a process run ends on, as hull r2 reads it: with no --idle and no
+    # command after the image, the image's own CMD runs. STUB_HULL_IMAGE_CMD
+    # gives the stub image one, and running it leaves a marker.
+    last=""; for a in "$@"; do last="$a"; done
     while [ $# -gt 0 ]; do
       case "$1" in
+        --idle) idle=1; shift ;;
         --name) name="$2"; shift 2 ;;
+        --isolation) iso="$2"; shift 2 ;;
         --shared-dir)
           printf '%s\n' "$2" >> "$STUB_STATE.shares"
           [ -z "$share" ] && share="$2"
@@ -128,6 +169,11 @@ case "$verb" in
     done
     printf '%s' "$name" > "$STUB_STATE"
     printf '%s' "${share%%:*}" > "$STUB_STATE.share"
+    printf '%s' "$iso" > "$STUB_STATE.isolation"
+    mkdir -p "$STUB_INSTANCES/$name/home" "$STUB_INSTANCES/$name/tmp"
+    if [ -n "${STUB_HULL_IMAGE_CMD:-}" ] && [ "$iso" = process ] && [ -z "$idle" ]; then
+      case "$last" in */*) : > "$(dirname "$STUB_STATE")/image-cmd-ran" ;; esac
+    fi
     # Record which credential values arrived through the environment rather
     # than through argv, and the HOME this process runs with.
     printf 'env-token:%s\n' "${CLAUDE_CODE_OAUTH_TOKEN:-<unset>}" >> "$STUB_LOG"
@@ -151,6 +197,13 @@ case "$verb" in
     # stub has to remember what it was told to mount.
     while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
     shift
+    # A process sandbox runs its commands on the host, so the scripts brig
+    # hands one (the readiness probe, the marker read, the layout of its
+    # directories and the files it writes) run here, on the paths under
+    # STUB_INSTANCES and the workspace that brig names. Nothing else does.
+    if [ "$(cat "$STUB_STATE.isolation" 2>/dev/null)" = process ] && { [ "$1" = sh ] || [ "$1" = true ]; }; then
+      exec "$@"
+    fi
     # Credential delivery feeds the value on stdin to one script that creates
     # the file, checks it and fills it (`cat >&3`). The brig CA is fed to
     # `sh -c 'cat >> "$1"'`. Keep what was fed, per target, so a check can
@@ -248,6 +301,8 @@ case "$verb" in
         printf 'env-home:%s\n' "${HOME:-<unset>}" >> "$STUB_LOG"
         printf 'env-inventory-token:%s\n' "${INVENTORY_TOKEN:-<unset>}" >> "$STUB_LOG"
         printf 'env-nocert-token:%s\n' "${NOCERT_TOKEN:-<unset>}" >> "$STUB_LOG"
+        printf 'env-claude-config:%s\n' "${CLAUDE_CONFIG_DIR:-<unset>}" >> "$STUB_LOG"
+        printf 'env-probe-dir:%s\n' "${PROBE_DIR:-<unset>}" >> "$STUB_LOG"
         # The agent (or login shell) exec. STUB_EXEC_EXIT makes it exit non-zero,
         # which is how the --json case drives the child path: brig runs this as a
         # child rather than replacing itself, so it survives to report the status.
@@ -287,9 +342,22 @@ case "$verb" in
   inspect)
     # An instance holds its name while it runs and once it stops. Any other
     # name is not there, in the words brig reads for that.
+    # A hull that takes --isolation prints its record as hull does: the id,
+    # the isolation the instance was run with (STUB_INSPECT_ISOLATION says
+    # another), the boundary, and the log hull keeps beside the instance's
+    # home and tmp.
     if [ "$1" = "$(cat "$STUB_STATE" 2>/dev/null)" ] ||
        [ "$1" = "$(cat "$STUB_STATE.stopped" 2>/dev/null)" ]; then
-      printf '{"name": "%s"}\n' "$1"
+      if [ -n "${STUB_HULL_ISOLATION:-}" ]; then
+        iso="${STUB_INSPECT_ISOLATION:-$(cat "$STUB_STATE.isolation" 2>/dev/null || echo microvm)}"
+        boundary='"type": "microvm", "sharedKernel": false'
+        [ "$iso" = process ] &&
+          boundary='"type": "process", "sharedKernel": true, "mechanism": "a host process under Seatbelt (sandbox-exec)"'
+        printf '{"id": "%s", "isolation": "%s", "logFile": "%s/%s/log", "boundary": {%s}}\n' \
+          "$1" "$iso" "$STUB_INSTANCES" "$1" "$boundary"
+      else
+        printf '{"name": "%s"}\n' "$1"
+      fi
     else
       printf 'error: instance not found: %s\n' "$1" >&2
       exit 1
@@ -304,7 +372,9 @@ case "$verb" in
     [ -f "$STUB_STATE" ] && mv "$STUB_STATE" "$STUB_STATE.stopped"
     ;;
   rm)
-    rm -f "$STUB_STATE" "$STUB_STATE.stopped" "$STUB_STATE.mounts"
+    rm -f "$STUB_STATE" "$STUB_STATE.stopped" "$STUB_STATE.mounts" "$STUB_STATE.isolation"
+    # The instance's home and tmp go with it, as hull removes them.
+    case "${1:-}" in ''|*/*|.|..) ;; *) rm -rf "${STUB_INSTANCES:?}/$1" ;; esac
     ;;
 esac
 exit 0
@@ -2780,6 +2850,7 @@ echo "== runc shim refusal =="
 if [ "$(uname -s)" = Linux ]; then
   nrc="$WORK/nrc"
   mkdir -p "$nrc/ws" "$nrc/state" "$nrc/gw"
+  chmod 700 "$nrc/gw"
   cat > "$nrc/nerdctl" <<'STUB'
 #!/bin/sh
 { printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$NRC_LOG"
@@ -2907,6 +2978,7 @@ STUB
   # sandbox itself can show the problem.
   nrj="$WORK/nrj"
   mkdir -p "$nrj/ws" "$nrj/state" "$nrj/gw"
+  chmod 700 "$nrj/gw"
   cat > "$nrj/nerdctl" <<'STUB'
 #!/bin/sh
 { printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$NRJ_LOG"
@@ -2969,6 +3041,7 @@ echo "== hull on Linux: refusals and run line =="
 if [ "$(uname -s)" = Linux ]; then
   lh="$WORK/lh"
   mkdir -p "$lh/ws" "$lh/state" "$lh/gw" "$lh/policies"
+  chmod 700 "$lh/gw"
   lh_brig() {
     STUB_HULL_VERSION='dev (go1.26.8, linux/amd64)' STUB_LOG="$lh/argv.log" STUB_STATE="$lh/sandbox" \
       BRIG_WORKSPACE="$lh/ws" BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
@@ -3168,6 +3241,413 @@ YAML
 else
   echo "  --   not Linux, skipping hull on Linux"
 fi
+
+echo "== process isolation =="
+# --isolation process runs the sandbox as a host process: under Seatbelt on
+# macOS, which is the hull the stub is here. The stub says its run takes
+# --isolation only under STUB_HULL_ISOLATION, as a hull of that release does,
+# and then records the isolation of a run, lists it in the ISOLATION column of
+# ps and in inspect, and keeps the instance's home and tmp under
+# STUB_INSTANCES, which inspect's logFile names. An exec of sh or true into a
+# process instance runs on this host, as it would under Seatbelt, so the files
+# brig lays out and writes there are real ones.
+#
+# hull gives a process sandbox its writes back only under the home, so these
+# runs have a HOME of their own under $WORK, resolved, with the workspace in it.
+pi="$WORK/pi"
+mkdir -p "$pi/home/ws" "$pi/state" "$pi/policies"
+pi_home="$(cd "$pi/home" && pwd -P)"
+# A route needs the broker, whose sockets are under the state directory, and
+# a socket path is short: the state of a routed run is under TMPDIR, as the
+# endpoint cases' is.
+pi_bstate="$(mktemp -d "${TMPDIR:-/tmp}/bp.XXXXXX")"
+pi_brig() {
+  STUB_LOG="$pi/argv.log" STUB_STATE="$pi/sandbox" STUB_INSTANCES="$pi/instances" HOME="$pi_home" \
+    BRIG_WORKSPACE="$pi_home/ws" BRIG_STATE_DIR="${PI_STATE:-$pi/state}" BRIG_POLICY_DIR="$pi/policies" \
+    BRIG_NETWORK="${PI_NETWORK:-isolated}" "${PI_BRIG:-$WORK/brig}" "$@"
+}
+# pi_run_line prints the last `hull run` command line.
+pi_run_line() { grep '^argv: run ' "$pi/argv.log" | tail -1; }
+
+# A hull whose report does not say its run takes --isolation: exit 4, naming
+# the hull and its version, before anything is pulled or booted.
+: > "$pi/argv.log"
+out="$(pi_brig run --isolation process codex -d 2>&1)"; rc=$?
+case "$rc:$out" in
+  "4:"*"hull at $WORK/hull is 0.3.0, and its version report does not say its run takes --isolation"*)
+    ok "--isolation process on a hull that does not take it exits 4, naming its version" ;;
+  *) bad "--isolation process on a hull that does not take it exits 4, naming its version -- got $rc: $out" ;;
+esac
+grep -q '^argv: run ' "$pi/argv.log" \
+  && bad "--isolation process on a hull that does not take it reached run" \
+  || ok "--isolation process on a hull that does not take it boots nothing"
+
+export STUB_HULL_ISOLATION=1
+# The run line: a process, no network but loopback, the workspace a volume at
+# its own path, the keep-alive BSD sleep takes, and none of a microVM's flags.
+: > "$pi/argv.log"
+pi_brig run --isolation process codex -d > "$pi/run.out" 2>&1; rc=$?
+line="$(pi_run_line)"
+if [ "$rc" != 0 ]; then
+  bad "--isolation process codex -d exits 0 -- got $rc: $(cat "$pi/run.out")"
+else
+  ok "--isolation process codex -d exits 0"
+  for want in " --isolation process " " --net none " " -v $pi_home/ws " " sleep 2147483647"; do
+    case "$line " in
+      *"$want"*) ok "the process run line carries${want% }" ;;
+      *) bad "the process run line carries${want% } -- got: $line" ;;
+    esac
+  done
+  case "$line" in
+    *' sleep 2147483647') ok "the process run line ends on the keep-alive" ;;
+    *) bad "the process run line ends on the keep-alive -- got: $line" ;;
+  esac
+  case "$line " in
+    *' --mem '*|*' --cpus '*|*' --hostname '*|*' --hypervisor '*|*' --shared-dir '*|*' --gateway-'*|*' --allow-loopback-port '*)
+      bad "the process run line carries a microVM's flag, or a loopback port with no route -- got: $line" ;;
+    *) ok "the process run line carries no --mem, --hostname, --hypervisor, --shared-dir, gateway or loopback port" ;;
+  esac
+fi
+inst="$(cat "$pi/sandbox" 2>/dev/null)"
+grep -q "^env-home:$pi_home\$" "$pi/argv.log" \
+  && ok "hull runs a process sandbox with the caller's HOME" \
+  || bad "hull runs a process sandbox with the caller's HOME -- got: $(grep '^env-home:' "$pi/argv.log")"
+
+# The next line names no isolation: it inherits the process the sandbox was
+# booted as, and joins it with no stop, rm or run.
+: > "$pi/argv.log"
+pi_brig run codex -d > "$pi/join.out" 2>&1; rc=$?
+if [ "$rc" = 0 ] && ! grep -q '^argv: \(run\|stop\|rm\) ' "$pi/argv.log"; then
+  ok "a plain run of a process sandbox joins it without a restart"
+else
+  bad "a plain run of a process sandbox joins it without a restart -- got $rc: $(cat "$pi/join.out") $(grep '^argv: \(run\|stop\|rm\) ' "$pi/argv.log")"
+fi
+out="$(pi_brig info --json codex 2>/dev/null)"
+case "$out" in
+  *'"isolation": "process (hull, a host process under Seatbelt (sandbox-exec): the process shares the host kernel)"'*)
+    ok "brig info --json names the process isolation" ;;
+  *) bad "brig info --json names the process isolation -- got: $out" ;;
+esac
+out="$(pi_brig ls 2>&1)"
+if printf '%s\n' "$out" | head -1 | grep -q ' ISOLATION ' &&
+   printf '%s\n' "$out" | grep -q "^codex  *$inst  *running  *process "; then
+  ok "brig ls shows the ISOLATION column, process for the sandbox"
+else
+  bad "brig ls shows the ISOLATION column, process for the sandbox -- got: $out"
+fi
+pi_brig rm codex > /dev/null 2>&1
+
+# BRIG_ISOLATION=process chooses it as the flag does.
+: > "$pi/argv.log"
+BRIG_ISOLATION=process pi_brig run codex -d > "$pi/var.out" 2>&1; rc=$?
+case "$rc:$(pi_run_line) " in
+  "0:"*" --isolation process "*) ok "BRIG_ISOLATION=process runs a process sandbox" ;;
+  *) bad "BRIG_ISOLATION=process runs a process sandbox -- got $rc: $(cat "$pi/var.out") $(pi_run_line)" ;;
+esac
+
+# The sandbox is up as a process, and its boot record says so: --isolation
+# microvm is refused with 7 rather than restarting it under the sessions
+# using it, names what it runs as, and says to stop it first. Stopped, the
+# same line boots a microVM.
+: > "$pi/argv.log"
+out="$(pi_brig run --isolation microvm codex -d 2>&1)"; rc=$?
+case "$rc:$out" in
+  "7:"*"sandbox brig-codex is running as a process sandbox"*"--isolation microvm"*"brig stop"*)
+    ok "--isolation microvm over a running process sandbox exits 7 and says to stop it" ;;
+  *) bad "--isolation microvm over a running process sandbox exits 7 and says to stop it -- got $rc: $out" ;;
+esac
+grep -q '^argv: \(run\|stop\|rm\) ' "$pi/argv.log" \
+  && bad "--isolation microvm over a running process sandbox restarted it: $(grep '^argv: \(run\|stop\|rm\) ' "$pi/argv.log")" \
+  || ok "--isolation microvm over a running process sandbox restarts nothing"
+pi_brig stop codex > /dev/null 2>&1
+: > "$pi/argv.log"
+PI_NETWORK=shared pi_brig run --isolation microvm codex -d > "$pi/mvm.out" 2>&1; rc=$?
+case "$rc:$(pi_run_line) " in
+  *" --isolation process "*) bad "--isolation microvm after brig stop boots a microVM -- got: $(pi_run_line)" ;;
+  "0:argv: run "*) ok "--isolation microvm after brig stop boots a microVM" ;;
+  *) bad "--isolation microvm after brig stop boots a microVM -- got $rc: $(cat "$pi/mvm.out") $(pi_run_line)" ;;
+esac
+pi_brig rm codex > /dev/null 2>&1
+
+# A sandbox up whose inspect says process, and whose boot record does not:
+# --isolation microvm is refused with 7 rather than joined, naming the
+# process boundary and the running sandbox, and nothing is booted.
+PI_NETWORK=shared pi_brig run codex -d > /dev/null 2>&1
+: > "$pi/argv.log"
+out="$(STUB_INSPECT_ISOLATION=process PI_NETWORK=shared pi_brig run --isolation microvm codex -d 2>&1)"; rc=$?
+case "$rc:$out" in
+  "7:"*"--isolation microvm: this run would stand on process"*"the running sandbox brig-codex"*)
+    ok "--isolation microvm over a sandbox hull says is a process exits 7, naming it" ;;
+  *) bad "--isolation microvm over a sandbox hull says is a process exits 7, naming it -- got $rc: $out" ;;
+esac
+grep -q '^argv: run ' "$pi/argv.log" \
+  && bad "--isolation microvm over a process sandbox booted one" \
+  || ok "--isolation microvm over a process sandbox boots nothing"
+pi_brig rm codex > /dev/null 2>&1
+
+# The claude-code profile, the one brig ships, with its login in the store and
+# no route: the login is a file under the tmpfs .claude, which has hostmounts
+# under it and which a process sandbox keeps in the workspace. The run is
+# refused before anything reaches hull, naming the broker as the way out, and
+# the login reaches no disk.
+: > "$pi/argv.log"
+PI_BRIG="$WORK/brig-stored" BRIG_TEST_SECRETS=claude-credentials \
+  pi_brig run --isolation process claude -d > "$pi/claude.out" 2>&1; rc=$?
+if [ "$rc" != 0 ] && grep -q 'credential broker' "$pi/claude.out" && grep -q '\.claude/\.credentials\.json' "$pi/claude.out"; then
+  ok "claude-code with its login as a file is refused as a process"
+else
+  bad "claude-code with its login as a file is refused as a process -- got $rc: $(cat "$pi/claude.out")"
+fi
+grep -q '^argv: run ' "$pi/argv.log" \
+  && bad "hull was asked to boot claude-code with its login as a file" \
+  || ok "nothing reached hull for claude-code with its login as a file"
+[ -e "$pi_home/ws/.claude/.credentials.json" ] \
+  && bad "the refused run left the login in the workspace" \
+  || ok "the refused run left no login in the workspace"
+
+# A profile whose secret file has a tmpfs of its own, with at: and no
+# hostmount under it: the tmpfs is a 0700 directory under the instance tmp,
+# the file 0600 in it, the manifest there lists both, PROBE_DIR names the
+# directory, and every exec that writes them runs as the sandbox's own user,
+# with no -u. brig stop takes them away, with the instance's tmp left for rm.
+cat > "$BRIG_PROFILE_DIR/pi-probe.yaml" <<'YAML'
+name: pi-probe
+image: ghcr.io/brig-sh/agent-test:latest
+binary: probe
+guestHome: /root
+mem: 512
+cpus: 1
+secrets:
+  - name: probe-token
+files:
+  - ref: secrets.probe-token
+    path: .probe/token
+    mode: "0600"
+volumes:
+  - kind: tmpfs
+    path: .probe
+    at: /brig/probe
+    size: 1m
+env:
+  - name: PROBE_DIR
+    value: /brig/probe
+YAML
+: > "$pi/argv.log"
+PI_BRIG="$WORK/brig-stored" BRIG_TEST_SECRETS=probe-token \
+  pi_brig run --isolation process pi-probe -d > "$pi/probe.out" 2>&1; rc=$?
+pinst="$(cat "$pi/sandbox" 2>/dev/null)"
+ptmp="$pi/instances/$pinst/tmp"
+ppriv="$ptmp/brig-private"
+if [ "$rc" != 0 ]; then
+  bad "a process sandbox with a private tmpfs runs -- got $rc: $(cat "$pi/probe.out")"
+else
+  ok "a process sandbox with a private tmpfs runs"
+  perms="$(ls -ld "$ppriv/brig/probe" 2>&1 | cut -c1-10) $(ls -l "$ppriv/brig/probe/token" 2>&1 | cut -c1-10)"
+  if [ "$perms" = "drwx------ -rw-------" ] && [ "$(cat "$ppriv/brig/probe/token")" = "{}" ]; then
+    ok "its file is 0600 in a 0700 directory under brig-private in the instance tmp"
+  else
+    bad "its file is 0600 in a 0700 directory under brig-private in the instance tmp -- got: $perms $(ls -la "$ppriv/brig/probe" 2>&1)"
+  fi
+  [ "$(cat "$ppriv/.brig-delivered" 2>&1)" = "$(printf 'brig/probe\nbrig/probe/token')" ] \
+    && ok "the manifest in brig-private lists what brig delivered" \
+    || bad "the manifest in brig-private lists what brig delivered -- got: $(cat "$ppriv/.brig-delivered" 2>&1)"
+  [ -e "$pi_home/ws/.probe" ] \
+    && bad "the private tmpfs reached the workspace" \
+    || ok "nothing of the private tmpfs is in the workspace"
+  grep -q '^argv: exec .* -- sh -c set -eu$' "$pi/argv.log" \
+    && ok "the files of a process sandbox are written through hull exec" \
+    || bad "the files of a process sandbox are written through hull exec -- got: $(grep '^argv: exec ' "$pi/argv.log")"
+  grep '^argv: exec ' "$pi/argv.log" | grep -q -- ' -u ' \
+    && bad "an exec into a process sandbox names a user: $(grep '^argv: exec ' "$pi/argv.log" | grep -- ' -u ')" \
+    || ok "no exec into a process sandbox names a user (-u)"
+  case "$(pi_run_line) " in
+    *" --env HOME=$pi_home/ws "*) ok "the run hands hull HOME as the workspace" ;;
+    *) bad "the run hands hull HOME as the workspace -- got: $(pi_run_line)" ;;
+  esac
+fi
+: > "$pi/argv.log"
+PI_BRIG="$WORK/brig-stored" BRIG_TEST_SECRETS=probe-token pi_brig sh pi-probe true > "$pi/probe-sh.out" 2>&1
+grep -q "^env-probe-dir:$ppriv/brig/probe\$" "$pi/argv.log" \
+  && ok "an exec into the process sandbox points PROBE_DIR at brig-private in the instance tmp" \
+  || bad "an exec into the process sandbox points PROBE_DIR at brig-private in the instance tmp -- got: $(grep '^env-probe-dir:' "$pi/argv.log") $(cat "$pi/probe-sh.out")"
+grep '^argv: exec ' "$pi/argv.log" | tail -1 | grep -q -- " --env HOME=$pi_home/ws " \
+  && ok "an exec into the process sandbox hands hull HOME as the workspace" \
+  || bad "an exec into the process sandbox hands hull HOME as the workspace -- got: $(grep '^argv: exec ' "$pi/argv.log" | tail -1)"
+pi_brig stop pi-probe > /dev/null 2>&1
+if [ -e "$ppriv" ]; then
+  bad "brig stop left what it delivered in the instance tmp: $(ls -la "$ptmp" 2>&1)"
+elif [ -d "$ptmp" ]; then
+  ok "brig stop takes what it delivered away and leaves the instance's tmp for rm"
+else
+  bad "brig stop removed the instance's tmp itself"
+fi
+pi_brig rm pi-probe > /dev/null 2>&1
+rm -f "$BRIG_PROFILE_DIR/pi-probe.yaml"
+
+# With the route of the claude-code preset, the run line allows the one
+# loopback port the broker serves routes on, and the login stays on the host.
+cat > "$pi/policies/claude-only.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: claude-only
+spec:
+  egress:
+    default: deny
+  routes:
+    - name: anthropic
+      preset: claude-code
+      credential:
+        secretRef: { name: claude-credentials }
+YAML
+pi_brig policy attach claude-only claude-code > /dev/null 2>&1
+: > "$pi/argv.log"
+PI_STATE="$pi_bstate" PI_BRIG="$WORK/brig-stored" BRIG_TEST_SECRETS=claude-credentials \
+  BRIG_BROKER_BIN="$WORK/brig-broker-helper" pi_brig run --isolation process claude -d > "$pi/route.out" 2>&1; rc=$?
+line="$(pi_run_line)"
+bport="$(printf '%s\n' "$line" | sed -n 's/.* --allow-loopback-port \([0-9][0-9]*\) .*/\1/p')"
+if [ "$rc" = 0 ] && [ -n "$bport" ] &&
+   [ "$(printf '%s' "$line" | grep -o -- '--allow-loopback-port' | wc -l | tr -d ' ')" = 1 ]; then
+  ok "a routed process run allows one loopback port on its run line"
+else
+  bad "a routed process run allows one loopback port on its run line -- got $rc: $(cat "$pi/route.out") $line"
+fi
+grep -q "^env-base-url:http://127.0.0.1:$bport/brig-claude-code/r/anthropic\$" "$pi/argv.log" \
+  && ok "the route's URL is the broker on that port, over loopback" \
+  || bad "the route's URL is the broker on that port, over loopback -- got: $(grep '^env-base-url:' "$pi/argv.log")"
+cinst="$(cat "$pi/sandbox" 2>/dev/null)"
+[ -e "$pi/instances/$cinst/tmp/brig/claude/.credentials.json" ] \
+  && bad "the login of a routed process run reached the sandbox" \
+  || ok "the login of a routed process run stays on the host"
+# Its config directory, which has hostmounts under it, is the workspace's
+# .claude: what the agent keeps there is the workspace's, at its path.
+: > "$pi/argv.log"
+PI_STATE="$pi_bstate" PI_BRIG="$WORK/brig-stored" BRIG_TEST_SECRETS=claude-credentials \
+  BRIG_BROKER_BIN="$WORK/brig-broker-helper" pi_brig sh claude true > "$pi/route-sh.out" 2>&1
+grep -q "^env-claude-config:$pi_home/ws/.claude\$" "$pi/argv.log" \
+  && ok "a routed process run points CLAUDE_CONFIG_DIR at the workspace's .claude" \
+  || bad "a routed process run points CLAUDE_CONFIG_DIR at the workspace's .claude -- got: $(grep '^env-claude-config:' "$pi/argv.log") $(cat "$pi/route-sh.out")"
+PI_STATE="$pi_bstate" pi_brig rm --all -y > /dev/null 2>&1
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -e "$pi_bstate/host/broker/broker.pid" ] || break
+  sleep 0.3
+done
+pi_brig policy detach claude-only claude-code > /dev/null 2>&1
+
+# hull r2: an init, --idle, and a gateway proxy. Each mode boots a fresh
+# process sandbox from an image that has a CMD, and the CMD must never run:
+# with --idle hull's init idles, and with no init brig's sleep is the
+# command. A bare image with no --idle would run the CMD, which the stub
+# records as a marker.
+export STUB_HULL_IMAGE_CMD="echo hi"
+pi_mode() { # pi_mode <label> ; env set by the caller
+  pi_brig rm --all -y > /dev/null 2>&1
+  rm -f "$pi/image-cmd-ran"
+  : > "$pi/argv.log"
+  pi_brig run --isolation process codex -d > "$pi/mode.out" 2>&1; mode_rc=$?
+  mode_line="$(pi_run_line)"
+  [ "$mode_rc" = 0 ] || bad "$1: the process run exits 0 -- got $mode_rc: $(cat "$pi/mode.out")"
+}
+pi_nocmd() {
+  if [ -e "$pi/image-cmd-ran" ]; then
+    bad "an image CMD never runs in a process sandbox ($1) -- got: $mode_line"
+  else
+    ok "an image CMD never runs in a process sandbox ($1)"
+  fi
+}
+STUB_HULL_PROCESS_INIT=1 pi_mode idle
+STUB_HULL_PROCESS_INIT=1 pi_nocmd idle
+case "$mode_line " in
+  *' --idle '*' sleep '*) bad "a process run with hull's --idle passes no keepalive -- got: $mode_line" ;;
+  *' --idle '*) ok "a process run with hull's --idle passes no keepalive" ;;
+  *) bad "a process run with hull's --idle passes no keepalive -- got: $mode_line" ;;
+esac
+STUB_HULL_PROCESS_INIT=1 pi_mode idle-gw
+case "$mode_line " in
+  *' --net none --gateway-sock '*)
+    case "$mode_line " in
+      *' --gateway-cidr '*) bad "a proxy-capable macOS process run passes --gateway-sock and no --gateway-cidr -- got: $mode_line" ;;
+      *) ok "a proxy-capable macOS process run passes --gateway-sock and no --gateway-cidr" ;;
+    esac ;;
+  *) bad "a proxy-capable macOS process run passes --gateway-sock and no --gateway-cidr -- got: $mode_line" ;;
+esac
+
+pi_mode plain
+pi_nocmd plain
+case "$mode_line" in
+  *' --idle '*) bad "a process run without hull's init keeps the sleep keepalive -- got: $mode_line" ;;
+  *' sleep 2147483647') ok "a process run without hull's init keeps the sleep keepalive" ;;
+  *) bad "a process run without hull's init keeps the sleep keepalive -- got: $mode_line" ;;
+esac
+
+# A host allow rule needs the proxy: without it hull has nothing to enforce
+# the rule with, and the run is refused (exit 7).
+pi_brig rm --all -y > /dev/null 2>&1
+cat > "$pi/policies/pi-host.yaml" <<'YAML'
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: pi-host
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: api.openai.com
+YAML
+pi_brig policy attach pi-host codex > /dev/null 2>&1
+: > "$pi/argv.log"
+pi_brig run --isolation process codex -d > "$pi/hostrule.out" 2>&1; rc=$?
+pi_brig policy detach pi-host codex > /dev/null 2>&1
+if [ "$rc" = 7 ]; then
+  ok "a host allow rule on a macOS process sandbox without the proxy exits 7"
+else
+  bad "a host allow rule on a macOS process sandbox without the proxy exits 7 -- got $rc: $(cat "$pi/hostrule.out")"
+fi
+unset STUB_HULL_IMAGE_CMD
+
+# process.execHost on macOS names no image. A hull whose --idle takes
+# --exec-host is handed the binary by its real path after --idle, with no
+# image and no --pull, and the run checks no image, under
+# BRIG_VERIFY=require too, where an image run here would be refused for the
+# missing cosign. An older hull gets the /bin/sleep keepalive as before.
+mkdir -p "$pi/agentbin"
+printf '#!/bin/sh\necho codex\n' > "$pi/agentbin/codex"
+chmod 755 "$pi/agentbin/codex"
+pi_bin="$(cd "$pi/agentbin" && pwd -P)/codex"
+cat > "$BRIG_PROFILE_DIR/pi-exechost.yaml" <<YAML
+name: pi-exechost
+image: ghcr.io/brig-sh/agent-test:latest
+binary: codex
+guestHome: /root
+mem: 512
+cpus: 1
+isolation: process
+process:
+  execHost: $pi_bin
+YAML
+pi_brig rm --all -y > /dev/null 2>&1
+: > "$pi/argv.log"
+STUB_HULL_PROCESS_INIT=1 STUB_HULL_PROCESS_EXECHOST=1 BRIG_VERIFY=require \
+  pi_brig run pi-exechost -d > "$pi/exechost.out" 2>&1; rc=$?
+line="$(pi_run_line)"
+case "$rc:$line" in
+  *' agent-test'*|*' --pull '*) bad "a bound execHost run names no image and no --pull -- got $rc: $line" ;;
+  "0:"*' --isolation process --idle '*" --exec-host $pi_bin") ok "a bound execHost run is --idle --exec-host with no image, under BRIG_VERIFY=require" ;;
+  *) bad "a bound execHost run is --idle --exec-host with no image, under BRIG_VERIFY=require -- got $rc: $line $(cat "$pi/exechost.out")" ;;
+esac
+pi_brig rm --all -y > /dev/null 2>&1
+: > "$pi/argv.log"
+STUB_HULL_PROCESS_INIT=1 pi_brig run pi-exechost -d > "$pi/exechost.out" 2>&1; rc=$?
+line="$(pi_run_line)"
+case "$rc:$line" in
+  *' --idle '*) bad "an execHost run on a hull that does not bind keeps the sleep -- got $rc: $line" ;;
+  "0:"*' --exec-host /bin/sleep -- 2147483647') ok "an execHost run on a hull that does not bind keeps the sleep" ;;
+  *) bad "an execHost run on a hull that does not bind keeps the sleep -- got $rc: $line $(cat "$pi/exechost.out")" ;;
+esac
+rm -f "$BRIG_PROFILE_DIR/pi-exechost.yaml"
+pi_brig rm --all -y > /dev/null 2>&1
+unset STUB_HULL_ISOLATION
+rm -rf "$pi_bstate"
 
 echo "== exit codes =="
 # The documented set, checked end to end so the numbers a script keys on cannot
