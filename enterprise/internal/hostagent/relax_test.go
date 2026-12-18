@@ -922,3 +922,41 @@ func TestARelaxationIsNotSwappedIntoAnEmptyPolicyBoot(t *testing.T) {
 		t.Errorf("swaps = %v, lines = %v, want none for an Empty boot", r.rt.swaps, r.lines(t))
 	}
 }
+
+// keepScoped keeps a lease like keepRelaxed whose base policy has scope.
+func (e *env) keepScoped(t *testing.T, issued time.Time, scope string, relax map[string]any) {
+	t.Helper()
+	var stmt map[string]any
+	if err := json.Unmarshal(relaxedStatement(e, issued, issued.Add(time.Hour), relax), &stmt); err != nil {
+		t.Fatal(err)
+	}
+	stmt["policy"].(map[string]any)["scope"] = scope
+	b, _ := json.Marshal(stmt)
+	l, err := hostlease.VerifyLease(e.rec, b, e.signer.Sign(b), e.rec.SigningKeyID, issued, nil, nil)
+	if err != nil {
+		t.Fatalf("the test lease did not verify: %v", err)
+	}
+	if err := e.leases.Accept(e.deployment, l); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A lease that moves to another scope with a relaxation of its own ends the
+// relaxation this agent applied under the old scope: the sandbox did not
+// boot under the new scope, so it gets nothing swapped in, and the old one
+// is reverted at once with its reverted line, not left until not_after.
+func TestAScopeChangeRevertsTheOldRelaxation(t *testing.T) {
+	r := newRelaxEnv(t)
+	running := map[string]string{"brig-a": relaxScope}
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+	r.rx.step(testNow, r.rec, running)
+	r.keepScoped(t, testNow.Add(time.Minute), "policy:other", relaxBlock(otherRelaxID, "x.org", testNow.Add(40*time.Minute)))
+	r.rx.step(testNow.Add(2*time.Minute), r.rec, running)
+	r.rx.step(testNow.Add(3*time.Minute), r.rec, running)
+	if len(r.rt.swaps) != 1 || fmt.Sprint(r.rt.reverts) != "[brig-a]" {
+		t.Errorf("swaps = %v, reverts = %v, want the old relaxation reverted once", r.rt.swaps, r.rt.reverts)
+	}
+	if got := fmt.Sprint(r.lines(t)); got != "[41/brig-a/applied 41/brig-a/reverted]" {
+		t.Errorf("lines = %s", got)
+	}
+}
