@@ -227,10 +227,20 @@ func (p Profile) Validate() error {
 	}
 	if p.Process != nil {
 		if p.Isolation != IsolationProcess {
-			return fmt.Errorf("process.execHost needs isolation: process")
+			return fmt.Errorf("process.execHost needs isolation: process, and so does process.execHostDir")
+		}
+		if d := p.Process.ExecHostDir; d != "" && p.Process.ExecHost == "" {
+			return fmt.Errorf("process.execHostDir %s needs process.execHost, the binary it holds", d)
 		}
 		if p.Process.ExecHost == "" || !filepath.IsAbs(p.Process.ExecHost) {
 			return fmt.Errorf("process.execHost must be an absolute host path")
+		}
+		// The directory a process sandbox on Linux shares in place of the
+		// binary's own. Whether it holds the binary is the run's to check,
+		// with the links of both resolved as hull resolves them: execHost
+		// may be a link from outside the directory to a binary inside it.
+		if d := p.Process.ExecHostDir; d != "" && !filepath.IsAbs(d) {
+			return fmt.Errorf("process.execHostDir must be an absolute host path, like process.execHost")
 		}
 	}
 	// A policy name ends up in a file path wherever it is resolved, so it
@@ -386,9 +396,12 @@ const exportHeader = firstHeaderLine + ` Edit it, then: brig agent import <this 
 #              kernel, a weaker boundary than the microVM you get unset. The
 #              microvm requirement is the command line's alone
 #              (--isolation microvm), so a profile cannot set it
-#   process    {execHost: /abs/path} names the agent binary on the host for
-#              a process sandbox on macOS, which then runs no image. Only
-#              with isolation: process
+#   process    {execHost: /abs/path} names the agent binary on the host
+#              that a process sandbox execs, pinned by its sha256. On macOS
+#              the sandbox then runs no image; on Linux the image runs, with
+#              the binary bound read-only at its real path.
+#              execHostDir: /abs/dir binds that directory instead, which
+#              must hold execHost (Linux only). Only with isolation: process
 #   policy     names of policies attached to this profile inline, e.g.
 #              [no-net]. Every run carries all of them, unioned with
 #              whatever is attached separately by name

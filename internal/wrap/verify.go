@@ -54,7 +54,18 @@ var (
 // claiming a digest was pinned when it was not is worse than the gap the claim
 // would paper over -- and says so, because a user who reads "verified" on that
 // path is owed the difference. See runtime.Runtime.PinsDigest.
+//
+// A process sandbox on macOS that names process.execHost boots no image:
+// hull is handed the binary and no image, and pulls nothing. There is no
+// image to check, so nothing is checked or resolved, the registry is not
+// asked, and nothing is pinned; the binary is pinned by its sha256 instead
+// (see agentBinaryPin), and the boot record says no image booted.
 func (c *Config) verifyImage() error {
+	if c.macExecHost() {
+		c.progressf("no image boots: process.execHost %s runs from the host in its place, pinned by its "+
+			"sha256, so %s is not checked", c.execHost(), c.Image)
+		return nil
+	}
 	if c.Verify == verify.Off {
 		// Said out loud rather than passed over in silence. This was the only
 		// state no command mentioned: the check returned here, before any

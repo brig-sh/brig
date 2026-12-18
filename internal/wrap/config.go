@@ -215,8 +215,8 @@ type Config struct {
 	// brig delivers into (see processfiles.go). Empty until the sandbox
 	// exists.
 	instanceTmp string
-	// agentPin is the agent binary a process sandbox on macOS is booted to
-	// exec, with its sha256, read just before the boot and kept in its boot
+	// agentPin is the agent binary a process sandbox is booted to exec,
+	// with its sha256, read just before the boot and kept in its boot
 	// record. See checkAgentBinary.
 	agentPin *BootAgentBinary
 	// Publish is every guest port this sandbox offers on the host: what
@@ -312,9 +312,14 @@ type Config struct {
 	// mount. Load records it and sessionRefusal returns it, so stop, rm,
 	// info and logs still reach a sandbox that BRIG_ISOLATION=process or a
 	// profile's isolation: process would otherwise lock out.
+	// execHostChecked and execHostRefused are the check of process.execHost
+	// on Linux, which sessionRefusal alone asks, once. See
+	// linuxExecHostRefusal.
 	// processFilesRefused is the same for a files: binding a process sandbox
 	// could only write to the workspace. See processFileRefusal.
 	processRefused      error
+	execHostChecked     bool
+	execHostRefused     error
 	processFilesRefused error
 	// routes are the routes of the policies bound to this run, expanded and
 	// merged, and routePolicy names the policy that declares each. routesErr
@@ -595,6 +600,11 @@ func (c *Config) macProcess() bool {
 	return c.processIsolation() && !processOnLinux(c.Runtime)
 }
 
+// macExecHost reports whether this run is a process sandbox on macOS that
+// names process.execHost. hull is handed that binary and no image, so the
+// run boots, checks and pulls no image.
+func (c *Config) macExecHost() bool { return c.macProcess() && c.execHost() != "" }
+
 // processCaps is what this run's runtime says its process sandbox does, and
 // nothing for a runtime that says nothing.
 func (c *Config) processCaps() runtime.ProcessCaps { return runtime.ProcessCapabilities(c.Runtime) }
@@ -629,13 +639,45 @@ func (c *Config) guestHome() string {
 }
 
 // AgentBinary is the binary brig execs as the agent: the profile's
-// process.execHost on a process sandbox on macOS that names one, and the
-// profile's binary otherwise.
+// process.execHost on a process sandbox that names one, and the profile's
+// binary otherwise. On macOS that is the host path as written, which the
+// sandbox runs with no image. On Linux it is where the sandbox sees the
+// binary: the image runs, with the binary bound by hull, or the directory
+// that holds it shared, read-only at its real path (see linuxExecHostPath).
 func (c *Config) AgentBinary() string {
-	if c.macProcess() && c.Profile.Process != nil && c.Profile.Process.ExecHost != "" {
-		return c.Profile.Process.ExecHost
+	bin := c.execHost()
+	switch {
+	case bin == "":
+		return c.Profile.Binary
+	case c.linuxProcess():
+		return c.linuxExecHostPath()
 	}
-	return c.Profile.Binary
+	return bin
+}
+
+// linuxExecHostPath is process.execHost as a process sandbox on Linux sees
+// it: the binary's real path. A hull whose --idle takes --exec-host binds the
+// binary there, or process.execHostDir at its real path. An older hull
+// shares D read-only at D's real path, where D is process.execHostDir or the
+// directory of the binary's real path (the runtime's execHostShare). Either
+// directory holds the binary's real path, which the check before the boot
+// makes sure of. So a process.execHost that is a link runs as hull's
+// --exec-host runs one, by its target. resolvedPath resolves as the runtime
+// does, the links of the longest existing prefix.
+func (c *Config) linuxExecHostPath() string {
+	return resolvedPath(filepath.Clean(c.execHost()))
+}
+
+// agentPinPath is the host file the boot pins for process.execHost and
+// every exec checks, or "" for a run without one. On Linux it is the binary's
+// real path, the file the sandbox execs, so a link moved to another file
+// since the boot reads as another binary rather than as the pinned one. On
+// macOS it is the path as the profile names it, which the sandbox execs.
+func (c *Config) agentPinPath() string {
+	if c.execHost() != "" && c.linuxProcess() {
+		return c.linuxExecHostPath()
+	}
+	return c.execHost()
 }
 
 // IsolationMismatchError refuses a run that would join a running sandbox
@@ -1442,7 +1484,6 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if strictErr != nil {
 		return nil, strictErr
 	}
-	c.processRefused = c.processRefusal()
 	if c.processIsolation() {
 		c.processFilesRefused = c.processFileRefusal()
 	}
@@ -1505,6 +1546,10 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 			c.refusedProject = remembered
 		}
 	}
+	// After the project, which a process sandbox on Linux mounts read-write.
+	// process.execHost may not lie in it either, which a run checks later:
+	// see linuxExecHostRefusal.
+	c.processRefused = c.processRefusal()
 	// After the Config is built, because the notice reads the pair this run
 	// resolved to and reports it against the pair the old one had.
 	// A session old enough to have a legacy slug was started under ~/brig, so
@@ -1889,13 +1934,21 @@ func (c *Config) mountProject(dir string) error {
 	return nil
 }
 
+// checkLinuxExecHost is the check a process sandbox on Linux runs on its
+// process.execHost before anything boots: hull's refusals of --exec-host,
+// and of --exec-host-dir on the directory the sandbox reads. A test replaces
+// it, so that a binary under t.TempDir(), which is under /tmp or /var, can be
+// run.
+var checkLinuxExecHost = runtime.CheckLinuxExecHost
+
 // processRefusal is what a process run refuses at Load, by name and before
 // anything is pulled: what a host process cannot be given, and a process:
-// block on a run that is not one.
+// block on a run that is not one. It reads the project the run mounts, so
+// Load asks it after the project is resolved.
 func (c *Config) processRefusal() error {
 	if c.Profile.Process != nil && !c.processIsolation() {
 		return fmt.Errorf("%s sets process.execHost, and process.execHost applies to process isolation only, "+
-			"and this run requires a microVM", c.profileNoun())
+			"as does process.execHostDir; this run requires a microVM", c.profileNoun())
 	}
 	if !c.processIsolation() {
 		return nil
@@ -1915,12 +1968,45 @@ func (c *Config) processRefusal() error {
 		return fmt.Errorf("%s asks for the shared network, and %s asks for a process sandbox: a process "+
 			"sandbox on macOS has no IP network; use isolated or offline", c.networkSource, c.isolationSetting)
 	}
-	if c.linuxProcess() && c.Profile.Process != nil && c.Profile.Process.ExecHost != "" {
-		return fmt.Errorf("%s sets process.execHost, and process.execHost is macOS only: hull on Linux runs "+
-			"the image, so %s asks for a process sandbox that would ignore it; remove process.execHost or run "+
-			"it as a microVM", c.profileNoun(), c.isolationSetting)
+	// hull on macOS refuses --exec-host-dir: the Seatbelt profile reads the
+	// binary's directory already, and there is nothing to share.
+	if c.macProcess() && c.execHostDir() != "" {
+		return fmt.Errorf("%s sets process.execHostDir %s, and process.execHostDir is Linux only: a process "+
+			"sandbox on macOS runs process.execHost from the host and shares no directory for it; remove "+
+			"process.execHostDir", c.profileNoun(), c.execHostDir())
 	}
+	// On Linux the image runs, with the binary bound by hull or the
+	// directory that holds it shared read-only at its own path, and either
+	// is refused by the rule hull would refuse it with, before anything is
+	// pulled: see linuxExecHostRefusal, which a run asks and Load does not.
 	return nil
+}
+
+// linuxExecHostRefusal is why process.execHost cannot run in a process
+// sandbox on Linux, by the rules hull refuses --exec-host and
+// --exec-host-dir with, or nil. A hull that binds the binary alone
+// (runtime.ProcessCaps.IdleExecHost) has the file checked, when the profile
+// names no process.execHostDir. Otherwise the directory the sandbox reads is
+// checked.
+//
+// sessionRefusal asks it, on the verbs that boot the sandbox or exec in it
+// and on the plan that previews one, and never Load: the check can read the
+// users' homes through getent, which a name service that does not answer
+// holds for up to its timeout, and stop, rm, info and logs must reach the
+// session without it. Asked once per Config.
+func (c *Config) linuxExecHostRefusal() error {
+	if !c.linuxProcess() || c.execHost() == "" {
+		return nil
+	}
+	if !c.execHostChecked {
+		c.execHostChecked = true
+		spec := runtime.RunSpec{ExecHost: c.execHost(), ExecHostDir: c.execHostDir(),
+			Shares: c.shares(c.Workspace, c.Project, nil)}
+		if err := checkLinuxExecHost(spec, c.processCaps()); err != nil {
+			c.execHostRefused = fmt.Errorf("%s: %w", c.profileNoun(), err)
+		}
+	}
+	return c.execHostRefused
 }
 
 // hostProjections resolves the host directories a profile wants to hand the

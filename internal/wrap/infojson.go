@@ -32,7 +32,7 @@ func (c *Config) InfoData(set creds.Set) InfoDocument {
 		Runtime:     c.infoRuntime(),
 		Isolation:   c.infoIsolationLine(),
 		Workspace:   c.Workspace,
-		Image:       InfoImage{Ref: c.Image, Pull: c.Pull},
+		Image:       c.infoImage(),
 		Verify:      c.infoVerify(),
 		Network:     c.networkLine(),
 		Credentials: c.infoCredentials(set),
@@ -98,15 +98,21 @@ type InfoRuntime struct {
 }
 
 // InfoImage is the guest image and the pull policy, the pair the IMAGE row
-// prints.
+// prints. A process sandbox on macOS that names process.execHost boots no
+// image and pulls nothing, so there it carries the binary that runs in the
+// image's place, as ExecHost, and neither Ref nor Pull.
 type InfoImage struct {
-	Ref  string `json:"ref"`
-	Pull string `json:"pull"`
+	Ref      string `json:"ref,omitempty"`
+	Pull     string `json:"pull,omitempty"`
+	ExecHost string `json:"execHost,omitempty"`
 }
 
 // InfoVerify is whether the image is checked before boot and whose policy says
 // so: the mode (off, warn, require) and "brig" for brig's own policy or
-// "replaced" for one the BRIG_VERIFY_* variables overrode. The outcome is not
+// "replaced" for one the BRIG_VERIFY_* variables overrode. A run that boots no
+// image, a macOS process.execHost run, has the mode "no-image" and the policy
+// "execHost": no image is checked, and brig pins the binary by its sha256
+// instead, as the VERIFY row says. The outcome is not
 // here -- `brig info` reports before any boot, so there is nothing verified yet
 // to report, the same reason the VERIFY row prints the mode and not the result.
 type InfoVerify struct {
@@ -188,10 +194,23 @@ func (c *Config) infoRuntime() InfoRuntime {
 	return InfoRuntime{Kind: c.Runtime.Kind(), Bin: c.Runtime.Bin(), Available: true}
 }
 
+// infoImage is the InfoImage for this run: the image and its pull policy,
+// or, on a run that boots no image, the binary that runs in its place, as
+// imageLine says it.
+func (c *Config) infoImage() InfoImage {
+	if c.macExecHost() {
+		return InfoImage{ExecHost: c.execHost()}
+	}
+	return InfoImage{Ref: c.Image, Pull: c.Pull}
+}
+
 // infoVerify is the InfoVerify for this run. The policy word is the same
-// distinction verifyLine draws in prose: off, a replaced trust policy, or
-// brig's own.
+// distinction verifyLine draws in prose: no image to check, off, a replaced
+// trust policy, or brig's own.
 func (c *Config) infoVerify() InfoVerify {
+	if c.macExecHost() {
+		return InfoVerify{Mode: "no-image", Policy: "execHost"}
+	}
 	policy := "brig"
 	switch {
 	case c.Verify == verify.Off:

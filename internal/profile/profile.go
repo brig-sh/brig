@@ -219,11 +219,19 @@ const IsolationProcess = "process"
 
 // ProcessSpec is the process: block of a profile with isolation: process.
 type ProcessSpec struct {
-	// ExecHost is an absolute host path to the agent binary, which a process
-	// sandbox on macOS runs instead of an image: hull runs /bin/sleep as the
-	// instance and brig execs this path, pinning its sha256 when the sandbox
-	// boots and checking it before every exec.
+	// ExecHost is an absolute host path to the agent binary, which brig
+	// execs in the process sandbox in place of the image's agent, pinning
+	// its sha256 when the sandbox boots and checking it before every exec.
+	// On macOS no image runs: hull binds the binary and idles, or, on a
+	// hull whose --idle does not take --exec-host, starts the instance from
+	// /bin/sleep. On Linux the image still runs, and hull binds the binary
+	// into it read-only, or the binary's directory is shared into it.
 	ExecHost string `json:"execHost,omitempty"`
+	// ExecHostDir is an absolute host directory that holds ExecHost, which
+	// a process sandbox on Linux reads, read-only, in place of the binary
+	// alone. hull refuses --exec-host-dir outside Linux, and so does the run
+	// there. Only with ExecHost.
+	ExecHostDir string `json:"execHostDir,omitempty"`
 }
 
 // clone returns a copy that shares nothing mutable with the original.

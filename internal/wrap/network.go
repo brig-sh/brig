@@ -189,15 +189,31 @@ func (c *Config) backendSpec(hypervisor string) runtime.RunSpec {
 		IsolationSetting: c.isolationSetting,
 		LoopbackPorts:    c.routePorts,
 		ExecHost:         c.execHost(),
+		ExecHostDir:      c.execHostDir(),
 	}
 }
 
 // execHost is the host binary a process sandbox runs as its agent, from the
-// profile's process.execHost, or "". On Linux the run refuses it, so it is
-// handed over rather than dropped.
+// profile's process.execHost, or "", as the profile names it. On macOS hull
+// binds it with no image, or on an older hull starts the instance from
+// /bin/sleep, and brig execs the binary; on Linux the image runs, with the
+// binary bound by hull, or its directory shared, read-only.
+// Under a microVM requirement processRefusal refuses a process: block, and
+// this is "".
 func (c *Config) execHost() string {
 	if c.processIsolation() && c.Profile.Process != nil {
 		return c.Profile.Process.ExecHost
+	}
+	return ""
+}
+
+// execHostDir is the host directory a process sandbox on Linux reads in
+// place of process.execHost alone, or of its directory, from the profile's
+// process.execHostDir, or "". On macOS processRefusal refuses it by name,
+// and the runtime refuses it too, so it is handed over rather than dropped.
+func (c *Config) execHostDir() string {
+	if c.processIsolation() && c.Profile.Process != nil {
+		return c.Profile.Process.ExecHostDir
 	}
 	return ""
 }

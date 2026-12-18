@@ -59,10 +59,10 @@ type BootRecord struct {
 	// record an older release wrote, keeps its bytes. A later line that
 	// names no isolation reads it and joins the sandbox as what it is.
 	Isolation string `json:"isolation,omitempty"`
-	// AgentBinary is the host binary a process sandbox on macOS execs as its
-	// agent, from the profile's process.execHost, with the sha256 it had at
-	// boot. Every exec checks the file against it. Nil when the agent is the
-	// image's.
+	// AgentBinary is the host binary a process sandbox execs as its agent,
+	// from the profile's process.execHost, with the sha256 it had at boot, on
+	// macOS and on Linux alike. Every exec checks the file against it. Nil
+	// when the agent is the image's.
 	AgentBinary *BootAgentBinary `json:"agentBinary,omitempty"`
 	// LoopbackPorts are the host loopback ports hull allowed a process
 	// sandbox on macOS to reach, which its Seatbelt profile fixes at boot. A
@@ -95,7 +95,8 @@ type BootVerification struct {
 	Mode string `json:"mode"`
 	// Outcome is what the check found: verified, not-ours, no-tooling,
 	// unresolved, mismatch or failed, and unchecked under off. Under require
-	// only verified boots. Any other outcome under warn booted because warn
+	// only verified boots. no-image is a boot of no image, which nothing
+	// checks: a process sandbox on macOS that runs process.execHost. Any other outcome under warn booted because warn
 	// boots it, or because the person at the terminal said yes.
 	Outcome string `json:"outcome"`
 	// Trust is the policy the check ran under, omitted when nothing was
@@ -133,6 +134,10 @@ type BootPolicy struct {
 	Digest string `json:"digest"`
 }
 
+// outcomeNoImage is the record's outcome for a boot that booted no image: a
+// process sandbox on macOS that runs process.execHost in its place.
+const outcomeNoImage = "no-image"
+
 // outcomeWords are the record's words for each outcome.
 var outcomeWords = map[verify.Outcome]string{
 	verify.Verified:   "verified",
@@ -154,6 +159,11 @@ func (c *Config) bootRecord(now time.Time) BootRecord {
 		},
 		Policies: policyDigests(c.policyDocs),
 	}
+	// No image booted, and none was checked: the outcome says so rather
+	// than read as a check that was skipped.
+	if c.macExecHost() {
+		rec.Image.Verification.Outcome = outcomeNoImage
+	}
 	if res := c.imageCheck; res != nil {
 		rec.Image.Verification.Outcome = outcomeWords[res.Outcome]
 		p := res.Policy
@@ -174,7 +184,7 @@ func (c *Config) bootRecord(now time.Time) BootRecord {
 			// exec matches.
 			pin, err := c.agentBinaryPin()
 			if err != nil {
-				pin = &BootAgentBinary{Path: c.execHost()}
+				pin = &BootAgentBinary{Path: c.agentPinPath()}
 			}
 			rec.AgentBinary = pin
 		}
@@ -187,20 +197,30 @@ func (c *Config) bootRecord(now time.Time) BootRecord {
 	return rec
 }
 
-// agentBinaryPin reads the agent binary a process sandbox on macOS execs from
-// the host, the profile's process.execHost, and returns it with its sha256:
-// what the boot record keeps and every exec checks. Nil when the run names
-// none.
+// agentBinaryPin reads the agent binary a process sandbox execs from the
+// host, the profile's process.execHost (at its real path on Linux, see
+// agentPinPath), and returns it with its sha256: what the boot record keeps
+// and every exec checks. Nil when the run names none.
 func (c *Config) agentBinaryPin() (*BootAgentBinary, error) {
-	bin := c.execHost()
+	bin := c.agentPinPath()
 	if bin == "" {
 		return nil, nil
 	}
 	sum, err := fileSHA256(bin)
 	if err != nil {
-		return nil, fmt.Errorf("process.execHost names %s, and brig cannot read it to pin it: %w", bin, err)
+		return nil, fmt.Errorf("process.execHost names %s, and brig cannot read it to pin it: %w",
+			c.execHostNamed(bin), err)
 	}
 	return &BootAgentBinary{Path: bin, SHA256: sum}, nil
+}
+
+// execHostNamed is process.execHost as a refusal names it: as the profile
+// writes it, and with bin, the file brig pins, after it when that differs.
+func (c *Config) execHostNamed(bin string) string {
+	if named := c.execHost(); named != bin {
+		return named + " (" + bin + ")"
+	}
+	return bin
 }
 
 // fileSHA256 is the sha256 of the file at p, in hex.
@@ -220,21 +240,32 @@ func fileSHA256(p string) (string, error) {
 // checkAgentBinary refuses an exec into a sandbox whose agent binary is not
 // the file it was booted to run: the boot record pinned the sha256 of
 // process.execHost, and the file on the host now has another. nil when the
-// record pins none, which is every sandbox but a process one on macOS that
-// names its agent.
+// record pins none, which is every sandbox but a process one that names its
+// agent. On Linux the sandbox reads the same file, bound by hull or through
+// the directory shared read-only, so the host's file is the one the exec
+// runs.
+//
+// A hull whose --idle takes --exec-host pins the binary too, and checks it
+// at every hull exec. brig keeps this check beside hull's, for three reasons.
+// An older hull pins nothing on Linux, and only /bin/sleep on macOS. A
+// profile edited since the boot can name another binary, which hull's pin
+// does not cover. And this refusal comes before hull is asked anything, with
+// the command that pins anew.
 func (c *Config) checkAgentBinary() error {
 	rec, ok := BootRecords()[c.VMName]
 	// The binary the exec runs is the profile's today, and the pin is of the
 	// one the sandbox was booted with: a profile edited to name another
-	// binary since would otherwise run it unpinned.
-	if want := c.execHost(); want != "" {
+	// binary since, or on Linux a link moved to another file, would
+	// otherwise run it unpinned.
+	if want := c.agentPinPath(); want != "" {
 		if !ok || rec.AgentBinary == nil || rec.AgentBinary.Path != want {
 			pinned := "no agent binary"
 			if ok && rec.AgentBinary != nil {
 				pinned = rec.AgentBinary.Path
 			}
 			return fmt.Errorf("process.execHost names %s, and the sandbox %s was booted pinning %s; "+
-				"`%s` and run again, which pins it anew", want, c.VMName, pinned, c.stopCommand())
+				"`%s` and run again, which pins it anew", c.execHostNamed(want), c.VMName, pinned,
+				c.stopCommand())
 		}
 	}
 	if !ok || rec.AgentBinary == nil {

@@ -53,7 +53,7 @@ func (c *Config) Plan() PlanDocument {
 		Isolation: c.isolationLine(),
 		Home:      c.planHome(),
 		Skills:    c.planSkills(),
-		Image:     InfoImage{Ref: c.Image, Pull: c.Pull},
+		Image:     c.infoImage(),
 		Verify:    c.infoVerify(),
 		// The Info payload's own line, so the two agree on what the running
 		// sandbox has, what its next boot gets, and why a backend refuses it.
@@ -696,14 +696,18 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 	for i, s := range d.Skills {
 		rows = append(rows, envelopeRow{labelOnce(i, "SKILLS"), fmt.Sprintf("%s (copied to %s)", s.Host, s.Guest)})
 	}
-	imageRow := fmt.Sprintf("%s (pull %s)", d.Image.Ref, d.Image.Pull)
+	// The envelope's own IMAGE row, so a macOS process.execHost run, which
+	// boots no image, says so here too.
+	imageRow := c.imageLine()
 	networkRow := d.Network
 	if t := d.Target; t != nil {
 		pinned := "not pinned by digest"
 		if t.ImagePinned {
 			pinned = "pinned by digest"
 		}
-		imageRow = fmt.Sprintf("%s (pull %s; from %s; %s)", d.Image.Ref, d.Image.Pull, t.Origins.Image, pinned)
+		if !c.macExecHost() {
+			imageRow = fmt.Sprintf("%s (pull %s; from %s; %s)", d.Image.Ref, d.Image.Pull, t.Origins.Image, pinned)
+		}
 		networkRow += "; from " + t.Origins.Network
 		if t.Origins.NetworkAsked != "" {
 			networkRow += fmt.Sprintf("; %s was asked for, and the policies make it %s", t.Origins.NetworkAsked, d.Posture)

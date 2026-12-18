@@ -117,7 +117,9 @@ func (c *Config) resolveSecrets() (creds.Resolution, error) {
 // backend, or nil. EnsureRunning returns it before anything else, and Plan
 // reports it, so a plan cannot promise a run that `brig run` then refuses.
 //
-// Read-only, because Plan calls it: every answer was settled in Load.
+// Read-only, because Plan calls it: every answer was settled in Load, but
+// the check of process.execHost on Linux, which is asked here, once, so that
+// a verb that never boots or joins the sandbox does not wait on it.
 func (c *Config) sessionRefusal() error {
 	// First: every check below asks this runtime about a sandbox it cannot
 	// see. See runtimeRefusal.
@@ -126,6 +128,9 @@ func (c *Config) sessionRefusal() error {
 	}
 	if c.processRefused != nil {
 		return c.processRefused
+	}
+	if err := c.linuxExecHostRefusal(); err != nil {
+		return err
 	}
 	if err := c.routeRefusal(); err != nil {
 		return err
@@ -311,6 +316,13 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// backendRefusal refused it already unless it came up since.
 		if c.recordedIsolation != "" && !sameIsolation(c.recordedIsolation, orIsolation(c.isolationMode)) {
 			return c.mismatchError(c.recordedIsolation)
+		}
+		// An agent binary that changed since the boot is refused before the
+		// readiness probe. A hull that pins the binary refuses every exec
+		// into the sandbox, the probe's too, and a probe that fails restarts
+		// the sandbox, which would pin the changed binary anew.
+		if err := c.checkAgentBinary(); err != nil {
+			return err
 		}
 		// A process sandbox on macOS keeps what brig delivers in hull's
 		// instance tmp, and its environment names paths there. Read off hull
@@ -588,9 +600,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// that derives them, so the spec that boots and the spec that was checked
 	// before the boot cannot disagree about any of them.
 	check := c.backendSpec(hypervisor)
-	// The agent binary a process sandbox on macOS execs from the host, read
-	// before the boot so a file brig cannot hash boots nothing. Every exec
-	// checks the file against this. See checkAgentBinary.
+	// The agent binary a process sandbox execs from the host, read before
+	// the boot so a file brig cannot hash boots nothing. Every exec checks
+	// the file against this. See checkAgentBinary.
 	pin, err := c.agentBinaryPin()
 	if err != nil {
 		return err
@@ -648,12 +660,14 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// read it, so the backend this spec boots is the one that was checked.
 		Hypervisor: check.Hypervisor,
 		// The isolation this run resolved, and what a process sandbox
-		// takes besides: the loopback ports it may reach and the host
-		// binary it runs. From check, which the ISOLATION row read.
+		// takes besides: the loopback ports it may reach, the host binary
+		// it runs, and on Linux the directory named for that binary. From
+		// check, which the ISOLATION row read.
 		Isolation:        check.Isolation,
 		IsolationSetting: check.IsolationSetting,
 		LoopbackPorts:    c.routePorts,
 		ExecHost:         check.ExecHost,
+		ExecHostDir:      check.ExecHostDir,
 		Counted:          true,
 		// Where the runtime's own words go. Empty unless --verbose asked for
 		// them, which is what tells the adapter to hold them for the failure
@@ -1528,7 +1542,10 @@ func bootRevocationText(r injector.Revocation) string {
 // brig sh runs its words through a shell hull finds by name, so an absolute
 // path there is the host's; an exec takes the same way, through sh, so
 // `brig exec <ref> /bin/echo` runs what `brig sh <ref> /bin/echo` runs. An
-// instance of process.execHost has no image, and nothing to map.
+// instance of process.execHost has no image, and nothing to map. On Linux
+// the image is the root, under runc, and an absolute path there is the
+// image's, or the host binary of process.execHost at the path the shared
+// directory gives it, which agentCommand names; both are taken as they are.
 func (c *Config) hostPathArgv(argv []string) []string {
 	if !c.macProcess() || c.execHost() != "" || len(argv) == 0 || !strings.HasPrefix(argv[0], "/") {
 		return argv
@@ -1538,8 +1555,10 @@ func (c *Config) hostPathArgv(argv []string) []string {
 
 // agentCommand is command with the profile's binary as its first word
 // replaced by the binary the run execs as the agent, process.execHost on a
-// process sandbox that names one (see AgentBinary), so `brig sh <ref> claude`
-// runs the agent that `brig run` runs. Any other command is left as it is.
+// process sandbox that names one, on either host (see AgentBinary), so `brig
+// sh <ref> claude` runs the agent that `brig run` runs: the host path on
+// macOS, and on Linux the binary's real path, which the shared directory
+// holds. Any other command is left as it is.
 func (c *Config) agentCommand(command []string) []string {
 	if len(command) == 0 || command[0] != c.Profile.Binary || c.AgentBinary() == c.Profile.Binary {
 		return command

@@ -386,9 +386,11 @@ func refuseHostFields(p profile.Profile) error {
 			"the guest; a repository profile may not set it")
 	}
 	// Process isolation shares the host kernel, a weaker boundary than the
-	// microVM a repository profile gets by default, and execHost names a
-	// program on the reader's machine. Both are the reader's to choose, with
-	// --isolation or their own profile.
+	// microVM a repository profile gets by default; execHost names a program
+	// on the reader's machine, and execHostDir a directory of theirs that a
+	// process sandbox on Linux shares. All are the reader's to choose, with
+	// --isolation or their own profile, so the whole process: block is
+	// refused, whichever field it sets.
 	if p.Isolation != "" || p.Process != nil {
 		return fmt.Errorf("isolation and process choose a boundary that shares the host kernel and name " +
 			"a program on your host; a repository profile may not set them, and --isolation process is yours to choose")

@@ -307,7 +307,9 @@ type processRuntime struct {
 	feeds, outputs   []runtime.ExecSpec
 	probes           [][]string
 	replaced         int
-	resolved         int
+	// execs is every spec Replace and Attach received.
+	execs    []runtime.ExecSpec
+	resolved int
 	// caps is what ProcessCaps reports, none by default, and rec the record
 	// ProcessRecord reads back for the running sandbox.
 	caps runtime.ProcessCaps
@@ -378,13 +380,15 @@ func (r *processRuntime) Feed(spec runtime.ExecSpec) error {
 	return nil
 }
 
-func (r *processRuntime) Replace(runtime.ExecSpec) error {
+func (r *processRuntime) Replace(spec runtime.ExecSpec) error {
 	r.replaced++
+	r.execs = append(r.execs, spec)
 	return nil
 }
 
-func (r *processRuntime) Attach(runtime.ExecSpec) (int, error) {
+func (r *processRuntime) Attach(spec runtime.ExecSpec) (int, error) {
 	r.replaced++
+	r.execs = append(r.execs, spec)
 	return 0, nil
 }
 
@@ -1154,16 +1158,26 @@ func TestTheExecRefusesAnAgentBinaryTheBootDidNotPin(t *testing.T) {
 	}
 }
 
-// hull on Linux runs the image, so a profile's process.execHost is refused by
-// name there rather than dropped, and the agent is not the host binary.
+// hull on Linux runs the image with the directory that holds
+// process.execHost shared read-only, and refuses a directory that would show
+// the instance more than the tool. The run refuses it first, by hull's rule
+// and naming the profile, and boots nothing: /usr/local/bin lies under /usr.
 func TestALinuxProcessRunRefusesExecHost(t *testing.T) {
 	isolateHome(t)
 	rt := newProcessRuntime(t)
 	onLinux(t, rt)
 	p := testProfile(t, "isolation: process\nprocess:\n  execHost: /usr/local/bin/x\n")
 	err := refusedProcess(t, p, Options{}, rt)
-	if err == nil || !strings.Contains(err.Error(), "process.execHost is macOS only") {
-		t.Errorf("execHost on Linux: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "the x profile: process.execHost /usr/local/bin/x") ||
+		!strings.Contains(err.Error(), "lies under /usr, a system directory") {
+		t.Fatalf("execHost on Linux: %v", err)
+	}
+	c := mustLoadProcess(t, p, Options{}, rt)
+	if err := c.EnsureRunning(creds.Set{}); err == nil || !strings.Contains(err.Error(), "lies under /usr") {
+		t.Errorf("the boot: %v", err)
+	}
+	if rt.boots != 0 {
+		t.Errorf("the runtime was asked to boot %d times", rt.boots)
 	}
 }
 

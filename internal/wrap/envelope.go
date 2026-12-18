@@ -91,7 +91,7 @@ func (c *Config) envelopeWith(set creds.Set, isolation string) []envelopeRow {
 		// The pull policy, the same detail the full report prints beside the
 		// image. Whether the signature verified is a separate fact, and the row
 		// below carries the half of it that is knowable here.
-		envelopeRow{"IMAGE", fmt.Sprintf("%s (pull %s)", c.Image, c.Pull)},
+		envelopeRow{"IMAGE", c.imageLine()},
 		// Directly under the image, because it is the same subject: that row
 		// names what boots and this one names whether anything checks it first.
 		envelopeRow{"VERIFY", c.verifyLine()},
@@ -243,6 +243,17 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 // the terminal as brig's.
 func hullReason(s string) string { return printable(oneLine(s)) }
 
+// imageLine is the IMAGE row: the image and its pull policy, or, on a
+// process sandbox on macOS that names process.execHost, that no image boots
+// and the binary runs in its place.
+func (c *Config) imageLine() string {
+	if c.macExecHost() {
+		return fmt.Sprintf("none: process.execHost %s runs from the host in its place, and nothing is pulled",
+			c.execHost())
+	}
+	return fmt.Sprintf("%s (pull %s)", c.Image, c.Pull)
+}
+
 // verifyLine is the VERIFY row: whether the guest image and the kernel it boots
 // are checked before they run, and whose policy says so.
 //
@@ -264,6 +275,8 @@ func hullReason(s string) string { return printable(oneLine(s)) }
 // describe the same policy differently. See reportVerify.
 func (c *Config) verifyLine() string {
 	switch {
+	case c.macExecHost():
+		return "no image to check; brig pins process.execHost by its sha256 and checks it before every exec"
 	case c.Verify == verify.Off:
 		return "off (BRIG_VERIFY=off), so nothing is checked before it boots"
 	case c.VerifyPolicy.Replaced():
