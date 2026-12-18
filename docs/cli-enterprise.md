@@ -223,6 +223,56 @@ failure to write `runs.jsonl` prints one line and never stops the run. `brig
 logout` deletes the lease and the floors of its deployment. It keeps
 `runs.jsonl`.
 
+### Relaxing the egress: `brig policy relax`
+
+```bash
+brig policy relax (--lift all | --allow-host HOST ... | --allow-cidr CIDR ...) [--ttl 1h] --reason TEXT [URL]
+brig policy relax status [ID] [URL]
+brig policy relax end [ID] [URL]
+```
+
+`brig policy relax` asks the deployment this host is enrolled with to relax
+the egress of the lease policy for a while. `--lift all` lifts the egress
+rules; each `--allow-host` or `--allow-cidr` allows one more destination.
+`--ttl` is from 1m to 8h, 1h when omitted. `--reason` is required, at most 500
+bytes. The command prints the relaxation id and the policy invocation id, then
+asks for the decision every 5 seconds and prints it. Ctrl-C stops the waiting
+and leaves the request filed.
+
+`brig policy relax status` shows a relaxation, and `brig policy relax end`
+ends one early. With no ID, both take the request this host filed last, until
+it ends or a lease carries it, else the relaxation in the kept lease.
+
+A sandbox always boots under the base policy. The relaxation reaches it by an
+egress swap, with the relaxation's `not_after` as a deadline that the
+sandbox's egress enforcer holds: at `not_after` the base comes back with no
+Brig process alive. Only a sandbox that booted under the lease policy's scope
+is relaxed. A sandbox that booted under your local policies is not.
+
+A run applies the relaxation only when the kept lease grants the `report`
+capability and no stop marker stands for the reporting agent, since only that
+agent can end a relaxation early. Otherwise the run stays on the base policy,
+and Brig prints one line that says the relaxation was not applied and why.
+The run writes its `runs.jsonl` line, which names the relaxation, before the
+swap. If that line cannot be written, there is no swap.
+
+While a sandbox is live and the kept lease carries a relaxation, or a request
+this host filed has not ended and no lease carries it yet, the reporting agent
+renews the lease every 60 seconds instead of at half its lifetime. A request
+filed more than 8 hours ago no longer holds this cadence. On each tick, every 10
+seconds, the agent puts the relaxation in force on the running sandboxes that
+booted under the lease's scope. It reverts a running sandbox whose
+`runs.jsonl` line names a relaxation that is no longer the kept lease's active
+one, including when the lease has none, and sends a `reverted` line for it.
+After `brig logout`, a refusal, a revocation, a failed gate check, or a new
+`brig login`, the agent puts the base back on the sandboxes it relaxed before
+it exits.
+
+An early end reaches the host only through a fresh lease. While none can be
+fetched, as with an expired sign-in or the deployment out of reach, the
+relaxation stays until the kept lease expires, when the agent stops and puts
+the base back, or until the relaxation's `not_after`, whichever comes first.
+
 ### What the lease does not do
 
 The lease binds a cooperating person on an enrolled, signed-in host. It is not
