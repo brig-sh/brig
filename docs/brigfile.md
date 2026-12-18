@@ -473,6 +473,7 @@ It may describe the guest. It may not reach your host or weaken the sandbox:
 | `ref: env.<name>` | It reads a variable from your environment into the guest |
 | a `hostmount` volume | It shares a host directory with the guest. A repository profile may declare `tmpfs` volumes |
 | `network: shared` | It puts the sandbox on a network it shares with other sandboxes. A repository profile may ask for `isolated` or `offline` |
+| `isolation` or `process` | `isolation: process` shares the host kernel, a weaker boundary than the microVM, and `process.execHost` names a program on your host. On Linux a hull that reports `run.processIdleExecHost` binds that file alone, and an older hull is handed its directory; on macOS it runs from its own directory. `process.execHostDir` names a directory to bind in its place on Linux, and macOS refuses it. Both are yours to choose, with `--isolation` or your own profile |
 | `hypervisor` | It names a hypervisor on your host, and that decides which network the sandbox can get |
 | an `image` that starts with `-` | The runtime would read it as a flag |
 

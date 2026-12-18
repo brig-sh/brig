@@ -119,7 +119,9 @@ claude-code  brig-claude-code  running    /Users/you/.brig/homes/brig-claude-cod
 ```
 
 `WORKSPACE` is the guest home: the directory on the host that the sandbox
-mounts as the agent's home, for its settings and history.
+mounts as the agent's home, for its settings and history. `brig ls` shows an
+ISOLATION column when a process sandbox exists, see
+[Process isolation](runtimes.md#process-isolation).
 
 ## 4. Stop and remove
 

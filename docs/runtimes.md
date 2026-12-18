@@ -90,6 +90,9 @@ comes from one table, shown in
 | hull on `vz` or `qemu` | `cannot enforce` | no probe runs |
 | hull on Linux, on `hvi` (its default) | `enforced` | the same probe as hull on `hvi`, for the same gateway: the capability report, or else `network-gateway --help` listing `--egress-default`. A gateway that fails it answers `cannot enforce` or `unknown`, and the refusal names `hull on io.containerd.urunc.v2`. Measured on 2026-11-18 (hull `4bf76a6`, urunc `5c6bc70`, hvi 0.1.0-rc.3): `example.com` and `www.example.com` answered 200, while `github.com` and `one.one.one.one` failed with curl rc 6 and the gateway logged the refused queries. See [the manual test](manual-tests/egress-policy-hull-linux.md) |
 | hull on Linux, on another monitor | `cannot enforce` | no probe runs: urunc joins only `hvi` to a network gateway |
+| hull on macOS, with `--isolation process`, on a hull that reports `processProxy` | `enforced` for a `host` or `cidr` allow rule, through the sandbox's gateway proxy | the sandbox joins a gateway of its own, and Seatbelt refuses a connection that skips the proxy |
+| hull on macOS, with `--isolation process`, on a hull without `processProxy` | `cannot enforce` for a `host` or `cidr` allow rule, with the reason in [Process isolation](#process-isolation). A policy with only deny rules is accepted | a process sandbox reaches no IP address but the broker's loopback port, so the rules have nothing to apply to |
+| hull on Linux, with `--isolation process` | `enforced` | the same gateway answer as hull on Linux on `hvi`: brig puts the rules on the gateway the process's network namespace is joined to through a tap |
 | docker on any shim | `cannot enforce` | no probe runs |
 | hull on a backend that the policies table does not name | `unknown` | |
 
@@ -136,6 +139,8 @@ transport where the mode is served.
 | nerdctl on urunc | `enforced` over `brig.internal`, when `nft` is installed. A run with a route takes the `isolated` posture |
 | nerdctl on runc | `cannot enforce`: Brig boots no shim that gives the guest the host's own kernel |
 | docker | `cannot enforce`: docker manages its own bridges and firewall |
+| hull on macOS, with `--isolation process` | `enforced` over loopback: the broker serves the route on the one host port the process sandbox may reach. A `host`, vending or passthrough route is refused by name |
+| hull on Linux, with `--isolation process` | `enforced` over `brig.internal`, as on hull on Linux: the gateway answers `brig.internal` for a process sandbox joined to it through a tap |
 | hull on a backend, or nerdctl on a shim, that the table does not name | `unknown` |
 
 This build of Brig serves the `endpoint` and `host` modes alone. A route in any other
@@ -180,6 +185,467 @@ subprocess. Brig has four direct Go dependencies:
 - `github.com/brig-sh/hull/pkg/telemetry` for telemetry: the client hull
   sends through, so the two share one answer. It is a module of its own,
   apart from hull's runtime code, and depends on `golang.org/x/sys` alone
+
+## Process isolation
+
+`--isolation process`, `BRIG_ISOLATION=process` and a profile's
+`isolation: process` run the sandbox as a host process through hull. It is not
+a microVM, and the process shares the host kernel. Read
+[What the boundary does not stop](security.md#process-isolation) before you
+choose it.
+
+| host | what hull runs | the boundary |
+| --- | --- | --- |
+| macOS | a host process under Seatbelt (`sandbox-exec`), through `hull run --isolation process` | the Seatbelt profile limits what the process opens. The process shares the host kernel |
+| Linux | a runc container through containerd, joined to hull's gateway, through `hull run --isolation process` | seccomp, a capability set, `no_new_privs` and AppArmor where enforced. The process shares the host kernel |
+
+### Choosing it
+
+Brig resolves the isolation of a run in this order, and the first answer wins:
+
+1. `--isolation process` on the command line.
+2. `BRIG_ISOLATION=process`, or the agent-scoped name of that variable. Any
+   other value is refused: `unknown isolation "<value>" in <name>: the only
+   value is process`.
+3. `isolation: process` in the profile.
+4. The boot record of the sandbox the run joins, when hull reports that
+   sandbox running. A process sandbox that is up stays one for a plain run,
+   and its setting reads `the isolation sandbox <vm> was booted with`.
+
+A boot record never chooses the isolation of a boot. A sandbox that is
+stopped or gone boots from what the run names, and a run that names nothing
+boots a microVM. A process sandbox that stops between Brig's look and the
+boot is not booted from its record either. The run exits with
+`the process sandbox <vm> stopped after brig looked at it, and its boot record
+chooses nothing for a new boot; run the command again, and name --isolation
+process to boot it as one`.
+
+`--isolation microvm` comes first of all: the flag wins over
+`BRIG_ISOLATION=process` and a profile's `isolation: process`, so a run that
+names it boots a microVM. The microVM requirement is set by the flag alone. A
+profile or a variable that names `microvm` is refused. See
+[`--isolation`](cli.md#brig-run).
+
+The isolation is fixed when a sandbox boots, and Brig never restarts a running
+sandbox to change it: that would cut every other session using the sandbox. A
+run whose isolation differs from the one the running sandbox was booted with
+exits `7` and changes nothing. Brig reads the running sandbox's isolation from
+its boot record, or asks hull when there is no record. The refusal names what
+the sandbox runs as and what chose this run's isolation, and says to stop it:
+
+```
+sandbox brig-codex is running as a process sandbox, and this run asks for a microVM (--isolation microvm); brig does not restart a running sandbox to change its isolation, since that would cut every session using it. Stop it first with `brig stop codex`, and this run then boots it as a microVM
+```
+
+| this run | sandbox running as a microVM | sandbox running as a process | sandbox stopped |
+| --- | --- | --- | --- |
+| no flag, variable or profile field | joins it | joins it, from the record | boots a microVM |
+| `--isolation process`, `BRIG_ISOLATION=process` or `isolation: process` | exit `7` | joins it | boots a process |
+| `--isolation microvm`, with or without the variable and the field | joins it | exit `7` | boots a microVM |
+
+On macOS a process sandbox does restart when a run's routes use a loopback
+port its boot did not allow, which hull fixes at boot and the boot record
+keeps. Its isolation stays the same.
+
+A fresh boot takes the network posture of its own isolation. The posture
+recorded for a microVM, such as the `shared` default of `vz`, does not carry
+over to a process run of the same session, and a process sandbox's does not
+carry over to a microVM. A sandbox with no boot record counts as a microVM.
+
+A process run prints an `ISOLATION` row in the same form as a microVM row, with
+the boundary and its detail:
+
+```
+ISOLATION    process (hull, a host process under Seatbelt (sandbox-exec): the process shares the host kernel)
+ISOLATION    process (hull, a host process under runc through containerd, seccomp, capability set, no_new_privs, AppArmor where enforced: the process shares the host kernel)
+```
+
+`brig info` and `brig --verbose run` print the row. `brig ls` adds an
+ISOLATION column when a process sandbox exists, and prints `process` for that
+sandbox. The setting is named where a refusal needs one, such as
+`this run asks for a process sandbox (BRIG_ISOLATION=process)`.
+
+### The run hull is handed
+
+Brig asks for `--isolation process` only when hull's version report says its
+`run` takes the flag (`run.isolation`). A hull without it exits `4`. The error
+names the hull's version and says to upgrade hull, or to drop
+`--isolation process`. On Linux the report must also say `run.processShares`,
+which a hull prints when it takes `--shared-dir` for a process sandbox. A hull
+without it exits `4` in the same way, naming the key.
+
+On macOS the run is given the flags below and nothing else. It never carries
+`--mem`, `--cpus`, `--hostname`, `--hypervisor`, `--shared-dir`,
+`--rootfs-type`, `--gui`, `--annotation`, `--gateway-cidr` or
+`--no-boot-assets`. The sandbox is given no IP address, no published port and
+no boot asset. On a hull that reports `processProxy`, an `isolated` run also
+carries `--gateway-sock`, the control socket of a gateway of its own, which it
+joins as a proxy member and reaches the network through, by that gateway's
+HTTP proxy alone. An `offline` run, and any run on a hull without
+`processProxy`, carries no gateway flag and has no network (see
+[What a macOS process sees](#what-a-macos-process-sees)):
+
+```
+hull run --detach --name <name> --isolation process --net none
+    --gateway-sock <sock>            isolated, on a hull that reports processProxy
+    --pull <policy>                  not on an exec-host run on a hull that reports processIdleExecHost
+    --allow-loopback-port <port>     one for each route port
+    -v <host>[:ro]                   the workspace, the project, and an exec-host directory
+    --env K=V
+    <image@digest> <the end of the line, by hull's report>
+```
+
+The end of the line depends on what hull's version report says. hull
+reports `run.processInit` and `run.processIdle` together, and brig passes
+`--idle` only when it reports both. Any other hull gets the keepalive, as
+before hull had an init:
+
+| hull reports | the run line ends with | what runs |
+| --- | --- | --- |
+| `run.processInit` and `run.processIdle` | `--idle` among the run flags, and no command after the image | hull's init idles. The image's ENTRYPOINT and CMD never run, and no sleep runs. The init reaps children and forwards signals, so `brig stop` stays prompt |
+| anything else | the keepalive: `sleep 2147483647` on macOS, the longest sleep macOS accepts, and `sleep infinity` on Linux | the sleep replaces the image's CMD, and hull runs the image's ENTRYPOINT with the sleep as its arguments |
+
+On Linux the run also joins the gateway, as before. Under the keepalive a
+process image must leave ENTRYPOINT empty: a darwin image, or the profile
+names a host binary with `process.execHost`; a Linux image, or its
+ENTRYPOINT runs the command it is handed. An ENTRYPOINT that exits on the
+sleep's arguments is refused when the sandbox exits right after it starts;
+one that keeps running with them is not caught, and runs in the sandbox.
+Under `--idle` the image's ENTRYPOINT and CMD never run, so the image can
+carry either. See
+[the guest image](guest-image.md#a-darwin-entry-for-a-process-sandbox).
+
+A macOS `process.execHost` run names no image, so nothing is pulled, and no
+image is checked (see [the profile](profiles.md#isolation-and-process)). On a
+hull that reports `run.processIdleExecHost`, the run is `--idle --exec-host
+<real path>`, with no `--pull` and nothing after the binary. hull opens the
+binary's directory for read, pins its sha256 and checks it at every `hull exec`,
+and its init idles. Any other hull gets `--exec-host /bin/sleep -- 2147483647`,
+and keeps `--pull`, which hull ignores on a run that names no image.
+That hull starts an instance on macOS only from an image or from an
+`--exec-host` binary, runs that binary as the instance's command, and refuses
+`--idle` beside it.
+
+If the sandbox exits as soon as it starts, brig removes it and prints the
+first five lines of `hull logs`. See
+[Troubleshooting](troubleshooting.md#a-process-sandbox-exited-right-after-it-started).
+
+### What a macOS process sees
+
+The posture sets the sandbox's network, and hull's report sets what the
+posture can do:
+
+- `isolated`, on a hull that reports `processProxy`, reaches the network through
+  the sandbox's gateway proxy, and only the hosts and ranges its `host` and
+  `cidr` allow rules name, and nothing when the policy has no egress default:
+  brig gives that run a gateway that denies everything. Seatbelt refuses a connection that skips the proxy,
+  so the rules hold even for a process that ignores `HTTPS_PROXY`.
+- `offline` has no network to reach. Its routes still answer on the broker's
+  loopback port.
+- A `shared` network, `--publish`, a GUI profile, and the publishing, shared
+  network, `brig.internal` and MCP paths are refused by name on a proxy member.
+
+On a hull without `processProxy`, a process sandbox has no network but the
+broker's loopback port, so brig refuses a `host` or `cidr` allow rule before
+the boot. Deny rules and routes hold on either hull. A hull under `$HOME`,
+where a development build usually sits, is one to check first with
+`hull version --json`; see
+[Troubleshooting](troubleshooting.md#host-rules-refused-on-a-hull-without-processproxy).
+
+The agent's `HOME` is the workspace, as the guest home is in a microVM. The
+workspace and the project are each a read-write volume at the same path they
+have on the host, so a path the agent prints is a path you see. Brig hands
+`HOME=<ws>` to hull with `--env` on the run and on every exec, and hull applies
+it over its own instance home. The agent starts in the workspace, or in the
+project when the run names one. The `WORKSPACE` row says so:
+`<ws> (read-write, mounted at its own path, which is HOME)`.
+
+Only a read-write host path under your home or under `/Volumes` gives its
+writes back. Brig refuses any other read-write volume before the boot, as it
+refuses a volume at another guest path, since hull mounts a volume at its own
+path only.
+
+Brig's own directories stay closed to the sandbox: the state directory
+(`~/.brig`, or `BRIG_STATE_DIR`), which holds the broker's keys under
+`host/broker` and every sandbox's home, and the gateway directory (`~/.brig`,
+or `BRIG_GATEWAY_DIR`), which holds the gateways' sockets. Brig refuses a
+read-only volume that is, holds or lies under one of them, and a read-write
+volume that is or holds one. The workspace is a read-write volume under the
+state directory, and it is the one volume there that runs. The refusal names
+the volume and the directory: `the volume <path> is, holds or lies under
+<dir>, brig's own state (...), which a process sandbox must not see`.
+
+A profile path under the home is the workspace's own file. A hostmount needs
+nothing: it is the workspace file at its path, and the agent writes it there,
+by a rename too. A `tmpfs` with no `at:`, or with a hostmount under it, is the
+workspace's directory. A value of the environment that names its `at:` names
+that directory, so `CLAUDE_CONFIG_DIR=/brig/claude` of `claude-code` points at
+`<ws>/.claude`, where its hostmounts are.
+
+What must not reach the workspace goes in `brig-private` under the
+instance's tmp, `<store>/instances/<id>/tmp/brig-private`, which hull removes
+with the instance. Brig delivers into that directory and nothing else does. A
+`tmpfs` with `at:` and no hostmount under it is a directory at
+`<instance tmp>/brig-private<at>`, made 0700, and a value naming its `at:`
+names that directory. A `files:` entry under it is written there with the
+mode of its `mode:` field, 0600 when the entry names none, through
+`hull exec` with the value on stdin and no `-u`. The file is created under
+`umask 077`, so it is 0600 until the write is checked, and then takes the
+entry's mode. A `mode:` of 0644 is 0644 in the sandbox. Every directory Brig
+makes there is 0700.
+
+Brig lists each path it writes in a manifest in the same directory,
+`.brig-delivered`. `brig stop` and `brig rm` remove what the manifest lists,
+then the directory once it is empty, through a root that follows no link the
+agent may have planted. The agent can write the manifest, so Brig reads it
+whole or not at all: at most 64 KiB, each line at most 1024 bytes, and each
+line a clean path relative to the directory. A manifest that breaks any of
+these is not read in part, and `brig-private` is removed whole instead, with
+whatever the agent wrote under it, as a microVM's tmpfs goes at its stop. The
+removal runs once the sandbox is stopped. It reads the manifest, not the
+profile, so it needs no boot record and no profile of the run. hull removes
+the whole instance tmp on `brig rm` either way.
+
+A `files:` entry under a `tmpfs` that a process sandbox keeps in the workspace
+would land on host disk, so the run is refused before anything is pulled. The
+shipped `claude-code` profile is one: its login is a file under `.claude`.
+Route the login through the credential broker (see [Use it](broker.md#use-it)),
+and the route keeps it on the host, so no file is written:
+
+```
+the claude-code profile delivers secrets.claude-credentials as the file .claude/.credentials.json, which is under the tmpfs .claude, which has a hostmount under it. A process sandbox has no tmpfs: it keeps such a directory in the workspace, so the credential would land on host disk. Route the secret through the credential broker (docs/broker.md), give the file a tmpfs of its own with an at: and no hostmount under it, or run it as a microVM
+```
+
+With `BRIG_GIT_CONFIG=1`, git reads the workspace's `.gitconfig`, which is in
+`HOME`, and the credential helper is named by its workspace path.
+
+`brig sh <ref> /abs/path` runs the host's file. hull reads an absolute command
+of an image under the image's root, so Brig runs every absolute command it
+hands an exec through `sh`, which hull finds by name.
+
+`process.execHost` names an absolute host binary, such as your agent CLI in
+`~/.local/bin`. The image then needs no agent, and no image runs. On a hull
+that reports `run.processIdleExecHost`, hull is handed the binary with `--idle
+--exec-host`: it opens the binary's directory for read, and pins the binary.
+On an older hull, hull runs `/bin/sleep` as the keepalive (`--exec-host`), and
+the binary's directory is mounted read-only when it sits under your home.
+Either way the agent can read every file in that directory. brig execs the
+binary by the path the profile names, so when that path is a link under your
+home, the directory the link sits in is mounted read-only too. `brig sh <ref>
+<binary>` runs it as well, for the profile's `binary:`. Brig refuses, before
+the boot, every binary hull's `--exec-host` refuses, at the path the profile
+names and at its real path:
+one inside the workspace or the project, which the agent could change; one
+inside hull's store, `~/.hull/store`; one under your home or `/Volumes`
+whose directory is or holds your home, `/Volumes` or the store, which hull
+would open whole; and one whose directory is, holds or lies under Brig's state
+directory or its gateway directory. Each refusal starts with
+`process.execHost <path>:` and says which. Brig records the binary's
+sha256 in the boot record, and every exec into the sandbox, `brig sh` included, checks the file against
+it first. A run that joins the sandbox checks it too, before the sandbox is
+asked anything, so a hull that refuses the probe for the changed binary does
+not get the sandbox restarted under it. A changed binary is refused with
+``the agent binary <path> changed since the sandbox was booted (recorded <sha>,
+now <sha>); `brig stop <ref>` and run again, which pins it anew``. A stop
+keeps the workspace, so nothing is lost. A hull that pins the binary checks it
+at every `hull exec` too. Brig keeps its own check beside it: an older hull
+pins nothing, and a profile edited since the boot to name another binary is
+one hull's pin does not cover.
+
+An endpoint route reaches the broker over its loopback port. hull opens that one
+port with `--allow-loopback-port`, and the guest environment names it as
+`http://127.0.0.1:<port>`. The broker's routes stay on that loopback transport
+behind a proxy member too, and hull keeps the loopback address in `NO_PROXY`, so
+the proxy never sees them. See [Transports](broker.md#transports).
+
+The gateway directory, `~/.brig` or `BRIG_GATEWAY_DIR`, holds every gateway's
+socket, and brig and hull both require it owner-only. brig creates a missing
+one at 0700. A directory another user or group can enter is refused before any
+socket is started, and the error names its mode or owner and the remedy. The
+default `~/.brig` is tightened to 0700 when its owner is you, and a directory
+named by `BRIG_GATEWAY_DIR` must be made 0700 by hand.
+
+`process.execHostDir` names the directory that holds an `execHost` binary. It is
+a Linux field: hull's `run` on macOS does not take it, so brig refuses the field
+there before the boot. See [the profile](profiles.md#isolation-and-process).
+
+Claude Code keeps its temporary files in `claude-<uid>` and its messaging
+socket in `cc-socks/<pid>.sock`, under `/tmp` unless `CLAUDE_CODE_TMPDIR`
+names another directory. A process sandbox cannot write `/tmp`, and Claude
+Code sessions outside any sandbox keep their sockets there. So brig sets
+`CLAUDE_CODE_TMPDIR` to the instance's tmp on every exec into a process
+sandbox on macOS, `brig run`'s agent included, unless the profile or your
+environment sets it. hull allows the instance its own unix sockets under its
+home and its tmp, so the socket listens at
+`<store>/instances/<id>/tmp/cc-socks/<pid>.sock`. A process sandbox on Linux
+has a `/tmp` of its own, and brig sets nothing there.
+
+Claude Code also runs `/bin/ps` to look for its other sessions. Seatbelt
+refuses to exec a setuid binary from any sandboxed process, and `ps` is one,
+so Claude Code logs `EPERM` for it. That is not fatal: `claude -p` answers as
+usual.
+
+### What a Linux process sees
+
+hull on Linux mounts the workspace at the profile's guest home with
+`--shared-dir`, and the project beside it, as for a microVM. Brig asks for
+that only when hull's report says `run.processShares`, and refuses a process
+run on Linux by that name otherwise. `HOME` is the guest home, so the
+workspace is the agent's home as in a microVM, and a profile path under it is
+the workspace's own, as on macOS.
+
+A user namespace. When hull reports `run.processUserns` and the host maps one
+for the container, the sandbox runs in it, and `brig info` says
+`user namespace on`. Otherwise the sandbox runs without one and `brig info`
+names the fallback reason: `no user namespace: <reason>`. Brig never reports an
+address or a port on that row.
+
+Brig still changes the owner of its own writes to the `SUDO_UID` user, even
+with a user namespace on. A namespace covers what the container does, and the
+files brig writes as root on the host, in the workspace, are written outside
+it, so the namespace does not map them to the user for it.
+
+`process.execHost` on Linux runs inside the image. On a hull that reports
+`run.processIdleExecHost`, brig hands hull the binary by its real path, with
+`--idle --exec-host <real path>`, and with `--exec-host-dir <dir>` when the
+profile names `process.execHostDir`. hull binds the file alone, or that
+directory without the mounts below it, read-only, `nosuid` and `nodev`, at its
+real path. It pins the binary's sha256 and checks it at every `hull exec`.
+brig refuses before the boot a binary hull would refuse there: one in hull's
+or containerd's state, in Brig's state or gateway directory, under a
+read-write share, or under the mount point of a read-write share. A binary
+bound alone shows the sandbox nothing else of its directory, so the directory
+rules below apply to `process.execHostDir` alone on that hull.
+
+On an older hull, brig shares a directory read-only at its real path instead,
+with `--shared-dir D:D:ro`: the directory the binary's real path sits in, or the
+directory named by `process.execHostDir` when the profile names one, with its
+links resolved, where hull would bind `--exec-host-dir`. The share is not that
+bind. hull binds the `--exec-host-dir` directory without the mounts below it,
+`nosuid` and `nodev`, while a `--shared-dir` share binds the directory with
+every mount below it, read-only and without either flag: the sandbox sees what
+is mounted under the directory, and a setuid file or a device node there is left
+to `no_new_privs` and the device cgroup. Name a directory with nothing mounted
+below it, and nothing setuid or a device in it. On either hull, brig execs the
+binary by its real path and pins that file, so an `execHost` that is a link runs
+as hull's `--exec-host` runs one. The directory must hold the binary's real
+path. brig refuses it before the boot when it is `/`, a system directory such as
+`/usr`, `/etc` or `/var`, a user's home directory, hull's or containerd's store,
+Brig's state or gateway directory, or a directory that holds or lies under one
+of those, and it refuses a read-write share that holds the directory or lies
+inside it. The refusal names the rule. The homes are hull's: every home `getent
+passwd` enumerates or `/etc/passwd` lists, `$HOME`, and the homes of `SUDO_USER`
+and of the user brig runs as, each looked up through `getent`, so an SSSD or
+LDAP user counts. A host whose passwd database brig cannot read is refused, as
+hull refuses it. A containerd root or state set in `/etc/containerd/config.toml`
+is refused like the defaults, `/var/lib/containerd` and `/run/containerd`. On an
+older hull brig shares the directory with `--shared-dir`, so hull's own check
+against the directories the daemon reports does not run: a layout set any other
+way is not checked, and `execHostDir` must not hold it. hull's `--exec-host`
+runs that check.
+
+hull runs the container as the user it was run for: under `sudo`, the user
+from `SUDO_UID` and `SUDO_GID`. With no user namespace that uid is a uid on
+the host. Brig run as root through `sudo` gives that user the workspace, every
+file it writes there, and what an earlier microVM run of the sandbox left
+root's in it, such as `.claude` and its `.claude.json`, so the agent can write
+its own `HOME`. An image whose `USER` names another user runs as that user, and
+the workspace must be writable by it.
+
+Brig runs as root in a tree the agent writes, so it never changes an owner by
+name. It opens each entry relative to a directory it already holds, without
+following a link, reads what it opened with `fstat`, and changes the owner of
+that descriptor (`fchownat` with `AT_EMPTY_PATH`). An agent that swaps a name
+for a hard link or a symlink to a file of root's between the look and the
+change moves a name, not what Brig changes. Brig gives the user only entries
+of root's: a directory, or a regular file or a link with one name. A file
+with a second name could be a file of root's from elsewhere on the disk, and
+a device, a fifo or a socket is nothing Brig writes, so those stay root's and
+the run names them in a warning:
+
+```
+brig: the workspace <ws> holds entries of root's that brig does not give to uid <uid>: <path>, ...
+brig:   ↳ each has a second name or is not a file, a directory or a link, so the agent cannot write it
+brig:   ↳ remove them, or change their owner yourself once you know what they are
+```
+
+An entry that is not root's is left as it is, and a directory of a third
+user is not walked into. The walk runs once a run, when the workspace is
+first opened, and looks at every entry of the workspace, so a run under `sudo`
+of a large workspace takes longer to start.
+
+What must not reach the workspace goes in the container's `/dev/shm`, a tmpfs
+of the container's own, which is gone when the container stops. A `tmpfs` with
+`at:` and no hostmount under it is a 0700 directory at `/dev/shm<at>`, its
+`files:` entries are written there with their `mode:`, 0600 when they name
+none, as on macOS, and a value naming its `at:` names it there. The brig CA
+and the MCP configuration of a run that has them are at `/dev/shm/brig/ca`
+and `/dev/shm/brig/mcp`, and the variables that name them say so. Each is a
+0644 file in a 0755 directory, as in a microVM, under `/dev/shm/brig`, which
+is 0700. Brig writes all of them through `hull exec` as the instance's user:
+hull refuses `hull exec --user root` in a process instance with shares. They
+are the agent's own files, so the agent can change them. The manifest Brig
+keeps there, `/dev/shm/.brig-delivered`, is the agent's to change as well, and
+Brig reads nothing back from it: the tmpfs goes with the container, and Brig
+removes nothing on the host from what the agent could write. A `tmpfs` that a
+process sandbox keeps in the workspace is refused for a `files:` entry, as on
+macOS. Routes reach the guest over `brig.internal`, as they do on hull on
+Linux.
+
+A process sandbox that boots and then fails any later step, such as
+recording the ports it publishes or delivering a file, is stopped and removed
+again, on both hosts. The run exits with the error and leaves nothing running.
+The boot record and the network posture the run wrote go with the sandbox, so
+the next run of the name boots from what its own line says. The workspace, the
+session and the ports the sandbox publishes stay. On macOS a boot whose record
+cannot be written is taken down too when the profile names
+`process.execHost`: every exec checks the binary against the record.
+
+From the boot to the end of the run, a process boot holds a lock on the
+sandbox's name, `boot-locks/<sandbox>.lock` in the state directory. Every run
+looks at whether the sandbox is running under the same lock, so a run that
+finds the sandbox up in that window waits for the boot to end. It never joins
+a sandbox that is then taken down: it finds the sandbox ready, or gone and
+boots its own. Two state directories that drive one hull store do not share
+the lock.
+
+### What is refused, by name, before anything is pulled
+
+Brig checks a process run before it pulls an image, and names the setting that
+the run cannot carry.
+
+| on macOS | refused by name |
+| --- | --- |
+| the run | a GUI profile, a `shared` network, `--publish`, a `host` or `cidr` allow rule on a hull without `processProxy`, a `process.execHostDir`, a route in `host` mode, a vending or passthrough route, a guest service or an MCP server (both are at `brig.internal`), a share at another guest path, a read-write share outside your home and `/Volumes`, a share of Brig's state or gateway directory, a path that is not printable, a `process.execHost` that hull's `--exec-host` would refuse or whose directory touches Brig's state or gateway directory, a `files:` entry under a `tmpfs` kept in the workspace, and `process:` without `isolation: process` |
+| the sandbox | publishing a port with `brig network`, which needs a gateway a process sandbox does not have |
+
+| on Linux | refused by name |
+| --- | --- |
+| the run | a GUI profile, a share of Brig's state or gateway directory, a `process.execHost` in hull's or containerd's state, in Brig's state or gateway directory, or under a read-write share, a directory the sandbox reads for it that is a system directory, a home, hull's or containerd's state, or Brig's state or gateway directory, a read-write share that holds that directory, a `files:` entry under a `tmpfs` kept in the workspace |
+| the run, when it needs a route or a gateway | a networked run with no gateway, a route in a mode the gateway does not serve, and a publish with no gateway |
+| the runtime | nerdctl and docker, which say `runs no process sandbox: process isolation is hull's` |
+| the hull | a hull whose version report does not say its `run` takes `--isolation`, and on Linux one that does not say `run.processShares`. Exit `4` |
+
+Process isolation is hull's. nerdctl and docker run no process sandbox.
+
+### Errors
+
+- `hull booted <name> as <boundary>, and brig asked for process isolation; the
+  sandbox was stopped and removed`. A sandbox that hull booted as another
+  boundary is stopped and removed, and the run stops.
+- `the process sandbox <name> stopped after brig looked at it, and its boot
+  record chooses nothing for a new boot`. The sandbox stopped between the
+  look and the boot. Run the command again, with `--isolation process` to
+  boot a process sandbox.
+- `the volume <path> is, holds or lies under <dir>, brig's own state` and
+  `process.execHost <path>: hull opens the binary's directory <dir> for read,
+  and it is, holds or lies under <dir>, brig's own state`. Share another
+  directory, or keep the binary outside Brig's state and gateway directories.
+- `the process sandbox <name> exited right after it started`. See
+  [Troubleshooting](troubleshooting.md#a-process-sandbox-exited-right-after-it-started).
+- `the community images carry no darwin entry yet`. Brig adds this hint when
+  hull's platform error names `darwin/`. See
+  [Troubleshooting](troubleshooting.md#the-community-images-have-no-darwin-entry).
 
 ## Every command Brig runs
 

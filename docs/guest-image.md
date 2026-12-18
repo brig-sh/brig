@@ -317,6 +317,46 @@ Distroless images fail the same way:
 To run a static binary in a small image, put it in a distribution base. That
 costs a few megabytes of userland.
 
+## A darwin entry for a process sandbox
+
+A process sandbox on macOS runs the image as a host process under Seatbelt, so
+the image needs a darwin entry, and that entry must meet three requirements.
+
+- **The ENTRYPOINT is empty, under the keepalive.** On a hull that reports
+  `processInit` and `processIdle`, brig passes `--idle` and no command, and
+  hull's init idles. The image's ENTRYPOINT and CMD then never run, so the
+  image can carry either. On any other hull brig passes the keepalive,
+  `sleep 2147483647`, in place of the CMD, and hull runs the image's
+  ENTRYPOINT with it as its arguments, so the ENTRYPOINT must be empty. An
+  entry that is an agent or a shell exits at once, and brig removes the
+  sandbox with
+  `hull runs the image's ENTRYPOINT with brig's keepalive arguments, so a darwin entry must leave ENTRYPOINT empty, or the profile names a host binary with process.execHost`.
+  An entry that keeps running with those arguments is not caught, and runs in
+  the sandbox. Set the agent's command in the profile's `binary`, which brig
+  runs through an exec.
+- **`sleep` is on PATH.** Under the keepalive the sleep runs from the image.
+  Under `--idle` no sleep runs. A microVM on macOS does not need it, as the
+  binaries above say, but a process sandbox does under the keepalive.
+- **PATH holds the agent.** The `binary` of the profile is found on PATH inside
+  the image.
+
+A profile that names a host binary with `process.execHost` needs none of this.
+hull is handed no image, so the image is not run. A hull that reports
+`processIdleExecHost` binds the binary and idles. Any other hull runs
+`/bin/sleep` from the host as the keepalive.
+
+On Linux a process sandbox runs the image as a runc container behind hull's
+gateway, under the same two modes: with `--idle` the image's ENTRYPOINT and CMD
+never run, and under the keepalive, `sleep infinity`, the ENTRYPOINT must be
+empty or run the command it is handed. A Linux `process.execHost` binary is
+bound read-only into the container by hull, or shared from its directory on an
+older hull, so the image needs no agent of its own for it.
+
+A darwin entry is found by hull's platform. An image with no darwin entry is
+refused with a platform error that brig explains: the community images carry no
+darwin entry yet. The [troubleshooting](troubleshooting.md#the-community-images-have-no-darwin-entry)
+page says what to do.
+
 ## Checking an image
 
 ```bash

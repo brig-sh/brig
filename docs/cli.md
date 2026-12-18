@@ -312,6 +312,11 @@ brig ls
 `SANDBOX` (the runtime's name for the sandbox), `STATE` and `WORKSPACE` (the
 guest home).
 
+An `ISOLATION` column appears only when a listed sandbox is a process sandbox,
+and it reads `process` for that sandbox. `brig ls --json` carries the same
+value under `boot.isolation`, which is absent for a microVM. See
+[Process isolation](runtimes.md#process-isolation).
+
 ```bash
 brig ls -q
 ```
@@ -354,7 +359,7 @@ nowhere else. A sandbox that an older release booted has no `boot` object.
 | `image.ref` | the image reference that the run named |
 | `image.digest` | the digest that Brig told the runtime to boot. Omitted when the tag booted (see [Digest pinning](security.md#digest-pinning)) |
 | `image.verification.mode` | `BRIG_VERIFY`: `off`, `warn` or `require` |
-| `image.verification.outcome` | `verified`, `not-ours`, `no-tooling`, `unresolved`, `mismatch` or `failed`, and `unchecked` under `off`. Under `require`, only `verified` boots. Under `warn`, `failed` and `mismatch` boot only when you answer yes |
+| `image.verification.outcome` | `verified`, `not-ours`, `no-tooling`, `unresolved`, `mismatch` or `failed`, and `unchecked` under `off`. `no-image` is a macOS process sandbox that runs `process.execHost`, which boots no image, so none is checked. Under `require`, only `verified` boots, or `no-image`. Under `warn`, `failed` and `mismatch` boot only when you answer yes |
 | `image.verification.trust` | the trust policy of the check: `registry`, `identity`, `issuer`, and `replaced` when `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or `BRIG_VERIFY_ISSUER` replaced the one Brig ships. Omitted under `off` |
 | `bootAssets` | for a profile that boots a kernel bundle: `verified`, and the bundle `digest` whose signature verified |
 | `policies` | each policy bound at boot, in merge order, with its `name` and the sha256 `digest` of the document as Brig parsed it. A policy edited since applies at the next boot, so its digest here can differ from the file now |
@@ -560,8 +565,8 @@ changed.
 | `project` | mount, omitted when the run has none | the project |
 | `projectRefused` | string, omitted when nothing was refused | why the project this session remembers is not mounted. `refused` carries the same reason |
 | `skills` | list of mounts | the host directories `--skills` copies into the guest home |
-| `image` | object | `ref` and `pull` |
-| `verify` | object | `mode` (`off`, `warn` or `require`) and `policy` (`brig`, `replaced` or `off`), as in `brig info --json` |
+| `image` | object | `ref` and `pull`. A macOS process sandbox that runs `process.execHost` boots no image and pulls nothing: its `image` has only `execHost`, the binary that runs in the image's place |
+| `verify` | object | `mode` (`off`, `warn` or `require`) and `policy` (`brig`, `replaced` or `off`), as in `brig info --json`. On that `process.execHost` run, `mode` is `no-image` and `policy` is `execHost`: no image is checked, and Brig pins the binary by its sha256 |
 | `network` | string | the posture as a sentence |
 | `posture` | string | `shared`, `isolated` or `offline` for the next boot, or `unknown` when the run refuses a sandbox whose network Brig cannot determine |
 | `ports` | list of strings | every published port |
@@ -705,6 +710,17 @@ The `rootfs` line says whether this host can build the overlay root that a
 is missing, and a run keeps the runtime's own root. It reads `!!` only when
 `BRIG_ROOTFS_MODE=overlay-block` asks for an overlay the host cannot build,
 or when `BRIG_ROOTFS_MODE` is not a mode.
+
+On hull, the `runtime` line of a process sandbox's host also names what hull's
+version report says it gives a process sandbox, in brackets after `process
+isolation available`: `init, idle` when hull runs the sandbox under its own
+init; on Linux, `user namespaces` when hull maps one on this host, and `no user
+namespaces on this host` when it does not; and on macOS `proxy`, when hull
+enforces host and cidr rules through the sandbox's gateway. A hull that reports
+none of these gets no brackets. The line reads the report alone, so it never
+names why a sandbox runs without a user namespace: `brig info` prints hull's
+reason on the ISOLATION row of a sandbox that is up. The line never gives an
+address or a port. These lines do not change the exit status.
 
 The first line is the build that `brig version` prints. If a running brigd
 reports a different build, `doctor` marks it `!!` and tells you to restart
@@ -1296,7 +1312,7 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `--skills` | (none) | off | copy your own `~/.claude` skills and plugins into the guest home. The host copy is never written. Same as `BRIG_SKILLS=1` |
 | `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
 | `--offline` | (none) | off | shorthand for `--network offline`: the agent runs with its guest home, and nothing leaves the sandbox. Refused together with a different `--network` value. `pi` has its own `--offline`, which Brig reads first, so `brig run pi -- --offline` is how to pass it through |
-| `--isolation MODE` | `microvm` | off | require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container`, an `unknown` boundary and docker are all refused, and the refusal names the setting to change. It has no variable and no profile field, so nothing a run inherits can weaken it. It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `container` is not a value: a shim that shares the host kernel is refused without being asked. See [Exit 7 cases](#exit-7-cases) |
+| `--isolation MODE` | `microvm`, `process` | off | `microvm`: require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container`, an `unknown` boundary, a running process sandbox and docker are all refused, and the refusal names the setting to change. The flag is the only way to state the requirement. No variable and no profile field sets it, so nothing a run inherits can weaken it, and it wins over `BRIG_ISOLATION=process` and a profile's `isolation: process`: the next boot is a microVM. `process`: run the sandbox as a host process through hull, which shares the host kernel. It is also `BRIG_ISOLATION=process` or the profile's `isolation: process`, and it is a weaker boundary chosen by name. A run never restarts a running sandbox to change its isolation: one that would join a sandbox running with the other isolation exits `7`. See [Process isolation](runtimes.md#process-isolation). It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `container` is not a value: a shim that shares the host kernel is refused without being asked. See [Exit 7 cases](#exit-7-cases) |
 | `--publish PORT` | `3000`, `8080:80`, `127.0.0.1:8080:80`, `5353:53/udp` | nothing published | open a guest port on the host. Repeatable. Binds to `127.0.0.1` unless the address says otherwise. There is no `-p`, which stays the agent's flag. See [`brig network`](#brig-network) |
 
 A flag wins over its [environment variable](#environment-variables), and
@@ -1412,10 +1428,10 @@ on success, and the usual error line on stderr. See
 | `1` | a general failure |
 | `2` | a usage error: an unknown flag, a stray argument, or a value in the wrong place, as reported by the verb's own parser |
 | `3` | no such thing: an unknown agent, a sandbox that is not there, no Brigfile, or a target the Brigfile does not have |
-| `4` | no usable runtime: none installed, an unknown `BRIG_RUNTIME`, `BRIG_RUNTIME_BIN` (or a profile's own `runtimeBin`) pointing at nothing or at the other runtime, or a hull older than the release Brig needs. The refusal names the setting that caused it, or the two versions |
+| `4` | no usable runtime: none installed, an unknown `BRIG_RUNTIME`, `BRIG_RUNTIME_BIN` (or a profile's own `runtimeBin`) pointing at nothing or at the other runtime, or a hull older than the release Brig needs, or a hull whose version report does not say its `run` takes `--isolation`, or, for a process run on Linux, does not say `run.processShares`. The refusal names the setting that caused it, or the two versions |
 | `5` | a boot refused over image verification |
 | `6` | a required secret was not resolved, or the secret store did not open. A declared secret marked `required: false` produces a warning and no failure |
-| `7` | the runtime and backend cannot enforce a property bound to the sandbox, or cannot confirm they do, or a run that required `--isolation microvm` would not get one. The refusal names the property, the runtime and the backend, or the boundary and the setting. See [Exit 7 cases](#exit-7-cases) |
+| `7` | the runtime and backend cannot enforce a property bound to the sandbox, or cannot confirm they do, or a run that required `--isolation microvm` would not get one, or a run would join a sandbox running with another isolation than its own. The refusal names the property, the runtime and the backend, or the boundary and the setting. See [Exit 7 cases](#exit-7-cases) |
 | `8` | a run of a Brigfile target that no approval covers. Nothing booted. The refusal names the digest that approves the run. See [The approval](brigfile.md#the-approval) |
 
 [Stability](stability.md) lists this table as stable to script against.
@@ -1451,6 +1467,12 @@ is not `microVM`:
 
 - on a shim that shares the host kernel, such as `runc`
 - on a shim that Brig cannot place, which the row calls `unknown`
+- when the run would join a process sandbox that is running. The refusal
+  names the sandbox and says to `brig stop` it first; the next run boots a
+  microVM. Brig reads the sandbox's boot record, or asks hull when there is
+  none. A process sandbox that is stopped is not refused: the flag wins over
+  `BRIG_ISOLATION=process` and a profile's `isolation: process`, so the run
+  boots a microVM and exits `0`
 - on docker, however a run came to drive it: `BRIG_RUNTIME_BIN`, a profile's
   `runtimeBin`, or the fallback taken when nerdctl is not on `PATH`
 - with no runtime to ask
@@ -1461,6 +1483,17 @@ is not `microVM`:
 
 The refusal comes before the refusal for a shim that shares the host kernel,
 which exits `1` when the run does not name the flag.
+
+A run that would join a sandbox running with another isolation than the one
+it resolved exits `7` too, flag or no flag, and changes nothing: Brig does not
+restart a running sandbox to change its isolation, since that would cut every
+session using it. That is `--isolation process`, `BRIG_ISOLATION=process` or a
+profile's `isolation: process` over a running microVM, and
+`--isolation microvm` over a running process sandbox:
+
+```
+sandbox brig-codex is running as a microVM, and this run asks for a process sandbox (--isolation process); brig does not restart a running sandbox to change its isolation, since that would cut every session using it. Stop it first with `brig stop codex`, and this run then boots it as a process sandbox
+```
 
 `brig info --isolation microvm` refuses on the same ground, with the same error
 and exit `7`, and prints no report, so a script can use it as the check that
@@ -1598,6 +1631,7 @@ does and does not catch.
 | `BRIG_RUNTIME` (global only) | `hull` on macOS. On Linux, `hull` when a `hull` is on `PATH`, else `nerdctl` | which runtime to drive. A session stays on the runtime that booted it. Under hull, a run, `brig stop` and `brig rm` refuse a session booted on nerdctl. On Linux, a session that an older release recorded with no runtime counts as booted on nerdctl. `BRIG_RUNTIME=nerdctl brig rm <ref>` removes it, and `brig rm --forget <ref>` forgets it once nerdctl is gone |
 | `BRIG_RUNTIME_BIN` (global only) | `hull` on the `hull` runtime, `nerdctl` then `docker` on the `nerdctl` runtime, each found on `PATH` | path to that binary. `BRIG_RUNTIME` picks the runtime first, and this only overrides its executable |
 | `BRIG_HYPERVISOR` | the agent's own `hypervisor:` field, else `hvi`, or `vz` on macOS for a `gui` profile | `vz`, `hvi` or `qemu` on macOS. On Linux, for a `genericBoot` profile: `hvi`, `cloud-hypervisor`, `qemu` or `firecracker`, with `vz` and an empty value meaning `hvi`. Wins over the agent's own field when set |
+| `BRIG_ISOLATION` | the profile's `isolation:` field, else the boot record of the running sandbox the run joins, else a microVM | `process`, which runs the sandbox as a host process through hull. Any other value is refused, and `microvm` too: the microVM requirement is the flag's alone. An agent-scoped name works as for the other variables. See [Process isolation](runtimes.md#process-isolation) |
 | `BRIG_ROOTFS_MODE` | unset: `overlay-block` where the host can build it, else the runtime's own root | The root of a `genericBoot` profile whose `rootfsType` is unset or `virtiofs`. `overlay-block` boots the image read-only with a sparse 16 GiB writable disk per sandbox. Unset, Brig falls back to the runtime's own root without a message. Set to `overlay-block`, a host that cannot build it refuses the run and says why. `virtiofs` keeps the runtime's own root. Any other value is refused, as is `overlay-block` on another profile or next to a `block` or `9pfs` rootfs type. The overlay needs `brew install e2fsprogs` on macOS (`vz` and `hvi`), and the overlayfs snapshotter and `mke2fs` on Linux (`hvi`, `cloud-hypervisor` and `qemu`). `brig doctor` says whether the overlay is available. See [The guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot) |
 | `BRIG_ROOTFS_TYPE` | the agent's own `rootfsType:` field | `block`, `virtiofs` or `9pfs`, how the guest root reaches the microVM on macOS. `block` and `9pfs` keep the runtime's own root, and unset or `virtiofs` takes the overlay root where `BRIG_ROOTFS_MODE` allows it. Brig refuses a profile's `rootfsType:` outside that set, but does not check this variable |
 | `BRIG_CONTAINERD_RUNTIME` (global only) | `io.containerd.urunc.v2` | Linux only, on the `nerdctl` runtime: the containerd shim that boots the sandbox as a microVM. Another microVM shim is accepted. A shim that Brig knows shares the host kernel, such as `runc`, `crun`, `containerd-shim-runc-v2` or `io.containerd.runc.v2`, is refused, by name or by path. The `ISOLATION` row names the variable when it is set. hull does not read it, and says so when it is set |

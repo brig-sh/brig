@@ -1468,6 +1468,7 @@ broker:
 | --- | --- | --- |
 | `brig.internal` | hull on `hvi`, hull on Linux, nerdctl with urunc | `https://brig.internal/<sandbox-id>/r/<route>`, or `https://<route>.brig.internal` for a `host` route |
 | link-local | hull on `hvi`, hull on Linux, nerdctl with urunc, for a route that vends | `http://169.254.170.2/<sandbox-id>/r/<route>` |
+| loopback | hull on macOS, for a process sandbox (`--isolation process`) | `http://127.0.0.1:<port>/<sandbox-id>/r/<route>`, on the one port the sandbox may reach |
 
 **brig.internal.** TLS to a name only Brig serves, with the brig CA trusted
 in the guest. At first start the broker creates the CA, an ECDSA P-256 key in
@@ -1516,6 +1517,25 @@ takes the `isolated` posture, which gives the sandbox a network of its own.
 hull on `vz` and `qemu` takes its network from vmnet, and docker manages its
 own bridges, so neither has a gateway to answer the name on. A
 run with a route there is refused before boot, with exit `7`.
+
+**loopback.** On hull on macOS, a process sandbox with `--isolation process`
+has no network but the broker's loopback port, unless hull reports
+`processProxy`, when the sandbox also reaches the hosts its allow rules name
+through its gateway's proxy. The routes stay on the loopback transport either
+way, behind the proxy too: hull opens that one port with
+`--allow-loopback-port`, the broker serves the endpoint routes there as plain
+HTTP on `127.0.0.1`, and hull keeps that loopback address in `NO_PROXY`, so the
+proxy never sees a route. The name `brig.internal` is not involved, so the
+guest gets no CA variables for a loopback route. A `host` route, a vending route
+and a passthrough route are refused by name on this transport. A vending route's
+link-local address is not reachable from a process sandbox, and a passthrough
+route binds a request to a sandbox by where it arrived, which the loopback port
+does not carry.
+
+The loopback port is not private to the sandbox. While the broker is down, any
+process on the host can bind that port and answer the sandbox's requests in the
+broker's place. Whatever the sandbox sends to a route, such a process receives,
+and the sandbox cannot tell it from the broker.
 
 **The address listener.** A pod has no divert socket. A broker started with
 `--listen` serves the same routes on a TCP address, with TLS and the same

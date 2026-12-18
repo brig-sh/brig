@@ -345,7 +345,7 @@ EOF
 		printf '%s' "$not_run" | sed 's/^/  /'
 	fi
 	if [ -n "$mac_only" ]; then
-		echo "not run in CI, which runs on Linux; these run on a Mac (go test ./... and script/smoke.sh):"
+		echo "not run in CI, which runs on Linux; these run on a Mac (go test ./... and script/smoke.sh; TestLive* with BRIG_LIVE=1, see docs/claims.md):"
 		printf '%s' "$mac_only" | sed 's/^/  /'
 	fi
 	return "$fail"

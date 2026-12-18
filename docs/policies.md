@@ -48,8 +48,14 @@ Linux with nerdctl, or on macOS on `hvi`, the default backend, it prints:
 
 ```
 locked-down
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own, a process sandbox on Linux among them; a process sandbox on macOS enforces a host or cidr allow rule through its gateway's proxy when hull reports processProxy, and refuses one otherwise; a run on any other backend is refused rather than left unenforced
 ```
+
+A host or cidr allow rule on a macOS process sandbox depends on hull's
+`processProxy` capability. A hull that reports it gives the sandbox a gateway
+of its own, and the gateway's HTTP proxy enforces the rule. A hull without it
+refuses the run, so a host or cidr rule never goes unenforced. Deny rules and
+routes hold on either hull.
 
 Then run the agent as usual, with `brig run claude`. A sandbox that is
 already running restarts to take the policy.
@@ -1004,7 +1010,7 @@ github-brig-sh
   route github  preset github-token  mode endpoint
     ...
 posture: isolated
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own, a process sandbox on Linux among them; a process sandbox on macOS enforces a host or cidr allow rule through its gateway's proxy when hull reports processProxy, and refuses one otherwise; a run on any other backend is refused rather than left unenforced
 ```
 
 A run with a route needs the `isolated` posture. The `posture:` line is that
@@ -1252,10 +1258,10 @@ They do not change the policy or the profile.
 ```console
 $ brig policy attach locked-down claude-code
 attached locked-down to claude-code
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own, a process sandbox on Linux among them; a process sandbox on macOS enforces a host or cidr allow rule through its gateway's proxy when hull reports processProxy, and refuses one otherwise; a run on any other backend is refused rather than left unenforced
 $ brig policy attach locked-down claude-code -n refactor
 attached locked-down to claude-code -n refactor
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own, a process sandbox on Linux among them; a process sandbox on macOS enforces a host or cidr allow rule through its gateway's proxy when hull reports processProxy, and refuses one otherwise; a run on any other backend is refused rather than left unenforced
 $ brig policy attach locked-down ubuntu
 brig: cannot attach locked-down to ubuntu: ubuntu is kind: shell, which has no agent to hook an egress rule into. Nothing was written
 ```
@@ -1285,7 +1291,7 @@ macOS on `hvi`, the default backend:
 ```console
 $ brig policy check claude-code
 locked-down
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own, a process sandbox on Linux among them; a process sandbox on macOS enforces a host or cidr allow rule through its gateway's proxy when hull reports processProxy, and refuses one otherwise; a run on any other backend is refused rather than left unenforced
 $ brig policy check ubuntu
 no policy applies to ubuntu
 brig: cannot enforce any policy on ubuntu: ubuntu is kind: shell, which has no agent to hook an egress rule into
@@ -1637,7 +1643,7 @@ brig: no-net is recorded under "My Work", which no run reaches
   ↳ a session named "My Work" starts "my-work"
   → to remove it:  brig policy detach no-net claude-code -n "My Work"
 no-net
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own, a process sandbox on Linux among them; a process sandbox on macOS enforces a host or cidr allow rule through its gateway's proxy when hull reports processProxy, and refuses one otherwise; a run on any other backend is refused rather than left unenforced
 ```
 
 One gap remains. `attach -n` refuses a name that any reserved profile ends
@@ -1817,7 +1823,7 @@ What Brig does with a run:
 | --- | --- |
 | A policy, on an `enforced` run path | Brig boots the sandbox |
 | A policy, on a `cannot enforce` or `unknown` run path | Brig refuses the boot with exit code `7`. The refusal names the property, the runtime and the backend. `vz`, `qemu` and docker also name the backend that does enforce |
-| A policy, with `--network offline`, on any run path | Brig does not refuse the run. A sandbox with no route out reaches no network, so it satisfies every rule set |
+| A policy, with `--network offline`, on any run path | Brig does not refuse the run. A sandbox with no route out has nothing to reach, so it satisfies every rule set |
 | No policy | Brig asks nothing of the run path |
 
 Brig checks for the refusal before anything starts, and again when it finds
@@ -1835,7 +1841,7 @@ refuses a hull that is too old to enforce the rules:
 ```console
 $ brig policy attach locked-down claude-code
 attached locked-down to claude-code
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own, a process sandbox on Linux among them; a process sandbox on macOS enforces a host or cidr allow rule through its gateway's proxy when hull reports processProxy, and refuses one otherwise; a run on any other backend is refused rather than left unenforced
 $ brig run claude
 brig: a policy applies to this sandbox, and hull on hvi cannot enforce the egress policy: the network-gateway of /opt/homebrew/bin/hull has no --egress-default. Upgrade the runtime, or detach the policy. brig will not boot a sandbox under a policy nothing enforces
 ```

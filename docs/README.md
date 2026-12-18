@@ -17,6 +17,7 @@ New to Brig? Read [the README](../README.md), then follow the
 | Keep a login on the host, and give the guest a session token for it | [The credential broker](broker.md#use-it) |
 | Open a port in the sandbox to the host | [`brig network`](cli.md#brig-network) |
 | Run my own agent or my own image | [Writing an agent profile](profiles.md) and [Guest images](guest-image.md) |
+| Run the sandbox as a host process, with its weaker boundary | [Process isolation](runtimes.md#process-isolation) and [What the boundary does not stop](security.md#process-isolation) |
 | Describe how a repository runs under Brig | [The Brigfile](brigfile.md) |
 | Run many sandboxes from one herdr client | [herdr](herdr.md) |
 | Fix an error | [Troubleshooting](troubleshooting.md) |
@@ -74,4 +75,7 @@ New to Brig? Read [the README](../README.md), then follow the
 
 [manual-tests/](manual-tests/) holds dated engineering records. Each one
 records what was measured on its date, and none is checked again against a
-later release.
+later release. The process-isolation runs are in
+[process-isolation-macos-2026-12.md](manual-tests/process-isolation-macos-2026-12.md)
+and, for hull r2, in
+[process-isolation-r2-2026-12.md](manual-tests/process-isolation-r2-2026-12.md).

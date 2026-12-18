@@ -21,6 +21,11 @@ one project you name. It does not see the rest of your disk, your keychain or
 your SSH agent. So you can let it work without approving each command, and
 the only host files it can change are that project and its own home.
 
+A microVM is the default boundary. `brig run --isolation process` runs the
+sandbox as a host process under hull instead, with a weaker boundary: it
+shares the host kernel. Choose it by name, and read
+[what it does and does not stop](docs/security.md#process-isolation) first.
+
 <p align="center">
   <img alt="Terminal recording. brig run opens Claude Code in a sandbox, in /work/demo. Asked to write hello.py and run it, Claude writes the file, runs it and lists the directory. After exit, ls on the host shows hello.py in the project." src="assets/brig-run-claude.gif" width="900">
 </p>
