@@ -552,3 +552,77 @@ func TestTheRelaxationIsJournaledBeforeTheSwap(t *testing.T) {
 		t.Errorf("the journal at the swap = %v, want the line naming %s", j.seen, relaxed.Relaxation.ID)
 	}
 }
+
+// endsAtSwap is a swapper that, as it swaps, has the kept lease replaced by
+// one without the relaxation, as an agent's renewal and revert would between
+// the run's journal line and its swap.
+type endsAtSwap struct {
+	fakeSwapper
+	end      func()
+	reverted []string
+}
+
+func (e *endsAtSwap) SwapEgress(name string, relaxed runtime.Egress, until time.Time) error {
+	if err := e.fakeSwapper.SwapEgress(name, relaxed, until); err != nil {
+		return err
+	}
+	e.end()
+	return nil
+}
+
+func (e *endsAtSwap) RevertEgress(name string) error {
+	e.reverted = append(e.reverted, name)
+	return nil
+}
+
+// A relaxation that ends between the run's journal line and its swap is put
+// back by the run itself: the agent may have reverted the sandbox already and
+// will not revert it again, so the swap would hold until not_after.
+func TestARelaxationEndedDuringTheSwapIsPutBack(t *testing.T) {
+	s := newSigner(t)
+	relaxed := relaxedReporting(t, s)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(relaxedFixture), &m); err != nil {
+		t.Fatal(err)
+	}
+	m["capabilities"] = []string{CapabilityReport}
+	m["issued_at"] = "2026-11-29T11:59:30Z"
+	m["relaxation"] = nil
+	ended := s.verified(t, m, testNow, nil)
+	for name, tc := range map[string]struct {
+		end    bool
+		revert bool
+	}{
+		"ended during the swap": {end: true, revert: true},
+		"still in force":        {end: false, revert: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			rec, ls := s.record(), NewLeaseStore(state)
+			if err := ls.Accept(rec.Deployment, relaxed); err != nil {
+				t.Fatal(err)
+			}
+			e := &endsAtSwap{end: func() {
+				if tc.end {
+					if err := ls.Accept(rec.Deployment, ended); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}
+			var out strings.Builder
+			r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+				Runtime: func() (any, error) { return e, nil }, Leases: func() (*LeaseStore, error) { return ls, nil }, Out: &out}
+			r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &relaxed, record: &rec})
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: testNow}})
+			if len(e.swapped) != 1 {
+				t.Fatalf("swapped = %v, want the one swap", e.swapped)
+			}
+			if got := len(e.reverted) == 1 && e.reverted[0] == "brig-x"; got != tc.revert {
+				t.Errorf("reverted = %v, want a revert of brig-x: %v", e.reverted, tc.revert)
+			}
+			if tc.revert && !strings.Contains(out.String(), "ended while it was applied to brig-x") {
+				t.Errorf("output = %q", out.String())
+			}
+		})
+	}
+}

@@ -412,7 +412,9 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 			fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s because the run journal could not be written, so it runs under the base policy\n",
 				nofireauth.CleanLine(rel.ID), sandbox)
 		case rel != nil:
-			r.swap(rt, sandbox, rel)
+			if r.swap(rt, sandbox, rel) {
+				r.recheck(rt, sandbox, *d, rel)
+			}
 		}
 	}
 	if err != nil {
@@ -485,11 +487,38 @@ func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, 
 // says so: a run never gets relaxed egress the host could not revert. The
 // line then names a relaxation the sandbox does not hold, and the agent's
 // revert of it puts back the base the sandbox already has.
-func (r *Runner) swap(rt any, sandbox string, rel *Relaxation) {
+func (r *Runner) swap(rt any, sandbox string, rel *Relaxation) bool {
 	if err := SwapRelaxation(rt, sandbox, rel); err != nil {
 		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s (%s), so it runs under the base policy\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
+		return false
 	}
+	return true
+}
+
+// recheck reads the kept lease again once rel was swapped in on sandbox, and
+// puts the base back when the lease no longer holds rel in force.
+//
+// The agent stores a renewed lease before it reverts what that lease ended,
+// and it takes over the run's journaled relaxation when it reverts it, so it
+// does not revert it again. A revert of the agent that fell between this
+// run's journal line and its swap would leave the swap in force until
+// not_after. Read after the swap, the kept lease is the one the agent stored
+// before that revert, so the run sees the end and reverts the sandbox itself.
+// A kept lease that cannot be read counts as one without rel.
+func (r *Runner) recheck(rt any, sandbox string, d Decision, rel *Relaxation) {
+	if kept, ok := r.keptLease(d); ok {
+		if now := kept.ActiveRelaxation(r.now()); now != nil && now.ID == rel.ID {
+			return
+		}
+	}
+	if err := RevertRelaxation(rt, sandbox); err != nil {
+		fmt.Fprintf(r.out(), "brig: the relaxation %s ended while it was applied to %s, and the base policy could not be put back (%s); its enforcer puts it back at %s\n",
+			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()), rel.NotAfter.UTC().Format(time.RFC3339))
+		return
+	}
+	fmt.Fprintf(r.out(), "brig: the relaxation %s ended while it was applied to %s, so it runs under the base policy\n",
+		nofireauth.CleanLine(rel.ID), sandbox)
 }
 
 // keptLease is the lease kept for the deployment of d, verified against the
