@@ -60,6 +60,134 @@ func (h *hull) takesHostname() bool {
 	return ok && r.Hostname
 }
 
+// takesIsolation reports whether this hull's run takes --isolation, as its
+// version report says under run.isolation. A hull with no report takes it
+// not, and a process run there is refused naming its version.
+func (h *hull) takesIsolation() bool {
+	r, ok := runReportOf(h.bin)
+	return ok && r.Isolation
+}
+
+// takesProcessShares reports whether this hull on Linux takes --shared-dir
+// for a process sandbox, as its version report says under
+// run.processShares. A hull with no report takes it not.
+func (h *hull) takesProcessShares() bool {
+	r, ok := runReportOf(h.bin)
+	return ok && r.ProcessShares
+}
+
+// ProcessCaps is what this hull says its process sandbox does, read from its
+// version report under capabilities.run. It makes hull a ProcessCapsReporter.
+// Init needs processInit and processIdle both, which hull reports together,
+// and Proxy needs Init, because hull's --init none has no init to hold a
+// gateway; Userns is read on Linux only and Proxy on macOS only, since each
+// is a key of that host's hull. IdleExecHost needs Init too, since it is a
+// mode of --idle. A hull with no report says nothing, as takesProcessShares
+// reads it.
+func (h *hull) ProcessCaps() ProcessCaps {
+	r, ok := runReportOf(h.bin)
+	if !ok {
+		return ProcessCaps{}
+	}
+	underInit := r.ProcessInit && r.ProcessIdle
+	return ProcessCaps{
+		Init:   underInit,
+		Userns: h.linux && r.ProcessUserns,
+		Proxy:  !h.linux && r.ProcessProxy && underInit,
+		// A mode of --idle, so it needs the init as --idle does.
+		IdleExecHost: r.ProcessIdleExecHost && underInit,
+	}
+}
+
+// inspectTimeout bounds `hull inspect`, a read of one instance record.
+const inspectTimeout = 10 * time.Second
+
+// inspect runs `hull inspect name` and returns what it printed. hull's own
+// explanation is carried on a failure, as Running carries it.
+func (h *hull) inspect(name string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), inspectTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, h.bin, "inspect", name)
+	cmd.Env = mergeEnv(telemetryEnv(false))
+	cmd.WaitDelay = time.Second
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	out, err := cmd.Output()
+	if err != nil {
+		if said := strings.TrimSpace(errb.String()); said != "" {
+			return nil, fmt.Errorf("%s inspect %s: %w: %s", h.bin, name, err, firstLines(said, 3))
+		}
+		return nil, fmt.Errorf("%s inspect %s: %w", h.bin, name, err)
+	}
+	return out, nil
+}
+
+// SandboxIsolation reads what the sandbox called name was run with, off
+// `hull inspect`: a microVM, or a host process. It makes hull a
+// SandboxIsolator, so a run that requires a microVM and finds a process
+// sandbox up is refused rather than joined.
+func (h *hull) SandboxIsolation(name string) (Isolation, error) {
+	out, err := h.inspect(name)
+	if err != nil {
+		return Isolation{}, err
+	}
+	return parseHullInspect(out, name)
+}
+
+// InstanceDirReader is a runtime that can say where a process sandbox's home
+// and tmp are on the host. hull keeps both beside the instance's log, and
+// sets HOME and TMPDIR of every process in the sandbox to them.
+type InstanceDirReader interface {
+	InstanceDirs(name string) (home, tmp string, err error)
+}
+
+// InstanceDirs returns the home and the tmp of the process sandbox called
+// name: <dir>/home and <dir>/tmp, where <dir> holds the log file `hull
+// inspect` names (hull's layout is <store>/instances/<id>/{home,tmp,log}).
+// Each must be a directory, so the record of a microVM, which has neither,
+// is an error that names the instance.
+func (h *hull) InstanceDirs(name string) (home, tmp string, err error) {
+	out, err := h.inspect(name)
+	if err != nil {
+		return "", "", err
+	}
+	return instanceDirsOf(out, name)
+}
+
+// instanceDirsOf is InstanceDirs from what `hull inspect` printed.
+func instanceDirsOf(out []byte, name string) (home, tmp string, err error) {
+	rec, err := readHullInspect(out, name)
+	if err != nil {
+		return "", "", err
+	}
+	if rec.LogFile == "" || !filepath.IsAbs(rec.LogFile) {
+		return "", "", fmt.Errorf("hull inspect %s names no log file, so brig cannot find the instance's "+
+			"home and tmp", name)
+	}
+	dir := filepath.Dir(rec.LogFile)
+	home, tmp = filepath.Join(dir, "home"), filepath.Join(dir, "tmp")
+	for _, d := range []string{home, tmp} {
+		fi, err := os.Stat(d)
+		if err != nil {
+			return "", "", fmt.Errorf("the instance %s has no %s directory: %w", name, filepath.Base(d), err)
+		}
+		if !fi.IsDir() {
+			return "", "", fmt.Errorf("the instance %s's %s is not a directory", name, d)
+		}
+	}
+	return home, tmp, nil
+}
+
+// ProcessIsolationAvailable reports, for brig doctor, whether rt is a hull
+// and whether that hull's report says its run takes --isolation.
+func ProcessIsolationAvailable(rt Runtime) (available bool, isHull bool) {
+	h, ok := rt.(*hull)
+	if !ok {
+		return false, false
+	}
+	return h.takesIsolation(), true
+}
+
 // version returns what `hull --version` printed, asked once per process.
 func (h *hull) version() string {
 	h.versionOnce.Do(func() {
@@ -187,7 +315,19 @@ func (h *hull) Bin() string { return h.bin }
 // Linux how the VM reaches its root is urunc's decision. A boot that brings its
 // own root names none. Otherwise brig plan would show vz on a host that has
 // none, or a hull default root that no Linux boot has.
+//
+// A process run is no VM on either host, and the row says what confines it
+// there and that it shares the host kernel, with the setting that chose it.
 func (h *hull) Isolation(spec RunSpec) Isolation {
+	if spec.Isolation == IsolationModeProcess {
+		caps := h.ProcessCaps()
+		// Only an isolated run joins a gateway (runProcess), so any other
+		// posture has no proxy egress for the row to name.
+		if spec.Net != "isolated" {
+			caps.Proxy = false
+		}
+		return processIsolation(h.linux, spec.IsolationSetting, caps)
+	}
 	if h.linux {
 		return linuxHullIsolation(spec)
 	}
@@ -202,6 +342,33 @@ func (h *hull) Isolation(spec RunSpec) Isolation {
 		rootfs = mode
 	}
 	return Isolation{Boundary: BoundaryVM, Detail: fmt.Sprintf("hull, %s backend, rootfs %s", hv, rootfs)}
+}
+
+// processIsolation is the ISOLATION row of a process run on hull, on Linux
+// when linux is set. setting is what chose it, and caps what the hull says
+// its process sandbox does: the row names hull's init, the gateway's proxy
+// on macOS and the user namespace on Linux, and never an address or a port.
+// Whether one run got its user namespace is its inspect record's to say.
+func processIsolation(linux bool, setting string, caps ProcessCaps) Isolation {
+	mechanism := "a host process under Seatbelt (sandbox-exec)"
+	if linux {
+		mechanism = "a host process under runc through containerd (seccomp, capability set, no_new_privs, " +
+			"AppArmor where enforced)"
+	}
+	if caps.Init {
+		mechanism += ", under hull's init"
+	}
+	if linux {
+		if caps.Userns {
+			mechanism += ", in a user namespace when the host maps one"
+		} else {
+			mechanism += ", with no user namespace"
+		}
+	} else if caps.Proxy {
+		mechanism += ", egress through its gateway's HTTP proxy"
+	}
+	return Isolation{Boundary: BoundaryProcess, Setting: setting,
+		Detail: "hull, " + mechanism + ": the process shares the host kernel"}
 }
 
 // linuxHullIsolation is the ISOLATION row of hull on Linux. See Isolation.
@@ -228,8 +395,12 @@ func linuxHullIsolation(spec RunSpec) Isolation {
 // monitor the ISOLATION row names: the one linuxMonitor picks on a generic
 // boot, and "" on any other, where urunc picks. Without it the RUNTIME row
 // said vz, or nothing, where the ISOLATION row said hvi. A name urunc does not
-// run reports as asked, and the run refuses it.
+// run reports as asked, and the run refuses it. A process run boots on no
+// backend, and names none.
 func (h *hull) Backend(spec RunSpec) string {
+	if spec.Isolation == IsolationModeProcess {
+		return ""
+	}
 	if !h.linux {
 		return spec.Hypervisor
 	}
@@ -651,6 +822,9 @@ func (h *hull) Run(spec RunSpec) error {
 	if spec.Hostname != "" && !h.takesHostname() {
 		spec.Hostname = ""
 	}
+	if spec.Isolation == IsolationModeProcess {
+		return h.runProcess(spec)
+	}
 	if h.linux {
 		return h.runLinux(spec)
 	}
@@ -744,6 +918,22 @@ func (h *hull) releaseUnbooted(name string) {
 	releaseSandboxNet(name)
 }
 
+// releaseUnjoined gives back the /30 sandboxNet assigned name for an
+// isolated gateway that did not start, and any gateway left under the name.
+// held says an earlier boot had assigned it already, and then it is kept, for
+// an instance of the name may be on it: Remove gives that one back. One
+// assigned for this run alone has nothing on it, and nothing else would give
+// it back short of `brig rm --all`. It asks hull nothing, so a run refused
+// before its boot reaches no more of the runtime than the check that refused
+// it.
+func releaseUnjoined(name string, held bool) {
+	if held {
+		return
+	}
+	shutDownGateway(name)
+	releaseSandboxNet(name)
+}
+
 // joinGateway picks the gateway a networked sandbox joins on net, starting it
 // if nothing serves it yet, and returns its control socket and the address the
 // guest takes on it. isolated says the gateway is this sandbox's own. release
@@ -757,12 +947,14 @@ func (h *hull) joinGateway(name, net string, policy Egress) (sock, cidr string, 
 		// A network of this sandbox's own, which is also the only place a
 		// policy can be enforced: the rules go on this gateway, and no
 		// other sandbox is behind it. See gateway.go and sandboxnet.go.
+		_, held := lookupSandboxNet(name)
 		index, err := sandboxNet(name)
 		if err != nil {
 			return "", "", false, nil, err
 		}
 		sock, err := ensureIsolatedGateway(h.bin, h.gatewayPath(), name, index, policy)
 		if err != nil {
+			releaseUnjoined(name, held)
 			return "", "", false, nil, err
 		}
 		return sock, sandboxCIDR(index), true, func() {}, nil
@@ -892,6 +1084,229 @@ func (h *hull) runLinux(spec RunSpec) error {
 	return nil
 }
 
+// ProxyMemberEgress is the egress a proxy member's gateway starts with. A
+// policy with no egress default would start an unfiltered gateway, and a
+// process sandbox had no IP network before the proxy, so deny by default: the
+// rules, if any, are the only way out.
+func ProxyMemberEgress(e Egress) Egress {
+	if !e.Filtered() {
+		e.Default = "deny"
+	}
+	return e
+}
+
+// runProcess boots a process sandbox. On macOS hull is handed no
+// publication, boot asset or rootfs mode, and there is no guest kernel to
+// boot. On a hull without run.processProxy it is handed no gateway either:
+// the sandbox has no network but the loopback ports it is allowed. On one
+// with it, an isolated run joins a gateway of its own as a proxy member,
+// started with the run's rules, and an offline run joins none. On Linux the
+// process joins a gateway, with its published ports, as a microVM does there.
+//
+// The boot is then checked, on both hosts: hull must say it ran a process,
+// and the process must still be up. See checkProcessBoot.
+func (h *hull) runProcess(spec RunSpec) error {
+	if err := h.CanRun(spec); err != nil {
+		return err
+	}
+	caps := h.ProcessCaps()
+	if h.linux {
+		if err := h.runLinuxProcess(spec, caps); err != nil {
+			return err
+		}
+		return h.checkProcessBoot(spec.Name, processIdles(true, spec, caps))
+	}
+	// processSupports, through CanRun, has refused every other posture of a
+	// proxy member, and a publication, before this starts anything.
+	gatewaySock := ""
+	if caps.Proxy && spec.Net == "isolated" {
+		_, held := lookupSandboxNet(spec.Name)
+		index, err := sandboxNet(spec.Name)
+		if err != nil {
+			return err
+		}
+		gatewaySock, err = ensureIsolatedGateway(h.bin, macProcessProxyPath, spec.Name, index, ProxyMemberEgress(spec.Egress))
+		if err != nil {
+			releaseUnjoined(spec.Name, held)
+			return err
+		}
+	}
+	args, envVals, err := processRunArgs(spec, caps, gatewaySock)
+	if err != nil {
+		// A refused command line starts no runtime process, and a run that
+		// joined no gateway took nothing to give back. See Run.
+		if gatewaySock != "" {
+			h.releaseUnbooted(spec.Name)
+		}
+		return err
+	}
+	// boot quotes what hull said on the error, which is where a platform
+	// refusal is named, unless it was streamed to Progress; then it is kept
+	// here too, bounded as boot keeps it.
+	var streamed *narration
+	if spec.Progress != nil {
+		streamed = narrate(nil)
+		spec.Progress = io.MultiWriter(spec.Progress, streamed)
+	}
+	if err := h.boot(spec, args, envVals); err != nil {
+		if gatewaySock != "" {
+			h.releaseUnbooted(spec.Name)
+		}
+		said := err.Error()
+		if streamed != nil {
+			said += "\n" + streamed.buf.String()
+		}
+		return platformHint(err, said)
+	}
+	// As in Run: an isolated gateway still up under a sandbox that is not
+	// behind it outlived an earlier instance, and NetworkStale would read it
+	// as this one's posture.
+	if gatewaySock == "" {
+		shutDownGateway(spec.Name)
+	}
+	return h.checkProcessBoot(spec.Name, processIdles(false, spec, caps))
+}
+
+// runLinuxProcess is runLinux for a process: the gateway, the publications
+// on it and the release of both on a boot that failed are runLinux's, and
+// the command line is linuxProcessRunArgs. caps is what the hull says its
+// process sandbox does.
+func (h *hull) runLinuxProcess(spec RunSpec, caps ProcessCaps) error {
+	net := orDefault(spec.Net, "shared")
+	gatewaySock, gatewayCidr := "", ""
+	usedIsolated := false
+	if net != "none" {
+		var release func()
+		var err error
+		gatewaySock, gatewayCidr, usedIsolated, release, err = h.joinGateway(spec.Name, net, spec.Egress)
+		if err != nil {
+			return err
+		}
+		defer release()
+		refuse := func(err error) error { return linuxUnpublishable(err, gatewaySock) }
+		if err := reconcilePublicationsWith(gatewaySock, addrOf(gatewayCidr), spec.Publish, refuse); err != nil {
+			withdrawPublications(spec.Name)
+			h.releaseUnbooted(spec.Name)
+			return fmt.Errorf("cannot publish %s's ports: %w", spec.Name, err)
+		}
+	}
+	args, envVals, err := linuxProcessRunArgs(spec, caps, gatewaySock, gatewayCidr, execHostShare(spec))
+	if err != nil {
+		withdrawPublications(spec.Name)
+		if gatewaySock != "" {
+			h.releaseUnbooted(spec.Name)
+		}
+		return err
+	}
+	if err := h.boot(spec, args, envVals); err != nil {
+		withdrawPublications(spec.Name)
+		h.releaseUnbooted(spec.Name)
+		return err
+	}
+	if !usedIsolated {
+		shutDownGateway(spec.Name)
+	}
+	return nil
+}
+
+// processSettle is how long checkProcessBoot waits before it asks whether a
+// process sandbox is still up. `hull run --detach` returns once the process
+// has started, and one that cannot stay up exits a moment later: hull's init
+// that quits while it idles, or, with the keepalive, an ENTRYPOINT that
+// refuses brig's keepalive arguments. Asked at once, ps would still list it
+// running.
+var processSettle = 250 * time.Millisecond
+
+// checkProcessBoot checks a process boot hull reported as done. A hull that
+// booted the sandbox as anything but a process, or a process that exited at
+// once, leaves nothing brig can exec in, and the run is refused with the
+// sandbox stopped and removed rather than joined by the next line. Without
+// it a hull that ignored --isolation would hand the reader a microVM they did
+// not choose with every row saying process, and a sandbox that quit would
+// fail at the first exec, with nothing saying why.
+//
+// idle is whether the run was handed --idle (processIdles). Then hull's init
+// is the one thing that ran, and the refusal says it quit and quotes the
+// log. Otherwise the run ended in the sleep keepalive, and an ENTRYPOINT
+// takes the keepalive as its arguments, which is what the refusal names.
+func (h *hull) checkProcessBoot(name string, idle bool) error {
+	iso, err := h.SandboxIsolation(name)
+	if err != nil {
+		return fmt.Errorf("brig could not read how hull booted %s (%w), and brig asked for process isolation; %s",
+			name, err, h.discardProcess(name, "stopped and removed"))
+	}
+	if iso.Boundary != BoundaryProcess {
+		return fmt.Errorf("hull booted %s as %s, and brig asked for process isolation; %s",
+			name, iso.Boundary, h.discardProcess(name, "stopped and removed"))
+	}
+	time.Sleep(processSettle)
+	running, err := h.Running(name)
+	if err != nil {
+		return fmt.Errorf("brig could not tell whether the process sandbox %s is still up (%w); %s",
+			name, err, h.discardProcess(name, "stopped and removed"))
+	}
+	if running {
+		return nil
+	}
+	var why string
+	switch {
+	case idle:
+		why = "hull's init quit at once, though brig ran it with --idle and no command of the image's; " +
+			"its log says why"
+	case h.linux:
+		why = "hull runs the image's ENTRYPOINT with brig's keepalive arguments, so the image must leave " +
+			"ENTRYPOINT empty or run the command it is handed"
+	default:
+		why = "hull runs the image's ENTRYPOINT with brig's keepalive arguments, so a darwin entry must leave " +
+			"ENTRYPOINT empty, or the profile names a host binary with process.execHost"
+	}
+	// Read before the removal, which takes the log with it.
+	logs := h.logHead(name, 5)
+	msg := fmt.Sprintf("the process sandbox %s exited right after it started: %s; %s",
+		name, why, h.discardProcess(name, "removed"))
+	if logs != "" {
+		msg += ". Its log begins:\n" + logs
+	}
+	return errors.New(msg)
+}
+
+// discardProcess stops and removes the process sandbox called name, and says
+// it was done, for the end of a refusal. A removal that failed is named
+// instead, with what removes it.
+func (h *hull) discardProcess(name, done string) string {
+	_ = h.Stop(name)
+	if err := h.Remove(name); err != nil {
+		return fmt.Sprintf("brig could not remove the sandbox (%v); `brig rm` removes it", err)
+	}
+	return "the sandbox was " + done
+}
+
+// logTimeout bounds the read of a log quoted on a refusal.
+const logTimeout = 5 * time.Second
+
+// logHead is the first n lines of the log of the sandbox called name, each
+// indented, or "" when hull has none to give.
+func (h *hull) logHead(name string, n int) string {
+	ctx, cancel := context.WithTimeout(context.Background(), logTimeout)
+	defer cancel()
+	var out bytes.Buffer
+	_ = h.Logs(LogsSpec{Name: name, Tail: -1, Out: &out, Err: io.Discard, Ctx: ctx})
+	text := strings.TrimSpace(out.String())
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > n {
+		lines = lines[:n]
+	}
+	// What the process printed, quoted on brig's own error: a control
+	// sequence in it would reach the terminal as brig's.
+	for i, l := range lines {
+		lines[i] = printable(l)
+	}
+	return "  " + strings.Join(lines, "\n  ")
+}
+
 // brigInternalProbes holds the answer of ProbeBrigInternal per hull binary.
 // Each probe runs a process, and brig info asks more than once.
 var brigInternalProbes sync.Map
@@ -930,6 +1345,19 @@ func (h *hull) BrigInternalAddr(name string) (netip.Addr, error) {
 // the refusals below also reach the path that joins a running sandbox instead
 // of booting one. See RunChecker.
 func (h *hull) CanRun(spec RunSpec) error {
+	if spec.Isolation == IsolationModeProcess {
+		if !h.takesIsolation() {
+			return &HullNoProcessError{Bin: h.bin, Have: orDefault(VersionToken(h.version()), "of unknown version")}
+		}
+		if h.linux {
+			if !h.takesProcessShares() {
+				return &HullNoProcessSharesError{Bin: h.bin,
+					Have: orDefault(VersionToken(h.version()), "of unknown version")}
+			}
+			return linuxProcessSupports(spec, h.ProcessCaps())
+		}
+		return processSupports(spec, h.ProcessCaps())
+	}
 	if h.linux {
 		return linuxSupports(spec)
 	}
@@ -1679,6 +2107,14 @@ func (h *hull) Remove(name string) error {
 // recorded costs one re-publish after a restart.
 func (h *hull) Publish(name string, p Publication) error {
 	sock, guestIP, err := sandboxGateway(name)
+	// Before the gateway is told anything: a proxy member is behind one of
+	// its own, and the forward would go to an address nothing holds. See
+	// refuseProcessPublication.
+	if !h.linux && !onSharedGateway(sock, err) {
+		if perr := h.refuseProcessPublication(name, p); perr != nil {
+			return perr
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1728,6 +2164,11 @@ func (h *hull) Publish(name string, p Publication) error {
 // record, so a forward left behind on a gateway that refused goes then. A
 // record left behind would republish the port the user just closed.
 func (h *hull) Unpublish(name string, p Publication) error {
+	if sock, _, err := sandboxGateway(name); !h.linux && !onSharedGateway(sock, err) {
+		if err := h.refuseProcessPublication(name, p); err != nil {
+			return err
+		}
+	}
 	_, _, err := ForgetSomePublications(name, []Publication{p})
 	if err != nil {
 		return err
@@ -1771,6 +2212,48 @@ func (h *hull) Unpublish(name string, p Publication) error {
 	return nil
 }
 
+// refuseProcessPublication refuses p for a process sandbox on macOS, which
+// hull records as a process, in either of its two cases. On a hull without
+// run.processProxy it has no gateway to publish p on: Seatbelt gives it no IP
+// network. On one with it, a networked sandbox is a proxy member of a gateway
+// of its own, which its record says by naming the proxy, and hull gives it no
+// address there for a forward to reach. So a gateway found under its name says
+// nothing of whether it may publish, and Publish and Unpublish ask this, before
+// the gateway is told anything, of every sandbox that is not on the shared
+// gateway, which a process sandbox on macOS never joins: a publication there
+// costs no `hull inspect`. A sandbox hull cannot be asked about is left to
+// the gateway's own answer, as before process isolation. A process sandbox on
+// Linux sits behind a gateway as a microVM does, and publishes there.
+func (h *hull) refuseProcessPublication(name string, p Publication) error {
+	if h.linux {
+		return nil
+	}
+	out, err := h.inspect(name)
+	if err != nil {
+		return nil
+	}
+	rec, err := readHullInspect(out, name)
+	if err != nil || rec.Isolation != IsolationModeProcess {
+		return nil
+	}
+	why := processNoGateway
+	if rec.ProxyAddr != "" {
+		why = processProxyNoAddress
+	}
+	return fmt.Errorf("%s is a process sandbox, and %s, so brig cannot open %s; run it as a microVM to "+
+		"publish a port", name, why, p)
+}
+
+// onSharedGateway reports whether sandboxGateway, which returned sock and
+// err, found the sandbox on the shared gateway.
+func onSharedGateway(sock string, err error) bool {
+	if err != nil {
+		return false
+	}
+	shared, serr := gatewaySocket()
+	return serr == nil && sock == shared
+}
+
 // Published is what the gateway is actually forwarding for this sandbox.
 func (h *hull) Published(name string) ([]Publication, error) {
 	sock, guestIP, err := sandboxGateway(name)
@@ -1807,7 +2290,10 @@ func publishError(err error, p Publication) error {
 // decides on: it covers the subnet and the rules together, which is what has
 // to match. A sandbox with no isolated gateway is on the shared network, and
 // its spec is the empty string, so it compares unequal to any isolated one and
-// equal to another shared run.
+// equal to another shared run. A process sandbox on macOS that joined a
+// gateway as a proxy member is compared against its isolated gateway's spec
+// like any other isolated sandbox: its rules are on that gateway, so a policy
+// changed since it booted reads as stale.
 //
 // Both directions matter. A policy attached since the sandbox booted is not in
 // force on it, and a policy detached since is still in force -- the second is

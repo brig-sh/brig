@@ -75,6 +75,28 @@ func TestHullSandboxNetworkRefusesUnknownMetadata(t *testing.T) {
 	}
 }
 
+// A process sandbox on macOS has no VMM command line to read and no network:
+// hull runs it under Seatbelt, which reaches no address but the loopback
+// ports it allows. Its record says process, and that is offline. The record
+// of another sandbox is not, and hull on Linux reads its own label.
+func TestAProcessSandboxOnMacOSHasNoNetwork(t *testing.T) {
+	scratchIsolatedDir(t)
+	record := `{"id":"brig-legacy","isolation":"process","cmdLine":[],` +
+		`"boundary":{"type":"process","sharedKernel":true,"mechanism":"a host process under Seatbelt (sandbox-exec)"}}`
+	h := &hull{bin: networkInspectFixture(t, record, "", 0, "", 0)}
+	if got, err := h.SandboxNetwork("brig-legacy"); got != "none" || err != nil {
+		t.Errorf("a process sandbox on macOS: %q, %v; want none", got, err)
+	}
+	other := &hull{bin: networkInspectFixture(t, `{"id":"another","isolation":"process"}`, "", 0, "", 0)}
+	if got, err := other.SandboxNetwork("brig-legacy"); got != "" || err == nil {
+		t.Errorf("another sandbox's process record: %q, %v; want unknown", got, err)
+	}
+	linux := &hull{bin: networkInspectFixture(t, record, "", 0, "", 0), linux: true}
+	if got, _ := linux.SandboxNetwork("brig-legacy"); got == "none" {
+		t.Error("hull on Linux read a process record with no network label as offline")
+	}
+}
+
 func TestHullSandboxNetworkDistinguishesAbsenceFromFailure(t *testing.T) {
 	for _, tt := range []struct {
 		stderr  string

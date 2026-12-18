@@ -47,6 +47,11 @@ var ErrNoRuntime = errors.New("no runtime found on PATH")
 var ErrBadRuntime = errors.New("runtime unavailable")
 
 // Share is a host directory made visible in the guest.
+//
+// A process sandbox on macOS takes it as hull's -v, which mounts a volume at
+// its own path only: Guest must equal Host there, and a read-write Host must
+// sit under the user's home or /Volumes, the only places hull gives writes
+// back. See processSupports.
 type Share struct {
 	Host  string
 	Guest string
@@ -164,6 +169,44 @@ type RunSpec struct {
 	// narration. That is the default because the output is worth reading in
 	// exactly two situations, and a boot that worked is neither of them.
 	Progress io.Writer
+	// Isolation is the boundary this run asks hull for. "" or
+	// IsolationModeMicroVM boots a microVM, as every run did before hull had
+	// a process mode; IsolationModeProcess asks for `--isolation process`, a
+	// host process under Seatbelt on macOS or runc on Linux that shares the
+	// host kernel. Only hull takes it: nerdctl refuses a process run by name
+	// rather than boot a microVM the reader did not ask for. This field and
+	// the three below are omitted when empty, so the spec of a microVM run
+	// encodes as it did before they existed.
+	Isolation string `json:",omitempty"`
+	// IsolationSetting is what chose process isolation, as the ISOLATION
+	// row's Setting prints it and a refusal quotes it: --isolation process,
+	// BRIG_ISOLATION=process or its agent-scoped name, isolation: process in
+	// profile <name>, or the isolation sandbox <vm> was booted with. Empty
+	// when Isolation is not process.
+	IsolationSetting string `json:",omitempty"`
+	// LoopbackPorts are the host loopback ports a process sandbox on macOS
+	// may reach: the broker's, when the run has routes. Each becomes hull's
+	// --allow-loopback-port, which Seatbelt fixes into the profile at boot.
+	// Every other run ignores it, since a microVM or a Linux process reaches
+	// the broker through its gateway.
+	LoopbackPorts []int `json:",omitempty"`
+	// ExecHost is a host binary a process sandbox runs as its agent, from the
+	// profile's process.execHost. On macOS it runs instead of an image: on a
+	// hull whose --idle takes --exec-host (ProcessCaps.IdleExecHost) hull
+	// binds and pins it and its init idles, and on an older one hull runs
+	// /bin/sleep as the instance's command; brig execs this path either way,
+	// so the image plays no part. On Linux the image runs, and hull binds the
+	// binary, or brig shares its directory (see CheckLinuxExecHost). Ignored
+	// by a microVM.
+	ExecHost string `json:",omitempty"`
+	// ExecHostDir is the absolute host directory that holds ExecHost, from
+	// the profile's process.execHostDir. On Linux the sandbox reads it in
+	// place of the binary alone, or of the binary's own directory: hull's
+	// --exec-host-dir on a hull whose --idle takes --exec-host, and otherwise
+	// shared read-only at its own path, since hull's --shared-dir takes no
+	// single file. hull refuses --exec-host-dir outside Linux, and so does
+	// brig, before the boot. Empty means unset.
+	ExecHostDir string `json:",omitempty"`
 	// Notice is where a long operation says, in one line, that it has started
 	// and that it is done.
 	//
@@ -483,6 +526,87 @@ type NetworkInspector interface {
 	// means the runtime confirmed the sandbox is absent; missing or unknown
 	// network metadata is an error, never evidence of a shared network.
 	SandboxNetwork(name string) (string, error)
+}
+
+// ProcessCaps is what a hull says its process sandbox does, as `hull version
+// --json` prints it under capabilities.run (hull's docs/process-isolation.md,
+// The init). A runtime that is not hull, and a hull older than a key, reads
+// false for it, and brig passes none of the flags the key would allow.
+type ProcessCaps struct {
+	// Init is run.processInit and run.processIdle, which hull reports
+	// together: hull starts a process sandbox under an init of its own, which
+	// reaps what the agent leaves behind and forwards signals, so a stop is
+	// prompt, and --idle has the init idle in place of the image's ENTRYPOINT
+	// and CMD, so brig hands no keepalive. A hull that reports one key
+	// without the other, which no released hull does, reads false here and
+	// gets the keepalive, as a hull older than both does.
+	Init bool
+	// Userns is run.processUserns, read on Linux only: hull runs a process
+	// sandbox in a user namespace when the host maps one for the invoking
+	// user, and says per run, in inspect, whether it did.
+	Userns bool
+	// Proxy is run.processProxy, read on macOS only and only when Init
+	// holds: a process sandbox there joins a hull network gateway of its own
+	// with --gateway-sock, and reaches the network through that gateway's
+	// HTTP proxy, which enforces its egress rules. hull's --init none has no
+	// init to hold the gateway, so the proxy needs it.
+	Proxy bool
+	// IdleExecHost is run.processIdleExecHost, read only when Init holds:
+	// hull's --idle takes --exec-host, so an execHost run hands hull the
+	// binary to bind and pin, and hull checks its sha256 at every exec. On
+	// Linux hull binds the file alone, or --exec-host-dir, in place of the
+	// directory brig shares without it; on macOS the run is the --exec-host
+	// run itself, in place of the /bin/sleep keepalive. Without it an execHost
+	// run takes the command line from before.
+	IdleExecHost bool
+}
+
+// ProcessCapsReporter is a runtime that can say what its process sandbox
+// does. hull is one.
+//
+// Optional: a runtime without it reports no capability, and every process
+// run on it takes today's command line.
+type ProcessCapsReporter interface {
+	ProcessCaps() ProcessCaps
+}
+
+// ProcessCapabilities is what rt says its process sandbox does, and the zero
+// value for a runtime that says nothing.
+func ProcessCapabilities(rt Runtime) ProcessCaps {
+	if r, ok := rt.(ProcessCapsReporter); ok {
+		return r.ProcessCaps()
+	}
+	return ProcessCaps{}
+}
+
+// ProcessRecord is what `hull inspect <name>` prints of a process instance
+// that the capabilities do not say: what this run got. Each field is as hull
+// printed it, and empty when it printed none, which is every hull older than
+// the field.
+type ProcessRecord struct {
+	// Init names the init the instance runs under, "hull" for hull's own,
+	// or "none" for --init none.
+	Init string
+	// Userns is whether the instance runs in a user namespace, "on" or
+	// "off", on Linux.
+	Userns string
+	// UsernsFallback is why an instance that could have one runs without a
+	// user namespace, as hull said it.
+	UsernsFallback string
+	// ProxyAddr is the address of the gateway's HTTP proxy a macOS process
+	// instance reaches the network through. It is read to tell a proxy
+	// member from a sandbox with no network, and is never shown.
+	ProxyAddr string
+	// LoopbackAddr is the loopback address hull keeps out of the proxy
+	// (NO_PROXY), where the broker's routes are reached.
+	LoopbackAddr string
+}
+
+// ProcessInspector is a runtime that can read a process sandbox's record.
+// hull is one, on top of `hull inspect`, and refuses another instance's
+// record rather than read it as this one's.
+type ProcessInspector interface {
+	ProcessRecord(name string) (ProcessRecord, error)
 }
 
 type Runtime interface {

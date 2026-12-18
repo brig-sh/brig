@@ -37,6 +37,9 @@ type ModeRecord struct {
 // internal/injector, which this package does not import.
 const (
 	transportBrigInternal = BrigInternalName
+	// transportLoopback is plain HTTP to the broker's loopback port, for a
+	// process sandbox on macOS, which reaches no other address.
+	transportLoopback = "loopback"
 )
 
 // Line is the answer as one row prints it: the state, the reason with its
@@ -94,6 +97,10 @@ var modeRecords = []ModeRecord{
 		Why: fmt.Sprintf(endpointVmnetWhy, "qemu"), Remedy: endpointVmnetRemedy},
 	{Mode: v1alpha1.ModeEndpoint, Path: linuxHullPath, State: Enforced, Why: endpointLinuxHullWhy,
 		Transport: transportBrigInternal, Remedy: endpointGuestRemedy},
+	{Mode: v1alpha1.ModeEndpoint, Path: linuxProcessPath, State: Enforced, Why: endpointLinuxProcessWhy,
+		Transport: transportBrigInternal, Remedy: endpointGuestRemedy},
+	{Mode: v1alpha1.ModeEndpoint, Path: macProcessPath, State: Enforced, Why: endpointMacProcessWhy,
+		Transport: transportLoopback},
 	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"nerdctl", uruncShim}, State: Enforced, Why: EndpointNerdctlWhy,
 		Transport: transportBrigInternal, Remedy: endpointGuestRemedy},
 	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"nerdctl", runcBackend}, State: CannotEnforce,
@@ -276,8 +283,21 @@ func CheckBrigInternal(rt Runtime, path RunPath, net string) error {
 
 // RoutePath is the run path a route mode is answered for: the runtime, and
 // the hypervisor or the containerd shim the run resolves to. hypervisor is
-// the macOS backend the run asked for, or "" for hull's default.
-func RoutePath(rt Runtime, hypervisor string) RunPath {
+// the macOS backend the run asked for, or "" for hull's default. It is
+// RoutePathFor a run that asks for no process isolation.
+func RoutePath(rt Runtime, hypervisor string) RunPath { return RoutePathFor(rt, hypervisor, "") }
+
+// RoutePathFor is RoutePath for a run of the isolation asked: a process run
+// on hull stands on the process path of its host, Seatbelt on macOS and runc
+// on Linux, whatever hypervisor is named. Any other run is answered as
+// RoutePath answers it.
+func RoutePathFor(rt Runtime, hypervisor, isolation string) RunPath {
+	if h, ok := rt.(*hull); ok && isolation == IsolationModeProcess {
+		if h.linux {
+			return linuxProcessPath
+		}
+		return macProcessPath
+	}
 	if n, ok := rt.(*nerdctl); ok {
 		return RunPath{n.driver(), containerdRuntime()}
 	}

@@ -22,6 +22,35 @@ type gatewayReport struct {
 // false.
 type runReport struct {
 	Hostname bool `json:"hostname"`
+	// Isolation is run.isolation: `hull run` takes --isolation, and so can
+	// run a sandbox as a host process (hull docs/cli.md). A hull that does
+	// not print it cannot, and a process run is refused naming its version.
+	Isolation bool `json:"isolation"`
+	// ProcessShares is run.processShares: hull on Linux takes --shared-dir
+	// for a process sandbox, which it runs as a uid that is not root, the
+	// invoking user's unless --user says another. A hull that does not print
+	// it refuses the share, and brig, which mounts the workspace into every
+	// process sandbox on Linux, refuses the run naming the key.
+	ProcessShares bool `json:"processShares"`
+	// ProcessInit is run.processInit: hull runs a process sandbox under an
+	// init of its own, which reaps and forwards signals (hull's
+	// docs/process-isolation.md, The init).
+	ProcessInit bool `json:"processInit"`
+	// ProcessIdle is run.processIdle: hull's run takes --idle, the init's
+	// mode that runs no command and ignores the image's ENTRYPOINT and CMD.
+	ProcessIdle bool `json:"processIdle"`
+	// ProcessIdleExecHost is run.processIdleExecHost: --idle takes
+	// --exec-host, so hull binds the host binary and pins its sha256 at the
+	// boot, checks it at every exec, and runs nothing. hull prints it true
+	// exactly when it prints processIdle.
+	ProcessIdleExecHost bool `json:"processIdleExecHost"`
+	// ProcessUserns is run.processUserns: hull on Linux runs a process
+	// sandbox in a user namespace when the host maps one.
+	ProcessUserns bool `json:"processUserns"`
+	// ProcessProxy is run.processProxy: hull on macOS joins a process
+	// sandbox to a gateway with --gateway-sock, as a proxy member whose only
+	// way out is the gateway's HTTP proxy.
+	ProcessProxy bool `json:"processProxy"`
 }
 
 // hullReport is capabilities as a hull printed it. A section is nil when the

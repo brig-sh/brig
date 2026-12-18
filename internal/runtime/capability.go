@@ -86,6 +86,22 @@ var records = []Record{
 	{EgressPolicy, linuxHullPath, Enforced,
 		"brig puts the rules on the hull network gateway that is this sandbox's only way out",
 		""},
+	// A process sandbox on Linux runs under runc in a network namespace
+	// joined to a hull gateway through a tap, the same gateway a microVM
+	// joins there, so the rules hold as they do on linuxHullPath.
+	{EgressPolicy, linuxProcessPath, Enforced, egressLinuxProcessWhy, ""},
+	// A process sandbox on macOS has no gateway: Seatbelt admits loopback
+	// ports alone, so a rule that names a host or a range has nothing to
+	// apply to. processEgress lets a deny-only policy through.
+	{EgressPolicy, macProcessPath, CannotEnforce, processEgressWhy, processEgressRemedy},
+	// On a hull that reports run.processProxy, a process sandbox on macOS
+	// joins a gateway of its own as a proxy member: hull gives it no address
+	// there, and Seatbelt admits the gateway's HTTP proxy alone beside the
+	// loopback ports, so the rules on that gateway hold for every connection.
+	{EgressPolicy, macProcessProxyPath, Enforced,
+		"brig puts the rules on the hull network gateway of this sandbox's own, whose HTTP proxy is its only " +
+			"way out; Seatbelt denies every connection that skips the proxy",
+		""},
 	{EgressPolicy, RunPath{"nerdctl", anyBackend}, Enforced,
 		"brig puts the rules in nftables on the bridge of the sandbox's own network, and answers its DNS",
 		""},
@@ -170,7 +186,24 @@ func (e *CapabilityError) Unwrap() error { return e.Err }
 // and the answer is the one its CanRun reads, so brig policy check refuses
 // what the run refuses. The boot's probes are not run: a path the table holds
 // as enforced can still fail at boot on a host whose gateway or nft cannot.
+//
+// A process run is answered for the process path of its host: on macOS,
+// Seatbelt's, which reads the rules whatever the network, or the proxy
+// member's on a hull that reports run.processProxy (see processEgress); on
+// Linux, runc's.
+// A runtime other than hull runs no process sandbox, and says so by name.
 func EgressServed(rt Runtime, hypervisor string, spec RunSpec) error {
+	if spec.Isolation == IsolationModeProcess {
+		h, ok := rt.(*hull)
+		switch {
+		case !ok:
+			return processOnlyOnHull(rt)
+		case h.linux:
+			return requireEgress(spec, linuxProcessPath)
+		default:
+			return processEgress(spec, h.ProcessCaps())
+		}
+	}
 	path := RoutePath(rt, hypervisor)
 	if path == linuxHullPath {
 		return linuxHullEgress(spec, hypervisor)
@@ -234,4 +267,20 @@ func requireEgress(spec RunSpec, path RunPath) error {
 	}
 	return &CapabilityError{Property: EgressPolicy, Path: path, State: r.State,
 		Why: r.Why, Remedy: r.Remedy}
+}
+
+// processOnlyOnHull refuses a process run on a runtime other than hull,
+// which has no process mode: nerdctl and docker would boot what their shim
+// gives, which is not the boundary the reader chose by name.
+func processOnlyOnHull(rt Runtime) error {
+	name := "this runtime"
+	switch r := rt.(type) {
+	case *nerdctl:
+		name = r.driver()
+	case nil:
+	default:
+		name = r.Kind()
+	}
+	return fmt.Errorf("%s runs no process sandbox: process isolation is hull's; drop --isolation process, "+
+		"or run it on hull (BRIG_RUNTIME=hull)", name)
 }

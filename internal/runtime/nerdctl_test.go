@@ -549,3 +549,29 @@ func TestTheSharedKernelRefusalCoversASandboxAlreadyRunning(t *testing.T) {
 		t.Errorf("the refusal does not say to stop a sandbox already running on such a shim: %v", err)
 	}
 }
+
+// Process isolation is hull's. nerdctl and docker refuse it by name, before
+// any other check, rather than boot what their shim gives: that is not the
+// boundary the reader chose, and on urunc it is a microVM they did not ask
+// for.
+func TestNerdctlRefusesProcessIsolationByName(t *testing.T) {
+	for _, c := range []struct{ bin, name string }{
+		{"/usr/local/bin/nerdctl", "nerdctl"},
+		{"/usr/local/bin/docker", "docker"},
+	} {
+		n := &nerdctl{bin: c.bin}
+		// A window is refused by its own check, which must not come first.
+		spec := RunSpec{Name: "brig-s", Image: "img", Net: "shared", GUI: true, Isolation: IsolationModeProcess}
+		want := c.name + " runs no process sandbox: process isolation is hull's; drop --isolation process, " +
+			"or run it on hull (BRIG_RUNTIME=hull)"
+		if err := n.CanRun(spec); err == nil || err.Error() != want {
+			t.Errorf("%s: %v\nwant %s", c.name, err, want)
+		}
+		if err := n.Run(spec); err == nil || err.Error() != want {
+			t.Errorf("%s: Run: %v", c.name, err)
+		}
+		if err := EgressServed(n, "", spec); err == nil || err.Error() != want {
+			t.Errorf("%s: EgressServed: %v", c.name, err)
+		}
+	}
+}

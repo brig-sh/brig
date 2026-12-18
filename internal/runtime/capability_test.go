@@ -23,6 +23,12 @@ func TestEgressContractAnswersEveryRunPath(t *testing.T) {
 		{RunPath{"hull", "qemu"}, CannotEnforce},
 		// hull on Linux: the same gateway as hvi, shown to refuse on 2026-11-18.
 		{RunPath{"hull", "io.containerd.urunc.v2"}, Enforced},
+		// hull's process isolation: runc behind the Linux gateway, Seatbelt
+		// on macOS, which has no gateway to put a rule on, and Seatbelt with
+		// the sandbox a proxy member of a gateway of its own.
+		{RunPath{"hull", "runc"}, Enforced},
+		{RunPath{"hull", "seatbelt"}, CannotEnforce},
+		{RunPath{"hull", "seatbelt-proxy"}, Enforced},
 		{RunPath{"nerdctl", "io.containerd.urunc.v2"}, Enforced},
 		{RunPath{"nerdctl", "io.containerd.kata.v2"}, Enforced},
 		{RunPath{"docker", "io.containerd.urunc.v2"}, CannotEnforce},
@@ -47,7 +53,8 @@ func TestEgressContractAnswersEveryRunPath(t *testing.T) {
 	for _, r := range Records(EgressPolicy) {
 		have = append(have, r.Path.String())
 	}
-	want := []string{"hull on hvi", "hull on vz", "hull on qemu", "hull on io.containerd.urunc.v2", "nerdctl", "docker"}
+	want := []string{"hull on hvi", "hull on vz", "hull on qemu", "hull on io.containerd.urunc.v2", "hull on runc",
+		"hull on seatbelt", "hull on seatbelt-proxy", "nerdctl", "docker"}
 	if strings.Join(have, ",") != strings.Join(want, ",") {
 		t.Errorf("the egress records cover %q, want %q", have, want)
 	}
@@ -348,6 +355,16 @@ func hullDoubleWith(t *testing.T, gateway, runExit string) *hullDouble {
 	if err := os.WriteFile(d.bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	listenWhenNamed(t, ready)
+	return d
+}
+
+// listenWhenNamed listens, until the test ends, on the unix socket whose path
+// a double writes to ready, as a gateway it was asked to start would on its
+// --qemu-socket: the double itself exits, and startGateway waits for that
+// socket to answer.
+func listenWhenNamed(t *testing.T, ready string) {
+	t.Helper()
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	t.Cleanup(func() { close(stop); <-done })
@@ -387,7 +404,6 @@ func hullDoubleWith(t *testing.T, gateway, runExit string) *hullDouble {
 			}(l)
 		}
 	}()
-	return d
 }
 
 // newLinuxHullDouble returns a hull on Linux that runs the double newHullDouble
@@ -454,5 +470,34 @@ func TestTheDivertProbesNameThePathAsked(t *testing.T) {
 		if err := noLinkLocalDivertOn(d.bin, path); !errors.As(err, &ce) || ce.Path != path {
 			t.Errorf("noLinkLocalDivertOn(%v) = %v, want that path", path, err)
 		}
+	}
+}
+
+// A process sandbox on Linux is behind hull's gateway, which enforces the
+// rules. Seatbelt on macOS matches loopback ports only, so an allow rule that
+// names a host or a range cannot be enforced there, and the row says so.
+// brig policy check asks the process path of the run's host, and a runtime
+// with no process mode refuses by name.
+func TestEgressIsEnforcedOnLinuxProcessAndNotOnSeatbelt(t *testing.T) {
+	if r := Answer(EgressPolicy, linuxProcessPath); r.State != Enforced || r.Why != egressLinuxProcessWhy {
+		t.Errorf("Linux process: %+v", r)
+	}
+	r := Answer(EgressPolicy, macProcessPath)
+	if r.State != CannotEnforce || r.Why != processEgressWhy || r.Remedy != processEgressRemedy {
+		t.Errorf("Seatbelt: %+v", r)
+	}
+	if !strings.Contains(r.Why, "Seatbelt matches loopback ports only") {
+		t.Errorf("Seatbelt's reason is %q", r.Why)
+	}
+
+	spec := RunSpec{Isolation: IsolationModeProcess, Net: "isolated",
+		Egress: Egress{Default: "deny", Allow: []Rule{{Host: "github.com"}}}}
+	if err := EgressServed(&hull{bin: "hull", linux: true}, "", spec); err != nil {
+		t.Errorf("a host rule on a Linux process run: %v", err)
+	}
+	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
+	err := EgressServed(&nerdctl{bin: "nerdctl"}, "", spec)
+	if err == nil || !strings.Contains(err.Error(), "nerdctl runs no process sandbox") {
+		t.Errorf("a process run on nerdctl: %v", err)
 	}
 }

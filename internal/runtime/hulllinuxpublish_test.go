@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -79,6 +80,90 @@ func TestALinuxHullBootThatFailsReleasesItsHostPorts(t *testing.T) {
 	live := g.locals()
 	if len(live) != 1 || live[0] != "tcp 127.0.0.1:19090=198.18.0.9:80" {
 		t.Fatalf("after the failed boot the gateway holds %v, want only the other sandbox's forward", live)
+	}
+}
+
+// answerProcess has the double answer what a process run asks of hull after
+// the line it logs: a report that takes --isolation, an inspect that records
+// a process, and a ps that lists the sandbox running.
+func (d *hullDouble) answerProcess(t *testing.T) {
+	t.Helper()
+	blob, err := os.ReadFile(d.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, rest, ok := strings.Cut(string(blob), "\n")
+	logLine, rest, ok2 := strings.Cut(rest, "\n")
+	if !ok || !ok2 || !strings.Contains(logLine, d.log) {
+		t.Fatalf("the double's script is not shaped as expected: %q", blob)
+	}
+	answers := "[ \"$1\" = version ] && [ \"$2\" = --json ] && { echo '" + processReport + "'; exit 0; }\n" +
+		"[ \"$1\" = inspect ] && { printf '{\"id\":\"%s\",\"isolation\":\"process\"}\\n' \"$2\"; exit 0; }\n" +
+		"[ \"$1\" = ps ] && { echo 'ID STATUS EXIT PID IP CREATED ISOLATION'; " +
+		"echo 'brig-s running 0 4242 198.18.0.5 2026-12-11T10:00:00Z process'; exit 0; }\n"
+	if err := os.WriteFile(d.bin, []byte(head+"\n"+logLine+"\n"+answers+rest), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := processSettle
+	processSettle = 0
+	t.Cleanup(func() { processSettle = old })
+}
+
+// A process sandbox on hull on Linux sits behind a gateway as a microVM
+// does there, so a port it publishes is forwarded on that gateway, at the
+// boot and later, to the address the run line hands it.
+func TestLinuxProcessPublishesThroughTheGateway(t *testing.T) {
+	h, d, g, _ := linuxPublishRun(t, "0")
+	d.answerProcess(t)
+	spec := RunSpec{Name: "brig-s", Image: "ghcr.io/x/img:1", Net: "shared", Mem: 1024, CPUs: 1,
+		Isolation: IsolationModeProcess}
+	spec.Publish, _ = ParsePublications([]string{"18080:80"})
+	if err := h.CanRun(spec); err != nil {
+		t.Fatalf("CanRun refused a published port on Linux: %v", err)
+	}
+	if err := h.Run(spec); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !d.called("--isolation process") || !d.called("--gateway-cidr 198.18.0.5/") {
+		t.Fatalf("the process was not booted onto the gateway: %q", d.calls())
+	}
+	live := g.locals()
+	if len(live) != 1 || live[0] != "tcp 127.0.0.1:18080=198.18.0.5:80" {
+		t.Fatalf("the gateway holds %v, want 18080 carried to the process's port 80", live)
+	}
+	more, _ := ParsePublications([]string{"18081:81"})
+	if err := h.Publish("brig-s", more[0]); err != nil {
+		t.Fatalf("Publish on a running process sandbox: %v", err)
+	}
+	if live := g.locals(); len(live) != 2 {
+		t.Errorf("after a publish the gateway holds %v", live)
+	}
+}
+
+// A process sandbox on macOS has no gateway, so publishing a port from it,
+// or withdrawing one, is refused by name before any gateway is asked. A
+// microVM on macOS, and a process sandbox on Linux, are not refused so.
+func TestPublishRefusesAProcessSandboxOnMacOSOnly(t *testing.T) {
+	d := newProcessDouble(t)
+	p, _ := ParsePublications([]string{"18080:80"})
+	mac := &hull{bin: d.bin}
+	for _, err := range []error{mac.Publish("brig-s", p[0]), mac.Unpublish("brig-s", p[0])} {
+		if err == nil || !strings.Contains(err.Error(), processNoGateway) {
+			t.Errorf("a process sandbox on macOS: %v", err)
+		}
+	}
+	if recorded, _ := Publications("brig-s"); len(recorded) != 0 {
+		t.Errorf("a refused publication was recorded: %v", recorded)
+	}
+
+	d.set(t, "isolation", "microvm")
+	if err := mac.Publish("brig-s", p[0]); err != nil && strings.Contains(err.Error(), processNoGateway) {
+		t.Errorf("a microVM on macOS was refused as a process: %v", err)
+	}
+	d.set(t, "isolation", "process")
+	linux := &hull{bin: d.bin, linux: true}
+	if err := linux.Publish("brig-s", p[0]); err != nil && strings.Contains(err.Error(), processNoGateway) {
+		t.Errorf("a process sandbox on Linux was refused as on macOS: %v", err)
 	}
 }
 

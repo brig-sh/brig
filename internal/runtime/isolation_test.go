@@ -602,11 +602,45 @@ func TestSandboxIsolationIsAnErrorWhenItCannotBeRead(t *testing.T) {
 	}
 }
 
-// hull has no shim to read, and says nothing about a sandbox: every sandbox it
-// runs is a microVM, so the caller keeps what a boot would be.
+// hull reads nothing it was not told: it has no shim, and the one thing it
+// records is the isolation it ran the instance with. A record with no
+// isolation field is one hull wrote before it had process isolation, and
+// every such instance is a microVM, so that is how it reads.
 func TestHullDoesNotReadASandboxIsolation(t *testing.T) {
-	var rt Runtime = &hull{bin: "hull"}
-	if _, ok := rt.(SandboxIsolator); ok {
-		t.Error("hull claims to read what a sandbox stands on, which it has no shim to do")
+	bin := stubBin(t, "#!/bin/sh\n[ \"$1\" = inspect ] || exit 1\nprintf '{\"id\":\"%s\"}\\n' \"$2\"\n")
+	var rt Runtime = &hull{bin: bin}
+	reader, ok := rt.(SandboxIsolator)
+	if !ok {
+		t.Fatal("hull does not read what a sandbox was run with, so a process sandbox joins as a microVM")
+	}
+	got, err := reader.SandboxIsolation("brig-claude-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Boundary != BoundaryVM || got.Setting != "" {
+		t.Errorf("a record with no isolation reads as %+v, want a microVM", got)
+	}
+	if _, err := (&hull{bin: brokenBin(t)}).SandboxIsolation("brig-claude-code"); err == nil {
+		t.Error("a hull that could not be asked gave an answer")
+	}
+}
+
+// A process sandbox shares the host kernel, so a run that requires a microVM
+// refuses it, naming the boundary and what chose it.
+func TestRequireMicroVMRefusesAProcessSandbox(t *testing.T) {
+	got := Isolation{Boundary: BoundaryProcess,
+		Detail:  "hull, a host process under Seatbelt (sandbox-exec): the process shares the host kernel",
+		Setting: "BRIG_ISOLATION=process"}
+	err := RequireMicroVM(got)
+	var refusal *IsolationError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("a process boundary was not refused as an isolation: %v", err)
+	}
+	want := "--isolation microvm: this run would stand on process (hull, a host process under Seatbelt " +
+		"(sandbox-exec): the process shares the host kernel), a process that shares the host kernel, and brig " +
+		"will not boot a sandbox it cannot establish as a microVM. Change BRIG_ISOLATION=process to get one, " +
+		"or drop --isolation microvm"
+	if err.Error() != want {
+		t.Errorf("the refusal reads\n%s\nwant\n%s", err, want)
 	}
 }

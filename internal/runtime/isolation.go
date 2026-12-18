@@ -20,6 +20,12 @@ const (
 	BoundaryVM Boundary = "microVM"
 	// BoundaryContainer is a guest sharing the host kernel.
 	BoundaryContainer Boundary = "container"
+	// BoundaryProcess is a sandbox that is a host process: hull's process
+	// isolation, under Seatbelt on macOS and runc on Linux. It shares the host
+	// kernel as a container does, and is named apart because what confines it
+	// differs per host, and a reader who chose it by name should see that
+	// name in the row.
+	BoundaryProcess Boundary = "process"
 	// BoundaryUnknown is everything brig has not established either way.
 	BoundaryUnknown Boundary = "unknown"
 )
@@ -45,6 +51,15 @@ type Isolation struct {
 	// that the boundary was too weak (#30).
 	Setting string
 }
+
+// The isolation modes a run can ask hull for. IsolationModeMicroVM is also
+// the one requirement --isolation can set; IsolationModeProcess is a weaker
+// boundary a run chooses by name, from the flag, BRIG_ISOLATION or a
+// profile's isolation: field.
+const (
+	IsolationModeMicroVM = "microvm"
+	IsolationModeProcess = "process"
+)
 
 // Line is the isolation as the envelope prints it: the boundary, then the
 // detail in parentheses, which is the shape every other row of the block uses.
@@ -188,10 +203,13 @@ func containerdIsolation(driver, shim, named, monitor, rootfs string) Isolation 
 // created with, which the environment may no longer name: the variable that put
 // it on a shim brig cannot place may be unset since (#30).
 //
-// Optional and not on Runtime, unlike Isolation, because hull has no shim to
-// ask about. Every sandbox it runs is a microVM, so what it would boot now is
-// what is running, and a caller that finds this interface missing keeps
-// Isolation's answer.
+// Optional and not on Runtime, unlike Isolation: a runtime that cannot say
+// leaves the caller with Isolation's answer. nerdctl reads the shim the
+// container was created with. hull reads `hull inspect`, which prints the
+// isolation an instance was run with: a sandbox booted as a process stays one
+// whatever this run asked for. A record with no isolation field reads as a
+// microVM, which is what hull prints for one (`"isolation": "microvm"`) and
+// what every instance was before hull had process isolation.
 type SandboxIsolator interface {
 	// SandboxIsolation reads what the sandbox called name was created with. An
 	// error means it could not be read, and that is not an answer: a caller
@@ -236,6 +254,14 @@ type IsolationError struct {
 }
 
 func (e *IsolationError) Error() string {
+	if e.Got.Boundary == BoundaryProcess {
+		msg := fmt.Sprintf("--isolation microvm: this run would stand on %s, a process that shares "+
+			"the host kernel, and brig will not boot a sandbox it cannot establish as a microVM", e.Got.Line())
+		if e.Got.Setting != "" {
+			msg += ". Change " + e.Got.Setting + " to get one, or drop --isolation microvm"
+		}
+		return msg
+	}
 	msg := fmt.Sprintf("--isolation microvm: this run would stand on %s, and brig will not "+
 		"boot a sandbox it cannot establish as a microVM", e.Got.Line())
 	if e.Got.Setting != "" {

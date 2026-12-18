@@ -117,6 +117,88 @@ func gatewayDir() (string, error) {
 	return filepath.Join(home, ".brig"), nil
 }
 
+// The owner and the effective uid ensureGatewayDir judges a directory by.
+// Tests replace them to play another owner, or root under sudo.
+var (
+	gatewayDirOwner = func(fi os.FileInfo) uint32 {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			return st.Uid
+		}
+		return ^uint32(0)
+	}
+	gatewayDirEuid = os.Geteuid
+)
+
+// ensureGatewayDir makes sure the gateway sockets live in a directory nobody
+// else may enter, before any gateway is started there or reused from there.
+//
+// hull r2 joins a control socket only when its directory belongs to the user
+// or root and carries no group or other bits (verifyControlSocket): whoever
+// serves the socket gets the guest's frames, or picks the loopback port a
+// process sandbox may reach, and nobody else may put a socket at that path.
+// A gateway started in a wider directory would come up and then be refused
+// by every run that names it, so the directory is checked here, where the
+// remedy can still be named.
+//
+// The default ~/.brig is brig's own, and a wider one is tightened: older
+// brigs made it 0755, and under sudo the workspace setup can create it as
+// the caller's at 0755 before a gateway is ever started. A directory named
+// by BRIG_GATEWAY_DIR or BRIG_GATEWAY_SOCK is the user's, and is refused
+// rather than changed. As in hull, the user sudo ran brig for (SUDO_UID)
+// counts as the user only while brig runs as root.
+func ensureGatewayDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("could not create the gateway directory %s: %w", dir, err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("could not read the gateway directory %s: %w", dir, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("the gateway directory %s is not a directory", dir)
+	}
+	const remedy = "hull joins a gateway's control socket only in a directory nobody else may enter"
+	owner := gatewayDirOwner(fi)
+	if !gatewayDirTrusted(owner) {
+		return fmt.Errorf("the gateway directory %s belongs to uid %d, not to you or root; %s. "+
+			"Set BRIG_GATEWAY_DIR to a directory of your own with mode 0700", dir, owner, remedy)
+	}
+	mode := fi.Mode().Perm()
+	if mode&0o077 == 0 {
+		return nil
+	}
+	if defaultGatewayDir(dir) {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("could not make the gateway directory %s owner-only (mode %#o): %w", dir, mode, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("the gateway directory %s has mode %#o, which others may enter; %s. "+
+		"Run `chmod 700 %s`, or set BRIG_GATEWAY_DIR to a directory with mode 0700", dir, mode, remedy, dir)
+}
+
+func gatewayDirTrusted(owner uint32) bool {
+	euid := gatewayDirEuid()
+	if euid < 0 {
+		return false
+	}
+	if owner == uint32(euid) || owner == 0 {
+		return true
+	}
+	caller, err := strconv.ParseUint(os.Getenv("SUDO_UID"), 10, 32)
+	return euid == 0 && err == nil && uint32(caller) == owner
+}
+
+// defaultGatewayDir reports whether dir is ~/.brig, chosen by brig because
+// nothing named another.
+func defaultGatewayDir(dir string) bool {
+	if os.Getenv("BRIG_GATEWAY_DIR") != "" || os.Getenv("BRIG_GATEWAY_SOCK") != "" {
+		return false
+	}
+	def, err := gatewayDir()
+	return err == nil && filepath.Clean(def) == filepath.Clean(dir)
+}
+
 // gatewaySocket is the control socket of the shared gateway.
 //
 // One gateway serves every sandbox that asked for the shared network. That is
@@ -286,6 +368,9 @@ func ensureGateway(bin string) (string, func(), error) { return ensureSharedGate
 func ensureSharedGateway(bin string, membersSeen bool) (string, func(), error) {
 	sock, err := gatewaySocket()
 	if err != nil {
+		return "", nil, err
+	}
+	if err := ensureGatewayDir(filepath.Dir(sock)); err != nil {
 		return "", nil, err
 	}
 	lease, release, err := leaseSharedGateway(sock)
@@ -523,6 +608,9 @@ func ensureIsolatedGateway(bin string, path RunPath, name string, index int, pol
 	if err != nil {
 		return "", err
 	}
+	if err := ensureGatewayDir(filepath.Dir(sock)); err != nil {
+		return "", err
+	}
 	want := gatewaySpec(index, policy)
 	if gatewayReachable(sock) && recordedSpec(sock) == want {
 		return sock, nil
@@ -582,8 +670,8 @@ func ensureIsolatedGateway(bin string, path RunPath, name string, index int, pol
 // record: its network is in its name and it carries no rules. ensureGateway
 // says when it is replaced.
 func startGateway(bin, sock, subnet, gatewayIP string, policy Egress, spec string) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
-		return "", fmt.Errorf("could not create the gateway directory: %w", err)
+	if err := ensureGatewayDir(filepath.Dir(sock)); err != nil {
+		return "", err
 	}
 
 	// A stale socket file left by a crashed gateway is hull's problem, not

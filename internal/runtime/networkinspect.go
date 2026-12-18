@@ -28,6 +28,17 @@ func (h *hull) SandboxNetwork(name string) (string, error) {
 	if h.linux {
 		return linuxHullSandboxNetwork(name, out)
 	}
+	// A process sandbox on macOS has no VMM. hull runs it under Seatbelt with
+	// --net none, and with no IP address to reach but the loopback ports it
+	// was allowed, unless it joined a gateway of its own as a proxy member:
+	// its record then names the gateway's proxy, and the posture is isolated.
+	// brig joins a proxy member to no other gateway.
+	if rec, err := readHullInspect(out, name); err == nil && rec.Isolation == IsolationModeProcess {
+		if rec.ProxyAddr != "" {
+			return "isolated", nil
+		}
+		return "none", nil
+	}
 	var state struct {
 		ID      string   `json:"id"`
 		Backend string   `json:"backend"`

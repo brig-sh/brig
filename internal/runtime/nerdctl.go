@@ -406,6 +406,11 @@ func (n *nerdctl) ResolveBootAssets(fetch BootFetch, notice, progress io.Writer)
 // (see nerdctlegress.go) and docker does not, and a boot on docker that carried
 // on would print a POLICY row over a sandbox with unrestricted egress.
 func (n *nerdctl) CanRun(spec RunSpec) error {
+	// Before anything else: process isolation is hull's, and this runtime
+	// would boot what its shim gives, not the boundary chosen by name.
+	if spec.Isolation == IsolationModeProcess {
+		return processOnlyOnHull(n)
+	}
 	// First, and in CanRun so the join path a second `brig run` takes is
 	// covered too: a shim that shares the host kernel is not the boundary brig
 	// provides, so brig will not boot it.
