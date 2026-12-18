@@ -148,7 +148,10 @@ It prints the relaxation id and the policy invocation id, then waits for the
 decision, asking every 5 seconds, and prints it. Ctrl-C stops the waiting and
 leaves the request filed. Once approved, the reporting agent puts the
 relaxation in force on the running sandboxes and new runs get it, until it
-ends; when it ends the sandboxes go back to the base policy.
+ends; when it ends the sandboxes go back to the base policy. That needs a
+fresh lease on this host: with an expired sign-in or the deployment out of
+reach, an early end does not reach the host, and the relaxation stays until
+the kept lease expires or until its not_after, whichever comes first.
 
 brig policy relax status shows a relaxation; with no ID, the one this host
 filed last, else the one in the kept lease. brig policy relax end ends one
