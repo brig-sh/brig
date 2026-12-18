@@ -297,6 +297,65 @@ func TestABrokerProbeCountedAsNothingKeepsTheKind(t *testing.T) {
 	}
 }
 
+// A deployment that reads a broker line by its status alone rejects an MCP
+// refusal answered with 200. That says nothing of whether it takes the kind:
+// were the kind stopped, the line would be sent again at each reprobe and
+// every refusal behind it would wait until the deployment learned the form.
+// The line is let go, and the next line is the probe.
+func TestAnMCPRefusalAnOlderRoomRejectsHoldsNothingBack(t *testing.T) {
+	f, r, h := setupHost(t, true)
+	const mcp = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear "
+	const route = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=w sandbox=brig-7f3a " +
+		"route=github method=DELETE path=/x "
+	newForm := mcp + "method=tools/call tool=t verdict=refused:tool status=200 dur=1ms"
+	refusal := route + "status=403 dur=1ms check=allow"
+	f.mu.Lock()
+	f.rejects = map[string]bool{newForm: true}
+	f.mu.Unlock()
+	writeFile(t, h.audit(), newForm+"\n"+refusal+"\n")
+	tick(r, 3)
+	f.mu.Lock()
+	batches := slices.Clone(f.events)
+	f.mu.Unlock()
+	if len(batches) != 2 || len(batches[0]) != 1 || batches[0][0].Line != newForm ||
+		len(batches[1]) != 1 || batches[1][0].Line != refusal {
+		t.Fatalf("batches = %v, want the MCP refusal alone, then the 403 alone as the next probe", batches)
+	}
+	if s := r.Stats(); len(s.Refused) != 0 || s.Accepted != 1 || s.Rejected != 1 {
+		t.Fatalf("refused = %v, accepted = %d, rejected = %d; want none, 1, 1", s.Refused, s.Accepted, s.Rejected)
+	}
+	// Once the kind is taken, a rejected MCP refusal is counted and passed.
+	later := route + "status=401 dur=1ms check=expired"
+	appendLines(t, h.audit(), newForm+"\n"+later+"\n")
+	tick(r, 2)
+	if got := f.all(); len(got) != 4 || got[3].Line != later {
+		t.Fatalf("sent %v, want the later lines too", got)
+	}
+	fi, _ := os.Stat(h.audit())
+	if off := r.offsets[KindBrokerDecision+":audit.log"]; off != fi.Size() {
+		t.Fatalf("offset = %d, want %d, past every line", off, fi.Size())
+	}
+}
+
+// A line of the form the kind always had keeps the probe's rule: when the
+// deployment rejects it, the kind stops and the line is kept for later.
+func TestARouteRefusalProbeRejectedStillStopsTheKind(t *testing.T) {
+	f, r, h := setupHost(t, true)
+	refusal := "time=2026-12-04T10:00:00.000Z level=INFO msg=broker workload=w sandbox=brig-7f3a " +
+		"route=github method=DELETE path=/x status=403 dur=1ms check=allow"
+	f.mu.Lock()
+	f.rejects = map[string]bool{refusal: true}
+	f.mu.Unlock()
+	writeFile(t, h.audit(), refusal+"\n")
+	tick(r, 2)
+	if s := r.Stats(); len(s.Refused) != 1 || s.Refused[0] != KindBrokerDecision {
+		t.Fatalf("refused = %v, want %s", s.Refused, KindBrokerDecision)
+	}
+	if off := r.offsets[KindBrokerDecision+":audit.log"]; off != 0 {
+		t.Fatalf("offset = %d, want 0: the line is kept", off)
+	}
+}
+
 func TestABrokerPathHoldingATokenIsRedacted(t *testing.T) {
 	f, r, h := setupHost(t, true)
 	token := "ghp_" + strings.Repeat("A1b2", 9)
@@ -346,16 +405,27 @@ func TestABrokerPathHoldingATokenIsRedacted(t *testing.T) {
 	}
 }
 
-// The guest writes the method and the tool of an MCP message, so a refused
-// one can hold a secret as a path can.
+// The guest writes the method and the tool of an MCP message, and the server
+// of one refused before the proxy, so each can hold a secret as a path can.
+// The broker cuts each to 64 bytes, which can leave a secret too short for
+// its pattern.
 func TestAnMCPRefusalHoldingATokenIsRedacted(t *testing.T) {
 	token := "ghp_" + strings.Repeat("A1b2", 9)
-	const mcp = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp server=linear "
+	const at = "time=2026-12-04T10:00:00.000Z level=INFO msg=broker sandbox=brig-7f3a path=brig-7f3a kind=mcp "
+	const mcp = at + "server=linear "
+	pad := strings.Repeat("x", 39) + "/" // the pattern wants a token to start a word
+	cut := (pad + token)[:64]            // as the proxy cuts a tool, with no mark
 	for _, tc := range []struct{ line, want string }{
 		{mcp + "method=tools/call tool=" + token + " verdict=refused:tool status=200 dur=1ms",
 			mcp + "method=tools/call tool=[REDACTED:github-token] verdict=refused:tool status=200 dur=1ms redacted=true"},
 		{mcp + "method=" + token + " verdict=refused:method status=200 dur=1ms",
 			mcp + "method=[REDACTED:github-token] verdict=refused:method status=200 dur=1ms redacted=true"},
+		{mcp + "method=tools/call tool=" + cut + " verdict=refused:tool status=200 dur=1ms",
+			mcp + "method=tools/call tool=" + pad + "[REDACTED:github-token] verdict=refused:tool status=200 dur=1ms redacted=true"},
+		{at + "server=" + cut + "... status=404 check=server",
+			at + "server=" + pad + "[REDACTED:github-token]... status=404 check=server redacted=true"},
+		{at + "server=" + token + " status=404 check=server",
+			at + "server=[REDACTED:github-token] status=404 check=server redacted=true"},
 	} {
 		ev, ok := parseBroker(tc.line, "", "")
 		if !ok || ev.Line != tc.want || ev.Parsed["redacted"] != true {
