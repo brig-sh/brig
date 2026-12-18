@@ -796,11 +796,12 @@ func TestTheAgentRevertsItsRelaxationsWhenItIsStopped(t *testing.T) {
 }
 
 // A stop marker written only to restart the agent, by brig host
-// introspection enable or disable or by a fresh enrollment, leaves the
-// relaxations in force: they are still granted, and the next agent's first
-// step reconciles them. No revert is asked and no reverted line goes.
+// introspection enable or disable, leaves the relaxations in force: they are
+// still granted, and the next agent, which brig host introspection starts,
+// reconciles them in its first step. No revert is asked and no reverted line
+// goes.
 func TestARestartStopMarkerKeepsTheRelaxations(t *testing.T) {
-	for _, reason := range []string{hostlease.StopIntrospectionChanged, hostlease.StopEnrolledAgain} {
+	for _, reason := range []string{hostlease.StopIntrospectionChanged} {
 		t.Run(reason, func(t *testing.T) {
 			e, room, srv := startAgentRoom(t)
 			defer srv.Close()
@@ -836,5 +837,51 @@ func TestARestartStopMarkerKeepsTheRelaxations(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// brig login stops a running agent with the "enrolled again" marker and
+// starts no agent of its own. The stopped agent puts the base back on the
+// sandbox it relaxed and sends the reverted line, as on logout: kept in
+// force, the relaxation would have no agent to end it early until the next
+// run started one.
+func TestAnAgentStoppedByANewEnrollmentRevertsItsRelaxations(t *testing.T) {
+	e, room, srv := startAgentRoom(t)
+	defer srv.Close()
+	journal(t, e.stateDir, "brig-a", e.deployment)
+	e.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+
+	rt := &swappingBrig{brigRuntime: func() map[string]bool { return map[string]bool{"brig-a": true} }}
+	cfg := e.config(srv, rt.brigRuntime)
+	cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+	done := make(chan struct{})
+	go func() { cfg.run(context.Background()); close(done) }()
+	if !waitFor(t, func() bool { s, _ := rt.seen(); return len(s) > 0 }) {
+		t.Fatal("the agent never relaxed the sandbox")
+	}
+	if err := hostlease.WriteStopMarker(e.stateDir, e.deployment, hostlease.StopEnrolledAgain, testNow); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the agent did not stop after the stop marker")
+	}
+	if _, reverts := rt.seen(); fmt.Sprint(reverts) != "[brig-a]" {
+		t.Fatalf("reverts = %v, want brig-a put back on exit", reverts)
+	}
+	_, events, _ := room.snapshot()
+	var reverted bool
+	for _, ev := range events {
+		var l RelaxationLine
+		if ev.Kind == KindRelaxation && json.Unmarshal([]byte(ev.Line), &l) == nil &&
+			l.State == relaxReverted && l.Sandbox == "brig-a" && l.RelaxationID == relaxID {
+			reverted = true
+		}
+	}
+	if !reverted {
+		t.Errorf("the reverted line was not sent before the agent exited; events = %+v", events)
 	}
 }
