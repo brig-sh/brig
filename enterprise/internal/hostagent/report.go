@@ -300,7 +300,7 @@ func (c Config) run(ctx context.Context) {
 	// The loop decides when the agent ends; a command in flight is let finish so
 	// its journal line and result are not cut off half written.
 	defer func() { stopCommands(); <-commandsDone }()
-	rx := &relaxer{leases: g.Leases, rt: rt, journal: files.Relaxations, logf: logf}
+	rx := &relaxer{leases: g.Leases, rt: rt, journal: files.Relaxations, logf: logf, journaled: view.RunningRelaxations}
 	c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(stateDir, g.Leases, logf), rx, logf)
 }
 
