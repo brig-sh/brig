@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
 )
 
 // mediaRoute is a gcp route whose storage service reads the objects of bkt
@@ -311,6 +313,54 @@ func TestServicesRouteChecksTheStorageAllowOnAnUnprefixedUpload(t *testing.T) {
 		wantAudit(t, r.lastAudit(), "status=403", "check=request.allow.paths", "services[storage]")
 	}
 	wantRefusedBeforeResolve(t, r, 0)
+}
+
+// With rules, the storage service gives uploads their methods and reads
+// theirs: the object update and the bucket update are refused, with or
+// without the route prefix, before the credential is read.
+func TestServicesRouteChecksStorageRulesOnAnUnprefixedRequest(t *testing.T) {
+	up := newUpstream(t, nil)
+	svc := v1alpha1.Service{Name: "storage", Request: &v1alpha1.RequestPolicy{Allow: &v1alpha1.RequestAllow{
+		Rules: []v1alpha1.AllowRule{
+			{Methods: []string{"GET"}, Paths: []string{
+				"/storage/v1/b/bkt/storageLayout", "/storage/v1/b/bkt/o/*", "/download/storage/v1/b/bkt/o/*",
+			}},
+			{Methods: []string{"POST", "PUT"}, Paths: []string{
+				"/upload/storage/v1/b/bkt/o", "/resumable/upload/storage/v1/b/bkt/o",
+			}},
+		},
+	}}}
+	r := mediaRig(t, up, gcpRoute(t, svc))
+	tok := r.mint("brig-a", "gcp")
+	for _, tc := range []struct{ host, method, path string }{
+		{"brig.internal", "GET", "/download/storage/v1/b/bkt/o/x?alt=media"},
+		{"brig.internal", "POST", "/upload/storage/v1/b/bkt/o?uploadType=multipart"},
+		{"brig.internal", "PUT", "/resumable/upload/storage/v1/b/bkt/o?uploadType=resumable&upload_id=abc"},
+	} {
+		resp, _ := r.doAt(tc.host, tc.method, tc.path, bearer(tok), "x")
+		wantStatus(t, resp, http.StatusOK)
+	}
+	served := up.count()
+	for _, tc := range []struct{ method, path string }{
+		{"PUT", "/brig-a/r/gcp/storage/storage/v1/b/bkt/o/x"},
+		{"PUT", "/brig-a/r/gcp/storage/storage/v1/b/bkt"},
+		{"POST", "/brig-a/r/gcp/storage/storage/v1/b/bkt/o/x"},
+		{"POST", "/upload/storage/v1/b/other/o?uploadType=multipart"},
+		{"PUT", "/upload/storage/v1/b/bkt/o/x?uploadType=multipart"},
+	} {
+		resp, body := r.doAt("brig.internal", tc.method, tc.path, bearer(tok), "{}")
+		wantStatus(t, resp, http.StatusForbidden)
+		if !strings.Contains(body, "matches no rule of the allow list") {
+			t.Errorf("%s %s: body\n%s\nwant the rules named", tc.method, tc.path, body)
+		}
+		wantAudit(t, r.lastAudit(), "status=403", "check=request.allow.rules", "services[storage]")
+	}
+	if n := up.count(); n != served {
+		t.Fatalf("the upstream saw %d requests after the refusals, want %d", n, served)
+	}
+	if res, _ := r.creds.counts(); res != served {
+		t.Fatalf("Resolve ran %d times, want %d, one per request served", res, served)
+	}
 }
 
 func TestServicesRouteRefusesADotSegmentInAnUnprefixedDownload(t *testing.T) {

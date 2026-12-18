@@ -2575,8 +2575,9 @@ func TestRouteModesGroupsAPresetRouteByItsMode(t *testing.T) {
 }
 
 // check prints a route's request.allow, so the rules a run enforces show
-// without brig policy show. A GraphQL list that is left out allows nothing,
-// and the row says so rather than leave it out.
+// without brig policy show, one row for each of its rules. A GraphQL list
+// that is left out allows nothing, and the row says so rather than leave it
+// out.
 func TestPolicyCheckPrintsRequestAllow(t *testing.T) {
 	var p policy.Policy
 	p.Metadata.Name = "gh"
@@ -2591,6 +2592,10 @@ func TestPolicyCheckPrintsRequestAllow(t *testing.T) {
 		{Name: "gcp", Preset: "gcp", Services: []v1alpha1.Service{
 			{Name: "storage", Request: &v1alpha1.RequestPolicy{Allow: &v1alpha1.RequestAllow{Methods: []string{"GET"}}}},
 			{Name: "bigquery"},
+			{Name: "compute", Request: &v1alpha1.RequestPolicy{Allow: &v1alpha1.RequestAllow{Rules: []v1alpha1.AllowRule{
+				{Methods: []string{"GET"}, Paths: []string{"/compute/v1/projects/*/zones/*/instances"}},
+				{Methods: []string{"POST"}, Paths: []string{"/compute/v1/projects/*/zones/*/instances/*/stop"}},
+			}}}},
 		}},
 	}
 	stderr := captureStderr(t, func() { printRoutes(p) })
@@ -2605,6 +2610,8 @@ func TestPolicyCheckPrintsRequestAllow(t *testing.T) {
 			"    allow  methods GET,POST  repos brig-sh/*\n",
 		"  route gcp  preset gcp  mode endpoint\n" +
 			"    service storage  allow  methods GET\n",
+		"    service compute  allow rule  methods GET  paths /compute/v1/projects/*/zones/*/instances\n" +
+			"    service compute  allow rule  methods POST  paths /compute/v1/projects/*/zones/*/instances/*/stop\n",
 	} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("stderr lacks\n%s\nin:\n%s", want, stderr)
