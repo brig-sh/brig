@@ -6,6 +6,8 @@ package hostagent
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -231,6 +233,39 @@ func TestFilterDropsAnotherDeploymentsSandbox(t *testing.T) {
 	}
 	if _, ok := src.Parse(theirs, "", ""); ok {
 		t.Error("sent a journal line for another deployment")
+	}
+}
+
+// A run journal line written after the tick read the journal is still sent when
+// it binds this deployment's sandbox. The reporter reads the journal after the
+// tick's set is taken, so the line must be judged afresh: a line dropped here
+// would move the journal's offset past it, and the sandbox would never be sent.
+func TestAJournalLineWrittenAfterTheTickSetIsSent(t *testing.T) {
+	e := newEnv(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	c := e.config(srv, func() map[string]bool { return map[string]bool{} })
+	touchJournal(t, e.stateDir)
+	v := newSandboxView(e.stateDir, testDeployment, nil, bootsOf(map[string]time.Time{"brig-a": testBoot}))
+	// The filter is built the way the agent builds it, with the tick's view.
+	p, ok, reason := e.gate().check()
+	if !ok {
+		t.Fatalf("the test host did not pass the gate: %s", reason)
+	}
+	files := hostlease.ReportFilesFor(e.stateDir, testDeployment)
+	_, f, err := c.build(e.stateDir, e.stateDir, files, p, v, func(string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The tick takes its set before the run writes its line.
+	v.refresh()
+	f.refresh(v.Mine())
+	journal(t, e.stateDir, "brig-a", testDeployment)
+
+	src := f.wrap(controlroom.RunJournalSource(e.stateDir), testDeployment)
+	line := `{"v":1,"sandbox":"brig-a","deployment":"` + testDeployment + `"}`
+	if _, ok := src.Parse(line, "", ""); !ok {
+		t.Error("dropped a journal line that binds this deployment's sandbox")
 	}
 }
 
