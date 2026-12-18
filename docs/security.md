@@ -713,14 +713,17 @@ the upload only through the broker.
   suffix. A service that allows `POST` has to list paths that name their verb
   exactly, such as `/v2/entries:list`. `methods: [GET, POST]` with
   `/v1/projects/*` also allows `POST /v1/projects/x:setIamPolicy`.
-- Every method of a `request.allow` applies to every path of it. A
-  `storage` list that allows `PUT` for uploads and lists
+- Without `rules`, every method of a `request.allow` applies to every
+  path of it. A `storage` list that allows `PUT` for uploads and lists
   `/storage/v1/b/<bucket>/o/*` for reads also allows the object update,
   which can change an object's ACL. With `/storage/v1/b/<bucket>` it also
   allows the bucket update, which can change the bucket's ACLs, lifecycle
-  rules and retention. Only the IAM of the credential stops either call.
-  Uniform bucket-level access turns ACLs off, so neither call can change
-  one.
+  rules and retention. `request.allow.rules` gives each path its own
+  methods, so `PUT` can be held to the upload paths. A rule that allows a
+  method on a path still allows every call of that method there: only the
+  IAM of the credential narrows what one call can change. For example, an
+  upload can set the new object's ACL with the `predefinedAcl` query
+  parameter.
 - The logging read names its project in the JSON body, so only the IAM of the
   credential narrows which project's logs are read.
 - The broker does not read request bodies, so a method override in a
