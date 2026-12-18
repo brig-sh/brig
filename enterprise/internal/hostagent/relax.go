@@ -191,7 +191,7 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 		case ok && want != nil && scope == kept.Policy.Scope:
 			// The loop below puts the relaxation in force now on it.
 			delete(x.unreverted, name)
-		case p.rel != nil && !p.rel.Active(now), p.rel == nil && !now.Before(p.until):
+		case !p.within(now):
 			// Past its not_after, or past the longest swap an enforcer
 			// holds: the enforcer put the base back itself.
 			delete(x.unreverted, name)
@@ -292,7 +292,10 @@ func (x *relaxer) failedAgain(name string, err error) bool {
 }
 
 // release puts the base back on each sandbox this agent relaxed whose
-// relaxation is still before its not_after. It is for an agent that exits
+// relaxation is still before its not_after, and on each sandbox in
+// unreverted whose reverted line is still owed while it is inside its retry
+// bound: one that left the running set while relaxed, or whose journaled
+// relaxation the lease no longer holds. It is for an agent that exits
 // because the host was logged out, failed its gate, or was refused or
 // revoked: what this agent put in force is known only to it, and no agent is
 // left to end it early. It is best effort and waits at most releaseBudget; a
@@ -301,14 +304,29 @@ func (x *relaxer) failedAgain(name string, err error) bool {
 func (x *relaxer) release(now time.Time) (written int) {
 	type result struct {
 		name string
-		cur  *hostlease.Relaxation
-		err  error
+		id   string
+		// ends is when the enforcer ends the relaxation, as the log says it.
+		ends string
+		// pending is set for an entry of unreverted, unset for one of
+		// applied.
+		pending bool
+		err     error
 	}
 	var todo []result
 	for name, cur := range x.applied {
 		if cur.Active(now) {
-			todo = append(todo, result{name: name, cur: cur})
+			todo = append(todo, result{name: name, id: cur.ID, ends: cur.NotAfter.Format(time.RFC3339)})
 		}
+	}
+	for name, p := range x.unreverted {
+		if _, dup := x.applied[name]; dup || !p.line || !p.within(now) {
+			continue
+		}
+		ends := "not_after"
+		if p.rel != nil {
+			ends = p.rel.NotAfter.Format(time.RFC3339)
+		}
+		todo = append(todo, result{name: name, id: p.lineID(), ends: ends, pending: true})
 	}
 	// One at a time: sandboxes on hull's shared network share one gateway.
 	// The channel holds every result, so the goroutine ends even after a
@@ -328,11 +346,15 @@ func (x *relaxer) release(now time.Time) (written int) {
 		case r := <-results:
 			if r.err != nil {
 				x.logf("could not end the relaxation of %s on exit: %s; its enforcer ends it at %s",
-					r.name, cleanReason(r.err), r.cur.NotAfter.Format(time.RFC3339))
+					r.name, cleanReason(r.err), r.ends)
 				continue
 			}
-			delete(x.applied, r.name)
-			x.line(now, r.cur.ID, r.name, relaxReverted)
+			if r.pending {
+				delete(x.unreverted, r.name)
+			} else {
+				delete(x.applied, r.name)
+			}
+			x.line(now, r.id, r.name, relaxReverted)
 			written++
 		case <-timeout.C:
 			x.logf("gave up ending %d relaxations on exit after %s; their enforcers end them at not_after", n, releaseBudget)
@@ -340,6 +362,28 @@ func (x *relaxer) release(now time.Time) (written int) {
 		}
 	}
 	return written
+}
+
+// within reports whether p is still inside its retry bound at now: before
+// the not_after of its relaxation, or, with that not known, before until.
+func (p pendingRevert) within(now time.Time) bool {
+	if p.rel != nil {
+		return p.rel.Active(now)
+	}
+	return now.Before(p.until)
+}
+
+// pending reports whether a revert is still being asked again inside its
+// retry bound. The agent does not exit for being idle while one is: a
+// sandbox that left the running set while relaxed would otherwise keep the
+// relaxation until not_after with no agent to put the base back.
+func (x *relaxer) pending(now time.Time) bool {
+	for _, p := range x.unreverted {
+		if p.within(now) {
+			return true
+		}
+	}
+	return false
 }
 
 // swap puts want in force on name, and reports whether it took.
