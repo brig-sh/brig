@@ -61,6 +61,16 @@ func linuxMonitor(hv string) (string, error) {
 		"use hvi, cloud-hypervisor, qemu or firecracker", hv)
 }
 
+// LinuxMonitorOpensVhostVsock reports whether the monitor that linuxMonitor
+// picks opens the host's /dev/vhost-vsock. Only qemu does: it backs the
+// guest's vhost-vsock device, over which urunc exec reaches the agent.
+// hvi, cloud-hypervisor and firecracker serve vsock in userspace behind a
+// host unix socket, and urunc asks for the device on qemu only.
+func LinuxMonitorOpensVhostVsock(hv string) bool {
+	monitor, err := linuxMonitor(hv)
+	return err == nil && monitor == "qemu"
+}
+
 // LinuxMonitorBinary is the program urunc looks up on PATH for the monitor
 // that linuxMonitor picks. brig doctor asks for it, so a host that has the
 // monitor a run boots on reads ok and a host that has some other one does not.
