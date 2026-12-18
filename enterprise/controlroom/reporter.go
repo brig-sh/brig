@@ -436,6 +436,11 @@ func (r *Reporter) send(ctx context.Context, src Source, batch []pending, now ti
 	r.stats.Accepted += res.Accepted
 	r.stats.Duplicates += res.Duplicates
 	r.stats.Rejected += res.Rejected
+	if probe && res.Rejected == len(evs) && res.Accepted == 0 && res.Duplicates == 0 && allNewForm(evs) {
+		// A deployment older than the form: the next line probes again.
+		r.probed[src.Kind] = false
+		return batch, nil
+	}
 	if probe && res.Rejected == len(evs) && res.Accepted == 0 && res.Duplicates == 0 {
 		// The probe was not stored as its kind, so this deployment
 		// does not take the kind. The offset stays, so nothing is
@@ -446,6 +451,17 @@ func (r *Reporter) send(ctx context.Context, src Source, batch []pending, now ti
 		return nil, nil
 	}
 	return batch, nil
+}
+
+// allNewForm reports whether every event is of a form a deployment that
+// takes its kind can still reject: Event.NewForm.
+func allNewForm(evs []Event) bool {
+	for _, e := range evs {
+		if !e.NewForm {
+			return false
+		}
+	}
+	return len(evs) > 0
 }
 
 // startAtEnd sets a file with no offset yet to its current end.

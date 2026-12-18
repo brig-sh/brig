@@ -27,7 +27,7 @@ const (
 // BrokerAuditSource sends the refusals in the credential broker's audit log,
 // <stateDir>/host/broker/audit.log, which the broker rotates to audit.log.1.
 // A line goes as the broker wrote it, with secret shapes in path, cause,
-// method and tool redacted.
+// method, tool and server redacted.
 func BrokerAuditSource(stateDir string) Source {
 	return Source{
 		Kind: KindBrokerDecision, Root: stateDir, Dir: "host/broker", Rotated: ".1",
@@ -163,20 +163,63 @@ func logfmtValue(s string) string {
 }
 
 // redactedFields are the fields of a broker line that can hold what a
-// request carried: the path a guest asked for, an upstream's error, and the
-// method and the tool of an MCP message, which are names the guest wrote.
-var redactedFields = map[string]bool{"path": true, "cause": true, "method": true, "tool": true}
+// request carried: the path a guest asked for and an upstream's error. On an
+// MCP line, the method and the tool come from the guest's message, and on
+// one refused before the proxy, the server comes from the guest's path.
+var redactedFields = map[string]bool{"path": true, "cause": true, "method": true, "tool": true, "server": true}
 
-// mcpRefused starts the verdict of an MCP message the broker's proxy refused.
-const mcpRefused = "refused:"
+// clipBytes is the most the broker writes of an MCP line's server, method or
+// tool. The proxy cuts a method or a tool there with no mark, and the broker
+// cuts a longer server there and adds "...".
+const clipBytes = 64
+
+// clipFiller completes a secret the broker cut. Most patterns end in an
+// open run of characters that takes it. Three do not: an AWS key id, which
+// has a fixed length, a JWT cut before its last part, and a private key cut
+// before its end line. Those stay as the cut left them.
+var clipFiller = strings.Repeat("0", 64)
+
+// redactField redacts the secret shapes in v, a field of a broker line. A v
+// of clipBytes or more may have been cut, which can leave a secret too short
+// for its pattern, so v is redacted again as if the secret went on.
+func redactField(v string) string {
+	r := Redact(v)
+	body, mark := strings.CutSuffix(r, "...")
+	if len(strings.TrimSuffix(v, "...")) < clipBytes {
+		return r
+	}
+	if p := Redact(body + clipFiller); !strings.HasSuffix(p, clipFiller) {
+		// A pattern took the filler, so a secret ran to the cut.
+		r = p
+		if mark {
+			r += "..."
+		}
+	}
+	return r
+}
+
+// mcpRequestRefused are the verdicts of an MCP message from the guest that
+// the proxy refused and answered itself, with a JSON-RPC error under status
+// 200 or 202. The proxy's other refusals are about what the server sent: a
+// response too large after the call ran, or a request the server made, which
+// the server can make as often as it likes. Those go only at a status of 400
+// or more, like any other line.
+var mcpRequestRefused = map[string]bool{
+	"refused:tool": true, "refused:method": true, "refused:params": true,
+	"refused:batch": true, "refused:parse": true, "refused:invalid": true,
+}
 
 // parseBroker keeps a refusal: a line with a status of 400 or more, one with
 // a check and no status, which the broker writes for a tool call it rewrote
-// and a diverted connection it did not serve, or an MCP line with a refused
-// verdict. The MCP proxy answers most of what it refuses with a JSON-RPC
+// and a diverted connection it did not serve, or an MCP line whose verdict
+// refuses the guest's message. The MCP proxy answers those with a JSON-RPC
 // error under status 200, so the status alone would pass a refused tool for
 // a call served. A request served is most of the log and none of the
 // ledger's business, so it does not leave the host.
+//
+// A deployment that reads a broker line by its status alone rejects such an
+// MCP line. The event says so, so the Reporter does not take the rejection
+// for one of the kind.
 func parseBroker(line, _, _ string) (Event, bool) {
 	fields, ok := logfmtFields(line)
 	if !ok {
@@ -201,11 +244,17 @@ func parseBroker(line, _, _ string) (Event, bool) {
 		}
 	}
 	parsed := map[string]any{}
+	newForm := false
 	if status != "" {
 		n, err := strconv.Atoi(status)
-		refused := kind == "mcp" && strings.HasPrefix(verdict, mcpRefused)
-		if err != nil || (n < 400 && !refused) {
+		if err != nil {
 			return Event{}, false
+		}
+		if n < 400 {
+			if kind != "mcp" || !mcpRequestRefused[verdict] {
+				return Event{}, false
+			}
+			newForm = true
 		}
 		parsed["status"] = n
 	} else if check == "" {
@@ -229,7 +278,7 @@ func parseBroker(line, _, _ string) (Event, bool) {
 		if !redactedFields[f.key] {
 			continue
 		}
-		if v := Redact(f.value); v != f.value {
+		if v := redactField(f.value); v != f.value {
 			line = line[:f.start] + logfmtValue(v) + line[f.end:]
 			redacted = true
 		}
@@ -238,7 +287,7 @@ func parseBroker(line, _, _ string) (Event, bool) {
 		line += " redacted=true"
 		parsed["redacted"] = true
 	}
-	return Event{Kind: KindBrokerDecision, Sandbox: sandbox, Line: line, Parsed: parsed}, true
+	return Event{Kind: KindBrokerDecision, Sandbox: sandbox, Line: line, Parsed: parsed, NewForm: newForm}, true
 }
 
 // parseRun sends a journal line as written. The journal holds names and
