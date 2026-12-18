@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/brig-sh/brig/internal/runtime"
 )
 
 // projectEntry is the entry a session of target in root would record.
@@ -188,9 +190,9 @@ func TestAProjectAndTheStateDirectoryMayNotContainEachOther(t *testing.T) {
 // sandbox's egress, lives in the egress directory under the gateway
 // directory. A host directory a guest mounts may not hold the gateway
 // directory, nor lie inside the egress directory: the guest runs as you, and
-// the socket's mode does not keep it out. The project is checked with the
-// gateway directory moved away from the state directory, and the guest home
-// and the project are checked at the boot.
+// the socket's mode does not keep it out. The guest home and the project are
+// checked at the boot, where the backend is known; CheckProjectState runs
+// before it is, and leaves the gateway directory to the boot.
 func TestAMountMayNotReachTheGatewayDirectory(t *testing.T) {
 	isolateState(t)
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -202,7 +204,7 @@ func TestAMountMayNotReachTheGatewayDirectory(t *testing.T) {
 	t.Setenv("BRIG_STATE_DIR", filepath.Join(base, "state"))
 	home := filepath.Join(base, "home")
 
-	if err := CheckProjectState(home); err == nil || !strings.Contains(err.Error(), "gateway directory") {
+	if err := CheckProjectState(home); err != nil {
 		t.Errorf("CheckProjectState of a project holding the gateway directory: %v", err)
 	}
 	for name, c := range map[string]*Config{
@@ -224,6 +226,43 @@ func TestAMountMayNotReachTheGatewayDirectory(t *testing.T) {
 	} {
 		if err := c.mountRefusal(); err != nil {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Only a runtime that bind-mounts the guest home and the project is held to
+// the gateway refusal. A container that shares the host kernel connects to a
+// host unix socket through a bind mount; a hull microVM, on vz, hvi or
+// Linux, gets its shares over virtio-fs or 9p, where a socket file has
+// nothing behind it in the guest. So `--home ~` holding the gateway directory
+// is refused on nerdctl and docker, and runs on hull.
+func TestTheGatewayRefusalFollowsTheBackend(t *testing.T) {
+	isolateState(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := filepath.Join(base, "home", "gw")
+	t.Setenv("BRIG_GATEWAY_DIR", gw)
+	t.Setenv("BRIG_STATE_DIR", filepath.Join(base, "state"))
+	home := filepath.Join(base, "home")
+	mounts := map[string]func(rt runtime.Runtime) *Config{
+		"a guest home holding the gateway directory": func(rt runtime.Runtime) *Config {
+			return &Config{Runtime: rt, Workspace: home}
+		},
+		"a project inside the egress directory": func(rt runtime.Runtime) *Config {
+			p := filepath.Join(gw, "egress")
+			return &Config{Runtime: rt, Workspace: filepath.Join(base, "w"), Project: p, ProjectReal: p}
+		},
+	}
+	for name, mount := range mounts {
+		for _, kind := range []string{"nerdctl", "docker"} {
+			if err := mount(&kindRecorder{kind: kind}).mountRefusal(); err == nil {
+				t.Errorf("%s on %s was not refused", name, kind)
+			}
+		}
+		if err := mount(&kindRecorder{kind: "hull"}).mountRefusal(); err != nil {
+			t.Errorf("%s on hull: %v", name, err)
 		}
 	}
 }
