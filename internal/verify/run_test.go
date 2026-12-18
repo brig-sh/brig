@@ -73,7 +73,7 @@ func TestRunLeavesNoGrandchildBehindOnTimeout(t *testing.T) {
 	cosignTimeout = 200 * time.Millisecond
 
 	pidFile := filepath.Join(t.TempDir(), "pid")
-	if _, err := run("/bin/sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait"); err == nil {
+	if _, err := run(nil, "/bin/sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait"); err == nil {
 		t.Fatal("a hanging cosign returned no error")
 	}
 	waitGone(t, grandchildPID(t, pidFile))
@@ -86,10 +86,10 @@ func TestRunReportsATimeoutAsTimedOut(t *testing.T) {
 	t.Cleanup(func() { cosignTimeout = orig })
 	cosignTimeout = 200 * time.Millisecond
 
-	if _, err := run("false"); err == nil || errors.Is(err, errTimedOut) {
+	if _, err := run(nil, "false"); err == nil || errors.Is(err, errTimedOut) {
 		t.Errorf("a cosign that exits non-zero at once reads as a timeout: %v", err)
 	}
-	if _, err := run("/bin/sh", "-c", "sleep 5 & wait"); !errors.Is(err, errTimedOut) {
+	if _, err := run(nil, "/bin/sh", "-c", "sleep 5 & wait"); !errors.Is(err, errTimedOut) {
 		t.Errorf("a cosign cut off at the deadline does not read as a timeout: %v", err)
 	}
 }
@@ -123,7 +123,7 @@ func TestRunKillsTheGroupOnInterruptAndReraises(t *testing.T) {
 	var runErr error
 	go func() {
 		defer close(finished)
-		_, runErr = run("/bin/sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
+		_, runErr = run(nil, "/bin/sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
 	}()
 	// The seams are put back only after run has returned.
 	t.Cleanup(func() {
@@ -173,7 +173,7 @@ func TestRunLeavesAnIgnoredSignalAlone(t *testing.T) {
 	stopSignals = func(chan<- os.Signal) {}
 	reraise = func(s os.Signal) { t.Errorf("raised %v with no signal received", s) }
 
-	if _, err := run("true"); err != nil {
+	if _, err := run(nil, "true"); err != nil {
 		t.Fatal(err)
 	}
 	if slices.Contains(asked, os.Signal(syscall.SIGHUP)) {
@@ -203,7 +203,7 @@ func TestRunAsksForNoSignalWhenAllAreIgnored(t *testing.T) {
 	stopSignals = func(chan<- os.Signal) {}
 	reraise = func(s os.Signal) { t.Errorf("raised %v with no signal received", s) }
 
-	if _, err := run("true"); err != nil {
+	if _, err := run(nil, "true"); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 0 {
@@ -225,7 +225,7 @@ func TestRunTimesOutWhenAllSignalsAreIgnored(t *testing.T) {
 	stopSignals = func(chan<- os.Signal) {}
 
 	pidFile := filepath.Join(t.TempDir(), "pid")
-	_, err := run("/bin/sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
+	_, err := run(nil, "/bin/sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
 	if !errors.Is(err, errTimedOut) {
 		t.Errorf("a cosign cut off at the deadline does not read as a timeout: %v", err)
 	}
@@ -246,7 +246,7 @@ func TestRunAsksForEverySignalThatEndsBrig(t *testing.T) {
 	stopSignals = func(chan<- os.Signal) {}
 	reraise = func(s os.Signal) { t.Errorf("raised %v with no signal received", s) }
 
-	if _, err := run("true"); err != nil {
+	if _, err := run(nil, "true"); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {

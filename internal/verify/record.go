@@ -210,7 +210,7 @@ func (p Policy) Blob(file, sig, cert string) Result {
 	if _, err := lookPath(p.Cosign); err != nil {
 		return Result{Policy: p, Outcome: NoTooling, Image: file}
 	}
-	out, err := run(p.Cosign,
+	out, err := run(nil, p.Cosign,
 		"verify-blob",
 		"--certificate", cert,
 		"--signature", sig,

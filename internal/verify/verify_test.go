@@ -20,7 +20,7 @@ func stub(t *testing.T, found bool, output string, err error) {
 		}
 		return "/usr/bin/cosign", nil
 	}
-	run = func(string, ...string) (string, error) { return output, err }
+	run = func([]string, string, ...string) (string, error) { return output, err }
 }
 
 func TestImageDecisionTable(t *testing.T) {
@@ -65,7 +65,7 @@ func digestStub(t *testing.T, triangulate string, triErr error, verifyErr error)
 	origLook, origRun := lookPath, run
 	t.Cleanup(func() { lookPath, run = origLook, origRun })
 	lookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
-	run = func(_ string, args ...string) (string, error) {
+	run = func(_ []string, _ string, args ...string) (string, error) {
 		if len(args) == 0 {
 			return "", nil
 		}
@@ -143,7 +143,7 @@ func TestVerifyThirdPartyMakesNoCosignCall(t *testing.T) {
 	t.Cleanup(func() { lookPath, run = origLook, origRun })
 	lookPath = func(string) (string, error) { return "/usr/bin/cosign", nil }
 	calls := 0
-	run = func(_ string, args ...string) (string, error) {
+	run = func(_ []string, _ string, args ...string) (string, error) {
 		calls++
 		return "", nil
 	}
@@ -322,7 +322,7 @@ func TestRunGivesUpOnAHangingCosign(t *testing.T) {
 	// on a shell that execs a lone command the sleep would die with the shell
 	// and the test would pass without proving anything.
 	start := time.Now()
-	_, err := run("/bin/sh", "-c", "sleep 5 & wait")
+	_, err := run(nil, "/bin/sh", "-c", "sleep 5 & wait")
 	if err == nil {
 		t.Fatal("a hanging cosign returned no error")
 	}
