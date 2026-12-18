@@ -162,16 +162,26 @@ func (f *fakeSwapper) SwapEgress(name string, relaxed runtime.Egress, until time
 
 func (f *fakeSwapper) RevertEgress(string) error { return f.err }
 
+// relaxedReporting is the relaxed fixture with the report capability added,
+// signed again: a run applies a relaxation only under a lease that lets an
+// agent run to end it.
+func relaxedReporting(t *testing.T, s signer) Lease {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(relaxedFixture), &m); err != nil {
+		t.Fatal(err)
+	}
+	m["capabilities"] = []string{CapabilityReport}
+	return s.verified(t, m, testNow, nil)
+}
+
 // A run under a lease with a relaxation in force boots on the base policy,
 // gets the relaxation swapped in until not_after, and its journal line names
 // the relaxation. Where the swap is refused, or the lease has none, the line
 // says "" and the sandbox stays on the base.
 func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
 	s := newSigner(t)
-	relaxed, err := verifyBytes(t, s, []byte(relaxedFixture))
-	if err != nil {
-		t.Fatal(err)
-	}
+	relaxed := relaxedReporting(t, s)
 	plain := s.verified(t, statementMap(policyMap("policy:team-egress", 1, docObject)), testNow, nil)
 	for name, tc := range map[string]struct {
 		lease   Lease
@@ -417,5 +427,59 @@ func TestTheStoreKeepsTheIssuedAtOfTheFloor(t *testing.T) {
 	}
 	if got := st.FloorIssued(testDeployment)["team"]; !got.Equal(raised.IssuedAt) || st.Floors(testDeployment)["team"] != 6 {
 		t.Errorf("after a higher head_seq: floor %v, issued_at %v", st.Floors(testDeployment), got)
+	}
+}
+
+// Only the reporting agent ends a relaxation early or puts the base back at
+// logout. A lease that does not grant the report capability, or a stop
+// marker that keeps the agent from starting, leaves no agent to do either,
+// so the run is not relaxed: nothing is swapped, the line names no
+// relaxation, and the run says why.
+func TestARelaxationIsNotAppliedWithoutAnAgentToEndIt(t *testing.T) {
+	s := newSigner(t)
+	noReport, err := verifyBytes(t, s, []byte(relaxedFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		lease  Lease
+		marker bool
+		want   string
+	}{
+		"no report capability": {noReport, false, "does not grant the report capability"},
+		"a stop marker":        {relaxedReporting(t, s), true, "the reporting agent is stopped (refused)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			rec, ls := s.record(), NewLeaseStore(state)
+			if err := ls.Accept(rec.Deployment, tc.lease); err != nil {
+				t.Fatal(err)
+			}
+			if tc.marker {
+				if err := WriteStopMarker(state, testDeployment, "refused", testNow); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := &fakeSwapper{}
+			var out strings.Builder
+			r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+				Runtime: func() (any, error) { return f, nil }, Leases: func() (*LeaseStore, error) { return ls, nil }, Out: &out}
+			l := tc.lease
+			r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &l, record: &rec})
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: wrap.BootRecord{BootedAt: testNow}})
+			if len(f.swapped) != 0 {
+				t.Errorf("a relaxation no agent could end was swapped in: %v", f.swapped)
+			}
+			got := readJournal(t, state)
+			if len(got) != 1 {
+				t.Fatalf("lines = %v, want one", got)
+			}
+			if id, has := got[0]["relaxation_id"]; has {
+				t.Errorf("the line names relaxation %v", id)
+			}
+			if !strings.Contains(out.String(), tc.want) || !strings.Contains(out.String(), "runs under the base policy") {
+				t.Errorf("output = %q, want %q", out.String(), tc.want)
+			}
+		})
 	}
 }
