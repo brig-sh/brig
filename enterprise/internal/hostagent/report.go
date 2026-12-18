@@ -492,7 +492,9 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 				return
 			}
 		}
-		if !live && now.Sub(lastActive) >= idle {
+		// A revert still asked again inside its bound keeps the agent: it is
+		// the only one that knows to put that sandbox's base back.
+		if !live && now.Sub(lastActive) >= idle && !rx.pending(now) {
 			logf("no sandbox live and nothing unsent for %s; exiting", idle)
 			return
 		}
