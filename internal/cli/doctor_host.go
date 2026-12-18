@@ -63,8 +63,9 @@ const bundleCarriesThem = "the runtime bundle carries them; see the bundle line 
 // A run as root uses the node-wide install and maps no subordinate IDs.
 //
 // They are asked of every runtime that boots the bundle's urunc on Linux:
-// nerdctl, and hull on Linux, which needs the same vsock device, subordinate
-// IDs and monitor, and CNI plugins where it looks for them. Docker and the
+// nerdctl, and hull on Linux, which needs the same subordinate IDs and
+// monitor, the vsock device when that monitor is qemu, and CNI plugins where
+// it looks for them. Docker and the
 // macOS hull get none. So does the rootless /dev/kvm question.
 //
 // hypervisor is what a run would ask for: BRIG_HYPERVISOR, or the agent's own
@@ -78,7 +79,11 @@ func linuxHostRows(rt runtime.Runtime, hypervisor string) []check {
 		rows = append(rows, subIDCheck("/etc/subuid", "/etc/subgid"), userNSCheck(rt), uidmapCheck())
 	}
 	// /dev/kvm has the virtual line already, which asks what a rootless run keeps.
-	rows = append(rows, devicesCheck("/dev/vhost-vsock"))
+	// /dev/vhost-vsock only for the monitor that opens it; see
+	// LinuxMonitorOpensVhostVsock.
+	if runtime.LinuxMonitorOpensVhostVsock(hypervisor) {
+		rows = append(rows, devicesCheck("/dev/vhost-vsock"))
+	}
 	// Past the gate above, a hull is hull on Linux, and it needs no CNI
 	// plugin: brig puts each networked sandbox there on a hull network
 	// gateway, which urunc joins hvi to, and never on hull's CNI bridge.
