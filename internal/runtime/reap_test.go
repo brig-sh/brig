@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The record is the only handle anything has on a gateway process, so it is
@@ -82,6 +83,110 @@ func TestReplacingAGatewayThatCannotBeStoppedIsRefused(t *testing.T) {
 	}
 	if _, statErr := os.Stat(gatewaySpecPath(sock)); statErr == nil {
 		t.Error("a spec was recorded for rules no running gateway received")
+	}
+}
+
+// A gateway left running without its record is still stopped. The process
+// listening on brig's own socket with that socket on its argv can only be the
+// sandbox's gateway, and without this every later run of the sandbox was
+// refused with a remedy, `brig stop`, that could not stop it either.
+func TestStopFindsAGatewayWithoutItsRecord(t *testing.T) {
+	scratchIsolatedDir(t)
+	sock := mustSocket(t, "brig-orphan")
+	pid := startHelperGateway(t, sock, false, false)
+
+	if !stopGatewayAt(sock) {
+		t.Fatal("a gateway with no record was not stopped")
+	}
+	if alive(pid) {
+		t.Error("the gateway survived a stop that reported success")
+	}
+	if gatewayReachable(sock) {
+		t.Error("the socket still answers after the stop")
+	}
+}
+
+// Negative: with no record, only a listener that is a gateway on this socket
+// is signalled. A gateway process that does not hold the socket is never
+// found, and the listener here -- the test process itself -- is not a gateway,
+// so the stop reports the socket still taken.
+func TestStopWithoutARecordSignalsNoOtherProcess(t *testing.T) {
+	scratchIsolatedDir(t)
+	sock := mustSocket(t, "brig-bystander")
+	other := fakeGateway(t, sock)
+	listenAt(t, sock)
+
+	if stopGatewayAt(sock) {
+		t.Error("a socket held by something that is not a gateway was reported free")
+	}
+	if !alive(other) {
+		t.Error("a gateway process that does not hold the socket was signalled")
+	}
+}
+
+// A gateway that does not come up in time is stopped before the start gives up
+// on it. Left running, it could come up later and serve the socket with no
+// record beside it, which no stop could find.
+func TestAGatewayThatMissesItsStartIsStopped(t *testing.T) {
+	scratchIsolatedDir(t)
+	sock := mustSocket(t, "brig-late")
+	t.Cleanup(func() { killGatewaysOn(sock) })
+	old := gatewayReadyTimeout
+	gatewayReadyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { gatewayReadyTimeout = old })
+	// A gateway that never answers: the shell's argv reads as a gateway on
+	// sock, and it only sleeps. Not exec: that would drop the argv the stop
+	// matches on. The trap takes the sleep down with the shell.
+	bin := filepath.Join(t.TempDir(), "hull")
+	script := "#!/bin/sh\ntrap 'kill $! 2>/dev/null; exit 0' TERM\nsleep 60 &\nwait\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := startGateway(bin, sock, gatewaySubnet, gatewayAddr, Egress{}, gatewaySpec(0, Egress{})); err == nil {
+		t.Fatal("a gateway that never answered was reported ready")
+	}
+	if gws := gatewaysOn(t, sock); len(gws) != 0 {
+		t.Errorf("a failed start left a gateway behind: %q", gws)
+	}
+}
+
+// A gateway that answers only after the start's deadline is taken, not
+// stopped: a concurrent brig polling the same socket may already be using it.
+// The poll interval outlasts the deadline, so the one poll inside the wait
+// misses the gateway and only the final look can find it.
+func TestAGatewayThatAnswersJustAfterItsStartIsKept(t *testing.T) {
+	scratchIsolatedDir(t)
+	sock := mustSocket(t, "brig-tardy")
+	t.Cleanup(func() { killGatewaysOn(sock) })
+	oldReady, oldPoll := gatewayReadyTimeout, gatewayPollInterval
+	gatewayReadyTimeout, gatewayPollInterval = 300*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { gatewayReadyTimeout, gatewayPollInterval = oldReady, oldPoll })
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The shell's argv reads as a gateway on sock while it sleeps past the
+	// deadline, and the exec keeps the pid and an argv that still does.
+	bin := filepath.Join(t.TempDir(), "hull")
+	script := "#!/bin/sh\nsleep 0.5\n" +
+		"BRIG_TEST_GATEWAY_HELPER=1 exec '" + self + "' -test.run='^TestGatewayHelperProcess$' -- \"$@\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := startGateway(bin, sock, gatewaySubnet, gatewayAddr, Egress{}, gatewaySpec(0, Egress{})); err != nil {
+		t.Fatalf("a gateway that answered after the deadline was refused: %v", err)
+	}
+	if !gatewayReachable(sock) {
+		t.Fatal("the gateway that answered late was stopped")
+	}
+	pid, ok := gatewayPID(sock)
+	if !ok {
+		t.Fatal("the gateway that answered late has no record")
+	}
+	if !ownsGateway(pid, sock) || !listensOn(pid, sock) {
+		t.Errorf("the record names pid %d, which is not the gateway serving %s", pid, sock)
 	}
 }
 
