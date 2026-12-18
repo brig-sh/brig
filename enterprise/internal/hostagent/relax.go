@@ -49,6 +49,9 @@ type relaxer struct {
 	// journal is the relaxation journal the relaxation source sends.
 	journal string
 	logf    func(string, ...any)
+	// journaled reads the relaxation each running sandbox's run journaled
+	// (see sandboxView.RunningRelaxations), or is nil for none.
+	journaled func() map[string]journaledRelaxation
 
 	// applied is the relaxation in force on each sandbox, as this agent put
 	// it there.
@@ -59,6 +62,10 @@ type relaxer struct {
 	// foreign is each sandbox left unrelaxed because it did not boot under
 	// the lease's policy. It was logged once while it runs.
 	foreign map[string]bool
+	// settled is each running sandbox whose journaled relaxation this agent
+	// has taken over: swapped over, reverted, or set to be reverted. It is
+	// not asked again for that boot.
+	settled map[string]journaledRelaxation
 	// unreverted is each sandbox whose revert failed for a reason that may
 	// pass, while a relaxation may still be in force on it. Each step asks
 	// again, until a revert returns nil or an error CannotSwap matches.
@@ -81,6 +88,17 @@ type pendingRevert struct {
 	rel   *hostlease.Relaxation
 	until time.Time
 	line  bool
+	// id is the relaxation the reverted line names when rel is nil: one a
+	// run journaled, whose deadline this agent does not know.
+	id string
+}
+
+// lineID is the relaxation the reverted line of p names.
+func (p pendingRevert) lineID() string {
+	if p.rel != nil {
+		return p.rel.ID
+	}
+	return p.id
 }
 
 // releaseBudget bounds how long release waits for the reverts, so an
@@ -105,7 +123,7 @@ var releaseBudget = 2 * time.Second
 func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[string]string) {
 	if x.applied == nil {
 		x.applied, x.refused, x.foreign = map[string]*hostlease.Relaxation{}, map[string]bool{}, map[string]bool{}
-		x.unreverted = map[string]pendingRevert{}
+		x.unreverted, x.settled = map[string]pendingRevert{}, map[string]journaledRelaxation{}
 	}
 	for name, cur := range x.applied {
 		if _, ok := running[name]; ok {
@@ -131,6 +149,15 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 		if _, ok := running[name]; !ok {
 			delete(x.foreign, name)
 		}
+	}
+	for name := range x.settled {
+		if _, ok := running[name]; !ok {
+			delete(x.settled, name)
+		}
+	}
+	var journaled map[string]journaledRelaxation
+	if x.journaled != nil {
+		journaled = x.journaled()
 	}
 	kept, err := x.leases.Verified(rec, now)
 	if err != nil {
@@ -174,16 +201,36 @@ func (x *relaxer) step(now time.Time, rec hostlease.HostRecord, running map[stri
 		// scope, a lease of another scope with a relaxation of its own left
 		// the old one in force until not_after, and no reverted line went.
 		inScope := want != nil && scope == kept.Policy.Scope
+		// A relaxation a run journaled for this boot that is not the one the
+		// lease holds in force now, and that this agent has not taken over.
+		// It is checked every step, not only when the lease loses it: a run
+		// that journaled after this agent read its view was missed by the
+		// step that saw the relaxation end, and would keep it until
+		// not_after.
+		j, ran := journaled[name]
+		stale := ran && (want == nil || j.ID != want.ID) && x.settled[name] != j
 		switch {
 		case x.refused[name]:
 		case inScope && !cur.Same(want):
-			x.swap(now, name, want)
+			if x.swap(now, name, want) && ran {
+				x.settled[name] = j
+			}
 		case inScope:
 		case cur != nil && cur.Active(now):
-			x.revert(now, name, cur)
+			if x.revert(now, name, cur) && ran {
+				x.settled[name] = j
+			}
 		case cur != nil:
 			// Past its not_after: the enforcer put the base back itself.
 			delete(x.applied, name)
+		case stale:
+			// Put back, and a reverted line names the relaxation: the run's
+			// line told the deployment of it. A sandbox whose swap failed
+			// holds the base already, and the revert leaves it so. A
+			// failure that may pass is asked again until the longest swap
+			// an enforcer holds is past.
+			x.settled[name] = j
+			x.putBack(now, name, pendingRevert{id: j.ID, until: now.Add(egress.MaxSwapSpan), line: true})
 		case want != nil:
 			if !x.foreign[name] {
 				x.foreign[name] = true
@@ -209,7 +256,7 @@ func (x *relaxer) putBack(now time.Time, name string, p pendingRevert) {
 	case err == nil:
 		delete(x.unreverted, name)
 		if p.line {
-			x.line(now, p.rel.ID, name, relaxReverted)
+			x.line(now, p.lineID(), name, relaxReverted)
 		}
 	case hostlease.CannotSwap(err):
 		delete(x.unreverted, name)
@@ -271,21 +318,26 @@ func (x *relaxer) release(now time.Time) (written int) {
 	return written
 }
 
-func (x *relaxer) swap(now time.Time, name string, want *hostlease.Relaxation) {
+// swap puts want in force on name, and reports whether it took.
+func (x *relaxer) swap(now time.Time, name string, want *hostlease.Relaxation) bool {
 	err := hostlease.SwapRelaxation(x.rt, name, want)
 	switch {
 	case err == nil:
 		x.applied[name] = want
 		x.line(now, want.ID, name, relaxApplied)
+		return true
 	case hostlease.CannotSwap(err):
 		x.refused[name] = true
 		x.logf("not relaxing %s: %s; it stays on the base policy", name, cleanReason(err))
 	default:
 		x.logf("could not relax %s: %s; trying again", name, cleanReason(err))
 	}
+	return false
 }
 
-func (x *relaxer) revert(now time.Time, name string, cur *hostlease.Relaxation) {
+// revert puts the base back on name, which holds cur, and reports whether it
+// took or cannot take.
+func (x *relaxer) revert(now time.Time, name string, cur *hostlease.Relaxation) bool {
 	err := hostlease.RevertRelaxation(x.rt, name)
 	if hostlease.CannotSwap(err) {
 		// Asking again will not help: a sandbox whose resolver is gone was
@@ -296,15 +348,16 @@ func (x *relaxer) revert(now time.Time, name string, cur *hostlease.Relaxation) 
 		x.refused[name] = true
 		x.logf("could not end the relaxation of %s: %s; its enforcer ends it at %s",
 			name, cleanReason(err), cur.NotAfter.Format(time.RFC3339))
-		return
+		return true
 	}
 	if err != nil {
 		x.logf("could not end the relaxation of %s: %s; trying again, and its enforcer ends it at %s",
 			name, cleanReason(err), cur.NotAfter.Format(time.RFC3339))
-		return
+		return false
 	}
 	delete(x.applied, name)
 	x.line(now, cur.ID, name, relaxReverted)
+	return true
 }
 
 // line appends one relaxation line to the journal the relaxation source
