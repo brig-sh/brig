@@ -290,6 +290,29 @@ func TestDevicesCheckFitsTheFixToTheFailure(t *testing.T) {
 	}
 }
 
+// The devices row follows LinuxMonitorOpensVhostVsock. Asked of every
+// monitor, it failed a WSL2 host with the module unloaded and sent its user
+// to modprobe for a device the run never opens.
+func TestDevicesRowOnlyForQemu(t *testing.T) {
+	swap(t, &hostOS, "linux")
+	swap(t, &userNamespaces, func() error { return nil })
+	t.Setenv("PATH", t.TempDir())
+	for hv, want := range map[string]bool{
+		"": false, "hvi": false, "cloud-hypervisor": false, "firecracker": false,
+		"qemu": true, "not-a-monitor": false,
+	} {
+		got := false
+		for _, c := range linuxHostRows(nerdctlDoctorRuntime{}, hv) {
+			if c.Name == "devices" {
+				got = true
+			}
+		}
+		if got != want {
+			t.Errorf("hypervisor %q: devices row = %v, want %v", hv, got, want)
+		}
+	}
+}
+
 // The virtual line reports /dev/kvm, and a second line for one cause is what
 // doctor exists to stop.
 func TestLinuxHostRowsLeaveKVMToTheVirtualLine(t *testing.T) {
@@ -556,10 +579,17 @@ func TestLinuxHostRowsAskHullOnLinuxToo(t *testing.T) {
 	for _, c := range linuxHostRows(hull, "") {
 		got[c.Name] = true
 	}
-	for _, name := range []string{"subids", "userns", "uidmap", "devices", "tools"} {
+	for _, name := range []string{"subids", "userns", "uidmap", "tools"} {
 		if !got[name] {
 			t.Errorf("no %s row for hull on Linux: %v", name, got)
 		}
+	}
+	got = map[string]bool{}
+	for _, c := range linuxHostRows(hull, "qemu") {
+		got[c.Name] = true
+	}
+	if !got["devices"] {
+		t.Errorf("no devices row for hull on Linux on qemu: %v", got)
 	}
 
 	asked := ""

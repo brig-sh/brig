@@ -230,7 +230,8 @@ install. Each user can then run `brig-ctl rootless` against the shared tree.
 For either rootless route, someone with root must prepare the host once:
 
 - a subuid range
-- access to `/dev/kvm` and `/dev/vhost-vsock`
+- access to `/dev/kvm`, and to `/dev/vhost-vsock` for runs on qemu
+  (the default monitor, hvi, does not open it)
 - the `uidmap` package
 - an AppArmor profile, on Ubuntu 24.04 and later
 

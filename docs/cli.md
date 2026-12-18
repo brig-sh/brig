@@ -725,7 +725,8 @@ bundle without its launcher. See
 
 On Linux with nerdctl or hull, or with no runtime yet, `doctor` adds what a
 run needs from the host: `subids`, `userns` and `uidmap` for a user other than
-root, `devices` (`/dev/vhost-vsock`) for every user, and `cni` for every user
+root, `devices` (`/dev/vhost-vsock`) when the run's monitor is qemu, the only
+one that opens it, and `cni` for every user
 of nerdctl or of no runtime yet. hull on Linux has no `cni` line: Brig puts
 its sandboxes on a hull network gateway, never on hull's CNI bridge. These
 lines do not change the exit status.
