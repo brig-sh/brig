@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/brig-sh/brig/internal/egress"
@@ -174,7 +175,24 @@ func (h *hull) RevertEgress(name string) error {
 // ownGateway returns the control socket of the gateway that serves the
 // sandbox alone. A sandbox on the shared gateway gets an error that wraps
 // ErrNoSwapAPI: it cannot swap, and a caller stops asking rather than retry.
+//
+// A sandbox that has a gateway of its own, which does not answer, gets a
+// plain error instead. sandboxGateway would fall through to a stale slot on
+// the shared network, and ErrNoSwapAPI there would stop the retries of a
+// revert that has to land once the gateway answers again. The check is here
+// and not in sandboxGateway, as `brig network publish` reads that too.
 func ownGateway(name string) (string, error) {
+	if own, err := isolatedSocket(name); err == nil {
+		_, statErr := os.Lstat(own)
+		_, recorded := lookupSandboxNet(name)
+		if statErr == nil || recorded {
+			if !gatewayReachable(own) {
+				return "", fmt.Errorf("the gateway of %s did not answer, so its egress "+
+					"cannot be swapped or reverted now", name)
+			}
+			return own, nil
+		}
+	}
 	sock, _, err := sandboxGateway(name)
 	if err != nil {
 		return "", err

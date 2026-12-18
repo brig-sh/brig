@@ -382,3 +382,49 @@ func TestNerdctlSwapToADeadControlSocketCannotSwap(t *testing.T) {
 		t.Errorf("revert: %v, want a plain error to try again", err)
 	}
 }
+
+// A sandbox whose own gateway does not answer is not read as one on the
+// shared network, though a stale slot there names it. Its swap and its
+// revert get a plain error, so a caller tries the revert again rather than
+// stop as it would on ErrNoSwapAPI.
+func TestHullRetriesAnIsolatedGatewayThatDoesNotAnswer(t *testing.T) {
+	const sandbox = "brig-claude-web"
+	for name, leave := range map[string]func(t *testing.T){
+		"its socket is there": func(t *testing.T) {
+			sock, err := isolatedSocket(sandbox)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln.(*net.UnixListener).SetUnlinkOnClose(false)
+			_ = ln.Close()
+		},
+		"its network is recorded": func(t *testing.T) {
+			if _, err := sandboxNet(sandbox); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := sharedGatewayAt(t, sandbox, 5)
+			leave(t)
+			h := &hull{bin: "hull"}
+			err := h.SwapEgress(sandbox, Egress{Default: "allow"}, time.Now().Add(time.Hour))
+			if err == nil || errors.Is(err, ErrNoSwapAPI) || !strings.Contains(err.Error(), "did not answer") {
+				t.Errorf("swap: %v, want a plain error that the gateway did not answer", err)
+			}
+			err = h.RevertEgress(sandbox)
+			if err == nil || errors.Is(err, ErrNoSwapAPI) || !strings.Contains(err.Error(), "did not answer") {
+				t.Errorf("revert: %v, want a plain error that the gateway did not answer", err)
+			}
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if len(g.swaps) != 0 {
+				t.Errorf("the shared gateway got %q", g.swaps)
+			}
+		})
+	}
+}
