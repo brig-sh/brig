@@ -78,6 +78,8 @@ type swapRuntime struct {
 	err     error
 	swaps   []string
 	reverts []string
+	// asked counts every revert asked for, failed or not.
+	asked int
 }
 
 func (s *swapRuntime) SwapEgress(name string, relaxed runtime.Egress, until time.Time) error {
@@ -89,6 +91,7 @@ func (s *swapRuntime) SwapEgress(name string, relaxed runtime.Egress, until time
 }
 
 func (s *swapRuntime) RevertEgress(name string) error {
+	s.asked++
 	if s.err != nil {
 		return s.err
 	}
@@ -203,8 +206,8 @@ func TestTheFirstStepPutsBackARelaxationThatEndedWhileNoAgentRan(t *testing.T) {
 }
 
 // The first step's revert of what an earlier agent may have left is asked
-// again after a failure that may pass, and logged each time, until it is
-// done. No line goes for it, as this agent applied nothing.
+// again after a failure that may pass, until it is done. The failure is
+// logged once. No line goes for it, as this agent applied nothing.
 func TestTheFirstStepRetriesARevertThatFailed(t *testing.T) {
 	r := newRelaxEnv(t)
 	r.keepRelaxed(t, testNow, nil)
@@ -212,8 +215,8 @@ func TestTheFirstStepRetriesARevertThatFailed(t *testing.T) {
 	r.rt.err = errors.New("the resolver did not answer")
 	r.rx.step(testNow, r.rec, running)
 	r.rx.step(testNow.Add(time.Minute), r.rec, running)
-	if len(r.logs) != 2 || !strings.Contains(r.logs[0], "trying again") {
-		t.Fatalf("logs = %q, want each failed revert logged", r.logs)
+	if r.rt.asked != 2 || len(r.logs) != 1 || !strings.Contains(r.logs[0], "trying again") {
+		t.Fatalf("asked %d, logs = %q, want the revert asked twice and logged once", r.rt.asked, r.logs)
 	}
 	r.rt.err = nil
 	r.rx.step(testNow.Add(2*time.Minute), r.rec, running)
@@ -246,13 +249,13 @@ func TestTheFirstStepStopsRetryingPastTheLongestSwap(t *testing.T) {
 	r.rt.err = errors.New("the resolver did not answer")
 	r.rx.step(testNow, r.rec, running)
 	r.rx.step(testNow.Add(egress.MaxSwapSpan-time.Minute), r.rec, running)
-	if len(r.logs) != 2 {
-		t.Fatalf("logs = %q, want the revert asked again before the longest swap ends", r.logs)
+	if r.rt.asked != 2 {
+		t.Fatalf("asked %d, want the revert asked again before the longest swap ends", r.rt.asked)
 	}
 	r.rx.step(testNow.Add(egress.MaxSwapSpan), r.rec, running)
 	r.rx.step(testNow.Add(egress.MaxSwapSpan+time.Minute), r.rec, running)
-	if len(r.logs) != 2 {
-		t.Errorf("logs = %q, want no revert asked past the longest swap", r.logs)
+	if r.rt.asked != 2 {
+		t.Errorf("asked %d, want no revert asked past the longest swap", r.rt.asked)
 	}
 }
 
@@ -447,7 +450,7 @@ func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
 
 // A revert the enforcer can never do, as when the sandbox's resolver is gone,
 // is logged once and not asked again: the enforcer's own deadline ends the
-// relaxation. A revert that may pass is logged and tried at each step.
+// relaxation. A revert that may pass is tried at each step and logged once.
 func TestARevertErrorThatCannotPassIsNotRetried(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err   error
@@ -471,12 +474,12 @@ func TestARevertErrorThatCannotPassIsNotRetried(t *testing.T) {
 			for i := 1; i <= 3; i++ {
 				r.rx.step(testNow.Add(time.Duration(i)*time.Minute), r.rec, running)
 			}
-			wantLogs := 1
+			wantAsked := 1
 			if tc.retry {
-				wantLogs = 3
+				wantAsked = 3
 			}
-			if len(r.logs) != wantLogs {
-				t.Errorf("logs = %q, want %d", r.logs, wantLogs)
+			if len(r.logs) != 1 || r.rt.asked != wantAsked {
+				t.Errorf("asked %d, logs = %q, want asked %d and logged once", r.rt.asked, r.logs, wantAsked)
 			}
 			if got := r.lines(t); len(got) != 1 {
 				t.Errorf("lines = %v, want only the applied one", got)
@@ -1018,5 +1021,33 @@ func TestAJournaledRelaxationTheLeaseNoLongerHoldsIsEnded(t *testing.T) {
 	got := sortStrings(r.lines(t))
 	if fmt.Sprint(got) != "[41/brig-a/reverted 42/brig-b/applied 42/brig-c/applied]" {
 		t.Errorf("lines = %v", got)
+	}
+}
+
+// A revert that keeps failing for a reason that may pass is asked every
+// step until its bound, but logged only on the first failure and when the
+// reason changes, and once more when it is dropped at its bound: a sandbox
+// whose gateway has no API socket once logged a line every tick for a day.
+func TestARevertThatKeepsFailingIsLoggedOnlyWhenItsReasonChanges(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.keepRelaxed(t, testNow, nil)
+	running := map[string]string{"brig-a": relaxScope}
+	r.rt.err = errors.New("no API socket")
+	tick := 10 * time.Second
+	for i := 0; i < 500; i++ {
+		r.rx.step(testNow.Add(time.Duration(i)*tick), r.rec, running)
+	}
+	r.rt.err = errors.New("the resolver did not answer")
+	for i := 500; i < 1000; i++ {
+		r.rx.step(testNow.Add(time.Duration(i)*tick), r.rec, running)
+	}
+	if r.rt.asked != 1000 || len(r.logs) != 2 {
+		t.Fatalf("asked %d, logs = %q, want 1000 asks and one line per reason", r.rt.asked, r.logs)
+	}
+	for i := 0; i < 5; i++ {
+		r.rx.step(testNow.Add(egress.MaxSwapSpan+time.Duration(i)*tick), r.rec, running)
+	}
+	if r.rt.asked != 1000 || len(r.logs) != 3 || !strings.Contains(r.logs[2], "stopped asking") {
+		t.Errorf("asked %d, logs = %q, want one line when it is dropped at its bound", r.rt.asked, r.logs)
 	}
 }
