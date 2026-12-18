@@ -19,6 +19,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/internal/egress"
 	"github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 const (
@@ -883,5 +884,41 @@ func TestAnAgentStoppedByANewEnrollmentRevertsItsRelaxations(t *testing.T) {
 	}
 	if !reverted {
 		t.Errorf("the reverted line was not sent before the agent exited; events = %+v", events)
+	}
+}
+
+// A run under an Empty lease policy went under the local rules, so its line
+// carries no policy scope. A later lease of the same scope that binds egress
+// and carries a relaxation swaps nothing into that sandbox and sends no
+// line: the relaxed egress would replace the local rules, not the lease base.
+func TestARelaxationIsNotSwappedIntoAnEmptyPolicyBoot(t *testing.T) {
+	r := newRelaxEnv(t)
+	var stmt map[string]any
+	if err := json.Unmarshal(relaxedStatement(r.env, testNow, testNow.Add(time.Hour), nil), &stmt); err != nil {
+		t.Fatal(err)
+	}
+	stmt["policy"].(map[string]any)["document"] = map[string]any{"routes": []any{map[string]any{"preset": "anthropic"}}}
+	b, _ := json.Marshal(stmt)
+	l, err := hostlease.VerifyLease(r.rec, b, r.signer.Sign(b), r.rec.SigningKeyID, testNow, nil, nil)
+	if err != nil || l.Policy == nil || !l.Policy.Empty {
+		t.Fatalf("the Empty test lease: %+v, %v", l.Policy, err)
+	}
+	if err := r.leases.Accept(r.deployment, l); err != nil {
+		t.Fatal(err)
+	}
+	run := decidedRunner(t, r.env)
+	boot := wrap.BootRecord{BootedAt: testBoot}
+	writeBootRecord(t, r.stateDir, "brig-a", boot)
+	run.RecordBoot(wrap.BootedRun{Sandbox: "brig-a", Ref: "claude-code", Boot: boot})
+
+	r.keepRelaxed(t, testNow.Add(time.Minute), relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+	v := newSandboxView(r.stateDir, r.deployment, &fakeRuntime{list: []string{"brig-a Up 3 minutes"}}, bootRecords)
+	v.refresh()
+	if got := v.RunningScopes(); len(got) != 1 || got["brig-a"] != "" {
+		t.Errorf("scopes = %v, want brig-a under no lease scope", got)
+	}
+	r.rx.step(testNow.Add(2*time.Minute), r.rec, v.RunningScopes())
+	if len(r.rt.swaps) != 0 || len(r.lines(t)) != 0 {
+		t.Errorf("swaps = %v, lines = %v, want none for an Empty boot", r.rt.swaps, r.lines(t))
 	}
 }
