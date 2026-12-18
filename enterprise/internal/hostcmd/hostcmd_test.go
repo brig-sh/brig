@@ -488,6 +488,42 @@ func TestStatusShowsTheVerifiedStoredLease(t *testing.T) {
 	}
 }
 
+// A stored lease whose policy is routes only binds nothing: a run under it goes
+// under the local policies. Status shows the lease and no policy scope or
+// revision, as for a lease with no policy, so it never names a policy no run
+// is bound to.
+func TestStatusNamesNoPolicyForALeasePolicyThatBindsNothing(t *testing.T) {
+	def := canon(t, signedIn)
+	key := compsigtest.GenerateKey(t)
+	r := rec(def, true, "sre")
+	r.SigningPublicKey = key.Public
+	setup(t, false, r)
+	doc := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: p\nspec:\n  routes:\n    - preset: anthropic\n"
+	policy := map[string]any{"scope": "team", "revision": 12, "digest": "ab", "head_seq": 5, "document": doc}
+	keep(t, r, signedLease(t, r, key, leaseNow.Add(-time.Minute), 15*time.Minute, policy))
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Data struct{ Lease LeaseFields } }
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := LeaseFields{State: "current", Expiry: "2026-11-29T12:14:00Z", PolicyScope: "none", PolicyRevision: "none"}
+	if got.Data.Lease != want {
+		t.Errorf("lease = %+v, want %+v", got.Data.Lease, want)
+	}
+	out.Reset()
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{"Lease state:      current", "Policy scope:     none", "Policy revision:  none"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("output lacks %q:\n%s", w, out.String())
+		}
+	}
+}
+
 // A stored lease that does not verify with the pinned key is never shown.
 func TestStatusHidesALeaseThatDoesNotVerify(t *testing.T) {
 	def := canon(t, signedIn)

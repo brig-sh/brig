@@ -40,6 +40,10 @@ func TestNewJournalEntry(t *testing.T) {
 	s := newSigner(t)
 	withPolicy := s.verified(t, statementMap(policyMap("team", 5, docYAML)), testNow, nil)
 	noPolicy := s.verified(t, statementMap(nil), testNow, nil)
+	routesOnly := s.verified(t, statementMap(policyMap("team", 6, map[string]any{
+		"apiVersion": "brig.sh/v1alpha1", "kind": "Policy", "metadata": map[string]any{"name": "p"},
+		"spec": map[string]any{"routes": []any{map[string]any{"preset": "anthropic"}}},
+	})), testNow, nil)
 	exp := withPolicy.ExpiresAt.Format(time.RFC3339)
 	tests := []struct {
 		name string
@@ -52,6 +56,10 @@ func TestNewJournalEntry(t *testing.T) {
 			JournalEntry{PolicyScope: "team", PolicyRevision: "12", LeaseState: "current", LeaseExpiresAt: exp}},
 		{"a lease with no policy", Decision{Outcome: Current, Lease: &noPolicy},
 			JournalEntry{LeaseState: "current", LeaseExpiresAt: noPolicy.ExpiresAt.Format(time.RFC3339)}},
+		// A policy of routes only binds nothing, so the line names no policy,
+		// as for a lease with none, and cannot be read as a run bound to it.
+		{"a lease policy that binds nothing", Decision{Outcome: Current, Lease: &routesOnly},
+			JournalEntry{LeaseState: "current", LeaseExpiresAt: routesOnly.ExpiresAt.Format(time.RFC3339)}},
 		{"no lease", Decision{Outcome: NoLease}, JournalEntry{LeaseState: "none"}},
 	}
 	for _, tc := range tests {

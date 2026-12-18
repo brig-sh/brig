@@ -29,7 +29,9 @@ type LeaseStatus struct {
 	// ExpiresAt is set for StatusCurrent and StatusExpired.
 	ExpiresAt time.Time
 	// Scope and Revision name the policy of the lease; Scope is "" when the
-	// lease carries none.
+	// lease carries none, or carries one that binds nothing, as one of routes
+	// only. A run under that lease goes under the local policies, and the
+	// status says so rather than name a policy no run is bound to.
 	Scope    string
 	Revision int64
 }
@@ -53,7 +55,7 @@ func StatusOf(rec HostRecord, ls *LeaseStore, now time.Time) LeaseStatus {
 	if l.Expired(now) {
 		st.State = StatusExpired
 	}
-	if l.Policy != nil {
+	if l.Policy != nil && !l.Policy.Empty {
 		st.Scope, st.Revision = l.Policy.Scope, l.Policy.Revision
 	}
 	return st

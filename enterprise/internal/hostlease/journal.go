@@ -47,13 +47,18 @@ type JournalEntry struct {
 
 // NewJournalEntry is the line for a run that started at now, under d. The
 // caller has checked that the host is enrolled and the run was not refused.
+//
+// The policy scope and revision name the policy the run was bound to. A lease
+// policy that binds nothing, as one of routes only, leaves them empty as a
+// lease with no policy does: the run went under the local policies, and a
+// line that named the scope could not be told from one of a run bound to it.
 func NewJournalEntry(now time.Time, sandbox, ref, imageDigest string, d Decision) JournalEntry {
 	e := JournalEntry{V: 1, StartedAt: now.UTC().Format(time.RFC3339), Sandbox: sandbox,
 		Deployment: d.Deployment, Ref: ref, ImageDigest: imageDigest, LeaseState: d.LeaseState()}
 	if d.Lease != nil {
 		e.LeaseExpiresAt = d.Lease.ExpiresAt.UTC().Format(time.RFC3339)
-		if d.Lease.Policy != nil {
-			e.PolicyScope, e.PolicyRevision = d.Lease.Policy.Scope, strconv.FormatInt(d.Lease.Policy.Revision, 10)
+		if p := d.Lease.Policy; p != nil && !p.Empty {
+			e.PolicyScope, e.PolicyRevision = p.Scope, strconv.FormatInt(p.Revision, 10)
 		}
 	}
 	return e

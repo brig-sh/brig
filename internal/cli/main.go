@@ -208,7 +208,7 @@ type Options struct {
 	// Brig Community sets none.
 	Attach func(AttachedRun) func(argv, env []string) (int, error)
 	// PolicySource, when set, supplies the policies of each run that starts
-	// a sandbox: brig run and brig sh, with a profile or with --target. It
+	// a sandbox: brig run, brig sh and brig exec, and brig run --target. It
 	// is called once per run, before the sandbox boots or is reused, and
 	// the set it returns replaces the policies the profile, the attachments
 	// and the Brigfile name; the two are never merged. A nil set leaves
