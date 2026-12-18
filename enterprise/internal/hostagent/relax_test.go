@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1049,5 +1050,104 @@ func TestARevertThatKeepsFailingIsLoggedOnlyWhenItsReasonChanges(t *testing.T) {
 	}
 	if r.rt.asked != 1000 || len(r.logs) != 3 || !strings.Contains(r.logs[2], "stopped asking") {
 		t.Errorf("asked %d, logs = %q, want one line when it is dropped at its bound", r.rt.asked, r.logs)
+	}
+}
+
+// A sandbox that left the running set while relaxed, and whose revert has
+// not taken yet, is put back on exit too, with its reverted line: release
+// walks the reverts still owed as well as what is applied.
+func TestReleaseRevertsASandboxThatLeftRunningWhileRelaxed(t *testing.T) {
+	r := newRelaxEnv(t)
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+	r.rx.step(testNow, r.rec, twoRunning)
+	r.rt.err = errors.New("the resolver did not answer")
+	r.rx.step(testNow.Add(time.Minute), r.rec, map[string]string{"brig-a": relaxScope})
+	if _, ok := r.rx.unreverted["brig-b"]; !ok {
+		t.Fatalf("brig-b is not owed a revert: %v", r.rx.unreverted)
+	}
+	r.rt.err = nil
+	r.rx.release(testNow.Add(2 * time.Minute))
+	if fmt.Sprint(sortStrings(r.rt.reverts)) != "[brig-a brig-b]" {
+		t.Errorf("reverts = %v, want both sandboxes", r.rt.reverts)
+	}
+	got := sortStrings(r.lines(t))
+	want := []string{"41/brig-a/applied", "41/brig-a/reverted", "41/brig-b/applied", "41/brig-b/reverted"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("lines = %v, want %v", got, want)
+	}
+	if len(r.rx.unreverted) != 0 {
+		t.Errorf("still owed: %v", r.rx.unreverted)
+	}
+}
+
+// flakyBrig is swappingBrig whose listing and reverts the test switches: the
+// sandbox is listed while up, and a revert fails while failing.
+type flakyBrig struct {
+	swappingBrig
+	up, failing atomic.Bool
+}
+
+func (f *flakyBrig) RevertEgress(name string) error {
+	if f.failing.Load() {
+		return errors.New("the resolver did not answer")
+	}
+	return f.swappingBrig.RevertEgress(name)
+}
+
+// The agent does not exit for being idle while a revert is still owed inside
+// its bound: a sandbox that left the running set while relaxed would keep
+// the relaxation until not_after with no agent to put the base back. Once
+// the revert takes, its reverted line goes and the idle agent exits.
+func TestTheAgentStaysWhileARevertIsOwed(t *testing.T) {
+	e, room, srv := startAgentRoom(t)
+	defer srv.Close()
+	journal(t, e.stateDir, "brig-a", e.deployment)
+	e.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", testNow.Add(30*time.Minute)))
+
+	rt := &flakyBrig{}
+	rt.up.Store(true)
+	rt.brigRuntime = func() map[string]bool {
+		if rt.up.Load() {
+			return map[string]bool{"brig-a": true}
+		}
+		return map[string]bool{}
+	}
+	cfg := e.config(srv, rt.brigRuntime)
+	cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+	cfg.IdleStop = 20 * time.Millisecond
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+	done := make(chan struct{})
+	go func() { cfg.run(context.Background()); close(done) }()
+	if !waitFor(t, func() bool { s, _ := rt.seen(); return len(s) > 0 }) {
+		t.Fatal("the agent never relaxed the sandbox")
+	}
+	rt.failing.Store(true)
+	rt.up.Store(false)
+	select {
+	case <-done:
+		t.Fatal("the agent exited idle while a revert was owed")
+	case <-time.After(500 * time.Millisecond):
+	}
+	rt.failing.Store(false)
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the agent did not exit once the revert took")
+	}
+	if _, reverts := rt.seen(); fmt.Sprint(reverts) != "[brig-a]" {
+		t.Errorf("reverts = %v, want brig-a put back", reverts)
+	}
+	_, events, _ := room.snapshot()
+	var reverted bool
+	for _, ev := range events {
+		var l RelaxationLine
+		if ev.Kind == KindRelaxation && json.Unmarshal([]byte(ev.Line), &l) == nil &&
+			l.State == relaxReverted && l.Sandbox == "brig-a" {
+			reverted = true
+		}
+	}
+	if !reverted {
+		t.Errorf("the reverted line was not sent; events = %+v", events)
 	}
 }
