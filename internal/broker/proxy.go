@@ -49,6 +49,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the line says check=panic. ErrAbortHandler is ReverseProxy giving
 		// up on a response it started, and goes on as it is.
 		v := recover()
+		// ReverseProxy gives up on a response it started when the grant the
+		// request used ends. The line says so: its status is the one the
+		// upstream sent before the cut.
+		if v == http.ErrAbortHandler && a.check == "" && grantEnded(r.Context()) {
+			a.check = "grant.ended"
+		}
 		if v != nil && v != http.ErrAbortHandler {
 			log.Printf("brig broker: panic: %v\n%s", v, debug.Stack())
 			a.check = "panic"
@@ -394,7 +400,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		doc   []byte
 		value string
 	)
-	if cred := rt.spec.Credential; cred != nil {
+	if cred := rt.spec.Credential; cred.Granted() {
+		// A granted credential comes from a live grant and from nowhere else.
+		// The store is not read, with a grant or without one: the route names
+		// no secret, and a fallback to the store would let whatever is saved
+		// there stand in for a grant that was revoked.
+		g, ok := h.useGrant(p.sandbox, p.route)
+		if !ok {
+			a.check = "grant.missing"
+			http.Error(rec, "brig broker: route "+p.route+" takes a credential granted at run time, "+
+				"and none is granted to it now", http.StatusForbidden)
+			return
+		}
+		a.grant = g.ID
+		var end func()
+		r, end = bindGrant(rec, r, g)
+		defer end()
+		// The value is sent as it is. It never goes to the Minter or the
+		// Vendor: both read a document of the store.
+		if value, err = credentialValue(cred, g.Value); err != nil {
+			a.check = "grant.value"
+			http.Error(rec, "brig broker: the credential granted to route "+p.route+" is not one header value",
+				http.StatusBadGateway)
+			return
+		}
+	} else if cred != nil {
 		doc, err = h.creds.Resolve(r.Context(), cred.SecretRef.Name, wl)
 		if err != nil {
 			a.check = "credential"
@@ -646,6 +676,15 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 				http.Error(w, "brig broker: no such route", http.StatusNotFound)
 				return
 			}
+			// The grant ended while the request was upstream. Whether the
+			// upstream served it is not known, so it is not answered as a
+			// request that was never sent.
+			if grantEnded(r.Context()) {
+				a.check = "grant.ended"
+				http.Error(w, "brig broker: the credential granted to route "+p.route+
+					" was revoked or expired while the request was in flight", http.StatusBadGateway)
+				return
+			}
 			// A failure of the TLS side names its check and a fixed body,
 			// and leaves the cause out of both.
 			var tf *tlsFailure
@@ -800,7 +839,7 @@ func (u *upstreamTrip) prepareTLS(ctx context.Context) error {
 // was built with; any other goes through the shared one.
 func (u *upstreamTrip) send(req *http.Request) (*http.Response, error) {
 	if u.inject == nil || u.inject.TLS == nil {
-		return u.h.transport.RoundTrip(req)
+		return u.h.roundTrip(req)
 	}
 	if u.tt == nil {
 		if err := u.prepareTLS(req.Context()); err != nil {
@@ -1148,6 +1187,9 @@ type auditLine struct {
 	resolved string
 	// cause is why a lookup the broker made upstream failed.
 	cause string
+	// grant is the id of the grant whose credential the request used. It is
+	// the name its placer gave it, never the value.
+	grant string
 }
 
 // The longest method and path an audit line carries. Anything that reaches
@@ -1246,6 +1288,9 @@ func (h *Handler) writeAudit(ctx context.Context, a *auditLine, status int, dur 
 	}
 	if a.cause != "" {
 		attrs = append(attrs, slog.String("cause", clip(a.cause, maxAuditResolved)))
+	}
+	if a.grant != "" {
+		attrs = append(attrs, slog.String("grant", a.grant))
 	}
 	h.audit.LogAttrs(ctx, slog.LevelInfo, "broker", attrs...)
 }

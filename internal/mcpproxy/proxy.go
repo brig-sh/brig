@@ -55,6 +55,9 @@ type Record struct {
 	Verdict                       Verdict
 	Status                        int // HTTP status the guest received
 	Duration                      time.Duration
+	// Grant is the id of the grant whose credential the exchange used, or
+	// "". It is the name its placer gave it, never the value.
+	Grant string
 }
 
 // Proxy forwards the MCP requests of a guest to the upstream server, with
@@ -88,6 +91,22 @@ type Target struct {
 	// the request goes, in place of the server's credential and url. The
 	// broker sets it on a preset server alone.
 	Source *Source
+	// Grant is the credential of a server with credential.grant: required,
+	// placed with the broker while it runs. Such a server reads no secret
+	// and takes no Source: without a Grant its call fails.
+	Grant *Grant
+}
+
+// Grant is a granted credential, as one exchange uses it.
+type Grant struct {
+	// ID names the grant on the audit line.
+	ID string
+	// Value is the credential, sent as one header value.
+	Value []byte
+	// Transport reaches the upstream for this grant, so that its owner can
+	// close every connection the credential was sent on. Nil is the
+	// Proxy's own.
+	Transport http.RoundTripper
 }
 
 // forwardedRequestHeaders are the guest headers the upstream sees. Anything
@@ -158,6 +177,9 @@ type exchange struct {
 func (p *Proxy) Serve(w http.ResponseWriter, r *http.Request, t Target) {
 	x := &exchange{p: p, w: w, t: t, start: time.Now(),
 		rec: Record{Sandbox: t.Sandbox.Sandbox, Server: t.Server.Name}}
+	if t.Grant != nil {
+		x.rec.Grant = t.Grant.ID
+	}
 	// Deferred, so that a stream aborted by panic is still recorded.
 	defer func() { x.emit(x.rec) }()
 
@@ -253,7 +275,7 @@ func (x *exchange) forward(r *http.Request, method string, body []byte, rpcMetho
 	// the server keeps refusing does not loop. The refused token is passed
 	// on, so calls refused together share one fresh token. A secret is not
 	// re-read: the store holds the same value.
-	if resp.StatusCode == http.StatusUnauthorized && x.t.Source != nil {
+	if resp.StatusCode == http.StatusUnauthorized && x.t.Source != nil && !x.granted() {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, MaxRequest))
 		resp.Body.Close()
 		if value, ok = x.credentialOrFail(r, value, rpcMethod, body); !ok {
@@ -298,7 +320,9 @@ func (x *exchange) credentialOrFail(r *http.Request, rejected []byte, rpcMethod 
 func (x *exchange) send(r *http.Request, method string, body []byte, value []byte) (*http.Response, bool) {
 	srv := x.t.Server
 	target := srv.URL
-	if x.t.Source != nil {
+	// A granted credential goes to the server's own url, as the secret it
+	// stands for would.
+	if x.t.Source != nil && !x.granted() {
 		target = x.t.Source.URL
 	}
 	up, err := http.NewRequestWithContext(r.Context(), method, target, bytes.NewReader(body))
@@ -335,7 +359,11 @@ func (x *exchange) send(r *http.Request, method string, body []byte, value []byt
 	// read.
 	up.Header.Set("Accept-Encoding", "identity")
 
-	resp, err := x.p.roundTripper().RoundTrip(up)
+	tr := x.p.roundTripper()
+	if g := x.t.Grant; g != nil && g.Transport != nil {
+		tr = g.Transport
+	}
+	resp, err := tr.RoundTrip(up)
 	if err != nil {
 		if x.p.Log != nil {
 			x.p.Log(srv.Name, fmt.Errorf("unreachable: %w", err))
@@ -352,6 +380,17 @@ func (x *exchange) send(r *http.Request, method string, body []byte, value []byt
 // secret, never its value, and is for the broker's log, except an
 // *ActionError, which is for the guest.
 func (x *exchange) credential(r *http.Request, rejected []byte) ([]byte, error) {
+	// A granted credential comes from the grant and from nowhere else, and
+	// this is checked before the Source and the store. A server whose
+	// credential is granted names no secret, and a Source or a secret read
+	// in its place would put a credential nobody granted on the call.
+	if x.granted() {
+		if x.t.Grant == nil {
+			return nil, fmt.Errorf("mcp server %q takes a credential granted at run time, and none is granted to it",
+				x.t.Server.Name)
+		}
+		return headerValue(x.t.Grant.Value, fmt.Sprintf("the credential granted to mcp server %q", x.t.Server.Name))
+	}
 	if x.t.Source != nil {
 		return x.sourceToken(r.Context(), rejected)
 	}
@@ -387,6 +426,12 @@ func (x *exchange) credential(r *http.Request, rejected []byte) ([]byte, error) 
 		return nil, fmt.Errorf("secret %q is a JSON document, not a header value", name)
 	}
 	return headerValue(v, fmt.Sprintf("secret %q", name))
+}
+
+// granted reports whether the target's credential is a granted one: the
+// policy asks for a grant, or the broker handed one over.
+func (x *exchange) granted() bool {
+	return x.t.Grant != nil || x.t.Server.Credential.Granted()
 }
 
 // headerValue returns v as the upstream receives it in a header, or an error
