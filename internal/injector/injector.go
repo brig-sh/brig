@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
@@ -335,6 +336,85 @@ type MCPMintRequest struct {
 	TTLSeconds int64 `json:"ttlSeconds"`
 }
 
+// The bounds of a grant. A grant is a credential placed with the broker for
+// one route or one MCP server of one registered sandbox, held in memory and
+// never written anywhere.
+const (
+	// GrantMaxValue is the most bytes a granted value has.
+	GrantMaxValue = 16 << 10
+	// GrantMaxTTL is how far ahead a grant may expire.
+	GrantMaxTTL = 24 * time.Hour
+	// GrantMaxID is the most bytes a grant id has.
+	GrantMaxID = 64
+	// GrantActive and GrantRevoked are the states the broker answers with.
+	GrantActive  = "active"
+	GrantRevoked = "revoked"
+)
+
+// GrantRequest is the body of grant-route and grant-mcp. It is the one
+// control request that carries a credential, so nothing here prints it:
+// String and GoString leave the value out.
+type GrantRequest struct {
+	// GrantID names the grant, for the revoke call, the status and the
+	// audit line: 1 to GrantMaxID letters, digits, dots, dashes and
+	// underscores, unique among the grants of the sandbox.
+	GrantID string `json:"grantId"`
+	// Value is the credential, sent upstream as it is.
+	Value string `json:"value"`
+	// ExpiresAt is when the broker drops the grant by itself, at most
+	// GrantMaxTTL ahead.
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// String names the grant without its value, so a request that ends up in a
+// log line or an error does not carry the credential there.
+func (g GrantRequest) String() string {
+	return fmt.Sprintf("grant %s, expires %s", g.GrantID, g.ExpiresAt.UTC().Format(time.RFC3339))
+}
+
+// GoString is String, for %#v.
+func (g GrantRequest) GoString() string { return g.String() }
+
+// GrantResponse is the answer to grant-route and grant-mcp. It never holds
+// the value.
+type GrantResponse struct {
+	GrantID   string    `json:"grantId"`
+	State     string    `json:"state"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// UngrantResponse is the answer to revoke-grant. The broker sends it only
+// after the requests that used the grant have ended and the upstream
+// connections opened for it are closed.
+type UngrantResponse struct {
+	State string `json:"state"`
+}
+
+// GrantInfo is one live grant as status lists it: its id, its target and
+// its expiry, and never its value.
+type GrantInfo struct {
+	GrantID string `json:"grantId"`
+	// Route or MCP names the target: a route, or an MCP server.
+	Route     string    `json:"route,omitempty"`
+	MCP       string    `json:"mcp,omitempty"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// ValidGrantID refuses a grant id that is not 1 to GrantMaxID letters,
+// digits, dots, dashes and underscores, or that is "." or "..". The id is a
+// path segment of the revoke call and a field of the audit line. The error
+// does not repeat the id: a caller that put the value in the wrong field
+// must not read it back in an error.
+func ValidGrantID(id string) error {
+	if id == "" || id == "." || id == ".." || len(id) > GrantMaxID || strings.ContainsFunc(id, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '_' || r == '.')
+	}) {
+		return fmt.Errorf("the grant id is not 1 to %d letters, digits, dots, dashes and underscores", GrantMaxID)
+	}
+	return nil
+}
+
 // StopRequest is the body of stop.
 type StopRequest struct {
 	// IfIdle stops the broker only when no sandbox is registered, so a
@@ -381,4 +461,8 @@ type Status struct {
 	// Services maps each guest service with a sandbox registered for it to
 	// those sandbox ids, sorted.
 	Services map[string][]string `json:"services,omitempty"`
+	// Grants lists, per sandbox id, the grants that are live for it, sorted
+	// by id: each with its target and its expiry, never its value. A sandbox
+	// with none is left out.
+	Grants map[string][]GrantInfo `json:"grants,omitempty"`
 }

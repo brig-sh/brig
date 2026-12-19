@@ -683,6 +683,40 @@ func ReinstateBoot(dir, id string, before time.Time) (ReinstateResponse, error) 
 	})
 }
 
+// GrantRoute places g as the credential of route of the sandbox id, with
+// the broker serving dir. It starts no broker, and is ErrNotRunning when
+// none runs: a grant is for a registered sandbox, and a broker started for
+// the call would have none. It does not stop the broker either, which holds
+// the grant in its memory alone.
+func GrantRoute(dir, id, route string, g GrantRequest) (GrantResponse, error) {
+	c, ok := controlClient(dir)
+	if !ok {
+		return GrantResponse{}, ErrNotRunning
+	}
+	return c.GrantRoute(id, route, g)
+}
+
+// GrantMCP places g as the credential of the MCP server of the sandbox id,
+// as GrantRoute does for a route.
+func GrantMCP(dir, id, server string, g GrantRequest) (GrantResponse, error) {
+	c, ok := controlClient(dir)
+	if !ok {
+		return GrantResponse{}, ErrNotRunning
+	}
+	return c.GrantMCP(id, server, g)
+}
+
+// Ungrant revokes the grant grantID of the sandbox id with the broker
+// serving dir. Like GrantRoute it starts no broker: one that is not running
+// holds no grant.
+func Ungrant(dir, id, grantID string) (UngrantResponse, error) {
+	c, ok := controlClient(dir)
+	if !ok {
+		return UngrantResponse{}, ErrNotRunning
+	}
+	return c.Ungrant(id, grantID)
+}
+
 // noRevocations is whether dir has no broker running and no revocation file,
 // so there is no revocation to ask about.
 func noRevocations(dir string) bool {

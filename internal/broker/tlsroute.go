@@ -90,6 +90,11 @@ var (
 )
 
 // defaultHTTPTransport is defaultTransport as the type a route clones.
+func defaultHTTPTransport() *http.Transport { return DefaultTransport() }
+
+// DefaultTransport returns a new transport like the one a Handler without
+// Config.Transport uses. The process that hosts the Handler clones it for
+// the transport of a grant, whose connections it closes when the grant ends.
 //
 // Every request of a route to an HTTP/2 upstream shares one connection. When
 // the upstream goes away without a RST or a FIN (a killed container, a lost
@@ -100,7 +105,7 @@ var (
 // upstream answers a PING while a model takes minutes before its first byte,
 // so the check needs no ResponseHeaderTimeout. A route's own transport is a
 // clone, and keeps the check.
-func defaultHTTPTransport() *http.Transport {
+func DefaultTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
 	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: upstreamPingAfter, PingTimeout: upstreamPingTimeout}

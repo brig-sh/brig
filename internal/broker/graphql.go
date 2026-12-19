@@ -373,7 +373,7 @@ func (h *Handler) ask(ctx context.Context, upstream *url.URL, value, query strin
 	}
 	req.Header.Set("Authorization", "Bearer "+value)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := h.transport.RoundTrip(req)
+	resp, err := h.roundTrip(req)
 	if err != nil {
 		return err
 	}

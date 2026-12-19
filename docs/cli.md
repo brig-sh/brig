@@ -616,6 +616,7 @@ route, sorted by name.
 | `upstream` | where the broker sends requests, omitted for a `gcp` route |
 | `services` | for a `gcp` route, the Google APIs it reaches |
 | `secrets` | the names of the secrets in your store that the broker reads for the route |
+| `granted` | `true` when the route's credential is [granted at run time](policies.md#granted-credentials). `secrets` is then empty. Omitted otherwise |
 | `vends` | `true` when the route gives the guest AWS keys |
 | `gitInsteadOf` | the URL prefixes that git in the guest rewrites to the route. Omitted when there are none |
 | `guestEnv` | the names of the guest variables that the route sets. Omitted when there are none |
@@ -629,6 +630,7 @@ Each entry of `mcp` has:
 | `preset` | the preset, omitted when the server has none |
 | `url` | where the broker sends calls |
 | `secrets` | the names of the secrets in your store that the broker reads for the server |
+| `granted` | `true` when the server's credential is granted at run time, as for a route. Omitted otherwise |
 | `tools` | `tools.allow` as the policy wrote it. `*` means every tool |
 
 #### The target object
@@ -1190,6 +1192,37 @@ nothing. `--force` records the revocation of such a name anyway, such as a
 sandbox you already removed. The command says whether the sandbox had a
 route registered, and that the sandbox keeps running until you stop it. See
 [Revocation](broker.md#revocation).
+
+```bash
+printf %s "$TOKEN" | brig broker grant brig-claude-code --route inventory --id inv-1 --expires-in 1h
+printf %s "$TOKEN" | brig broker grant brig-claude-code --mcp nofire --id nofire-1 --expires-in 30m
+brig broker ungrant brig-claude-code inv-1
+```
+
+`brig broker grant <sandbox> (--route <name> | --mcp <server>) --id
+<grant-id> --expires-in <duration>` places a credential with the broker for
+one route or one MCP server of a running sandbox whose policy sets
+`credential.grant: required`. It reads the credential from standard input
+and from nowhere else: no flag and no environment variable carries it. The
+broker holds it in memory only, and drops it at the end of `--expires-in`,
+at most 24 hours, when the sandbox is stopped, removed or revoked, and when
+the broker stops. `--id` is 1 to 64 letters, digits, dots, dashes and
+underscores. A second grant for the same target replaces the first.
+
+| Exit | When |
+| --- | --- |
+| `0` | The broker took the grant. The command prints its id, target and expiry, and never the credential |
+| `1` | Standard input is a terminal, is empty, holds more than 16 KiB, or is not valid UTF-8. No broker is running. The broker refused the grant, and the error is its own sentence |
+| `2` | The command line is not a grant: a flag is missing, given twice or unknown, or there is a second operand. No refusal repeats what the command line held |
+
+`brig broker ungrant <sandbox> <grant-id>` revokes one grant, of a route or
+of an MCP server. It prints that the grant is revoked once the broker has
+ended the requests that used it and closed the upstream connections opened
+with it. A grant the broker does not hold is exit `1`. With no broker
+running it says that the broker holds no grant and exits `0`. Neither
+command starts or stops a broker. See [Grants](broker.md#grants), and
+[Granted credentials](security.md#granted-credentials) for who can place
+one.
 
 ### `brig telemetry`
 

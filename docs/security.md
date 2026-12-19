@@ -198,7 +198,10 @@ A credential reaches the guest by one of two channels, which the profile
 picks for each secret. A third channel, `broker`, keeps the credential on
 the host. A policy's [route](policies.md#routes) names the secret, and the
 guest gets a session token for the route in its place. Routes work on `hvi`,
-and on Linux with hull or nerdctl.
+and on Linux with hull or nerdctl. A route can also take a credential that
+is in no store of yours, placed with the broker while the sandbox runs. See
+[Granted credentials](#granted-credentials), which says how that moves the
+second promise.
 
 | Channel | What it does |
 | --- | --- |
@@ -752,6 +755,124 @@ revocation is lifted. Look through the home before you run the sandbox
 again, or remove the sandbox with `brig rm`, which deletes a guest home
 that Brig created. See
 [A revocation for one boot](broker.md#a-revocation-for-one-boot).
+
+### Granted credentials
+
+A route or an MCP server whose policy sets `credential.grant: required`
+names no secret. Its credential is a grant: a value that a process on the
+host places with the broker on its control socket, for that one target of
+one registered sandbox, while the sandbox runs. See [Granted
+credentials](policies.md#granted-credentials) and
+[Grants](broker.md#grants).
+
+This moves the second promise. Everywhere else the credentials of a run are
+the ones you name, and each is a secret that you put in Brig's store. A
+grant is a credential that somebody other than the person at the keyboard
+can place. You name the target in a policy. Whoever places the grant chooses
+the value, and the requests of that target then act as whoever the value
+belongs to. A target takes a grant only when its policy asks for one, so a
+run whose policies do not set `credential.grant` is not affected.
+
+**Who can place one.** Any process that reaches the broker's control socket
+can place, replace and revoke a grant. The socket is `control.sock`, with
+mode `0600`, in a directory that Brig and the broker refuse unless it is
+yours and closed to your group and to others. The mode of that file is the
+only gate: a process that runs as you, or as root, can connect, and no other
+can. The broker does not ask the kernel which process connected, and no call
+is signed. The broker cannot tell `brig`, a control plane and any other
+program of yours apart, and the audit line of a grant records the sandbox,
+the target, the grant id and the expiry, and not who placed it.
+
+So a process that runs as you can do these things to a granted target:
+
+- Place a value of its own choosing. The agent's requests then go upstream
+  with that value, under an identity you did not pick.
+- Replace or revoke a live grant, which also cuts the requests in flight on
+  it.
+- Use a live grant without reading it. The same socket mints a session
+  token for any route of a registered sandbox, and the route then sends the
+  granted value for whoever holds that token. That is true of a route with a
+  secret too.
+
+No control call answers with a value, so the socket does not give a grant
+back. A registration of other routes under the sandbox's name, such as one
+that points the route at another upstream, drops the grants of the sandbox
+before it takes effect, so it does not receive a value that was placed for
+the earlier upstream.
+
+**What a grant is bound to.** A grant is bound to the registration of the
+sandbox under its name, and to one route or one MCP server of it. The broker
+knows a sandbox by its name and knows no boot of it. A grant placed for a
+name applies to the sandbox that is registered under that name, until the
+grant is revoked or expires, the sandbox is removed or revoked, or other
+routes or servers are registered under the name. Removing the sandbox,
+revoking it, or registering other routes or servers under its name drops its
+grants, and a broker that stops or restarts holds none. `brig stop`, `brig
+rm` and every boot that Brig makes remove the sandbox from the broker first,
+so they drop its grants.
+
+These limits follow:
+
+- **The same registration again keeps the grant.** Every `brig sh` and exec
+  into a running sandbox registers it again with the same routes, and the
+  grant stays. So a guest that something other than Brig restarts, under
+  the same name and policy, is served by a grant that was placed for the
+  guest before it, until the grant expires or is revoked. Whoever places
+  grants should revoke them when the sandbox they meant is gone, and keep
+  the expiry short. A grant lasts at most 24 hours.
+- **A name is not a boot.** A sandbox with no name of its own is named after
+  its profile. Between the moment a control plane decides to place a grant
+  and the moment the broker takes it, another sandbox can have registered
+  under the name with the same granted target, and the grant is then its
+  grant. Give each sandbox a name of its own where that matters.
+- **The broker does not check the value.** It refuses an empty value, one
+  over 16 KiB, one with a control character or with white space at either
+  end, one that is not valid UTF-8, and a JSON document. Whether the value is a credential, whose it is
+  and what it allows is up to whoever placed it and the service that issued
+  it.
+
+**The guest never holds the value.** The guest gets the session token of the
+route, or the MCP token, as it does for a secret. The broker adds the value
+on the host and replaces it with `[redacted]` in a response that echoes it.
+No profile binding can deliver it, since a binding names a secret of the
+store and a grant is in none. A server with a grant never takes a credential
+the build supplies: Brig sends no source for it, and the broker refuses a
+registration that carries one.
+
+**The value is in memory only.** The value is never written to disk, to the
+secret store, to a log, to the audit log, to an error, or to the answer of
+any control call. It is never in argv or the environment of any process the
+broker starts. `brig broker grant` reads the value from standard input and
+from nowhere else: no flag and no environment variable carries it. A target
+with a granted credential resolves only from a live grant: with none, the
+broker refuses the request with `check=grant.missing`, sends nothing
+upstream and does not read the secret store. At its expiry a grant ends as a
+revoked one does, with no call: the next request is refused, the requests in
+flight on it end, and the upstream connections opened with it are closed. A
+revoke answers that the grant is revoked only after the requests in flight
+on it have ended and the upstream connections opened with it are closed.
+
+What memory only does not mean:
+
+- A process that can read the broker's memory can read a live grant, as it
+  can read the key of a client certificate.
+- The broker clears its own copy of the value when the grant has ended and
+  the last request that held it is done. It cannot clear the copies the Go
+  runtime made on the way, such as the decoded body of the call and the
+  header of each upstream request. They stay in the broker's memory until
+  that memory is used again.
+- Brig does not lock the broker's memory and does not turn off its core
+  dumps. A host that swaps, hibernates or dumps the broker's memory can
+  write the value to disk.
+- Whoever placed the grant holds the value too, and how it got to the
+  socket is theirs. A value typed into a shell command, in place of piped
+  in, is in that shell's history and in `ps`.
+
+A grant adds no way in from the network. The control socket is a unix socket
+on the host, the broker opens no listener for grants, and a broker started
+with `--listen` serves routes on its address and no control call. A control
+plane on another machine needs an agent of its own on the host, which runs
+as you and is then one of the processes above.
 
 ## The secret store
 
@@ -2018,6 +2139,9 @@ What this does to the two promises:
   any credential. A secret that a supplied credential replaces stays out of
   the guest. A run whose build supplies no credential refuses a preset server
   with no `credential.secretRef`.
+- A server can take a granted credential in place of a secret. Then the
+  build supplies none for it, and somebody other than you can place the
+  value. See [Granted credentials](#granted-credentials).
 - The plan and the approval show the source's name and its address, with
   any character a terminal would not show as itself escaped. A step of the
   build that may ask you something runs only after the approval.
@@ -2226,4 +2350,6 @@ holds your credentials in memory.
 **brig-broker.** The broker runs as you, on the host. It holds the private
 key of a route's client certificate in its process memory, parsed, while a
 registered route names the secret, and drops it when the last such route
-goes. A process that can read the broker's memory can read the key.
+goes. A process that can read the broker's memory can read the key. It
+holds the value of each live [grant](#granted-credentials) the same way,
+and takes a grant from any process that runs as you.

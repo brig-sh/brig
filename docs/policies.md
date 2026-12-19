@@ -332,8 +332,9 @@ A policy needs `spec.egress`, `spec.routes`, or both.
 | `mode` | no | `endpoint`, the default: the tool is pointed at the route URL. `host`: the guest reaches the route at `https://<route>.brig.internal`, so `name` is at most 63 characters and does not end with a dash. This build of Brig refuses a route in any other mode before boot. See [Route modes](broker.md#route-modes) |
 | `passthrough` | no | `true` for a route that holds no credential: the guest sends its own, and the broker forwards it after the request rules. It takes no `credential`, no `inject` but `inject.headers.allow`, no `guest.git`, no `{session.token}` in `guest.env`, and only the `anthropic-api-key` and `claude-code` presets, or none. See [Passthrough routes](#passthrough-routes) |
 | `upstream` | unless a preset sets it | A bare `https://` origin in canonical form, such as `https://api.example.com:8443`. Brig refuses a path (a lone `/` too), a query, a fragment, a user name, upper case, a wildcard, an IPv6 zone, a trailing dot, a host that is not a DNS name or an IP address, and a port outside 1-65535 |
-| `credential.secretRef.name` | yes, unless the route is certificate-only or passthrough | A secret in Brig's store. It is never delivered to the guest. On an `aws` route the guest gets temporary keys made from it. See [The aws preset](#the-aws-preset). A route is certificate-only when `inject` sets `tls.clientCertificate` and neither `headers.set` nor `basicAuth` |
+| `credential.secretRef.name` | yes, unless the route is certificate-only or passthrough, or sets `credential.grant` | A secret in Brig's store. It is never delivered to the guest. On an `aws` route the guest gets temporary keys made from it. See [The aws preset](#the-aws-preset). A route is certificate-only when `inject` sets `tls.clientCertificate` and neither `headers.set` nor `basicAuth` |
 | `credential.field` | no | For a document-shaped secret, the field that is injected |
+| `credential.grant` | no | `required`, the only value: the credential is placed with the broker while the sandbox runs, and no secret is named or read. It is refused beside `secretRef`, `field` and `lifecycle`. See [Granted credentials](#granted-credentials) |
 | `inject.headers.set` | unless a preset sets it, `basicAuth` is set, or the route is certificate-only | `{name, value}` pairs. Each replaces a guest header of the same name. A value holds `{value}` at most once, and at least one value holds it. A value never holds `{route.url}` or `{session.token}` |
 | `inject.headers.remove` | no | Guest headers dropped before the request goes upstream, and before `set` applies. `Authorization` is always in the list, because the guest's own `Authorization` carries a session token |
 | `inject.headers.allow` | no | `{name, values}` pairs. Brig keeps only the listed values of that guest header, and drops the rest |
@@ -559,6 +560,109 @@ its key.
 
 A route names one secret for `clientCertificate`, and every sandbox of the
 user presents that certificate. Brig does not choose between certificates.
+
+### Granted credentials
+
+A route or an MCP server with `credential.grant: required` names no secret.
+Its credential is a grant: a value that a process on the host places with
+the broker on its control socket, for that one route or server of one
+registered sandbox. The broker keeps it in memory only, uses it in place of a
+secret of the store, and drops it on demand, at its expiry, and when the
+sandbox goes. It is for a host where something other than you, such as a
+control plane that starts sandboxes, hands out a credential for the life of
+one sandbox.
+
+```yaml
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: inventory-granted
+spec:
+  routes:
+    - name: inventory
+      upstream: https://inventory.example.com
+      credential:
+        grant: required
+      inject:
+        headers:
+          set:
+            - name: X-Api-Key
+              value: "{value}"
+      guest:
+        env:
+          INVENTORY_URL: "{route.url}"
+          INVENTORY_TOKEN: "{session.token}"
+  mcp:
+    - name: nofire
+      preset: nofire
+      credential:
+        grant: required
+      tools:
+        allow: [nofire_search_entities]
+```
+
+`required` is the only value. Until a grant is placed, and after it ends,
+the broker refuses every request of the route with a 403, and every call of
+the server, with `check=grant.missing`. It reads no secret for the target,
+then or ever. [Grants](broker.md#grants) describes the control calls, what
+ends a grant, and `brig broker grant`, which places one from a terminal.
+[Granted credentials](security.md#granted-credentials) says who can place
+one, and what that changes.
+
+A grant is one value, sent as it is in the header that `inject` names. So
+`credential.grant` is allowed where the broker sends a whole secret as one
+static value, and Brig refuses it elsewhere when the policy is loaded:
+
+| where | why Brig refuses it |
+| --- | --- |
+| beside `credential.secretRef`, `credential.field` or `credential.lifecycle` | a grant names no secret, has no fields, and is not refreshed by the broker |
+| on the `claude-code` preset | the preset keeps its credential fresh from a document in the store |
+| on the `aws` preset | the route vends keys that the host's `aws` CLI makes from a pointer document in the store |
+| on a route with `inject.tls` | the certificate and the CA are secrets of the store, and a route with a granted credential reads none |
+| on a passthrough route | the guest sends its own credential, and the broker holds none |
+
+The `anthropic-api-key`, `github-token`, `github-api` and `gcp` presets take
+it, and so does a route with no preset that sets `inject.headers.set` or
+`inject.basicAuth`. On a `gcp` route the grant is the access token itself.
+The broker mints nothing for a granted route, and it refuses a grant whose
+value is a JSON document, such as a gcloud pointer.
+
+No profile binding hands a granted credential to the guest. A binding names
+a secret of the store, and a grant is in no store, so there is nothing for
+an `env` or `files` binding to name.
+
+`brig policy show` prints a granted credential with no `secretRef`, under a
+comment that says where it comes from:
+
+```console
+$ brig policy show inventory-granted
+...
+  routes:
+  - credential:
+      # grant: the credential is granted at run time on the broker's control socket; no secret is named, and none is read
+      grant: required
+...
+```
+
+`brig policy check` prints a `credential` row under such a route, and says
+the same of an MCP server in place of the name of a secret:
+
+```console
+$ brig policy check claude-code
+inventory-granted
+  route inventory  preset (none)  mode endpoint
+    credential  granted at run time on the broker's control socket; no secret is read
+    ...
+  mcp nofire  https://mcp.nofire.ai/mcp  credential granted at run time  tools: nofire_search_entities
+```
+
+Neither row names a secret, because there is none to look for in the store.
+`brig plan` writes `with a credential granted at
+run time, and no secret of yours` where a `BROKER` row would name a secret,
+and its first `BROKER` row lists the targets after `credential granted at
+run time, with no secret of yours:`. An approval that a Brigfile asks for
+shows the same words, and a target that starts or stops taking a granted
+credential asks again.
 
 ### Placeholders
 
@@ -1021,6 +1125,9 @@ rules:
     allow graphql  queries repository  mutations addComment  repos brig-sh/brig
 ```
 
+A route with `credential.grant` has a `credential` row that names no secret.
+See [Granted credentials](#granted-credentials).
+
 A route with `inject.tls` has a `tls` row that names the secrets the route
 uses:
 
@@ -1095,7 +1202,8 @@ the agent needs.
 | `preset` | no | `nofire`. Sets `transport`, `url` and `inject`. The preset fixes where the credential goes, so a server with a `preset` may not set `url` or `inject` |
 | `transport` | with no preset | `http`, the only value. `stdio` is refused |
 | `url` | with no preset | The upstream, `https://`, with no userinfo and no query string, as the upstream of a route |
-| `credential.secretRef.name` | with a preset, unless the build supplies the credential, or when `inject` uses `{value}` | The secret in your store that the broker sends. The whole secret: `credential.field` is refused, and so is a secret that is a JSON document, as on a route without `credential.field`, since it would send every token in it. Brig refuses a header that holds `{value}` when the server names no credential |
+| `credential.secretRef.name` | with a preset, unless the build supplies the credential or the server sets `credential.grant`, or when `inject` uses `{value}` | The secret in your store that the broker sends. The whole secret: `credential.field` is refused, and so is a secret that is a JSON document, as on a route without `credential.field`, since it would send every token in it. Brig refuses a header that holds `{value}` when the server names no credential |
+| `credential.grant` | no | `required`, the only value: the credential is placed with the broker while the sandbox runs, and no secret is named or read. It is refused beside `secretRef`. A server that sets it never takes a credential the build supplies. See [Granted credentials](#granted-credentials) |
 | `inject.headers` | with no preset | The headers to set, with `{value}` standing for the secret, as for a [route](#route-fields). `inject.headers` is the only part of `inject` an MCP server accepts |
 | `tools.allow` | yes | The tools the agent may call, at least one. A preset never sets it. `"*"` allows every tool and is the only wildcard |
 
@@ -1156,7 +1264,9 @@ nofire
 `brig plan` has one row for each server in its `BROKER` rows, in the form
 `mcp nofire to https://mcp.nofire.ai/mcp with your secret nofire-mcp, tools
 nofire_search_entities, from nofire`. It prints the name of the secret and
-never its value.
+never its value. A server with `credential.grant` prints `credential granted
+at run time` in place of the secret in both. See
+[Granted credentials](#granted-credentials).
 
 ### Schema for editors
 
@@ -1747,6 +1857,12 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `… another process holds the credential broker's port, 127.0.0.1:N, so brig refuses the run. …` | another process listens on the broker's port. See [The port](broker.md#the-port) |
 | `route x: inject takes headers.set or basicAuth, not both` | a route, or a route and its preset, set both |
 | `route x: credential.lifecycle is set by a preset, and a policy does not name it` | a policy names `credential.lifecycle` |
+| `route x: credential.grant "y" is not "required", its only value` | `credential.grant` with any other value. An MCP server says `mcp x:` in place of `route x:` |
+| `route x: credential.grant cannot be set beside credential.secretRef: …` | a credential names a secret and a grant. `credential.field` and `credential.lifecycle` are refused beside a grant the same way |
+| `route x: credential.grant cannot be set on preset claude-code: the preset keeps its credential fresh (anthropic-oauth) …` | a grant on a preset with a credential lifecycle |
+| `route x: credential.grant cannot be set on the aws preset: …` | a grant on a route that vends keys |
+| `route x: credential.grant cannot be set on a route with inject.tls: …` | a grant on a route with a client certificate or a CA. A certificate-only route says `on a route that presents only a client certificate` |
+| `route x: credential.grant cannot be set on a passthrough route: …` | a grant on a route that holds no credential |
 | `route x is declared by both a and b; …` | two bound policies declare a route of the same name |
 | `guest.env NAME is set by route x of a and by route y of b; …` | two bound routes set the same `guest.env` name, or a route sets a gcloud variable that Brig writes for a route with `services` |
 | `guest.env NAME is set by route x of a; brig writes the gcloud endpoint overrides for route y of b` | a route sets a `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable while a route with `services` is bound |

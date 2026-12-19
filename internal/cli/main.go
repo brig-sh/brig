@@ -91,6 +91,9 @@ usage:
   brig broker revoke|reinstate <sandbox>         revoke a sandbox's broker
                                                  access until it is reinstated
   brig broker revoked                            list the revoked sandboxes
+  brig broker grant|ungrant <sandbox>            place a credential with the
+                                                 broker for one route or MCP
+                                                 server, or revoke it
   brig telemetry status|on|off                   report what is counted, or
                                                  turn the counting on or off
   brig target ls [-f PATH]                       the targets of this repository's
