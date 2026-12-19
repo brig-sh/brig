@@ -51,7 +51,10 @@ var (
 // a server with none gets the source, since that server asks for a sign-in
 // when the agent calls it; on a terminal Prepare offers the sign-in first,
 // so that call works. When every nofire server names a secretRef and there
-// is no login, Credential supplies nothing and nobody is asked. Credential itself never asks: core
+// is no login, Credential supplies nothing and nobody is asked. A server
+// whose credential is granted at run time (credential.grant) gets no source
+// and counts for nothing here: a run with only such servers asks nobody and
+// reaches no deployment. Credential itself never asks: core
 // calls it before the approval of a target, and Prepare only after.
 func Credential(ctx context.Context, run wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
 	// names are the nofire servers, and bare those of them with no
@@ -59,6 +62,14 @@ func Credential(ctx context.Context, run wrap.MCPCredentialRun) (wrap.MCPCredent
 	var names, bare []string
 	for _, sv := range run.Servers {
 		if sv.Preset != v1alpha1.MCPPresetNofire {
+			continue
+		}
+		// The policy says this server's credential is granted at run time,
+		// on the broker's control socket. The login is not offered for it:
+		// with a source, the broker would call the server as the person
+		// signed in here, where the policy asked for a credential somebody
+		// else places. Core drops a source for such a server too.
+		if sv.Granted {
 			continue
 		}
 		names = append(names, sv.Name)
