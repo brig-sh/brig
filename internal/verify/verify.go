@@ -146,7 +146,7 @@ const retiredBootAssetsRepo = "ghcr.io/nofireai/hull-assets"
 // BootAssetsPolicy, which is accurate and says nothing about why a pin that
 // used to verify no longer does; the caller adds that.
 func RetiredBootAssets(ref string) bool {
-	rest, ok := strings.CutPrefix(strings.ToLower(normalizeRef(ref)), retiredBootAssetsRepo)
+	rest, ok := strings.CutPrefix(strings.ToLower(NormalizeRef(ref)), retiredBootAssetsRepo)
 	return ok && (rest == "" || rest[0] == ':' || rest[0] == '@')
 }
 
@@ -377,8 +377,9 @@ func (r Result) Refusal() string {
 	}
 }
 
-// normalizeRef puts a reference into the one spelling the prefix test can be
-// applied to.
+// NormalizeRef puts a reference into the one spelling the prefix test can be
+// applied to. It is exported for the boot bundle pull, which has to agree with
+// the check on which references are brig's own.
 //
 // The test is a byte prefix, and a registry reference has several spellings
 // that name the same image: ghcr.io:443/... is the same host and the same
@@ -391,7 +392,7 @@ func (r Result) Refusal() string {
 // Deliberately small: brig has one direct dependency and a reference parser is
 // not worth a second. Scheme, host case and the default port are the whole
 // difference between the equivalent spellings.
-func normalizeRef(ref string) string {
+func NormalizeRef(ref string) string {
 	s := strings.TrimPrefix(strings.TrimPrefix(ref, "https://"), "http://")
 	host, rest, found := strings.Cut(s, "/")
 	if !found {
@@ -404,7 +405,7 @@ func normalizeRef(ref string) string {
 
 // Image checks one image reference against the policy.
 func (p Policy) Image(ref string) Result {
-	subject := normalizeRef(ref)
+	subject := NormalizeRef(ref)
 	if !strings.HasPrefix(subject, p.Registry) {
 		return Result{Policy: p, Outcome: NotOurs, Image: ref}
 	}
@@ -446,7 +447,7 @@ func (p Policy) Image(ref string) Result {
 // Runtime.PinsDigest. hull's is not, so on macOS brig stays on Image and the
 // tag it names, rather than claim a guarantee that runtime cannot deliver.
 func (p Policy) Verify(ref, localDigest string) Result {
-	subject := normalizeRef(ref)
+	subject := NormalizeRef(ref)
 	ours := strings.HasPrefix(subject, p.Registry)
 
 	// A third party's image carries no signature of ours to check, and that

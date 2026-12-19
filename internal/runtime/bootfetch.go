@@ -56,8 +56,10 @@ func bootAssetsRefOverride() string { return os.Getenv("BRIG_BOOT_ASSETS_REF") }
 // publishedBootAssets reports whether ref names a bundle in BootAssetsRepo, the
 // public repository brig publishes them to. The character after the repository
 // has to start a tag or a digest, so boot-assets-mirror is not taken for it.
+// The reference is normalized as the signature check does it, so GHCR.io and
+// ghcr.io:443 are the same repository to both.
 func publishedBootAssets(ref string) bool {
-	rest, ok := strings.CutPrefix(ref, BootAssetsRepo)
+	rest, ok := strings.CutPrefix(verify.NormalizeRef(ref), BootAssetsRepo)
 	return ok && (rest == "" || rest[0] == ':' || rest[0] == '@')
 }
 

@@ -131,7 +131,9 @@ func hostDockerConfig(t *testing.T) string {
 // config when it pulls one, so a credential helper set there that is gone
 // cannot fail the pull, and the empty config it gets is removed after.
 func TestOrasPullOfAPublishedBundleSkipsTheHostDockerConfig(t *testing.T) {
-	for _, ref := range []string{"", BootAssetsRepo + ":0.2.3-linux-amd64"} {
+	for _, ref := range []string{"", BootAssetsRepo + ":0.2.3-linux-amd64",
+		"GHCR.io/brig-sh/boot-assets:0.2.3-linux-amd64",
+		"ghcr.io:443/brig-sh/boot-assets:0.2.3-linux-amd64"} {
 		t.Run(ref, func(t *testing.T) {
 			t.Setenv("BRIG_BOOT_ASSETS_REF", "")
 			host := hostDockerConfig(t)
@@ -167,7 +169,8 @@ func TestOrasPullOfAPublishedBundleSkipsTheHostDockerConfig(t *testing.T) {
 // does a repository that only starts with the published one's name.
 func TestOrasPullOfAnotherRegistryKeepsTheHostDockerConfig(t *testing.T) {
 	for _, ref := range []string{"registry.example.com/team/assets:v9-linux-amd64",
-		BootAssetsRepo + "-mirror:0.2.3-linux-amd64"} {
+		BootAssetsRepo + "-mirror:0.2.3-linux-amd64",
+		"ghcr.io:5000/brig-sh/boot-assets:0.2.3-linux-amd64"} {
 		t.Run(ref, func(t *testing.T) {
 			host := hostDockerConfig(t)
 			_, seen := fakeOras(t)
