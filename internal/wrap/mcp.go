@@ -331,7 +331,7 @@ func suppliedMCPNote(names []string, label string) string {
 func (c *Config) mcpList() (list string, plural bool) {
 	byPolicy := map[string][]string{}
 	var order []string
-	for _, e := range c.mcp {
+	for _, e := range slices.Concat(c.mcp, c.mcpUnserved) {
 		if _, ok := byPolicy[e.Policy]; !ok {
 			order = append(order, e.Policy)
 		}
@@ -359,11 +359,15 @@ func (c *Config) mcpRefusal() error {
 	if c.mcpErr != nil {
 		return fmt.Errorf("the policies bound to %s cannot apply together: %w", c.subject(), c.mcpErr)
 	}
-	if len(c.mcp) == 0 {
+	// A server that is declared and unserved is refused where a served one
+	// is, so a run is not started in an outage on a run path that refuses it
+	// once the deployment answers.
+	if len(c.mcp) == 0 && len(c.mcpUnserved) == 0 {
 		return nil
 	}
 	// A preset sends {value} in a header. With no secret and no source
-	// there is nothing to fill it with.
+	// there is nothing to fill it with. An unserved server is not in mcp:
+	// it has neither by its nature, and is left out, not refused.
 	for _, e := range c.mcp {
 		if e.Server.Preset != "" && e.Server.Credential == nil && mcpSourceFor(e, c.mcpSources) == nil {
 			return fmt.Errorf(noCredentialRefusal, e.Server.Name)

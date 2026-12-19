@@ -515,10 +515,22 @@ func TestASuppliedMCPServerIsolatesAClaudeCodeRun(t *testing.T) {
 	}
 }
 
+// keptPosture is the one line a run is told when a lease's MCP server that
+// is not served is why its network is isolated.
+const keptPosture = "brig: the network of this run is isolated, as it is when the MCP server nofire of lease:team@12 is " +
+	"served: a run keeps that posture while the server cannot be served\n"
+
 // A lease's server has only the build's credential. When the build has none
-// for it, the server is left out and named with the build's reason, the run
-// is not refused and not isolated for it, and the person's own nofire server
-// is still not applied: the lease owns the preset whether or not it is served.
+// for it, the server is left out and named with the build's reason, and the
+// run is not refused. Nothing registers the server, the guest's MCP
+// configuration does not name it and the guest gets no MCP token. The
+// person's own nofire server is still not applied: the lease owns the preset
+// whether or not it is served.
+//
+// The run is otherwise the one that serves the server. It keeps the lease's
+// policy and the isolated network, and says why, so that a run does not
+// change its posture, and with it its approval, with what a deployment
+// answers.
 func TestASuppliedMCPServerWithNoCredentialIsLeftOut(t *testing.T) {
 	for name, tc := range map[string]struct {
 		hook MCPCredential
@@ -531,16 +543,32 @@ func TestASuppliedMCPServerWithNoCredentialIsLeftOut(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, rt, out := leaseRun(t, wideNofire, leaseSource(leaseSet(false, true)), tc.hook, nil)
-			want := "brig: the MCP server nofire of lease:team@12 is not applied: " + tc.want + "\n"
+			want := "brig: the MCP server nofire of lease:team@12 is not applied: " + tc.want + "\n" + keptPosture
 			if !strings.HasSuffix(out, want) {
 				t.Errorf("Load printed %q, want it to end %q", out, want)
 			}
-			if strings.Contains(out, "is isolated") || c.Network != NetShared {
-				t.Errorf("network %s and output %q: a server that is not served isolated the run", c.Network, out)
+			if c.Network != NetIsolated || !slices.Equal(c.Policies, []string{"fleet"}) {
+				t.Errorf("network %s and policies %v, want the posture and the policy of the run that serves the server",
+					c.Network, c.Policies)
 			}
-			servers, _ := registeredMCP(t, c)
-			if rt.boots != 1 || len(servers) != 0 || len(c.Policies) != 0 {
-				t.Errorf("booted %d times with servers %+v and policies %v, want a run with no MCP server", rt.boots, servers, c.Policies)
+			if len(c.mcp) != 0 || len(c.planMCP()) != 0 || c.MCPConfig() != GuestMCPConfigPath {
+				t.Errorf("the run serves %+v and its MCP configuration is at %q, want no server and the same path",
+					c.mcp, c.MCPConfig())
+			}
+			set, err := c.BuildEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			servers, broker := registeredMCP(t, c)
+			if rt.boots != 1 || len(servers) != 0 || len(broker.mcpMinted) != 0 {
+				t.Errorf("booted %d times with servers %+v and tokens %+v, want a run with no MCP server",
+					rt.boots, servers, broker.mcpMinted)
+			}
+			if body := rt.guestFiles[GuestMCPConfigPath]; body != `{"mcpServers":{}}` {
+				t.Errorf("%s holds %q, want a configuration that names no server", GuestMCPConfigPath, body)
+			}
+			if _, ok := envOf(c.execSpec(set, []string{"claude"}, false).Env)[mcpTokenVar]; ok {
+				t.Errorf("the guest got %s with no server registered", mcpTokenVar)
 			}
 			if delivers(c, "nofire-token") {
 				t.Error("the secret of the person's nofire server is delivered to the guest")
