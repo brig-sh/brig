@@ -148,13 +148,33 @@ func TestAnMCPGrantIsForwardedThenRevoked(t *testing.T) {
 // An MCP grant expires by itself, as a route's does: within a second of the
 // expiry the next call is refused and the upstream connection is closed.
 func TestAnMCPGrantExpiresByItself(t *testing.T) {
-	rig := newGrantRig(t)
-	c := rig.addGrantedMCP(t)
-	token := rig.mcpToken(t)
-	g := in("g-1", fakeGrantValue, 700*time.Millisecond)
-	rig.grantMCP(t, g)
-	if got, body, err := rpc(c, "/brig-a/mcp/nofire", token, rpcCallSearch); err != nil || got != http.StatusOK {
-		t.Fatalf("a call before the expiry: %d %q %v", got, body, err)
+	var (
+		rig   *grantRig
+		c     *http.Client
+		token string
+		g     injector.GrantRequest
+	)
+	// The call before the expiry has to be answered before the grant's
+	// timer runs, and under the race detector on a loaded machine it can
+	// take longer than the grant lives. That says nothing of the expiry, so
+	// the test starts again with a grant that lives twice as long. A wrong
+	// answer that came before the expiry still fails it.
+	for ttl := 700 * time.Millisecond; ; ttl *= 2 {
+		rig = newGrantRig(t)
+		c = rig.addGrantedMCP(t)
+		token = rig.mcpToken(t)
+		g = in("g-1", fakeGrantValue, ttl)
+		rig.grantMCP(t, g)
+		got, body, err := rpc(c, "/brig-a/mcp/nofire", token, rpcCallSearch)
+		if time.Now().After(g.ExpiresAt) && ttl < 10*time.Second {
+			t.Logf("the call before the expiry was answered after it, with a grant of %s; again with one of %s",
+				ttl, 2*ttl)
+			continue
+		}
+		if err != nil || got != http.StatusOK {
+			t.Fatalf("a call before the expiry: %d %q %v", got, body, err)
+		}
+		break
 	}
 	time.Sleep(time.Until(g.ExpiresAt))
 	mcpRefusedWithin(t, time.Until(g.ExpiresAt.Add(time.Second)), c, token)
