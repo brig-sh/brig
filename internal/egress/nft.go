@@ -289,6 +289,48 @@ func DeleteScript(table string) string {
 	return fmt.Sprintf("add table inet %s\ndelete table inet %s\n", table, table)
 }
 
+// ProbeTable is the scratch table ProbeScript installs. It does not start
+// with TablePrefix, so a sweep of brig's tables never takes it for a
+// sandbox's.
+const ProbeTable = "brig_probe"
+
+// probeNet is the sandbox network ProbeScript writes its table for. Its
+// bridge does not exist, which nft does not mind: the rules match it by name.
+// One route by host name and one by address give the table every chain a
+// sandbox's can have.
+var probeNet = Network{
+	Bridge:   "brig-probe0",
+	Gateway:  netip.MustParseAddr("10.255.255.1"),
+	Subnet:   netip.MustParsePrefix("10.255.255.0/24"),
+	Redirect: []netip.Addr{netip.MustParseAddr("10.255.255.53")},
+	Divert: Divert{Routes: []divert.Route{{Host: "probe.brig.internal", Port: 443}, {Host: "10.255.255.1", Port: 443}},
+		Port: DivertPort},
+}
+
+// ProbeScript returns the nft script that installs a scratch copy of a
+// sandbox's table, with the set elements the resolver adds, and deletes it
+// again, in one transaction. The kernel checks every table, chain and rule of
+// a transaction before it commits any of it, so the script fails where the
+// resolver's own table would, and leaves nothing behind either way.
+//
+// `nft list tables` answered for this once, and it succeeds on a kernel
+// without nftables' inet family, which every table here is in. brig policy
+// check then said enforced, and the run was refused.
+func ProbeScript() (string, error) {
+	p, err := Parse("deny", []string{"host=example.com", "cidr=192.0.2.0/24"}, []string{"cidr=198.51.100.0/24"})
+	if err != nil {
+		return "", err
+	}
+	script, err := Ruleset(ProbeTable, probeNet, p, 1)
+	if err != nil {
+		return "", err
+	}
+	script += HeartbeatScript(ProbeTable, probeNet.Bridge, HeartbeatLapse)
+	script += PinScript(ProbeTable, SetAllowIP, []netip.Addr{netip.MustParseAddr("192.0.2.1")}, time.Minute)
+	script += DivertScript(ProbeTable, 0, []netip.Addr{netip.MustParseAddr("192.0.2.2")})
+	return script + fmt.Sprintf("delete table inet %s\n", ProbeTable), nil
+}
+
 // PinScript returns the nft script that puts addrs in a set for lifetime.
 //
 // An add does not refresh the timeout of an element that is already in the

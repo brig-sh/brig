@@ -107,11 +107,13 @@ func TestTheDivertProbeMatchesTheWholeFlag(t *testing.T) {
 }
 
 // nerdctl routes brig.internal with nftables, which docker does not take and
-// a host without nft cannot run.
+// a host without nft cannot run. A host whose namespace refuses the table is
+// refused too, with the probe's answer.
 func TestNerdctlProbeBrigInternal(t *testing.T) {
-	prev := lookNFT
-	t.Cleanup(func() { lookNFT = prev })
+	prev, prevProbe := lookNFT, egressProbe
+	t.Cleanup(func() { lookNFT, egressProbe = prev, prevProbe })
 	lookNFT = func() (string, error) { return "/usr/sbin/nft", nil }
+	egressProbe = func(Egress) error { return nil }
 	if err := (&nerdctl{bin: "/usr/local/bin/nerdctl"}).ProbeBrigInternal(); err != nil {
 		t.Errorf("nerdctl with nft: %v", err)
 	}
@@ -124,6 +126,19 @@ func TestNerdctlProbeBrigInternal(t *testing.T) {
 	if err := (&nerdctl{bin: "/usr/local/bin/nerdctl"}).ProbeBrigInternal(); !errors.As(err, &ce) ||
 		ce.Property != RouteModeProperty(v1alpha1.ModeEndpoint) || !strings.Contains(err.Error(), "Install nftables") {
 		t.Errorf("no nft: %v", err)
+	}
+	lookNFT = func() (string, error) { return "/usr/sbin/nft", nil }
+	var asked Egress
+	egressProbe = func(e Egress) error {
+		asked = e
+		return egressRefusal(e, "the probe failed", egressKernelFix, errors.New("Operation not supported"))
+	}
+	if err := (&nerdctl{bin: "/usr/local/bin/nerdctl"}).ProbeBrigInternal(); !errors.As(err, &ce) ||
+		ce.State != Unknown || ce.Property != RouteModeProperty(v1alpha1.ModeEndpoint) {
+		t.Errorf("a namespace that refuses the table: %v", err)
+	}
+	if !asked.Divert.BrigInternal || asked.Filtered() {
+		t.Errorf("the probe was asked for %+v, want the brig.internal divert alone", asked)
 	}
 }
 

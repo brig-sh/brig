@@ -195,6 +195,47 @@ func TestNerdctlRefusesWhenTheNFTProbeFails(t *testing.T) {
 	}
 }
 
+// brig policy check asks EgressServed, which reads the table and then, on
+// nerdctl, the probe a boot runs. A kernel that refuses the table refuses the
+// check with the probe's answer. A run that needs no rules asks no probe, and
+// docker is refused by the table before one is asked.
+func TestEgressServedRunsTheNerdctlProbe(t *testing.T) {
+	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
+	prev := egressProbe
+	t.Cleanup(func() { egressProbe = prev })
+	probed := 0
+	egressProbe = func(e Egress) error {
+		probed++
+		return egressRefusal(e, "the probe failed", egressKernelFix, errors.New("Operation not supported"))
+	}
+	policy := Egress{Default: "deny"}
+	n := &nerdctl{bin: "/usr/local/bin/nerdctl"}
+	err := EgressServed(n, "", RunSpec{Net: "isolated", Egress: policy})
+	var ce *CapabilityError
+	if !errors.As(err, &ce) || ce.State != Unknown || ce.Property != EgressPolicy ||
+		!strings.Contains(err.Error(), "Operation not supported") {
+		t.Errorf("EgressServed = %v, want the probe's unknown", err)
+	}
+	if probed != 1 {
+		t.Errorf("the probe ran %d times, want 1", probed)
+	}
+	probed = 0
+	for name, c := range map[string]struct {
+		rt   Runtime
+		spec RunSpec
+	}{
+		"no policy": {n, RunSpec{Net: "isolated"}},
+		"offline":   {n, RunSpec{Net: "none", Egress: policy}},
+		"docker":    {&nerdctl{bin: "/usr/bin/docker"}, RunSpec{Net: "isolated", Egress: policy}},
+	} {
+		_ = EgressServed(c.rt, "", c.spec)
+		if probed != 0 {
+			t.Errorf("%s: the probe ran", name)
+			probed = 0
+		}
+	}
+}
+
 // The rules match the sandbox's own bridge. A run that asks for the shared
 // network has none, and must be refused before the runtime is asked anything.
 func TestNerdctlRefusesAPolicyWithoutANetworkOfItsOwn(t *testing.T) {

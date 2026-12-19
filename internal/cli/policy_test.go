@@ -2620,20 +2620,42 @@ type kindRuntime struct {
 
 func (r kindRuntime) Kind() string { return r.kind }
 
+// probingRuntime is a runtime whose host answers the egress probe with err,
+// as nerdctl's namespace does.
+type probingRuntime struct {
+	kindRuntime
+	err error
+}
+
+func (r probingRuntime) ProbeEgress(runtime.Egress) error { return r.err }
+
+// kernelRefusal is nerdctl's probe on a host whose kernel has no
+// nftables inet family.
+var kernelRefusal = &runtime.CapabilityError{Property: runtime.EgressPolicy,
+	Path: runtime.RunPath{Runtime: "nerdctl", Backend: "io.containerd.urunc.v2"}, State: runtime.Unknown,
+	Why:    "the probe `nft -f -` could not install a scratch copy of the sandbox's nftables table brig_probe",
+	Remedy: "Use a kernel with nftables' inet family (CONFIG_NF_TABLES_INET)",
+	Err:    errors.New("Error: Could not process rule: Operation not supported")}
+
 // Negative: check refuses an egress-only policy on a run path that cannot
 // enforce it, with the exit status the run refuses it with. It printed its
 // general note and exited 0, and brig run then exited 7. A path that enforces
 // the rules passes, and so does an offline run, which reaches no network.
+// nerdctl's table answer is confirmed by the probe its boot runs: on a kernel
+// that refuses the table, check said enforced and the run exited 7.
 func TestCheckRefusesEgressTheRunCannotEnforce(t *testing.T) {
 	for _, c := range []struct {
 		name, kind, hv, network, want string
+		probe                         error
 	}{
-		{"hull on vz", "hull", "vz", "", "vz takes its network from vmnet"},
-		{"hull on qemu", "hull", "qemu", "", "qemu takes its network from vmnet"},
-		{"docker", "docker", "", "", "does not filter docker's"},
-		{"nerdctl", "nerdctl", "", "", ""},
-		{"hull on hvi", "hull", "hvi", "", ""},
-		{"offline on vz", "hull", "vz", "offline", ""},
+		{"hull on vz", "hull", "vz", "", "vz takes its network from vmnet", nil},
+		{"hull on qemu", "hull", "qemu", "", "qemu takes its network from vmnet", nil},
+		{"docker", "docker", "", "", "does not filter docker's", nil},
+		{"nerdctl", "nerdctl", "", "", "", nil},
+		{"nerdctl on a kernel without inet", "nerdctl", "", "", "Operation not supported", kernelRefusal},
+		{"offline nerdctl on a kernel without inet", "nerdctl", "", "offline", "", kernelRefusal},
+		{"hull on hvi", "hull", "hvi", "", "", nil},
+		{"offline on vz", "hull", "vz", "offline", "", nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -2641,7 +2663,11 @@ func TestCheckRefusesEgressTheRunCannotEnforce(t *testing.T) {
 			t.Setenv("BRIG_HYPERVISOR", c.hv)
 			t.Setenv("BRIG_NETWORK", c.network)
 			stubDetectRuntimeFor(t, func(runtime.Preference) (runtime.Runtime, error) {
-				return kindRuntime{doctorRuntime{bin: c.kind}, c.kind}, nil
+				rt := kindRuntime{doctorRuntime{bin: c.kind}, c.kind}
+				if c.probe != nil {
+					return probingRuntime{rt, c.probe}, nil
+				}
+				return rt, nil
 			})
 			writePolicyFile(t, dir, "no-net", noNetBody)
 			loadTestProfiles(t)

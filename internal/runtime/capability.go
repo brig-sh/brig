@@ -165,17 +165,39 @@ func (e *CapabilityError) Error() string {
 
 func (e *CapabilityError) Unwrap() error { return e.Err }
 
+// EgressProber is a runtime whose host decides whether it can put a sandbox's
+// egress rules in place, which the capability table cannot know.
+type EgressProber interface {
+	// ProbeEgress returns a CapabilityError when the host cannot put the
+	// rules of e in place, or when it cannot tell.
+	ProbeEgress(e Egress) error
+}
+
 // EgressServed returns why a run of spec on rt, on the hypervisor named, would
 // be refused for its egress rules, or nil. The path is the one the run takes,
 // and the answer is the one its CanRun reads, so brig policy check refuses
-// what the run refuses. The boot's probes are not run: a path the table holds
-// as enforced can still fail at boot on a host whose gateway or nft cannot.
+// what the run refuses.
+//
+// Where the table answers enforced, a runtime that is an EgressProber is
+// asked too, with the probe its boot runs. On nerdctl that is the kernel's
+// answer, and the table said enforced on a kernel that could not hold the
+// sandbox's table. hull's gateway probe is not run here: a hull the
+// table holds as enforced can still fail at boot.
 func EgressServed(rt Runtime, hypervisor string, spec RunSpec) error {
 	path := RoutePath(rt, hypervisor)
 	if path == linuxHullPath {
 		return linuxHullEgress(spec, hypervisor)
 	}
-	return requireEgress(spec, path)
+	if err := requireEgress(spec, path); err != nil {
+		return err
+	}
+	if !spec.Egress.Filtered() || spec.Net == "none" {
+		return nil
+	}
+	if p, ok := rt.(EgressProber); ok {
+		return p.ProbeEgress(spec.Egress)
+	}
+	return nil
 }
 
 // linuxHullEgress is requireEgress for hull on Linux, where the row holds only
