@@ -1,6 +1,9 @@
 package v1alpha1
 
-import "slices"
+import (
+	"encoding/json"
+	"slices"
+)
 
 // Preset names a route type that brig ships. A preset fills upstream,
 // inject, guest and the credential lifecycle of a route.
@@ -103,7 +106,8 @@ type Route struct {
 	// presets, or none.
 	Passthrough bool `json:"passthrough,omitempty"`
 	// Credential is required unless the route is passthrough. It names the
-	// secret that the broker injects.
+	// secret that the broker injects, or says that the credential is granted
+	// at run time.
 	Credential *CredentialRef `json:"credential,omitempty"`
 	// Inject is required unless a preset sets it or the route is
 	// passthrough. It says where the credential goes on the upstream
@@ -206,9 +210,21 @@ func (r *Route) DeepCopy() *Route {
 	return &out
 }
 
-// CredentialRef names the secret a route injects.
+// Grant says that a credential is placed with the broker at run time, in
+// place of a secret in brig's store.
+type Grant string
+
+// GrantRequired is the one value of credential.grant. The broker takes the
+// credential on its control socket, for one route or MCP server of one
+// registered sandbox, holds it in memory only, and refuses every request
+// while it holds none. It never reads the store for such a credential.
+const GrantRequired Grant = "required"
+
+// CredentialRef names the secret a route injects, or says that the credential
+// is granted at run time.
 type CredentialRef struct {
-	// SecretRef is required. The secret is never delivered to the guest.
+	// SecretRef is required unless Grant is set, and is not set beside it.
+	// The secret is never delivered to the guest.
 	SecretRef SecretRef `json:"secretRef"`
 	// Field is optional. For a document-shaped secret, it names the field
 	// that is injected, found at any depth. Without it, the whole value is
@@ -218,6 +234,31 @@ type CredentialRef struct {
 	// Route.SetLifecycleFromPreset. A policy document that names it is
 	// refused.
 	Lifecycle Lifecycle `json:"lifecycle,omitempty"`
+	// Grant is optional, and "required" is its only value. The credential is
+	// then no secret of the store: whoever reaches the broker's control
+	// socket places it for one sandbox, and it is gone with that sandbox. It
+	// excludes SecretRef, Field and Lifecycle.
+	Grant Grant `json:"grant,omitempty"`
+}
+
+// Granted reports whether the credential is granted at run time, and so
+// names no secret. It is false on a nil CredentialRef.
+func (c *CredentialRef) Granted() bool { return c != nil && c.Grant != "" }
+
+// MarshalJSON leaves secretRef out of a granted credential. A credential
+// that names a secret is written as it always was. A granted one has no
+// name, and written with an empty secretRef it would show a reader a secret
+// where there is none.
+func (c CredentialRef) MarshalJSON() ([]byte, error) {
+	if c.Grant == "" {
+		type plain CredentialRef
+		return json.Marshal(plain(c))
+	}
+	return json.Marshal(struct {
+		Field     string    `json:"field,omitempty"`
+		Lifecycle Lifecycle `json:"lifecycle,omitempty"`
+		Grant     Grant     `json:"grant"`
+	}{c.Field, c.Lifecycle, c.Grant})
 }
 
 // SecretRef names a secret in brig's store.

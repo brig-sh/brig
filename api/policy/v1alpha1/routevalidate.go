@@ -134,6 +134,11 @@ func (r *Route) validate(expanded bool) error {
 			return fmt.Errorf("credential.secretRef.name is required")
 		}
 	} else {
+		// Ahead of the lifecycle check, so a grant beside a lifecycle is
+		// refused as a grant and the sentence names both fields.
+		if err := r.validateGrant(); err != nil {
+			return err
+		}
 		if r.Credential.Lifecycle != "" && !r.lifecycleFromPreset {
 			return fmt.Errorf("credential.lifecycle is set by a preset, and a policy does not name it")
 		}
@@ -203,6 +208,10 @@ func (r *Route) validatePassthrough() error {
 		return fmt.Errorf("passthrough takes preset %s or %s, or none, not %s",
 			PresetAnthropicAPIKey, PresetClaudeCode, r.Preset)
 	}
+	if r.Credential.Granted() {
+		return fmt.Errorf("credential.grant cannot be set on a passthrough route: the guest sends its own " +
+			"credential, and the broker holds none that a grant could stand for")
+	}
 	if r.Credential != nil {
 		return fmt.Errorf("a passthrough route takes no credential; the guest sends its own")
 	}
@@ -224,6 +233,39 @@ func (r *Route) validatePassthrough() error {
 		if r.Guest.Git != nil {
 			return fmt.Errorf("a passthrough route takes no guest.git; git would send a session token, not its own credential")
 		}
+	}
+	return nil
+}
+
+// validateGrant refuses credential.grant where a granted credential cannot
+// work. A grant is one value that the broker sends as it is, and it reads
+// nothing from the store for it. A route that vends makes keys from a pointer
+// document through the host's aws CLI. A route with inject.tls reads its
+// certificate or its CA from the store, and its upstream connections belong
+// to the certificate, not to the grant that would have to close them. A
+// preset with a credential lifecycle is refused where the preset is known,
+// in the expansion (internal/policy). What stands beside the grant on the
+// credential itself is refused first, so a grant beside a lifecycle is
+// refused as a grant, and not as a lifecycle that a policy named.
+func (r *Route) validateGrant() error {
+	if !r.Credential.Granted() {
+		return nil
+	}
+	if err := r.Credential.validateGrant(); err != nil {
+		return err
+	}
+	switch {
+	case r.Vends():
+		return fmt.Errorf("credential.grant cannot be set on the %s preset: the route vends keys that the "+
+			"host's aws CLI makes from a pointer document in the store, and a granted credential is one value "+
+			"sent as it is", r.Preset)
+	case r.Inject != nil && r.Inject.TLS != nil && r.Inject.CertificateOnly():
+		return fmt.Errorf("credential.grant cannot be set on a route that presents only a client certificate: " +
+			"inject.tls.clientCertificate is the route's identity, and no header or basicAuth carries a " +
+			"granted credential")
+	case r.Inject != nil && r.Inject.TLS != nil:
+		return fmt.Errorf("credential.grant cannot be set on a route with inject.tls: the certificate and the " +
+			"CA are secrets of the store, and a route with a granted credential reads none")
 	}
 	return nil
 }
@@ -314,6 +356,9 @@ func checkOrigin(origin string) error {
 }
 
 func (c *CredentialRef) validate() error {
+	if c.Grant != "" {
+		return c.validateGrant()
+	}
 	if c.SecretRef.Name == "" {
 		return fmt.Errorf("credential.secretRef.name is required")
 	}
@@ -327,6 +372,27 @@ func (c *CredentialRef) validate() error {
 	case "", LifecycleAnthropicOAuth:
 	default:
 		return fmt.Errorf("credential.lifecycle %q is not %q", c.Lifecycle, LifecycleAnthropicOAuth)
+	}
+	return nil
+}
+
+// validateGrant checks a credential that is granted at run time. It names no
+// secret, so nothing that reads one stands beside it: a field is read from a
+// document in the store, and a lifecycle refreshes a pair and writes it back
+// there. Each refusal names credential.grant and the field beside it.
+func (c *CredentialRef) validateGrant() error {
+	switch {
+	case c.Grant != GrantRequired:
+		return fmt.Errorf("credential.grant %q is not %q, its only value", c.Grant, GrantRequired)
+	case c.SecretRef.Name != "":
+		return fmt.Errorf("credential.grant cannot be set beside credential.secretRef: a granted credential " +
+			"is placed with the broker at run time and names no secret; remove one of the two")
+	case c.Field != "":
+		return fmt.Errorf("credential.grant cannot be set beside credential.field: a granted credential is " +
+			"one value sent as it is, not a document with fields")
+	case c.Lifecycle != "":
+		return fmt.Errorf("credential.grant cannot be set beside credential.lifecycle: the broker refreshes " +
+			"nothing it was granted, and whoever placed the grant replaces it")
 	}
 	return nil
 }

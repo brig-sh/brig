@@ -462,6 +462,9 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 			if !slices.Equal(a.Secrets, b.Secrets) {
 				add("%s reads your secret %s, and read %s", k, listOr(b.Secrets), listOr(a.Secrets))
 			}
+			if a.Granted != b.Granted {
+				add("%s %s", k, grantedChange(b.Granted))
+			}
 			if a.Policy != b.Policy || a.Preset != b.Preset || a.Mode != b.Mode || a.Vends != b.Vends {
 				add("%s changed its policy, preset or mode", k)
 			}
@@ -478,6 +481,9 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 			}
 			if !slices.Equal(a.Secrets, b.Secrets) {
 				add("%s reads your secret %s, and read %s", k, listOr(b.Secrets), listOr(a.Secrets))
+			}
+			if a.Granted != b.Granted {
+				add("%s %s", k, grantedChange(b.Granted))
 			}
 			if a.Source != b.Source {
 				add("%s takes its credential from %s, and took it from %s", k, sourceOr(b.Source),
@@ -618,6 +624,17 @@ func deploymentOr(deployment string) string {
 		return "no named deployment"
 	}
 	return printable(deployment)
+}
+
+// grantedChange says, for a reader of an approval, that a route or an MCP
+// server now takes a credential granted at run time, or no longer does. The
+// change moves who can place the credential, from the store's owner to
+// whoever reaches the broker's control socket, so it is named on its own.
+func grantedChange(granted bool) string {
+	if granted {
+		return "now takes a credential granted at run time, and read a secret of yours or none before"
+	}
+	return "no longer takes a credential granted at run time"
 }
 
 func imageWords(i ApprovalImage) string {

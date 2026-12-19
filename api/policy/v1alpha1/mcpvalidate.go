@@ -74,7 +74,8 @@ func (s *MCPServer) validate(expanded bool) error {
 		if err := s.Credential.validate(); err != nil {
 			return err
 		}
-		// A lifecycle is a preset's to set, as on a route.
+		// A lifecycle is a preset's to set, as on a route. A granted
+		// credential was refused above for either field beside it.
 		if s.Credential.Lifecycle != "" {
 			return fmt.Errorf("credential.lifecycle is set by a preset, not by a policy")
 		}
