@@ -23,6 +23,14 @@ import (
 // no supplied set: their routes, their other MCP servers, and their egress
 // when the set has none.
 //
+// A policy a Brigfile declares is not the person's. The broker reaches the
+// upstream of a route from the host, past the egress of the guest, so a
+// route is a way out that the set's egress does not see. The person can
+// decide to open one on their own host. A cloned repository cannot: under a
+// set with egress, the routes of a Brigfile's policy do not apply, and
+// neither do its MCP servers that name an upstream of their own. The secret
+// each names stays on the host all the same.
+//
 // What a set may carry is narrow on purpose. The guest gets only the
 // credentials the person names for it, so a set never names a secret and
 // never chooses where one goes: it holds no route, and no MCP server but a
@@ -66,18 +74,27 @@ type overlay struct {
 	own     int
 	// label names the set to the person: where its documents came from.
 	label string
-	// withheld are the secrets of the person's MCP servers that the set's
-	// servers stand in for, by secret, with the server that names each. The
-	// server is not applied, and its secret still never reaches the guest.
+	// withheld are the secrets that what is not applied names, by secret, with
+	// the route or the MCP server that names each: a server of the person's
+	// that the set's servers stand in for, and a route or a server of a
+	// Brigfile's policy that the set's egress takes out. None is applied, and
+	// its secret still never reaches the guest.
 	withheld map[string]string
+	// github names a route that is not applied and reaches GitHub, or is "".
+	// Applied, it would keep the host's GitHub token out of the guest
+	// whatever secret it names (see withoutGitHubToken), and a route the set
+	// takes out must not be how that token gets in.
+	github string
 	// note is the line that says what the set owns and what of the person's
 	// stays, or "" when the run has no policy of the person's to speak of.
 	note string
 }
 
-// lay lays set over the person's own policies. own are those policies as
-// resolved, and ownOrigins where each came from, or nil.
-func lay(own []policy.Policy, ownOrigins []string, set *PolicySet) overlay {
+// lay lays set over the run's own policies. own are those policies as
+// resolved, and ownOrigins where each came from, or nil. repo reports whether
+// the policy at an index of own is one a Brigfile declares, and is nil when
+// none is.
+func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *PolicySet) overlay {
 	egress := false
 	presets, names := map[v1alpha1.MCPPreset]bool{}, map[string]bool{}
 	for _, p := range set.Docs {
@@ -90,35 +107,78 @@ func lay(own []policy.Policy, ownOrigins []string, set *PolicySet) overlay {
 		}
 	}
 	o := overlay{label: suppliedLabel(set), withheld: map[string]string{}}
-	var stay, noEgress, noMCP []string
+	// stays is what the secrets of something that is not applied do, in the
+	// note, and records each as withheld under by.
+	stays := func(by string, secrets []string) string {
+		if len(secrets) == 0 {
+			return ""
+		}
+		shown := make([]string, len(secrets))
+		for i, name := range secrets {
+			o.withheld[name] = by
+			shown[i] = printable(name)
+		}
+		if len(secrets) == 1 {
+			return ", whose secret " + shown[0] + " stays on the host"
+		}
+		return ", whose secrets " + strings.Join(shown, ", ") + " stay on the host"
+	}
+	var stay, noEgress, noMCP, noRepo []string
 	for i, p := range own {
+		from := ""
+		if i < len(ownOrigins) {
+			from = ownOrigins[i]
+		}
 		q := p
 		if egress && p.Spec.Egress != nil {
 			q.Spec.Egress = nil
 			noEgress = append(noEgress, printable(p.Metadata.Name))
 		}
+		// bounded says the set's egress bounds this policy: a Brigfile
+		// declares it, and what it asks the broker to reach is the
+		// repository's ask, not the person's.
+		bounded := egress && repo != nil && repo(i)
+		of := printable(p.Metadata.Name)
+		if from != "" {
+			of += ", from " + printable(from)
+		}
+		if bounded && len(p.Spec.Routes) > 0 {
+			q.Spec.Routes = nil
+			var gone []v1alpha1.Route
+			for _, r := range p.Spec.Routes {
+				// As the run would have bound it: a preset can name the
+				// secret. A route that does not expand is shown as written.
+				if e, err := policy.ExpandRoute(r); err == nil {
+					r = e
+				}
+				gone = append(gone, r)
+				noRepo = append(noRepo, "the route "+printable(r.Name)+" of "+of+stays(r.Name, routeSecretNames(r)))
+			}
+			if api, git := githubRoutes(gone); o.github == "" {
+				o.github = firstNonEmpty(git, api)
+			}
+		}
 		q.Spec.MCP = nil
 		for _, s := range p.Spec.MCP {
-			if (s.Preset == "" || !presets[s.Preset]) && !names[s.Name] {
-				q.Spec.MCP = append(q.Spec.MCP, s)
-				continue
-			}
-			what := fmt.Sprintf("the MCP server %s of %s", printable(s.Name), printable(p.Metadata.Name))
+			var secrets []string
 			if c := s.Credential; c != nil && c.SecretRef.Name != "" {
-				o.withheld[c.SecretRef.Name] = s.Name
-				what += ", whose secret " + printable(c.SecretRef.Name) + " stays on the host"
+				secrets = []string{c.SecretRef.Name}
 			}
-			noMCP = append(noMCP, what)
+			switch {
+			case (s.Preset != "" && presets[s.Preset]) || names[s.Name]:
+				noMCP = append(noMCP, "the MCP server "+printable(s.Name)+" of "+printable(p.Metadata.Name)+
+					stays(s.Name, secrets))
+			case bounded && s.URL != "":
+				noRepo = append(noRepo, "the MCP server "+printable(s.Name)+" of "+of+stays(s.Name, secrets))
+			default:
+				q.Spec.MCP = append(q.Spec.MCP, s)
+			}
 		}
 		if q.Spec.Egress == nil && len(q.Spec.Routes) == 0 && len(q.Spec.MCP) == 0 {
 			continue
 		}
 		stay = append(stay, printable(p.Metadata.Name))
 		o.docs = append(o.docs, q)
-		from := ""
-		if i < len(ownOrigins) {
-			from = ownOrigins[i]
-		}
 		o.origins = append(o.origins, from)
 	}
 	o.own = len(o.docs)
@@ -150,8 +210,13 @@ func lay(own []policy.Policy, ownOrigins []string, set *PolicySet) overlay {
 		not = append(not, "the egress of "+strings.Join(noEgress, ", "))
 	}
 	not = append(not, noMCP...)
+	not = append(not, noRepo...)
 	if len(not) > 0 {
 		o.note += ". Not applied: " + strings.Join(not, "; ")
+	}
+	if len(noRepo) > 0 {
+		o.note += ". The egress of " + o.label + " bounds what a Brigfile asks the broker to reach; a route you " +
+			"want under it goes in a policy of your own on this host"
 	}
 	return o
 }

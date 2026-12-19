@@ -824,7 +824,15 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// may still take an MCP server of the set out of the run.
 	var over *overlay
 	if supplied != nil {
-		l := lay(bound, policyOrigins, supplied)
+		// A policy the caller resolved is the repository's unless its origin
+		// says it was read from the person's policy directory. Without a
+		// caller's set every policy was read from that directory here, and is
+		// the person's.
+		var repo func(i int) bool
+		if set != nil {
+			repo = func(i int) bool { return i >= len(policyOrigins) || !hostOrigin(policyOrigins[i]) }
+		}
+		l := lay(bound, policyOrigins, repo, supplied)
 		over = &l
 		if o.Verbosity >= Normal && over.note != "" {
 			Stderr.Say(over.note)
@@ -931,8 +939,10 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// A server of the person's that a supplied set stands in for is not
 	// applied, and the secret it names stays on the host all the same: the
 	// person chose to keep it there, and a set from elsewhere does not change
-	// that. It is withheld in the step below with the others. No server of
-	// this run reads it, so the store need not hold it.
+	// that. The same holds for a route or a server of a Brigfile's policy
+	// that the set's egress takes out: the run loses the upstream and never
+	// gains the secret. Each is withheld in the step below with the others.
+	// Nothing of this run reads it, so the store need not hold it.
 	var withheld map[string]string
 	if over != nil {
 		withheld = over.withheld
@@ -976,6 +986,16 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if routesErr == nil {
 		var tokenWarnings []string
 		t, bindings, tokenWarnings = withoutGitHubToken(t, bindings, routes,
+			strict("FORWARD_GITHUB_TOKEN", false), env.setting("FORWARD_GITHUB_TOKEN"))
+		envWarnings = append(envWarnings, tokenWarnings...)
+	}
+	// A route of a Brigfile's policy that the supplied set's egress took out
+	// would have kept the host's GitHub token out of the guest. The token
+	// stays out all the same, or the set that bounds the repository's routes
+	// would be how the real token reaches the guest.
+	if over != nil && over.github != "" {
+		var tokenWarnings []string
+		t, bindings, tokenWarnings = withoutUnappliedGitHubToken(t, bindings, over.github,
 			strict("FORWARD_GITHUB_TOKEN", false), env.setting("FORWARD_GITHUB_TOKEN"))
 		envWarnings = append(envWarnings, tokenWarnings...)
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"strings"
 
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/profile"
@@ -76,9 +77,32 @@ func ProjectIdentity(root, target, slug, envAgent string) Identity {
 type PolicySet struct {
 	Docs []policy.Policy
 	// Origins says where each document came from, at the same index, for the
-	// plan: "brigfile <alias> (<source>)", "builtin profile <name>" or
-	// "attachment to <name>".
+	// plan: "brigfile <alias> (<source>)", OriginBuiltinProfile and a name,
+	// or OriginAttachment and a name.
+	//
+	// Under a supplied set the origin also says whose the document is. One
+	// that opens with OriginBuiltinProfile or OriginAttachment was read from
+	// your policy directory. Any other, and a document with no origin, is
+	// taken for the repository's. See hostOrigin.
 	Origins []string
+}
+
+// The origins of a policy a caller read from your policy directory for a
+// target: one the profile brig ships names, and one you attached to it. Each
+// is followed by the profile's name.
+const (
+	OriginBuiltinProfile = "builtin profile "
+	OriginAttachment     = "attachment to "
+)
+
+// hostOrigin reports whether origin is of a policy the caller read from the
+// person's policy directory, and not of one a Brigfile declares. It lists the
+// origins that are the person's, so an origin it does not know, or none at
+// all, reads as the repository's: under a supplied set that is the narrower
+// run. A Brigfile cannot write either prefix, since the caller opens the
+// origin of each of its policies with "brigfile ".
+func hostOrigin(origin string) bool {
+	return strings.HasPrefix(origin, OriginBuiltinProfile) || strings.HasPrefix(origin, OriginAttachment)
 }
 
 // PolicyRun describes the run a PolicySource is asked about. It carries
@@ -112,9 +136,13 @@ type PolicyRun struct {
 // union could only widen what the source meant to narrow. For each MCP preset
 // it names, the local servers of that preset do not apply. The local routes,
 // the other local MCP servers, and the local egress when the set has none,
-// stay as in a run with no source. A set may hold egress and preset MCP
-// servers with no credential, and nothing else: one with a route, or with a
-// server that names an upstream or a secret, stops the run. See supplied.go.
+// stay as in a run with no source, with one exception: under a set with
+// egress, the routes of a policy a Brigfile declares do not apply, and
+// neither do its MCP servers with an upstream of their own. The broker would
+// reach those upstreams from the host, past the set's egress, on the word of
+// a repository. A set may hold egress and preset MCP servers with no
+// credential, and nothing else: one with a route, or with a server that
+// names an upstream or a secret, stops the run. See supplied.go.
 //
 // Returning nil with no error leaves the local policies as they are, and so
 // does an empty, non-nil set, which owns nothing. Returning an error stops

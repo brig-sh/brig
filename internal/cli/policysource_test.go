@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/brigfile"
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -119,6 +122,140 @@ targets:
 			}
 			if allow := tr.cfg.Egress.Allow; len(allow) != 1 || allow[0].Host != tc.wantHost {
 				t.Errorf("%s --target allows %+v, want %s alone", tc.verb, allow, tc.wantHost)
+			}
+		})
+	}
+}
+
+// claudeRouteDoc is a policy named name with a route that is not passthrough:
+// the Claude route, which sends the secret claude-credentials from your store
+// to api.anthropic.com from the host.
+func claudeRouteDoc(name string) string {
+	return "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata: {name: " + name + "}\n" +
+		"spec:\n  routes:\n    - name: anthropic\n      preset: claude-code\n" +
+		"      credential: {secretRef: {name: claude-credentials}}\n"
+}
+
+// routeTarget is a project whose target dev runs the claude-code brig ships.
+// With fromBrigfile the Brigfile declares the Claude route in a policy of its
+// own. Without, the target names no policy, and the same route is in a policy
+// of yours, attached to claude-code on the host.
+func routeTarget(t *testing.T, fromBrigfile bool) {
+	t.Helper()
+	files := map[string]string{brigfile.FileName: "apiVersion: brig.sh/v1alpha1\n" +
+		"profiles:\n  shipped: {from: builtin:claude-code}\ntargets:\n  dev: {profile: shipped}\n"}
+	if fromBrigfile {
+		files[brigfile.FileName] = "apiVersion: brig.sh/v1alpha1\n" +
+			"profiles:\n  shipped: {from: builtin:claude-code}\n" +
+			"policies:\n  claude-route: {file: .brig/claude-route.yaml}\n" +
+			"targets:\n  dev: {profile: shipped, policies: [claude-route]}\n"
+		files[".brig/claude-route.yaml"] = claudeRouteDoc("claude-route")
+	}
+	_, pol := targetHost(t, files)
+	if !fromBrigfile {
+		writePolicyFile(t, pol, "my-route", claudeRouteDoc("my-route"))
+		attach(t, "my-route", "claude-code")
+	}
+	swap(t, &detectRuntimeFor, func(runtime.Preference) (runtime.Runtime, error) { return nil, nil })
+}
+
+// suppliedSet is a set from lease:team@12: egress that allows lease.example
+// alone, or, without egress, the nofire MCP server, so the set still carries
+// something.
+func suppliedSet(egress bool) *wrap.PolicySet {
+	var doc policy.Policy
+	doc.APIVersion, doc.Kind = policy.APIVersion, "Policy"
+	doc.Metadata.Name = "fleet"
+	if egress {
+		doc.Spec.Egress = &policy.Egress{Default: "deny", Allow: []policy.Rule{{Host: "lease.example"}}}
+	} else {
+		doc.Spec.MCP = []v1alpha1.MCPServer{{Name: "nofire", Preset: v1alpha1.MCPPresetNofire,
+			Tools: &v1alpha1.MCPTools{Allow: []string{"nofire_list_clusters"}}}}
+	}
+	return &wrap.PolicySet{Docs: []policy.Policy{doc}, Origins: []string{"lease:team@12"}}
+}
+
+// runTargetUnder loads `brig run --target dev` under the supplied set, and
+// returns its plan and what the load printed.
+func runTargetUnder(t *testing.T, set *wrap.PolicySet) (wrap.PlanDocument, string) {
+	t.Helper()
+	registerForTest(t, Options{PolicySource: func(context.Context, wrap.PolicyRun) (*wrap.PolicySet, error) {
+		return set, nil
+	}})
+	var said bytes.Buffer
+	swap(t, &wrap.Stderr.W, io.Writer(&said))
+	tr, err := loadTarget("run", options{target: "dev"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr.cfg.Plan(), said.String()
+}
+
+// deliversSecret reports whether the plan hands the guest the secret name.
+func deliversSecret(d wrap.PlanDocument, name string) bool {
+	for _, cr := range d.Credentials {
+		if cr.Secret == name && cr.Delivery != "" && cr.Delivery != "none" {
+			return true
+		}
+	}
+	return false
+}
+
+// A cloned repository's Brigfile declares a route, and the broker would
+// reach its upstream from the host. A lease whose egress denies that host
+// bounds the run whole: on run --target the route is in no plan, the broker
+// is asked for nothing, the secret the route names stays on the host and is
+// not handed to the guest, and the run names the route and the Brigfile
+// policy it came from.
+func TestSuppliedEgressBoundsARouteOfTheBrigfile(t *testing.T) {
+	routeTarget(t, true)
+	d, said := runTargetUnder(t, suppliedSet(true))
+	if d.Broker != nil {
+		t.Errorf("the plan has a broker row %+v, want no route under the lease's egress", d.Broker)
+	}
+	if got := strings.Join(d.Policies, ","); got != "fleet" {
+		t.Errorf("policies = %s, want the lease's alone", got)
+	}
+	if d.Egress == nil || len(d.Egress.Allow) != 1 || d.Egress.Allow[0].Host != "lease.example" {
+		t.Errorf("egress = %+v, want the lease's", d.Egress)
+	}
+	if deliversSecret(d, "claude-credentials") {
+		t.Errorf("the guest is handed claude-credentials, the secret of a route that is not applied: %+v", d.Credentials)
+	}
+	want := "the route anthropic of claude-route, from brigfile claude-route (file:.brig/claude-route.yaml), " +
+		"whose secret claude-credentials stays on the host"
+	if !strings.Contains(said, "Not applied: "+want) || !strings.Contains(said, "lease:team@12 decides the egress of this run") {
+		t.Errorf("the run said %q, want it to name %q as not applied", said, want)
+	}
+}
+
+// The two runs beside it keep the route. A supplied set with no egress
+// bounds nothing, so the Brigfile's route applies as with no set. And the
+// same route in a policy you attached on the host is yours: it stays under
+// the set with egress, and the plan says where it came from.
+func TestSuppliedSetKeepsARouteItDoesNotBound(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		fromBrigfile bool
+		egress       bool
+		from         string
+	}{
+		{"the Brigfile's route under a set with no egress", true, false, "brigfile claude-route (file:.brig/claude-route.yaml)"},
+		{"your own route under a set with egress", false, true, "attachment to claude-code"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routeTarget(t, tc.fromBrigfile)
+			d, said := runTargetUnder(t, suppliedSet(tc.egress))
+			if d.Broker == nil || len(d.Broker.Routes) != 1 || d.Broker.Routes[0] != "anthropic" ||
+				len(d.Broker.Detail) != 1 || d.Broker.Detail[0].Policy != tc.from {
+				t.Fatalf("the plan's broker row is %+v, want the route anthropic from %s", d.Broker, tc.from)
+			}
+			if len(d.Broker.KeptOnHost) != 1 || d.Broker.KeptOnHost[0] != "claude-credentials" ||
+				deliversSecret(d, "claude-credentials") {
+				t.Errorf("kept on the host %v, credentials %+v: want the route's secret kept there", d.Broker.KeptOnHost, d.Credentials)
+			}
+			if strings.Contains(said, "the route anthropic") {
+				t.Errorf("the run said %q, and the route is applied", said)
 			}
 		})
 	}
