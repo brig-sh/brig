@@ -514,6 +514,11 @@ func (g *Guest) validate(complete bool, preset Preset, mode RouteMode) error {
 		if preset == PresetGCP && name == GCPCACertsVar {
 			return fmt.Errorf("guest.env %s: brig writes the gcloud CA variable itself", name)
 		}
+		// And the token file variable, beside the file it names. One written
+		// here would point gcloud at a file brig did not write.
+		if preset == PresetGCP && name == GCPTokenFileVar {
+			return fmt.Errorf("guest.env %s: brig writes the gcloud token file variable itself", name)
+		}
 		switch value {
 		case PlaceholderRouteURL, PlaceholderSessionToken:
 		case PlaceholderRouteRegion:

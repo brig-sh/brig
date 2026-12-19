@@ -622,7 +622,7 @@ allows. A run with a gcp route is refused when the profile or
 `BRIG_FORWARD_ENV` also hands the guest `GOOGLE_APPLICATION_CREDENTIALS`,
 `CLOUDSDK_CONFIG`, `CLOUDSDK_CORE_ACCOUNT`, `CLOUDSDK_ACTIVE_CONFIG_NAME`, a
 `CLOUDSDK_AUTH_*` variable or a `GCE_METADATA_*` variable. That includes
-`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`: the guest sets it to the route's token
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`: Brig sets it to the route's token file
 itself, and from the profile it could name another token. A profile that
 sets `HOME` to anything but the guest home is refused too, since `HOME`
 moves `.config/gcloud` as `CLOUDSDK_CONFIG` does. It is also refused when a
@@ -725,8 +725,18 @@ without the prefix reaches nothing the path with it does not.
 parameters `$httpMethod` and `httpMethod`, and batch requests. Each one
 carries a request that `request.allow` does not see.
 
-**Not yet done.** The guest writes the session token to the
-file that `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` names itself. A
+**The token file.** gcloud reads its access token from a file, so Brig
+writes the route's session token to `/brig/gcp/token` and points
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` at it. It is the token the guest already
+has in `BRIG_GCP_TOKEN`, and no Google token. Brig writes it, through stdin,
+on every exec. The file is owned by the guest user, or by root when the
+guest has no account of that name, mode `0600`, in a directory of root's
+outside the guest home, so another user in the guest that is not root
+cannot read it. It is on the sandbox's own disk, not on `tmpfs`, until the
+next exec replaces it or the sandbox is removed. `brig stop` revokes the
+token it holds.
+
+**Not yet done.** A
 `CLOUDSDK_API_ENDPOINT_OVERRIDES_<SERVICE>` for a service the route does not
 list is refused on another route's `guest.env`, but not when it comes in
 through the variables you forward. Brig's own overrides win for the services
