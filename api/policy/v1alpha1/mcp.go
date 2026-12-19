@@ -37,7 +37,8 @@ type MCPServer struct {
 	// the MCP endpoint, with no user name, password or query.
 	URL string `json:"url,omitempty"`
 	// Credential is optional. It names the secret that Inject sends
-	// upstream. The secret is never delivered to the guest.
+	// upstream, or says that the credential is granted at run time. Neither
+	// is ever delivered to the guest.
 	Credential *CredentialRef `json:"credential,omitempty"`
 	// Inject is optional, and needs Credential. Only inject.headers is
 	// accepted.

@@ -286,6 +286,12 @@ type PlanBroker struct {
 	Refused     string            `json:"refused,omitempty"`
 	Modes       []string          `json:"modes"`
 	Unavailable map[string]string `json:"unavailable,omitempty"`
+	// Granted names each route and each MCP server whose credential is
+	// granted at run time, as "route <name>" or "mcp <name>", sorted. The
+	// broker reads no secret of yours for them, so none is in KeptOnHost,
+	// and it refuses their requests while it holds no grant. Omitted when
+	// empty, so a run without one keeps its bytes and its digest.
+	Granted []string `json:"granted,omitempty"`
 	// Detail is each route in full, on the plan of a Brigfile target only. A
 	// policy the repository wrote can pair any https upstream with any secret
 	// name in your store, so the plan of a target names both for every route.
@@ -309,6 +315,10 @@ type PlanRoute struct {
 	// Secrets are the names of the secrets in your store the broker reads for
 	// the route: its credential, and the certificates of inject.tls.
 	Secrets []string `json:"secrets"`
+	// Granted is set on a route whose credential is granted at run time, on
+	// the broker's control socket. The broker reads no secret for it, and
+	// refuses each request while it holds no grant.
+	Granted bool `json:"granted,omitempty"`
 	// Vends is set on a route that answers the guest with cloud keys of its
 	// own instead of forwarding a request: the aws preset.
 	Vends bool `json:"vends"`
@@ -333,6 +343,9 @@ type PlanMCP struct {
 	// Secrets are the names of the secrets in your store the broker reads
 	// for the server: its credential.
 	Secrets []string `json:"secrets"`
+	// Granted is set on a server whose credential is granted at run time,
+	// as PlanRoute.Granted.
+	Granted bool `json:"granted,omitempty"`
 	// Tools is tools.allow as the policy wrote it, "*" included.
 	Tools []string `json:"tools,omitempty"`
 	// Source names the credential the build supplies in place of a secret,
@@ -460,6 +473,7 @@ func planRoutesOf(routes []v1alpha1.Route, origin func(name string) string) []Pl
 			Mode:     mode,
 			Upstream: r.Upstream,
 			Secrets:  routeSecretNames(r),
+			Granted:  r.Credential.Granted(),
 			Vends:    r.Vends(),
 		}
 		if pr.Secrets == nil {
@@ -524,11 +538,12 @@ func (c *Config) mcpOrigins() map[string]string {
 
 // declaredMCP is the server of e as its policy declares it: its name, where
 // the policy came from, its preset, its own URL and its tools, and nothing
-// of the credential it is served with. For a server of a supplied set it is
-// also where the set says the server signs in.
+// of the secret or the source it is served with. That its credential is
+// granted at run time is the policy's word, so it is here. For a server of a
+// supplied set it is also where the set says the server signs in.
 func (c *Config) declaredMCP(e policy.MCPEntry, origin map[string]string) PlanMCP {
 	m := PlanMCP{Name: e.Server.Name, Policy: origin[e.Server.Name], Preset: string(e.Server.Preset),
-		URL: e.Server.URL, Secrets: []string{}}
+		URL: e.Server.URL, Secrets: []string{}, Granted: e.Server.Credential.Granted()}
 	if e.Server.Tools != nil {
 		m.Tools = slices.Clone(e.Server.Tools.Allow)
 	}
@@ -594,8 +609,19 @@ func (c *Config) planBroker(st routeStore) *PlanBroker {
 	for _, r := range c.routes {
 		b.Routes = append(b.Routes, r.Name)
 	}
+	for _, r := range c.routes {
+		if r.Credential.Granted() {
+			b.Granted = append(b.Granted, "route "+r.Name)
+		}
+	}
+	for _, e := range c.mcp {
+		if e.Server.Credential.Granted() {
+			b.Granted = append(b.Granted, "mcp "+e.Server.Name)
+		}
+	}
 	sort.Strings(b.Routes)
 	sort.Strings(b.Modes)
+	sort.Strings(b.Granted)
 	b.Missing, b.StoreError, b.Refused = c.routeStoreFacts(st)
 	if err := c.routeRefusal(); err != nil {
 		b.Refused = err.Error()
@@ -628,6 +654,11 @@ func (c *Config) planBrokerLine(b *PlanBroker) string {
 		st.err = errors.New(b.StoreError)
 	}
 	parts = append(parts, c.routeStoreLine(st)...)
+	// A granted credential is in no store, so the store's line says nothing
+	// of it. Without this the row would read as if the route sent nothing.
+	if len(b.Granted) > 0 {
+		parts = append(parts, "credential granted at run time, with no secret of yours: "+strings.Join(b.Granted, ", "))
+	}
 	// The modes are the routes'. An MCP server is reached at brig.internal
 	// whatever they are, and REFUSED says when it cannot be.
 	if len(b.Routes) > 0 {
@@ -859,6 +890,11 @@ func labelOnce(i int, label string) string {
 	return ""
 }
 
+// grantedText is what a BROKER row says in place of a secret's name for a
+// credential that is granted at run time. No secret of yours is read for it,
+// and the row must not read as "no secret", which is a route that sends none.
+const grantedText = "a credential granted at run time, and no secret of yours"
+
 // routeText is one route of the BROKER rows: where it sends what, with which
 // secrets, and from which policy.
 func routeText(r PlanRoute) string {
@@ -867,7 +903,10 @@ func routeText(r PlanRoute) string {
 		dest = "to the Google APIs " + strings.Join(r.Services, ", ")
 	}
 	secrets := "no secret"
-	if len(r.Secrets) > 0 {
+	switch {
+	case r.Granted:
+		secrets = grantedText
+	case len(r.Secrets) > 0:
 		secrets = "your secret " + strings.Join(r.Secrets, ", ")
 	}
 	line := fmt.Sprintf("route %s %s with %s", r.Name, dest, secrets)
@@ -903,6 +942,8 @@ func routeText(r PlanRoute) string {
 func mcpText(m PlanMCP) string {
 	secrets := "no secret"
 	switch {
+	case m.Granted:
+		secrets = grantedText
 	case m.Source != "":
 		secrets = printable(m.Source)
 	case len(m.Secrets) > 0:
