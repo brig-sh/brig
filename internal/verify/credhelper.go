@@ -129,9 +129,9 @@ func credentialHelper(ref string) (path, helper, key string) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return "", "", ""
 	}
-	// credHelpers is keyed on the bare host, and normalizeRef gives the host
+	// credHelpers is keyed on the bare host, and NormalizeRef gives the host
 	// in the spelling Docker uses: lower case, no default port.
-	host, _, _ := strings.Cut(normalizeRef(ref), "/")
+	host, _, _ := strings.Cut(NormalizeRef(ref), "/")
 	if h := cfg.CredHelpers[host]; h != "" {
 		return path, h, "credHelpers"
 	}

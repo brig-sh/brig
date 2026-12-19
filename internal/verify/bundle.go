@@ -283,7 +283,7 @@ func parseChallenge(s string) map[string]string {
 // splitRef takes a reference apart into the registry host and the repository
 // path, dropping a tag or a digest.
 func splitRef(ref string) (host, repo string, err error) {
-	s := normalizeRef(ref)
+	s := NormalizeRef(ref)
 	s = strings.TrimSuffix(refWithDigest(s, ""), "@")
 	host, repo, ok := strings.Cut(s, "/")
 	if !ok || host == "" || repo == "" || !strings.ContainsAny(host, ".:") {
