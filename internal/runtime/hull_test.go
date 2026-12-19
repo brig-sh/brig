@@ -363,3 +363,25 @@ func TestNewHullMarksLinuxHost(t *testing.T) {
 		})
 	}
 }
+
+func TestRunArgsUlimits(t *testing.T) {
+	got := argv(t, RunSpec{Name: "s", Image: "img", Ulimits: []Ulimit{
+		{Name: "core", Soft: 0, Hard: -1},
+		{Name: "nofile", Soft: 65536, Hard: 65536},
+	}}, "vz", "shared", "", "")
+	if !strings.Contains(got, "--ulimit core=0:unlimited --ulimit nofile=65536:65536") {
+		t.Errorf("ulimits not passed in order: %s", got)
+	}
+	if got := argv(t, RunSpec{Name: "s", Image: "img"}, "vz", "shared", "", ""); strings.Contains(got, "--ulimit") {
+		t.Errorf("a spec without ulimits sent one: %s", got)
+	}
+}
+
+// hull has --ulimit on macOS only, so hull on Linux refuses a spec with limits
+// before anything boots, rather than booting without them.
+func TestLinuxSupportsRefusesUlimits(t *testing.T) {
+	err := linuxSupports(RunSpec{Net: "none", Ulimits: []Ulimit{{Name: "nofile", Soft: 1024, Hard: 4096}}})
+	if err == nil || !strings.Contains(err.Error(), "urunc-dev/urunc#312") {
+		t.Errorf("err = %v, want the ulimits refusal", err)
+	}
+}

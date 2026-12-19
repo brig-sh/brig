@@ -236,7 +236,7 @@ func (p Profile) Validate() error {
 			return fmt.Errorf("kind: gui has no agent to hook an egress rule into, so it cannot list policy: %s", p.Policy[0])
 		}
 	}
-	return nil
+	return p.validateUlimits()
 }
 
 func safeName(s string) bool {

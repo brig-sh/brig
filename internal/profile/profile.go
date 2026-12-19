@@ -160,6 +160,11 @@ type Profile struct {
 	// operating systems support this: the artifacts travel as OCI annotations
 	// either way, on hull's command line or through nerdctl to urunc.
 	GenericBoot bool `json:"genericBoot,omitempty"`
+	// Ulimits are resource limits for the workload and every exec session,
+	// by docker's names (nofile, nproc, core, ...). hull sets them through
+	// the guest's urunit; see Ulimit. macOS only: urunc cannot apply them on
+	// Linux yet (urunc-dev/urunc#312), so they are refused there.
+	Ulimits map[string]Ulimit `json:"ulimits,omitempty"`
 	// StaleCredentialFiles are paths under GuestHome where a credential file
 	// means a token on disk. brig never writes one there. An older wrapper
 	// did, and so does an agent that bypasses the profile's tmpfs.

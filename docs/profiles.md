@@ -352,6 +352,7 @@ one, import a profile of the same name.
 | `runtimeBin` | no | The runtime binary to drive instead of the one on `PATH`, `~` expanded. It describes your machine, so it is of no use to a person you share the profile with. `BRIG_RUNTIME_BIN` wins over it |
 | `rootfsType` | no | How the guest root reaches the microVM: `block`, `virtiofs` or `9pfs`. Set `block` when the sandbox installs packages and needs a writable disk. Left unset or set to `virtiofs`, a `genericBoot` profile boots an overlay root where the host can build one. `BRIG_ROOTFS_MODE=virtiofs` turns the overlay off. See [the guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot) |
 | `genericBoot` | no | The image is a plain OCI image with no kernel and no urunc metadata. Brig supplies the kernel and boots the image unmodified, on macOS and Linux alike. See [`genericBoot`](#genericboot) |
+| `ulimits` | no | Resource limits for the workload and every `brig sh` or exec session, by docker's names: `nofile`, `nproc`, `core` and the rest. macOS only for now. See [`ulimits`](#ulimits) |
 | `hostConfigDir`, `projectPaths` | no | Where the user's own agent configuration lives on the host, and which subdirectories of it to seed into the guest home. Brig seeds them only when the run passes `--skills` or sets `BRIG_SKILLS=1`. Both must be set for either to take effect. Only `claude-code` and `herdr` declare them |
 | `plugins` | no | The agent plugins Brig installs in the guest. Needs `pluginInstall`. See [`plugins`](#plugins) |
 | `pluginInstall` | no | A script that installs an agent plugin in the guest. See [`pluginInstall`](#plugininstall) |
@@ -901,6 +902,31 @@ release it was built against, the one hull asks for. See
 [What you are installing](runtimes.md#what-you-are-installing).
 `oras pull ghcr.io/brig-sh/boot-assets:<version>-<os>-<arch> --output <dir>` is the
 same fetch by hand.
+
+## `ulimits`
+
+A guest starts with its kernel's limits: 1024 open files, with a hard limit of
+4096. A build that opens many files at once, such as Bun or Go, runs out of
+them. `ulimits:` raises a limit for the workload and for every `brig sh` or
+exec session in the sandbox:
+
+```yaml
+ulimits:
+  nofile: 65536                      # open files, soft and hard
+  nproc: 4096                        # processes and threads, per user
+  core: {soft: 0, hard: -1}          # no core dumps, but a process may turn them on
+```
+
+One number sets both the soft and the hard limit; `{soft, hard}` sets them
+apart. `-1` means no limit, except for `nofile`, which goes up to 1048576, the
+guest kernel's `fs.nr_open`. Brig refuses an unknown name, or a soft limit
+above the hard one, when it reads the profile.
+
+Brig passes the limits to `hull run --ulimit`, and the guest's urunit sets them
+before it starts the workload. That needs a hull with `--ulimit` and boot
+assets whose urunit sets the limits (0.2.7 or later); an older hull refuses the
+flag. On Linux, Brig refuses a profile with `ulimits:` for now, because urunc
+cannot apply them there yet (urunc-dev/urunc#312).
 
 ## Building the image
 
