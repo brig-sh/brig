@@ -1788,7 +1788,10 @@ What this does to the two promises:
   the lease's server. [MCP servers](#mcp-servers) covers the token, the
   broker and the tool list.
 - Your routes and your other MCP servers stay as in a run with no lease: the
-  broker serves them with your secrets, which stay on the host.
+  broker serves them with your secrets, which stay on the host. That holds
+  for an MCP server of yours that names a `url`, whatever host the `url`
+  names: the broker reaches it from the host, and the egress of the lease
+  does not decide whether it does.
 - A policy that a Brigfile declares is the repository's, not yours. Under a
   lease that carries egress, the routes of a Brigfile's policy do not apply,
   and neither do its MCP servers that name a `url`. The secret that each one
@@ -1830,12 +1833,17 @@ What it does not do:
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.
-- **A lease's egress does not cover a route of yours.** The broker reaches
-  the upstream of a route from the host, with your secret, under a lease as
-  without one. If the lease's egress denies a host that a route of yours
-  reaches, the agent still reaches it through that route. That holds for a
-  route in a policy of your own on the host. A route that a Brigfile declares
-  does not apply under a lease with egress, as said above.
+- **A lease's egress does not cover a route or an MCP server of yours.** The
+  broker reaches the upstream of a route from the host, with your secret,
+  under a lease as without one. It reaches an MCP server of yours that names
+  a `url` in the same way. If the lease's egress denies a host that a route
+  or an MCP server of yours reaches, the agent still reaches it through the
+  broker: through that route, or through the tools that server allows. A
+  lease's egress bounds what the guest's own network reaches, and what a
+  repository asks the broker to reach. It does not bound what your own
+  policies on the host broker for the guest. A route that a Brigfile
+  declares, or an MCP server with a `url` that it declares, does not apply
+  under a lease with egress, as said above.
 - **A server that cannot be served is left out.** If the deployment cannot be
   reached for its MCP address, or publishes none, the run starts without the
   lease's server and says so. An offline run starts without it too. Your own
