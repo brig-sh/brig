@@ -273,6 +273,9 @@ type caGuest struct {
 	feeds []runtime.ExecSpec
 	// dropFeeds reports every Feed done and writes nothing.
 	dropFeeds bool
+	// owners holds the owner and mode of each file gcpTokenCreateScript
+	// made, as "owner|mode", and follows it through a rename.
+	owners map[string]string
 }
 
 func (g *caGuest) Kind() string { return "hull" }
@@ -288,6 +291,12 @@ func (g *caGuest) Output(spec runtime.ExecSpec) (string, error) {
 		g.files[spec.Cmd[5]] = ""
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == guestFileCreateScript:
 		g.files[spec.Cmd[5]] = ""
+	case spec.Cmd[0] == "sh" && spec.Cmd[2] == gcpTokenCreateScript:
+		g.files[spec.Cmd[5]] = ""
+		if g.owners == nil {
+			g.owners = map[string]string{}
+		}
+		g.owners[spec.Cmd[5]] = spec.Cmd[6] + "|600"
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == guestFileReplaceScript:
 		body, ok := g.files[spec.Cmd[4]]
 		if !ok {
@@ -295,8 +304,13 @@ func (g *caGuest) Output(spec runtime.ExecSpec) (string, error) {
 		}
 		g.files[spec.Cmd[5]] = body
 		delete(g.files, spec.Cmd[4])
+		if o, ok := g.owners[spec.Cmd[4]]; ok {
+			g.owners[spec.Cmd[5]] = o
+			delete(g.owners, spec.Cmd[4])
+		}
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == guestFileDropScript:
 		delete(g.files, spec.Cmd[4])
+		delete(g.owners, spec.Cmd[4])
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == caBundleScript:
 		g.files[spec.Cmd[4]] = "ROOTS\n" + g.files[spec.Cmd[5]]
 	case spec.Cmd[0] == "sh" && spec.Cmd[2] == caSizeScript:

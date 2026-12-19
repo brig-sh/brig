@@ -60,6 +60,11 @@ func (c *Config) deliverSecretFiles() error {
 	if err := c.deliverMCPConfig(); err != nil {
 		return err
 	}
+	// And the session token of a gcp route, in the file gcloud reads it
+	// from. It is the token the guest already has in its environment.
+	if err := c.deliverGCPToken(); err != nil {
+		return err
+	}
 	if len(c.Profile.Volumes) == 0 && len(c.Profile.Files) == 0 {
 		return nil
 	}
