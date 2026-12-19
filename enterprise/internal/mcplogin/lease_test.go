@@ -527,7 +527,7 @@ func TestLeaseLeavesThePersonsRoutesAndOtherServers(t *testing.T) {
 	}
 	want := "brig: lease:team@12 decides the egress and the nofire MCP server of this run, and your policies apply " +
 		"for the rest: mine. Not applied: the egress of mine; the MCP server nofire of mine, whose secret nofire-mcp " +
-		"stays on the host\n"
+		"stays on the host (the name nofire is taken by lease:team@12)\n"
 	if got := h.said.String(); got != want {
 		t.Errorf("the run said %q, want the one line %q", got, want)
 	}
