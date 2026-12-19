@@ -570,6 +570,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		RootfsType:  check.RootfsType,
 		RootfsMode:  check.RootfsMode,
 		GenericBoot: check.GenericBoot,
+		Ulimits:     check.Ulimits,
 		BootAssets:  bootAssets,
 		// Resolved once at the top of EnsureRunning, where the preflight also
 		// read it, so the backend this spec boots is the one that was checked.

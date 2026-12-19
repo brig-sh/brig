@@ -143,6 +143,7 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
    "RootfsMode": "",
    "Tmpfs": null,
    "GenericBoot": false,
+   "Ulimits": null,
    "BootAssets": {
     "Kernel": "",
     "Initrd": "",
