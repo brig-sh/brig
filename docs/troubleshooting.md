@@ -449,6 +449,13 @@ boot the cached copy unchecked
 **Cause:** Brig did not reach the registry, so nothing was checked. The
 usual cause is an offline host, or a captive portal.
 
+If the detail ends in `DENIED`, the registry answered and refused: no public
+image has that name. Check the image reference. Brig checks images under
+`ghcr.io/brig-sh/` without your Docker login, so `docker login` does not
+change the answer. To check a private package there, set
+`BRIG_VERIFY_REGISTRY` to that package, for example
+`ghcr.io/brig-sh/<name>`. Brig then uses your Docker login.
+
 **Fix:** Reconnect and run again. If you trust the copy on disk enough to
 boot it once unverified, answer `y` at the prompt.
 
@@ -464,7 +471,7 @@ When the registry answers, the run prints
 ## cosign did not answer
 
 ```
-brig: cannot verify image ghcr.io/brig-sh/claude-code-stock:root: cosign did
+brig: cannot verify image registry.example.com/team/agent:latest: cosign did
 not answer within 30s. It waits on docker-credential-desktop, set by
 credsStore in /Users/you/.docker/config.json. Start the app that helper
 belongs to, or run brig with DOCKER_CONFIG set to an empty directory (and
@@ -489,9 +496,12 @@ answer, for example `docker-credential-desktop` while Docker Desktop is not
 running. If the message names no helper, see
 [Cannot reach the registry](#cannot-reach-the-registry).
 
-**Fix:** Start Docker Desktop, or point `DOCKER_CONFIG` at an empty
-directory for the run. The images that Brig boots are public, so cosign
-needs no credentials for them.
+cosign reads your Docker `config.json` only when `BRIG_VERIFY_REGISTRY`,
+`BRIG_VERIFY_IDENTITY` or `BRIG_VERIFY_ISSUER` is set. Brig's own images are
+public, and cosign checks them with an empty Docker config.
+
+**Fix:** Start Docker Desktop. If your registry is public, you can instead
+point `DOCKER_CONFIG` at an empty directory for the run.
 
 ```bash
 DOCKER_CONFIG="$(mktemp -d)" brig run claude
@@ -575,6 +585,9 @@ or set BRIG_IMAGE to a digest you have checked yourself
 
 **Cause:** The image is under the Brig registry, and its signature does not
 match the workflow that builds Brig images.
+
+If the detail ends in `DENIED`, no signature was read. See
+[Cannot reach the registry](#cannot-reach-the-registry).
 
 If you set `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or
 `BRIG_VERIFY_ISSUER`, the check is yours, not Brig's. The first line then

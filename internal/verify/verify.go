@@ -411,14 +411,14 @@ func (p Policy) Image(ref string) Result {
 	if _, err := lookPath(p.Cosign); err != nil {
 		return Result{Policy: p, Outcome: NoTooling, Image: ref}
 	}
-	out, err := run(p.Cosign,
+	out, err := p.cosign(
 		"verify",
 		"--certificate-identity-regexp", p.Identity,
 		"--certificate-oidc-issuer", p.Issuer,
 		subject,
 	)
 	if errors.Is(err, errTimedOut) {
-		return Result{Policy: p, Outcome: Failed, Image: ref, TimedOut: true, Detail: timeoutDetail(ref)}
+		return Result{Policy: p, Outcome: Failed, Image: ref, TimedOut: true, Detail: p.timeoutDetail(ref)}
 	}
 	if err != nil {
 		return Result{Policy: p, Outcome: Failed, Image: ref, Detail: firstLine(out, err)}
@@ -471,14 +471,14 @@ func (p Policy) Verify(ref, localDigest string) Result {
 	digest, err := p.resolveDigest(ref)
 	if errors.Is(err, errTimedOut) {
 		return Result{Policy: p, Outcome: Unresolved, Image: ref, Ours: ours, TimedOut: true,
-			Detail: timeoutDetail(ref)}
+			Detail: p.timeoutDetail(ref)}
 	}
 	if err != nil {
 		return Result{Policy: p, Outcome: Unresolved, Image: ref, Ours: ours, Detail: err.Error()}
 	}
 
 	// The signature check, on the digest rather than the tag.
-	out, verr := run(p.Cosign,
+	out, verr := p.cosign(
 		"verify",
 		"--certificate-identity-regexp", p.Identity,
 		"--certificate-oidc-issuer", p.Issuer,
@@ -486,7 +486,7 @@ func (p Policy) Verify(ref, localDigest string) Result {
 	)
 	if errors.Is(verr, errTimedOut) {
 		return Result{Policy: p, Outcome: Failed, Image: ref, Digest: digest, Ours: ours, TimedOut: true,
-			Detail: timeoutDetail(ref)}
+			Detail: p.timeoutDetail(ref)}
 	}
 	if verr != nil {
 		return Result{Policy: p, Outcome: Failed, Image: ref, Digest: digest, Ours: ours, Detail: firstLine(out, verr)}
@@ -525,7 +525,7 @@ func (p Policy) Verify(ref, localDigest string) Result {
 //
 // A timeout is passed up as it is, so Verify can tell it from a failure.
 func (p Policy) resolveDigest(ref string) (string, error) {
-	out, err := run(p.Cosign, "triangulate", ref)
+	out, err := p.cosign("triangulate", ref)
 	if errors.Is(err, errTimedOut) {
 		return "", err
 	}
@@ -639,9 +639,10 @@ var lookPath = exec.LookPath
 // outcome of any other failure at the same step, but its message says it timed
 // out, so it does not blame the registry or the signature.
 //
-// The other ordinary shape is a Docker credential helper that never answers:
-// with credsStore set to Docker Desktop and Docker Desktop not running,
-// docker-credential-desktop blocks and cosign waits on it.
+// Under a replaced policy, the other ordinary shape is a Docker credential
+// helper that never answers: with credsStore set to Docker Desktop and Docker
+// Desktop not running, docker-credential-desktop blocks and cosign waits on it.
+// A shipped policy does not read the host's Docker config (see cosignEnv).
 var cosignTimeout = 30 * time.Second
 
 // errTimedOut marks a cosign that run cut off at cosignTimeout. It is decided
@@ -669,10 +670,15 @@ var (
 // no longer reaches cosign.
 var forwarded = []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
 
-var run = func(bin string, args ...string) (string, error) {
+// run runs bin with args. env is added to brig's environment, and a variable
+// set in both takes env's value.
+var run = func(env []string, bin string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), cosignTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	// cosign gets a process group of its own, and the deadline kills the whole
 	// group. Killing cosign alone left behind what it spawned: a credential
 	// helper that cosign was waiting on outlived every failed boot.

@@ -12,8 +12,14 @@ import (
 // timeoutDetail is Detail for a cosign cut off at cosignTimeout. It is built
 // here and not from cosign's output: what cosign printed before it was killed
 // is its deprecation warning, or nothing, and neither is the reason.
-func timeoutDetail(ref string) string {
+//
+// Under a shipped policy cosign never read the host's Docker config (see
+// cosignEnv), so a helper set there is not what it waited on and is not named.
+func (p Policy) timeoutDetail(ref string) string {
 	detail := fmt.Sprintf("cosign did not answer within %s", cosignTimeout)
+	if !p.Replaced() {
+		return detail
+	}
 	if path, helper, key := credentialHelper(ref); helper != "" {
 		// cosign inherits brig's environment, and brigd's when brigd runs the
 		// boot, so DOCKER_CONFIG has to be set where brigd starts too.
@@ -23,6 +29,66 @@ func timeoutDetail(ref string) string {
 			helper, key, path)
 	}
 	return detail
+}
+
+// cosignEnv is the environment cosign runs with under p, and a function that
+// removes what it made. nil keeps brig's own.
+//
+// A shipped policy checks public packages under ghcr.io/brig-sh, which need no
+// credentials. cosign still reads the host's Docker config before it sends a
+// request, and runs the credential helper named there. A credsStore left by a
+// Docker Desktop that is no longer installed failed every check with "error
+// getting credentials", reported as a registry that cannot be reached, and a
+// Docker Desktop that is installed but not running hung each one for
+// cosignTimeout. So under a shipped policy cosign gets an empty Docker config,
+// and the check does not depend on Docker being set up on the host at all.
+//
+// A replaced policy keeps the host's config: it can point at a private
+// registry, and the credentials for that live there.
+//
+// A denial is not tried again with the host's config. ghcr answers a package
+// that is private and one that does not exist with the same DENIED, so a
+// second try would run the credential helper for every mistyped image and for
+// `brig doctor cursor`, and a helper that hangs would hold each for
+// cosignTimeout. A private package under ghcr.io/brig-sh is checked with
+// BRIG_VERIFY_REGISTRY set to that package: the identity and the issuer stay,
+// the policy reads as replaced, and cosign gets the host's config.
+func (p Policy) cosignEnv() (env []string, cleanup func(), err error) {
+	if p.Replaced() {
+		return nil, func() {}, nil
+	}
+	return EmptyDockerConfig()
+}
+
+// EmptyDockerConfig makes a Docker config that names no credentials and no
+// credential helper, for a client that fetches a public package. It returns
+// the environment that points a client at it, and a function that removes it.
+//
+// The directory holds a config.json of "{}", not nothing. With no config.json
+// in DOCKER_CONFIG and none in ~/.docker, cosign's keychain looks for podman's
+// auth.json next, and that is host state too. It is made with MkdirTemp, mode
+// 0700, so no other user of the machine can put a config.json in it first.
+func EmptyDockerConfig() (env []string, cleanup func(), err error) {
+	dir, err := os.MkdirTemp("", "brig-docker-config-")
+	if err != nil {
+		return nil, nil, fmt.Errorf("make an empty Docker config: %w", err)
+	}
+	cleanup = func() { _ = os.RemoveAll(dir) }
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}\n"), 0o600); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("make an empty Docker config: %w", err)
+	}
+	return []string{"DOCKER_CONFIG=" + dir}, cleanup, nil
+}
+
+// cosign runs cosign with args, in the environment cosignEnv gives p.
+func (p Policy) cosign(args ...string) (string, error) {
+	env, cleanup, err := p.cosignEnv()
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	return run(env, p.Cosign, args...)
 }
 
 // dockerConfig is the part of Docker's config.json that names credential

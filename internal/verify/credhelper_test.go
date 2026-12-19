@@ -29,11 +29,20 @@ func writeDockerConfig(t *testing.T, dir, body string) string {
 	return path
 }
 
-// timedOutResolve is Verify for a reference whose resolve cosign did not answer.
+// timedOutResolve is Verify for a reference whose resolve cosign did not answer,
+// under a replaced policy. Only a replaced policy runs cosign with the host's
+// Docker config, so only there can a helper be what cosign waited on.
 func timedOutResolve(t *testing.T, ref string) Result {
 	t.Helper()
 	digestStub(t, deprecation+"\n", timedOut, nil)
-	return DefaultPolicy().Verify(ref, "")
+	return replacedIdentity().Verify(ref, "")
+}
+
+// replacedIdentity is DefaultPolicy with BRIG_VERIFY_IDENTITY set.
+func replacedIdentity() Policy {
+	p := DefaultPolicy()
+	p.Identity = `^https://github\.com/example/images/\.github/workflows/build\.yml@refs/heads/main$`
+	return p
 }
 
 // Docker Desktop not running, with credsStore set to it, is the reported
@@ -143,7 +152,9 @@ func TestATimeoutWithNoUsableDockerConfigNamesNoHelper(t *testing.T) {
 func TestANonTimeoutFailureNamesNoCredentialHelper(t *testing.T) {
 	dir := isolateDocker(t)
 	writeDockerConfig(t, dir, `{"credsStore":"desktop"}`)
-	p := DefaultPolicy()
+	// A replaced policy, the one kind whose cosign reads the host's Docker
+	// config, so the helper could be named here at all.
+	p := replacedIdentity()
 
 	digestStub(t, deprecation+"\n"+denied+"\n", errExit1, nil)
 	resolve := p.Verify("ghcr.io/brig-sh/claude-code:arm64", "")
@@ -191,5 +202,167 @@ func TestATimeoutDoesNotHangOnAConfigThatIsNotAFile(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("credentialHelper blocked on a config.json that is a FIFO")
+	}
+}
+
+// Under a shipped policy cosign does not read the host's Docker config, so a
+// helper set there did not make it hang, and the timeout does not blame one.
+func TestATimeoutUnderTheShippedPolicyNamesNoHelper(t *testing.T) {
+	dir := isolateDocker(t)
+	writeDockerConfig(t, dir, `{"credsStore":"desktop"}`)
+	digestStub(t, deprecation+"\n", timedOut, nil)
+	msg := DefaultPolicy().Verify("ghcr.io/brig-sh/claude-code:arm64", "").Message()
+	if !strings.Contains(msg, "did not answer") {
+		t.Errorf("the message does not say cosign did not answer: %q", msg)
+	}
+	for _, n := range []string{"docker-credential", "DOCKER_CONFIG", "config.json"} {
+		if strings.Contains(msg, n) {
+			t.Errorf("the message names %q: %q", n, msg)
+		}
+	}
+}
+
+// fakeCosign is a cosign that records the Docker config it was run with and
+// then answers as a cosign that verified would. It goes through the real run,
+// because a stubbed run cannot see the child's environment.
+func fakeCosign(t *testing.T) (bin, seen string) {
+	t.Helper()
+	return recordingCosign(t, "echo 'ghcr.io/brig-sh/claude-code:sha256-"+strings.Repeat("a", 64)+".sig'\n")
+}
+
+// recordingCosign is a cosign that records the Docker config it was run with,
+// then runs answer, a line of shell.
+func recordingCosign(t *testing.T, answer string) (bin, seen string) {
+	t.Helper()
+	dir := t.TempDir()
+	seen = filepath.Join(dir, "seen")
+	bin = filepath.Join(dir, "cosign")
+	script := "#!/bin/sh\n" +
+		"{ echo \"DOCKER_CONFIG=$DOCKER_CONFIG\"; cat \"$DOCKER_CONFIG/config.json\"; echo; } >> '" + seen + "'\n" +
+		answer
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, seen
+}
+
+// A credsStore whose helper is not installed, left behind by a Docker Desktop
+// that was removed, failed every check of a public brig-sh image with "error
+// getting credentials". cosign under a shipped policy must not see the host's
+// Docker config at all, for the resolve and for the signature check, and the
+// empty one it gets is removed after.
+func TestTheShippedPolicyRunsCosignWithoutTheHostDockerConfig(t *testing.T) {
+	host := isolateDocker(t)
+	writeDockerConfig(t, host, `{"credsStore":"brigtestnosuchhelper","auths":{"ghcr.io":{"auth":"c2VjcmV0"}}}`)
+	bin, seen := fakeCosign(t)
+	p := DefaultPolicy()
+	p.Cosign = bin
+
+	if got := p.Verify("ghcr.io/brig-sh/claude-code:arm64", ""); got.Outcome != Verified {
+		t.Fatalf("Verify outcome = %v (%s), want Verified", got.Outcome, got.Detail)
+	}
+	if got := p.Image("ghcr.io/brig-sh/claude-code:arm64"); got.Outcome != Verified {
+		t.Fatalf("Image outcome = %v (%s), want Verified", got.Outcome, got.Detail)
+	}
+
+	b, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(b)
+	if n := strings.Count(out, "DOCKER_CONFIG="); n != 3 {
+		t.Fatalf("cosign ran %d times, want 3 (triangulate, verify, verify):\n%s", n, out)
+	}
+	for _, leak := range []string{host, "brigtestnosuchhelper", "c2VjcmV0", "credsStore"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("cosign saw %q from the host's Docker config:\n%s", leak, out)
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		dir, ok := strings.CutPrefix(line, "DOCKER_CONFIG=")
+		if !ok {
+			continue
+		}
+		if dir == "" {
+			t.Errorf("cosign ran with DOCKER_CONFIG unset, so it read ~/.docker:\n%s", out)
+			continue
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("the Docker config made for cosign is still there: %s (%v)", dir, err)
+		}
+	}
+}
+
+// A replaced policy can point at a private registry, and its credentials are
+// in the host's Docker config, so cosign keeps that config there.
+func TestAReplacedPolicyRunsCosignWithTheHostDockerConfig(t *testing.T) {
+	host := isolateDocker(t)
+	writeDockerConfig(t, host, `{"credsStore":"brigtesthelper"}`)
+	bin, seen := fakeCosign(t)
+	p := replacedIdentity()
+	p.Cosign = bin
+
+	p.Image("ghcr.io/brig-sh/claude-code:arm64")
+
+	b, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := string(b); !strings.Contains(out, "DOCKER_CONFIG="+host+"\n") ||
+		!strings.Contains(out, "brigtesthelper") {
+		t.Errorf("cosign did not run with the host's Docker config:\n%s", out)
+	}
+}
+
+// ghcr answers a private package and one that does not exist with the same
+// DENIED. Trying again with the host's config would run the credential helper
+// for every mistyped image, so a denial under a shipped policy is final: cosign
+// runs once per step, and never with the host's config.
+func TestADenialUnderTheShippedPolicyRunsCosignOnceWithoutTheHostDockerConfig(t *testing.T) {
+	host := isolateDocker(t)
+	writeDockerConfig(t, host, `{"credsStore":"brigtestnosuchhelper","auths":{"ghcr.io":{"auth":"c2VjcmV0"}}}`)
+	bin, seen := recordingCosign(t, "echo '"+denied+"' >&2\nexit 1\n")
+	p := DefaultPolicy()
+	p.Cosign = bin
+	ref := "ghcr.io/brig-sh/claude-code:arm64"
+
+	recorded := func() string {
+		t.Helper()
+		b, err := os.ReadFile(seen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if got := p.Verify(ref, ""); got.Outcome != Unresolved || got.TimedOut {
+		t.Fatalf("Verify = %v, TimedOut %v; want Unresolved, not timed out", got.Outcome, got.TimedOut)
+	}
+	if n := strings.Count(recorded(), "DOCKER_CONFIG="); n != 1 {
+		t.Fatalf("a denied resolve ran cosign %d times, want 1:\n%s", n, recorded())
+	}
+	if got := p.Image(ref); got.Outcome != Failed || got.TimedOut {
+		t.Fatalf("Image = %v, TimedOut %v; want Failed, not timed out", got.Outcome, got.TimedOut)
+	}
+	out := recorded()
+	if n := strings.Count(out, "DOCKER_CONFIG="); n != 2 {
+		t.Fatalf("a denied check ran cosign %d times in all, want 2:\n%s", n, out)
+	}
+	for _, leak := range []string{host, "brigtestnosuchhelper", "c2VjcmV0", "credsStore"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("cosign saw %q from the host's Docker config:\n%s", leak, out)
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		dir, ok := strings.CutPrefix(line, "DOCKER_CONFIG=")
+		if !ok {
+			continue
+		}
+		if dir == "" {
+			t.Errorf("cosign ran with DOCKER_CONFIG unset, so it read ~/.docker:\n%s", out)
+			continue
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("the Docker config made for cosign is still there: %s (%v)", dir, err)
+		}
 	}
 }
