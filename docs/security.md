@@ -1846,6 +1846,12 @@ What it does not do:
   that moment. So a target that you approved is not asked again while the
   deployment is unreachable. A lease that adds a tool or a server is asked
   again, in an outage too.
+- **An outage does not take the server from a running sandbox.** A call into
+  a sandbox that was started with the lease's server, made while the
+  deployment is unreachable, leaves the broker's registration as it is, so
+  the agent that is already running keeps its MCP token. A lease that no
+  longer names the server, or names another tool list, replaces the
+  registration at the next call, in an outage too.
 - **The lease binds a person who cooperates.** Whoever runs Brig on the host
   can leave the lease behind. See
   [What the lease does not do](cli-enterprise.md#what-the-lease-does-not-do).
