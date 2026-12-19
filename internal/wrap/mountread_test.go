@@ -139,8 +139,31 @@ func TestEnsureRunningDoesNotRetryAMarkerReadThatTimedOut(t *testing.T) {
 		t.Errorf("a sandbox whose marker read timed out was restarted (%d boots, %d stops, %d removes)",
 			f.boots, f.stops, f.removes)
 	}
-	if f.reads != 1 {
-		t.Errorf("read the marker %d times after a timeout, want 1", f.reads)
+	// One read stands in for the probe, and it says nothing about a guest
+	// that may still be booting. The read after the probe is the one this
+	// rule is about, and no third read follows it.
+	if f.reads != 2 {
+		t.Errorf("read the marker %d times, want 2: one ahead of the probe, and one after it that is not retried", f.reads)
+	}
+}
+
+// The agent socket accepts before the guest's agent listens, so an exec into
+// a sandbox that is still booting runs into the deadline. That read must not
+// use up the attempts: the probe waits for the guest, and the read after it
+// is the answer.
+func TestEnsureRunningReadsAgainAfterATimeoutAheadOfTheProbe(t *testing.T) {
+	c, g := countingConfig(t, 1, true)
+	g.err = fmt.Errorf("the guest did not answer: %w (%v)", context.DeadlineExceeded, errors.New("signal: killed"))
+
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("a guest that was still booting at the first read was refused: %v", err)
+	}
+	if g.reads != 2 || g.probes != 1 {
+		t.Errorf("made %d reads and %d probes, want 2 and 1", g.reads, g.probes)
+	}
+	if g.boots != 0 || g.stops != 0 || g.removes != 0 {
+		t.Errorf("a sandbox mounting this workspace was restarted (%d boots, %d stops, %d removes)",
+			g.boots, g.stops, g.removes)
 	}
 }
 
