@@ -859,14 +859,18 @@ Brig refuses a second route with `services` across the policies bound to a
 run.
 
 The guest gets `BRIG_GCP_URL`, `BRIG_GCP_TOKEN`, one
-`CLOUDSDK_API_ENDPOINT_OVERRIDES_<SERVICE>` for each service, and, on the
-`brig.internal` transport, `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE`. Brig
-refuses a `guest.env` entry on any bound route that names one of these, or
-any other `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable. gcloud takes the
-session token as its access token from a file. The guest writes
-`$BRIG_GCP_TOKEN` to a file and sets `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` to its
-path. The guest sets it, not the profile: a run whose profile sets it is
-refused, as below.
+`CLOUDSDK_API_ENDPOINT_OVERRIDES_<SERVICE>` for each service,
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, and, on the `brig.internal` transport,
+`CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE`. Brig refuses a `guest.env` entry on any
+bound route that names one of these, or any other
+`CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable. gcloud reads its access token
+from a file, not from a variable. Brig writes the session token to
+`/brig/gcp/token`, owned by the guest user (root when the guest has no
+account of that name) and mode `0600`, and sets
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` to that path, so gcloud in the guest works
+with no setup. Tools that read the token themselves still get
+`BRIG_GCP_TOKEN`. A run whose profile or `BRIG_FORWARD_ENV` sets
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` is refused, as below.
 
 A run is refused when the profile or `BRIG_FORWARD_ENV` hands the guest a
 variable that picks another Google identity, such as

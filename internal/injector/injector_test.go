@@ -1023,6 +1023,7 @@ func TestGuestEnvGCPRoute(t *testing.T) {
 		"CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE":              "https://brig.internal/sb/r/gcp/storage/storage/v1/",
 		"CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDRESOURCEMANAGER": "https://brig.internal/sb/r/gcp/cloudresourcemanager/",
 		"CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE":                   GuestCABundlePath,
+		"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE":                      GuestGCPTokenPath,
 	}
 	for k, v := range want {
 		if env[k].Value != v {
@@ -1094,6 +1095,39 @@ func TestGuestEnvGCPRouteHoldsNoSecret(t *testing.T) {
 		if v.Value == "tok" && v.Name != "BRIG_GCP_TOKEN" {
 			t.Errorf("%s carries the session token", v.Name)
 		}
+	}
+}
+
+// gcloud reads its access token from a file alone, so the guest is pointed
+// at the one wrap writes the route's session token to. The variable is that
+// path, never the token, and the path does not depend on the transport, as
+// the CA variable does.
+func TestGuestEnvGCPRouteNamesTheTokenFile(t *testing.T) {
+	for _, tr := range []Transport{TransportBrigInternal, TransportDivert} {
+		got, err := HostEndpoint{Transport: tr}.GuestEnv("sb", []v1alpha1.Route{gcpRoute(t, "storage")},
+			map[string]string{"gcp": "tok"}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, ok := vars(got)["CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"]
+		if !ok || v.Value != GuestGCPTokenPath || v.Secret {
+			t.Errorf("%s: CLOUDSDK_AUTH_ACCESS_TOKEN_FILE = %+v, want %s, not secret", tr, v, GuestGCPTokenPath)
+		}
+		if v.Value == "tok" {
+			t.Errorf("%s: CLOUDSDK_AUTH_ACCESS_TOKEN_FILE carries the session token", tr)
+		}
+	}
+}
+
+// GCloudRoute names the route with services, which GuestEnv points gcloud
+// at and whose token wrap writes to the file, and no other.
+func TestGCloudRouteIsTheRouteWithServices(t *testing.T) {
+	other := presetRoute(t, "anthropic", v1alpha1.PresetAnthropicAPIKey, "k")
+	if name, ok := GCloudRoute([]v1alpha1.Route{other, gcpRoute(t, "storage")}); !ok || name != "gcp" {
+		t.Errorf("GCloudRoute = %q, %v, want gcp", name, ok)
+	}
+	if name, ok := GCloudRoute([]v1alpha1.Route{other}); ok {
+		t.Errorf("GCloudRoute = %q with no route with services", name)
 	}
 }
 

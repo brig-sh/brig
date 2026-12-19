@@ -292,6 +292,10 @@ type Config struct {
 	// routeVars are what serveRoutes got for this exec: the variables that
 	// point the guest at its routes.
 	routeVars []runtime.Var
+	// gcpToken is the session token serveRoutes minted this exec for the
+	// route gcloud uses, or "". deliverGCPToken writes it to
+	// injector.GuestGCPTokenPath. See gcptoken.go.
+	gcpToken string
 	// brigCA is the brig CA certificate the broker handed serveRoutes for a
 	// guest that reaches brig.internal, in PEM, or "". It is checked to be
 	// one certificate and no key. See briginternal.go.

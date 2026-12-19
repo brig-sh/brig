@@ -1083,6 +1083,19 @@ func TestGCPGuestEnvRefusesTheCAVariable(t *testing.T) {
 	}
 }
 
+// brig writes the gcloud token file variable for a gcp route, beside the file
+// it names. One in the route's own guest.env would point gcloud at a file
+// brig did not write.
+func TestGCPGuestEnvRefusesTheTokenFileVariable(t *testing.T) {
+	r := gcpRoute()
+	r.Guest.Env["CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"] = "{session.token}"
+	err := r.Validate()
+	if err == nil || !strings.Contains(err.Error(),
+		"guest.env CLOUDSDK_AUTH_ACCESS_TOKEN_FILE: brig writes the gcloud token file variable itself") {
+		t.Fatalf("the token file variable in guest.env: err = %v", err)
+	}
+}
+
 func TestRouteDeepCopyClonesServices(t *testing.T) {
 	r := gcpRoute()
 	c := r.DeepCopy()

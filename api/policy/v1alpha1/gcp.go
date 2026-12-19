@@ -15,6 +15,13 @@ const GCPEndpointOverridePrefix = "CLOUDSDK_API_ENDPOINT_OVERRIDES_"
 // endpoint overrides.
 const GCPCACertsVar = "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE"
 
+// GCPTokenFileVar names the gcloud setting for the file it reads its access
+// token from. gcloud reads no token from a variable, so brig writes the
+// route's session token to a file in the guest and points this at it. A
+// second value, from a guest.env or the profile, would name another file,
+// and with it a token that is not the route's.
+const GCPTokenFileVar = "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"
+
 // GCPEndpointOverrideName returns the gcloud setting that points service at
 // another endpoint. The injector writes it and the policy checks refuse a
 // guest.env entry of that name, so both derive it here and cannot disagree.
@@ -23,13 +30,14 @@ func GCPEndpointOverrideName(service string) string {
 }
 
 // GCPGuestVars returns the names of the guest variables brig writes for a
-// route with services: one endpoint override for each, and GCPCACertsVar.
+// route with services: one endpoint override for each, GCPCACertsVar and
+// GCPTokenFileVar.
 func GCPGuestVars(services []Service) []string {
-	names := make([]string, 0, len(services)+1)
+	names := make([]string, 0, len(services)+2)
 	for _, svc := range services {
 		names = append(names, GCPEndpointOverrideName(svc.Name))
 	}
-	return append(names, GCPCACertsVar)
+	return append(names, GCPCACertsVar, GCPTokenFileVar)
 }
 
 // gcpServicePaths maps each service that brig wires to the path that gcloud

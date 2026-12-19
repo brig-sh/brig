@@ -440,6 +440,10 @@ func (c *Config) serveRoutes(set creds.Set) error {
 		return err
 	}
 	c.routeVars = vars
+	c.gcpToken = ""
+	if name, ok := injector.GCloudRoute(c.routes); ok {
+		c.gcpToken = tokens[name]
+	}
 	return nil
 }
 
