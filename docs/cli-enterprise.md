@@ -204,6 +204,7 @@ and the egress of a lease bounds what it asks the broker to reach.
 | Egress rules | Not applied when the lease carries `egress`. Applied when it carries none. |
 | A `nofire` MCP server | Not applied when the lease names the `nofire` preset. The lease's server applies, with the lease's tools. A server of yours that has the same name as the lease's is not applied either. |
 | Routes of a policy of yours on the host | Applied as in a run with no lease. The broker holds their secrets on the host. |
+| A passthrough route of a policy of yours on the host | Not applied when the egress of the lease reaches the route's host: under `default: allow`, or under an allow rule that covers the host. Brig names the route and the host, and the run starts. Applied otherwise. |
 | Other MCP servers of a policy of yours on the host | Applied as in a run with no lease, each with its own credential on the host. |
 | Routes of a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
 | MCP servers with a `url` in a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
