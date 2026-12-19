@@ -180,19 +180,21 @@ Every run afterwards reads only [that store](#the-secret-store).
 Nothing on that path reaches a credential file outside the guest home, or a
 host command that produces one.
 
-Two host reads do happen on a run, and no setting turns either off:
+Two host reads can happen on a run:
 
-1. Brig runs `git config --get` in the directory you invoked it from, for
-   `user.name`, `user.email` and `github.user`. The answers give the commit
-   identity that Brig forwards into the guest.
-2. If `github.user` is empty, Brig reads the `user:` line from the stanza for
-   your git host in gh's `hosts.yml`, under `$GH_CONFIG_DIR` or
-   `~/.config/gh`. That line names the login that pairs with the forwarded
-   token. The file usually holds gh's own OAuth token too. Brig takes only
-   the login.
+1. Brig runs `git config` once in the directory you invoked it from, for
+   `user.name` and `user.email`. The answers give the commit identity that
+   Brig forwards into the guest. `BRIG_GIT_IDENTITY=0` stops the read of
+   both. `BRIG_GIT_NAME` stops the read of `user.name`, and `BRIG_GIT_EMAIL`
+   the read of `user.email`.
+2. With `BRIG_GIT_CONFIG=1`, the same `git config` also reads `github.user`.
+   If it is empty, Brig reads the `user:` line from the stanza for your git
+   host in gh's `hosts.yml`, under `$GH_CONFIG_DIR` or `~/.config/gh`. That
+   line names the login that pairs with the forwarded token. The file
+   usually holds gh's own OAuth token too. Brig takes only the login.
+   `BRIG_GIT_USER` changes the name Brig uses. It does not stop these reads.
 
-`BRIG_GIT_IDENTITY=0`, `BRIG_GIT_CONFIG=0` and `BRIG_GIT_USER` change what
-Brig does with the answers. They do not stop the reads.
+A run that needs none of the three keys does not run `git`.
 
 A credential reaches the guest by one of two channels, which the profile
 picks for each secret. A third channel, `broker`, keeps the credential on
@@ -1244,12 +1246,13 @@ other path that boots a sandbox, refuses one.
   apply to a target on it.** The plan and the approval include them.
 - **An approval does not limit what the agent does once it runs.** The rest
   of this page applies to it, as to a run of a profile.
-- **The git identity is not part of the approval.** Brig reads `user.name`,
-  `user.email` and `github.user` with `git config` in the directory you run
-  it from, as for any run (see [Credentials](#credentials)). In the project
-  of a target, the repository's `.git/config` can set them. They reach the
-  guest as the commit identity and the user name of the git helper. They do
-  not decide which host gets a token.
+- **The git identity is not part of the approval.** Brig reads `user.name`
+  and `user.email` with `git config` in the directory you run it from, and
+  `github.user` when guest git over HTTPS is on, as for any run (see
+  [Credentials](#credentials)). In the project of a target, the
+  repository's `.git/config` can set them. They reach the guest as the
+  commit identity and the user name of the git helper. They do not decide
+  which host gets a token.
 - **Two Brig processes that write approvals at the same moment can lose
   one.** The next run asks again.
 

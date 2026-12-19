@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -41,42 +42,87 @@ const (
 // make every guest commit fail rather than degrade. Guest commits are
 // unsigned.
 func (c *Config) resolveGitIdentity() error {
-	c.GitName = c.env.String("GIT_NAME", c.gitConfigValue("user.name"))
-	c.GitEmail = c.env.String("GIT_EMAIL", c.gitConfigValue("user.email"))
+	// Only the keys this run will use are read, and git is not run for none.
+	// A name or an email that a setting gives, or that is not forwarded, needs
+	// no lookup. The username is used only with guest git over HTTPS.
+	c.GitName = c.env.String("GIT_NAME", "")
+	c.GitEmail = c.env.String("GIT_EMAIL", "")
+	var keys []string
+	if c.GitIdentity && c.GitName == "" {
+		keys = append(keys, "user.name")
+	}
+	if c.GitIdentity && c.GitEmail == "" {
+		keys = append(keys, "user.email")
+	}
+	if c.GitConfig {
+		keys = append(keys, "github.user")
+	}
+	host := c.hostGitConfig(keys...)
+	if c.GitName == "" {
+		c.GitName = host["user.name"]
+	}
+	if c.GitEmail == "" {
+		c.GitEmail = host["user.email"]
+	}
 
-	user, ok, err := c.hostGitUser()
-	if err != nil {
-		return err
-	}
-	if ok {
-		c.GitUserFromHost = true
-		c.GitUser = c.env.String("GIT_USER", user)
-		return nil
-	}
 	// GitHub requires exactly x-access-token for a GitHub App installation
 	// token and generally ignores the username for a PAT, so that is the
 	// fallback -- but it is not universal, which is why setup_git reports it
 	// rather than letting a later "Invalid username or token" look like a
 	// broken sandbox.
 	c.GitUser = c.env.String("GIT_USER", "x-access-token")
+	if !c.GitConfig {
+		return nil
+	}
+	user, ok, err := c.hostGitUser(host["github.user"])
+	if err != nil {
+		return err
+	}
+	if ok {
+		c.GitUserFromHost = true
+		c.GitUser = c.env.String("GIT_USER", user)
+	}
 	return nil
 }
 
-func (c *Config) gitConfigValue(key string) string {
-	cmd := exec.Command("git", "config", "--get", key)
+// hostGitConfig reads keys from the host's git config, as seen from the
+// invoking directory. A key that is not set is absent from the result.
+//
+// It runs git once for all the keys, and not at all for none. Every command
+// that loads a profile passes here.
+//
+// The keys are given as git prints them, with the section and the variable
+// in lower case. Each one is matched whole, so a longer key that starts or
+// ends with one is not read. A key set more than once has the value git
+// uses, which is the last.
+func (c *Config) hostGitConfig(keys ...string) map[string]string {
+	values := map[string]string{}
+	if len(keys) == 0 {
+		return values
+	}
+	quoted := make([]string, len(keys))
+	for i, key := range keys {
+		quoted[i] = regexp.QuoteMeta(key)
+	}
+	// -z ends a value with a NUL and parts it from its key with a newline,
+	// so a value is read as it was written whatever it holds.
+	cmd := exec.Command("git", "config", "-z", "--get-regexp", "^("+strings.Join(quoted, "|")+")$")
 	cmd.Dir = c.Cwd
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return ""
+	// git exits 1 when no key matched, and that is an empty answer too.
+	_ = cmd.Run()
+	for _, record := range strings.Split(out.String(), "\x00") {
+		if key, value, _ := strings.Cut(record, "\n"); key != "" {
+			values[key] = strings.TrimSpace(value)
+		}
 	}
-	return strings.TrimSpace(out.String())
+	return values
 }
 
-// hostGitUser finds the GitHub login to pair with the token: github.user
-// first, then the gh CLI's own record.
-func (c *Config) hostGitUser() (string, bool, error) {
-	u := c.gitConfigValue("github.user")
+// hostGitUser finds the GitHub login to pair with the token: u, the host's
+// github.user, first, then the gh CLI's own record.
+func (c *Config) hostGitUser(u string) (string, bool, error) {
 	if u == "" {
 		var err error
 		if u, err = ghHostsUser(c.primaryGitHost()); err != nil {
