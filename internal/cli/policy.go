@@ -277,8 +277,9 @@ func showPolicy(args []string) error {
 	}
 	var (
 		doc any
-		// notes holds, per route, the lifecycle comment for the YAML form.
-		notes []string
+		// notes holds, per route, the lifecycle or grant comment for the
+		// YAML form, and mcpNotes the grant comment per MCP server.
+		notes, mcpNotes []string
 	)
 	switch {
 	case preset != "" && len(words) > 0:
@@ -322,15 +323,24 @@ func showPolicy(args []string) error {
 				note = fmt.Sprintf("# lifecycle: %s, set by preset %s", r.Credential.Lifecycle, r.Preset)
 				r.Credential.Lifecycle = ""
 			}
+			if r.Credential.Granted() {
+				note = grantNote
+			}
 			notes = append(notes, note)
 		}
 		// A server with a preset may not set url or inject, since the preset
 		// fixes where the credential goes. Printed, they would make a policy
 		// brig refuses to load, so show leaves them to the preset.
 		for i := range expanded.Spec.MCP {
-			if s := &expanded.Spec.MCP[i]; s.Preset != "" {
+			s := &expanded.Spec.MCP[i]
+			if s.Preset != "" {
 				s.URL, s.Inject = "", nil
 			}
+			note := ""
+			if s.Credential.Granted() {
+				note = grantNote
+			}
+			mcpNotes = append(mcpNotes, note)
 		}
 		doc = expanded
 	}
@@ -339,7 +349,7 @@ func showPolicy(args []string) error {
 		blob, err = json.MarshalIndent(doc, "", "  ")
 		blob = append(blob, '\n')
 	} else {
-		blob, err = routesYAML(doc, notes)
+		blob, err = routesYAML(doc, notes, mcpNotes)
 	}
 	if err != nil {
 		return err
@@ -348,13 +358,23 @@ func showPolicy(args []string) error {
 	return err
 }
 
+// grantNote is the comment policy show prints under a credential that is
+// granted at run time. The document names no secret for it, and the comment
+// says where the credential comes from instead.
+const grantNote = "# grant: the credential is granted at run time on the broker's control socket; " +
+	"no secret is named, and none is read"
+
 // routesYAML marshals doc as YAML, with notes[i] as a comment under the
-// credential: key of route i. Each note goes in as a key of that credential
+// credential: key of route i, and mcpNotes[i] under that of MCP server i.
+// Each note goes in as a key of that credential
 // map, named with a random marker, so the encoder places it inside the route
 // and a metadata value that reads like a route cannot take it. A marker
 // starts with a digit, so it sorts before every field name and the comment
 // is the first line under credential:.
-func routesYAML(doc any, notes []string) ([]byte, error) {
+func routesYAML(doc any, notes, mcpNotes []string) ([]byte, error) {
+	// The servers are numbered after the routes, so one marker serves both.
+	notes = append(slices.Clone(notes), mcpNotes...)
+	nRoutes := len(notes) - len(mcpNotes)
 	if !slices.ContainsFunc(notes, func(n string) bool { return n != "" }) {
 		return yaml.Marshal(doc)
 	}
@@ -375,12 +395,17 @@ func routesYAML(doc any, notes []string) ([]byte, error) {
 	marker := fmt.Sprintf("0brig-note-%x-", nonce)
 	spec, _ := tree["spec"].(map[string]any)
 	routes, _ := spec["routes"].([]any)
+	servers, _ := spec["mcp"].([]any)
 	for i, note := range notes {
-		if note == "" || i >= len(routes) {
+		list, at := routes, i
+		if i >= nRoutes {
+			list, at = servers, i-nRoutes
+		}
+		if note == "" || at >= len(list) {
 			continue
 		}
-		route, _ := routes[i].(map[string]any)
-		if cred, ok := route["credential"].(map[string]any); ok {
+		owner, _ := list[at].(map[string]any)
+		if cred, ok := owner["credential"].(map[string]any); ok {
 			cred[marker+strconv.Itoa(i)] = ""
 		}
 	}
@@ -811,6 +836,11 @@ func printRoutes(p policy.Policy) {
 		fmt.Fprintf(os.Stderr, "  route %s  preset %s  mode %s\n", r.Name, preset, mode)
 		// The row names the secrets so a reader can check the store holds
 		// them; it never reads a value.
+		// A granted credential names no secret to check the store for, and
+		// the row says where it comes from instead.
+		if r.Credential.Granted() {
+			fmt.Fprintln(os.Stderr, "    credential  granted at run time on the broker's control socket; no secret is read")
+		}
 		if r.Inject != nil && r.Inject.TLS != nil {
 			row := "    tls"
 			if c := r.Inject.TLS.ClientCertificate; c != nil {
@@ -902,7 +932,9 @@ func printMCP(p policy.Policy) {
 			tools = "tools: all (*)"
 		}
 		row := "  mcp " + s.Name + "  " + s.URL
-		if c := s.Credential; c != nil && c.SecretRef.Name != "" {
+		if c := s.Credential; c.Granted() {
+			row += "  credential granted at run time"
+		} else if c != nil && c.SecretRef.Name != "" {
 			row += "  secret " + c.SecretRef.Name
 		}
 		fmt.Fprintln(os.Stderr, row+"  "+tools)
