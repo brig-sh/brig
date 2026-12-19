@@ -70,6 +70,10 @@ type Config struct {
 	RawName string
 	Slug    string
 
+	// TTY is what the run line said about the guest terminal: --tty, --no-tty
+	// or neither. The CLI sets it and reads it back through GuestTTY.
+	TTY TTYMode
+
 	Workspace string
 	// EphemeralHome is set when brig chose Workspace because the run named
 	// none. `brig rm` deletes such a home with the sandbox.

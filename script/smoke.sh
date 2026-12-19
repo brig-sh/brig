@@ -3967,6 +3967,24 @@ grep -qF -- '[--][bash][-lc]["$@"][bash][echo][hi][there]' "$STUB_LOG" \
 grep -q '^SANDBOX ' "$WORK/shell.err" \
   && bad "sh printed the envelope" || ok "sh does not print the envelope"
 
+# A command whose output a script reads gets no guest terminal. A terminal
+# turns each \n into \r\n and puts stderr on stdout, so `brig sh x cat f > out`
+# wrote a file no parser could read back (#335). Nothing here is a terminal, so
+# the exec must carry no -t, and --tty must put it back.
+grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -lc "$@" bash echo hi there$' | grep -q '^argv: exec -t ' \
+  && bad "a piped sh command gets no guest terminal -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)" \
+  || ok "a piped sh command gets no guest terminal"
+: > "$STUB_LOG"
+"$WORK/brig" sh --tty claude echo hi > /dev/null 2>&1
+grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -lc "$@" bash echo hi$' | grep -q '^argv: exec -t ' \
+  && ok "sh --tty asks for a guest terminal through a pipe" \
+  || bad "sh --tty asks for a guest terminal through a pipe -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
+: > "$STUB_LOG"
+"$WORK/brig" sh --tty --no-tty claude echo hi > /dev/null 2>"$WORK/shtty.err"; rc=$?
+[ "$rc" = 2 ] && ! grep -q '^argv: exec ' "$STUB_LOG" \
+  && ok "sh --tty --no-tty is a usage error and runs nothing" \
+  || bad "sh --tty --no-tty is a usage error and runs nothing -- rc $rc: $(cat "$WORK/shtty.err")"
+
 # -c asks for the one parse the plain form never does: the script reaches bash
 # as a single word, for the login shell to read in the guest.
 : > "$STUB_LOG"
@@ -3990,6 +4008,9 @@ grep -qF 'put -c in front of it' "$WORK/shhint.err" \
 grep -q -- '-- bash -l$' "$STUB_LOG" \
   && ok "sh with no command opens a login shell" \
   || bad "sh with no command opens a login shell -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
+grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -l$' | grep -q '^argv: exec -t ' \
+  && ok "the login shell keeps its guest terminal through a pipe" \
+  || bad "the login shell keeps its guest terminal through a pipe -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
 
 echo "== retired spellings =="
 # brig exec is the one retired spelling left: it still works and says what

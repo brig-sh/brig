@@ -92,6 +92,7 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 		return err
 	}
 	cfg := tr.cfg
+	cfg.TTY = opts.ttyMode
 	if jsonRun != nil {
 		jsonRun.sandbox = cfg.VMName
 		// A program reads a --json run, so it gets no progress line.

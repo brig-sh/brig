@@ -142,6 +142,10 @@ flags (before the agent's own arguments; -- ends brig's parsing):
       --network MODE     shared, isolated or offline (or BRIG_NETWORK)
       --offline          shorthand for --network offline: the agent runs, the
                          workspace is there, nothing leaves
+      --tty              run the command on a guest terminal, even when brig's
+                         stdin or stdout is a pipe
+      --no-tty           run the command on plain pipes, even at a terminal:
+                         stdout and stderr stay apart and bytes are unchanged
       --isolation MODE   microvm: refuse the run unless brig can show the guest
                          gets a kernel of its own. No variable sets it, so
                          none can weaken it
@@ -837,6 +841,7 @@ func dispatch(args []string) error {
 	if err != nil {
 		return err
 	}
+	cfg.TTY = opts.ttyMode
 	// Every verb reads the store `brig secret ls` lists, through the same
 	// seam, so a run looks for a route's secret where the import put it.
 	cfg.OpenStore = func() (creds.SecretReader, error) { return openStore() }
@@ -957,20 +962,20 @@ func dispatch(args []string) error {
 		// Under --json, down the child path so brig survives the shell and reports
 		// its exit status on a Run line, the same handover an agent gets.
 		if jsonRun != nil {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return emitAgentRun(code)
 		}
 		if relayRun(cfg, t) {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return &agentExit{code: code}
 		}
-		return cfg.Shell(set, tail)
+		return cfg.Shell(set, tail, shellTTY(cfg, tail))
 	case "exec":
 		if len(tail) == 0 {
 			return errors.New("exec needs a command, for example `brig exec claude -- ls`")
@@ -984,13 +989,13 @@ func dispatch(args []string) error {
 		// network, so an exec driven over a pipe, by a script or as another
 		// tool's transport, is handed over exactly as before.
 		if relayRun(cfg, t) {
-			code, err := cfg.ExecAttached(set, tail, isTerminal())
+			code, err := cfg.ExecAttached(set, tail, execTTY(cfg))
 			if err != nil {
 				return err
 			}
 			return &agentExit{code: code}
 		}
-		return cfg.Exec(set, tail, isTerminal())
+		return cfg.Exec(set, tail, execTTY(cfg))
 	}
 	return runAgent(cfg, set, t, tail, opts.detach, jsonRun != nil)
 }
@@ -1065,37 +1070,37 @@ func handOver(cfg *wrap.Config, set creds.Set, t profile.Profile, tail []string,
 		// The "agent" is the guest shell itself, so a bare run is a login
 		// shell and trailing words are one command.
 		if wantJSON {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return emitAgentRun(code)
 		}
 		if relayRun(cfg, t) {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return &agentExit{code: code}
 		}
-		return cfg.Shell(set, tail)
+		return cfg.Shell(set, tail, shellTTY(cfg, tail))
 	}
 	argv := append([]string{t.Binary}, agentArgs(cfg, t, tail)...)
 	if wantJSON {
-		code, err := cfg.ExecAttached(set, argv, isTerminal())
+		code, err := cfg.ExecAttached(set, argv, commandTTY(cfg))
 		if err != nil {
 			return err
 		}
 		return emitAgentRun(code)
 	}
 	if relayRun(cfg, t) {
-		code, err := cfg.ExecAttached(set, argv, isTerminal())
+		code, err := cfg.ExecAttached(set, argv, commandTTY(cfg))
 		if err != nil {
 			return err
 		}
 		return &agentExit{code: code}
 	}
-	return cfg.Exec(set, argv, isTerminal())
+	return cfg.Exec(set, argv, commandTTY(cfg))
 }
 
 // agentArgs adds the agent's own session-name flag, so the name you typed
@@ -1140,7 +1145,11 @@ type options struct {
 	nameGiven bool
 	detach    bool
 	offline   bool
-	json      bool
+	// tty and noTTY are --tty and --no-tty. parse refuses the two together
+	// and leaves the answer in ttyMode.
+	tty, noTTY bool
+	ttyMode    wrap.TTYMode
+	json       bool
 	// all is `brig network unpublish --all`, which withdraws every port this
 	// sandbox offers.
 	all bool
@@ -1272,6 +1281,16 @@ var brigFlags = []struct {
 	{long: "skills", position: posRun},
 	{long: "network", value: true, position: posRun},
 	{long: "offline", position: posRun},
+	// --tty and --no-tty override what brig reads from its own stdin and
+	// stdout; see wrap.GuestTTY. Read on every verb that runs something in the
+	// guest, so they are not runOnly.
+	//
+	// Neither has a short form. -t was the short of --image and is refused by
+	// name, and brig does not give a retired letter a second meaning. -i means
+	// "keep stdin open" in docker, kubectl and nerdctl, which brig does on
+	// every exec.
+	{long: "tty", position: posRun},
+	{long: "no-tty", position: posRun},
 	// --isolation microvm requires a boundary brig can establish, and refuses
 	// the run when the ISOLATION row would say less. It is read on every verb
 	// that boots or joins a sandbox, as --network is, and nowhere else, so it
@@ -2099,6 +2118,8 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 		// Sugar for --network offline, which is the word the request is usually
 		// phrased in.
 		{"offline", "", func(n string) { fs.BoolVar(&o.offline, n, false, "") }},
+		{"tty", "", func(n string) { fs.BoolVar(&o.tty, n, false, "") }},
+		{"no-tty", "", func(n string) { fs.BoolVar(&o.noTTY, n, false, "") }},
 		// The run-line spelling of --json. info answers it; every other run-line
 		// verb refuses it by name -- see the run() dispatch. Its being brig's own
 		// token here rather than the agent's is what makes that refusal possible.
@@ -2183,6 +2204,17 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 				o.load.Network)
 		}
 		o.load.Network = "offline"
+	}
+	// A line with both has no reading: one asks for a guest terminal and the
+	// other refuses it. The last one winning would give a script whichever its
+	// wrapper happened to append.
+	switch {
+	case o.tty && o.noTTY:
+		return options{}, "", nil, usagef("--tty and --no-tty ask for opposite things; give one")
+	case o.tty:
+		o.ttyMode = wrap.TTYAlways
+	case o.noTTY:
+		o.ttyMode = wrap.TTYNever
 	}
 	// The label is the session, and it lands in the session name, the one
 	// path everything downstream reads -- the slug, the workspace, the sandbox
@@ -4625,10 +4657,37 @@ func warnf(format string, a ...any) {
 	wrap.Stderr.Say(fmt.Sprintf(format, a...))
 }
 
-// isTerminal reports whether stdin is a tty, which decides whether the guest
-// exec allocates one. A headless `-p` run piped from a script must not get a
-// pseudo-terminal.
+// isTerminal reports whether stdin is a tty. It decides the guest terminal for
+// `brig exec` only; see execTTY. Every other verb asks commandTTY or shellTTY.
 func isTerminal() bool { return wrap.IsTerminal(os.Stdin) }
+
+// execTTY is the guest terminal of `brig exec`, the retired spelling. It keeps
+// the rule it always had, stdin alone, because a tool that uses exec as a
+// transport was written against that rule and exec is on its way out. --tty
+// and --no-tty are read on its line as on every other, so they decide first:
+// a flag brig accepted and then ignored would be worse than either answer.
+func execTTY(cfg *wrap.Config) bool {
+	switch cfg.TTY {
+	case wrap.TTYAlways:
+		return true
+	case wrap.TTYNever:
+		return false
+	}
+	return isTerminal()
+}
+
+// commandTTY reports whether an agent brig runs in the guest gets a guest
+// terminal. See wrap.GuestTTY for the rule and the reason stdout is part of
+// it.
+func commandTTY(cfg *wrap.Config) bool {
+	return wrap.GuestTTY(cfg.TTY, false, wrap.IsTerminal(os.Stdin), wrap.IsTerminal(os.Stdout))
+}
+
+// shellTTY is commandTTY for the shell path, where no words after the ref
+// mean an interactive login shell, which keeps its terminal.
+func shellTTY(cfg *wrap.Config, command []string) bool {
+	return wrap.GuestTTY(cfg.TTY, len(command) == 0, wrap.IsTerminal(os.Stdin), wrap.IsTerminal(os.Stdout))
+}
 
 // publishPorts is `brig network publish`: open a guest port on the host, and
 // print what the sandbox publishes afterwards.
