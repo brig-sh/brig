@@ -409,3 +409,53 @@ func TestAGrantedMCPServerIsRefusedACredentialSource(t *testing.T) {
 		t.Errorf("the upstream saw %v, want one call with the granted value", seen)
 	}
 }
+
+// The granted value is in the argv and the environment of no process the
+// broker starts. The one process a guest can make the broker start is the
+// credential helper of a server with a source, so a helper that records its
+// own argv and environment runs while a grant is live for the server beside
+// it, and neither holds the value. The broker's own environment, which every
+// process it starts is given a part of, does not hold it either.
+func TestTheGrantedValueReachesNoProcessTheBrokerStarts(t *testing.T) {
+	record := filepath.Join(t.TempDir(), "started")
+	helper := stubHelper(t, `{ printf 'argv: %s\n' "$*"; env; } > '`+record+`'
+echo '{"token":"`+sourceTokenValue+`","expiresIn":3600}'`, 0)
+	up := newGrantUpstream(t)
+	rig := &grantRig{up: up}
+	rig.running = startBrokerWith(t, serverConfig{dir: shortDir(t), transport: transportTo(up.Server),
+		helper: helperAt(helper)}, nil)
+
+	granted := grantedMCP()
+	granted.Server.Name = "inventory"
+	c := rig.addGrantedMCP(t, granted, nofirePreset())
+	if _, err := rig.client.GrantMCP("brig-a", "inventory", in("g-1", fakeGrantValue, time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got, body, err := rpc(c, "/brig-a/mcp/inventory", rig.mcpToken(t), rpcCallSearch); err != nil || got != http.StatusOK {
+		t.Fatalf("a call on the granted server: %d %q %v", got, body, err)
+	}
+	// The call on the server with a source makes the broker run the helper.
+	if got, body, err := rpc(c, "/brig-a/mcp/nofire", rig.mcpToken(t), rpcCallSearch); err != nil || got != http.StatusOK {
+		t.Fatalf("a call on the server with a source: %d %q %v", got, body, err)
+	}
+	seen := rig.up.requests()
+	if len(seen) != 2 || seen[0].Get("Authorization") != "Bearer "+fakeGrantValue ||
+		seen[1].Get("Authorization") != "Bearer "+sourceTokenValue {
+		t.Fatalf("the upstream saw %v, want the granted value and then the helper's token", seen)
+	}
+	started, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("the helper did not run, so the test saw no process the broker started: %v", err)
+	}
+	if !strings.Contains(string(started), "argv: mcp-credential") || !strings.Contains(string(started), "PATH=") {
+		t.Fatalf("the helper's record holds neither its argv nor its environment: %q", started)
+	}
+	if strings.Contains(string(started), fakeGrantValue) {
+		t.Error("the argv or the environment of the helper holds the granted value")
+	}
+	for _, kv := range os.Environ() {
+		if strings.Contains(kv, fakeGrantValue) {
+			t.Error("the broker's own environment holds the granted value")
+		}
+	}
+}
