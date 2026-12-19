@@ -70,8 +70,16 @@ func TestShATargetRunsInItsRunningSession(t *testing.T) {
 	if want := []string{"bash", "-lc", `"$@"`, "bash", "make", "test"}; !slices.Equal(got.Cmd, want) {
 		t.Errorf("cmd %q, want %q", got.Cmd, want)
 	}
-	if got.Cwd != guest || !got.TTY {
-		t.Errorf("cwd %q tty %v, want %q and a terminal", got.Cwd, got.TTY, guest)
+	// No guest terminal: the test's stdin and stdout are not terminals, and a
+	// command driven by a script gets plain pipes. --tty asks for one anyway.
+	if got.Cwd != guest || got.TTY {
+		t.Errorf("cwd %q tty %v, want %q and no terminal", got.Cwd, got.TTY, guest)
+	}
+	if _, _, err := runQuiet(t, "sh", "--tty", "--target", "dev", "--", "make", "test"); err != nil {
+		t.Fatalf("sh --tty --target dev: %v", err)
+	}
+	if len(rt.execs) != 3 || !rt.execs[2].TTY {
+		t.Errorf("sh --tty --target dev ran %+v, want a third exec on a terminal", rt.execs)
 	}
 	if want := []string{"HOME=/home/agent", "BRIG_PROJECT=" + guest}; !slices.Equal(envOf(got), want) {
 		t.Errorf("env %q, want exactly %q", envOf(got), want)
