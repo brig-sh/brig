@@ -898,3 +898,44 @@ func toText(v any) string {
 	}
 	return strings.NewReplacer("\n", " ").Replace(strings.TrimSpace(fmt.Sprintf("%+v", v)))
 }
+
+// The calls brig broker grant and ungrant make reach a running broker by its
+// directory, and neither starts nor stops one: a broker started for a grant
+// would have no sandbox to grant to, and one stopped after it would take the
+// grant with it.
+func TestTheCLICallsNeitherStartNorStopABroker(t *testing.T) {
+	rig := newGrantRig(t)
+	rig.register(t)
+	g := in("g-1", fakeGrantValue, time.Hour)
+	if got, err := injector.GrantRoute(rig.dir, "brig-a", "inventory", g); err != nil || got.State != injector.GrantActive {
+		t.Fatalf("GrantRoute = %+v, %v", got, err)
+	}
+	if got := rig.send(t, "brig-a", "inventory", rig.mint(t, "brig-a", "inventory"), "/v2/items"); got != http.StatusOK {
+		t.Fatalf("a request after the grant got %d: the broker did not keep it", got)
+	}
+	if got, err := injector.Ungrant(rig.dir, "brig-a", "g-1"); err != nil || got.State != injector.GrantRevoked {
+		t.Fatalf("Ungrant = %+v, %v", got, err)
+	}
+	var refused *injector.RefusedError
+	if _, err := injector.GrantMCP(rig.dir, "brig-a", "nofire", g); !errors.As(err, &refused) ||
+		refused.Status != http.StatusNotFound {
+		t.Errorf("GrantMCP for a sandbox without mcp servers = %v, want a 404 refusal", err)
+	}
+	if _, err := rig.client.Status(); err != nil {
+		t.Errorf("the broker does not answer after the calls: %v", err)
+	}
+
+	empty := shortDir(t)
+	if _, err := injector.GrantRoute(empty, "brig-a", "inventory", g); !errors.Is(err, injector.ErrNotRunning) {
+		t.Errorf("GrantRoute with no broker = %v, want ErrNotRunning", err)
+	}
+	if _, err := injector.GrantMCP(empty, "brig-a", "nofire", g); !errors.Is(err, injector.ErrNotRunning) {
+		t.Errorf("GrantMCP with no broker = %v, want ErrNotRunning", err)
+	}
+	if _, err := injector.Ungrant(empty, "brig-a", "g-1"); !errors.Is(err, injector.ErrNotRunning) {
+		t.Errorf("Ungrant with no broker = %v, want ErrNotRunning", err)
+	}
+	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
+		t.Errorf("the calls left %d entries in a directory with no broker (%v): one was started", len(entries), err)
+	}
+}

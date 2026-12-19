@@ -687,6 +687,15 @@ var groups = map[string][]sub{
 		},
 		{name: "reinstate", operands: []operand{opSandbox}},
 		{name: "revoked"},
+		{
+			// No flag carries the credential, which is read from standard
+			// input, so there is none to offer.
+			name: "grant",
+			values: map[string]operand{"--route": opNothing, "--mcp": opNothing, "--id": opNothing,
+				"--expires-in": opNothing},
+			operands: []operand{opSandbox},
+		},
+		{name: "ungrant", operands: []operand{opSandbox, opNothing}},
 	},
 	"telemetry": {
 		{name: "status"},
