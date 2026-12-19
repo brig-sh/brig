@@ -786,7 +786,7 @@ func TestRoutesRefuseTwoServicesRoutes(t *testing.T) {
 }
 
 // brig writes a gcloud endpoint override for each service of a gcp route,
-// and the gcloud CA variable with them. A route of another policy that set
+// and the gcloud CA and token file variables with them. A route of another policy that set
 // one of those names in guest.env would leave the guest two values for one
 // variable, and either could point gcloud away from the broker.
 func TestRoutesRefuseAGuestEnvThatClashesWithAGCPOverride(t *testing.T) {
@@ -807,7 +807,8 @@ func TestRoutesRefuseAGuestEnvThatClashesWithAGCPOverride(t *testing.T) {
 		}}
 		return p
 	}
-	for _, name := range []string{"CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE", "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE"} {
+	for _, name := range []string{"CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE", "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
+		"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"} {
 		other := custom(name)
 		// The clash is refused whichever policy is bound first.
 		for _, ps := range [][]Policy{{gcp, other}, {other, gcp}} {
