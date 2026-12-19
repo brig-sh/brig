@@ -290,6 +290,23 @@ question while the deployment is unreachable, without the server. A lease
 that adds a tool or a server asks again. If the approval is asked for during
 an outage, it shows the server in a row of its own, as not served now.
 
+A sandbox that is already running keeps the server it was started with. A
+call into it while the deployment is unreachable prints the line above for
+itself, and then says that the server stays:
+
+```
+brig: the MCP server nofire stays in this sandbox as it was started with: the credential broker keeps the registration it holds
+```
+
+Brig sends the broker the servers the lease declares, with no new credential
+for the lease's server, and the broker keeps the registration it holds. The
+agent that is already running keeps its MCP token. The organization can still
+narrow a running sandbox: a lease that no longer names the server, or names
+another tool list, replaces the registration at the next call with no
+restart, and the tokens minted before it stop working. That holds in an
+outage too. The narrower server is then registered when the deployment
+answers again.
+
 Your own `nofire` server stays out of the run in these cases too, so the run
 does not fall back to a wider tool list. A local policy of yours that names
 an MCP server still refuses a run of another profile, as it does without a
