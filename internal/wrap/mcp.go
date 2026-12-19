@@ -47,6 +47,10 @@ type MCPCredentialServer struct {
 	// supplied, not of a policy of the person's. Such a server names no
 	// secret, so a build that serves it must say whose credential it gets.
 	Supplied bool
+	// Granted says the server's credential is granted at run time, on the
+	// broker's control socket (credential.grant). A build supplies nothing
+	// for it: brig drops a source returned for such a server.
+	Granted bool
 }
 
 // MCPCredentialRun describes the run an MCPCredential is asked about. It
@@ -109,8 +113,15 @@ const noCredentialRefusal = "mcp server %s names no credential, and none was sup
 // mcpSourceFor is the source of entry e among sources, or nil. Only a preset
 // server has one: a server that names the preset's URL by hand is not the
 // preset, so the supplied token never reaches it.
+//
+// A server whose credential is granted at run time never has one, whatever
+// the build returned. Its policy says that the credential comes from whoever
+// holds the broker's control socket, and a sign-in on this host must not
+// stand in for it: the server would then be called as the person at the
+// keyboard, with no grant placed. Every reader of a source comes through
+// here, the plan and the registration alike.
 func mcpSourceFor(e policy.MCPEntry, sources map[string]MCPCredentialSource) *MCPCredentialSource {
-	if e.Server.Preset == "" {
+	if e.Server.Preset == "" || e.Server.Credential.Granted() {
 		return nil
 	}
 	src, ok := sources[e.Server.Name]
@@ -135,6 +146,7 @@ func askMCPCredential(hook MCPCredential, mcp []policy.MCPEntry, supplied []stri
 			Supplied: slices.Contains(supplied, e.Server.Name)}
 		if c := e.Server.Credential; c != nil {
 			sv.SecretRef = c.SecretRef.Name
+			sv.Granted = c.Granted()
 		}
 		run.Servers = append(run.Servers, sv)
 	}

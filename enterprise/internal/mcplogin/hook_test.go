@@ -419,3 +419,65 @@ func TestCredentialPlanNeverSignsIn(t *testing.T) {
 		h.quiet(t)
 	}
 }
+
+// A server whose credential is granted at run time gets no login source,
+// signed in or not, with a terminal to ask on. A run with only such servers
+// reaches no deployment and asks nobody: the policy says that the credential
+// is placed on the broker's control socket, and the login must not stand in
+// for it. The server fails the test on any request.
+func TestCredentialSkipsAGrantedServer(t *testing.T) {
+	h := newHookHost(t, fakeas.Options{MCPResource: mcpResource})
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, "unexpected", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	d, err := nofireauth.ParseDeployment(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(nofireauth.EnvURL, d.String())
+	granted := wrap.MCPCredentialRun{Servers: []wrap.MCPCredentialServer{
+		{Name: "nofire", Preset: v1alpha1.MCPPresetNofire, Granted: true}}}
+	for _, token := range []string{"", "login-token"} {
+		stored(t, d.String(), token, "", false, false)
+		for _, plan := range []bool{false, true} {
+			h.onTerminal("y\n")
+			run := granted
+			run.Preview = plan
+			src, err := h.ask(t, run)
+			if src != nil || err != nil {
+				t.Errorf("login %q, plan %v: source %+v, err %v, want neither", token, plan, src, err)
+			}
+		}
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("the deployment saw %d requests for a run with only a granted server, want 0", n)
+	}
+	h.quiet(t)
+}
+
+// Beside a nofire server that is not granted, the granted one still gets
+// nothing, and the other gets the login source as before.
+func TestCredentialSkipsOnlyTheGrantedServer(t *testing.T) {
+	h := newHookHost(t, fakeas.Options{MCPResource: mcpResource})
+	stored(t, h.url, "login-token", "", false, false)
+	run := wrap.MCPCredentialRun{Servers: []wrap.MCPCredentialServer{
+		{Name: "nofire-granted", Preset: v1alpha1.MCPPresetNofire, Granted: true},
+		{Name: "nofire", Preset: v1alpha1.MCPPresetNofire},
+	}}
+	got, err := Credential(context.Background(), run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Sources["nofire-granted"]; ok {
+		t.Error("the granted server got the login source")
+	}
+	src, ok := got.Sources["nofire"]
+	if !ok || len(got.Sources) != 1 {
+		t.Fatalf("sources %+v, want the server that is not granted alone", got.Sources)
+	}
+	h.wantSource(t, &src)
+	h.quiet(t)
+}
