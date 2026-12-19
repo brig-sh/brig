@@ -205,7 +205,7 @@ and the egress of a lease bounds what it asks the broker to reach.
 | A `nofire` MCP server | Not applied when the lease names the `nofire` preset. The lease's server applies, with the lease's tools. A server of yours that has the same name as the lease's is not applied either. |
 | Routes of a policy of yours on the host | Applied as in a run with no lease. The broker holds their secrets on the host. |
 | A passthrough route of a policy of yours on the host | Not applied when the egress of the lease reaches the route's host: under `default: allow`, or under an allow rule that covers the host. Brig names the route and the host, and the run starts. Applied otherwise. |
-| Other MCP servers of a policy of yours on the host | Applied as in a run with no lease, each with its own credential on the host. |
+| Other MCP servers of a policy of yours on the host | Applied as in a run with no lease, each with its own credential on the host. That includes a server that names a `url` on a host the lease's egress denies. |
 | Routes of a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
 | MCP servers with a `url` in a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
 
@@ -215,6 +215,15 @@ of the target in the Brigfile are the repository's. For a target that runs a
 profile Brig ships, the policies you attached to that profile apply too, and
 those are yours. A route that you want under a lease with egress goes there:
 write the policy on the host and attach it with `brig policy attach`.
+
+The egress of a lease bounds two things: what the guest's own network
+reaches, and what a repository asks the broker to reach. It does not bound
+what your own policies on the host broker for the guest. The broker reaches
+the upstream of a route of yours, and an MCP server of yours that names a
+`url`, from the host. So the agent reaches that host through the broker when
+the lease's egress denies it: with the requests the route allows, or the
+tools the server allows. [The host lease](security.md#the-host-lease) lists
+this among the limits.
 
 A secret that a route or an MCP server names never reaches the guest under a
 lease, whether Brig applies the route or the server or not. That holds for
