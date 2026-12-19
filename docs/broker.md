@@ -536,6 +536,9 @@ changes:
 | 403 | On a route with `services`, the path names no listed service | `request.services` |
 | 403 | On a route with `services`, the request has a header `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override`, or a query parameter `$httpMethod` or `httpMethod` in any case. The rule is `spec.routes[<route>]` | `request.method-override` |
 | 403 | On a route with `services`, the first path segment after the service is `batch`, in any case and with or without `;parameters`. A segment such as `batchGet` is not refused. The rule is `spec.routes[<route>].services[<service>]` | `request.batch` |
+| 403 | The route's policy sets `credential.grant: required`, and no grant is live for it: none was placed, or the last one was revoked, expired or dropped with its sandbox. Nothing is sent upstream, and the secret store is not read. See [Grants](#grants) | `grant.missing` |
+| 502 | The grant of the route ended while the request was in flight, before the answer started. When the answer had started, the connection is closed and the line keeps the status of the upstream | `grant.ended` |
+| 502 | The granted value cannot be sent as one header value | `grant.value` |
 | 502 | The credential cannot be resolved, or the field it names is missing, ambiguous or not a header value. The body ends in "brig's secret store is not available on this host" when the store did not open. On a `gcp` route, the token could not be minted. See [Minted tokens](#minted-tokens) | `credential` |
 | 502 | The secret is a gcloud pointer, on a route without `services`. Nothing is sent upstream | `credential.gcponly` |
 | 502 | The secret is an aws pointer, on a route that does not vend. Nothing is sent upstream | `credential.vendonly` |
@@ -912,6 +915,112 @@ answer on its control socket is named in the row by its pid, with
 `broker.log` to read. `brig info --json` gives it `running: false` with its
 `pid`, and a broker that is not running no `pid`.
 
+### Grants
+
+A route or an MCP server whose policy sets `credential.grant: required` has
+no secret in the store. Its credential is a grant: a value that a process on
+the host places with the broker on the control socket, for that one target
+of one registered sandbox. The broker keeps the value in memory only and
+sends it where it would send a secret.
+[Granted credentials](policies.md#granted-credentials) is the policy side.
+[Granted credentials](security.md#granted-credentials) says who can place a
+grant and what it is bound to.
+
+```bash
+printf %s "$TOKEN" | brig broker grant brig-claude-code --route inventory --id inv-1 --expires-in 1h
+printf %s "$TOKEN" | brig broker grant brig-claude-code --mcp nofire --id nofire-1 --expires-in 30m
+brig broker ungrant brig-claude-code inv-1
+```
+
+`brig broker grant` reads the credential from standard input and from
+nowhere else: no flag and no environment variable carries it. It strips one
+trailing line ending, as `brig secret create` does. It refuses a terminal on
+standard input, any flag it does not know and any second operand, and no
+refusal repeats what the command line held, since any of it may be the
+credential. `--route` or `--mcp` names the target, `--id` names the grant,
+and `--expires-in` is how long it lasts, at most 24 hours. The sandbox is
+named as the SANDBOX column of `brig ls` names it. The command prints the
+grant and never the value:
+
+```
+brig-claude-code: grant inv-1 is active for route inventory until 2026-01-02T04:04:05Z. The broker holds it in memory alone; revoke it with `brig broker ungrant brig-claude-code inv-1`
+```
+
+`brig broker ungrant` revokes one grant by its id, of a route or of an MCP
+server, and prints the answer only when the broker has ended what used it:
+
+```
+brig-claude-code: grant inv-1 is revoked. The requests that used it have ended, and the upstream connections opened for it are closed
+```
+
+Neither command starts or stops a broker. With no broker running, `grant`
+fails with exit `1`, since no sandbox is registered, and `ungrant` says that
+the broker holds no grant and exits `0`. A refusal of the broker is printed
+in its words, with exit `1`:
+
+```
+brig: the credential broker refused: sandbox brig-claude-code has no grant inv-1
+```
+
+A tool that manages the host sends the [control calls](#control-protocol)
+itself. The broker refuses a grant with one line that never holds the value:
+
+| Status | When |
+| --- | --- |
+| 400 | The sandbox id or the name of the target is not one the broker takes. The body is not one JSON object with `grantId`, `value` and `expiresAt` and nothing else. `grantId` is not 1 to 64 letters, digits, dots, dashes and underscores. `value` is empty, is more than 16 KiB, holds a control character, starts or ends with white space, or is a JSON document. `expiresAt` is not an RFC 3339 time, is not after now, or is more than 24 hours ahead |
+| 404 | The sandbox is not registered, for its routes or for MCP as the call asks, or it has no route or MCP server of that name |
+| 409 | The policy of the target does not set `credential.grant: required`. The `grantId` is live for another target of the sandbox |
+| 503 | The broker is stopping |
+
+One grant is live for a target at a time. A second `PUT` for the same target
+replaces the first in one step, under any `grantId`: a request finds the old
+grant or the new one, never neither. The old grant then ends as a revoked
+one does, so a request in flight on it is cut. A `grantId` names one grant
+of a sandbox, because the revoke call names a grant by its sandbox and id
+alone.
+
+A grant ends in one of these ways, and each end does the same work: the
+target answers `check=grant.missing` from the next request on, the requests
+in flight on the grant end, and every upstream connection opened with it is
+closed, idle or in use. The broker gives each grant a connection pool of its
+own for that, so no connection that carried one grant's credential carries a
+request of another. The broker clears its copy of the value once the last
+request that held it is done.
+
+| What ends it | Audit line |
+| --- | --- |
+| `DELETE /sandboxes/<id>/grants/<grantId>`, which `brig broker ungrant` sends | `msg=grant.revoke cause=call` |
+| Its `expiresAt` passes. No call is needed. A request that arrives at or after the expiry is refused by the clock, whether or not the broker's timer has run yet | `msg=grant.expire` |
+| Another grant is placed for its target | `msg=grant.revoke cause=replaced` |
+| The registration it was placed for goes: `brig stop`, `brig rm`, a revocation of the sandbox, a fresh boot, or a registration of other routes or servers under the same name | `msg=grant.revoke cause=sandbox` |
+| The broker stops. A grant is in no file, so the next broker starts with none | `msg=grant.revoke cause=stop` |
+
+A request that is in flight when its grant ends gets a 502 with
+`check=grant.ended` when the answer had not started. An answer that had
+started, such as an event stream, is closed, and its line keeps the status
+of the upstream with `check=grant.ended`. An MCP call in flight ends with
+`verdict=error`. The revoke call answers `{"state": "revoked"}` after all of
+that is done. A request can stay blocked in a write to a guest that stopped
+reading, so the broker bounds that write at 500 ms once the grant ended. If
+a request has still not ended after 5 seconds, the call answers 504 and says
+so. The grant is revoked and its connections are closed all the same.
+
+A grant goes with the registration it was placed for. A grant for a route
+goes with the routes of the sandbox, and a grant for an MCP server with its
+MCP registration, so removing the routes alone keeps the grant of an MCP
+server until its own registration goes. `brig stop`, `brig rm` and a
+revocation remove both. The same registration again changes nothing, as
+[the control protocol](#control-protocol) says, so it keeps the grants too:
+every `brig sh` and exec into a running sandbox registers it again with the
+same routes, and would otherwise drop the grant each time. The broker knows
+a sandbox by its name and knows no boot of it. See
+[Granted credentials](security.md#granted-credentials) for what follows from
+that.
+
+A grant is placed only for a sandbox that is registered, so the order is:
+run the sandbox, then place the grant. Until then the target answers 403
+with `check=grant.missing`.
+
 ### The port
 
 The broker picks a free loopback port at first start and writes it to
@@ -974,8 +1083,11 @@ underscores. 255 bytes is the longest name of a directory.
 | `DELETE /revocations/<id>/boot?before=<time>` | | `{reinstated}`. Lifts the revocation only when its `scope` is `boot` and it was recorded at or before `before`, an RFC 3339 time, and is false otherwise. A lasting revocation stays. A missing or malformed `before` is a 400 and lifts nothing. See [A revocation for one boot](#a-revocation-for-one-boot) |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
 | `POST /mcp/sandboxes` | `{id, profile, servers: [{policy, server, source, supplied}], brigInternal}` | `{divertSocket, ca}`. Registers the MCP servers of a sandbox, apart from its routes. The broker expands each server again, so a preset's `url` and `inject` come from the preset, and a server that names a different `url` or `inject` beside a preset is a 400. `source`, `{url, args}`, is a credential the build supplies: the broker runs `brig mcp-credential <args...> <url>`, the `brig` beside its own executable, and sends the token it prints to `url` alone. A `source` on a server with no preset, with a `url` a policy could not name, or with no `brig` the broker may run is a 400. A sandbox with no server, a name used twice, or no `brigInternal` is a 400. A first registration of a preset server with neither a credential nor a `source` is a 400. A broker started with `--listen` or `--secret-dir` refuses a `source` with a 400. The same registration again changes nothing, so the token of a running agent stays valid. A `source` is not part of what makes it the same: the same servers with another `source` replace the stored one, and with none keep it, as brigd registers them. `supplied`, `{deployment}`, marks a server as one of a policy the build supplies, such as a host lease, whose credential signs in at `deployment`. A `source` registered with it is stored as that policy's own. A server with `supplied` and no `source` keeps the stored source only when it was stored under the same `supplied`. Over a source stored with none, or under another deployment, it is a 409 with `X-Brig-Refusal: mcp-source`, and the registration held stays as it is: Brig then removes it, and the server is not served. A broker older than `supplied` refuses a registration that carries it with a 400. Other servers under the same id, or another address, are a 409: Brig then removes the registration, which revokes the old token, and registers again. The address must be the one the sandbox's routes use. A revoked sandbox is a 403 with `X-Brig-Refusal: revoked`. `X-Brig-Secret-Store` is checked as for `POST /sandboxes` |
+| `PUT /sandboxes/<id>/grants/<route>` | `{grantId, value, expiresAt}`, each required, and no other field. `expiresAt` is an RFC 3339 time | `{grantId, state, expiresAt}`, with `state` `active`. Places the credential of a route whose policy sets `credential.grant: required`, in place of the grant that was live for it. The answer never holds the value. See [Grants](#grants) for the refusals |
+| `PUT /mcp/sandboxes/<id>/grants/<server>` | The same | The same, for an MCP server of the sandbox |
+| `DELETE /sandboxes/<id>/grants/<grantId>` | | `{state}`, `revoked`. Ends the grant of that id, of a route or of an MCP server, ends the requests in flight on it and closes the upstream connections opened with it, and answers only after that is done. A 404 when the sandbox has no live grant of that id, and a 504 when a request had not ended after 5 seconds |
 | `POST /mcp/tokens` | `{sandbox, session, ttlSeconds}` | `{token}`. At most 12 hours. The token carries `session`, and the broker resolves the credential for it, as for a route. A 404 when the sandbox has no MCP server registered, and a 403 with `X-Brig-Refusal: revoked` when it is revoked |
-| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends, services}`. `port` is 0 for a broker started with `--listen`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. A secret on a read-only store, see [Running the broker on a node](#running-the-broker-on-a-node), is never named, because no write is waiting. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key. `services` maps each guest service to its sandboxes |
+| `GET /status` | | `{pid, port, sandboxes, pending, failing, recovering, placeholder, vending, revoked, vends, services, grants}`. `port` is 0 for a broker started with `--listen`. `revoked` lists each revocation as revoke answers it. Names, and in `placeholder` the number of [placeholder](#placeholder-detection) refusals per sandbox that has one. `pending` is a refreshed secret whose store writes have not all landed. A secret on a read-only store, see [Running the broker on a node](#running-the-broker-on-a-node), is never named, because no write is waiting. `failing` is one whose last refresh failed. `recovering` is one with a [renewal journal](secrets.md#the-renewal-journal) that a stopped broker left, that another broker holds, or that the broker could not read. `vending` is each `<sandbox>/<route>` of a route that vends whose last fetch or check failed, and of a `gcp` route whose last mint failed. `vends` names, per registered sandbox, the identity each route that vends gets: mode, profile, role and session policies, never a key. `services` maps each guest service to its sandboxes. `grants` maps each sandbox to its live grants, each `{grantId, route, expiresAt}` or `{grantId, mcp, expiresAt}`, and never a value |
 | `POST /stop` | `{ifIdle}` | `{stopping}`. With `ifIdle`, only when no sandbox is registered for routes or for a guest service |
 
 A broker on its way out answers 503 to a registration or a mint. Brig waits
@@ -1008,6 +1120,10 @@ sandboxes that share it share one refresh.
 
 A broker on a Kubernetes node reads the files of a mounted Secret instead.
 See [Running the broker on a node](#running-the-broker-on-a-node).
+
+A route with `credential.grant: required` reads no store. Its credential is
+the grant that is live for it, held in the broker's memory. See
+[Grants](#grants).
 
 The broker reads the keychain with `security`, from its own session. Measured
 on macOS 26: a process in a new session, whose parent had exited, read a
@@ -1850,7 +1966,7 @@ the shared revocation of every guest service.
 
 | Part | What it is |
 | --- | --- |
-| Credential | Read from Brig's store by the secret name of the server's `credential`, and held in the broker's memory. It is sent in the headers that `inject.headers` sets |
+| Credential | Read from Brig's store by the secret name of the server's `credential`, and held in the broker's memory. It is sent in the headers that `inject.headers` sets. A server with `credential.grant: required` takes it from its live [grant](#grants) and reads no store |
 | Token | `typ` is `brig-mcp`. A route checks for `brig-route`, so a route refuses an MCP token and MCP a route's. The sandbox key is derived by HKDF from `mcpkey`, with the info `brig-mcp:<id>:<nonce>`. The nonce is drawn at registration |
 | Revocation | `brig stop`, `brig rm` and a fresh boot remove the sandbox from the broker, routes and services together, with `DELETE /services/sandboxes/<id>`. The next exec after the MCP policy is detached removes the MCP registration alone, with `DELETE /services/mcp/sandboxes/<id>`, and keeps the routes. An exec whose policies name other servers than the registered ones removes the old registration, which revokes its token, and registers again. The next registration draws another nonce, so earlier tokens fail |
 | Delivery | `BRIG_MCP_TOKEN`, in the environment of the exec only, passed to the runtime by name. `/brig/mcp/mcp.json` names the variable and holds no token. It is not in argv and not in the guest home |
@@ -1867,6 +1983,8 @@ host path:
 6. The body arrives within 10 seconds. If not, 400.
 7. The sandbox has fewer than 8 MCP calls in flight. If not, 503 with
    `Retry-After: 1`.
+8. A server with `credential.grant: required` has a live grant. If not,
+   403, and nothing is sent to the server.
 
 The proxy then answers a body over 1 MiB with 413, so a body that large can
 get 503 first. It decides on the JSON-RPC method, as
@@ -1947,6 +2065,11 @@ keeps refusing forces at most one run per 10 seconds. A registration that
 carries a source drops its cached token, and so does the removal or
 revocation of the last sandbox that uses it.
 
+A server with `credential.grant: required` never takes a `source`. Brig
+sends none for it, and the broker refuses a registration that carries one
+with a 400, so the credential of such a server comes from whoever grants it
+and never from the build.
+
 ## Audit line
 
 The broker writes one line per request:
@@ -1973,6 +2096,7 @@ msg=broker workload=spiffe://brig.local/brig/profile/claude-code/session/refacto
 | `where`, `encoding` | Where a [placeholder](#placeholder-detection) was found and how it was spelled. The `path` field of that line is `[redacted]`, and so is `method` when the token was in it |
 | `placeholder` | `partial` when only the start of the body was scanned |
 | `vended` | The access key id a route that vends answered with. Never the secret key or the session token |
+| `grant` | The id of the grant whose value the request used. Only on a route with `credential.grant: required`, and never the value |
 
 An MCP request writes `kind=mcp` in place of `route`, with these fields:
 
@@ -1985,7 +2109,8 @@ An MCP request writes `kind=mcp` in place of `route`, with these fields:
 | `tool` | For `tools/call`, the tool, cut to 64 bytes |
 | `verdict` | `forwarded`, `refused:tool`, `refused:method`, `refused:batch`, `refused:parse`, `refused:params`, `refused:server-request`, `refused:encoding` or `error` |
 | `status`, `dur` | As above |
-| `check` | On a request refused before the proxy: `upgrade`, `arrival`, `sandbox`, `token`, `server`, `read` or `busy` |
+| `check` | On a request refused before the proxy: `upgrade`, `arrival`, `sandbox`, `token`, `server`, `read`, `busy` or `grant.missing` |
+| `grant` | The id of the grant whose value the call used, and never the value |
 
 An MCP line never holds the arguments or results of a call, a header value
 or the token.
@@ -1993,6 +2118,24 @@ or the token.
 The line never holds a credential, a token, a header value or a body.
 
 The line never holds the client key.
+
+A grant writes one line when it is placed and one when it ends:
+
+```
+msg=grant sandbox=brig-7f3a route=inventory grant=inv-1 expires=2026-01-02T04:04:05Z
+msg=grant.revoke sandbox=brig-7f3a route=inventory grant=inv-1 expires=2026-01-02T04:04:05Z cause=call
+msg=grant.expire sandbox=brig-7f3a kind=mcp server=nofire grant=nofire-1 expires=2026-01-02T03:34:05Z
+```
+
+| Field | What it is |
+| --- | --- |
+| `sandbox` | The sandbox the grant is for |
+| `route`, or `kind=mcp` and `server` | The target, named as the line of a request names it |
+| `grant` | The id of the grant |
+| `expires` | Its expiry, in UTC |
+| `cause` | On `grant.revoke`, what ended it: `call`, `replaced`, `sandbox` or `stop`. See [Grants](#grants) |
+
+None of the three lines holds the value.
 
 A diverted connection writes one line of its own when it ends. On
 `brig.internal` and `link-local`, the requests it carried have lines of their
