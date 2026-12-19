@@ -260,3 +260,91 @@ func TestSuppliedSetKeepsARouteItDoesNotBound(t *testing.T) {
 		})
 	}
 }
+
+// leaseServer is a set from lease:team@12 with the nofire MCP server and the
+// tools given.
+func leaseServer(tools ...string) *wrap.PolicySet {
+	set := suppliedSet(false)
+	set.Docs[0].Spec.MCP[0].Tools.Allow = tools
+	return set
+}
+
+// approvalOf loads `brig run --target dev` under the supplied set and the
+// credential hook, and asks for its approval as the run does. It returns the
+// digest of the run, the arguments the agent would get, what the approval
+// printed, and the outcome.
+func approvalOf(t *testing.T, set *wrap.PolicySet, hook wrap.MCPCredential) (string, []string, string, error) {
+	t.Helper()
+	registerForTest(t, Options{MCPCredential: hook,
+		PolicySource: func(context.Context, wrap.PolicyRun) (*wrap.PolicySet, error) { return set, nil }})
+	var said bytes.Buffer
+	swap(t, &wrap.Stderr.W, io.Writer(&said))
+	tr, err := loadTarget("run", options{target: "dev"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := tr.cfg
+	final := agentArgs(cfg, cfg.Profile, tr.resolved.Args)
+	subject, ok := cfg.ApprovalSubject(wrap.ApprovalInput{Brigfile: tr.loaded.Raw,
+		Documents: targetDocuments(tr.resolved), Args: final})
+	if !ok {
+		t.Fatal("a run of a target has no approval subject")
+	}
+	prompt := captureStderr(t, func() { err = approve(cfg, tr, subject, cfg.Plan(), final, options{}, false) })
+	return wrap.ApprovalDigest(subject), final, prompt, err
+}
+
+// A target approved while the lease's MCP server was served stays approved
+// while the deployment is unreachable: with no terminal to ask on, the run
+// is let through on the stored approval, with the same digest and the same
+// arguments for the agent. A lease that adds a tool in the meantime is not
+// let through: that is more than was approved, and with no terminal it is
+// refused.
+func TestAnApprovedTargetIsNotAskedAgainWhileTheLeaseServerIsUnserved(t *testing.T) {
+	routeTarget(t, false)
+	src := wrap.MCPCredentialSource{Label: "the build's credential", URL: "https://mcp.lease.example/mcp",
+		Args: []string{"https://lease.example"}}
+	served := func(context.Context, wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+		return wrap.MCPCredentials{Sources: map[string]wrap.MCPCredentialSource{"nofire": src}}, nil
+	}
+	unreachable := func(context.Context, wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+		return wrap.MCPCredentials{Unserved: map[string]string{"nofire": "https://lease.example could not be reached"}}, nil
+	}
+
+	answer(t, strings.NewReader("y\n"))
+	approved, args, _, err := approvalOf(t, leaseServer("nofire_list_clusters"), served)
+	if err != nil {
+		t.Fatalf("the approval at a terminal: %v", err)
+	}
+	if len(args) == 0 || args[0] != "--mcp-config="+wrap.GuestMCPConfigPath {
+		t.Fatalf("the agent's arguments are %q, want the MCP configuration first", args)
+	}
+
+	noTerminal(t)
+	digest, outage, _, err := approvalOf(t, leaseServer("nofire_list_clusters"), unreachable)
+	if err != nil {
+		t.Fatalf("the run was asked for an approval while the deployment is unreachable: %v", err)
+	}
+	if digest != approved || strings.Join(outage, " ") != strings.Join(args, " ") {
+		t.Errorf("digest %s with arguments %q in the outage, and %s with %q approved", digest, outage, approved, args)
+	}
+
+	for name, hook := range map[string]wrap.MCPCredential{"served": served, "unserved": unreachable} {
+		digest, _, prompt, err := approvalOf(t, leaseServer("nofire_list_clusters", "nofire_delete_cluster"), hook)
+		var required *wrap.ApprovalRequiredError
+		if !errors.As(err, &required) || digest == approved {
+			t.Errorf("%s: a lease with one more tool got %v with digest %s, want an approval asked for", name, err, digest)
+		}
+		// What is asked for names the server and its tools either way, so
+		// an approval given in an outage is of a server the prompt showed.
+		want := "mcp nofire to https://mcp.lease.example/mcp with the build's credential, tools nofire_list_clusters, " +
+			"nofire_delete_cluster, from lease:team@12"
+		if name == "unserved" {
+			want = "nofire with tools nofire_list_clusters, nofire_delete_cluster, from lease:team@12: not served now " +
+				"(https://lease.example could not be reached); an approval of this run covers it"
+		}
+		if !strings.Contains(prompt, want) {
+			t.Errorf("%s: the approval printed\n%s\nwant a row %q", name, prompt, want)
+		}
+	}
+}
