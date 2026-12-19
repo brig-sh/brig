@@ -827,7 +827,7 @@ These limits follow:
   grant. Give each sandbox a name of its own where that matters.
 - **The broker does not check the value.** It refuses an empty value, one
   over 16 KiB, one with a control character or with white space at either
-  end, and a JSON document. Whether the value is a credential, whose it is
+  end, one that is not valid UTF-8, and a JSON document. Whether the value is a credential, whose it is
   and what it allows is up to whoever placed it and the service that issued
   it.
 
