@@ -69,7 +69,7 @@ type Service struct {
 	// once in a route.
 	Name string `json:"name"`
 	// Request is optional. Without it, every request to the service is
-	// allowed. Only methods and paths apply, as repos belongs to the
-	// github-token preset.
+	// allowed. Only methods, paths and rules apply, as repos belongs to
+	// the github-token preset.
 	Request *RequestPolicy `json:"request,omitempty"`
 }

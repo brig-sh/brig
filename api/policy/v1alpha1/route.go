@@ -360,6 +360,14 @@ func (p *RequestPolicy) deepCopy() *RequestPolicy {
 			Paths:   slices.Clone(a.Paths),
 			Repos:   slices.Clone(a.Repos),
 		}
+		// An empty rules stays empty, not unset, so validate still refuses
+		// the copy.
+		if a.Rules != nil {
+			req.Allow.Rules = make([]AllowRule, len(a.Rules))
+			for i, rule := range a.Rules {
+				req.Allow.Rules[i] = AllowRule{Methods: slices.Clone(rule.Methods), Paths: slices.Clone(rule.Paths)}
+			}
+		}
 		if g := a.GraphQL; g != nil {
 			req.Allow.GraphQL = &GraphQLAllow{
 				Queries:   slices.Clone(g.Queries),
@@ -388,17 +396,33 @@ func (p *RequestPolicy) deepCopy() *RequestPolicy {
 // RequestAllow is the allow list of a route. Each list that is set must
 // match. At least one list is set.
 type RequestAllow struct {
-	// Methods is optional. It lists HTTP methods in upper case.
+	// Methods is optional. It lists HTTP methods in upper case. It applies
+	// to every path of Paths.
 	Methods []string `json:"methods,omitempty"`
 	// Paths is optional. It lists globs on the path after the route prefix.
 	// Each starts with a slash.
 	Paths []string `json:"paths,omitempty"`
+	// Rules is optional, and replaces Methods and Paths. A request must
+	// match one rule. It gives each path its own methods, which one
+	// Methods list cannot: a storage list that allows PUT for uploads and
+	// GET on objects would also allow PUT on objects, the object update.
+	Rules []AllowRule `json:"rules,omitempty"`
 	// Repos is optional, and only the github-token preset takes it. It lists
 	// owner/name globs, matched without ASCII case, as GitHub matches names.
 	Repos []string `json:"repos,omitempty"`
 	// GraphQL is optional, and only the github-api preset takes it. It
 	// limits a request to /api/graphql by the operation it carries.
 	GraphQL *GraphQLAllow `json:"graphql,omitempty"`
+}
+
+// AllowRule pairs methods with the paths they apply to. Each list that is
+// set must match, and at least one is set.
+type AllowRule struct {
+	// Methods is optional. It lists HTTP methods in upper case.
+	Methods []string `json:"methods,omitempty"`
+	// Paths is optional. It lists globs on the path after the route prefix.
+	// Each starts with a slash.
+	Paths []string `json:"paths,omitempty"`
 }
 
 // GraphQLAllow is what a GraphQL request may do. A list left out allows
