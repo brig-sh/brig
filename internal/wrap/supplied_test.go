@@ -910,3 +910,86 @@ func TestACallIntoALiveSandboxStartedInAnOutageRemovesNothing(t *testing.T) {
 			out, rt.guestFiles[GuestMCPConfigPath])
 	}
 }
+
+// ownServerNamedNofire is a server of the person's that is not of the nofire
+// preset and has the name the lease's server has: an upstream, a secret and a
+// tool list of their own.
+const ownServerNamedNofire = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: mine}
+spec:
+  mcp:
+    - name: nofire
+      transport: http
+      url: https://mcp.example.com/mcp
+      credential: {secretRef: {name: other-mcp}}
+      inject: {headers: {set: [{name: Authorization, value: "Bearer {value}"}]}}
+      tools: {allow: ["*"]}
+`
+
+// The name of the lease's server stays the lease's while the server cannot
+// be served. A server of the person's under that name is not served in its
+// place: it would answer at the URL the lease's server has, with the person's
+// upstream and every tool, for as long as the deployment is unreachable. The
+// run says the person's server is not applied and that the lease has the
+// name, and the secret it names stays on the host.
+func TestASuppliedServersNameStaysTakenWhileItIsUnserved(t *testing.T) {
+	// With no lease the person's server is served: the fixture binds one.
+	plain, _, _ := leaseRun(t, ownServerNamedNofire, nil, nil, nil)
+	if servers, _ := registeredMCP(t, plain); servers["nofire"].Server.URL != "https://mcp.example.com/mcp" {
+		t.Fatalf("with no lease the run registered %+v, want the person's server: the fixture is wrong", servers)
+	}
+
+	var runs []MCPCredentialRun
+	for name, hook := range map[string]MCPCredential{
+		"the lease's server is served":   buildsCredential(&runs),
+		"the lease's server is unserved": unreachableLease,
+		"the build has no credential":    nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, rt, out := leaseRun(t, ownServerNamedNofire, leaseSource(leaseSet(false, true)), hook, nil)
+			want := "lease:team@12 decides the nofire MCP server of this run. Not applied: the MCP server nofire of mine, " +
+				"whose secret other-mcp stays on the host (the name nofire is taken by lease:team@12)\n"
+			if !strings.Contains(out, want) {
+				t.Errorf("Load printed %q, want the line %q", out, want)
+			}
+			servers, broker := registeredMCP(t, c)
+			for _, s := range servers {
+				if s.Policy != "fleet" || s.Server.URL == "https://mcp.example.com/mcp" || s.Server.Credential != nil ||
+					!slices.Equal(s.Server.Tools.Allow, leaseTools) {
+					t.Errorf("registered %+v, want no server but the lease's", s)
+				}
+			}
+			served := name == "the lease's server is served"
+			if _, ok := servers["nofire"]; ok != served || len(broker.mcpMinted) > 0 != served {
+				t.Errorf("registered %+v and minted %+v, and the lease's server is served: %v", servers, broker.mcpMinted, served)
+			}
+			if !served {
+				if body := rt.guestFiles[GuestMCPConfigPath]; body != `{"mcpServers":{}}` {
+					t.Errorf("%s holds %q, want a configuration that names no server", GuestMCPConfigPath, body)
+				}
+			}
+			if got := c.storeSecrets(); len(got) != 0 {
+				t.Errorf("the broker reads %v, want nothing: the person's server is not applied", got)
+			}
+			if delivers(c, "other-mcp") || !slices.Equal(c.routeSkipped, []string{"other-mcp"}) {
+				t.Errorf("other-mcp is delivered, or not kept on the host: %v", c.routeSkipped)
+			}
+		})
+	}
+}
+
+// A server of the person's that has the lease's preset under another name is
+// not applied either, and the line says the preset is what the lease has.
+func TestASuppliedPresetIsNamedAsTakenFromAServerOfAnotherName(t *testing.T) {
+	doc := strings.Replace(wideNofire, "- name: nofire", "- name: mine-too", 1)
+	c, _, out := leaseRun(t, doc, leaseSource(leaseSet(false, true)), unreachableLease, nil)
+	want := "Not applied: the MCP server mine-too of mine, whose secret nofire-token stays on the host " +
+		"(the nofire preset is taken by lease:team@12)\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("Load printed %q, want the line %q", out, want)
+	}
+	if servers, _ := registeredMCP(t, c); len(servers) != 0 {
+		t.Errorf("registered %+v, want no server", servers)
+	}
+}
