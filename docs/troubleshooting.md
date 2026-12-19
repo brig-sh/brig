@@ -481,8 +481,8 @@ When the registry answers, the run prints
 brig: cannot verify image registry.example.com/team/agent:latest: cosign did
 not answer within 30s. It waits on docker-credential-desktop, set by
 credsStore in /Users/you/.docker/config.json. Start the app that helper
-belongs to, or run brig with DOCKER_CONFIG set to an empty directory (and
-restart brigd with it set, if brigd is running)
+belongs to, or run brig with DOCKER_CONFIG set to a directory whose
+config.json holds only {} (and restart brigd with it set, if brigd is running)
   ↳ the copy on disk was not checked against what the registry serves
 brig: Boot the cached copy unverified? [y/N]
 ```
@@ -508,10 +508,13 @@ cosign reads your Docker `config.json` only when `BRIG_VERIFY_REGISTRY`,
 public, and cosign checks them with an empty Docker config.
 
 **Fix:** Start Docker Desktop. If your registry is public, you can instead
-point `DOCKER_CONFIG` at an empty directory for the run.
+point `DOCKER_CONFIG` at a directory whose `config.json` holds only `{}`.
+Without that file, cosign can read the credentials Podman saved.
 
 ```bash
-DOCKER_CONFIG="$(mktemp -d)" brig run claude
+dir="$(mktemp -d)"
+echo '{}' > "$dir/config.json"
+DOCKER_CONFIG="$dir" brig run claude
 ```
 
 If brigd runs your boots, restart brigd with `DOCKER_CONFIG` set.
