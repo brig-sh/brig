@@ -152,6 +152,12 @@ func (f *fakeBroker) refuseRevoked(id string) error {
 
 // RegisterMCP refuses other servers for a sandbox it holds with 409, as the
 // broker does: the sandbox's tokens would reach them.
+//
+// A credential source is not part of what makes servers the same, as in the
+// broker (sameMCP in cmd/brig-broker): the same servers with a source take
+// it in place, and without one keep the source held. A first registration
+// with a preset server that has neither a credential nor a source is
+// refused, as freshMCP refuses it there.
 func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, error) {
 	if f.registerErr != nil {
 		return injector.AddResponse{}, f.registerErr
@@ -160,9 +166,33 @@ func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, e
 		return injector.AddResponse{}, err
 	}
 	f.calls = append(f.calls, "register mcp "+s.ID)
-	if old, ok := f.mcp[s.ID]; ok && !reflect.DeepEqual(old, s) {
+	bare := func(in injector.MCPSandbox) injector.MCPSandbox {
+		out := in
+		out.Servers = slices.Clone(in.Servers)
+		for i := range out.Servers {
+			out.Servers[i].Source = nil
+		}
+		return out
+	}
+	old, held := f.mcp[s.ID]
+	if held && !reflect.DeepEqual(bare(old), bare(s)) {
 		return injector.AddResponse{}, &injector.RefusedError{Status: http.StatusConflict,
 			Message: "sandbox " + s.ID + " is registered for mcp with other settings"}
+	}
+	if held {
+		s.Servers = slices.Clone(s.Servers)
+		for i := range s.Servers {
+			if s.Servers[i].Source == nil {
+				s.Servers[i].Source = old.Servers[i].Source
+			}
+		}
+	}
+	for _, sv := range s.Servers {
+		if !held && sv.Server.Preset != "" && sv.Server.Credential == nil && sv.Source == nil {
+			return injector.AddResponse{}, &injector.RefusedError{Status: http.StatusBadRequest,
+				Message: "mcp " + sv.Server.Name + ": the server names no credential and the registration carries no " +
+					"credential source"}
+		}
 	}
 	f.mcpRegistered = append(f.mcpRegistered, s)
 	f.running = true

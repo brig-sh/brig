@@ -327,18 +327,24 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// case revokes all of them, so a kind left out would lose a live
 			// registration on an exec that still uses it, or keep one after
 			// its policy is detached.
+			//
+			// A server that is declared and unserved counts as one that is
+			// left: the sandbox may have been started with it, and whether
+			// its registration goes is serveLiveMCP's to decide, which asks
+			// the broker.
+			declared := len(c.mcp) + len(c.mcpUnserved)
 			switch {
-			case len(c.routes) == 0 && len(c.mcp) == 0:
+			case len(c.routes) == 0 && declared == 0:
 				c.forgetRoutes()
 			case len(c.routes) == 0:
 				c.forgetRoutesOnly()
-			case len(c.mcp) == 0:
+			case declared == 0:
 				c.forgetMCPOnly()
 			}
 			if err := c.serveRoutes(set); err != nil {
 				return err
 			}
-			if err := c.serveMCP(); err != nil {
+			if err := c.serveLiveMCP(); err != nil {
 				return err
 			}
 			// The guest has confirmed this workspace, so record it. Nothing has
