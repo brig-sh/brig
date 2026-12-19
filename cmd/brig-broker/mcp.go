@@ -231,6 +231,9 @@ func freshMCP(next any) error {
 // registration that no other registration uses, so a removed or revoked
 // sandbox leaves no token behind. s.mu is held.
 func (s *server) droppedMCP(data any) {
+	// The grants placed for its servers go with the registration, as the
+	// grants of a route go with the routes.
+	s.grants.drop(data.(mcpServers).workload.Sandbox, causeSandbox, grantOfMCP)
 	var srcs []mcpproxy.Source
 	for _, sv := range data.(mcpServers).servers {
 		if src := sv.source.Load(); src != nil {
@@ -386,6 +389,15 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 		// goes to the source's URL alone, never to one a policy wrote.
 		source := new(atomic.Pointer[mcpproxy.Source])
 		if src := sv.Source; src != nil {
+			// A server whose credential is granted takes it from the grant
+			// alone. A source beside it would be a second credential for the
+			// same server, from the build and not from whoever grants.
+			if e.Credential.Granted() {
+				http.Error(w, fmt.Sprintf("sandbox %s: mcp %s: the server's credential is granted at run time "+
+					"(credential.grant), and the registration carries a credential source for it", req.ID, e.Name),
+					http.StatusBadRequest)
+				return
+			}
 			if flags := s.nodeFlags(); flags != "" {
 				// A node broker runs no brig of the host's: the helper would
 				// run with the node daemon's environment.
@@ -538,8 +550,32 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 		return
 	}
 	defer s.mcpGate.release(id)
+	target := mcpproxy.Target{Server: srv.server, Source: srv.source.Load(),
+		SendSandboxName: srv.sendSandboxName}
+	// A server with a granted credential is served from a live grant and from
+	// nothing else. The grant is taken after the body is read and the slot is
+	// held, so a guest that trickles its body does not hold a grant that a
+	// revoke then waits for.
+	var g *grant
+	if srv.server.Credential.Granted() {
+		var done func()
+		if g, done, ok = s.mcpGrant(id, name); !ok {
+			http.Error(w, "brig broker: mcp server "+name+" takes a credential granted at run time, and none is "+
+				"granted to it now", http.StatusForbidden)
+			refuse("grant.missing", http.StatusForbidden)
+			return
+		}
+		defer done()
+		target.Grant, target.Source = s.grants.proxyGrant(g), nil
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), mcpCallTimeout)
 	defer cancel()
+	if g != nil {
+		// The end of the grant ends the call: the upstream request loses
+		// its context, and a write to a guest that stopped reading is cut.
+		over := broker.EndWithGrant(g.ctx, w, cancel)
+		defer over()
+	}
 	// The context stops the upstream, and not a write to a guest that
 	// stopped reading: once the socket is full that write blocks until the
 	// guest closes. The write deadline cuts it at the same time; closing
@@ -558,8 +594,8 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 	// resolved for it, as a route of that session resolves.
 	wl := reg.workload
 	wl.Session = session
-	s.mcpProxy.Serve(w, r.WithContext(ctx), mcpproxy.Target{Sandbox: wl, Server: srv.server, Source: srv.source.Load(),
-		SendSandboxName: srv.sendSandboxName})
+	target.Sandbox = wl
+	s.mcpProxy.Serve(w, r.WithContext(ctx), target)
 }
 
 // writeMCPAudit writes the line of one MCP request refused before the proxy.
@@ -593,5 +629,9 @@ func (s *server) writeMCPRecord(rec mcpproxy.Record) {
 	}
 	attrs = append(attrs, slog.String("verdict", string(rec.Verdict)), slog.Int("status", rec.Status),
 		slog.Duration("dur", rec.Duration))
+	// The id of the grant the call used, as on the line of a route request.
+	if rec.Grant != "" {
+		attrs = append(attrs, slog.String("grant", rec.Grant))
+	}
 	s.auditLog.LogAttrs(context.Background(), slog.LevelInfo, "broker", attrs...)
 }

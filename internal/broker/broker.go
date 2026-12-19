@@ -119,6 +119,10 @@ type Config struct {
 	// nothing. A malformed pointer still counts, so that it reaches the
 	// Minter and is refused there instead of being sent as a token.
 	MintDoc func(doc []byte) bool
+	// Grants is optional. It holds the credential of each route with
+	// credential.grant: required. Without it such a route is refused on every
+	// request, and the secret store is not read for it.
+	Grants Grants
 
 	// serviceUpstream returns the origin a service of a gcp route is
 	// forwarded to. It is nil outside tests, where every service goes to
@@ -194,6 +198,7 @@ type Handler struct {
 	vendDoc   func(doc []byte) bool
 	minter    Minter
 	mintDoc   func(doc []byte) bool
+	grants    Grants
 	// serviceUpstream is Config.serviceUpstream, defaulted.
 	serviceUpstream func(name string) string
 
@@ -290,6 +295,7 @@ func New(cfg Config) (*Handler, error) {
 		vendDoc:   cfg.VendDoc,
 		minter:    cfg.Minter,
 		mintDoc:   cfg.MintDoc,
+		grants:    cfg.Grants,
 		// The default names the host from a service brig wires, and
 		// AddSandbox refuses any other, so a route cannot name a host.
 		serviceUpstream: cfg.serviceUpstream,

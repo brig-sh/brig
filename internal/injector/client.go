@@ -365,6 +365,53 @@ func (c Client) MintMCP(r MCPMintRequest) (string, error) {
 	return out.Token, nil
 }
 
+// GrantRoute places g as the credential of route of the registered sandbox
+// id, in the broker's memory alone. The route's policy must set
+// credential.grant: required. A grant already placed for the route is
+// replaced in one step.
+func (c Client) GrantRoute(id, route string, g GrantRequest) (GrantResponse, error) {
+	return c.grant("/sandboxes/", id, route, g)
+}
+
+// GrantMCP places g as the credential of the MCP server of the sandbox id,
+// as GrantRoute does for a route.
+func (c Client) GrantMCP(id, server string, g GrantRequest) (GrantResponse, error) {
+	return c.grant("/mcp/sandboxes/", id, server, g)
+}
+
+// grant sends one grant. The sandbox, the target and the grant id are
+// checked here as the broker checks them, so the request names no other
+// path and a mistake is refused before the value leaves this process.
+func (c Client) grant(prefix, id, target string, g GrantRequest) (GrantResponse, error) {
+	var out GrantResponse
+	if err := validID(id); err != nil {
+		return out, err
+	}
+	if target == "" || strings.ContainsAny(target, "/?#%") {
+		return out, fmt.Errorf("the target %q of a grant is not one route or mcp server name", target)
+	}
+	if err := ValidGrantID(g.GrantID); err != nil {
+		return out, err
+	}
+	err := c.call(http.MethodPut, prefix+id+"/grants/"+target, g, &out)
+	return out, err
+}
+
+// Ungrant revokes the grant grantID of the sandbox id, whichever target it
+// was placed for. The broker answers once the requests that used it have
+// ended and its upstream connections are closed.
+func (c Client) Ungrant(id, grantID string) (UngrantResponse, error) {
+	var out UngrantResponse
+	if err := validID(id); err != nil {
+		return out, err
+	}
+	if err := ValidGrantID(grantID); err != nil {
+		return out, err
+	}
+	err := c.call(http.MethodDelete, "/sandboxes/"+id+"/grants/"+grantID, nil, &out)
+	return out, err
+}
+
 // Status asks the broker what it serves.
 func (c Client) Status() (Status, error) {
 	var out Status
