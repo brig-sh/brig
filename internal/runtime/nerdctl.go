@@ -412,6 +412,9 @@ func (n *nerdctl) CanRun(spec RunSpec) error {
 	if err := refuseSharedKernel(); err != nil {
 		return err
 	}
+	if len(spec.Ulimits) > 0 {
+		return errUlimitsLinux
+	}
 	if spec.GUI {
 		return fmt.Errorf("this profile opens a graphical window, which the container runtime cannot "+
 			"display on either driver (%s here); run it on macOS, where hull's vz backend can show it",

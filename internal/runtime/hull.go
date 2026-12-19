@@ -985,6 +985,12 @@ const endpointLinuxHullWhy = "hull's gateway answers brig.internal with its own 
 // with BRIG_HYPERVISOR=hvi would otherwise read as enforced on a host where
 // nothing enforces it.
 func linuxSupports(spec RunSpec) error {
+	// hull has --ulimit on macOS only: urunc cannot apply limits on Linux
+	// yet. Refused rather than dropped, so a build that needs the limit does
+	// not fail later in a way that hides the cause.
+	if len(spec.Ulimits) > 0 {
+		return errUlimitsLinux
+	}
 	if spec.GUI {
 		return errors.New("this profile opens a graphical window, which hull cannot display on Linux; " +
 			"run it on macOS, where hull's vz backend can show it")
@@ -1227,6 +1233,9 @@ func runArgsFor(rootfsMode func(RunSpec, string) (string, error), spec RunSpec, 
 		"--pull", orDefault(spec.Pull, "missing"),
 		"--mem", strconv.Itoa(spec.Mem),
 		"--cpus", strconv.Itoa(spec.CPUs),
+	}
+	for _, u := range spec.Ulimits {
+		args = append(args, "--ulimit", u.arg())
 	}
 	if spec.Hostname != "" {
 		args = append(args, "--hostname", spec.Hostname)

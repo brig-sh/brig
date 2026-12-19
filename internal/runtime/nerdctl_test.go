@@ -549,3 +549,12 @@ func TestTheSharedKernelRefusalCoversASandboxAlreadyRunning(t *testing.T) {
 		t.Errorf("the refusal does not say to stop a sandbox already running on such a shim: %v", err)
 	}
 }
+
+// In CanRun, as the GUI refusal is, so the join path is covered too.
+func TestNerdctlCanRunRefusesUlimits(t *testing.T) {
+	n := &nerdctl{bin: "/usr/local/bin/nerdctl"}
+	err := n.CanRun(RunSpec{Name: "brig-x", Image: "img", Ulimits: []Ulimit{{Name: "nofile", Soft: 1, Hard: 1}}})
+	if err == nil || !strings.Contains(err.Error(), "ulimits") {
+		t.Errorf("err = %v, want the ulimits refusal", err)
+	}
+}

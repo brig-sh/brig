@@ -7,6 +7,7 @@ import (
 	goruntime "runtime"
 
 	"github.com/brig-sh/brig/internal/notice"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
@@ -172,7 +173,19 @@ func (c *Config) backendSpec(hypervisor string) runtime.RunSpec {
 		RootfsType:  c.env.String("ROOTFS_TYPE", c.Profile.RootfsType),
 		RootfsMode:  c.env.String("ROOTFS_MODE", ""),
 		GenericBoot: c.Profile.GenericBoot,
+		Ulimits:     profileUlimits(c.Profile),
 	}
+}
+
+// profileUlimits turns the profile's limits into the runtime's, sorted by
+// name so the command line is the same on every run.
+func profileUlimits(p profile.Profile) []runtime.Ulimit {
+	var out []runtime.Ulimit
+	for _, name := range p.UlimitNames() {
+		u := p.Ulimits[name]
+		out = append(out, runtime.Ulimit{Name: name, Soft: u.Soft, Hard: u.Hard})
+	}
+	return out
 }
 
 // requireMicroVM is the refusal for a run that required a microVM and would not

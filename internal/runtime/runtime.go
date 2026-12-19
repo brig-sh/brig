@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -125,6 +126,10 @@ type RunSpec struct {
 	// urunc metadata. The runtime supplies the kernel and initrd. See
 	// bootArtifacts and BootAssets below.
 	GenericBoot bool
+	// Ulimits are resource limits for the workload and every exec session,
+	// in the order they reach the command line. Only hull on macOS applies
+	// them; every other path refuses a spec that has any.
+	Ulimits []Ulimit
 	// BootAssets are the kernel and initrd a GenericBoot run boots, when the
 	// caller resolved them before Run. An adapter given both boots them as
 	// they are. It does not ask where the assets live and does not fetch
@@ -1019,3 +1024,26 @@ type SharedNetworkPruner interface {
 	// reports whether it did.
 	PruneSharedNetwork() bool
 }
+
+// Ulimit is one resource limit, by docker's name. -1 means no limit.
+type Ulimit struct {
+	Name       string
+	Soft, Hard int64
+}
+
+// arg renders u as hull's --ulimit value, NAME=SOFT:HARD.
+func (u Ulimit) arg() string {
+	return u.Name + "=" + rlim(u.Soft) + ":" + rlim(u.Hard)
+}
+
+func rlim(v int64) string {
+	if v < 0 {
+		return "unlimited"
+	}
+	return strconv.FormatInt(v, 10)
+}
+
+// errUlimitsLinux refuses a spec with resource limits on a path that cannot
+// apply them.
+var errUlimitsLinux = errors.New("this profile sets ulimits, which only hull on macOS applies " +
+	"for now (urunc-dev/urunc#312); remove ulimits from the profile to run it here")
