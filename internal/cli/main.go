@@ -213,8 +213,9 @@ type Options struct {
 	// reused. The set it returns owns the egress it carries and each MCP
 	// preset it names, in place of the egress and the servers of that
 	// preset in the policies the profile, the attachments and the Brigfile
-	// name; their routes and other MCP servers stay. A nil set leaves them
-	// as they are, and an error stops the run. See wrap.PolicySource. brig
+	// name; their routes and other MCP servers stay, but for those of a
+	// Brigfile's policy under a set with egress. A nil set leaves them as
+	// they are, and an error stops the run. See wrap.PolicySource. brig
 	// plan, info and the other verbs do not call it. Brig Community sets
 	// none.
 	PolicySource wrap.PolicySource

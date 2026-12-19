@@ -688,3 +688,33 @@ func withoutGitHubToken(t profile.Profile, bindings []profile.EnvBinding, routes
 	t.Env = drop(t.Env)
 	return t, drop(bindings), warnings
 }
+
+// withoutUnappliedGitHubToken drops GH_TOKEN and GITHUB_TOKEN for route, a
+// route to GitHub that is declared for the run and not applied to it. The
+// route would have kept the token on the host, and the run that loses the
+// route must not gain the token for it. With forward set, both stay, as in
+// withoutGitHubToken, and the warning says where the token is.
+func withoutUnappliedGitHubToken(t profile.Profile, bindings []profile.EnvBinding, route string,
+	forward bool, override string) (profile.Profile, []profile.EnvBinding, []string) {
+	var warnings []string
+	for _, b := range bindings {
+		if !slices.Contains(githubTokenVars, b.Name) {
+			continue
+		}
+		if forward {
+			warnings = append(warnings, fmt.Sprintf("forwarding %s because %s is set: the real token is in the guest, and route %s is not applied", b.Name, override, route))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("not forwarding %s: route %s keeps the token on the host, and it stays there though the route is not applied", b.Name, route))
+		}
+	}
+	if forward {
+		return t, bindings, warnings
+	}
+	drop := func(in []profile.EnvBinding) []profile.EnvBinding {
+		return slices.DeleteFunc(slices.Clone(in), func(b profile.EnvBinding) bool {
+			return slices.Contains(githubTokenVars, b.Name)
+		})
+	}
+	t.Env = drop(t.Env)
+	return t, drop(bindings), warnings
+}
