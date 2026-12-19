@@ -58,7 +58,7 @@ func TestATimeoutNamesTheCredentialHelper(t *testing.T) {
 		{
 			what: "credsStore", ref: "ghcr.io/brig-sh/claude-code:arm64",
 			body: `{"credsStore":"desktop"}`,
-			want: []string{"docker-credential-desktop", "credsStore", "DOCKER_CONFIG"},
+			want: []string{"docker-credential-desktop", "credsStore", "DOCKER_CONFIG", "config.json holds only {}"},
 		},
 		{
 			what: "credHelpers for the host", ref: "ghcr.io/brig-sh/claude-code:arm64",

@@ -638,7 +638,7 @@ func stubCheck(t *testing.T, res verify.Result) {
 // credential helper configured.
 const hungDetail = "cosign did not answer within 30s. It waits on docker-credential-desktop, " +
 	"set by credsStore in /home/u/.docker/config.json. Start the app that helper belongs to, " +
-	"or run brig with DOCKER_CONFIG set to an empty directory"
+	"or run brig with DOCKER_CONFIG set to a directory whose config.json holds only {}"
 
 // The hint that names the credential helper is in the error, so a caller that
 // shows only the error still sees it.
