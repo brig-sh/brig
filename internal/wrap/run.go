@@ -309,8 +309,34 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		//
 		// The guest is asked about its mount only once it answers, so ask
 		// keeps the answer for the case after it.
+		//
+		// A guest that answers the marker read is ready, and that read is
+		// one exec where a probe and a read are two. ready keeps its
+		// answer for ask. A read that failed says nothing, so the probe
+		// follows it, and ask reads again with the attempts that are left.
+		// A read that timed out leaves none, as in guestMountsWorkspace.
 		var mount workspaceMount
-		ask := func() workspaceMount { mount = c.guestMountsWorkspace(); return mount }
+		asked, tried := false, 0
+		ask := func() workspaceMount {
+			if !asked {
+				mount, asked = c.guestMountsWorkspace(tried), true
+			}
+			return mount
+		}
+		ready := func() bool {
+			if want, ok := c.hostMarker(); ok {
+				m, err := c.readGuestMarker(want)
+				if err == nil {
+					mount, asked = m, true
+					return true
+				}
+				tried = 1
+				if errors.Is(err, context.DeadlineExceeded) {
+					tried = mountReadAttempts
+				}
+			}
+			return c.waitReady()
+		}
 		switch stale := c.projectShareStale(); {
 		case c.postureChanged() || c.networkStale():
 			if c.netRecovery == networkRecovered && !c.netExplicit {
@@ -323,7 +349,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// force on this sandbox -- and returning here would print a POLICY
 			// row for rules nothing is applying.
 			c.warnf("%s", c.networkRestart())
-		case !c.waitReady():
+		case !ready():
 			// A guest that cannot be reached has said nothing about its mount.
 			// Its log goes with the restart, so it is read here.
 			c.warnGuestLog()
@@ -984,35 +1010,56 @@ var (
 // parallel execs the agent connection can drop while the guest is fine, so it
 // is tried again. A read that ran into the agent call's deadline is not: that
 // guest is not answering, and waiting on it again only holds the run longer.
-func (c *Config) guestMountsWorkspace() workspaceMount {
-	// Through the root like every other workspace access: the marker is read
-	// back out of the guest's own home, and following a symlink there would
-	// compare the guest's answer against some unrelated host file.
-	r, err := c.openWorkspace()
-	if err != nil {
+//
+// tried is how many of the mountReadAttempts the caller has already made.
+func (c *Config) guestMountsWorkspace(tried int) workspaceMount {
+	want, ok := c.hostMarker()
+	if !ok {
 		return mountStale
 	}
-	defer func() { _ = r.Close() }()
-	want, err := r.readFile(markerFile)
-	if err != nil {
-		return mountStale
-	}
-	for attempt := 1; ; attempt++ {
-		seen, err := c.Runtime.Output(runtime.ExecSpec{
-			Name: c.VMName,
-			Cmd:  []string{"sh", "-c", markerReadScript, "sh", c.Profile.GuestHome + "/" + markerFile},
-		})
+	for attempt := tried + 1; ; attempt++ {
+		if attempt > mountReadAttempts {
+			return mountUnknown
+		}
+		mount, err := c.readGuestMarker(want)
 		if err == nil {
-			if strings.TrimSpace(seen) == strings.TrimSpace(string(want)) {
-				return mountMatches
-			}
-			return mountStale
+			return mount
 		}
 		if errors.Is(err, context.DeadlineExceeded) || attempt >= mountReadAttempts {
 			return mountUnknown
 		}
 		time.Sleep(time.Duration(attempt) * mountReadBackoff)
 	}
+}
+
+// hostMarker reads this workspace's marker on the host.
+func (c *Config) hostMarker() ([]byte, bool) {
+	// Through the root like every other workspace access: the marker is read
+	// back out of the guest's own home, and following a symlink there would
+	// compare the guest's answer against some unrelated host file.
+	r, err := c.openWorkspace()
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = r.Close() }()
+	want, err := r.readFile(markerFile)
+	return want, err == nil
+}
+
+// readGuestMarker reads the marker out of the guest's home once and compares
+// it with want. An error is an exec that failed, which is not an answer.
+func (c *Config) readGuestMarker(want []byte) (workspaceMount, error) {
+	seen, err := c.Runtime.Output(runtime.ExecSpec{
+		Name: c.VMName,
+		Cmd:  []string{"sh", "-c", markerReadScript, "sh", c.Profile.GuestHome + "/" + markerFile},
+	})
+	if err != nil {
+		return mountUnknown, err
+	}
+	if strings.TrimSpace(seen) == strings.TrimSpace(string(want)) {
+		return mountMatches, nil
+	}
+	return mountStale, nil
 }
 
 // shares is the mount set this run hands the runtime: the guest home, the
