@@ -1789,6 +1789,14 @@ What this does to the two promises:
   broker and the tool list.
 - Your routes and your other MCP servers stay as in a run with no lease: the
   broker serves them with your secrets, which stay on the host.
+- A policy that a Brigfile declares is the repository's, not yours. Under a
+  lease that carries egress, the routes of a Brigfile's policy do not apply,
+  and neither do its MCP servers that name a `url`. The secret that each one
+  names stays on the host. Brig names each one, and the policy it came from,
+  in the line it prints. Under a lease with no egress, they apply as in a run
+  with no lease. A route that you want under a lease goes in a policy of your
+  own on the host: for a target that runs a profile Brig ships, attach the
+  policy to that profile with `brig policy attach`.
 - Under a lease that names `nofire`, your own `nofire` server does not apply:
   the lease's does, with the lease's tool list. The secret your own `nofire`
   server names stays on the host. A lease whose `mcp` entries were all dropped
@@ -1811,10 +1819,12 @@ What it does not do:
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.
-- **A lease's egress does not cover a route.** The broker reaches the
-  upstream of a route from the host, with your secret, under a lease as
+- **A lease's egress does not cover a route of yours.** The broker reaches
+  the upstream of a route from the host, with your secret, under a lease as
   without one. If the lease's egress denies a host that a route of yours
-  reaches, the agent still reaches it through that route.
+  reaches, the agent still reaches it through that route. That holds for a
+  route in a policy of your own on the host. A route that a Brigfile declares
+  does not apply under a lease with egress, as said above.
 - **A server that cannot be served is left out.** If the deployment cannot be
   reached for its MCP address, or publishes none, the run starts without the
   lease's server and says so. An offline run starts without it too. Your own

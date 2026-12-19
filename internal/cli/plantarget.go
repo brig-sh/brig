@@ -340,9 +340,12 @@ func targetPolicies(rt brigfile.ResolvedTarget) (wrap.PolicySet, error) {
 		return wrap.PolicySet{}, err
 	}
 	for i, doc := range docs {
-		from := "attachment to " + name
+		// The two origins that say a policy is yours, read from your policy
+		// directory. Under a set a build supplies, wrap tells such a policy
+		// from the Brigfile's by them.
+		from := wrap.OriginAttachment + name
 		if slices.Contains(own, names[i]) {
-			from = "builtin profile " + name
+			from = wrap.OriginBuiltinProfile + name
 		}
 		set.Docs = append(set.Docs, doc)
 		set.Origins = append(set.Origins, from)
