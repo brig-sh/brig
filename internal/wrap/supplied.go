@@ -31,6 +31,13 @@ import (
 // neither do its MCP servers that name an upstream of their own. The secret
 // each names stays on the host all the same.
 //
+// One route of the person's does not stay. A passthrough route forwards a
+// credential the guest holds, and the run refuses it when the egress lets
+// the guest reach its upstream past the broker. Under a set with egress that
+// egress is the set's, and the person cannot narrow it. So a passthrough
+// route the set's egress reaches past is not applied, and the run starts as
+// it would have without the route.
+//
 // What a set may carry is narrow on purpose. The guest gets only the
 // credentials the person names for it, so a set never names a secret and
 // never chooses where one goes: it holds no route, and no MCP server but a
@@ -123,7 +130,7 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 		}
 		return ", whose secrets " + strings.Join(shown, ", ") + " stay on the host"
 	}
-	var stay, noEgress, noMCP, noRepo []string
+	var stay, noEgress, noMCP, noRepo, noPass []string
 	for i, p := range own {
 		from := ""
 		if i < len(ownOrigins) {
@@ -156,6 +163,23 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 			}
 			if api, git := githubRoutes(gone); o.github == "" {
 				o.github = firstNonEmpty(git, api)
+			}
+		}
+		// A passthrough route of the person's is checked against the egress
+		// of the run, which is the set's now and not theirs to change. One
+		// the set's egress reaches past is left out, where the check would
+		// refuse the run and tell the person to narrow an egress they do not
+		// own.
+		if egress && !bounded {
+			q.Spec.Routes = nil
+			for _, r := range p.Spec.Routes {
+				host, past := reachedPast(p, r, set)
+				if !past {
+					q.Spec.Routes = append(q.Spec.Routes, r)
+					continue
+				}
+				noPass = append(noPass, "the passthrough route "+printable(r.Name)+" of "+printable(p.Metadata.Name)+
+					", because the egress of "+o.label+" already reaches "+printable(host)+stays(r.Name, routeSecretNames(r)))
 			}
 		}
 		q.Spec.MCP = nil
@@ -210,6 +234,7 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 		not = append(not, "the egress of "+strings.Join(noEgress, ", "))
 	}
 	not = append(not, noMCP...)
+	not = append(not, noPass...)
 	not = append(not, noRepo...)
 	if len(not) > 0 {
 		o.note += ". Not applied: " + strings.Join(not, "; ")
@@ -219,6 +244,28 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 			"want under it goes in a policy of your own on this host"
 	}
 	return o
+}
+
+// reachedPast reports whether r, a route of the person's policy p, is a
+// passthrough route that the egress of set lets the guest reach past, and
+// names the route's host. It asks the check the run makes
+// (policy.RefusePassthroughEgress), of the route with the set's egress alone:
+// under a set with egress no other egress applies. A route whose host cannot
+// be read is not reported, so the run refuses it as it does without a set.
+func reachedPast(p policy.Policy, r v1alpha1.Route, set *PolicySet) (host string, past bool) {
+	if !r.Passthrough {
+		return "", false
+	}
+	alone := policy.Policy{Metadata: p.Metadata}
+	alone.Spec.Routes = []v1alpha1.Route{r}
+	hosts, err := policy.PassthroughHosts(alone)
+	if err != nil {
+		return "", false
+	}
+	if policy.RefusePassthroughEgress(append([]policy.Policy{alone}, set.Docs...)) == nil {
+		return "", false
+	}
+	return hosts[r.Name], true
 }
 
 // suppliedLabel names a supplied set by where its documents came from, as
