@@ -56,7 +56,8 @@ type ApprovalSubject struct {
 	Routes []PlanRoute `json:"routes"`
 	// MCP is every MCP server, with where it sends calls, which of your
 	// secrets it reads and which tools it allows. Omitted when empty, so a
-	// run without one keeps its digest.
+	// run without one keeps its digest. A server of a supplied set is here
+	// as the set declares it. See approvalMCP.
 	MCP []PlanMCP `json:"mcp,omitempty"`
 	// Plugins is every agent plugin brig installs in the guest, with the
 	// repository it comes from. Omitted when empty, as MCP is.
@@ -195,7 +196,7 @@ func (c *Config) ApprovalSubject(in ApprovalInput) (ApprovalSubject, bool) {
 			SHA256: jsonSHA256(digestProfile(c.Profile))},
 		Policies:    []ApprovalPolicy{},
 		Routes:      c.planRoutes(),
-		MCP:         c.planMCP(),
+		MCP:         c.approvalMCP(),
 		Plugins:     c.planPlugins(),
 		KeptOnHost:  sortedCopy(c.routeSkipped),
 		Image:       ApprovalImage{Ref: c.Image, Pinned: strings.Contains(c.Image, "@sha256:"), Pull: c.Pull},

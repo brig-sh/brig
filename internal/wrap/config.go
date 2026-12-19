@@ -318,6 +318,17 @@ type Config struct {
 	// is the build's step before the boot. See MCPCredential.
 	mcpSources map[string]MCPCredentialSource
 	mcpPrepare func(context.Context) error
+	// mcpUnserved are the MCP servers of a supplied set that this run
+	// declares and cannot serve now: the build could not fetch a credential
+	// for them, as when a deployment is unreachable. They are not in mcp, so
+	// nothing registers them or points the agent at them. They still count
+	// for what does not change with an outage: the posture, the path of the
+	// guest's MCP configuration and the approval. mcpWhy says why each is
+	// unserved, by name, and mcpSupplied names every server of the supplied
+	// set, served or not. See serveMCP and approvalMCP.
+	mcpUnserved []policy.MCPEntry
+	mcpWhy      map[string]string
+	mcpSupplied []string
 	// refusedProject is the remembered project projectRefused is about. See
 	// KeptProject.
 	refusedProject string
@@ -870,8 +881,12 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// needs no secret in the store. Options has no NoTerminal: brigd, which
 	// sets one on the Config, passes no hook.
 	var mcpCreds MCPCredentials
+	// mcpUnserved are the servers of the supplied set that the run declares
+	// and cannot serve now, with why. They are not in mcp.
+	var mcpUnserved []policy.MCPEntry
+	var mcpWhy map[string]string
+	var ofSet []string
 	if mcpErr == nil {
-		var ofSet []string
 		if over != nil {
 			ofSet = over.suppliedMCP()
 		}
@@ -881,24 +896,36 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 			return nil, err
 		}
 		// A supplied server names no secret, so the build's credential is
-		// the only one it can have. Without it the server is left out and
-		// named. The run is not refused, as it is for a server of the
+		// the only one it can have. Without it the server is not served and
+		// is named. The run is not refused, as it is for a server of the
 		// person's that they can give a secretRef.
-		var unserved []string
+		//
+		// It stays among the policies of the run all the same. Whether the
+		// credential could be fetched says what a deployment answered a
+		// moment ago, not what the set declares. Taken out of the run, the
+		// server would take the set's document, the posture and the MCP
+		// configuration's path with it, so an approved target would be asked
+		// again in every outage, and a sandbox that was started with the
+		// server would be restarted or lose it. So the unserved server is
+		// kept apart from mcp, where nothing registers it, and the run is
+		// otherwise the one that serves it.
 		for _, e := range mcp {
 			if slices.Contains(ofSet, e.Server.Name) && mcpSourceFor(e, mcpCreds.Sources) == nil {
-				unserved = append(unserved, e.Server.Name)
+				mcpUnserved = append(mcpUnserved, e)
 			}
 		}
-		if len(unserved) > 0 {
-			over.dropMCP(func(name string) bool { return slices.Contains(unserved, name) })
-			bound, policyOrigins = over.docs, over.origins
-			mcp, mcpErr = policy.MCPServers(bound)
-			for _, name := range unserved {
+		if len(mcpUnserved) > 0 {
+			mcp = slices.DeleteFunc(slices.Clone(mcp), func(e policy.MCPEntry) bool {
+				return slices.ContainsFunc(mcpUnserved, func(u policy.MCPEntry) bool { return u.Server.Name == e.Server.Name })
+			})
+			mcpWhy = map[string]string{}
+			for _, e := range mcpUnserved {
+				name := e.Server.Name
 				why := mcpCreds.Unserved[name]
 				if why == "" {
 					why = "this build has no credential for it"
 				}
+				mcpWhy[name] = why
 				if o.Verbosity >= Normal {
 					Stderr.Say(suppliedMCPNote([]string{name}, over.label) + " not applied: " + printable(why))
 				}
@@ -910,7 +937,10 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 	// otherServices are the services the run has whatever its policies say.
 	otherServices := len(o.services)
-	if mcpErr == nil && len(mcp) > 0 {
+	// A server that is declared and unserved takes the posture too, so the
+	// run's network does not follow what a deployment answers.
+	declaresMCP := mcpErr == nil && len(mcp)+len(mcpUnserved) > 0
+	if declaresMCP {
 		o.services = append(slices.Clone(o.services), mcpKind)
 	}
 	egress := policy.Merge(bound)
@@ -949,7 +979,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 	var routeSkipped, unreadSecrets []string
 	var routeDecls []profile.SecretDecl
-	served := (routesErr == nil && len(routes) > 0) || (mcpErr == nil && len(mcp) > 0)
+	served := (routesErr == nil && len(routes) > 0) || declaresMCP
 	if served || len(withheld) > 0 {
 		routeDecls = t.Secrets
 		brokered := brokeredSecrets(routes)
@@ -972,9 +1002,24 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// envelope has a reason they can see.
 	if over != nil && mcpErr == nil && network == NetIsolated && askedNet != NetIsolated && !over.ownIsolates() &&
 		otherServices == 0 && o.Verbosity >= Normal {
-		if names := over.suppliedMCP(); len(names) > 0 {
+		var names []string
+		for _, name := range over.suppliedMCP() {
+			if _, unserved := mcpWhy[name]; !unserved {
+				names = append(names, name)
+			}
+		}
+		switch {
+		case len(names) > 0:
 			Stderr.Say("the network of this run is isolated, because " + suppliedMCPNote(names, over.label) +
 				" served by the credential broker, which the agent reaches only from an isolated network")
+		case len(mcpUnserved) > 0 && egress.Default == "":
+			// Every server of the set is unserved, and the run keeps the
+			// posture they need. Said, since nothing the person asked for
+			// and nothing the run serves explains it. Under egress rules
+			// the EGRESS row does.
+			Stderr.Say("the network of this run is isolated, as it is when " +
+				suppliedMCPNote(over.suppliedMCP(), over.label) + " served: a run keeps that posture while " +
+				"the server cannot be served")
 		}
 	}
 	// A service takes the posture for the reason a route does: the guest
@@ -1077,6 +1122,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		mcpErr:         mcpErr,
 		mcpSources:     mcpCreds.Sources,
 		mcpPrepare:     mcpCreds.Prepare,
+		mcpUnserved:    mcpUnserved,
+		mcpWhy:         mcpWhy,
+		mcpSupplied:    ofSet,
 		Verify:         verifyMode,
 		VerifyPolicy:   verifyPolicy(env),
 		RuntimePolicy:  runtimePolicy(env),

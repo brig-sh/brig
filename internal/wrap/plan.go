@@ -475,9 +475,27 @@ func planRoutesOf(routes []v1alpha1.Route, origin func(name string) string) []Pl
 	return out
 }
 
-// planMCP is every MCP server of this run, sorted by name, each with where
-// its policy came from, or nil for a run with none.
+// planMCP is every MCP server this run serves, sorted by name, each with
+// where its policy came from, or nil for a run with none.
 func (c *Config) planMCP() []PlanMCP {
+	origin := c.mcpOrigins()
+	var out []PlanMCP
+	for _, e := range c.mcp {
+		m := declaredMCP(e, origin)
+		if src := mcpSourceFor(e, c.mcpSources); src != nil {
+			m.Source, m.URL, m.SourceArgs = src.Label, src.URL, slices.Clone(src.Args)
+		} else if cr := e.Server.Credential; cr != nil && cr.SecretRef.Name != "" {
+			m.Secrets = append(m.Secrets, cr.SecretRef.Name)
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// mcpOrigins says where the policy of each MCP server of this run came from,
+// by server name.
+func (c *Config) mcpOrigins() map[string]string {
 	// By index, as routeOrigin: two documents from two places can carry one
 	// name. Server names are unique across the run, or c.mcp is empty, and
 	// policyDocs are the documents c.mcp was expanded from.
@@ -491,19 +509,49 @@ func (c *Config) planMCP() []PlanMCP {
 			origin[s.Name] = from
 		}
 	}
-	var out []PlanMCP
-	for _, e := range c.mcp {
-		m := PlanMCP{Name: e.Server.Name, Policy: origin[e.Server.Name], Preset: string(e.Server.Preset),
-			URL: e.Server.URL, Secrets: []string{}}
-		if src := mcpSourceFor(e, c.mcpSources); src != nil {
-			m.Source, m.URL, m.SourceArgs = src.Label, src.URL, slices.Clone(src.Args)
-		} else if cr := e.Server.Credential; cr != nil && cr.SecretRef.Name != "" {
-			m.Secrets = append(m.Secrets, cr.SecretRef.Name)
+	return origin
+}
+
+// declaredMCP is the server of e as its policy declares it: its name, where
+// the policy came from, its preset, its own URL and its tools, and nothing
+// of the credential it is served with.
+func declaredMCP(e policy.MCPEntry, origin map[string]string) PlanMCP {
+	m := PlanMCP{Name: e.Server.Name, Policy: origin[e.Server.Name], Preset: string(e.Server.Preset),
+		URL: e.Server.URL, Secrets: []string{}}
+	if e.Server.Tools != nil {
+		m.Tools = slices.Clone(e.Server.Tools.Allow)
+	}
+	return m
+}
+
+// approvalMCP is every MCP server of this run as an approval covers it,
+// sorted by name, or nil for a run with none.
+//
+// A server of the person's or of a Brigfile is covered as planMCP shows it,
+// with the secret or the credential source it is served with. A server of a
+// supplied set is covered as the set declares it, whether or not it is
+// served now, and without its credential source. The source is what the
+// build's credential hook answered for this run: when a deployment is
+// unreachable there is none, and the address it would name is not known. An
+// approval that covered it would be asked for again in every outage, for a
+// run that gets less than was approved. What the set declares is covered,
+// by the server here and by the set's document among the policies, so a set
+// that adds a tool or a server is still a new approval.
+func (c *Config) approvalMCP() []PlanMCP {
+	origin := c.mcpOrigins()
+	out := c.planMCP()
+	for i, m := range out {
+		if !slices.Contains(c.mcpSupplied, m.Name) {
+			continue
 		}
-		if e.Server.Tools != nil {
-			m.Tools = slices.Clone(e.Server.Tools.Allow)
+		for _, e := range c.mcp {
+			if e.Server.Name == m.Name {
+				out[i] = declaredMCP(e, origin)
+			}
 		}
-		out = append(out, m)
+	}
+	for _, e := range c.mcpUnserved {
+		out = append(out, declaredMCP(e, origin))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -727,6 +775,16 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 		for _, m := range d.MCP {
 			rows = append(rows, envelopeRow{"", mcpText(m)})
 		}
+	}
+	// A server that is declared and unserved is in no row above, and the
+	// approval of this run covers it. Shown, so a run approved in an outage
+	// is not approved for a server its prompt did not name.
+	origin := c.mcpOrigins()
+	for i, e := range c.mcpUnserved {
+		m := declaredMCP(e, origin)
+		rows = append(rows, envelopeRow{labelOnce(i, "MCP"), fmt.Sprintf("%s with %s, from %s: not served now (%s); "+
+			"an approval of this run covers it", printable(m.Name), toolsText(m.Tools), printable(m.Policy),
+			printable(c.mcpWhy[m.Name]))})
 	}
 	rows = append(rows, c.pluginRows(d.Plugins)...)
 	if len(d.Credentials) == 0 {
