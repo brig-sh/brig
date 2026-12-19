@@ -967,7 +967,7 @@ itself. The broker refuses a grant with one line that never holds the value:
 
 | Status | When |
 | --- | --- |
-| 400 | The sandbox id or the name of the target is not one the broker takes. The body is not one JSON object with `grantId`, `value` and `expiresAt` and nothing else. `grantId` is not 1 to 64 letters, digits, dots, dashes and underscores. `value` is empty, is more than 16 KiB, holds a control character, starts or ends with white space, or is a JSON document. `expiresAt` is not an RFC 3339 time, is not after now, or is more than 24 hours ahead |
+| 400 | The sandbox id or the name of the target is not one the broker takes. The body is not one JSON object with `grantId`, `value` and `expiresAt` and nothing else. `grantId` is not 1 to 64 letters, digits, dots, dashes and underscores. `value` is empty, is more than 16 KiB, holds a control character, starts or ends with white space, is not valid UTF-8 or holds U+FFFD, or is a JSON document. `expiresAt` is not an RFC 3339 time, is not after now, or is more than 24 hours ahead |
 | 404 | The sandbox is not registered, for its routes or for MCP as the call asks, or it has no route or MCP server of that name |
 | 409 | The policy of the target does not set `credential.grant: required`. The `grantId` is live for another target of the sandbox |
 | 503 | The broker is stopping |

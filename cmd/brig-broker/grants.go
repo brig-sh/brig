@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/broker"
@@ -434,6 +435,14 @@ func checkGrantValue(v string) error {
 		strings.TrimSpace(v) != v {
 		return errors.New("the value of a grant is one line, with no control character and no white space " +
 			"at either end")
+	}
+	// A body whose value was not valid UTF-8 decodes with U+FFFD in place of
+	// each such byte, raw or as an escaped lone surrogate, and the decoder
+	// reports no error. Sending that would give the upstream a credential
+	// nobody placed, with nothing to tell the caller why it was rejected. So
+	// the character is refused, a literal one too.
+	if strings.ContainsRune(v, utf8.RuneError) {
+		return errors.New("the value of a grant is not valid UTF-8, or holds the replacement character U+FFFD")
 	}
 	// A document is a secret of the store with fields, or a pointer at a
 	// login of the host, and a granted credential is neither: it is sent
