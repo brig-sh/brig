@@ -101,16 +101,22 @@ func encodeName(prefix, name string) (string, error) {
 			return "", fmt.Errorf("the secret name %q holds %q, which no remote id can carry", name, string(c))
 		}
 	}
+	// Every secret keeps room for its renewal journal, whose id is the
+	// secret's own plus journalEncoded. Checking each name on its own let in
+	// a secret whose id fills the limit: it could be created, and then its
+	// journal could not, so a renewal could not record a refresh in flight
+	// and `brig secret rm` deleted the secret and failed on the journal with
+	// this error where it expects "not found".
+	if own := b.Len(); own > MaxID-len(journalEncoded) {
+		return "", fmt.Errorf("the secret name %q is a %d-byte id in the remote store. An id is at most %d bytes, "+
+			"and a secret leaves %d of them for its renewal journal "+
+			"(an upper-case letter, - or _ takes two). Choose a shorter name",
+			base, own, MaxID, len(journalEncoded))
+	}
 	if journal {
 		b.WriteString(journalEncoded)
 	}
-	id := b.String()
-	if len(id) > MaxID {
-		return "", fmt.Errorf("the secret name %q is a %d-byte id in the remote store, and an id is at most %d bytes "+
-			"(an upper-case letter, - or _ takes two). Choose a shorter name",
-			name, len(id), MaxID)
-	}
-	return id, nil
+	return b.String(), nil
 }
 
 // decodeID returns the store name of id under prefix, and false for an id

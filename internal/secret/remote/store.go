@@ -30,6 +30,13 @@ var (
 // holds lower-case letters, digits and `-`, starts with a letter and ends
 // with `-`, for example "brig-". Every id under it that decodes is taken as
 // Brig's, so a prefix names a namespace no other program writes to.
+//
+// That includes another Brig store. No two stores that share a provider
+// namespace may have prefixes where one begins with the other: under "brig-"
+// the name "a-foo" and under "brig-a-" the name "Foo" are both the id
+// "brig-a--foo", and the List of "brig-" would decode every id of "brig-a-"
+// as its own. New cannot see the other store, so whatever selects prefixes
+// has to keep them apart.
 func New(d Driver, prefix string) (*Store, error) {
 	if d == nil {
 		return nil, fmt.Errorf("a remote secret store needs a driver")
