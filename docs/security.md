@@ -1666,8 +1666,10 @@ What this does to the two promises:
   route needs that egress.
 - Under a lease that names `nofire`, your own `nofire` server does not apply:
   the lease's does, with the lease's tool list. The secret your own `nofire`
-  server names stays on the host. A lease whose `mcp` entries were all dropped
-  takes no server from you.
+  server names stays on the host. The name of the lease's server stays the
+  lease's while that server cannot be served: a server of yours with the same
+  name is not served in its place, and Brig says that the lease has the name.
+  A lease whose `mcp` entries were all dropped takes no server from you.
 - A run of another profile gets no MCP server from a lease and is not isolated
   for it. Only `claude-code` takes MCP servers.
 
