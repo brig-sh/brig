@@ -1879,6 +1879,19 @@ request from the server to the agent. It replaces the credential in a
 response with `[redacted]`, in each of the spellings a JSON string can give it.
 A call ends after 10 minutes, an answer that is still streaming included.
 
+Of the guest's headers, the proxy forwards `Accept`, `Mcp-Session-Id`,
+`MCP-Protocol-Version`, `Last-Event-ID`, and each header that
+`inject.headers.allow` names, with only the values it lists. It drops every
+other header. It never takes `Authorization`, `Content-Type`,
+`Content-Length`, `Accept-Encoding`, `Host`, `Forwarded`, `Via`, `X-Real-Ip`,
+`Brig-Sandbox`, or an `X-Forwarded-`, `X-Brig-` or `Proxy-` header from the
+guest, whatever `inject.headers.allow` says. To a server on the `nofire`
+preset, and to no other, the proxy sends `Brig-Sandbox` with the sandbox's
+name: the `<sandbox-id>` that the MCP token was minted for, which is the
+`sandbox` of the audit line, such as `brig-7f3a`. The preset file fixes it,
+and no policy field turns it on. It is set after `inject.headers`, so a
+`set` entry cannot send a value of its own.
+
 ### A credential the build supplies
 
 A server registered with a `source` takes its token from a helper, the

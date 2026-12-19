@@ -20,10 +20,15 @@ var mcpPresetFiles embed.FS
 // credential or tools field, so the strict decoder refuses a file that sets
 // one: the policy author names the secret and the tools, and a preset that
 // carried either would grant what nobody listed.
+//
+// SendSandboxName is here, and not on the server a policy writes, for the
+// same reason url and inject are: it decides what leaves the host for the
+// preset's upstream. See mcpproxy.SandboxHeader.
 type mcpPresetFile struct {
-	Transport v1alpha1.MCPTransport `json:"transport"`
-	URL       string                `json:"url"`
-	Inject    *v1alpha1.Inject      `json:"inject,omitempty"`
+	Transport       v1alpha1.MCPTransport `json:"transport"`
+	URL             string                `json:"url"`
+	Inject          *v1alpha1.Inject      `json:"inject,omitempty"`
+	SendSandboxName bool                  `json:"sendSandboxName,omitempty"`
 }
 
 // MCPPresetNames lists the MCP presets brig ships, sorted.
@@ -67,6 +72,17 @@ func decodeMCPPreset(name v1alpha1.MCPPreset) (mcpPresetFile, error) {
 		return mcpPresetFile{}, fmt.Errorf("mcp preset %q is not one brig ships (%s)", name, mcpPresetList())
 	}
 	return parseMCPPreset(string(name), blob)
+}
+
+// MCPPresetSendsSandboxName reports whether the proxy sends the sandbox's
+// name to a server on preset name. It is false for no preset, and for one
+// brig does not ship.
+func MCPPresetSendsSandboxName(name v1alpha1.MCPPreset) bool {
+	if name == "" {
+		return false
+	}
+	p, err := decodeMCPPreset(name)
+	return err == nil && p.SendSandboxName
 }
 
 // ExpandMCP fills s from its preset and validates the result with
