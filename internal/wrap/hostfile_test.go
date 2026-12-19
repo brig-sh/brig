@@ -92,12 +92,15 @@ func TestLoadRefusesAFifoWhereHostsYmlBelongs(t *testing.T) {
 	// so the lookup only happens with none set.
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
 	t.Setenv("GIT_CONFIG_SYSTEM", filepath.Join(t.TempDir(), "gitconfig"))
+	// hosts.yml is read for the username of guest git over HTTPS, and only
+	// when that is on.
+	t.Setenv("BRIG_GIT_CONFIG", "1")
 
 	p, ok := profile.Lookup("claude-code")
 	if !ok {
 		t.Fatal("no claude-code profile")
 	}
-	if u := (&Config{}).gitConfigValue("github.user"); u != "" {
+	if u := (&Config{}).hostGitConfig("github.user")["github.user"]; u != "" {
 		t.Skipf("this machine's git config sets github.user to %q, so hosts.yml is "+
 			"never read", u)
 	}
