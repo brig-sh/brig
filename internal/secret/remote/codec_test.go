@@ -203,18 +203,32 @@ func TestDecodeSkipsWhatTheCodecNeverWrites(t *testing.T) {
 }
 
 // A name too long to encode is refused, with the limit in the message, and
-// never cut down: a shortened id would belong to another name.
+// never cut down: a shortened id would belong to another name. The limit of
+// a secret leaves room for its journal, so a secret that can be created can
+// always have one.
 func TestALongNameIsRefusedNotTruncated(t *testing.T) {
-	fits := "a" + strings.Repeat("b", MaxID-len(testPrefix)-1)
-	if id, err := encodeName(testPrefix, fits); err != nil || len(id) != MaxID {
-		t.Fatalf("a name that encodes to exactly %d bytes: %q, %v", MaxID, id, err)
+	fits := "a" + strings.Repeat("b", MaxID-len(journalEncoded)-len(testPrefix)-1)
+	id, err := encodeName(testPrefix, fits)
+	if err != nil || len(id) != MaxID-len(journalEncoded) {
+		t.Fatalf("the longest secret name: %q, %v, want a %d-byte id", id, err, MaxID-len(journalEncoded))
 	}
-	for _, name := range []string{fits + "c", "A" + fits[1:], fits[:len(fits)-1] + "_", keyring.JournalName(fits)} {
+	jid, err := encodeName(testPrefix, keyring.JournalName(fits))
+	if err != nil || len(jid) != MaxID {
+		t.Fatalf("the journal of the longest secret name: %q, %v, want a %d-byte id", jid, err, MaxID)
+	}
+	for _, name := range []string{
+		fits + "c",                      // one byte over
+		fits + "cc",                     // its id alone would still fit; its journal's would not
+		"A" + fits[1:],                  // an upper-case letter takes two
+		fits[:len(fits)-1] + "_",        // so does an underscore
+		keyring.JournalName(fits + "c"), // the journal of a name that is refused is refused too
+	} {
 		id, err := encodeName(testPrefix, name)
 		if err == nil {
 			t.Fatalf("%q encoded to %q, %d bytes", name, id, len(id))
 		}
-		if !strings.Contains(err.Error(), "127") || !strings.Contains(err.Error(), name) {
+		base := strings.TrimSuffix(name, keyring.JournalSuffix)
+		if !strings.Contains(err.Error(), "127") || !strings.Contains(err.Error(), base) {
 			t.Errorf("the error %q does not name the limit and the name", err)
 		}
 	}

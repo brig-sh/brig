@@ -247,7 +247,11 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 	// context ends during a call rather than before it.
 	t.Run("CancelledContext", func(t *testing.T) {
 		s, d, prefix := open(t, newDriver)
-		must(t, s.Create("gh-token", value(t)))
+		// Kept, to compare at the end: a driver that sends its request and
+		// only then looks at the context returns context.Canceled having
+		// already written.
+		kept := value(t)
+		must(t, s.Create("gh-token", kept))
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		c := s.WithContext(ctx)
@@ -280,7 +284,8 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 				t.Errorf("%s with a cancelled context: %v, want context.Canceled", name, err)
 			}
 		}
-		readIs(t, s, "gh-token", nil)
+		readIs(t, s, "gh-token", kept)
+		missing(t, s, "other")
 	})
 
 	// A driver error can quote what the driver sent. This driver quotes the
