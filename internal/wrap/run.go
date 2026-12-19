@@ -1504,21 +1504,25 @@ func ShellCommandError(command []string) error {
 }
 
 // Shell opens a login shell in the sandbox, or runs one command in it.
-func (c *Config) Shell(set creds.Set, command []string) error {
+//
+// tty is the caller's answer to GuestTTY. Shell used to force a guest terminal
+// on, which is right for the login shell and wrong for a command whose output
+// a script reads.
+func (c *Config) Shell(set creds.Set, command []string, tty bool) error {
 	if err := ShellCommandError(command); err != nil {
 		return err
 	}
-	return c.Exec(set, shellArgv(command), true)
+	return c.Exec(set, shellArgv(command), tty)
 }
 
 // ShellAttached is Shell down the child path, so a shell profile under --json
 // behaves like an agent one: brig runs it as a child and reports its exit
 // status rather than replacing itself with it.
-func (c *Config) ShellAttached(set creds.Set, command []string) (int, error) {
+func (c *Config) ShellAttached(set creds.Set, command []string, tty bool) (int, error) {
 	if err := ShellCommandError(command); err != nil {
 		return 0, err
 	}
-	return c.ExecAttached(set, shellArgv(command), true)
+	return c.ExecAttached(set, shellArgv(command), tty)
 }
 
 // recordPublications writes what this command line asked to publish, so the

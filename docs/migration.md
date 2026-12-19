@@ -67,9 +67,10 @@ brig: `brig exec` is now `brig sh`
 
 When stderr is not a terminal, both lines start with `brig:`.
 
-`brig exec` runs its command without a guest pty, and `brig sh` does not yet
-([#335](https://github.com/brig-sh/brig/issues/335)). Until it does, use
-`brig exec` to pipe the output of a command cleanly.
+`brig sh <ref> <cmd>` pipes the output of a command cleanly, as `brig exec`
+does. `brig exec` reads `--tty` and `--no-tty` too. See [A command on `brig sh` without a terminal](#a-command-on-brig-sh-without-a-terminal).
+One difference remains: `sh` runs the command under a login shell, and `exec`
+does not.
 
 ## Subverbs
 
@@ -204,16 +205,8 @@ A first word that starts with `-` is a command name, and the line exits 127
 when no such command exists. The exception is `-c`, alone or combined as in
 `-ec`. It runs the next word as a script.
 
-Two differences from `brig exec` remain. `sh` runs the command under a login
-shell, and `exec` does not. `sh` always asks for a terminal in the guest, and
-`exec` asks for one only when Brig's own stdin is a terminal. As a result,
-output piped or redirected from `sh` depends on the runtime:
-
-| Runtime | Effect |
-| --- | --- |
-| hull | the output comes through that terminal: lines end in CRLF, and stderr is mixed into stdout |
-| docker | refuses the terminal when Brig's stdin is not a terminal. The command then does not run |
-| nerdctl | refuses the terminal when none of Brig's stdin, stdout and stderr is a terminal. The command then does not run |
+One difference from `brig exec` remains. `sh` runs the command under a login
+shell, and `exec` does not.
 
 <details><summary>Login profiles that change the command</summary>
 
@@ -230,6 +223,55 @@ Move the `shift` or `set --` into a function, where bash scopes it to the
 call. See [Guest image](guest-image.md).
 
 </details>
+
+## A command on `brig sh` without a terminal
+
+`brig sh <ref> <command...>` runs the command on a guest terminal only when
+Brig's stdin and stdout are both terminals. Older releases always used a
+guest terminal. On hull, that terminal changed the output on its way out:
+each line ended in CRLF, and stderr arrived on stdout.
+
+| Line | Guest terminal |
+| --- | --- |
+| `brig sh claude vim f`, typed at a terminal | yes |
+| `brig sh claude cat f > out` | no |
+| `brig sh claude ls \| less` | no |
+| `echo data \| brig sh claude wc -c` | no |
+| `brig sh claude`, with no command | yes |
+
+Without a guest terminal, stdout and stderr stay separate, the bytes arrive
+unchanged, and the command sees the end of its stdin when Brig's stdin
+closes. A script that removed `\r` from the output of `brig sh`, or that
+separated stderr from stdout itself, no longer needs to.
+
+A run of a `kind: shell` profile such as `ubuntu` follows the same rule, and
+so does `--json` on each.
+
+`--tty` asks for a guest terminal whatever Brig is attached to. `--no-tty`
+runs the command without one. Both stand between the verb and the ref.
+
+`--tty` through a pipe, and `brig sh <ref>` with no command and no terminal,
+depend on the runtime:
+
+| Runtime | A guest terminal asked for without a terminal on Brig's side |
+| --- | --- |
+| hull | runs the command. Its output comes through that terminal: lines end in CRLF, and stderr arrives on stdout |
+| docker | refused when Brig's stdin is not a terminal. The command does not run |
+| nerdctl | refused when none of Brig's stdin, stdout and stderr is a terminal. The command does not run |
+
+## An agent run through a pipe
+
+An agent run follows the same rule as a command on `brig sh`. Older releases
+checked stdin only, so `brig run claude -p 'x' > out` wrote CRLF line endings
+on hull.
+
+A line that pipes the output of an interactive agent now runs it without a
+guest terminal. Add `--tty` to keep the terminal:
+
+```bash
+brig run claude 2>&1 | tee log          # no guest terminal
+brig run --tty claude 2>&1 | tee log    # the terminal session, as before
+```
 
 ## Profile names
 

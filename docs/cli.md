@@ -157,7 +157,7 @@ covers boots nothing, exits `8`, and prints the digest of the approval. See
 | `--recreate` | Boot the session's sandbox again on the same guest home, when its configuration changed |
 
 The target line also takes `--image`, `--mem`, `--cpus`, `--network`,
-`--offline`, `--publish`, `--skills`, `-d` and `--json`. It refuses `--home`
+`--offline`, `--tty`, `--no-tty`, `--publish`, `--skills`, `-d` and `--json`. It refuses `--home`
 and `--no-project`.
 
 ### `brig sh`
@@ -206,6 +206,32 @@ on the host.
 A single word with a space or a shell operator in it, such as
 `brig sh claude 'ls | wc -l'`, is read as the name of a command. Brig prints
 a hint that names `-c` before the command runs.
+
+A command runs on a guest terminal only when Brig's stdin and stdout are both
+terminals. Piped or redirected, it runs on plain pipes: stdout and stderr stay
+separate, the bytes arrive unchanged, and the command sees the end of its
+stdin when Brig's stdin closes.
+
+```bash
+brig sh claude cat /work/data.json > data.json
+echo '{"id":1}' | brig -q sh claude ./handler 2> handler.log
+```
+
+`--tty` and `--no-tty` override that check. With no command, `brig sh` opens
+an interactive login shell on a guest terminal unless the line has `--no-tty`.
+
+A guest terminal needs a terminal on Brig's side on some runtimes. `--tty`
+through a pipe, and `brig sh <ref>` with no command and no terminal, depend on
+the runtime:
+
+| Runtime | A guest terminal asked for without a terminal on Brig's side |
+| --- | --- |
+| hull | runs the command. Its output comes through that terminal: lines end in CRLF, and stderr arrives on stdout |
+| docker | refused when Brig's stdin is not a terminal. The command does not run |
+| nerdctl | refused when none of Brig's stdin, stdout and stderr is a terminal. The command does not run |
+
+A signal that ends Brig also ends a command that runs without a guest
+terminal. Checked on hull for `SIGINT`, `SIGTERM` and `SIGHUP`.
 
 ```bash
 brig sh --target dev [--session <name>] [-f <path>] [-- command...]
@@ -1265,7 +1291,7 @@ the agent.
 | Position | Flags |
 | --- | --- |
 | Global | `--verbose`, `-q`/`--quiet`, `--json` |
-| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--isolation`, `--publish` and `--json` |
+| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--isolation`, `--publish` and `--json` |
 
 Brig refuses any other flag in the global position by name:
 
@@ -1323,6 +1349,8 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `-d`, `--detach` | (none) | off | start the sandbox, print its name and exit, without attaching. Only `run` acts on it. `sh`, `stop`, `rm`, `info` and `plan` accept it and ignore it |
 | `--skills` | (none) | off | copy your own `~/.claude` skills and plugins into the guest home. The host copy is never written. Same as `BRIG_SKILLS=1` |
 | `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
+| `--tty` | (none) | off | run the agent or the command on a guest terminal, even when Brig's stdin or stdout is not a terminal. Refused together with `--no-tty` as a usage error |
+| `--no-tty` | (none) | off | run the agent or the command on plain pipes, even at a terminal. Without either flag, Brig uses a guest terminal when its stdin and stdout are both terminals, and always for `brig sh` with no command |
 | `--offline` | (none) | off | shorthand for `--network offline`: the agent runs with its guest home, and nothing leaves the sandbox. Refused together with a different `--network` value. `pi` has its own `--offline`, which Brig reads first, so `brig run pi -- --offline` is how to pass it through |
 | `--isolation MODE` | `microvm` | off | require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container`, an `unknown` boundary and docker are all refused, and the refusal names the setting to change. It has no variable and no profile field, so nothing a run inherits can weaken it. It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `container` is not a value: a shim that shares the host kernel is refused without being asked. See [Exit 7 cases](#exit-7-cases) |
 | `--publish PORT` | `3000`, `8080:80`, `127.0.0.1:8080:80`, `5353:53/udp` | nothing published | open a guest port on the host. Repeatable. Binds to `127.0.0.1` unless the address says otherwise. There is no `-p`, which stays the agent's flag. See [`brig network`](#brig-network) |

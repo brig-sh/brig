@@ -52,6 +52,7 @@ func shTarget(verb string, opts options, tail []string, wantJSON bool) error {
 		return err
 	}
 	cfg, ref := at.cfg, at.ref
+	cfg.TTY = opts.ttyMode
 	if err := askPolicySource(cfg, ref); err != nil {
 		return err
 	}
@@ -81,29 +82,29 @@ func shTarget(verb string, opts options, tail []string, wantJSON bool) error {
 	profileName := cfg.Profile.Name
 	if verb == "sh" {
 		if wantJSON {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return emitAgentRun(code)
 		}
 		if relayAs(cfg, ref.String(), profileName) {
-			code, err := cfg.ShellAttached(set, tail)
+			code, err := cfg.ShellAttached(set, tail, shellTTY(cfg, tail))
 			if err != nil {
 				return err
 			}
 			return &agentExit{code: code}
 		}
-		return cfg.Shell(set, tail)
+		return cfg.Shell(set, tail, shellTTY(cfg, tail))
 	}
 	if relayAs(cfg, ref.String(), profileName) {
-		code, err := cfg.ExecAttached(set, tail, isTerminal())
+		code, err := cfg.ExecAttached(set, tail, execTTY(cfg))
 		if err != nil {
 			return err
 		}
 		return &agentExit{code: code}
 	}
-	return cfg.Exec(set, tail, isTerminal())
+	return cfg.Exec(set, tail, execTTY(cfg))
 }
 
 // askPolicySource asks the build's policy source about the session, as

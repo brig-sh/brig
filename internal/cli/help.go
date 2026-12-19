@@ -45,6 +45,8 @@ flags:
       --skills        copy your ~/.claude skills and plugins into the guest home
       --network MODE  shared, isolated or offline (or BRIG_NETWORK)
       --offline       shorthand for --network offline
+      --tty           run on a guest terminal, even through a pipe
+      --no-tty        run on plain pipes, even at a terminal
       --isolation MODE
                       microvm: refuse a run not shown to be a microVM
       --publish PORT  open a guest port on the host; repeatable
@@ -96,6 +98,8 @@ flags:
       --skills        copy your ~/.claude skills and plugins into the guest home
       --network MODE  shared, isolated or offline (or BRIG_NETWORK)
       --offline       shorthand for --network offline
+      --tty           run on a guest terminal, even through a pipe
+      --no-tty        run on plain pipes, even at a terminal
       --isolation MODE
                       microvm: refuse a run not shown to be a microVM
       --publish PORT  open a guest port on the host; repeatable
