@@ -161,8 +161,9 @@ func (r *Runner) MCPDeployment() (string, bool) {
 // deployment for a lease, decides (see Decide) and hands the run the policy
 // of the lease: a set with the document and the origin lease:<scope>@<revision>.
 // The set owns the egress of the run when the document carries one, and each
-// MCP preset the document names; the run's own policies stay for the rest
-// (see wrap.PolicySource). It returns nil, with no error, when the host is not
+// MCP preset the document names; the run's own policies stay for the rest,
+// but for what a Brigfile asks the broker to reach under that egress (see
+// wrap.PolicySource). It returns nil, with no error, when the host is not
 // enrolled, when the lease carries no policy or one with nothing a host takes,
 // and when an outage left no lease. It returns a *wrap.PolicyRefusal when the
 // run must not start.

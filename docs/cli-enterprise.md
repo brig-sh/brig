@@ -195,21 +195,32 @@ no policy, and leaves your local policies alone. A lease policy with only an
 ### Your local policies under a lease
 
 The lease owns the egress of the run when it carries one, and each MCP preset
-it names. Everything else in your local policies stays: those of the profile,
-the attachments and the Brigfile.
+it names. Everything else in your own policies stays: those of the profile
+and the attachments. A policy that a Brigfile declares is the repository's,
+and the egress of a lease bounds what it asks the broker to reach.
 
-| In your local policies | Under a lease |
+| In the run's local policies | Under a lease |
 | --- | --- |
 | Egress rules | Not applied when the lease carries `egress`. Applied when it carries none. |
 | A `nofire` MCP server | Not applied when the lease names the `nofire` preset. The lease's server applies, with the lease's tools. A server of yours that has the same name as the lease's is not applied either. |
-| Routes | Applied as in a run with no lease. The broker holds their secrets on the host. |
-| Other MCP servers | Applied as in a run with no lease, each with its own credential on the host. |
+| Routes of a policy of yours on the host | Applied as in a run with no lease. The broker holds their secrets on the host. |
+| Other MCP servers of a policy of yours on the host | Applied as in a run with no lease, each with its own credential on the host. |
+| Routes of a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
+| MCP servers with a `url` in a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
 
-A secret that a route or an MCP server of yours names never reaches the guest
-under a lease. That holds for your own `nofire` server too when the lease's
-takes its place: Brig does not apply the server, and still keeps its secret
-on the host. A policy bound to the run that does not load refuses the run, as
-it does without a lease.
+A policy is yours when Brig read it from your policy directory: one that the
+profile names, or one that you attached. On `brig run --target`, the policies
+of the target in the Brigfile are the repository's. For a target that runs a
+profile Brig ships, the policies you attached to that profile apply too, and
+those are yours. A route that you want under a lease with egress goes there:
+write the policy on the host and attach it with `brig policy attach`.
+
+A secret that a route or an MCP server names never reaches the guest under a
+lease, whether Brig applies the route or the server or not. That holds for
+your own `nofire` server when the lease's takes its place, and for a route or
+a server of a Brigfile that the lease's egress takes out: Brig does not apply
+it, and still keeps its secret on the host. A policy bound to the run that
+does not load refuses the run, as it does without a lease.
 
 When a run has local policies, Brig prints one line that says what the lease
 decides and what stays yours:
@@ -219,6 +230,14 @@ brig: lease:team@12 decides the egress and the nofire MCP server of this run, an
 ```
 
 A run with no local policy prints no such line.
+
+On `brig run --target` under a lease with egress, the same line names each
+route and each MCP server of the Brigfile that is not applied, with the policy
+it came from:
+
+```
+brig: lease:team@12 decides the egress of this run. Not applied: the route forge of repo, from brigfile repo (file:.brig/repo.yaml), whose secret forge-token stays on the host. The egress of lease:team@12 bounds what a Brigfile asks the broker to reach; a route you want under it goes in a policy of your own on this host
+```
 
 ### The lease's MCP server and the agent
 
