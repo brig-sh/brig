@@ -109,7 +109,12 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 		for _, s := range p.Spec.MCP {
 			presets[s.Preset] = true
 			// The name is the last segment of the URL the guest calls, so the
-			// set's server takes it from a server of the person's too.
+			// set's server takes it from a server of the person's too. It is
+			// taken whether or not the set's server is served in this run:
+			// a server of the person's under that name, served while the
+			// deployment is unreachable, would answer at the URL of the set's
+			// server with another upstream and another tool list, and the
+			// broker would hold it where a sandbox expects the set's.
 			names[s.Name] = true
 		}
 	}
@@ -190,8 +195,16 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 			}
 			switch {
 			case (s.Preset != "" && presets[s.Preset]) || names[s.Name]:
+				// The reason is said here, and not left to the line that says
+				// whether the set's server is served: when it is not, that
+				// line reads as if the name were free, and the person's
+				// server would look left out for nothing.
+				taken := "the name " + printable(s.Name)
+				if !names[s.Name] {
+					taken = "the " + printable(string(s.Preset)) + " preset"
+				}
 				noMCP = append(noMCP, "the MCP server "+printable(s.Name)+" of "+printable(p.Metadata.Name)+
-					stays(s.Name, secrets))
+					stays(s.Name, secrets)+" ("+taken+" is taken by "+o.label+")")
 			case bounded && s.URL != "":
 				noRepo = append(noRepo, "the MCP server "+printable(s.Name)+" of "+of+stays(s.Name, secrets))
 			default:

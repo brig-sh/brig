@@ -235,10 +235,15 @@ When a run has local policies, Brig prints one line that says what the lease
 decides and what stays yours:
 
 ```
-brig: lease:team@12 decides the egress and the nofire MCP server of this run, and your policies apply for the rest: mine. Not applied: the egress of mine; the MCP server nofire of mine, whose secret nofire-mcp stays on the host
+brig: lease:team@12 decides the egress and the nofire MCP server of this run, and your policies apply for the rest: mine. Not applied: the egress of mine; the MCP server nofire of mine, whose secret nofire-mcp stays on the host (the name nofire is taken by lease:team@12)
 ```
 
 A run with no local policy prints no such line.
+
+The line says why a server of yours is not applied: the lease has its name,
+or its preset when the names differ. It says so whether or not the lease's
+server is served in that run. The name stays the lease's through an outage,
+so a server of yours with that name does not answer in its place.
 
 On `brig run --target` under a lease with egress, the same line names each
 route and each MCP server of the Brigfile that is not applied, with the policy
