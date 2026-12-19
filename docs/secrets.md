@@ -915,6 +915,23 @@ Brig checks for the store before it reads stdin, so you learn of a missing
 store before you fetch a token. `--from-command` also needs a keyring to
 store into.
 
+### A server with no keyring
+
+A server usually runs no D-Bus session bus and no keyring, so Brig has no
+store to write to there. `brig secret create` fails with `no secret store on
+this platform`, and `brig login`, in Brig Enterprise, fails before it
+contacts the deployment. Brig does not keep a secret in a file of its own
+instead.
+
+On Linux today, `brig secret` and `brig login` need a Secret Service keyring.
+The one other store is read-only: `brig-broker --secret-dir` reads one file
+per secret from a directory, such as a mounted Kubernetes Secret. See
+[The secret directory](broker.md#the-secret-directory).
+
+The code now has the seam for a store in a remote secret service, such as a
+cloud provider's secret manager, in `internal/secret/remote`. It has no
+provider yet, and no setting selects it, so nothing on this page changes.
+
 ## Common errors
 
 | what Brig says | what happened |
