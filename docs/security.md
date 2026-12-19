@@ -1797,6 +1797,12 @@ What this does to the two promises:
   with no lease. A route that you want under a lease goes in a policy of your
   own on the host: for a target that runs a profile Brig ships, attach the
   policy to that profile with `brig policy attach`.
+- A passthrough route of yours does not apply when the egress of the lease
+  lets the guest reach the route's host past the broker. Brig names the route
+  and the host, and the run starts. With no lease, Brig refuses that run and
+  tells you to narrow your egress. Under a lease the egress is not yours to
+  narrow. [Passthrough routes](policies.md#passthrough-routes) says why the
+  route needs that egress.
 - Under a lease that names `nofire`, your own `nofire` server does not apply:
   the lease's does, with the lease's tool list. The secret your own `nofire`
   server names stays on the host. A lease whose `mcp` entries were all dropped

@@ -605,3 +605,95 @@ func TestNoSuppliedSetLeavesTheRunAsItWas(t *testing.T) {
 		t.Errorf("the person's server registered as %+v, want %+v", o, p)
 	}
 }
+
+// ownPassthrough is a policy of the person's with a passthrough route to
+// api.anthropic.com and no egress of its own.
+const ownPassthrough = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: mine}
+spec:
+  routes:
+    - name: anthropic
+      preset: anthropic-api-key
+      passthrough: true
+`
+
+// egressSet is a supplied set from lease:team@12 that carries egress alone:
+// the default given, and an allow rule for each host.
+func egressSet(def string, allow ...string) *PolicySet {
+	set := leaseSet(true, false)
+	set.Docs[0].Spec.Egress = &policy.Egress{Default: v1alpha1.EgressDefault(def)}
+	for _, host := range allow {
+		set.Docs[0].Spec.Egress.Allow = append(set.Docs[0].Spec.Egress.Allow, policy.Rule{Host: host})
+	}
+	return set
+}
+
+// passthroughRefusal is what a run with ownPassthrough and no egress is
+// refused with, as policy.RefusePassthroughEgress words it.
+const passthroughRefusal = "route anthropic of policy mine is passthrough, and the guest could reach api.anthropic.com " +
+	"past the broker: no policy bound to the run has spec.egress; bind one with egress default: deny and no allow " +
+	"for api.anthropic.com"
+
+// A passthrough route is refused when the run's egress lets the guest reach
+// its upstream past the broker. Under a lease with egress that egress is the
+// lease's, so a refusal would tell the person to change rules they do not
+// own. The route the lease's egress reaches past is left out instead: the run
+// starts, the route is in no plan and no registration, and one line names it
+// and the host the lease already reaches.
+func TestASuppliedEgressLeavesOutAPassthroughRouteItReachesPast(t *testing.T) {
+	for name, set := range map[string]*PolicySet{
+		"default allow":               egressSet("allow"),
+		"an allow rule for the host":  egressSet("deny", "api.anthropic.com"),
+		"an allow glob over the host": egressSet("deny", "*.anthropic.com"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, rt, out := leaseRun(t, ownPassthrough, leaseSource(set), nil, nil)
+			want := "brig: lease:team@12 decides the egress of this run. Not applied: the passthrough route " +
+				"anthropic of mine, because the egress of lease:team@12 already reaches api.anthropic.com\n"
+			if out != want {
+				t.Errorf("Load printed %q, want the one line %q", out, want)
+			}
+			if len(c.routes) != 0 || len(c.planRoutes()) != 0 || !slices.Equal(c.Policies, []string{"fleet"}) {
+				t.Errorf("routes %+v and policies %v, want the lease's egress and no route", c.planRoutes(), c.Policies)
+			}
+			if err := c.routeRefusal(); err != nil {
+				t.Errorf("the run is refused for the route that is not applied: %v", err)
+			}
+			_, broker := registeredMCP(t, c)
+			if rt.boots != 1 || len(broker.registered) != 0 {
+				t.Errorf("booted %d times and registered %+v, want a boot with no route", rt.boots, broker.registered)
+			}
+		})
+	}
+}
+
+// The check itself is as it was. With no supplied set the same policy is
+// still refused, in the same words, and nothing boots. And under a lease
+// whose egress does not reach the route's host, the check accepts the route
+// and it stays, registered with the broker.
+func TestAPassthroughRouteIsStillCheckedAgainstTheEgressOfTheRun(t *testing.T) {
+	c, rt, out := leaseRun(t, ownPassthrough, nil, nil, nil)
+	broker := &fakeBroker{}
+	c.broker = broker
+	err := c.EnsureRunning(creds.Set{})
+	if err == nil || !strings.HasSuffix(err.Error(), passthroughRefusal) {
+		t.Fatalf("EnsureRunning = %v, want the refusal %q", err, passthroughRefusal)
+	}
+	if rt.boots != 0 || len(broker.calls) != 0 || out != "" {
+		t.Errorf("a refused run booted %d times, asked the broker %v and printed %q", rt.boots, broker.calls, out)
+	}
+
+	c, rt, out = leaseRun(t, ownPassthrough, leaseSource(egressSet("deny", "lease.example")), nil, nil)
+	if strings.Contains(out, "Not applied") {
+		t.Errorf("Load printed %q, and the lease's egress does not reach the route's host", out)
+	}
+	if got := c.planRoutes(); len(got) != 1 || got[0].Name != "anthropic" {
+		t.Fatalf("the plan's routes are %+v, want the passthrough route", got)
+	}
+	_, broker = registeredMCP(t, c)
+	if rt.boots != 1 || len(broker.registered) != 1 || len(broker.registered[0].Routes) != 1 ||
+		!broker.registered[0].Routes[0].Route.Passthrough {
+		t.Errorf("booted %d times and registered %+v, want the passthrough route", rt.boots, broker.registered)
+	}
+}
