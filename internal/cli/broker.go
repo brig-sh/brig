@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/injector"
@@ -333,7 +334,8 @@ func readGrantValue() ([]byte, error) {
 		return nil, errors.New("no credential on standard input. Pipe it in:\n" +
 			"  printf %s \"$TOKEN\" | brig broker grant <sandbox> --route <name> --id <grant-id> --expires-in 1h")
 	}
-	// Two bytes past the bound, for the line ending that is stripped.
+	// Three bytes past the bound: two for the line ending that is stripped,
+	// and one that shows a value over the bound.
 	value, err := io.ReadAll(io.LimitReader(os.Stdin, injector.GrantMaxValue+3))
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the credential from standard input: %w", err)
@@ -347,6 +349,12 @@ func readGrantValue() ([]byte, error) {
 	case len(value) > injector.GrantMaxValue:
 		return nil, fmt.Errorf("the credential on standard input is more than %d bytes, the most a grant holds",
 			injector.GrantMaxValue)
+	// The value goes to the broker as a JSON string, and JSON holds only
+	// valid UTF-8: the encoder would put U+FFFD in place of every other
+	// byte, and the upstream would then get a credential nobody piped in.
+	case !utf8.Valid(value):
+		return nil, errors.New("the credential on standard input is not valid UTF-8, and a grant cannot " +
+			"carry it unchanged. Nothing was granted")
 	}
 	return value, nil
 }
