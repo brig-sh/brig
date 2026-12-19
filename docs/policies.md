@@ -927,15 +927,30 @@ route's session token:
 | `POST`, `PUT` | `/resumable/upload/storage/v1/…` | `storage` `/resumable/upload/storage/v1/…` |
 
 Each is checked as the same path with the prefix, under the `storage`
-service's `request.allow`. To let `gcloud storage cp` download and upload,
-list those paths and their methods:
+service's `request.allow`. Any other path without the prefix, or another
+method on one of these, is a 404, as before.
+
+`gcloud storage cat` and `gcloud storage cp` download with this list:
+
+```yaml
+- name: storage
+  request:
+    allow:
+      methods: [GET]
+      paths: [/storage/v1/b/my-bucket/storageLayout,
+              /storage/v1/b/my-bucket/o/*,
+              /download/storage/v1/b/my-bucket/o/*]
+```
+
+To let `gcloud storage cp` upload too, add `POST` and `PUT`, the listing
+and the upload paths:
 
 ```yaml
 - name: storage
   request:
     allow:
       methods: [GET, POST, PUT]
-      paths: [/storage/v1/b/my-bucket, /storage/v1/b/my-bucket/storageLayout,
+      paths: [/storage/v1/b/my-bucket/storageLayout,
               /storage/v1/b/my-bucket/o, /storage/v1/b/my-bucket/o/*,
               /download/storage/v1/b/my-bucket/o/*,
               /upload/storage/v1/b/my-bucket/o,
@@ -943,8 +958,14 @@ list those paths and their methods:
 ```
 
 `methods` applies to every path of the list, so this list also allows
-`POST` and `PUT` on `/storage/v1/b/my-bucket/o/*`. Any other path without
-the prefix, or another method on one of these, is a 404, as before.
+`PUT` on `/storage/v1/b/my-bucket/o/*`, the object update, which can change
+an object's ACL. Only the IAM of the credential, or uniform bucket-level
+access on the bucket, stops that. Leave the bucket's own path,
+`/storage/v1/b/my-bucket`, out of a list with `PUT`: there it allows the
+bucket update, which can change the bucket's ACLs, lifecycle rules and
+retention. `gcloud storage cp` does not need it. It reads the bucket only
+before it retries a resumable upload, and before a parallel composite
+upload, and goes on without it after a 403.
 
 The broker takes an escaped slash only in an object name of the JSON API,
 and refuses a name with a `.`, `..` or empty piece, such as `a/../b` or

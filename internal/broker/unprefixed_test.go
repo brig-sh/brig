@@ -290,6 +290,29 @@ func TestServicesRouteChecksTheStorageAllowOnAnUnprefixedDownload(t *testing.T) 
 	})
 }
 
+// An upload is checked against the storage service's request.allow too: a
+// list that allows uploads to one bucket refuses the start of an upload, and
+// a chunk of a resumable one, to another, before the credential is read.
+func TestServicesRouteChecksTheStorageAllowOnAnUnprefixedUpload(t *testing.T) {
+	up := newUpstream(t, nil)
+	r := mediaRig(t, up, gcpRoute(t, gcpService("storage", []string{"POST", "PUT"}, []string{
+		"/upload/storage/v1/b/bkt/o",
+		"/resumable/upload/storage/v1/b/bkt/o",
+	})))
+	tok := r.mint("brig-a", "gcp")
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/upload/storage/v1/b/other/o?uploadType=multipart"},
+		{"POST", "/resumable/upload/storage/v1/b/other/o?uploadType=resumable"},
+		{"PUT", "/upload/storage/v1/b/other/o?uploadType=resumable&upload_id=abc"},
+		{"PUT", "/resumable/upload/storage/v1/b/other/o?uploadType=resumable&upload_id=abc"},
+	} {
+		resp, _ := r.doAt("brig.internal", tc.method, tc.path, bearer(tok), "object bytes")
+		wantStatus(t, resp, http.StatusForbidden)
+		wantAudit(t, r.lastAudit(), "status=403", "check=request.allow.paths", "services[storage]")
+	}
+	wantRefusedBeforeResolve(t, r, 0)
+}
+
 func TestServicesRouteRefusesADotSegmentInAnUnprefixedDownload(t *testing.T) {
 	up := newUpstream(t, nil)
 	r := mediaRig(t, up, mediaRoute(t))
