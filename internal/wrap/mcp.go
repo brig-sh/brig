@@ -275,13 +275,19 @@ func (c *Config) addMCPServers() {
 	if c.mcpErr != nil {
 		return
 	}
-	base := injector.HostEndpoint{}.Base() + "/" + c.VMName + "/" + mcpKind + "/"
 	for _, e := range c.mcp {
-		if err := c.addMCPEntry(MCPEntry{Name: e.Server.Name, URL: base + e.Server.Name, TokenVar: mcpTokenVar}); err != nil {
+		if err := c.addMCPEntry(c.mcpEntry(e.Server.Name)); err != nil {
 			c.mcpErr = err
 			return
 		}
 	}
+}
+
+// mcpEntry is the entry of the MCP server name of this sandbox in the
+// guest's MCP configuration.
+func (c *Config) mcpEntry(name string) MCPEntry {
+	return MCPEntry{Name: name, URL: injector.HostEndpoint{}.Base() + "/" + c.VMName + "/" + mcpKind + "/" + name,
+		TokenVar: mcpTokenVar}
 }
 
 // mcpWired reports whether brig points this run's agent at its MCP servers,
@@ -331,7 +337,7 @@ func suppliedMCPNote(names []string, label string) string {
 func (c *Config) mcpList() (list string, plural bool) {
 	byPolicy := map[string][]string{}
 	var order []string
-	for _, e := range slices.Concat(c.mcp, c.mcpUnserved) {
+	for _, e := range c.mcpDeclared() {
 		if _, ok := byPolicy[e.Policy]; !ok {
 			order = append(order, e.Policy)
 		}
@@ -413,25 +419,11 @@ func (c *Config) serveMCP() error {
 	if len(c.mcp) == 0 {
 		return nil
 	}
-	router, ok := c.Runtime.(runtime.BrigInternalRouter)
-	if !ok {
-		return fmt.Errorf("the runtime %s cannot say where its guest reaches %s", c.Runtime.Kind(),
-			injector.BrigInternal)
-	}
-	addr, err := router.BrigInternalAddr(c.VMName)
+	reg, err := c.mcpSandbox(c.mcp)
 	if err != nil {
-		return fmt.Errorf("could not find where the guest of %s reaches %s: %w", c.VMName,
-			injector.BrigInternal, err)
+		return err
 	}
 	b := c.routeBroker()
-	reg := injector.MCPSandbox{ID: c.VMName, Profile: c.brokerProfile(), BrigInternal: addr.String()}
-	for _, e := range c.mcp {
-		sv := injector.MCPServer{Policy: e.Policy, Server: e.Server}
-		if src := mcpSourceFor(e, c.mcpSources); src != nil {
-			sv.Source = &injector.MCPSource{URL: src.URL, Args: slices.Clone(src.Args)}
-		}
-		reg.Servers = append(reg.Servers, sv)
-	}
 	added, err := b.RegisterMCP(reg)
 	var ref *injector.RefusedError
 	if errors.As(err, &ref) && ref.Status == http.StatusConflict {
@@ -440,6 +432,122 @@ func (c *Config) serveMCP() error {
 		}
 		added, err = b.RegisterMCP(reg)
 	}
+	return c.takeMCP(b, added, err)
+}
+
+// serveLiveMCP is serveMCP for a sandbox that is up, which may hold a
+// registration an earlier call made.
+//
+// A server of a supplied set that is unserved now may be one the sandbox was
+// started with: the deployment answered then and does not now. Registering
+// the servers without it would be another set than the one registered, so
+// the broker's refusal and the removal that answers it would revoke the
+// token of the agent already running, for an outage. So the set as declared
+// is sent first, with no credential source for the unserved server. The
+// broker takes that for the registration it holds, keeps the source it has,
+// and leaves the tokens valid (see sameMCP and updateMCP in
+// cmd/brig-broker). The sandbox then still has the server, and its MCP
+// configuration names it.
+//
+// The broker refuses that registration in two cases, and each goes on as
+// serveMCP does. With none to keep, a server with no credential and no
+// source cannot be registered, and the servers that are served are
+// registered alone. With another one, the set changed since: the set
+// declares another tool list, or the person changed their servers. The
+// registration is then replaced, which is how a narrower list from the
+// organization reaches a sandbox with no restart, in an outage too.
+func (c *Config) serveLiveMCP() error {
+	if len(c.mcpUnserved) == 0 {
+		return c.serveMCP()
+	}
+	c.mcpVars = nil
+	reg, err := c.mcpSandbox(c.mcpDeclared())
+	if err != nil {
+		return err
+	}
+	b := c.routeBroker()
+	added, err := b.RegisterMCP(reg)
+	var ref *injector.RefusedError
+	if errors.As(err, &ref) && ref.Kind != injector.RefusalRevoked {
+		// Nothing to keep. A registration of other servers must not outlive
+		// this call when no server is left to replace it with.
+		if len(c.mcp) == 0 {
+			c.forgetMCPOnly()
+		}
+		return c.serveMCP()
+	}
+	if err := c.takeMCP(b, added, err); err != nil {
+		return err
+	}
+	var kept []string
+	for _, e := range c.mcpUnserved {
+		name := e.Server.Name
+		kept = append(kept, name)
+		if !slices.ContainsFunc(c.mcpEntries, func(o MCPEntry) bool { return o.Name == name }) {
+			c.mcpEntries = append(c.mcpEntries, c.mcpEntry(name))
+		}
+	}
+	// Load said the server is not applied, which is true of this call's
+	// credential and not of the sandbox. Said, so the two lines do not leave
+	// the person thinking the running agent lost it.
+	what := "the MCP server " + printable(kept[0]) + " stays"
+	if len(kept) > 1 {
+		for i, name := range kept {
+			kept[i] = printable(name)
+		}
+		what = "the MCP servers " + strings.Join(kept, ", ") + " stay"
+	}
+	c.warnf("%s in this sandbox as it was started with: the credential broker keeps the registration it holds", what)
+	return nil
+}
+
+// mcpDeclared are the MCP servers this run declares, served and unserved, in
+// the order its policies declare them: the order they were registered in
+// when all were served.
+func (c *Config) mcpDeclared() []policy.MCPEntry {
+	if len(c.mcpUnserved) == 0 {
+		return c.mcp
+	}
+	at := map[string]int{}
+	for _, doc := range c.policyDocs {
+		for _, s := range doc.Spec.MCP {
+			at[s.Name] = len(at)
+		}
+	}
+	all := slices.Concat(c.mcp, c.mcpUnserved)
+	slices.SortStableFunc(all, func(a, b policy.MCPEntry) int { return at[a.Server.Name] - at[b.Server.Name] })
+	return all
+}
+
+// mcpSandbox is the registration of servers for this sandbox, each with the
+// credential source the build gave it, if any.
+func (c *Config) mcpSandbox(servers []policy.MCPEntry) (injector.MCPSandbox, error) {
+	router, ok := c.Runtime.(runtime.BrigInternalRouter)
+	if !ok {
+		return injector.MCPSandbox{}, fmt.Errorf("the runtime %s cannot say where its guest reaches %s", c.Runtime.Kind(),
+			injector.BrigInternal)
+	}
+	addr, err := router.BrigInternalAddr(c.VMName)
+	if err != nil {
+		return injector.MCPSandbox{}, fmt.Errorf("could not find where the guest of %s reaches %s: %w", c.VMName,
+			injector.BrigInternal, err)
+	}
+	reg := injector.MCPSandbox{ID: c.VMName, Profile: c.brokerProfile(), BrigInternal: addr.String()}
+	for _, e := range servers {
+		sv := injector.MCPServer{Policy: e.Policy, Server: e.Server}
+		if src := mcpSourceFor(e, c.mcpSources); src != nil {
+			sv.Source = &injector.MCPSource{URL: src.URL, Args: slices.Clone(src.Args)}
+		}
+		reg.Servers = append(reg.Servers, sv)
+	}
+	return reg, nil
+}
+
+// takeMCP takes the broker's answer to a registration of this sandbox's MCP
+// servers: it checks the answer, mints the MCP token of this exec and
+// records what the guest is handed.
+func (c *Config) takeMCP(b routeServer, added injector.AddResponse, err error) error {
+	var ref *injector.RefusedError
 	// A revoked sandbox is not run without its MCP servers, as without its
 	// routes. The broker's words say who revoked it and how to reinstate it.
 	if errors.As(err, &ref) && ref.Kind == injector.RefusalRevoked {
