@@ -1821,7 +1821,10 @@ What it does not do:
   server changes the network of a run, or takes the place of a policy of
   yours, Brig prints one line. It does not wait for an answer. The approval
   of a [Brigfile target](#brigfile-targets) covers every policy the run is
-  bound to, the lease's among them.
+  bound to, the lease's among them. It covers the lease's server as the lease
+  declares it: its name, its preset and its tools. It does not cover the
+  address that the deployment publishes for the server, which Brig learns
+  only when the deployment answers.
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.
@@ -1836,6 +1839,13 @@ What it does not do:
   lease's server and says so. An offline run starts without it too. Your own
   `nofire` server stays out of that run as well, so the run does not fall back
   to a wider tool list.
+- **An outage does not change what a run is approved for.** A run whose
+  lease's server cannot be served keeps the isolated network and the lease's
+  policy, and only the server is missing. The approval of a Brigfile target
+  covers what the lease declares, not what the deployment could serve at
+  that moment. So a target that you approved is not asked again while the
+  deployment is unreachable. A lease that adds a tool or a server is asked
+  again, in an outage too.
 - **The lease binds a person who cooperates.** Whoever runs Brig on the host
   can leave the lease behind. See
   [What the lease does not do](cli-enterprise.md#what-the-lease-does-not-do).

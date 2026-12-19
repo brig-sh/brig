@@ -1,6 +1,7 @@
 package wrap
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -51,6 +52,13 @@ spec:
 func targetLeaseRun(t *testing.T, own *PolicySet, source PolicySource, hook MCPCredential,
 	edit func(*profile.Profile)) (*Config, *mcpRuntime, string) {
 	t.Helper()
+	return targetLeaseLoad(t, targetLeaseHost(t, edit), own, source, hook)
+}
+
+// targetLeaseHost is a host of its own for targetLeaseLoad, and the profile
+// its runs boot.
+func targetLeaseHost(t *testing.T, edit func(*profile.Profile)) profile.Profile {
+	t.Helper()
 	p, _ := mcpSession(t, "")
 	p.Network = "shared"
 	for env, name := range map[string]string{"FORGE": "forge-token", "OTHER": "other-mcp", "NOFIRE": "nofire-token"} {
@@ -59,6 +67,14 @@ func targetLeaseRun(t *testing.T, own *PolicySet, source PolicySource, hook MCPC
 	if edit != nil {
 		edit(&p)
 	}
+	return p
+}
+
+// targetLeaseLoad loads one run of the target on the host p was made for.
+// Two loads on one host are two runs of the same session.
+func targetLeaseLoad(t *testing.T, p profile.Profile, own *PolicySet, source PolicySource,
+	hook MCPCredential) (*Config, *mcpRuntime, string) {
+	t.Helper()
 	id := ProjectIdentity("/src/a", "dev", "", "shipped")
 	tg := &Target{Name: "dev", Root: "/src/a", Brigfile: "/src/a/Brigfile", ProfileAlias: "shipped",
 		ProfileSource: "builtin:claude-code"}
@@ -230,5 +246,117 @@ func TestASuppliedEgressKeepsTheGitHubTokenOutWithABrigfilesRoute(t *testing.T) 
 	want := "not forwarding GH_TOKEN: route github keeps the token on the host, and it stays there though the route is not applied"
 	if !slices.Contains(c.envWarnings, want) {
 		t.Errorf("warnings %q, want %q", c.envWarnings, want)
+	}
+}
+
+// unreachable is a build's hook whose deployment does not answer: it has no
+// credential for the lease's server, and says why.
+func unreachable(context.Context, MCPCredentialRun) (MCPCredentials, error) {
+	return MCPCredentials{Unserved: map[string]string{"nofire": "https://lease.example could not be reached"}}, nil
+}
+
+// An approval covers what the lease declares, not what a deployment could
+// serve at the moment of the run. A target approved with the lease's server
+// served has the same digest while the deployment is unreachable, so nothing
+// is asked again. That run gets less than was approved: the server is not
+// registered with the broker, is not in the guest's MCP configuration, and
+// the guest gets no MCP token. Its posture and the agent's arguments are the
+// approved ones.
+func TestAnApprovalHoldsWhileTheSuppliedServerIsUnserved(t *testing.T) {
+	var runs []MCPCredentialRun
+	lease := leaseSource(leaseSet(true, true))
+	host := targetLeaseHost(t, nil)
+	served, _, _ := targetLeaseLoad(t, host, ownSet(t, repoRouteAndServer, fromAttachment), lease, buildsCredential(&runs))
+	was := subjectOf(t, served)
+	if len(was.MCP) != 2 || was.MCP[0].Name != "nofire" || was.MCP[0].Policy != "lease:team@12" ||
+		!slices.Equal(was.MCP[0].Tools, leaseTools) {
+		t.Fatalf("the approval of the served run covers %+v, want the lease's server with its tools", was.MCP)
+	}
+	if err := Approve(served.VMName, was); err != nil {
+		t.Fatal(err)
+	}
+
+	c, rt, out := targetLeaseLoad(t, host, ownSet(t, repoRouteAndServer, fromAttachment), lease, unreachable)
+	if !strings.Contains(out, "the MCP server nofire of lease:team@12 is not applied: https://lease.example could not be reached") {
+		t.Errorf("Load printed %q, want the server named as not applied, with why", out)
+	}
+	now := subjectOf(t, c)
+	if ApprovalDigest(now) != ApprovalDigest(was) {
+		t.Fatalf("the digest changed with the deployment unreachable:\n%s", strings.Join(ApprovalChanges(was, now), "\n"))
+	}
+	if stored, ok := Approved(c.VMName); !ok || stored.Digest != ApprovalDigest(now) {
+		t.Errorf("the stored approval %+v does not cover the run in the outage", stored)
+	}
+	if c.MCPConfig() != served.MCPConfig() || c.Network != served.Network {
+		t.Errorf("MCP configuration %q on a %s network, and the served run has %q on %s",
+			c.MCPConfig(), c.Network, served.MCPConfig(), served.Network)
+	}
+
+	if err := c.Admit(now); err != nil {
+		t.Fatal(err)
+	}
+	set, err := c.BuildEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, _ := registeredMCP(t, c)
+	if _, ok := servers["nofire"]; ok || len(servers) != 1 || rt.boots != 1 {
+		t.Errorf("booted %d times and registered %+v, want the person's server other alone", rt.boots, servers)
+	}
+	if body := rt.guestFiles[GuestMCPConfigPath]; strings.Contains(body, "nofire") || !strings.Contains(body, `"other"`) {
+		t.Errorf("%s holds %s, want the person's server and not the lease's", GuestMCPConfigPath, body)
+	}
+	for _, m := range c.planMCP() {
+		if m.Name == "nofire" {
+			t.Errorf("the plan shows the unserved server as one the run serves: %+v", m)
+		}
+	}
+	if _, ok := envOf(c.execSpec(set, []string{"claude"}, false).Env)[mcpTokenVar]; !ok {
+		t.Errorf("the guest got no %s for the server that is served", mcpTokenVar)
+	}
+
+	// With the lease's server the only one, the run has no server at all,
+	// and still the approved digest.
+	host = targetLeaseHost(t, nil)
+	alone, _, _ := targetLeaseLoad(t, host, &PolicySet{}, lease, buildsCredential(&runs))
+	c, rt, _ = targetLeaseLoad(t, host, &PolicySet{}, lease, unreachable)
+	now = subjectOf(t, c)
+	if ApprovalDigest(now) != ApprovalDigest(subjectOf(t, alone)) {
+		t.Fatalf("the digest changed with the deployment unreachable:\n%s",
+			strings.Join(ApprovalChanges(subjectOf(t, alone), now), "\n"))
+	}
+	if err := c.Admit(now); err != nil {
+		t.Fatal(err)
+	}
+	if servers, broker := registeredMCP(t, c); len(servers) != 0 || len(broker.mcpMinted) != 0 || rt.boots != 1 {
+		t.Errorf("booted %d times, registered %+v and minted %+v, want no MCP server and no token",
+			rt.boots, servers, broker.mcpMinted)
+	}
+	if body := rt.guestFiles[GuestMCPConfigPath]; body != `{"mcpServers":{}}` {
+		t.Errorf("%s holds %q, want a configuration that names no server", GuestMCPConfigPath, body)
+	}
+}
+
+// The other direction still asks. A lease whose document adds a tool, or
+// adds the server where it had none, is a new approval, named, and that
+// holds while the server is unserved too: an outage does not approve what
+// the organization changed in the meantime.
+func TestAnApprovalAsksAgainWhenTheSuppliedSetDeclaresMore(t *testing.T) {
+	var runs []MCPCredentialRun
+	host := targetLeaseHost(t, nil)
+	subject := func(set *PolicySet, hook MCPCredential) ApprovalSubject {
+		c, _, _ := targetLeaseLoad(t, host, &PolicySet{}, leaseSource(set), hook)
+		return subjectOf(t, c)
+	}
+	wider := leaseSet(true, true)
+	wider.Docs[0].Spec.MCP[0].Tools.Allow = append(wider.Docs[0].Spec.MCP[0].Tools.Allow, "nofire_delete_cluster")
+	was := subject(leaseSet(true, true), buildsCredential(&runs))
+	for name, hook := range map[string]MCPCredential{"served": buildsCredential(&runs), "unserved": unreachable} {
+		t.Run(name, func(t *testing.T) {
+			approvalChangeNamed(t, was, subject(wider, hook),
+				"mcp nofire allows tools nofire_search_entities, nofire_list_clusters, nofire_delete_cluster, "+
+					"and allowed tools nofire_search_entities, nofire_list_clusters")
+			approvalChangeNamed(t, subject(leaseSet(true, false), nil), subject(leaseSet(true, true), hook), "mcp nofire is new")
+		})
 	}
 }

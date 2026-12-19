@@ -261,8 +261,7 @@ brig: the network of this run is isolated, because the MCP server nofire of leas
 ```
 
 In the cases below, Brig leaves the lease's server out of the run, says so in
-one line, and starts the run. The egress of the lease still applies, and the
-server does not isolate the run.
+one line, and starts the run. The egress of the lease still applies.
 
 | Case | The line |
 | --- | --- |
@@ -270,6 +269,26 @@ server does not isolate the run.
 | The run is offline (`--network offline`) | `brig: the MCP server nofire of lease:team@12 is not applied: an offline run reaches no MCP server` |
 | The deployment cannot be reached for the address of its MCP server | `brig: the MCP server nofire of lease:team@12 is not applied: <deployment> could not be reached` |
 | The deployment publishes no MCP server | `brig: the MCP server nofire of lease:team@12 is not applied: deployment <deployment> does not publish an MCP server` |
+
+In the first two cases the server does not isolate the run: no run of that
+profile, and no offline run, ever gets it. In the last two the run is a
+`claude-code` run that gets the server as soon as the deployment answers, so
+it keeps what the server needs. The network stays isolated, the lease's
+policy stays among the policies of the run, and the agent is still started
+with `--mcp-config`. The file it names lists the servers that are served, or
+none. When nothing else isolates the run, Brig says why it is isolated:
+
+```
+brig: the network of this run is isolated, as it is when the MCP server nofire of lease:team@12 is served: a run keeps that posture while the server cannot be served
+```
+
+So a run does not change with what the deployment answers, and neither does
+the approval of a [Brigfile target](brigfile.md). The approval covers the
+lease's server as the lease declares it: its name, its preset and its tools.
+A target that you approved while the server was served starts with no
+question while the deployment is unreachable, without the server. A lease
+that adds a tool or a server asks again. If the approval is asked for during
+an outage, it shows the server in a row of its own, as not served now.
 
 Your own `nofire` server stays out of the run in these cases too, so the run
 does not fall back to a wider tool list. A local policy of yours that names
