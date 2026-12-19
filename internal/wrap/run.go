@@ -314,7 +314,10 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// one exec where a probe and a read are two. ready keeps its
 		// answer for ask. A read that failed says nothing, so the probe
 		// follows it, and ask reads again with the attempts that are left.
-		// A read that timed out leaves none, as in guestMountsWorkspace.
+		// That holds for a read that timed out too: the agent socket
+		// accepts before the guest's agent listens, so a timeout here can
+		// be a guest that is still booting. The rule that a timed-out read
+		// is not tried again is for a guest known to be up.
 		var mount workspaceMount
 		asked, tried := false, 0
 		ask := func() workspaceMount {
@@ -331,9 +334,6 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 					return true
 				}
 				tried = 1
-				if errors.Is(err, context.DeadlineExceeded) {
-					tried = mountReadAttempts
-				}
 			}
 			return c.waitReady()
 		}
@@ -357,8 +357,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 				Note("its guest may have failed while booting").
 				Note("brig restarts it, and %s", disconnects))
 		case stale != "":
-			// Ahead of the marker read: this restart is owed whatever the
-			// guest says about its home, so a read that fails cannot refuse it.
+			// Ahead of the answer of the marker read: this restart is owed
+			// whatever the guest says about its home, so a read that fails
+			// cannot refuse it.
 			c.warnf("%s", notice.New(stale).
 				Note("a share cannot be attached to a live sandbox, so brig restarts it").
 				Note("%s", disconnects))
@@ -1008,8 +1009,9 @@ var (
 // at the same path leaves the guest bound to the old one, and its home empty.
 // An exec that failed is not an answer. The read is idempotent, and under
 // parallel execs the agent connection can drop while the guest is fine, so it
-// is tried again. A read that ran into the agent call's deadline is not: that
-// guest is not answering, and waiting on it again only holds the run longer.
+// is tried again. A read that ran into the agent call's deadline is not: the
+// caller has seen this guest answer, so it has stopped answering, and waiting
+// on it again only holds the run longer.
 //
 // tried is how many of the mountReadAttempts the caller has already made.
 func (c *Config) guestMountsWorkspace(tried int) workspaceMount {
