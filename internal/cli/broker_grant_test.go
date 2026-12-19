@@ -240,6 +240,7 @@ func TestBrokerGrantRefusesAValueItCannotSend(t *testing.T) {
 		"a line ending":    {"\n", "no credential on standard input", false},
 		"over the bound":   {strings.Repeat("a", injector.GrantMaxValue+1), "more than 16384 bytes", false},
 		"far over":         {strings.Repeat("a", 1<<20), "more than 16384 bytes", false},
+		"not UTF-8":        {"fake-\xffvalue", "not valid UTF-8", false},
 		"at the bound":     {strings.Repeat("a", injector.GrantMaxValue) + "\r\n", "", true},
 		"two line endings": {"fake-value\n\n", "", true},
 	} {
@@ -264,6 +265,9 @@ func TestBrokerGrantRefusesAValueItCannotSend(t *testing.T) {
 			}
 			if len(*sent) != 0 {
 				t.Errorf("the broker was sent %d grants", len(*sent))
+			}
+			if name == "not UTF-8" && strings.Contains(err.Error(), "fake-") {
+				t.Errorf("the refusal repeats the value: %v", err)
 			}
 		})
 	}

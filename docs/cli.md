@@ -1289,7 +1289,7 @@ underscores. A second grant for the same target replaces the first.
 | Exit | When |
 | --- | --- |
 | `0` | The broker took the grant. The command prints its id, target and expiry, and never the credential |
-| `1` | Standard input is a terminal, is empty, or holds more than 16 KiB. No broker is running. The broker refused the grant, and the error is its own sentence |
+| `1` | Standard input is a terminal, is empty, holds more than 16 KiB, or is not valid UTF-8. No broker is running. The broker refused the grant, and the error is its own sentence |
 | `2` | The command line is not a grant: a flag is missing, given twice or unknown, or there is a second operand. No refusal repeats what the command line held |
 
 `brig broker ungrant <sandbox> <grant-id>` revokes one grant, of a route or
