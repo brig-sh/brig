@@ -25,7 +25,8 @@ func (p Policy) timeoutDetail(ref string) string {
 		// boot, so DOCKER_CONFIG has to be set where brigd starts too.
 		detail += fmt.Sprintf(". It waits on docker-credential-%s, set by %s in %s. "+
 			"Start the app that helper belongs to, or run brig with DOCKER_CONFIG set "+
-			"to an empty directory (and restart brigd with it set, if brigd is running)",
+			"to a directory whose config.json holds only {} (and restart brigd with it "+
+			"set, if brigd is running)",
 			helper, key, path)
 	}
 	return detail
