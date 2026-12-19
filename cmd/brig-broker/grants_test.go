@@ -337,16 +337,37 @@ func TestAGrantIsForwardedThenRevoked(t *testing.T) {
 // An expiry does what a revoke does, with no call: within a second of it
 // the next request is refused and the open upstream connection is closed.
 func TestAGrantExpiresByItself(t *testing.T) {
-	rig := newGrantRig(t)
-	rig.register(t)
-	g := in("g-1", fakeGrantValue, 700*time.Millisecond)
-	rig.grant(t, "inventory", g)
-	token := rig.mint(t, "brig-a", "inventory")
-	if got := rig.send(t, "brig-a", "inventory", token, "/v2/items"); got != http.StatusOK {
-		t.Fatalf("a request before the expiry got %d", got)
-	}
-	if n := rig.up.open.Load(); n != 1 {
-		t.Fatalf("the upstream holds %d connections before the expiry, want 1", n)
+	var (
+		rig   *grantRig
+		g     injector.GrantRequest
+		token string
+	)
+	// The request before the expiry has to be answered before the grant's
+	// timer runs. Under the race detector on a loaded machine it can take
+	// longer than the grant lives, and is then refused or cut as it should
+	// be. That says nothing of the expiry, so the test starts again with a
+	// grant that lives twice as long. A wrong answer that came before the
+	// expiry still fails it.
+	for ttl := 700 * time.Millisecond; ; ttl *= 2 {
+		rig = newGrantRig(t)
+		rig.register(t)
+		g = in("g-1", fakeGrantValue, ttl)
+		rig.grant(t, "inventory", g)
+		token = rig.mint(t, "brig-a", "inventory")
+		got := rig.send(t, "brig-a", "inventory", token, "/v2/items")
+		open := rig.up.open.Load()
+		if time.Now().After(g.ExpiresAt) && ttl < 10*time.Second {
+			t.Logf("the request before the expiry was answered after it, with a grant of %s; again with one of %s",
+				ttl, 2*ttl)
+			continue
+		}
+		if got != http.StatusOK {
+			t.Fatalf("a request before the expiry got %d", got)
+		}
+		if open != 1 {
+			t.Fatalf("the upstream holds %d connections before the expiry, want 1", open)
+		}
+		break
 	}
 	time.Sleep(time.Until(g.ExpiresAt))
 	// Before any request is sent: the expiry closes the connection by
@@ -593,11 +614,17 @@ func TestASecondGrantReplacesTheFirst(t *testing.T) {
 	rig.grant(t, "inventory", in("g-2", fakeGrantValue, time.Hour))
 
 	// While grants replace one another, a request is served or cut with the
-	// grant it rode, and never told that there is none.
+	// grant it rode, and never told that there is none. A replacement cuts
+	// the requests on the grant it replaces, and under the race detector a
+	// request takes longer than a replacement, so every request of the storm
+	// may be cut: none is required to be served while it lasts. Each answer
+	// is counted, and one that is neither a 200 nor the cut of its grant
+	// fails the test.
 	token = rig.mint(t, "brig-a", "inventory")
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	var missing, served atomic.Int64
+	var mu sync.Mutex
+	outcomes := map[string]int{}
 	for range 4 {
 		wg.Add(1)
 		go func() {
@@ -608,12 +635,10 @@ func TestASecondGrantReplacesTheFirst(t *testing.T) {
 					return
 				default:
 				}
-				switch rig.send(t, "brig-a", "inventory", token, "/v2/items") {
-				case http.StatusForbidden:
-					missing.Add(1)
-				case http.StatusOK:
-					served.Add(1)
-				}
+				outcome := stormOutcome(rig, token)
+				mu.Lock()
+				outcomes[outcome]++
+				mu.Unlock()
 			}
 		}()
 	}
@@ -626,12 +651,81 @@ func TestASecondGrantReplacesTheFirst(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
-	if n := missing.Load(); n != 0 {
-		t.Errorf("%d requests found no grant while one replaced another", n)
+	ran := 0
+	for outcome, n := range outcomes {
+		ran += n
+		switch outcome {
+		case "served", "cut":
+		case "missing":
+			t.Errorf("%d requests found no grant while one replaced another", n)
+		default:
+			t.Errorf("%d requests while grants replaced one another were answered %s", n, outcome)
+		}
 	}
-	if served.Load() == 0 {
-		t.Error("no request was served while grants replaced one another")
+	if ran == 0 {
+		t.Error("no request ran while grants replaced one another")
 	}
+	// Once the grants stop changing, a request is served with the value of
+	// the grant that stands, the last one placed. It is marked, since a
+	// request the storm cut can still reach the upstream after it.
+	req := stormRequest(rig, token)
+	req.Header.Set("X-Storm-Test", "after-the-storm")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("a request after the grants stopped changing got %d, want 200", resp.StatusCode)
+	}
+	var after []string
+	for _, h := range rig.up.requests() {
+		if h.Get("X-Storm-Test") == "after-the-storm" {
+			after = append(after, h.Get("X-Api-Key"))
+		}
+	}
+	switch {
+	case len(after) != 1:
+		t.Errorf("the request after the grants stopped changing went upstream %d times, want once", len(after))
+	case after[0] != otherGrantValue:
+		t.Error("the request after the grants stopped changing carried another value than the last grant's")
+	}
+}
+
+// stormRequest is a request on the granted route of brig-a with token.
+func stormRequest(rig *grantRig, token string) *http.Request {
+	url := fmt.Sprintf("http://127.0.0.1:%d/brig-a/r/inventory/v2/items", rig.srv.port)
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(`{}`))
+	if err != nil {
+		panic(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	return req
+}
+
+// stormOutcome sends one request on the granted route of brig-a and names
+// its answer: served, cut by the end of the grant it rode, missing a grant,
+// or what else it was. It runs off the test's goroutine, so a transport
+// error is an outcome and not a t.Fatal.
+func stormOutcome(rig *grantRig, token string) string {
+	resp, err := http.DefaultClient.Do(stormRequest(rig, token))
+	if err != nil {
+		return "with a transport error: " + err.Error()
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		return "served"
+	case resp.StatusCode == http.StatusForbidden:
+		return "missing"
+	// Only the grant.ended refusal says this, and it names no value.
+	case resp.StatusCode == http.StatusBadGateway &&
+		strings.Contains(string(body), "was revoked or expired while the request was in flight"):
+		return "cut"
+	}
+	return fmt.Sprintf("%d %q", resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
 // The grants of a sandbox go with its registration: when another
