@@ -24,6 +24,11 @@ import (
 // the deployment only to show the server's address.
 const planTimeout = 5 * time.Second
 
+// leaseTimeout bounds the discovery for a server of a host lease. A run that
+// holds a lease starts through an outage, so it does not wait on the
+// deployment as long as a run whose own policy names the server does.
+const leaseTimeout = 5 * time.Second
+
 // The seams of Credential that the tests replace.
 var (
 	// signIn is brig login's sign-in. It is the one call of login.SignIn in
@@ -53,7 +58,121 @@ var (
 // so that call works. When every nofire server names a secretRef and there
 // is no login, Credential supplies nothing and nobody is asked. Credential itself never asks: core
 // calls it before the approval of a target, and Prepare only after.
+//
+// It serves the servers of the person's own policies. A server of a host
+// lease is CredentialFor's: with no lease to name its deployment, Credential
+// supplies nothing for one.
 func Credential(ctx context.Context, run wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+	return CredentialFor(nil)(ctx, run)
+}
+
+// CredentialFor is Credential for a build that also hands a run the servers
+// of a host lease. lease reports the deployment of the host record the run's
+// lease was verified against, and false when the lease handed the run no
+// server.
+//
+// A server of the lease gets the person's own sign-in to that deployment and
+// to no other: the helper is named that deployment, so it reads the login
+// stored for it and exchanges it there. The deployment brig login would use,
+// from the environment or the default, is not consulted for such a server. A
+// lease signed by one deployment could otherwise spend the person's sign-in
+// to another. The person's own nofire servers go on as Credential serves
+// them.
+//
+// A lease's server that cannot be served does not stop the run: the lease
+// added it, and a run that holds a lease starts through an outage. It is
+// reported as unserved, with the reason, and core leaves it out.
+func CredentialFor(lease func() (deployment string, ok bool)) wrap.MCPCredential {
+	return func(ctx context.Context, run wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+		own, leased := run, []string(nil)
+		own.Servers = nil
+		for _, sv := range run.Servers {
+			switch {
+			case sv.Preset != v1alpha1.MCPPresetNofire:
+			case sv.Supplied:
+				leased = append(leased, sv.Name)
+			default:
+				own.Servers = append(own.Servers, sv)
+			}
+		}
+		out, err := ownCredential(ctx, own)
+		if err != nil || len(leased) == 0 {
+			return out, err
+		}
+		return leaseCredential(ctx, run, leased, lease, out), nil
+	}
+}
+
+// leaseCredential adds to out the source of the lease's servers named names,
+// or why they are unserved.
+func leaseCredential(ctx context.Context, run wrap.MCPCredentialRun, names []string,
+	lease func() (string, bool), out wrap.MCPCredentials) wrap.MCPCredentials {
+	unserved := func(why string) wrap.MCPCredentials {
+		if out.Unserved == nil {
+			out.Unserved = map[string]string{}
+		}
+		for _, name := range names {
+			out.Unserved[name] = why
+		}
+		return out
+	}
+	if lease == nil {
+		return unserved("no host lease names the deployment to sign in at")
+	}
+	named, ok := lease()
+	if !ok {
+		return unserved("no host lease names the deployment to sign in at")
+	}
+	// The login is stored under the normalised URL, and the helper refuses
+	// any other spelling. A host record holds that form.
+	d, err := nofireauth.ParseDeployment(named)
+	if err != nil || d.String() != named {
+		return unserved("the deployment of the host lease is not one brig login signs in to")
+	}
+	ctx, cancel := context.WithTimeout(ctx, leaseTimeout)
+	defer cancel()
+	src, err := discover(ctx, d)
+	if errors.As(err, new(unreachable)) {
+		return unserved(d.String() + " could not be reached")
+	}
+	if err != nil {
+		return unserved(err.Error())
+	}
+	if out.Sources == nil {
+		out.Sources = map[string]wrap.MCPCredentialSource{}
+	}
+	for _, name := range names {
+		out.Sources[name] = src
+	}
+	// As for a server of the person's with no secretRef: the server asks for
+	// a sign-in when the agent calls it, and on a terminal Prepare offers it
+	// first. A keychain that does not answer says nothing about the login.
+	tok, _, timedOut, _ := accessToken(d, login.KeyringWait)
+	before := out.Prepare
+	then := func(step func()) func(context.Context) error {
+		return func(ctx context.Context) error {
+			if before != nil {
+				if err := before(ctx); err != nil {
+					return err
+				}
+			}
+			step()
+			return nil
+		}
+	}
+	switch {
+	case tok != "" || timedOut || run.Preview:
+	case !run.NoTerminal && terminal():
+		out.Prepare = then(func() { offerSignIn(d) })
+	case run.Verbosity >= wrap.Normal:
+		out.Prepare = then(func() { say("the nofire MCP server will ask you to sign in; run brig login " + d.String()) })
+	}
+	return out
+}
+
+// ownCredential is the source of the nofire servers of the person's own
+// policies, which are all of run's.
+func ownCredential(ctx context.Context, run wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
 	// names are the nofire servers, and bare those of them with no
 	// secretRef, which have nothing but the login.
 	var names, bare []string

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"strings"
 
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/profile"
@@ -76,9 +77,32 @@ func ProjectIdentity(root, target, slug, envAgent string) Identity {
 type PolicySet struct {
 	Docs []policy.Policy
 	// Origins says where each document came from, at the same index, for the
-	// plan: "brigfile <alias> (<source>)", "builtin profile <name>" or
-	// "attachment to <name>".
+	// plan: "brigfile <alias> (<source>)", OriginBuiltinProfile and a name,
+	// or OriginAttachment and a name.
+	//
+	// Under a supplied set the origin also says whose the document is. One
+	// that opens with OriginBuiltinProfile or OriginAttachment was read from
+	// your policy directory. Any other, and a document with no origin, is
+	// taken for the repository's. See hostOrigin.
 	Origins []string
+}
+
+// The origins of a policy a caller read from your policy directory for a
+// target: one the profile brig ships names, and one you attached to it. Each
+// is followed by the profile's name.
+const (
+	OriginBuiltinProfile = "builtin profile "
+	OriginAttachment     = "attachment to "
+)
+
+// hostOrigin reports whether origin is of a policy the caller read from the
+// person's policy directory, and not of one a Brigfile declares. It lists the
+// origins that are the person's, so an origin it does not know, or none at
+// all, reads as the repository's: under a supplied set that is the narrower
+// run. A Brigfile cannot write either prefix, since the caller opens the
+// origin of each of its policies with "brigfile ".
+func hostOrigin(origin string) bool {
+	return strings.HasPrefix(origin, OriginBuiltinProfile) || strings.HasPrefix(origin, OriginAttachment)
 }
 
 // PolicyRun describes the run a PolicySource is asked about. It carries
@@ -102,15 +126,28 @@ type PolicyRun struct {
 	Verbosity Verbosity
 }
 
-// PolicySource lets a program that embeds brig choose the policies a run is
-// bound to. Load calls it once, before it resolves any policy of its own.
+// PolicySource lets a program that embeds brig supply policies for a run from
+// outside the host. Load calls it once, before it resolves any policy of its
+// own.
 //
-// Returning a set replaces the policies the profile, the attachments and a
-// Brigfile would bind: they are not merged with it, because a union could only
-// widen what the source meant to narrow. Returning nil with no error leaves
-// the local policies as they are. Returning an error stops the run before it
-// boots; a *PolicyRefusal carries a message written for the person running it.
-// An empty, non-nil set binds no policy.
+// A set it returns is laid over the policies the profile, the attachments
+// and a Brigfile bind. It owns what it carries: with egress, the egress of
+// the run is the set's and the local egress rules do not apply, because a
+// union could only widen what the source meant to narrow. For each MCP preset
+// it names, the local servers of that preset do not apply. The local routes,
+// the other local MCP servers, and the local egress when the set has none,
+// stay as in a run with no source, with one exception: under a set with
+// egress, the routes of a policy a Brigfile declares do not apply, and
+// neither do its MCP servers with an upstream of their own. The broker would
+// reach those upstreams from the host, past the set's egress, on the word of
+// a repository. A set may hold egress and preset MCP servers with no
+// credential, and nothing else: one with a route, or with a server that
+// names an upstream or a secret, stops the run. See supplied.go.
+//
+// Returning nil with no error leaves the local policies as they are, and so
+// does an empty, non-nil set, which owns nothing. Returning an error stops
+// the run before it boots; a *PolicyRefusal carries a message written for the
+// person running it.
 type PolicySource func(ctx context.Context, run PolicyRun) (*PolicySet, error)
 
 // PolicyRefusal is the error a PolicySource returns to refuse a run with a

@@ -64,7 +64,7 @@ func (c *Config) mcpConfig() (string, error) {
 // Written in place, the agent could read it missing, empty or in part, and
 // two execs creating it at once would fail one of them.
 func (c *Config) deliverMCPConfig() error {
-	if len(c.mcpEntries) == 0 {
+	if c.MCPConfig() == "" {
 		return nil
 	}
 	body, err := c.mcpConfig()
@@ -93,8 +93,13 @@ func (c *Config) deliverMCPConfig() error {
 
 // MCPConfig is the guest path of this run's MCP configuration, or "" when no
 // service added an entry to it.
+//
+// A run with a server that is declared and unserved has the path too, and
+// its file then lists the servers that are served, or none. The path is an
+// argument of the agent, which the approval of a target covers, so it must
+// not come and go with what a deployment answers.
 func (c *Config) MCPConfig() string {
-	if len(c.mcpEntries) == 0 {
+	if len(c.mcpEntries) == 0 && len(c.mcpUnserved) == 0 {
 		return ""
 	}
 	return GuestMCPConfigPath
