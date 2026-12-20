@@ -100,12 +100,31 @@ func capabilityRefusal(state runtime.Capability) error {
 // gets, not off one the test built.
 func stubRuntime(t *testing.T, kind, name string) runtime.Runtime {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	bin := filepath.Join(t.TempDir(), name)
 	script := "#!/bin/sh\nexit 1\n"
 	if kind == "hull" {
 		script = hullstub.MacOS(script)
 	}
+	return detectStub(t, kind, name, script)
+}
+
+// stubLinuxHull is stubRuntime for hull on Linux, the runtime a Linux host
+// detects by default. A stub that says it is hull on Linux is read as one on a
+// Linux host only, so the test skips anywhere else.
+func stubLinuxHull(t *testing.T) runtime.Runtime {
+	t.Helper()
+	rt := detectStub(t, "hull", "hull", hullstub.Linux("#!/bin/sh\nexit 1\n"))
+	if !runtime.IsLinuxHull(rt) {
+		t.Skip("a stub of hull on Linux is read as the macOS hull on this host")
+	}
+	return rt
+}
+
+// detectStub points DetectFor at script, saved under name, as the runtime of
+// kind, and returns what it detects.
+func detectStub(t *testing.T, kind, name, script string) runtime.Runtime {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	bin := filepath.Join(t.TempDir(), name)
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +161,16 @@ func TestAPolicyNothingEnforcesExits7(t *testing.T) {
 			}
 		})
 	}
+	// hull on Linux joins a sandbox to its gateway only on hvi, so on any
+	// other monitor it is a path that cannot enforce the policy too.
+	t.Run("hull on Linux qemu", func(t *testing.T) {
+		rt := stubLinuxHull(t)
+		err := rt.(runtime.RunChecker).CanRun(runtime.RunSpec{Name: "brig-exit",
+			Hypervisor: "qemu", Net: "isolated", Egress: policy})
+		if got := exitCode(err); got != 7 {
+			t.Fatalf("exitCode = %d, want 7, for %v", got, err)
+		}
+	})
 	// brig network publish asks CanRun with the port added. vz refuses the
 	// port too, and the policy is the refusal it reports.
 	t.Run("hull vz with a port", func(t *testing.T) {
@@ -160,15 +189,28 @@ func TestAPolicyNothingEnforcesExits7(t *testing.T) {
 
 // On hvi the table answers enforced and the gateway probe decides at boot. A
 // probe that fails answers unknown, and that refusal comes up through Run and
-// the boot path's wrap, not through CanRun. It exits 7 all the same.
+// the boot path's wrap, not through CanRun. It exits 7 all the same. hull on
+// Linux probes the same gateway at boot, and exits 7 the same way.
 func TestAFailedGatewayProbeExits7(t *testing.T) {
-	rt := stubRuntime(t, "hull", "hull")
-	err := rt.Run(runtime.RunSpec{Name: "brig-exit", Image: "img", Hypervisor: "hvi",
-		Net: "isolated", Egress: runtime.Egress{Default: "deny"}})
-	err = fmt.Errorf("could not start the sandbox: %w", err)
-	if got := exitCode(err); got != 7 {
-		t.Fatalf("exitCode = %d, want 7, for %v", got, err)
-	}
+	t.Run("hull on hvi", func(t *testing.T) {
+		rt := stubRuntime(t, "hull", "hull")
+		err := rt.Run(runtime.RunSpec{Name: "brig-exit", Image: "img", Hypervisor: "hvi",
+			Net: "isolated", Egress: runtime.Egress{Default: "deny"}})
+		err = fmt.Errorf("could not start the sandbox: %w", err)
+		if got := exitCode(err); got != 7 {
+			t.Fatalf("exitCode = %d, want 7, for %v", got, err)
+		}
+	})
+	t.Run("hull on Linux", func(t *testing.T) {
+		t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+		rt := stubLinuxHull(t)
+		err := rt.Run(runtime.RunSpec{Name: "brig-exit", Image: "img",
+			Net: "isolated", Egress: runtime.Egress{Default: "deny"}})
+		err = fmt.Errorf("could not start the sandbox: %w", err)
+		if got := exitCode(err); got != 7 {
+			t.Fatalf("exitCode = %d, want 7, for %v", got, err)
+		}
+	})
 }
 
 // On nerdctl the table answers enforced too, and an nft probe in the
@@ -233,6 +275,16 @@ func TestOtherRefusalsAndBootFailuresDoNotExit7(t *testing.T) {
 			t.Errorf("exitCode = %d, want 1, for %v", got, err)
 		}
 	})
+	t.Run("a window on hull on Linux", func(t *testing.T) {
+		rt := stubLinuxHull(t)
+		err := rt.(runtime.RunChecker).CanRun(runtime.RunSpec{Name: "brig-exit", GUI: true})
+		if err == nil {
+			t.Fatal("hull on Linux took a graphical profile")
+		}
+		if got := exitCode(err); got != 1 {
+			t.Errorf("exitCode = %d, want 1, for %v", got, err)
+		}
+	})
 	// A boot with no policy that the runtime fails is the runtime failing,
 	// not a property it cannot enforce.
 	t.Run("a boot the runtime fails", func(t *testing.T) {
@@ -279,6 +331,18 @@ func TestAWindowRefusalAnswersBeforeThePolicy(t *testing.T) {
 			}
 		})
 	}
+	// hull on Linux shows no window, and refuses it ahead of the policy too.
+	t.Run("hull on Linux", func(t *testing.T) {
+		rt := stubLinuxHull(t)
+		err := rt.(runtime.RunChecker).CanRun(runtime.RunSpec{Name: "brig-exit",
+			Net: "shared", GUI: true, Egress: policy})
+		if err == nil || !strings.Contains(err.Error(), "graphical window") {
+			t.Fatalf("not the window refusal: %v", err)
+		}
+		if got := exitCode(err); got != 1 {
+			t.Errorf("exitCode = %d, want 1, for %v", got, err)
+		}
+	})
 }
 
 // bindPolicy binds a deny-by-default egress policy to profile, the way
@@ -451,19 +515,33 @@ func TestCredentialRefusalExits6(t *testing.T) {
 // is pmoust's decision on #300: the isolation refusal reuses the code for a
 // run path that cannot give what the run asks for.
 func TestAnIsolationRefusalExits7(t *testing.T) {
-	refusal := runtime.RequireMicroVM(runtime.Isolation{Boundary: runtime.BoundaryUnknown,
-		Detail: "nerdctl over containerd, io.containerd.kata.v2", Setting: "BRIG_CONTAINERD_RUNTIME"})
-	for name, err := range map[string]error{
-		"bare":    refusal,
-		"wrapped": fmt.Errorf("could not start the sandbox: %w", refusal),
-		"twice":   fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", refusal)),
+	// The code is the type's, whatever the words name: a shim brig cannot
+	// place, and the refusal wrap gives a run with no runtime in hand, whose
+	// words name no runtime at all.
+	for _, c := range []struct {
+		name      string
+		isolation runtime.Isolation
+	}{
+		{"a shim brig cannot place", runtime.Isolation{Boundary: runtime.BoundaryUnknown,
+			Detail: "nerdctl over containerd, io.containerd.kata.v2", Setting: "BRIG_CONTAINERD_RUNTIME"}},
+		{"no runtime in hand", runtime.Isolation{Boundary: runtime.BoundaryUnknown,
+			Detail: "no runtime, so brig cannot tell what a sandbox here would stand on"}},
 	} {
-		if got := exitCode(err); got != 7 {
-			t.Errorf("%s: exitCode = %d, want 7", name, got)
-		}
-	}
-	// The class is the type. A message that reads like the refusal is not one.
-	if got := exitCode(errors.New(refusal.Error())); got != 1 {
-		t.Errorf("the refusal's words without its type exit %d, want 1", got)
+		t.Run(c.name, func(t *testing.T) {
+			refusal := runtime.RequireMicroVM(c.isolation)
+			for name, err := range map[string]error{
+				"bare":    refusal,
+				"wrapped": fmt.Errorf("could not start the sandbox: %w", refusal),
+				"twice":   fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", refusal)),
+			} {
+				if got := exitCode(err); got != 7 {
+					t.Errorf("%s: exitCode = %d, want 7", name, got)
+				}
+			}
+			// The class is the type. A message that reads like the refusal is not one.
+			if got := exitCode(errors.New(refusal.Error())); got != 1 {
+				t.Errorf("the refusal's words without its type exit %d, want 1", got)
+			}
+		})
 	}
 }
