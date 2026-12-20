@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -32,7 +30,7 @@ func withVerbosity(t *testing.T, v wrap.Verbosity) {
 // that stops asking fails one of them.
 func TestFallbackNotePrintedAtDefaultVerbosity(t *testing.T) {
 	withVerbosity(t, wrap.Normal)
-	const note = "nerdctl is not on PATH, so brig is driving docker (/usr/bin/docker)"
+	const note = "the runtime named is not on PATH, so brig is driving another (/usr/bin/other)"
 	withRuntime(t, &fellBackListRuntime{fellBackRuntime{note: note}})
 
 	var stdout string
@@ -48,7 +46,7 @@ func TestFallbackNotePrintedAtDefaultVerbosity(t *testing.T) {
 	if !strings.Contains(stderr, "brig: "+note) {
 		t.Errorf("stderr does not carry the fallback note: %q", stderr)
 	}
-	if strings.Contains(stdout, "docker") {
+	if strings.Contains(stdout, "/usr/bin/other") {
 		t.Errorf("the note leaked into stdout, where a script reads: %q", stdout)
 	}
 }
@@ -57,7 +55,7 @@ func TestFallbackNotePrintedAtDefaultVerbosity(t *testing.T) {
 func TestFallbackNoteDroppedUnderQuiet(t *testing.T) {
 	withVerbosity(t, wrap.Quiet)
 	stderr := captureStderr(t, func() {
-		sayFallback(&fellBackRuntime{note: "nerdctl is not on PATH"})
+		sayFallback(&fellBackRuntime{note: "the runtime named is not on PATH"})
 	})
 	if stderr != "" {
 		t.Errorf("-q printed %q", stderr)
@@ -76,7 +74,7 @@ func TestNoFallbackPrintsNothing(t *testing.T) {
 	}
 }
 
-const fellBackNote = "nerdctl is not on PATH, so brig is driving docker (/usr/bin/docker)"
+const fellBackNote = "the runtime named is not on PATH, so brig is driving another (/usr/bin/other)"
 
 // wantFallbackNote fails unless stderr carries the note, as warnf prints it.
 func wantFallbackNote(t *testing.T, verb, stderr string) {
@@ -92,7 +90,8 @@ type fellBackDoctorRuntime struct{ doctorRuntime }
 func (fellBackDoctorRuntime) Fallback() string { return fellBackNote }
 
 // brig doctor is where someone goes to ask what brig will drive. A doctor
-// that reports docker in the runtime row without the note leaves out why.
+// that reports a binary nobody named in the runtime row without the note
+// leaves out why.
 func TestDoctorSaysWhenTheRuntimeFellBack(t *testing.T) {
 	withVerbosity(t, wrap.Normal)
 	healthyHost(t)
@@ -114,7 +113,7 @@ type fellBackListRuntime struct{ fellBackRuntime }
 func (fellBackListRuntime) List() ([]runtime.Instance, error) { return nil, nil }
 
 // rm --all removes every sandbox on the runtime it detects, so the reader is
-// told first when that runtime is docker taken in place of nerdctl.
+// told first when that runtime is a binary nobody named.
 func TestRemoveAllSaysWhenTheRuntimeFellBack(t *testing.T) {
 	withVerbosity(t, wrap.Normal)
 	withRuntime(t, &fellBackListRuntime{fellBackRuntime{note: fellBackNote}})
@@ -124,35 +123,4 @@ func TestRemoveAllSaysWhenTheRuntimeFellBack(t *testing.T) {
 		}
 	})
 	wantFallbackNote(t, "brig rm --all", stderr)
-}
-
-// brig logs resolves its runtime from the profile, not through the
-// detectRuntime seam, so this drives the real nerdctl adapter against a PATH
-// holding a docker and no nerdctl.
-func TestLogsSaysWhenTheRuntimeFellBack(t *testing.T) {
-	withVerbosity(t, wrap.Normal)
-	dir := t.TempDir()
-	docker := filepath.Join(dir, "docker")
-	if err := os.WriteFile(docker, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
-	t.Setenv("BRIG_RUNTIME", "nerdctl")
-	t.Setenv("BRIG_RUNTIME_BIN", "")
-	t.Setenv("BRIG_STATE_DIR", t.TempDir())
-	t.Setenv("BRIG_WORKSPACE", t.TempDir())
-
-	var rt runtime.Runtime
-	stderr := captureStderr(t, func() {
-		var err error
-		if _, rt, _, err = resolveSandbox("claude-code"); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if rt.Bin() != docker {
-		t.Fatalf("logs resolved %q, want the docker on PATH %q", rt.Bin(), docker)
-	}
-	if !strings.Contains(stderr, "nerdctl is not on PATH") || !strings.Contains(stderr, docker) {
-		t.Errorf("brig logs did not print the fallback note: %q", stderr)
-	}
 }

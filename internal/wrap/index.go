@@ -114,14 +114,14 @@ const (
 // it keeps its home, which covers every session recorded by an older release.
 // See DropEphemeralHome.
 //
-// Runtime is the kind of runtime that booted the sandbox: hull, nerdctl or
-// docker. Every runtime brig drives reads this one file, and none sees the
-// others' sandboxes, so without it a session booted under nerdctl looked
-// absent to hull: hull booted a second VM of the same name on the same home,
-// its `brig ls` pruned the entry, and its next run or `brig rm` deleted the
-// home under the VM still running on it. See runtimeRefusal. An entry without
-// it is from an older release or rewritten by one. See entryRuntime for the
-// runtime it is read as.
+// Runtime is the kind of runtime that booted the sandbox: hull, or nerdctl or
+// docker for a session an older release booted. Every runtime reads this one
+// file, and none sees the others' sandboxes, so without it a session booted
+// under nerdctl looked absent to hull: hull booted a second VM of the same
+// name on the same home, its `brig ls` pruned the entry, and its next run or
+// `brig rm` deleted the home under the VM still running on it. See
+// runtimeRefusal. An entry without it is from an older release or rewritten by
+// one. See entryRuntime for the runtime it is read as.
 //
 // The network posture is not here, although it is the same kind of fact. An
 // older release rewrites this file with the fields it knows, so a posture kept
@@ -444,7 +444,8 @@ var hostOS = goruntime.GOOS
 
 // unrecordedRuntime is the runtime that booted every entry that records none:
 // nerdctl on Linux, under either of its binaries, and "" on macOS, where such
-// an entry is the reader's. See entryRuntime.
+// an entry is the reader's. See entryRuntime. brig no longer drives nerdctl,
+// and this is what makes hull refuse those entries rather than take them.
 func unrecordedRuntime() string {
 	if hostOS == "darwin" {
 		return ""
@@ -458,13 +459,11 @@ func unrecordedRuntime() string {
 // The index records the runtime only since 154f53e4. On macOS an entry from
 // before it belongs to whichever runtime reads it, as before: hull was the
 // default there then and is now. On Linux every such entry was booted on
-// nerdctl, the default then, or on docker through it. hull is now the Linux
-// default when a hull is on PATH, so an upgrade moves such a host under hull
-// with those entries in the index. Read as hull's, a run of one would boot a
-// second VM on the same guest home, hull's brig ls would prune it, and brig rm
-// would delete the home under the VM still running on nerdctl. So hull on
-// Linux reads it as nerdctl's and refuses it. The nerdctl runtime, under
-// either binary, reads it as its own.
+// nerdctl, the default then, or on docker through it, and an upgrade moves
+// such a host under hull with those entries in the index. Read as hull's, a
+// run of one would boot a second VM on the same guest home, hull's brig ls
+// would prune it, and brig rm would delete the home under the VM still running
+// on nerdctl. So hull on Linux reads it as nerdctl's and refuses it.
 //
 // An entry that hull booted on Linux before 154f53e4, under BRIG_RUNTIME=hull,
 // records no runtime either, as does one that an older release rewrote. hull
@@ -499,35 +498,26 @@ func recordedEntry(vmName string) (sessionEntry, bool) {
 
 // OtherRuntimeError is the refusal of a command on a sandbox that the session
 // index records on another runtime than the one the command would drive.
-//
-// OnPath is whether that runtime's binary is on PATH. It only words the
-// refusal: a runtime brig reaches through BRIG_RUNTIME_BIN or a profile's
-// runtimeBin is not on PATH, so it cannot say the runtime is gone. When it is
-// not on PATH the refusal also names brig rm --forget, the one way past for a
-// session whose runtime is gone, which the reader asks for.
 type OtherRuntimeError struct {
 	Sandbox, Recorded, Current string
-	OnPath                     bool
 }
 
 func (e *OtherRuntimeError) Error() string {
-	msg := fmt.Sprintf("the sandbox %s runs on %s, not %s: set %s to use it or to remove it",
-		e.Sandbox, e.Recorded, e.Current, runtimeSetting(e.Recorded))
-	if !e.OnPath {
-		msg += fmt.Sprintf(". brig finds no %s on PATH; if it is gone, brig rm --forget forgets the "+
-			"session, touches no sandbox and keeps its guest home", e.Recorded)
+	if retiredRuntime(e.Recorded) {
+		return fmt.Sprintf("the sandbox %s was booted on %s, which brig no longer drives. "+
+			"`brig rm <ref> --forget` forgets the session, touches no sandbox and keeps its guest home. "+
+			"A sandbox that still runs has to be removed with %s itself", e.Sandbox, e.Recorded, e.Recorded)
 	}
-	return msg
+	return fmt.Sprintf("the sandbox %s runs on %s, not %s: set BRIG_RUNTIME=%s to use it or to remove it",
+		e.Sandbox, e.Recorded, e.Current, e.Recorded)
 }
 
-// runtimeSetting is the setting that selects the runtime of kind. docker is
-// not a value of BRIG_RUNTIME: it is the nerdctl runtime driving docker,
-// which BRIG_RUNTIME_BIN selects.
-func runtimeSetting(kind string) string {
-	if kind == "docker" {
-		return "BRIG_RUNTIME_BIN=docker"
-	}
-	return "BRIG_RUNTIME=" + kind
+// retiredRuntime reports whether kind is a runtime an older release booted
+// sandboxes on and this one does not drive: nerdctl, and docker, which the
+// nerdctl runtime drove in its place. No setting reaches such a sandbox, so
+// its refusal names the one way past, brig rm --forget.
+func retiredRuntime(kind string) bool {
+	return kind == "nerdctl" || kind == "docker"
 }
 
 // RuntimeRefusal is runtimeRefusal for `brig rm`, which asks it before the
@@ -541,7 +531,8 @@ func (c *Config) RuntimeRefusal() error { return c.runtimeRefusal() }
 // is not there. A run would boot a second VM of the same name on the same
 // guest home, and an rm would forget a session that is still running, so the
 // next run of this runtime deletes its home as one no session owns. The
-// refusal names the runtime that has it, which is the setting that reaches it.
+// refusal names the runtime that has it, and for one brig no longer drives,
+// brig rm --forget.
 //
 // No runtime, as under brig plan with none installed, and no entry refuse
 // nothing. An entry that records no runtime is read as entryRuntime says.
@@ -560,17 +551,7 @@ func (c *Config) runtimeRefusal() error {
 	if recorded == current {
 		return nil
 	}
-	onPath := runtime.OnPath(recorded)
-	// An entry that records no runtime may be one the nerdctl runtime booted
-	// through docker, which it drives when no nerdctl is on PATH. The
-	// BRIG_RUNTIME=nerdctl the refusal names reaches it there, so a docker on
-	// PATH is not a runtime gone, and the refusal does not point at --forget.
-	// An entry that records nerdctl was booted by nerdctl itself, and docker
-	// does not see it.
-	if entry.Runtime == "" && !onPath {
-		onPath = runtime.OnPath("docker")
-	}
-	return &OtherRuntimeError{Sandbox: c.VMName, Recorded: recorded, Current: current, OnPath: onPath}
+	return &OtherRuntimeError{Sandbox: c.VMName, Recorded: recorded, Current: current}
 }
 
 // SandboxesOfOtherRuntimes names every sandbox the session index records on a

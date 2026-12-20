@@ -4,10 +4,9 @@
 // brig is not a container runtime and does not want to be one. It adds
 // workspace-as-home, host-resolved credentials with per-exec forwarding, the
 // billing denylist and the git plumbing, and delegates every mechanical
-// operation -- boot this image, exec in it, stop it -- to hull on macOS, and on
-// Linux to hull when a hull is on PATH and to nerdctl otherwise. Both sit
-// behind this one interface, so the logic above it is written once and neither
-// OS gets a forked copy.
+// operation -- boot this image, exec in it, stop it -- to hull, on macOS and on
+// Linux. Both hulls sit behind this one interface, so the logic above it is
+// written once and neither OS gets a forked copy.
 package runtime
 
 import (
@@ -88,7 +87,7 @@ type RunSpec struct {
 	// "" when none was resolved. A runtime whose store is addressable by digest
 	// boots Image@Digest instead of the tag, so the bytes that boot are the ones
 	// that verified; one that is not ignores it and boots the tag. See
-	// PinsDigest, and the note on the nerdctl and hull adapters.
+	// PinsDigest, and the note on the hull adapter.
 	Digest   string
 	Pull     string // missing (default) | always | never
 	Net      string // none | shared | isolated
@@ -115,11 +114,10 @@ type RunSpec struct {
 	// The runtime decides the mode it is handed; see rootfsModeFor.
 	RootfsMode string
 	// Tmpfs are tmpfs mounts to create with the sandbox, as
-	// "<path>:<options>". Only the container runtimes take these: hull has no
-	// create-time tmpfs, so brig mounts one there with a privileged exec
-	// instead. A runtime that cannot honour it ignores it, and the caller
-	// verifies the result in the guest either way -- which is what makes the
-	// asymmetry safe rather than merely tolerated.
+	// "<path>:<options>". hull has no create-time tmpfs, so brig mounts one
+	// there with a privileged exec instead. A runtime that cannot honour it
+	// ignores it, and the caller verifies the result in the guest either way
+	// -- which is what makes the asymmetry safe rather than merely tolerated.
 	Tmpfs []string
 	// GenericBoot asks the runtime to boot this image as an ordinary OCI
 	// image rather than one built to be a guest -- no kernel inside it, no
@@ -203,22 +201,20 @@ type ExecSpec struct {
 	// Ctx bounds Output when set. A caller that questions a guest it suspects
 	// is wedged sets it, and its deadline wins over any longer one the runtime
 	// keeps of its own. Nil leaves the runtime's own bound, or none. hull
-	// applies it to Probe and Feed as well, since they share one agent call;
-	// nerdctl reads it in Output only.
+	// applies it to Probe and Feed as well, since they share one agent call.
 	Ctx context.Context
 	// Timeout, when set, is how long Output waits for the command, in place of
 	// the bound the runtime keeps of its own. That bound is sized for a
 	// question the guest answers at once, and a command that does work, such
 	// as an install, outlasts it. Ctx still ends the call sooner. hull applies
-	// it to Probe and Feed as well, since they share one agent call; nerdctl
-	// reads it in Output only.
+	// it to Probe and Feed as well, since they share one agent call.
 	Timeout time.Duration `json:",omitempty"`
 	// Relay, when set, runs the exec that Attach hands down, in place of
 	// giving the child brig's own terminal. It receives the argv and
 	// environment Replace would have exec'd, and is called only once they are
 	// built. It may return ErrRelayDeclined before it has run anything, and
 	// Attach then hands the process over as Replace does. hull's Attach honours
-	// it; the nerdctl adapter does not, so a caller sets it only for hull.
+	// it.
 	Relay func(argv, env []string) (int, error) `json:"-"`
 }
 
@@ -240,8 +236,7 @@ type Egress struct {
 	// Divert is the connections handed to brig's injector instead of being
 	// routed. The zero value diverts nothing. A guest that reaches the
 	// broker at brig.internal needs one. It needs a network of the
-	// sandbox's own, like the rules. hull diverts at its gateway, and
-	// nerdctl at the sandbox's table.
+	// sandbox's own, like the rules. hull diverts at its gateway.
 	Divert Divert
 }
 
@@ -491,7 +486,7 @@ type NetworkInspector interface {
 }
 
 type Runtime interface {
-	// Kind is the backend name, e.g. "hull" or "nerdctl".
+	// Kind is the backend name, "hull".
 	Kind() string
 	// Bin is the executable actually being driven.
 	Bin() string
@@ -503,8 +498,8 @@ type Runtime interface {
 	// caller passes the same values it later boots with, so the row names the
 	// hypervisor and the rootfs the runtime is handed. The spec is partial,
 	// because the envelope prints before the rest of the run is resolved. A
-	// field the runtime has no flag for, like RootfsType on nerdctl, is left
-	// out of the answer.
+	// field the runtime has no flag for, like RootfsType on hull on Linux, is
+	// left out of the answer.
 	//
 	// On the interface rather than an optional one asserted for, unlike
 	// NetworkPruner: every runtime knows what it gives a guest, and a backend
@@ -594,17 +589,25 @@ func Detect() (Runtime, error) { return DetectFor(Preference{}) }
 
 // DetectFor picks a runtime, honouring what a profile asked for.
 //
-// BRIG_RUNTIME forces the backend (hull | nerdctl) and BRIG_RUNTIME_BIN forces
-// the executable, which is how you point brig at a build that is not on PATH.
+// BRIG_RUNTIME names the backend, and hull is the only one. BRIG_RUNTIME_BIN
+// forces the executable, which is how you point brig at a build that is not on
+// PATH.
 // A profile's runtimeBin does the same thing without a variable per shell, and
 // loses to the variable when both are set. Whichever named the binary, it is
 // resolved and checked here, before any of it is run: a runtime that is not
 // there is refused with the setting that named it, rather than reaching the
 // first exec as a sandbox brig cannot tell the state of.
 func DetectFor(pref Preference) (Runtime, error) {
-	kind := os.Getenv("BRIG_RUNTIME")
-	if kind == "" {
-		kind = defaultKind()
+	// The backend is checked before the binary is looked for, so a retired
+	// one is refused with how to get past it, whatever else is set.
+	switch kind := os.Getenv("BRIG_RUNTIME"); kind {
+	case "", "hull":
+	case "nerdctl":
+		return nil, fmt.Errorf("%w: BRIG_RUNTIME=nerdctl was removed in v0.8.0, and brig drives hull alone. "+
+			"Unset BRIG_RUNTIME. If you did not set it, your runtime bundle did: install the current one "+
+			"(https://github.com/brig-sh/brig/blob/main/docs/install.md#linux)", ErrBadRuntime)
+	default:
+		return nil, fmt.Errorf("%w: unknown BRIG_RUNTIME %q (want hull)", ErrBadRuntime, kind)
 	}
 	bin := os.Getenv("BRIG_RUNTIME_BIN")
 	setting := ""
@@ -622,82 +625,81 @@ func DetectFor(pref Preference) (Runtime, error) {
 		}
 		bin, setting = resolved, "this profile's runtimeBin"
 	}
-	var rt Runtime
-	var err error
-	switch kind {
-	case "hull":
-		rt, err = newHull(bin)
-	case "nerdctl":
-		rt, err = newNerdctl(bin)
-	default:
-		return nil, fmt.Errorf("%w: unknown BRIG_RUNTIME %q (want hull or nerdctl)", ErrBadRuntime, kind)
+	refuse := func(other string) error {
+		return fmt.Errorf("%w: brig drives hull here, and %s is %s, which is %s. "+
+			"Point %s at hull, or unset it", ErrBadRuntime, setting, bin, other, setting)
 	}
+	// A binary named for another runtime is refused before newHull, which
+	// on Linux runs the binary to ask which platform it was built for.
+	if other := otherRuntimeName(bin); setting != "" && other != "" {
+		return nil, refuse(other)
+	}
+	rt, err := newHull(bin)
 	if err != nil {
 		return nil, err
 	}
 	if setting != "" {
-		if other := otherRuntimeBin(kind, rt); other != "" {
-			return nil, fmt.Errorf("%w: brig drives %s here, and %s is %s, which is %s. "+
-				"Point %s at %s, or unset it", ErrBadRuntime, kind, setting, bin, other, setting, kind)
+		if other := otherRuntimeBin(rt); other != "" {
+			return nil, refuse(other)
 		}
 	}
 	telemetry.SetRuntime(rt.Kind())
 	return rt, nil
 }
 
-// OnPath reports whether the binary brig looks the runtime of kind up under
-// is on PATH. It is not whether the runtime is installed: BRIG_RUNTIME_BIN and
-// a profile's runtimeBin reach a binary PATH does not hold. brig words a
-// refusal by it and acts on nothing it says. A kind brig does not know reads
-// as on PATH.
-func OnPath(kind string) bool {
-	switch kind {
-	case "hull", "nerdctl", "docker":
-		_, err := exec.LookPath(kind)
-		return err == nil
-	}
-	return true
-}
-
-// otherRuntimeBin names the runtime that a binary named by a setting is,
-// when that is not the runtime brig drives it as, and is "" otherwise.
+// otherRuntimeBin names the runtime that a binary named by a setting is, when
+// that is not hull, and is "" otherwise.
 //
 // The runtime and its binary are two settings, and nothing tied them: a shell
-// that sourced the bundle's environment for nerdctl and then exported
+// that sourced an older bundle's environment for nerdctl and then exported
 // BRIG_RUNTIME=hull drove nerdctl as hull. brig doctor printed nerdctl's
 // version as hull's, and a run failed on nerdctl's answer to a hull command.
+// The bundles of older releases still set such a binary.
 //
-// A binary is known by its name, and a hull of another name by the first
-// word of its --version too: a wrapper of another name is still caught when it
-// runs nerdctl or docker. A binary named hull is taken by its name. Reading
-// its --version is a process that brig on macOS otherwise does not start on a
-// verb such as info or env, and a binary of that name is the build the
-// setting means. A binary that names neither runtime passes, since a build or
-// wrapper may print anything. The nerdctl adapter drives docker as well, so
-// docker is the other runtime only to hull.
-func otherRuntimeBin(kind string, rt Runtime) string {
-	base := filepath.Base(rt.Bin())
-	switch kind {
-	case "hull":
-		if base == "nerdctl" || base == "docker" {
-			return base
-		}
-		h, ok := rt.(*hull)
-		if !ok || base == "hull" {
-			return ""
-		}
-		if f := strings.Fields(h.version()); len(f) > 0 {
-			switch word := strings.ToLower(f[0]); word {
-			case "nerdctl", "docker":
-				return word
-			}
-		}
-	case "nerdctl":
-		if base == "hull" {
-			return "hull"
+// A binary is known by its name, and a hull of another name by the first word
+// of its --version too: a wrapper of another name is still caught when it runs
+// nerdctl or docker. A binary named hull is taken by its name. Reading its
+// --version is a process that brig on macOS otherwise does not start on a verb
+// such as info or env, and a binary of that name is the build the setting
+// means. A binary that names neither runtime passes, since a build or wrapper
+// may print anything.
+func otherRuntimeBin(rt Runtime) string {
+	if other := otherRuntimeName(rt.Bin()); other != "" {
+		return other
+	}
+	h, ok := rt.(*hull)
+	if !ok || filepath.Base(rt.Bin()) == "hull" {
+		return ""
+	}
+	if f := strings.Fields(h.version()); len(f) > 0 {
+		switch word := strings.ToLower(f[0]); word {
+		case "nerdctl", "docker":
+			return word
 		}
 	}
 	return ""
+}
+
+// otherRuntimeName is the runtime that bin is by its file name alone, when
+// that is not hull, and is "" otherwise. See otherRuntimeBin.
+func otherRuntimeName(bin string) string {
+	if base := filepath.Base(bin); base == "nerdctl" || base == "docker" {
+		return base
+	}
+	return ""
+}
+
+// RemovedSettings reports the refusal for a runtime setting that brig no
+// longer reads, or nil. BRIG_CONTAINERD_RUNTIME picked the containerd shim of
+// the nerdctl runtime, and hull boots every sandbox through urunc whatever it
+// names. Ignoring it would boot a run that is not the one the reader set up,
+// with no line saying so, so a value that is set is refused. Empty is unset.
+func RemovedSettings() error {
+	if os.Getenv("BRIG_CONTAINERD_RUNTIME") == "" {
+		return nil
+	}
+	return errors.New("BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: " +
+		"hull boots every sandbox through " + uruncShim + ". Unset it")
 }
 
 // runtimeBinFromProfile resolves the path a profile named.
@@ -780,9 +782,9 @@ func envInArgv() bool { return os.Getenv("BRIG_ENV_ARGV") == "1" }
 //
 // A guest value for such a name cannot travel in the runtime's own
 // environment, because there it changes what the runtime does. hull keeps its
-// store under HOME and finds hvi on PATH, and a rootless nerdctl reads its
-// registry config under HOME and its sockets under XDG_RUNTIME_DIR. So the
-// value goes in argv as NAME=value, whatever BRIG_ENV_ARGV says.
+// store under HOME and finds hvi on PATH, and a rootless containerd client
+// reads its registry config under HOME and its sockets under XDG_RUNTIME_DIR.
+// So the value goes in argv as NAME=value, whatever BRIG_ENV_ARGV says.
 //
 // None of these names carries a credential. A runtime's own namespace can, so
 // it is left out: hull reads a registry token from HULL_REGISTRY_TOKEN.

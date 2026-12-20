@@ -34,7 +34,7 @@ func (r *hullIndexedRuntime) NetworkStale(_, _, net string, e runtime.Egress) bo
 }
 
 func TestExistingNetworksSurviveMissingOrMismatchedSessionIndexes(t *testing.T) {
-	for _, kind := range []string{"hull", "nerdctl"} {
+	for _, kind := range []string{"hull", "other"} {
 		for _, posture := range AllNetworks() {
 			for _, index := range []string{"missing", "mismatched"} {
 				for _, state := range []string{"running", "stopped"} {
@@ -121,10 +121,11 @@ func TestUnindexedNetworkDiscoveryErrorsDoNotAuthorizeRecreation(t *testing.T) {
 	}
 }
 
-// On nerdctl and on hull: only hull is asked whether the network of the guest
-// that appeared is stale, and the refusal must not wait on that answer.
+// On hull and on a runtime that does not answer NetworkStale: only hull is
+// asked whether the network of the guest that appeared is stale, and the
+// refusal must not wait on that answer.
 func TestAnUnindexedSandboxAppearingAfterDiscoveryIsNotJoined(t *testing.T) {
-	for _, kind := range []string{"nerdctl", "hull"} {
+	for _, kind := range []string{"other", "hull"} {
 		t.Run(kind, func(t *testing.T) {
 			p, home := legacySession(t, "ubuntu")
 			if err := writeSessionIndex(map[string]sessionEntry{}); err != nil {

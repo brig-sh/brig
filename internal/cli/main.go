@@ -2,12 +2,11 @@
 // cmd/brig is only a main that calls Main, so that another build of brig can
 // link the same command line.
 //
-// The sandbox is a microVM on macOS and a container on Linux, and brig is
-// neither: it resolves your credentials on the host, forwards them in per
-// exec, mounts a workspace as the agent's home, verifies the guest image, and
-// delegates every mechanical operation to hull or nerdctl underneath. The
-// product logic lives in internal/wrap and is shared by both, so the two
-// operating systems cannot drift apart.
+// The sandbox is a microVM, and brig is not: it resolves your credentials on
+// the host, forwards them in per exec, mounts a workspace as the agent's home,
+// verifies the guest image, and delegates every mechanical operation to hull
+// underneath, on macOS and on Linux. The product logic lives in internal/wrap
+// and is shared by both, so the two operating systems cannot drift apart.
 package cli
 
 import (
@@ -184,10 +183,7 @@ settings (BRIG_<AGENT>_<KEY> wins over BRIG_<KEY>; docs/cli.md has them all):
   BRIG_GIT_CONFIG      1 to write the guest git-over-HTTPS files
   BRIG_VERIFY          warn (default) | require | off: guest image signature
   BRIG_PROFILE_DIR     where your own profiles live
-  BRIG_RUNTIME         hull | nerdctl
-  BRIG_CONTAINERD_RUNTIME
-                       Linux: the containerd shim, io.containerd.urunc.v2
-                       (default). Another shim can give up the microVM
+  BRIG_RUNTIME         hull
 `
 
 // Options are what one build of brig adds to the command line every build
@@ -496,6 +492,11 @@ func dispatch(args []string) error {
 	// from: a directory brig no longer reads is refused rather than replaced
 	// with the built-ins in silence.
 	if err := profile.RemovedDirSetting(); err != nil {
+		return err
+	}
+	// A setting of the runtime brig no longer drives is refused the same way,
+	// before anything boots, rather than left unread.
+	if err := runtime.RemovedSettings(); err != nil {
 		return err
 	}
 	// Profiles are read before anything looks a name up, so a file can stand
@@ -4753,9 +4754,9 @@ type portRow struct {
 	// Live reports whether the gateway is forwarding this port now. False on a
 	// sandbox that is not running, which will publish it again when it starts.
 	//
-	// Null where the runtime cannot be asked. nerdctl implements no Publisher,
-	// so false there would report every port on every Linux host as shut while
-	// it is open.
+	// Null where the runtime cannot be asked. A runtime that implements no
+	// Publisher cannot say, and false there would report every port as shut
+	// while it is open.
 	Live *bool `json:"live"`
 }
 

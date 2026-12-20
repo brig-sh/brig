@@ -36,7 +36,7 @@ var allowedEnv = []string{
 	// A containment kill drives the runtime from the agent. It must find the
 	// runtime the runs use, or it would stop nothing, or another runtime's
 	// sandbox of the same name; and a telemetry opt-out holds there too.
-	"BRIG_RUNTIME", "BRIG_RUNTIME_BIN", "BRIG_CONTAINERD_RUNTIME",
+	"BRIG_RUNTIME", "BRIG_RUNTIME_BIN",
 	"DO_NOT_TRACK", "HULL_TELEMETRY_DISABLED",
 	// The Linux bundle's launcher sets these for the runtime, which reads them
 	// itself. Without the namespace the agent listed the default containerd

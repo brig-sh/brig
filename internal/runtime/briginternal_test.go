@@ -61,22 +61,6 @@ func TestHullRefusesBrigInternalOffTheGateway(t *testing.T) {
 	}
 }
 
-// A boot that diverts and carries no policy is refused as the route mode that
-// asked for the divert, and its remedy does not tell the user to detach a
-// policy it has not got.
-func TestADivertOnlyRefusalNamesTheRouteMode(t *testing.T) {
-	err := egressRefusal(Egress{Divert: Divert{BrigInternal: true, Socket: "/s"}}, "nft failed", "Install nftables", nil)
-	var ce *CapabilityError
-	if !errors.As(err, &ce) || ce.Property != RouteModeProperty(v1alpha1.ModeEndpoint) ||
-		ce.Remedy != "Install nftables, or detach the policy" {
-		t.Errorf("brig.internal only: %+v", ce)
-	}
-	err = egressRefusal(Egress{Default: "deny", Divert: testDivert}, "nft failed", "Install nftables", nil)
-	if !errors.As(err, &ce) || ce.Property != EgressPolicy || ce.Remedy != "Install nftables, or detach the policy" {
-		t.Errorf("under a policy: %+v", ce)
-	}
-}
-
 // hull's gateway takes --divert only when its help lists that flag as a flag
 // of its own. A lookalike such as --divert-dns, or a sentence that mentions
 // the flag, does not count, and the run is refused before boot as a property
@@ -103,27 +87,6 @@ func TestTheDivertProbeMatchesTheWholeFlag(t *testing.T) {
 		if err := (&hull{bin: fakeHull(t, help)}).ProbeBrigInternal(); err != nil {
 			t.Errorf("%s: ProbeBrigInternal = %v, want nil", name, err)
 		}
-	}
-}
-
-// nerdctl routes brig.internal with nftables, which docker does not take and
-// a host without nft cannot run.
-func TestNerdctlProbeBrigInternal(t *testing.T) {
-	prev := lookNFT
-	t.Cleanup(func() { lookNFT = prev })
-	lookNFT = func() (string, error) { return "/usr/sbin/nft", nil }
-	if err := (&nerdctl{bin: "/usr/local/bin/nerdctl"}).ProbeBrigInternal(); err != nil {
-		t.Errorf("nerdctl with nft: %v", err)
-	}
-	var ce *CapabilityError
-	if err := (&nerdctl{bin: "/usr/bin/docker"}).ProbeBrigInternal(); !errors.As(err, &ce) ||
-		ce.State != CannotEnforce || !strings.Contains(err.Error(), "docker manages its own bridges") {
-		t.Errorf("docker: %v", err)
-	}
-	lookNFT = func() (string, error) { return "", errors.New("nft is not installed") }
-	if err := (&nerdctl{bin: "/usr/local/bin/nerdctl"}).ProbeBrigInternal(); !errors.As(err, &ce) ||
-		ce.Property != RouteModeProperty(v1alpha1.ModeEndpoint) || !strings.Contains(err.Error(), "Install nftables") {
-		t.Errorf("no nft: %v", err)
 	}
 }
 

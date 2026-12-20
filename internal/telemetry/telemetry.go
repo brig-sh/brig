@@ -163,7 +163,7 @@ func AgentFields(name string, builtIn bool) (agent, hash string) {
 	return Custom, hex.EncodeToString(sum[:])[:agentHashLen]
 }
 
-// SetRuntime records the runtime brig drives: hull, nerdctl or docker.
+// SetRuntime records the kind of the runtime brig drives, which is hull.
 func SetRuntime(kind string) {
 	set("runtime", kind)
 }

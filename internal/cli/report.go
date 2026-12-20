@@ -128,7 +128,7 @@ func reportCmd(stdout, stderr io.Writer, args []string) error {
 		in.SessionRecord = reportSessionRecord(cfg)
 		var gw runtime.GatewayFiles
 		in.Logs, gw = reportLogs(cfg, rt, name)
-		in.GatewayPIDFile, in.GatewayAlways, in.GatewayOwns = gw.PID, gw.Always, gw.Owns
+		in.GatewayPIDFile, in.GatewayOwns = gw.PID, gw.Owns
 		in.Tmpfs = reportTmpfs(cfg.Profile)
 	}
 	return writeReport(stdout, stderr, f, rt, in)

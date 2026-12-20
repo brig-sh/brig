@@ -18,9 +18,8 @@ import (
 // because a hole nobody was told about is the kind that matters.
 //
 // The mechanism is the gateway's, on both operating systems. On hvi brig owns
-// a user-mode gateway and asks it to forward; see gatewayapi.go. On Linux the
-// container runtime publishes, which it can only do when the sandbox is
-// created; see nerdctl.runArgs.
+// a user-mode gateway and asks it to forward; see gatewayapi.go. hull on Linux
+// asks its own gateway the same way; see linuxUnpublishable.
 
 // offlinePublishError refuses a sandbox that publishes a port and has no
 // network to publish it from.

@@ -403,3 +403,45 @@ func TestLinuxMonitorBinaryFollowsTheRun(t *testing.T) {
 		t.Errorf("LinuxMonitorBinary(bhyve) = %q, want the error a run gives", got)
 	}
 }
+
+// stageBootAssets writes the pair a genericBoot profile needs and points
+// BRIG_BOOT_ASSETS at them, returning the paths the annotations should carry.
+func stageBootAssets(t *testing.T) (kernel, initrd string) {
+	t.Helper()
+	dir := t.TempDir()
+	kernel = filepath.Join(dir, bootKernelName())
+	initrd = filepath.Join(dir, bootInitrdName)
+	for _, p := range []string{kernel, initrd} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("BRIG_BOOT_ASSETS", dir)
+	return kernel, initrd
+}
+
+// The guest architecture follows the host, and a Linux kernel is named for the
+// architecture it boots.
+func TestBootKernelNameFollowsArch(t *testing.T) {
+	got := bootKernelName()
+	if got != "Image" && got != "bzImage" {
+		t.Fatalf("unexpected kernel name %q", got)
+	}
+}
+
+func TestBootArtifactsReportsWhichFileIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	// Only the initrd: the kernel is the one that should be named.
+	if err := os.WriteFile(filepath.Join(dir, bootInitrdName), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIG_BOOT_ASSETS", dir)
+
+	_, _, err := bootArtifacts(nil, nil)
+	if err == nil {
+		t.Fatal("expected a missing kernel to fail")
+	}
+	if !strings.Contains(err.Error(), bootKernelName()) {
+		t.Errorf("error does not name the missing kernel: %v", err)
+	}
+}

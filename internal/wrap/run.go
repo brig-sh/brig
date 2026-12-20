@@ -161,7 +161,7 @@ func (c *Config) backendRefusal(hypervisor string) error {
 	// It failed at the boot bundle, after the verify and the fetch, as a
 	// refused verification, and named neither version (#791). The version is
 	// the one the run reads for PinsDigest anyway, so asking it here starts no
-	// process of its own. nerdctl is not asked.
+	// process of its own. A runtime that is not hull is not asked.
 	if err := runtime.CheckHull(c.Runtime); err != nil {
 		return err
 	}
@@ -186,9 +186,9 @@ func (c *Config) backendRefusal(hypervisor string) error {
 // --shared-dir in internal/runtime/hull.go). A unix socket is a host kernel
 // object, and a guest kernel that finds the socket file on such a mount has
 // nothing to connect to, so a guest there cannot reach a control socket
-// through its mount. nerdctl and docker bind-mount with -v, and a container
-// that shares the host kernel connects through a bind mount as the host
-// would. A runtime brig cannot name is held to the refusal.
+// through its mount. A runtime that bind-mounts them into a guest on the host
+// kernel would let it connect through the mount as the host would, so a
+// runtime brig cannot name is held to the refusal.
 func (c *Config) mountRefusal() error {
 	if c.Runtime != nil && c.Runtime.Kind() == "hull" {
 		return nil
@@ -213,8 +213,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return err
 	}
 	// Before every refusal below, and before the runtime is asked anything: a
-	// nerdctl with no configuration of the bundle's cannot reach its containerd,
-	// and that failure stops the run without naming the launcher.
+	// runtime with no configuration of the bundle's cannot reach its
+	// containerd, and that failure stops the run without naming the launcher.
 	c.warnBundleEnv()
 	// The first refusal. See sessionRefusal.
 	if err := c.sessionRefusal(); err != nil {
@@ -642,8 +642,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		Progress: c.runtimeOutput(),
 		Notice:   c.runtimeNotice(),
 	}
-	// hull reports a pull, which nests in this phase. nerdctl does not, so its
-	// pull shows as the boot.
+	// hull reports a pull, which nests in this phase. A runtime that does not
+	// shows its pull as the boot.
 	end := c.phase("starting sandbox " + c.VMName)
 	err = c.Runtime.Run(spec)
 	end()
@@ -892,8 +892,8 @@ func (c *Config) warnGuestLog() {
 	raw, rawErr := &tailBuffer{limit: guestLogBytes}, &tailBuffer{limit: guestLogBytes}
 	ctx, cancel := context.WithTimeout(context.Background(), guestLogTimeout)
 	defer cancel()
-	// The whole log, cut here: nerdctl 2.3.5's --tail 40 returned a fragment of
-	// the last line and lost the line that said why the guest died. That costs a
+	// The whole log, cut here: a runtime's own --tail 40 has returned a
+	// fragment of the last line and lost the line that said why the guest died. That costs a
 	// long read on a sandbox that ran for days, and only on the way to a failure.
 	// Best effort, since a runtime with no log leaves the message that follows as
 	// it was.
@@ -903,10 +903,9 @@ func (c *Config) warnGuestLog() {
 	if ctx.Err() != nil {
 		return
 	}
-	// The guest's console is the log's stdout on nerdctl, and virtiofsd and the
-	// monitor are its stderr. On hull, stderr is hull's own. Read together they
-	// interleave mid-line, and the runtime's words would read as the guest's, so
-	// each has its own heading. The deciding line can be in either.
+	// The guest's console is the log's stdout, and stderr is the runtime's
+	// own. Read together they interleave mid-line, and the runtime's words
+	// would read as the guest's, so each has its own heading. The deciding line can be in either.
 	c.warnLogLines("the log of the sandbox ends with", raw)
 	c.warnLogLines("the runtime's error output ends with", rawErr)
 }

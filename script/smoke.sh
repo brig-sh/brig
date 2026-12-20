@@ -2716,243 +2716,6 @@ case "$out" in
   *) bad "ls with no runtime points at getting one -- got: $out" ;;
 esac
 
-echo "== docker fallback =="
-# With no nerdctl on PATH the nerdctl runtime drives docker. It used to do that
-# with no output, so someone who installed brig for a microVM boundary got
-# docker and no line said so (#30). The stubs answer every call with nothing,
-# which is all info needs from them.
-fb="$WORK/fallback-bin"
-mkdir -p "$fb"
-printf '#!/bin/sh\n' > "$fb/docker"
-chmod +x "$fb/docker"
-out="$(PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN= "$WORK/brig" info claude 2>&1)"
-case "$out" in
-  *"brig is driving docker"*) ok "docker taken from PATH is reported" ;;
-  *) bad "docker taken from PATH is reported -- got: $out" ;;
-esac
-# The quiet cases also check that info exited 0 and resolved the binary they
-# are about. A missing note from an info that failed early proves nothing.
-out="$(PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN=docker "$WORK/brig" info claude 2>&1)"; rc=$?
-[ "$rc" = 0 ] && ok "info with docker named exits 0" || bad "info with docker named exits 0 -- got $rc: $out"
-case "$out" in
-  *"runtime docker ($fb/docker)"*) ok "info with docker named resolves the stub docker" ;;
-  *) bad "info with docker named resolves the stub docker -- got: $out" ;;
-esac
-case "$out" in
-  *"brig is driving docker"*) bad "docker named by BRIG_RUNTIME_BIN is not a fallback -- got: $out" ;;
-  *) ok "docker named by BRIG_RUNTIME_BIN is not a fallback" ;;
-esac
-# ls -q does not lower verbosity, so ls skips the note itself under -q. Plain
-# ls goes first: an empty stderr from ls -q then means the guard held, not that
-# ls never asked.
-out="$(PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN= "$WORK/brig" ls 2>&1)"
-case "$out" in
-  *"brig is driving docker"*) ok "ls reports docker taken from PATH" ;;
-  *) bad "ls reports docker taken from PATH -- got: $out" ;;
-esac
-PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN= "$WORK/brig" ls -q \
-  > "$WORK/fallback-ls.out" 2> "$WORK/fallback-ls.err"; rc=$?
-[ "$rc" = 0 ] && ok "ls -q on the docker fallback exits 0" \
-  || bad "ls -q on the docker fallback exits 0 -- got $rc: $(cat "$WORK/fallback-ls.err")"
-[ -s "$WORK/fallback-ls.err" ] \
-  && bad "ls -q leaves out the fallback note -- got: $(cat "$WORK/fallback-ls.err")" \
-  || ok "ls -q leaves out the fallback note"
-printf '#!/bin/sh\n' > "$fb/nerdctl"
-chmod +x "$fb/nerdctl"
-out="$(PATH="$fb" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN= "$WORK/brig" info claude 2>&1)"; rc=$?
-[ "$rc" = 0 ] && ok "info with nerdctl found exits 0" || bad "info with nerdctl found exits 0 -- got $rc: $out"
-case "$out" in
-  *"runtime nerdctl ($fb/nerdctl)"*) ok "info with nerdctl found resolves the stub nerdctl" ;;
-  *) bad "info with nerdctl found resolves the stub nerdctl -- got: $out" ;;
-esac
-case "$out" in
-  *"brig is driving docker"*) bad "nerdctl found says nothing about docker -- got: $out" ;;
-  *) ok "nerdctl found says nothing about docker" ;;
-esac
-
-echo "== runc shim refusal =="
-# BRIG_CONTAINERD_RUNTIME=containerd-shim-runc-v2 booted a plain container on
-# the host kernel (#468). The unit tests show the refusal; this shows it comes
-# first, before any image fetch or boot step reaches the runtime. The stub
-# nerdctl logs every call, so "nothing was started" is read from the log, and a
-# control run on the urunc shim proves the log would show a run if brig made
-# one. The nerdctl adapter's shim choice is Linux only.
-if [ "$(uname -s)" = Linux ]; then
-  nrc="$WORK/nrc"
-  mkdir -p "$nrc/ws" "$nrc/state" "$nrc/gw"
-  cat > "$nrc/nerdctl" <<'STUB'
-#!/bin/sh
-{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$NRC_LOG"
-exit 0
-STUB
-  chmod +x "$nrc/nerdctl"
-  nrc_brig() {
-    NRC_LOG="$nrc/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrc/nerdctl" \
-      BRIG_WORKSPACE="$nrc/ws" BRIG_STATE_DIR="$nrc/state" BRIG_GATEWAY_DIR="$nrc/gw" \
-      BRIG_CONTAINERD_RUNTIME="$1" "$WORK/brig" run claude -p hi
-  }
-  for shim in containerd-shim-runc-v2 containerd-shim-runc-v1 /usr/bin/containerd-shim-runc-v2; do
-    : > "$nrc/argv.log"
-    nrc_brig "$shim" > /dev/null 2> "$nrc/refuse.err"; rc=$?
-    [ "$rc" != 0 ] && ok "$shim exits non-zero" \
-      || bad "$shim exits non-zero -- got $rc"
-    grep -q "refusing BRIG_CONTAINERD_RUNTIME=$shim" "$nrc/refuse.err" \
-      && ok "$shim is refused" \
-      || bad "$shim is refused -- got: $(cat "$nrc/refuse.err")"
-    if grep -E '^argv: (run|create|start|pull|exec|load|build|network create) ' "$nrc/argv.log" > "$nrc/started.log"; then
-      bad "$shim reached the runtime -- got: $(cat "$nrc/started.log")"
-    else
-      ok "$shim reaches no run, create or pull"
-    fi
-  done
-  : > "$nrc/argv.log"
-  nrc_brig io.containerd.urunc.v2 > /dev/null 2>&1
-  grep -q '^argv: run ' "$nrc/argv.log" \
-    && ok "the urunc shim does reach run, so the log can show one" \
-    || bad "the urunc shim reaches run -- got: $(cat "$nrc/argv.log")"
-
-  # --isolation microvm (#30) refuses every way of not getting a microVM, with
-  # exit 7, and a shim brig cannot place is one of them: without the flag it
-  # boots, which the control below shows, so the refusal is the flag's.
-  nrc_iso() {
-    NRC_LOG="$nrc/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrc/nerdctl" \
-      BRIG_WORKSPACE="$nrc/ws" BRIG_STATE_DIR="$nrc/state" BRIG_GATEWAY_DIR="$nrc/gw" \
-      BRIG_CONTAINERD_RUNTIME="$1" "$WORK/brig" run --isolation microvm claude -p hi
-  }
-  for shim in io.containerd.kata.v2 runc containerd-shim-runc-v2; do
-    : > "$nrc/argv.log"
-    nrc_iso "$shim" > /dev/null 2> "$nrc/iso.err"; rc=$?
-    [ "$rc" = 7 ] && ok "--isolation microvm on $shim exits 7" \
-      || bad "--isolation microvm on $shim exits 7 -- got $rc: $(cat "$nrc/iso.err")"
-    grep -q 'BRIG_CONTAINERD_RUNTIME' "$nrc/iso.err" \
-      && ok "the refusal for $shim names the setting" \
-      || bad "the refusal for $shim names the setting -- got: $(cat "$nrc/iso.err")"
-    if grep -E '^argv: (run|create|start|pull|exec|load|build|network create) ' "$nrc/argv.log" > "$nrc/started.log"; then
-      bad "--isolation microvm on $shim reached the runtime -- got: $(cat "$nrc/started.log")"
-    else
-      ok "--isolation microvm on $shim reaches no run, create or pull"
-    fi
-  done
-  : > "$nrc/argv.log"
-  nrc_brig io.containerd.kata.v2 > /dev/null 2>&1
-  grep -q '^argv: run ' "$nrc/argv.log" \
-    && ok "a shim brig cannot place boots without the flag" \
-    || bad "a shim brig cannot place boots without the flag -- got: $(cat "$nrc/argv.log")"
-  : > "$nrc/argv.log"
-  nrc_iso io.containerd.urunc.v2 > /dev/null 2>&1; rc=$?
-  grep -q '^argv: run ' "$nrc/argv.log" \
-    && ok "--isolation microvm on the urunc shim reaches run" \
-    || bad "--isolation microvm on the urunc shim reaches run -- got $rc: $(cat "$nrc/argv.log")"
-
-  # The flag is refused where it would be handed to the agent, and the run boot
-  # without the requirement, and only there. After -- it is the agent's, and in
-  # the command of exec it is the guest's: both went through before the flag
-  # existed, and the advice to put it before the profile is wrong for them.
-  nrc_tail() {
-    NRC_LOG="$nrc/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrc/nerdctl" \
-      BRIG_WORKSPACE="$nrc/ws" BRIG_STATE_DIR="$nrc/state" BRIG_GATEWAY_DIR="$nrc/gw" \
-      BRIG_CONTAINERD_RUNTIME=io.containerd.urunc.v2 "$WORK/brig" "$@"
-  }
-  : > "$nrc/argv.log"
-  nrc_tail run claude -p hi --isolation microvm > /dev/null 2> "$nrc/tail.err"; rc=$?
-  { [ "$rc" = 2 ] && grep -q 'before the profile' "$nrc/tail.err"; } \
-    && ok "--isolation in the agent's arguments exits 2 and says where it goes" \
-    || bad "--isolation in the agent's arguments exits 2 -- got $rc: $(cat "$nrc/tail.err")"
-  if grep -E '^argv: (run|create|start|pull) ' "$nrc/argv.log" > /dev/null; then
-    bad "--isolation in the agent's arguments reached the runtime"
-  else
-    ok "--isolation in the agent's arguments boots nothing"
-  fi
-  : > "$nrc/argv.log"
-  nrc_tail run claude --resume -- --isolation x > /dev/null 2> "$nrc/tail.err"
-  grep -q "stands here in the agent's arguments" "$nrc/tail.err" \
-    && bad "--isolation after -- was refused: $(cat "$nrc/tail.err")" \
-    || ok "--isolation after -- is the agent's and is not refused"
-  grep -q '^argv: run ' "$nrc/argv.log" \
-    && ok "the line with --isolation after -- boots" \
-    || bad "the line with --isolation after -- boots -- got: $(cat "$nrc/argv.log")"
-  nrc_tail exec claude mytool --isolation strict > /dev/null 2> "$nrc/tail.err"
-  grep -q "stands here in the agent's arguments" "$nrc/tail.err" \
-    && bad "--isolation in an exec command was refused: $(cat "$nrc/tail.err")" \
-    || ok "--isolation in an exec command is the guest's and is not refused"
-
-  # brig info boots nothing, and a script uses it as the check before a run, so
-  # with the requirement it refuses on the ground run does: the same exit 7, and
-  # no report printed. Without the flag it reports as before.
-  nrc_info() {
-    NRC_LOG="$nrc/argv.log" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrc/nerdctl" \
-      BRIG_WORKSPACE="$nrc/ws" BRIG_STATE_DIR="$nrc/state" BRIG_GATEWAY_DIR="$nrc/gw" \
-      BRIG_CONTAINERD_RUNTIME="$1" "$WORK/brig" info "${@:2}"
-  }
-  for shim in io.containerd.kata.v2 runc; do
-    out="$(nrc_info "$shim" --isolation microvm claude 2> "$nrc/info.err")"; rc=$?
-    { [ "$rc" = 7 ] && [ -z "$out" ] && grep -q 'BRIG_CONTAINERD_RUNTIME' "$nrc/info.err"; } \
-      && ok "info --isolation microvm on $shim exits 7, names the setting and prints no report" \
-      || bad "info --isolation microvm on $shim -- got $rc: $out $(cat "$nrc/info.err")"
-  done
-  out="$(nrc_info io.containerd.urunc.v2 --isolation microvm claude 2> /dev/null)"; rc=$?
-  { [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'ISOLATION'; } \
-    && ok "info --isolation microvm on the urunc shim reports" \
-    || bad "info --isolation microvm on the urunc shim -- got $rc: $out"
-  out="$(nrc_info io.containerd.kata.v2 claude 2> /dev/null)"; rc=$?
-  { [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'ISOLATION'; } \
-    && ok "info without the flag still reports on a shim brig cannot place" \
-    || bad "info without the flag on a shim brig cannot place -- got $rc: $out"
-
-  # A run that finds its sandbox already up boots nothing, so what a boot would
-  # get says nothing about the guest it uses: that guest stands on the shim it
-  # was created with, which the environment may no longer name. The stub below is
-  # a nerdctl whose sandbox is up, and inspect says which shim it was created
-  # with. The variable that chose a shim brig cannot place is unset, so only the
-  # sandbox itself can show the problem.
-  nrj="$WORK/nrj"
-  mkdir -p "$nrj/ws" "$nrj/state" "$nrj/gw"
-  cat > "$nrj/nerdctl" <<'STUB'
-#!/bin/sh
-{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "$NRJ_LOG"
-case "$1" in
-ps)
-  case "$*" in
-  *" -a "*) printf 'brig-claude-code\tUp 5 minutes\n' ;;
-  *) echo brig-claude-code ;;
-  esac ;;
-inspect) case "$*" in *HostConfig.Runtime*) echo "$NRJ_SHIM" ;; esac ;;
-esac
-exit 0
-STUB
-  chmod +x "$nrj/nerdctl"
-  nrj_brig() {
-    NRJ_LOG="$nrj/argv.log" NRJ_SHIM="$1" BRIG_RUNTIME=nerdctl BRIG_RUNTIME_BIN="$nrj/nerdctl" \
-      BRIG_WORKSPACE="$nrj/ws" BRIG_STATE_DIR="$nrj/state" BRIG_GATEWAY_DIR="$nrj/gw" \
-      BRIG_CONTAINERD_RUNTIME="" "$WORK/brig" run --isolation microvm claude -p hi
-  }
-  for shim in io.containerd.kata.v2 io.containerd.runc.v2; do
-    : > "$nrj/argv.log"
-    nrj_brig "$shim" > /dev/null 2> "$nrj/join.err"; rc=$?
-    { [ "$rc" = 7 ] && grep -q 'already up' "$nrj/join.err" && grep -q 'brig rm' "$nrj/join.err"; } \
-      && ok "--isolation microvm over a running sandbox on $shim exits 7 and says to remove it" \
-      || bad "--isolation microvm over a running sandbox on $shim -- got $rc: $(cat "$nrj/join.err")"
-    if grep -E '^argv: (run|create|start|exec) ' "$nrj/argv.log" > "$nrj/started.log"; then
-      bad "--isolation microvm over a running sandbox on $shim reached the runtime -- got: $(cat "$nrj/started.log")"
-    else
-      ok "--isolation microvm over a running sandbox on $shim joins nothing"
-    fi
-  done
-  # Over a microVM the run is not refused for its isolation, and the runtime was
-  # asked what the sandbox stands on. The stub answers nothing a joined run asks
-  # about its network, so what happens after that is not this test's business.
-  : > "$nrj/argv.log"
-  nrj_brig io.containerd.urunc.v2 > /dev/null 2> "$nrj/join.err"
-  grep -q 'this run would stand on' "$nrj/join.err" \
-    && bad "--isolation microvm over a running microVM was refused for its isolation: $(cat "$nrj/join.err")" \
-    || ok "--isolation microvm over a running microVM is not refused for its isolation"
-  grep -q '^argv: inspect --format {{.HostConfig.Runtime}} brig-claude-code' "$nrj/argv.log" \
-    && ok "the runtime was asked what the running sandbox stands on" \
-    || bad "the runtime was asked what the running sandbox stands on -- got: $(cat "$nrj/argv.log")"
-else
-  echo "  --   not Linux, skipping the runc shim refusal"
-fi
-
 echo "== hull on Linux: refusals and run line =="
 # A hull built for Linux ends its --version with linux/<arch>, and brig drives
 # that one as the Linux hull. The stub says so through STUB_HULL_VERSION. A
@@ -3163,9 +2926,8 @@ YAML
     || bad "the forwarded value reaches hull on Linux through its environment -- got: $(grep '^env-gh:' "$lh/argv.log")"
   lh_brig rm --all -y > /dev/null 2>&1
 
-  # info names the hull it found on PATH, as it names the docker or nerdctl it
-  # found above. The stub's directory goes first, so a hull installed on this
-  # host is not the one found.
+  # info names the hull it found on PATH. The stub's directory goes first, so
+  # a hull installed on this host is not the one found.
   mkdir -p "$lh/bin"
   ln -sf "$WORK/hull" "$lh/bin/hull"
   out="$(PATH="$lh/bin:$PATH" BRIG_RUNTIME_BIN= lh_brig info claude 2>&1)"; rc=$?
@@ -3176,10 +2938,8 @@ YAML
     *) bad "info with hull found on PATH resolves the stub hull -- got: $out" ;;
   esac
 
-  # --isolation microvm, on the runtime that is the default. hull on Linux
-  # boots every sandbox in a microVM, so the requirement is met and the run
-  # boots; the refusals with exit 7 are the nerdctl section's, which has a
-  # shim that is not one.
+  # --isolation microvm, on the runtime brig drives. hull on Linux boots every
+  # sandbox in a microVM, so the requirement is met and the run boots.
   : > "$lh/argv.log"
   lh_brig run --isolation microvm claude -p hi > /dev/null 2> "$lh/iso-req.err"; rc=$?
   { [ "$rc" = 0 ] && grep -q '^argv: run ' "$lh/argv.log"; } \
@@ -3200,8 +2960,8 @@ YAML
     || bad "--isolation microvm over a running microVM on hull on Linux joins it -- got $rc: $(cat "$lh/iso-join.err") $(grep '^argv: ' "$lh/argv.log")"
   lh_brig rm --all -y > /dev/null 2>&1
 
-  # The flag is refused where it would be handed to the agent, and only there,
-  # on hull as on nerdctl: the grammar is brig's, not the runtime's.
+  # The flag is refused where it would be handed to the agent, and only there:
+  # the grammar is brig's, not the runtime's.
   : > "$lh/argv.log"
   lh_brig run claude -p hi --isolation microvm > /dev/null 2> "$lh/tail.err"; rc=$?
   { [ "$rc" = 2 ] && grep -q 'before the profile' "$lh/tail.err"; } \
@@ -3265,6 +3025,53 @@ PATH="" BRIG_RUNTIME_BIN= "$WORK/brig" run claude -d > /dev/null 2>&1; rc=$?
 # A runtime that is named and broken is the same class to a script: also 4.
 BRIG_RUNTIME=podman "$WORK/brig" run claude -d > /dev/null 2>&1; rc=$?
 [ "$rc" = 4 ] && ok "an unknown BRIG_RUNTIME exits 4" || bad "an unknown BRIG_RUNTIME exits 4 -- got $rc"
+# BRIG_RUNTIME=nerdctl names the runtime brig no longer drives. It is the
+# same class, on every verb that needs a runtime, ls included: it is a setting
+# to change, not a runtime to install, so nothing degrades over it. The
+# message names hull and says to unset the variable.
+for verb in "run claude -d" ls "info claude"; do
+  : > "$STUB_LOG"
+  out="$(BRIG_RUNTIME=nerdctl "$WORK/brig" $verb 2>&1)"; rc=$?
+  { [ "$rc" = 4 ] && case "$out" in *"BRIG_RUNTIME=nerdctl was removed"*"drives hull alone"*"Unset BRIG_RUNTIME"*) true ;; *) false ;; esac; } \
+    && ok "BRIG_RUNTIME=nerdctl on brig ${verb%% *} exits 4 and names hull" \
+    || bad "BRIG_RUNTIME=nerdctl on brig ${verb%% *} exits 4 and names hull -- got $rc: $out"
+  [ -s "$STUB_LOG" ] && bad "BRIG_RUNTIME=nerdctl on brig ${verb%% *} asked the runtime: $(cat "$STUB_LOG")" \
+    || ok "BRIG_RUNTIME=nerdctl on brig ${verb%% *} asks the runtime nothing"
+done
+out="$(BRIG_RUNTIME=docker "$WORK/brig" ls 2>&1)"; rc=$?
+{ [ "$rc" = 4 ] && case "$out" in *'unknown BRIG_RUNTIME "docker" (want hull)'*) true ;; *) false ;; esac; } \
+  && ok "BRIG_RUNTIME=docker is an unknown runtime and exits 4" \
+  || bad "BRIG_RUNTIME=docker is an unknown runtime and exits 4 -- got $rc: $out"
+# BRIG_CONTAINERD_RUNTIME chose the shim the nerdctl runtime booted on. hull
+# boots on urunc whatever it says, so a set one is refused as a removed
+# BRIG_TEMPLATE_DIR is, before anything reaches the runtime. Empty is unset.
+: > "$STUB_LOG"
+out="$(BRIG_CONTAINERD_RUNTIME=io.containerd.kata.v2 "$WORK/brig" run claude -d 2>&1)"; rc=$?
+{ [ "$rc" != 0 ] && case "$out" in *"BRIG_CONTAINERD_RUNTIME was removed"*"Unset it"*) true ;; *) false ;; esac; } \
+  && ok "a set BRIG_CONTAINERD_RUNTIME is refused" \
+  || bad "a set BRIG_CONTAINERD_RUNTIME is refused -- got $rc: $out"
+[ -s "$STUB_LOG" ] && bad "a set BRIG_CONTAINERD_RUNTIME reached the runtime: $(cat "$STUB_LOG")" \
+  || ok "a set BRIG_CONTAINERD_RUNTIME reaches no runtime"
+out="$(BRIG_CONTAINERD_RUNTIME= "$WORK/brig" ls 2>&1)"; rc=$?
+[ "$rc" = 0 ] && ok "an empty BRIG_CONTAINERD_RUNTIME is not refused" \
+  || bad "an empty BRIG_CONTAINERD_RUNTIME is not refused -- got $rc: $out"
+# A Linux host with no hull gets one answer, which names the runtime bundle
+# that carries one. A nerdctl or a docker on PATH is not looked for: the stubs
+# log a call, and none may come.
+if [ "$(uname -s)" = Linux ]; then
+  nh="$WORK/nohull"
+  mkdir -p "$nh"
+  for name in nerdctl docker; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/started"\n' "$name" "$nh" > "$nh/$name"
+    chmod +x "$nh/$name"
+  done
+  out="$(PATH="$nh" BRIG_RUNTIME_BIN= "$WORK/brig" run claude -d 2>&1)"; rc=$?
+  { [ "$rc" = 4 ] && case "$out" in *"brig drives hull, and none was there"*"runtime bundle"*BRIG_RUNTIME_BIN*) true ;; *) false ;; esac; } \
+    && ok "a Linux host with no hull exits 4 and names the runtime bundle" \
+    || bad "a Linux host with no hull exits 4 and names the runtime bundle -- got $rc: $out"
+  [ -e "$nh/started" ] && bad "a Linux host with no hull started another runtime: $(cat "$nh/started")" \
+    || ok "a Linux host with no hull starts no nerdctl or docker on PATH"
+fi
 # So is a BRIG_RUNTIME_BIN pointing at nothing. It used to be taken on trust and
 # reach the first exec, which failed as "cannot tell whether the sandbox is
 # already running" with exit 1 and no mention of the variable that caused it.

@@ -14,7 +14,7 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
-// A guest of hull on hvi or of nerdctl reaches its endpoint routes at
+// A guest of hull on hvi, on macOS or on Linux, reaches its endpoint routes at
 // https://brig.internal/<sandbox>/r/<route>. The runtime answers the name
 // with the sandbox gateway's own address and diverts its port 443 to the
 // broker's divert socket, where the broker serves TLS with a certificate the
@@ -173,6 +173,6 @@ func (c *Config) brigInternalRefusal(what string) error {
 		}
 	}
 	return fmt.Errorf("%s is served to the guest at %s, and %s cannot route it: %s; "+
-		"it runs on hull with the hvi backend (BRIG_HYPERVISOR=hvi) and on nerdctl with urunc; run there",
+		"it runs on hull with the hvi backend (BRIG_HYPERVISOR=hvi); run there",
 		what, injector.BrigInternal, c.routePath(), why)
 }

@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -610,19 +609,15 @@ func (c Config) markRevoked(deployment string, logf func(string, ...any)) {
 
 // runtimeName is the runtime the sandboxes are reported under: the kind of rt,
 // the runtime the agent lists and stops them with, which is the one brig ls
-// drives. The platform alone does not say: a Linux host that carries hull runs
-// its sandboxes on hull, and BRIG_RUNTIME names either runtime anywhere. With
-// no runtime, or one that names no kind, it is the platform's default.
+// drives. With no runtime, or one that names no kind, it is hull, the one
+// runtime brig drives on every platform.
 func runtimeName(rt sandboxRuntime) string {
 	if k, ok := rt.(interface{ Kind() string }); ok {
 		if kind := k.Kind(); kind != "" {
 			return kind
 		}
 	}
-	if runtime.GOOS == "darwin" {
-		return "hull"
-	}
-	return "nerdctl"
+	return "hull"
 }
 
 func orDefault(d, def time.Duration) time.Duration {

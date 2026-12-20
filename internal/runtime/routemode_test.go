@@ -10,13 +10,12 @@ import (
 )
 
 // The endpoint mode is served over brig.internal on the run paths that give
-// the guest a gateway brig owns: hull on hvi and nerdctl on urunc. Every
-// other path is refused with its reason and serves no mode: hull on vz and
-// qemu take their network from vmnet, docker manages its own bridges,
-// nerdctl on runc gives the guest the host's own kernel, and a backend the
-// table does not know has no answer.
+// the guest a gateway brig owns: hull on hvi and hull on Linux. Every other
+// path is refused with its reason and serves no mode: hull on vz and qemu
+// take their network from vmnet, and a runtime or backend the table does not
+// know has no answer.
 func TestEndpointIsServedOverBrigInternalAndRefusedElsewhere(t *testing.T) {
-	for _, p := range []RunPath{{"hull", "hvi"}, {"nerdctl", uruncShim}} {
+	for _, p := range []RunPath{{"hull", "hvi"}, linuxHullPath} {
 		r := ModeAnswer(v1alpha1.ModeEndpoint, p)
 		if r.State != Enforced || r.Transport != transportBrigInternal ||
 			!strings.Contains(r.Line(), "transport: brig.internal") {
@@ -30,11 +29,10 @@ func TestEndpointIsServedOverBrigInternalAndRefusedElsewhere(t *testing.T) {
 		}
 	}
 	for p, want := range map[RunPath]string{
-		{"hull", "vz"}:                       "vz takes its network from vmnet",
-		{"hull", "qemu"}:                     "qemu takes its network from vmnet",
-		{"docker", anyBackend}:               "docker manages its own bridges",
-		{"nerdctl", "io.containerd.runc.v2"}: "brig boots no shim that gives the guest the host's own kernel",
-		{"nerdctl", "unknown1"}:              "brig holds no answer for this run path",
+		{"hull", "vz"}:        "vz takes its network from vmnet",
+		{"hull", "qemu"}:      "qemu takes its network from vmnet",
+		{"hull", "unknown1"}:  "brig holds no answer for this run path",
+		{"other", anyBackend}: "brig holds no answer for this run path",
 	} {
 		err := RequireRouteMode(v1alpha1.ModeEndpoint, p)
 		var ce *CapabilityError
@@ -73,18 +71,12 @@ func TestCheckBrigInternal(t *testing.T) {
 	if err := CheckBrigInternal(routerOnly{kindOnly{kind: "hull"}, nil}, hvi, "isolated"); err != nil {
 		t.Errorf("a runtime that routes it: %v", err)
 	}
-	// hull takes a gateway of the sandbox's own on any posture; nerdctl
-	// needs the isolated one asked for.
-	if err := CheckBrigInternal(routerOnly{kindOnly{kind: "hull"}, nil}, hvi, "shared"); err != nil {
-		t.Errorf("hull on the shared posture: %v", err)
-	}
-	urunc := RunPath{"nerdctl", uruncShim}
-	if err := CheckBrigInternal(routerOnly{kindOnly{kind: "nerdctl"}, nil}, urunc, "shared"); err == nil ||
-		!strings.Contains(err.Error(), "--network isolated") {
-		t.Errorf("nerdctl on the shared posture: %v", err)
-	}
-	if err := CheckBrigInternal(routerOnly{kindOnly{kind: "nerdctl"}, nil}, urunc, "isolated"); err != nil {
-		t.Errorf("nerdctl isolated: %v", err)
+	// hull takes a gateway of the sandbox's own on any posture, on macOS and
+	// on Linux alike.
+	for _, p := range []RunPath{hvi, linuxHullPath} {
+		if err := CheckBrigInternal(routerOnly{kindOnly{kind: "hull"}, nil}, p, "shared"); err != nil {
+			t.Errorf("%s on the shared posture: %v", p, err)
+		}
 	}
 }
 
@@ -102,7 +94,6 @@ func (routerOnly) BrigInternalAddr(string) (netip.Addr, error) {
 func (r routerOnly) ProbeBrigInternal() error { return r.err }
 
 func TestRoutePathNamesTheBackend(t *testing.T) {
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
 	for _, c := range []struct {
 		rt   Runtime
 		hv   string
@@ -111,15 +102,13 @@ func TestRoutePathNamesTheBackend(t *testing.T) {
 		{kindOnly{kind: "hull"}, "", RunPath{"hull", "hvi"}},
 		{kindOnly{kind: "hull"}, "vz", RunPath{"hull", "vz"}},
 		{kindOnly{kind: "hull"}, "hvi", RunPath{"hull", "hvi"}},
-		{kindOnly{kind: "nerdctl"}, "", RunPath{"nerdctl", uruncShim}},
+		{&hull{bin: "hull", linux: true}, "", linuxHullPath},
+		{&hull{bin: "hull", linux: true}, "vz", linuxHullPath},
+		{kindOnly{kind: "other"}, "", RunPath{"other", anyBackend}},
 	} {
 		if got := RoutePath(c.rt, c.hv); got != c.want {
 			t.Errorf("RoutePath(%s, %q) = %v, want %v", c.rt.Kind(), c.hv, got, c.want)
 		}
-	}
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "io.containerd.runc.v2")
-	if got := RoutePath(kindOnly{kind: "nerdctl"}, ""); got != (RunPath{"nerdctl", "io.containerd.runc.v2"}) {
-		t.Errorf("RoutePath on runc = %v", got)
 	}
 }
 

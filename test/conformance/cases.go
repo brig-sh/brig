@@ -159,9 +159,9 @@ var cases = []testCase{
 		args: []string{"tcp", hostSvc}, want: expectDeny, mode: connectRefused},
 	{id: "metadata", policy: denyPolicy, title: "169.254.169.254",
 		args: []string{"tcp", "169.254.169.254:80"}, want: expectDeny, mode: connectRefused,
-		unprovenWhy: "a host outside a cloud has no metadata service",
 		// hull on Linux puts its guest behind the same gateway as hvi, so
-		// the same reset is its reason too.
+		// the same reset is its reason too. A backend with no reason here
+		// ends the case unproven without one, and the run fails.
 		unprovenOn: map[string]string{
 			"hvi":        "hull's gateway resets every connection to 169.254.0.0/16, with a policy or without one",
 			"hull-linux": "hull's gateway resets every connection to 169.254.0.0/16, with a policy or without one",
