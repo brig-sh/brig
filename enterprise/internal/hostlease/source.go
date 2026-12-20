@@ -231,14 +231,15 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 	}
 	tok := r.Token(d)
 	if tok.Err != nil {
-		// The run goes on as it does for a person who is not signed in, under
-		// the local policies, and is told once why: a failing store is not a
-		// sign-out, and the line names the store's failure.
-		say("brig: the sign-in for %s could not be read from brig's secret store (%s), so this run uses your local policies",
+		// A failing store is not a sign-out, and the line names the store's
+		// failure. The run then goes on exactly as for a read of the same
+		// store that timed out, through Decide: a store that answered fast
+		// with an error must not skip the revoked marker, the machine check
+		// and the refusal of an expired lease, which a slow one still gets.
+		say("brig: the sign-in for %s could not be read from brig's secret store (%s)",
 			d, nofireauth.CleanLine(tok.Err.Error()))
-		return Input{}, false
 	}
-	signedIn := tok.Token != "" || tok.Expired || tok.TimedOut || tok.Unaccepted != ""
+	signedIn := tok.Token != "" || tok.Expired || tok.TimedOut || tok.Unaccepted != "" || tok.Err != nil
 	if rerr != nil {
 		// Only a record that is not there means not enrolled. One that cannot
 		// be read may hold the pinned key, so with no key there is no lease to
