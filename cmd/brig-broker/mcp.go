@@ -95,6 +95,13 @@ type mcpServers struct {
 	workload secret.Workload
 	// servers are the sandbox's servers, expanded, by name.
 	servers map[string]mcpServer
+	// registration numbers this registration among the MCP registrations the
+	// broker was sent, from 1. It is not part of what sameMCP compares: the
+	// same servers again keep the stored data, and so the number, as they
+	// keep the tokens. A registration after a removal has another. A grant
+	// records the number it was placed for, and a call that was authorized
+	// under another one does not use it.
+	registration uint64
 }
 
 // mcpServer is one registered MCP server. source is not part of its
@@ -424,7 +431,11 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 		servers[e.Name] = mcpServer{server: e, source: source, supplied: supplied,
 			sendSandboxName: policy.MCPPresetSendsSandboxName(e.Preset)}
 	}
-	data := mcpServers{workload: secret.Workload{Sandbox: req.ID, Profile: req.Profile}, servers: servers}
+	// The number is drawn for every registration that is sent. One the
+	// registry refuses, or takes as the same servers again, leaves its number
+	// unused.
+	data := mcpServers{workload: secret.Workload{Sandbox: req.ID, Profile: req.Profile}, servers: servers,
+		registration: s.mcpRegistrations.Add(1)}
 	resp, status, err := s.registerService(mcpKind, req.ID, internal, data)
 	if err != nil {
 		serviceRefusal(w, err, status)
@@ -556,10 +567,27 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 	// nothing else. The grant is taken after the body is read and the slot is
 	// held, so a guest that trickles its body does not hold a grant that a
 	// revoke then waits for.
+	//
+	// The grant is asked for under the registration this call was authorized
+	// under. The body read above is the guest's to stretch, and the MCP
+	// servers can be removed and registered again meanwhile, with another url
+	// under the same name and a grant placed for it. This call still has the
+	// server of the old registration in srv, so that grant is not its grant.
+	// The end of the old registration also ends the call's context, and a
+	// transport that honours a context sends nothing for it. The check does
+	// not rest on that: the value never leaves the table for such a call, and
+	// the call gets an answer and an audit line instead of a cut connection.
 	var g *grant
 	if srv.server.Credential.Granted() {
 		var done func()
-		if g, done, ok = s.mcpGrant(id, name); !ok {
+		g, done, err = s.mcpGrant(id, name, reg.registration)
+		if errors.Is(err, broker.ErrGrantRegistration) {
+			http.Error(w, "brig broker: the credential granted to mcp server "+name+" was placed for another "+
+				"registration of the sandbox than the one this call was sent under", http.StatusForbidden)
+			refuse("grant.registration", http.StatusForbidden)
+			return
+		}
+		if err != nil {
 			http.Error(w, "brig broker: mcp server "+name+" takes a credential granted at run time, and none is "+
 				"granted to it now", http.StatusForbidden)
 			refuse("grant.missing", http.StatusForbidden)

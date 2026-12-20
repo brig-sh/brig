@@ -1,9 +1,13 @@
 package broker
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,30 +24,46 @@ const fakeGranted = "fake-granted-value-for-the-broker-tests"
 
 // fakeGrants is a Grants the tests fill by hand.
 type fakeGrants struct {
+	// h is the Handler the grants are placed for. newRig sets it.
+	h    *Handler
 	mu   sync.Mutex
 	live map[string]*fakeGrant
+	// under holds the registration each call of Use named, in order.
+	under []uint64
 	// asked counts the calls of Use, and done the uses given back.
 	asked, done atomic.Int64
 }
 
 type fakeGrant struct {
-	id        string
-	value     []byte
-	transport http.RoundTripper
-	ctx       context.Context
-	cancel    context.CancelFunc
+	id    string
+	value []byte
+	// registration is the registration of the sandbox when the grant was
+	// placed, as the owner of a grant records it.
+	registration uint64
+	transport    http.RoundTripper
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 func newFakeGrants() *fakeGrants { return &fakeGrants{live: map[string]*fakeGrant{}} }
 
-// place makes value the grant of route of sandbox, under id.
+// place makes value the grant of route of sandbox, under id, for the
+// registration the sandbox has now.
 func (f *fakeGrants) place(sandbox, route, id, value string) *fakeGrant {
 	g := &fakeGrant{id: id, value: []byte(value)}
+	g.registration, _ = f.h.Registration(sandbox)
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	f.mu.Lock()
 	f.live[sandbox+"/"+route] = g
 	f.mu.Unlock()
 	return g
+}
+
+// askedUnder is the registration each call of Use named, in order.
+func (f *fakeGrants) askedUnder() []uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.under)
 }
 
 // end removes the grant of route of sandbox and ends its context, as the
@@ -58,16 +78,20 @@ func (f *fakeGrants) end(sandbox, route string) {
 	}
 }
 
-func (f *fakeGrants) Use(sandbox, route string) (*GrantUse, bool) {
+func (f *fakeGrants) Use(sandbox, route string, registration uint64) (*GrantUse, error) {
 	f.asked.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.under = append(f.under, registration)
 	g := f.live[sandbox+"/"+route]
 	if g == nil {
-		return nil, false
+		return nil, ErrNoGrant
+	}
+	if g.registration != registration {
+		return nil, ErrGrantRegistration
 	}
 	return &GrantUse{ID: g.id, Value: g.value, Transport: g.transport, Context: g.ctx,
-		Done: func() { f.done.Add(1) }}, true
+		Done: func() { f.done.Add(1) }}, nil
 }
 
 // grantedRoute is a route written in full whose credential is granted at run
@@ -301,4 +325,111 @@ func TestTheEndOfAGrantCutsAStream(t *testing.T) {
 	}
 	r.lines++
 	wantAudit(t, r.lastAudit(), "check=grant.ended", "grant=g-1", "status=200")
+}
+
+// otherGranted is the value of a second grant, placed for a registration
+// that follows the first.
+const otherGranted = "fake-second-granted-value-for-the-broker-tests"
+
+// A request asks for the grant under the registration it was authorized
+// under, and a grant of another registration is refused to it.
+//
+// The guest holds its body back after its token was checked. Meanwhile the
+// sandbox is registered again with another upstream for the same route name,
+// and a grant is placed for that registration. The held request still has the
+// old upstream in hand. Measured before the check: it took the new grant and
+// sent its value to the old upstream, with status 200.
+func TestAHeldRequestDoesNotTakeAGrantOfTheNextRegistration(t *testing.T) {
+	oldUp, newUp := newUpstream(t, nil), newUpstream(t, nil)
+	grants := newFakeGrants()
+	r := newRig(t, oldUp, []Route{grantedRoute(t, "inventory", oldUp.URL)}, withGrants(grants))
+	first, ok := r.h.Registration("brig-a")
+	if !ok || first == 0 {
+		t.Fatalf("the registration of brig-a = %d, %v, want a number that is not zero", first, ok)
+	}
+	if other, _ := r.h.Registration("brig-b"); other == first {
+		t.Fatalf("brig-a and brig-b share the registration number %d", first)
+	}
+	grants.place("brig-a", "inventory", "g-1", fakeGranted)
+
+	// 100 Continue is sent when the handler first reads the body, which is
+	// after the token was verified against the first registration.
+	c, err := net.Dial("tcp", strings.TrimPrefix(r.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := fmt.Fprintf(c, "POST /brig-a/r/inventory/v2/items HTTP/1.1\r\nHost: x\r\n"+
+		"Authorization: Bearer %s\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+		r.mint("brig-a", "inventory")); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c)
+	if line, err := br.ReadString('\n'); err != nil || !strings.Contains(line, "100 Continue") {
+		t.Fatalf("the held request was answered %q, %v, want 100 Continue", line, err)
+	}
+	if _, err := br.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+
+	// Registered again, with the route of the same name at another upstream,
+	// and a grant placed for that registration.
+	if err := r.h.AddSandbox(Sandbox{ID: "brig-a", Profile: "claude-code",
+		Routes: []Route{grantedRoute(t, "inventory", newUp.URL)}}); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := r.h.Registration("brig-a")
+	if second == first || second == 0 {
+		t.Fatalf("the registration that replaced %d is numbered %d", first, second)
+	}
+	grants.place("brig-a", "inventory", "g-2", otherGranted)
+
+	if _, err := io.WriteString(c, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	wantStatus(t, resp, http.StatusForbidden)
+	if strings.Contains(string(body), otherGranted) || strings.Contains(string(body), fakeGranted) {
+		t.Errorf("the refusal holds a granted value: %q", body)
+	}
+	// The request did not go through r.do, which counts the lines.
+	r.lines++
+	line := r.lastAudit()
+	wantAudit(t, line, "check=grant.registration", "sandbox=brig-a", "route=inventory", "status=403")
+	if strings.Contains(line, "grant=") {
+		t.Errorf("the line of a request that was refused a grant names one:\n%s", line)
+	}
+	if n := oldUp.count(); n != 0 {
+		t.Errorf("the upstream of the old registration saw %d requests", n)
+	}
+	if n := newUp.count(); n != 0 {
+		t.Errorf("the upstream of the new registration saw %d requests for the held one", n)
+	}
+	if under := grants.askedUnder(); len(under) != 1 || under[0] != first {
+		t.Errorf("the held request asked for the grant under %v, want the registration it was authorized under, %d",
+			under, first)
+	}
+	if done := grants.done.Load(); done != 0 {
+		t.Errorf("a refused request gave back %d uses of a grant it never held", done)
+	}
+
+	// The grant is live for the registration it was placed for.
+	resp, _ = r.do("GET", "/brig-a/r/inventory/v2/items", bearer(r.mint("brig-a", "inventory")), "")
+	wantStatus(t, resp, http.StatusOK)
+	if got := newUp.last(t).header.Get("X-Api-Key"); got != otherGranted {
+		t.Errorf("the upstream of the new registration got X-Api-Key %q, want the value granted to it", got)
+	}
+	wantAudit(t, r.lastAudit(), "grant=g-2", "status=200")
+	if n := oldUp.count(); n != 0 {
+		t.Errorf("the upstream of the old registration saw %d requests", n)
+	}
+	if under := grants.askedUnder(); len(under) != 2 || under[1] != second {
+		t.Errorf("the request of the new registration asked under %v, want %d last", under, second)
+	}
 }
