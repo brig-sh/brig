@@ -69,6 +69,13 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		skip("the host record needs a keychain: " + err.Error())
 		return
 	}
+	// brig host enroll made a managed host's record with a one-time token.
+	// An enrollment over it would turn the host into a laptop that nobody
+	// asked for, so it is left alone, before any request.
+	if managedRecord(store, d) {
+		skip(fmt.Sprintf("this host is enrolled with %s as a managed host, and brig login does not replace that record. brig host status %s shows it", d, d))
+		return
+	}
 	rec, err := hostlease.Enroll(ctx, hostDeps(), d, token)
 	switch {
 	case errors.Is(err, hostlease.ErrRevoked):
@@ -236,4 +243,10 @@ func forgetHost(out io.Writer, d nofireauth.Deployment) {
 	if err := store.Delete(d.String()); err != nil && !errors.Is(err, hostlease.ErrNotFound) {
 		fmt.Fprintf(out, "Cannot remove the host record for %s from the keychain: %s. Delete the \"brig host\" item for it yourself.\n", d, nofireauth.CleanLine(err.Error()))
 	}
+}
+
+// managedRecord reports whether store holds a managed host's record for d.
+func managedRecord(store hostlease.Store, d nofireauth.Deployment) bool {
+	rec, err := store.Load(d.String())
+	return err == nil && rec.Managed
 }

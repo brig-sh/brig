@@ -301,6 +301,9 @@ func openRelaxHost(arg string) (relaxHost, error) {
 	if !found {
 		return relaxHost{}, fmt.Errorf("this host is not enrolled with %s. brig login enrolls it", d)
 	}
+	if err := laptopOnly(d, rec, "policy relax"); err != nil {
+		return relaxHost{}, err
+	}
 	tok := leaseToken(d)
 	if tok.Token == "" {
 		return relaxHost{}, fmt.Errorf("the sign-in to %s cannot be used. Run `brig login %s`", d, d)

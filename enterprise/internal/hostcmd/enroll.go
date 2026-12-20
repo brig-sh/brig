@@ -1,0 +1,237 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostcmd
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"syscall"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/login"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/buildinfo"
+	"github.com/brig-sh/brig/internal/cli"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+// The seams of brig host enroll that the tests replace.
+var (
+	// stdin is where --token-file - reads, and stdinIsTerminal says whether
+	// it is a terminal.
+	stdin           io.Reader = os.Stdin
+	stdinIsTerminal           = func() bool { return wrap.IsTerminal(os.Stdin) }
+	// enrollDeps is what the enrollment reads from the host, as brig login
+	// reads it.
+	enrollDeps = func() hostlease.Deps {
+		return hostlease.Deps{Hostname: hostlease.HostName, Version: buildinfo.Read().Version}
+	}
+)
+
+// maxTokenFile bounds the read of a token. A token is 49 bytes.
+const maxTokenFile = 4 << 10
+
+// enrollCmd is brig host enroll <deployment URL> --token-file PATH
+// [--trust-env]. A server has no person signed in, so an administrator mints a
+// one-time token in the Control Room and the server enrolls with it. Each step
+// that can fail without the network fails before the request, so a token is
+// spent only on a request that can be kept.
+func enrollCmd(out io.Writer, args []string) error {
+	// Before the flags are parsed: a flag error can quote the argument.
+	if tokenOnCommandLine(args) {
+		return cli.Usagef("brig host enroll: an argument looks like an enrollment token, and a command line is visible to every process on this host. Brig did not print it. Put the token in a file and pass --token-file PATH, or pipe it to --token-file -")
+	}
+	var tokenFile string
+	var trustEnv bool
+	arg, help, err := parse("enroll", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&tokenFile, "token-file", "", "")
+		fs.BoolVar(&trustEnv, "trust-env", false, "")
+	})
+	if err != nil {
+		return err
+	}
+	if help {
+		_, err := io.WriteString(out, hostUsage)
+		return err
+	}
+	if arg == "" || tokenFile == "" {
+		return cli.Usagef("usage: brig host enroll URL --token-file PATH [--trust-env]")
+	}
+	if err := hostlease.CheckHostNameEnv(); err != nil {
+		return err
+	}
+	d, err := nofireauth.ParseDeployment(arg)
+	if err != nil {
+		return errors.New(clean(err.Error()))
+	}
+	trust, err := enrollTrust(trustEnv)
+	if err != nil {
+		return err
+	}
+	token, err := readToken(tokenFile)
+	if err != nil {
+		return err
+	}
+	if err := hostlease.CheckEnrollmentToken(token); err != nil {
+		return err
+	}
+	store, err := openStore()
+	if err != nil {
+		return fmt.Errorf("brig host enroll needs a keychain to keep the host record: %s", clean(err.Error()))
+	}
+	old, err := store.Load(d.String())
+	switch {
+	case errors.Is(err, hostlease.ErrNotFound):
+	case err != nil:
+		return fmt.Errorf("cannot read the host record for %s, so Brig sent nothing: %s", d, clean(err.Error()))
+	case !old.Managed:
+		// A laptop's record holds the policy its runs must obey, and its pin.
+		// An enrollment over it would drop both without anyone asking.
+		return fmt.Errorf("this host is enrolled with %s by brig login, and its record holds the policy its runs must obey, so brig host enroll did not replace it and sent nothing. brig host status %s shows the record", d, d)
+	}
+
+	rec, err := hostlease.EnrollManaged(context.Background(), enrollDeps(), d, token)
+	switch {
+	case errors.Is(err, hostlease.ErrRevoked):
+		// As brig login does: a managed record that stands is marked, so
+		// status shows the revocation. With none, no marker is made: it would
+		// change what a run does on a host with no record.
+		if old.Managed {
+			if merr := hostlease.MarkRevoked(store, d.String(), now()); merr != nil {
+				fmt.Fprintf(out, "Cannot record the revocation for %s: %s\n", d, clean(merr.Error()))
+			}
+		}
+		return fmt.Errorf("%s revoked this host, so it was not enrolled. Ask an administrator of %s to restore it", d, d)
+	case errors.Is(err, hostlease.ErrContained):
+		return fmt.Errorf("%s contained this host, so it was not enrolled. An administrator of %s can release it; then run brig host enroll again", d, d)
+	case errors.Is(err, hostlease.ErrKeyOff):
+		return fmt.Errorf("%s turned this host's key off, so it was not enrolled. An owner or an administrator of %s can reinstate it; then run brig host enroll again", d, d)
+	case err != nil:
+		return errors.New(nofireauth.CleanMessage(err.Error()))
+	}
+	if len(trust) > 0 {
+		rec.Trust = trust
+	}
+	if err := store.Save(rec); err != nil {
+		if errors.Is(err, hostlease.ErrSigningKeyChanged) {
+			return fmt.Errorf("%s enrolled this host, but its signing key is not the one the host record pinned, so Brig kept the record as it was. The token is spent; enrolling again needs a new one", d)
+		}
+		return fmt.Errorf("%s enrolled this host, but Brig could not keep the host record: %s. The token is spent; ask an administrator for a new one, then run brig host enroll again", d, clean(err.Error()))
+	}
+	row := func(label, v string) { fmt.Fprintf(out, "%-14s %s\n", label+":", v) }
+	fmt.Fprintf(out, "Host %s is enrolled with %s as a managed host.\n", clean(rec.Host), d)
+	row("Connector", clean(rec.ConnectorID))
+	row("Team", orNone(clean(rec.Team)))
+	row("Environment", orNone(clean(rec.Environment)))
+	row("Signing key", clean(rec.SigningKeyID)+" (pinned)")
+	row("Key custody", clean(rec.ReportingCustody))
+	row("Containment", "accepted, as a managed host's enrollment requires")
+	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host and revoke their credentials.\nNothing serves a managed host yet: no run, agent or command uses this record.\n")
+	return nil
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return none
+	}
+	return s
+}
+
+// tokenOnCommandLine reports whether an argument holds what looks like an
+// enrollment token. The value of --token-file is a path, which may hold the
+// prefix but not start with it: given the token itself, mistyped or not, the
+// error that there is no such file would print it.
+func tokenOnCommandLine(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		path, isPath := strings.CutPrefix(strings.TrimLeft(args[i], "-"), "token-file")
+		switch {
+		case isPath && path == "" && i+1 < len(args):
+			i++
+			path = args[i]
+		case isPath:
+			path = strings.TrimPrefix(path, "=")
+		case strings.Contains(args[i], "crenr_"):
+			return true
+		}
+		if isPath && hostlease.LooksLikeEnrollmentToken(path) {
+			return true
+		}
+	}
+	return false
+}
+
+// enrollTrust is the trust stores of the environment that the record keeps.
+// There is no person to ask, so a trust store is refused unless --trust-env
+// accepts it.
+func enrollTrust(accept bool) (map[string]string, error) {
+	for _, v := range login.TrustStoreVars {
+		if getenv(v) != "" && !accept {
+			return nil, fmt.Errorf("%s is set, and brig host enroll has no person to confirm the trust store it names, so Brig sent nothing. Unset %s, or pass --trust-env to accept it and keep it in the host record", v, v)
+		}
+	}
+	if !accept {
+		return nil, nil
+	}
+	return login.TrustFromEnv(getenv)
+}
+
+// readToken reads the token from path, or from standard input for "-". It
+// reads at most maxTokenFile bytes and trims one trailing newline. No error
+// holds what it read.
+func readToken(path string) (string, error) {
+	var r io.Reader = stdin
+	if path == "-" {
+		if stdinIsTerminal() {
+			return "", errors.New("standard input is a terminal, and Brig does not read a token typed on a screen. Pipe it in, or pass --token-file PATH")
+		}
+	} else {
+		f, err := openTokenFile(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		r = f
+	}
+	b, err := io.ReadAll(io.LimitReader(r, maxTokenFile+1))
+	if err != nil {
+		return "", errors.New("cannot read the enrollment token")
+	}
+	if len(b) > maxTokenFile {
+		return "", fmt.Errorf("the enrollment token is longer than %d KiB", maxTokenFile>>10)
+	}
+	return strings.TrimSuffix(string(b), "\n"), nil
+}
+
+// openTokenFile opens a token file that is a regular file only its owner can
+// read. O_NOFOLLOW refuses a symlink instead of following it, so the file
+// checked is the file read; O_NONBLOCK keeps a FIFO from holding the open, and
+// the check below refuses it.
+func openTokenFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("the token file %s is a symlink, and Brig does not follow one to a token", clean(path))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the token file: %s", clean(err.Error()))
+	}
+	fi, err := f.Stat()
+	switch {
+	case err != nil:
+		err = fmt.Errorf("cannot read the token file: %s", clean(err.Error()))
+	case !fi.Mode().IsRegular():
+		err = fmt.Errorf("the token file %s is not a regular file", clean(path))
+	case fi.Mode().Perm()&0o077 != 0:
+		err = fmt.Errorf("the token file %s can be read by others than its owner (mode %04o). Run chmod 600 on it, or pipe the token to --token-file -", clean(path), fi.Mode().Perm())
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}

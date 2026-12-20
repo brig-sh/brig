@@ -1613,6 +1613,12 @@ to `brig login`, Brig keeps the name and absolute path of each variable with the
 token, so that [session recording](#session-recording) can tell what you
 accepted from what was set since.
 
+`brig host enroll` enrolls a server, where nobody is signed in, with a one-time
+token an administrator mints. It has nobody to ask, so it refuses when either
+variable is set unless `--trust-env` accepts it. It reads the token only from a
+file that only its owner can read, or from standard input that is not a
+terminal, never from an argument, and it prints, logs and keeps no part of it.
+
 A proxy from `HTTPS_PROXY` or `HTTP_PROXY` gets a notice and no question:
 `brig login` and `brig logout` print `Using the proxy <URL> (from <variable>)`,
 without the proxy's credentials. TLS runs end to end through the proxy, so

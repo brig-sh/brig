@@ -1,0 +1,344 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostcmd
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/internal/cli"
+)
+
+var enrollToken = "crenr_" + strings.Repeat("B", 42) + "_"
+
+type enrollEnv struct {
+	url, tokenFile string
+	store          hostlease.Store
+	hits           atomic.Int32
+	status         int
+	body           string
+	key            compsigtest.Key
+}
+
+// newEnroll is a fake deployment that answers the enrollment with a 201 under
+// key, the seams of brig host, and a token file only its owner can read. recs
+// makes the records the host already holds, for the deployment's URL.
+func newEnroll(t *testing.T, recs func(url string) []hostlease.HostRecord) *enrollEnv {
+	t.Helper()
+	e := &enrollEnv{status: 201, key: compsigtest.GenerateKey(t)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.hits.Add(1)
+		w.WriteHeader(e.status)
+		if e.body != "" {
+			w.Write([]byte(e.body))
+			return
+		}
+		b, _ := json.Marshal(map[string]any{
+			"connector": map[string]any{"id": "c-7", "host": "web-1", "team": "sre", "environment": "prod"},
+			"host_key":  secretKey,
+			"signing":   map[string]any{"key_id": e.key.KeyID(), "algorithm": compsig.Algorithm, "public_key": base64.StdEncoding.EncodeToString(e.key.Public)},
+		})
+		w.Write(b)
+	}))
+	t.Cleanup(srv.Close)
+	e.url = canon(t, srv.URL)
+	var held []hostlease.HostRecord
+	if recs != nil {
+		held = recs(e.url)
+	}
+	setup(t, false, held...)
+	e.store, _ = openStore()
+	od, os_, ot := enrollDeps, stdin, stdinIsTerminal
+	t.Cleanup(func() { enrollDeps, stdin, stdinIsTerminal = od, os_, ot })
+	enrollDeps = func() hostlease.Deps {
+		return hostlease.Deps{Hostname: func() (string, error) { return "web-1", nil }, MachineID: func() (string, error) { return "M1", nil },
+			HardwareSerial: func() string { return "" }, Version: "t"}
+	}
+	stdinIsTerminal = func() bool { return false }
+	e.tokenFile = filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(e.tokenFile, []byte(enrollToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func (e *enrollEnv) run(args ...string) (string, error) {
+	var out bytes.Buffer
+	err := hostCmd(&out, append([]string{"enroll"}, args...))
+	return out.String(), err
+}
+
+func managedRec(url string) hostlease.HostRecord {
+	r := rec(url, true, "sre")
+	r.Managed, r.Environment, r.Contain = true, "prod", hostlease.ContainAccepted
+	return r
+}
+
+// noSecret fails when s holds the token, the host key or the host's own key.
+func noSecret(t *testing.T, what, s string, rec hostlease.HostRecord) {
+	t.Helper()
+	for _, secret := range []string{enrollToken, enrollToken[6:20], secretKey, rec.ReportingKey} {
+		if secret != "" && strings.Contains(s, secret) {
+			t.Errorf("%s holds a secret: %q", what, s)
+		}
+	}
+}
+
+func TestEnrollKeepsAManagedRecordAndSaysWhatItMeans(t *testing.T) {
+	e := newEnroll(t, nil)
+	out, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	got, err := e.store.Load(e.url)
+	if err != nil || !got.Managed || got.Environment != "prod" || got.Team != "sre" || got.Contain != hostlease.ContainAccepted ||
+		got.HostKey != secretKey || got.SigningKeyID != e.key.KeyID() || got.Trust != nil {
+		t.Fatalf("record = %+v, %v", got, err)
+	}
+	for _, w := range []string{"web-1", "managed host", "c-7", "sre", "prod", e.key.KeyID() + " (pinned)", "user-readable", "may now stop sandboxes", "Nothing serves a managed host yet"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("output lacks %q:\n%s", w, out)
+		}
+	}
+	noSecret(t, "output", out, got)
+	stored, _ := json.Marshal(got)
+	if strings.Contains(string(stored), "crenr_") {
+		t.Error("the record holds the token")
+	}
+	for _, kv := range os.Environ() {
+		if strings.Contains(kv, "crenr_") {
+			t.Error("the process environment holds the token")
+		}
+	}
+
+	// Standard input that is not a terminal reads the token too.
+	stdin = strings.NewReader(enrollToken)
+	if out, err := e.run(e.url, "--token-file", "-"); err != nil {
+		t.Fatalf("stdin: %v\n%s", err, out)
+	}
+}
+
+// Every one of these is refused before any request, with no token shown.
+func TestEnrollRefusesBeforeAnyRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		prep  func(t *testing.T, e *enrollEnv) []string
+		want  string
+		usage bool
+	}{
+		{"a token as the URL", func(t *testing.T, e *enrollEnv) []string { return []string{enrollToken} }, "--token-file", true},
+		{"a token as a flag value", func(t *testing.T, e *enrollEnv) []string { return []string{e.url, "--trust-env=" + enrollToken} }, "--token-file", true},
+		{"a token as the token file", func(t *testing.T, e *enrollEnv) []string {
+			return []string{e.url, "--token-file", enrollToken}
+		}, "--token-file", true},
+		{"a token as the token file, after =", func(t *testing.T, e *enrollEnv) []string {
+			return []string{e.url, "-token-file=" + enrollToken + " "}
+		}, "--token-file", true},
+		{"no token file", func(t *testing.T, e *enrollEnv) []string { return []string{e.url} }, "usage", true},
+		{"no URL", func(t *testing.T, e *enrollEnv) []string { return []string{"--token-file", e.tokenFile} }, "usage", true},
+		{"plain http", func(t *testing.T, e *enrollEnv) []string {
+			return []string{"http://cr.example.com", "--token-file", e.tokenFile}
+		}, "https", false},
+		{"a file others can read", func(t *testing.T, e *enrollEnv) []string {
+			os.Chmod(e.tokenFile, 0o640)
+			return []string{e.url, "--token-file", e.tokenFile}
+		}, "others than its owner", false},
+		{"a symlink", func(t *testing.T, e *enrollEnv) []string {
+			link := filepath.Join(t.TempDir(), "link")
+			os.Symlink(e.tokenFile, link)
+			return []string{e.url, "--token-file", link}
+		}, "symlink", false},
+		{"a FIFO", func(t *testing.T, e *enrollEnv) []string {
+			fifo := filepath.Join(t.TempDir(), "fifo")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Skip(err)
+			}
+			return []string{e.url, "--token-file", fifo}
+		}, "not a regular file", false},
+		{"a missing file", func(t *testing.T, e *enrollEnv) []string { return []string{e.url, "--token-file", e.tokenFile + ".x"} }, "cannot open", false},
+		{"a file over 4 KiB", func(t *testing.T, e *enrollEnv) []string {
+			os.WriteFile(e.tokenFile, []byte(enrollToken+strings.Repeat("\n", 4096)), 0o600)
+			return []string{e.url, "--token-file", e.tokenFile}
+		}, "longer than 4 KiB", false},
+		{"a malformed token", func(t *testing.T, e *enrollEnv) []string {
+			os.WriteFile(e.tokenFile, []byte(enrollToken+"\n\n"), 0o600)
+			return []string{e.url, "--token-file", e.tokenFile}
+		}, "base64url", false},
+		{"a terminal on standard input", func(t *testing.T, e *enrollEnv) []string {
+			stdinIsTerminal = func() bool { return true }
+			stdin = strings.NewReader(enrollToken)
+			return []string{e.url, "--token-file", "-"}
+		}, "terminal", false},
+		{"a trust store with no --trust-env", func(t *testing.T, e *enrollEnv) []string {
+			getenv = func(k string) string {
+				if k == "SSL_CERT_DIR" {
+					return "/etc/ssl/other"
+				}
+				return ""
+			}
+			return []string{e.url, "--token-file", e.tokenFile}
+		}, "SSL_CERT_DIR is set", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnroll(t, nil)
+			out, err := e.run(tc.prep(t, e)...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q in it", err, tc.want)
+			}
+			if isUsage := cli.ExitCode(err) == 2; isUsage != tc.usage {
+				t.Errorf("usage error = %v, want %v", isUsage, tc.usage)
+			}
+			noSecret(t, "error", err.Error()+out, hostlease.HostRecord{})
+			if e.hits.Load() != 0 {
+				t.Error("a request was sent")
+			}
+			if _, err := e.store.Load(e.url); !errors.Is(err, hostlease.ErrNotFound) {
+				t.Errorf("a record was kept: %v", err)
+			}
+		})
+	}
+}
+
+// --trust-env accepts the trust store and the record keeps it, as brig login
+// keeps the one the person accepted.
+func TestEnrollWithTrustEnvKeepsTheTrustStore(t *testing.T) {
+	e := newEnroll(t, nil)
+	getenv = func(k string) string {
+		if k == "SSL_CERT_FILE" {
+			return "/etc/ssl/corp.pem"
+		}
+		return ""
+	}
+	if out, err := e.run(e.url, "--token-file", e.tokenFile, "--trust-env"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got, _ := e.store.Load(e.url); got.Trust["SSL_CERT_FILE"] != "/etc/ssl/corp.pem" || len(got.Trust) != 1 {
+		t.Errorf("trust = %v", got.Trust)
+	}
+}
+
+// A laptop's record is not replaced, and no request is sent.
+func TestEnrollDoesNotReplaceALaptopRecord(t *testing.T) {
+	e := newEnroll(t, func(url string) []hostlease.HostRecord { return []hostlease.HostRecord{rec(url, true, "sre")} })
+	_, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err == nil || !strings.Contains(err.Error(), "by brig login") || !strings.Contains(err.Error(), "brig host status") {
+		t.Fatalf("err = %v", err)
+	}
+	if got, _ := e.store.Load(e.url); got.Managed || e.hits.Load() != 0 {
+		t.Errorf("record = %+v, hits = %d", got, e.hits.Load())
+	}
+}
+
+// A managed host enrolls again over its own record with a new signing key of
+// its own. The deployment's key is pinned: another one keeps the record.
+func TestEnrollAgainOverAManagedRecord(t *testing.T) {
+	e := newEnroll(t, nil)
+	if _, err := e.run(e.url, "--token-file", e.tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := e.store.Load(e.url)
+	if _, err := e.run(e.url, "--token-file", e.tokenFile); err != nil {
+		t.Fatalf("same key: %v", err)
+	}
+	second, _ := e.store.Load(e.url)
+	if second.ReportingKeyID == first.ReportingKeyID || !second.Managed {
+		t.Errorf("re-enrollment kept the host's old signing key: %+v", second)
+	}
+	e.key = compsigtest.GenerateKey(t)
+	_, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err == nil || !strings.Contains(err.Error(), "enrolled this host, but its signing key is not the one") || !strings.Contains(err.Error(), "token is spent") {
+		t.Fatalf("another key: err = %v", err)
+	}
+	if got, _ := e.store.Load(e.url); got.SigningKeyID != second.SigningKeyID || got.ReportingKeyID != second.ReportingKeyID {
+		t.Error("the record pinned to the old key was replaced")
+	}
+}
+
+type failingStore struct{ hostlease.Store }
+
+func (failingStore) Save(hostlease.HostRecord) error { return errors.New("keychain locked") }
+
+// A save that fails after the deployment enrolled the host says so, and that
+// the token is spent.
+func TestEnrollSaysWhenTheRecordCannotBeKept(t *testing.T) {
+	e := newEnroll(t, nil)
+	openStore = func() (hostlease.Store, error) { return failingStore{e.store}, nil }
+	_, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err == nil || !strings.Contains(err.Error(), "enrolled this host, but Brig could not keep the host record: keychain locked") || !strings.Contains(err.Error(), "new one") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// host_revoked with no reason marks a managed record; contained marks nothing
+// and says what it means. With no record nothing is marked.
+func TestEnrollRevokedAndContained(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+		held, marked     bool
+	}{
+		{"revoked", `{"error":{"code":"host_revoked"}}`, "revoked this host", true, true},
+		{"revoked, no record", `{"error":{"code":"host_revoked"}}`, "revoked this host", false, false},
+		{"contained", `{"error":{"code":"host_revoked","reason":"contained"}}`, "can release it", true, false},
+		{"key off", `{"error":{"code":"host_revoked","reason":"key_off"}}`, "reinstate it", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnroll(t, func(url string) []hostlease.HostRecord {
+				if tc.held {
+					return []hostlease.HostRecord{managedRec(url)}
+				}
+				return nil
+			})
+			e.status, e.body = 403, tc.body
+			if _, err := e.run(e.url, "--token-file", e.tokenFile); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v", err)
+			}
+			got, err := e.store.Load(e.url)
+			if got.Revoked != tc.marked || (!tc.held && !errors.Is(err, hostlease.ErrNotFound)) {
+				t.Errorf("record = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+// Status shows a managed record, marked so; every other verb refuses it.
+func TestVerbsAndAManagedRecord(t *testing.T) {
+	def := canon(t, signedIn)
+	setup(t, false, managedRec(def))
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{"Kind:             managed", "Environment:      prod", "Team:             sre", "Containment:      accepted"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("status lacks %q:\n%s", w, out.String())
+		}
+	}
+	out.Reset()
+	if err := hostCmd(&out, []string{"status", "--json"}); err != nil || !strings.Contains(out.String(), `"managed": true`) || !strings.Contains(out.String(), `"environment": "prod"`) || strings.Contains(out.String(), "report_only") {
+		t.Errorf("status --json: %v\n%s", err, out.String())
+	}
+	for _, args := range [][]string{{"env"}, {"verify"}, {"introspection", "status"}, {"introspection", "enable"}} {
+		out.Reset()
+		err := hostCmd(&out, args)
+		if err == nil || !strings.Contains(err.Error(), "managed host's") || strings.Contains(out.String(), secretKey) {
+			t.Errorf("%v: err = %v, out = %q", args, err, out.String())
+		}
+	}
+	if _, err := openRelaxHost(""); err == nil || !strings.Contains(err.Error(), "managed host's") {
+		t.Errorf("policy relax: err = %v", err)
+	}
+}
