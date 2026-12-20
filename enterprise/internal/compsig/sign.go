@@ -4,6 +4,7 @@
 package compsig
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -26,9 +27,15 @@ const privateKeyVersion = 1
 
 // PrivateKey is a composite private key: the ML-DSA-87 half and the ECDSA
 // P-384 half, together with the composite public key bytes they derive.
+//
+// The ECDSA half is a crypto.Signer, so it can be a key this process holds
+// (an *ecdsa.PrivateKey, from GenerateKey or ParsePrivateKeyString) or one a
+// token holds and signs with on the key's behalf (NewPrivateKey). The ML-DSA
+// half is always in this process: no token holds ML-DSA-87 yet.
 type PrivateKey struct {
 	mldsa *mldsaPrivateKey
-	ec    *ecdsa.PrivateKey
+	ec    crypto.Signer
+	ecPub *ecdsa.PublicKey
 	pub   []byte
 }
 
@@ -49,19 +56,39 @@ func GenerateKey() (*PrivateKey, error) {
 	return newPrivateKey(m, ec)
 }
 
+// NewPrivateKey joins an ML-DSA-87 seed, the whole of that half, with an
+// ECDSA signer whose public key is on P-384. The signer is called with the
+// SHA-384 digest and crypto.SHA384 and must return an ASN.1 DER signature, as
+// an *ecdsa.PrivateKey does. A signer whose public key is not a P-384 ECDSA
+// key is refused. The error names no byte of the seed.
+func NewPrivateKey(mldsaSeed []byte, ec crypto.Signer) (*PrivateKey, error) {
+	m, err := mldsaKeyFromSeed(mldsaSeed)
+	if err != nil {
+		return nil, errors.New("the ML-DSA-87 half of the private key is not valid")
+	}
+	return newPrivateKey(m, ec)
+}
+
 // newPrivateKey assembles a key and derives its composite public key bytes:
 // the ML-DSA-87 public key followed by the uncompressed P-384 point, the same
 // order ParsePublicKey reads.
-func newPrivateKey(m *mldsaPrivateKey, ec *ecdsa.PrivateKey) (*PrivateKey, error) {
+func newPrivateKey(m *mldsaPrivateKey, ec crypto.Signer) (*PrivateKey, error) {
+	if ec == nil {
+		return nil, errors.New("the ECDSA half of the private key is missing")
+	}
+	ecPub, ok := ec.Public().(*ecdsa.PublicKey)
+	if !ok || ecPub == nil || ecPub.Curve != elliptic.P384() {
+		return nil, errors.New("the ECDSA half of the private key is not on P-384")
+	}
 	mpk, err := marshalMLDSAPublic(m)
 	if err != nil {
 		return nil, err
 	}
-	point, err := ec.PublicKey.Bytes()
+	point, err := ecPub.Bytes()
 	if err != nil {
 		return nil, err
 	}
-	return &PrivateKey{mldsa: m, ec: ec, pub: append(mpk, point...)}, nil
+	return &PrivateKey{mldsa: m, ec: ec, ecPub: ecPub, pub: append(mpk, point...)}, nil
 }
 
 // Public returns the composite public key bytes, the same bytes ParsePublicKey
@@ -87,9 +114,17 @@ func (k *PrivateKey) Sign(message []byte) ([]byte, error) {
 	// RFC 10073 sets the ECDSA half of this algorithm to ecdsa-with-SHA384, so
 	// the pre-hash is SHA-384, matching P-384 and what Verify checks.
 	digest := sha512.Sum384(rep)
-	der, err := ecdsa.SignASN1(rand.Reader, k.ec, digest[:])
+	der, err := k.ec.Sign(rand.Reader, digest[:], crypto.SHA384)
 	if err != nil {
 		return nil, err
+	}
+	// A signer outside this process, such as a TPM, can return bytes that are
+	// not a signature by this key: a fault, a reset, another key. Joined, they
+	// would make a signature the Control Room refuses later, with nothing left
+	// on the host to say why. VerifyASN1 also refuses bytes after the DER
+	// value, so what is joined is exactly one P-384 signature.
+	if !ecdsa.VerifyASN1(k.ecPub, digest[:], der) {
+		return nil, errors.New("the ECDSA half returned a signature that does not verify with its own public key")
 	}
 	return append(sig, der...), nil
 }
@@ -97,9 +132,17 @@ func (k *PrivateKey) Sign(message []byte) ([]byte, error) {
 // MarshalString encodes the private key as one opaque string: standard base64
 // of the version byte, the 32-byte ML-DSA-87 seed, and the RFC 5915
 // ECPrivateKey of the P-384 half. The seed is secret; so is the string.
+//
+// Only a key whose ECDSA half is in this process can be written this way. One
+// a token holds has no bytes to write, so it is refused whole: a string with
+// the seed alone would parse as no key, or as a key that is not this one.
 func (k *PrivateKey) MarshalString() (string, error) {
+	ec, ok := k.ec.(*ecdsa.PrivateKey)
+	if !ok {
+		return "", errors.New("the ECDSA half of the private key is not a software key, so the key cannot be encoded")
+	}
 	seed := k.mldsa.Seed()
-	der, err := x509.MarshalECPrivateKey(k.ec)
+	der, err := x509.MarshalECPrivateKey(ec)
 	if err != nil {
 		return "", err
 	}
