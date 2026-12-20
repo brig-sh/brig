@@ -297,6 +297,13 @@ func TestStoreProbeWritesAndDeletesAnItemOfItsOwn(t *testing.T) {
 	if err := s.Probe(); err != nil {
 		t.Errorf("a failed delete failed the probe: %v", err)
 	}
+	if len(b.items) != 2 {
+		t.Fatalf("items left = %d, want the record and the probe", len(b.items))
+	}
+	b.delErr = nil
+	if err := s.Probe(); err != nil || len(b.items) != 1 {
+		t.Errorf("the next probe = %v and left %d items, want the record alone", err, len(b.items))
+	}
 	b.saveErr = errors.New("write refused")
 	if err := s.Probe(); err == nil || !strings.Contains(err.Error(), "write refused") {
 		t.Errorf("a failed write = %v", err)

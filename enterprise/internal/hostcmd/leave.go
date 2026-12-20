@@ -74,10 +74,17 @@ func leaveCmd(out io.Writer, args []string) error {
 	}
 	if !found {
 		// A logout, or a leave whose delete failed and that a person
-		// finished by hand, can leave the leases and the marker behind. No
-		// agent runs without a record, so none is waited for.
+		// finished by hand, can leave the leases and the marker behind. An
+		// agent the first run told to stop may still hold the lock: then the
+		// marker stays, since the agent may stop on it.
 		fmt.Fprintf(out, "This host is not enrolled with %s, so there is no host record to delete.\n", d)
-		return finishLeave(out, d, dir, hostlease.Forgotten{LeasesErr: forgetLeases(d.String())})
+		f := hostlease.Forgotten{LeasesErr: forgetLeases(d.String())}
+		if dir != "" {
+			if _, marked := hostlease.ReadStopMarker(dir, d.String()); marked {
+				f.Stopping = hostlease.LockHeld(dir, d.String())
+			}
+		}
+		return finishLeave(out, d, dir, f)
 	}
 	if loadErr == nil {
 		fmt.Fprintf(out, "Host %s, connector %s, leaves %s.\n", clean(rec.Host), clean(rec.ConnectorID), d)
@@ -102,10 +109,10 @@ func leaveCmd(out io.Writer, args []string) error {
 	switch {
 	case timedOut:
 		reportForget(out, d, f)
-		return errKeyringWait("brig host leave", leaveDone(f)+", but the host record may still be kept")
+		return errKeyringWait("brig host leave", leaveDone(dir, f)+", but the host record may still be kept")
 	case f.RecordErr != nil:
 		reportForget(out, d, f)
-		return fmt.Errorf("cannot delete the host record for %s: %s. %s; the record is still kept, as the keychain item \"brig host\" with the account %s. Run brig host leave %s again", d, clean(f.RecordErr.Error()), leaveDone(f), account, d)
+		return fmt.Errorf("cannot delete the host record for %s: %s. %s; the record is still kept, as the keychain item \"brig host\" with the account %s. Run brig host leave %s again", d, clean(f.RecordErr.Error()), leaveDone(dir, f), account, d)
 	}
 	if err := finishLeave(out, d, dir, f); err != nil {
 		return err
@@ -132,11 +139,17 @@ func finishLeave(out io.Writer, d nofireauth.Deployment, dir string, f hostlease
 	return nil
 }
 
-// leaveDone says what Forget did before the record delete failed.
-func leaveDone(f hostlease.Forgotten) string {
+// leaveDone says what Forget did before the record delete failed. With no
+// state directory dir, Forget told no agent to stop.
+func leaveDone(dir string, f hostlease.Forgotten) string {
 	stopped, leases := "stopped the reporting agent", "deleted the stored leases"
-	if f.MarkerErr != nil {
+	switch {
+	case dir == "":
+		stopped = "could not tell the reporting agent to stop"
+	case f.MarkerErr != nil:
 		stopped = "could not write the reporting stop marker"
+	case f.Stopping:
+		stopped = "told the reporting agent to stop"
 	}
 	if f.LeasesErr != nil {
 		leases = "could not delete the stored leases"

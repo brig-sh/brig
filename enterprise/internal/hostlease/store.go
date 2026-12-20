@@ -9,8 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
 	"time"
 
 	"github.com/brig-sh/brig/internal/secret/hostrecord"
@@ -60,7 +58,7 @@ type Store interface {
 	Probe() error
 }
 
-// probeKey begins the key of the item Probe writes. It is not a URL, so its
+// probeKey is the key of the item Probe writes. It is not a URL, so its
 // account is no deployment's.
 const probeKey = "brig host write probe"
 
@@ -150,14 +148,14 @@ func (s *blobStore) Delete(deployment string) error { return s.b.Delete(deployme
 // Probe writes before a caller spends something it cannot get back on a store
 // that turns out to be read-only or locked: a read of a missing record on a
 // locked collection answers not found and raises no prompt, so only a write
-// shows it. The key holds the process id, so two enrollments at once do not
-// delete each other's item. One left behind by a failed delete holds nothing.
+// shows it. Every probe uses one key, so an item that a failed delete left
+// behind is replaced and deleted by the next one. Two enrollments at once may
+// delete each other's item, which does no harm: a failed delete is no error.
 func (s *blobStore) Probe() error {
-	key := probeKey + " " + strconv.Itoa(os.Getpid())
-	if err := s.b.Save(key, []byte("probe")); err != nil {
+	if err := s.b.Save(probeKey, []byte("probe")); err != nil {
 		return err
 	}
-	_ = s.b.Delete(key)
+	_ = s.b.Delete(probeKey)
 	return nil
 }
 
