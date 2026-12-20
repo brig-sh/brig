@@ -208,7 +208,7 @@ func TestARefusedTokenIsDropped(t *testing.T) {
 	if _, err := d.List(ctx, "brig-s-"); err != nil {
 		t.Fatal(err)
 	}
-	f.lockedSet(func() { f.token = "ya29.revoked-and-replaced" })
+	f.revoke()
 	_, err := d.List(ctx, "brig-s-")
 	var pe *PermissionError
 	if !errors.As(err, &pe) {
@@ -515,7 +515,8 @@ func TestNoValueOrTokenInAnyError(t *testing.T) {
 	collect(d.Put(ctx, "brig-s-new", value, remote.Meta{}, remote.CreateOnly))
 	_, err = d.List(ctx, "brig-s-")
 	collect(err)
-	f.lockedSet(func() { f.forbid = false; f.token = "ya29.another-token-the-server-expects" })
+	f.lockedSet(func() { f.forbid = false })
+	f.revoke()
 	collect(d.Put(ctx, "brig-s-new", value, remote.Meta{}, remote.CreateOnly)) // 401, echoes the old token
 
 	f.mu.Lock()

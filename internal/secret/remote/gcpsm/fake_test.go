@@ -30,10 +30,12 @@ type fake struct {
 	mu      sync.Mutex
 	secrets map[string]*fakeSecret
 	seq     int
-	// tokens is the number of tokens the metadata server handed out, and
-	// token the current one.
+	// tokens is the number of tokens the metadata server handed out, token
+	// the latest, and valid those the API takes. Each token stays valid
+	// until a test revokes it, as a real one does until it expires.
 	tokens int
 	token  string
+	valid  map[string]bool
 	// tokenTTL is the expires_in of a token, in seconds.
 	tokenTTL int
 	// noFlavor leaves Metadata-Flavor off the metadata server's answer.
@@ -67,7 +69,8 @@ type fakeSecret struct {
 
 // newFake starts the two servers, stopped when the test ends.
 func newFake(t *testing.T) *fake {
-	f := &fake{t: t, project: "brig-test-project", number: "123456789012", secrets: map[string]*fakeSecret{}, tokenTTL: 3600}
+	f := &fake{t: t, project: "brig-test-project", number: "123456789012", secrets: map[string]*fakeSecret{}, tokenTTL: 3600,
+		valid: map[string]bool{}}
 	f.meta = httptest.NewServer(http.HandlerFunc(f.serveMetadata))
 	f.api = httptest.NewServer(http.HandlerFunc(f.serveAPI))
 	t.Cleanup(f.meta.Close)
@@ -106,6 +109,7 @@ func (f *fake) serveMetadata(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.tokens++
 	f.token = fmt.Sprintf("ya29.fake-token-%d-of-the-machine", f.tokens)
+	f.valid[f.token] = true
 	tok, ttl := f.token, f.tokenTTL
 	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
@@ -169,7 +173,7 @@ func (f *fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, f.redirectTo, http.StatusFound)
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+f.token || f.token == "" {
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); !ok || !f.valid[tok] {
 		fail(http.StatusUnauthorized, "UNAUTHENTICATED", "Request had invalid authentication credentials.")
 		return
 	}
@@ -376,6 +380,13 @@ func (f *fake) callsMatching(s string) int {
 		}
 	}
 	return n
+}
+
+// revoke makes every token handed out so far invalid.
+func (f *fake) revoke() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.valid = map[string]bool{}
 }
 
 // lockedSet runs fn under the fake's lock, for a test that changes its knobs
