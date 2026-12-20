@@ -966,7 +966,8 @@ and says so.
 `secretmanager.secrets.delete`, `secretmanager.versions.add`,
 `secretmanager.versions.access`, `secretmanager.versions.list` and
 `secretmanager.versions.destroy`. The last two are for `update`, which
-destroys the versions it supersedes. `roles/secretmanager.admin` holds the
+destroys the versions it supersedes. Without them `update` still succeeds,
+and every superseded version stays readable. `roles/secretmanager.admin` holds the
 first seven. This page has not confirmed which predefined roles
 hold `secretmanager.versions.list` and `secretmanager.versions.destroy`, or
 whether `roles/secretmanager.editor` with
@@ -980,7 +981,9 @@ Opening the store asks the metadata server for the token and calls nothing
 else, so a missing role, scope or API shows at the first command. `brig
 doctor` makes one more call: it lists at most one secret under the prefix,
 and reads no value. Its `secrets` line fails where every command would, with
-the message a command would print. No other command makes that call.
+the message a command would print. No other command makes that call. `brig
+doctor` cannot see a missing `secretmanager.versions.destroy`: it destroys
+nothing, and an `update` without it succeeds.
 
 **Each host has a prefix of its own.** The prefix has no default, and Brig
 does not make one up from the machine. The login token and the host record
@@ -1015,11 +1018,12 @@ The limits:
   letter, `-` and `_` in the name takes two. Brig refuses a name whose id
   would be longer, and never shortens it.
 - `update` adds a version, then destroys every older version of the secret,
-  so a superseded value cannot be read or enabled again. If a destroy fails,
-  the new value is still stored, `update` fails with an error that says so
-  and names the older version by number, and the next `update` destroys it.
-  Without `secretmanager.versions.destroy` every `update` fails this way, and
-  a route's credential stops being renewed once its current token expires.
+  so a superseded value cannot be read or enabled again. Once the new
+  version is added, `update` succeeds. If writing the annotations or
+  destroying an older version then fails, `update` still succeeds, the
+  superseded version stays readable until the next `update` of that secret,
+  and that `update` destroys it. So a role without
+  `secretmanager.versions.destroy` keeps every superseded version readable.
   An `update` never destroys a version newer than its own, so two that
   overlap leave the later one's value.
   The broker writes a renewed credential back the same way. `delete`

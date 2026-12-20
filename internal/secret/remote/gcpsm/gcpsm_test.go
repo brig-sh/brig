@@ -722,9 +722,11 @@ func TestAnUpdateLeavesANewerVersionAlone(t *testing.T) {
 	}
 }
 
-// A destroy that fails does not undo the update: the new value is stored,
-// the error says so and names the version still there by number, and the
-// next update destroys it.
+// A destroy that fails does not fail the update: the add is in, so the
+// update returns nil, the new value reads back, the older version stays, and
+// the next update destroys it. Were the update to fail, brig login would
+// revoke the token it had just stored, and renewal would retry the update
+// for ever without reaching its write-back.
 func TestAFailedDestroyIsRetriedByTheNextUpdate(t *testing.T) {
 	f := newFake(t)
 	s := store(t, f.driver(t), "brig-s-")
@@ -732,17 +734,8 @@ func TestAFailedDestroyIsRetriedByTheNextUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.lockedSet(func() { f.failDestroy = http.StatusInternalServerError })
-	err := s.Update("gh-token", []byte("value-second"))
-	if err == nil {
-		t.Fatal("an update whose destroy failed reported success")
-	}
-	for _, want := range []string{"new value", "is stored", "version 1 ", "could not be destroyed"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the error %q does not say %q", err, want)
-		}
-	}
-	if errors.Is(err, remote.ErrNotFound) || errors.Is(err, remote.ErrExists) {
-		t.Errorf("the error %v reads as a sentinel", err)
+	if err := s.Update("gh-token", []byte("value-second")); err != nil {
+		t.Fatalf("an update whose destroy failed: %v, want nil: the value is stored", err)
 	}
 	readIs(t, s, "gh-token", "value-second")
 	if got, _ := f.enabledVersions("brig-s-gh--token"); !slices.Equal(got, []int{1, 2}) {
@@ -758,6 +751,58 @@ func TestAFailedDestroyIsRetriedByTheNextUpdate(t *testing.T) {
 		t.Fatalf("versions after the next update: %v, leaked %v; want [3]", got, leaked)
 	}
 	readIs(t, s, "gh-token", "value-third")
+}
+
+// An annotation patch that fails does not fail the update either: the new
+// value reads back, the older version is still destroyed, and the next
+// update writes the annotations.
+func TestAFailedPatchIsRetriedByTheNextUpdate(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	ctx := context.Background()
+	f.put("brig-s-x", map[string]string{annExpires: "1"}, []byte("value-first"))
+	f.lockedSet(func() { f.failPatch = http.StatusInternalServerError })
+	if err := d.Put(ctx, "brig-s-x", []byte("value-second"), remote.Meta{ExpiresAt: "2"}, remote.UpdateOnly); err != nil {
+		t.Fatalf("an update whose patch failed: %v, want nil: the value is stored", err)
+	}
+	if v, m, err := d.Get(ctx, "brig-s-x"); err != nil || string(v) != "value-second" || m.ExpiresAt != "1" {
+		t.Fatalf("Get: %q, %+v, %v; want the new value under the old annotations", v, m, err)
+	}
+	if got, _ := f.enabledVersions("brig-s-x"); !slices.Equal(got, []int{2}) {
+		t.Fatalf("versions after a failed patch: %v, want [2]", got)
+	}
+	f.lockedSet(func() { f.failPatch = 0 })
+	if err := d.Put(ctx, "brig-s-x", []byte("value-third"), remote.Meta{ExpiresAt: "3"}, remote.UpdateOnly); err != nil {
+		t.Fatal(err)
+	}
+	if _, m, err := d.Get(ctx, "brig-s-x"); err != nil || m.ExpiresAt != "3" {
+		t.Fatalf("Get after the next update: %+v, %v; want the annotations written", m, err)
+	}
+}
+
+// A list of the versions that fails destroys nothing and does not fail the
+// update; the next update lists again and destroys every older version.
+func TestAFailedVersionListIsRetriedByTheNextUpdate(t *testing.T) {
+	f := newFake(t)
+	s := store(t, f.driver(t), "brig-s-")
+	if err := s.Create("gh-token", []byte("value-first")); err != nil {
+		t.Fatal(err)
+	}
+	f.lockedSet(func() { f.failList = http.StatusServiceUnavailable })
+	if err := s.Update("gh-token", []byte("value-second")); err != nil {
+		t.Fatalf("an update whose version list failed: %v, want nil: the value is stored", err)
+	}
+	readIs(t, s, "gh-token", "value-second")
+	if got, _ := f.enabledVersions("brig-s-gh--token"); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("versions after a failed list: %v, want [1 2]", got)
+	}
+	f.lockedSet(func() { f.failList = 0 })
+	if err := s.Update("gh-token", []byte("value-third")); err != nil {
+		t.Fatal(err)
+	}
+	if got, leaked := f.enabledVersions("brig-s-gh--token"); !slices.Equal(got, []int{3}) || leaked {
+		t.Fatalf("versions after the next update: %v, leaked %v; want [3]", got, leaked)
+	}
 }
 
 // The versions are listed in pages, so a secret with many older versions,
@@ -783,7 +828,9 @@ func TestAnUpdateDestroysOlderVersionsOnEveryPage(t *testing.T) {
 }
 
 // A destroy that fails under a server that quotes its requests puts neither
-// the value nor the token into the error.
+// the value nor the token into an error: the update returns none, since the
+// value is stored, and an update that does fail, at the add, returns an
+// error that holds neither.
 func TestAFailedDestroyCarriesNoValueOrToken(t *testing.T) {
 	f := newFake(t)
 	d := f.driver(t)
@@ -793,17 +840,18 @@ func TestAFailedDestroyCarriesNoValueOrToken(t *testing.T) {
 	}
 	value := []byte("value-that-must-never-be-quoted-on-destroy")
 	f.lockedSet(func() { f.echo, f.failDestroy = true, http.StatusInternalServerError })
+	if err := s.Update("gh-token", value); err != nil {
+		t.Fatalf("an update whose destroy failed: %v, want nil", err)
+	}
+	f.lockedSet(func() { f.failVersion = http.StatusInternalServerError })
 	for name, err := range map[string]error{
 		"store":  s.Update("gh-token", value),
 		"driver": d.Put(context.Background(), "brig-s-gh--token", value, remote.Meta{}, remote.UpdateOnly),
 	} {
 		if err == nil {
-			t.Fatalf("%s: the update succeeded", name)
+			t.Fatalf("%s: an update whose add failed succeeded", name)
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, "could not be destroyed") {
-			t.Errorf("%s: %q is not the destroy's error", name, msg)
-		}
 		for _, form := range valueForms(value) {
 			if strings.Contains(msg, form) {
 				t.Errorf("%s: the error carries the value: %q", name, msg)

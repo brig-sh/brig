@@ -45,6 +45,13 @@ echo "$BRIG_VERIFY"
 `ghcr.io/brig-sh/`. `claude-desktop` and `ubuntu` are both outside it.
 `brig doctor claude-desktop` does not report that refusal.
 
+With `BRIG_SECRET_STORE=gcp-secret-manager`, the `secrets` line lists at
+most one secret and destroys nothing, so `brig doctor` cannot see that the
+service account lacks `secretmanager.versions.destroy`. Without that
+permission every `brig secret update`, and every renewal the broker writes
+back, still succeeds, and each superseded version stays readable. See
+[A server with no keyring](secrets.md#a-server-with-no-keyring).
+
 ## No runtime found on PATH
 
 ```
