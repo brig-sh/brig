@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -198,7 +197,6 @@ func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
 		"past not_after":             {relaxed, testNow.Add(31 * time.Minute), &fakeSwapper{}, "", false},
 		"no relaxation":              {plain, testNow, &fakeSwapper{}, "", false},
 		"no swap API":                {relaxed, testNow, &fakeSwapper{err: runtime.ErrNoSwapAPI}, "7e1a0000-0000-4000-8000-000000000041", false},
-		"no kernel deadline":         {relaxed, testNow, &fakeSwapper{err: fmt.Errorf("refused: %w", egress.ErrNoKernelDeadline)}, "7e1a0000-0000-4000-8000-000000000041", false},
 		"a runtime that cannot swap": {relaxed, testNow, struct{}{}, "7e1a0000-0000-4000-8000-000000000041", false},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -404,17 +404,16 @@ func TestTheRelaxerLeavesTheDeadlineToTheEnforcer(t *testing.T) {
 	}
 }
 
-// A runtime that cannot swap, or whose kernel cannot hold the deadline,
-// leaves the sandbox on the base policy: one log line per sandbox, no line
-// sent, and it is not asked again. A failure that may pass sends nothing and
-// is tried at the next step.
+// A runtime that cannot swap, or a sandbox with no egress enforcer, leaves
+// the sandbox on the base policy: one log line per sandbox, no line sent,
+// and it is not asked again. A failure that may pass sends nothing and is
+// tried at the next step.
 func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err   error
 		retry bool
 	}{
 		"no swap API":        {runtime.ErrNoSwapAPI, false},
-		"no kernel deadline": {fmt.Errorf("the egress resolver refused: %w: nft 0.9.3", egress.ErrNoKernelDeadline), false},
 		"no egress enforcer": {fmt.Errorf("could not swap: %w", runtime.ErrNoEgressEnforcer), false},
 		"transient":          {errors.New("the resolver did not answer"), true},
 	} {
@@ -449,8 +448,8 @@ func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
 	}
 }
 
-// A revert the enforcer can never do, as when the sandbox's resolver is gone,
-// is logged once and not asked again: the enforcer's own deadline ends the
+// A revert the enforcer can never do, as for a sandbox with no enforcer, is
+// logged once and not asked again: the enforcer's own deadline ends the
 // relaxation. A revert that may pass is tried at each step and logged once.
 func TestARevertErrorThatCannotPassIsNotRetried(t *testing.T) {
 	for name, tc := range map[string]struct {
