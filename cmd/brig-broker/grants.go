@@ -18,6 +18,7 @@ import (
 	"github.com/brig-sh/brig/internal/broker"
 	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/mcpproxy"
+	"github.com/brig-sh/brig/internal/pointerkind"
 )
 
 // A grant is a credential that something on the host places with the broker
@@ -446,8 +447,12 @@ func checkGrantValue(v string) error {
 	}
 	// A document is a secret of the store with fields, or a pointer at a
 	// login of the host, and a granted credential is neither: it is sent
-	// whole.
-	if v[0] == '{' {
+	// whole. The request path finds a document behind a byte order mark or
+	// another format character, through pointerkind.Trim, and refuses to send
+	// it. So the look here is through the same trim: a value that hid its
+	// document behind one would be placed and answered as active, and every
+	// request on it would then fail with check=grant.value.
+	if t := pointerkind.Trim([]byte(v)); len(t) > 0 && t[0] == '{' {
 		return errors.New("the value of a grant is a JSON document, and a granted credential is one value " +
 			"sent as it is")
 	}
