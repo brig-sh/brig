@@ -400,6 +400,14 @@ and a new one is needed. If the deployment answers that it revoked the host,
 Brig marks an existing managed record revoked. If it contained the host or
 turned its key off, Brig says so and marks nothing.
 
+Brig keeps the managed host record only in the operating system's keyring: the
+login keychain on macOS, or on Linux a Secret Service keyring, such as
+`gnome-keyring` or KWallet, on the D-Bus session bus. A headless server often
+runs no session bus and no keyring. Then `brig host enroll` refuses before it
+sends anything, so the token is not spent, and says what is missing: the
+session bus, a keyring on it, or its default collection. See
+[A server with no keyring](secrets.md#a-server-with-no-keyring).
+
 Nothing serves a managed host yet. No run, reporting agent or command uses its
 record: `brig run` on such a host goes as on a host with no record, and no
 reporting agent starts for it.
