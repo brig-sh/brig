@@ -24,6 +24,7 @@ var (
 	_ keyring.Store        = (*Store)(nil)
 	_ keyring.Annotator    = (*Store)(nil)
 	_ keyring.ContextStore = (*Store)(nil)
+	_ keyring.Checker      = (*Store)(nil)
 )
 
 // New returns the store over d whose ids all begin with prefix. The prefix
@@ -125,6 +126,26 @@ func valueCap(name string) int {
 		return MaxValue
 	}
 	return MaxSecretValue
+}
+
+// Check makes the driver's cheap call under the store's prefix, when the
+// driver has one (see Checker), and returns its error as every other call
+// returns one. With a driver that has none, it returns nil, as before the
+// check existed.
+func (s *Store) Check() error {
+	c, ok := s.driver.(Checker)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := s.context()
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return s.fail(ctx, "checking", s.prefix+"*", nil, err)
+	}
+	if err := c.Check(ctx, s.prefix); err != nil {
+		return s.fail(ctx, "checking", s.prefix+"*", nil, err)
+	}
+	return nil
 }
 
 // Read returns the provider's current value of name, or ErrNotFound.

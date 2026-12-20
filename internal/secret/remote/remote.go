@@ -173,6 +173,21 @@ type Entry struct {
 	Meta Meta
 }
 
+// Checker is a Driver that can prove the provider will serve the store's
+// calls, for brig doctor.
+//
+// Optional. Opening a store checks only that the driver can be built, and,
+// for a provider reached as the machine, that the machine has an identity.
+// Whether that identity may use the provider is learnt at the first call.
+// Check makes one cheap call of the kind every command makes: a list of at
+// most one id under prefix, which reads no value. Store.Check calls it, and
+// nothing else does. A driver that does not implement it reports as before.
+type Checker interface {
+	Driver
+	// Check returns the provider's refusal of a list under prefix, or nil.
+	Check(ctx context.Context, prefix string) error
+}
+
 // Driver speaks to one remote secret service. It holds no Brig rule: no name
 // grammar, no cap, no provenance format. The adapter applies those before a
 // call and after it.

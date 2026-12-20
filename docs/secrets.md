@@ -972,6 +972,12 @@ needs the Secret Manager API enabled. A role granted on the project covers
 every secret in it, not only those under the prefix. The prefix keeps names
 apart, and it is not an access boundary.
 
+Opening the store asks the metadata server for the token and calls nothing
+else, so a missing role, scope or API shows at the first command. `brig
+doctor` makes one more call: it lists at most one secret under the prefix,
+and reads no value. Its `secrets` line fails where every command would, with
+the message a command would print. No other command makes that call.
+
 **Each host has a prefix of its own.** The prefix has no default, and Brig
 does not make one up from the machine. The login token and the host record
 have the same name on every host, so two hosts under one prefix in one

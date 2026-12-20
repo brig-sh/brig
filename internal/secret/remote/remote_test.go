@@ -354,3 +354,40 @@ func TestProvenanceFromTheProviderIsChecked(t *testing.T) {
 		}
 	}
 }
+
+// checker is a spy that has the optional Check.
+type checker struct {
+	*spy
+	prefix   string
+	checkErr error
+}
+
+func (c *checker) Check(ctx context.Context, prefix string) error {
+	c.calls++
+	c.ctx, c.prefix = ctx, prefix
+	return c.checkErr
+}
+
+// Store.Check is the driver's Check under the store's prefix, with its error
+// returned as every other call's is. A driver with no Check reports as
+// before: Check returns nil and calls nothing.
+func TestCheckIsTheDriversWhenItHasOne(t *testing.T) {
+	plain := newSpy()
+	if err := open(t, plain).Check(); err != nil || plain.calls != 0 {
+		t.Fatalf("Check over a driver with none: %v, %d calls", err, plain.calls)
+	}
+
+	c := &checker{spy: newSpy()}
+	s := open(t, c)
+	if err := s.Check(); err != nil || c.calls != 1 || c.prefix != "brig-" {
+		t.Fatalf("Check: %v, %d calls under %q", err, c.calls, c.prefix)
+	}
+	if _, ok := c.ctx.Deadline(); !ok {
+		t.Error("Check reached the driver with no deadline")
+	}
+	c.checkErr = errors.New("the API answered 403: the service account has no role")
+	err := s.Check()
+	if err == nil || !strings.Contains(err.Error(), "403: the service account has no role") || !strings.Contains(err.Error(), "spy") {
+		t.Fatalf("Check of a refusing provider: %v, want the driver's message and the kind", err)
+	}
+}

@@ -25,6 +25,8 @@ type (
 	Annotator = keyring.Annotator
 	// ContextStore is a Store whose calls can be bound to a context.
 	ContextStore = keyring.ContextStore
+	// Checker is a Store that can prove it is usable, for brig doctor.
+	Checker = keyring.Checker
 	// Provenance is what brig knows about where a stored secret came from.
 	Provenance = keyring.Provenance
 	// SettingError is a failure of the store BRIG_SECRET_STORE names. It is

@@ -187,6 +187,22 @@ func (d *Driver) Delete(ctx context.Context, id string) error {
 	return d.do(ctx, request{method: http.MethodDelete, path: secretPath(id)}, nil)
 }
 
+var _ remote.Checker = (*Driver)(nil)
+
+// Check lists at most one secret whose name holds prefix, and reads no value.
+// It is brig doctor's call. Opening the store fetches the machine's token
+// alone, and the three refusals that stop every command, a service account
+// with no role, a VM without the cloud-platform scope and a project with
+// the API disabled, are each a 403 that only a call to the API returns. The
+// 403 comes back as the PermissionError every other call returns.
+func (d *Driver) Check(ctx context.Context, prefix string) error {
+	return d.do(ctx, request{
+		method: http.MethodGet,
+		path:   "/secrets",
+		query:  url.Values{"filter": {`name:"` + prefix + `"`}, "pageSize": {"1"}},
+	}, nil)
+}
+
 // List returns every secret whose id begins with prefix, with its metadata
 // and the time brig last wrote it, and reads no value.
 func (d *Driver) List(ctx context.Context, prefix string) ([]remote.Entry, error) {
