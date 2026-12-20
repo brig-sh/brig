@@ -1,0 +1,387 @@
+package gcpsm
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fake is just enough of the metadata server and the Secret Manager API v1
+// for the driver: the token, create with its conflict, addVersion, access of
+// the latest version, get, patch of the annotations, delete, and list with a
+// filter and pages, each with the status codes the real API returns. It is in
+// a _test.go file, so no binary can link it.
+type fake struct {
+	t       *testing.T
+	project string
+	// number is the project number, which the real API puts in a secret's
+	// name in place of the id.
+	number string
+
+	mu      sync.Mutex
+	secrets map[string]*fakeSecret
+	seq     int
+	// tokens is the number of tokens the metadata server handed out, and
+	// token the current one.
+	tokens int
+	token  string
+	// tokenTTL is the expires_in of a token, in seconds.
+	tokenTTL int
+	// noFlavor leaves Metadata-Flavor off the metadata server's answer.
+	noFlavor bool
+	// failVersion makes every addVersion fail with this status.
+	failVersion int
+	// forbid makes every API call fail with 403.
+	forbid bool
+	// echo makes every API failure quote the request's body and headers in
+	// error.message, as a careless server might.
+	echo bool
+	// redirect makes every API call answer with a redirect to redirectTo.
+	redirectTo string
+	// pageSize, when set, overrides the page size the client asks for.
+	pageSize int
+	// calls records each API request as "METHOD path".
+	calls []string
+
+	meta *httptest.Server
+	api  *httptest.Server
+}
+
+type fakeSecret struct {
+	id          string
+	annotations map[string]string
+	created     time.Time
+	seq         int
+	versions    [][]byte
+	disabled    bool
+}
+
+// newFake starts the two servers, stopped when the test ends.
+func newFake(t *testing.T) *fake {
+	f := &fake{t: t, project: "brig-test-project", number: "123456789012", secrets: map[string]*fakeSecret{}, tokenTTL: 3600}
+	f.meta = httptest.NewServer(http.HandlerFunc(f.serveMetadata))
+	f.api = httptest.NewServer(http.HandlerFunc(f.serveAPI))
+	t.Cleanup(f.meta.Close)
+	t.Cleanup(f.api.Close)
+	return f
+}
+
+// driver returns a driver for the fake's project pointed at its servers.
+func (f *fake) driver(t *testing.T) *Driver {
+	t.Helper()
+	d, err := New(f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.metadataBase = f.meta.URL + "/computeMetadata/v1"
+	d.apiBase = f.api.URL + "/v1"
+	return d
+}
+
+func (f *fake) serveMetadata(w http.ResponseWriter, r *http.Request) {
+	if !f.noFlavor {
+		w.Header().Set("Metadata-Flavor", "Google")
+	}
+	if r.Header.Get("Metadata-Flavor") != "Google" {
+		http.Error(w, "Missing Metadata-Flavor:Google header.", http.StatusForbidden)
+		return
+	}
+	if r.Header.Get("X-Forwarded-For") != "" {
+		http.Error(w, "proxied", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet || r.URL.Path != "/computeMetadata/v1"+tokenPath {
+		http.NotFound(w, r)
+		return
+	}
+	f.mu.Lock()
+	f.tokens++
+	f.token = fmt.Sprintf("ya29.fake-token-%d-of-the-machine", f.tokens)
+	tok, ttl := f.token, f.tokenTTL
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"access_token": tok, "expires_in": ttl, "token_type": "Bearer"})
+}
+
+// fail writes a google.rpc.Status error document.
+func (f *fake) fail(w http.ResponseWriter, code int, status, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{"code": code, "message": message, "status": status},
+	})
+}
+
+func (f *fake) reply(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// validID is the documented secret id grammar: up to 255 letters, digits,
+// `-` and `_`.
+func validID(id string) bool {
+	if id == "" || len(id) > 255 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *fake) resource(s *fakeSecret) map[string]any {
+	m := map[string]any{
+		"name":        "projects/" + f.number + "/secrets/" + s.id,
+		"replication": map[string]any{"automatic": map[string]any{}},
+		"createTime":  s.created.Format(time.RFC3339Nano),
+		"etag":        `"` + strconv.Itoa(s.seq) + `"`,
+	}
+	if len(s.annotations) > 0 {
+		m["annotations"] = s.annotations
+	}
+	return m
+}
+
+func (f *fake) serveAPI(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	body, _ := io.ReadAll(r.Body)
+	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	fail := func(code int, status, message string) {
+		if f.echo {
+			message = fmt.Sprintf("%s; the request was %s %s with Authorization %q and body %s",
+				message, r.Method, r.URL, r.Header.Get("Authorization"), body)
+		}
+		f.fail(w, code, status, message)
+	}
+	if f.redirectTo != "" {
+		http.Redirect(w, r, f.redirectTo, http.StatusFound)
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer "+f.token || f.token == "" {
+		fail(http.StatusUnauthorized, "UNAUTHENTICATED", "Request had invalid authentication credentials.")
+		return
+	}
+	if f.forbid {
+		fail(http.StatusForbidden, "PERMISSION_DENIED", "Permission 'secretmanager.secrets.list' denied for resource 'projects/"+f.project+"'")
+		return
+	}
+	base := "/v1/projects/" + f.project + "/secrets"
+	rest, ok := strings.CutPrefix(r.URL.Path, base)
+	if !ok {
+		fail(http.StatusNotFound, "NOT_FOUND", "no such project")
+		return
+	}
+	switch {
+	case rest == "" && r.Method == http.MethodPost:
+		id := r.URL.Query().Get("secretId")
+		if !validID(id) {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "invalid secret id")
+			return
+		}
+		var in struct {
+			Replication struct {
+				Automatic *struct{} `json:"automatic"`
+			} `json:"replication"`
+			Annotations map[string]string `json:"annotations"`
+		}
+		if json.Unmarshal(body, &in) != nil || in.Replication.Automatic == nil {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "replication is required")
+			return
+		}
+		if _, exists := f.secrets[id]; exists {
+			fail(http.StatusConflict, "ALREADY_EXISTS", "Secret [projects/"+f.number+"/secrets/"+id+"] already exists.")
+			return
+		}
+		f.seq++
+		s := &fakeSecret{id: id, annotations: in.Annotations, created: time.Now(), seq: f.seq}
+		f.secrets[id] = s
+		f.reply(w, f.resource(s))
+	case rest == "" && r.Method == http.MethodGet:
+		f.list(w, r, fail)
+	case strings.HasPrefix(rest, "/"):
+		f.one(w, r, strings.TrimPrefix(rest, "/"), body, fail)
+	default:
+		fail(http.StatusNotFound, "NOT_FOUND", "no such method")
+	}
+}
+
+func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []byte, fail func(int, string, string)) {
+	id, verb, _ := strings.Cut(rest, "/")
+	id, colon, _ := strings.Cut(id, ":")
+	s := f.secrets[id]
+	if s == nil {
+		fail(http.StatusNotFound, "NOT_FOUND", "Secret [projects/"+f.number+"/secrets/"+id+"] not found or has no versions.")
+		return
+	}
+	switch {
+	case verb == "" && colon == "" && r.Method == http.MethodGet:
+		f.reply(w, f.resource(s))
+	case verb == "" && colon == "" && r.Method == http.MethodDelete:
+		delete(f.secrets, id)
+		f.reply(w, map[string]any{})
+	case verb == "" && colon == "" && r.Method == http.MethodPatch:
+		if r.URL.Query().Get("updateMask") != "annotations" {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported update mask")
+			return
+		}
+		var in struct {
+			Annotations map[string]string `json:"annotations"`
+		}
+		if json.Unmarshal(body, &in) != nil {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "bad body")
+			return
+		}
+		s.annotations = in.Annotations
+		f.reply(w, f.resource(s))
+	case verb == "" && colon == "addVersion" && r.Method == http.MethodPost:
+		if f.failVersion != 0 {
+			fail(f.failVersion, "INTERNAL", "could not add the version")
+			return
+		}
+		var in struct {
+			Payload struct {
+				Data       string `json:"data"`
+				DataCrc32c string `json:"dataCrc32c"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(body, &in) != nil {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "bad body")
+			return
+		}
+		v, err := base64.StdEncoding.DecodeString(in.Payload.Data)
+		if err != nil || len(v) > 64<<10 {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "bad payload")
+			return
+		}
+		if in.Payload.DataCrc32c != "" && in.Payload.DataCrc32c != checksum(v) {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "Checksum mismatch.")
+			return
+		}
+		s.versions = append(s.versions, v)
+		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, len(s.versions))})
+	case verb == "versions/latest:access" && r.Method == http.MethodGet:
+		if len(s.versions) == 0 {
+			fail(http.StatusNotFound, "NOT_FOUND", "Secret Version [projects/"+f.number+"/secrets/"+id+"/versions/latest] not found.")
+			return
+		}
+		if s.disabled {
+			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "Secret Version is in DISABLED state.")
+			return
+		}
+		v := s.versions[len(s.versions)-1]
+		f.reply(w, map[string]any{
+			"name":    fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, len(s.versions)),
+			"payload": map[string]any{"data": base64.StdEncoding.EncodeToString(v), "dataCrc32c": checksum(v)},
+		})
+	default:
+		fail(http.StatusNotFound, "NOT_FOUND", "no such method")
+	}
+}
+
+// list serves a page. The filter is `name:"x"` alone, matched as the API does:
+// a substring of the whole name, without regard to case. Secrets come newest
+// first, and a page token is the offset of the next page.
+func (f *fake) list(w http.ResponseWriter, r *http.Request, fail func(int, string, string)) {
+	q := r.URL.Query()
+	filter := q.Get("filter")
+	sub, ok := strings.CutPrefix(filter, `name:"`)
+	if !ok || !strings.HasSuffix(sub, `"`) {
+		fail(http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported filter "+filter)
+		return
+	}
+	sub = strings.ToLower(strings.TrimSuffix(sub, `"`))
+	var all []*fakeSecret
+	for _, s := range f.secrets {
+		if strings.Contains(strings.ToLower("projects/"+f.number+"/secrets/"+s.id), sub) {
+			all = append(all, s)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].seq > all[j].seq })
+	size, err := strconv.Atoi(q.Get("pageSize"))
+	if err != nil || size <= 0 {
+		fail(http.StatusBadRequest, "INVALID_ARGUMENT", "pageSize")
+		return
+	}
+	if f.pageSize > 0 {
+		size = f.pageSize
+	}
+	from := 0
+	if tok := q.Get("pageToken"); tok != "" {
+		n, err := strconv.Atoi(strings.TrimPrefix(tok, "offset-"))
+		if err != nil || n < 0 || n > len(all) {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "bad page token")
+			return
+		}
+		from = n
+	}
+	to := min(from+size, len(all))
+	var page []map[string]any
+	for _, s := range all[from:to] {
+		page = append(page, f.resource(s))
+	}
+	resp := map[string]any{}
+	if len(page) > 0 {
+		resp["secrets"] = page
+	}
+	if to < len(all) {
+		resp["nextPageToken"] = "offset-" + strconv.Itoa(to)
+	}
+	f.reply(w, resp)
+}
+
+// put plants a secret directly, as another program or the console would.
+func (f *fake) put(id string, annotations map[string]string, value []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	s := &fakeSecret{id: id, annotations: annotations, created: time.Now(), seq: f.seq}
+	if value != nil {
+		s.versions = [][]byte{value}
+	}
+	f.secrets[id] = s
+}
+
+// ids returns the ids the fake holds, sorted.
+func (f *fake) ids() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for id := range f.secrets {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// callsMatching counts the recorded calls that contain s.
+func (f *fake) callsMatching(s string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if strings.Contains(c, s) {
+			n++
+		}
+	}
+	return n
+}
+
+// lockedSet runs fn under the fake's lock, for a test that changes its knobs
+// while a driver may be calling it.
+func (f *fake) lockedSet(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
