@@ -28,6 +28,15 @@ const prompt = 5 * time.Second
 // pass before Brig keeps a secret in its provider. newDriver returns a driver
 // for one subtest; each subtest works under a prefix of its own and deletes
 // what it wrote, so a real provider can be shared.
+//
+// What it does not prove: that a create-only write is atomic. It checks that
+// a create over an existing id is refused, which a read followed by a write
+// also passes, and the in-memory driver's Upsert shape passes it that way. A
+// race between two creates can only be lost by chance, so a check of it here
+// would pass a weak driver on most runs. Renewal relies on the create being
+// atomic (see remote.CreateOnly); a driver shows it by naming the provider's
+// own conditional create in its package comment, and by a test of its own
+// that two creates of one id at once leave exactly one winner.
 func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driver) {
 	t.Run("CreateThenRead", func(t *testing.T) {
 		s, _, _ := open(t, newDriver)

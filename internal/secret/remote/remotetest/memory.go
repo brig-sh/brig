@@ -25,7 +25,9 @@ const MemoryMaxValue = 25000
 // can run against each kind of provider the remote package names.
 type Shape struct {
 	// Upsert makes the provider's only write an upsert, so a create-only Put
-	// is a Get and then a write, and not atomic.
+	// is a Get and then a write, and not atomic. It models the weak provider
+	// remote.CreateOnly warns of, and passes the suite: the suite checks
+	// what one caller sees, and cannot prove a create atomic.
 	Upsert bool
 	// SoftDelete makes a delete leave the id reserved until it is purged.
 	// The driver purges a deleted id before it creates it again.
