@@ -327,14 +327,22 @@ brig rm claude
 
 [Sessions](sessions.md) lists what survives each command.
 
+`rm` also removes the sandbox of a profile that Brig does not have now, such
+as a profile of your own when `BRIG_PROFILE_DIR` does not name its directory.
+Brig finds the sandbox in its record of the session, and says so. This works
+when the runtime that Brig finds holds the sandbox. A profile that sets
+`runtimeBin` can put its sandbox on another runtime binary, and `rm` then
+needs the profile. With no record of the ref, `rm` exits `3` with
+`unknown profile`. No other verb reads the record.
+
 These cases fail:
 
 | Case | Exit | Result |
 | --- | --- | --- |
-| the ref has no sandbox | `3` | `rm` says so and forgets the session. The next run of that ref starts a new session. A guest home that Brig created stays until that run deletes it, and `rm` prints its path |
+| the ref has no sandbox | `3` | `rm` says so and forgets the session. The next run of that ref starts a new session. A guest home that Brig created stays until that run deletes it, and `rm` prints its path. When the profile is not loaded, `rm` says `unknown profile` and keeps the record |
 | Brig cannot update its record of sessions | `1` | `rm` keeps the session as it was |
 | the runtime cannot remove the sandbox, and still has it | `1` | `rm` revokes its session tokens, and keeps its guest home, its session and its published ports. Run `rm` again to retry |
-| `rm` removes the sandbox and cannot delete its guest home | `1` | `rm` names the home. The next run of the session deletes what is left of the home before it boots |
+| `rm` removes the sandbox and cannot delete its guest home | `1` | `rm` names the home. The next run of the session deletes what is left of the home before it boots. When the profile is not loaded, that run needs the profile's directory in `BRIG_PROFILE_DIR`, or delete the home yourself |
 
 ```bash
 brig rm --all
@@ -418,7 +426,9 @@ In `brig --json ls`, `recordedRef` is the ref that Brig recorded when it
 created the sandbox. It is present for every sandbox that has a record, also
 when the row has no `ref` because Brig does not have the profile now. That is the case for a sandbox of your own profile when
 `BRIG_PROFILE_DIR` does not name its directory. Use `recordedRef` to find a
-sandbox again. Use `ref` as the argument of another verb.
+sandbox again. Use `ref` as the argument of another verb. `brig rm` is the
+one verb that also takes a `recordedRef` that has no `ref`: see
+[`brig rm`](#brig-rm).
 
 The sessions of [Brigfile targets](brigfile.md#what-brig-ls-shows) follow
 in a second table, with the columns `TARGET`, `SESSION`, `SANDBOX`, `STATE`

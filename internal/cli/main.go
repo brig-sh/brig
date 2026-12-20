@@ -787,6 +787,15 @@ func dispatch(args []string) error {
 			return fmt.Errorf("%s needs a profile, for example `brig %s claude`. "+
 				"`brig agent ls` lists them", verb, verb)
 		}
+		// rm reaches a sandbox whose profile is not loaded through the
+		// session that recorded it. See removeUnloaded.
+		if verb == "rm" && !rmForget {
+			label := session.Slug(opts.load.Name)
+			ref := session.Ref{Agent: profileName, Label: label}.String()
+			if handled, err := removeUnloaded(ref, rmDryRun); handled {
+				return err
+			}
+		}
 		return notFoundf("unknown profile %q. `brig agent ls` lists them", profileName)
 	}
 	telemetry.SetAgent(t.Name, profile.Embedded(t.Name))
@@ -3311,6 +3320,163 @@ func noSandboxf(ref string) error {
 	return notFoundf("no sandbox for %s. `brig ls` lists them", ref)
 }
 
+// removeWithoutConfig stops and removes the sandbox name on rt, and clears what
+// brig keeps about it: its session tokens, a guest home brig created, its
+// session, its slug claim, its published ports and its boot record. home is
+// the guest home it deleted, or "", and homeErr is why one could not be
+// deleted. err is the runtime's, from the removal.
+//
+// A sandbox the runtime failed to remove and still has keeps those records, as
+// in wrap.Config.Remove: they still describe it. stayed reports that case.
+//
+// It is the removal `brig rm --all` does for each sandbox, in the same order,
+// and `brig rm <ref>` does it for a session whose profile is not loaded. Both
+// work from a sandbox name: a sandbox need not correspond to a profile brig
+// can still look up, so neither has a Config to ask.
+func removeWithoutConfig(rt runtime.Runtime, name string) (home string, homeErr error, stayed bool, err error) {
+	// First, as brig stop does, so a sandbox that will not stop holds no
+	// token that still works.
+	if err := revokeRoutes(name); err != nil {
+		warnf("the credential broker could not revoke the session tokens of %s: %v", name, err)
+	}
+	_ = rt.Stop(name)
+	err = rt.Remove(name)
+	// The same deletion and pruning `brig rm` of one sandbox does, for the
+	// same reason and on the same terms.
+	if err == nil {
+		home, homeErr = wrap.DropEphemeralHome(name)
+	}
+	if err != nil && wrap.SandboxStays(rt, name) {
+		return home, homeErr, true, err
+	}
+	wrap.ForgetSandbox(name)
+	wrap.ForgetSlugClaim(name)
+	runtime.ForgetPublications(name)
+	runtime.ForgetBootedNet(name)
+	wrap.ForgetBoot(name)
+	if err != nil {
+		return home, homeErr, false, err
+	}
+	// Removed because you asked, which ends its boot. See wrap.EndedBoot.
+	if err := wrap.MarkBootEnded(name); err != nil {
+		warnf("could not record that brig ended the boot of %s: %v", name, err)
+	}
+	return home, homeErr, false, nil
+}
+
+// removeUnloaded is `brig rm <ref>` for a ref whose profile brig does not
+// have. handled is false when the session index records no sandbox for the
+// ref that the runtime still holds, and the caller then answers "unknown
+// profile" as every verb does.
+//
+// A program that boots a sandbox of its own profile, and a person who deleted
+// a profile file, were both left with a sandbox no single rm could reach:
+// `brig rm mytool@a` exited 3 with the sandbox still running, and only
+// `brig rm --all` removed it, with every other sandbox. The session index
+// names the sandbox of the ref without the profile, so rm reads it there.
+//
+// Only rm does this. Every other verb needs the profile to do its work: the
+// image, the mounts and the credentials are the profile's. Removing needs a
+// name and a runtime.
+//
+// The runtime is the one brig finds. A profile that set its own runtimeBin
+// may have booted the sandbox on another binary of the same kind; the index
+// does not record the binary, and `brig rm --all` has the same limit. A
+// session recorded on another kind of runtime is refused by name, as rm of a
+// loaded profile refuses it.
+func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
+	rec, ok := wrap.RecordedSandbox(ref)
+	if !ok || !strings.HasPrefix(rec.Sandbox, sandboxPrefix) {
+		return false, nil
+	}
+	name := rec.Sandbox
+	profile, _, _ := strings.Cut(ref, "@")
+	// BRIG_NAME names the sandbox of this line, whatever the ref records. A
+	// line that names another sandbox is not asking about the recorded one.
+	if asked := os.Getenv("BRIG_NAME"); asked != "" && asked != name {
+		return false, nil
+	}
+	rt, err := detectRuntime()
+	if err != nil {
+		return false, nil
+	}
+	if err := wrap.RuntimeRefusalFor(name, rt); err != nil {
+		// The refusal names `brig rm --forget` when the other runtime is not
+		// on PATH, and --forget needs the profile: it does not read the
+		// record. Say so, or the advice leads to "unknown profile".
+		var other *wrap.OtherRuntimeError
+		if errors.As(err, &other) && !other.OnPath {
+			return true, fmt.Errorf("%w. Set BRIG_PROFILE_DIR to the directory of "+
+				"profile %s first: --forget needs the profile", err, profile)
+		}
+		return true, err
+	}
+	if !recordedSandboxPresent(rt, name) {
+		return false, nil
+	}
+	sayFallback(rt)
+	unloaded := "profile " + profile + " is not loaded; using the sandbox recorded for " + ref
+	// What stays on the host, as rm of a loaded profile says it: a guest home
+	// you named, and the project.
+	var stays []string
+	if !rec.Ephemeral && rec.Home != "" {
+		stays = append(stays, "the guest home "+rec.Home+" stays on the host")
+	}
+	if rec.Project != "" {
+		stays = append(stays, "the project "+rec.Project+" stays on the host")
+	}
+	if dryRun {
+		if home := wrap.EphemeralHomeOf(name); home != "" {
+			fmt.Printf("would remove %s (sandbox %s) and its guest home %s\n", ref, name, home)
+		} else {
+			fmt.Printf("would remove %s (sandbox %s)\n", ref, name)
+		}
+		warnf("%s", notes(notice.New(unloaded), stays))
+		return true, nil
+	}
+	// Before the removal forgets the look brig took at the project's .git,
+	// as `brig rm --all` does.
+	wrap.CheckSandboxGit(name, verbosity)
+	home, homeErr, _, err := removeWithoutConfig(rt, name)
+	if err != nil {
+		return true, fmt.Errorf("could not remove %s (sandbox %s): %w", ref, name, err)
+	}
+	stays = append([]string{unloaded}, stays...)
+	switch {
+	case homeErr != nil:
+		for _, n := range stays {
+			warnf("%s", n)
+		}
+		// Not "the next run deletes it", as rm of a loaded profile says: with
+		// no profile, that run answers "unknown profile".
+		return true, fmt.Errorf("removed %s, but %w. Delete it yourself, or run %s again "+
+			"with the directory of profile %s in BRIG_PROFILE_DIR, which deletes what is left",
+			ref, homeErr, ref, profile)
+	case home != "":
+		warnf("%s", notes(notice.New("removed "+ref+" and its guest home "+home), stays))
+	default:
+		warnf("%s", notes(notice.New("removed "+ref), stays))
+	}
+	return true, nil
+}
+
+// recordedSandboxPresent reports whether rt holds the sandbox name, running
+// or stopped. The listing is asked first. hull's listing can leave stopped
+// sandboxes out, so a runtime that can say whether one exists is asked too.
+// An error from either is "not shown to be there": rm of an unloaded profile
+// then answers "unknown profile" and removes nothing.
+func recordedSandboxPresent(rt runtime.Runtime, name string) bool {
+	if present, err := sandboxPresent(rt, name); err == nil && present {
+		return true
+	}
+	if ex, ok := rt.(runtime.Exister); ok {
+		if exists, err := ex.Exists(name); err == nil && exists {
+			return true
+		}
+	}
+	return false
+}
+
 // removeAll stops and removes every sandbox brig started, and the guest homes
 // brig created for them. Guest homes named with --home and projects are left
 // alone: they are the user's directories.
@@ -3376,46 +3542,19 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	removed, homesGone := 0, 0
 	var stays []string
 	for _, inst := range mine {
-		// First, as brig stop does, so a sandbox that will not stop holds no
-		// token that still works.
-		if err := revokeRoutes(inst.Name); err != nil {
-			warnf("the credential broker could not revoke the session tokens of %s: %v", inst.Name, err)
+		home, homeErr, stayed, err := removeWithoutConfig(rt, inst.Name)
+		if homeErr != nil {
+			warnf("%v", homeErr)
 		}
-		_ = rt.Stop(inst.Name)
-		err := rt.Remove(inst.Name)
-		// The same deletion and pruning `brig rm` of one sandbox does, for the
-		// same reason and on the same terms: this goes through the runtime
-		// directly rather than through a Config, because it works from the
-		// instance list and a stopped sandbox need not correspond to a profile
-		// brig can still look up.
-		if err == nil {
-			home, homeErr := wrap.DropEphemeralHome(inst.Name)
-			if homeErr != nil {
-				warnf("%v", homeErr)
-			}
-			if home != "" {
-				homesGone++
-			}
+		if home != "" {
+			homesGone++
 		}
-		// A sandbox that is still there keeps its records, as in
-		// wrap.Config.Remove: they still describe it.
-		if err != nil && wrap.SandboxStays(rt, inst.Name) {
+		if stayed {
 			stays = append(stays, inst.Name)
-		} else {
-			wrap.ForgetSandbox(inst.Name)
-			wrap.ForgetSlugClaim(inst.Name)
-			runtime.ForgetPublications(inst.Name)
-			runtime.ForgetBootedNet(inst.Name)
-			wrap.ForgetBoot(inst.Name)
 		}
 		if err != nil {
 			warnf("could not remove %s: %v", inst.Name, err)
 			continue
-		}
-		// As brig rm of one sandbox: removed because you asked, which ends
-		// its boot. See wrap.EndedBoot.
-		if err := wrap.MarkBootEnded(inst.Name); err != nil {
-			warnf("could not record that brig ended the boot of %s: %v", inst.Name, err)
 		}
 		fmt.Println(inst.Name)
 		removed++
@@ -4318,11 +4457,13 @@ func removeProfile(args []string) error {
 // each.
 //
 // Every verb that takes a ref resolves its agent through the profile set. Once
-// the file is gone, `brig rm mytool` answers "unknown profile", `brig ls`
-// prints `-` for the ref, and only `brig rm --all` still removes the sandbox,
-// along with every other one (#367). The sandboxes have to go first, so rm
-// asks for that order. -y does not skip this. It answers the question about
-// files, and this is not a question.
+// the file is gone, `brig ls` prints `-` for the ref and every verb but rm
+// answers "unknown profile". `brig rm mytool` still removes a sandbox the
+// session index records, on the runtime brig finds (see removeUnloaded), but
+// without the file's runtimeBin, and a sandbox with no record is left to
+// `brig rm --all`, which removes every other one too (#367). The sandboxes
+// have to go first, so rm asks for that order. -y does not skip this. It
+// answers the question about files, and this is not a question.
 //
 // Whose sandbox is whose comes from refOf, the same reading `brig ls` gives.
 // The recorded ref wins, and a name falls back to the longest profile that

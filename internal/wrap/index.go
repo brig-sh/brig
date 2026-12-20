@@ -436,6 +436,36 @@ func RefsBySandbox() map[string]string {
 	return refs
 }
 
+// RecordedSandbox is the sandbox the session index records for ref, and false
+// when it records none.
+//
+// It is how `brig rm <ref>` reaches a sandbox whose profile brig does not
+// have: the entry was written when the sandbox was created, so it names the
+// sandbox without the profile that named it then. The key of a session of a
+// Brigfile target is not a ref and is never matched.
+//
+// Home is the guest home and Project the project the session last ran with,
+// which rm names when it leaves them on the host. Ephemeral says brig created
+// the home, so rm deletes it with the sandbox.
+func RecordedSandbox(ref string) (RecordedSession, bool) {
+	if strings.HasPrefix(ref, projectKeyPrefix) {
+		return RecordedSession{}, false
+	}
+	entry, ok := readSessionIndex()[ref]
+	if !ok || entry.Sandbox == "" {
+		return RecordedSession{}, false
+	}
+	return RecordedSession{Sandbox: entry.Sandbox, Home: entry.Home, Project: entry.Project,
+		Ephemeral: entry.Ephemeral}, true
+}
+
+// RecordedSession is what the session index holds about one ref, for a caller
+// that has no Config to ask.
+type RecordedSession struct {
+	Sandbox, Home, Project string
+	Ephemeral              bool
+}
+
 // ForgetSandbox drops the entry of the session carrying a removed sandbox, so
 // the next session to take that name starts from the ordinary resolution
 // rather than inheriting a directory chosen for a different one.
@@ -572,6 +602,13 @@ func runtimeSetting(kind string) string {
 // RuntimeRefusal is runtimeRefusal for `brig rm`, which asks it before the
 // runtime is asked whether the sandbox is there.
 func (c *Config) RuntimeRefusal() error { return c.runtimeRefusal() }
+
+// RuntimeRefusalFor is runtimeRefusal for a command that has a sandbox name
+// and a runtime and no Config: `brig rm <ref>` of a session whose profile is
+// not loaded.
+func RuntimeRefusalFor(vmName string, rt runtime.Runtime) error {
+	return (&Config{VMName: vmName, Runtime: rt}).runtimeRefusal()
+}
 
 // runtimeRefusal refuses a command on this session's sandbox when the session
 // index records it on another runtime.
