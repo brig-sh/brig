@@ -28,8 +28,8 @@ func leaseToken(deployment string) hostlease.TokenResult {
 	if err != nil {
 		return hostlease.TokenResult{}
 	}
-	tok, unaccepted, timedOut, expired := recordings.LeaseToken(d)
-	return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired}
+	tok, unaccepted, timedOut, expired, err := recordings.LeaseToken(d)
+	return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired, Err: err}
 }
 
 // relaxedRenew is the renewal cadence while the kept lease carries a
@@ -183,6 +183,8 @@ func minTime(a, b time.Time) time.Time {
 // signInReason says why a sign-in gave no token, in words fit for the log.
 func signInReason(tok hostlease.TokenResult) string {
 	switch {
+	case tok.Err != nil:
+		return "the sign-in could not be read from brig's secret store: " + cleanReason(tok.Err)
 	case tok.Expired:
 		return "the sign-in has expired"
 	case tok.TimedOut:

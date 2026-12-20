@@ -84,8 +84,11 @@ func introspectionCmd(out io.Writer, args []string) error {
 		// The token is read through the recordings glue, the one package that
 		// reads it, under the rules a lease request follows: no token for a
 		// trust store the sign-in did not accept, and a bounded keychain wait.
-		token, unaccepted, timedOut, expired := recordings.LeaseToken(d)
+		token, unaccepted, timedOut, expired, terr := recordings.LeaseToken(d)
 		switch {
+		case terr != nil:
+			// brig login reads and writes the same store, so it is not the fix.
+			return fmt.Errorf("the sign-in for %s could not be read from brig's secret store: %s", d, clean(terr.Error()))
 		case unaccepted != "":
 			return fmt.Errorf("%s is set and was not accepted when you signed in. Run brig login %s to accept it", unaccepted, d)
 		case timedOut:

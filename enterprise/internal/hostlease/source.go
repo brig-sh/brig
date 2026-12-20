@@ -60,6 +60,10 @@ type TokenResult struct {
 	// signed in.
 	Expired, TimedOut bool
 	Unaccepted        string
+	// Err is a failure of the login store itself, such as a remote store that
+	// answered 403: whether the person is signed in is not known. It holds no
+	// token.
+	Err error
 }
 
 // Runner makes the decision at the start of a run and keeps its result for the
@@ -220,6 +224,14 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 		return Input{}, false
 	}
 	tok := r.Token(d)
+	if tok.Err != nil {
+		// The run goes on as it does for a person who is not signed in, under
+		// the local policies, and is told once why: a failing store is not a
+		// sign-out, and the line names the store's failure.
+		say("brig: the sign-in for %s could not be read from brig's secret store (%s), so this run uses your local policies",
+			d, nofireauth.CleanLine(tok.Err.Error()))
+		return Input{}, false
+	}
 	signedIn := tok.Token != "" || tok.Expired || tok.TimedOut || tok.Unaccepted != ""
 	if rerr != nil {
 		// Only a record that is not there means not enrolled. One that cannot

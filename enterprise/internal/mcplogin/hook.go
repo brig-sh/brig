@@ -85,9 +85,23 @@ func Credential(ctx context.Context, run wrap.MCPCredentialRun) (wrap.MCPCredent
 	// A secretRef with no login to prefer to it serves the servers, so the
 	// deployment is not asked: a run that has only a secretRef, such as one
 	// in CI, must not reach the deployment or wait on it.
-	tok, _, timedOut, _ := accessToken(d, login.KeyringWait)
+	tok, _, timedOut, _, storeErr := accessToken(d, login.KeyringWait)
+	// A store that failed, such as a remote one that answered 403, is not a
+	// person who never signed in: the run goes on as without a login, and
+	// says why once it is admitted. Like a keychain that does not answer it
+	// says nothing about the login, so no sign-in is offered: it would
+	// write to the store that just failed.
+	var warn func(context.Context) error
+	if storeErr != nil && !run.Preview {
+		msg := "the NOFire AI login could not be read from brig's secret store, so the nofire MCP server goes " +
+			"without it: " + nofireauth.CleanLine(storeErr.Error())
+		warn = func(context.Context) error {
+			say(msg)
+			return nil
+		}
+	}
 	if tok == "" && fallback {
-		return wrap.MCPCredentials{}, nil
+		return wrap.MCPCredentials{Prepare: warn}, nil
 	}
 	src, err := discover(ctx, d)
 	if err != nil {
@@ -113,7 +127,8 @@ func Credential(ctx context.Context, run wrap.MCPCredentialRun) (wrap.MCPCredent
 	// person is not asked to sign in: the helper reads the keychain again
 	// when the broker needs the token.
 	switch {
-	case tok != "" || (timedOut && !fallback):
+	case tok != "" || ((timedOut || storeErr != nil) && !fallback):
+		out.Prepare = warn
 	case run.Preview:
 	case !run.NoTerminal && terminal():
 		out.Prepare = func(context.Context) error {
