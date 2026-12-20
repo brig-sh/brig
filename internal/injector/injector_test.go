@@ -1877,6 +1877,8 @@ func TestARunReusesABrokerOnTheSameSecretStore(t *testing.T) {
 		`"BRIG_SECRET_STORE_GCP_PROJECT":"my-project","BRIG_SECRET_STORE_PREFIX":"web1"}}`, os.Getpid())
 	keyring := fmt.Sprintf(`{"pid":%d,"port":1,"secretStore":{"BRIG_SECRET_STORE":"keyring"}}`, os.Getpid())
 	older := fmt.Sprintf(`{"pid":%d,"port":1}`, os.Getpid())
+	keyringWith := fmt.Sprintf(`{"pid":%d,"port":1,"secretStore":{"BRIG_SECRET_STORE_GCP_PROJECT":"other-project",`+
+		`"BRIG_SECRET_STORE_PREFIX":"web2"}}`, os.Getpid())
 	for name, tc := range map[string]struct {
 		status                 string
 		store, project, prefix string
@@ -1885,6 +1887,11 @@ func TestARunReusesABrokerOnTheSameSecretStore(t *testing.T) {
 		"keyring and unset":        {keyring, "", "", ""},
 		"older broker and unset":   {older, "", "", ""},
 		"older broker and keyring": {older, "keyring", "", ""},
+		// The keyring ignores the project and the prefix, so with the keyring
+		// on both sides they do not make another store.
+		"keyring with a project and a prefix": {keyringWith, "", "my-project", "web1"},
+		"keyring and a stray prefix":          {keyring, "keyring", "", "web2"},
+		"older broker and a stray project":    {older, "", "other-project", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir, _ := liveFakeBroker(t, tc.status)
