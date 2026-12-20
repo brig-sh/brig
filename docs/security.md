@@ -1633,9 +1633,10 @@ the host: the ECDSA half never leaves the TPM, and Brig refuses to sign with
 the ML-DSA half alone. It does not protect against root on the running host, or
 against any user there who can open `/dev/tpmrm0` and has a copy of the record:
 the TPM key has no password, so both can ask the TPM to sign. Membership of the
-`tss` group usually gives that access. Only the ECDSA half is in the TPM, as no
-TPM holds ML-DSA keys. When Brig cannot use a TPM, it makes the key in software, in the
-record, and says so and why; then a copy of the record can sign as the host.
+`tss` group usually gives that access. Only the ECDSA half is in the TPM, as
+Brig does not put ML-DSA keys in a TPM. When Brig cannot use a TPM, it makes
+the key in software, in the record, and says so and why; then a copy of the
+record can sign as the host.
 `--require-tpm` refuses that, and a TPM that fails refuses the enrollment unless
 `--software-key` asks for software. Every such refusal comes before the token is
 spent. A new key of either kind signs a test message that Brig verifies with
