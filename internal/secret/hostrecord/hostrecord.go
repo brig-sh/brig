@@ -33,6 +33,11 @@ const label = "brig host"
 var (
 	ErrNotFound    = keyring.ErrNotFound
 	ErrUnsupported = keyring.ErrUnsupported
+	// ErrDamaged is a record that is there and cannot be read as stored,
+	// such as the keyring's half-made item. It is not a store that failed to
+	// answer: the record may be intact, and a caller must not delete it as
+	// it may delete a damaged one.
+	ErrDamaged = keyring.ErrDamaged
 )
 
 // Store keeps one value per deployment URL. The store does not normalise the

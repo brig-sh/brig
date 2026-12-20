@@ -20,6 +20,28 @@ var ErrNotFound = hostrecord.ErrNotFound
 // ErrNoKeychain is returned by OpenStore for a host with no keychain.
 var ErrNoKeychain = hostrecord.ErrUnsupported
 
+// ErrDamaged is returned by Load for a record that is there and cannot be
+// read as stored: the keyring's half-made item, content that does not parse,
+// or a record that names another deployment.
+var ErrDamaged = hostrecord.ErrDamaged
+
+// damaged is a record Load found and cannot return. It matches ErrDamaged and
+// keeps its own message, which says which deployment.
+type damaged struct{ msg string }
+
+func (e damaged) Error() string        { return e.msg }
+func (e damaged) Is(target error) bool { return target == ErrDamaged }
+
+// StoreFailed reports whether err, from OpenStore or a Load, is a store that
+// failed to answer: not a host with no keychain, not a record that is not
+// there, and not a damaged one. A remote store that is down or refuses, and
+// a setting of BRIG_SECRET_STORE that is wrong, are such failures. The record
+// may be there and intact, so a caller must not take it as absent: it
+// deletes, stops, marks and replaces nothing, and says what failed.
+func StoreFailed(err error) bool {
+	return err != nil && !errors.Is(err, ErrNoKeychain) && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrDamaged)
+}
+
 // KindError is returned by Save for a record that would replace one of the
 // other kind: a managed host's over a laptop's, or a laptop's over a managed
 // host's. A laptop's record holds the policy its runs obey and its pin, and a
@@ -137,12 +159,12 @@ func (s *blobStore) Load(deployment string) (HostRecord, error) {
 	}
 	var r HostRecord
 	if err := json.Unmarshal(v, &r); err != nil {
-		return HostRecord{}, fmt.Errorf("the stored host record for %s is unreadable", deployment)
+		return HostRecord{}, damaged{fmt.Sprintf("the stored host record for %s is unreadable", deployment)}
 	}
 	// The account is a hash of the deployment, so a record that names another
 	// one was planted or corrupted.
 	if r.Deployment != deployment {
-		return HostRecord{}, fmt.Errorf("the stored host record for %s names another deployment", deployment)
+		return HostRecord{}, damaged{fmt.Sprintf("the stored host record for %s names another deployment", deployment)}
 	}
 	return r, nil
 }

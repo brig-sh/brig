@@ -4,7 +4,9 @@
 package hostlease
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -118,6 +120,9 @@ func TestStoreRefusesAPlantedOrDamagedRecord(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := NewStore(badBlobs{[]byte(v)})
 			got, err := s.Load("https://one.example")
+			if !errors.Is(err, ErrDamaged) || StoreFailed(err) {
+				t.Errorf("Load = %v, want a damaged record, not a store that failed", err)
+			}
 			if err == nil || errors.Is(err, ErrNotFound) || got.HostKey != "" || strings.Contains(err.Error(), "planted") || strings.Contains(err.Error(), "evil") {
 				t.Errorf("Load = %+v, %v", got, err)
 			}
@@ -362,5 +367,29 @@ func TestMarkSignInRevokedLeavesAManagedRecord(t *testing.T) {
 	}
 	if got, err := s.Load(other); err != nil || !got.Revoked {
 		t.Errorf("record = %+v, %v; want a revoked marker", got, err)
+	}
+}
+
+// StoreFailed tells a store that failed from the three answers a caller may
+// act on: no keychain, no record, a damaged record. A setting of
+// BRIG_SECRET_STORE that is wrong, or a remote store that is down, is a
+// failure, whatever it wraps.
+func TestStoreFailedTellsAFailureFromAnAnswer(t *testing.T) {
+	for name, c := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"nil":             {nil, false},
+		"no keychain":     {fmt.Errorf("%w: no bus", ErrNoKeychain), false},
+		"not found":       {ErrNotFound, false},
+		"damaged":         {damaged{"the stored host record for x is unreadable"}, false},
+		"keyring damaged": {fmt.Errorf("item %w", hostrecord.ErrDamaged), false},
+		"remote 503":      {errors.New(`reading "h" in the gcp-secret-manager secret store: Secret Manager answered 503`), true},
+		"a setting":       {errors.New("BRIG_SECRET_STORE=gcp-secret-manager needs BRIG_SECRET_STORE_PREFIX"), true},
+		"a deadline":      {context.DeadlineExceeded, true},
+	} {
+		if got := StoreFailed(c.err); got != c.want {
+			t.Errorf("%s: StoreFailed(%v) = %v, want %v", name, c.err, got, c.want)
+		}
 	}
 }
