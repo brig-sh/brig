@@ -2596,13 +2596,21 @@ type sandboxRuntimeJSON struct {
 // project is set only for the sandbox of a Brigfile target, so a sandbox of a
 // profile is the same object it always was.
 type sandboxJSON struct {
-	Ref       string              `json:"ref,omitempty"`
-	Agent     string              `json:"agent,omitempty"`
-	Label     string              `json:"label,omitempty"`
-	Sandbox   string              `json:"sandbox"`
-	State     string              `json:"state"`
-	Workspace string              `json:"workspace,omitempty"`
-	Project   *sandboxProjectJSON `json:"project,omitempty"`
+	Ref   string `json:"ref,omitempty"`
+	Agent string `json:"agent,omitempty"`
+	Label string `json:"label,omitempty"`
+	// RecordedRef is the ref the session index holds for the sandbox, whether
+	// or not brig has the profile it names. ref is the word a verb takes, so
+	// it is omitted when the profile is not loaded: a run with BRIG_PROFILE_DIR
+	// unset, or a profile file that was deleted. A program that started the
+	// sandbox still has to find it again in that listing, and the sandbox name
+	// alone cannot say which of its dashes parted the agent from the label.
+	// Omitted for a sandbox with no entry in the index.
+	RecordedRef string              `json:"recordedRef,omitempty"`
+	Sandbox     string              `json:"sandbox"`
+	State       string              `json:"state"`
+	Workspace   string              `json:"workspace,omitempty"`
+	Project     *sandboxProjectJSON `json:"project,omitempty"`
 	// RecordedRuntime is the runtime the session is recorded on, set only
 	// when it is not the runtime that listed it. state is then other-runtime.
 	RecordedRuntime string `json:"recordedRuntime,omitempty"`
@@ -2651,6 +2659,14 @@ func sandboxListData(rows []sandboxRow, rt runtime.Runtime) sandboxListJSON {
 		if r.ref != "" {
 			if ref, err := session.ParseRef(r.ref); err == nil {
 				s.Ref, s.Agent, s.Label = r.ref, ref.Agent, ref.Label
+			}
+		}
+		// What the index recorded, not what a verb would take: see the field.
+		// Checked as a ref all the same, so a key written by hand or by a fault
+		// is not printed under a name that says it is one.
+		if recorded := wrap.RefOfSandbox(r.name); recorded != "" {
+			if _, err := session.ParseRef(recorded); err == nil {
+				s.RecordedRef = recorded
 			}
 		}
 		out.Sandboxes = append(out.Sandboxes, s)
