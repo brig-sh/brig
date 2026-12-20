@@ -31,9 +31,11 @@ type enrollEnv struct {
 	url, tokenFile string
 	store          hostlease.Store
 	hits           atomic.Int32
-	status         int
-	body           string
-	key            compsigtest.Key
+	// onRequest runs when the deployment gets the request, before it answers.
+	onRequest func()
+	status    int
+	body      string
+	key       compsigtest.Key
 }
 
 // newEnroll is a fake deployment that answers the enrollment with a 201 under
@@ -44,6 +46,9 @@ func newEnroll(t *testing.T, recs func(url string) []hostlease.HostRecord) *enro
 	e := &enrollEnv{status: 201, key: compsigtest.GenerateKey(t)}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.hits.Add(1)
+		if e.onRequest != nil {
+			e.onRequest()
+		}
 		w.WriteHeader(e.status)
 		if e.body != "" {
 			w.Write([]byte(e.body))
@@ -288,6 +293,39 @@ func TestEnrollAgainOverAManagedRecord(t *testing.T) {
 	}
 	if got, _ := e.store.Load(e.url); got.SigningKeyID != second.SigningKeyID || got.ReportingKeyID != second.ReportingKeyID {
 		t.Error("the record pinned to the old key was replaced")
+	}
+}
+
+// A record brig login saved while the request was out is not replaced: the
+// save refuses it, and the refusal says what the check before the request
+// says, and that the token is spent.
+func TestEnrollKeepsALaptopRecordSavedDuringTheRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		held       func(url string) hostlease.HostRecord
+	}{
+		{"a laptop's record", "by brig login", func(url string) hostlease.HostRecord { return rec(url, true, "sre") }},
+		{"a revocation marker", "revoked this host when brig login", func(url string) hostlease.HostRecord {
+			return hostlease.HostRecord{Deployment: url, Revoked: true, RevokedAt: time.Now()}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnroll(t, nil)
+			held := tc.held(e.url)
+			e.onRequest = func() {
+				if err := e.store.Save(held); err != nil {
+					t.Error(err)
+				}
+			}
+			out, err := e.run(e.url, "--token-file", e.tokenFile)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "token is spent") || strings.Contains(err.Error(), "sent nothing") {
+				t.Fatalf("err = %v", err)
+			}
+			noSecret(t, "error", err.Error()+out, hostlease.HostRecord{})
+			if got, _ := e.store.Load(e.url); got.Managed || got.HostKey != held.HostKey || e.hits.Load() != 1 {
+				t.Errorf("record = %+v, hits = %d", got, e.hits.Load())
+			}
+		})
 	}
 }
 
