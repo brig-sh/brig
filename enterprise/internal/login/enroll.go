@@ -216,10 +216,6 @@ func firstLease(ctx context.Context, rec hostlease.HostRecord, token string) (ho
 	return l, true
 }
 
-// agentStopWait is how long brig logout waits for a running reporting agent to
-// let go of its lock after the stop marker is written.
-const agentStopWait = 5 * time.Second
-
 // stopAgent ends a running reporting agent for d: it writes the stop marker, so
 // no run starts one, and waits briefly for the lock to free. A marker that
 // cannot be written is one line; the agent also stops on its own when the
@@ -229,11 +225,16 @@ func stopAgent(out io.Writer, d nofireauth.Deployment) {
 	if err != nil {
 		return
 	}
-	if err := hostlease.WriteStopMarker(dir, d.String(), "logged out", time.Now()); err != nil {
+	stopping, err := hostlease.StopAgent(dir, d.String(), "logged out")
+	reportStop(out, d, stopping, err)
+}
+
+// reportStop says what stopping the reporting agent for d left undone.
+func reportStop(out io.Writer, d nofireauth.Deployment, stopping bool, err error) {
+	switch {
+	case err != nil:
 		fmt.Fprintf(out, "Could not write the reporting stop marker for %s: %s\n", d, nofireauth.CleanLine(err.Error()))
-		return
-	}
-	if !hostlease.WaitForUnlock(dir, d.String(), agentStopWait) {
+	case stopping:
 		fmt.Fprintf(out, "The reporting agent for %s is still stopping; it will exit shortly.\n", d)
 	}
 }
@@ -248,21 +249,30 @@ func stopRunningAgent(d nofireauth.Deployment) {
 		return
 	}
 	if hostlease.WriteStopMarker(dir, d.String(), hostlease.StopEnrolledAgain, time.Now()) == nil {
-		hostlease.WaitForUnlock(dir, d.String(), agentStopWait)
+		hostlease.WaitForUnlock(dir, d.String(), hostlease.AgentStopWait)
 	}
 }
 
-// forgetHost deletes the host record of d. A record that is not there is fine.
+// forgetHost stops the reporting agent of d, then deletes its stored lease and
+// its host record. A record that is not there is fine.
 func forgetHost(out io.Writer, d nofireauth.Deployment) {
-	if err := forgetLeases(d.String()); err != nil {
-		fmt.Fprintf(out, "Cannot remove the stored lease for %s: %s. Delete the files of its deployment from the host directory of brig's state directory yourself.\n", d, nofireauth.CleanLine(err.Error()))
-	}
-	store, err := openHostStore()
+	dir, err := hostStateDir()
 	if err != nil {
-		return
+		dir = ""
 	}
-	if err := store.Delete(d.String()); err != nil && !errors.Is(err, hostlease.ErrNotFound) {
-		fmt.Fprintf(out, "Cannot remove the host record for %s from the keychain: %s. Delete the \"brig host\" item for it yourself.\n", d, nofireauth.CleanLine(err.Error()))
+	f := hostlease.Forget(dir, d.String(), "logged out", forgetLeases, func() error {
+		store, err := openHostStore()
+		if err != nil {
+			return nil
+		}
+		return store.Delete(d.String())
+	})
+	reportStop(out, d, f.Stopping, f.MarkerErr)
+	if f.LeasesErr != nil {
+		fmt.Fprintf(out, "Cannot remove the stored lease for %s: %s. Delete the files of its deployment from the host directory of brig's state directory yourself.\n", d, nofireauth.CleanLine(f.LeasesErr.Error()))
+	}
+	if f.RecordErr != nil {
+		fmt.Fprintf(out, "Cannot remove the host record for %s from the keychain: %s. Delete the \"brig host\" item for it yourself.\n", d, nofireauth.CleanLine(f.RecordErr.Error()))
 	}
 }
 

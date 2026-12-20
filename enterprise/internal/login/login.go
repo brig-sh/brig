@@ -742,7 +742,6 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	case managed:
 		fmt.Fprintf(out, "The host record for %s is a managed host's, which brig host enroll made, so brig logout kept it. brig host status %s shows it.\n", d, d)
 	default:
-		stopAgent(out, d)
 		forgetHost(out, d)
 	}
 	store, err := openLoginStore()
