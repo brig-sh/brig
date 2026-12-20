@@ -258,3 +258,33 @@ func TestValidPrefix(t *testing.T) {
 		t.Errorf("validPrefix took a %d-byte prefix, under which no secret name fits", len(longest)+1)
 	}
 }
+
+// decodeID takes an id only as long as encodeName writes one. A secret's id
+// leaves room for its journal, so another writer's secret id of 126 or 127
+// bytes is skipped: List would otherwise show a name that Read, Update and
+// Delete refuse. A journal's id may fill the limit.
+func TestDecodeBoundsAnIDAsTheEncoderDoes(t *testing.T) {
+	for _, n := range []int{MaxID - 2, MaxID - 1, MaxID} {
+		secretID := testPrefix + "a" + strings.Repeat("b", n-len(testPrefix)-1)
+		name, ok := decodeID(testPrefix, secretID)
+		if want := n <= MaxID-len(journalEncoded); ok != want {
+			t.Errorf("a %d-byte secret id: decoded %q, %v; want decoded %v", n, name, ok, want)
+		}
+		if ok {
+			if _, err := encodeName(testPrefix, name); err != nil {
+				t.Errorf("a %d-byte secret id decodes to %q, which encodeName refuses: %v", n, name, err)
+			}
+		}
+
+		journalID := testPrefix + "a" + strings.Repeat("b", n-len(testPrefix)-1-len(journalEncoded)) + journalEncoded
+		name, ok = decodeID(testPrefix, journalID)
+		if !ok {
+			t.Errorf("a %d-byte journal id was skipped", n)
+			continue
+		}
+		id, err := encodeName(testPrefix, name)
+		if err != nil || id != journalID {
+			t.Errorf("a %d-byte journal id decodes to %q, which encodes to %q, %v", n, name, id, err)
+		}
+	}
+}

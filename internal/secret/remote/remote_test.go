@@ -1,7 +1,9 @@
 package remote_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -143,9 +145,9 @@ func TestWithContextReachesTheDriver(t *testing.T) {
 func TestRefusalsComeBeforeTheDriver(t *testing.T) {
 	d := newSpy()
 	s := open(t, d)
-	over := make([]byte, remote.MaxValue+1)
+	over := make([]byte, remote.MaxSecretValue+1)
 	err := s.Create("big", over)
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprint(remote.MaxValue+1)) || !strings.Contains(err.Error(), fmt.Sprint(remote.MaxValue)) {
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprint(remote.MaxSecretValue+1)) || !strings.Contains(err.Error(), fmt.Sprint(remote.MaxSecretValue)) {
 		t.Errorf("a value over the cap: %v, want the size and the cap", err)
 	}
 	if err := s.Write("big", over, keyring.Provenance{}, true); err == nil {
@@ -218,6 +220,48 @@ func TestAMessageThatHoldsTheValueIsWithheld(t *testing.T) {
 	err := s.Create("a", []byte("abc"))
 	if err == nil || strings.Contains(err.Error(), "abc") || strings.Contains(err.Error(), "payload") {
 		t.Fatalf("Create: %v, want the driver's message withheld", err)
+	}
+}
+
+// A driver that echoes a JSON request body quotes the value as encoding/json
+// wrote it: `&`, `<` and `>` as \u0026, \u003c and \u003e when HTML escaping
+// is on, and a control byte as \u00XX either way. Neither spelling is a Go
+// quoted string, and both are withheld.
+func TestAValueEchoedFromAJSONBodyIsWithheld(t *testing.T) {
+	value := []byte("a&b<c>d\"e\\f\ng\x01h")
+	escaped, err := json.Marshal(map[string]string{"data": string(value)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain bytes.Buffer
+	enc := json.NewEncoder(&plain)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]string{"data": string(value)}); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"json.Marshal":               string(escaped),
+		"an Encoder without escapes": strings.TrimSpace(plain.String()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.Contains(body, `\u0001`) {
+				t.Fatalf("the body %s does not escape the control byte, so it tests nothing", body)
+			}
+			d := newSpy()
+			s := open(t, d)
+			d.err = errors.New("invalid argument: the request body was " + body)
+			for op, err := range map[string]error{
+				"Create": s.Create("a", value),
+				"Update": s.Write("a", value, keyring.Provenance{}, true),
+			} {
+				if err == nil {
+					t.Fatalf("%s: succeeded", op)
+				}
+				if strings.Contains(err.Error(), "request body") || strings.Contains(err.Error(), `\u00`) {
+					t.Errorf("%s: %q, want the driver's message withheld", op, err)
+				}
+			}
+		})
 	}
 }
 
@@ -308,5 +352,42 @@ func TestProvenanceFromTheProviderIsChecked(t *testing.T) {
 				t.Errorf("%s: %+v, want absent", e.Name, e.Provenance)
 			}
 		}
+	}
+}
+
+// checker is a spy that has the optional Check.
+type checker struct {
+	*spy
+	prefix   string
+	checkErr error
+}
+
+func (c *checker) Check(ctx context.Context, prefix string) error {
+	c.calls++
+	c.ctx, c.prefix = ctx, prefix
+	return c.checkErr
+}
+
+// Store.Check is the driver's Check under the store's prefix, with its error
+// returned as every other call's is. A driver with no Check reports as
+// before: Check returns nil and calls nothing.
+func TestCheckIsTheDriversWhenItHasOne(t *testing.T) {
+	plain := newSpy()
+	if err := open(t, plain).Check(); err != nil || plain.calls != 0 {
+		t.Fatalf("Check over a driver with none: %v, %d calls", err, plain.calls)
+	}
+
+	c := &checker{spy: newSpy()}
+	s := open(t, c)
+	if err := s.Check(); err != nil || c.calls != 1 || c.prefix != "brig-" {
+		t.Fatalf("Check: %v, %d calls under %q", err, c.calls, c.prefix)
+	}
+	if _, ok := c.ctx.Deadline(); !ok {
+		t.Error("Check reached the driver with no deadline")
+	}
+	c.checkErr = errors.New("the API answered 403: the service account has no role")
+	err := s.Check()
+	if err == nil || !strings.Contains(err.Error(), "403: the service account has no role") || !strings.Contains(err.Error(), "spy") {
+		t.Fatalf("Check of a refusing provider: %v, want the driver's message and the kind", err)
 	}
 }
