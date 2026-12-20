@@ -142,8 +142,11 @@ func TestUnprovenOnlyForACaseThatSaysWhy(t *testing.T) {
 	}
 	var may []string
 	for _, c := range cases {
-		if c.unprovenWhy != "" {
-			may = append(may, c.id)
+		for backend := range backends {
+			if c.on(backend).unprovenWhy != "" {
+				may = append(may, c.id)
+				break
+			}
 		}
 	}
 	if len(may) != 1 || may[0] != "metadata" {

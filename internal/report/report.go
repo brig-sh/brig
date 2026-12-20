@@ -67,11 +67,9 @@ type Input struct {
 	Sessions, SessionRecord string
 	Logs                    []LogFile
 	// GatewayPIDFile is the pid file of the sandbox's own network gateway,
-	// for a sandbox that has one. GatewayAlways says the runtime runs that
-	// gateway for every isolated sandbox, so a missing one is a fault; where
-	// it does not, a missing pid file means no gateway was needed.
+	// for a sandbox that has one. hull runs that gateway for every isolated
+	// sandbox, so a missing one is a fault.
 	GatewayPIDFile string
-	GatewayAlways  bool
 	// GatewayOwns reports whether a live pid is that gateway, from the
 	// runtime. A gateway that died gives its pid back to another process.
 	GatewayOwns func(pid int) bool

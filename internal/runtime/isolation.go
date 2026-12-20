@@ -50,9 +50,9 @@ type Isolation struct {
 // detail in parentheses, which is the shape every other row of the block uses.
 func (i Isolation) Line() string { return fmt.Sprintf("%s (%s)", i.Boundary, i.Detail) }
 
-// uruncShim is the containerd shim that boots the container as a microVM, and
-// the default containerdRuntime returns. See docs/runtimes.md for the contract
-// between brig and urunc.
+// uruncShim is the containerd shim that boots the container as a microVM, the
+// one hull on Linux boots every sandbox through. See docs/runtimes.md for the
+// contract between brig and urunc.
 const uruncShim = "io.containerd.urunc.v2"
 
 // uruncShimBinary is the binary containerd starts for uruncShim.
@@ -60,8 +60,8 @@ const uruncShimBinary = "containerd-shim-urunc-v2"
 
 // sharedKernelShims are the shim binaries brig knows boot an ordinary
 // container: the two runc shim versions. sharedKernelRuntimes are the runtime
-// binaries brig knows do the same when nerdctl runs one as the runc shim's
-// binary. A value that is neither and not urunc is not assumed to be either
+// binaries brig knows do the same when a containerd client runs one as the
+// runc shim's binary. A value that is neither and not urunc is not assumed to be either
 // thing -- gVisor's runsc is neither a plain container nor a VM, and that is
 // the case the unknown boundary is for. See shimBoundary.
 var (
@@ -91,22 +91,23 @@ func shimBinary(name string) string {
 	return "containerd-shim-" + parts[len(parts)-2] + "-" + parts[len(parts)-1]
 }
 
-// shimBoundary places a BRIG_CONTAINERD_RUNTIME value by what nerdctl and
+// shimBoundary places a containerd shim by what a containerd client and
 // containerd start for it, which is not always what its name suggests.
 //
-// nerdctl hands a value that starts io.containerd. to containerd as a runtime
-// name, and containerd starts the shim binary that name resolves to. nerdctl
-// looks any other value up with exec.LookPath first, and runs what it finds as
-// the runc shim's binary. A path or a bare name is that binary, so it is placed
-// by its file name: /usr/bin/crun boots the same plain container that crun
-// does. The runc shim's own binary is placed the same way:
-// containerd-shim-runc-v2, by name or by path, still boots on
-// io.containerd.runc.v2, and matching it against the runtimes alone let it
-// through (#468). A dotted name is normally not found, so it reaches
-// containerd as a runtime name, and one that resolves to the runc shim is a
-// plain container.
-// It is not credited with urunc, though: a binary of that name on PATH would
-// run instead, and brig cannot see nerdctl's PATH.
+// A value that starts io.containerd. is a runtime name, and containerd starts
+// the shim binary that name resolves to. A client looks any other value up on
+// its PATH first, and runs what it finds as the runc shim's binary. A path or
+// a bare name is that binary, so it is placed by its file name: /usr/bin/crun
+// boots the same plain container that crun does. The runc shim's own binary is
+// placed the same way: containerd-shim-runc-v2, by name or by path, still
+// boots on io.containerd.runc.v2. A dotted name is normally not found, so it
+// reaches containerd as a runtime name, and one that resolves to the runc shim
+// is a plain container. It is not credited with urunc, though: a binary of
+// that name on the client's PATH would run instead, and brig cannot see it.
+//
+// hull on Linux names uruncShim alone, so its row is always the microVM one.
+// The rule is kept whole so that the row stays the reading of a shim name,
+// and a shim brig cannot place never reads as a microVM.
 func shimBoundary(shim string) Boundary {
 	switch {
 	case strings.HasPrefix(shim, "io.containerd."):
@@ -128,10 +129,6 @@ func shimBoundary(shim string) Boundary {
 	return BoundaryUnknown
 }
 
-// sharesHostKernel reports whether shim is one brig knows gives the guest the
-// host's own kernel. See shimBoundary.
-func sharesHostKernel(shim string) bool { return shimBoundary(shim) == BoundaryContainer }
-
 // containerdIsolation reports what driver over shim actually gives the guest.
 //
 // Pure, and separate from the adapter, because naming the boundary is the part
@@ -139,9 +136,7 @@ func sharesHostKernel(shim string) bool { return shimBoundary(shim) == BoundaryC
 //
 // Three cases, and the third is why this is not a boolean. urunc boots the
 // container as a microVM, so that is a kernel of its own. runc and crun share
-// the host kernel; brig will not boot one (see refuseSharedKernel), and this
-// row still names it on `brig info`, which resolves the shim without booting.
-// Anything else -- a kata shim, a gVisor shim, a fork of urunc under another
+// the host kernel. Anything else -- a kata shim, a gVisor shim, a fork of urunc under another
 // name -- may well be a VM, and brig has no way to establish that from a shim
 // name, so it says so instead of picking the answer the reader would prefer.
 //
@@ -154,16 +149,6 @@ func sharesHostKernel(shim string) bool { return shimBoundary(shim) == BoundaryC
 func containerdIsolation(driver, shim, named, monitor, rootfs string) Isolation {
 	over := driver + " over containerd"
 	boundary := shimBoundary(shim)
-	// docker is told to use the shim, and brig cannot see whether docker has
-	// it registered. The name alone made this row say microVM for a docker
-	// that might boot a plain container with the default shim named in the
-	// row, which is the guess toward the stronger boundary this type must not
-	// make. A shim brig knows shares the host kernel stays that.
-	if driver == dockerDriver && boundary == BoundaryVM {
-		return Isolation{Boundary: BoundaryUnknown, Detail: fmt.Sprintf(
-			"%s, %s: brig cannot tell whether docker has that shim, so it cannot tell whether the guest gets a kernel of its own",
-			over, named)}
-	}
 	switch boundary {
 	case BoundaryVM:
 		detail := fmt.Sprintf("%s, %s, hypervisor %s",
@@ -185,44 +170,19 @@ func containerdIsolation(driver, shim, named, monitor, rootfs string) Isolation 
 // stands on, which is not what Isolation says. Isolation answers for a boot the
 // run would make now, from the environment as it is now. A run that finds its
 // sandbox already up boots nothing, and that sandbox stands on whatever it was
-// created with, which the environment may no longer name: the variable that put
-// it on a shim brig cannot place may be unset since (#30).
+// created with, which the environment may no longer name.
 //
 // Optional and not on Runtime, unlike Isolation, because hull has no shim to
 // ask about. Every sandbox it runs is a microVM, so what it would boot now is
 // what is running, and a caller that finds this interface missing keeps
-// Isolation's answer.
+// Isolation's answer. A runtime whose sandboxes can stand on something other
+// than what it would boot now implements it, and wrap then checks the sandbox
+// a run joins as well as the boot it would make.
 type SandboxIsolator interface {
 	// SandboxIsolation reads what the sandbox called name was created with. An
 	// error means it could not be read, and that is not an answer: a caller
 	// that needs the boundary must treat it as one it cannot establish.
 	SandboxIsolation(name string) (Isolation, error)
-}
-
-// existingIsolation is the boundary of a sandbox that is already up, from the
-// shim it was created with. It is containerdIsolation's reading of the shim
-// without what only a boot knows, the hypervisor and the rootfs, and with the
-// setting that names the sandbox itself, since an environment variable cannot
-// change a guest that is running.
-func existingIsolation(driver, shim, name string) Isolation {
-	base := fmt.Sprintf("%s over containerd, %s, in a sandbox that is already up", driver, shim)
-	remedy := fmt.Sprintf("the running sandbox %s (brig rm removes it, and the next run boots a new one)", name)
-	boundary := shimBoundary(shim)
-	// docker is told to use the shim and brig cannot see whether it has it, as
-	// in containerdIsolation, so a docker sandbox on a VM shim is not shown to
-	// be a VM either.
-	if driver == dockerDriver && boundary == BoundaryVM {
-		return Isolation{Boundary: BoundaryUnknown, Setting: remedy, Detail: base +
-			": brig cannot tell whether docker has that shim, so it cannot tell whether the guest gets a kernel of its own"}
-	}
-	switch boundary {
-	case BoundaryVM:
-		return Isolation{Boundary: BoundaryVM, Detail: base}
-	case BoundaryContainer:
-		return Isolation{Boundary: BoundaryContainer, Setting: remedy, Detail: base + ": the guest shares the host kernel"}
-	}
-	return Isolation{Boundary: BoundaryUnknown, Setting: remedy, Detail: base +
-		": brig cannot tell whether that shim boots a kernel of its own"}
 }
 
 // IsolationError refuses a run that required a microVM and would not get one

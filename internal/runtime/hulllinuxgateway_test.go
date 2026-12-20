@@ -431,6 +431,9 @@ func helperHull(t *testing.T, verbs map[string]string) (*hull, *hullDouble) {
 	return &hull{bin: d.bin, linux: true}, d
 }
 
+var testDivert = Divert{Routes: []DivertRoute{{Host: "api.anthropic.com", Port: 443}, {Host: "example.com", Port: 8443}},
+	Socket: "/run/user/1000/brig/broker/brig-s.sock"}
+
 // A divert added since the boot needs a boot on hull on Linux too: the gateway
 // that serves the sandbox was started without it, so the guest's connections
 // to the route are not sent to the broker. So is a divert in place of the

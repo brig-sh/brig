@@ -154,9 +154,9 @@ func TestGateAsksOnlyForHull(t *testing.T) {
 	h := newRecHost(t)
 	h.signIn(t)
 	run := hullRun()
-	run.Runtime = "nerdctl"
+	run.Runtime = "other"
 	if Attach(run) != nil || h.srv.Requests() != 0 || len(h.logins.asked) != 0 {
-		t.Fatalf("nerdctl: requests %d, store asked %v", h.srv.Requests(), h.logins.asked)
+		t.Fatalf("other: requests %d, store asked %v", h.srv.Requests(), h.logins.asked)
 	}
 }
 

@@ -141,7 +141,7 @@ func TestCreateTimeVolumesForTheShippedClaudeCodeProfile(t *testing.T) {
 	ws := t.TempDir()
 	c := testConfig(t, ws, ws)
 	g := newGuestFake()
-	g.kind = "nerdctl"
+	g.kind = "other"
 	c.Runtime = g
 	tmpfs, shares := c.createTimeVolumes(ws)
 	if len(tmpfs) != 1 || !strings.HasPrefix(tmpfs[0], "/brig/claude:size=512m,") {

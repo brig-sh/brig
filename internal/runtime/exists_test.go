@@ -50,5 +50,4 @@ func TestHullExists(t *testing.T) {
 		t.Errorf("a failed inspect: %v, %v; want an error", ok, err)
 	}
 	var _ Exister = h
-	var _ Exister = &nerdctl{}
 }

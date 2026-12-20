@@ -29,8 +29,8 @@ import (
 // resolved from the host, and no route or MCP token is minted for it. It is
 // handed the project as its working directory, BRIG_PROJECT and the HOME the
 // run recorded. The sandbox keeps the environment it was booted with, which
-// can hold what the run bound, and a runtime such as nerdctl gives that to
-// every process in it. That is the run's, approved with it, and the same
+// can hold what the run bound, and a runtime may give that to every process in
+// it. That is the run's, approved with it, and the same
 // command run through `brig sh <ref>` sees it too.
 
 // shTarget is `brig sh --target` and `brig exec --target`.

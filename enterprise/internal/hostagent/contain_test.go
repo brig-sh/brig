@@ -123,9 +123,9 @@ func TestAKillIsNotConfirmedWhileTheSandboxBoots(t *testing.T) {
 	}
 }
 
-// nerdctl lists a status, not a state: each reads back in hull's words, so a
-// sandbox nerdctl lists as exited is stopped and a kill of it is confirmed,
-// and one it lists as up is still running.
+// A listing from containerd can give a status, not a state, as nerdctl's did:
+// each reads back in hull's words, so a sandbox listed as exited is stopped
+// and a kill of it is confirmed, and one listed as up is still running.
 func TestANerdctlStatusReadsBackInHullsWords(t *testing.T) {
 	for status, want := range map[string]string{
 		"Up 3 minutes":               stateRunning,
@@ -144,11 +144,11 @@ func TestANerdctlStatusReadsBackInHullsWords(t *testing.T) {
 	}
 	rt := &fakeRuntime{list: []string{"brig-a Exited (137) 2 minutes ago"}}
 	if rb := rt.killer(nil).kill("brig-a"); !rb.Confirmed || rb.State != stateStopped {
-		t.Errorf("a kill of a sandbox nerdctl lists as exited read back %+v, want confirmed and stopped", rb)
+		t.Errorf("a kill of a sandbox listed as exited read back %+v, want confirmed and stopped", rb)
 	}
 	rt = &fakeRuntime{list: []string{"brig-a Up 3 minutes"}}
 	if rb := rt.killer(nil).kill("brig-a"); rb.Confirmed || rb.State != stateRunning {
-		t.Errorf("a kill of a sandbox nerdctl lists as up read back %+v, want unconfirmed and running", rb)
+		t.Errorf("a kill of a sandbox listed as up read back %+v, want unconfirmed and running", rb)
 	}
 }
 

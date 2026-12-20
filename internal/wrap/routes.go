@@ -172,8 +172,8 @@ func routesOf(bound []policy.Policy) ([]v1alpha1.Route, map[string]string, error
 
 // routeRefusal is why this run cannot serve its routes, or nil. A route in a
 // mode besides endpoint is checked first (see modeRefusal). A microVM or a
-// container reaches an endpoint route at brig.internal, which hull on hvi and
-// nerdctl route to the broker; on any other run path, a run with a route is
+// container reaches an endpoint route at brig.internal, which hull on hvi
+// routes to the broker; on any other run path, a run with a route is
 // refused rather than booted without the routes its policy names (see
 // endpointCheck).
 //

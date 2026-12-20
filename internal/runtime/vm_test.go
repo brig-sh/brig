@@ -69,13 +69,6 @@ func TestHullOutputHonoursCtx(t *testing.T) {
 	assertOutputBounded(t, h)
 }
 
-// nerdctl exec had no deadline at all, so a guest that never answers held
-// the caller forever.
-func TestNerdctlOutputHonoursCtx(t *testing.T) {
-	n := &nerdctl{bin: scriptBin(t, "nerdctl", "sleep 30")}
-	assertOutputBounded(t, n)
-}
-
 func assertOutputBounded(t *testing.T, rt interface {
 	Output(ExecSpec) (string, error)
 }) {
@@ -101,28 +94,9 @@ func assertOutputBounded(t *testing.T, rt interface {
 	}
 }
 
-func TestNerdctlVMParsesInspect(t *testing.T) {
-	swapCmdline(t, func(int) ([]string, error) { return nil, os.ErrNotExist })
-	n := &nerdctl{bin: scriptBin(t, "nerdctl", "[ \"$1\" = inspect ] || exit 1\n"+
-		`echo '{"State":{"Pid":4242,"Status":"running","StartedAt":"2026-11-06T10:00:00Z"}}'`)}
-	vm, err := n.VM(context.Background(), "brig-claude-code")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if vm.PID != 4242 || vm.Status != "running" || vm.MemMiB != 0 || vm.CPUs != 0 {
-		t.Errorf("VM = %+v, want pid 4242, running, and no memory or CPU figure", vm)
-	}
-	if want := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC); !vm.Started.Equal(want) {
-		t.Errorf("Started = %s, want %s", vm.Started, want)
-	}
-}
-
-// Both runtimes answer the optional interface, so a caller that finds no
-// inspector knows it is talking to something else.
-var (
-	_ VMInspector = (*hull)(nil)
-	_ VMInspector = (*nerdctl)(nil)
-)
+// hull answers the optional interface, so a caller that finds no inspector
+// knows it is talking to something else.
+var _ VMInspector = (*hull)(nil)
 
 // A caller with a longer deadline than the agent call's own still has to be
 // able to tell a silent guest from a failed command. Without this the agent
@@ -137,23 +111,6 @@ func TestHullOutputSaysTheGuestTimedOut(t *testing.T) {
 	}
 }
 
-func TestNerdctlOutputSaysTheGuestTimedOut(t *testing.T) {
-	n := &nerdctl{bin: scriptBin(t, "nerdctl", "sleep 30")}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	_, err := n.Output(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"uptime"}})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Output = %v, want an error wrapping context.DeadlineExceeded", err)
-	}
-}
-
-func swapCmdline(t *testing.T, fn func(int) ([]string, error)) {
-	t.Helper()
-	old := procCmdline
-	procCmdline = fn
-	t.Cleanup(func() { procCmdline = old })
-}
-
 // A caller that cancels is told so. Reporting a deadline would make the
 // report call a guest unresponsive when only the caller gave up on it.
 func TestHullOutputSaysTheCallerCancelled(t *testing.T) {
@@ -163,52 +120,6 @@ func TestHullOutputSaysTheCallerCancelled(t *testing.T) {
 	_, err := h.Output(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"uptime"}})
 	if !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Output = %v, want an error wrapping context.Canceled and not DeadlineExceeded", err)
-	}
-}
-
-// The nerdctl wording follows hull's: a cancel is the caller's, not a silent
-// guest.
-func TestNerdctlOutputSaysTheCallerCancelled(t *testing.T) {
-	n := &nerdctl{bin: scriptBin(t, "nerdctl", "sleep 30")}
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(200*time.Millisecond, cancel)
-	_, err := n.Output(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"uptime"}})
-	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "did not answer") {
-		t.Fatalf("Output = %v, want a cancel that does not blame the guest", err)
-	}
-}
-
-// A zombie monitor has an empty command line. The backend stays blank rather
-// than reading ".".
-func TestNerdctlVMLeavesAnEmptyCommandLineBlank(t *testing.T) {
-	swapCmdline(t, func(int) ([]string, error) { return []string{""}, nil })
-	n := &nerdctl{bin: scriptBin(t, "nerdctl", `echo '{"State":{"Pid":2004,"Status":"running"}}'`)}
-	vm, err := n.VM(context.Background(), "brig-ubuntu")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if vm.Backend != "" || vm.MemMiB != 0 {
-		t.Errorf("VM = %+v, want no backend and no memory", vm)
-	}
-}
-
-// Seen on Debian 13 with bundle rc21: the container's pid is hvi itself, and
-// its argv carries what the VM booted with.
-func TestNerdctlVMReadsTheMonitorCommandLine(t *testing.T) {
-	swapCmdline(t, func(pid int) ([]string, error) {
-		if pid != 2004 {
-			t.Errorf("read the command line of pid %d, want 2004", pid)
-		}
-		return []string{"/home/u/.local/share/brig/data/bin/hvi", "boot", "--kernel", "/urunc-boot/kernel",
-			"--mem-mib", "2048", "--cpus", "2"}, nil
-	})
-	n := &nerdctl{bin: scriptBin(t, "nerdctl", `echo '{"State":{"Pid":2004,"Status":"running"}}'`)}
-	vm, err := n.VM(context.Background(), "brig-ubuntu")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if vm.Backend != "hvi" || vm.MemMiB != 2048 || vm.CPUs != 2 {
-		t.Errorf("VM = %+v, want hvi, 2048 MiB, 2 CPUs", vm)
 	}
 }
 
@@ -222,12 +133,8 @@ func TestGatewayFiles(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	t.Setenv("BRIG_GATEWAY_DIR", dir)
 	h, err := (&hull{}).GatewayFiles("brig-x")
-	if err != nil || !h.Always || !strings.HasSuffix(h.PID, ".pid") || !strings.HasSuffix(h.Log, ".log") {
+	if err != nil || !strings.HasSuffix(h.PID, ".pid") || !strings.HasSuffix(h.Log, ".log") {
 		t.Errorf("hull GatewayFiles = %+v, %v; want an always-present gateway with .pid and .log", h, err)
-	}
-	n, err := (&nerdctl{}).GatewayFiles("brig-x")
-	if err != nil || n.Always || !strings.Contains(n.PID, "egress") {
-		t.Errorf("nerdctl GatewayFiles = %+v, %v; want the egress files, not always present", n, err)
 	}
 }
 
@@ -251,40 +158,6 @@ func TestVMSizeFromEachMonitorsCommandLine(t *testing.T) {
 		if mem, cpus := vmSize(c.argv); mem != c.mem || cpus != c.cpus {
 			t.Errorf("vmSize(%q) = %d MiB, %d CPUs; want %d, %d", c.argv, mem, cpus, c.mem, c.cpus)
 		}
-	}
-}
-
-// nerdctl prints an empty StartedAt for a container with no running task.
-// The report still needs the status, so the inspect does not fail on it.
-func TestNerdctlVMOfAStoppedContainer(t *testing.T) {
-	swapCmdline(t, func(int) ([]string, error) {
-		t.Error("read the command line of a container that is not running")
-		return nil, os.ErrNotExist
-	})
-	n := &nerdctl{bin: scriptBin(t, "nerdctl", `echo '{"State":{"Pid":4242,"Status":"exited","StartedAt":""}}'`)}
-	vm, err := n.VM(context.Background(), "brig-claude-code")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if vm.Status != "exited" || !vm.Started.IsZero() || vm.Backend != "" {
-		t.Errorf("VM = %+v, want exited, no start time, no backend", vm)
-	}
-}
-
-// A command that fails on its own is a failed command, even when the
-// deadline passes while brig still waits for its output: here a child keeps
-// the pipe open past it. Only an exec the deadline killed says the guest did
-// not answer.
-func TestNerdctlOutputBlamesTheGuestOnlyForAKill(t *testing.T) {
-	// The deadline falls between the exit and the end of the 1s wait for the
-	// pipe, with room for a slow start on a loaded machine.
-	n := &nerdctl{bin: scriptBin(t, "nerdctl", "sleep 3 &\nexit 1")}
-	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-	defer cancel()
-	_, err := n.Output(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"uptime"}})
-	var ee *exec.ExitError
-	if !errors.As(err, &ee) || ee.ExitCode() != 1 || errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Output = %v, want exit status 1 and no deadline", err)
 	}
 }
 
@@ -338,13 +211,6 @@ func TestGatewayFilesOwns(t *testing.T) {
 	if !owned {
 		t.Error("hull's gateway check did not know a process started with the gateway's socket")
 	}
-	n, err := (&nerdctl{}).GatewayFiles("brig-x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n.Owns(os.Getpid()) {
-		t.Error("nerdctl's gateway check took the test binary for the resolver")
-	}
 }
 
 // The guest decides how much a command prints. Past the cap, Output fails
@@ -354,8 +220,7 @@ func TestOutputIsCapped(t *testing.T) {
 	for name, rt := range map[string]interface {
 		Output(ExecSpec) (string, error)
 	}{
-		"hull":    &hull{bin: scriptBin(t, "hull", big)},
-		"nerdctl": &nerdctl{bin: scriptBin(t, "nerdctl", big)},
+		"hull": &hull{bin: scriptBin(t, "hull", big)},
 	} {
 		out, err := rt.Output(ExecSpec{Ctx: context.Background(), Name: "vm", Cmd: []string{"cat", "f"}})
 		if err == nil || !strings.Contains(err.Error(), "more than 4 MiB") || out != "" {

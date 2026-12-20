@@ -65,7 +65,7 @@ func TestOfClassifiesEachErrorClass(t *testing.T) {
 
 func capabilityRefusal(state runtime.Capability) error {
 	return &runtime.CapabilityError{Property: runtime.EgressPolicy,
-		Path: runtime.RunPath{Runtime: "nerdctl", Backend: "runc"}, State: state,
+		Path: runtime.RunPath{Runtime: "other", Backend: "runc"}, State: state,
 		Why: "the container network is not filtered", Remedy: "Detach the policy"}
 }
 
@@ -86,7 +86,7 @@ func TestAnIsolationRefusalIsClass7(t *testing.T) {
 		isolation runtime.Isolation
 	}{
 		{"a shim that shares the host kernel", runtime.Isolation{Boundary: runtime.BoundaryContainer,
-			Detail: "nerdctl over containerd, runc", Setting: "BRIG_CONTAINERD_RUNTIME"}},
+			Detail: "a runtime brig cannot name, over runc", Setting: "BRIG_RUNTIME_BIN"}},
 		{"no runtime in hand", runtime.Isolation{Boundary: runtime.BoundaryUnknown,
 			Detail: "no runtime, so brig cannot tell what a sandbox here would stand on"}},
 	} {

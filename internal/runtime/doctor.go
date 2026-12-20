@@ -44,7 +44,7 @@ var versionWord = regexp.MustCompile(`^v?([0-9]+\.[0-9]+\.[0-9]+\S*)$`)
 // up to 0.1.0-rc28 printed `hull version 0.1.0-rc28`, with the version last.
 // From the release that reports its build it prints `hull v0.1.0-rc29
 // (4f5b4cb, 2026-09-24, go1.26.5, darwin/arm64)`, where the last word is the
-// platform. nerdctl prints `nerdctl version 2.3.5`. A build from source can
+// platform. A build from source can
 // print `hull dev (...)`, which has no version word, and whose date must not
 // be read as one.
 func VersionToken(out string) string {
@@ -90,8 +90,8 @@ var doctorAssetDirTimeout = 5 * time.Second
 
 // assetLocatorFor is the question a run with rt would ask, with doctor's
 // deadline on it: hull's `assets dir` for a hull on macOS, and none for
-// anything else, the same as nerdctl's run path passes. hull on Linux
-// resolves as nerdctl does; see hull's ResolveBootAssets.
+// anything else. hull on Linux resolves the bundle's files without asking;
+// see hull's ResolveBootAssets.
 func assetLocatorFor(rt Runtime) assetLocator {
 	if h, ok := rt.(*hull); ok && !h.linux {
 		return func() (string, error) { return h.assetDirWithin(doctorAssetDirTimeout) }

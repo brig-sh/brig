@@ -166,9 +166,6 @@ func gatewayDown(r *Report) (string, string, bool) {
 		return "", "", false
 	}
 	blob, err := os.ReadFile(r.in.GatewayPIDFile)
-	if errors.Is(err, fs.ErrNotExist) && !r.in.GatewayAlways {
-		return "", "", false
-	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return r.in.GatewayPIDFile + ": " + err.Error(), "The network gateway for this sandbox is not running.", true
 	}

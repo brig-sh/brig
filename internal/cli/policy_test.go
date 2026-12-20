@@ -1144,25 +1144,19 @@ func egressEnforced(t *testing.T) {
 // onEachRuntime runs body once on each runtime brig drives on Linux, each
 // named by BRIG_RUNTIME and a stub that succeeds at every command. check asks
 // the runtime even for a test that is about something else, and left alone
-// it asks whatever docker or nerdctl the host running the test has on PATH:
-// the result then turns on that host, and hull, the default, is never asked.
-// Off Linux the hull stub is read as the macOS hull, which these tests do not
-// turn on either.
+// it asks whatever hull the host running the test has: the result then turns
+// on that host. Off Linux the hull stub is read as the macOS hull, which
+// these tests do not turn on either.
 func onEachRuntime(t *testing.T, body func(t *testing.T)) {
 	t.Helper()
-	for _, kind := range []string{"nerdctl", "hull"} {
+	for _, kind := range []string{"hull"} {
 		t.Run(kind, func(t *testing.T) {
-			script := "#!/bin/sh\nexit 0\n"
-			if kind == "hull" {
-				script = hullstub.Linux(script)
-			}
 			bin := filepath.Join(t.TempDir(), kind)
-			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			if err := os.WriteFile(bin, []byte(hullstub.Linux("#!/bin/sh\nexit 0\n")), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("BRIG_RUNTIME", kind)
 			t.Setenv("BRIG_RUNTIME_BIN", bin)
-			t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
 			body(t)
 		})
 	}
@@ -2298,7 +2292,7 @@ func TestCheckListsRoutesAndPosture(t *testing.T) {
 	}
 	for _, want := range []string{
 		"    hull on hvi  enforced: " + runtime.EndpointHviWhy + "; transport: brig.internal\n",
-		"    nerdctl on io.containerd.urunc.v2  enforced: " + runtime.EndpointNerdctlWhy + "; transport: brig.internal\n",
+		"    hull on io.containerd.urunc.v2  enforced: ",
 		"    hull on vz  cannot enforce: vz takes its network from vmnet",
 	} {
 		if !strings.Contains(stderr, want) {
@@ -2672,8 +2666,7 @@ func TestCheckRefusesEgressTheRunCannotEnforce(t *testing.T) {
 	}{
 		{"hull on vz", "hull", "vz", "", "vz takes its network from vmnet"},
 		{"hull on qemu", "hull", "qemu", "", "qemu takes its network from vmnet"},
-		{"docker", "docker", "", "", "does not filter docker's"},
-		{"nerdctl", "nerdctl", "", "", ""},
+		{"a runtime brig cannot name", "other", "", "", "brig holds no answer for this run path"},
 		{"hull on hvi", "hull", "hvi", "", ""},
 		{"offline on vz", "hull", "vz", "offline", ""},
 	} {

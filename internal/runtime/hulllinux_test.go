@@ -129,11 +129,10 @@ func TestHullOnLinuxBootsTheRootfsModeDoctorReports(t *testing.T) {
 // is the monitor the guest boots on, hvi without one or with vz, and urunc's
 // default where brig names none, as on a boot that brings its own image. Its
 // rootfs is the mode brig hands urunc or urunc's default, never hull's macOS
-// default or a --rootfs-type hull on Linux does not pass. Each row is the one
-// nerdctl prints for the same run, so the two Linux paths cannot drift apart.
+// default or a --rootfs-type hull on Linux does not pass.
 func TestLinuxHullIsolationIsTheUruncRow(t *testing.T) {
 	overlayHost(t)
-	h, n := linuxHull(), &nerdctl{bin: "nerdctl"}
+	h := linuxHull()
 	row := func(rest string) string { return "hull over containerd, " + uruncShim + ", " + rest }
 	check := func(host string, cases []struct {
 		spec RunSpec
@@ -144,16 +143,10 @@ func TestLinuxHullIsolationIsTheUruncRow(t *testing.T) {
 			if got != c.want {
 				t.Errorf("%s, %+v: the ISOLATION row is %q, want %q", host, c.spec, got, c.want)
 			}
-			if same := "hull" + strings.TrimPrefix(n.Isolation(c.spec).Detail, "nerdctl"); got != same {
-				t.Errorf("%s, %+v: the row is %q, and nerdctl's for the same run is %q", host, c.spec, got, same)
-			}
-			// brig plan's RUNTIME row names the same monitor, as nerdctl's does.
+			// brig plan's RUNTIME row names the same monitor.
 			b := h.Backend(c.spec)
 			if !strings.Contains(got+",", "hypervisor "+orDefault(b, "urunc default")+",") {
 				t.Errorf("%s, %+v: Backend says %q, the row is %q", host, c.spec, b, got)
-			}
-			if nb := n.Backend(c.spec); b != nb {
-				t.Errorf("%s, %+v: Backend says %q, nerdctl's for the same run %q", host, c.spec, b, nb)
 			}
 		}
 	}
@@ -457,17 +450,15 @@ func TestLinuxHullRunBootsTheLinuxCommandLine(t *testing.T) {
 	}
 }
 
-// Which runtimes boot the Linux runtime bundle's files: nerdctl and hull on
-// Linux do, docker and hull on macOS do not. wrap checks the bundle's files
-// against the bundle's own record on the first two.
+// Which runtimes boot the Linux runtime bundle's files: hull on Linux does,
+// hull on macOS does not. wrap checks the bundle's files against the bundle's
+// own record on the first.
 func TestBootsLinuxBundle(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		rt   Runtime
 		want bool
 	}{
-		{"nerdctl", &nerdctl{bin: "/usr/bin/nerdctl"}, true},
-		{"docker", &nerdctl{bin: "/usr/bin/docker"}, false},
 		{"hull on Linux", linuxHull(), true},
 		{"hull on macOS", &hull{bin: "hull"}, false},
 	} {
@@ -536,11 +527,11 @@ func TestLinuxHullRefusesAShareOnAMonitorWithoutOne(t *testing.T) {
 	}
 }
 
-// hull on Linux resolves the boot assets as nerdctl does: brig's own
-// directory, filled by oras with the pinned reference, and a refetch over
-// what is there goes to oras too. hull is never asked, neither `assets dir`
-// nor `assets pull`, and doctor checks the directory the run fills. With
-// BRIG_BOOT_ASSETS unset, which smoke and the bundle never leave it.
+// hull on Linux resolves the boot assets from brig's own directory, filled
+// by oras with the pinned reference, and a refetch over what is there goes
+// to oras too. hull is never asked, neither `assets dir` nor `assets pull`,
+// and doctor checks the directory the run fills. With BRIG_BOOT_ASSETS unset,
+// which smoke and the bundle never leave it.
 func TestLinuxHullResolvesBootAssetsThroughOras(t *testing.T) {
 	emptyAssetHome(t)
 	dir := t.TempDir()

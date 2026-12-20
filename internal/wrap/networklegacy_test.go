@@ -55,21 +55,21 @@ func hullStale(network, net string, e runtime.Egress) bool {
 }
 
 // hullLegacyRuntime is legacyNetworkRuntime as hull, which answers
-// NetworkStale where nerdctl does not.
+// NetworkStale where a runtime of another kind does not.
 type hullLegacyRuntime struct{ *legacyNetworkRuntime }
 
 func (r *hullLegacyRuntime) NetworkStale(_, _, net string, e runtime.Egress) bool {
 	return hullStale(r.network, net, e)
 }
 
-// onLegacyRuntimes runs body as a subtest on nerdctl and on hull. A legacy
-// sandbox's network is recovered the same way on each, but only hull is asked
-// whether the network is stale, so a rule that held on nerdctl alone could
-// rest on a question nerdctl is never asked. body builds its stand-in of kind
-// and hands Load what as makes of it.
+// onLegacyRuntimes runs body as a subtest on a runtime brig cannot name and
+// on hull. A legacy sandbox's network is recovered the same way on each, but
+// only hull is asked whether the network is stale, so a rule that held on hull
+// alone could rest on the answer to that question. body builds its stand-in
+// of kind and hands Load what as makes of it.
 func onLegacyRuntimes(t *testing.T, body func(t *testing.T, kind string, as func(*legacyNetworkRuntime) runtime.Runtime)) {
 	t.Helper()
-	for _, kind := range []string{"nerdctl", "hull"} {
+	for _, kind := range []string{"other", "hull"} {
 		t.Run(kind, func(t *testing.T) {
 			body(t, kind, func(live *legacyNetworkRuntime) runtime.Runtime {
 				if kind == "hull" {
@@ -100,7 +100,7 @@ func legacySession(t *testing.T, agent string) (profile.Profile, string) {
 }
 
 func TestAnUnrecordedSandboxKeepsItsActualNetworkOnUpgrade(t *testing.T) {
-	for _, kind := range []string{"hull", "nerdctl"} {
+	for _, kind := range []string{"hull", "other"} {
 		for _, net := range AllNetworks() {
 			t.Run(kind+"/"+string(net), func(t *testing.T) {
 				p, home := legacySession(t, "ubuntu")
