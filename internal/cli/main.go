@@ -2,12 +2,11 @@
 // cmd/brig is only a main that calls Main, so that another build of brig can
 // link the same command line.
 //
-// The sandbox is a microVM on macOS and a container on Linux, and brig is
-// neither: it resolves your credentials on the host, forwards them in per
-// exec, mounts a workspace as the agent's home, verifies the guest image, and
-// delegates every mechanical operation to hull or nerdctl underneath. The
-// product logic lives in internal/wrap and is shared by both, so the two
-// operating systems cannot drift apart.
+// The sandbox is a microVM, and brig is not: it resolves your credentials on
+// the host, forwards them in per exec, mounts a workspace as the agent's home,
+// verifies the guest image, and delegates every mechanical operation to hull
+// underneath, on macOS and on Linux. The product logic lives in internal/wrap
+// and is shared by both, so the two operating systems cannot drift apart.
 package cli
 
 import (
@@ -20,7 +19,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	goruntime "runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -196,10 +194,7 @@ settings (BRIG_<AGENT>_<KEY> wins over BRIG_<KEY>; docs/cli.md has them all):
   BRIG_GIT_CONFIG      1 to write the guest git-over-HTTPS files
   BRIG_VERIFY          warn (default) | require | off: guest image signature
   BRIG_PROFILE_DIR     where your own profiles live
-  BRIG_RUNTIME         hull | nerdctl
-  BRIG_CONTAINERD_RUNTIME
-                       Linux: the containerd shim, io.containerd.urunc.v2
-                       (default). Another shim can give up the microVM
+  BRIG_RUNTIME         hull
 `
 
 // Options are what one build of brig adds to the command line every build
@@ -507,6 +502,11 @@ func dispatch(args []string) error {
 	// from: a directory brig no longer reads is refused rather than replaced
 	// with the built-ins in silence.
 	if err := profile.RemovedDirSetting(); err != nil {
+		return err
+	}
+	// A setting of the runtime brig no longer drives is refused the same way,
+	// before anything boots, rather than left unread.
+	if err := runtime.RemovedSettings(); err != nil {
 		return err
 	}
 	// Profiles are read before anything looks a name up, so a file can stand
@@ -1326,7 +1326,7 @@ var brigFlags = []struct {
 	//
 	// Neither has a short form. -t was the short of --image and is refused by
 	// name, and brig does not give a retired letter a second meaning. -i means
-	// "keep stdin open" in docker, kubectl and nerdctl, which brig does on
+	// "keep stdin open" in docker and kubectl, which brig does on
 	// every exec.
 	{long: "tty", position: posRun, commandOnly: true},
 	{long: "no-tty", position: posRun, commandOnly: true},
@@ -3152,48 +3152,26 @@ func forgetSession(cfg *wrap.Config, ref, command string, dryRun bool, forgetPro
 }
 
 // noRuntimeRefusal is RuntimeRefusal for --forget when no runtime is found.
-// It is an OtherRuntimeError when the session is recorded on a runtime other
-// than every kind detection could have picked, a refusal when it is recorded
-// on one of them, and nil when no entry names the sandbox.
+// It is an OtherRuntimeError when the session is recorded on a runtime brig no
+// longer drives, a refusal when it is recorded on hull, and nil when no entry
+// names the sandbox.
 //
-// A runtime off PATH is not a runtime gone: BRIG_RUNTIME_BIN may reach it,
-// and its sandbox may still be running. Forgetting the session of the runtime
-// brig would drive would leave that sandbox running with no record, and the
-// next run would delete its home as one no session owns. So with BRIG_RUNTIME
-// unset on Linux, where the default is hull when a hull is on PATH and nerdctl
-// otherwise, a session of either is refused. docker is the nerdctl runtime
-// with no nerdctl on PATH, so it goes with nerdctl.
+// A hull off PATH is not a hull gone: BRIG_RUNTIME_BIN may reach it, and its
+// sandbox may still be running. Forgetting its session would leave that
+// sandbox running with no record, and the next run would delete its home as
+// one no session owns.
 func noRuntimeRefusal(cfg *wrap.Config, ref, command string) error {
-	var kinds []string
-	switch os.Getenv("BRIG_RUNTIME") {
-	case "hull":
-		kinds = []string{"hull"}
-	case "nerdctl":
-		kinds = []string{"nerdctl", "docker"}
-	default:
-		// Detection has already refused any other value.
-		kinds = []string{"hull"}
-		if goruntime.GOOS != "darwin" {
-			kinds = append(kinds, "nerdctl", "docker")
-		}
+	const drives = "hull"
+	recorded, ok := wrap.RecordedOn(cfg.VMName, drives)
+	if !ok {
+		return nil
 	}
-	other := &wrap.OtherRuntimeError{Sandbox: cfg.VMName}
-	for _, kind := range kinds {
-		recorded, ok := wrap.RecordedOn(cfg.VMName, kind)
-		if !ok {
-			return nil
-		}
-		if recorded == kind {
-			return fmt.Errorf("%w: %s is recorded on %s, and brig could drive %s here, so its sandbox "+
-				"may still be running and --forget would leave it with no record. Put %s back on PATH, "+
-				"or point BRIG_RUNTIME_BIN at it, and `%s` removes it",
-				runtime.ErrNoRuntime, ref, recorded, recorded, recorded, command)
-		}
-		if other.Recorded == "" {
-			other.Recorded = recorded
-		}
+	if recorded == drives {
+		return fmt.Errorf("%w: %s is recorded on hull, so its sandbox may still be running and --forget "+
+			"would leave it with no record. Put hull back on PATH, or point BRIG_RUNTIME_BIN at it, "+
+			"and `%s` removes it", runtime.ErrNoRuntime, ref, command)
 	}
-	return other
+	return &wrap.OtherRuntimeError{Sandbox: cfg.VMName, Recorded: recorded, Current: drives}
 }
 
 // removeSandbox is `brig rm <ref>`: be rid of the one sandbox the ref names.
@@ -3493,11 +3471,11 @@ func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
 		return false, nil
 	}
 	if err := wrap.RuntimeRefusalFor(name, rt); err != nil {
-		// The refusal names `brig rm --forget` when the other runtime is not
-		// on PATH, and --forget needs the profile: it does not read the
+		// The refusal names `brig rm --forget` when brig no longer drives the
+		// other runtime, and --forget needs the profile: it does not read the
 		// record. Say so, or the advice leads to "unknown profile".
 		var other *wrap.OtherRuntimeError
-		if errors.As(err, &other) && !other.OnPath {
+		if errors.As(err, &other) && other.Retired() {
 			return true, fmt.Errorf("%w. Set BRIG_PROFILE_DIR to the directory of "+
 				"profile %s first: --forget needs the profile", err, profile)
 		}
@@ -5205,9 +5183,9 @@ type portRow struct {
 	// Live reports whether the gateway is forwarding this port now. False on a
 	// sandbox that is not running, which will publish it again when it starts.
 	//
-	// Null where the runtime cannot be asked. nerdctl implements no Publisher,
-	// so false there would report every port on every Linux host as shut while
-	// it is open.
+	// Null where the runtime cannot be asked. A runtime that implements no
+	// Publisher cannot say, and false there would report every port as shut
+	// while it is open.
 	Live *bool `json:"live"`
 }
 

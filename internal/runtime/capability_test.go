@@ -23,10 +23,6 @@ func TestEgressContractAnswersEveryRunPath(t *testing.T) {
 		{RunPath{"hull", "qemu"}, CannotEnforce},
 		// hull on Linux: the same gateway as hvi, shown to refuse on 2026-11-18.
 		{RunPath{"hull", "io.containerd.urunc.v2"}, Enforced},
-		{RunPath{"nerdctl", "io.containerd.urunc.v2"}, Enforced},
-		{RunPath{"nerdctl", "io.containerd.kata.v2"}, Enforced},
-		{RunPath{"docker", "io.containerd.urunc.v2"}, CannotEnforce},
-		{RunPath{"docker", "runc"}, CannotEnforce},
 		// A backend brig was never taught about is not waved through.
 		{RunPath{"hull", "krun"}, Unknown},
 		{RunPath{"other", "vz"}, Unknown},
@@ -47,22 +43,21 @@ func TestEgressContractAnswersEveryRunPath(t *testing.T) {
 	for _, r := range Records(EgressPolicy) {
 		have = append(have, r.Path.String())
 	}
-	want := []string{"hull on hvi", "hull on vz", "hull on qemu", "hull on io.containerd.urunc.v2", "nerdctl", "docker"}
+	want := []string{"hull on hvi", "hull on vz", "hull on qemu", "hull on io.containerd.urunc.v2"}
 	if strings.Join(have, ",") != strings.Join(want, ",") {
 		t.Errorf("the egress records cover %q, want %q", have, want)
 	}
 }
 
 // A record that holds for every backend has no backend to name. Records is
-// exported for a caller that prints the table, and "nerdctl on " with nothing
+// exported for a caller that prints the table, and "other on " with nothing
 // after it reads as a backend that went missing.
 func TestRunPathWithNoBackendNamesTheRuntimeAlone(t *testing.T) {
 	for _, tt := range []struct {
 		path RunPath
 		want string
 	}{
-		{RunPath{"nerdctl", anyBackend}, "nerdctl"},
-		{RunPath{"docker", anyBackend}, "docker"},
+		{RunPath{"other", anyBackend}, "other"},
 		{RunPath{"hull", "hvi"}, "hull on hvi"},
 	} {
 		if got := tt.path.String(); got != tt.want {
@@ -161,94 +156,6 @@ func TestAFailedProbeAnswersUnknown(t *testing.T) {
 	assertProbeRefusal(t, err, bin)
 }
 
-// nerdctl enforces a policy once the nft probe in the bridges' namespace
-// confirms it. A probe that cannot run answers unknown and refuses the boot
-// before `nerdctl run`, naming the shim, as the gateway probe does on hvi.
-func TestNerdctlRefusesWhenTheNFTProbeFails(t *testing.T) {
-	for _, shim := range []string{"", "io.containerd.kata.v2"} {
-		t.Setenv("BRIG_CONTAINERD_RUNTIME", shim)
-		// No rootless containerd state, so the probe cannot find the namespace.
-		t.Setenv("ROOTLESSKIT_STATE_DIR", "")
-		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-		defer func(prev func() bool) { rootless = prev }(rootless)
-		rootless = func() bool { return true }
-
-		d := newHullDouble(t, egressHelp, "0")
-		n := &nerdctl{bin: d.bin}
-		spec := RunSpec{Name: "brig-cap", Image: "img", Net: "isolated",
-			Egress: Egress{Default: "deny"}}
-		err := n.Run(spec)
-		var ce *CapabilityError
-		if !errors.As(err, &ce) {
-			t.Fatalf("want a capability refusal, got %v", err)
-		}
-		want := RunPath{"nerdctl", containerdRuntime()}
-		if ce.State != Unknown || ce.Path != want || ce.Err == nil {
-			t.Errorf("refused as %q on %s, want %q on %s", ce.State, ce.Path, Unknown, want)
-		}
-		if !strings.Contains(err.Error(), containerdRuntime()) {
-			t.Errorf("the refusal does not name the shim: %v", err)
-		}
-		if calls := d.calls(); strings.Contains(calls, "run ") {
-			t.Errorf("a refused run reached `nerdctl run`: %q", calls)
-		}
-	}
-}
-
-// The rules match the sandbox's own bridge. A run that asks for the shared
-// network has none, and must be refused before the runtime is asked anything.
-func TestNerdctlRefusesAPolicyWithoutANetworkOfItsOwn(t *testing.T) {
-	d := newHullDouble(t, egressHelp, "0")
-	n := &nerdctl{bin: d.bin}
-	err := n.Run(RunSpec{Name: "brig-cap", Image: "img", Net: "shared",
-		Egress: Egress{Default: "deny"}})
-	if err == nil || !strings.Contains(err.Error(), "network of its own") {
-		t.Fatalf("want a refusal naming the network, got %v", err)
-	}
-	// A policy refusal, so it exits 7 like the others.
-	var ce *CapabilityError
-	if !errors.As(err, &ce) || ce.State != CannotEnforce {
-		t.Errorf("want a capability refusal, got %v", err)
-	}
-	if calls := d.calls(); calls != "" {
-		t.Errorf("a refused run reached the runtime: %q", calls)
-	}
-}
-
-// The same adapter drives docker when nerdctl is not installed. A refusal
-// that named nerdctl there sent a docker user to read about a runtime they
-// never installed, the mistake Kind was fixed for.
-func TestDockerRefusalNamesDocker(t *testing.T) {
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
-	d := newHullDouble(t, egressHelp, "0")
-	docker := filepath.Join(filepath.Dir(d.bin), "docker")
-	if err := os.Rename(d.bin, docker); err != nil {
-		t.Fatal(err)
-	}
-	n := &nerdctl{bin: docker}
-	spec := RunSpec{Name: "brig-cap", Image: "img", Net: "shared",
-		Egress: Egress{Default: "deny"}}
-	err := n.Run(spec)
-	var ce *CapabilityError
-	if !errors.As(err, &ce) {
-		t.Fatalf("want a capability refusal, got %v", err)
-	}
-	want := RunPath{"docker", containerdRuntime()}
-	if ce.State != CannotEnforce || ce.Path != want {
-		t.Errorf("refused as %q on %s, want %q on %s", ce.State, ce.Path, CannotEnforce, want)
-	}
-	// nerdctl appears only as the remedy, never as the runtime refusing.
-	if strings.Contains(err.Error(), "nerdctl on") {
-		t.Errorf("the refusal on docker names nerdctl as the run path: %v", err)
-	}
-	if !strings.Contains(err.Error(), "docker on "+containerdRuntime()) {
-		t.Errorf("the refusal does not name docker and the shim: %v", err)
-	}
-	if calls := d.calls(); calls != "" {
-		t.Errorf("a refused run reached the runtime: %q", calls)
-	}
-}
-
 // A run with no policy asks nothing: no probe, no refusal, on every backend,
 // including one the table has no record for. An offline run with a policy
 // asks nothing either, because it reaches no network.
@@ -283,17 +190,6 @@ func TestARunThatNeedsNoEnforcementAsksNothing(t *testing.T) {
 				t.Errorf("nothing booted: %q", d.calls())
 			}
 		})
-	}
-	for _, e := range []struct {
-		net string
-		e   Egress
-	}{{"shared", Egress{}}, {"none", policy}} {
-		d := newHullDouble(t, egressHelp, "0")
-		err := (&nerdctl{bin: d.bin}).Run(RunSpec{Name: "brig-cap", Image: "img",
-			Net: e.net, Egress: e.e})
-		if err != nil {
-			t.Errorf("nerdctl refused a run on %s with %+v: %v", e.net, e.e, err)
-		}
 	}
 }
 

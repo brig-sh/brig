@@ -49,11 +49,10 @@ type fakeBrig struct {
 	// pinsOut is what brig-ctl version prints, and pinsCode its exit status.
 	pinsOut  string
 	pinsCode int
-	// nerdctlExits makes a failed probe exit 1 with nerdctl's error line,
-	// as brig on nerdctl does (#469).
-	nerdctlExits bool
-	// bootedByTag makes nerdctl name the sandbox's image by its tag.
-	bootedByTag bool
+	// lostExit makes a failed probe exit 1 and print this line, filled in
+	// with the guest's status, on stderr, as a runtime that loses that
+	// status does.
+	lostExit string
 }
 
 func newFake(t *testing.T) *fakeBrig {
@@ -61,7 +60,6 @@ func newFake(t *testing.T) *fakeBrig {
 }
 
 const (
-	fakeNFT    = "nftables v1.0.9 (Old Doc Yak #3)"
 	fakeHVI    = "hvi 0.1.0 (core 0.1.0)"
 	fakeDigest = "sha256:1e1a12685b539e2b89de428be712254858b8b86ad5a46f377d4c373a7a8dd0c3"
 	fakeAssets = "ghcr.io/brig-sh/boot-assets:darwin-arm64"
@@ -78,8 +76,6 @@ func (f *fakeBrig) exec(_ context.Context, env []string, name string, args ...st
 			return "", "brig-ctl: not found\n", f.pinsCode, nil
 		}
 		return f.pinsOut, "", 0, nil
-	case name == "nft":
-		return fakeNFT + "\n", "", 0, nil
 	case name != "brig":
 		return f.runtimeCall(args)
 	}
@@ -145,8 +141,8 @@ func (f *fakeBrig) exec(_ context.Context, env []string, name string, args ...st
 			}
 		}
 		code := probeExit[o]
-		if f.nerdctlExits && code != 0 {
-			stderr += fmt.Sprintf("time=\"2026-10-23T01:48:44+03:00\" level=fatal msg=\"exec failed with exit code %d\"\n", code)
+		if f.lostExit != "" && code != 0 {
+			stderr += fmt.Sprintf(f.lostExit, code)
 			code = 1
 		}
 		return fmt.Sprintf("%s %s %s detail\n", o, rest[1], rest[len(rest)-1]), stderr, code, nil
@@ -161,18 +157,7 @@ func (f *fakeBrig) runtimeCall(args []string) (string, string, int, error) {
 	case "assets":
 		return "directory: /nowhere/assets\nreference: " + fakeAssets + "\nfetched from: " + fakeAssets +
 			"\nsignature: verified against sha256:0e8f69d1ff8a\n", "", 0, nil
-	case "image":
-		return "ghcr.io/brig-sh/claude-code-stock@" + fakeDigest + "\n", "", 0, nil
 	case "inspect":
-		if len(args) == 4 && args[1] == "--format" && args[2] == "{{.Image}}" {
-			if !f.running {
-				return "", "no such container: " + args[3] + "\n", 1, nil
-			}
-			if f.bootedByTag {
-				return defaultImage + "\n", "", 0, nil
-			}
-			return "ghcr.io/brig-sh/claude-code-stock@" + fakeDigest + "\n", "", 0, nil
-		}
 		if !f.running {
 			return "", "instance not found: " + args[1] + "\n", 1, nil
 		}
@@ -675,9 +660,8 @@ func TestRecordPath(t *testing.T) {
 		}
 	}
 	// On Linux the version is the bundle's, read from its pins rather than
-	// picked out of a line, and it goes into the file name all the same. Both
-	// Linux backends are filed under it.
-	for _, backend := range []string{"nerdctl", "hull-linux"} {
+	// picked out of a line, and it goes into the file name all the same.
+	for _, backend := range []string{"hull-linux"} {
 		for version, want := range map[string]string{
 			"v0.1.0-rc17":   "docs/manual-tests/egress-conformance-" + backend + "-v0.1.0-rc17.md",
 			"":              "",

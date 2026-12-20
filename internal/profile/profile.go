@@ -158,7 +158,8 @@ type Profile struct {
 	// -- a plain OCI image with no kernel and no urunc metadata. The runtime
 	// supplies the kernel and initrd and boots the image unmodified. Both
 	// operating systems support this: the artifacts travel as OCI annotations
-	// either way, on hull's command line or through nerdctl to urunc.
+	// either way, on hull's command line on macOS, and on Linux through hull
+	// to urunc.
 	GenericBoot bool `json:"genericBoot,omitempty"`
 	// Ulimits are resource limits for the workload and every exec session,
 	// by docker's names (nofile, nproc, core, ...). hull sets them through

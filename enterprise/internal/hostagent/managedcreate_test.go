@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -950,15 +951,15 @@ func TestManagedCreateRefusesANameTakenDuringTheLoad(t *testing.T) {
 	}
 }
 
-// placedRuntime is a whole runtime of kind nerdctl whose list is a
+// placedRuntime is a whole runtime of kind hull whose list is a
 // fakeSandboxes, so the agent asks the session index about its places.
 type placedRuntime struct {
 	brigruntime.Runtime
 	sb *fakeSandboxes
 }
 
-func (placedRuntime) Kind() string                            { return "nerdctl" }
-func (placedRuntime) Bin() string                             { return "/usr/local/bin/nerdctl" }
+func (placedRuntime) Kind() string                            { return "hull" }
+func (placedRuntime) Bin() string                             { return "/usr/local/bin/hull" }
 func (placedRuntime) Stop(string) error                       { return nil }
 func (r placedRuntime) List() ([]brigruntime.Instance, error) { return r.sb.List() }
 func (r placedRuntime) Running(name string) (bool, error)     { return r.sb.Running(name) }
@@ -970,6 +971,10 @@ func (r placedRuntime) Running(name string) (bool, error)     { return r.sb.Runn
 // start. One recorded in the agent's own place is a session of someone else's,
 // and is refused as one.
 func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
+	// Only hull on Linux keeps its sandboxes in containerd.
+	if goruntime.GOOS != "linux" {
+		t.Skip("hull keeps no sandbox in containerd on " + goruntime.GOOS)
+	}
 	for _, tc := range []struct {
 		name, place string
 		during      bool // the name is recorded during the load
@@ -989,7 +994,7 @@ func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
 			t.Setenv("CONTAINERD_ADDRESS", "")
 			index := filepath.Join(state, "sessions.json")
 			before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
-				`","runtime":"nerdctl","place":"` + tc.place + `"}}`)
+				`","runtime":"hull","place":"` + tc.place + `"}}`)
 			record := func() {
 				if err := os.WriteFile(index, before, 0o600); err != nil {
 					t.Error(err)

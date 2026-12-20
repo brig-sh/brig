@@ -62,11 +62,12 @@ const bundleCarriesThem = "the runtime bundle carries them; see the bundle line 
 //
 // A run as root uses the node-wide install and maps no subordinate IDs.
 //
-// They are asked of every runtime that boots the bundle's urunc on Linux:
-// nerdctl, and hull on Linux, which needs the same subordinate IDs and
-// monitor, the vsock device when that monitor is qemu, and CNI plugins where
-// it looks for them. Docker and the
-// macOS hull get none. So does the rootless /dev/kvm question.
+// They are asked of every runtime that boots the bundle's urunc on Linux, which
+// is hull on Linux: it needs the subordinate IDs, the monitor, and the vsock
+// device when that monitor is qemu. It needs no CNI plugin: brig puts each
+// networked sandbox on a hull network gateway, which urunc joins hvi to, and
+// never on hull's CNI bridge. The macOS hull gets none of these rows, and none
+// of the rootless /dev/kvm question.
 //
 // hypervisor is what a run would ask for: BRIG_HYPERVISOR, or the agent's own
 // field. The tools row looks for the monitor it picks.
@@ -84,14 +85,8 @@ func linuxHostRows(rt runtime.Runtime, hypervisor string) []check {
 	if runtime.LinuxMonitorOpensVhostVsock(hypervisor) {
 		rows = append(rows, devicesCheck("/dev/vhost-vsock"))
 	}
-	// Past the gate above, a hull is hull on Linux, and it needs no CNI
-	// plugin: brig puts each networked sandbox there on a hull network
-	// gateway, which urunc joins hvi to, and never on hull's CNI bridge.
-	if rt == nil || rt.Kind() != "hull" {
-		rows = append(rows, cniCheck())
-	}
 	// The bundle carries these tools. Its tree is the evidence and not a variable:
-	// a host can name its own kernel or its own nerdctl and still lack them.
+	// a host can name its own kernel or its own runtime and still lack them.
 	if rt == nil || !runtime.InBundleTree(rt.Bin()) {
 		// oras only fetches boot assets, so a host that has them does not need it.
 		_, present, _, err := runtime.BootAssetsDir(rt)
@@ -185,9 +180,9 @@ func userNSCheck(rt runtime.Runtime) check {
 }
 
 // rootlesskitPath is the rootlesskit a run starts: the bundle's, beside its
-// nerdctl, or the one on PATH. Empty when there is none. AppArmor attaches a
+// runtime, or the one on PATH. Empty when there is none. AppArmor attaches a
 // profile by the resolved path of the program, so both are resolved: through a
-// symlinked nerdctl the bundle's rootlesskit is beside the target, not the link.
+// symlinked runtime the bundle's rootlesskit is beside the target, not the link.
 func rootlesskitPath(rt runtime.Runtime) string {
 	path := ""
 	if rt != nil && runtime.InBundleTree(rt.Bin()) {
@@ -315,95 +310,6 @@ func rootlessKVM(virtual check, rt runtime.Runtime) check {
 	return virtual
 }
 
-var cniPathLine = regexp.MustCompile(`(?m)^\s*cni_path\s*=\s*(?:"([^"]+)"|'([^']+)')`)
-
-// cniDirs is where nerdctl looks for CNI plugins: CNI_PATH, or the cni_path of
-// its configuration, or its default.
-func cniDirs() []string {
-	if v := os.Getenv("CNI_PATH"); v != "" {
-		return filepath.SplitList(v)
-	}
-	config := os.Getenv("NERDCTL_TOML")
-	if config == "" {
-		config = "/etc/nerdctl/nerdctl.toml"
-		if geteuid() != 0 {
-			if dir, err := os.UserConfigDir(); err == nil {
-				config = filepath.Join(dir, "nerdctl", "nerdctl.toml")
-			}
-		}
-	}
-	if raw, err := os.ReadFile(config); err == nil {
-		if m := cniPathLine.FindSubmatch(raw); m != nil {
-			return []string{string(m[1]) + string(m[2])}
-		}
-	}
-	return []string{defaultCNIDir()}
-}
-
-// defaultCNIDir is nerdctl's defaults.CNIPath: the first of these directories
-// that exists, with a rootless user's own ones ahead of the rest. A distro
-// nerdctl with the distro's plugins uses /usr/lib/cni or /usr/libexec/cni, and
-// a row that knew only /opt/cni/bin told that host to install what it had. It
-// takes the first that exists and does not merge them, so neither does this.
-func defaultCNIDir() string {
-	candidates := []string{
-		"/opt/cni/bin",
-		"/usr/local/libexec/cni",
-		"/usr/local/lib/cni",
-		"/home/linuxbrew/.linuxbrew/opt/cni-plugins/bin",
-		"/usr/libexec/cni",
-		"/usr/lib/cni",
-	}
-	if geteuid() != 0 {
-		if home := os.Getenv("HOME"); home != "" {
-			candidates = append([]string{
-				filepath.Join(home, "opt/cni/bin"),
-				filepath.Join(home, ".local/libexec/cni"),
-				filepath.Join(home, ".local/lib/cni"),
-			}, candidates...)
-		}
-	}
-	for _, dir := range candidates {
-		if _, err := os.Stat(dir); err == nil {
-			return dir
-		}
-	}
-	return "/opt/cni/bin"
-}
-
-// cniPlugins are what a nerdctl bridge network calls: the chain of a brig sandbox
-// network, its IPAM and the loopback. A directory with some of them passes
-// nerdctl's own check on bridge and fails later.
-var cniPlugins = []string{"bridge", "firewall", "host-local", "loopback", "portmap", "tuning"}
-
-// cniCheck is the cni row for nerdctl, which needs the plugins for every
-// isolated run.
-func cniCheck() check { return cniCheckIn(cniDirs(), "every isolated run") }
-
-func cniCheckIn(dirs []string, needs string) check {
-	var missing []string
-	for _, plugin := range cniPlugins {
-		found := false
-		for _, dir := range dirs {
-			if _, err := os.Stat(filepath.Join(dir, plugin)); err == nil {
-				found = true
-				break
-			}
-		}
-		if !found {
-			missing = append(missing, plugin)
-		}
-	}
-	joined := strings.Join(dirs, ":")
-	if len(missing) > 0 {
-		return check{Name: "cni", State: stateFail,
-			Finding: "no " + strings.Join(missing, ", ") + " plugin in " + joined + ", and " + needs + " needs them",
-			Fix:     "run install.sh for the runtime bundle, or install the distro's CNI plugins",
-		}
-	}
-	return check{Name: "cni", State: statePass, Finding: "the CNI plugins are in " + joined}
-}
-
 // toolsCheck looks for the monitor binary urunc runs for this hypervisor. The
 // default moved to hvi, and a row that still asked for cloud-hypervisor passed a
 // host that cannot boot and failed one that can.
@@ -434,17 +340,4 @@ func toolsCheck(needOras bool, hypervisor string) check {
 		}
 	}
 	return check{Name: "tools", State: statePass, Finding: strings.Join(tools, " and ") + " on PATH"}
-}
-
-// notTheBundle says when the runtime is not the bundle's, which is what a host
-// that took the release archive alone has.
-//
-// Not for hull on Linux yet: no released runtime bundle ships hull, so every
-// hull is outside one, and running install.sh, which the note sends the
-// reader to, would not change that.
-func notTheBundle(rt runtime.Runtime) string {
-	if hostOS != "linux" || rt == nil || !runtime.BootsLinuxBundle(rt) || rt.Kind() == "hull" || runtime.InBundleTree(rt.Bin()) {
-		return ""
-	}
-	return " (not the runtime bundle; see install.sh)"
 }

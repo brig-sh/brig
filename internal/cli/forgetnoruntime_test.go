@@ -42,9 +42,8 @@ func noRuntimeHost(t *testing.T, kind, brigRuntime string) (string, *[]string) {
 	return home, revoked
 }
 
-// With no runtime on PATH, rm --forget of a session recorded on a runtime
-// other than the one BRIG_RUNTIME names forgets it as it does with a runtime
-// found: the tokens are revoked, the session goes, and the guest home and the
+// With no runtime on PATH, rm --forget of a session recorded on a runtime brig
+// no longer drives forgets it as it does with a runtime found: the tokens are revoked, the session goes, and the guest home and the
 // work in it stay. --dry-run forgets nothing.
 func TestForgetWithNoRuntimeKeepsTheHome(t *testing.T) {
 	home, revoked := noRuntimeHost(t, "nerdctl", "hull")
@@ -72,10 +71,10 @@ func TestForgetWithNoRuntimeKeepsTheHome(t *testing.T) {
 	}
 }
 
-// Negative: with no runtime on PATH, rm --forget of a session recorded on the
-// runtime BRIG_RUNTIME names is refused, exit 4, and the entry stays. That
-// runtime may be merely off PATH with its sandbox running, and forgetting it
-// would leave that sandbox with no record. The refusal says what to do.
+// Negative: with no runtime on PATH, rm --forget of a session recorded on hull
+// is refused, exit 4, and the entry stays. hull may be merely off PATH with its
+// sandbox running, and forgetting it would leave that sandbox with no record.
+// The refusal says what to do.
 func TestForgetWithNoRuntimeRefusesTheMissingRuntimesSession(t *testing.T) {
 	home, revoked := noRuntimeHost(t, "hull", "hull")
 	_, _, err := runQuiet(t, "rm", "faker@x1", "--forget")
@@ -91,26 +90,13 @@ func TestForgetWithNoRuntimeRefusesTheMissingRuntimesSession(t *testing.T) {
 }
 
 // Which sessions rm --forget forgets with nothing on PATH, for each runtime a
-// session can be recorded on and each BRIG_RUNTIME. It forgets only a session
-// whose runtime is not one detection could have picked. With BRIG_RUNTIME
-// unset on Linux that is hull or nerdctl, so neither is forgotten; docker is
-// the nerdctl runtime, and goes with nerdctl. An entry with no runtime is
-// nerdctl's on Linux and the reader's on macOS.
+// session can be recorded on: those of nerdctl and docker, which brig no longer
+// drives, and not hull's. BRIG_RUNTIME=hull names the default and changes
+// nothing. An entry with no runtime is nerdctl's on Linux and hull's on macOS.
 func TestForgetWithNoRuntimeTable(t *testing.T) {
-	type row struct{ recorded, brigRuntime string }
-	forgets := map[row]bool{
-		{"nerdctl", "hull"}: true,
-		{"docker", "hull"}:  true,
-		{"hull", "nerdctl"}: true,
-	}
-	if goruntime.GOOS != "darwin" {
-		forgets[row{"", "hull"}] = true
-	} else {
-		forgets[row{"nerdctl", ""}] = true
-		forgets[row{"docker", ""}] = true
-	}
+	forgets := map[string]bool{"nerdctl": true, "docker": true, "": goruntime.GOOS != "darwin"}
 	for _, recorded := range []string{"hull", "nerdctl", "docker", ""} {
-		for _, brigRuntime := range []string{"", "hull", "nerdctl"} {
+		for _, brigRuntime := range []string{"", "hull"} {
 			home := sessionOn(t, recorded)
 			emptyPath(t)
 			t.Setenv("BRIG_RUNTIME", brigRuntime)
@@ -124,7 +110,7 @@ func TestForgetWithNoRuntimeTable(t *testing.T) {
 				err = forgetSession(&wrap.Config{VMName: "brig-probe-x1"}, "probe@x1", "brig rm probe@x1", false, nil)
 			})
 			left := wrap.WorkspaceOfSandbox("brig-probe-x1")
-			if forgets[row{recorded, brigRuntime}] {
+			if forgets[recorded] {
 				if err != nil || left != "" || len(revoked) != 1 {
 					t.Errorf("recorded %q, BRIG_RUNTIME %q: %v, session %q, revoked %v; want it forgotten",
 						recorded, brigRuntime, err, left, revoked)
@@ -141,9 +127,9 @@ func TestForgetWithNoRuntimeTable(t *testing.T) {
 }
 
 // rm --target --forget with no runtime on PATH follows rm --forget: a
-// session of another runtime than BRIG_RUNTIME names is forgotten, with its
-// project entry and its tokens, and its home stays; one of that runtime is
-// refused, exit 4, and kept. stop --target still needs a runtime.
+// session of a runtime brig no longer drives is forgotten, with its project
+// entry and its tokens, and its home stays; one of hull is refused, exit 4,
+// and kept. stop --target still needs a runtime.
 func TestForgetATargetsSessionWithNoRuntime(t *testing.T) {
 	for _, recorded := range []string{"nerdctl", "hull"} {
 		rt := &projectRuntime{have: map[string]string{}}
@@ -197,7 +183,7 @@ func TestPlanAndInfoWithNoRuntimeAnswerForARecordedSession(t *testing.T) {
 			if err != nil {
 				t.Errorf("brig %s faker@x1, recorded on %s, with no runtime: %v", verb, recorded, err)
 			}
-			if strings.Contains(out+stderr, "runs on "+recorded) {
+			if strings.Contains(out+stderr, "which brig no longer drives") || strings.Contains(out+stderr, "runs on "+recorded) {
 				t.Errorf("brig %s faker@x1 with no runtime refuses it as %s's:\n%s%s", verb, recorded, out, stderr)
 			}
 		}
@@ -267,17 +253,23 @@ func TestListWithNoRuntimeShowsTheRecordedSessions(t *testing.T) {
 	}
 }
 
-// Negative: an unknown BRIG_RUNTIME is a mistake, not a missing runtime, so
-// rm --forget still fails on it, exit 4, and forgets nothing.
+// Negative: an unknown BRIG_RUNTIME, or the removed nerdctl, is a mistake and
+// not a missing runtime, so rm --forget still fails on it, exit 4, and forgets
+// nothing.
 func TestForgetUnderAnUnknownRuntimeExits4(t *testing.T) {
-	home, revoked := noRuntimeHost(t, "nerdctl", "podman")
-	_, _, err := runQuiet(t, "rm", "faker@x1", "--forget")
-	exitOf(t, err, exitRuntime)
-	if want := `unknown BRIG_RUNTIME "podman"`; err == nil || !strings.Contains(err.Error(), want) {
-		t.Errorf("rm --forget under BRIG_RUNTIME=podman: %v, want it to say %q", err, want)
-	}
-	if got := wrap.WorkspaceOfSandbox("brig-faker-x1"); got != home || len(*revoked) != 0 {
-		t.Errorf("--forget under BRIG_RUNTIME=podman forgot %q or revoked %v", got, *revoked)
+	for brigRuntime, want := range map[string]string{
+		"podman":  `unknown BRIG_RUNTIME "podman"`,
+		"nerdctl": "BRIG_RUNTIME=nerdctl was removed",
+	} {
+		home, revoked := noRuntimeHost(t, "nerdctl", brigRuntime)
+		_, _, err := runQuiet(t, "rm", "faker@x1", "--forget")
+		exitOf(t, err, exitRuntime)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("rm --forget under BRIG_RUNTIME=%s: %v, want it to say %q", brigRuntime, err, want)
+		}
+		if got := wrap.WorkspaceOfSandbox("brig-faker-x1"); got != home || len(*revoked) != 0 {
+			t.Errorf("--forget under BRIG_RUNTIME=%s forgot %q or revoked %v", brigRuntime, got, *revoked)
+		}
 	}
 }
 

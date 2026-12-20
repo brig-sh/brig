@@ -560,7 +560,6 @@ func TestCollectWhenRunningIsUnknown(t *testing.T) {
 	in := running()
 	in.Running, in.RunningUnknown, in.TimedOut = false, "the runtime did not answer within 10s", 1
 	in.GatewayPIDFile = filepath.Join(t.TempDir(), "absent.pid")
-	in.GatewayAlways = true
 	rt := answering("", nil)
 	r := Collect(context.Background(), rt, in, io.Discard)
 	if rt.outputs == 0 {

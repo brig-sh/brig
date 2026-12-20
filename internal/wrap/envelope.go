@@ -148,9 +148,9 @@ func (c *Config) policyLine() string {
 // actually stands on.
 //
 // The runtime answers it, because the runtime is what knows -- the hypervisor
-// under hull, the containerd shim under nerdctl or docker. brig only supplies
-// the backend this run resolved to, so the row names the one that would boot
-// rather than the one a profile happens to carry.
+// under hull on macOS, the containerd shim under hull on Linux. brig only
+// supplies the backend this run resolved to, so the row names the one that
+// would boot rather than the one a profile happens to carry.
 //
 // No runtime is the one case brig answers itself, and it answers "cannot tell".
 // The alternative is to print what a working install would have given, which is

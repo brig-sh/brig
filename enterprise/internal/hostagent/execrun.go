@@ -33,8 +33,7 @@ const execEndDelay = 5 * time.Second
 // agent's that holds one of the job's values, BRIG_RUNTIME_BIN included.
 //
 // Only hull is served: its Attach takes a Relay, which is what lets the
-// output go to the spool and the exec end when it is cancelled. nerdctl's
-// Attach hands the exec the supervisor's own streams instead.
+// output go to the spool and the exec end when it is cancelled.
 func (o sandboxOps) supervisorArgv(dir, sandbox string) ([]string, error) {
 	if o.rt == nil {
 		return nil, errors.New(noRuntime(o.rtErr).Detail)

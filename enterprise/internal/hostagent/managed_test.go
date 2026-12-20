@@ -527,7 +527,7 @@ func TestManagedCreateAndExecAreNotSupportedYet(t *testing.T) {
 		loads.Add(1)
 		return nil, fmt.Errorf("not booted in a test")
 	}
-	m.cfg.contain.supervisor = sandboxOps{rt: namedRuntime{kind: "nerdctl", bin: "/opt/nerdctl"}}.supervisorArgv
+	m.cfg.contain.supervisor = sandboxOps{rt: namedRuntime{kind: "other", bin: "/opt/other"}}.supervisorArgv
 	create, cs := m.managedCommand(cid("c-create"), hoststmt.ManagedCreate)
 	exec, es := m.managedCommand(cid("c-exec"), hoststmt.ManagedExec)
 	m.deliver(create, exec)
@@ -539,7 +539,7 @@ func TestManagedCreateAndExecAreNotSupportedYet(t *testing.T) {
 		switch r.id {
 		case cid("c-exec"):
 			checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, es))
-			if want := "exec is not supported on nerdctl"; r.payload.Detail != want {
+			if want := "exec is not supported on other"; r.payload.Detail != want {
 				t.Errorf("exec detail = %q, want %q", r.payload.Detail, want)
 			}
 		case cid("c-create"):

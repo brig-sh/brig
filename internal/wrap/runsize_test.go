@@ -11,7 +11,7 @@ import (
 )
 
 // sizedRuntime is a running sandbox whose runtime can say what size it booted
-// with, the way hull and nerdctl read it from the VMM's command line.
+// with, the way hull reads it from the VMM's command line.
 type sizedRuntime struct {
 	*livenessRuntime
 	mem, cpus int

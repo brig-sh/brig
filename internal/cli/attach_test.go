@@ -96,7 +96,7 @@ func TestAHookRelayRunsTheAttachedExecAndItsStatusIsTheRuns(t *testing.T) {
 // The hook is asked only for hull, and is told what the run is.
 func TestTheHookIsAskedOnlyForHullAndGetsTheRun(t *testing.T) {
 	asked := 0
-	rt := &relayRuntime{kind: "nerdctl"}
+	rt := &relayRuntime{kind: "other"}
 	attachHost(t, rt, func(AttachedRun) func(argv, env []string) (int, error) {
 		asked++
 		return func(argv, env []string) (int, error) { return 1, nil }
@@ -105,7 +105,7 @@ func TestTheHookIsAskedOnlyForHullAndGetsTheRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	if asked != 0 || rt.replaced != 1 || rt.attached != 0 {
-		t.Errorf("nerdctl: hook asked %d, Replace %d, Attach %d; want 0, 1, 0", asked, rt.replaced, rt.attached)
+		t.Errorf("other: hook asked %d, Replace %d, Attach %d; want 0, 1, 0", asked, rt.replaced, rt.attached)
 	}
 
 	var got AttachedRun

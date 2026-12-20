@@ -111,7 +111,7 @@ func readBackStopped(rt sandboxRuntime, sandbox string, stopErr error) readBack 
 }
 
 // The states hull lists a sandbox in, the words the agent reads back and
-// reports in for either runtime.
+// reports in.
 const (
 	stateRunning = "running"
 	stateStopped = "stopped"
@@ -119,12 +119,14 @@ const (
 	statePaused  = "paused"
 )
 
-// runtimeState is a runtime's state for a sandbox in hull's words. hull lists
-// running, stopped, created or paused; nerdctl lists a status such as
-// "Up 3 minutes", "Exited (137) 2 minutes ago", "Created" or "Paused". Read
-// as it was, no nerdctl sandbox ever read back as stopped, so no kill on
-// Linux was confirmed, and the snapshot sent a state the deployment does not
-// know. A state of neither kind is kept as read.
+// runtimeState is a runtime's state for a sandbox in hull's words. hull on
+// macOS lists running, stopped, created or paused. The nerdctl runtime, which
+// brig no longer drives, listed a status such as "Up 3 minutes", "Exited (137)
+// 2 minutes ago", "Created" or "Paused", and read as it was, no sandbox on it
+// ever read back as stopped. Those words are still read: hull on Linux lists
+// its sandboxes from containerd, and which of the two forms its listing takes
+// has not been confirmed on a host, so a kill there is confirmed from either.
+// A state of neither kind is kept as read.
 func runtimeState(s string) string {
 	s = strings.TrimSpace(s)
 	switch lower := strings.ToLower(s); {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -117,7 +118,7 @@ func TestSandboxOpsRefuseASandboxOfAnotherRuntime(t *testing.T) {
 				act = o.remove
 			}
 			rb := act(managedSandbox, nil)
-			if rb.Confirmed || !strings.Contains(rb.Detail, "runs on nerdctl, not hull") {
+			if rb.Confirmed || !strings.Contains(rb.Detail, "was booted on nerdctl, which brig no longer drives") {
 				t.Errorf("read-back %+v, want unconfirmed with the refusal", rb)
 			}
 			if len(rt.acted) != 0 {
@@ -139,6 +140,10 @@ func TestSandboxOpsRefuseASandboxOfAnotherRuntime(t *testing.T) {
 // stop and remove are answered unconfirmed and nothing is acted on. One
 // recorded in the agent's own place is acted on.
 func TestSandboxOpsRefuseASandboxOfAnotherPlace(t *testing.T) {
+	// Only hull on Linux keeps its sandboxes in containerd.
+	if goruntime.GOOS != "linux" {
+		t.Skip("hull keeps no sandbox in containerd on " + goruntime.GOOS)
+	}
 	for _, c := range []struct {
 		name, place string
 		acts        bool
@@ -156,11 +161,11 @@ func TestSandboxOpsRefuseASandboxOfAnotherPlace(t *testing.T) {
 				t.Setenv("CONTAINERD_ADDRESS", "")
 				index := filepath.Join(state, "sessions.json")
 				before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
-					`","runtime":"nerdctl","place":"` + c.place + `"}}`)
+					`","runtime":"hull","place":"` + c.place + `"}}`)
 				if err := os.WriteFile(index, before, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				rt := &opsRuntime{kind: "nerdctl"}
+				rt := &opsRuntime{kind: "hull"}
 				o := sandboxOps{rt: rt, logf: t.Logf}
 				act := o.stop
 				if op == "remove" {
