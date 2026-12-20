@@ -1051,9 +1051,12 @@ The limits:
   deletes the secret and every version.
 - A create is two requests: it makes the secret, then adds its value. If
   Brig stops between them, or the value fails and so does the delete that
-  undoes the secret, the secret is left with no value. Brig reports it as
-  damaged, not as missing: `create` says it exists, `update` stores a value
-  in it, `delete` removes it, and renewal clears such a journal.
+  undoes the secret, the secret is left with no value. Once the secret is
+  two minutes old, Brig reports it as damaged, not as missing: `create` says
+  it exists, `update` stores a value in it, `delete` removes it, and renewal
+  clears such a journal. A younger one reads as missing, since it can be
+  another process's create between its two requests, so renewal leaves that
+  journal alone; `create` still says it exists.
 - `brig secret ls` shows when Brig last wrote a value. A secret written
   outside Brig shows `-`.
 
