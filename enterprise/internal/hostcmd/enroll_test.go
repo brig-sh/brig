@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -302,6 +303,28 @@ func TestEnrollSaysWhenTheRecordCannotBeKept(t *testing.T) {
 	_, err := e.run(e.url, "--token-file", e.tokenFile)
 	if err == nil || !strings.Contains(err.Error(), "enrolled this host, but Brig could not keep the host record: keychain locked") || !strings.Contains(err.Error(), "new one") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A headless server with no keyring is refused before the token is spent, and
+// the refusal names the keyring it needs and what is missing.
+func TestEnrollWithNoKeyringNamesWhatIsMissing(t *testing.T) {
+	e := newEnroll(t, nil)
+	openStore = func() (hostlease.Store, error) {
+		return nil, fmt.Errorf("%w: no D-Bus session bus to reach a keyring on", hostlease.ErrNoKeychain)
+	}
+	out, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err == nil {
+		t.Fatal("enrolled with no keyring")
+	}
+	for _, w := range []string{"operating system's keyring", "Secret Service", "macOS", "no D-Bus session bus", "sent nothing", "token is not spent"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("err lacks %q: %v", w, err)
+		}
+	}
+	noSecret(t, "error", err.Error()+out, hostlease.HostRecord{})
+	if e.hits.Load() != 0 {
+		t.Error("a request was sent")
 	}
 }
 
