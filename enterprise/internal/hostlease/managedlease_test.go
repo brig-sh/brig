@@ -201,6 +201,10 @@ func TestVerifyManagedLeaseChecks(t *testing.T) {
 			setEntry("scope", "policy:Bad_Name")(m)
 			setDoc("metadata", map[string]any{"name": "Bad_Name"})(m)
 		}, want: ErrPolicy},
+		{name: "a slug that starts with a dot", mutate: func(m map[string]any) {
+			setEntry("scope", "policy:.ci")(m)
+			setDoc("metadata", map[string]any{"name": ".ci"})(m)
+		}, want: ErrPolicy},
 		{name: "an empty slug", mutate: setEntry("scope", "policy:"), want: ErrPolicy},
 		{name: "revision 0", mutate: setEntry("revision", 0), want: ErrPolicy},
 		{name: "a revision past int32", mutate: setEntry("revision", 2147483648), want: ErrPolicy},
@@ -329,5 +333,25 @@ func TestManagedLeaseKeepsALeaseWithAPolicyItCannotLoad(t *testing.T) {
 				t.Errorf("SandboxPolicy of the unreadable entry = %+v, %v; want ErrPolicyUnreadable", p, err)
 			}
 		})
+	}
+}
+
+// A policy name may hold a dot and an underscore, and one that does loads.
+func TestManagedLeaseTakesEveryPolicyName(t *testing.T) {
+	const spec = `{"egress":{"default":"deny"}}`
+	for _, slug := range []string{"team.ci", "web_app", "web.v2", "2ci"} {
+		sum := sha256.Sum256([]byte(spec))
+		digest := hex.EncodeToString(sum[:])
+		entry := `{"digest":"` + digest + `","document":{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"` +
+			slug + `"},"spec":` + spec + `},"head_seq":2,"revision":1,"scope":"policy:` + slug + `"}`
+		stmt := strings.Replace(managedNoPolicies, `"policies":[]`, `"policies":[`+entry+`]`, 1)
+		l, err := verifyManaged(newSigner(t), []byte(stmt), managedNow)
+		if err != nil {
+			t.Errorf("%s: %v", slug, err)
+			continue
+		}
+		if _, err := l.SandboxPolicy("policy:"+slug, 1, digest); err != nil {
+			t.Errorf("SandboxPolicy(%s): %v", slug, err)
+		}
 	}
 }
