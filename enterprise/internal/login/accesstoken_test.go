@@ -5,6 +5,7 @@ package login
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -188,5 +189,35 @@ func TestAccessTokenOfALoginThatIsNotThereIsNoTokenAndNoError(t *testing.T) {
 	tok, v, timedOut, expired, err := AccessToken(parseDeployment(t, "https://a.example"), time.Second)
 	if tok != "" || v != "" || timedOut || expired || err != nil {
 		t.Errorf("AccessToken = %q, %q, %v, %v, %v; want no token and nothing else", tok, v, timedOut, expired, err)
+	}
+}
+
+// A stored login that is there and cannot be used is no token and no error,
+// as it was before the store could fail: the store answered, and brig login
+// replaces the item, so the caller still offers the sign-in. A half-made item,
+// content that does not parse and an item for another deployment all match
+// login.ErrDamaged; the store's own tests prove each does.
+func TestAccessTokenOfADamagedLoginIsNoTokenAndNoError(t *testing.T) {
+	loginHost(t)
+	a := parseDeployment(t, "https://a.example")
+	for name, err := range map[string]error{
+		"half made":          login.ErrDamaged,
+		"does not parse":     fmt.Errorf("the stored login for %s is unreadable: %w", a, login.ErrDamaged),
+		"another deployment": fmt.Errorf("the stored login for %s names another deployment: %w", a, login.ErrDamaged),
+	} {
+		t.Run(name, func(t *testing.T) {
+			openLoginStore = func() (login.Store, error) { return failingStore{err}, nil }
+			tok, v, timedOut, expired, err := AccessToken(a, time.Second)
+			if tok != "" || v != "" || timedOut || expired || err != nil {
+				t.Errorf("AccessToken = %q, %q, %v, %v, %v; want no token and nothing else", tok, v, timedOut, expired, err)
+			}
+		})
+	}
+	// The memory store of these tests answers an item for another
+	// deployment as the keychain store does.
+	m := loginHost(t)
+	m.items[a.String()] = login.Token{URL: "https://evil.example", AccessToken: "planted", ExpiresAt: time.Now().Add(time.Hour)}
+	if tok, _, _, _, err := AccessToken(a, time.Second); tok != "" || err != nil {
+		t.Errorf("an item for another deployment: %q, %v; want no token and no error", tok, err)
 	}
 }

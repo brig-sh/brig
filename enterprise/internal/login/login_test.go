@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -68,9 +69,9 @@ func (m *memLogins) Load(url string) (login.Token, error) {
 		return login.Token{}, login.ErrNotFound
 	}
 	// As the keychain store does: an item that names another deployment
-	// is an error, not a login.
+	// is an error that matches login.ErrDamaged, not a login.
 	if t.URL != url {
-		return login.Token{}, errors.New("the stored login for " + url + " names another deployment")
+		return login.Token{}, fmt.Errorf("the stored login for %s names another deployment: %w", url, login.ErrDamaged)
 	}
 	return t, nil
 }

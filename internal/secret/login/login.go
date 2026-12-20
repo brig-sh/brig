@@ -35,7 +35,19 @@ const label = "brig login"
 var (
 	ErrNotFound    = keyring.ErrNotFound
 	ErrUnsupported = keyring.ErrUnsupported
+	// ErrDamaged is a stored login that is there and cannot be used: the
+	// keyring's half-made item, content that does not parse, or an item that
+	// names another deployment. It is not a store that failed to answer:
+	// brig login replaces such an item, so a caller can offer it.
+	ErrDamaged = keyring.ErrDamaged
 )
+
+// damaged is a stored login Load found and cannot return. It matches
+// ErrDamaged and keeps its own message, which says which deployment.
+type damaged struct{ msg string }
+
+func (e damaged) Error() string        { return e.msg }
+func (e damaged) Is(target error) bool { return target == ErrDamaged }
 
 // Token is one deployment's access token. URL is the normalised deployment
 // URL; the store does not normalise it.
@@ -54,8 +66,8 @@ type Token struct {
 type Store interface {
 	// Save creates the item, or replaces an existing one.
 	Save(t Token) error
-	// Load returns the token of url, or ErrNotFound. An item that names
-	// another URL is an error.
+	// Load returns the token of url, or ErrNotFound. An item that does not
+	// parse, or that names another URL, is an error that matches ErrDamaged.
 	Load(url string) (Token, error)
 	// Delete removes the token of url, or returns ErrNotFound.
 	Delete(url string) error
@@ -125,14 +137,14 @@ func (s store) Load(url string) (Token, error) {
 	}
 	var t Token
 	if err := json.Unmarshal(v, &t); err != nil {
-		return Token{}, fmt.Errorf("the stored login for %s is unreadable: %w", url, err)
+		return Token{}, damaged{fmt.Sprintf("the stored login for %s is unreadable: %v", url, err)}
 	}
 	// The account is a hash of the URL, so an item whose own URL differs was
 	// not saved by Save for this deployment: it was planted or corrupted.
 	// Returning it would let a later caller that trusts t.URL send the token
 	// elsewhere. The error is not ErrNotFound, so logout removes the item.
 	if t.URL != url {
-		return Token{}, fmt.Errorf("the stored login for %s names another deployment", url)
+		return Token{}, damaged{fmt.Sprintf("the stored login for %s names another deployment", url)}
 	}
 	return t, nil
 }
