@@ -276,6 +276,132 @@ func TestStatusRecordsTheSecretStoreSettings(t *testing.T) {
 	}
 }
 
+// controlAdd sends body to path on the control socket of r, with the secret
+// store header set to store when store is not nil, as brig sends it, and
+// returns the status, the refusal kind and the body of the answer.
+func controlAdd(t *testing.T, r *running, path string, store *string, body any) (int, string, string) {
+	t.Helper()
+	blob, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", r.client.Socket)
+	}}}
+	req, err := http.NewRequest(http.MethodPost, "http://broker"+path, bytes.NewReader(blob))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if store != nil {
+		req.Header.Set(injector.SecretStoreHeader, *store)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header.Get(injector.RefusalHeader), strings.TrimSpace(string(out))
+}
+
+// brig reads the broker's settings from its status and then registers, two
+// requests, and another broker can take the socket between them. So the
+// registration carries the caller's settings, and the broker refuses one
+// that selects another store, before anything is registered, with the
+// message brig gives for a status that differs. A registration without the
+// header, from an older brig, is accepted. Both route and MCP registrations
+// are checked.
+func TestARegistrationOnAnotherSecretStoreIsRefused(t *testing.T) {
+	t.Setenv("BRIG_SECRET_STORE", "gcp-secret-manager")
+	t.Setenv("BRIG_SECRET_STORE_GCP_PROJECT", "my-project")
+	t.Setenv("BRIG_SECRET_STORE_PREFIX", "web1")
+	r := startBroker(t, shortDir(t), nil, nil)
+	enc := func(store, project, prefix string) *string {
+		v := injector.EncodeSecretStore(map[string]string{"BRIG_SECRET_STORE": store,
+			"BRIG_SECRET_STORE_GCP_PROJECT": project, "BRIG_SECRET_STORE_PREFIX": prefix})
+		return &v
+	}
+	sandbox := func(id string) injector.Sandbox {
+		return injector.Sandbox{ID: id, Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	}
+	for _, tc := range []struct {
+		name  string
+		id    string
+		store *string
+		want  []string
+	}{
+		{"keyring", "brig-a", enc("", "", ""), []string{"BRIG_SECRET_STORE=gcp-secret-manager", "BRIG_SECRET_STORE unset"}},
+		{"another prefix", "brig-b", enc("gcp-secret-manager", "my-project", "web2"),
+			[]string{"BRIG_SECRET_STORE_PREFIX=web1", "BRIG_SECRET_STORE_PREFIX=web2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, kind, msg := controlAdd(t, r, "/sandboxes", tc.store, sandbox(tc.id))
+			if code != http.StatusConflict || kind != injector.RefusalStore {
+				t.Fatalf("answer %d %q %q, want a 409 store refusal", code, kind, msg)
+			}
+			want := injector.SecretStoreMismatch(os.Getpid(), map[string]string{"BRIG_SECRET_STORE": "gcp-secret-manager",
+				"BRIG_SECRET_STORE_GCP_PROJECT": "my-project", "BRIG_SECRET_STORE_PREFIX": "web1"}, mustParse(t, *tc.store))
+			if want == nil || msg != want.Error() {
+				t.Fatalf("the refusal says %q, want %v", msg, want)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("the refusal %q does not say %q", msg, w)
+				}
+			}
+			code, kind, msg = controlAdd(t, r, "/mcp/sandboxes", tc.store, injector.MCPSandbox{ID: tc.id, Profile: "claude-code"})
+			if code != http.StatusConflict || kind != injector.RefusalStore {
+				t.Fatalf("the MCP registration: %d %q %q, want a 409 store refusal", code, kind, msg)
+			}
+		})
+	}
+	if st, err := r.client.Status(); err != nil || len(st.Sandboxes) != 0 {
+		t.Fatalf("status %+v, %v; want nothing registered from another store", st, err)
+	}
+	for _, tc := range []struct {
+		name  string
+		id    string
+		store *string
+	}{
+		{"the same store", "brig-c", enc("gcp-secret-manager", "my-project", "web1")},
+		{"an older brig", "brig-d", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if code, kind, msg := controlAdd(t, r, "/sandboxes", tc.store, sandbox(tc.id)); code != http.StatusOK {
+				t.Fatalf("answer %d %q %q, want the registration", code, kind, msg)
+			}
+		})
+	}
+	junk := "%zz"
+	if code, _, msg := controlAdd(t, r, "/sandboxes", &junk, sandbox("brig-e")); code != http.StatusBadRequest {
+		t.Fatalf("a header brig does not send: %d %q, want 400", code, msg)
+	}
+}
+
+// A broker on the keyring takes a registration on the keyring whatever its
+// project and prefix hold, since the keyring ignores both.
+func TestAKeyringBrokerIgnoresTheProjectAndPrefixOfARegistration(t *testing.T) {
+	t.Setenv("BRIG_SECRET_STORE", "")
+	t.Setenv("BRIG_SECRET_STORE_GCP_PROJECT", "")
+	t.Setenv("BRIG_SECRET_STORE_PREFIX", "web1")
+	r := startBroker(t, shortDir(t), nil, nil)
+	v := injector.EncodeSecretStore(map[string]string{"BRIG_SECRET_STORE": "keyring", "BRIG_SECRET_STORE_PREFIX": "web2"})
+	sb := injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: []injector.Route{claudeRoute()}}
+	if code, kind, msg := controlAdd(t, r, "/sandboxes", &v, sb); code != http.StatusOK {
+		t.Fatalf("answer %d %q %q, want the registration", code, kind, msg)
+	}
+}
+
+func mustParse(t *testing.T, v string) map[string]string {
+	t.Helper()
+	m, err := injector.ParseSecretStore(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
 // claudeRoute is the claude-code route as policy.Routes hands it to brig.
 func claudeRoute() injector.Route {
 	r := v1alpha1.Route{Name: "anthropic", Preset: v1alpha1.PresetClaudeCode,

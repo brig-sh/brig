@@ -536,7 +536,7 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	// Refused before any check: a check of a route that vends runs aws
 	// with the host's credentials, for a sandbox that is not to have them.
-	if s.refuseRevoked(w, req.ID) {
+	if s.refuseRevoked(w, req.ID) || s.refuseOtherStore(w, r) {
 		return
 	}
 	sb := broker.Sandbox{ID: req.ID, Profile: req.Profile}
@@ -1036,6 +1036,32 @@ func (s *server) refuseRevoked(w http.ResponseWriter, id string) bool {
 		s.refuseRevocation(w, rev)
 	}
 	return ok
+}
+
+// refuseOtherStore refuses a registration whose secret store settings select
+// another store than the one this broker opened at start, and reports
+// whether it did. brig compares the settings with a status it read before
+// the registration, and another broker can take the socket between the two
+// requests, so the registration carries them and the check is made again
+// here, with the same function. A registration from a brig older than the
+// header carries none and is accepted, as it was.
+func (s *server) refuseOtherStore(w http.ResponseWriter, r *http.Request) bool {
+	vals := r.Header.Values(injector.SecretStoreHeader)
+	if len(vals) == 0 {
+		return false
+	}
+	want, err := injector.ParseSecretStore(vals[0])
+	if err == nil {
+		err = injector.SecretStoreMismatch(os.Getpid(), s.secretStore, want)
+		if err == nil {
+			return false
+		}
+		w.Header().Set(injector.RefusalHeader, injector.RefusalStore)
+		http.Error(w, err.Error(), http.StatusConflict)
+		return true
+	}
+	http.Error(w, err.Error(), http.StatusBadRequest)
+	return true
 }
 
 // refuseRevocation answers 403 with the revocation, and writes the refusal
