@@ -59,10 +59,11 @@
 //   - Get reads the secret's annotations and accesses its latest version.
 //     Read, which the store's Read uses, only accesses the version, and gets
 //     the secret only after a 404, as below. A secret whose latest version
-//     is disabled is remote.ErrNotFound: there is no value to give. A secret with no version is remote.ErrDamaged,
-//     as the keyring backends report a half-made item, once its createTime
-//     is two minutes old; a younger one is another process's create still
-//     under way, and is remote.ErrNotFound. The API answers 404 for it as
+//     is disabled is remote.ErrNotFound: there is no value to give. A
+//     secret with no version is remote.ErrDamaged, as the keyring backends
+//     report a half-made item, once its createTime is two minutes old; a
+//     younger one is another process's create still under way, and is
+//     remote.ErrNotFound. The API answers 404 for it as
 //     for a missing secret, so a get of the secret tells the two apart.
 //   - Delete deletes the secret, every version with it. Secret Manager deletes
 //     at once and keeps nothing to purge, so there is no soft-delete case: a
