@@ -1625,8 +1625,8 @@ then writes and deletes an item there that holds nothing secret. It waits at
 most 30 seconds for both, so a keyring that cannot keep the record fails before
 the token is spent.
 
-`brig host leave` deletes a managed host's record, its stored leases and the
-reporting agent's stop marker, and sends nothing to the deployment. It prints
+`brig host leave` stops the reporting agent, deletes a managed host's stored
+leases and its record, and sends nothing to the deployment. It prints
 the host name and the connector id from the record, never the host key, a
 signing key or a token. Until an administrator revokes the host in the Control
 Room, the deployment still accepts the host key that the record held. It
