@@ -383,6 +383,42 @@ func TestEnrollKeepsALaptopRecordSavedDuringTheRequest(t *testing.T) {
 	}
 }
 
+// brig logout leaves the stop marker, and the reporting notice may have been
+// shown. An enrollment after it clears both, as brig login does, so brig host
+// status does not show the new host as stopped.
+func TestEnrollAfterLogoutClearsTheStopMarker(t *testing.T) {
+	e := newEnroll(t, nil)
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(ls.Dir())
+	// What brig logout leaves for the deployment: the record gone, the
+	// marker written. The notice was shown before it.
+	if err := hostlease.WriteStopMarker(dir, e.url, "logged out", now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostlease.MarkAnnounced(dir, e.url, now()); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := e.run(e.url, "--token-file", e.tokenFile); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status", e.url}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "Agent stopped") || strings.Contains(out.String(), "logged out") || !strings.Contains(out.String(), "managed") {
+		t.Errorf("status after enroll:\n%s", out.String())
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, e.url); stopped {
+		t.Error("the stop marker survived the enrollment")
+	}
+	if hostlease.Announced(dir, e.url) {
+		t.Error("the announced state survived the enrollment")
+	}
+}
+
 // unwritableStore reads as the store it wraps and cannot be written.
 type unwritableStore struct{ hostlease.Store }
 

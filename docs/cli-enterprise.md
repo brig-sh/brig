@@ -408,7 +408,10 @@ enrollment stays pinned. If the deployment enrolled the host and Brig cannot
 keep the record, or the answer is lost, Brig says so: the token may be spent,
 and a new one is needed. If the deployment answers that it revoked the host,
 Brig marks an existing managed record revoked. If it contained the host or
-turned its key off, Brig says so and marks nothing.
+turned its key off, Brig says so and marks nothing. A record that is kept
+clears the reporting agent's stop marker and the shown reporting notice that
+an earlier enrollment or `brig logout` left, as `brig login` does, so
+`brig host status` does not show the new host as stopped.
 
 Brig keeps the managed host record only in the operating system's keyring: the
 login keychain on macOS, or on Linux a Secret Service keyring, such as
