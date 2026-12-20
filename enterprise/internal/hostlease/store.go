@@ -62,6 +62,10 @@ type Store interface {
 // account is no deployment's.
 const probeKey = "brig host write probe"
 
+// probeWrites bounds how often Probe tries a write that another enrollment's
+// delete got in the way of.
+const probeWrites = 3
+
 // RecordAccount is the keychain account of a deployment's host record. Every
 // record has the same label, so a person who must delete one by hand needs it.
 func RecordAccount(deployment string) string { return hostrecord.Account(deployment) }
@@ -150,9 +154,17 @@ func (s *blobStore) Delete(deployment string) error { return s.b.Delete(deployme
 // locked collection answers not found and raises no prompt, so only a write
 // shows it. Every probe uses one key, so an item that a failed delete left
 // behind is replaced and deleted by the next one. Two enrollments at once may
-// delete each other's item, which does no harm: a failed delete is no error.
+// delete each other's item. A delete that fails is no error. A write that
+// finds the item there and gone again before it replaces it answers
+// ErrNotFound, and is tried again.
 func (s *blobStore) Probe() error {
-	if err := s.b.Save(probeKey, []byte("probe")); err != nil {
+	var err error
+	for range probeWrites {
+		if err = s.b.Save(probeKey, []byte("probe")); !errors.Is(err, ErrNotFound) {
+			break
+		}
+	}
+	if err != nil {
 		return err
 	}
 	_ = s.b.Delete(probeKey)
