@@ -332,6 +332,30 @@ type deploymentFilter struct {
 	// hashed maps the name in the log of a gateway whose sandbox name was too
 	// long for a socket path, which the runtime hashes, to that sandbox.
 	hashed map[string]string
+	// view is read again for a run journal line the set does not hold. See
+	// recheck.
+	view *sandboxView
+}
+
+// recheck reports whether sandbox is this deployment's now, judged on the run
+// journal lines written since the last read and on the boot record, as
+// sandboxView.refresh judges them. The set is taken at the start of a tick, but
+// the reporter reads the journal later in the same tick: a run that started in
+// between writes a line the set does not hold yet. Dropping that line would
+// move the journal's offset past it for good, so the sandbox would never be
+// reported. It judges that one sandbox only, without listing the runtime and
+// without replacing the tick's set, so a later line of the tick is judged on
+// the set the tick took. A nil view keeps the set as it is.
+func (f *deploymentFilter) recheck(sandbox string) bool {
+	if f.view == nil {
+		return false
+	}
+	at, ok := f.view.Bound(sandbox)
+	if !ok {
+		return false
+	}
+	rec, ok := f.view.boots()[sandbox]
+	return ok && !rec.BootedAt.IsZero() && rec.BootedAt.Equal(at)
 }
 
 func (f *deploymentFilter) refresh(set map[string]bool) {
@@ -409,7 +433,9 @@ func (f *deploymentFilter) wrap(src controlroom.Source, deployment string) contr
 		if !ok {
 			return controlroom.Event{}, false
 		}
-		if !f.allows(ev.Sandbox) {
+		// A journal line of this deployment may be the one that makes its sandbox
+		// this deployment's, written since the set was taken: judge it afresh.
+		if !f.allows(ev.Sandbox) && !(journal && f.recheck(ev.Sandbox)) {
 			return controlroom.Event{}, false
 		}
 		return ev, true

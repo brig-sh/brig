@@ -382,7 +382,7 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	// host pinned at enrollment, which the gate parsed.
 	client.UseBatcher(newBatcher(chain, c.Now, p.rec.ConnectorID, p.rec.SigningKeyID, p.rec.ReportingKeyID, p.pub, files.Receipts, logf))
 
-	filter := &deploymentFilter{}
+	filter := &deploymentFilter{view: view}
 	var sources []controlroom.Source
 	for _, src := range agentSources(p.rec, stateDir, gatewayDir) {
 		sources = append(sources, filter.wrap(src, c.Deployment))
