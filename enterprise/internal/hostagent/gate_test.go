@@ -22,7 +22,7 @@ func TestGateOpensForAHealthyHost(t *testing.T) {
 	if !ok {
 		t.Fatalf("gate refused a healthy host: %s", reason)
 	}
-	if p.rec.HostKey != testHostKey || p.signKey == nil || p.signKey.KeyID() != e.rec.ReportingKeyID {
+	if p.rec.HostKey != testHostKey || p.signer == nil || p.signer.KeyID() != e.rec.ReportingKeyID {
 		t.Fatalf("gate returned the wrong pass: %+v", p)
 	}
 }
