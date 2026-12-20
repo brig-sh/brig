@@ -45,7 +45,7 @@ const maxTokenFile = 4 << 10
 func enrollCmd(out io.Writer, args []string) error {
 	// Before the flags are parsed: a flag error can quote the argument.
 	if tokenOnCommandLine(args) {
-		return cli.Usagef("brig host enroll: an argument looks like an enrollment token, and a command line is visible to every process on this host. Brig did not print it. Put the token in a file and pass --token-file PATH, or pipe it to --token-file -")
+		return cli.Usagef("brig host enroll: an argument holds crenr_, the prefix of an enrollment token, and a command line is visible to every process on this host. Brig did not print it. Put the token in a file whose name does not hold crenr_ and pass --token-file PATH, or pipe it to --token-file -")
 	}
 	var tokenFile string
 	var trustEnv bool
@@ -173,23 +173,14 @@ func orNone(s string) string {
 	return s
 }
 
-// tokenOnCommandLine reports whether an argument holds what looks like an
-// enrollment token. The value of --token-file is a path, which may hold the
-// prefix but not start with it: given the token itself, mistyped or not, the
-// error that there is no such file would print it.
+// tokenOnCommandLine reports whether an argument holds the prefix of an
+// enrollment token anywhere. A narrower test, of the value of --token-file
+// alone, missed the token glued to the flag (--token-file-crenr_...) or quoted
+// with it as one argument, and the flag error then printed the whole argument.
+// So a path that holds the prefix is refused too, and the refusal says so.
 func tokenOnCommandLine(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		path, isPath := strings.CutPrefix(strings.TrimLeft(args[i], "-"), "token-file")
-		switch {
-		case isPath && path == "" && i+1 < len(args):
-			i++
-			path = args[i]
-		case isPath:
-			path = strings.TrimPrefix(path, "=")
-		case strings.Contains(args[i], "crenr_"):
-			return true
-		}
-		if isPath && hostlease.LooksLikeEnrollmentToken(path) {
+	for _, a := range args {
+		if strings.Contains(a, "crenr_") {
 			return true
 		}
 	}

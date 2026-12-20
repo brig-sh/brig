@@ -375,7 +375,10 @@ permission bits, and pass `--token-file PATH`, or pipe it to
 `--token-file -`. Brig refuses a token file that is a symlink, is not a
 regular file, or can be read by others, and refuses standard input that is a
 terminal, so the token is not typed on a screen. No flag or argument takes the
-token itself: an argument that looks like one is refused, and not printed.
+token itself. An argument that holds `crenr_`, the token's prefix, anywhere is
+refused before the flags are parsed, and no part of it is printed. That
+includes the `--token-file` path, so the token file's name must not hold
+`crenr_`.
 Brig reads at most 4 KiB, trims one trailing newline, and checks that the token
 is `crenr_` followed by 43 base64url characters. Each of these checks happens
 before any request. The token is not printed, logged or kept.
