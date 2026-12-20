@@ -276,6 +276,13 @@ After `brig logout`, a refusal, a revocation, a failed gate check, or a new
 `brig login`, the agent puts the base back on the sandboxes it relaxed before
 it exits.
 
+A secret store that does not answer, such as a remote store that is down, is
+not a failed gate check. The agent goes on with the host record it holds, still
+checks the stop marker, the lease and the machine, and logs what failed. A
+sign-in it cannot read for that reason is retried on the renewal back-off. If
+the deployment refuses the agent while the store fails, the agent exits
+without writing the stop marker, so the next run starts one that asks again.
+
 An early end reaches the host only through a fresh lease. While none can be
 fetched, as with an expired sign-in or the deployment out of reach, the
 relaxation stays until the kept lease expires, when the agent stops and puts
@@ -301,7 +308,12 @@ keychain. It picks the deployment as `brig login` does, but it does not ask
 about a deployment from `BRIG_NOFIRE_URL`: it sends a token only to the
 deployment the token was stored for. If the deployment does not confirm the
 revocation, Brig still deletes the token, exits `1`, and says to revoke it
-from the dashboard.
+from the dashboard. A stored login that is damaged is deleted without a
+revocation, as there is no token to send. A store that does not answer, such
+as a remote store that times out, is not a damaged login: `brig logout` keeps
+the login, sends nothing, exits `1` and says what failed, so the next
+`brig logout` can still revoke it. `brig login` keeps a stored login that it
+cannot read for the same reason, and revokes the token it just obtained.
 
 `brig logout` also deletes the host record for that deployment from the
 keychain. It keeps a managed host's record, made by
@@ -313,7 +325,11 @@ remove the record later: run `brig logout` again once the keychain can read
 it, or run `brig host leave URL --unreadable`, which deletes the `brig host`
 item with the account that the message names. It still logs out of the
 sign-in. If the record turns out to be a managed host's, the next
-`brig logout` that can read it removes the stop marker it wrote.
+`brig logout` that can read it removes the stop marker it wrote. A store that
+does not answer, or does not open, says nothing about the record, which may be
+there and intact: `brig logout` keeps the record and the stored lease, leaves
+the reporting agent running, says what failed, and still logs out of the
+sign-in. Run `brig logout` again once the store answers.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the
