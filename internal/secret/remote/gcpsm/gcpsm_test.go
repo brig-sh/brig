@@ -690,6 +690,38 @@ func TestAnUpdateLeavesOneEnabledVersion(t *testing.T) {
 	}
 }
 
+// Two updates of one secret can overlap: the broker writes a renewed
+// credential back while `brig secret update` runs. Each destroys only the
+// versions older than its own, so the later writer's version stays and a
+// value is always readable. Were each to destroy every version but its own,
+// both would be destroyed and the secret would read as not found.
+func TestAnUpdateLeavesANewerVersionAlone(t *testing.T) {
+	f := newFake(t)
+	s := store(t, f.driver(t), "brig-s-")
+	if err := s.Create("gh-token", []byte("value-0")); err != nil {
+		t.Fatal(err)
+	}
+	// This update adds version 2. Another writer's version 3 lands before
+	// this one lists.
+	f.lockedSet(func() { f.raceVersion = []byte("value-of-the-other-writer") })
+	if err := s.Update("gh-token", []byte("value-1")); err != nil {
+		t.Fatal(err)
+	}
+	got, leaked := f.enabledVersions("brig-s-gh--token")
+	if !slices.Equal(got, []int{2, 3}) || leaked {
+		t.Fatalf("versions after an update another writer overtook: %v, leaked %v; want [2 3]: "+
+			"version 1 destroyed, the newer version 3 left alone", got, leaked)
+	}
+	readIs(t, s, "gh-token", "value-of-the-other-writer")
+	// The next update is newer than both and destroys both.
+	if err := s.Update("gh-token", []byte("value-2")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.enabledVersions("brig-s-gh--token"); !slices.Equal(got, []int{4}) {
+		t.Fatalf("versions after the next update: %v, want [4]", got)
+	}
+}
+
 // A destroy that fails does not undo the update: the new value is stored,
 // the error says so and names the version still there by number, and the
 // next update destroys it.
