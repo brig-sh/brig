@@ -195,6 +195,20 @@ type Checker interface {
 	Check(ctx context.Context, prefix string) error
 }
 
+// Reader is a Driver that can read a value without its metadata, in fewer
+// calls to the provider than Get makes.
+//
+// Optional. Store.Read uses it when a driver has it, since Read returns no
+// metadata. The broker reads a static credential through Store.Read on every
+// request it proxies, so a read that cost a second call for metadata nobody
+// used halved the requests a busy run could make within the provider's quota.
+// Read answers as Get does: ErrNotFound and ErrDamaged for the same ids.
+type Reader interface {
+	Driver
+	// Read returns the current value of id, or ErrNotFound.
+	Read(ctx context.Context, id string) ([]byte, error)
+}
+
 // Driver speaks to one remote secret service. It holds no Brig rule: no name
 // grammar, no cap, no provenance format. The adapter applies those before a
 // call and after it.

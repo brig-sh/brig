@@ -1354,3 +1354,114 @@ func readIs(t *testing.T, s *remote.Store, name, want string) {
 		t.Fatalf("Read %s: %q, %v; want %q", name, v, err, want)
 	}
 }
+
+// A read through the store is one call, the access of the latest version.
+// The broker reads a static credential on every request it proxies, and a
+// second call for metadata Read drops halved what a busy run could make
+// within the project's quota. A missing secret costs one more call, the get
+// that tells it from a secret with no version.
+func TestAStoreReadIsOneCall(t *testing.T) {
+	f := newFake(t)
+	s := store(t, f.driver(t), "brig-s-")
+	f.put("brig-s-gh--token", map[string]string{annFrom: "env:GH_TOKEN"}, []byte("value-one"))
+	n := f.callCount()
+	readIs(t, s, "gh-token", "value-one")
+	if calls := f.callsSince(n); len(calls) != 1 || !strings.HasSuffix(calls[0], "/secrets/brig-s-gh--token/versions/latest:access") {
+		t.Errorf("a read made %q, want the access alone", calls)
+	}
+	n = f.callCount()
+	if _, err := s.Read("missing"); !errors.Is(err, remote.ErrNotFound) {
+		t.Fatalf("Read of a missing secret: %v", err)
+	}
+	if calls := f.callsSince(n); len(calls) != 2 {
+		t.Errorf("a read of a missing secret made %q, want the access and the get", calls)
+	}
+}
+
+// Read answers as Get does for every case Get tells apart: a value, a missing
+// secret, a disabled latest version, a secret with no version that is young,
+// and one that is old.
+func TestReadAnswersAsGetDoes(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	ctx := context.Background()
+	f.put("brig-s-a", nil, []byte("value-a"))
+	f.put("brig-s-off", nil, []byte("value-off"))
+	f.lockedSet(func() { f.secrets["brig-s-off"].disabled = true })
+	f.lockedSet(func() { f.secrets["brig-s-young"] = f.newSecret("brig-s-young", nil) })
+	f.lockedSet(func() { f.secrets["brig-s-old"] = f.newSecret("brig-s-old", nil) })
+	f.age("brig-s-young", time.Now())
+	f.age("brig-s-old", time.Now().Add(-time.Hour))
+	for id, want := range map[string]error{
+		"brig-s-a": nil, "brig-s-missing": remote.ErrNotFound, "brig-s-off": remote.ErrNotFound,
+		"brig-s-young": remote.ErrNotFound, "brig-s-old": remote.ErrDamaged,
+	} {
+		gv, _, gerr := d.Get(ctx, id)
+		rv, rerr := d.Read(ctx, id)
+		if !errors.Is(rerr, want) || (want == nil && rerr != nil) {
+			t.Errorf("%s: Read = %v, want %v", id, rerr, want)
+		}
+		if string(gv) != string(rv) || errors.Is(gerr, remote.ErrNotFound) != errors.Is(rerr, remote.ErrNotFound) ||
+			errors.Is(gerr, remote.ErrDamaged) != errors.Is(rerr, remote.ErrDamaged) || (gerr == nil) != (rerr == nil) {
+			t.Errorf("%s: Get = %q, %v; Read = %q, %v", id, gv, gerr, rv, rerr)
+		}
+	}
+}
+
+// A 429 is sent again after the wait its Retry-After asks for, at most
+// twice, so a burst over the project's quota does not fail a proxied request.
+// A wait over the bound is not waited for, and the third 429 is returned.
+func TestA429IsSentAgainWithinABound(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		throttle   int
+		retryAfter string
+		waits      []time.Duration
+		ok         bool
+	}{
+		{"once, asking for a second", 1, "1", []time.Duration{time.Second}, true},
+		{"twice, asking for nothing", 2, "", []time.Duration{throttleWait, throttleWait}, true},
+		{"with a date", 1, "Tue, 01 Dec 2026 12:00:03 GMT", []time.Duration{3 * time.Second}, true},
+		{"three times", 3, "0", []time.Duration{0, 0}, false},
+		{"asking for a minute", 1, "60", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			d := f.driver(t)
+			d.now = func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) }
+			var waits []time.Duration
+			d.sleep = func(_ context.Context, w time.Duration) error { waits = append(waits, w); return nil }
+			f.put("brig-s-a", nil, []byte("value-a"))
+			f.lockedSet(func() { f.throttle, f.retryAfter = tc.throttle, tc.retryAfter })
+			n := f.callCount()
+			v, err := d.Read(context.Background(), "brig-s-a")
+			if tc.ok && (err != nil || string(v) != "value-a") {
+				t.Fatalf("Read = %q, %v; want the value after the retries", v, err)
+			}
+			if !tc.ok && (err == nil || !strings.Contains(err.Error(), "429")) {
+				t.Fatalf("Read = %q, %v; want the 429", v, err)
+			}
+			if fmt.Sprint(waits) != fmt.Sprint(tc.waits) {
+				t.Errorf("waits %v, want %v", waits, tc.waits)
+			}
+			if got, want := len(f.callsSince(n)), len(tc.waits)+1; got != want {
+				t.Errorf("%d calls, want %d", got, want)
+			}
+		})
+	}
+}
+
+// A caller whose context ends during the wait gets its context's error.
+func TestA429WaitEndsWithTheCaller(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	f.put("brig-s-a", nil, []byte("value-a"))
+	f.lockedSet(func() { f.throttle, f.retryAfter = 1, "5" })
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := d.Read(ctx, "brig-s-a")
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+		t.Errorf("Read = %v after %s, want the deadline at once", err, time.Since(start))
+	}
+}

@@ -1011,6 +1011,15 @@ and the project needs the Secret Manager API enabled. A role granted on the proj
 every secret in it, not only those under the prefix. The prefix keeps names
 apart, and it is not an access boundary.
 
+A read of a value is one request, the access of its latest version, and a
+second only when that answers that the secret is not there. The route broker
+reads a credential on every request it proxies, so a busy run can reach the
+project's request quota. Brig sends a request that Secret Manager answers
+with `429` again, at most twice, after the wait it asks for when that is at
+most five seconds, or after a second when it asks for none. After that, or
+for a longer wait, the request fails, and the broker answers the sandbox
+`502`.
+
 Opening the store asks the metadata server for the token and calls nothing
 else, so a missing role, scope or API shows at the first command. `brig
 doctor` makes one more call: it lists at most one secret under the prefix,

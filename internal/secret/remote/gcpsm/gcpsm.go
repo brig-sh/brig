@@ -55,9 +55,10 @@
 //     because an overlapping update patched first, is sent once more with a
 //     fresh etag while the new version is still the newest, so the
 //     annotations stay those of the value a read returns.
-//   - Get reads the secret's annotations and accesses its latest version. A
-//     secret whose latest version is disabled is remote.ErrNotFound: there
-//     is no value to give. A secret with no version is remote.ErrDamaged,
+//   - Get reads the secret's annotations and accesses its latest version.
+//     Read, which the store's Read uses, only accesses the version, and gets
+//     the secret only after a 404, as below. A secret whose latest version
+//     is disabled is remote.ErrNotFound: there is no value to give. A secret with no version is remote.ErrDamaged,
 //     as the keyring backends report a half-made item, once its createTime
 //     is two minutes old; a younger one is another process's create still
 //     under way, and is remote.ErrNotFound. The API answers 404 for it as
@@ -86,9 +87,11 @@
 //
 // # Errors
 //
-// A 404 is remote.ErrNotFound and a 409 remote.ErrExists. A 401 or 403 is one
-// error that names the project and the role the machine's service account
-// needs, and never the token. Any other failure carries the HTTP status, the
+// A 429 is sent again, at most twice, after the wait its Retry-After asks for
+// when that is at most five seconds (see do). A 404 is remote.ErrNotFound and
+// a 409 remote.ErrExists. A 401 or 403 is one error that names the project
+// and the permissions the machine's service account needs, and never the
+// token. Any other failure carries the HTTP status, the
 // API's error.status, and at most a short, printable cut of error.message. The
 // message is left out of the error of a request that carried a value, because
 // a server that quotes its request would quote the value, and a cut could
@@ -98,6 +101,7 @@
 package gcpsm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -142,6 +146,13 @@ const (
 	pageSize = 100
 	// maxPages stops a List whose server keeps returning a next page.
 	maxPages = 1000
+	// throttleTries bounds how often one call is sent again after a 429,
+	// and throttleWait is the wait before each when the answer names none.
+	// maxThrottleWait is the longest wait a Retry-After gets: a call waits
+	// at most throttleTries times that, under its caller's own deadline.
+	throttleTries   = 2
+	throttleWait    = time.Second
+	maxThrottleWait = 5 * time.Second
 )
 
 // Driver is the Secret Manager driver for one project. Its zero value is not
@@ -154,6 +165,9 @@ type Driver struct {
 	apiBase      string
 	client       *http.Client
 	now          func() time.Time
+	// sleep, when not nil, is the wait before a call is sent again after a
+	// 429, in place of a timer: a test's, which records the waits.
+	sleep func(ctx context.Context, d time.Duration) error
 
 	// mu guards the cached token. It is held across a fetch, so callers that
 	// find the token expired at once fetch it once.

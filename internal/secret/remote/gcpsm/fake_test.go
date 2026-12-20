@@ -68,6 +68,11 @@ type fake struct {
 	// echo makes every API failure quote the request's body and headers in
 	// error.message, as a careless server might.
 	echo bool
+	// throttle is the number of API calls still to answer 429
+	// RESOURCE_EXHAUSTED, as a project over its quota is answered, with
+	// retryAfter as the Retry-After header when it is set.
+	throttle   int
+	retryAfter string
 	// redirect makes every API call answer with a redirect to redirectTo.
 	redirectTo string
 	// before, when set, runs once, outside the fake's lock, before the
@@ -295,6 +300,14 @@ func (f *fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 				message, r.Method, r.URL, r.Header.Get("Authorization"), body)
 		}
 		f.fail(w, code, status, message)
+	}
+	if f.throttle > 0 {
+		f.throttle--
+		if f.retryAfter != "" {
+			w.Header().Set("Retry-After", f.retryAfter)
+		}
+		fail(http.StatusTooManyRequests, "RESOURCE_EXHAUSTED", "Quota exceeded for quota metric 'Access requests'")
+		return
 	}
 	if f.redirectTo != "" {
 		http.Redirect(w, r, f.redirectTo, http.StatusFound)

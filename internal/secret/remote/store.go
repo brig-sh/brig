@@ -159,7 +159,12 @@ func (s *Store) Read(name string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, s.fail(ctx, "reading", name, nil, err)
 	}
-	value, _, err := s.driver.Get(ctx, id)
+	var value []byte
+	if r, ok := s.driver.(Reader); ok {
+		value, err = r.Read(ctx, id)
+	} else {
+		value, _, err = s.driver.Get(ctx, id)
+	}
 	if err != nil {
 		// A driver that returned bytes beside its error may have quoted them
 		// in it, so they are what the message is checked against.

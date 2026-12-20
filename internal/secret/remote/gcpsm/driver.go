@@ -109,12 +109,26 @@ func modifiedOf(a map[string]string) time.Time {
 	return t
 }
 
-// Get returns the payload of id's latest version and id's metadata.
+// Get returns the payload of id's latest version and id's metadata. It is
+// two calls; Read is one.
 func (d *Driver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error) {
 	var s secret
 	if err := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &s); err != nil {
 		return nil, remote.Meta{}, err
 	}
+	value, err := d.Read(ctx, id)
+	if err != nil {
+		return nil, remote.Meta{}, err
+	}
+	return value, metaOf(s.Annotations), nil
+}
+
+var _ remote.Reader = (*Driver)(nil)
+
+// Read returns the payload of id's latest version with one call, the access
+// of the version. The secret itself is read only when the access answers
+// 404, to tell a secret that is not there from one with no version.
+func (d *Driver) Read(ctx context.Context, id string) ([]byte, error) {
 	var v struct {
 		Payload payload `json:"payload"`
 	}
@@ -123,7 +137,7 @@ func (d *Driver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error
 	if errors.As(err, &e) && e.code == http.StatusBadRequest && e.status == "FAILED_PRECONDITION" {
 		// The latest version is disabled or destroyed. There is no value to
 		// give, which the store calls absent.
-		return nil, remote.Meta{}, remote.ErrNotFound
+		return nil, remote.ErrNotFound
 	}
 	if errors.Is(err, remote.ErrNotFound) {
 		// The API answers 404 both for a secret that is not there and for
@@ -144,26 +158,26 @@ func (d *Driver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error
 		// with no Date.
 		now := d.now()
 		if gerr := d.do(ctx, request{method: http.MethodGet, path: secretPath(id), date: &now}, &got); gerr != nil {
-			return nil, remote.Meta{}, gerr
+			return nil, gerr
 		}
 		if created, perr := time.Parse(time.RFC3339Nano, got.CreateTime); perr == nil {
 			if age := now.Sub(created); age >= -clockLead && age < creating {
-				return nil, remote.Meta{}, remote.ErrNotFound
+				return nil, remote.ErrNotFound
 			}
 		}
-		return nil, remote.Meta{}, remote.ErrDamaged
+		return nil, remote.ErrDamaged
 	}
 	if err != nil {
-		return nil, remote.Meta{}, err
+		return nil, err
 	}
 	value, err := base64.StdEncoding.DecodeString(v.Payload.Data)
 	if err != nil {
-		return nil, remote.Meta{}, errors.New("the payload of the latest version is not base64")
+		return nil, errors.New("the payload of the latest version is not base64")
 	}
 	if v.Payload.DataCrc32c != "" && v.Payload.DataCrc32c != checksum(value) {
-		return nil, remote.Meta{}, errors.New("the payload of the latest version does not match its checksum")
+		return nil, errors.New("the payload of the latest version does not match its checksum")
 	}
-	return value, metaOf(s.Annotations), nil
+	return value, nil
 }
 
 // Put writes id as mode allows.
