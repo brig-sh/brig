@@ -55,7 +55,8 @@ type renewer struct {
 
 	// off is set once no usable sign-in was found: the agent has no terminal to
 	// sign in from, so asking the keychain again each tick would only fill the
-	// log. The next agent start tries again.
+	// log. The next agent start tries again. A store that failed to answer is
+	// not that, and backs off instead.
 	off     bool
 	backoff time.Duration
 	nextTry time.Time
@@ -104,18 +105,27 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 	}
 
 	tok := r.token()
-	if tok.Token == "" {
+	if tok.Token == "" && tok.Err == nil {
 		r.off = true
 		r.logf("not renewing the lease, which expires at %s: %s; a run or brig login fetches a fresh one",
 			kept.ExpiresAt.UTC().Format(time.RFC3339), signInReason(tok))
 		return false
 	}
-	fresh, err := hostlease.FetchLease(ctx, r.deps, rec, tok.Token)
-	if err == nil {
-		fresh, err = hostlease.VerifyLease(rec, fresh.Statement, fresh.Signature, fresh.KeyID, now, r.leases.Floors(r.deployment), r.leases.FloorIssued(r.deployment))
-	}
-	if err == nil {
-		err = r.leases.Accept(r.deployment, fresh)
+	var fresh hostlease.Lease
+	if tok.Err != nil {
+		// The store failed, such as a remote store that answered 5xx, so
+		// whether the person is signed in is not known. It is no sign-out:
+		// turned off on it, one transient failure stopped renewal until the
+		// agent started again. It is retried on the back-off instead.
+		err = errors.New(signInReason(tok))
+	} else {
+		fresh, err = hostlease.FetchLease(ctx, r.deps, rec, tok.Token)
+		if err == nil {
+			fresh, err = hostlease.VerifyLease(rec, fresh.Statement, fresh.Signature, fresh.KeyID, now, r.leases.Floors(r.deployment), r.leases.FloorIssued(r.deployment))
+		}
+		if err == nil {
+			err = r.leases.Accept(r.deployment, fresh)
+		}
 	}
 	switch {
 	case err == nil:
