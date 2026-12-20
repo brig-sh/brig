@@ -104,6 +104,26 @@ func TestTheEndpointsAreFixed(t *testing.T) {
 	}
 }
 
+// No request goes through a proxy from the environment: the API gets the
+// machine's token and every value, and the metadata server chooses the
+// identity. A test with HTTPS_PROXY set would prove nothing, since the
+// fake's loopback address is never proxied, so the transport is checked.
+func TestTheDriverUsesNoProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+	t.Setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+	d, err := New("my-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := d.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("the transport is %T", d.client.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("the transport takes a proxy")
+	}
+}
+
 // An answer without Metadata-Flavor: Google did not come from the metadata
 // server. Its token is not used, and the API is never called with it.
 func TestTheMetadataAnswerMustCarryTheFlavorHeader(t *testing.T) {
