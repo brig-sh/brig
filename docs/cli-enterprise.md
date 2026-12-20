@@ -467,7 +467,9 @@ seconds for each keyring call. If the keyring does not answer, or the record
 cannot be deleted, it exits `1` and says what it did and what is left. Running
 it again finishes the job. With no record it says that the host is not
 enrolled with that `URL`, deletes leftover leases and a leftover stop marker,
-and exits `0`, so a script can run it twice.
+and exits `0`, so a script can run it twice. It keeps the marker, and says so,
+while an agent it told to stop is still running, and exits `1` when the leases
+cannot be deleted.
 
 It refuses a record that `brig login` made, which holds the policy its runs
 obey, and points to `brig logout`. It refuses the revocation marker that
