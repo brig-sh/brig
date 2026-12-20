@@ -1,9 +1,11 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -96,10 +98,16 @@ func withhold(msg string, value []byte) string {
 
 // valueForms are the spellings of value that a driver's request or response,
 // and so its error, is likely to hold: the bytes, base64 in its four
-// alphabets, hex, and a quoted string.
+// alphabets, hex, a quoted string, and a JSON string.
+//
+// A JSON string is not a Go quoted one. encoding/json writes `&`, `<` and
+// `>` as \u0026, \u003c and \u003e, and a control byte as \u00XX, so a value
+// echoed from a JSON request body matched none of the other forms and stayed
+// in the error. A driver may encode with HTML escaping or without it
+// (json.Encoder.SetEscapeHTML(false)), so both are checked.
 func valueForms(value []byte) []string {
 	q := strconv.Quote(string(value))
-	return []string{
+	forms := []string{
 		string(value),
 		base64.StdEncoding.EncodeToString(value),
 		base64.RawStdEncoding.EncodeToString(value),
@@ -109,4 +117,16 @@ func valueForms(value []byte) []string {
 		strings.ToUpper(hex.EncodeToString(value)),
 		q[1 : len(q)-1],
 	}
+	if b, err := json.Marshal(string(value)); err == nil {
+		forms = append(forms, string(b[1:len(b)-1]))
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(string(value)) == nil {
+		// Encode ends the string with a newline after its closing quote.
+		j := strings.TrimSuffix(b.String(), "\n")
+		forms = append(forms, j[1:len(j)-1])
+	}
+	return forms
 }

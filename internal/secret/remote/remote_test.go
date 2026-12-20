@@ -1,7 +1,9 @@
 package remote_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -218,6 +220,48 @@ func TestAMessageThatHoldsTheValueIsWithheld(t *testing.T) {
 	err := s.Create("a", []byte("abc"))
 	if err == nil || strings.Contains(err.Error(), "abc") || strings.Contains(err.Error(), "payload") {
 		t.Fatalf("Create: %v, want the driver's message withheld", err)
+	}
+}
+
+// A driver that echoes a JSON request body quotes the value as encoding/json
+// wrote it: `&`, `<` and `>` as \u0026, \u003c and \u003e when HTML escaping
+// is on, and a control byte as \u00XX either way. Neither spelling is a Go
+// quoted string, and both are withheld.
+func TestAValueEchoedFromAJSONBodyIsWithheld(t *testing.T) {
+	value := []byte("a&b<c>d\"e\\f\ng\x01h")
+	escaped, err := json.Marshal(map[string]string{"data": string(value)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain bytes.Buffer
+	enc := json.NewEncoder(&plain)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]string{"data": string(value)}); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"json.Marshal":               string(escaped),
+		"an Encoder without escapes": strings.TrimSpace(plain.String()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.Contains(body, `\u0001`) {
+				t.Fatalf("the body %s does not escape the control byte, so it tests nothing", body)
+			}
+			d := newSpy()
+			s := open(t, d)
+			d.err = errors.New("invalid argument: the request body was " + body)
+			for op, err := range map[string]error{
+				"Create": s.Create("a", value),
+				"Update": s.Write("a", value, keyring.Provenance{}, true),
+			} {
+				if err == nil {
+					t.Fatalf("%s: succeeded", op)
+				}
+				if strings.Contains(err.Error(), "request body") || strings.Contains(err.Error(), `\u00`) {
+					t.Errorf("%s: %q, want the driver's message withheld", op, err)
+				}
+			}
+		})
 	}
 }
 
