@@ -196,7 +196,7 @@ that is not there means the host is not enrolled. If Brig cannot read the
 machine id, it prints one line and checks the lease against the machine only as
 far as the lease itself allows.
 
-If the sign-in has expired or the keychain does not answer, Brig sends no request and treats it as an outage, and says the sign-in could not be used.
+If the sign-in has expired or the keychain does not answer, Brig sends no request and treats it as an outage, and says the sign-in could not be used. A secret store that answers with an error, such as a 403 from a remote one, is treated the same way, and Brig first prints one line that names the store's failure.
 
 A lease that fails verification is never replaced by the kept one. A host that
 is not enrolled, or a person who is not signed in, gets the stock behavior and
