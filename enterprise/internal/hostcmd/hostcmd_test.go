@@ -381,7 +381,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s: err %v, out %q", flag, err, out.String())
 		}
 	}
-	for _, sub := range []string{"status", "env", "verify", "enroll"} {
+	for _, sub := range []string{"status", "env", "verify", "enroll", "leave"} {
 		if !strings.Contains(c.Usage, "brig host "+sub) || !strings.Contains(c.Synopsis, "brig host "+sub) {
 			t.Errorf("help does not list %s", sub)
 		}
@@ -390,8 +390,16 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s --help: err %v", sub, err)
 		}
 	}
-	if got := c.Complete(nil, ""); len(got) != 5 || got[0] != "status" || got[1] != "env" || got[2] != "verify" || got[3] != "introspection" || got[4] != "enroll" {
+	if got := c.Complete(nil, ""); len(got) != 6 || got[0] != "status" || got[1] != "env" || got[2] != "verify" || got[3] != "introspection" || got[4] != "enroll" || got[5] != "leave" {
 		t.Errorf("completion = %v", got)
+	}
+	if got := c.Complete([]string{"leave"}, "-"); len(got) != 1 || got[0] != "--unreadable" {
+		t.Errorf("leave completion = %v", got)
+	}
+	for _, w := range []string{"--unreadable deletes such a record and\nnothing else: if it was a laptop's, that throws away the policy its runs\nobeyed and the signing key it pinned", "sends nothing to the deployment"} {
+		if !strings.Contains(c.Usage, w) {
+			t.Errorf("help lacks %q", w)
+		}
 	}
 }
 

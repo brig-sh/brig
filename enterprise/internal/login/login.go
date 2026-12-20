@@ -737,10 +737,10 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	}
 	switch {
 	case unread != nil:
-		fmt.Fprintf(out, "Cannot read the host record for %s, so brig logout kept it, as it may be a managed host's: %s. brig logout goes on with the sign-in. To remove the record, run brig logout %s again once the keychain can read it, or delete the \"brig host\" item with the account %s from the keychain yourself.\n", d, nofireauth.CleanLine(unread.Error()), d, hostlease.RecordAccount(d.String()))
+		fmt.Fprintf(out, "Cannot read the host record for %s, so brig logout kept it, as it may be a managed host's: %s. brig logout goes on with the sign-in. To remove the record, run brig logout %s again once the keychain can read it, or run brig host leave %s --unreadable, which deletes the \"brig host\" item with the account %s whichever kind it is.\n", d, nofireauth.CleanLine(unread.Error()), d, d, hostlease.RecordAccount(d.String()))
 		stopAgent(out, d)
 	case managed:
-		fmt.Fprintf(out, "The host record for %s is a managed host's, which brig host enroll made, so brig logout kept it. brig host status %s shows it.\n", d, d)
+		fmt.Fprintf(out, "The host record for %s is a managed host's, which brig host enroll made, so brig logout kept it. brig host status %s shows it, and brig host leave %s removes it.\n", d, d, d)
 	default:
 		forgetHost(out, d)
 	}

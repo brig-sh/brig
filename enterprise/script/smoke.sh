@@ -393,5 +393,24 @@ else
   bad "brig host verify over a good and a forged receipt (exit $rc) -- got: $out"
 fi
 
+# --- brig host leave, over a managed record, twice ---
+# The same test binary deletes a managed record it holds in the process, then
+# runs again with no record. Both runs exit 0; the first names the connector
+# to revoke and no key, the second says the host is not enrolled.
+out="$(BRIG_TEST_HOSTCMD_HELPER=1 "$WORK/verify.test" leave 2>&1)"; rc=$?
+if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'connector c-smoke, leaves' &&
+   printf '%s' "$out" | grep -q 'Brig sent nothing to' &&
+   printf '%s' "$out" | grep -q 'not enrolled with' &&
+   ! printf '%s' "$out" | grep -q 'smoke-host-key'; then
+  ok "brig host leave deletes a managed record, names its connector, and runs twice"
+else
+  bad "brig host leave over a managed record, twice (exit $rc) -- got: $out"
+fi
+out="$("$WORK/brig" __complete -- host "" 2>/dev/null | tr '\n' ' ')"
+case "$out" in
+  *" leave "*) ok "completion offers brig host leave" ;;
+  *) bad "completion offers brig host leave -- got: $out" ;;
+esac
+
 [ "$fail" = 0 ] && echo PASS || echo FAILURES
 exit "$fail"
