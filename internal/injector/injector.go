@@ -297,6 +297,28 @@ type MCPServer struct {
 	// of the secret the server names. The broker accepts it on a preset
 	// server alone.
 	Source *MCPSource `json:"source,omitempty"`
+	// Supplied, if set, says the server is of a policy set supplied from
+	// outside the host, such as a host lease's, and not of a policy of the
+	// person's. The broker keeps it with the Source of the same registration.
+	// A later registration of the same servers that names Supplied and
+	// carries no Source keeps the stored source only when it was registered
+	// under an equal Supplied, and is refused otherwise with RefusalMCPSource.
+	// Omitted for any other server, whose registration is as it always was.
+	Supplied *MCPSupplied `json:"supplied,omitempty"`
+}
+
+// MCPSupplied says whose credential a server of a supplied set is served
+// with. brig cannot always send the source of such a server: when the
+// deployment that would name its address does not answer, the set as
+// declared is registered with no source, so that the broker keeps the one it
+// holds and the agent already running keeps its token. The broker holds
+// whatever source the sandbox was last registered with, and that can be the
+// person's own for the same server, at another deployment. MCPSupplied lets
+// it tell the two apart.
+type MCPSupplied struct {
+	// Deployment is where the set says its servers sign in, or "" for a set
+	// that names none.
+	Deployment string `json:"deployment,omitempty"`
 }
 
 // MCPSource is a credential a build supplies for a preset server. The broker

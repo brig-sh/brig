@@ -501,6 +501,149 @@ func TestAddMCPWithoutSourceKeepsTheStoredOne(t *testing.T) {
 	}
 }
 
+// suppliedAt is sv as brig registers a server of a supplied set that signs in
+// at deployment: marked as the set's.
+func suppliedAt(sv injector.MCPServer, deployment string) injector.MCPServer {
+	sv.Supplied = &injector.MCPSupplied{Deployment: deployment}
+	return sv
+}
+
+// unserved is sv as brig registers it while the deployment that names its
+// address does not answer: with no source.
+func unserved(sv injector.MCPServer) injector.MCPServer {
+	sv.Source = nil
+	return sv
+}
+
+// In an outage brig registers a server of a supplied set, such as a host
+// lease's, with no credential source, so that the broker keeps the one it
+// holds. The source it holds can be another's for the same server: the
+// person's own nofire server at the deployment brig login uses, registered
+// before the lease named the preset, or the lease's from a deployment the
+// host was enrolled with before. The broker does not keep either for the
+// lease's server. It refuses the registration with 409 and the mcp-source
+// refusal, and holds what it held. brig answers that by removing the
+// registration, and from then on a call with the token of the agent already
+// running is refused and reaches no upstream: the lease's server is not
+// answered with a credential of another deployment.
+func TestAddMCPSuppliedDoesNotKeepAnothersSource(t *testing.T) {
+	const lease, other = "https://lease.example", "https://other.example"
+	for name, held := range map[string]injector.MCPServer{
+		"the person's own server":                 nofirePreset(),
+		"the lease's from another deployment":     suppliedAt(nofirePreset(), other),
+		"a supplied set that names no deployment": suppliedAt(nofirePreset(), ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := sourceRig(t, tokenHelper(t))
+			added := rig.addMCP(t, "brig-a", internalA, held)
+			c := guestClient(added.DivertSocket, internalA+":443", caPool(t, added))
+			tok := rig.mcpToken(t, "brig-a")
+			if got, body, err := rpc(c, "/brig-a/mcp/nofire", tok, rpcCallSearch); err != nil || got != http.StatusOK {
+				t.Fatalf("the call before the outage: %d %s %v, want 200: the fixture is wrong", got, body, err)
+			}
+			before := len(rig.upstream())
+
+			err := rig.tryAddMCP("brig-a", unserved(suppliedAt(nofirePreset(), lease)))
+			var ref *injector.RefusedError
+			if !errors.As(err, &ref) || ref.Status != http.StatusConflict || ref.Kind != injector.RefusalMCPSource {
+				t.Errorf("the lease's server with no source, over a source of %s: %v, want a 409 with the %s refusal",
+					name, err, injector.RefusalMCPSource)
+			} else if !strings.Contains(ref.Message, "mcp nofire: the registration names it a server of a supplied policy "+
+				"that signs in at \""+lease+"\" and carries no credential source") {
+				t.Errorf("the refusal is %q, want it to name the server and the deployment", ref.Message)
+			}
+			// Refused, so nothing of the registration changed: the source held
+			// is the one registered, under what it was registered as.
+			sv := rig.mcpServersOf(t, "brig-a").servers["nofire"]
+			if src := sv.source.Load(); src == nil || src.URL != held.Source.URL || !slices.Equal(src.Args, held.Source.Args) {
+				t.Errorf("the source held is %+v, want %+v unchanged", src, held.Source)
+			}
+			if by := sv.supplied.Load(); (by == nil) != (held.Supplied == nil) || (by != nil && *by != *held.Supplied) {
+				t.Errorf("the source is held as %+v, want %+v unchanged", by, held.Supplied)
+			}
+
+			// What brig does with a refusal, and only with one: a registration
+			// the broker took is kept, and the agent goes on calling.
+			if err != nil {
+				if got, err := rig.client.RemoveService(mcpKind, "brig-a"); err != nil || !got.Removed {
+					t.Fatalf("the removal of the registration: %+v, %v", got, err)
+				}
+			}
+			if got, _, err := rpc(c, "/brig-a/mcp/nofire", tok, rpcCallSearch); err == nil && got == http.StatusOK {
+				t.Errorf("a call with the token minted before was answered %d, with a source that is not the lease's", got)
+			}
+			if seen := rig.upstream(); len(seen) != before {
+				t.Errorf("the upstream saw %d more requests with the source that is not the lease's: %+v",
+					len(seen)-before, seen[before:])
+			}
+			// And with nothing held, the lease's server with no source is the
+			// first registration of a server with no credential: refused.
+			if err != nil {
+				if got := refusedStatus(rig.tryAddMCP("brig-a", unserved(suppliedAt(nofirePreset(), lease)))); got != http.StatusBadRequest {
+					t.Errorf("the lease's server with no source and nothing held: status %d, want 400", got)
+				}
+			}
+		})
+	}
+}
+
+// The source of the lease's own is kept through the outage, as before: the
+// same servers, registered as the same set's at the same deployment, with no
+// source. The token minted before stays valid and the next call uses the
+// source held. When the deployment answers again, the registration with a
+// source takes its place, and that one marks the source as the lease's
+// whatever was held before.
+func TestAddMCPSuppliedKeepsItsOwnSource(t *testing.T) {
+	const lease = "https://lease.example"
+	rig := sourceRig(t, tokenHelper(t))
+	added := rig.addMCP(t, "brig-a", internalA, suppliedAt(nofirePreset(), lease))
+	c := guestClient(added.DivertSocket, internalA+":443", caPool(t, added))
+	tok := rig.mcpToken(t, "brig-a")
+	if err := rig.tryAddMCP("brig-a", unserved(suppliedAt(nofirePreset(), lease))); err != nil {
+		t.Fatalf("the lease's server with no source, over the lease's own: %v, want 200", err)
+	}
+	if got, body, err := rpc(c, "/brig-a/mcp/nofire", tok, rpcCallSearch); err != nil || got != http.StatusOK {
+		t.Fatalf("call with the token minted before: %d %s %v, want 200", got, body, err)
+	}
+	seen := rig.upstream()
+	if len(seen) != 1 || seen[0].Path != sourcePath || seen[0].Header.Get("Authorization") != "Bearer "+sourceTokenValue {
+		t.Errorf("the upstream saw %+v, want one call to %s with the supplied token", seen, sourcePath)
+	}
+
+	// The person's own source for the same server is held, and the lease's
+	// arrives with its source: replaced in place, and held as the lease's.
+	rig = sourceRig(t, tokenHelper(t))
+	rig.addMCP(t, "brig-a", internalA, nofirePreset())
+	changed := suppliedAt(nofirePreset(), lease)
+	changed.Source.URL = "https://nofire.example.com/lease/mcp"
+	changed.Source.Args = []string{lease}
+	if err := rig.tryAddMCP("brig-a", changed); err != nil {
+		t.Fatalf("the lease's server with its source, over the person's own: %v, want 200", err)
+	}
+	sv := rig.mcpServersOf(t, "brig-a").servers["nofire"]
+	if src, by := sv.source.Load(), sv.supplied.Load(); src == nil || src.URL != changed.Source.URL || by == nil || by.Deployment != lease {
+		t.Errorf("the broker holds the source %+v as %+v, want the lease's, marked as the lease's", src, by)
+	}
+	if err := rig.tryAddMCP("brig-a", unserved(suppliedAt(nofirePreset(), lease))); err != nil {
+		t.Errorf("the lease's server with no source, after its own was registered: %v, want 200", err)
+	}
+}
+
+// A registration that names no supplied set keeps the source held, as it
+// always did: brigd registers that way, and it has no lease to name. That
+// holds over a source the lease registered too.
+func TestAddMCPUnmarkedRegistrationKeepsTheSourceHeld(t *testing.T) {
+	rig := sourceRig(t, tokenHelper(t))
+	rig.addMCP(t, "brig-a", internalA, suppliedAt(nofirePreset(), "https://lease.example"))
+	if err := rig.tryAddMCP("brig-a", unserved(nofirePreset())); err != nil {
+		t.Fatalf("the same servers with no source and no set named: %v, want 200", err)
+	}
+	sv := rig.mcpServersOf(t, "brig-a").servers["nofire"]
+	if src, by := sv.source.Load(), sv.supplied.Load(); src == nil || by == nil || by.Deployment != "https://lease.example" {
+		t.Errorf("the broker holds the source %+v as %+v, want the lease's left as it was", src, by)
+	}
+}
+
 // A change of the servers themselves is still a conflict, with or without a
 // source.
 func TestAddMCPServerChangeStillConflicts(t *testing.T) {
