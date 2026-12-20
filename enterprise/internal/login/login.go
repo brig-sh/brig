@@ -162,11 +162,21 @@ const KeyringWait = 3 * time.Second
 
 // AccessToken returns the access token stored for exactly d, and "" for it when
 // there is none, when it has expired, or when the host has no keychain. It asks
-// the keychain and nothing else: no prompt that it waits on, no network call, no
-// file written, and no detail about why there is no token, with one exception:
+// the login store and nothing else: no prompt that it waits on, no file
+// written, and no detail about why there is no token, with one exception:
 // expired is true when a login is stored for d and its time has passed. That is
 // all it says about a login that is not usable, so the recorder can sign the
-// person in again. It still returns no token then.
+// person in again. It still returns no token then. With the keyring the read
+// makes no network call; with a remote store (BRIG_SECRET_STORE) it is a
+// request to that store.
+//
+// err is a failure of the store itself: a setting of the store that is wrong,
+// or a store that refused or did not answer, such as a 403 from a remote one.
+// It is not "no token": a person whose store fails has not signed out, and
+// treating it as no login sent them to brig login, which fails the same way,
+// and let a run go unrecorded without a word. Only a login that is not there,
+// and a host with no keychain (login.ErrUnsupported), are no token. err holds
+// no token.
 //
 // It waits at most wait for the keychain. The keychain call is bound to that
 // deadline where the backend honours one, and runs in a goroutine besides, so a
@@ -187,9 +197,9 @@ const KeyringWait = 3 * time.Second
 // and of enterprise/internal/recordings). Each sends the token to d and
 // nowhere else; the helper only exchanges it there for an MCP token. The
 // token is never handed to a sandbox.
-func AccessToken(d nofireauth.Deployment, wait time.Duration) (token, unaccepted string, timedOut, expired bool) {
+func AccessToken(d nofireauth.Deployment, wait time.Duration) (token, unaccepted string, timedOut, expired bool, err error) {
 	if d.String() == "" {
-		return "", "", false, false
+		return "", "", false, false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
@@ -210,23 +220,29 @@ func AccessToken(d nofireauth.Deployment, wait time.Duration) (token, unaccepted
 	var t login.Token
 	select {
 	case a := <-ch:
-		if a.err != nil {
-			return "", "", ctx.Err() != nil, false
+		switch {
+		case a.err == nil:
+		case ctx.Err() != nil:
+			return "", "", true, false, nil
+		case errors.Is(a.err, login.ErrNotFound) || errors.Is(a.err, login.ErrUnsupported):
+			return "", "", false, false, nil
+		default:
+			return "", "", false, false, a.err
 		}
 		t = a.t
 	case <-ctx.Done():
-		return "", "", true, false
+		return "", "", true, false, nil
 	}
 	if t.AccessToken == "" {
-		return "", "", false, false
+		return "", "", false, false, nil
 	}
 	if !t.ExpiresAt.After(time.Now()) {
-		return "", "", false, true
+		return "", "", false, true, nil
 	}
 	if v := UnacceptedTrust(t.Trust, os.Getenv); v != "" {
-		return "", v, false, false
+		return "", v, false, false, nil
 	}
-	return t.AccessToken, "", false, false
+	return t.AccessToken, "", false, false, nil
 }
 
 // completeLogin offers brig login's flags. --ttl takes a lifetime, typed

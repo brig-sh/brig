@@ -318,6 +318,29 @@ func TestPolicySourceExpiredSignInIsAnOutage(t *testing.T) {
 	}
 }
 
+// A login store that fails, such as a remote one that answered 403, is not an
+// outage of the deployment and not a sign-out either: the run goes on under
+// the local policies, as for a person who is not signed in, and says once
+// that the sign-in could not be read, naming the store's failure. Nothing is
+// asked of the deployment.
+func TestPolicySourceFailingLoginStoreSaysSoAndUsesTheLocalPolicies(t *testing.T) {
+	e := newSourceEnv(t, true)
+	*e.token = TokenResult{Err: errors.New("Secret Manager answered 403 PERMISSION_DENIED")}
+	e.status(500, "")
+	set, err := e.ask(wrap.Normal)
+	if set != nil || err != nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if e.hits.Load() != 0 {
+		t.Error("a request was sent with no token")
+	}
+	out := e.out.String()
+	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "secret store") || !strings.Contains(out, "403") ||
+		!strings.Contains(out, "local policies") {
+		t.Errorf("out = %q, want one line that names the store's failure", out)
+	}
+}
+
 func TestPolicySourceBadFreshLeaseDoesNotFallBack(t *testing.T) {
 	e := newSourceEnv(t, true)
 	e.serve(t, statementMap(policyMap("team", 5, docYAML)))

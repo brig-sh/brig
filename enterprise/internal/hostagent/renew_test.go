@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -208,6 +209,7 @@ func TestRenewerWithNoSignInLogsOnceAndStops(t *testing.T) {
 		"timed out":   {TimedOut: true},
 		"not trusted": {Unaccepted: "SSL_CERT_FILE"},
 		"signed out":  {},
+		"store fails": {Err: errors.New("Secret Manager answered 403 PERMISSION_DENIED")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRenewEnv(t)
