@@ -128,7 +128,10 @@ func (r HostRecord) KeyInTPM() bool {
 // t at hardware. The custody comes from the signer, so no caller chooses it.
 // It does not check the key against ReportingKeyID; a caller that relies on
 // the id checks it. A TPM key whose TPM no longer makes it, now or at a later
-// signature, is ErrKeyGone, and so is one with no TPM here to open it.
+// signature, is ErrKeyGone, and so is one on a system with no TPM support. On
+// Linux, a TPM device that is missing or cannot be opened is
+// tpmkey.ErrUnavailable instead: the TPM may only be off or out of reach, and
+// the key comes back with it.
 func (r HostRecord) Signer(t TPM) (HostSigner, error) {
 	if r.ReportingKey == "" {
 		return nil, errors.New("the host record holds no signing key")
