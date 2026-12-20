@@ -4,8 +4,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
+
+	"github.com/brig-sh/brig/internal/hullstub"
+	"github.com/brig-sh/brig/internal/runtime"
 )
 
 // --isolation microvm is a run-line flag with one value, and it reaches the
@@ -235,47 +239,129 @@ func TestParseDoesNotReadPastDashDashOrIntoAnExecCommand(t *testing.T) {
 // where run exits 7 is a go-ahead the host did not give. Without the flag it
 // reports as it always did.
 func TestInfoRefusesWhatARunWouldRefuseForItsIsolation(t *testing.T) {
-	dir := t.TempDir()
-	stub := filepath.Join(dir, "nerdctl")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
-	t.Setenv("BRIG_RUNTIME", "nerdctl")
-	t.Setenv("BRIG_RUNTIME_BIN", stub)
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
-	t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
+	t.Run("nerdctl", func(t *testing.T) {
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "nerdctl")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
+		t.Setenv("BRIG_RUNTIME", "nerdctl")
+		t.Setenv("BRIG_RUNTIME_BIN", stub)
+		t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
+		t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
 
-	for _, tc := range []struct {
-		name string
-		shim string
-		args []string
-		code int // 0 is a report
-	}{
-		{"a shim brig cannot place", "io.containerd.kata.v2", []string{"info", "--isolation", "microvm", "claude-code"}, 7},
-		{"a shim that shares the host kernel", "runc", []string{"info", "--isolation", "microvm", "claude-code"}, 7},
-		{"the same in JSON", "io.containerd.kata.v2", []string{"--json", "info", "--isolation", "microvm", "claude-code"}, 7},
-		{"a microVM", "io.containerd.urunc.v2", []string{"info", "--isolation", "microvm", "claude-code"}, 0},
-		{"no requirement on a shim brig cannot place", "io.containerd.kata.v2", []string{"info", "claude-code"}, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("BRIG_CONTAINERD_RUNTIME", tc.shim)
-			out, err := captureStdout(t, func() error { return run(tc.args) })
-			if got := exitCode(err); got != tc.code {
-				t.Fatalf("brig %s: exit %d, want %d: %v", strings.Join(tc.args, " "), got, tc.code, err)
-			}
-			if tc.code == 7 {
-				if out != "" {
-					t.Errorf("a refused info printed a report:\n%s", out)
+		for _, tc := range []struct {
+			name string
+			shim string
+			args []string
+			code int // 0 is a report
+		}{
+			{"a shim brig cannot place", "io.containerd.kata.v2", []string{"info", "--isolation", "microvm", "claude-code"}, 7},
+			{"a shim that shares the host kernel", "runc", []string{"info", "--isolation", "microvm", "claude-code"}, 7},
+			{"the same in JSON", "io.containerd.kata.v2", []string{"--json", "info", "--isolation", "microvm", "claude-code"}, 7},
+			{"a microVM", "io.containerd.urunc.v2", []string{"info", "--isolation", "microvm", "claude-code"}, 0},
+			{"no requirement on a shim brig cannot place", "io.containerd.kata.v2", []string{"info", "claude-code"}, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("BRIG_CONTAINERD_RUNTIME", tc.shim)
+				out, err := captureStdout(t, func() error { return run(tc.args) })
+				if got := exitCode(err); got != tc.code {
+					t.Fatalf("brig %s: exit %d, want %d: %v", strings.Join(tc.args, " "), got, tc.code, err)
 				}
-				if !strings.Contains(err.Error(), "--isolation microvm: this run would stand on") {
-					t.Errorf("the refusal is not run's: %v", err)
+				if tc.code == 7 {
+					if out != "" {
+						t.Errorf("a refused info printed a report:\n%s", out)
+					}
+					if !strings.Contains(err.Error(), "--isolation microvm: this run would stand on") {
+						t.Errorf("the refusal is not run's: %v", err)
+					}
+					return
 				}
-				return
+				if !strings.Contains(out, "ISOLATION") {
+					t.Errorf("info printed no ISOLATION row:\n%s", out)
+				}
+			})
+		}
+	})
+
+	// hull reports a microVM on every path it has, so on hull the refusal is
+	// reached only through a runtime that says otherwise. The fake goes by
+	// hull's name and answers the row with the boundary each case gives it:
+	// the boundary is the runtime's to report, and refusing on it is info's.
+	t.Run("hull", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			boundary runtime.Boundary
+			args     []string
+			code     int // 0 is a report
+		}{
+			{"a boundary brig cannot place", runtime.BoundaryUnknown, []string{"info", "--isolation", "microvm", "faker"}, 7},
+			{"a boundary that shares the host kernel", runtime.BoundaryContainer, []string{"info", "--isolation", "microvm", "faker"}, 7},
+			{"the same in JSON", runtime.BoundaryUnknown, []string{"--json", "info", "--isolation", "microvm", "faker"}, 7},
+			{"a microVM", runtime.BoundaryVM, []string{"info", "--isolation", "microvm", "faker"}, 0},
+			{"no requirement on a boundary brig cannot place", runtime.BoundaryUnknown, []string{"info", "faker"}, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rt := &boundaryRuntime{reportingRuntime: &reportingRuntime{&relayRuntime{kind: "hull"}},
+					isolation: runtime.Isolation{Boundary: tc.boundary, Detail: "the fake's own detail"}}
+				jsonRunHost(t, rt)
+				out, err := captureStdout(t, func() error { return run(tc.args) })
+				if got := exitCode(err); got != tc.code {
+					t.Fatalf("brig %s: exit %d, want %d: %v", strings.Join(tc.args, " "), got, tc.code, err)
+				}
+				if tc.code == 7 {
+					if out != "" {
+						t.Errorf("a refused info printed a report:\n%s", out)
+					}
+					if !strings.Contains(err.Error(), "--isolation microvm: this run would stand on") {
+						t.Errorf("the refusal is not run's: %v", err)
+					}
+					if !strings.Contains(err.Error(), "the fake's own detail") {
+						t.Errorf("the refusal does not name the boundary the runtime reported: %v", err)
+					}
+					return
+				}
+				if !strings.Contains(out, "ISOLATION") {
+					t.Errorf("info printed no ISOLATION row:\n%s", out)
+				}
+			})
+		}
+
+		// The hull adapter itself, which answers a microVM, is let through.
+		// hullstub.Linux is read as hull on Linux only on a Linux host.
+		t.Run("the hull adapter on Linux", func(t *testing.T) {
+			if goruntime.GOOS != "linux" {
+				t.Skip("a stub of hull on Linux is read as the macOS hull here")
 			}
-			if !strings.Contains(out, "ISOLATION") {
-				t.Errorf("info printed no ISOLATION row:\n%s", out)
+			dir := t.TempDir()
+			stub := filepath.Join(dir, "hull")
+			if err := os.WriteFile(stub, []byte(hullstub.Linux("#!/bin/sh\nexit 0\n")), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
+			t.Setenv("BRIG_RUNTIME", "hull")
+			t.Setenv("BRIG_RUNTIME_BIN", stub)
+			t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
+			t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
+			t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
+			args := []string{"info", "--isolation", "microvm", "claude-code"}
+			out, err := captureStdout(t, func() error { return run(args) })
+			if err != nil {
+				t.Fatalf("brig %s: exit %d: %v", strings.Join(args, " "), exitCode(err), err)
+			}
+			if !strings.Contains(out, "ISOLATION") || !strings.Contains(out, string(runtime.BoundaryVM)) {
+				t.Errorf("info printed no microVM ISOLATION row:\n%s", out)
 			}
 		})
-	}
+	})
 }
+
+// boundaryRuntime is a runtime that answers the ISOLATION row with the
+// boundary it is given.
+type boundaryRuntime struct {
+	*reportingRuntime
+	isolation runtime.Isolation
+}
+
+func (r *boundaryRuntime) Isolation(runtime.RunSpec) runtime.Isolation { return r.isolation }

@@ -77,36 +77,40 @@ func TestUserNSCheckWithoutUnshare(t *testing.T) {
 // On Ubuntu 24.04 and later a probe from doctor fails on a host set up right, so
 // the row asks for the profile of the rootlesskit a run starts, never the probe.
 func TestUserNSCheckAsksAppArmorForTheProfile(t *testing.T) {
-	swap(t, &apparmorRestrictsUserNS, func() bool { return true })
-	swap(t, &userNamespaces, func() error {
-		t.Error("probed a host where AppArmor restricts user namespaces")
-		return nil
-	})
-	rt := bundleNerdctl(t)
-	rootlesskit := filepath.Join(filepath.Dir(rt.bin), "rootlesskit")
-	swap(t, &apparmorLoaded, filepath.Join(t.TempDir(), "unreadable"))
-	swap(t, &apparmorDir, t.TempDir())
-	if err := os.MkdirAll(filepath.Join(apparmorDir, "local"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	other := "/var/lib/brig/data/bin/rootlesskit flags=(unconfined) { userns, }\n"
-	if err := os.WriteFile(filepath.Join(apparmorDir, "var.lib.brig.data.bin.rootlesskit"), []byte(other), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	c := userNSCheck(rt)
-	if c.State != stateFail || !strings.Contains(c.Finding, rootlesskit) || !strings.Contains(c.Fix, "install.sh") {
-		t.Errorf("another tree's profile covered this one: %+v", c)
-	}
-	mine := rootlesskit + " flags=(unconfined) { userns, }\n"
-	if err := os.WriteFile(filepath.Join(apparmorDir, "local", "mine"), []byte(mine), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if c := userNSCheck(rt); c.State != statePass {
-		t.Errorf("with the profile: %+v", c)
-	}
-	t.Setenv("PATH", t.TempDir())
-	if c := userNSCheck(nil); c.State != stateInfo {
-		t.Errorf("no rootlesskit anywhere: %+v", c)
+	for _, kind := range linuxBundleKinds {
+		t.Run(kind, func(t *testing.T) {
+			swap(t, &apparmorRestrictsUserNS, func() bool { return true })
+			swap(t, &userNamespaces, func() error {
+				t.Error("probed a host where AppArmor restricts user namespaces")
+				return nil
+			})
+			rt := bundleRuntime(t, kind)
+			rootlesskit := filepath.Join(filepath.Dir(rt.Bin()), "rootlesskit")
+			swap(t, &apparmorLoaded, filepath.Join(t.TempDir(), "unreadable"))
+			swap(t, &apparmorDir, t.TempDir())
+			if err := os.MkdirAll(filepath.Join(apparmorDir, "local"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			other := "/var/lib/brig/data/bin/rootlesskit flags=(unconfined) { userns, }\n"
+			if err := os.WriteFile(filepath.Join(apparmorDir, "var.lib.brig.data.bin.rootlesskit"), []byte(other), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			c := userNSCheck(rt)
+			if c.State != stateFail || !strings.Contains(c.Finding, rootlesskit) || !strings.Contains(c.Fix, "install.sh") {
+				t.Errorf("another tree's profile covered this one: %+v", c)
+			}
+			mine := rootlesskit + " flags=(unconfined) { userns, }\n"
+			if err := os.WriteFile(filepath.Join(apparmorDir, "local", "mine"), []byte(mine), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if c := userNSCheck(rt); c.State != statePass {
+				t.Errorf("with the profile: %+v", c)
+			}
+			t.Setenv("PATH", t.TempDir())
+			if c := userNSCheck(nil); c.State != stateInfo {
+				t.Errorf("no rootlesskit anywhere: %+v", c)
+			}
+		})
 	}
 }
 
@@ -175,26 +179,30 @@ func TestAppArmorFilesNameTheWholePath(t *testing.T) {
 	}
 }
 
-// AppArmor attaches by the resolved path. Through a symlinked nerdctl, the
+// AppArmor attaches by the resolved path. Through a symlinked runtime, the
 // bundle's rootlesskit sits beside the target.
 func TestRootlesskitPathFollowsASymlinkedNerdctl(t *testing.T) {
-	rt := bundleNerdctl(t)
-	rootlesskit := filepath.Join(filepath.Dir(rt.bin), "rootlesskit")
-	for _, path := range []string{rt.bin, rootlesskit} {
-		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	link := filepath.Join(t.TempDir(), "nerdctl")
-	if err := os.Symlink(rt.bin, link); err != nil {
-		t.Fatal(err)
-	}
-	want, err := filepath.EvalSymlinks(rootlesskit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := rootlesskitPath(nerdctlDoctorRuntime{doctorRuntime{bin: link}}); got != want {
-		t.Errorf("rootlesskitPath through a link = %q, want %q", got, want)
+	for _, kind := range linuxBundleKinds {
+		t.Run(kind, func(t *testing.T) {
+			rt := bundleRuntime(t, kind)
+			rootlesskit := filepath.Join(filepath.Dir(rt.Bin()), "rootlesskit")
+			for _, path := range []string{rt.Bin(), rootlesskit} {
+				if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link := filepath.Join(t.TempDir(), kind)
+			if err := os.Symlink(rt.Bin(), link); err != nil {
+				t.Fatal(err)
+			}
+			want, err := filepath.EvalSymlinks(rootlesskit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := rootlesskitPath(linuxBundleRuntime(kind, link)); got != want {
+				t.Errorf("rootlesskitPath through a link = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
@@ -217,13 +225,17 @@ func TestSubIDFixOffersAFreeRange(t *testing.T) {
 
 // Root uses the node-wide install, which maps no subordinate IDs.
 func TestLinuxHostRowsForRoot(t *testing.T) {
-	swap(t, &hostOS, "linux")
-	swap(t, &geteuid, func() int { return 0 })
-	for _, c := range linuxHostRows(nerdctlDoctorRuntime{}, "") {
-		switch c.Name {
-		case "subids", "userns", "uidmap":
-			t.Errorf("a %s row for root: %+v", c.Name, c)
-		}
+	for _, kind := range linuxBundleKinds {
+		t.Run(kind, func(t *testing.T) {
+			swap(t, &hostOS, "linux")
+			swap(t, &geteuid, func() int { return 0 })
+			for _, c := range linuxHostRows(linuxBundleRuntime(kind, ""), "") {
+				switch c.Name {
+				case "subids", "userns", "uidmap":
+					t.Errorf("a %s row for root: %+v", c.Name, c)
+				}
+			}
+		})
 	}
 }
 
@@ -294,34 +306,42 @@ func TestDevicesCheckFitsTheFixToTheFailure(t *testing.T) {
 // monitor, it failed a WSL2 host with the module unloaded and sent its user
 // to modprobe for a device the run never opens.
 func TestDevicesRowOnlyForQemu(t *testing.T) {
-	swap(t, &hostOS, "linux")
-	swap(t, &userNamespaces, func() error { return nil })
-	t.Setenv("PATH", t.TempDir())
-	for hv, want := range map[string]bool{
-		"": false, "hvi": false, "cloud-hypervisor": false, "firecracker": false,
-		"qemu": true, "not-a-monitor": false,
-	} {
-		got := false
-		for _, c := range linuxHostRows(nerdctlDoctorRuntime{}, hv) {
-			if c.Name == "devices" {
-				got = true
+	for _, kind := range linuxBundleKinds {
+		t.Run(kind, func(t *testing.T) {
+			swap(t, &hostOS, "linux")
+			swap(t, &userNamespaces, func() error { return nil })
+			t.Setenv("PATH", t.TempDir())
+			for hv, want := range map[string]bool{
+				"": false, "hvi": false, "cloud-hypervisor": false, "firecracker": false,
+				"qemu": true, "not-a-monitor": false,
+			} {
+				got := false
+				for _, c := range linuxHostRows(linuxBundleRuntime(kind, ""), hv) {
+					if c.Name == "devices" {
+						got = true
+					}
+				}
+				if got != want {
+					t.Errorf("hypervisor %q: devices row = %v, want %v", hv, got, want)
+				}
 			}
-		}
-		if got != want {
-			t.Errorf("hypervisor %q: devices row = %v, want %v", hv, got, want)
-		}
+		})
 	}
 }
 
 // The virtual line reports /dev/kvm, and a second line for one cause is what
 // doctor exists to stop.
 func TestLinuxHostRowsLeaveKVMToTheVirtualLine(t *testing.T) {
-	swap(t, &hostOS, "linux")
-	swap(t, &userNamespaces, func() error { return nil })
-	for _, c := range linuxHostRows(nerdctlDoctorRuntime{}, "") {
-		if strings.Contains(c.Finding, "/dev/kvm") {
-			t.Errorf("a host row reports /dev/kvm: %+v", c)
-		}
+	for _, kind := range linuxBundleKinds {
+		t.Run(kind, func(t *testing.T) {
+			swap(t, &hostOS, "linux")
+			swap(t, &userNamespaces, func() error { return nil })
+			for _, c := range linuxHostRows(linuxBundleRuntime(kind, ""), "") {
+				if strings.Contains(c.Finding, "/dev/kvm") {
+					t.Errorf("a host row reports /dev/kvm: %+v", c)
+				}
+			}
+		})
 	}
 }
 
@@ -340,27 +360,54 @@ func bundleNerdctl(t *testing.T) nerdctlDoctorRuntime {
 	return nerdctlDoctorRuntime{doctorRuntime{bin: filepath.Join(prefix, "bin", "nerdctl")}}
 }
 
+// linuxBundleKinds are the runtimes that boot the runtime bundle's files on
+// Linux. Every host row but cni asks the same of either one, so a test of such
+// a row runs on both.
+var linuxBundleKinds = []string{"nerdctl", "hull"}
+
+// linuxBundleRuntime is the doctor runtime of kind, one of linuxBundleKinds,
+// at bin.
+func linuxBundleRuntime(kind, bin string) runtime.Runtime {
+	if kind == "hull" {
+		return linuxHullDoctorRuntime{doctorRuntime{bin: bin}}
+	}
+	return nerdctlDoctorRuntime{doctorRuntime{bin: bin}}
+}
+
+// bundleRuntime is the runtime of kind in a runtime bundle's tree, as
+// bundleNerdctl is for nerdctl.
+func bundleRuntime(t *testing.T, kind string) runtime.Runtime {
+	t.Helper()
+	nerdctl := bundleNerdctl(t)
+	return linuxBundleRuntime(kind, filepath.Join(filepath.Dir(nerdctl.bin), kind))
+}
+
 // The tree says whether the tools are there. A host that names its own kernel or
 // its own nerdctl still lacks them.
 func TestToolsRowDependsOnTheBundleTree(t *testing.T) {
-	swap(t, &hostOS, "linux")
-	swap(t, &userNamespaces, func() error { return nil })
-	has := func(rt nerdctlDoctorRuntime) bool {
-		for _, c := range linuxHostRows(rt, "") {
-			if c.Name == "tools" {
-				return true
+	for _, kind := range linuxBundleKinds {
+		t.Run(kind, func(t *testing.T) {
+			swap(t, &hostOS, "linux")
+			swap(t, &userNamespaces, func() error { return nil })
+			has := func(rt runtime.Runtime) bool {
+				for _, c := range linuxHostRows(rt, "") {
+					if c.Name == "tools" {
+						return true
+					}
+				}
+				return false
 			}
-		}
-		return false
-	}
-	own := nerdctlDoctorRuntime{doctorRuntime{bin: filepath.Join(t.TempDir(), "nerdctl")}}
-	t.Setenv("BRIG_BOOT_ASSETS", t.TempDir())
-	t.Setenv("BRIG_RUNTIME_BIN", own.bin)
-	if !has(own) {
-		t.Error("setting BRIG_BOOT_ASSETS and BRIG_RUNTIME_BIN took the tools row away")
-	}
-	if has(bundleNerdctl(t)) {
-		t.Error("a tools row for the bundle's own nerdctl")
+			ownBin := filepath.Join(t.TempDir(), kind)
+			own := linuxBundleRuntime(kind, ownBin)
+			t.Setenv("BRIG_BOOT_ASSETS", t.TempDir())
+			t.Setenv("BRIG_RUNTIME_BIN", ownBin)
+			if !has(own) {
+				t.Error("setting BRIG_BOOT_ASSETS and BRIG_RUNTIME_BIN took the tools row away")
+			}
+			if has(bundleRuntime(t, kind)) {
+				t.Errorf("a tools row for the bundle's own %s", kind)
+			}
+		})
 	}
 }
 
@@ -608,12 +655,16 @@ func TestLinuxHostRowsAskHullOnLinuxToo(t *testing.T) {
 }
 
 func TestLinuxHostRowsLeaveTheExitStatusAlone(t *testing.T) {
-	swap(t, &hostOS, "linux")
-	swap(t, &userNamespaces, func() error { return errors.New("no") })
-	t.Setenv("PATH", t.TempDir())
-	t.Setenv("BRIG_BOOT_ASSETS", "")
-	if err := doctorExit(linuxHostRows(nerdctlDoctorRuntime{}, "")); err != nil {
-		t.Errorf("a host row changed the exit status: %v", err)
+	for _, kind := range linuxBundleKinds {
+		t.Run(kind, func(t *testing.T) {
+			swap(t, &hostOS, "linux")
+			swap(t, &userNamespaces, func() error { return errors.New("no") })
+			t.Setenv("PATH", t.TempDir())
+			t.Setenv("BRIG_BOOT_ASSETS", "")
+			if err := doctorExit(linuxHostRows(linuxBundleRuntime(kind, ""), "")); err != nil {
+				t.Errorf("a host row changed the exit status: %v", err)
+			}
+		})
 	}
 }
 
