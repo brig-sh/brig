@@ -37,8 +37,10 @@ import (
 	"github.com/brig-sh/brig/internal/secret"
 
 	// The gcp-secret-manager store that BRIG_SECRET_STORE can name, which
-	// registers itself with secret.Open. Without it, a broker on a host that
-	// chose that store would refuse to open one.
+	// registers itself with secret.Open. brig starts the broker with the
+	// settings that select the store (injector.BrokerEnvNames), and without
+	// this import a broker on a host that chose that store would refuse to
+	// open one.
 	_ "github.com/brig-sh/brig/internal/secret/remote/gcpsm"
 )
 

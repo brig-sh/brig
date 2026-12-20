@@ -519,10 +519,22 @@ func brokerEnv() []string {
 	return env
 }
 
+// secretStoreEnvNames are the settings that select the secret store. The
+// broker opens the store to read a route's credential and to write a renewed
+// one back, and the MCP credential helper opens it to read the login token.
+// Without them both would open the system keyring on a host that chose
+// another store: a route would be served from the wrong store, a renewal
+// would land in it, and on a server with no keyring every stored secret
+// would fail to read. They are spelled here because this package does not
+// link the secret store; a test in cmd/brig-broker, which links both, fails
+// when the two lists differ.
+var secretStoreEnvNames = []string{"BRIG_SECRET_STORE", "BRIG_SECRET_STORE_GCP_PROJECT", "BRIG_SECRET_STORE_PREFIX"}
+
 // BrokerEnvNames are the variables brokerEnv passes under their own names,
 // and the broker passes on to the MCP credential helper.
 func BrokerEnvNames() []string {
 	names := []string{"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "BRIG_STATE_DIR"}
+	names = append(names, secretStoreEnvNames...)
 	if goruntime.GOOS == "linux" {
 		names = append(names, "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
 	}

@@ -44,6 +44,13 @@ var (
 // ProvenanceVersion is the schema version of the provenance comment document.
 const ProvenanceVersion = keyring.ProvenanceVersion
 
+// SettingEnvNames returns the variables that select the store Open returns.
+// A process that opens the store on brig's behalf, as the route broker does,
+// must be started with all of them, or it opens another store than brig did.
+func SettingEnvNames() []string {
+	return []string{keyring.EnvStore, keyring.EnvProject, keyring.EnvPrefix}
+}
+
 var (
 	// DecodeProvenance reads a comment attribute back into a Provenance.
 	DecodeProvenance = keyring.DecodeProvenance

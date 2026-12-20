@@ -25,6 +25,7 @@ import (
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/mcpproxy"
+	"github.com/brig-sh/brig/internal/secret"
 )
 
 const (
@@ -1033,6 +1034,23 @@ func TestHelperTokensWaitHonoursContext(t *testing.T) {
 	}
 	if d := time.Since(start); d > 500*time.Millisecond {
 		t.Errorf("the call waited %v for the other run", d)
+	}
+}
+
+// The broker is started with every setting that selects the secret store.
+// The injector spells the names itself, as it does not link the store, so
+// this test is what fails when a setting is added to one list and not the
+// other: the broker would then open another store than brig did.
+func TestTheBrokerIsStartedWithEverySecretStoreSetting(t *testing.T) {
+	names := secret.SettingEnvNames()
+	if len(names) == 0 {
+		t.Fatal("the secret store has no settings")
+	}
+	passed := injector.BrokerEnvNames()
+	for _, name := range names {
+		if !slices.Contains(passed, name) {
+			t.Errorf("injector.BrokerEnvNames() = %q, without the store setting %s", passed, name)
+		}
 	}
 }
 
