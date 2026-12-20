@@ -250,53 +250,34 @@ func TestListMakesNoExtraRequest(t *testing.T) {
 	}
 }
 
-// A trust store from the environment would let whoever set it read the
-// machine's token and every value in transit, and on Linux the Go runtime
-// reads it for the system roots whatever the driver does. So the store does
-// not open with SSL_CERT_FILE or SSL_CERT_DIR set: the error names the
-// variable and the setting, no token is asked for, and the keyring is not
-// opened in its place.
-func TestATrustStoreFromTheEnvironmentIsRefusedAtTheOpen(t *testing.T) {
+// The store honours a trust store from the environment, so it can be used
+// where a deployment sets its own: with SSL_CERT_FILE or SSL_CERT_DIR set it
+// opens, asks for the token and serves a read. Before, it refused, and every
+// command on such a host failed.
+func TestTheStoreOpensWithATrustStoreFromTheEnvironment(t *testing.T) {
 	for _, v := range []string{"SSL_CERT_FILE", "SSL_CERT_DIR"} {
 		t.Run(v, func(t *testing.T) {
 			f := newFake(t)
 			useFake(t, f)
+			f.put("brig-s-gh--token", nil, []byte("value-one"))
 			base := settings(f.project)
 			getenv := func(k string) string {
 				if k == v {
-					return "/tmp/planted-roots"
+					return "/etc/ssl/deployment-roots"
 				}
 				return base(k)
 			}
+			t.Setenv(v, "/etc/ssl/deployment-roots")
 			s, err := keyring.Select(keyring.Config{Service: "svc", Segment: keyring.SegmentSecrets}, getenv, noKeyring(t))
-			if err == nil {
-				t.Fatalf("the store opened with %s set: %v", v, s)
+			if err != nil {
+				t.Fatalf("the store did not open with %s set: %v", v, err)
 			}
-			for _, want := range []string{v, keyring.EnvStore, keyring.StoreGCP, "trust store"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("the error %q does not say %q", err, want)
-				}
+			if f.tokens != 1 {
+				t.Errorf("the open asked for %d tokens, want 1", f.tokens)
 			}
-			var se *keyring.SettingError
-			if !errors.As(err, &se) || errors.Is(err, keyring.ErrUnsupported) {
-				t.Errorf("%v is not a setting error", err)
-			}
-			if f.tokens != 0 || f.callCount() != 0 {
-				t.Fatalf("the open asked for %d tokens and made %d API calls", f.tokens, f.callCount())
+			if got, err := s.Read("gh-token"); err != nil || string(got) != "value-one" {
+				t.Errorf("Read with %s set: %q, %v", v, got, err)
 			}
 		})
-	}
-	// An empty variable is one the Go runtime ignores, and so does the open.
-	f := newFake(t)
-	useFake(t, f)
-	base := settings(f.project)
-	getenv := func(k string) string {
-		if k == "SSL_CERT_FILE" {
-			return ""
-		}
-		return base(k)
-	}
-	if _, err := keyring.Select(keyring.Config{Service: "svc", Segment: keyring.SegmentSecrets}, getenv, noKeyring(t)); err != nil {
-		t.Fatalf("the store with SSL_CERT_FILE empty: %v", err)
 	}
 }

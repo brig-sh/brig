@@ -850,10 +850,13 @@ host's disk (see [A server with no keyring](secrets.md#a-server-with-no-keyring)
 The login token and the host record of Brig Enterprise move with it. Brig
 reaches the store as the VM's service account, with a token from the VM's
 metadata server that it holds in memory. It sends that token and every
-value only directly and over the system's own trust store: it ignores the
-proxy variables, and it does not open when `SSL_CERT_FILE` or `SSL_CERT_DIR`
-is set, because on Linux Go reads those for its trust store itself and a
-certificate authority from the environment could read the token in transit.
+value directly, ignoring the proxy variables, and verifies Google's
+certificates against the roots Go loads. On Linux Go reads `SSL_CERT_FILE`
+and `SSL_CERT_DIR` for those roots, and the store honours them, so it can be
+used with a deployment's own trust store. So whoever can set `SSL_CERT_FILE`
+or `SSL_CERT_DIR` in the environment of a Brig process that uses this store
+can intercept its calls to Secret Manager, and read every secret and the
+access token in transit. Brig does not ask before it trusts them.
 Anything that can act as that
 service account can read every secret in the store: a process on the host
 that can reach the metadata server, another VM or workload that runs as the

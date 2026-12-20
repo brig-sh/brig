@@ -959,22 +959,20 @@ if another broker took its place after Brig checked.
 When both select the keyring, the project and the prefix are not compared,
 since the keyring ignores them.
 
-**No proxy, and only the system's trust store.** The store reaches the
-metadata server and Secret Manager directly, and ignores `HTTPS_PROXY`,
-`HTTP_PROXY` and `NO_PROXY`. It does not open when `SSL_CERT_FILE` or
-`SSL_CERT_DIR` is set in the environment of the process that opens it, and
-the error names the variable. Every request carries the VM's token, and a
-write carries the value, so a proxy or a certificate authority set in the
-environment would see them, and the store has no one to ask before it
-trusts one. It refuses the trust-store variables rather than ignoring them
-because on Linux Go reads them itself when it loads the system roots. With
-either set, every command that opens the store fails. Brig starts the route
-broker without either variable under its own name, so the broker opens the
-store. The broker hands both back to the MCP credential helper, so with
-either set where the broker started, the helper cannot read the login token.
-In Brig Enterprise the host agent inherits both, so with either set it
-cannot read the host record, and it neither reports nor contains. Unset both
-for Brig on a host that uses this store.
+**No proxy, and the trust store Go loads.** The store reaches the metadata
+server and Secret Manager directly, and ignores `HTTPS_PROXY`, `HTTP_PROXY`
+and `NO_PROXY`. It verifies Google's certificates against the roots Go
+loads, and on Linux Go reads `SSL_CERT_FILE` and `SSL_CERT_DIR` when it
+loads them, so the store honours both and can be used where a deployment
+sets its own trust store. The consequence: whoever can set `SSL_CERT_FILE`
+or `SSL_CERT_DIR` in the environment of a Brig process that uses this store
+can intercept its calls to Secret Manager, and read every secret and the
+access token in transit. Every request carries the VM's token, a read
+carries a value back, and a write carries one out. Unlike `brig login`,
+which asks before it trusts them for its own requests, the store does not
+ask. Set them only where you control the environment of every Brig process
+on the host that opens the store, the MCP credential helper and the host
+agent of Brig Enterprise included.
 
 **The identity is the VM's.** Brig asks the VM's metadata server for an
 access token of the VM's default service account, and keeps it in memory

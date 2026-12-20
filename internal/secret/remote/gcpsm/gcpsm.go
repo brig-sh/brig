@@ -18,9 +18,10 @@
 // on that name cannot hand brig a token of its choosing. No request goes
 // through an HTTP proxy, whatever the environment says, and no request
 // follows a redirect: a redirect would take the bearer token, or the value,
-// to another host. The store does not open when SSL_CERT_FILE or
-// SSL_CERT_DIR is set (see open), so the token goes only over the system's
-// own trust store.
+// to another host. Google's certificates are verified against the roots Go
+// loads, which on Linux include SSL_CERT_FILE and SSL_CERT_DIR: whoever sets
+// either for a brig process can read the token and every value in transit
+// (see open).
 //
 // # Mapping
 //

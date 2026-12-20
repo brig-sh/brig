@@ -2,8 +2,6 @@ package gcpsm
 
 import (
 	"context"
-	"fmt"
-	"os"
 
 	"github.com/brig-sh/brig/internal/secret/internal/keyring"
 	"github.com/brig-sh/brig/internal/secret/remote"
@@ -20,10 +18,6 @@ func init() { keyring.RegisterRemote(keyring.StoreGCP, open) }
 // newDriver is New, and a test's driver pointed at its own servers.
 var newDriver = New
 
-// trustStoreVars are the variables the Go runtime reads for the system's
-// trust store on Linux.
-var trustStoreVars = []string{"SSL_CERT_FILE", "SSL_CERT_DIR"}
-
 // open returns the store of one service over the driver, once the machine's
 // identity has answered: a host that is not a Google Cloud VM, or whose VM
 // has no service account, learns so when the store opens and before a
@@ -34,23 +28,14 @@ var trustStoreVars = []string{"SSL_CERT_FILE", "SSL_CERT_DIR"}
 // Manager is learnt at the first call. brig doctor asks with Driver.Check,
 // through the store's Check; an ordinary command does not pay for it.
 //
-// It refuses to open when SSL_CERT_FILE or SSL_CERT_DIR is set. The driver
-// sends the machine's token and every value to the API, and a trust store
-// from the environment would let whoever set it read both in transit. It is
-// a refusal rather than the variable ignored because on Linux the Go runtime
-// reads both itself when it loads the system roots, and the driver cannot
-// stop that short of loading the roots itself.
+// SSL_CERT_FILE and SSL_CERT_DIR are honoured, so the store can be used where
+// a deployment sets its own trust store. The driver verifies Google's
+// certificates against the roots Go loads, and on Linux Go reads both
+// variables when it loads them. The cost is plain: whoever can set either in
+// the environment of a brig process that uses this store can intercept its
+// calls to Secret Manager, and read every secret and the access token in
+// transit (docs/security.md).
 func open(r keyring.Remote) (keyring.Store, error) {
-	getenv := r.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	for _, v := range trustStoreVars {
-		if getenv(v) != "" {
-			return nil, fmt.Errorf("%s is set, and the %s store sends the machine's token only over the system's own "+
-				"trust store, so it does not open with one from the environment; unset %s for brig", v, Kind, v)
-		}
-	}
 	d, err := newDriver(r.Project)
 	if err != nil {
 		return nil, err
