@@ -24,8 +24,8 @@ execution envelope and everything that would be forwarded, by name and never by
 value, and is usually the quickest way to show a credential problem without
 pasting a secret.
 
-If the sandbox boots but misbehaves, say which runtime is underneath: `brig
-info` reports the backend, and `hull ps` / `nerdctl ps` shows the instance.
+If the sandbox boots but misbehaves, say which backend is underneath: `brig
+info` reports it, and `hull ps` shows the instance.
 -->
 
 1.
@@ -47,7 +47,7 @@ info` reports the backend, and `hull ps` / `nerdctl ps` shows the instance.
 - Host OS: <!-- e.g. macOS 26.3, or Ubuntu 24.04 -->
 - Architecture: <!-- arm64 | amd64 -->
 - brig version: <!-- run `brig version` and paste its output -->
-- Runtime and version: <!-- hull --version, or nerdctl --version -->
+- Runtime and version: <!-- hull --version -->
 - Profile: <!-- claude-code, codex, ... or a file-backed one -->
 - Installed how: <!-- Homebrew cask | install.sh | make build -->
 - Commit: <!-- git rev-parse HEAD, if built from source -->

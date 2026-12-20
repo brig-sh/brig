@@ -310,8 +310,8 @@ homebrew_casks:
     skip_upload: auto
     caveats: |
       On macOS, brig drives hull, which brew installed alongside this cask. On
-      Linux, it drives hull when a hull is on PATH, and nerdctl otherwise. The
-      runtime bundle that install.sh installs carries both.
+      Linux, it drives the hull of the runtime bundle that install.sh
+      installs.
 
       Guest images are verified with cosign before boot. An image brig-sh did
       not publish is reported and booted anyway -- bring-your-own images are a
@@ -359,7 +359,8 @@ homebrew_casks:
       Enterprise code, and LICENSE covers the rest.
 
       On macOS, brig drives hull, which brew installed alongside this cask. On
-      Linux, it drives hull when a hull is on PATH, and nerdctl otherwise.
+      Linux, it drives the hull of the runtime bundle that install.sh
+      installs.
 
       Start with:
         brig login
