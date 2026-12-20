@@ -25,7 +25,7 @@ the same two codes ([Exit codes](cli.md#exit-codes)).
 | Line | Exit status |
 |---|---|
 | `runtime`, with a missing or broken runtime, or a hull older than Brig needs | `4` |
-| `secrets`, with a secret store that does not open | `6` |
+| `secrets`, with a secret store that does not open, or a remote store that refuses a list | `6` |
 | Every other line, a `!!` line included | `0`. The line prints its fix. |
 
 `brig doctor` prints `!!` and exits `0` in these two verification cases, but

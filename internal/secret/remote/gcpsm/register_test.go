@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -166,5 +167,85 @@ func TestTheSameNameUnderTwoServicesIsTwoIDs(t *testing.T) {
 	list, err := secrets.List()
 	if err != nil || len(list) != 1 || list[0].Name != "gh-token" {
 		t.Fatalf("brig secret's list after the login was deleted: %+v, %v", list, err)
+	}
+}
+
+// The three refusals the documents list, each a 403 from the API: a service
+// account with no role, a VM without the cloud-platform scope, and a project
+// with the API disabled. Opening the store does not see them, as it fetches
+// the token alone; the store's Check, brig doctor's call, fails on each with
+// the driver's message, after one list of at most one secret.
+func TestCheckFailsOnEachRefusalThatOpeningMisses(t *testing.T) {
+	for name, message := range map[string]string{
+		"no role":         "Permission 'secretmanager.secrets.list' denied for resource 'projects/brig-test-project' (or it may not exist).",
+		"no scope":        "Request had insufficient authentication scopes.",
+		"API not enabled": "Secret Manager API has not been used in project 123456789012 before or it is disabled.",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			f.forbid, f.forbidMessage = true, message
+			useFake(t, f)
+			s, err := keyring.Select(keyring.Config{Service: "svc", Segment: keyring.SegmentSecrets}, settings(f.project), noKeyring(t))
+			if err != nil {
+				t.Fatalf("opening under a 403: %v; the open makes no API call, so it succeeds", err)
+			}
+			if n := f.callCount(); n != 0 {
+				t.Fatalf("opening made %d API calls", n)
+			}
+			c, ok := s.(keyring.Checker)
+			if !ok {
+				t.Fatalf("the store %T has no Check", s)
+			}
+			err = c.Check()
+			if err == nil {
+				t.Fatal("Check passed under a 403")
+			}
+			for _, want := range []string{"403", "PERMISSION_DENIED", f.project, "roles/secretmanager.admin",
+				"cloud-platform", "API enabled", message} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error %q does not say %q", err, want)
+				}
+			}
+			calls := f.callsSince(0)
+			if len(calls) != 1 || !strings.HasPrefix(calls[0], "GET /v1/projects/"+f.project+"/secrets?") ||
+				(!strings.Contains(calls[0], "pageSize=1&") && !strings.HasSuffix(calls[0], "pageSize=1")) {
+				t.Fatalf("Check made %q, want one list of one secret", calls)
+			}
+		})
+	}
+}
+
+// Check under a project that serves the store passes, and reads no value.
+func TestCheckPassesWhereTheAPIServes(t *testing.T) {
+	f := newFake(t)
+	useFake(t, f)
+	f.put("brig-s-gh--token", nil, []byte("value-not-read"))
+	s, err := keyring.Select(keyring.Config{Service: "svc", Segment: keyring.SegmentSecrets}, settings(f.project), noKeyring(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.(keyring.Checker).Check(); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.callsMatching(":access"); n != 0 {
+		t.Fatalf("Check accessed %d versions", n)
+	}
+}
+
+// An ordinary command pays for no check: `brig secret ls` opens the store
+// and lists, and the API sees the list alone.
+func TestListMakesNoExtraRequest(t *testing.T) {
+	f := newFake(t)
+	useFake(t, f)
+	s, err := keyring.Select(keyring.Config{Service: "svc", Segment: keyring.SegmentSecrets}, settings(f.project), noKeyring(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.List(); err != nil {
+		t.Fatal(err)
+	}
+	calls := f.callsSince(0)
+	if len(calls) != 1 || !strings.Contains(calls[0], "pageSize="+strconv.Itoa(pageSize)) {
+		t.Fatalf("open and List made %q, want the one list", calls)
 	}
 }

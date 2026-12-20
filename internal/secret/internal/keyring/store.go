@@ -99,6 +99,19 @@ type ContextStore interface {
 	WithContext(ctx context.Context) Store
 }
 
+// Checker is a Store that can prove it is usable with one cheap call that
+// reads no value, as every command would use it.
+//
+// Optional, like Annotator. Opening a remote store asks only for the
+// machine's identity, so a store whose every call the provider would refuse
+// opened cleanly and brig doctor passed it. brig doctor calls Check; no other
+// command does, so opening a store for one costs no extra request.
+type Checker interface {
+	Store
+	// Check makes the call and returns its error, or nil.
+	Check() error
+}
+
 // Config names the keychain service a store works in.
 type Config struct {
 	// Service is the namespace every item carries. It is a label, not an
