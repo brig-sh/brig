@@ -4,8 +4,11 @@
 // Package tpmkey holds the ECDSA P-384 half of a host's composite signing key
 // (internal/compsig) in a TPM 2.0, on Linux. A copy of the host record alone
 // then cannot sign as that host: the Control Room verifies both halves, and
-// this half signs only inside the TPM it was made in. A TPM cannot hold the
-// ML-DSA-87 half, so that half stays in software; Signer joins the two.
+// this half signs only inside the TPM it was made in. Brig does not put the
+// ML-DSA-87 half in a TPM, so that half stays in software; Signer joins the
+// two. Brig asks a TPM only for ECC P-384, which TPMs commonly have, and few
+// TPMs implement the ML-DSA that the TPM 2.0 library specification added in
+// version 1.85.
 //
 // The key is a primary key in the owner hierarchy, so nothing is written to
 // the TPM's persistent storage. The TPM derives a primary key from its own
