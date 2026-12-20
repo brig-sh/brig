@@ -481,6 +481,10 @@ reason and the keychain account of the item. `--unreadable` deletes such a
 record and nothing else. If the record was a laptop's, that throws away the
 policy its runs obeyed and the signing key it pinned. Given for a record that
 can be read, `--unreadable` is refused and Brig says that it is not needed.
+A secret store that does not answer, such as a remote store that is down, is
+not a record that Brig cannot read: the record may be there and intact, so
+`brig host leave` changes nothing, with or without `--unreadable`, says what
+failed and exits 1. Run it again once the store answers.
 
 ### `brig host introspection`
 

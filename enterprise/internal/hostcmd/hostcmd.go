@@ -166,7 +166,9 @@ brig login leaves. It refuses a record it cannot read, which may be either
 kind, and names its keychain account. --unreadable deletes such a record and
 nothing else: if it was a laptop's, that throws away the policy its runs
 obeyed and the signing key it pinned. Given for a record that can be read,
---unreadable is refused.
+--unreadable is refused. A store that does not answer, such as a remote store
+that is down, is not a record it cannot read: leave changes nothing then, with
+or without --unreadable.
 
 brig help lists every command, every flag and every setting.
 `
