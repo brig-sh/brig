@@ -72,6 +72,9 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	// brig host enroll made a managed host's record with a one-time token.
 	// An enrollment over it would turn the host into a laptop that nobody
 	// asked for, so it is left alone, before any request.
+	keptManaged := func() {
+		skip(fmt.Sprintf("this host is enrolled with %s as a managed host, and brig login does not replace that record. brig host status %s shows it", d, d))
+	}
 	switch managed, err := managedRecord(store, d); {
 	case err != nil:
 		// A record that cannot be read may be a managed host's. The save
@@ -79,7 +82,7 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		skip(fmt.Sprintf("cannot read the host record for %s, so brig login did not enroll this host: %s", d, err))
 		return
 	case managed:
-		skip(fmt.Sprintf("this host is enrolled with %s as a managed host, and brig login does not replace that record. brig host status %s shows it", d, d))
+		keptManaged()
 		return
 	}
 	rec, err := hostlease.Enroll(ctx, hostDeps(), d, token)
@@ -123,6 +126,12 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		rec.Contain = askContain(out, d)
 	}
 	if err := store.Save(rec); err != nil {
+		// brig host enroll saved a managed record since the check above.
+		var kerr *hostlease.KindError
+		if errors.As(err, &kerr) {
+			keptManaged()
+			return
+		}
 		if errors.Is(err, hostlease.ErrSigningKeyChanged) {
 			fmt.Fprintf(out, "The server's signing key changed, so the host record for %s was kept as it was. To trust the new key, run brig logout %s, then brig login %s.\n", d, d, d)
 			return

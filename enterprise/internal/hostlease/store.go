@@ -20,11 +20,33 @@ var ErrNotFound = hostrecord.ErrNotFound
 // ErrNoKeychain is returned by OpenStore for a host with no keychain.
 var ErrNoKeychain = hostrecord.ErrUnsupported
 
+// KindError is returned by Save for a record that would replace one of the
+// other kind: a managed host's over a laptop's, or a laptop's over a managed
+// host's. A laptop's record holds the policy its runs obey and its pin, and a
+// managed host's record is not a sign-in's, so neither replaces the other.
+// The record kept is the earlier one, and the fields describe it.
+type KindError struct {
+	// Managed says the record kept is a managed host's.
+	Managed bool
+	// Marker says the record kept is the revocation marker brig login leaves
+	// when the deployment revoked a host it had no record of.
+	Marker bool
+}
+
+func (e *KindError) Error() string {
+	if e.Managed {
+		return "the host record is a managed host's, and an enrollment by brig login does not replace it"
+	}
+	return "the host record is one brig login made, and a managed host's enrollment does not replace it"
+}
+
 // Store keeps one HostRecord per deployment URL.
 type Store interface {
 	// Save keeps r under r.Deployment and replaces an earlier record, unless
-	// the earlier one pinned another signing key or algorithm: then it
-	// returns ErrSigningKeyChanged and keeps the earlier record.
+	// the earlier one is of the other kind, managed or not: then it returns a
+	// *KindError; or unless the earlier one pinned another signing key or
+	// algorithm: then it returns ErrSigningKeyChanged. Either way it keeps the
+	// earlier record.
 	Save(r HostRecord) error
 	// Load returns the record of the deployment, or ErrNotFound.
 	Load(deployment string) (HostRecord, error)
@@ -65,6 +87,11 @@ func (s *blobStore) Save(r HostRecord) error {
 	old, err := s.Load(r.Deployment)
 	switch {
 	case err == nil:
+		// The callers check the kind before the request, but another
+		// enrollment can save a record between that check and this save.
+		if old.Managed != r.Managed {
+			return &KindError{Managed: old.Managed, Marker: !old.Managed && old.Revoked && old.ConnectorID == ""}
+		}
 		// A revoked marker made before any key was known pins nothing.
 		pinned := old.SigningKeyID != "" || len(old.SigningPublicKey) != 0
 		// The algorithm is part of the pin: a record pinned to ed25519 is

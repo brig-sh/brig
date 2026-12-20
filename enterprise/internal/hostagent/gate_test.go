@@ -38,6 +38,8 @@ func TestGateRefuses(t *testing.T) {
 			g.OpenStore = func(context.Context) (hostlease.Store, error) { return hostlease.NewMemoryStore(), nil }
 		}},
 		{"managed record", func(t *testing.T, e *env, g *gate) {
+			// A managed record does not replace a laptop's.
+			_ = e.store.Delete(e.rec.Deployment)
 			e.rec.Managed = true
 			e.save(t)
 		}},
@@ -180,6 +182,8 @@ func TestGateWithProductionDefaultsDoesNotPanic(t *testing.T) {
 func TestTheAgentDoesNotStartForAManagedHost(t *testing.T) {
 	e, room, srv := startAgentRoom(t)
 	defer srv.Close()
+	// A managed record does not replace a laptop's.
+	_ = e.store.Delete(e.rec.Deployment)
 	e.rec.Managed = true
 	e.save(t)
 	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
