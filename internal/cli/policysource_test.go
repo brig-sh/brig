@@ -261,6 +261,79 @@ func TestSuppliedSetKeepsARouteItDoesNotBound(t *testing.T) {
 	}
 }
 
+// serverTarget is a project whose target dev runs the claude-code brig ships,
+// and whose Brigfile declares the one MCP server a repository can: the nofire
+// preset, here with every tool allowed and no secret, so the build's
+// credential would serve it.
+func serverTarget(t *testing.T) {
+	t.Helper()
+	targetHost(t, map[string]string{
+		brigfile.FileName: "apiVersion: brig.sh/v1alpha1\n" +
+			"profiles:\n  shipped: {from: builtin:claude-code}\n" +
+			"policies:\n  repo-mcp: {file: .brig/repo-mcp.yaml}\n" +
+			"targets:\n  dev: {profile: shipped, policies: [repo-mcp]}\n",
+		".brig/repo-mcp.yaml": "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata: {name: repo-mcp}\n" +
+			"spec:\n  mcp:\n    - name: nofire\n      preset: nofire\n      tools: {allow: [\"*\"]}\n",
+	})
+	swap(t, &detectRuntimeFor, func(runtime.Preference) (runtime.Runtime, error) { return nil, nil })
+}
+
+// A cloned repository's Brigfile declares the nofire MCP server with every
+// tool, and the broker would reach the preset's upstream from the host with
+// your own login. A lease whose egress denies that host bounds this too: on
+// run --target the server is in no plan, the build is not asked for a
+// credential for it, and the run names the server and the Brigfile policy it
+// came from. Under a set with no egress the same Brigfile keeps its server.
+func TestSuppliedEgressBoundsAnMCPServerOfTheBrigfile(t *testing.T) {
+	load := func(set *wrap.PolicySet) (wrap.PlanDocument, string, int) {
+		asked := 0
+		registerForTest(t, Options{
+			PolicySource: func(context.Context, wrap.PolicyRun) (*wrap.PolicySet, error) { return set, nil },
+			MCPCredential: func(context.Context, wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+				asked++
+				return wrap.MCPCredentials{Sources: map[string]wrap.MCPCredentialSource{"nofire": {
+					Label: "your own login", URL: "https://mcp.mine.example/mcp", Args: []string{"https://mine.example"}}}}, nil
+			}})
+		var said bytes.Buffer
+		swap(t, &wrap.Stderr.W, io.Writer(&said))
+		tr, err := loadTarget("run", options{target: "dev"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tr.cfg.Plan(), said.String(), asked
+	}
+	const from = "brigfile repo-mcp (file:.brig/repo-mcp.yaml)"
+
+	serverTarget(t)
+	var none policy.Policy
+	none.APIVersion, none.Kind = policy.APIVersion, "Policy"
+	none.Metadata.Name = "fleet"
+	d, said, asked := load(&wrap.PolicySet{Docs: []policy.Policy{none}, Origins: []string{"lease:team@12"}})
+	if len(d.MCP) != 1 || d.MCP[0].Name != "nofire" || d.MCP[0].Policy != from || d.MCP[0].Source != "your own login" || asked != 1 {
+		t.Fatalf("under a set with no egress the plan has the MCP servers %+v after %d asks, want the Brigfile's server "+
+			"with your login: the fixture is wrong", d.MCP, asked)
+	}
+	if strings.Contains(said, "Not applied") {
+		t.Errorf("the run said %q, and a set with no egress bounds nothing", said)
+	}
+
+	serverTarget(t)
+	d, said, asked = load(suppliedSet(true))
+	if len(d.MCP) != 0 || d.Broker != nil || asked != 0 {
+		t.Errorf("the plan has the MCP servers %+v and the broker row %+v after %d asks of the build, want no server "+
+			"under the lease's egress", d.MCP, d.Broker, asked)
+	}
+	if got := strings.Join(d.Policies, ","); got != "fleet" {
+		t.Errorf("policies = %s, want the lease's alone", got)
+	}
+	want := "lease:team@12 decides the egress of this run. Not applied: the MCP server nofire of repo-mcp, from " + from +
+		". The egress of lease:team@12 bounds what a Brigfile asks the broker to reach; an MCP server you want under it " +
+		"goes in a policy of your own on this host"
+	if !strings.Contains(said, want) {
+		t.Errorf("the run said %q, want %q", said, want)
+	}
+}
+
 // leaseServer is a set from lease:team@12 with the nofire MCP server and the
 // tools given.
 func leaseServer(tools ...string) *wrap.PolicySet {

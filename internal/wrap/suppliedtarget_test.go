@@ -24,9 +24,32 @@ const (
 
 // repoRouteAndServer is a policy as a repository could write one: a route
 // that is not passthrough, to an upstream the lease's egress does not allow,
-// with a secret from the person's store, and an MCP server with an upstream
-// and a secret of its own.
+// with a secret from the person's store, and an MCP server. A Brigfile can
+// declare a server through a preset alone (refuseMCPWithoutPreset in
+// internal/brigfile), so the server is the nofire preset, with every tool
+// allowed and a secret from the person's store: it names no url.
 const repoRouteAndServer = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: repo}
+spec:
+  routes:
+    - name: forge
+      upstream: https://git.example.com
+      credential: {secretRef: {name: forge-token}}
+      inject: {basicAuth: {username: x-access-token}}
+      guest: {git: {insteadOf: ["https://git.example.com/"]}}
+  mcp:
+    - name: nofire
+      preset: nofire
+      credential: {secretRef: {name: nofire-token}}
+      tools: {allow: ["*"]}
+`
+
+// ownRouteAndServer is a policy only the person can write, attached on the
+// host: the route of repoRouteAndServer, and an MCP server with an upstream
+// and a secret of its own, which is not the lease's preset and so stays
+// beside the lease's server.
+const ownRouteAndServer = `apiVersion: brig.sh/v1alpha1
 kind: Policy
 metadata: {name: repo}
 spec:
@@ -114,9 +137,11 @@ func ownSet(t *testing.T, doc, origin string) *PolicySet {
 // A repository asks for a route in its Brigfile, and the broker would reach
 // the route's upstream from the host whatever the guest's egress says. Under
 // a lease with egress that ask is not granted: the route and the MCP server
-// with a url are in no plan and no registration, the secrets they name stay
-// on the host and out of the guest, and one line names each with the policy
-// it came from. A policy whose origin the caller did not give is taken for
+// are in no plan and no registration, the secrets they name stay on the host
+// and out of the guest, and one line names each with the policy it came
+// from. The server is a preset server, the only kind a Brigfile can hold,
+// and the broker would reach the preset's upstream from the host as it would
+// the route's. A policy whose origin the caller did not give is taken for
 // the repository's too.
 func TestASuppliedEgressBoundsABrigfilesRoutes(t *testing.T) {
 	for name, origin := range map[string]string{"a Brigfile's policy": fromBrigfile, "a policy with no origin": ""} {
@@ -128,9 +153,9 @@ func TestASuppliedEgressBoundsABrigfilesRoutes(t *testing.T) {
 			}
 			want := "brig: lease:team@12 decides the egress of this run. Not applied: " +
 				"the route forge of " + of + ", whose secret forge-token stays on the host; " +
-				"the MCP server other of " + of + ", whose secret other-mcp stays on the host. " +
+				"the MCP server nofire of " + of + ", whose secret nofire-token stays on the host. " +
 				"The egress of lease:team@12 bounds what a Brigfile asks the broker to reach; " +
-				"a route you want under it goes in a policy of your own on this host\n"
+				"a route or an MCP server you want under it goes in a policy of your own on this host\n"
 			if out != want {
 				t.Errorf("Load printed %q, want the one line %q", out, want)
 			}
@@ -159,18 +184,18 @@ func TestASuppliedEgressBoundsABrigfilesRoutes(t *testing.T) {
 			}
 			// Withheld, and read by nobody: the broker has no route to send
 			// them on.
-			if !slices.Equal(c.routeSkipped, []string{"forge-token", "other-mcp"}) || len(c.storeSecrets()) != 0 {
+			if !slices.Equal(c.routeSkipped, []string{"forge-token", "nofire-token"}) || len(c.storeSecrets()) != 0 {
 				t.Errorf("kept on the host %v and read by the broker %v, want both kept and none read",
 					c.routeSkipped, c.storeSecrets())
 			}
 			env := envOf(c.execSpec(set, []string{"claude"}, false).Env)
-			for secret, bound := range map[string]string{"forge-token": "FORGE_TOKEN", "other-mcp": "OTHER_TOKEN"} {
+			for secret, bound := range map[string]string{"forge-token": "FORGE_TOKEN", "nofire-token": "NOFIRE_TOKEN"} {
 				if _, ok := env[bound]; ok || delivers(c, secret) {
 					t.Errorf("the guest got %s, the secret of what is not applied", secret)
 				}
 			}
 			for _, v := range env {
-				if strings.Contains(v.Value, "forge-secret-value") || strings.Contains(v.Value, "other-secret-value") {
+				if strings.Contains(v.Value, "forge-secret-value") || strings.Contains(v.Value, nofireSecret) {
 					t.Errorf("a secret reached the guest's environment in %s", v.Name)
 				}
 			}
@@ -178,19 +203,19 @@ func TestASuppliedEgressBoundsABrigfilesRoutes(t *testing.T) {
 	}
 }
 
-// Two runs keep the route the first loses. A lease with no egress bounds
-// nothing, so a Brigfile's route applies under it as with no lease. And a
-// policy the person attached on the host is theirs: its route stays under a
-// lease with egress, registered with their secret on the host.
+// Two runs keep the route the first loses, and the MCP server with it. A
+// lease with no egress bounds nothing, so a Brigfile's route and its server
+// apply under it as with no lease. And a policy the person attached on the
+// host is theirs: its route and its server stay under a lease with egress,
+// registered with their secrets on the host.
 func TestASuppliedSetTakesNoRouteItDoesNotBound(t *testing.T) {
-	var runs []MCPCredentialRun
 	for name, tc := range map[string]struct {
 		origin string
 		lease  *PolicySet
 		hook   MCPCredential
 		from   string
 	}{
-		"a Brigfile's route under a lease with no egress": {fromBrigfile, leaseSet(false, true), buildsCredential(&runs), fromBrigfile},
+		"a Brigfile's route under a lease with no egress": {fromBrigfile, leaseSet(false, false), nil, fromBrigfile},
 		"the person's route under a lease with egress":    {fromAttachment, leaseSet(true, false), nil, fromAttachment},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -208,14 +233,153 @@ func TestASuppliedSetTakesNoRouteItDoesNotBound(t *testing.T) {
 				broker.registered[0].Routes[0].Route.Name != "forge" {
 				t.Fatalf("routes registered %+v, want forge", broker.registered)
 			}
-			if _, ok := servers["other"]; !ok {
-				t.Errorf("MCP servers registered %+v, want the policy's own server other", servers)
+			if sv, ok := servers["nofire"]; !ok || len(servers) != 1 || sv.Policy != "repo" || sv.Server.Credential == nil ||
+				sv.Server.Credential.SecretRef.Name != "nofire-token" || !slices.Equal(sv.Server.Tools.Allow, []string{"*"}) {
+				t.Errorf("MCP servers registered %+v, want the policy's own server nofire, with its secret and its tools", servers)
 			}
 			// Kept on the host by the route itself, and read by the broker.
 			if delivers(c, "forge-token") || !slices.Contains(c.storeSecrets(), "forge-token") {
 				t.Errorf("forge-token is delivered, or not read by the broker: %v", c.storeSecrets())
 			}
 		})
+	}
+}
+
+// repoNofire is the MCP server a repository can ask for in its Brigfile: the
+// nofire preset with every tool allowed. It names no credential, so the
+// build's hook would serve it with the person's own login, and no url, since
+// the preset sets one when it is expanded.
+const repoNofire = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: repo}
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      tools: {allow: ["*"]}
+`
+
+// A repository asks for the nofire preset with every tool in its Brigfile.
+// The broker would reach the preset's upstream from the host, with the
+// person's own login, whatever the lease's egress says of that host. Under a
+// lease with egress and no server of its own that ask is not granted: the
+// server is in no plan and no approval, the build is not asked for a
+// credential for it, nothing registers it with the broker, the guest gets no
+// MCP token, and one line names the server and the policy it came from.
+func TestASuppliedEgressLeavesOutABrigfilesPresetServer(t *testing.T) {
+	for name, origin := range map[string]string{"a Brigfile's policy": fromBrigfile, "a policy with no origin": ""} {
+		t.Run(name, func(t *testing.T) {
+			var runs []MCPCredentialRun
+			c, rt, out := targetLeaseRun(t, ownSet(t, repoNofire, origin), leaseSource(leaseSet(true, false)),
+				buildsCredential(&runs), nil)
+			of := "repo"
+			if origin != "" {
+				of += ", from " + origin
+			}
+			want := "brig: lease:team@12 decides the egress of this run. Not applied: the MCP server nofire of " + of + ". " +
+				"The egress of lease:team@12 bounds what a Brigfile asks the broker to reach; " +
+				"an MCP server you want under it goes in a policy of your own on this host\n"
+			if out != want {
+				t.Errorf("Load printed %q, want the one line %q", out, want)
+			}
+			if len(runs) != 0 {
+				t.Errorf("the build was asked for a credential for %+v, want it asked for nothing", runs)
+			}
+			if len(c.mcp) != 0 || len(c.mcpUnserved) != 0 || len(c.planMCP()) != 0 || c.MCPConfig() != "" ||
+				slices.Contains(c.services, mcpKind) {
+				t.Errorf("the run has MCP servers %+v, the MCP configuration %q and the services %v, want none",
+					c.planMCP(), c.MCPConfig(), c.services)
+			}
+			if !slices.Equal(c.Policies, []string{"fleet"}) || !slices.Equal(allowedHosts(c), []string{"lease.example"}) {
+				t.Errorf("policies %v and hosts %v, want the lease's alone", c.Policies, allowedHosts(c))
+			}
+			if s := admitted(t, c); len(s.MCP) != 0 {
+				t.Errorf("the approval covers MCP servers %+v, want none", s.MCP)
+			}
+			set, err := c.BuildEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			servers, broker := registeredMCP(t, c)
+			if rt.boots != 1 || len(servers) != 0 || len(broker.mcpRegistered) != 0 || len(broker.mcpMinted) != 0 {
+				t.Errorf("booted %d times, registered %+v and minted %+v, want a boot with no MCP server and no token",
+					rt.boots, broker.mcpRegistered, broker.mcpMinted)
+			}
+			if _, ok := envOf(c.execSpec(set, []string{"claude"}, false).Env)[mcpTokenVar]; ok {
+				t.Errorf("the guest got %s for a server that is not applied", mcpTokenVar)
+			}
+			if body, ok := rt.guestFiles[GuestMCPConfigPath]; ok {
+				t.Errorf("the guest has an MCP configuration, %s, and the run has no server", body)
+			}
+		})
+	}
+}
+
+// The runs beside it keep the server. A lease with no egress bounds nothing
+// a Brigfile asks for, so the repository's server applies under it as with
+// no lease, served with the credential the build has for a server of the
+// person's. And the same server in a policy the person attached on the host
+// is theirs: it stays under a lease with egress.
+func TestASuppliedSetTakesNoServerItDoesNotBound(t *testing.T) {
+	for name, tc := range map[string]struct {
+		origin string
+		lease  *PolicySet
+	}{
+		"a Brigfile's server under a lease with no egress": {fromBrigfile, leaseSet(false, false)},
+		"the person's server under a lease with egress":    {fromAttachment, leaseSet(true, false)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var runs []MCPCredentialRun
+			c, _, out := targetLeaseRun(t, ownSet(t, repoNofire, tc.origin), leaseSource(tc.lease), buildsCredential(&runs), nil)
+			if strings.Contains(out, "Not applied") || strings.Contains(out, "nofire") {
+				t.Errorf("Load printed %q, and nothing of the policy is taken out", out)
+			}
+			if len(runs) != 1 || len(runs[0].Servers) != 1 || runs[0].Servers[0].Name != "nofire" || runs[0].Servers[0].Supplied {
+				t.Errorf("the build was asked about %+v, want the one server, as one that is not the lease's", runs)
+			}
+			if got := c.planMCP(); len(got) != 1 || got[0].Name != "nofire" || got[0].Policy != tc.origin ||
+				!slices.Equal(got[0].Tools, []string{"*"}) || got[0].Deployment != "" {
+				t.Fatalf("the plan's MCP servers are %+v, want nofire from %s", got, tc.origin)
+			}
+			admitted(t, c)
+			servers, broker := registeredMCP(t, c)
+			if sv, ok := servers["nofire"]; !ok || len(servers) != 1 || sv.Policy != "repo" || sv.Source == nil ||
+				!slices.Equal(sv.Server.Tools.Allow, []string{"*"}) {
+				t.Errorf("MCP servers registered %+v, want the policy's own server with the build's credential", servers)
+			}
+			if len(broker.mcpMinted) != 1 {
+				t.Errorf("minted %+v, want one MCP token", broker.mcpMinted)
+			}
+		})
+	}
+}
+
+// A lease with no egress takes one thing from a Brigfile: the preset it names
+// itself. The repository's route applies as with no lease, and its nofire
+// server gives way to the lease's, with the lease's tools, as a server of the
+// person's does. The secret the repository's server names stays on the host.
+func TestASuppliedPresetTakesABrigfilesServerOfThatPreset(t *testing.T) {
+	var runs []MCPCredentialRun
+	c, _, out := targetLeaseRun(t, ownSet(t, repoRouteAndServer, fromBrigfile), leaseSource(leaseSet(false, true)),
+		buildsCredential(&runs), nil)
+	want := "brig: lease:team@12 decides the nofire MCP server of this run, and your policies apply for the rest: repo. " +
+		"Not applied: the MCP server nofire of repo, whose secret nofire-token stays on the host " +
+		"(the name nofire is taken by lease:team@12)\n"
+	if out != want {
+		t.Errorf("Load printed %q, want the one line %q", out, want)
+	}
+	if got := c.planRoutes(); len(got) != 1 || got[0].Name != "forge" || got[0].Policy != fromBrigfile {
+		t.Errorf("the plan's routes are %+v, want the Brigfile's route forge", got)
+	}
+	admitted(t, c)
+	servers, _ := registeredMCP(t, c)
+	if sv, ok := servers["nofire"]; !ok || len(servers) != 1 || sv.Policy != "fleet" || sv.Server.Credential != nil ||
+		!slices.Equal(sv.Server.Tools.Allow, leaseTools) {
+		t.Errorf("MCP servers registered %+v, want the lease's server alone, with the lease's tools", servers)
+	}
+	if delivers(c, "nofire-token") || !slices.Contains(c.routeSkipped, "nofire-token") || slices.Contains(c.storeSecrets(), "nofire-token") {
+		t.Errorf("nofire-token is delivered, not kept on the host, or read by the broker: kept %v, read %v",
+			c.routeSkipped, c.storeSecrets())
 	}
 }
 
@@ -267,7 +431,7 @@ func TestAnApprovalHoldsWhileTheSuppliedServerIsUnserved(t *testing.T) {
 	var runs []MCPCredentialRun
 	lease := leaseSource(leaseSet(true, true))
 	host := targetLeaseHost(t, nil)
-	served, _, _ := targetLeaseLoad(t, host, ownSet(t, repoRouteAndServer, fromAttachment), lease, buildsCredential(&runs))
+	served, _, _ := targetLeaseLoad(t, host, ownSet(t, ownRouteAndServer, fromAttachment), lease, buildsCredential(&runs))
 	was := subjectOf(t, served)
 	if len(was.MCP) != 2 || was.MCP[0].Name != "nofire" || was.MCP[0].Policy != "lease:team@12" ||
 		!slices.Equal(was.MCP[0].Tools, leaseTools) {
@@ -277,7 +441,7 @@ func TestAnApprovalHoldsWhileTheSuppliedServerIsUnserved(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c, rt, out := targetLeaseLoad(t, host, ownSet(t, repoRouteAndServer, fromAttachment), lease, unreachable)
+	c, rt, out := targetLeaseLoad(t, host, ownSet(t, ownRouteAndServer, fromAttachment), lease, unreachable)
 	if !strings.Contains(out, "the MCP server nofire of lease:team@12 is not applied: https://lease.example could not be reached") {
 		t.Errorf("Load printed %q, want the server named as not applied, with why", out)
 	}
@@ -444,7 +608,7 @@ func TestAnApprovalAsksAgainWhenTheSuppliedServerSignsInAtAnotherDeployment(t *t
 func TestOnlyTheSuppliedServerCarriesTheDeployment(t *testing.T) {
 	var runs []MCPCredentialRun
 	host := targetLeaseHost(t, nil)
-	c, _, _ := targetLeaseLoad(t, host, ownSet(t, repoRouteAndServer, fromAttachment),
+	c, _, _ := targetLeaseLoad(t, host, ownSet(t, ownRouteAndServer, fromAttachment),
 		leaseSource(leaseSetOf("https://a.example", true, true)), buildsCredential(&runs))
 	named := subjectOf(t, c)
 	for _, m := range named.MCP {
@@ -461,7 +625,7 @@ func TestOnlyTheSuppliedServerCarriesTheDeployment(t *testing.T) {
 		}
 	}
 
-	c, _, _ = targetLeaseLoad(t, host, ownSet(t, repoRouteAndServer, fromAttachment),
+	c, _, _ = targetLeaseLoad(t, host, ownSet(t, ownRouteAndServer, fromAttachment),
 		leaseSource(leaseSet(true, true)), buildsCredential(&runs))
 	before := subjectOf(t, c)
 	if blob, err := json.Marshal(before.MCP); err != nil || strings.Contains(string(blob), "deployment") {
