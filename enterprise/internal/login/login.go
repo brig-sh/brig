@@ -729,7 +729,7 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	// it is kept too; the sign-in still goes, so a damaged keychain item does
 	// not keep a person signed in. It can as well be a laptop's, whose
 	// reporting agent already holds the record, so that agent is stopped.
-	// brig host enroll clears the marker.
+	// Once the record reads as a managed host's, a logout clears that marker.
 	var managed bool
 	var unread error
 	if store, err := openHostStore(); err == nil {
@@ -740,6 +740,7 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 		fmt.Fprintf(out, "Cannot read the host record for %s, so brig logout kept it, as it may be a managed host's: %s. brig logout goes on with the sign-in. To remove the record, run brig logout %s again once the keychain can read it, or run brig host leave %s --unreadable, which deletes the \"brig host\" item with the account %s whichever kind it is.\n", d, nofireauth.CleanLine(unread.Error()), d, d, hostlease.RecordAccount(d.String()))
 		stopAgent(out, d)
 	case managed:
+		clearLoggedOut(d)
 		fmt.Fprintf(out, "The host record for %s is a managed host's, which brig host enroll made, so brig logout kept it. brig host status %s shows it, and brig host leave %s removes it.\n", d, d, d)
 	default:
 		forgetHost(out, d)

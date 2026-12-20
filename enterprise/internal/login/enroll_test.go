@@ -647,6 +647,24 @@ func TestLogoutKeepsAHostRecordItCannotRead(t *testing.T) {
 	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); !stopped {
 		t.Error("logout left a laptop's reporting agent running: no stop marker")
 	}
+	// Once the record can be read, it is a managed host's: a logout clears
+	// the marker that the one above wrote, and no other.
+	openHostStore = func() (hostlease.Store, error) { return testHosts, nil }
+	if err := logoutCmd(io.Discard, []string{s.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if reason, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+		t.Errorf("the managed host is still stopped: %s", reason)
+	}
+	if err := hostlease.WriteStopMarker(dir, d.String(), "revoked", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := logoutCmd(io.Discard, []string{s.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if reason, _ := hostlease.ReadStopMarker(dir, d.String()); reason != "revoked" {
+		t.Errorf("logout changed a marker it did not write: %q", reason)
+	}
 	for _, w := range []string{"Cannot read the host record", hostlease.RecordAccount(d.String()), "kept it", "brig logout " + d.String() + " again", "brig host leave " + d.String() + " --unreadable", "Logged out of"} {
 		if !strings.Contains(out.String(), w) {
 			t.Errorf("out lacks %q: %q", w, out.String())

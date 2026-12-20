@@ -312,7 +312,8 @@ too. It stops the reporting agent, which can be a laptop's, and says how to
 remove the record later: run `brig logout` again once the keychain can read
 it, or run `brig host leave URL --unreadable`, which deletes the `brig host`
 item with the account that the message names. It still logs out of the
-sign-in.
+sign-in. If the record turns out to be a managed host's, the next
+`brig logout` that can read it lets the agent run again.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the

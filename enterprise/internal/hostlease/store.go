@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"time"
 
 	"github.com/brig-sh/brig/internal/secret/hostrecord"
@@ -58,7 +60,7 @@ type Store interface {
 	Probe() error
 }
 
-// probeKey is the key of the item Probe writes. It is not a URL, so its
+// probeKey begins the key of the item Probe writes. It is not a URL, so its
 // account is no deployment's.
 const probeKey = "brig host write probe"
 
@@ -101,6 +103,8 @@ func (s *blobStore) Save(r HostRecord) error {
 	case err == nil:
 		// The callers check the kind before the request, but another
 		// enrollment can save a record between that check and this save.
+		// This narrows that window to the one between the read above and the
+		// write below; the keychain has no compare-and-swap to close it.
 		if old.Managed != r.Managed {
 			return &KindError{Managed: old.Managed, Marker: !old.Managed && old.Revoked && old.ConnectorID == ""}
 		}
@@ -146,13 +150,14 @@ func (s *blobStore) Delete(deployment string) error { return s.b.Delete(deployme
 // Probe writes before a caller spends something it cannot get back on a store
 // that turns out to be read-only or locked: a read of a missing record on a
 // locked collection answers not found and raises no prompt, so only a write
-// shows it. The item left behind by a failed delete is overwritten by the next
-// probe and holds nothing.
+// shows it. The key holds the process id, so two enrollments at once do not
+// delete each other's item. One left behind by a failed delete holds nothing.
 func (s *blobStore) Probe() error {
-	if err := s.b.Save(probeKey, []byte("probe")); err != nil {
+	key := probeKey + " " + strconv.Itoa(os.Getpid())
+	if err := s.b.Save(key, []byte("probe")); err != nil {
 		return err
 	}
-	_ = s.b.Delete(probeKey)
+	_ = s.b.Delete(key)
 	return nil
 }
 
@@ -161,8 +166,21 @@ func (s *blobStore) Probe() error {
 // deployment no longer accepts; with no earlier record the marker holds the
 // deployment alone. The run-start decision refuses while the marker stands.
 func MarkRevoked(s Store, deployment string, now time.Time) error {
+	return markRevoked(s, deployment, now, true)
+}
+
+// MarkSignInRevoked is MarkRevoked for a refusal of a sign-in's enrollment,
+// which says nothing about a managed host: it leaves a managed record as it is
+// and returns a *KindError.
+func MarkSignInRevoked(s Store, deployment string, now time.Time) error {
+	return markRevoked(s, deployment, now, false)
+}
+
+func markRevoked(s Store, deployment string, now time.Time, managed bool) error {
 	rec, err := s.Load(deployment)
 	switch {
+	case err == nil && rec.Managed && !managed:
+		return &KindError{Managed: true}
 	case err == nil:
 	case errors.Is(err, ErrNotFound):
 		rec = HostRecord{Deployment: deployment}
