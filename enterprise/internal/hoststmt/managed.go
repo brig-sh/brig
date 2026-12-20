@@ -204,24 +204,36 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	// The statement names the sandbox twice. Names that disagreed would have
 	// the host act on one sandbox and answer for another.
 	profile, name, _ := strings.Cut(c.SandboxRef, "@")
-	// Both halves are slugs, so neither holds a second @, a slash or a NUL: the
-	// host names a VM and a directory after them.
-	return c, ok && isSlug(profile) && isSlug(name) &&
+	// Neither rule takes a second @, a slash or a NUL: the host names a VM and a
+	// directory after the two halves.
+	return c, ok && isProfileName(profile) && isSlug(name) &&
 		c.Sandbox == "brig-"+profile+"-"+name
 }
 
+// isProfileName reports whether s is a name brig loads a profile under:
+// lower-case letters and digits, and after the first character dots, dashes
+// and underscores. This rule and isSlug are written out because this package
+// imports only the standard library and compsig.
+func isProfileName(s string) bool {
+	return isLabelChars(s) && !strings.ContainsRune("._-", rune(s[0]))
+}
+
 // isSlug reports whether s is its own session.Slug, the rule brig run holds a
-// session label to: lower-case letters, digits, dot, dash and underscore, no
-// two dashes together, and no dash or dot at either end. It is written out
-// because this package imports only the standard library and compsig.
+// session label to: no two dashes together, and no dash or dot at either end.
 func isSlug(s string) bool {
+	return isLabelChars(s) && !strings.Contains(s, "--") && strings.Trim(s, "-.") == s
+}
+
+// isLabelChars reports whether s holds only lower-case letters, digits, dots,
+// dashes and underscores, and at least one of them.
+func isLabelChars(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '_' && c != '-' {
 			return false
 		}
 	}
-	return s != "" && !strings.Contains(s, "--") && strings.Trim(s, "-.") == s
+	return s != ""
 }
 
 // parseCreateArgs reads the four keys of a create, and the policy triple when
