@@ -42,8 +42,10 @@ type fake struct {
 	noFlavor bool
 	// failVersion makes every addVersion fail with this status.
 	failVersion int
-	// forbid makes every API call fail with 403.
-	forbid bool
+	// forbid makes every API call fail with 403, with forbidMessage as
+	// error.message when it is set.
+	forbid        bool
+	forbidMessage string
 	// echo makes every API failure quote the request's body and headers in
 	// error.message, as a careless server might.
 	echo bool
@@ -51,7 +53,8 @@ type fake struct {
 	redirectTo string
 	// pageSize, when set, overrides the page size the client asks for.
 	pageSize int
-	// calls records each API request as "METHOD path".
+	// calls records each API request as "METHOD path", and "?query" when
+	// it has one.
 	calls []string
 
 	meta *httptest.Server
@@ -161,7 +164,11 @@ func (f *fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	body, _ := io.ReadAll(r.Body)
-	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	call := r.Method + " " + r.URL.Path
+	if r.URL.RawQuery != "" {
+		call += "?" + r.URL.RawQuery
+	}
+	f.calls = append(f.calls, call)
 	fail := func(code int, status, message string) {
 		if f.echo {
 			message = fmt.Sprintf("%s; the request was %s %s with Authorization %q and body %s",
@@ -178,7 +185,11 @@ func (f *fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f.forbid {
-		fail(http.StatusForbidden, "PERMISSION_DENIED", "Permission 'secretmanager.secrets.list' denied for resource 'projects/"+f.project+"'")
+		msg := "Permission 'secretmanager.secrets.list' denied for resource 'projects/" + f.project + "'"
+		if f.forbidMessage != "" {
+			msg = f.forbidMessage
+		}
+		fail(http.StatusForbidden, "PERMISSION_DENIED", msg)
 		return
 	}
 	base := "/v1/projects/" + f.project + "/secrets"
@@ -355,6 +366,20 @@ func (f *fake) put(id string, annotations map[string]string, value []byte) {
 		s.versions = [][]byte{value}
 	}
 	f.secrets[id] = s
+}
+
+// callsSince returns the calls recorded after the first n.
+func (f *fake) callsSince(n int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls[n:]...)
+}
+
+// callCount is the number of calls recorded so far.
+func (f *fake) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
 }
 
 // ids returns the ids the fake holds, sorted.

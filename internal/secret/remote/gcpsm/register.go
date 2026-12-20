@@ -23,6 +23,10 @@ var newDriver = New
 // has no service account, learns so when the store opens and before a
 // command reads stdin or touches the network for anything else. The token is
 // kept, so the first call does not fetch it again.
+//
+// Opening makes no call to the API: whether the identity may use Secret
+// Manager is learnt at the first call. brig doctor asks with Driver.Check,
+// through the store's Check; an ordinary command does not pay for it.
 func open(r keyring.Remote) (keyring.Store, error) {
 	d, err := newDriver(r.Project)
 	if err != nil {

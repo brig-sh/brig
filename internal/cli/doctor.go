@@ -728,8 +728,9 @@ func profilesCheck(loadErr error) check {
 	return check{Name: "profiles", State: statePass, Finding: finding}
 }
 
-// secretsCheck opens brig's secret store and closes it again, never reading a
-// value. A platform with no store at all is informational -- brig runs without
+// secretsCheck opens brig's secret store, makes the store's own check where it
+// has one (a remote store lists at most one name), and closes it again, never
+// reading a value. A platform with no store at all is informational -- brig runs without
 // one -- but a store that is there and will not open is a credential failure
 // this run would hit too, so it gates the exit status on the credentials code
 // (6), through the same class a run's own store failure joins.
@@ -752,7 +753,20 @@ func secretsCheck() check {
 			err:     &creds.StoreUnavailableError{Cause: err}}
 	}
 	if c, ok := store.(io.Closer); ok {
-		_ = c.Close()
+		defer func() { _ = c.Close() }()
+	}
+	if c, ok := store.(secret.Checker); ok {
+		// A remote store opens on the machine's identity alone, so one the
+		// provider refuses (no role, no access scope, the API disabled)
+		// opened cleanly and this row passed. Check makes one call of the
+		// kind every command makes, a list of at most one name, and reads no
+		// value. Its failure is what every command would hit.
+		if err := c.Check(); err != nil {
+			return check{Name: "secrets", State: stateFail,
+				Finding: store.Kind() + " opened, and refused a list: " + oneLine(err.Error()),
+				Fix:     "give the machine's identity the access the finding names, or correct BRIG_SECRET_STORE",
+				err:     &creds.StoreUnavailableError{Cause: err}}
+		}
 	}
 	return check{Name: "secrets", State: statePass, Finding: store.Kind() + " reachable"}
 }

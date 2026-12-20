@@ -634,3 +634,39 @@ type kindStore struct {
 }
 
 func (k kindStore) Kind() string { return k.kind }
+
+// checkingStore is a store with the optional Check, which fails with err.
+type checkingStore struct {
+	kindStore
+	err    error
+	checks int
+}
+
+func (c *checkingStore) Check() error { c.checks++; return c.err }
+
+// A store that opens and whose provider refuses every call fails the row,
+// exit 6, with the store's message: opening a remote store fetches the
+// machine's token alone, and the row passed on a VM with no role, no access
+// scope or the API disabled. A store whose check passes is reachable.
+func TestDoctorFailsAStoreItsCheckRefuses(t *testing.T) {
+	healthyHost(t)
+	refused := &checkingStore{kindStore: kindStore{kind: "gcp-secret-manager (project my-project)"},
+		err: errors.New("checking \"brig-s-*\" in the gcp-secret-manager secret store: Secret Manager answered 403 PERMISSION_DENIED")}
+	swap(t, &openStore, func() (secret.Store, error) { return refused, nil })
+	checks := runDoctor(nil, nil)
+	sec := findCheck(t, checks, "secrets")
+	if sec.State != stateFail || !strings.Contains(sec.Finding, "403 PERMISSION_DENIED") ||
+		!strings.Contains(sec.Finding, "my-project") || refused.checks != 1 {
+		t.Errorf("a refused check is %q, %q after %d checks", sec.State, sec.Finding, refused.checks)
+	}
+	if code := exitCode(doctorExit(checks)); code != exitCredentials {
+		t.Errorf("a refused check exits %d, want %d", code, exitCredentials)
+	}
+
+	served := &checkingStore{kindStore: kindStore{kind: "gcp-secret-manager (project my-project)"}}
+	swap(t, &openStore, func() (secret.Store, error) { return served, nil })
+	sec = findCheck(t, runDoctor(nil, nil), "secrets")
+	if sec.State != statePass || sec.Finding != "gcp-secret-manager (project my-project) reachable" || served.checks != 1 {
+		t.Errorf("a passing check is %q, %q after %d checks", sec.State, sec.Finding, served.checks)
+	}
+}
