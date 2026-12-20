@@ -1605,7 +1605,7 @@ each of these does with the credential in the guest.
 | --- | --- | --- |
 | `BRIG_SECRET_STORE` (global only) | `keyring` | where Brig keeps its secrets, its login token and its host record: `keyring`, the system keyring, or `gcp-secret-manager`, Google Cloud Secret Manager reached with the VM's own service account. Any other value is refused. Brig never falls back from one store to the other. See [A server with no keyring](secrets.md#a-server-with-no-keyring) |
 | `BRIG_SECRET_STORE_GCP_PROJECT` (global only) | (none) | the Google Cloud project that holds the secrets. Required with `gcp-secret-manager`, and must be a project id |
-| `BRIG_SECRET_STORE_PREFIX` (global only) | `brig` | begins every secret id Brig writes to a remote store: lower-case letters and digits, from a letter, at most 40 bytes. It holds no `-`: Brig adds one after it, which keeps the ids of two prefixes apart. Any other value is refused |
+| `BRIG_SECRET_STORE_PREFIX` (global only) | (none) | begins every secret id Brig writes to a remote store. Required with `gcp-secret-manager`, and each host needs a prefix of its own: hosts that share one share a host record and a login. Lower-case letters and digits, from a letter, at most 40 bytes. It holds no `-`: Brig adds one after it, which keeps the ids of two prefixes apart. Any other value is refused |
 
 Brig reads these from its own environment. A run does not forward them into
 a guest unless you name one in `BRIG_FORWARD_ENV` or a profile's `env:`. A

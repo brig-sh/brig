@@ -28,9 +28,10 @@ func useFake(t *testing.T, f *fake) {
 	t.Cleanup(func() { newDriver = old })
 }
 
-// settings is a getenv that selects this store for project.
+// settings is a getenv that selects this store for project, under the
+// prefix brig.
 func settings(project string) func(string) string {
-	vars := map[string]string{keyring.EnvStore: keyring.StoreGCP, keyring.EnvProject: project}
+	vars := map[string]string{keyring.EnvStore: keyring.StoreGCP, keyring.EnvProject: project, keyring.EnvPrefix: "brig"}
 	return func(k string) string { return vars[k] }
 }
 
