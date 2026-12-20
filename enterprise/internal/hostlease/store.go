@@ -52,7 +52,15 @@ type Store interface {
 	Load(deployment string) (HostRecord, error)
 	// Delete removes the record of the deployment, or returns ErrNotFound.
 	Delete(deployment string) error
+	// Probe proves that the store can be written: it writes and deletes an
+	// item that holds nothing secret, under an account of its own. A failed
+	// delete is not an error.
+	Probe() error
 }
+
+// probeKey is the key of the item Probe writes. It is not a URL, so its
+// account is no deployment's.
+const probeKey = "brig host write probe"
 
 // OpenStore opens the host record store in the keychain, under its own service.
 // The whole record, secret and not, is one keychain item,
@@ -130,6 +138,19 @@ func (s *blobStore) Load(deployment string) (HostRecord, error) {
 }
 
 func (s *blobStore) Delete(deployment string) error { return s.b.Delete(deployment) }
+
+// Probe writes before a caller spends something it cannot get back on a store
+// that turns out to be read-only or locked: a read of a missing record on a
+// locked collection answers not found and raises no prompt, so only a write
+// shows it. The item left behind by a failed delete is overwritten by the next
+// probe and holds nothing.
+func (s *blobStore) Probe() error {
+	if err := s.b.Save(probeKey, []byte("probe")); err != nil {
+		return err
+	}
+	_ = s.b.Delete(probeKey)
+	return nil
+}
 
 // MarkRevoked records that the deployment revoked this host's enrollment. An
 // earlier record keeps its pinned signing key and loses its host key, which the
