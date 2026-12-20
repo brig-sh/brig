@@ -64,7 +64,7 @@ func TestSelectIsTheSystemKeyringByDefault(t *testing.T) {
 // callers take as "no store here" and go quiet on), and opens no keyring.
 func TestSelectRefusesWithoutFallingBack(t *testing.T) {
 	withRemote(t, func(Remote) (Store, error) { return nil, errors.New("cannot reach the metadata server") })
-	full := map[string]string{EnvStore: StoreGCP, EnvProject: "my-project"}
+	full := map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: "brig"}
 	cases := []struct {
 		name string
 		vars map[string]string
@@ -77,6 +77,10 @@ func TestSelectRefusesWithoutFallingBack(t *testing.T) {
 			[]string{EnvStore, `"Keyring"`}},
 		{"no project", map[string]string{EnvStore: StoreGCP}, Config{Segment: SegmentSecrets},
 			[]string{EnvStore, EnvProject}},
+		{"no prefix", map[string]string{EnvStore: StoreGCP, EnvProject: "my-project"}, Config{Segment: SegmentSecrets},
+			[]string{EnvStore, StoreGCP, EnvPrefix, "no default", "prefix of its own", "host record"}},
+		{"an empty prefix", map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: ""},
+			Config{Segment: SegmentHost}, []string{EnvPrefix, "no default"}},
 		{"upper-case prefix", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "Brig"},
 			Config{Segment: SegmentSecrets}, []string{EnvPrefix, `"Brig"`}},
 		{"prefix with an underscore", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "brig_x"},
@@ -129,7 +133,7 @@ func TestSelectRefusesAStoreThisBinaryLacks(t *testing.T) {
 		}
 	})
 	_, err := Select(Config{Segment: SegmentSecrets},
-		env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project"}), noSystem(t))
+		env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: "brig"}), noSystem(t))
 	if err == nil || !strings.Contains(err.Error(), "built without") {
 		t.Fatalf("Select with no driver registered: %v", err)
 	}
@@ -148,7 +152,7 @@ func TestEachServiceHasItsOwnIDPrefix(t *testing.T) {
 	})
 	for _, seg := range []string{SegmentSecrets, SegmentLogin, SegmentHost} {
 		if _, err := Select(Config{Segment: seg},
-			env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project"}), noSystem(t)); err != nil {
+			env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: "brig"}), noSystem(t)); err != nil {
 			t.Fatal(err)
 		}
 	}

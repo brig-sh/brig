@@ -925,6 +925,7 @@ of `brig`:
 ```bash
 export BRIG_SECRET_STORE=gcp-secret-manager
 export BRIG_SECRET_STORE_GCP_PROJECT=my-project
+export BRIG_SECRET_STORE_PREFIX=web1
 brig doctor
 printf %s "$TOKEN" | brig secret create gh-token
 ```
@@ -933,16 +934,16 @@ printf %s "$TOKEN" | brig secret create gh-token
 | --- | --- | --- |
 | `BRIG_SECRET_STORE` | `keyring` | `keyring` is the system keyring. `gcp-secret-manager` is Google Cloud Secret Manager |
 | `BRIG_SECRET_STORE_GCP_PROJECT` | (none) | the project that holds the secrets. Required with `gcp-secret-manager` |
-| `BRIG_SECRET_STORE_PREFIX` | `brig` | begins every secret id Brig writes: lower-case letters and digits, from a letter, at most 40 bytes. It holds no `-`: Brig adds one after it, which keeps the ids of two prefixes apart |
+| `BRIG_SECRET_STORE_PREFIX` | (none) | begins every secret id Brig writes. Required with `gcp-secret-manager`, and each host needs one of its own (see below). Lower-case letters and digits, from a letter, at most 40 bytes. It holds no `-`: Brig adds one after it, which keeps the ids of two prefixes apart |
 
 The setting moves every secret Brig keeps: the secrets of `brig secret`, the
 token of `brig login` and the host record, both in Brig Enterprise. Each has
-ids of its own after the prefix: `brig-s-` for secrets, `brig-l-` for login
-tokens and `brig-h-` for host records. So `brig secret` never lists a login
-token. A secret's name becomes its id with every upper-case letter written
-as `-` and the letter in lower case, `_` as `-0` and `-` as `--`. The secret
-`gh-token` is the Secret Manager secret `brig-s-gh--token`, and `GH_TOKEN`
-is `brig-s--g-h-0-t-o-k-e-n`. Brig skips an id under its prefix that is not
+ids of its own after the prefix: under the prefix `web1`, `web1-s-` for
+secrets, `web1-l-` for login tokens and `web1-h-` for host records. So
+`brig secret` never lists a login token. A secret's name becomes its id with
+every upper-case letter written as `-` and the letter in lower case, `_` as
+`-0` and `-` as `--`. The secret `gh-token` is the Secret Manager secret
+`web1-s-gh--token`, and `GH_TOKEN` is `web1-s--g-h-0-t-o-k-e-n`. Brig skips an id under its prefix that is not
 the encoding of a name.
 
 Brig reads the setting from its own environment. A run does not forward it
@@ -969,8 +970,13 @@ them. `roles/secretmanager.editor` holds all but
 adds. The VM also needs the `cloud-platform` access scope, and the project
 needs the Secret Manager API enabled. A role granted on the project covers
 every secret in it, not only those under the prefix. The prefix keeps names
-apart, and it is not an access boundary. Hosts that share a project should
-each have a prefix of their own.
+apart, and it is not an access boundary.
+
+**Each host has a prefix of its own.** The prefix has no default, and Brig
+does not make one up from the machine. The login token and the host record
+have the same name on every host, so two hosts under one prefix in one
+project would share them: the second host to log in would replace the first
+one's host record, with its host key and reporting key, and its login.
 
 **The store keeps nothing on the host's disk.** Brig writes no value of the
 store to a file, and the store keeps no copy: every read asks Secret Manager. A run
@@ -979,7 +985,7 @@ delivers a value as it delivers one from the keyring. See
 
 **Brig never falls back.** With `BRIG_SECRET_STORE` unset or `keyring`, Brig
 uses the keyring exactly as above, and tries nothing remote. With it set to
-`gcp-secret-manager`, an unknown value, a missing project, a bad prefix, a
+`gcp-secret-manager`, an unknown value, a missing project, a missing or bad prefix, a
 metadata server that does not answer or an API that refuses is an error that
 names the setting. Brig does not open the keyring then:
 
@@ -1031,6 +1037,7 @@ Secret. See [The secret directory](broker.md#the-secret-directory).
 | `no secret store on this platform: … no Secret Service answers on it …` | Linux with no keyring on the D-Bus session bus. Install `gnome-keyring` or KWallet and log in to a desktop session that starts it |
 | `no secret store on this platform: … a keyring is running but has no default collection …` | Linux with a keyring but no default collection (a headless or freshly provisioned session that did not open one). Open your keyring once from a desktop session, which creates the collection |
 | `BRIG_SECRET_STORE=gcp-secret-manager needs BRIG_SECRET_STORE_GCP_PROJECT, …` | the remote store is selected and names no project. See [A server with no keyring](#a-server-with-no-keyring) |
+| `BRIG_SECRET_STORE=gcp-secret-manager needs BRIG_SECRET_STORE_PREFIX, and it has no default: …` | the remote store is selected and names no prefix. Give each host a prefix of its own. See [A server with no keyring](#a-server-with-no-keyring) |
 | `… cannot get the machine's identity from the metadata server: …` | the remote store is selected on a host that is not a Google Cloud VM, or whose VM has no service account |
 | `… the machine's identity may not use Secret Manager in project …` | the VM's service account lacks a permission, the VM lacks the `cloud-platform` scope, or the API is not enabled. See [A server with no keyring](#a-server-with-no-keyring) |
 | `"x" is a secret, not a profile, and import takes the profile that declares it: …` | the first argument of `import` is a profile. The message names the one that declares the secret |

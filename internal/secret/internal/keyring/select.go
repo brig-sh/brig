@@ -27,7 +27,8 @@ const (
 	// EnvProject is the Google Cloud project of the gcp-secret-manager
 	// store. It is required with that store.
 	EnvProject = "BRIG_SECRET_STORE_GCP_PROJECT"
-	// EnvPrefix begins every id brig writes to a remote store.
+	// EnvPrefix begins every id brig writes to a remote store. It is
+	// required with a remote store, and has no default: see Select.
 	EnvPrefix = "BRIG_SECRET_STORE_PREFIX"
 )
 
@@ -39,9 +40,6 @@ const (
 	// the machine brig runs on.
 	StoreGCP = "gcp-secret-manager"
 )
-
-// DefaultPrefix is the prefix of a remote store's ids when EnvPrefix is unset.
-const DefaultPrefix = "brig"
 
 // maxPrefix bounds EnvPrefix. A remote id is at most 127 bytes, and a login
 // or host record name is 65, so a longer prefix would leave a remote store
@@ -125,9 +123,17 @@ func Select(c Config, getenv func(string) string, system func(Config) (Store, er
 	if project == "" {
 		return nil, settingErr("%s=%s needs %s, the Google Cloud project that holds the secrets", EnvStore, kind, EnvProject)
 	}
+	// There is no default prefix. A host record and a login have the same
+	// name on every host, so two hosts under one prefix in one project share
+	// their ids: the second host's login found the first's host record,
+	// and Save, which updates on exists, silently replaced its host key,
+	// machine id, reporting key and login. Nor is a prefix derived from the
+	// machine, which would change under a host that is rebuilt or renamed:
+	// each host names its own.
 	prefix := getenv(EnvPrefix)
 	if prefix == "" {
-		prefix = DefaultPrefix
+		return nil, settingErr("%s=%s needs %s, and it has no default: each host must have a prefix of its own, "+
+			"because hosts that share one share a host record and a login", EnvStore, kind, EnvPrefix)
 	}
 	if err := validPrefix(prefix); err != nil {
 		return nil, settingErr("%s is %q: %v", EnvPrefix, prefix, err)
