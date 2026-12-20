@@ -129,8 +129,8 @@ and what is installed, and asks no server.
 
 brig host enroll enrolls a server, which has no person signed in, as a managed
 host of the deployment URL. An administrator mints a one-time token in the
-Control Room. Put it in a file only you can read (no group or other bits, not a
-symlink) and pass --token-file PATH, or pipe it to --token-file -. No argument
+Control Room. Put it in a file you own and only you can read (no group or
+other bits, not a symlink) and pass --token-file PATH, or pipe it to --token-file -. No argument
 takes the token itself: an argument that holds crenr_, the token's prefix,
 anywhere is refused unprinted, so the file's name must not hold it either. A managed host's enrollment accepts containment: once
 enrolled, the Control Room may stop sandboxes on this host and revoke their

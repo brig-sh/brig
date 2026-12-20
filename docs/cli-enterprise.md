@@ -370,10 +370,11 @@ A server has no person signed in, so it cannot enroll as `brig login` enrolls
 a laptop. An administrator mints a one-time enrollment token in the Control
 Room, and the server enrolls with it as a managed host of the deployment `URL`.
 
-Put the token in a file that only its owner can read, with no group or other
-permission bits, and pass `--token-file PATH`, or pipe it to
+Put the token in a file that you own and that only its owner can read, with no
+group or other permission bits, and pass `--token-file PATH`, or pipe it to
 `--token-file -`. Brig refuses a token file that is a symlink, is not a
-regular file, or can be read by others, and refuses standard input that is a
+regular file, belongs to another user than the one Brig runs as (root
+included), or can be read by others, and refuses standard input that is a
 terminal, so the token is not typed on a screen. No flag or argument takes the
 token itself. An argument that holds `crenr_`, the token's prefix, anywhere is
 refused before the flags are parsed, and no part of it is printed. That

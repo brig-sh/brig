@@ -36,6 +36,9 @@ var (
 	}
 	// probeWait bounds the write that proves the keyring can keep the record.
 	probeWait = 30 * time.Second
+	// euid is the user a token file must belong to. A test cannot chown a
+	// file, so it changes this instead.
+	euid = os.Geteuid
 )
 
 // maxTokenFile bounds the read of a token. A token is 49 bytes.
@@ -272,8 +275,8 @@ func readToken(path string) (string, error) {
 	return strings.TrimSuffix(string(b), "\n"), nil
 }
 
-// openTokenFile opens a token file that is a regular file only its owner can
-// read. No error holds the path: a person who passes the token in its place,
+// openTokenFile opens a token file that is a regular file, owned by the user
+// Brig runs as, that only its owner can read. No error holds the path: a person who passes the token in its place,
 // with a quote or a space before it, would see it printed. O_NOFOLLOW refuses a symlink instead of following it, so the file
 // checked is the file read; O_NONBLOCK keeps a FIFO from holding the open, and
 // the check below refuses it.
@@ -291,6 +294,13 @@ func openTokenFile(path string) (*os.File, error) {
 		err = fmt.Errorf("cannot read the --token-file path: %s", cause(err))
 	case !fi.Mode().IsRegular():
 		err = errors.New("the --token-file path is not a regular file")
+	case !ownedBy(fi, euid()):
+		// The mode keeps the token from everyone but the file's owner. When the
+		// owner is another user, that user can read the token and replace it,
+		// so the mode proves nothing. The owner comes from the descriptor, so
+		// it is the file read. Root is refused too: root can read any file,
+		// and a file of another user is that user's to change.
+		err = errors.New("the token file belongs to another user than the one Brig runs as. Make it yours (chown), or pipe the token to --token-file -")
 	case fi.Mode().Perm()&0o077 != 0:
 		err = fmt.Errorf("the token file can be read by others than its owner (mode %04o). Run chmod 600 on it, or pipe the token to --token-file -", fi.Mode().Perm())
 	}
@@ -299,6 +309,13 @@ func openTokenFile(path string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// ownedBy reports whether fi, from a stat of an open file, names uid as its
+// owner.
+func ownedBy(fi os.FileInfo, uid int) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == uid
 }
 
 // cause is a file error without the path it names.
