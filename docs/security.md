@@ -863,7 +863,11 @@ routes or servers are registered under the name. Removing the sandbox,
 revoking it, or registering other routes or servers under its name drops its
 grants, and a broker that stops or restarts holds none. `brig stop`, `brig
 rm` and every boot that Brig makes remove the sandbox from the broker first,
-so they drop its grants.
+so they drop its grants. A request that the broker authorized under one
+registration never uses a grant that was placed for another: the broker
+refuses it with `check=grant.registration` and sends nothing upstream. That
+covers a request the guest holds on its body while other routes or servers
+are registered under the name and a grant is placed for them.
 
 These limits follow:
 

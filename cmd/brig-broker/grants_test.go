@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -31,13 +32,17 @@ const (
 )
 
 // grantUpstream is the upstream of the grant tests. It records the headers
-// of each request, counts the connections it holds open, keeps a request
-// whose path ends in /hang until the test lets it go, and answers an MCP
-// call for "flood" with a stream that never ends.
+// of each request and the host it was sent to, counts the connections it
+// holds open, keeps a request whose path ends in /hang until the test lets it
+// go, and answers an MCP call for "flood" with a stream that never ends.
 type grantUpstream struct {
 	*httptest.Server
-	mu      sync.Mutex
-	seen    []http.Header
+	mu   sync.Mutex
+	seen []http.Header
+	// hosts is the Host of each request of seen. The broker's transport dials
+	// this server whatever the upstream of a route is, so the Host is what
+	// tells one upstream from another.
+	hosts   []string
 	open    atomic.Int64
 	arrived chan struct{}
 	release chan struct{}
@@ -50,6 +55,7 @@ func newGrantUpstream(t *testing.T) *grantUpstream {
 		body, _ := io.ReadAll(r.Body)
 		u.mu.Lock()
 		u.seen = append(u.seen, r.Header.Clone())
+		u.hosts = append(u.hosts, r.Host)
 		u.mu.Unlock()
 		if strings.HasSuffix(r.URL.Path, "/hang") || strings.Contains(string(body), `"hang"`) {
 			u.arrived <- struct{}{}
@@ -91,6 +97,13 @@ func (u *grantUpstream) requests() []http.Header {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return slices.Clone(u.seen)
+}
+
+// sentTo is the host each request was sent to, in the order of requests.
+func (u *grantUpstream) sentTo() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return slices.Clone(u.hosts)
 }
 
 // grantRig is a broker with the grant upstream behind every route and MCP
@@ -1039,5 +1052,122 @@ func TestTheCLICallsNeitherStartNorStopABroker(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
 		t.Errorf("the calls left %d entries in a directory with no broker (%v): one was started", len(entries), err)
+	}
+}
+
+// heldRequest is a request on a route that the broker has authorized and
+// whose body it waits for.
+type heldRequest struct {
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+// hold sends the head of a request on route of sandbox to the loopback port,
+// and returns once the broker reads its body. The request asks for 100
+// Continue, which the server sends when the handler first reads the body, and
+// the handler reads it only after it has verified the token. So the request
+// is authorized under the registration of this moment, and held.
+func (r *running) hold(t *testing.T, sandbox, route, token, path string) *heldRequest {
+	t.Helper()
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", r.srv.port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := fmt.Fprintf(conn, "POST /%s/r/%s%s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\n"+
+		"Expect: 100-continue\r\nContent-Length: 2\r\n\r\n", sandbox, route, path, token); err != nil {
+		t.Fatal(err)
+	}
+	h := &heldRequest{conn: conn, br: bufio.NewReader(conn)}
+	if line, err := h.br.ReadString('\n'); err != nil || !strings.Contains(line, "100 Continue") {
+		t.Fatalf("the held request was answered %q, %v, want 100 Continue", line, err)
+	}
+	if _, err := h.br.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// release sends the body the broker waits for, and returns the status and
+// the body of the answer.
+func (h *heldRequest) release(t *testing.T) (int, string) {
+	t.Helper()
+	if _, err := io.WriteString(h.conn, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(h.br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode, string(body)
+}
+
+// A grant is used only by the registration it was placed for. The guest
+// holds a request on its body, for up to the body timeout, after its token
+// was checked. Meanwhile the sandbox is registered again with another
+// upstream for the same route name, and a grant is placed for that
+// registration. The held request still forwards to the old upstream, so the
+// new grant is refused to it, and the value reaches the new upstream alone.
+//
+// Measured before the grant recorded its registration: the held request was
+// answered 200, and the old upstream got the value of the new grant.
+func TestAGrantIsUsedOnlyByTheRegistrationItWasPlacedFor(t *testing.T) {
+	const oldHost, newHost = "inventory.example.com", "inventory.other.example"
+	rig := newGrantRig(t)
+	rig.register(t, grantedRoute())
+	rig.grant(t, "inventory", in("g-1", fakeGrantValue, time.Hour))
+	held := rig.hold(t, "brig-a", "inventory", rig.mint(t, "brig-a", "inventory"), "/v2/items")
+
+	moved := grantedRoute()
+	moved.Route.Upstream = "https://" + newHost
+	rig.register(t, moved)
+	if lines := auditWith(t, rig.dir, "msg=grant.revoke", "grant=g-1", "cause=sandbox"); len(lines) != 1 {
+		t.Fatalf("the audit lines of the grant of the old registration: %q", lines)
+	}
+	rig.grant(t, "inventory", in("g-2", otherGrantValue, time.Hour))
+
+	status, body := held.release(t)
+	if status != http.StatusForbidden {
+		t.Errorf("the request held across the registration got %d %q, want 403", status, body)
+	}
+	if strings.Contains(body, otherGrantValue) || strings.Contains(body, fakeGrantValue) {
+		t.Errorf("the refusal holds a granted value: %q", body)
+	}
+	lines := auditWith(t, rig.dir, "sandbox=brig-a", "route=inventory", "status=403", "check=grant.registration")
+	if len(lines) != 1 {
+		t.Errorf("the audit lines of the refused request: %q", lines)
+	}
+	for _, l := range lines {
+		if strings.Contains(l, "grant=") {
+			t.Errorf("the line of a request that was refused a grant names one: %s", l)
+		}
+	}
+	// Nothing was sent: not to the old upstream, and not anywhere else.
+	if seen := rig.up.requests(); len(seen) != 0 {
+		t.Fatalf("the upstream saw %d requests for a request that was refused, to %q, with X-Api-Key %q",
+			len(seen), rig.up.sentTo(), seen[0].Get("X-Api-Key"))
+	}
+	// The refusal did not end the grant. It is live for its own registration.
+	if got := rig.grantsOf(t, "brig-a"); len(got) != 1 || got[0].GrantID != "g-2" {
+		t.Errorf("status lists %+v after the refusal, want g-2 alone", got)
+	}
+
+	token := rig.mint(t, "brig-a", "inventory")
+	if got := rig.send(t, "brig-a", "inventory", token, "/v2/items"); got != http.StatusOK {
+		t.Fatalf("a request of the new registration got %d, want 200", got)
+	}
+	seen, hosts := rig.up.requests(), rig.up.sentTo()
+	if len(seen) != 1 || hosts[0] != newHost || seen[0].Get("X-Api-Key") != otherGrantValue {
+		t.Fatalf("the upstream saw %d requests, to %q, want one to %s with the value granted to it",
+			len(seen), hosts, newHost)
+	}
+	if slices.Contains(hosts, oldHost) {
+		t.Errorf("the old upstream %s was sent a request: %q", oldHost, hosts)
+	}
+	if lines := auditWith(t, rig.dir, "route=inventory", "status=200", "grant=g-2"); len(lines) != 1 {
+		t.Errorf("the audit lines of the request of the new registration: %q", lines)
 	}
 }

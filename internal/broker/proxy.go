@@ -405,8 +405,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The store is not read, with a grant or without one: the route names
 		// no secret, and a fallback to the store would let whatever is saved
 		// there stand in for a grant that was revoked.
-		g, ok := h.useGrant(p.sandbox, p.route)
-		if !ok {
+		//
+		// The grant is asked for under sb's registration, the one the token
+		// was verified against, and not under whatever is registered for
+		// p.sandbox by now. The guest can hold its body for as long as the
+		// body timeout, and the sandbox can be registered again meanwhile,
+		// with another upstream under the same route name and a grant placed
+		// for it. This request still forwards to the upstream of sb, so that
+		// grant is not its grant.
+		g, refused := h.useGrant(p.sandbox, p.route, sb.registration)
+		if errors.Is(refused, ErrGrantRegistration) {
+			a.check = "grant.registration"
+			http.Error(rec, "brig broker: the credential granted to route "+p.route+" was placed for another "+
+				"registration of the sandbox than the one this request was sent under", http.StatusForbidden)
+			return
+		}
+		if refused != nil {
 			a.check = "grant.missing"
 			http.Error(rec, "brig broker: route "+p.route+" takes a credential granted at run time, "+
 				"and none is granted to it now", http.StatusForbidden)

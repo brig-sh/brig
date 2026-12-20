@@ -204,6 +204,9 @@ type Handler struct {
 
 	mu        sync.RWMutex
 	sandboxes map[string]*sandbox
+	// registrations counts the registrations AddSandbox has taken, and
+	// numbers each: see sandbox.registration.
+	registrations uint64
 
 	renewMu sync.Mutex
 	// forced is when an upstream 401 last forced a renewal, per secret.
@@ -223,6 +226,15 @@ type sandbox struct {
 	profile string
 	key     []byte
 	routes  map[string]*route
+	// registration numbers this registration among all the Handler has
+	// taken, from 1. A registration that replaces this one, or follows its
+	// removal, has another number, so the number tells a request that was
+	// authorized here from one authorized under the registration after it. A
+	// request can outlive its registration: it keeps the sandbox and the
+	// route it looked up while the guest holds its body back. What is placed
+	// for one registration, such as a granted credential, is checked against
+	// the number before such a request may use it.
+	registration uint64
 	// services is the name of the sandbox's route with services, or "". A
 	// Cloud Storage request without the route prefix is served on it, so a
 	// sandbox has at most one.
@@ -420,6 +432,8 @@ func (h *Handler) AddSandbox(s Sandbox) error {
 	}
 	h.mu.Lock()
 	old := h.sandboxes[s.ID]
+	h.registrations++
+	sb.registration = h.registrations
 	h.sandboxes[s.ID] = sb
 	h.mu.Unlock()
 	if old != nil {
@@ -427,6 +441,21 @@ func (h *Handler) AddSandbox(s Sandbox) error {
 		h.pruneCerts()
 	}
 	return nil
+}
+
+// Registration returns the number of the registration that sandbox id is
+// served under now, or false when it is not registered. Every registration
+// AddSandbox takes has a number of its own, the same sandbox registered again
+// included, and none is zero. The owner of a grant records it when the grant
+// is placed, and Grants.Use is handed the one a request was authorized under.
+func (h *Handler) Registration(id string) (uint64, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	sb := h.sandboxes[id]
+	if sb == nil {
+		return 0, false
+	}
+	return sb.registration, true
 }
 
 // serviceUpstreams returns the origin of each service of r, and their names

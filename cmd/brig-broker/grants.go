@@ -80,9 +80,18 @@ func (t grantTarget) attrs() []any {
 
 // grant is one live grant.
 type grant struct {
-	id      string
-	target  grantTarget
-	expires time.Time
+	id     string
+	target grantTarget
+	// registration numbers the registration the grant was placed for: the
+	// Handler's number of the sandbox's routes, or the number of its MCP
+	// registration. A request that was authorized under another one does not
+	// use the grant. The table drops a grant with its registration, but a
+	// request can outlive its own: the guest holds its body back while the
+	// sandbox is registered again and a grant is placed for the target of the
+	// same name. That request still has the upstream of the old registration
+	// in hand, and the new grant's value is not for it.
+	registration uint64
+	expires      time.Time
 	// value is the credential. It is cleared once the last request that
 	// holds it is done, so it is read only by a request counted in uses.
 	value []byte
@@ -135,11 +144,13 @@ func newGrantTable(transport http.RoundTripper, now func() time.Time, audit func
 var errGrantID = errors.New("the grant id is in use")
 
 // put makes a grant live for target, in place of the one that was, and
-// returns that one for the caller to end. The swap is one step under the
-// lock: a request finds the old grant or the new one, never neither. An id
-// that is live for another target of the same sandbox is refused, since the
-// revoke call names a grant by its sandbox and id alone.
-func (t *grantTable) put(target grantTarget, id string, value []byte, expires time.Time) (old *grant, err error) {
+// returns that one for the caller to end. registration is the registration of
+// the target it is placed for. The swap is one step under the lock: a request
+// finds the old grant or the new one, never neither. An id that is live for
+// another target of the same sandbox is refused, since the revoke call names
+// a grant by its sandbox and id alone.
+func (t *grantTable) put(target grantTarget, registration uint64, id string, value []byte,
+	expires time.Time) (old *grant, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for other, g := range t.live {
@@ -147,7 +158,8 @@ func (t *grantTable) put(target grantTarget, id string, value []byte, expires ti
 			return nil, errGrantID
 		}
 	}
-	g := &grant{id: id, target: target, expires: expires, value: value, drained: make(chan struct{})}
+	g := &grant{id: id, target: target, registration: registration, expires: expires, value: value,
+		drained: make(chan struct{})}
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	base := t.routeBase
 	if target.kind == grantOfMCP {
@@ -165,25 +177,32 @@ func (t *grantTable) put(target grantTarget, id string, value []byte, expires ti
 	return old, nil
 }
 
-// use returns the live grant of target, counted as in use, or nil. A grant
-// past its expiry is not returned, and is ended here if its timer has not
-// done so yet.
-func (t *grantTable) use(target grantTarget) *grant {
+// use returns the live grant of target, counted as in use, for a request
+// that was authorized under registration. With none it returns
+// broker.ErrNoGrant. A grant past its expiry is not returned, and is ended
+// here if its timer has not done so yet. A grant that was placed for another
+// registration is not returned either, with broker.ErrGrantRegistration: it
+// stays live for the requests of its own.
+func (t *grantTable) use(target grantTarget, registration uint64) (*grant, error) {
 	t.mu.Lock()
 	g := t.live[target]
 	if g == nil {
 		t.mu.Unlock()
-		return nil
+		return nil, broker.ErrNoGrant
 	}
 	if !t.now().Before(g.expires) {
 		delete(t.live, target)
 		t.mu.Unlock()
 		t.end(g, "grant.expire", "")
-		return nil
+		return nil, broker.ErrNoGrant
+	}
+	if g.registration != registration {
+		t.mu.Unlock()
+		return nil, broker.ErrGrantRegistration
 	}
 	g.uses.Add(1)
 	t.mu.Unlock()
-	return g
+	return g, nil
 }
 
 // expire ends g at its expiry, unless something ended it first.
@@ -282,11 +301,12 @@ func (t *grantTable) list() map[string][]injector.GrantInfo {
 	return out
 }
 
-// Use is broker.Grants: the live grant of a route, for one request.
-func (t *grantTable) Use(sandbox, route string) (*broker.GrantUse, bool) {
-	g := t.use(grantTarget{kind: grantOfRoute, sandbox: sandbox, name: route})
-	if g == nil {
-		return nil, false
+// Use is broker.Grants: the live grant of a route, for one request that was
+// authorized under registration.
+func (t *grantTable) Use(sandbox, route string, registration uint64) (*broker.GrantUse, error) {
+	g, err := t.use(grantTarget{kind: grantOfRoute, sandbox: sandbox, name: route}, registration)
+	if err != nil {
+		return nil, err
 	}
 	use := &broker.GrantUse{ID: g.id, Value: g.value, Context: g.ctx, Done: sync.OnceFunc(g.uses.Done)}
 	if g.tr != nil {
@@ -294,7 +314,7 @@ func (t *grantTable) Use(sandbox, route string) (*broker.GrantUse, bool) {
 	} else {
 		use.Transport = t.shared
 	}
-	return use, true
+	return use, nil
 }
 
 // grantTransport is the upstream transport of one grant. Every connection it
@@ -515,11 +535,14 @@ func (s *server) placeGrant(w http.ResponseWriter, r *http.Request, target grant
 	if s.refuseStopping(w) {
 		return
 	}
-	if status, err := s.grantable(target); err != nil {
+	// The registration is read under s.mu too, which every registration and
+	// removal holds, so the grant is recorded for the one that was checked.
+	registration, status, err := s.grantable(target)
+	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	old, err := s.grants.put(target, body.GrantID, []byte(body.Value), expires)
+	old, err := s.grants.put(target, registration, body.GrantID, []byte(body.Value), expires)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("sandbox %s: grant %s is live for another target, and a grant id names one "+
 			"grant of a sandbox; revoke it first, or pick another id", target.sandbox, body.GrantID),
@@ -539,37 +562,42 @@ func (s *server) placeGrant(w http.ResponseWriter, r *http.Request, target grant
 
 // grantable reports whether target is one a grant can be placed for: a
 // registered sandbox, a route or MCP server it has, and a policy that asks
-// for a grant there. Its error is the refusal, with its status. s.mu is
-// held.
-func (s *server) grantable(target grantTarget) (int, error) {
+// for a grant there. It returns the number of the registration the grant
+// would be for: the Handler's for a route, and the MCP registration's for an
+// MCP server. Its error is the refusal, with its status. s.mu is held.
+func (s *server) grantable(target grantTarget) (registration uint64, status int, err error) {
 	if target.kind == grantOfMCP {
 		reg, ok := s.serviceRegs[mcpKind][target.sandbox]
 		if !ok {
-			return http.StatusNotFound, errors.New(injector.NotRegisteredMessage(mcpKind, target.sandbox))
+			return 0, http.StatusNotFound, errors.New(injector.NotRegisteredMessage(mcpKind, target.sandbox))
 		}
-		srv, ok := reg.data.(mcpServers).servers[target.name]
+		data := reg.data.(mcpServers)
+		srv, ok := data.servers[target.name]
 		if !ok {
-			return http.StatusNotFound, fmt.Errorf("sandbox %s has no mcp server %s", target.sandbox, target.name)
+			return 0, http.StatusNotFound, fmt.Errorf("sandbox %s has no mcp server %s", target.sandbox, target.name)
 		}
 		if !srv.server.Credential.Granted() {
-			return http.StatusConflict, fmt.Errorf("mcp server %s of sandbox %s takes no granted credential: "+
+			return 0, http.StatusConflict, fmt.Errorf("mcp server %s of sandbox %s takes no granted credential: "+
 				"its policy does not set credential.grant: required", target.name, target.sandbox)
 		}
-		return 0, nil
+		return data.registration, 0, nil
 	}
 	routes, ok := s.grantRoutes[target.sandbox]
-	if _, registered := s.sandboxes[target.sandbox]; !registered || !ok {
-		return http.StatusNotFound, fmt.Errorf("sandbox %s is not registered", target.sandbox)
+	// The Handler serves the sandbox whenever s.sandboxes names it, and
+	// only s.mu changes either. A sandbox it does not serve takes no grant.
+	registration, served := s.handler.Registration(target.sandbox)
+	if _, registered := s.sandboxes[target.sandbox]; !registered || !ok || !served {
+		return 0, http.StatusNotFound, fmt.Errorf("sandbox %s is not registered", target.sandbox)
 	}
 	required, ok := routes[target.name]
 	if !ok {
-		return http.StatusNotFound, fmt.Errorf("sandbox %s has no route %s", target.sandbox, target.name)
+		return 0, http.StatusNotFound, fmt.Errorf("sandbox %s has no route %s", target.sandbox, target.name)
 	}
 	if !required {
-		return http.StatusConflict, fmt.Errorf("route %s of sandbox %s takes no granted credential: "+
+		return 0, http.StatusConflict, fmt.Errorf("route %s of sandbox %s takes no granted credential: "+
 			"its policy does not set credential.grant: required", target.name, target.sandbox)
 	}
-	return 0, nil
+	return registration, 0, nil
 }
 
 // revokeGrant ends the grant the path names, whichever target it is for,
@@ -613,14 +641,17 @@ func (s *server) setGrantRoutes(id string, routes []broker.Route) {
 	s.grantRoutes[id] = names
 }
 
-// mcpGrant returns the grant of an MCP server for one call, and what ends
-// the call's hold on it, or false when none is live.
-func (s *server) mcpGrant(id, server string) (*grant, func(), bool) {
-	g := s.grants.use(grantTarget{kind: grantOfMCP, sandbox: id, name: server})
-	if g == nil {
-		return nil, nil, false
+// mcpGrant returns the grant of an MCP server for one call that was
+// authorized under the MCP registration numbered registration, and what ends
+// the call's hold on it. Its error is the table's: broker.ErrNoGrant when
+// none is live, and broker.ErrGrantRegistration when the live one was placed
+// for another registration.
+func (s *server) mcpGrant(id, server string, registration uint64) (*grant, func(), error) {
+	g, err := s.grants.use(grantTarget{kind: grantOfMCP, sandbox: id, name: server}, registration)
+	if err != nil {
+		return nil, nil, err
 	}
-	return g, sync.OnceFunc(g.uses.Done), true
+	return g, sync.OnceFunc(g.uses.Done), nil
 }
 
 // proxyGrant is g as the MCP proxy takes it.

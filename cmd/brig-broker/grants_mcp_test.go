@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -477,5 +481,96 @@ echo '{"token":"`+sourceTokenValue+`","expiresIn":3600}'`, 0)
 		if strings.Contains(kv, fakeGrantValue) {
 			t.Error("the broker's own environment holds the granted value")
 		}
+	}
+}
+
+// An MCP grant is used only by the MCP registration it was placed for. The
+// guest holds a call on its body after its token was checked. Meanwhile the
+// sandbox's MCP servers are removed and registered again, with another url
+// for the server of the same name, and a grant is placed for that
+// registration. The held call still has the old server in hand, so the new
+// grant is refused to it, and the value reaches the new url alone. The routes
+// hold the divert socket, so the guest's connection outlives the removal.
+func TestAnMCPGrantIsUsedOnlyByTheRegistrationItWasPlacedFor(t *testing.T) {
+	const oldHost, newHost = "mcp.example.com", "mcp.other.example"
+	// Put back after the broker's own cleanup, which runs first, so no
+	// handler still reads it.
+	savedHook := beforeMCPRead
+	t.Cleanup(func() { beforeMCPRead = savedHook })
+	var reading atomic.Int32
+	beforeMCPRead = func() { reading.Add(1) }
+
+	rig := newGrantRig(t)
+	if _, err := rig.client.Add(injector.Sandbox{ID: "brig-a", Profile: "claude-code",
+		Routes: []injector.Route{githubRoute()}, BrigInternal: internalA}); err != nil {
+		t.Fatal(err)
+	}
+	added, err := rig.client.AddMCP(injector.MCPSandbox{ID: "brig-a", Profile: "claude-code",
+		Servers: []injector.MCPServer{grantedMCP()}, BrigInternal: internalA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := caPool(t, added)
+	rig.grantMCP(t, in("g-1", fakeGrantValue, time.Hour))
+	// The call is past the token check and reads its body, of which the
+	// second half is not sent yet.
+	held := stalledMCPRequest(t, added.DivertSocket, internalA, pool, "brig-a", rig.mcpToken(t))
+	waitFor(t, "the held call to read its body", func() bool { return reading.Load() == 1 })
+
+	if _, err := rig.client.RemoveService(mcpKind, "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	if lines := auditWith(t, rig.dir, "msg=grant.revoke", "kind=mcp", "grant=g-1", "cause=sandbox"); len(lines) != 1 {
+		t.Fatalf("the audit lines of the grant of the old registration: %q", lines)
+	}
+	moved := grantedMCP()
+	moved.Server.URL = "https://" + newHost + "/mcp"
+	c := rig.addGrantedMCP(t, moved)
+	rig.grantMCP(t, in("g-2", otherGrantValue, time.Hour))
+
+	if _, err := io.WriteString(held, rpcCallSearch[len(rpcCallSearch)/2:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = held.SetReadDeadline(time.Now().Add(10 * time.Second))
+	// The checks of the upstream below run whatever the call was answered.
+	if resp, err := http.ReadResponse(bufio.NewReader(held), nil); err != nil {
+		t.Errorf("the call held across the registration got no answer, want 403: %v", err)
+	} else {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("the call held across the registration got %d %q, want 403", resp.StatusCode, body)
+		}
+		if strings.Contains(string(body), otherGrantValue) || strings.Contains(string(body), fakeGrantValue) {
+			t.Errorf("the refusal holds a granted value: %q", body)
+		}
+	}
+	lines := auditWith(t, rig.dir, "sandbox=brig-a", "kind=mcp", "server=nofire", "status=403", "check=grant.registration")
+	if len(lines) != 1 {
+		t.Errorf("the audit lines of the refused call: %q", lines)
+	}
+	for _, l := range lines {
+		if strings.Contains(l, "grant=") {
+			t.Errorf("the line of a call that was refused a grant names one: %s", l)
+		}
+	}
+	if seen := rig.up.requests(); len(seen) != 0 {
+		t.Fatalf("the upstream saw %d requests for a call that was refused, to %q, with Authorization %q",
+			len(seen), rig.up.sentTo(), seen[0].Get("Authorization"))
+	}
+	if got := rig.grantsOf(t, "brig-a"); len(got) != 1 || got[0].GrantID != "g-2" {
+		t.Errorf("status lists %+v after the refusal, want g-2 alone", got)
+	}
+
+	if got, answer, err := rpc(c, "/brig-a/mcp/nofire", rig.mcpToken(t), rpcCallSearch); err != nil || got != http.StatusOK {
+		t.Fatalf("a call of the new registration: %d %q %v, want 200", got, answer, err)
+	}
+	seen, hosts := rig.up.requests(), rig.up.sentTo()
+	if len(seen) != 1 || hosts[0] != newHost || seen[0].Get("Authorization") != "Bearer "+otherGrantValue {
+		t.Fatalf("the upstream saw %d requests, to %q, want one to %s with the value granted to it",
+			len(seen), hosts, newHost)
+	}
+	if slices.Contains(hosts, oldHost) {
+		t.Errorf("the old server %s was sent a request: %q", oldHost, hosts)
 	}
 }
