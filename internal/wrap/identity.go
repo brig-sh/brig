@@ -85,6 +85,19 @@ type PolicySet struct {
 	// your policy directory. Any other, and a document with no origin, is
 	// taken for the repository's. See hostOrigin.
 	Origins []string
+	// Deployment names the deployment the MCP servers of a supplied set sign
+	// in at, as the source knows it without asking anyone: for a host lease,
+	// the deployment of the host record the lease was verified against. A
+	// source whose set brings no such server, and a set a caller resolved,
+	// leave it empty.
+	//
+	// The documents of a set do not say it. Two deployments can hand out the
+	// same scope, revision and document, and the person's sign-in is spent
+	// at the one the host is enrolled with. So the approval of a target
+	// covers it with each MCP server of the set (see approvalMCP): a target
+	// approved under one deployment is asked again under another. It is
+	// known offline, so it does not change with an outage.
+	Deployment string
 }
 
 // The origins of a policy a caller read from your policy directory for a

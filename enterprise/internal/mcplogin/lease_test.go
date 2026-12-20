@@ -263,7 +263,11 @@ var leaseNow = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 // publishes an MCP server, with the person signed in to it, and a policy
 // directory of their own.
 type leaseHost struct {
+	// url is the deployment the host is enrolled with, and dep the same as
+	// the runner resolves it. hosts holds the host records. See enroll.
 	url      string
+	dep      nofireauth.Deployment
+	hosts    hostlease.Store
 	policies string
 	runner   *hostlease.Runner
 	said     *bytes.Buffer
@@ -280,7 +284,51 @@ func newLeaseHost(t *testing.T) *leaseHost {
 	if err := profile.Load(); err != nil {
 		t.Fatal(err)
 	}
-	h := &leaseHost{said: &bytes.Buffer{}}
+	h := &leaseHost{said: &bytes.Buffer{}, hosts: hostlease.NewMemoryStore()}
+	h.enroll(t)
+	// brig login would use another deployment, which does not exist: a run
+	// that asked it for anything would fail.
+	t.Setenv(nofireauth.EnvURL, "https://not-the-lease.example")
+
+	dir := t.TempDir()
+	h.policies = filepath.Join(dir, "policies")
+	if err := os.MkdirAll(h.policies, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
+	t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
+	t.Setenv("BRIG_POLICY_DIR", h.policies)
+	t.Setenv("BRIG_GATEWAY_DIR", filepath.Join(dir, "gateway"))
+	leases := hostlease.NewLeaseStore(filepath.Join(dir, "state"))
+	h.runner = &hostlease.Runner{
+		Deployment: func() (nofireauth.Deployment, error) { return h.dep, nil },
+		OpenStore:  func(context.Context) (hostlease.Store, error) { return h.hosts, nil },
+		Token: func(nofireauth.Deployment) hostlease.TokenResult {
+			return hostlease.TokenResult{Token: "lease-request-token"}
+		},
+		Leases:    func() (*hostlease.LeaseStore, error) { return leases, nil },
+		StateDir:  func() (string, error) { return filepath.Join(dir, "state"), nil },
+		MachineID: func() (string, error) { return "MACHINE-1", nil },
+		Now:       func() time.Time { return leaseNow },
+		Out:       h.said,
+	}
+	h.lease = func() (string, bool) { return h.runner.MCPDeployment() }
+	// Everything the run says goes to one place, in order.
+	oldW, oldSay := wrap.Stderr.W, say
+	wrap.Stderr.W = h.said
+	say = wrap.Stderr.Say
+	t.Cleanup(func() { wrap.Stderr.W, say = oldW, oldSay })
+	return h
+}
+
+// enroll enrolls the host with a deployment of its own, in place of any it
+// was enrolled with: a fake deployment with a signing key of its own, which
+// the host record pins. It answers a lease request with the policy h.spec,
+// under the same scope and revision as any other, and publishes an MCP
+// server. The person is signed in to it, and it is the deployment the runner
+// resolves from here on. A test can take the deployment it returns down.
+func (h *leaseHost) enroll(t *testing.T) *fakeas.Server {
+	t.Helper()
 	key := compsigtest.GenerateKey(t)
 	s, err := fakeas.Start("127.0.0.1:0", fakeas.Options{MCPResource: mcpResource, Extra: map[string]http.HandlerFunc{
 		"/api/v2/control-room/hosts/conn-1/lease": func(w http.ResponseWriter, _ *http.Request) {
@@ -311,47 +359,14 @@ func newLeaseHost(t *testing.T) *leaseHost {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.url = d.String()
+	h.dep, h.url = d, d.String()
 	stored(t, h.url, "login-token", "", false, false)
-	// brig login would use another deployment, which does not exist: a run
-	// that asked it for anything would fail.
-	t.Setenv(nofireauth.EnvURL, "https://not-the-lease.example")
-
-	hosts := hostlease.NewMemoryStore()
-	if err := hosts.Save(hostlease.HostRecord{Deployment: h.url, ConnectorID: "conn-1", Host: "laptop",
+	if err := h.hosts.Save(hostlease.HostRecord{Deployment: h.url, ConnectorID: "conn-1", Host: "laptop",
 		MachineID: "MACHINE-1", HostKey: "host-key", SigningKeyID: "key-1", SigningPublicKey: key.Public,
 		SigningAlgorithm: compsig.Algorithm}); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	h.policies = filepath.Join(dir, "policies")
-	if err := os.MkdirAll(h.policies, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
-	t.Setenv("BRIG_POLICY_DIR", h.policies)
-	t.Setenv("BRIG_GATEWAY_DIR", filepath.Join(dir, "gateway"))
-	leases := hostlease.NewLeaseStore(filepath.Join(dir, "state"))
-	h.runner = &hostlease.Runner{
-		Deployment: func() (nofireauth.Deployment, error) { return d, nil },
-		OpenStore:  func(context.Context) (hostlease.Store, error) { return hosts, nil },
-		Token: func(nofireauth.Deployment) hostlease.TokenResult {
-			return hostlease.TokenResult{Token: "lease-request-token"}
-		},
-		Leases:    func() (*hostlease.LeaseStore, error) { return leases, nil },
-		StateDir:  func() (string, error) { return filepath.Join(dir, "state"), nil },
-		MachineID: func() (string, error) { return "MACHINE-1", nil },
-		Now:       func() time.Time { return leaseNow },
-		Out:       h.said,
-	}
-	h.lease = func() (string, bool) { return h.runner.MCPDeployment() }
-	// Everything the run says goes to one place, in order.
-	oldW, oldSay := wrap.Stderr.W, say
-	wrap.Stderr.W = h.said
-	say = wrap.Stderr.Say
-	t.Cleanup(func() { wrap.Stderr.W, say = oldW, oldSay })
-	return h
+	return s
 }
 
 // minePolicy is the person's own policy: a route with a secret of theirs, an
@@ -679,5 +694,72 @@ func TestLeaseServerIsLeftOutWhenItsDeploymentHasNoMCPServer(t *testing.T) {
 	}
 	if delivered(c, "nofire-mcp") {
 		t.Error("the secret of the person's nofire server is delivered to the guest")
+	}
+}
+
+// targetSubject is what an approval of a Brigfile target covers on this host
+// now: the target dev of /src/a, on the claude-code brig ships, under the
+// lease the host's deployment answers with.
+func (h *leaseHost) targetSubject(t *testing.T) wrap.ApprovalSubject {
+	t.Helper()
+	p, ok := profile.Lookup("claude-code")
+	if !ok {
+		t.Fatal("the profile is not loaded")
+	}
+	p.Network = "shared"
+	id := wrap.ProjectIdentity("/src/a", "dev", "", "shipped")
+	h.said.Reset()
+	c, err := wrap.Load(p, wrap.Options{Identity: &id, PolicySource: h.runner.PolicySource, Policies: &wrap.PolicySet{},
+		MCPCredential: CredentialFor(h.lease), Target: &wrap.Target{Name: "dev", Root: "/src/a",
+			Brigfile: "/src/a/Brigfile", ProfileAlias: "shipped", ProfileSource: "builtin:claude-code"}}, nil)
+	if err != nil {
+		t.Fatalf("Load: %v\n%s", err, h.said)
+	}
+	s, ok := c.ApprovalSubject(wrap.ApprovalInput{Brigfile: []byte("apiVersion: brig.sh/v1alpha1\n")})
+	if !ok {
+		t.Fatal("a run of a target has no approval subject")
+	}
+	return s
+}
+
+// The approval of a target names the deployment whose lease handed the run
+// its server, from the signed bytes on: the one of the host record the lease
+// was verified against. It holds while that deployment is down, when the
+// run starts under the kept lease without the server. Once the host is
+// enrolled with another deployment that signs the same scope, revision and
+// document, the approval no longer covers the run: the person's sign-in
+// would be spent at a deployment they approved nothing for.
+func TestTheApprovalOfATargetNamesTheLeasesDeployment(t *testing.T) {
+	h := newLeaseHost(t)
+	h.spec = map[string]any{"egress": leaseEgress, "mcp": []any{leaseNofire}}
+	// Enrolled again, for a deployment this test can take down.
+	down := h.enroll(t)
+	a := h.url
+	was := h.targetSubject(t)
+	if len(was.MCP) != 1 || was.MCP[0].Name != "nofire" || was.MCP[0].Deployment != a {
+		t.Fatalf("the approval covers %+v, want the lease's server signing in at %s", was.MCP, a)
+	}
+
+	down.Close()
+	outage := h.targetSubject(t)
+	if !strings.Contains(h.said.String(), "the MCP server nofire of lease:team@12 is not applied: "+a+" could not be reached") {
+		t.Fatalf("the run said %q, want the server left out for the outage: the fixture is wrong", h.said)
+	}
+	if wrap.ApprovalDigest(outage) != wrap.ApprovalDigest(was) {
+		t.Errorf("the digest changed with the deployment down:\n%s", strings.Join(wrap.ApprovalChanges(was, outage), "\n"))
+	}
+
+	h.enroll(t)
+	b := h.url
+	now := h.targetSubject(t)
+	if wrap.ApprovalDigest(now) == wrap.ApprovalDigest(was) {
+		t.Fatalf("the approval given under %s covers the same lease from %s", a, b)
+	}
+	if got, want := wrap.ApprovalChanges(was, now), "mcp nofire signs in at "+b+", and signed in at "+a; !slices.Equal(got, []string{want}) {
+		t.Errorf("the changes are %q, want the one line %q", got, want)
+	}
+	if !slices.Equal(now.Policies, was.Policies) || now.Policies[0].From != "lease:team@12" {
+		t.Errorf("the policies are %+v and were %+v: the two leases are not the same scope, revision and document",
+			now.Policies, was.Policies)
 	}
 }

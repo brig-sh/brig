@@ -1688,9 +1688,13 @@ What it does not do:
   yours, Brig prints one line. It does not wait for an answer. The approval
   of a [Brigfile target](#brigfile-targets) covers every policy the run is
   bound to, the lease's among them. It covers the lease's server as the lease
-  declares it: its name, its preset and its tools. It does not cover the
-  address that the deployment publishes for the server, which Brig learns
-  only when the deployment answers.
+  declares it: its name, its preset and its tools. It also covers the
+  deployment that the server signs in at, which Brig takes from the host
+  record and knows without asking the deployment. A target that you approved
+  while the host was enrolled with one deployment is asked again once the host
+  is enrolled with another, even when both hand out the same policy. The
+  approval does not cover the address that the deployment publishes for the
+  server, which Brig learns only when the deployment answers.
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.
