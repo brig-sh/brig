@@ -926,6 +926,11 @@ on such a server it refuses before it sends the enrollment token, and the
 token is not spent. `brig host leave` deletes that record from the keyring
 again. Brig does not keep a secret in a file of its own instead.
 
+On Linux the record of a managed host holds no whole private key when a TPM is
+usable: the ECDSA half of the host's own key is in the TPM, and the record
+keeps only the ML-DSA-87 half and a reference to it. See
+[The host's own key and the TPM](cli-enterprise.md#the-hosts-own-key-and-the-tpm).
+
 On Linux today, `brig secret`, `brig login` and `brig host enroll` need a
 Secret Service keyring.
 The one other store is read-only: `brig-broker --secret-dir` reads one file

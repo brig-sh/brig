@@ -19,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
@@ -315,5 +316,109 @@ func TestCompletionOffersTheTPMFlags(t *testing.T) {
 		if !slices.Contains(got, w) {
 			t.Errorf("completion of brig host enroll lacks %s: %v", w, got)
 		}
+	}
+}
+
+// enrolledInTPM enrolls through f and returns the env and the kept record.
+func enrolledInTPM(t *testing.T, f *fakeTPM) (*enrollEnv, hostlease.HostRecord) {
+	t.Helper()
+	e := newEnroll(t, nil)
+	hostTPM = f
+	if out, err := e.run(e.url, "--token-file", e.tokenFile); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	rec, _ := e.store.Load(e.url)
+	return e, rec
+}
+
+func hostStatus(t *testing.T, args ...string) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := hostCmd(&out, append([]string{"status"}, args...)); err != nil {
+		t.Fatalf("status: %v\n%s", err, out.String())
+	}
+	return out.String()
+}
+
+// Status says where a managed host's key is, and when the TPM no longer
+// holds it, in text and in JSON, and prints everything else as well.
+func TestStatusSaysWhereTheKeyIs(t *testing.T) {
+	f := &fakeTPM{}
+	e, rec := enrolledInTPM(t, f)
+	out := hostStatus(t, e.url)
+	if !strings.Contains(out, "Key location:     TPM (the ECDSA half") || strings.Contains(out, "not checked") {
+		t.Errorf("status:\n%s", out)
+	}
+	if js := hostStatus(t, e.url, "--json"); !strings.Contains(js, `"key_location": "tpm"`) || strings.Contains(js, "key_gone") {
+		t.Errorf("status --json:\n%s", js)
+	}
+
+	f.clear()
+	out = hostStatus(t, e.url)
+	for _, w := range []string{"Key location:     TPM, but the TPM no longer holds", "brig host leave", "brig host enroll", "Agent:", "Lease"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("status of a gone key lacks %q:\n%s", w, out)
+		}
+	}
+	js := hostStatus(t, e.url, "--json")
+	if !strings.Contains(js, `"key_gone": true`) {
+		t.Errorf("status --json of a gone key:\n%s", js)
+	}
+	noKeyPart(t, "status", out+js, rec)
+}
+
+// A TPM that hangs or fails leaves the key unchecked, says why, and holds
+// back nothing else status prints.
+func TestStatusWithATPMThatHangsOrFails(t *testing.T) {
+	f := &fakeTPM{}
+	e, rec := enrolledInTPM(t, f)
+	ow := keyWait
+	t.Cleanup(func() { keyWait = ow })
+	keyWait = 50 * time.Millisecond
+
+	f.hang = make(chan struct{})
+	t.Cleanup(func() { close(f.hang) })
+	start := time.Now()
+	out := hostStatus(t, e.url)
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("status waited on the hanging TPM")
+	}
+	for _, w := range []string{"not checked: the TPM did not answer within 50ms", "Agent:", "Lease"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("status with a hanging TPM lacks %q:\n%s", w, out)
+		}
+	}
+	noKeyPart(t, "status", out, rec)
+
+	g := &fakeTPM{openErr: errors.New("TPM_RC_RETRY")}
+	hostTPM = g
+	out = hostStatus(t, e.url)
+	if !strings.Contains(out, "not checked: TPM_RC_RETRY") || strings.Contains(out, "no longer holds") {
+		t.Errorf("status with a failing TPM:\n%s", out)
+	}
+}
+
+// Status opens the TPM only for a record whose key is there.
+func TestStatusOpensTheTPMOnlyForATPMRecord(t *testing.T) {
+	e := newEnroll(t, nil)
+	if _, err := e.run(e.url, "--token-file", e.tokenFile, "--software-key"); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeTPM{openErr: errors.New("opened")}
+	hostTPM = f
+	out := hostStatus(t, e.url)
+	if !strings.Contains(out, "Key location:     software, in the host record") {
+		t.Errorf("status of a software key:\n%s", out)
+	}
+	if js := hostStatus(t, e.url, "--json"); !strings.Contains(js, `"key_location": "software"`) {
+		t.Errorf("status --json of a software key:\n%s", js)
+	}
+	setup(t, false, rec(canon(t, signedIn), true, "sre"))
+	hostTPM = f
+	if out := hostStatus(t); strings.Contains(out, "Key location") {
+		t.Errorf("status of a laptop's record shows a key location:\n%s", out)
+	}
+	if f.opens+f.creates != 0 {
+		t.Fatalf("status used the TPM: %d opens, %d creates", f.opens, f.creates)
 	}
 }

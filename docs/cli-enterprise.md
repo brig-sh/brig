@@ -327,6 +327,7 @@ brig host status [URL] [--json]
 brig host env [URL]
 brig host introspection status|enable|disable [URL]
 brig host enroll URL --token-file PATH [--trust-env]
+                 [--require-tpm | --software-key]
 brig host leave [URL] [--unreadable]
 ```
 
@@ -347,6 +348,15 @@ key the host record pinned before it shows it, and sends no request. The state
 is `current`, `expired`, `none` or `revoked`. A lease that is missing, or does
 not verify, is `none`, and its other fields are `none` too. A lease with no
 policy has `none` for the policy fields.
+
+For a managed host, `brig host status` also says where the host's own key is,
+`TPM` or `software`, and its custody, and `--json` has `key_location` set to
+`tpm` or `software`. For a key in the TPM it opens the TPM to check that the
+TPM still holds the key. If the TPM no longer holds it, the row says so and
+says what to do, and `--json` sets `key_gone`. If the TPM fails, or does not
+answer within 10 seconds, the row says the key was not checked and why, and
+`--json` puts the reason in `key_unchecked`. Every other row is printed either
+way. For a key in software, or a laptop's record, it does not open the TPM.
 
 `brig host env` prints one line, `CONTROL_ROOM_BRIG_AGENT_KEY=<host key>`, for a
 reporting agent to read. It prints the line only when its output is a pipe or a
@@ -370,6 +380,7 @@ A managed host's record, made by `brig host enroll`, is shown by
 
 ```bash
 brig host enroll URL --token-file PATH [--trust-env]
+                 [--require-tpm | --software-key]
 ```
 
 A server has no person signed in, so it cannot enroll as `brig login` enrolls
@@ -402,16 +413,44 @@ host's own, and keeps the record only when the deployment answers `201`. A
 managed host's enrollment accepts containment: once it is enrolled, the Control
 Room may stop sandboxes on this host and revoke their credentials. On success
 Brig prints the host name, the connector id, the team, the environment, the
-pinned signing key id and the custody of the host's own key, never the token or
-a key.
+pinned signing key id, and where the host's own key is and its custody, never
+the token or a key.
+
+#### The host's own key and the TPM
+
+The host's own key is a composite of ML-DSA-87 and ECDSA P-384. On Linux,
+`brig host enroll` makes the ECDSA half in the TPM 2.0, through
+`/dev/tpmrm0`, and its custody is `hardware`. The host record keeps the
+ML-DSA-87 half and a reference to the TPM key, not the ECDSA private key, so a
+copy of the record, a backup of it or an image of the disk cannot sign as the
+host. This does not stop root on the running host, who can ask the TPM to sign.
+Only the ECDSA half is in the TPM: no TPM holds ML-DSA keys.
+
+When Brig cannot use a TPM, because there is no device, the user Brig runs as
+has no read and write access to `/dev/tpmrm0`, or the TPM has no ECC P-384, it
+makes the key in software, in the host record, with custody `user-readable`,
+and says so and why. Access to `/dev/tpmrm0` usually comes from the `tss`
+group. With `--require-tpm` it refuses instead. A TPM that is there but fails
+to make the key, or to sign with it, makes Brig refuse and name
+`--software-key`, which makes the key in software and never opens the TPM.
+Before the request, a new key, in the TPM or in software, signs a test message
+that Brig verifies with the key's own public half. Each of these refusals
+comes before the request, so the token is not spent. `--require-tpm` and
+`--software-key` together are a usage error. On macOS the key is in software,
+as before.
+
+If the TPM is cleared, or the record is copied to another machine, the TPM no
+longer holds the key and nothing can sign as the host: run
+[`brig host leave`](#brig-host-leave), then `brig host enroll` with a new
+token. `brig host leave` does not open the TPM.
 
 `brig host enroll` does not replace a record that `brig login` made, and sends
 nothing then: that record holds the policy its runs must obey. The store of
 host records itself refuses to replace a record of the other kind, so a record
 that `brig login` saves while the enrollment request is out is kept too, and
 Brig says that the token is spent. It may enroll again over its own managed
-record, and the signing key pinned at the first
-enrollment stays pinned. To enroll with a deployment whose signing key
+record, with a new key of the host's own, and the signing key pinned at the
+first enrollment stays pinned. To enroll with a deployment whose signing key
 changed, run [`brig host leave`](#brig-host-leave) first. If the deployment enrolled the host and Brig cannot
 keep the record, the answer is lost, or the answer is HTTP 500 or above, such
 as a gateway's 502 or 504 that can come after the deployment enrolled the
