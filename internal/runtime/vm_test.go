@@ -302,6 +302,23 @@ func TestNerdctlOutputBlamesTheGuestOnlyForAKill(t *testing.T) {
 	}
 }
 
+// On hull on Linux, whose exec the deadline stops with SIGTERM, a command
+// that fails on its own is a failed command too, even when the deadline
+// passes while a child keeps the pipe open. Only an exec the deadline
+// stopped says the guest did not answer.
+func TestLinuxHullOutputBlamesTheGuestOnlyForAKill(t *testing.T) {
+	// The deadline falls between the exit and the end of the 1s wait for the
+	// pipe, with room for a slow start on a loaded machine.
+	h := &hull{bin: scriptBin(t, "hull", "sleep 3 &\nexit 1"), linux: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	_, err := h.Output(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"uptime"}})
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Output = %v, want exit status 1 and no deadline", err)
+	}
+}
+
 // A live process at the recorded pid is the gateway only when its command
 // line says so: the test binary is not one, a process started as one is.
 func TestGatewayFilesOwns(t *testing.T) {
