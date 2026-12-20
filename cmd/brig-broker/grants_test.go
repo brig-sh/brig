@@ -544,6 +544,11 @@ func TestAMalformedGrantIsRefused(t *testing.T) {
 		"value with a line": {body("g-1", fakeGrantValue+`\nX-Other: 1`, soon), "is one line"},
 		"value with spaces": {body("g-1", " "+fakeGrantValue, soon), "no white space at either end"},
 		"value a document":  {body("g-1", `{\"token\":\"`+fakeGrantValue+`\"}`, soon), "is a JSON document"},
+		// The request path reads past a byte order mark, and any other format
+		// character, to find the document. Placed, such a value would be
+		// answered as active and then fail every request with grant.value.
+		"BOM then document": {body("g-1", "\ufeff"+`{\"token\":\"`+fakeGrantValue+`\"}`, soon), "is a JSON document"},
+		"ZWSP, a document":  {body("g-1", "\u200b"+`{\"token\":\"`+fakeGrantValue+`\"}`, soon), "is a JSON document"},
 		"value not UTF-8":   {body("g-1", fakeGrantValue+"\xff", soon), "is not valid UTF-8"},
 		"value a surrogate": {body("g-1", fakeGrantValue+`\udc80`, soon), "is not valid UTF-8"},
 		"value with U+FFFD": {body("g-1", fakeGrantValue+"\ufffd", soon), "is not valid UTF-8"},
