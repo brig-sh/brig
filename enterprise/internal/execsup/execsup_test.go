@@ -341,10 +341,12 @@ func TestStartRefusesADirectory(t *testing.T) {
 	}
 }
 
-// No value is in the supervisor's argv or environment, in any file of the
-// directory, in any returned error, or in the printed, logged or marshalled
-// job, even when the agent's own environment holds it.
-func TestNothingHoldsAValue(t *testing.T) {
+// No value is put anywhere but the pipe: not in the supervisor's argv, not in
+// its environment where the agent's own holds it under another name, not in
+// any file of the directory, any returned error, or the printed, logged or
+// marshalled job. A name the runtime reads for itself is the one place a value
+// the agent's environment held stays (TestLaunchEnvKeepsWhatTheRuntimeReads).
+func TestNoValueIsPutOutsideThePipe(t *testing.T) {
 	secret := fmt.Sprintf("tok-%d-%d", os.Getpid(), time.Now().UnixNano())
 	t.Setenv("AGENT_HELD", secret)
 	env := []Var{{"TOKEN", NewValue(secret)}}

@@ -11,7 +11,11 @@
 // out.log, and writes exit.json when it ends. After any restart the agent reads
 // the directory back with Inspect, ReadOutput and Stop.
 //
-// The environment values of a Job travel only on that pipe. The masker
+// Brig hands the environment values of a Job to the supervisor only on that
+// pipe. Its environment is the agent's less every variable that names or holds
+// a value, except the names the runtime reads for itself (PATH, HOME, TMPDIR,
+// XDG_*): a value the agent's own setting of one of those already holds stays
+// there, as the runtime cannot start without it. The masker
 // replaces each exact value of 4 bytes or more in the output with [masked]. A
 // shorter value, or one the command prints encoded (base64, URL-escaped,
 // split by other output), is not caught.
@@ -37,6 +41,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/brig-sh/brig/internal/runtime"
 )
 
 const (
@@ -226,14 +232,19 @@ func Start(dir string, job Job, argv []string) error {
 }
 
 // launchEnv is the agent's environment for the supervisor, less any variable
-// that names or holds a value of the job, so no value is in the supervisor's
-// environment even when the agent's own holds it. PATH and HOME always stay:
-// the runtime is found with them, and a job's GUEST_DIR=/usr is in most PATHs.
+// that names or holds a value of the job, so a value the agent's own
+// environment holds does not pass to the supervisor in any other name.
+//
+// The names the runtime reads for itself always stay, even when they hold a
+// value: without PATH, HOME, TMPDIR or XDG_RUNTIME_DIR it cannot find itself,
+// its store or its sockets, and a job's GUEST_DIR=/usr is in most PATHs. Such
+// a value was in the agent's environment already, and the supervisor's is no
+// wider than that.
 func launchEnv(environ []string, job Job) []string {
 	var env []string
 	for _, kv := range environ {
 		name, val, _ := strings.Cut(kv, "=")
-		if name == "PATH" || name == "HOME" || !holdsVar(name, val, job.Env) {
+		if runtime.ReadsForItself(name) || !holdsVar(name, val, job.Env) {
 			env = append(env, kv)
 		}
 	}

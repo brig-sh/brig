@@ -65,7 +65,7 @@ type Share struct {
 // Values in argv would be readable in `ps` by any process on the host.
 //
 // The exception is a name the runtime reads for itself, such as HOME. That
-// value goes on the command line as Name=Value. See runtimeReads.
+// value goes on the command line as Name=Value. See ReadsForItself.
 type Var struct {
 	Name  string
 	Value string
@@ -775,7 +775,7 @@ func runnable(bin string) error {
 // them, so it is opt-in and says so.
 func envInArgv() bool { return os.Getenv("BRIG_ENV_ARGV") == "1" }
 
-// runtimeReads reports whether the runtime process reads a variable of this
+// ReadsForItself reports whether the runtime process reads a variable of this
 // name for itself.
 //
 // A guest value for such a name cannot travel in the runtime's own
@@ -786,7 +786,11 @@ func envInArgv() bool { return os.Getenv("BRIG_ENV_ARGV") == "1" }
 //
 // None of these names carries a credential. A runtime's own namespace can, so
 // it is left out: hull reads a registry token from HULL_REGISTRY_TOKEN.
-func runtimeReads(name string) bool {
+//
+// Exported for a process that trims its own environment before it launches
+// the runtime: it must keep these names, or the runtime cannot find its store
+// or its sockets. One list, so the two cannot drift.
+func ReadsForItself(name string) bool {
 	switch name {
 	case "HOME", "PATH", "TMPDIR":
 		return true
@@ -802,12 +806,12 @@ func runtimeReads(name string) bool {
 // from it, and ArgvExposed reports the hatch's part of it before anything is
 // spawned. A report derived from a second copy of the rule is a report that
 // can be wrong in exactly the case it exists for.
-func inArgv(v Var) bool { return (runtimeReads(v.Name) && !v.Secret) || hatchExposes(v) }
+func inArgv(v Var) bool { return (ReadsForItself(v.Name) && !v.Secret) || hatchExposes(v) }
 
 // hatchExposes reports whether BRIG_ENV_ARGV is what puts this value on the
 // command line: the hatch is on, brig did not resolve the value on the user's
 // behalf, and the runtime does not read the name for itself.
-func hatchExposes(v Var) bool { return envInArgv() && !v.Secret && !runtimeReads(v.Name) }
+func hatchExposes(v Var) bool { return envInArgv() && !v.Secret && !ReadsForItself(v.Name) }
 
 // ArgvExposed names the variables whose values BRIG_ENV_ARGV puts on the
 // runtime's command line, in the order they were given. It returns nothing
@@ -842,7 +846,7 @@ func ArgvExposed(vars []Var) []string {
 // runtime's environment, where it would redirect the runtime.
 func splitEnv(flag string, vars []Var) (args []string, env []string, err error) {
 	for _, v := range vars {
-		if v.Secret && runtimeReads(v.Name) {
+		if v.Secret && ReadsForItself(v.Name) {
 			return nil, nil, fmt.Errorf("%s cannot come from a stored secret: the runtime "+
 				"reads %s for itself, so brig passes its value on the command line, where a "+
 				"stored secret never goes. Bind %s with value: or ref: env.<name> instead",

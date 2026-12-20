@@ -80,7 +80,9 @@ func TestCapWriterDiscardsPastTheCap(t *testing.T) {
 }
 
 // The supervisor keeps every setting of the agent but those that name or hold
-// a value of the job. A value too short to mask takes none with it.
+// a value of the job, other than the names the runtime reads (see
+// TestLaunchEnvKeepsWhatTheRuntimeReads). A value too short to mask takes none
+// with it.
 func TestLaunchEnvDropsOnlyWhatHoldsAValue(t *testing.T) {
 	job := Job{Argv: []string{"true"}, Env: []Var{{"TOKEN", NewValue("s3cret-value")}, {"FLAG", NewValue("1")}, {"EMPTY", NewValue("")}}}
 	got := launchEnv([]string{"PATH=/bin:/opt/s3cret-value", "HOME=/root", "TOKEN=other", "URL=https://s3cret-value@host", "VERBOSE=1", "FLAG=0", "BLANK="}, job)
@@ -215,5 +217,20 @@ func TestMaskerHoldsARepeatingValueWithinABound(t *testing.T) {
 				t.Errorf("run %q in writes of %d: after the flush the spool is %.40q", run, size, spool.String())
 			}
 		}
+	}
+}
+
+// The names the runtime reads for itself are the exception: they stay when the
+// job names them and when they hold a value, so the runtime can start. Any
+// other setting that holds the value is still dropped.
+func TestLaunchEnvKeepsWhatTheRuntimeReads(t *testing.T) {
+	job := Job{Argv: []string{"true"}, Env: []Var{{"XDG_RUNTIME_DIR", NewValue("/guest/run")}, {"TOKEN", NewValue("s3cret-value")}}}
+	kept := []string{
+		"PATH=/bin:/opt/s3cret-value", "HOME=/home/s3cret-value", "TMPDIR=/tmp/s3cret-value",
+		"XDG_RUNTIME_DIR=/run/user/1000", "XDG_CONFIG_HOME=/s3cret-value",
+	}
+	got := launchEnv(append(kept, "TOKEN=other", "URL=https://s3cret-value@host", "RUN=/guest/run"), job)
+	if !slices.Equal(got, kept) {
+		t.Errorf("launchEnv = %q, want %q", got, kept)
 	}
 }
