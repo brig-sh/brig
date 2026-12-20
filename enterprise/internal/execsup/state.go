@@ -264,16 +264,38 @@ func ReadOutput(dir string, offset int64, limit int) ([]byte, int64, error) {
 	return buf[:n], offset + int64(n), err
 }
 
-// Stop sends SIGTERM to the supervisor in dir if it is running, after the
-// same check as Inspect, so a process that already reuses its pid is not
-// signalled. One that takes the pid between the check and the signal would
-// be: the window is a few instructions. Otherwise Stop does nothing.
+// stopOpened, when set, runs in Stop between the open and the check, so a
+// test can change what the check sees once the process is open.
+var stopOpened func(*os.Process)
+
+// Stop sends SIGTERM to the supervisor in dir if it is running, and otherwise
+// does nothing. A pid alone can name a later process that reuses it, so Stop
+// opens the process first, then makes the same check as Inspect, then
+// signals what it opened. On Linux the open holds a pidfd and the signal goes
+// through it: a process that takes the pid after the open is never signalled,
+// whatever the check saw. Elsewhere, and on a kernel without pidfd, the open
+// holds only the pid, and a process that takes it between the check and the
+// signal would be signalled: the window is a few instructions.
 func Stop(dir string) error {
 	st, err := Inspect(dir)
 	if err != nil || st.Status != Running {
 		return err
 	}
-	if err := syscall.Kill(st.PID, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+	p, err := os.FindProcess(st.PID)
+	if err != nil {
+		return err
+	}
+	defer p.Release()
+	if stopOpened != nil {
+		stopOpened(p)
+	}
+	// Checked again now that it is open: the process opened had the pid
+	// before the check, and the one checked started before the first read,
+	// so when the check passes the two are one process.
+	if st, err = Inspect(dir); err != nil || st.Status != Running || st.PID != p.Pid {
+		return err
+	}
+	if err := p.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
 	return nil
