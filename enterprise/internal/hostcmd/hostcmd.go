@@ -168,6 +168,11 @@ func completeHost(rest []string, cur string) []string {
 }
 
 func hostCmd(out io.Writer, args []string) error {
+	// Before anything can quote an argument: brig host --token-file=TOKEN
+	// enroll is an unknown command, and that error names it.
+	if tokenOnCommandLine(args) {
+		return errTokenOnCommandLine()
+	}
 	if len(args) == 0 {
 		return errors.New("usage: brig host status|env|verify|introspection [URL], or brig host enroll URL --token-file PATH; brig host --help says more")
 	}

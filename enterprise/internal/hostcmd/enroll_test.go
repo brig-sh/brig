@@ -505,8 +505,52 @@ func TestEnrollProvesTheKeyringWritableBeforeTheRequest(t *testing.T) {
 			t.Error("a request was sent")
 		}
 	})
+	t.Run("a read that hangs", func(t *testing.T) {
+		e := newEnroll(t, nil)
+		h := hangingReadStore{e.store, make(chan struct{})}
+		defer close(h.release)
+		openStore = func() (hostlease.Store, error) { return h, nil }
+		old := probeWait
+		probeWait = 50 * time.Millisecond
+		t.Cleanup(func() { probeWait = old })
+		_, err := e.run(e.url, "--token-file", e.tokenFile)
+		if err == nil || !strings.Contains(err.Error(), "unlock prompt") || !strings.Contains(err.Error(), "token is not spent") {
+			t.Fatalf("err = %v", err)
+		}
+		if e.hits.Load() != 0 {
+			t.Error("a request was sent")
+		}
+	})
 	if probeWait != 30*time.Second {
 		t.Errorf("probeWait = %s, want 30s", probeWait)
+	}
+}
+
+// hangingReadStore is a keyring whose read waits on an unlock prompt.
+type hangingReadStore struct {
+	hostlease.Store
+	release chan struct{}
+}
+
+func (s hangingReadStore) Load(string) (hostlease.HostRecord, error) {
+	<-s.release
+	return hostlease.HostRecord{}, hostlease.ErrNotFound
+}
+
+// brig host refuses a token wherever it stands, also where the argument would
+// be taken for a command and named in the error.
+func TestHostRefusesATokenBeforeTheCommand(t *testing.T) {
+	const token = "crenr_0123456789"
+	for _, args := range [][]string{
+		{"--token-file=" + token, "enroll", "https://deploy.example.com"},
+		{token},
+		{"status", token},
+	} {
+		var out bytes.Buffer
+		err := hostCmd(&out, args)
+		if err == nil || !strings.Contains(err.Error(), "did not print it") || strings.Contains(err.Error()+out.String(), token) {
+			t.Errorf("brig host %d args: err = %v, out = %q", len(args), err, out.String())
+		}
 	}
 }
 
