@@ -83,6 +83,8 @@ func TestSelectRefusesWithoutFallingBack(t *testing.T) {
 			Config{Segment: SegmentSecrets}, []string{EnvPrefix}},
 		{"prefix ending in -", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "brig-"},
 			Config{Segment: SegmentSecrets}, []string{EnvPrefix}},
+		{"prefix holding a -", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "brig-s"},
+			Config{Segment: SegmentSecrets}, []string{EnvPrefix, `"brig-s"`}},
 		{"prefix from a digit", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "1brig"},
 			Config{Segment: SegmentSecrets}, []string{EnvPrefix}},
 		{"long prefix", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: strings.Repeat("a", maxPrefix+1)},
@@ -165,10 +167,41 @@ func TestEachServiceHasItsOwnIDPrefix(t *testing.T) {
 	}
 	got = nil
 	if _, err := Select(Config{Segment: SegmentLogin},
-		env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: "brig-prod2"}), noSystem(t)); err != nil {
+		env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: "brigprod2"}), noSystem(t)); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != "brig-prod2-l-" {
+	if len(got) != 1 || got[0] != "brigprod2-l-" {
 		t.Fatalf("id prefix under a configured prefix: %v", got)
+	}
+}
+
+// The id prefixes of two different configured prefixes never nest, whatever
+// the services. A `-` inside a prefix would let them: "brig" and "brig-s"
+// give "brig-s-" and "brig-s-s-". So no valid prefix holds one, and the
+// first `-` of an id always ends its prefix.
+func TestIDPrefixesOfTwoPrefixesNeverNest(t *testing.T) {
+	prefixes := []string{"brig", "brigs", "brigsl", "b", "brig2", "prod", "prodbrig"}
+	segments := []string{SegmentSecrets, SegmentLogin, SegmentHost}
+	type made struct{ prefix, id string }
+	var all []made
+	for _, p := range prefixes {
+		if err := validPrefix(p); err != nil {
+			t.Fatalf("validPrefix(%q): %v", p, err)
+		}
+		for _, seg := range segments {
+			all = append(all, made{p, p + "-" + seg + "-"})
+		}
+	}
+	for _, a := range all {
+		for _, b := range all {
+			if a.id != b.id && strings.HasPrefix(a.id, b.id) {
+				t.Errorf("the id prefix %q (prefix %q) begins with %q (prefix %q)", a.id, a.prefix, b.id, b.prefix)
+			}
+		}
+	}
+	for _, p := range []string{"brig-s", "a-b", "brig-"} {
+		if validPrefix(p) == nil {
+			t.Errorf("validPrefix(%q) accepted a prefix that holds a -", p)
+		}
 	}
 }
