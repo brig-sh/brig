@@ -27,9 +27,10 @@
 //   - the deployment answers, within 3 seconds, that this run is recorded.
 //
 // Any other outcome is a run that goes the way it always has, with nothing
-// printed, except two: a signed-in person whose trust store was not accepted
-// gets one line at the start of the run, and a person whose sign-in expired
-// gets the pause below. Only that pause asks a question, the ones brig login
+// printed, except these: a signed-in person whose trust store was not accepted
+// gets one line at the start of the run, so does a person whose login store
+// failed or did not answer, and a person whose sign-in expired gets the pause
+// below. Only that pause asks a question, the ones brig login
 // asks, because it is the sign-in. Every other run takes only the choices a
 // person already made at brig login.
 // BRIG_NOFIRE_URL can therefore pick among the deployments the person signed in
@@ -110,8 +111,9 @@ const requestTimeout = 30 * time.Second
 var (
 	// accessToken is the token stored for a deployment, or "", the name of
 	// the trust-store variable that was not accepted at sign-in, if one stops it
-	// being used, and whether a stored sign-in has expired. It is the one call
-	// of login.AccessToken in the module besides enterprise/internal/mcplogin.
+	// being used, whether a stored sign-in has expired, and a failure of the
+	// login store itself. It is the one call of login.AccessToken in the
+	// module besides enterprise/internal/mcplogin.
 	accessToken = login.AccessToken
 	// signIn is brig login's sign-in for a deployment. It is the one way a run
 	// writes the login store, and only for a sign-in that has expired.
@@ -254,11 +256,18 @@ func AttachFor(run cli.AttachedRun, dec *hostlease.Decision) func(argv, env []st
 	if err != nil {
 		return nil
 	}
-	token, unaccepted, timedOut, expired := accessToken(d, login.KeyringWait)
+	token, unaccepted, timedOut, expired, storeErr := accessToken(d, login.KeyringWait)
 	if timedOut {
 		// The keychain did not answer, for example a locked one waiting on an
 		// unlock prompt nobody sees. Say so when the exec is about to run.
 		return func(argv, env []string) (int, error) { return 0, declineKeyring(notice) }
+	}
+	if storeErr != nil {
+		// The store failed, such as a remote one that answered 403. That is
+		// not a person who never signed in, so the run is not handed over
+		// unrecorded without a word: the relay says why when the exec is
+		// about to run, and the run goes on.
+		return func(argv, env []string) (int, error) { return 0, declineStore(notice, storeErr) }
 	}
 	if unaccepted != "" {
 		// A signed-in person whose trust store was not accepted at sign-in. The
@@ -281,10 +290,12 @@ func AttachFor(run cli.AttachedRun, dec *hostlease.Decision) func(argv, env []st
 			if err := signIn(w, d); err != nil {
 				return 0, declineSignIn(w, err)
 			}
-			tok, unaccepted, timedOut, _ := accessToken(d, login.KeyringWait)
+			tok, unaccepted, timedOut, _, err := accessToken(d, login.KeyringWait)
 			switch {
 			case timedOut:
 				return 0, declineKeyring(w)
+			case err != nil:
+				return 0, declineStore(w, err)
 			case unaccepted != "":
 				return 0, declineUnaccepted(w, unaccepted)
 			case tok == "":
@@ -299,10 +310,11 @@ func AttachFor(run cli.AttachedRun, dec *hostlease.Decision) func(argv, env []st
 // LeaseToken is the sign-in's access token for the host lease request, read
 // through the same accessToken seam and under the same rules as the recorder's:
 // no token for a trust store that was not accepted, a bounded wait for the
-// keychain, and expired reported apart. The lease client sends it to the
-// deployment and nowhere else. It is here, and not a second call of
-// login.AccessToken, so that this package stays the one that reads the token.
-func LeaseToken(d nofireauth.Deployment) (token, unaccepted string, timedOut, expired bool) {
+// keychain, expired reported apart, and a failure of the store itself
+// returned as err. The lease client sends it to the deployment and nowhere
+// else. It is here, and not a second call of login.AccessToken, so that this
+// package stays the one that reads the token.
+func LeaseToken(d nofireauth.Deployment) (token, unaccepted string, timedOut, expired bool, err error) {
 	return accessToken(d, login.KeyringWait)
 }
 
@@ -336,6 +348,14 @@ func declineSignIn(w io.Writer, err error) error {
 // declineKeyring is the line of a run whose keychain did not answer.
 func declineKeyring(w io.Writer) error {
 	fmt.Fprintf(w, "brig: could not read your login within %d seconds, so this run is not recorded\n", int(login.KeyringWait/time.Second))
+	return cli.ErrRelayDeclined
+}
+
+// declineStore is the line of a run whose login store failed. The error
+// names the store's failure and holds no token.
+func declineStore(w io.Writer, err error) error {
+	fmt.Fprintf(w, "brig: could not read your login from brig's secret store, so this run is not recorded: %s\n",
+		nofireauth.CleanLine(err.Error()))
 	return cli.ErrRelayDeclined
 }
 
@@ -387,8 +407,13 @@ func record(run cli.AttachedRun, d nofireauth.Deployment, dec *hostlease.Decisio
 // tokenForURL is the token stored for the deployment URL a spool names, or "".
 // A URL that does not parse, or that names a deployment the person never
 // signed in to, has no token, so nothing is sent to it.
+//
+// A store that fails gives no token either, and says nothing: this sends what
+// earlier runs left, in the background of a recorded run, and a line printed
+// then would land in the session. The spool waits, and brig recordings flush,
+// which reads the store the same way, reports the failure.
 func tokenForURL(url string) string {
-	tok, _ := tokenAndBlock(url, login.KeyringWait)
+	tok, _, _ := tokenAndBlock(url, login.KeyringWait)
 	return tok
 }
 
@@ -401,16 +426,16 @@ func tokenForSpool(url string) (string, bool) {
 	return tokenForURL(url), true
 }
 
-// tokenAndBlock is tokenForURL, and the name of the trust-store variable that
-// was not accepted at sign-in when that is why there is no token.
-// It waits at most wait for the keychain.
-func tokenAndBlock(url string, wait time.Duration) (token, unaccepted string) {
+// tokenAndBlock is tokenForURL, the name of the trust-store variable that
+// was not accepted at sign-in when that is why there is no token, and the
+// store's failure when that is why. It waits at most wait for the keychain.
+func tokenAndBlock(url string, wait time.Duration) (token, unaccepted string, storeErr error) {
 	d, err := nofireauth.ParseDeployment(url)
 	if err != nil {
-		return "", ""
+		return "", "", nil
 	}
-	token, unaccepted, _, _ = accessToken(d, wait)
-	return token, unaccepted
+	token, unaccepted, _, _, storeErr = accessToken(d, wait)
+	return token, unaccepted, storeErr
 }
 
 // clientForURL builds the client for the deployment URL a spool names.
@@ -477,8 +502,14 @@ func recordingsCmd(out io.Writer, args []string) error {
 	}
 	// A trust store from the environment that was not accepted at sign-in
 	// stops the flush before it sends anything.
+	// So does a login store that fails: the person asked for the flush, and
+	// every recording would wait for a login that cannot be read.
 	if d, _, err := nofireauth.ResolveDeployment("", os.Getenv(nofireauth.EnvURL)); err == nil {
-		if _, v, _, _ := accessToken(d, flushKeyringWait); v != "" {
+		_, v, _, _, serr := accessToken(d, flushKeyringWait)
+		if serr != nil {
+			return storeFlush(serr)
+		}
+		if v != "" {
 			return unacceptedFlush(v)
 		}
 	}
@@ -487,13 +518,17 @@ func recordingsCmd(out io.Writer, args []string) error {
 	// A spool for another deployment can need a trust store that was not
 	// accepted for that one. Its token is not read, and the command says why.
 	var blocked string
+	var storeErr error
 	res, err := recording.Flush(ctx, recording.Dir(state), func(url string) (string, bool) {
 		if _, err := nofireauth.ParseDeployment(url); err != nil {
 			return "", false
 		}
-		tok, v := tokenAndBlock(url, flushKeyringWait)
+		tok, v, serr := tokenAndBlock(url, flushKeyringWait)
 		if v != "" && blocked == "" {
 			blocked = v
+		}
+		if serr != nil && storeErr == nil {
+			storeErr = serr
 		}
 		return tok, true
 	}, clientForURL)
@@ -512,6 +547,9 @@ func recordingsCmd(out io.Writer, args []string) error {
 		line += fmt.Sprintf(", %d removed unsent after %d days", res.Expired, int(recording.MaxSpoolAge.Hours()/24))
 	}
 	fmt.Fprintln(out, line)
+	if storeErr != nil {
+		return storeFlush(storeErr)
+	}
 	if blocked != "" {
 		return unacceptedFlush(blocked)
 	}
@@ -519,6 +557,14 @@ func recordingsCmd(out io.Writer, args []string) error {
 		return fmt.Errorf("the deployment refused your login for %d recording(s), which stay on this machine: run `brig login` again, then `brig recordings flush`", res.AuthRefused)
 	}
 	return nil
+}
+
+// storeFlush is the error of brig recordings flush when the login store
+// failed. It names the store's failure, holds no token, and does not send the
+// person to brig login, which reads and writes the same store.
+func storeFlush(err error) error {
+	return fmt.Errorf("your login could not be read from brig's secret store, so brig recordings flush did not send "+
+		"the recordings that need it, and they stay on this machine: %s", nofireauth.CleanLine(err.Error()))
 }
 
 // unacceptedFlush is the refusal of brig recordings flush when a trust store

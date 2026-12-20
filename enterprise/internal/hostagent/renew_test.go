@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -222,6 +223,46 @@ func TestRenewerWithNoSignInLogsOnceAndStops(t *testing.T) {
 				t.Errorf("%d sign-in reads and log %q, want one of each", r.tokens, r.logs)
 			}
 		})
+	}
+}
+
+// A sign-in store that fails, such as a remote store that answered 503, says
+// nothing about whether the person is signed in. The renewer backs off as for
+// a renewal that failed, rather than stopping until the agent starts again,
+// and renews once the store answers.
+func TestRenewerBacksOffWhenTheSignInStoreFails(t *testing.T) {
+	r := newRenewEnv(t)
+	var reads []time.Time
+	r.rn.token = func() hostlease.TokenResult {
+		reads = append(reads, r.clock)
+		if len(reads) <= 3 {
+			return hostlease.TokenResult{Err: errors.New("Secret Manager answered 503 UNAVAILABLE")}
+		}
+		return hostlease.TokenResult{Token: "tok"}
+	}
+	for ; r.clock.Before(testNow.Add(time.Hour)); r.clock = r.clock.Add(5 * time.Second) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+	}
+	var gaps []time.Duration
+	for i := 1; i < len(reads) && i < 4; i++ {
+		gaps = append(gaps, reads[i].Sub(reads[i-1]))
+	}
+	if want := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute}; fmt.Sprint(gaps) != fmt.Sprint(want) {
+		t.Errorf("gaps between sign-in reads = %v, want %v", gaps, want)
+	}
+	if got := r.server.requests(); len(got) == 0 {
+		t.Fatal("no renewal once the store answered")
+	}
+	if r.rn.off {
+		t.Error("the renewer turned off on a store failure")
+	}
+	if l, err := r.kept(t); err != nil || !l.IssuedAt.After(testNow) {
+		t.Errorf("kept lease %+v, %v; want one renewed after the store answered", l.IssuedAt, err)
+	}
+	for _, line := range r.logs[:3] {
+		if !strings.Contains(line, "could not renew") || !strings.Contains(line, "503") || strings.Contains(line, "not renewing") {
+			t.Errorf("log %q, want a retry that says what failed", line)
+		}
 	}
 }
 

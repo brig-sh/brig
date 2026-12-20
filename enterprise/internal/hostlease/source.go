@@ -60,6 +60,10 @@ type TokenResult struct {
 	// signed in.
 	Expired, TimedOut bool
 	Unaccepted        string
+	// Err is a failure of the login store itself, such as a remote store that
+	// answered 403: whether the person is signed in is not known. It holds no
+	// token.
+	Err error
 }
 
 // Runner makes the decision at the start of a run and keeps its result for the
@@ -226,7 +230,16 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 		return Input{}, false
 	}
 	tok := r.Token(d)
-	signedIn := tok.Token != "" || tok.Expired || tok.TimedOut || tok.Unaccepted != ""
+	if tok.Err != nil {
+		// A failing store is not a sign-out, and the line names the store's
+		// failure. The run then goes on exactly as for a read of the same
+		// store that timed out, through Decide: a store that answered fast
+		// with an error must not skip the revoked marker, the machine check
+		// and the refusal of an expired lease, which a slow one still gets.
+		say("brig: the sign-in for %s could not be read from brig's secret store (%s)",
+			d, nofireauth.CleanLine(tok.Err.Error()))
+	}
+	signedIn := tok.Token != "" || tok.Expired || tok.TimedOut || tok.Unaccepted != "" || tok.Err != nil
 	if rerr != nil {
 		// Only a record that is not there means not enrolled. One that cannot
 		// be read may hold the pinned key, so with no key there is no lease to

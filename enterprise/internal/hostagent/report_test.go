@@ -6,6 +6,7 @@ package hostagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -672,5 +674,99 @@ func waitUntilReporting(t *testing.T, e *env, done <-chan struct{}) {
 			t.Fatalf("the agent did not start reporting in 10s:\n%s", log)
 		case <-time.After(time.Millisecond):
 		}
+	}
+}
+
+// failAfter returns an OpenStore over e's store that fails as a remote store
+// that is down does once *down is set.
+func failAfter(e *env, down *atomic.Bool) func(context.Context) (hostlease.Store, error) {
+	return func(context.Context) (hostlease.Store, error) {
+		if down.Load() {
+			return nil, errors.New("BRIG_SECRET_STORE=gcp-secret-manager: Secret Manager answered 503 UNAVAILABLE")
+		}
+		return e.store, nil
+	}
+}
+
+// A store that fails while the agent runs says nothing about the record. The
+// gate's recheck goes on with the record the agent holds, and says what
+// failed: before, one 503 stopped the agent and reverted its relaxations.
+func TestTheAgentGoesOnWhenTheStoreFailsAtARecheck(t *testing.T) {
+	e, _, srv := startAgentRoom(t)
+	defer srv.Close()
+	journal(t, e.stateDir, "brig-a", e.deployment)
+
+	var down atomic.Bool
+	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
+	cfg.OpenStore = failAfter(e, &down)
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+	cfg.GateEvery = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { cfg.run(ctx); close(done) }()
+	waitUntilReporting(t, e, done)
+	down.Store(true)
+	path := hostlease.ReportFilesFor(e.stateDir, e.deployment).Log
+	deadline := time.After(10 * time.Second)
+	for {
+		log, _ := os.ReadFile(path)
+		if strings.Contains(string(log), "could not be read from brig's secret store") &&
+			strings.Contains(string(log), "503") {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatalf("the agent stopped on a store that failed:\n%s", log)
+		case <-deadline:
+			t.Fatalf("the agent did not say the store failed:\n%s", log)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case <-done:
+		log, _ := os.ReadFile(path)
+		t.Fatalf("the agent stopped on a store that failed:\n%s", log)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	<-done
+	if _, stopped := hostlease.ReadStopMarker(e.stateDir, e.deployment); stopped {
+		t.Error("a stop marker was written on a store that failed")
+	}
+}
+
+// A refusal while the store fails cannot be told from a refusal of a key a
+// login replaced, so the agent exits without the stop marker, as it does for
+// a re-enrollment: with it, the host stayed silent until the next login.
+func TestAnAgentRefusedWhileTheStoreFailsWritesNoStopMarker(t *testing.T) {
+	e, room, srv := startAgentRoom(t)
+	room.status = http.StatusUnauthorized
+	room.body = `{"errors":"Invalid API key"}`
+	defer srv.Close()
+	journal(t, e.stateDir, "brig-a", e.deployment)
+
+	var down atomic.Bool
+	cfg := e.config(srv, func() map[string]bool { return map[string]bool{"brig-a": true} })
+	cfg.OpenStore = failAfter(e, &down)
+	start := time.Now()
+	cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+	cfg.Heartbeat = 300 * time.Millisecond
+	done := make(chan struct{})
+	go func() { cfg.run(context.Background()); close(done) }()
+	waitUntilReporting(t, e, done)
+	down.Store(true)
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the agent did not stop after the refusal")
+	}
+	if reason, stopped := hostlease.ReadStopMarker(e.stateDir, e.deployment); stopped {
+		t.Fatalf("the stop marker %q was written while the store failed", reason)
+	}
+	log, _ := os.ReadFile(hostlease.ReportFilesFor(e.stateDir, e.deployment).Log)
+	if !strings.Contains(string(log), "without the stop marker") || !strings.Contains(string(log), "503") {
+		t.Errorf("the log does not say why no marker was written:\n%s", log)
 	}
 }

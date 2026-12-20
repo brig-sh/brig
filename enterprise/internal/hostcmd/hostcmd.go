@@ -158,10 +158,11 @@ key in software and never opens the TPM. Every refusal of the TPM comes before
 the request, so the token is not spent. On macOS the key is in software.
 With SSL_CERT_FILE or SSL_CERT_DIR set it refuses, as there is nobody to confirm
 the trust store, unless --trust-env accepts it and keeps it in the record. The
-record is kept only in the operating system's keyring: the login keychain on
-macOS, or on Linux a Secret Service keyring (gnome-keyring or KWallet) on the
-D-Bus session bus, which a headless server often lacks. Without one it refuses,
-says what is missing, and sends nothing.
+record is kept only in brig's secret store. By default that is the operating
+system's keyring: the login keychain on macOS, or on Linux a Secret Service
+keyring (gnome-keyring or KWallet) on the D-Bus session bus, which a headless
+server often lacks. BRIG_SECRET_STORE can choose another store. Without one it
+refuses, says what is missing, and sends nothing.
 It does not replace a record brig login made, and brig login does not replace
 one it made. brig host leave deletes it. Nothing serves a managed host yet: no
 run, reporting agent or command uses its record, and brig host status shows it
@@ -181,7 +182,9 @@ brig login leaves. It refuses a record it cannot read, which may be either
 kind, and names its keychain account. --unreadable deletes such a record and
 nothing else: if it was a laptop's, that throws away the policy its runs
 obeyed and the signing key it pinned. Given for a record that can be read,
---unreadable is refused.
+--unreadable is refused. A store that does not answer, such as a remote store
+that is down, is not a record it cannot read: leave changes nothing then, with
+or without --unreadable.
 
 brig help lists every command, every flag and every setting.
 `

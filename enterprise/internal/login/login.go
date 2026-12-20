@@ -162,11 +162,24 @@ const KeyringWait = 3 * time.Second
 
 // AccessToken returns the access token stored for exactly d, and "" for it when
 // there is none, when it has expired, or when the host has no keychain. It asks
-// the keychain and nothing else: no prompt that it waits on, no network call, no
-// file written, and no detail about why there is no token, with one exception:
+// the login store and nothing else: no prompt that it waits on, no file
+// written, and no detail about why there is no token, with one exception:
 // expired is true when a login is stored for d and its time has passed. That is
 // all it says about a login that is not usable, so the recorder can sign the
-// person in again. It still returns no token then.
+// person in again. It still returns no token then. With the keyring the read
+// makes no network call; with a remote store (BRIG_SECRET_STORE) it is a
+// request to that store.
+//
+// err is a failure of the store itself: a setting of the store that is wrong,
+// or a store that refused or did not answer, such as a 403 from a remote one.
+// It is not "no token": a person whose store fails has not signed out, and
+// treating it as no login sent them to brig login, which fails the same way,
+// and let a run go unrecorded without a word. A login that is not there, a
+// host with no keychain (login.ErrUnsupported), and a stored login that is
+// there and cannot be used (login.ErrDamaged: a half-made item, content that
+// does not parse, or an item for another deployment) are no token: the store
+// answered, and brig login replaces such an item, so the caller's sign-in
+// offer is the repair. err holds no token.
 //
 // It waits at most wait for the keychain. The keychain call is bound to that
 // deadline where the backend honours one, and runs in a goroutine besides, so a
@@ -187,9 +200,9 @@ const KeyringWait = 3 * time.Second
 // and of enterprise/internal/recordings). Each sends the token to d and
 // nowhere else; the helper only exchanges it there for an MCP token. The
 // token is never handed to a sandbox.
-func AccessToken(d nofireauth.Deployment, wait time.Duration) (token, unaccepted string, timedOut, expired bool) {
+func AccessToken(d nofireauth.Deployment, wait time.Duration) (token, unaccepted string, timedOut, expired bool, err error) {
 	if d.String() == "" {
-		return "", "", false, false
+		return "", "", false, false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
@@ -210,23 +223,30 @@ func AccessToken(d nofireauth.Deployment, wait time.Duration) (token, unaccepted
 	var t login.Token
 	select {
 	case a := <-ch:
-		if a.err != nil {
-			return "", "", ctx.Err() != nil, false
+		switch {
+		case a.err == nil:
+		case ctx.Err() != nil:
+			return "", "", true, false, nil
+		case errors.Is(a.err, login.ErrNotFound) || errors.Is(a.err, login.ErrUnsupported) ||
+			errors.Is(a.err, login.ErrDamaged):
+			return "", "", false, false, nil
+		default:
+			return "", "", false, false, a.err
 		}
 		t = a.t
 	case <-ctx.Done():
-		return "", "", true, false
+		return "", "", true, false, nil
 	}
 	if t.AccessToken == "" {
-		return "", "", false, false
+		return "", "", false, false, nil
 	}
 	if !t.ExpiresAt.After(time.Now()) {
-		return "", "", false, true
+		return "", "", false, true, nil
 	}
 	if v := UnacceptedTrust(t.Trust, os.Getenv); v != "" {
-		return "", v, false, false
+		return "", v, false, false, nil
 	}
-	return t.AccessToken, "", false, false
+	return t.AccessToken, "", false, false, nil
 }
 
 // completeLogin offers brig login's flags. --ttl takes a lifetime, typed
@@ -498,7 +518,20 @@ func runLogin(out, ask io.Writer, d nofireauth.Deployment, src nofireauth.URLSou
 
 	// The token this login replaces. Once the new one is saved nothing here
 	// can log the old one out, so it is revoked below.
-	prev, _ := loadLogin(held, store, d.String())
+	//
+	// A store that did not answer is not a login that is not there: the
+	// stored one may be intact, its token live, and replaced unread it could
+	// never be revoked. So the stored login is kept and the new token goes.
+	// A damaged login is replaced, as brig login is the repair for one.
+	prev, err := loadLogin(held, store, d.String())
+	if err != nil && !errors.Is(err, login.ErrNotFound) && !errors.Is(err, login.ErrDamaged) {
+		kept := fmt.Sprintf("cannot read the stored login for %s, so brig login did not replace it: %s", d, nofireauth.CleanLine(err.Error()))
+		if rerr := c.Revoke(context.Background(), m, g.AccessToken); rerr != nil {
+			return fmt.Errorf("%s. Brig also could not revoke the token this sign-in obtained, so it stays valid until it expires: %s. Revoke it from the dashboard",
+				kept, nofireauth.CleanLine(rerr.Error()))
+		}
+		return fmt.Errorf("%s. Brig revoked the token this sign-in obtained. Run brig login %s again once the store answers", kept, d)
+	}
 	if held != nil && usable(prev) {
 		// The stored login is unexpired, so it is not the one this sign-in set
 		// out to replace: another run signed in while this one did, and its
@@ -725,25 +758,43 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	//
 	// A managed host's record is kept, with its lease and with no stop
 	// marker: brig host enroll made it with a one-time token, and it is not
-	// this sign-in's to remove. A record that cannot be read may be one, so
-	// it is kept too; the sign-in still goes, so a damaged keychain item does
-	// not keep a person signed in. It can as well be a laptop's, whose
-	// reporting agent already holds the record, so that agent is stopped.
-	// Once the record reads as a managed host's, a logout clears that marker.
+	// this sign-in's to remove. A damaged record may be one, so it is kept
+	// too; the sign-in still goes, so a damaged keychain item does not keep a
+	// person signed in. It can as well be a laptop's, whose reporting agent
+	// already holds the record, so that agent is stopped. Once the record
+	// reads as a managed host's, a logout clears that marker.
+	//
+	// A store that failed to answer, such as a remote store that is down or
+	// a BRIG_SECRET_STORE setting that is wrong, says nothing about the
+	// record: it may be there and intact, and a managed host's. So nothing of
+	// the host is touched, no agent stopped and no lease deleted, and logout
+	// goes on with the sign-in, which the person asked to be rid of.
 	var managed bool
-	var unread error
-	if store, err := openHostStore(); err == nil {
-		managed, unread = managedRecord(store, d)
+	var damaged, failed error
+	hosts, err := openHostStore()
+	switch {
+	case err == nil:
+		managed, damaged = managedRecord(hosts, d)
+		if hostlease.StoreFailed(damaged) {
+			damaged, failed = nil, damaged
+		}
+	case errors.Is(err, hostlease.ErrNoKeychain):
+		// No keychain, so no record: the leases and the marker still go.
+		hosts = nil
+	default:
+		failed = err
 	}
 	switch {
-	case unread != nil:
-		fmt.Fprintf(out, "Cannot read the host record for %s, so brig logout kept it, as it may be a managed host's: %s. brig logout goes on with the sign-in. To remove the record, run brig logout %s again once the keychain can read it, or run brig host leave %s --unreadable, which deletes the \"brig host\" item with the account %s whichever kind it is.\n", d, nofireauth.CleanLine(unread.Error()), d, d, hostlease.RecordAccount(d.String()))
+	case failed != nil:
+		fmt.Fprintf(out, "Cannot read the host record for %s from brig's secret store: %s. brig logout kept the record, the stored lease and the reporting agent as they are, and goes on with the sign-in. Run brig logout %s again once the store answers.\n", d, nofireauth.CleanLine(failed.Error()), d)
+	case damaged != nil:
+		fmt.Fprintf(out, "Cannot read the host record for %s, so brig logout kept it, as it may be a managed host's: %s. brig logout goes on with the sign-in. To remove the record, run brig logout %s again once the keychain can read it, or run brig host leave %s --unreadable, which deletes the \"brig host\" item with the account %s whichever kind it is.\n", d, nofireauth.CleanLine(damaged.Error()), d, d, hostlease.RecordAccount(d.String()))
 		stopAgent(out, d)
 	case managed:
 		clearLoggedOut(d)
 		fmt.Fprintf(out, "The host record for %s is a managed host's, which brig host enroll made, so brig logout kept it. brig host status %s shows it, and brig host leave %s removes it.\n", d, d, d)
 	default:
-		forgetHost(out, d)
+		forgetHost(out, d, hosts)
 	}
 	store, err := openLoginStore()
 	if err != nil {
@@ -753,6 +804,12 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	if errors.Is(err, login.ErrNotFound) {
 		fmt.Fprintf(out, "Not logged in to %s.\n", d)
 		return nil
+	}
+	if err != nil && !errors.Is(err, login.ErrDamaged) {
+		// The store did not answer, such as a remote store that timed out.
+		// The login may be intact, and deleted now it would leave its token
+		// live on the deployment with no copy here to revoke it with.
+		return fmt.Errorf("cannot read the stored login for %s, so brig logout kept it and revoked nothing: %s. Run brig logout %s again once the store answers", d, nofireauth.CleanLine(err.Error()), d)
 	}
 	if err != nil {
 		// Without the token there is nothing to revoke, but the item can

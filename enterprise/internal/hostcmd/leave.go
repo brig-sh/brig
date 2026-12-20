@@ -55,6 +55,12 @@ func leaveCmd(out io.Writer, args []string) error {
 		return errKeyringWait("brig host leave", "Brig changed nothing")
 	case errors.Is(err, hostlease.ErrNotFound):
 		found = false
+	case hostlease.StoreFailed(err):
+		// The store did not answer, such as a remote store that is down. The
+		// record may be there and intact, so it is no unreadable record to
+		// delete, even with --unreadable: the person who gave it was told
+		// the record could not be read, not that the store could not be.
+		return fmt.Errorf("cannot read the host record for %s from brig's secret store: %s. The record may be there and intact, so brig host leave changed nothing. Run brig host leave %s again once the store answers", d, clean(err.Error()), d)
 	case err != nil && !unreadable:
 		// A record that cannot be read may be a laptop's, which holds the
 		// policy its runs obey, so it goes only when the person says so.
