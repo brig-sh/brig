@@ -6,38 +6,6 @@ import (
 	"testing"
 )
 
-func TestParseRoute(t *testing.T) {
-	for in, want := range map[string]Route{
-		"api.anthropic.com:443":   {"api.anthropic.com", 443},
-		"API.Anthropic.COM.:443":  {"api.anthropic.com", 443},
-		"160.79.104.10:8443":      {"160.79.104.10", 8443},
-		"[::ffff:1.2.3.4]:443":    {"1.2.3.4", 443},
-		"host_with-dash.test:1":   {"host_with-dash.test", 1},
-		"a.b.c.d.example.org:443": {"a.b.c.d.example.org", 443},
-	} {
-		got, err := ParseRoute(in)
-		if err != nil || got != want {
-			t.Errorf("ParseRoute(%q) = %+v, %v; want %+v", in, got, err, want)
-		}
-	}
-	for in, why := range map[string]string{
-		"api.anthropic.com":       "is not host:port",
-		"api.anthropic.com:0":     "is not a TCP port",
-		"api.anthropic.com:65536": "is not a TCP port",
-		"api.anthropic.com:https": "is not a TCP port",
-		"resolver.test:53":        "port 53",
-		"[2001:db8::1]:443":       "no IPv6",
-		"a b.test:443":            "is not a host name",
-		"a..test:443":             "is not a host name",
-		"a/b.test:443":            "is not a host name",
-		":443":                    "is not a host name",
-	} {
-		if _, err := ParseRoute(in); err == nil || !strings.Contains(err.Error(), why) {
-			t.Errorf("ParseRoute(%q) = %v; want an error naming %q", in, err, why)
-		}
-	}
-}
-
 func TestPreambleIsOneExactLine(t *testing.T) {
 	got, err := Preamble(netip.MustParseAddrPort("160.79.104.10:443"), netip.MustParseAddrPort("10.4.1.2:51234"))
 	if err != nil {
@@ -111,67 +79,5 @@ func TestParsePreambleRefusesWhatPreambleNeverWrites(t *testing.T) {
 		if _, _, err := ParsePreamble([]byte(line)); err == nil {
 			t.Errorf("ParsePreamble accepted %q", line)
 		}
-	}
-}
-
-func TestSetMatchesAddressAndPort(t *testing.T) {
-	s := NewSet([]Route{{"api.anthropic.com", 443}, {"api.anthropic.com", 8443}, {"203.0.113.9", 443}})
-	if _, err := s.Add(0, []netip.Addr{netip.MustParseAddr("160.79.104.10"), netip.MustParseAddr("2001:db8::1")}); err != nil {
-		t.Fatal(err)
-	}
-	for dst, want := range map[string]bool{
-		"160.79.104.10:443":          true,
-		"160.79.104.10:8443":         false, // route 1 has no address yet
-		"160.79.104.10:80":           false,
-		"160.79.104.11:443":          false,
-		"203.0.113.9:443":            true, // a literal route starts with its address
-		"203.0.113.9:8443":           false,
-		"[2001:db8::1]:443":          false, // IPv6 never joins a set
-		"[::ffff:160.79.104.10]:443": true,
-	} {
-		if got := s.Match(netip.MustParseAddrPort(dst)); got != want {
-			t.Errorf("Match(%s) = %v, want %v", dst, got, want)
-		}
-	}
-	if got := s.Lookup("API.anthropic.com."); len(got) != 2 || got[0] != 0 || got[1] != 1 {
-		t.Errorf("Lookup = %v", got)
-	}
-	if got := s.Lookup("anthropic.com"); len(got) != 0 {
-		t.Errorf("Lookup of another name = %v", got)
-	}
-	if _, err := s.Add(3, nil); err == nil {
-		t.Error("Add accepted a route that does not exist")
-	}
-}
-
-// An address never leaves a set while the relay runs. A full set refuses the
-// whole add, so the resolver fails the query and the guest never learns an
-// address the table would route directly.
-func TestSetIsBounded(t *testing.T) {
-	s := NewSet([]Route{{"many.test", 443}})
-	var addrs []netip.Addr
-	a := netip.MustParseAddr("10.0.0.0")
-	for range MaxAddrs - 1 {
-		a = a.Next()
-		addrs = append(addrs, a)
-	}
-	if _, err := s.Add(0, addrs); err != nil {
-		t.Fatal(err)
-	}
-	// Addresses already in the set do not count again.
-	if _, err := s.Add(0, addrs[:10]); err != nil {
-		t.Errorf("re-adding known addresses failed: %v", err)
-	}
-	if _, err := s.Add(0, []netip.Addr{a.Next(), a.Next().Next()}); err == nil {
-		t.Error("Add went past MaxAddrs")
-	}
-	if s.Match(netip.AddrPortFrom(a.Next(), 443)) {
-		t.Error("a refused add left an address in the set")
-	}
-	if _, err := s.Add(0, []netip.Addr{a.Next()}); err != nil {
-		t.Errorf("the last free slot was refused: %v", err)
-	}
-	if n := len(s.Addrs(0)); n != MaxAddrs {
-		t.Errorf("the set holds %d addresses", n)
 	}
 }

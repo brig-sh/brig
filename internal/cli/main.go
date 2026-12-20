@@ -25,7 +25,6 @@ import (
 	"syscall"
 
 	"github.com/brig-sh/brig/internal/creds"
-	"github.com/brig-sh/brig/internal/egress"
 	"github.com/brig-sh/brig/internal/notice"
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -334,12 +333,6 @@ func enterpriseOnlyf(verb string) error {
 // Main runs brig on os.Args with what o adds, and exits the process.
 func Main(o Options) {
 	register(o)
-	// The egress resolver brig starts for a sandbox under a policy on Linux.
-	// It reads no profile and no state, and runs inside a network namespace
-	// brig entered for it, so it is handled before anything else.
-	if len(os.Args) > 1 && os.Args[1] == egress.Verb {
-		os.Exit(egress.Main(os.Args[2:], os.Stderr))
-	}
 	defer func() {
 		if r := recover(); r != nil {
 			handlePanic(r)

@@ -237,7 +237,7 @@ the guest has none.
 | "So a new run on a lapsed gcloud login is refused at its start, and not at the agent's first Google call." | broker.md: Registration of a gcp route | `go:TestRegistrationIsRefusedWhenTheMintFails` `go:TestRegistrationMintsOnceForAPointer` |
 | "A sandbox that was not registered before leaves no tokens behind." | broker.md: Registration of a gcp route | `go:TestRegistrationIsRefusedWhenTheMintFails` |
 | "The broker serves only a route that vends on that path, and refuses any other route before it reads the token." | The aws route | `go:TestLinkLocalRefusesARouteThatDoesNotVend` `go:TestVendOnlyArrivalRefusesOtherRoutes` |
-| "Brig adds no `allow` rule for it." (the link-local address of a route that vends) | Host services | `go:TestAVendingRunAllowsNoLinkLocalAddress` `go:TestRulesetDivertsTheLinkLocalAddress` |
+| "Brig adds no `allow` rule for it." (the link-local address of a route that vends) | Host services | `go:TestAVendingRunAllowsNoLinkLocalAddress` `go:TestDivertAllow` |
 | "A run without one diverts no link-local address." | broker.md: Transports | `go:TestARunWithoutAVendingRouteHasNoLinkLocalDivert` |
 | "The broker closes a connection to any other port of the address." | broker.md: Transports | `go:TestLinkLocalOtherPortIsClosed` |
 | "Every other route answers a token sent that way with 401." | broker.md: Routes that vend | `go:TestRawAuthorizationOnlyOnVendRoutes` |

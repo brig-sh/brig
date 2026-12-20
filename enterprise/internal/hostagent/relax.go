@@ -408,8 +408,8 @@ func (x *relaxer) swap(now time.Time, name string, want *hostlease.Relaxation) b
 func (x *relaxer) revert(now time.Time, name string, cur *hostlease.Relaxation) bool {
 	err := hostlease.RevertRelaxation(x.rt, name)
 	if hostlease.CannotSwap(err) {
-		// Asking again will not help: a sandbox whose resolver is gone was
-		// asked every step until not_after. Its enforcer's own deadline ends
+		// Asking again will not help: a sandbox with no enforcer was asked
+		// every step until not_after. Its enforcer's own deadline ends
 		// the relaxation, so it is logged once and not asked again while it
 		// runs. No reverted line goes, as nothing was reverted.
 		delete(x.applied, name)
