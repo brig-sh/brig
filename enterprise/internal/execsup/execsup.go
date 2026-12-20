@@ -32,9 +32,11 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -103,10 +105,21 @@ func (j Job) validate() error {
 	if j.Timeout < 0 {
 		return errors.New("execsup: the timeout is negative")
 	}
+	// JSON carries the job, and replaces what is not UTF-8 without an error:
+	// the command would run on other input, and the masker look for another
+	// value.
+	valid := utf8.ValidString(j.Script)
+	for _, a := range j.Argv {
+		valid = valid && utf8.ValidString(a)
+	}
 	for _, v := range j.Env {
 		if v.Name == "" || strings.ContainsAny(v.Name, "=\x00") || strings.ContainsRune(v.Value.s, 0) {
 			return errors.New("execsup: an environment variable is not valid")
 		}
+		valid = valid && utf8.ValidString(v.Name) && utf8.ValidString(v.Value.s)
+	}
+	if !valid {
+		return errors.New("execsup: the job holds text that is not UTF-8")
 	}
 	return nil
 }
@@ -168,6 +181,10 @@ func Start(dir string, job Job, argv []string) error {
 	if len(argv) == 0 {
 		return errors.New("execsup: no supervisor command line")
 	}
+	// The supervisor runs in /, where a relative dir is another directory.
+	if !filepath.IsAbs(dir) {
+		return errors.New("execsup: the directory is not an absolute path")
+	}
 	if err := job.validate(); err != nil {
 		return err
 	}
@@ -210,12 +227,13 @@ func Start(dir string, job Job, argv []string) error {
 
 // launchEnv is the agent's environment for the supervisor, less any variable
 // that names or holds a value of the job, so no value is in the supervisor's
-// environment even when the agent's own holds it.
+// environment even when the agent's own holds it. PATH and HOME always stay:
+// the runtime is found with them, and a job's GUEST_DIR=/usr is in most PATHs.
 func launchEnv(environ []string, job Job) []string {
 	var env []string
 	for _, kv := range environ {
 		name, val, _ := strings.Cut(kv, "=")
-		if !holdsVar(name, val, job.Env) {
+		if name == "PATH" || name == "HOME" || !holdsVar(name, val, job.Env) {
 			env = append(env, kv)
 		}
 	}
@@ -292,28 +310,41 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	out := Outcome{StartedAt: time.Now().UTC()}
 	var code int
 	var execErr error
+	// inTime is whether exec returned before anything cancelled it: its exit
+	// code is then the command's own, however close the stop or the deadline.
+	var inTime bool
 	done := make(chan struct{})
 	if sctx.Err() != nil {
 		// Stopped before the command began, so it never begins: a runtime
 		// may start it whatever the state of its context.
 		close(done)
 	} else {
-		go func() { code, execErr = exec(ectx, job, pw); close(done) }()
+		go func() {
+			code, execErr = exec(ectx, job, pw)
+			inTime = ectx.Err() == nil
+			close(done)
+		}()
 	}
 	select {
 	case <-done:
 	case <-ectx.Done():
 	}
+	returned := false
+	select {
+	case <-done:
+		returned = inTime
+	default:
+	}
 	// code and execErr are read only when exec has returned.
 	switch {
+	case returned && execErr != nil:
+		out.ExitCode, out.Failure = -1, failNotStarted
+	case returned:
+		out.ExitCode = code
 	case sctx.Err() != nil:
 		out.Killed, out.ExitCode = true, 143
-	case ectx.Err() != nil:
-		out.TimedOut, out.ExitCode = true, 124
-	case execErr != nil:
-		out.ExitCode, out.Failure = -1, failNotStarted
 	default:
-		out.ExitCode = code
+		out.TimedOut, out.ExitCode = true, 124
 	}
 	ended := true
 	if out.Killed || out.TimedOut {

@@ -74,8 +74,12 @@ func (m *masker) scan(final bool) error {
 			i++
 			continue
 		}
+		end, wait := m.span(data, i, i+n, final)
+		if wait {
+			break
+		}
 		out = append(append(out, data[plain:i]...), masked...)
-		i += n
+		i = end
 		plain = i
 	}
 	out = append(out, data[plain:i]...)
@@ -85,6 +89,23 @@ func (m *masker) scan(final bool) error {
 	}
 	_, err := m.w.Write(out)
 	return err
+}
+
+// span extends the match data[i:end] over every value that starts inside it,
+// so the tail of a value that overlaps another is not left in the clear. It
+// waits when such a value could still be completed.
+func (m *masker) span(data []byte, i, end int, final bool) (int, bool) {
+	for k := i + 1; k < end; k++ {
+		if !m.first[data[k]] {
+			continue
+		}
+		n, wait := m.at(data[k:], final)
+		if wait {
+			return 0, true
+		}
+		end = max(end, k+n)
+	}
+	return end, false
 }
 
 // at returns the length of the value that rest starts with, or wait when

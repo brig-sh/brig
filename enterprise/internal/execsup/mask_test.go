@@ -26,6 +26,9 @@ func TestMaskerMasksAcrossWrites(t *testing.T) {
 		{"longest first", []string{"abcd", "abcdefgh"}, []string{"abcdefgh abcd", "X"}, "[masked] [masked]X"},
 		{"longer pending", []string{"abcd", "abcdefgh"}, []string{"abcde", "fgh"}, "[masked]"},
 		{"shorter inside a held start", []string{"abcdefgh", "bcde"}, []string{"xabcdef"}, "x[masked]"},
+		{"overlapping values", []string{"abcd", "bcdefghij"}, []string{"xabcdefghijy"}, "x[masked]y"},
+		{"overlapping values, split", []string{"abcd", "bcdefghij"}, []string{"xabcde", "fghijy"}, "x[masked]y"},
+		{"a chain of overlaps", []string{"abcd", "cdef", "efgh"}, []string{"abcdefghi"}, "[masked]i"},
 		{"cut off in a value", []string{"s3cret-value"}, []string{"token=s3cret-val"}, "token=[masked]"},
 		{"cut off under 4 bytes", []string{"s3cret-value"}, []string{"it ends s3c"}, "it ends s3c"},
 	} {
@@ -79,8 +82,8 @@ func TestCapWriterDiscardsPastTheCap(t *testing.T) {
 // a value of the job. A value too short to mask takes none with it.
 func TestLaunchEnvDropsOnlyWhatHoldsAValue(t *testing.T) {
 	job := Job{Argv: []string{"true"}, Env: []Var{{"TOKEN", NewValue("s3cret-value")}, {"FLAG", NewValue("1")}, {"EMPTY", NewValue("")}}}
-	got := launchEnv([]string{"PATH=/bin", "TOKEN=other", "URL=https://s3cret-value@host", "VERBOSE=1", "FLAG=0", "BLANK="}, job)
-	if want := []string{"PATH=/bin", "VERBOSE=1", "BLANK="}; !slices.Equal(got, want) {
+	got := launchEnv([]string{"PATH=/bin:/opt/s3cret-value", "HOME=/root", "TOKEN=other", "URL=https://s3cret-value@host", "VERBOSE=1", "FLAG=0", "BLANK="}, job)
+	if want := []string{"PATH=/bin:/opt/s3cret-value", "HOME=/root", "VERBOSE=1", "BLANK="}; !slices.Equal(got, want) {
 		t.Errorf("launchEnv = %q, want %q", got, want)
 	}
 }

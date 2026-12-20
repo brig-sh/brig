@@ -459,3 +459,51 @@ func TestStopBeforeTheJobIsReadIsRecorded(t *testing.T) {
 		t.Errorf("the command ran: %q", out)
 	}
 }
+
+// Start refuses what would only fail, or change, inside the supervisor.
+func TestStartRefusesAJobItCannotCarry(t *testing.T) {
+	abs := filepath.Join(t.TempDir(), "job")
+	used := filepath.Join(t.TempDir(), "used")
+	if err := os.Mkdir(used, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(used, outName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		dir  string
+		job  Job
+		want string
+	}{
+		"a relative directory":     {"job", Job{Script: "true"}, "absolute"},
+		"only an old spool":        {used, Job{Script: "true"}, "already holds"},
+		"an argument not in UTF-8": {abs, Job{Argv: []string{"echo", "caf\xe9"}}, "UTF-8"},
+		"a script not in UTF-8":    {abs, Job{Script: "echo \xff"}, "UTF-8"},
+		"a value not in UTF-8":     {abs, Job{Script: "true", Env: []Var{{"A", NewValue("ab\xffcdef")}}}, "UTF-8"},
+	} {
+		if err := Start(tc.dir, tc.job, []string{"/nonexistent"}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q in it", name, err, tc.want)
+		}
+	}
+	if _, err := os.Stat(abs); err == nil {
+		t.Error("a refused job left its directory behind")
+	}
+}
+
+// A lost command that never began is told from one that did, so a caller may
+// start the first again elsewhere.
+func TestInspectSaysWhetherALostCommandBegan(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "job")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := Inspect(dir); err != nil || st.Status != Lost || st.Began {
+		t.Errorf("before the spool is opened: %+v, %v", st, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, outName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := Inspect(dir); err != nil || st.Status != Lost || !st.Began {
+		t.Errorf("after it is: %+v, %v", st, err)
+	}
+}

@@ -54,12 +54,17 @@ const (
 	Finished Status = "finished"
 	// Running has no exit.json, and the supervisor recorded in pid is alive.
 	Running Status = "running"
-	// Lost has neither: the supervisor ended without recording an outcome.
+	// Lost has neither: the supervisor ended without recording an outcome. A
+	// Stop in the instant before the supervisor catches signals also ends so.
+	// State.Began tells the two apart: the command never ran.
 	Lost Status = "lost"
 )
 
 // State is what Inspect read. Outcome is set when Finished, PID when Running.
+// Began is false while the supervisor has not opened the spool, which it does
+// before it starts the command.
 type State struct {
+	Began   bool
 	Status  Status
 	Outcome Outcome
 	PID     int
@@ -101,7 +106,7 @@ func openDir(dir string, create bool) (*os.Root, error) {
 
 // unused refuses a directory that has held a command.
 func unused(root *os.Root) error {
-	for _, name := range []string{pidName, exitName} {
+	for _, name := range []string{pidName, exitName, outName} {
 		if _, err := root.Lstat(name); err == nil {
 			return ErrUsed
 		} else if !errors.Is(err, fs.ErrNotExist) {
@@ -212,17 +217,18 @@ func Inspect(dir string) (State, error) {
 		return State{}, err
 	}
 	defer root.Close()
+	began := func() bool { _, err := root.Lstat(outName); return err == nil }
 	for range 2 {
 		o, ok, err := readExit(root)
 		if err != nil || ok {
-			return State{Status: Finished, Outcome: o}, err
+			return State{Status: Finished, Outcome: o, Began: began()}, err
 		}
 		if pid, ok := livePID(root); ok {
-			return State{Status: Running, PID: pid}, nil
+			return State{Status: Running, PID: pid, Began: began()}, nil
 		}
 		// It may have finished between the two reads, so read once more.
 	}
-	return State{Status: Lost}, nil
+	return State{Status: Lost, Began: began()}, nil
 }
 
 // ReadOutput reads at most limit bytes of out.log from offset, and returns
@@ -258,8 +264,9 @@ func ReadOutput(dir string, offset int64, limit int) ([]byte, int64, error) {
 }
 
 // Stop sends SIGTERM to the supervisor in dir if it is running, after the
-// same check as Inspect, so a later process that reuses its pid is never
-// signalled. Otherwise it does nothing.
+// same check as Inspect, so a process that already reuses its pid is not
+// signalled. One that takes the pid between the check and the signal would
+// be: the window is a few instructions. Otherwise Stop does nothing.
 func Stop(dir string) error {
 	st, err := Inspect(dir)
 	if err != nil || st.Status != Running {
