@@ -70,6 +70,12 @@ type fake struct {
 	echo bool
 	// redirect makes every API call answer with a redirect to redirectTo.
 	redirectTo string
+	// before, when set, runs once, outside the fake's lock, before the
+	// first request whose "METHOD path" contains beforeCall is served. It is
+	// cleared before it runs, so another writer it runs is served as usual:
+	// it puts that writer's whole update between two requests of this one.
+	before     func()
+	beforeCall string
 	// pageSize, when set, overrides the page size the client asks for.
 	pageSize int
 	// calls records each API request as "METHOD path", and "?query" when
@@ -255,6 +261,17 @@ func (f *fake) resource(s *fakeSecret) map[string]any {
 }
 
 func (f *fake) serveAPI(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	hook := f.before
+	if hook != nil && strings.Contains(r.Method+" "+r.URL.Path, f.beforeCall) {
+		f.before = nil
+	} else {
+		hook = nil
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	body, _ := io.ReadAll(r.Body)

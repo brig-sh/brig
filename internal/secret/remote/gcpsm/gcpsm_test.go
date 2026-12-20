@@ -861,6 +861,63 @@ func TestAnUpdateLeavesANewerVersionAlone(t *testing.T) {
 	}
 }
 
+// Adding a version does not change a secret's etag, so two updates that
+// overlap read the same etag, and the second patch of the annotations is
+// refused as stale. Whatever the order, the provenance a read returns is the
+// one written with the value it returns: renewal reads the expiry from it.
+// When the refused writer's version is the newer, it reads the secret again
+// and patches once more; when the other writer's version is newer, it leaves
+// that writer's provenance.
+func TestOverlappingUpdatesLeaveTheProvenanceOfTheValue(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		// call is the request of this update that the other one runs
+		// before.
+		call string
+		// want is the writer whose value and provenance remain.
+		want string
+	}{
+		// The other writer reads, adds and patches between this one's read
+		// and its add: this version is the newer, and its patch is refused.
+		"the refused writer is the newer": {":addVersion", "this"},
+		// The other writer reads, adds and patches between this one's add
+		// and its patch: the other's version is the newer.
+		"the refused writer is the older": {"PATCH", "other"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			this, other := f.driver(t), f.driver(t)
+			const id = "brig-s-gh--token"
+			if err := this.Put(ctx, id, []byte("value-0"), remote.Meta{From: "first"}, remote.CreateOnly); err != nil {
+				t.Fatal(err)
+			}
+			var otherErr error
+			f.lockedSet(func() {
+				f.beforeCall = tc.call
+				f.before = func() {
+					otherErr = other.Put(ctx, id, []byte("value-other"), remote.Meta{From: "other"}, remote.UpdateOnly)
+				}
+			})
+			if err := this.Put(ctx, id, []byte("value-this"), remote.Meta{From: "this"}, remote.UpdateOnly); err != nil {
+				t.Fatal(err)
+			}
+			if otherErr != nil {
+				t.Fatal(otherErr)
+			}
+			if n := f.callsMatching("PATCH"); n < 3 && tc.want == "this" {
+				t.Fatalf("%d patches, want the refused one tried again", n)
+			}
+			v, meta, err := this.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(v) != "value-"+tc.want || meta.From != tc.want {
+				t.Fatalf("the secret reads %q with the provenance of %q; want %q with its own", v, meta.From, "value-"+tc.want)
+			}
+		})
+	}
+}
+
 // A destroy that fails does not fail the update: the add is in, so the
 // update returns nil, the new value reads back, the older version stays, and
 // the next update destroys it. Were the update to fail, brig login would

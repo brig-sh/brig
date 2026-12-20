@@ -212,26 +212,99 @@ func (d *Driver) update(ctx context.Context, id string, value []byte, meta remot
 		return err
 	}
 	ann := d.annotations(meta)
-	for k, v := range s.Annotations {
-		if !strings.HasPrefix(k, annPrefix) {
-			ann[k] = v
-		}
-	}
 	// Best-effort, as the comment above says. The older versions go even
 	// when the annotations failed: they hold superseded values either way.
 	// The etag is the one the GET above read, so if the id was deleted and
 	// created again since, the patch is refused rather than replacing the
 	// new secret's annotations; that refusal is a cleanup failure too.
-	_ = d.do(ctx, request{
-		method: http.MethodPatch,
-		path:   secretPath(id),
-		query:  url.Values{"updateMask": {"annotations"}},
-		body:   secret{Annotations: ann, Etag: s.Etag},
-	}, nil)
+	d.patchAnnotations(ctx, id, ann, s, version)
 	if version.number != "" {
 		d.destroyOlder(ctx, id, version)
 	}
 	return nil
+}
+
+// withOthers is own, brig's annotations, with every annotation of a that is
+// not brig's, which an update keeps.
+func withOthers(own, a map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range a {
+		if !strings.HasPrefix(k, annPrefix) {
+			out[k] = v
+		}
+	}
+	for k, v := range own {
+		out[k] = v
+	}
+	return out
+}
+
+// patchAnnotations replaces brig's annotations on id with own, under the
+// etag of s, the secret as the update read it. It is the update's
+// best-effort cleanup and returns nothing.
+//
+// Adding a version does not change the secret's etag, and a patch does. So
+// when two updates overlap, both read the same etag, the first patch lands
+// and the second is refused as stale. Dropped, that refusal left the first
+// writer's provenance on the second writer's value whenever the second
+// writer's version was the newer, and renewal reads the expiry from that
+// provenance. So a stale refusal reads the secret again and lists the newest
+// version, and patches once more with the fresh etag only while the newest
+// is still the version this update added. The read comes first: a writer
+// that adds a version after the list then patches with the etag this retry
+// also holds, and one of the two patches is refused, so a newer writer's
+// provenance is never replaced. When another version is newer, its writer's
+// provenance is the right one, and nothing is patched. One retry only.
+func (d *Driver) patchAnnotations(ctx context.Context, id string, own map[string]string, s secret, version added) {
+	err := d.patch(ctx, id, withOthers(own, s.Annotations), s.Etag)
+	var e *apiError
+	if !errors.As(err, &e) || e.code != http.StatusBadRequest || e.status != "FAILED_PRECONDITION" {
+		return
+	}
+	var fresh secret
+	if err := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &fresh); err != nil {
+		return
+	}
+	if !d.isNewest(ctx, id, version) {
+		return
+	}
+	_ = d.patch(ctx, id, withOthers(own, fresh.Annotations), fresh.Etag)
+}
+
+// patch sends one patch of id's annotations under etag.
+func (d *Driver) patch(ctx context.Context, id string, ann map[string]string, etag string) error {
+	return d.do(ctx, request{
+		method: http.MethodPatch,
+		path:   secretPath(id),
+		query:  url.Values{"updateMask": {"annotations"}},
+		body:   secret{Annotations: ann, Etag: etag},
+	}, nil)
+}
+
+// isNewest reports whether v is the newest version of id. The list is
+// newest first, so its first entry is the newest. The createTime must match
+// too, as in destroyOlder: if the id was deleted and created again, its
+// numbering starts again and a new version can carry v's number. A version
+// with no number or no createTime is never the newest, since it cannot be
+// told apart.
+func (d *Driver) isNewest(ctx context.Context, id string, v added) bool {
+	if v.number == "" || v.created.IsZero() {
+		return false
+	}
+	var resp struct {
+		Versions []struct {
+			Name       string `json:"name"`
+			CreateTime string `json:"createTime"`
+		} `json:"versions"`
+	}
+	q := url.Values{"pageSize": {"1"}}
+	if err := d.do(ctx, request{method: http.MethodGet, path: secretPath(id) + "/versions", query: q}, &resp); err != nil ||
+		len(resp.Versions) == 0 {
+		return false
+	}
+	n, ok := versionNumber(resp.Versions[0].Name)
+	created, err := time.Parse(time.RFC3339Nano, resp.Versions[0].CreateTime)
+	return ok && err == nil && n == v.number && created.Equal(v.created)
 }
 
 // added is the version an addVersion made: its number, "" when the answer
