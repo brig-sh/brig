@@ -69,9 +69,8 @@ run journal line that carries the boot time from Brig's boot record, as
 graphical runs as well as attached ones, and before the guest answers, so a
 sandbox whose guest never comes up is still this deployment's. On hull, a run
 that attaches to a sandbox it found up writes a line with no `booted_at`,
-because that run did not start the boot. On `nerdctl`, and for a `-d`,
-`--json` or graphical run on any runtime, a run that finds its sandbox up
-writes no line at all. The agent takes a sandbox as this deployment's only
+because that run did not start the boot. For a `-d`, `--json` or graphical
+run, a run that finds its sandbox up writes no line at all. The agent takes a sandbox as this deployment's only
 when all of these hold:
 
 - the latest journal line that names the sandbox is for this deployment;

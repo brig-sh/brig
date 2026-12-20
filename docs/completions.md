@@ -101,6 +101,6 @@ The labels come from Brig's session index, a file. Completion does not ask
 the runtime, because it must answer in milliseconds and work on a host with
 no runtime installed.
 
-A sandbox removed outside Brig (with `nerdctl rm`, for example) stays on
+A sandbox removed outside Brig (with `hull rm`, for example) stays on
 offer until the next `brig ls` prunes it or `brig rm <ref>` forgets it. A
 command given the stale name reports that the sandbox is gone.

@@ -326,9 +326,9 @@ func managedPolicySet(e hostlease.ManagedPolicy) (*wrap.PolicySet, error) {
 		}
 	}
 	out := *eg
-	// Each CIDR goes to the runtime as the check above read it: the egress
-	// resolver parses it strictly, and would refuse a zero-led prefix length
-	// the policy accepts.
+	// Each CIDR goes to the runtime as the check above read it: a
+	// runtime may parse it strictly, and refuse a zero-led prefix length the
+	// policy accepts.
 	out.Allow = normalizedCIDRs(eg.Allow)
 	out.Deny = append(normalizedCIDRs(eg.Deny), v1alpha1.Rule{CIDR: linkLocalDeny})
 	doc.Spec.Egress = &out
