@@ -140,6 +140,8 @@ func TestCheckManagedRefusals(t *testing.T) {
 		{"exec with another sandbox", head(`"brig-ubuntu-build-1"`, `"brig-ubuntu-build-2"`), malformed},
 		{"stop with another sandbox", in(stop, `"brig-ubuntu-build-1"`, `"brig-ubuntu-build-2"`), malformed},
 		{"sandbox_ref with no name", head(`"ubuntu@build-1"`, `"ubuntu"`), malformed},
+		{"sandbox_ref with an empty profile", strings.NewReplacer("ubuntu@build-1", "@build-1", "brig-ubuntu-build-1", "brig--build-1").Replace(stop), malformed},
+		{"sandbox_ref with an empty name", strings.NewReplacer("ubuntu@build-1", "ubuntu@", "brig-ubuntu-build-1", "brig-ubuntu-").Replace(stop), malformed},
 		{"timeout past int32", execWith(`{"argv_b64":["dW5hbWU="],"timeout_s":2147483648}`), malformed},
 		{"memory past int32", createWith(strings.Replace(createArgs, "4096", "2147483648", 1)), malformed},
 		{"nonce of 31", head(`"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"`, `"AAECAwQFBgcICQoLDA0ODxAREhMUFRY"`), malformed},
