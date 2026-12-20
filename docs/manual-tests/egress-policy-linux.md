@@ -8,7 +8,7 @@ with slirp4netns 1.3.5, and the urunc shim. nftables 1.0.9.*
 [egress-policy.md](egress-policy.md) measures the same question on hull's
 `hvi` backend. This file measures nerdctl, where Brig enforces a policy in
 nftables on the sandbox's own bridge and answers its DNS. See
-[How nerdctl enforces a policy](../policies.md#how-nerdctl-enforces-a-policy).
+[The nerdctl runtime](../migration.md#the-nerdctl-runtime).
 
 CI cannot run any of this, since it boots no VM. `internal/egress` tests the
 rules, the DNS handling and the resolver over loopback. This file adds a real

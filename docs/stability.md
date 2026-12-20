@@ -119,7 +119,7 @@ removed none. v0.5.0 removed the rest of the retired spellings. Among them
 are the profile keys `forward:`, `statePaths:`, `shell:` and `gui:`, and the
 `BRIG_TEMPLATE_DIR` setting, which printed no notice at run time.
 
-Two exceptions:
+Three exceptions:
 
 - `brig exec` names no release. It stays until `brig sh` can pipe a command's
   output ([#335](https://github.com/brig-sh/brig/issues/335)). Its notice says
@@ -129,6 +129,10 @@ Two exceptions:
   release that printed its notice, from `brig policy check`, and v0.6.0 moved
   the removal one release on. See
   [Policy documents](migration.md#policy-documents).
+- v0.8.0 removed the nerdctl runtime: `BRIG_RUNTIME=nerdctl`, the docker
+  that it took in place of nerdctl, and `BRIG_CONTAINERD_RUNTIME`. No
+  release before it printed a notice. See
+  [The nerdctl runtime](migration.md#the-nerdctl-runtime).
 
 ## Breaking changes
 

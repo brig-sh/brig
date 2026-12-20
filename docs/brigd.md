@@ -154,7 +154,7 @@ permission error comes back, or containerd is down.
 
 ```json
 {"agent":"claude-code","sandbox":"brig-claude-code","workspace":"/Users/me/.brig/homes/brig-claude-code",
-  "running":false,"runningError":"nerdctl ps: exit status 1: cannot connect to containerd"}
+  "running":false,"runningError":"/opt/homebrew/bin/hull ps: exit status 1"}
 ```
 
 In a client, show this session as "cannot tell", not as stopped.

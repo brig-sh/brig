@@ -151,7 +151,7 @@ accounts apart, and Brig guards that case against planted symlinks.
 | boot | result |
 | --- | --- |
 | Brig | The image comes up as a microVM in which root has every capability |
-| A bare `hull run <image>` or `nerdctl run <image>` | The image starts as an ordinary container. Root inside it has no `CAP_SYS_ADMIN`, so `mount -t tmpfs` fails with `permission denied` |
+| A bare `hull run <image>` | The image starts as an ordinary container. Root inside it has no `CAP_SYS_ADMIN`, so `mount -t tmpfs` fails with `permission denied` |
 
 Test an image through Brig, not with a bare container run, which reports
 failures that Brig's boot does not have. `script/check-guest-image.sh` boots
@@ -175,9 +175,6 @@ Two consequences for the image itself:
 
 - **It does not have to carry a guest agent.** Brig copies one in from the
   initrd, which lets it exec into a stock image.
-- **On Linux, Brig refuses docker for a `genericBoot` profile.** Use
-  nerdctl, or point `BRIG_RUNTIME_BIN` at it. See
-  [runtimes.md](runtimes.md#what-brig-requires-of-each).
 
 ## The tmpfs mounts Brig creates
 

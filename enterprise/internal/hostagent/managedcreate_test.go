@@ -844,7 +844,7 @@ func TestManagedCreateRefusesAPolicyItMayNotRunUnder(t *testing.T) {
 // A prefix length written with leading zeros is the policy's own way of
 // writing that length: 10.0.0.0/08 is 10.0.0.0/8, which does not reach the
 // link-local range, so the create boots under it. The sandbox's policy holds
-// the length as 8, as the runtime's egress resolver reads lengths strictly.
+// the length as 8, as a runtime may read lengths strictly.
 func TestManagedCreateReadsAZeroLedPrefixLength(t *testing.T) {
 	const spec = `{"egress":{"allow":[{"cidr":"10.0.0.0/08"}],"default":"deny","deny":[{"cidr":"192.168.0.0/016"}]}}`
 	c := newCreateEnv(t)
