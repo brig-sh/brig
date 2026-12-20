@@ -92,7 +92,7 @@ func TestLeaveDeletesAManagedRecordAndSaysWhatIsLeft(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	for _, w := range []string{"Host dev-laptop, connector c-42, leaves " + e.dep, "Deleted the host record and the stored leases",
-		"Brig sent nothing to " + e.dep, "revokes connector c-42 in the Control Room", "still accepts the host key", "left running"} {
+		"Brig sends nothing to " + e.dep, "revokes connector c-42 in the Control Room", "still accepts the host key", "left running"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("output lacks %q:\n%s", w, out)
 		}
@@ -160,7 +160,8 @@ func TestLeaveSaysWhenTheLeasesAreKept(t *testing.T) {
 	good := openLeases
 	openLeases = func() (*hostlease.LeaseStore, error) { return nil, errors.New("no state directory") }
 	out, err := e.run(t)
-	if err == nil || !strings.Contains(err.Error(), "stored leases for "+e.dep+" are still kept") || !strings.Contains(out, "no state directory") {
+	if err == nil || !strings.Contains(err.Error(), "stored leases for "+e.dep+" are still kept") || !strings.Contains(out, "no state directory") ||
+		!strings.Contains(out, "Until an administrator revokes connector ") {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
 	openLeases = good

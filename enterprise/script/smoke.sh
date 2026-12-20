@@ -399,7 +399,7 @@ fi
 # to revoke and no key, the second says the host is not enrolled.
 out="$(BRIG_TEST_HOSTCMD_HELPER=1 "$WORK/verify.test" leave 2>&1)"; rc=$?
 if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'connector c-smoke, leaves' &&
-   printf '%s' "$out" | grep -q 'Brig sent nothing to' &&
+   printf '%s' "$out" | grep -q 'Brig sends nothing to' &&
    printf '%s' "$out" | grep -q 'not enrolled with' &&
    ! printf '%s' "$out" | grep -q 'smoke-host-key'; then
   ok "brig host leave deletes a managed record, names its connector, and runs twice"

@@ -458,8 +458,8 @@ running sandboxes, and says so.
 
 It sends nothing to the deployment. Until an administrator revokes the host in
 the Control Room, the deployment still accepts the host key that the record
-held, so Brig prints the host name and the connector id to revoke. It never
-prints a key or a token.
+held, so Brig prints the host name and the connector id to revoke, before it
+deletes anything: no later run can read them. It never prints a key or a token.
 
 It asks nothing, as a server has nobody to answer, and waits at most 30
 seconds for each keyring call. If the keyring does not answer, or the record
