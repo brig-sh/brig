@@ -4,6 +4,7 @@
 package execsup
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -161,8 +162,10 @@ func writeExit(root *os.Root, o Outcome) error {
 // sees it half written. exclusive links it into place, failing with ErrUsed
 // when name exists; otherwise it is renamed over.
 func writeFile(root *os.Root, name string, data []byte, exclusive bool) error {
-	tmp := "." + name + "." + strconv.Itoa(os.Getpid())
-	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	// Random, not the pid: two Starts of one agent would share that name, and
+	// one could publish the other's pid.
+	tmp := "." + name + "." + rand.Text()
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
@@ -222,10 +225,10 @@ func Inspect(dir string) (State, error) {
 	return State{Status: Lost}, nil
 }
 
-// ReadOutput reads at most max bytes of out.log from offset, and returns them
-// with the offset to read from next.
-func ReadOutput(dir string, offset int64, max int) ([]byte, int64, error) {
-	if offset < 0 || max < 0 {
+// ReadOutput reads at most limit bytes of out.log from offset, and returns
+// them with the offset to read from next.
+func ReadOutput(dir string, offset int64, limit int) ([]byte, int64, error) {
+	if offset < 0 || limit < 0 {
 		return nil, offset, errors.New("execsup: a negative offset or length")
 	}
 	root, err := openDir(dir, false)
@@ -241,7 +244,12 @@ func ReadOutput(dir string, offset int64, max int) ([]byte, int64, error) {
 		return nil, offset, err
 	}
 	defer f.Close()
-	buf := make([]byte, max)
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, offset, err
+	}
+	// Sized by what is there, so a poll with nothing new allocates nothing.
+	buf := make([]byte, min(int64(limit), max(fi.Size()-offset, 0)))
 	n, err := f.ReadAt(buf, offset)
 	if err == io.EOF {
 		err = nil

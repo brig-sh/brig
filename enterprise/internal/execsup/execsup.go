@@ -238,6 +238,11 @@ func holdsVar(name, val string, vars []Var) bool {
 // error only when it could not do that bookkeeping; the command's own failure
 // is in exit.json.
 func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error {
+	// SIGTERM, or the caller's ctx, ends the command as the timeout does. It is
+	// caught before anything else: Inspect reports running from the claimed
+	// pid, so a Stop can come before the job is read.
+	sctx, stopSignal := signal.NotifyContext(ctx, syscall.SIGTERM)
+	defer stopSignal()
 	root, err := openDir(dir, false)
 	if err != nil {
 		return err
@@ -278,9 +283,6 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 		}
 	}()
 
-	// SIGTERM, or the caller's ctx, ends the command as the timeout does.
-	sctx, stopSignal := signal.NotifyContext(ctx, syscall.SIGTERM)
-	defer stopSignal()
 	ectx := sctx
 	if job.Timeout > 0 {
 		var cancel context.CancelFunc

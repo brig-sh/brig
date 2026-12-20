@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -381,5 +383,76 @@ func TestNothingHoldsAValue(t *testing.T) {
 		if strings.Contains(s, secret) {
 			t.Errorf("a value leaked: %q", s)
 		}
+	}
+}
+
+// Of several Starts at once on one directory, one runs the command and the
+// rest are told the directory is used. None publishes another's pid.
+func TestConcurrentStartsRunTheCommandOnce(t *testing.T) {
+	r := run{dir: filepath.Join(t.TempDir(), "job")}
+	errs := make(chan error)
+	const n = 8
+	for range n {
+		go func() {
+			errs <- Start(r.dir, Job{Script: "echo once"}, supervisorArgv(r.dir, time.Second, MaxSpool, os.DevNull))
+		}()
+	}
+	started := 0
+	for range n {
+		if err := <-errs; err == nil {
+			started++
+		} else if !errors.Is(err, ErrUsed) {
+			t.Errorf("a Start that lost: %v, want ErrUsed", err)
+		}
+	}
+	if started != 1 {
+		t.Fatalf("%d Starts succeeded, want 1", started)
+	}
+	if o := r.wait(t); o.ExitCode != 0 || r.output(t) != "once\n" {
+		t.Errorf("outcome %+v, output %q", o, r.output(t))
+	}
+}
+
+// termReader sends this process SIGTERM when it is first read, which is the
+// moment the supervisor reads its job.
+type termReader struct {
+	io.Reader
+	sent bool
+}
+
+func (r *termReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		time.Sleep(50 * time.Millisecond) // for the signal to be delivered
+	}
+	return r.Reader.Read(p)
+}
+
+// A Stop that comes before the job is read is recorded as killed, not lost.
+// Uncaught, the SIGTERM would end this test binary.
+func TestStopBeforeTheJobIsReadIsRecorded(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "job")
+	root, err := openDir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := claim(root, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	var pipe bytes.Buffer
+	if err := writeJob(&pipe, Job{Script: "echo ran"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), dir, &termReader{Reader: &pipe}, shellExec); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Inspect(dir)
+	if err != nil || st.Status != Finished || !st.Outcome.Killed || st.Outcome.ExitCode != 143 {
+		t.Errorf("Inspect = %+v, %v; want finished, killed, 143", st, err)
+	}
+	if out, _, _ := ReadOutput(dir, 0, 100); len(out) != 0 {
+		t.Errorf("the command ran: %q", out)
 	}
 }
