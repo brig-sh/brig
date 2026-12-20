@@ -342,7 +342,9 @@ lease: you can detach it.
 
 A `claude-code` run on a runtime that cannot route `brig.internal` to the
 broker is refused under a lease with the `nofire` server, as it is with a
-local MCP policy. [MCP servers](policies.md#mcp-servers) says where a run
+local MCP policy. It is refused while the deployment is unreachable too, when
+the server would not be served: the run would be refused as soon as the
+deployment answers. [MCP servers](policies.md#mcp-servers) says where a run
 with an MCP server runs.
 
 `brig plan` and `brig info` do not ask for the lease. They show your local
