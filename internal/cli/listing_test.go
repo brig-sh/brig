@@ -169,3 +169,51 @@ func TestListingRefsRoundTripThroughEveryVerb(t *testing.T) {
 		}
 	}
 }
+
+// `ls --json` names the ref brig recorded for a sandbox even when it has no
+// profile for it, and keeps ref for the word a verb takes.
+//
+// A program that boots a sandbox of its own profile and lists with
+// BRIG_PROFILE_DIR unset got a row with no ref, agent or label, and had only
+// the sandbox name to match on. recordedRef is that identity. ref stays
+// absent on the same row, because `brig rm mytool@a` would answer "unknown
+// profile", and every ref the listing prints has to work.
+func TestLsJSONNamesTheRecordedRefOfAnUnloadedProfile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BRIG_STATE_DIR", dir)
+	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
+	index := `{` +
+		`"mytool@a": {"home": "/ws/a", "sandbox": "brig-mytool-a"},` +
+		`"claude-code@refactor": {"home": "/ws/refactor", "sandbox": "brig-claude-code-refactor"}}`
+	if err := os.WriteFile(filepath.Join(dir, "sessions.json"), []byte(index), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rows := sandboxRows([]runtime.Instance{
+		{Name: "brig-claude-code-refactor", State: "running"},
+		{Name: "brig-mytool-a", State: "running"},
+		{Name: "brig-mystery", State: "running"},
+	}, nil)
+
+	got := map[string]sandboxJSON{}
+	for _, s := range sandboxListData(rows, nil).Sandboxes {
+		got[s.Sandbox] = s
+	}
+	if s := got["brig-mytool-a"]; s.RecordedRef != "mytool@a" || s.Ref != "" || s.Agent != "" || s.Label != "" {
+		t.Errorf("unloaded profile: recordedRef %q ref %q agent %q label %q, want mytool@a and no ref",
+			s.RecordedRef, s.Ref, s.Agent, s.Label)
+	}
+	if s := got["brig-claude-code-refactor"]; s.RecordedRef != "claude-code@refactor" || s.Ref != s.RecordedRef {
+		t.Errorf("loaded profile: recordedRef %q ref %q, want both claude-code@refactor", s.RecordedRef, s.Ref)
+	}
+	// No entry in the index, so nothing was recorded and nothing is invented.
+	if s := got["brig-mystery"]; s.RecordedRef != "" {
+		t.Errorf("unrecorded sandbox has recordedRef %q", s.RecordedRef)
+	}
+
+	// -q is unchanged: it prints only words a verb takes.
+	var buf bytes.Buffer
+	printRefs(&buf, rows)
+	if strings.Contains(buf.String(), "mytool") {
+		t.Errorf("ls -q printed a ref of a profile brig does not have: %q", buf.String())
+	}
+}

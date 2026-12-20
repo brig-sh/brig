@@ -337,6 +337,12 @@ leaves it out. In `brig --json ls` its `state` is `other-runtime`, and
 `recordedRuntime` names the runtime. If that runtime is gone,
 `brig rm --forget <ref>` forgets the session.
 
+In `brig --json ls`, `recordedRef` is the ref that Brig recorded when it
+created the sandbox. It is present for every sandbox that has a record, also
+when the row has no `ref` because Brig does not have the profile now. That is the case for a sandbox of your own profile when
+`BRIG_PROFILE_DIR` does not name its directory. Use `recordedRef` to find a
+sandbox again. Use `ref` as the argument of another verb.
+
 The sessions of [Brigfile targets](brigfile.md#what-brig-ls-shows) follow
 in a second table, with the columns `TARGET`, `SESSION`, `SANDBOX`, `STATE`
 and `PROJECT`. The table is printed only when there is such a session. A
