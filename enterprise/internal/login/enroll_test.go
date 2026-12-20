@@ -678,25 +678,31 @@ func TestLoginDoesNotEnrollOverARecordItCannotRead(t *testing.T) {
 // out is not replaced: the save refuses it, and login says what it says when
 // it finds one before the request.
 func TestLoginKeepsAManagedRecordSavedDuringItsRequest(t *testing.T) {
-	loginHost(t)
-	route := enrollRoute(200, enrollAnswer(t), nil)
-	answer := route[hostlease.EnrollPath]
-	route[hostlease.EnrollPath] = func(w http.ResponseWriter, r *http.Request) {
-		managed := hostlease.HostRecord{Deployment: "http://" + r.Host, HostKey: "managed-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32), Managed: true}
-		if err := testHosts.Save(managed); err != nil {
-			t.Error(err)
-		}
-		answer(w, r)
-	}
-	s := fakeDeployment(t, fakeas.Options{Extra: route})
-	var out bytes.Buffer
-	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
-		t.Fatalf("login failed: %v", err)
-	}
-	if got, err := testHosts.Load(s.URL); err != nil || !got.Managed || got.HostKey != "managed-key" {
-		t.Errorf("the managed record was replaced: %+v, %v", got, err)
-	}
-	if !strings.Contains(out.String(), "as a managed host") || !strings.Contains(out.String(), "still signed in") {
-		t.Errorf("out = %q", out.String())
+	for name, route := range map[string]map[string]http.HandlerFunc{
+		"enrolled": enrollRoute(200, enrollAnswer(t), nil),
+		"revoked":  enrollRoute(403, `{"error":{"code":"host_revoked"}}`, nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			loginHost(t)
+			answer := route[hostlease.EnrollPath]
+			route[hostlease.EnrollPath] = func(w http.ResponseWriter, r *http.Request) {
+				managed := hostlease.HostRecord{Deployment: "http://" + r.Host, HostKey: "managed-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32), Managed: true}
+				if err := testHosts.Save(managed); err != nil {
+					t.Error(err)
+				}
+				answer(w, r)
+			}
+			s := fakeDeployment(t, fakeas.Options{Extra: route})
+			var out bytes.Buffer
+			if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+				t.Fatalf("login failed: %v", err)
+			}
+			if got, err := testHosts.Load(s.URL); err != nil || !got.Managed || got.Revoked || got.HostKey != "managed-key" {
+				t.Errorf("the managed record was changed: %+v, %v", got, err)
+			}
+			if !strings.Contains(out.String(), "as a managed host") || !strings.Contains(out.String(), "still signed in") {
+				t.Errorf("out = %q", out.String())
+			}
+		})
 	}
 }
