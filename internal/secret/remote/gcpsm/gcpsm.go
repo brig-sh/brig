@@ -30,6 +30,10 @@
 //   - Put create-only creates the secret, with automatic replication and the
 //     annotations, then adds its first version. If that version fails, the
 //     empty secret is deleted again, so a failed create leaves nothing behind.
+//     If that delete fails too, or the process stops between the two
+//     requests, the secret is left with no version: Get reports it damaged,
+//     a create still finds it there, an update heals it and a delete
+//     removes it.
 //     A 409 on the create is remote.ErrExists. The create is the provider's
 //     own conditional: one request, which Secret Manager refuses with 409
 //     for an id that exists, and nothing is read before it. So it is atomic,
@@ -46,8 +50,11 @@
 //     is never destroyed, so the cleanup cannot reach a secret deleted and
 //     created again under the same id meanwhile.
 //   - Get reads the secret's annotations and accesses its latest version. A
-//     secret with no version, or whose latest version is disabled, is
-//     remote.ErrNotFound: there is no value to give.
+//     secret whose latest version is disabled is remote.ErrNotFound: there
+//     is no value to give. A secret with no version is remote.ErrDamaged,
+//     as the keyring backends report a half-made item; the API answers 404
+//     for it as for a missing secret, so a get of the secret tells the two
+//     apart.
 //   - Delete deletes the secret, every version with it. Secret Manager deletes
 //     at once and keeps nothing to purge, so there is no soft-delete case: a
 //     create of the same id right after works.

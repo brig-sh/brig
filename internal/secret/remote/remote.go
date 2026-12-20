@@ -21,9 +21,9 @@
 //     says.
 //   - The provenance format: two short strings in Meta (meta.go).
 //   - A bound on every call: the context WithContext binds, or DefaultTimeout.
-//   - The errors: a driver's not-found and exists become ErrNotFound and
-//     ErrExists, so the messages of `brig secret` keep working, and no error
-//     carries a value out (errors.go).
+//   - The errors: a driver's not-found, exists and damaged become
+//     ErrNotFound, ErrExists and ErrDamaged, so the messages of `brig secret`
+//     keep working, and no error carries a value out (errors.go).
 //
 // Read returns the provider's current value. Nothing is cached, on disk or in
 // memory beyond the call: a copy kept here would be a second place a
@@ -70,6 +70,13 @@ var (
 	ErrNotFound = keyring.ErrNotFound
 	// ErrExists is a create-only Put of an id that is there.
 	ErrExists = keyring.ErrExists
+	// ErrDamaged is a Get of an id that is there and holds no value: a
+	// create that stopped between making the id and writing its value. It
+	// is not ErrNotFound, because renewal takes a journal it cannot find
+	// for none and then fails every create of it; a damaged one it clears.
+	// A create of such an id is still ErrExists, an update writes its value
+	// and a delete removes it.
+	ErrDamaged = keyring.ErrDamaged
 	// ErrUnsupported is a provider that cannot serve as a store at all, such
 	// as one with no secret service enabled. The adapter keeps the driver's
 	// message beside it, checked for values.

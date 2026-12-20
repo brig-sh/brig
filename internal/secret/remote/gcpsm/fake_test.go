@@ -55,6 +55,8 @@ type fake struct {
 	// failList every list of a secret's versions.
 	failPatch int
 	failList  int
+	// failDelete makes every delete of a secret fail with this status.
+	failDelete int
 	// raceVersion, when set, is added to a secret as a new enabled version
 	// the next time its versions are listed, once: another writer's update
 	// that lands between this writer's add and its list.
@@ -326,6 +328,10 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 	case verb == "" && colon == "" && r.Method == http.MethodGet:
 		f.reply(w, f.resource(s))
 	case verb == "" && colon == "" && r.Method == http.MethodDelete:
+		if f.failDelete != 0 {
+			fail(f.failDelete, "INTERNAL", "could not delete the secret")
+			return
+		}
 		delete(f.secrets, id)
 		f.reply(w, map[string]any{})
 	case verb == "" && colon == "" && r.Method == http.MethodPatch:
@@ -414,7 +420,8 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 		f.reply(w, f.version(s, n))
 	case verb == "versions/latest:access" && r.Method == http.MethodGet:
 		if len(s.versions) == 0 {
-			fail(http.StatusNotFound, "NOT_FOUND", "Secret Version [projects/"+f.number+"/secrets/"+id+"/versions/latest] not found.")
+			// The same status and words as a secret that is not there.
+			fail(http.StatusNotFound, "NOT_FOUND", "Secret [projects/"+f.number+"/secrets/"+id+"] not found or has no versions.")
 			return
 		}
 		if s.disabled {

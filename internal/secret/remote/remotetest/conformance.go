@@ -113,6 +113,40 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 		}
 	})
 
+	// A provider whose create is two requests can be left with an id that
+	// is there and holds no value. The subtest proves what the store makes
+	// of such an id, for a driver that can leave one (see Damager): a read
+	// is ErrDamaged, bare, as the keyring backends report a half-made item,
+	// and not ErrNotFound, which would make renewal take a half-made
+	// journal for none and then fail every create of it. A create is
+	// ErrExists and does not adopt the id: two creators could both adopt it
+	// and the create-only lock would break. An update writes the value and
+	// heals the id, and a delete removes it.
+	t.Run("DamagedID", func(t *testing.T) {
+		s, d, prefix := open(t, newDriver)
+		dm, ok := d.(Damager)
+		if !ok {
+			t.Skip("the driver cannot leave an id half-made")
+		}
+		ctx := context.Background()
+		must(t, dm.Damage(ctx, prefix+"healed"))
+		must(t, dm.Damage(ctx, prefix+"gone"))
+		if _, err := s.Read("healed"); err != keyring.ErrDamaged {
+			t.Fatalf("Read of a damaged id: %v, want keyring.ErrDamaged, bare", err)
+		}
+		v := value(t)
+		if err := s.Create("healed", v); !errors.Is(err, keyring.ErrExists) {
+			t.Fatalf("Create over a damaged id: %v, want ErrExists", err)
+		}
+		if _, err := s.Read("healed"); !errors.Is(err, keyring.ErrDamaged) {
+			t.Fatalf("Read after a refused create: %v, want ErrDamaged still", err)
+		}
+		must(t, s.Update("healed", v))
+		readIs(t, s, "healed", v)
+		must(t, s.Delete("gone"))
+		missing(t, s, "gone")
+	})
+
 	// The strictest provider compares ids without case. Two names that
 	// differ only by case, or by _ against -, are two secrets.
 	t.Run("NamesThatDifferOnlyByCase", func(t *testing.T) {
@@ -369,6 +403,17 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 		}
 		noValue(t, err, got)
 	})
+}
+
+// Damager is a driver that can leave an id there with no value, as a
+// provider whose create is two requests does when the process stops between
+// them. RunDriverConformance checks what the store makes of such an id with
+// a driver that implements it, and skips that check otherwise. A test can
+// wrap a real driver whose provider it fakes to implement it.
+type Damager interface {
+	remote.Driver
+	// Damage leaves id there with no value, whether or not it was there.
+	Damage(ctx context.Context, id string) error
 }
 
 // open returns a store over a new driver under a prefix of its own, the

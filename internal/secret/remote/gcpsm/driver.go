@@ -102,6 +102,19 @@ func (d *Driver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error
 		// give, which the store calls absent.
 		return nil, remote.Meta{}, remote.ErrNotFound
 	}
+	if errors.Is(err, remote.ErrNotFound) {
+		// The API answers 404 both for a secret that is not there and for
+		// one that has no version, and only a get of the secret tells them
+		// apart. One with no version is half a create: the process stopped
+		// between the two requests, or the delete that undoes a failed
+		// version failed too. Reported as absent, every create of it would
+		// say it exists, and renewal would never clear such a journal and
+		// fail every renewal after it; so it is damaged.
+		if gerr := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, nil); gerr != nil {
+			return nil, remote.Meta{}, gerr
+		}
+		return nil, remote.Meta{}, remote.ErrDamaged
+	}
 	if err != nil {
 		return nil, remote.Meta{}, err
 	}

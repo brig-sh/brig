@@ -72,6 +72,8 @@ type item struct {
 	// deleted is a soft-deleted id: gone to every call, and still taken
 	// until it is purged.
 	deleted bool
+	// damaged is an id that is there with no value, as Damage leaves it.
+	damaged bool
 }
 
 var _ remote.Driver = (*Memory)(nil)
@@ -127,7 +129,33 @@ func (m *Memory) Get(ctx context.Context, id string) ([]byte, remote.Meta, error
 	if it == nil {
 		return nil, remote.Meta{}, remote.ErrNotFound
 	}
+	if it.damaged {
+		return nil, remote.Meta{}, remote.ErrDamaged
+	}
 	return append([]byte{}, it.value...), it.meta, nil
+}
+
+var _ Damager = (*Memory)(nil)
+
+// Damage leaves id there with no value, as a provider whose create is two
+// requests does when the process stops between them. A Get of it is
+// remote.ErrDamaged; a create-only Put is remote.ErrExists; an update-only
+// Put writes it whole again, and a Delete removes it.
+func (m *Memory) Damage(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := checkID(id); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if it := m.live(id); it != nil {
+		it.value, it.damaged = nil, true
+		return nil
+	}
+	m.items[key(id)] = &item{id: id, modified: m.now(), damaged: true}
+	return nil
 }
 
 // Put writes id as mode allows. In the Upsert shape the existence check and
