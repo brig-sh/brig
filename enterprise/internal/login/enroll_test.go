@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -590,6 +591,85 @@ func TestLogoutKeepsAManagedRecord(t *testing.T) {
 		t.Error("logout wrote a stop marker for a managed host")
 	}
 	if !strings.Contains(out.String(), "managed host's") {
+		t.Errorf("out = %q", out.String())
+	}
+}
+
+// unreadableHosts is a host record store whose Load fails as a damaged
+// keychain item does. It counts the deletes it is asked for.
+type unreadableHosts struct {
+	hostlease.Store
+	deletes int
+}
+
+func (*unreadableHosts) Load(string) (hostlease.HostRecord, error) {
+	return hostlease.HostRecord{}, errors.New("the stored host record is unreadable")
+}
+
+func (u *unreadableHosts) Delete(d string) error { u.deletes++; return u.Store.Delete(d) }
+
+// A host record that cannot be read may be a managed host's, so brig logout
+// keeps it, writes no stop marker and says how to try again. The sign-in still
+// goes: a damaged item must not keep a person signed in.
+func TestLogoutKeepsAHostRecordItCannotRead(t *testing.T) {
+	m := loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	d, err := nofireauth.ParseDeployment(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loginCmd(io.Discard, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	held := hostlease.HostRecord{Deployment: d.String(), HostKey: "managed-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32), Managed: true}
+	if err := testHosts.Save(held); err != nil {
+		t.Fatal(err)
+	}
+	hosts := &unreadableHosts{Store: testHosts}
+	openHostStore = func() (hostlease.Store, error) { return hosts, nil }
+	var out bytes.Buffer
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, ok := m.items[s.URL]; ok {
+		t.Error("the sign-in is still stored")
+	}
+	if issued, revoked := s.Issued(), s.Revoked(); len(issued) == 0 || !slices.Equal(revoked, issued) {
+		t.Errorf("revoked %d of %d", len(revoked), len(issued))
+	}
+	if got, err := testHosts.Load(d.String()); err != nil || !got.Managed || hosts.deletes != 0 {
+		t.Errorf("logout removed the record it could not read: %+v, %v, deletes = %d", got, err, hosts.deletes)
+	}
+	dir, err := hostStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+		t.Error("logout wrote a stop marker for a record it could not read")
+	}
+	for _, w := range []string{"Cannot read the host record", "kept it", "brig logout " + d.String() + " again", "Logged out of"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("out lacks %q: %q", w, out.String())
+		}
+	}
+}
+
+// brig login sends no enrollment request over a host record it cannot read,
+// which may be a managed host's.
+func TestLoginDoesNotEnrollOverARecordItCannotRead(t *testing.T) {
+	loginHost(t)
+	var seen http.Request
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), &seen)})
+	hosts := &unreadableHosts{Store: testHosts}
+	openHostStore = func() (hostlease.Store, error) { return hosts, nil }
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if seen.Method != "" {
+		t.Error("login sent an enrollment request over a record it could not read")
+	}
+	if !strings.Contains(out.String(), "cannot read the host record") || !strings.Contains(out.String(), "still signed in") {
 		t.Errorf("out = %q", out.String())
 	}
 }

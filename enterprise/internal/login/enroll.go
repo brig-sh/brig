@@ -72,7 +72,13 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	// brig host enroll made a managed host's record with a one-time token.
 	// An enrollment over it would turn the host into a laptop that nobody
 	// asked for, so it is left alone, before any request.
-	if managedRecord(store, d) {
+	switch managed, err := managedRecord(store, d); {
+	case err != nil:
+		// A record that cannot be read may be a managed host's. The save
+		// would refuse it after the request anyway, so none is sent.
+		skip(fmt.Sprintf("cannot read the host record for %s, so brig login did not enroll this host: %s", d, err))
+		return
+	case managed:
 		skip(fmt.Sprintf("this host is enrolled with %s as a managed host, and brig login does not replace that record. brig host status %s shows it", d, d))
 		return
 	}
@@ -245,8 +251,17 @@ func forgetHost(out io.Writer, d nofireauth.Deployment) {
 	}
 }
 
-// managedRecord reports whether store holds a managed host's record for d.
-func managedRecord(store hostlease.Store, d nofireauth.Deployment) bool {
+// managedRecord reports whether store holds a managed host's record for d. A
+// record that is not there is not one. Any other error is returned: a record
+// that cannot be read may be a managed host's, and is not one to delete or
+// enroll over.
+func managedRecord(store hostlease.Store, d nofireauth.Deployment) (bool, error) {
 	rec, err := store.Load(d.String())
-	return err == nil && rec.Managed
+	switch {
+	case errors.Is(err, hostlease.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return rec.Managed, nil
 }
