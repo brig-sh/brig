@@ -1046,7 +1046,9 @@ The limits:
   and that `update` destroys it. So a role without
   `secretmanager.versions.destroy` keeps every superseded version readable.
   An `update` never destroys a version newer than its own, so two that
-  overlap leave the later one's value.
+  overlap leave the later one's value, and the provenance written with it:
+  an `update` whose annotations are refused because the other wrote first
+  writes them once more while its value is the newest.
   The broker writes a renewed credential back the same way. `delete`
   deletes the secret and every version.
 - A create is two requests: it makes the secret, then adds its value. If

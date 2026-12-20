@@ -51,7 +51,10 @@
 //     again, so it does what this one could not. The patch and each destroy
 //     carry the etag that was read, and a version created after the new one
 //     is never destroyed, so the cleanup cannot reach a secret deleted and
-//     created again under the same id meanwhile.
+//     created again under the same id meanwhile. A patch refused as stale,
+//     because an overlapping update patched first, is sent once more with a
+//     fresh etag while the new version is still the newest, so the
+//     annotations stay those of the value a read returns.
 //   - Get reads the secret's annotations and accesses its latest version. A
 //     secret whose latest version is disabled is remote.ErrNotFound: there
 //     is no value to give. A secret with no version is remote.ErrDamaged,
