@@ -1792,3 +1792,103 @@ func TestAddMCPOnABrokerWithoutMCP(t *testing.T) {
 		t.Errorf("another 404 = %v, want the broker's own words", err)
 	}
 }
+
+// liveFakeBroker is a fake broker on a socket of its own whose pid file names
+// this process, so ensure takes it as running. Its status answers status.
+func liveFakeBroker(t *testing.T, status string) (dir string, calls func() []string) {
+	t.Helper()
+	dir, calls = controlServer(t, func(method, path string) (int, string) {
+		if method == http.MethodGet && path == "/status" {
+			return 200, status
+		}
+		return 500, "unexpected"
+	})
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	start, err := ProcessStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, PIDName), []byte(PIDLine(os.Getpid(), start)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir, calls
+}
+
+// setStore sets the three secret store settings of this process, "" for
+// unset.
+func setStore(t *testing.T, store, project, prefix string) {
+	t.Setenv("BRIG_SECRET_STORE", store)
+	t.Setenv("BRIG_SECRET_STORE_GCP_PROJECT", project)
+	t.Setenv("BRIG_SECRET_STORE_PREFIX", prefix)
+}
+
+// The broker opens its secret store once, at start. A run whose settings
+// name another store is refused the running broker, with an error that names
+// the setting and both values, rather than having its credentials served
+// from, and renewed into, the other store. The broker is not stopped.
+func TestEnsureRefusesABrokerOnAnotherSecretStore(t *testing.T) {
+	status := fmt.Sprintf(`{"pid":%d,"port":1,"sandboxes":["brig-a"],"secretStore":{"BRIG_SECRET_STORE":"gcp-secret-manager",`+
+		`"BRIG_SECRET_STORE_GCP_PROJECT":"my-project","BRIG_SECRET_STORE_PREFIX":"web1"}}`, os.Getpid())
+	for name, tc := range map[string]struct {
+		store, project, prefix string
+		want                   []string
+	}{
+		"keyring":     {"", "", "", []string{"BRIG_SECRET_STORE=gcp-secret-manager", "BRIG_SECRET_STORE unset"}},
+		"keyring set": {"keyring", "", "", []string{"BRIG_SECRET_STORE=gcp-secret-manager", "BRIG_SECRET_STORE=keyring"}},
+		"project":     {"gcp-secret-manager", "other-project", "web1", []string{"BRIG_SECRET_STORE_GCP_PROJECT=my-project", "BRIG_SECRET_STORE_GCP_PROJECT=other-project"}},
+		"prefix":      {"gcp-secret-manager", "my-project", "web2", []string{"BRIG_SECRET_STORE_PREFIX=web1", "BRIG_SECRET_STORE_PREFIX=web2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, calls := liveFakeBroker(t, status)
+			setStore(t, tc.store, tc.project, tc.prefix)
+			b, started, err := ensure(dir)
+			if err == nil {
+				t.Fatalf("ensure handed over a broker on another store: %+v, started %v", b, started)
+			}
+			for _, want := range append(tc.want, "Stop the running sandboxes") {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error %q does not say %q", err, want)
+				}
+			}
+			if got := strings.Join(calls(), "|"); got != "GET /status" {
+				t.Errorf("calls = %q, want the status alone: the running broker is not stopped", got)
+			}
+		})
+	}
+}
+
+// A run whose settings match the running broker's is handed it. keyring and
+// unset are one store, and a broker from an older brig, which records no
+// settings, counts as started with all of them unset.
+func TestEnsureReusesABrokerOnTheSameSecretStore(t *testing.T) {
+	gcp := fmt.Sprintf(`{"pid":%d,"port":1,"secretStore":{"BRIG_SECRET_STORE":"gcp-secret-manager",`+
+		`"BRIG_SECRET_STORE_GCP_PROJECT":"my-project","BRIG_SECRET_STORE_PREFIX":"web1"}}`, os.Getpid())
+	keyring := fmt.Sprintf(`{"pid":%d,"port":1,"secretStore":{"BRIG_SECRET_STORE":"keyring"}}`, os.Getpid())
+	older := fmt.Sprintf(`{"pid":%d,"port":1}`, os.Getpid())
+	for name, tc := range map[string]struct {
+		status                 string
+		store, project, prefix string
+	}{
+		"same remote store":        {gcp, "gcp-secret-manager", "my-project", "web1"},
+		"keyring and unset":        {keyring, "", "", ""},
+		"older broker and unset":   {older, "", "", ""},
+		"older broker and keyring": {older, "keyring", "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, _ := liveFakeBroker(t, tc.status)
+			setStore(t, tc.store, tc.project, tc.prefix)
+			b, started, err := ensure(dir)
+			if err != nil || started || b.Status.PID != os.Getpid() {
+				t.Fatalf("ensure = %+v, %v, %v; want the running broker", b, started, err)
+			}
+		})
+	}
+	// A broker from an older brig and a run that chose a remote store differ.
+	dir, _ := liveFakeBroker(t, older)
+	setStore(t, "gcp-secret-manager", "my-project", "web1")
+	if _, _, err := ensure(dir); err == nil || !strings.Contains(err.Error(), "BRIG_SECRET_STORE unset") {
+		t.Fatalf("an older broker for a run on a remote store: %v, want a refusal", err)
+	}
+}

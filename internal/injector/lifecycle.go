@@ -346,6 +346,9 @@ func ensure(dir string) (*Broker, bool, error) {
 	c := Client{Socket: sock}
 	if pid, ok := livePID(dir); ok {
 		if st, err := waitAnswer(c, pid); err == nil {
+			if err := sameStore(st, os.Getenv); err != nil {
+				return nil, false, err
+			}
 			return &Broker{Client: c, Status: st}, false, nil
 		}
 		// A broker on its way out answers nothing and then exits.
@@ -525,10 +528,68 @@ func brokerEnv() []string {
 // Without them both would open the system keyring on a host that chose
 // another store: a route would be served from the wrong store, a renewal
 // would land in it, and on a server with no keyring every stored secret
-// would fail to read. They are spelled here because this package does not
-// link the secret store; a test in cmd/brig-broker, which links both, fails
-// when the two lists differ.
+// would fail to read.
+//
+// The broker opens its store once, at start, so they hold for its whole
+// life: it records them in its status, and ensure refuses to hand a run a
+// running broker whose settings differ from the run's (see sameStore).
+// They are spelled here because this package does not link the secret
+// store; a test in cmd/brig-broker, which links both, fails when the two
+// lists differ.
 var secretStoreEnvNames = []string{"BRIG_SECRET_STORE", "BRIG_SECRET_STORE_GCP_PROJECT", "BRIG_SECRET_STORE_PREFIX"}
+
+// keyringIsUnset maps BRIG_SECRET_STORE=keyring to unset, the same store.
+func keyringIsUnset(v string) string {
+	if v == "keyring" {
+		return ""
+	}
+	return v
+}
+
+// SecretStoreSettings returns the secret store settings getenv sets, by name,
+// or nil when none is set. The broker records them in its status at start.
+func SecretStoreSettings(getenv func(string) string) map[string]string {
+	var m map[string]string
+	for _, k := range secretStoreEnvNames {
+		if v := getenv(k); v != "" {
+			if m == nil {
+				m = map[string]string{}
+			}
+			m[k] = v
+		}
+	}
+	return m
+}
+
+// sameStore refuses a running broker whose secret store settings differ from
+// the ones getenv reads. Without it a second run with another
+// BRIG_SECRET_STORE, project or prefix was served from, and renewed into, the
+// store the first run chose. An unset setting equals an unset one, and
+// BRIG_SECRET_STORE=keyring equals unset, since both select the keyring. The
+// running broker is not stopped: other sandboxes may be using it.
+func sameStore(st Status, getenv func(string) string) error {
+	for _, k := range secretStoreEnvNames {
+		had, want := st.SecretStore[k], getenv(k)
+		if k == "BRIG_SECRET_STORE" {
+			had, want = keyringIsUnset(had), keyringIsUnset(want)
+		}
+		if had == want {
+			continue
+		}
+		show := func(v string) string {
+			if v == "" {
+				return k + " unset"
+			}
+			return k + "=" + v
+		}
+		return fmt.Errorf("the credential broker (pid %d) was started with %s, and this brig has %s. The broker opens "+
+			"its secret store once, so it would serve this run's credentials from the other store and renew them into "+
+			"it. Stop the running sandboxes that use the other store first (brig rm); the broker stops with the last "+
+			"of them, and the next run starts one with these settings",
+			st.PID, show(st.SecretStore[k]), show(getenv(k)))
+	}
+	return nil
+}
 
 // BrokerEnvNames are the variables brokerEnv passes under their own names,
 // and the broker passes on to the MCP credential helper.

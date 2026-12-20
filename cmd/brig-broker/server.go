@@ -193,6 +193,11 @@ type server struct {
 	// helperTokens gets the token of a server with a credential source from
 	// the helper, and caches it. See mcpsource.go.
 	helperTokens *helperTokens
+
+	// secretStore is the secret store settings the broker was started with,
+	// read once, as the store is opened once. The status carries them, so
+	// brig refuses this broker to a run that chose another store.
+	secretStore map[string]string
 }
 
 // newServer takes the lock, the keys and both listeners. It returns
@@ -208,7 +213,7 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 		addrs: map[string]string{}, byAddr: map[string]string{}, uids: map[string]string{},
 		vends: map[string]map[string]vendRoute{}, stop: make(chan struct{}), internal: newConnListener(),
 		resolve: cfg.resolve, dial: cfg.dial, services: map[string]*guestService{},
-		serviceRegs: map[string]map[string]*serviceReg{}}
+		serviceRegs: map[string]map[string]*serviceReg{}, secretStore: injector.SecretStoreSettings(os.Getenv)}
 	if s.resolve == nil {
 		s.resolve = lookupHost
 	}
@@ -1092,7 +1097,8 @@ func (s *server) status(w http.ResponseWriter, _ *http.Request) {
 	sort.Strings(ids)
 	pending, failing, recovering := s.creds.report()
 	st := injector.Status{PID: os.Getpid(), Port: s.port, Sandboxes: ids,
-		Pending: pending, Failing: failing, Recovering: recovering, Vends: vends, Services: services}
+		Pending: pending, Failing: failing, Recovering: recovering, Vends: vends, Services: services,
+		SecretStore: s.secretStore}
 	if n := s.handler.Placeholders(); len(n) > 0 {
 		st.Placeholder = n
 	}
