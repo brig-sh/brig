@@ -25,8 +25,13 @@ type (
 	Annotator = keyring.Annotator
 	// ContextStore is a Store whose calls can be bound to a context.
 	ContextStore = keyring.ContextStore
+	// Checker is a Store that can prove it is usable, for brig doctor.
+	Checker = keyring.Checker
 	// Provenance is what brig knows about where a stored secret came from.
 	Provenance = keyring.Provenance
+	// SettingError is a failure of the store BRIG_SECRET_STORE names. It is
+	// never ErrUnsupported: the host has a store, chosen on purpose.
+	SettingError = keyring.SettingError
 )
 
 // The errors callers distinguish.
@@ -40,6 +45,13 @@ var (
 
 // ProvenanceVersion is the schema version of the provenance comment document.
 const ProvenanceVersion = keyring.ProvenanceVersion
+
+// SettingEnvNames returns the variables that select the store Open returns.
+// A process that opens the store on brig's behalf, as the route broker does,
+// must be started with all of them, or it opens another store than brig did.
+func SettingEnvNames() []string {
+	return []string{keyring.EnvStore, keyring.EnvProject, keyring.EnvPrefix}
+}
 
 var (
 	// DecodeProvenance reads a comment attribute back into a Provenance.
@@ -63,6 +75,9 @@ func JournalName(name string) string { return keyring.JournalName(name) }
 // service is brig's own namespace for the secrets it stores.
 const service = "sh.brig.secret"
 
-// Open returns the store for this host: the system keyring, which is the whole
-// of the backend auto-detection.
-func Open() (Store, error) { return keyring.Open(keyring.Config{Service: service}) }
+// Open returns the store for this host: the system keyring, or the remote
+// store BRIG_SECRET_STORE names (see keyring.Select, which decides for the
+// login and host record stores too).
+func Open() (Store, error) {
+	return keyring.Open(keyring.Config{Service: service, Segment: keyring.SegmentSecrets})
+}

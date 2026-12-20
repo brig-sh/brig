@@ -941,3 +941,40 @@ func TestSecretCreateRefusesAnUnknownType(t *testing.T) {
 		t.Errorf("something was written: %v", f.items)
 	}
 }
+
+// With BRIG_SECRET_STORE naming a store that cannot be used, `brig secret ls`
+// fails with one line that names the setting, and does not list the keyring
+// instead. Which store opened is pinned in internal/secret/internal/keyring
+// and in the driver's tests, where the keyring can be stubbed; here the
+// command's own output is checked, through the real secret.Open.
+func TestSecretLsUnderABadStoreSettingFailsWithOneLine(t *testing.T) {
+	swap(t, &openStore, secret.Open)
+	for _, c := range []struct {
+		vars map[string]string
+		want string
+	}{
+		{map[string]string{"BRIG_SECRET_STORE": "gcp-secret-manager", "BRIG_SECRET_STORE_GCP_PROJECT": ""},
+			"BRIG_SECRET_STORE_GCP_PROJECT"},
+		{map[string]string{"BRIG_SECRET_STORE": "vault"}, "BRIG_SECRET_STORE"},
+		{map[string]string{"BRIG_SECRET_STORE": "gcp-secret-manager", "BRIG_SECRET_STORE_GCP_PROJECT": "my-project",
+			"BRIG_SECRET_STORE_PREFIX": "Brig_"}, "BRIG_SECRET_STORE_PREFIX"},
+	} {
+		for k, v := range c.vars {
+			t.Setenv(k, v)
+		}
+		var out bytes.Buffer
+		err := secretCmd(&out, []string{"ls"})
+		if err == nil {
+			t.Fatalf("ls under %v succeeded: %q", c.vars, out.String())
+		}
+		if errors.Is(err, secret.ErrUnsupported) {
+			t.Errorf("ls under %v: %v reads as a host with no store", c.vars, err)
+		}
+		if msg := err.Error(); strings.Contains(msg, "\n") || !strings.Contains(msg, c.want) {
+			t.Errorf("ls under %v: %q, want one line that names %s", c.vars, msg, c.want)
+		}
+		if out.Len() != 0 {
+			t.Errorf("ls under %v printed %q", c.vars, out.String())
+		}
+	}
+}

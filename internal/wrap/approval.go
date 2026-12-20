@@ -331,6 +331,11 @@ var approvalExempt = map[string]string{
 	"TEMPLATE_DIR":    "profile templates for brig agent new, which a run does not read",
 	"POLICY_DIR":      "the policies read from it are in the subject by their content",
 	"GATEWAY_DIR":     "where the gateway keeps its own state",
+	// The store is where secret values live, and an approval holds no value:
+	// it names the secrets a run uses, and storing one does not change it.
+	"SECRET_STORE":             "which store holds the secrets; an approval names secrets, never what a store holds",
+	"SECRET_STORE_GCP_PROJECT": "the project of that store, as above",
+	"SECRET_STORE_PREFIX":      "the ids the secrets have in that store, as above",
 }
 
 // approvalCredentials are the run's credential bindings as the profile
