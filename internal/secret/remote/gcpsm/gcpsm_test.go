@@ -22,6 +22,19 @@ func TestTheDriverPassesTheConformanceSuite(t *testing.T) {
 	remotetest.RunDriverConformance(t, func(t *testing.T) remote.Driver { return newFake(t).driver(t) })
 }
 
+// Secret Manager compares ids with case, as the fake does, so the suite's
+// sweep under its lower-case prefix does not see an id planted in upper
+// case. Run against one shared project, the suite leaves nothing behind.
+func TestTheConformanceSuiteLeavesNothingBehind(t *testing.T) {
+	f := newFake(t)
+	t.Run("suite", func(t *testing.T) {
+		remotetest.RunDriverConformance(t, func(t *testing.T) remote.Driver { return f.driver(t) })
+	})
+	if ids := f.ids(); len(ids) != 0 {
+		t.Fatalf("the suite left %v in the project", ids)
+	}
+}
+
 // store returns the adapter over d under prefix.
 func store(t *testing.T, d remote.Driver, prefix string) *remote.Store {
 	t.Helper()
