@@ -15,7 +15,8 @@ Usage: BRIG=/path/to/brig script/network-isolation-vm.sh [options]
   --outbound-url URL           reachable HTTP(S) control (default: https://example.com)
   --self-test                  check probe/verdict guards without a VM
 
-Uses hull/hvi on macOS or nerdctl/io.containerd.urunc.v2 on Linux.
+Uses hull/hvi on macOS, or hull over containerd and io.containerd.urunc.v2 on
+Linux.
 The default image is ghcr.io/brig-sh/claude-code-stock:root. No credential
 names are declared. Scratch profiles, homes, state and sandboxes are removed.
 BRIG_RUNTIME_BIN and boot-asset/image-verification settings are honored.
@@ -27,10 +28,7 @@ quote() { printf '%q ' "$@"; }
 run_brig() { "$BRIG" "$@"; }
 exec_guest() {
 	local name="brig-${1/@/-}"
-	case "$BRIG_RUNTIME" in
-	hull) "$runtime" exec "$name" -- bash -lc "$2" ;;
-	nerdctl) "$runtime" exec "$name" bash -lc "$2" ;;
-	esac
+	"$runtime" exec "$name" -- bash -lc "$2"
 }
 
 # Probe the guests Brig booted through native exec. Unlike brig sh, it cannot
@@ -149,7 +147,7 @@ for setting in ${!BRIG_@}; do
 done
 case "$(uname -s)" in
 Darwin) export BRIG_RUNTIME=hull BRIG_HYPERVISOR=hvi ;;
-Linux) export BRIG_RUNTIME=nerdctl BRIG_CONTAINERD_RUNTIME=io.containerd.urunc.v2 ;;
+Linux) export BRIG_RUNTIME=hull ;;
 *) problem 'requires macOS or Linux' ;;
 esac
 runtime="${BRIG_RUNTIME_BIN:-$BRIG_RUNTIME}"
@@ -179,7 +177,6 @@ cleanup_pair() {
 	return "$failed"
 }
 cleanup_gateways() {
-	[ "$BRIG_RUNTIME" = hull ] || return 0
 	local table pid argv current socket i
 	table="$(ps -A -ww -o pid=,command=)" || return 1
 	# Shared gateways outlive individual sandboxes. This run has its own
