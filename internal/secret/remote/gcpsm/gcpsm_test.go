@@ -1,0 +1,585 @@
+package gcpsm
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/internal/secret/remote"
+	"github.com/brig-sh/brig/internal/secret/remote/remotetest"
+)
+
+func TestTheDriverPassesTheConformanceSuite(t *testing.T) {
+	remotetest.RunDriverConformance(t, func(t *testing.T) remote.Driver { return newFake(t).driver(t) })
+}
+
+// store returns the adapter over d under prefix.
+func store(t *testing.T, d remote.Driver, prefix string) *remote.Store {
+	t.Helper()
+	s, err := remote.New(d, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// clock is a now that a test moves.
+type clock struct{ t atomic.Int64 }
+
+func newClock() *clock {
+	c := &clock{}
+	c.t.Store(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixNano())
+	return c
+}
+func (c *clock) now() time.Time          { return time.Unix(0, c.t.Load()) }
+func (c *clock) advance(d time.Duration) { c.t.Add(int64(d)) }
+
+func TestNewRefusesAProjectIDOutsideTheGrammar(t *testing.T) {
+	for _, p := range []string{"", "short", "My-Project", "my_project", "my-project-", "1my-project",
+		"example.com:my-project", "my-project/../x", "my project", strings.Repeat("a", 31)} {
+		if _, err := New(p); err == nil {
+			t.Errorf("New(%q) succeeded", p)
+		}
+	}
+	for _, p := range []string{"my-project", "abcdef", "a-1-2-3-4", strings.Repeat("a", 30)} {
+		if _, err := New(p); err != nil {
+			t.Errorf("New(%q): %v", p, err)
+		}
+	}
+}
+
+// The endpoints are the documented constants unless a test changes them.
+func TestTheEndpointsAreFixed(t *testing.T) {
+	d, err := New("my-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.metadataBase != "http://metadata.google.internal/computeMetadata/v1" ||
+		d.apiBase != "https://secretmanager.googleapis.com/v1" {
+		t.Fatalf("endpoints %s and %s", d.metadataBase, d.apiBase)
+	}
+	if d.Kind() != "gcp-secret-manager (project my-project)" {
+		t.Fatalf("Kind %q", d.Kind())
+	}
+}
+
+// An answer without Metadata-Flavor: Google did not come from the metadata
+// server. Its token is not used, and the API is never called with it.
+func TestTheMetadataAnswerMustCarryTheFlavorHeader(t *testing.T) {
+	f := newFake(t)
+	f.noFlavor = true
+	d := f.driver(t)
+	_, err := d.Token(context.Background())
+	var ie *IdentityError
+	if !errors.As(err, &ie) || !strings.Contains(err.Error(), "Metadata-Flavor: Google") {
+		t.Fatalf("a token answered without the header: %v", err)
+	}
+	if _, _, err := d.Get(context.Background(), "brig-s-x"); err == nil {
+		t.Fatal("Get succeeded with a token from an answer without the header")
+	}
+	if n := f.callsMatching("/v1/"); n != 0 {
+		t.Fatalf("the API was called %d times", n)
+	}
+	if f.token != "" && strings.Contains(err.Error(), f.token) {
+		t.Fatalf("the error carries the token: %v", err)
+	}
+}
+
+// The request carries the header the metadata server demands.
+func TestTheMetadataRequestCarriesTheFlavorHeader(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Metadata-Flavor")
+		w.Header().Set("Metadata-Flavor", "Google")
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600,"token_type":"Bearer"}`))
+	}))
+	defer srv.Close()
+	d, _ := New("my-project")
+	d.metadataBase = srv.URL
+	if _, err := d.Token(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got != "Google" {
+		t.Fatalf("Metadata-Flavor %q", got)
+	}
+}
+
+// A metadata server that answers but gives no usable token is refused, and
+// the error quotes nothing of its answer.
+func TestAnUnusableTokenAnswerIsRefused(t *testing.T) {
+	for name, body := range map[string]string{
+		"not json":     `ya29.token-in-plain-text`,
+		"no token":     `{"expires_in":3600,"token_type":"Bearer"}`,
+		"not bearer":   `{"access_token":"ya29.secret-token","expires_in":3600,"token_type":"MAC"}`,
+		"no lifetime":  `{"access_token":"ya29.secret-token","token_type":"Bearer"}`,
+		"header break": `{"access_token":"ya29.secret\r\nX-Evil: 1","expires_in":3600,"token_type":"Bearer"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Metadata-Flavor", "Google")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			d, _ := New("my-project")
+			d.metadataBase = srv.URL
+			_, err := d.Token(context.Background())
+			if err == nil {
+				t.Fatal("the token was accepted")
+			}
+			if strings.Contains(err.Error(), "ya29") || strings.Contains(err.Error(), "Evil") {
+				t.Fatalf("the error quotes the answer: %v", err)
+			}
+		})
+	}
+}
+
+func TestAnUnreachableMetadataServerIsAnIdentityError(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close()
+	d, _ := New("my-project")
+	d.metadataBase = url
+	_, err := d.Token(context.Background())
+	var ie *IdentityError
+	if !errors.As(err, &ie) {
+		t.Fatalf("%v is not an IdentityError", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("the error is more than one line: %q", err)
+	}
+}
+
+// One token serves every call until a minute before it expires, then the
+// next call fetches another.
+func TestTheTokenIsCachedUntilShortlyBeforeItExpires(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	c := newClock()
+	d.now = c.now
+	ctx := context.Background()
+	for range 5 {
+		if _, err := d.List(ctx, "brig-s-"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.tokens != 1 {
+		t.Fatalf("%d tokens fetched for five calls", f.tokens)
+	}
+	c.advance(time.Hour - refreshMargin - time.Second)
+	if _, err := d.List(ctx, "brig-s-"); err != nil || f.tokens != 1 {
+		t.Fatalf("just inside the margin: %d tokens, %v", f.tokens, err)
+	}
+	c.advance(2 * time.Second)
+	if _, err := d.List(ctx, "brig-s-"); err != nil || f.tokens != 2 {
+		t.Fatalf("past the margin: %d tokens, %v", f.tokens, err)
+	}
+}
+
+// A token that lives no longer than the margin is used once and not kept.
+func TestAShortLivedTokenIsNotKept(t *testing.T) {
+	f := newFake(t)
+	f.tokenTTL = 30
+	d := f.driver(t)
+	for range 3 {
+		if _, err := d.List(context.Background(), "brig-s-"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.tokens != 3 {
+		t.Fatalf("%d tokens fetched for three calls with a 30-second token", f.tokens)
+	}
+}
+
+// A token the API refuses before it expires is dropped, so the next call
+// fetches a fresh one rather than sending the refused one for an hour.
+func TestARefusedTokenIsDropped(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	ctx := context.Background()
+	if _, err := d.List(ctx, "brig-s-"); err != nil {
+		t.Fatal(err)
+	}
+	f.lockedSet(func() { f.token = "ya29.revoked-and-replaced" })
+	_, err := d.List(ctx, "brig-s-")
+	var pe *PermissionError
+	if !errors.As(err, &pe) {
+		t.Fatalf("a refused token: %v, want a PermissionError", err)
+	}
+	if _, err := d.List(ctx, "brig-s-"); err != nil {
+		t.Fatalf("the call after a refused token: %v", err)
+	}
+	if f.tokens != 2 {
+		t.Fatalf("%d tokens fetched, want 2", f.tokens)
+	}
+}
+
+// A 403 is one error that names the project and the role, and not the token.
+func TestA403NamesTheProjectAndTheRole(t *testing.T) {
+	f := newFake(t)
+	f.forbid = true
+	d := f.driver(t)
+	s := store(t, d, "brig-s-")
+	for name, err := range map[string]error{
+		"driver": func() error { _, err := d.List(context.Background(), "brig-s-"); return err }(),
+		"store":  func() error { _, err := s.List(); return err }(),
+		"create": s.Create("gh-token", []byte("value-403")),
+	} {
+		if err == nil {
+			t.Fatalf("%s: succeeded under a 403", name)
+		}
+		for _, want := range []string{f.project, "roles/secretmanager.admin", "403", "PERMISSION_DENIED"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the error %q does not say %q", name, err, want)
+			}
+		}
+		if strings.Contains(err.Error(), f.token) {
+			t.Errorf("%s: the error carries the token: %v", name, err)
+		}
+		if errors.Is(err, remote.ErrNotFound) || errors.Is(err, remote.ErrUnsupported) {
+			t.Errorf("%s: a 403 reads as %v", name, err)
+		}
+	}
+}
+
+// List follows nextPageToken to the end.
+func TestListFollowsEveryPage(t *testing.T) {
+	f := newFake(t)
+	f.pageSize = 2
+	var want []string
+	for _, n := range []string{"a", "b", "c", "d", "e", "f"} {
+		f.put("brig-s-"+n, nil, []byte("v"))
+		want = append(want, "brig-s-"+n)
+	}
+	entries, err := f.driver(t).List(context.Background(), "brig-s-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.ID)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("List: %v, want %v", got, want)
+	}
+	if n := f.callsMatching("GET /v1/projects/" + f.project + "/secrets"); n != 3 {
+		t.Fatalf("%d list requests for three pages", n)
+	}
+}
+
+// A server that returns a page token it returned before would page forever.
+func TestListStopsOnARepeatedPageToken(t *testing.T) {
+	f := newFake(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"secrets":[{"name":"projects/1/secrets/brig-s-a"}],"nextPageToken":"same"}`))
+	}))
+	defer srv.Close()
+	d := f.driver(t)
+	d.apiBase = srv.URL + "/v1"
+	if _, err := d.List(context.Background(), "brig-s-"); err == nil {
+		t.Fatal("List of an endless listing succeeded")
+	}
+}
+
+// The filter is a substring match without regard to case, so the driver
+// drops what does not begin with the prefix, and the adapter drops what
+// begins with it and is not a name brig wrote.
+func TestListSkipsForeignSecrets(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	s := store(t, d, "brig-s-")
+	if err := s.Create("gh-token", []byte("value-mine")); err != nil {
+		t.Fatal(err)
+	}
+	f.put("other-brig-s-token", nil, []byte("v")) // holds the prefix, not at the start
+	f.put("BRIG-S-token", nil, []byte("v"))       // the prefix in another case
+	f.put("brig-s-a_b", nil, []byte("v"))         // under the prefix, not the codec's
+	f.put("brig-l-token", nil, []byte("v"))       // another service's
+	entries, err := d.List(context.Background(), "brig-s-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, e := range entries {
+		ids = append(ids, e.ID)
+	}
+	slices.Sort(ids)
+	if want := []string{"brig-s-a_b", "brig-s-gh--token"}; !slices.Equal(ids, want) {
+		t.Fatalf("driver List: %v, want %v", ids, want)
+	}
+	list, err := s.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Name != "gh-token" {
+		t.Fatalf("store List: %+v, want gh-token alone", list)
+	}
+}
+
+// Every Put writes brig-modified, and List reports it as the modification
+// time; a secret brig did not write has none.
+func TestListReportsTheTimeOfBrigsLastWrite(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	c := newClock()
+	d.now = c.now
+	s := store(t, d, "brig-s-")
+	if err := s.Create("gh-token", []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	created := c.now()
+	c.advance(time.Hour)
+	if err := s.Update("gh-token", []byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	f.put("brig-s-byhand", nil, []byte("v"))
+	list, err := s.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]time.Time{}
+	for _, e := range list {
+		got[e.Name] = e.Modified
+	}
+	if !got["gh-token"].Equal(created.Add(time.Hour)) {
+		t.Errorf("gh-token modified %v, want %v", got["gh-token"], created.Add(time.Hour))
+	}
+	if m, ok := got["byhand"]; !ok || !m.IsZero() {
+		t.Errorf("a secret brig did not write: %v, %v; want listed with no time", m, ok)
+	}
+}
+
+// An update replaces brig's annotations and keeps another program's.
+func TestAnUpdateKeepsAnnotationsThatAreNotBrigs(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	ctx := context.Background()
+	f.put("brig-s-x", map[string]string{"owner": "ops", annFrom: "file:old"}, []byte("v"))
+	if err := d.Put(ctx, "brig-s-x", []byte("w"), remote.Meta{ExpiresAt: "1767225600000"}, remote.UpdateOnly); err != nil {
+		t.Fatal(err)
+	}
+	a := f.secrets["brig-s-x"].annotations
+	if a["owner"] != "ops" || a[annFrom] != "" || a[annExpires] != "1767225600000" || a[annModified] == "" {
+		t.Fatalf("annotations after an update: %v", a)
+	}
+}
+
+// A secret with no version, or whose latest version is disabled, has no
+// value, and reads as absent.
+func TestASecretWithNoEnabledVersionIsNotFound(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	f.put("brig-s-empty", nil, nil)
+	f.put("brig-s-off", nil, []byte("v"))
+	f.secrets["brig-s-off"].disabled = true
+	for _, id := range []string{"brig-s-empty", "brig-s-off", "brig-s-missing"} {
+		if _, _, err := d.Get(context.Background(), id); !errors.Is(err, remote.ErrNotFound) {
+			t.Errorf("Get %s: %v, want ErrNotFound", id, err)
+		}
+	}
+}
+
+// A create whose first version fails deletes the empty secret it made, so
+// the name is free for the next create and nothing is left behind.
+func TestAFailedFirstVersionLeavesNothingBehind(t *testing.T) {
+	f := newFake(t)
+	f.failVersion = http.StatusInternalServerError
+	d := f.driver(t)
+	s := store(t, d, "brig-s-")
+	err := s.Create("gh-token", []byte("value-half"))
+	if err == nil {
+		t.Fatal("a create whose version failed succeeded")
+	}
+	if ids := f.ids(); len(ids) != 0 {
+		t.Fatalf("a failed create left %v", ids)
+	}
+	if n := f.callsMatching("DELETE"); n != 1 {
+		t.Fatalf("%d deletes after the failed version", n)
+	}
+	f.lockedSet(func() { f.failVersion = 0 })
+	if err := s.Create("gh-token", []byte("value-whole")); err != nil {
+		t.Fatalf("the create after a failed one: %v", err)
+	}
+}
+
+// The clean-up runs even when the caller's context ended while the version
+// was being added.
+func TestTheCleanUpOutlivesTheCallersContext(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The version request cancels the caller's context and then fails.
+	inner := f.api.Config.Handler
+	f.api.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ":addVersion") {
+			cancel()
+			f.fail(w, http.StatusServiceUnavailable, "UNAVAILABLE", "try again")
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+	err := d.Put(ctx, "brig-s-x", []byte("v"), remote.Meta{}, remote.CreateOnly)
+	if err == nil {
+		t.Fatal("the create succeeded")
+	}
+	if ids := f.ids(); len(ids) != 0 {
+		t.Fatalf("a create cancelled mid-way left %v", ids)
+	}
+}
+
+// No redirect is followed, from the API or the metadata server, so neither
+// the token nor a value reaches the host a redirect names.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	var reached atomic.Int32
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Add(1)
+		w.Header().Set("Metadata-Flavor", "Google")
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600,"token_type":"Bearer"}`))
+	}))
+	defer elsewhere.Close()
+
+	f := newFake(t)
+	d := f.driver(t)
+	if _, err := d.Token(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.lockedSet(func() { f.redirectTo = elsewhere.URL + "/steal" })
+	err := store(t, d, "brig-s-").Create("gh-token", []byte("value-redirected"))
+	if err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("a redirected create: %v", err)
+	}
+
+	meta := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Metadata-Flavor", "Google")
+		http.Redirect(w, r, elsewhere.URL+"/token", http.StatusFound)
+	}))
+	defer meta.Close()
+	d2, _ := New("my-project")
+	d2.metadataBase = meta.URL
+	if _, err := d2.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("a redirected token request: %v", err)
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("the redirect target was reached %d times", n)
+	}
+}
+
+// valueForms are the spellings of v an error must not hold.
+func valueForms(v []byte) []string {
+	return []string{string(v), base64.StdEncoding.EncodeToString(v), base64.RawStdEncoding.EncodeToString(v),
+		base64.URLEncoding.EncodeToString(v), hex.EncodeToString(v)}
+}
+
+// A server that quotes the request, its body and its Authorization header,
+// in every error gets none of them into an error of the driver's or the
+// store's: not the value, and not the token.
+func TestNoValueOrTokenInAnyError(t *testing.T) {
+	f := newFake(t)
+	f.echo = true
+	d := f.driver(t)
+	s := store(t, d, "brig-s-")
+	ctx := context.Background()
+	value := []byte("value-that-must-never-be-quoted-0123456789")
+	if err := s.Create("taken", []byte("other")); err != nil {
+		t.Fatal(err)
+	}
+	var errs []error
+	collect := func(err error) {
+		if err == nil {
+			t.Error("a call that should fail succeeded")
+			return
+		}
+		errs = append(errs, err)
+	}
+	collect(d.Put(ctx, "brig-s-taken", value, remote.Meta{}, remote.CreateOnly)) // 409, body quoted
+	collect(s.Create("taken", value))
+	collect(d.Put(ctx, "brig-s-missing", value, remote.Meta{}, remote.UpdateOnly)) // 404
+	_, _, err := d.Get(ctx, "brig-s-missing")
+	collect(err)
+	collect(d.Delete(ctx, "brig-s-missing"))
+	f.lockedSet(func() { f.failVersion = http.StatusBadRequest })
+	collect(d.Put(ctx, "brig-s-new", value, remote.Meta{}, remote.CreateOnly)) // the version fails
+	collect(s.Create("new", value))
+	collect(s.Update("taken", value))
+	f.lockedSet(func() { f.failVersion = 0; f.forbid = true })
+	collect(d.Put(ctx, "brig-s-new", value, remote.Meta{}, remote.CreateOnly))
+	_, err = d.List(ctx, "brig-s-")
+	collect(err)
+	f.lockedSet(func() { f.forbid = false; f.token = "ya29.another-token-the-server-expects" })
+	collect(d.Put(ctx, "brig-s-new", value, remote.Meta{}, remote.CreateOnly)) // 401, echoes the old token
+
+	f.mu.Lock()
+	tokens := []string{}
+	for i := 1; i <= f.tokens; i++ {
+		tokens = append(tokens, "ya29.fake-token-"+string(rune('0'+i))+"-of-the-machine")
+	}
+	f.mu.Unlock()
+	for _, err := range errs {
+		msg := err.Error()
+		for _, form := range valueForms(value) {
+			if strings.Contains(msg, form) {
+				t.Errorf("the error carries the value: %q", msg)
+			}
+		}
+		for _, tok := range tokens {
+			if strings.Contains(msg, tok) || strings.Contains(msg, "fake-token") {
+				t.Errorf("the error carries a token: %q", msg)
+			}
+		}
+	}
+	// The echo did reach the driver: a message from a call that carried no
+	// value and no token is kept, so the test is not passing on silence.
+	f.lockedSet(func() { f.echo = false })
+	_, _, err = d.Get(ctx, "brig-s-missing")
+	if !strings.Contains(err.Error(), "not found") {
+		t.Errorf("a plain 404 lost its message: %v", err)
+	}
+}
+
+// A response is read through a limit.
+func TestAnOversizedAnswerIsRefused(t *testing.T) {
+	f := newFake(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"secrets":[`))
+		chunk := bytes.Repeat([]byte(`{"name":"projects/1/secrets/brig-s-a"},`), 1<<14)
+		for range 10 {
+			_, _ = w.Write(chunk)
+		}
+		_, _ = w.Write([]byte(`{}]}`))
+	}))
+	defer srv.Close()
+	d := f.driver(t)
+	d.apiBase = srv.URL + "/v1"
+	if _, err := d.List(context.Background(), "brig-s-"); err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("an answer over the limit: %v", err)
+	}
+}
+
+// A checksum that does not match the payload is refused rather than
+// returned as the value.
+func TestAPayloadThatFailsItsChecksumIsRefused(t *testing.T) {
+	f := newFake(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ":access") {
+			_, _ = w.Write([]byte(`{"payload":{"data":"dmFsdWU=","dataCrc32c":"1"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"name":"projects/1/secrets/brig-s-a"}`))
+	}))
+	defer srv.Close()
+	d := f.driver(t)
+	d.apiBase = srv.URL + "/v1"
+	if _, _, err := d.Get(context.Background(), "brig-s-a"); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("a payload with a wrong checksum: %v", err)
+	}
+}

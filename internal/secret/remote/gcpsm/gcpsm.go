@@ -1,0 +1,208 @@
+// Package gcpsm is the remote.Driver for Google Cloud Secret Manager, reached
+// with the identity of the machine brig runs on.
+//
+// It speaks the Secret Manager REST API v1 with net/http and encoding/json.
+// The surface is small (create a secret, add a version, access the latest
+// version, get, patch the annotations, delete, list), and a cloud SDK would
+// be the largest dependency brig links, for a tool that handles credentials.
+//
+// # Identity
+//
+// The access token comes from the metadata server of the Compute Engine VM
+// brig runs on, for the VM's default service account, and is kept in memory
+// until a minute before it expires. There is no other way in: no key file, no
+// variable that holds a credential, no gcloud. An answer from the metadata
+// address that does not carry the header `Metadata-Flavor: Google` is
+// refused, as the metadata protocol requires, so a proxy or a captive portal
+// on that name cannot hand brig a token of its choosing. The metadata request
+// never goes through an HTTP proxy, and no request follows a redirect: a
+// redirect would take the bearer token, or the value, to another host.
+//
+// # Mapping
+//
+// A remote id is a Secret Manager secret id. The value is the payload of the
+// secret's latest version, and remote.Meta is kept in the secret's
+// annotations, not its labels: a label value takes only lower-case letters,
+// digits, `_` and `-`, at most 63 of them, and a source such as
+// `keychain:Some Item` does not fit.
+//
+//   - Put create-only creates the secret, with automatic replication and the
+//     annotations, then adds its first version. If that version fails, the
+//     empty secret is deleted again, so a failed create leaves nothing behind.
+//     A 409 on the create is remote.ErrExists. The create is the provider's
+//     own conditional, so this is not a read followed by a write.
+//   - Put update-only gets the secret (404 is remote.ErrNotFound), adds a
+//     version, then replaces brig's annotations. A failure between the last
+//     two leaves the new value under the old annotations, and is returned.
+//   - Get reads the secret's annotations and accesses its latest version. A
+//     secret with no version, or whose latest version is disabled, is
+//     remote.ErrNotFound: there is no value to give.
+//   - Delete deletes the secret, every version with it. Secret Manager deletes
+//     at once and keeps nothing to purge, so there is no soft-delete case: a
+//     create of the same id right after works.
+//   - List pages through the secrets whose name contains the prefix, and
+//     keeps those whose id begins with it: the server's filter is a substring
+//     match without regard to case, and may match the project's own name. It
+//     reads no value.
+//
+// Earlier versions stay in Secret Manager after an update, enabled, as the
+// API keeps them: an update adds a version and destroys none. Anything that
+// may access the secret's versions can read an earlier value until someone
+// destroys it, and a delete removes them all.
+//
+// A secret has a createTime and no update time, so List would need one
+// request per secret to learn when a value changed. Instead every Put writes
+// the time in RFC 3339 to the annotation `brig-modified`, and List reports
+// that. A secret written by something other than brig has none, and its
+// modification time reads as absent, as the keyring backends report a date
+// they do not have.
+//
+// # Errors
+//
+// A 404 is remote.ErrNotFound and a 409 remote.ErrExists. A 401 or 403 is one
+// error that names the project and the role the machine's service account
+// needs, and never the token. Any other failure carries the HTTP status, the
+// API's error.status, and at most a short, printable cut of error.message. The
+// message is left out of the error of a request that carried a value, because
+// a server that quotes its request would quote the value, and a cut could
+// still hold part of it; and it is left out of any error it would put the
+// access token in. A response is read through a limit, and every request is
+// bound to the caller's context and to a timeout of its own.
+package gcpsm
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/brig-sh/brig/internal/secret/remote"
+)
+
+// The two endpoints. They are constants, and no setting changes them: a
+// setting that moved the metadata address would let whoever sets it serve
+// brig an identity, and one that moved the API would send that identity's
+// token, and every value, to another host. A test points a Driver's fields at
+// its own servers.
+const (
+	metadataBase = "http://metadata.google.internal/computeMetadata/v1"
+	apiBase      = "https://secretmanager.googleapis.com/v1"
+)
+
+// Kind is the provider's name, the value of BRIG_SECRET_STORE that picks it.
+const Kind = "gcp-secret-manager"
+
+// Bounds. Each request gets its own timeout under the caller's context, so a
+// List of many pages is bounded per page and by the caller as a whole.
+const (
+	metadataTimeout = 10 * time.Second
+	requestTimeout  = 20 * time.Second
+	// refreshMargin is how long before its expiry a token is fetched again,
+	// so a token is not sent in its last seconds and refused on arrival.
+	refreshMargin = time.Minute
+	// maxResponse bounds a successful answer: a page of secrets with their
+	// annotations, or a version whose payload is at most 64 KiB in base64.
+	maxResponse = 4 << 20
+	// maxErrorBody bounds an error answer, of which a few fields are read.
+	maxErrorBody = 64 << 10
+	// maxMessage bounds how much of the API's error.message an error keeps.
+	maxMessage = 200
+	// pageSize is the secrets asked for per page of List.
+	pageSize = 100
+	// maxPages stops a List whose server keeps returning a next page.
+	maxPages = 1000
+)
+
+// Driver is the Secret Manager driver for one project. Its zero value is not
+// usable: New returns one.
+type Driver struct {
+	project string
+	// metadataBase and apiBase are the endpoints, the constants above except
+	// in a test.
+	metadataBase string
+	apiBase      string
+	client       *http.Client
+	now          func() time.Time
+
+	// mu guards the cached token. It is held across a fetch, so callers that
+	// find the token expired at once fetch it once.
+	mu      sync.Mutex
+	token   string
+	expires time.Time
+}
+
+var _ remote.Driver = (*Driver)(nil)
+
+// New returns the driver for project, which must be a project id as Google
+// Cloud issues them. It makes no request.
+func New(project string) (*Driver, error) {
+	if err := validProject(project); err != nil {
+		return nil, err
+	}
+	d := &Driver{project: project, metadataBase: metadataBase, apiBase: apiBase, now: time.Now}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = d.proxy
+	d.client = &http.Client{
+		Transport: t,
+		// The backstop behind the per-request timeouts.
+		Timeout: 2 * requestTimeout,
+		// No redirect is followed. Secret Manager and the metadata server
+		// answer these calls without one, so a redirect is something in the
+		// way, and following it would carry the token or the value along.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect },
+	}
+	return d, nil
+}
+
+// errRedirect is the error a refused redirect returns.
+var errRedirect = errors.New("refused to follow a redirect")
+
+// Kind names the provider and the project, for reporting.
+func (d *Driver) Kind() string { return Kind + " (project " + d.project + ")" }
+
+// proxy is the transport's proxy: the environment's for the API, and none
+// for the metadata server. The metadata server is on the machine's own link,
+// refuses a proxied request, and a proxy that answered for it would choose
+// the identity brig runs as.
+func (d *Driver) proxy(r *http.Request) (*url.URL, error) {
+	if strings.HasPrefix(r.URL.String(), d.metadataBase+"/") {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(r)
+}
+
+// validProject checks the project id grammar Google Cloud documents: 6 to 30
+// characters of lower-case letters, digits and `-`, starting with a letter
+// and not ending with `-`. The id goes into every URL, so nothing else is
+// let through, and it is path-escaped as well. A legacy domain-scoped id
+// (`example.com:project`) is refused.
+func validProject(p string) error {
+	bad := func() error {
+		return fmt.Errorf("%q is not a Google Cloud project id: an id is 6 to 30 lower-case letters, digits and -, "+
+			"starts with a letter and does not end with -", p)
+	}
+	if len(p) < 6 || len(p) > 30 || strings.HasSuffix(p, "-") {
+		return bad()
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case (c >= '0' && c <= '9' || c == '-') && i > 0:
+		default:
+			return bad()
+		}
+	}
+	return nil
+}
+
+// projectURL is the API's URL of the project, with path appended.
+func (d *Driver) projectURL(path string) string {
+	return d.apiBase + "/projects/" + url.PathEscape(d.project) + path
+}
+
+// secretPath is the path of one secret under the project.
+func secretPath(id string) string { return "/secrets/" + url.PathEscape(id) }
