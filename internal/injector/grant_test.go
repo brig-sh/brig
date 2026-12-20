@@ -3,6 +3,7 @@ package injector
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,7 +37,16 @@ func TestAGrantRequestIsPrintedWithoutItsValue(t *testing.T) {
 // be the value put in the wrong field.
 func TestAGrantIsCheckedBeforeItIsSent(t *testing.T) {
 	// No broker listens here: a call that was sent would be ErrNotRunning.
-	c := Client{Socket: filepath.Join(t.TempDir(), "none.sock")}
+	// The directory is a short one, as for every socket test of the package:
+	// under t.TempDir() the path is longer than a unix socket path may be on
+	// macOS, the dial fails with EINVAL instead of finding no socket, and the
+	// last check below fails on every run there.
+	dir, err := os.MkdirTemp("", "brk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	c := Client{Socket: filepath.Join(dir, "none.sock")}
 	g := GrantRequest{GrantID: "g-1", Value: fakeGrantValue, ExpiresAt: time.Now().Add(time.Hour)}
 	bad := g
 	bad.GrantID = fakeGrantValue + "/../x"
