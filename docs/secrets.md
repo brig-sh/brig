@@ -990,8 +990,11 @@ brig: BRIG_SECRET_STORE=gcp-secret-manager needs BRIG_SECRET_STORE_GCP_PROJECT, 
 
 The limits:
 
-- A value is at most 24 KiB (24576 bytes). Brig refuses a larger one before
-  it sends it.
+- A secret's value is at most 18 000 bytes. Brig refuses a larger one
+  before it sends it. The store takes 24 KiB (24576 bytes) per value, and
+  the rest is room for the secret's [renewal journal](#the-renewal-journal),
+  which holds a renewed document in base64, about a third larger than the
+  document.
 - A secret's id is at most 127 bytes, prefix included. Every upper-case
   letter, `-` and `_` in the name takes two. Brig refuses a name whose id
   would be longer, and never shortens it.

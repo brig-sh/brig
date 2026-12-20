@@ -14,7 +14,9 @@
 //     MaxID bytes, under a caller-given prefix (codec.go). A name that does
 //     not fit is refused, never truncated: two names truncated to one id would
 //     read each other's value.
-//   - The value cap, MaxValue, checked before the driver is called.
+//   - The value caps, checked before the driver is called: MaxSecretValue
+//     for a secret, and MaxValue for a renewal journal, which carries a
+//     secret's document in base64.
 //   - Create never overwrites and Update never creates, as the Store contract
 //     says.
 //   - The provenance format: two short strings in Meta (meta.go).
@@ -78,11 +80,31 @@ var (
 // without regard to case.
 const MaxID = 127
 
-// MaxValue is the largest value the adapter stores, in bytes. The strictest
-// provider takes about 25 KB (25 000 bytes) per value. A cap a little under
-// that refuses a large value here, with Brig's message, rather than at the
-// provider with one of its own, after a round trip.
+// MaxValue is the largest value the adapter stores, in bytes, and the cap of
+// a renewal journal. The strictest provider takes about 25 KB (25 000 bytes)
+// per value. A cap a little under that refuses a large value here, with
+// Brig's message, rather than at the provider with one of its own, after a
+// round trip.
 const MaxValue = 24 << 10
+
+// MaxSecretValue is the largest value of a secret, in bytes: a store name
+// that is not a renewal journal.
+//
+// As the codec leaves room in an id for a secret's journal, this cap leaves
+// room in a value for it. internal/renew's "renewed" journal is a JSON
+// document that holds the renewed document in base64, so a secret at
+// MaxValue could be created and its renewed journal then refused, and the
+// rotated document, the only valid one, would never reach the store.
+//
+// The largest journal internal/renew writes for a document of n bytes is 260
+// bytes of fields and punctuation, each number at its widest and the start
+// time bounded at 41 bytes, plus 4*ceil(n/3) of base64. That fits MaxValue
+// (24576) while 4*ceil(n/3) <= 24316, which is n <= 18237. 18 000 is that
+// figure rounded down; its journal is at most 260 + 24 000 = 24 260 bytes.
+// TestTheLargestRenewedJournalFitsTheRemoteCap, in internal/renew, builds
+// that journal with renew's own encoder and fails when the format outgrows
+// the room.
+const MaxSecretValue = 18000
 
 // DefaultTimeout bounds every driver call when no context is bound with
 // WithContext. A call to a remote service can hang on the network, and a
