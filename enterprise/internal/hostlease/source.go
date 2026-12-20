@@ -168,7 +168,8 @@ func (r *Runner) MCPDeployment() (string, bool) {
 
 // PolicySource is the wrap.PolicySource of an enrolled host. It asks the
 // deployment for a lease, decides (see Decide) and hands the run the policy
-// of the lease: a set with the document and the origin lease:<scope>@<revision>.
+// of the lease: a set with the document, the origin lease:<scope>@<revision>
+// and the deployment of the host record the lease was verified against.
 // The set owns the egress of the run when the document carries one, and each
 // MCP preset the document names; the run's own policies stay for the rest,
 // but for what a Brigfile asks the broker to reach under that egress (see
@@ -220,7 +221,14 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 	if p.Empty {
 		return nil, nil
 	}
-	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}}, nil
+	// The set names the deployment of the host record the lease was verified
+	// against, which MCPDeployment hands the credential hook for the lease's
+	// servers. The origin is the scope and the revision, and another
+	// deployment can publish the same ones: without the deployment on the
+	// set, the approval of a target given under this enrollment would admit
+	// the same lease from the next one. It comes from the record, so an
+	// outage does not change it.
+	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}, Deployment: d.Deployment}, nil
 }
 
 // gather reads what Decide needs. It reports false when the host is not

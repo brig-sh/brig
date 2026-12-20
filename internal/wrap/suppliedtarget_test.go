@@ -2,6 +2,7 @@ package wrap
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -359,4 +360,112 @@ func TestAnApprovalAsksAgainWhenTheSuppliedSetDeclaresMore(t *testing.T) {
 			approvalChangeNamed(t, subject(leaseSet(true, false), nil), subject(leaseSet(true, true), hook), "mcp nofire is new")
 		})
 	}
+}
+
+// leaseSetOf is leaseSet as a host enrolled with deployment hands it out:
+// the same origin and the same document, and the deployment of the host
+// record the lease was verified against.
+func leaseSetOf(deployment string, egress, mcp bool) *PolicySet {
+	set := leaseSet(egress, mcp)
+	set.Deployment = deployment
+	return set
+}
+
+// An approval of a target names the deployment the lease's server signs in
+// at. Two deployments can publish the same scope, revision and document, and
+// the person's sign-in is spent at the one the host is enrolled with. A
+// target approved under the first is not covered under the second: the
+// digest is another one, and the change is named. Nothing else of the
+// subject moves, which is why the deployment has to be in it.
+//
+// The deployment is the set's own word, known offline. So the digest is the
+// same while the first deployment is unreachable, and an outage of the
+// second does not hide that the host changed hands.
+func TestAnApprovalAsksAgainWhenTheSuppliedServerSignsInAtAnotherDeployment(t *testing.T) {
+	const a, b = "https://a.example", "https://b.example"
+	var runs []MCPCredentialRun
+	host := targetLeaseHost(t, nil)
+	load := func(deployment string, hook MCPCredential) (*Config, ApprovalSubject) {
+		c, _, _ := targetLeaseLoad(t, host, &PolicySet{}, leaseSource(leaseSetOf(deployment, true, true)), hook)
+		return c, subjectOf(t, c)
+	}
+	approved, was := load(a, buildsCredential(&runs))
+	if len(was.MCP) != 1 || was.MCP[0].Name != "nofire" || was.MCP[0].Deployment != a {
+		t.Errorf("the approval covers %+v, want the lease's server signing in at %s", was.MCP, a)
+	}
+	if err := Approve(approved.VMName, was); err != nil {
+		t.Fatal(err)
+	}
+
+	// The outage of the deployment the target was approved under.
+	c, now := load(a, unreachable)
+	if ApprovalDigest(now) != ApprovalDigest(was) {
+		t.Fatalf("the digest changed with the deployment unreachable:\n%s", strings.Join(ApprovalChanges(was, now), "\n"))
+	}
+	if stored, ok := Approved(c.VMName); !ok || stored.Digest != ApprovalDigest(now) {
+		t.Errorf("the stored approval %+v does not cover the run in the outage", stored)
+	}
+
+	for name, hook := range map[string]MCPCredential{"served": buildsCredential(&runs), "unserved": unreachable} {
+		t.Run(name, func(t *testing.T) {
+			c, now := load(b, hook)
+			if stored, ok := Approved(c.VMName); !ok || stored.Digest == ApprovalDigest(now) {
+				t.Fatalf("the approval given under %s covers the run under %s", a, b)
+			}
+			approvalChangeNamed(t, was, now, "mcp nofire signs in at "+b+", and signed in at "+a)
+			// The lease is the same one by everything else an approval
+			// holds: its origin and the hash of its document.
+			if !slices.Equal(now.Policies, was.Policies) {
+				t.Errorf("the policies are %+v under %s and %+v under %s: the fixture changed more than the deployment",
+					now.Policies, b, was.Policies, a)
+			}
+			if got := ApprovalChanges(was, now); len(got) != 1 {
+				t.Errorf("the changes are %q, want the deployment alone", got)
+			}
+		})
+	}
+
+	// A lease with no server spends no sign-in anywhere, so its approval
+	// names no deployment and holds across a re-enrollment.
+	egressOnly := func(deployment string) ApprovalSubject {
+		c, _, _ := targetLeaseLoad(t, host, &PolicySet{}, leaseSource(leaseSetOf(deployment, true, false)), nil)
+		return subjectOf(t, c)
+	}
+	if ApprovalDigest(egressOnly(a)) != ApprovalDigest(egressOnly(b)) {
+		t.Error("an egress-only lease has another digest under another deployment, and no server of it signs in")
+	}
+}
+
+// The deployment is covered for the servers of the set alone. A server of
+// the person's, beside the lease's, carries none, so its part of an approval
+// is what it was. And a set that names no deployment adds no key to the
+// subject: an approval given before approvals covered the deployment reads
+// as one that named none, and is asked again once under a set that names one.
+func TestOnlyTheSuppliedServerCarriesTheDeployment(t *testing.T) {
+	var runs []MCPCredentialRun
+	host := targetLeaseHost(t, nil)
+	c, _, _ := targetLeaseLoad(t, host, ownSet(t, repoRouteAndServer, fromAttachment),
+		leaseSource(leaseSetOf("https://a.example", true, true)), buildsCredential(&runs))
+	named := subjectOf(t, c)
+	for _, m := range named.MCP {
+		if want := map[string]string{"nofire": "https://a.example", "other": ""}[m.Name]; m.Deployment != want {
+			t.Errorf("the server %s signs in at %q in the approval, want %q", m.Name, m.Deployment, want)
+		}
+	}
+	for _, m := range c.planMCP() {
+		if m.Name == "other" && strings.Contains(mcpText(m), "signing in at") {
+			t.Errorf("the row of the person's server names a deployment: %s", mcpText(m))
+		}
+		if m.Name == "nofire" && !strings.HasSuffix(mcpText(m), ", from lease:team@12, signing in at https://a.example") {
+			t.Errorf("the row of the lease's server is %q, want it to end with the deployment", mcpText(m))
+		}
+	}
+
+	c, _, _ = targetLeaseLoad(t, host, ownSet(t, repoRouteAndServer, fromAttachment),
+		leaseSource(leaseSet(true, true)), buildsCredential(&runs))
+	before := subjectOf(t, c)
+	if blob, err := json.Marshal(before.MCP); err != nil || strings.Contains(string(blob), "deployment") {
+		t.Errorf("the subject of a set that names no deployment encodes as %s (%v), want no deployment key", blob, err)
+	}
+	approvalChangeNamed(t, before, named, "mcp nofire signs in at https://a.example, and signed in at no named deployment")
 }

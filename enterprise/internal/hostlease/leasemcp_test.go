@@ -319,3 +319,29 @@ func TestMCPDeploymentOnlyForALeaseWithAServer(t *testing.T) {
 		t.Error("a refused run names a deployment for a server")
 	}
 }
+
+// The set the source hands a run names the deployment of the host record
+// the lease was verified against, so that the approval of a target can cover
+// it. It is the record's, and the lease kept from an earlier run carries it
+// too: a run that starts through an outage names the same deployment, with
+// nothing asked of anyone.
+func TestPolicySourceNamesTheRecordsDeploymentOnTheSet(t *testing.T) {
+	e := newSourceEnv(t, true)
+	e.serve(t, statementMap(policyMap("team", 1, leaseDoc(map[string]any{"mcp": []any{nofireEntry("nofire_search_entities")}}))))
+	set, err := e.ask(wrap.Normal)
+	if err != nil || set == nil || set.Deployment != e.rec.Deployment || set.Deployment == "" {
+		t.Fatalf("set = %+v, err = %v, want it to name the record's deployment %s", set, err, e.rec.Deployment)
+	}
+
+	e.status(503, `{"error":"down"}`)
+	set, err = e.ask(wrap.Normal)
+	if err != nil || set == nil || len(set.Docs) != 1 || len(set.Docs[0].Spec.MCP) != 1 {
+		t.Fatalf("set = %+v, err = %v, want the kept lease's server through the outage", set, err)
+	}
+	if d := e.r.Decision(); d == nil || d.Outcome != Cached {
+		t.Fatalf("decision = %+v, want the kept lease: the fixture is wrong", d)
+	}
+	if set.Deployment != e.rec.Deployment {
+		t.Errorf("in the outage the set names %q, want the record's deployment %s", set.Deployment, e.rec.Deployment)
+	}
+}

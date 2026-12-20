@@ -299,10 +299,23 @@ brig: the network of this run is isolated, as it is when the MCP server nofire o
 So a run does not change with what the deployment answers, and neither does
 the approval of a [Brigfile target](brigfile.md). The approval covers the
 lease's server as the lease declares it: its name, its preset and its tools.
+It also covers the deployment that the server signs in at, from the host
+record, and the row of the lease's server names it:
+
+```
+mcp nofire to https://mcp.example.com/mcp with NOFire AI login (https://nofire.example.com), tools nofire_search_entities, from lease:team@12, signing in at https://nofire.example.com
+```
+
 A target that you approved while the server was served starts with no
 question while the deployment is unreachable, without the server. A lease
-that adds a tool or a server asks again. If the approval is asked for during
-an outage, it shows the server in a row of its own, as not served now.
+that adds a tool or a server asks again. So does the same lease from another
+deployment, once the host is enrolled with it: the agent would act with your
+sign-in to a deployment that you approved nothing for. If the approval is
+asked for during an outage, it shows the server in a row of its own, as not
+served now.
+
+An approval that you gave under a lease with the `nofire` server before Brig
+covered the deployment names none, so Brig asks for it once more.
 
 A sandbox that is already running keeps the server it was started with. A
 call into it while the deployment is unreachable prints the line above for

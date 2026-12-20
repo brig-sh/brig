@@ -348,3 +348,60 @@ func TestAnApprovedTargetIsNotAskedAgainWhileTheLeaseServerIsUnserved(t *testing
 		}
 	}
 }
+
+// A target approved while the host is enrolled with one deployment is not
+// covered once the host is enrolled with another that hands out the same
+// lease: the same scope, revision and document. The agent would act with the
+// person's sign-in to the second deployment, which nobody approved. With no
+// terminal to ask on the run is refused with the approval error, whether or
+// not the second deployment answers, and what it prints names the deployment
+// in the row of the lease's server. The outage of the first deployment still
+// asks nothing: the lease names its deployment offline.
+func TestAnApprovedTargetIsAskedAgainUnderAnotherDeployment(t *testing.T) {
+	const a, b = "https://a.example", "https://b.example"
+	routeTarget(t, false)
+	src := wrap.MCPCredentialSource{Label: "the build's credential", URL: "https://mcp.lease.example/mcp",
+		Args: []string{"https://lease.example"}}
+	served := func(context.Context, wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+		return wrap.MCPCredentials{Sources: map[string]wrap.MCPCredentialSource{"nofire": src}}, nil
+	}
+	unreachable := func(context.Context, wrap.MCPCredentialRun) (wrap.MCPCredentials, error) {
+		return wrap.MCPCredentials{Unserved: map[string]string{"nofire": "the deployment could not be reached"}}, nil
+	}
+	enrolledWith := func(deployment string) *wrap.PolicySet {
+		set := leaseServer("nofire_list_clusters")
+		set.Deployment = deployment
+		return set
+	}
+
+	answer(t, strings.NewReader("y\n"))
+	approved, _, _, err := approvalOf(t, enrolledWith(a), served)
+	if err != nil {
+		t.Fatalf("the approval at a terminal: %v", err)
+	}
+
+	noTerminal(t)
+	if digest, _, _, err := approvalOf(t, enrolledWith(a), unreachable); err != nil || digest != approved {
+		t.Fatalf("in the outage of %s the run got %v with digest %s, want it let through on %s", a, err, digest, approved)
+	}
+
+	for name, hook := range map[string]wrap.MCPCredential{"served": served, "unserved": unreachable} {
+		digest, _, prompt, err := approvalOf(t, enrolledWith(b), hook)
+		var required *wrap.ApprovalRequiredError
+		if !errors.As(err, &required) || digest == approved {
+			t.Fatalf("%s: the same lease from %s got %v with digest %s, want an approval asked for", name, b, err, digest)
+		}
+		if !strings.Contains(err.Error(), "is not approved to run as shown above, and there is no terminal to ask on") {
+			t.Errorf("%s: the refusal is %q, want the approval error of a run with no terminal", name, err)
+		}
+		want := "mcp nofire to https://mcp.lease.example/mcp with the build's credential, tools nofire_list_clusters, " +
+			"from lease:team@12, signing in at " + b
+		if name == "unserved" {
+			want = "nofire with tools nofire_list_clusters, from lease:team@12, signing in at " + b + ": not served now " +
+				"(the deployment could not be reached); an approval of this run covers it"
+		}
+		if !strings.Contains(prompt, want) {
+			t.Errorf("%s: the approval printed\n%s\nwant a row %q", name, prompt, want)
+		}
+	}
+}
