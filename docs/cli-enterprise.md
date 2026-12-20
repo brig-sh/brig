@@ -215,14 +215,15 @@ and the egress of a lease bounds what it asks the broker to reach.
 | A passthrough route of a policy of yours on the host | Not applied when the egress of the lease reaches the route's host: under `default: allow`, or under an allow rule that covers the host. Brig names the route and the host, and the run starts. Applied otherwise. |
 | Other MCP servers of a policy of yours on the host | Applied as in a run with no lease, each with its own credential on the host. That includes a server that names a `url` on a host the lease's egress denies. |
 | Routes of a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
-| MCP servers with a `url` in a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
+| MCP servers of a policy that a Brigfile declares | Not applied when the lease carries `egress`. A Brigfile declares a server through a preset, such as `preset: nofire`, and a preset server is left out like any other. Applied when the lease carries none, except a `nofire` server when the lease names that preset. |
 
 A policy is yours when Brig read it from your policy directory: one that the
 profile names, or one that you attached. On `brig run --target`, the policies
 of the target in the Brigfile are the repository's. For a target that runs a
 profile Brig ships, the policies you attached to that profile apply too, and
-those are yours. A route that you want under a lease with egress goes there:
-write the policy on the host and attach it with `brig policy attach`.
+those are yours. A route or an MCP server that you want under a lease with
+egress goes there: write the policy on the host and attach it with
+`brig policy attach`.
 
 The egress of a lease bounds two things: what the guest's own network
 reaches, and what a repository asks the broker to reach. It does not bound
@@ -260,6 +261,14 @@ it came from:
 
 ```
 brig: lease:team@12 decides the egress of this run. Not applied: the route forge of repo, from brigfile repo (file:.brig/repo.yaml), whose secret forge-token stays on the host. The egress of lease:team@12 bounds what a Brigfile asks the broker to reach; a route you want under it goes in a policy of your own on this host
+```
+
+Every MCP server of the Brigfile is left out, a preset server too. The broker
+would reach the address of the preset from the host, with your login, where
+the lease's egress denies it:
+
+```
+brig: lease:team@12 decides the egress of this run. Not applied: the MCP server nofire of repo, from brigfile repo (file:.brig/repo.yaml). The egress of lease:team@12 bounds what a Brigfile asks the broker to reach; an MCP server you want under it goes in a policy of your own on this host
 ```
 
 ### The lease's MCP server and the agent
