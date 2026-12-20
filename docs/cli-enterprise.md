@@ -63,7 +63,8 @@ These environment variables also change where the sign-in goes:
   `Using the proxy <URL> (from HTTPS_PROXY)`, without the proxy's user name
   or password, and does not ask. TLS runs end to end through the proxy, so
   the proxy sees the host Brig connects to, not what it sends.
-  `NO_PROXY` is honoured. `brig logout` prints the same notice.
+  `NO_PROXY` is honoured. `brig logout` and `brig host enroll` print the same
+  notice.
 
 | Flag | Meaning |
 | --- | --- |

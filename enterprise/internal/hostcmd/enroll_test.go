@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
@@ -148,6 +149,12 @@ func TestEnrollRefusesBeforeAnyRequest(t *testing.T) {
 		{"a token as the token file, after =", func(t *testing.T, e *enrollEnv) []string {
 			return []string{e.url, "-token-file=" + enrollToken + " "}
 		}, "--token-file", true},
+		{"a token with a space before it as the token file", func(t *testing.T, e *enrollEnv) []string {
+			return []string{e.url, "--token-file", " " + enrollToken}
+		}, "no such file", false},
+		{"a quoted token as the token file", func(t *testing.T, e *enrollEnv) []string {
+			return []string{e.url, "--token-file=\"" + enrollToken + "\""}
+		}, "no such file", false},
 		{"no token file", func(t *testing.T, e *enrollEnv) []string { return []string{e.url} }, "usage", true},
 		{"no URL", func(t *testing.T, e *enrollEnv) []string { return []string{"--token-file", e.tokenFile} }, "usage", true},
 		{"plain http", func(t *testing.T, e *enrollEnv) []string {
@@ -239,6 +246,21 @@ func TestEnrollDoesNotReplaceALaptopRecord(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	if got, _ := e.store.Load(e.url); got.Managed || e.hits.Load() != 0 {
+		t.Errorf("record = %+v, hits = %d", got, e.hits.Load())
+	}
+}
+
+// The marker brig login leaves when the deployment revoked a host it had no
+// record of is not replaced either, and is not called a policy's record.
+func TestEnrollDoesNotReplaceARevocationMarker(t *testing.T) {
+	e := newEnroll(t, func(url string) []hostlease.HostRecord {
+		return []hostlease.HostRecord{{Deployment: url, Revoked: true, RevokedAt: time.Now()}}
+	})
+	_, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err == nil || !strings.Contains(err.Error(), "revoked this host") || strings.Contains(err.Error(), "policy") {
+		t.Fatalf("err = %v", err)
+	}
+	if got, _ := e.store.Load(e.url); !got.Revoked || e.hits.Load() != 0 {
 		t.Errorf("record = %+v, hits = %d", got, e.hits.Load())
 	}
 }
