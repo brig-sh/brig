@@ -745,25 +745,43 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	//
 	// A managed host's record is kept, with its lease and with no stop
 	// marker: brig host enroll made it with a one-time token, and it is not
-	// this sign-in's to remove. A record that cannot be read may be one, so
-	// it is kept too; the sign-in still goes, so a damaged keychain item does
-	// not keep a person signed in. It can as well be a laptop's, whose
-	// reporting agent already holds the record, so that agent is stopped.
-	// Once the record reads as a managed host's, a logout clears that marker.
+	// this sign-in's to remove. A damaged record may be one, so it is kept
+	// too; the sign-in still goes, so a damaged keychain item does not keep a
+	// person signed in. It can as well be a laptop's, whose reporting agent
+	// already holds the record, so that agent is stopped. Once the record
+	// reads as a managed host's, a logout clears that marker.
+	//
+	// A store that failed to answer, such as a remote store that is down or
+	// a BRIG_SECRET_STORE setting that is wrong, says nothing about the
+	// record: it may be there and intact, and a managed host's. So nothing of
+	// the host is touched, no agent stopped and no lease deleted, and logout
+	// goes on with the sign-in, which the person asked to be rid of.
 	var managed bool
-	var unread error
-	if store, err := openHostStore(); err == nil {
-		managed, unread = managedRecord(store, d)
+	var damaged, failed error
+	hosts, err := openHostStore()
+	switch {
+	case err == nil:
+		managed, damaged = managedRecord(hosts, d)
+		if hostlease.StoreFailed(damaged) {
+			damaged, failed = nil, damaged
+		}
+	case errors.Is(err, hostlease.ErrNoKeychain):
+		// No keychain, so no record: the leases and the marker still go.
+		hosts = nil
+	default:
+		failed = err
 	}
 	switch {
-	case unread != nil:
-		fmt.Fprintf(out, "Cannot read the host record for %s, so brig logout kept it, as it may be a managed host's: %s. brig logout goes on with the sign-in. To remove the record, run brig logout %s again once the keychain can read it, or run brig host leave %s --unreadable, which deletes the \"brig host\" item with the account %s whichever kind it is.\n", d, nofireauth.CleanLine(unread.Error()), d, d, hostlease.RecordAccount(d.String()))
+	case failed != nil:
+		fmt.Fprintf(out, "Cannot read the host record for %s from brig's secret store: %s. brig logout kept the record, the stored lease and the reporting agent as they are, and goes on with the sign-in. Run brig logout %s again once the store answers.\n", d, nofireauth.CleanLine(failed.Error()), d)
+	case damaged != nil:
+		fmt.Fprintf(out, "Cannot read the host record for %s, so brig logout kept it, as it may be a managed host's: %s. brig logout goes on with the sign-in. To remove the record, run brig logout %s again once the keychain can read it, or run brig host leave %s --unreadable, which deletes the \"brig host\" item with the account %s whichever kind it is.\n", d, nofireauth.CleanLine(damaged.Error()), d, d, hostlease.RecordAccount(d.String()))
 		stopAgent(out, d)
 	case managed:
 		clearLoggedOut(d)
 		fmt.Fprintf(out, "The host record for %s is a managed host's, which brig host enroll made, so brig logout kept it. brig host status %s shows it, and brig host leave %s removes it.\n", d, d, d)
 	default:
-		forgetHost(out, d)
+		forgetHost(out, d, hosts)
 	}
 	store, err := openLoginStore()
 	if err != nil {
@@ -773,6 +791,12 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	if errors.Is(err, login.ErrNotFound) {
 		fmt.Fprintf(out, "Not logged in to %s.\n", d)
 		return nil
+	}
+	if err != nil && !errors.Is(err, login.ErrDamaged) {
+		// The store did not answer, such as a remote store that timed out.
+		// The login may be intact, and deleted now it would leave its token
+		// live on the deployment with no copy here to revoke it with.
+		return fmt.Errorf("cannot read the stored login for %s, so brig logout kept it and revoked nothing: %s. Run brig logout %s again once the store answers", d, nofireauth.CleanLine(err.Error()), d)
 	}
 	if err != nil {
 		// Without the token there is nothing to revoke, but the item can

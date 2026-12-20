@@ -466,7 +466,7 @@ func TestLogoutUnreadableLoginIsRemoved(t *testing.T) {
 	m := loginHost(t)
 	s := fakeDeployment(t, fakeas.Options{})
 	m.items[s.URL] = login.Token{URL: s.URL}
-	m.loadErr = errors.New("the stored login is unreadable")
+	m.loadErr = fmt.Errorf("the stored login is unreadable: %w", login.ErrDamaged)
 	err := logoutCmd(io.Discard, []string{s.URL})
 	want := "the stored login for " + s.URL + " is unreadable, so brig removed it without revoking the token. Revoke the token from the dashboard"
 	if err == nil || err.Error() != want || exitCode(err) != exitFailure {
@@ -474,6 +474,35 @@ func TestLogoutUnreadableLoginIsRemoved(t *testing.T) {
 	}
 	if _, ok := m.items[s.URL]; ok {
 		t.Error("the unreadable login is still stored")
+	}
+}
+
+// A login store that does not answer, such as a remote store that timed out
+// or answered 503, says nothing about the login: it may be intact, and its
+// token live. brig logout keeps it, sends nothing, and fails saying what
+// failed, so the next logout can revoke it.
+func TestLogoutKeepsALoginTheStoreFailedToRead(t *testing.T) {
+	m := loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	m.items[s.URL] = login.Token{URL: s.URL, AccessToken: "live", ExpiresAt: time.Now().Add(time.Hour)}
+	m.loadErr = errors.New(`reading "l" in the gcp-secret-manager secret store: Secret Manager answered 503 UNAVAILABLE`)
+	err := logoutCmd(io.Discard, []string{s.URL})
+	if err == nil || exitCode(err) != exitFailure {
+		t.Fatalf("err = %v (exit %d), want a failure", err, exitCode(err))
+	}
+	for _, w := range []string{"cannot read the stored login for " + s.URL, "kept it", "503", "brig logout " + s.URL + " again"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("err %q lacks %q", err, w)
+		}
+	}
+	if strings.Contains(err.Error(), "unreadable") || strings.Contains(err.Error(), "removed") {
+		t.Errorf("err %q says the login went", err)
+	}
+	if _, ok := m.items[s.URL]; !ok {
+		t.Error("logout deleted a login the store failed to read")
+	}
+	if r := s.Requests(); len(r) != 0 {
+		t.Errorf("requests = %v, want none", r)
 	}
 }
 

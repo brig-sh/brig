@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -603,7 +604,7 @@ type unreadableHosts struct {
 }
 
 func (*unreadableHosts) Load(string) (hostlease.HostRecord, error) {
-	return hostlease.HostRecord{}, errors.New("the stored host record is unreadable")
+	return hostlease.HostRecord{}, fmt.Errorf("the stored host record is unreadable: %w", hostlease.ErrDamaged)
 }
 
 func (u *unreadableHosts) Delete(d string) error { u.deletes++; return u.Store.Delete(d) }
@@ -722,5 +723,124 @@ func TestLoginKeepsAManagedRecordSavedDuringItsRequest(t *testing.T) {
 				t.Errorf("out = %q", out.String())
 			}
 		})
+	}
+}
+
+// failingHosts is a host record store whose Load fails as a remote store that
+// did not answer does: not absent, not damaged. It counts the deletes and
+// saves it is asked for.
+type failingHosts struct {
+	hostlease.Store
+	deletes, saves int
+}
+
+func (*failingHosts) Load(string) (hostlease.HostRecord, error) {
+	return hostlease.HostRecord{}, errors.New(`reading "h" in the gcp-secret-manager secret store: Secret Manager answered 503 UNAVAILABLE`)
+}
+
+func (f *failingHosts) Delete(d string) error             { f.deletes++; return f.Store.Delete(d) }
+func (f *failingHosts) Save(r hostlease.HostRecord) error { f.saves++; return f.Store.Save(r) }
+
+// A host record store that fails, whether it does not open (a setting of
+// BRIG_SECRET_STORE that is wrong) or does not answer the read (a remote
+// store that is down), says nothing about the record. brig logout keeps the
+// record, the stored lease and the reporting agent as they are, writes no
+// stop marker, says what failed, and still ends the sign-in.
+func TestLogoutTouchesNoHostStateWhenTheStoreFails(t *testing.T) {
+	for name, open := range map[string]func(*failingHosts) func() (hostlease.Store, error){
+		"open": func(*failingHosts) func() (hostlease.Store, error) {
+			return func() (hostlease.Store, error) {
+				return nil, errors.New("BRIG_SECRET_STORE=gcp-secret-manager with BRIG_SECRET_STORE_GCP_PROJECT=\"p\": no metadata server")
+			}
+		},
+		"load": func(f *failingHosts) func() (hostlease.Store, error) {
+			return func() (hostlease.Store, error) { return f, nil }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := loginHost(t)
+			s := fakeDeployment(t, fakeas.Options{})
+			d, err := nofireauth.ParseDeployment(s.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := loginCmd(io.Discard, []string{s.URL, "--device"}); err != nil {
+				t.Fatal(err)
+			}
+			held := hostlease.HostRecord{Deployment: d.String(), HostKey: "laptop-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32)}
+			if err := testHosts.Save(held); err != nil {
+				t.Fatal(err)
+			}
+			lease := hostlease.Lease{
+				Signed: hostlease.Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k1"},
+				Policy: &hostlease.LeasePolicy{Scope: "team", HeadSeq: 7},
+			}
+			if err := testLeases.Accept(d.String(), lease); err != nil {
+				t.Fatal(err)
+			}
+			hosts := &failingHosts{Store: testHosts}
+			openHostStore = open(hosts)
+			var out bytes.Buffer
+			if err := logoutCmd(&out, []string{s.URL}); err != nil {
+				t.Fatalf("%v\n%s", err, out.String())
+			}
+			if got, err := testHosts.Load(d.String()); err != nil || got.HostKey != "laptop-key" || hosts.deletes != 0 || hosts.saves != 0 {
+				t.Errorf("logout changed a record it could not read: %+v, %v, deletes %d, saves %d", got, err, hosts.deletes, hosts.saves)
+			}
+			if _, ok := testLeases.Load(d.String()); !ok || testLeases.Floors(d.String())["team"] != 7 {
+				t.Error("logout deleted the stored lease of a record it could not read")
+			}
+			dir, err := hostStateDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reason, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+				t.Errorf("logout wrote the stop marker %q on a record it could not read", reason)
+			}
+			if _, ok := m.items[s.URL]; ok {
+				t.Error("the sign-in is still stored")
+			}
+			if issued, revoked := s.Issued(), s.Revoked(); len(issued) == 0 || !slices.Equal(revoked, issued) {
+				t.Errorf("revoked %d of %d", len(revoked), len(issued))
+			}
+			for _, w := range []string{"Cannot read the host record", "secret store", "kept the record, the stored lease and the reporting agent", "brig logout " + d.String() + " again", "Logged out of"} {
+				if !strings.Contains(out.String(), w) {
+					t.Errorf("out lacks %q: %q", w, out.String())
+				}
+			}
+			if strings.Contains(out.String(), "--unreadable") {
+				t.Errorf("out offers to delete a record that may be intact: %q", out.String())
+			}
+		})
+	}
+}
+
+// Logout deletes the record from the store it read it from, and does not open
+// the store again for the delete: a remote store can fail a second open, and
+// that failure once read as a record already gone, so the record stayed and
+// nothing said so.
+func TestLogoutDeletesTheRecordFromTheStoreItRead(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	if err := loginCmd(io.Discard, []string{s.URL, "--device"}); err != nil {
+		t.Fatal(err)
+	}
+	rec := hostlease.HostRecord{Deployment: s.URL, HostKey: "laptop-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32)}
+	if err := testHosts.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	openHostStore = func() (hostlease.Store, error) {
+		if opens++; opens > 1 {
+			return nil, errors.New("BRIG_SECRET_STORE=gcp-secret-manager: no metadata server")
+		}
+		return testHosts, nil
+	}
+	var out bytes.Buffer
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if _, err := testHosts.Load(s.URL); !errors.Is(err, hostlease.ErrNotFound) {
+		t.Errorf("the record survived logout: %v\n%s", err, out.String())
 	}
 }

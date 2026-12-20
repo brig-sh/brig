@@ -272,15 +272,17 @@ func stopRunningAgent(d nofireauth.Deployment) {
 }
 
 // forgetHost stops the reporting agent of d, then deletes its stored lease and
-// its host record. A record that is not there is fine.
-func forgetHost(out io.Writer, d nofireauth.Deployment) {
+// its host record from store, the one the caller read the record from. A
+// record that is not there is fine, and a nil store is a host with no
+// keychain, which holds none. The store is not opened again: a remote store
+// can fail the second open, and that failure is not a record that is gone.
+func forgetHost(out io.Writer, d nofireauth.Deployment, store hostlease.Store) {
 	dir, err := hostStateDir()
 	if err != nil {
 		dir = ""
 	}
 	f := hostlease.Forget(dir, d.String(), stopLoggedOut, forgetLeases, func() error {
-		store, err := openHostStore()
-		if err != nil {
+		if store == nil {
 			return nil
 		}
 		return store.Delete(d.String())
@@ -295,9 +297,10 @@ func forgetHost(out io.Writer, d nofireauth.Deployment) {
 }
 
 // managedRecord reports whether store holds a managed host's record for d. A
-// record that is not there is not one. Any other error is returned: a record
-// that cannot be read may be a managed host's, and is not one to delete or
-// enroll over.
+// record that is not there is not one. Any other error is returned, a damaged
+// record or a store that failed (see hostlease.StoreFailed): a record that
+// cannot be read may be a managed host's, and is not one to delete or enroll
+// over.
 func managedRecord(store hostlease.Store, d nofireauth.Deployment) (bool, error) {
 	rec, err := store.Load(d.String())
 	switch {
