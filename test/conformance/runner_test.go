@@ -675,17 +675,20 @@ func TestRecordPath(t *testing.T) {
 		}
 	}
 	// On Linux the version is the bundle's, read from its pins rather than
-	// picked out of a line, and it goes into the file name all the same.
-	for version, want := range map[string]string{
-		"v0.1.0-rc17":   "docs/manual-tests/egress-conformance-nerdctl-v0.1.0-rc17.md",
-		"":              "",
-		"../../x":       "",
-		"v0.1/../../x":  "",
-		"v0.1.0 rc17":   "",
-		"v0.1.0-rc17\n": "",
-	} {
-		if got := recordPath("nerdctl", version, ""); got != want {
-			t.Errorf("%q: %q, want %q", version, got, want)
+	// picked out of a line, and it goes into the file name all the same. Both
+	// Linux backends are filed under it.
+	for _, backend := range []string{"nerdctl", "hull-linux"} {
+		for version, want := range map[string]string{
+			"v0.1.0-rc17":   "docs/manual-tests/egress-conformance-" + backend + "-v0.1.0-rc17.md",
+			"":              "",
+			"../../x":       "",
+			"v0.1/../../x":  "",
+			"v0.1.0 rc17":   "",
+			"v0.1.0-rc17\n": "",
+		} {
+			if got := recordPath(backend, version, ""); got != want {
+				t.Errorf("%s, %q: %q, want %q", backend, version, got, want)
+			}
 		}
 	}
 }

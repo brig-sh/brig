@@ -215,6 +215,15 @@ func TestPinsWithoutABundleVersionAreNoBundle(t *testing.T) {
 	if rep.bundle != "" || rep.version() != "2.3.5" {
 		t.Errorf("bundle %q, filed under %q", rep.bundle, rep.version())
 	}
+
+	// hull on Linux has no version of its own to fall back to, so pins that
+	// are no bundle leave the run filed under nothing at all.
+	f, s = hullLinuxSuite(t)
+	f.pinsOut = strings.Replace(fakeHullPins, "BUNDLE_VERSION=v0.1.0-rc22\n", "", 1)
+	rep = run(t, s)
+	if rep.bundle != "" || rep.unfiled == "" {
+		t.Errorf("hull-linux: bundle %q, unfiled %q", rep.bundle, rep.unfiled)
+	}
 }
 
 // Without BRIG_BOOT_ASSETS brig fetches the bundle with oras and writes
@@ -255,7 +264,8 @@ func TestUnknownBackendBootsNothing(t *testing.T) {
 	s := newSuite(t, f)
 	s.backend = "qemu"
 	rep := run(t, s)
-	if !rep.failed() || len(rep.problems) == 0 || !strings.Contains(rep.problems[0], "hvi and nerdctl") {
+	if !rep.failed() || len(rep.problems) == 0 || !strings.Contains(rep.problems[0], "hvi and nerdctl") ||
+		!strings.Contains(rep.problems[0], "hull-linux") {
 		t.Fatalf("problems %v, want a refusal naming the backends there are", rep.problems)
 	}
 	if calls := f.brigCalls("run"); len(calls) != 0 {
@@ -266,7 +276,7 @@ func TestUnknownBackendBootsNothing(t *testing.T) {
 	if code := mainErr([]string{"-brig", "brig", "-probe", "p", "-backend", "qemu"}, &stdout, &stderr); code != 2 {
 		t.Errorf("exit %d, want 2", code)
 	}
-	if !strings.Contains(stderr.String(), "hvi and nerdctl") {
+	if !strings.Contains(stderr.String(), "hvi and nerdctl") || !strings.Contains(stderr.String(), "hull-linux") {
 		t.Errorf("the usage error does not name the backends: %q", stderr.String())
 	}
 }
@@ -274,14 +284,18 @@ func TestUnknownBackendBootsNothing(t *testing.T) {
 // nerdctl refuses a pty with no terminal behind it, and brig sh asks for one
 // whatever brig is attached to (#335), so on nerdctl every probe goes through
 // brig exec, which asks only from a terminal. hvi keeps brig sh, the path its
-// records were measured on.
+// records were measured on, and so does hull on Linux, which has not needed
+// brig exec on any run.
 func TestEachBackendProbesThroughAVerbThatRunsWithoutATerminal(t *testing.T) {
-	for backend, want := range map[string]string{"hvi": "sh", "nerdctl": "exec"} {
+	for backend, want := range map[string]string{"hvi": "sh", "nerdctl": "exec", "hull-linux": "sh"} {
 		t.Run(backend, func(t *testing.T) {
 			f, s := nerdctlSuite(t)
-			if backend == "hvi" {
+			switch backend {
+			case "hvi":
 				f = newFake(t)
 				s = newSuite(t, f)
+			case "hull-linux":
+				f, s = hullLinuxSuite(t)
 			}
 			if rep := run(t, s); rep.failed() {
 				t.Fatalf("a well-behaved guest failed: %v", rep.problems)
@@ -380,14 +394,16 @@ func TestNerdctlDigestIsTheSandboxs(t *testing.T) {
 	}
 }
 
-// A record gives the reason for what its own run saw. On Linux hull's gateway
-// did not run, so its reset is no reason for an unproven metadata case there;
-// on hvi it is the reason.
+// A record gives the reason for what its own run saw. On nerdctl hull's
+// gateway did not run, so its reset is no reason for an unproven metadata case
+// there; on hvi it is the reason, and on hull on Linux, which puts its guest
+// behind the same gateway, it is too.
 func TestUnprovenReasonIsTheBackendsOwn(t *testing.T) {
 	c := caseByID(t, "metadata")
 	for backend, want := range map[string]string{
-		"nerdctl": "a host outside a cloud has no metadata service",
-		"hvi":     "hull's gateway resets every connection to 169.254.0.0/16, with a policy or without one",
+		"nerdctl":    "a host outside a cloud has no metadata service",
+		"hvi":        "hull's gateway resets every connection to 169.254.0.0/16, with a policy or without one",
+		"hull-linux": "hull's gateway resets every connection to 169.254.0.0/16, with a policy or without one",
 	} {
 		if got := c.on(backend).unprovenWhy; got != want {
 			t.Errorf("%s: %q, want %q", backend, got, want)
@@ -399,29 +415,45 @@ func TestUnprovenReasonIsTheBackendsOwn(t *testing.T) {
 }
 
 // What goes into the record's table from the bundle, or from a flag, cannot
-// break the table or carry a home path into a committed record.
+// break the table or carry a home path into a committed record. Both Linux
+// backends read the same pins through the same brig-ctl.
 func TestRecordTableHoldsWhatTheBundleSays(t *testing.T) {
-	f, s := nerdctlSuite(t)
-	f.pinsOut = strings.Replace(fakePins, "KERNEL_SOURCE="+fakeSource, "KERNEL_SOURCE=a|b", 1)
-	s.brigCtl = "/home/someone/.local/share/brig/data/bin/brig-ctl"
-	f.pinsCode = 0
-	out := run(t, s).markdown()
-	if !strings.Contains(out, `built from a\|b`) {
-		t.Errorf("a pipe in the bundle's pins is not escaped:\n%s", out)
-	}
-	if strings.Contains(out, "/home/someone") {
-		t.Errorf("the record carries the brig-ctl path:\n%s", out)
-	}
-	// brig exec is a retired spelling, so the row carries the marker
-	// script/check-retired-spellings.sh reads for a doc that names one.
-	if !strings.Contains(out, "| probes ran under | `brig exec` <!-- retired-ok --> |") {
-		t.Errorf("the record does not say which verb the probes ran under:\n%s", out)
-	}
+	for _, tc := range []struct {
+		backend string
+		suite   func(*testing.T) (*fakeBrig, *suite)
+		pins    string
+		probes  string
+	}{
+		// brig exec is a retired spelling, so the row carries the marker
+		// script/check-retired-spellings.sh reads for a doc that names one.
+		{"nerdctl", nerdctlSuite, fakePins, "| probes ran under | `brig exec` <!-- retired-ok --> |"},
+		{"hull-linux", hullLinuxSuite, fakeHullPins, "| probes ran under | `brig sh` |"},
+	} {
+		t.Run(tc.backend, func(t *testing.T) {
+			f, s := tc.suite(t)
+			f.pinsOut = strings.Replace(tc.pins, "KERNEL_SOURCE="+fakeSource, "KERNEL_SOURCE=a|b", 1)
+			s.brigCtl = "/home/someone/.local/share/brig/data/bin/brig-ctl"
+			f.pinsCode = 0
+			out := run(t, s).markdown()
+			if !strings.Contains(out, `built from a\|b`) {
+				t.Errorf("a pipe in the bundle's pins is not escaped:\n%s", out)
+			}
+			if strings.Contains(out, "/home/someone") {
+				t.Errorf("the record carries the brig-ctl path:\n%s", out)
+			}
+			if !strings.Contains(out, tc.probes) {
+				t.Errorf("the record does not say which verb the probes ran under:\n%s", out)
+			}
 
-	f.pinsCode = 127
-	out = run(t, s).markdown()
-	if strings.Contains(out, "/home/someone") {
-		t.Errorf("the record carries the brig-ctl path from its error:\n%s", out)
+			// With no bundle, hull on Linux fails the run and says why, so
+			// the path reaches the record through the reasons as well as
+			// through the bundle row.
+			f.pinsCode = 127
+			out = run(t, s).markdown()
+			if strings.Contains(out, "/home/someone") {
+				t.Errorf("the record carries the brig-ctl path from its error:\n%s", out)
+			}
+		})
 	}
 }
 
@@ -491,14 +523,16 @@ func TestRootlessAndPlainBundlesAreFiledApart(t *testing.T) {
 
 // The variant goes into the file name, so only one this runner knows does.
 func TestRecordPathTakesOnlyAKnownVariant(t *testing.T) {
-	for variant, want := range map[string]string{
-		"rootless": "docs/manual-tests/egress-conformance-nerdctl-v0.1.0-rc17-rootless.md",
-		"rootful":  "",
-		"../x":     "",
-		"Rootless": "",
-	} {
-		if got := recordPath("nerdctl", "v0.1.0-rc17", variant); got != want {
-			t.Errorf("%q: %q, want %q", variant, got, want)
+	for _, backend := range []string{"nerdctl", "hull-linux"} {
+		for variant, want := range map[string]string{
+			"rootless": "docs/manual-tests/egress-conformance-" + backend + "-v0.1.0-rc17-rootless.md",
+			"rootful":  "",
+			"../x":     "",
+			"Rootless": "",
+		} {
+			if got := recordPath(backend, "v0.1.0-rc17", variant); got != want {
+				t.Errorf("%s, %q: %q, want %q", backend, variant, got, want)
+			}
 		}
 	}
 }
