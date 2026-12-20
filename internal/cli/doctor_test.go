@@ -597,3 +597,40 @@ func TestDoctorRootfsRowFollowsTheMonitor(t *testing.T) {
 		t.Errorf("a monitor without the overlay: %q %q", c.State, c.Finding)
 	}
 }
+
+// A store that BRIG_SECRET_STORE chose and that cannot be used is a failure,
+// exit 6, never the informational "no secret store" of a host without one,
+// and its fix points at the setting rather than at a keychain.
+func TestDoctorBadStoreSettingExits6(t *testing.T) {
+	healthyHost(t)
+	swap(t, &openStore, secret.Open)
+	t.Setenv("BRIG_SECRET_STORE", "gcp-secret-manager")
+	t.Setenv("BRIG_SECRET_STORE_GCP_PROJECT", "")
+
+	checks := runDoctor(nil, nil)
+	sec := findCheck(t, checks, "secrets")
+	if sec.State != stateFail || !strings.Contains(sec.Finding, "BRIG_SECRET_STORE_GCP_PROJECT") ||
+		!strings.Contains(sec.Fix, "BRIG_SECRET_STORE") {
+		t.Errorf("a store setting with no project is %q, %q, fix %q", sec.State, sec.Finding, sec.Fix)
+	}
+	if code := exitCode(doctorExit(checks)); code != exitCredentials {
+		t.Errorf("a bad store setting exits %d, want %d", code, exitCredentials)
+	}
+}
+
+// The row names the store in use, as it names the keyring.
+func TestDoctorNamesTheStoreInUse(t *testing.T) {
+	healthyHost(t)
+	swap(t, &openStore, func() (secret.Store, error) { return kindStore{kind: "gcp-secret-manager (project my-project)"}, nil })
+	sec := findCheck(t, runDoctor(nil, nil), "secrets")
+	if sec.State != statePass || sec.Finding != "gcp-secret-manager (project my-project) reachable" {
+		t.Errorf("the secrets row is %q, %q", sec.State, sec.Finding)
+	}
+}
+
+type kindStore struct {
+	secret.Store
+	kind string
+}
+
+func (k kindStore) Kind() string { return k.kind }

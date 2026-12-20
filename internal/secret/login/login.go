@@ -2,9 +2,11 @@
 // NOFire AI deployment.
 //
 // The token lives in the OS keychain under its own service, sh.brig.login,
-// apart from the secrets brig hands to a sandbox. This is the only package
-// besides internal/secret that can open a keychain backend, and no run-path
-// package of this module imports it (see arch_test.go), so the core's run
+// apart from the secrets brig hands to a sandbox. When BRIG_SECRET_STORE names
+// a remote store, it lives there instead, under ids of its own
+// (keyring.SegmentLogin), apart from them in the same way. This is the only
+// package besides internal/secret that can open a keychain backend, and no
+// run-path package of this module imports it (see arch_test.go), so the core's run
 // cannot read the token and a profile's `from: keychain` cannot name its
 // service. Brig Enterprise reads it through one accessor, and never hands it
 // to a sandbox.
@@ -63,11 +65,16 @@ type Store interface {
 var openKeyring = keyring.Open
 
 // Open returns the login store for this host. It returns ErrUnsupported,
-// wrapping the cause, when the host has no keychain.
+// wrapping the cause, when the host has no keychain, and the setting's own
+// error when BRIG_SECRET_STORE names a store that cannot be used.
 func Open() (Store, error) {
-	k, err := openKeyring(keyring.Config{Service: Service, Label: label})
+	k, err := openKeyring(keyring.Config{Service: Service, Label: label, Segment: keyring.SegmentLogin})
 	if err != nil {
-		if errors.Is(err, keyring.ErrUnsupported) {
+		// A store BRIG_SECRET_STORE chose that failed is not a host with no
+		// keychain. Callers take ErrUnsupported as that and carry on without
+		// a store, which here would be a fallback the setting forbids.
+		var chosen *keyring.SettingError
+		if errors.Is(err, keyring.ErrUnsupported) || errors.As(err, &chosen) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %v", keyring.ErrUnsupported, err)
