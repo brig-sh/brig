@@ -1,0 +1,251 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hoststmt_test
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+)
+
+// The managed command test vectors, byte for byte as the Control Room signs
+// them. managedStmt substitutes the args and the kind into the head.
+const (
+	managedHead    = `{"args":ARGS,"command":"1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f","connector":"8a6f4c1e-2d3b-4f5a-9c7e-1b2d3e4f5a6b","invocation":"7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7","issued_at":"2026-12-19T09:00:00Z","kind":"KIND","nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX","not_after":"2026-12-19T09:10:00Z","sandbox":"brig-ubuntu-build-1","sandbox_ref":"ubuntu@build-1","type":"brig.managed-host-command/v0"}`
+	createArgs     = `{"cpus":2,"mem_mb":4096,"name":"build-1","profile":"ubuntu"}`
+	policyArgs     = `{"cpus":2,"mem_mb":4096,"name":"build-1","policy":"policy:ci","policy_digest":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","policy_revision":3,"profile":"ubuntu"}`
+	argvArgs       = `{"argv_b64":["dW5hbWU=","LWE="],"timeout_s":30}`
+	scriptArgs     = `{"script_b64":"ZWNobyBoaQpleGl0IDMK","timeout_s":60}`
+	refArgs        = `{"ref":"ubuntu@build-1"}`
+	managedConn    = "8a6f4c1e-2d3b-4f5a-9c7e-1b2d3e4f5a6b"
+	policyDigestCI = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+)
+
+var (
+	managedIssued = time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	managedNow    = managedIssued.Add(time.Minute)
+	managedExpect = hoststmt.ManagedExpect{Connector: managedConn}
+)
+
+func managedStmt(kind, args string) string {
+	return strings.NewReplacer("ARGS", args, "KIND", kind).Replace(managedHead)
+}
+
+func managedKey(t *testing.T) (compsigtest.Key, *compsig.PublicKey) {
+	t.Helper()
+	k := compsigtest.GenerateKey(t)
+	pub, err := compsig.ParsePublicKey(k.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k, pub
+}
+
+// Every vector verifies and decodes to the values it spells.
+func TestCheckManagedVectors(t *testing.T) {
+	k, pub := managedKey(t)
+	cases := []struct {
+		kind, args string
+		create     *hoststmt.ManagedCreateArgs
+		exec       *hoststmt.ManagedExecArgs
+	}{
+		{kind: "create", args: createArgs, create: &hoststmt.ManagedCreateArgs{Name: "build-1", Profile: "ubuntu", CPUs: 2, MemMB: 4096}},
+		{kind: "create", args: policyArgs, create: &hoststmt.ManagedCreateArgs{Name: "build-1", Profile: "ubuntu", CPUs: 2, MemMB: 4096,
+			Policy: &hoststmt.ManagedPolicy{Ref: "policy:ci", Digest: policyDigestCI, Revision: 3}}},
+		{kind: "exec", args: argvArgs, exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 30, Argv: []string{"uname", "-a"}}},
+		{kind: "exec", args: scriptArgs, exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 60, Script: []byte("echo hi\nexit 3\n")}},
+		{kind: "stop", args: refArgs},
+		{kind: "remove", args: refArgs},
+	}
+	for _, c := range cases {
+		t.Run(c.kind+" "+c.args, func(t *testing.T) {
+			st := []byte(managedStmt(c.kind, c.args))
+			got, err := hoststmt.CheckManaged(st, k.Sign(st), pub, managedExpect, managedNow)
+			if err != nil {
+				t.Fatalf("CheckManaged: %v", err)
+			}
+			want := hoststmt.ManagedCommand{
+				Command:    "1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+				Connector:  managedConn,
+				Invocation: "7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7",
+				Kind:       c.kind,
+				Sandbox:    "brig-ubuntu-build-1",
+				SandboxRef: "ubuntu@build-1",
+				Nonce:      "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+				IssuedAt:   managedIssued,
+				NotAfter:   managedIssued.Add(10 * time.Minute),
+				Create:     c.create,
+				Exec:       c.exec,
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got  %+v\nwant %+v", got, want)
+			}
+		})
+	}
+}
+
+// Every refusal, each with a statement that is a valid vector but for the one
+// thing the case changes, signed with the right key, so the refusal is the
+// rule's and not the signature's.
+func TestCheckManagedRefusals(t *testing.T) {
+	k, pub := managedKey(t)
+	create := managedStmt("create", createArgs)
+	argv := managedStmt("exec", argvArgs)
+	stop := managedStmt("stop", refArgs)
+	in := func(st, old, new string) string {
+		if !strings.Contains(st, old) {
+			t.Fatalf("%q is not in the vector", old)
+		}
+		return strings.Replace(st, old, new, 1)
+	}
+	head := func(old, new string) string { return in(argv, old, new) }
+	createWith := func(args string) string { return managedStmt("create", args) }
+	execWith := func(args string) string { return managedStmt("exec", args) }
+	const base = `"cpus":2,"mem_mb":4096,"name":"build-1"`
+	const pol, dig, rev = `"policy":"policy:ci",`, `"policy_digest":"` + policyDigestCI + `",`, `"policy_revision":3,`
+	malformed := hoststmt.ErrManagedMalformed
+
+	cases := []struct {
+		name string
+		st   string
+		want error
+	}{
+		{"not JSON", "not json", malformed},
+		{"host command type", head(hoststmt.ManagedCommandType, hoststmt.CommandType), hoststmt.ErrManagedWrongType},
+		{"missing key", head(`"nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",`, ""), malformed},
+		{"extra key", head(`"nonce"`, `"machine_id":"m","nonce"`), malformed},
+		{"duplicate key", head(`"kind":"exec",`, `"kind":"exec","kind":"exec",`), malformed},
+		{"trailing data", argv + `{}`, malformed},
+		{"trailing space", argv + ` `, malformed},
+		{"insignificant whitespace", head(`"kind":"exec"`, `"kind": "exec"`), malformed},
+		{"keys out of order", head(`"command":"1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f","connector":"`+managedConn+`"`,
+			`"connector":"`+managedConn+`","command":"1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f"`), malformed},
+		{"needless escape", head(`"sandbox":"brig-`, `"sandbox":"\u0062rig-`), malformed},
+		{"not ASCII", head(`"sandbox":"brig-`, `"sandbox":"brïg-`), malformed},
+		{"string as number", head(`"sandbox":"brig-ubuntu-build-1"`, `"sandbox":7`), malformed},
+		{"null string", head(`"sandbox":"brig-ubuntu-build-1"`, `"sandbox":null`), malformed},
+		{"empty sandbox", head(`"sandbox":"brig-ubuntu-build-1"`, `"sandbox":""`), malformed},
+		{"args as array", execWith(`[]`), malformed},
+		{"unknown kind", managedStmt("kill", refArgs), malformed},
+		{"nonce of 31", head(`"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"`, `"AAECAwQFBgcICQoLDA0ODxAREhMUFRY"`), malformed},
+		{"nonce of 33", head(`"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"`, `"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXA"`), malformed},
+		{"nonce not base64url", head(`"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"`, `"AAECAwQFBgcICQoLDA0ODxAREhMUFRY+"`), malformed},
+		{"upper-case UUID", head(`"1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f"`, `"1D2E3F40-5A6B-4C7D-8E9F-0A1B2C3D4E5F"`), malformed},
+		{"nil UUID", head(`"7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7"`, `"00000000-0000-0000-0000-000000000000"`), malformed},
+		{"UUID without hyphens", head(`"7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7"`, `"7c6b5a4938274615a4b3c2d1e0f9a8b7"`), malformed},
+		{"fractional-second time", head(`"2026-12-19T09:00:00Z"`, `"2026-12-19T09:00:00.5Z"`), malformed},
+		{"offset time", head(`"2026-12-19T09:10:00Z"`, `"2026-12-19T10:10:00+01:00"`), malformed},
+		{"zero cpus", createWith(`{"cpus":0,"mem_mb":4096,"name":"build-1","profile":"ubuntu"}`), malformed},
+		{"fractional number", createWith(`{"cpus":2.0,"mem_mb":4096,"name":"build-1","profile":"ubuntu"}`), malformed},
+		{"exponent number", createWith(`{"cpus":2,"mem_mb":4e3,"name":"build-1","profile":"ubuntu"}`), malformed},
+		{"number as string", createWith(`{"cpus":"2","mem_mb":4096,"name":"build-1","profile":"ubuntu"}`), malformed},
+		{"empty profile", createWith(`{` + base + `,"profile":""}`), malformed},
+		{"missing args key", createWith(`{"cpus":2,"mem_mb":4096,"profile":"ubuntu"}`), malformed},
+		{"extra args key", createWith(`{` + base + `,"profile":"ubuntu","region":"x"}`), malformed},
+		{"policy alone", createWith(`{` + base + `,` + pol + `"profile":"ubuntu"}`), malformed},
+		{"digest alone", createWith(`{` + base + `,` + dig + `"profile":"ubuntu"}`), malformed},
+		{"revision alone", createWith(`{` + base + `,` + rev + `"profile":"ubuntu"}`), malformed},
+		{"policy and digest", createWith(`{` + base + `,` + pol + dig + `"profile":"ubuntu"}`), malformed},
+		{"policy and revision", createWith(`{` + base + `,` + pol + rev + `"profile":"ubuntu"}`), malformed},
+		{"digest and revision", createWith(`{` + base + `,` + dig + rev + `"profile":"ubuntu"}`), malformed},
+		{"policy without prefix", in(managedStmt("create", policyArgs), `"policy:ci"`, `"ci"`), malformed},
+		{"policy empty slug", in(managedStmt("create", policyArgs), `"policy:ci"`, `"policy:"`), malformed},
+		{"digest upper-case", in(managedStmt("create", policyArgs), policyDigestCI, strings.ToUpper(policyDigestCI)), malformed},
+		{"digest of 63", in(managedStmt("create", policyArgs), policyDigestCI, policyDigestCI[:63]), malformed},
+		{"revision zero", in(managedStmt("create", policyArgs), `"policy_revision":3`, `"policy_revision":0`), malformed},
+		{"revision past int32", in(managedStmt("create", policyArgs), `"policy_revision":3`, `"policy_revision":2147483648`), malformed},
+		{"argv and script", execWith(`{"argv_b64":["dW5hbWU="],"script_b64":"ZWNobyBoaQpleGl0IDMK","timeout_s":30}`), malformed},
+		{"neither argv nor script", execWith(`{"timeout_s":30}`), malformed},
+		{"no timeout", execWith(`{"argv_b64":["dW5hbWU="]}`), malformed},
+		{"zero timeout", execWith(`{"argv_b64":["dW5hbWU="],"timeout_s":0}`), malformed},
+		{"empty argv", execWith(`{"argv_b64":[],"timeout_s":30}`), malformed},
+		{"argv not an array", execWith(`{"argv_b64":"dW5hbWU=","timeout_s":30}`), malformed},
+		{"argv unpadded", execWith(`{"argv_b64":["dW5hbWU"],"timeout_s":30}`), malformed},
+		{"argv not strict", execWith(`{"argv_b64":["aGl="],"timeout_s":30}`), malformed},
+		{"argv URL alphabet", execWith(`{"argv_b64":["-_-_"],"timeout_s":30}`), malformed},
+		{"script not strict", execWith(`{"script_b64":"aGl=","timeout_s":30}`), malformed},
+		{"script empty", execWith(`{"script_b64":"","timeout_s":30}`), malformed},
+		{"exec with env digests", execWith(`{"argv_b64":["dW5hbWU="],"env_digests":[],"timeout_s":30}`), malformed},
+		{"create args on stop", managedStmt("stop", createArgs), malformed},
+		{"ref differs", in(stop, `{"ref":"ubuntu@build-1"}`, `{"ref":"ubuntu@build-2"}`), malformed},
+		{"ref with extra key", in(stop, `{"ref":"ubuntu@build-1"}`, `{"force":true,"ref":"ubuntu@build-1"}`), malformed},
+		{"another connector", in(create, `"connector":"8a6f4c1e`, `"connector":"9a6f4c1e`), hoststmt.ErrManagedWrongConn},
+		{"issued too far ahead", in(create, `"issued_at":"2026-12-19T09:00:00Z"`, `"issued_at":"2026-12-19T09:02:01Z"`), hoststmt.ErrManagedNotYetValid},
+		{"not_after equal to issued_at", in(create, `"not_after":"2026-12-19T09:10:00Z"`, `"not_after":"2026-12-19T09:00:00Z"`), hoststmt.ErrManagedBadLifetime},
+		{"not_after before issued_at", in(create, `"not_after":"2026-12-19T09:10:00Z"`, `"not_after":"2026-12-19T08:59:59Z"`), hoststmt.ErrManagedBadLifetime},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st := []byte(c.st)
+			if _, err := hoststmt.CheckManaged(st, k.Sign(st), pub, managedExpect, managedNow); !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+		})
+	}
+
+	// The signature is checked first, over the bytes as received.
+	st := []byte(argv)
+	sig := k.Sign(st)
+	tampered := []byte(in(argv, `"timeout_s":30`, `"timeout_s":31`))
+	other, _ := managedKey(t)
+	for _, c := range []struct {
+		name    string
+		st, sig []byte
+		pub     *compsig.PublicKey
+	}{
+		{"tampered byte", tampered, sig, pub},
+		{"wrong key", st, other.Sign(st), pub},
+		{"no key", st, sig, nil},
+	} {
+		if _, err := hoststmt.CheckManaged(c.st, c.sig, c.pub, managedExpect, managedNow); !errors.Is(err, hoststmt.ErrManagedBadSignature) {
+			t.Errorf("%s: err = %v, want bad_signature", c.name, err)
+		}
+	}
+}
+
+// issued_at may lead this clock by CommandSkew and no more.
+func TestCheckManagedSkewBoundary(t *testing.T) {
+	k, pub := managedKey(t)
+	st := []byte(managedStmt("stop", refArgs))
+	if _, err := hoststmt.CheckManaged(st, k.Sign(st), pub, managedExpect, managedIssued.Add(-hoststmt.CommandSkew)); err != nil {
+		t.Errorf("issued exactly CommandSkew ahead: %v", err)
+	}
+}
+
+// The Control Room sends the same bytes again when an answer was lost, so a
+// statement past its not_after still verifies; the caller judges expiry by
+// Expired, after it has looked the command up in its own record.
+func TestCheckManagedExpiredStillVerifies(t *testing.T) {
+	k, pub := managedKey(t)
+	st := []byte(managedStmt("exec", scriptArgs))
+	cmd, err := hoststmt.CheckManaged(st, k.Sign(st), pub, managedExpect, managedIssued.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("CheckManaged an hour after issue: %v", err)
+	}
+	for at, want := range map[time.Duration]bool{9*time.Minute + 59*time.Second: false, 10 * time.Minute: true, time.Hour: true} {
+		if got := cmd.Expired(managedIssued.Add(at)); got != want {
+			t.Errorf("Expired at issued_at+%v = %v, want %v", at, got, want)
+		}
+	}
+}
+
+// A kill or revoke_credentials still arrives as a host command. Each verifier
+// refuses the other's statement by its type.
+func TestManagedAndHostCommandsDoNotCross(t *testing.T) {
+	k, pub := managedKey(t)
+	host := buildCmd(validCommand())
+	if _, err := hoststmt.CheckManaged(host, k.Sign(host), pub, managedExpect, testNow); !errors.Is(err, hoststmt.ErrManagedWrongType) {
+		t.Errorf("host command as managed: err = %v", err)
+	}
+	managed := []byte(managedStmt("stop", refArgs))
+	if _, err := hoststmt.Check(managed, k.Sign(managed), pub, cmdExpect, managedNow, hoststmt.NewMemoryNonceStore()); !errors.Is(err, hoststmt.ErrCmdWrongType) {
+		t.Errorf("managed command as host command: err = %v", err)
+	}
+}
