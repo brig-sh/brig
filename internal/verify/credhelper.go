@@ -13,11 +13,11 @@ import (
 // here and not from cosign's output: what cosign printed before it was killed
 // is its deprecation warning, or nothing, and neither is the reason.
 //
-// Under a shipped policy cosign never read the host's Docker config (see
+// For a package brig publishes cosign never read the host's Docker config (see
 // cosignEnv), so a helper set there is not what it waited on and is not named.
 func (p Policy) timeoutDetail(ref string) string {
 	detail := fmt.Sprintf("cosign did not answer within %s", cosignTimeout)
-	if !p.Replaced() {
+	if p.anonymous(ref) {
 		return detail
 	}
 	if path, helper, key := credentialHelper(ref); helper != "" {
@@ -32,8 +32,20 @@ func (p Policy) timeoutDetail(ref string) string {
 	return detail
 }
 
-// cosignEnv is the environment cosign runs with under p, and a function that
-// removes what it made. nil keeps brig's own.
+// anonymous reports whether cosign checks ref with no credentials: a package
+// brig publishes, under a policy brig ships.
+//
+// The boot assets policy names a repository and not a prefix that ends in a
+// slash, so boot-assets-mirror passes its prefix test too. Its signature is
+// still checked, but it is not a package brig publishes. The pull reads it with
+// the host's credentials, and a check without them would refuse a private
+// mirror that the pull could read.
+func (p Policy) anonymous(ref string) bool {
+	return !p.Replaced() && (strings.HasSuffix(p.Registry, "/") || InRepo(ref, p.Registry))
+}
+
+// cosignEnv is the environment cosign checks ref with under p, and a function
+// that removes what it made. nil keeps brig's own.
 //
 // A shipped policy checks public packages under ghcr.io/brig-sh, which need no
 // credentials. cosign still reads the host's Docker config before it sends a
@@ -52,10 +64,12 @@ func (p Policy) timeoutDetail(ref string) string {
 // second try would run the credential helper for every mistyped image and for
 // `brig doctor cursor`, and a helper that hangs would hold each for
 // cosignTimeout. A private package under ghcr.io/brig-sh is checked with
-// BRIG_VERIFY_REGISTRY set to that package: the identity and the issuer stay,
-// the policy reads as replaced, and cosign gets the host's config.
-func (p Policy) cosignEnv() (env []string, cleanup func(), err error) {
-	if p.Replaced() {
+// its agent's BRIG_<AGENT>_VERIFY_REGISTRY set to that package: the identity
+// and the issuer stay, the policy reads as replaced, and cosign gets the host's
+// config. The global BRIG_VERIFY_REGISTRY would leave every other agent's
+// brig-sh image unchecked.
+func (p Policy) cosignEnv(ref string) (env []string, cleanup func(), err error) {
+	if !p.anonymous(ref) {
 		return nil, func() {}, nil
 	}
 	return EmptyDockerConfig()
@@ -82,9 +96,9 @@ func EmptyDockerConfig() (env []string, cleanup func(), err error) {
 	return []string{"DOCKER_CONFIG=" + dir}, cleanup, nil
 }
 
-// cosign runs cosign with args, in the environment cosignEnv gives p.
-func (p Policy) cosign(args ...string) (string, error) {
-	env, cleanup, err := p.cosignEnv()
+// cosign runs cosign with args, in the environment cosignEnv gives for ref.
+func (p Policy) cosign(ref string, args ...string) (string, error) {
+	env, cleanup, err := p.cosignEnv(ref)
 	if err != nil {
 		return "", err
 	}
@@ -130,9 +144,9 @@ func credentialHelper(ref string) (path, helper, key string) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return "", "", ""
 	}
-	// credHelpers is keyed on the bare host, and NormalizeRef gives the host
+	// credHelpers is keyed on the bare host, and normalizeRef gives the host
 	// in the spelling Docker uses: lower case, no default port.
-	host, _, _ := strings.Cut(NormalizeRef(ref), "/")
+	host, _, _ := strings.Cut(normalizeRef(ref), "/")
 	if h := cfg.CredHelpers[host]; h != "" {
 		return path, h, "credHelpers"
 	}

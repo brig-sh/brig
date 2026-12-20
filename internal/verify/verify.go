@@ -146,7 +146,14 @@ const retiredBootAssetsRepo = "ghcr.io/nofireai/hull-assets"
 // BootAssetsPolicy, which is accurate and says nothing about why a pin that
 // used to verify no longer does; the caller adds that.
 func RetiredBootAssets(ref string) bool {
-	rest, ok := strings.CutPrefix(strings.ToLower(NormalizeRef(ref)), retiredBootAssetsRepo)
+	return InRepo(strings.ToLower(ref), retiredBootAssetsRepo)
+}
+
+// InRepo reports whether ref names something in repo itself, in any spelling
+// normalizeRef knows. The character after the repository has to start a tag or
+// a digest, so boot-assets-mirror is not in boot-assets.
+func InRepo(ref, repo string) bool {
+	rest, ok := strings.CutPrefix(normalizeRef(ref), repo)
 	return ok && (rest == "" || rest[0] == ':' || rest[0] == '@')
 }
 
@@ -377,9 +384,8 @@ func (r Result) Refusal() string {
 	}
 }
 
-// NormalizeRef puts a reference into the one spelling the prefix test can be
-// applied to. It is exported for the boot bundle pull, which has to agree with
-// the check on which references are brig's own.
+// normalizeRef puts a reference into the one spelling the prefix test can be
+// applied to.
 //
 // The test is a byte prefix, and a registry reference has several spellings
 // that name the same image: ghcr.io:443/... is the same host and the same
@@ -392,7 +398,7 @@ func (r Result) Refusal() string {
 // Deliberately small: brig has one direct dependency and a reference parser is
 // not worth a second. Scheme, host case and the default port are the whole
 // difference between the equivalent spellings.
-func NormalizeRef(ref string) string {
+func normalizeRef(ref string) string {
 	s := strings.TrimPrefix(strings.TrimPrefix(ref, "https://"), "http://")
 	host, rest, found := strings.Cut(s, "/")
 	if !found {
@@ -405,14 +411,14 @@ func NormalizeRef(ref string) string {
 
 // Image checks one image reference against the policy.
 func (p Policy) Image(ref string) Result {
-	subject := NormalizeRef(ref)
+	subject := normalizeRef(ref)
 	if !strings.HasPrefix(subject, p.Registry) {
 		return Result{Policy: p, Outcome: NotOurs, Image: ref}
 	}
 	if _, err := lookPath(p.Cosign); err != nil {
 		return Result{Policy: p, Outcome: NoTooling, Image: ref}
 	}
-	out, err := p.cosign(
+	out, err := p.cosign(ref,
 		"verify",
 		"--certificate-identity-regexp", p.Identity,
 		"--certificate-oidc-issuer", p.Issuer,
@@ -447,7 +453,7 @@ func (p Policy) Image(ref string) Result {
 // Runtime.PinsDigest. hull's is not, so on macOS brig stays on Image and the
 // tag it names, rather than claim a guarantee that runtime cannot deliver.
 func (p Policy) Verify(ref, localDigest string) Result {
-	subject := NormalizeRef(ref)
+	subject := normalizeRef(ref)
 	ours := strings.HasPrefix(subject, p.Registry)
 
 	// A third party's image carries no signature of ours to check, and that
@@ -479,7 +485,7 @@ func (p Policy) Verify(ref, localDigest string) Result {
 	}
 
 	// The signature check, on the digest rather than the tag.
-	out, verr := p.cosign(
+	out, verr := p.cosign(ref,
 		"verify",
 		"--certificate-identity-regexp", p.Identity,
 		"--certificate-oidc-issuer", p.Issuer,
@@ -526,7 +532,7 @@ func (p Policy) Verify(ref, localDigest string) Result {
 //
 // A timeout is passed up as it is, so Verify can tell it from a failure.
 func (p Policy) resolveDigest(ref string) (string, error) {
-	out, err := p.cosign("triangulate", ref)
+	out, err := p.cosign(ref, "triangulate", ref)
 	if errors.Is(err, errTimedOut) {
 		return "", err
 	}
