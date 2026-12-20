@@ -39,8 +39,10 @@ func setup(t *testing.T, terminal bool, recs ...hostlease.HostRecord) {
 			t.Fatal(err)
 		}
 	}
-	oo, ot, og, ol, on := openStore, stdoutIsTerminal, getenv, openLeases, now
-	t.Cleanup(func() { openStore, stdoutIsTerminal, getenv, openLeases, now = oo, ot, og, ol, on })
+	oo, ot, og, ol, on, otpm := openStore, stdoutIsTerminal, getenv, openLeases, now, hostTPM
+	t.Cleanup(func() { openStore, stdoutIsTerminal, getenv, openLeases, now, hostTPM = oo, ot, og, ol, on, otpm })
+	// No test opens the real TPM; one that needs a TPM puts a fake here.
+	hostTPM = nil
 	leases := hostlease.NewLeaseStore(t.TempDir())
 	openLeases = func() (*hostlease.LeaseStore, error) { return leases, nil }
 	now = func() time.Time { return leaseNow }
