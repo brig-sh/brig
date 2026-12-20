@@ -498,9 +498,13 @@ answer, for example `docker-credential-desktop` while Docker Desktop is not
 running. If the message names no helper, see
 [Cannot reach the registry](#cannot-reach-the-registry).
 
-cosign reads your Docker `config.json` only when `BRIG_VERIFY_REGISTRY`,
-`BRIG_VERIFY_IDENTITY` or `BRIG_VERIFY_ISSUER` is set. Brig's own images are
-public, and cosign checks them with an empty Docker config.
+Brig's own images and boot assets are public, and cosign checks them with an
+empty Docker config. It reads your Docker `config.json` in two cases:
+
+- `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or `BRIG_VERIFY_ISSUER` is
+  set, or the `BRIG_<AGENT>_` form of one.
+- `BRIG_BOOT_ASSETS_REF` names a mirror under `ghcr.io/brig-sh/boot-assets`,
+  such as `ghcr.io/brig-sh/boot-assets-mirror`.
 
 **Fix:** Start Docker Desktop. If your registry is public, you can instead
 point `DOCKER_CONFIG` at a directory whose `config.json` holds only `{}`.
