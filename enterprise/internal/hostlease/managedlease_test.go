@@ -55,7 +55,7 @@ func TestVerifyManagedLeaseVectors(t *testing.T) {
 	}
 	if l.Account != "6f1c2a7e-9b3d-4c55-8e21-3a9d7b0c4f10" || l.Host != "srv-01.example" || l.MachineID != "machine-srv-01" ||
 		!l.IssuedAt.Equal(time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)) || !l.ExpiresAt.Equal(time.Date(2026, 12, 19, 17, 0, 0, 0, time.UTC)) ||
-		!slices.Equal(l.Capabilities, []string{"report", "contain", "manage"}) || len(l.Policies) != 0 {
+		!slices.Equal(l.Capabilities, []string{"report", "contain", "manage"}) || len(l.policies) != 0 {
 		t.Errorf("lease = %+v", l)
 	}
 	if string(l.Statement) != managedNoPolicies || l.KeyID != testKeyID || len(l.Signature) == 0 {
@@ -67,7 +67,7 @@ func TestVerifyManagedLeaseVectors(t *testing.T) {
 		t.Fatalf("three policies: %v", err)
 	}
 	var got []string
-	for _, p := range l.Policies {
+	for _, p := range l.policies {
 		got = append(got, fmt.Sprintf("%s@%d/%d", p.Scope, p.Revision, p.HeadSeq))
 		if p.Digest != denyDigest || string(p.Spec) != `{"egress":{"default":"deny"}}` || p.Empty ||
 			p.Document.Spec.Egress == nil || p.Document.Spec.Egress.Default != "deny" {
@@ -103,7 +103,7 @@ func TestVerifyManagedLeaseHashesSpecAsSigned(t *testing.T) {
 		entry := `{"digest":"` + digest + `","document":{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"ci"},"spec":` + spec + `},"head_seq":2,"revision":1,"scope":"policy:ci"}`
 		stmt := strings.Replace(managedNoPolicies, `"policies":[]`, `"policies":[`+entry+`]`, 1)
 		l, err := verifyManaged(s, []byte(stmt), managedNow)
-		if !errors.Is(err, want) || (want == nil && string(l.Policies[0].Spec) != spec) {
+		if !errors.Is(err, want) || (want == nil && string(l.policies[0].Spec) != spec) {
 			t.Errorf("digest %s: err = %v, want %v", digest[:8], err, want)
 		}
 	}
@@ -201,6 +201,8 @@ func TestVerifyManagedLeaseChecks(t *testing.T) {
 		{name: "a revision past int32", mutate: setEntry("revision", 2147483648), want: ErrPolicy},
 		{name: "a revision that is not an integer", mutate: setEntry("revision", 2.5), want: ErrPolicy},
 		{name: "a head_seq that is a string", mutate: setEntry("head_seq", "3"), want: ErrPolicy},
+		{name: "a head_seq that is null", mutate: setEntry("head_seq", nil), want: ErrPolicy},
+		{name: "a negative head_seq", mutate: setEntry("head_seq", -1), want: ErrPolicy},
 		{name: "another apiVersion", mutate: setDoc("apiVersion", "brig.sh/v1"), want: ErrPolicy},
 		{name: "another kind", mutate: setDoc("kind", "Profile"), want: ErrPolicy},
 		{name: "a document that is a string", mutate: setEntry("document", docYAML), want: ErrPolicy},

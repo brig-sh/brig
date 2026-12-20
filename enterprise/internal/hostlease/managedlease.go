@@ -58,9 +58,12 @@ type ManagedLease struct {
 	// Capabilities are what the lease grants, a non-empty subsequence of
 	// CapabilityReport, CapabilityContain and CapabilityManage in that order.
 	Capabilities []string
-	// Policies are the policies the host may put on a sandbox, ordered by
-	// scope, then revision.
-	Policies []ManagedPolicy
+
+	// policies are the policies the host may put on a sandbox, ordered by
+	// scope, then revision. SandboxPolicy is the one way to them: a caller that
+	// ranged over the list could bind an entry this build could not load, whose
+	// Document is empty, and run a sandbox with no rules.
+	policies []ManagedPolicy
 }
 
 // Expired reports whether the lease is past its expiry at now. VerifyManagedLease
@@ -104,7 +107,7 @@ type ManagedPolicy struct {
 // another revision or to any other policy of the host: a sandbox runs under
 // the revision it was created for, or not at all.
 func (l ManagedLease) SandboxPolicy(scope string, revision int64, digest string) (ManagedPolicy, error) {
-	for _, p := range l.Policies {
+	for _, p := range l.policies {
 		if p.Scope == scope && p.Revision == revision && p.Digest == digest {
 			if p.unreadable {
 				return ManagedPolicy{}, ErrPolicyUnreadable
@@ -194,19 +197,19 @@ func VerifyManagedLease(rec HostRecord, statement, signature []byte, keyID strin
 	if len(entries) > MaxManagedPolicies {
 		return ManagedLease{}, ErrPolicy
 	}
-	l.Policies = make([]ManagedPolicy, 0, len(entries))
+	l.policies = make([]ManagedPolicy, 0, len(entries))
 	for i, raw := range entries {
 		p, err := parseManagedPolicy(raw)
 		if err != nil {
 			return ManagedLease{}, err
 		}
 		if i > 0 {
-			prev := l.Policies[i-1]
+			prev := l.policies[i-1]
 			if p.Scope < prev.Scope || (p.Scope == prev.Scope && p.Revision <= prev.Revision) {
 				return ManagedLease{}, ErrPolicy
 			}
 		}
-		l.Policies = append(l.Policies, p)
+		l.policies = append(l.policies, p)
 	}
 	return l, nil
 }
@@ -222,7 +225,8 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 	}
 	var p ManagedPolicy
 	if !nonEmptyString(e["scope"], &p.Scope) || !nonEmptyString(e["digest"], &p.Digest) ||
-		json.Unmarshal(e["revision"], &p.Revision) != nil || json.Unmarshal(e["head_seq"], &p.HeadSeq) != nil {
+		json.Unmarshal(e["revision"], &p.Revision) != nil || json.Unmarshal(e["head_seq"], &p.HeadSeq) != nil ||
+		string(e["head_seq"]) == "null" || p.HeadSeq < 0 {
 		return ManagedPolicy{}, ErrPolicy
 	}
 	slug, ok := strings.CutPrefix(p.Scope, policyScope)
@@ -259,7 +263,7 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 // once, with nothing after it, and returns each value as its bytes stand. The
 // decoder of encoding/json keeps the last of two equal keys and matches a
 // struct field whatever its case, so the keys are read one by one instead: a
-// key the signer repeated or spelled otherwise is refused, not resolved.
+// key the signer repeated or wrote in another case is refused, not resolved.
 func exactObject(raw []byte, keys ...string) (map[string]json.RawMessage, bool) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
