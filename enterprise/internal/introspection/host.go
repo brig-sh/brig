@@ -44,7 +44,7 @@ func (p ORASPuller) Pull(ctx context.Context, ref string, cred Credential, dir s
 	args = append(args, "--registry-config", filepath.Join(cfgDir, "config.json"))
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = toolEnv("")
-	return runTool(p.Run, cmd, "oras pull")
+	return anonymousHint(cred, runTool(p.Run, cmd, "oras pull"))
 }
 
 // CosignVerifier checks the keyless cosign signature on an artifact with the
@@ -96,7 +96,7 @@ func (c CosignVerifier) VerifyImage(ctx context.Context, ref string, signer Sign
 	defer cleanup()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = toolEnv(cfgDir)
-	return runTool(c.Run, cmd, "cosign verify")
+	return anonymousHint(cred, runTool(c.Run, cmd, "cosign verify"))
 }
 
 // writeSignerKey writes a key signer's public key, base64 of its PEM, to a
@@ -174,6 +174,17 @@ func toolEnv(dockerConfig string) []string {
 		env = append(env, "DOCKER_CONFIG="+dockerConfig)
 	}
 	return env
+}
+
+// anonymousHint adds to a failed call with no token that it ran without a
+// login. The registry only says denied, and a person who ran `oras login` or
+// `docker login` would look for the fault there, where nothing is read.
+func anonymousHint(cred Credential, err error) error {
+	if err == nil || cred.Token != "" {
+		return err
+	}
+	return fmt.Errorf("%w (the deployment gave no pull token, so this ran without a login; "+
+		"your own registry login is not used)", err)
 }
 
 func runTool(run func(*exec.Cmd) ([]byte, error), cmd *exec.Cmd, name string) error {
