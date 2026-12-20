@@ -210,14 +210,10 @@ type Options struct {
 	// PolicySource, when set, supplies policies for each run that starts a
 	// sandbox: brig run, brig sh and brig exec, with a profile or with
 	// --target. It is called once per run, before the sandbox boots or is
-	// reused. The set it returns owns the egress it carries and each MCP
-	// preset it names, in place of the egress and the servers of that
-	// preset in the policies the profile, the attachments and the Brigfile
-	// name; their routes and other MCP servers stay, but for those of a
-	// Brigfile's policy under a set with egress. A nil set leaves them as
-	// they are, and an error stops the run. See wrap.PolicySource. brig
-	// plan, info and the other verbs do not call it. Brig Community sets
-	// none.
+	// reused. wrap.PolicySource says what the set it returns owns and what
+	// of the run's own policies stays. A nil set leaves them as they are,
+	// and an error stops the run. brig plan, info and the other verbs do
+	// not call it. Brig Community sets none.
 	PolicySource wrap.PolicySource
 	// MCPCredential, when set, supplies the credential of a run's preset MCP
 	// servers. brig run, sh and exec, with a profile or with --target, call
