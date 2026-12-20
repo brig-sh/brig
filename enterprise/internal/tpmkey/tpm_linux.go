@@ -134,12 +134,22 @@ func create(dev func() (device, error), timeout time.Duration) (*Key, error) {
 		}
 		pub, err := withPrimary(t, k.ref.unique, nil, nil)
 		k.ref.pub = pub
+		if ownerClosed(err) {
+			return fmt.Errorf("%w: its owner hierarchy has a password or is disabled: %w", ErrUnavailable, err)
+		}
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return k, nil
+}
+
+// ownerClosed reports whether the TPM refused the owner hierarchy itself: it
+// has a password, which Brig does not know, or it is disabled. Such a TPM works
+// and cannot hold a key for Brig.
+func ownerClosed(err error) bool {
+	return errors.Is(err, tpm2.TPMRCBadAuth) || errors.Is(err, tpm2.TPMRCAuthFail) || errors.Is(err, tpm2.TPMRCHierarchy)
 }
 
 func open(ref Ref, dev func() (device, error), timeout time.Duration) (*Key, error) {

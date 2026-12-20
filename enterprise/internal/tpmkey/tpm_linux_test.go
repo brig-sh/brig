@@ -147,6 +147,34 @@ func TestNoP384IsUnavailable(t *testing.T) {
 	}
 }
 
+// A TPM whose owner hierarchy has a password or is disabled is a TPM Brig
+// cannot use. The codes are as a TPM sends them, with the session or the
+// handle they are about. Any other refusal is a TPM that failed.
+func TestClosedOwnerHierarchyIsUnavailable(t *testing.T) {
+	const session1, handle1 = 0x900, 0x100
+	for name, c := range map[string]struct {
+		rc          tpm2.TPMRC
+		unavailable bool
+	}{
+		"password":  {tpm2.TPMRCBadAuth | session1, true},
+		"auth fail": {tpm2.TPMRCAuthFail | session1, true},
+		"disabled":  {tpm2.TPMRCHierarchy | handle1, true},
+		"failure":   {tpm2.TPMRCFailure, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			f.primaryRC = c.rc
+			_, err := create(f.open, testTimeout)
+			if err == nil || errors.Is(err, ErrUnavailable) != c.unavailable {
+				t.Fatalf("Create = %v, want ErrUnavailable: %v", err, c.unavailable)
+			}
+			if c.unavailable && !strings.Contains(err.Error(), "owner hierarchy has a password or is disabled") {
+				t.Errorf("Create = %v does not name the owner hierarchy", err)
+			}
+		})
+	}
+}
+
 // A TPM that makes a key on another curve than the template asks for is
 // refused, and the key it made is flushed.
 func TestWrongCurveRefused(t *testing.T) {
