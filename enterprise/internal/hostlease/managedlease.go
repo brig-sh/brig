@@ -105,7 +105,8 @@ type ManagedPolicy struct {
 // when its digest is digest, and ErrPolicyNotLeased otherwise. An entry whose
 // spec this build cannot load is ErrPolicyUnreadable. It never falls back to
 // another revision or to any other policy of the host: a sandbox runs under
-// the revision it was created for, or not at all.
+// the revision it was created for, or not at all. The
+// result shares memory with the lease and is for reading only.
 func (l ManagedLease) SandboxPolicy(scope string, revision int64, digest string) (ManagedPolicy, error) {
 	for _, p := range l.policies {
 		if p.Scope == scope && p.Revision == revision && p.Digest == digest {
@@ -230,19 +231,11 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 		return ManagedPolicy{}, ErrPolicy
 	}
 	slug, ok := strings.CutPrefix(p.Scope, policyScope)
-	if !ok || slug == "" || v1alpha1.CheckName(slug) != nil ||
-		p.Revision < 1 || p.Revision > 2147483647 {
+	if !ok || !slugShape(slug) || p.Revision < 1 || p.Revision > 2147483647 {
 		return ManagedPolicy{}, ErrPolicy
 	}
-	doc, ok := exactObject(e["document"], "apiVersion", "kind", "metadata", "spec")
-	if !ok {
-		return ManagedPolicy{}, ErrPolicy
-	}
-	meta, ok := exactObject(doc["metadata"], "name")
-	var apiVersion, kind, name string
-	if !ok || !nonEmptyString(doc["apiVersion"], &apiVersion) || apiVersion != v1alpha1.APIVersion ||
-		!nonEmptyString(doc["kind"], &kind) || kind != v1alpha1.Kind ||
-		!nonEmptyString(meta["name"], &name) || name != slug {
+	doc, ok := uniqueObject(e["document"])
+	if !ok || doc["spec"] == nil {
 		return ManagedPolicy{}, ErrPolicy
 	}
 	p.Spec = doc["spec"]
@@ -252,6 +245,21 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 	if hex.EncodeToString(sum[:]) != p.Digest {
 		return ManagedPolicy{}, ErrPolicy
 	}
+	// What follows is whether this build can read the document, not whether the
+	// signer contradicts itself: another apiVersion or a new key is how a
+	// policy written for a newer brig arrives, and costs the host that policy
+	// alone. A name that is not the scope's is a contradiction.
+	meta, _ := uniqueObject(doc["metadata"])
+	var apiVersion, kind, name string
+	if nonEmptyString(meta["name"], &name) && name != slug {
+		return ManagedPolicy{}, ErrPolicy
+	}
+	p.unreadable = len(doc) != 4 || len(meta) != 1 || name == "" || v1alpha1.CheckName(slug) != nil ||
+		!nonEmptyString(doc["apiVersion"], &apiVersion) || apiVersion != v1alpha1.APIVersion ||
+		!nonEmptyString(doc["kind"], &kind) || kind != v1alpha1.Kind
+	if p.unreadable {
+		return p, nil
+	}
 	var err error
 	if p.Document, p.Unenforced, p.Empty, err = parseDocument(e["document"]); err != nil {
 		p.Document, p.Unenforced, p.Empty, p.unreadable = policy.Policy{}, nil, false, true
@@ -259,21 +267,43 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 	return p, nil
 }
 
-// exactObject reads raw as one JSON object whose keys are exactly keys, each
-// once, with nothing after it, and returns each value as its bytes stand. The
+// slugShape reports whether s holds only what a scope's slug may: lower-case
+// letters, digits and hyphens. Whether this build's loader takes the name is a
+// separate question: it refuses on and 2025, which YAML reads as other types.
+func slugShape(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c != '-' && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// exactObject is uniqueObject for an object whose keys are exactly keys.
+func exactObject(raw []byte, keys ...string) (map[string]json.RawMessage, bool) {
+	m, ok := uniqueObject(raw)
+	for _, k := range keys {
+		_, has := m[k]
+		ok = ok && has
+	}
+	return m, ok && len(m) == len(keys)
+}
+
+// uniqueObject reads raw as one JSON object with each key once and nothing
+// after it, and returns each value as its bytes stand. The
 // decoder of encoding/json keeps the last of two equal keys and matches a
 // struct field whatever its case, so the keys are read one by one instead: a
 // key the signer repeated or wrote in another case is refused, not resolved.
-func exactObject(raw []byte, keys ...string) (map[string]json.RawMessage, bool) {
+func uniqueObject(raw []byte) (map[string]json.RawMessage, bool) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return nil, false
 	}
-	out := make(map[string]json.RawMessage, len(keys))
+	out := map[string]json.RawMessage{}
 	for dec.More() {
 		t, err := dec.Token()
 		k, _ := t.(string)
-		if _, dup := out[k]; err != nil || dup || !slices.Contains(keys, k) {
+		if _, dup := out[k]; err != nil || dup {
 			return nil, false
 		}
 		var v json.RawMessage
@@ -288,7 +318,7 @@ func exactObject(raw []byte, keys ...string) (map[string]json.RawMessage, bool) 
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, false
 	}
-	return out, len(out) == len(keys)
+	return out, true
 }
 
 // nonEmptyString decodes raw, a JSON string that is not empty, into s.

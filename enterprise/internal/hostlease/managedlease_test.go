@@ -190,12 +190,14 @@ func TestVerifyManagedLeaseChecks(t *testing.T) {
 		{name: "a repeated key in an entry", edit: func(b []byte) []byte {
 			return bytes.Replace(b, []byte(`"head_seq":3,`), []byte(`"head_seq":3,"head_seq":3,`), 1)
 		}, want: ErrPolicy},
-		{name: "an extra key in a document", mutate: setDoc("status", map[string]any{}), want: ErrPolicy},
-		{name: "an extra key in metadata", mutate: setDoc("metadata", map[string]any{"name": "ci", "labels": map[string]any{}}), want: ErrPolicy},
 		{name: "a digest that does not match", mutate: setEntry("digest", strings.Repeat("0", 64)), want: ErrPolicy},
 		{name: "an upper-case digest", mutate: setEntry("digest", strings.ToUpper(denyDigest)), want: ErrPolicy},
 		{name: "a name that is not the slug", mutate: setDoc("metadata", map[string]any{"name": "review"}), want: ErrPolicy},
 		{name: "a scope with no prefix", mutate: setEntry("scope", "ci"), want: ErrPolicy},
+		{name: "a slug with another character", mutate: func(m map[string]any) {
+			setEntry("scope", "policy:Bad_Name")(m)
+			setDoc("metadata", map[string]any{"name": "Bad_Name"})(m)
+		}, want: ErrPolicy},
 		{name: "an empty slug", mutate: setEntry("scope", "policy:"), want: ErrPolicy},
 		{name: "revision 0", mutate: setEntry("revision", 0), want: ErrPolicy},
 		{name: "a revision past int32", mutate: setEntry("revision", 2147483648), want: ErrPolicy},
@@ -203,8 +205,6 @@ func TestVerifyManagedLeaseChecks(t *testing.T) {
 		{name: "a head_seq that is a string", mutate: setEntry("head_seq", "3"), want: ErrPolicy},
 		{name: "a head_seq that is null", mutate: setEntry("head_seq", nil), want: ErrPolicy},
 		{name: "a negative head_seq", mutate: setEntry("head_seq", -1), want: ErrPolicy},
-		{name: "another apiVersion", mutate: setDoc("apiVersion", "brig.sh/v1"), want: ErrPolicy},
-		{name: "another kind", mutate: setDoc("kind", "Profile"), want: ErrPolicy},
 		{name: "a document that is a string", mutate: setEntry("document", docYAML), want: ErrPolicy},
 	}
 	for _, top := range []string{"account", "capabilities", "connector", "expires_at", "host", "issued_at", "machine_id", "policies", "policy", "type"} {
@@ -213,12 +213,9 @@ func TestVerifyManagedLeaseChecks(t *testing.T) {
 	for _, k := range []string{"digest", "document", "head_seq", "revision", "scope"} {
 		tests = append(tests, check{name: "an entry with no " + k, mutate: func(m map[string]any) { delete(entry(m, 1), k) }, want: ErrPolicy})
 	}
-	for _, k := range []string{"apiVersion", "kind", "metadata", "spec"} {
-		tests = append(tests, check{name: "a document with no " + k, mutate: func(m map[string]any) {
-			delete(entry(m, 1)["document"].(map[string]any), k)
-		}, want: ErrPolicy})
-	}
-	tests = append(tests, check{name: "metadata with no name", mutate: setDoc("metadata", map[string]any{}), want: ErrPolicy})
+	tests = append(tests, check{name: "a document with no spec", mutate: func(m map[string]any) {
+		delete(entry(m, 1)["document"].(map[string]any), "spec")
+	}, want: ErrPolicy})
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -292,27 +289,42 @@ func TestManagedLeaseSandboxPolicy(t *testing.T) {
 	}
 }
 
-// A policy written for a newer brig, here an allow rule with a port, makes its
-// own entry unusable and nothing else: the lease still verifies, still grants
-// what it grants, and the other entries are still returned.
+// A policy this build cannot read makes its own entry unusable and nothing
+// else: the lease still verifies, still grants what it grants, and the other
+// entry is still returned. A policy written for a newer brig arrives so: with
+// a new rule in its spec, another apiVersion, or a new key around the spec.
 func TestManagedLeaseKeepsALeaseWithAPolicyItCannotLoad(t *testing.T) {
-	const spec = `{"egress":{"allow":[{"host":"example.com","port":443}],"default":"deny"}}`
-	sum := sha256.Sum256([]byte(spec))
-	digest := hex.EncodeToString(sum[:])
-	newer := `{"digest":"` + digest + `","document":{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"newer"},"spec":` +
-		spec + `},"head_seq":2,"revision":1,"scope":"policy:newer"}`
-	stmt := strings.Replace(managedNoPolicies, `"policies":[]`, `"policies":[`+managedCI1+`,`+newer+`]`, 1)
-	l, err := verifyManaged(newSigner(t), []byte(stmt), managedNow)
-	if err != nil {
-		t.Fatalf("one policy this build cannot load refused the whole lease: %v", err)
-	}
-	if !l.Grants(CapabilityContain) {
-		t.Error("the lease no longer grants contain")
-	}
-	if _, err := l.SandboxPolicy("policy:ci", 1, denyDigest); err != nil {
-		t.Errorf("the other entry: %v", err)
-	}
-	if p, err := l.SandboxPolicy("policy:newer", 1, digest); !errors.Is(err, ErrPolicyUnreadable) || p.Scope != "" {
-		t.Errorf("SandboxPolicy of the unreadable entry = %+v, %v; want ErrPolicyUnreadable", p, err)
+	const spec = `{"egress":{"default":"deny"}}`
+	const newerSpec = `{"egress":{"allow":[{"host":"example.com","port":443}],"default":"deny"}}`
+	for name, tc := range map[string]struct{ slug, document, spec string }{
+		"a new rule in the spec":      {"newer", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"newer"},"spec":SPEC}`, newerSpec},
+		"another apiVersion":          {"newer", `{"apiVersion":"brig.sh/v1","kind":"Policy","metadata":{"name":"newer"},"spec":SPEC}`, spec},
+		"another kind":                {"newer", `{"apiVersion":"brig.sh/v1alpha1","kind":"PolicySet","metadata":{"name":"newer"},"spec":SPEC}`, spec},
+		"no kind":                     {"newer", `{"apiVersion":"brig.sh/v1alpha1","metadata":{"name":"newer"},"spec":SPEC}`, spec},
+		"a new document key":          {"newer", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"newer"},"spec":SPEC,"status":{}}`, spec},
+		"a new metadata key":          {"newer", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"labels":{},"name":"newer"},"spec":SPEC}`, spec},
+		"no name":                     {"newer", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{},"spec":SPEC}`, spec},
+		"a name YAML reads as a bool": {"on", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"on"},"spec":SPEC}`, spec},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sum := sha256.Sum256([]byte(tc.spec))
+			digest, scope := hex.EncodeToString(sum[:]), "policy:"+tc.slug
+			entry := `{"digest":"` + digest + `","document":` + strings.Replace(tc.document, "SPEC", tc.spec, 1) +
+				`,"head_seq":2,"revision":1,"scope":"` + scope + `"}`
+			stmt := strings.Replace(managedNoPolicies, `"policies":[]`, `"policies":[`+managedCI1+`,`+entry+`]`, 1)
+			l, err := verifyManaged(newSigner(t), []byte(stmt), managedNow)
+			if err != nil {
+				t.Fatalf("one policy this build cannot read refused the whole lease: %v", err)
+			}
+			if !l.Grants(CapabilityContain) {
+				t.Error("the lease no longer grants contain")
+			}
+			if _, err := l.SandboxPolicy("policy:ci", 1, denyDigest); err != nil {
+				t.Errorf("the other entry: %v", err)
+			}
+			if p, err := l.SandboxPolicy(scope, 1, digest); !errors.Is(err, ErrPolicyUnreadable) || p.Scope != "" {
+				t.Errorf("SandboxPolicy of the unreadable entry = %+v, %v; want ErrPolicyUnreadable", p, err)
+			}
+		})
 	}
 }
