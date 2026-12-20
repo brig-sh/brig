@@ -862,6 +862,16 @@ service account can read every secret in the store: a process on the host
 that can reach the metadata server, another VM or workload that runs as the
 same service account, and any principal that the project's IAM lets access
 secret versions. The prefix keeps names apart and is not an access boundary.
+Reading is not all. Whatever can act as that service account, and any
+principal that the project's IAM lets write or delete secrets, can delete the
+host record of Brig Enterprise, or replace it with one it made. A run on a host with no record is a run on a
+host that is not enrolled: it asks for no lease and goes under your local
+policies, and nothing on the host says the record went. A replaced record can
+pin a signing key of its maker's choosing, so a lease that key signs
+verifies, and it can hold another host key or another trust store. The lease
+binds a host only against people who cannot act as the VM's service account.
+They can delete or replace the login token as well, so a run finds no
+sign-in.
 An update destroys the older versions of the secret once its new version is
 in, so a superseded value does not stay readable. A destroy that fails
 does not fail the update: the older version stays readable until the next
