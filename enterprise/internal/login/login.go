@@ -153,9 +153,12 @@ const KeyringWait = 3 * time.Second
 // or a store that refused or did not answer, such as a 403 from a remote one.
 // It is not "no token": a person whose store fails has not signed out, and
 // treating it as no login sent them to brig login, which fails the same way,
-// and let a run go unrecorded without a word. Only a login that is not there,
-// and a host with no keychain (login.ErrUnsupported), are no token. err holds
-// no token.
+// and let a run go unrecorded without a word. A login that is not there, a
+// host with no keychain (login.ErrUnsupported), and a stored login that is
+// there and cannot be used (login.ErrDamaged: a half-made item, content that
+// does not parse, or an item for another deployment) are no token: the store
+// answered, and brig login replaces such an item, so the caller's sign-in
+// offer is the repair. err holds no token.
 //
 // It waits at most wait for the keychain. The keychain call is bound to that
 // deadline where the backend honours one, and runs in a goroutine besides, so a
@@ -203,7 +206,8 @@ func AccessToken(d nofireauth.Deployment, wait time.Duration) (token, unaccepted
 		case a.err == nil:
 		case ctx.Err() != nil:
 			return "", "", true, false, nil
-		case errors.Is(a.err, login.ErrNotFound) || errors.Is(a.err, login.ErrUnsupported):
+		case errors.Is(a.err, login.ErrNotFound) || errors.Is(a.err, login.ErrUnsupported) ||
+			errors.Is(a.err, login.ErrDamaged):
 			return "", "", false, false, nil
 		default:
 			return "", "", false, false, a.err

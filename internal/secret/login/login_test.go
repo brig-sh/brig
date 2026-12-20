@@ -157,6 +157,47 @@ func TestLoadRefusesAnItemForAnotherDeployment(t *testing.T) {
 	}
 }
 
+// A stored login that is there and cannot be used is ErrDamaged, so a reader
+// can tell it from a store that failed to answer and offer brig login, which
+// replaces it: content that does not parse, an item that names another
+// deployment, and the keyring's own half-made item. A store's other failure
+// is not ErrDamaged.
+func TestLoadOfAnUnusableItemIsErrDamaged(t *testing.T) {
+	const url = "https://my.nofire.ai"
+	for name, v := range map[string]string{
+		"does not parse":     `{"url":`,
+		"another deployment": `{"url":"https://evil.example","access_token":"planted"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, f := open(t)
+			f.items[Account(url)] = []byte(v)
+			if _, err := s.Load(url); !errors.Is(err, ErrDamaged) || errors.Is(err, ErrNotFound) {
+				t.Fatalf("Load = %v, want ErrDamaged", err)
+			}
+		})
+	}
+	t.Run("half made", func(t *testing.T) {
+		s := store{failingKeyring{err: keyring.ErrDamaged}}
+		if _, err := s.Load(url); !errors.Is(err, ErrDamaged) {
+			t.Fatalf("Load = %v, want ErrDamaged", err)
+		}
+	})
+	t.Run("a store that fails", func(t *testing.T) {
+		s := store{failingKeyring{err: errors.New("403 PERMISSION_DENIED")}}
+		if _, err := s.Load(url); err == nil || errors.Is(err, ErrDamaged) {
+			t.Fatalf("Load = %v, want the store's error and not ErrDamaged", err)
+		}
+	})
+}
+
+// failingKeyring is a keyring.Store whose every read fails with err.
+type failingKeyring struct {
+	keyring.Store
+	err error
+}
+
+func (f failingKeyring) Read(string) ([]byte, error) { return nil, f.err }
+
 // The trust store a person accepted at login is stored with the token, and a
 // record written without the field loads with none.
 func TestTheAcceptedTrustStoreIsStoredWithTheToken(t *testing.T) {
