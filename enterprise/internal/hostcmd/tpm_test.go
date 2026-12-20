@@ -131,6 +131,8 @@ var unavailable = map[string]error{
 	"no permission": fmt.Errorf("%w: %w", tpmkey.ErrUnavailable,
 		&fs.PathError{Op: "open", Path: "/dev/tpmrm0", Err: syscall.EACCES}),
 	"no P-384": fmt.Errorf("%w: the TPM has no ECC P-384", tpmkey.ErrUnavailable),
+	"owner password": fmt.Errorf("%w: its owner hierarchy has a password or is disabled: %w", tpmkey.ErrUnavailable,
+		errors.New("TPM_RC_BAD_AUTH")),
 }
 
 // noKeyPart fails when s holds the record's key or any part of it: the seed,

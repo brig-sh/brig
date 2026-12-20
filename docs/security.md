@@ -1630,9 +1630,11 @@ ML-DSA-87 and ECDSA P-384. On Linux `brig host enroll` makes the ECDSA half in
 the TPM 2.0, and the record keeps the ML-DSA-87 half and a reference to the TPM
 key. A stolen copy of the record, a backup or a disk image then cannot sign as
 the host: the ECDSA half never leaves the TPM, and Brig refuses to sign with
-the ML-DSA half alone. It does not protect against root on the running host,
-who can ask the TPM to sign. Only the ECDSA half is in the TPM, as no TPM holds
-ML-DSA keys. When Brig cannot use a TPM, it makes the key in software, in the
+the ML-DSA half alone. It does not protect against root on the running host, or
+against any user there who can open `/dev/tpmrm0` and has a copy of the record:
+the TPM key has no password, so both can ask the TPM to sign. Membership of the
+`tss` group usually gives that access. Only the ECDSA half is in the TPM, as no
+TPM holds ML-DSA keys. When Brig cannot use a TPM, it makes the key in software, in the
 record, and says so and why; then a copy of the record can sign as the host.
 `--require-tpm` refuses that, and a TPM that fails refuses the enrollment unless
 `--software-key` asks for software. Every such refusal comes before the token is

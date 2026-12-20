@@ -147,9 +147,11 @@ signing key id, and where the host's own key is and its custody, never the
 token or a key.
 On Linux it makes the ECDSA half of the host's own key in the TPM, through
 /dev/tpmrm0, so a copy of the record, a backup or a disk image cannot sign as
-the host; the ML-DSA half stays in the record. Root on the running host can
-still ask the TPM to sign. With no TPM it can use (no device, no read and write
-access to /dev/tpmrm0, which usually takes the tss group, or no ECC P-384) it
+the host on another machine; the ML-DSA half stays in the record. On the
+running host, root can still ask the TPM to sign, and so can any user who can
+open /dev/tpmrm0 and has a copy of the record. With no TPM it can use (no
+device, no read and write access to /dev/tpmrm0, which usually takes the tss
+group, no ECC P-384, or an owner hierarchy with a password or disabled) it
 makes the key in software and says so and why. --require-tpm refuses instead.
 A TPM that is there but fails refuses the enrollment; --software-key makes the
 key in software and never opens the TPM. Every refusal of the TPM comes before
