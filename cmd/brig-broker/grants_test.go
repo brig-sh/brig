@@ -1279,3 +1279,262 @@ func TestAGrantIsUsedOnlyByTheRegistrationItWasPlacedFor(t *testing.T) {
 		t.Errorf("the audit lines of the request of the new registration: %q", lines)
 	}
 }
+
+// twoSandboxes is a broker with brig-a and brig-b registered, each with the
+// same two granted routes, inventory and anthropic. Whatever the tests below
+// place, they place under the same grant id and the same route name in both,
+// so the sandbox is all that tells one grant from the other.
+func twoSandboxes(t *testing.T) *grantRig {
+	t.Helper()
+	rig := newGrantRig(t)
+	for _, id := range []string{"brig-a", "brig-b"} {
+		if err := rig.client.AddSandbox(injector.Sandbox{ID: id, Profile: "claude-code",
+			Routes: []injector.Route{grantedRoute(), grantedPresetRoute()}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rig
+}
+
+// place places a grant for route of sandbox, and fails the test on a refusal.
+func (r *grantRig) place(t *testing.T, sandbox, route, id, value string) {
+	t.Helper()
+	if _, err := r.client.GrantRoute(sandbox, route, in(id, value, time.Hour)); err != nil {
+		t.Fatalf("grant %s for route %s of %s: %v", id, route, sandbox, err)
+	}
+}
+
+// apiKeys is the X-Api-Key of each request the upstream saw, in order.
+func (u *grantUpstream) apiKeys() []string {
+	var keys []string
+	for _, h := range u.requests() {
+		keys = append(keys, h.Get("X-Api-Key"))
+	}
+	return keys
+}
+
+// auditNow returns the audit lines that hold every one of want, as the file
+// is now. auditWith waits for a line, so a line that must not be there is
+// looked for with this, after a line written later has been waited for.
+func auditNow(t *testing.T, dir string, want ...string) []string {
+	t.Helper()
+	blob, err := os.ReadFile(filepath.Join(dir, injector.AuditName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, l := range strings.Split(string(blob), "\n") {
+		hit := l != ""
+		for _, w := range want {
+			hit = hit && strings.Contains(l, w)
+		}
+		if hit {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// The grant table keeps sandboxes apart. Two sandboxes hold grants under the
+// same grant id for a route of the same name, and nothing done in one reaches
+// the other: not a lookup, not a drop, not a revoke by id, not a replacement,
+// and not the check that an id names one grant of a sandbox. Each case names
+// the line of the table it guards. With one sandbox registered, as in every
+// other grant test, the sandbox term of each of those lines can go and no
+// test notices.
+func TestTheGrantTableKeepsSandboxesApart(t *testing.T) {
+	const thirdGrantValue = "fake-third-granted-value-for-the-broker-tests"
+
+	// Guards the lookup of grantTable.use, t.live[target]: its key holds the
+	// sandbox, so the grant of brig-b is not the grant of brig-a's route of
+	// the same name.
+	t.Run("a request never gets the grant of another sandbox", func(t *testing.T) {
+		rig := twoSandboxes(t)
+		rig.place(t, "brig-b", "inventory", "g-1", otherGrantValue)
+		tokenA, tokenB := rig.mint(t, "brig-a", "inventory"), rig.mint(t, "brig-b", "inventory")
+		// Only brig-b has a grant. brig-a has none, and is told so.
+		if got := rig.send(t, "brig-a", "inventory", tokenA, "/v2/items"); got != http.StatusForbidden {
+			t.Errorf("a request of brig-a, which has no grant, got %d, want 403", got)
+		}
+		if lines := auditWith(t, rig.dir, "sandbox=brig-a", "route=inventory", "status=403", "check=grant.missing"); len(lines) != 1 {
+			t.Errorf("the audit lines of the request of brig-a, want one with check=grant.missing: %q",
+				auditNow(t, rig.dir, "sandbox=brig-a", "route=inventory"))
+		}
+		if keys := rig.up.apiKeys(); len(keys) != 0 {
+			t.Fatalf("the upstream saw %d requests for a sandbox without a grant; with the value of brig-b: %t",
+				len(keys), slices.Contains(keys, otherGrantValue))
+		}
+		// Both have one, under the same id. Each request carries its own.
+		rig.place(t, "brig-a", "inventory", "g-1", fakeGrantValue)
+		for range 3 {
+			if got := rig.send(t, "brig-a", "inventory", tokenA, "/v2/items"); got != http.StatusOK {
+				t.Fatalf("a request of brig-a got %d", got)
+			}
+			if got := rig.send(t, "brig-b", "inventory", tokenB, "/v2/items"); got != http.StatusOK {
+				t.Fatalf("a request of brig-b got %d", got)
+			}
+		}
+		want := []string{fakeGrantValue, otherGrantValue, fakeGrantValue, otherGrantValue, fakeGrantValue, otherGrantValue}
+		keys := rig.up.apiKeys()
+		if len(keys) != len(want) {
+			t.Fatalf("the upstream saw %d requests, want %d", len(keys), len(want))
+		}
+		for i := range want {
+			if keys[i] != want[i] {
+				t.Errorf("request %d did not carry the value granted to its own sandbox", i+1)
+			}
+		}
+		for _, id := range []string{"brig-a", "brig-b"} {
+			if got := rig.grantsOf(t, id); len(got) != 1 || got[0].GrantID != "g-1" || got[0].Route != "inventory" {
+				t.Errorf("status lists %+v for %s, want its own g-1", got, id)
+			}
+		}
+	})
+
+	// Guards the id check of grantTable.put, other.sandbox == target.sandbox:
+	// an id names one grant of a sandbox, and is free in every other.
+	t.Run("a grant id of one sandbox is free in another", func(t *testing.T) {
+		rig := twoSandboxes(t)
+		rig.place(t, "brig-a", "inventory", "g-1", fakeGrantValue)
+		// The same id for the same route name, and for another route.
+		if _, err := rig.client.GrantRoute("brig-b", "inventory", in("g-1", otherGrantValue, time.Hour)); err != nil {
+			t.Errorf("grant g-1 for inventory of brig-b, with g-1 live in brig-a: %v", err)
+		}
+		if _, err := rig.client.GrantRoute("brig-b", "anthropic", in("g-2", otherGrantValue, time.Hour)); err != nil {
+			t.Errorf("grant g-2 for anthropic of brig-b: %v", err)
+		}
+		if _, err := rig.client.GrantRoute("brig-a", "anthropic", in("g-2", fakeGrantValue, time.Hour)); err != nil {
+			t.Errorf("grant g-2 for anthropic of brig-a, with g-2 live in brig-b: %v", err)
+		}
+		// Inside one sandbox the id is still taken.
+		var refused *injector.RefusedError
+		if _, err := rig.client.GrantRoute("brig-b", "anthropic", in("g-1", otherGrantValue, time.Hour)); !errors.As(err, &refused) ||
+			refused.Status != http.StatusConflict {
+			t.Errorf("grant g-1 for a second target of brig-b = %v, want a 409 refusal", err)
+		}
+		for _, id := range []string{"brig-a", "brig-b"} {
+			if got := rig.grantsOf(t, id); len(got) != 2 || got[0].GrantID != "g-1" || got[0].Route != "inventory" ||
+				got[1].GrantID != "g-2" || got[1].Route != "anthropic" {
+				t.Errorf("status lists %+v for %s, want g-1 for inventory and g-2 for anthropic", got, id)
+			}
+		}
+	})
+
+	// Guards the filter of grantTable.drop, target.sandbox == sandbox: the
+	// grants of a sandbox go with its registration, and no others do.
+	for name, drop := range map[string]func(t *testing.T, rig *grantRig){
+		"removed": func(t *testing.T, rig *grantRig) {
+			if _, err := rig.client.RemoveSandbox("brig-a"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"registered again with other routes": func(t *testing.T, rig *grantRig) {
+			if err := rig.client.AddSandbox(injector.Sandbox{ID: "brig-a", Profile: "claude-code",
+				Routes: []injector.Route{grantedRoute()}}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run("dropping the grants of one sandbox leaves the other's/"+name, func(t *testing.T) {
+			rig := twoSandboxes(t)
+			rig.place(t, "brig-a", "inventory", "g-1", fakeGrantValue)
+			rig.place(t, "brig-b", "inventory", "g-1", otherGrantValue)
+			tokenB := rig.mint(t, "brig-b", "inventory")
+			drop(t, rig)
+			if got := rig.grantsOf(t, "brig-a"); len(got) != 0 {
+				t.Errorf("status lists %+v for brig-a after its registration went", got)
+			}
+			if got := rig.grantsOf(t, "brig-b"); len(got) != 1 || got[0].GrantID != "g-1" {
+				t.Errorf("status lists %+v for brig-b after brig-a's registration went, want its g-1", got)
+			}
+			if got := rig.send(t, "brig-b", "inventory", tokenB, "/v2/items"); got != http.StatusOK {
+				t.Errorf("a request of brig-b got %d after brig-a's registration went, want 200", got)
+			}
+			if keys := rig.up.apiKeys(); !slices.Equal(keys, []string{otherGrantValue}) {
+				t.Errorf("the upstream saw %d requests, want the one of brig-b with its own value", len(keys))
+			}
+			if lines := auditWith(t, rig.dir, "msg=grant.revoke", "sandbox=brig-a", "grant=g-1", "cause=sandbox"); len(lines) != 1 {
+				t.Errorf("the audit lines of the dropped grant of brig-a: %q", lines)
+			}
+			// brig-b's request line is written after the drop's lines.
+			auditWith(t, rig.dir, "sandbox=brig-b", "route=inventory", "status=")
+			if lines := auditNow(t, rig.dir, "msg=grant.revoke", "sandbox=brig-b"); len(lines) != 0 {
+				t.Errorf("a grant of brig-b was revoked when brig-a's registration went: %q", lines)
+			}
+		})
+	}
+
+	// Guards the match of grantTable.take, target.sandbox == sandbox: the
+	// revoke call names a grant by its sandbox and its id, and ends that one.
+	t.Run("revoking by id in one sandbox leaves the other's", func(t *testing.T) {
+		rig := twoSandboxes(t)
+		rig.place(t, "brig-a", "inventory", "g-1", fakeGrantValue)
+		rig.place(t, "brig-b", "inventory", "g-1", otherGrantValue)
+		tokenA, tokenB := rig.mint(t, "brig-a", "inventory"), rig.mint(t, "brig-b", "inventory")
+		if got, err := rig.client.Ungrant("brig-a", "g-1"); err != nil || got.State != injector.GrantRevoked {
+			t.Fatalf("ungrant of g-1 of brig-a = %+v, %v", got, err)
+		}
+		// brig-a has no g-1 left. A second revoke must not find brig-b's.
+		var refused *injector.RefusedError
+		if _, err := rig.client.Ungrant("brig-a", "g-1"); !errors.As(err, &refused) || refused.Status != http.StatusNotFound {
+			t.Errorf("a second ungrant of g-1 of brig-a = %v, want a 404 refusal", err)
+		}
+		if got := rig.grantsOf(t, "brig-a"); len(got) != 0 {
+			t.Errorf("status lists %+v for brig-a after the revoke", got)
+		}
+		if got := rig.grantsOf(t, "brig-b"); len(got) != 1 || got[0].GrantID != "g-1" {
+			t.Errorf("status lists %+v for brig-b after the revoke in brig-a, want its g-1", got)
+		}
+		if got := rig.send(t, "brig-a", "inventory", tokenA, "/v2/items"); got != http.StatusForbidden {
+			t.Errorf("a request of brig-a after its revoke got %d, want 403", got)
+		}
+		if got := rig.send(t, "brig-b", "inventory", tokenB, "/v2/items"); got != http.StatusOK {
+			t.Errorf("a request of brig-b after the revoke in brig-a got %d, want 200", got)
+		}
+		if keys := rig.up.apiKeys(); !slices.Equal(keys, []string{otherGrantValue}) {
+			t.Errorf("the upstream saw %d requests, want the one of brig-b with its own value", len(keys))
+		}
+		auditWith(t, rig.dir, "sandbox=brig-b", "route=inventory", "status=")
+		if lines := auditNow(t, rig.dir, "msg=grant.revoke", "sandbox=brig-a", "cause=call"); len(lines) != 1 {
+			t.Errorf("the audit lines of the revoke in brig-a: %q", lines)
+		}
+		if lines := auditNow(t, rig.dir, "msg=grant.revoke", "sandbox=brig-b"); len(lines) != 0 {
+			t.Errorf("a grant of brig-b was revoked by a call that named brig-a: %q", lines)
+		}
+	})
+
+	// Guards the swap of grantTable.put, old = t.live[target]: a grant takes
+	// the place of the one for its own target, sandbox included.
+	t.Run("replacing in one sandbox leaves the other's", func(t *testing.T) {
+		rig := twoSandboxes(t)
+		rig.place(t, "brig-a", "inventory", "g-1", fakeGrantValue)
+		rig.place(t, "brig-b", "inventory", "g-1", otherGrantValue)
+		tokenA, tokenB := rig.mint(t, "brig-a", "inventory"), rig.mint(t, "brig-b", "inventory")
+		// Under its own id, and then under another.
+		rig.place(t, "brig-a", "inventory", "g-1", thirdGrantValue)
+		rig.place(t, "brig-a", "inventory", "g-2", thirdGrantValue)
+		if got := rig.grantsOf(t, "brig-a"); len(got) != 1 || got[0].GrantID != "g-2" {
+			t.Errorf("status lists %+v for brig-a, want g-2 alone", got)
+		}
+		if got := rig.grantsOf(t, "brig-b"); len(got) != 1 || got[0].GrantID != "g-1" {
+			t.Errorf("status lists %+v for brig-b after the replacements in brig-a, want its g-1", got)
+		}
+		if got := rig.send(t, "brig-b", "inventory", tokenB, "/v2/items"); got != http.StatusOK {
+			t.Errorf("a request of brig-b after the replacements in brig-a got %d, want 200", got)
+		}
+		if got := rig.send(t, "brig-a", "inventory", tokenA, "/v2/items"); got != http.StatusOK {
+			t.Errorf("a request of brig-a after its replacements got %d, want 200", got)
+		}
+		if keys := rig.up.apiKeys(); !slices.Equal(keys, []string{otherGrantValue, thirdGrantValue}) {
+			t.Errorf("the upstream saw %d requests, want brig-b's with its own value and then brig-a's with the "+
+				"value that replaced its first", len(keys))
+		}
+		auditWith(t, rig.dir, "sandbox=brig-a", "route=inventory", "status=")
+		if lines := auditNow(t, rig.dir, "msg=grant.revoke", "sandbox=brig-a", "cause=replaced"); len(lines) != 2 {
+			t.Errorf("the audit lines of the two replaced grants of brig-a: %q", lines)
+		}
+		if lines := auditNow(t, rig.dir, "msg=grant.revoke", "sandbox=brig-b"); len(lines) != 0 {
+			t.Errorf("a grant of brig-b was revoked by a replacement in brig-a: %q", lines)
+		}
+	})
+}
