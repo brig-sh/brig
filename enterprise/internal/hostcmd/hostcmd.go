@@ -4,8 +4,8 @@
 // Package hostcmd is brig host, the commands Brig Enterprise adds to show what
 // this host holds for a NOFire AI deployment: brig host status, which never
 // prints the host key, brig host env, which prints it only to a pipe or a
-// file, and brig host enroll, which enrolls a managed host with a one-time
-// token.
+// file, brig host enroll, which enrolls a managed host with a one-time
+// token, and brig host leave, which deletes a managed host's record.
 package hostcmd
 
 import (
@@ -65,6 +65,8 @@ func Commands() []cli.Command {
   brig host enroll URL --token-file PATH [--trust-env]
                                                  enroll a server as a managed
                                                  host with a one-time token
+  brig host leave [URL] [--unreadable]           delete a managed host's record
+                                                 from this host
 `,
 		Usage:    hostUsage,
 		Complete: completeHost,
@@ -82,6 +84,7 @@ usage:
   brig host introspection enable [URL]
   brig host introspection disable [URL]
   brig host enroll URL --token-file PATH [--trust-env]
+  brig host leave [URL] [--unreadable]
 
 brig login enrolls this host with a deployment and keeps a host record in your
 keychain. The deployment is URL, else BRIG_NOFIRE_URL, else
@@ -144,9 +147,24 @@ macOS, or on Linux a Secret Service keyring (gnome-keyring or KWallet) on the
 D-Bus session bus, which a headless server often lacks. Without one it refuses,
 says what is missing, and sends nothing.
 It does not replace a record brig login made, and brig login does not replace
-one it made. Nothing serves a managed host yet: no
+one it made. brig host leave deletes it. Nothing serves a managed host yet: no
 run, reporting agent or command uses its record, and brig host status shows it
 marked managed.
+
+brig host leave deletes a managed host's record, after it stops the reporting
+agent and deletes the stored leases. It sends nothing to the deployment, which
+accepts the host key until an administrator revokes the host in the Control
+Room; the command prints the host name and the connector id to revoke, never a
+key. Running sandboxes are left running. It asks nothing, and waits at most
+30 seconds for each keyring call. If the record cannot be deleted it exits 1,
+and running it again finishes the job. With no record it says that the host is
+not enrolled, removes leftover leases and stop marker, and exits 0. It refuses
+a record brig login made, which brig logout removes, and the revocation marker
+brig login leaves. It refuses a record it cannot read, which may be either
+kind, and names its keychain account. --unreadable deletes such a record and
+nothing else: if it was a laptop's, that throws away the policy its runs
+obeyed and the signing key it pinned. Given for a record that can be read,
+--unreadable is refused.
 
 brig help lists every command, every flag and every setting.
 `
@@ -154,7 +172,7 @@ brig help lists every command, every flag and every setting.
 func completeHost(rest []string, cur string) []string {
 	switch {
 	case len(rest) == 0 && !strings.HasPrefix(cur, "-"):
-		return []string{"status", "env", "verify", "introspection", "enroll"}
+		return []string{"status", "env", "verify", "introspection", "enroll", "leave"}
 	case len(rest) == 1 && rest[0] == "introspection" && !strings.HasPrefix(cur, "-"):
 		return []string{"status", "enable", "disable"}
 	case len(rest) == 1 && rest[0] == "status" && strings.HasPrefix(cur, "-"):
@@ -163,6 +181,8 @@ func completeHost(rest []string, cur string) []string {
 		return []string{"--checkpoint", "--json"}
 	case len(rest) >= 1 && rest[0] == "enroll" && strings.HasPrefix(cur, "-"):
 		return []string{"--token-file", "--trust-env"}
+	case len(rest) >= 1 && rest[0] == "leave" && strings.HasPrefix(cur, "-"):
+		return []string{"--unreadable"}
 	}
 	return nil
 }
@@ -174,7 +194,7 @@ func hostCmd(out io.Writer, args []string) error {
 		return errTokenOnCommandLine()
 	}
 	if len(args) == 0 {
-		return errors.New("usage: brig host status|env|verify|introspection [URL], or brig host enroll URL --token-file PATH; brig host --help says more")
+		return errors.New("usage: brig host status|env|verify|introspection|leave [URL], or brig host enroll URL --token-file PATH; brig host --help says more")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -190,12 +210,14 @@ func hostCmd(out io.Writer, args []string) error {
 		return introspectionCmd(out, args[1:])
 	case "enroll":
 		return enrollCmd(out, args[1:])
+	case "leave":
+		return leaveCmd(out, args[1:])
 	case "report":
 		// Hidden: a run starts the reporting agent, a person has no reason to.
 		// It is not in the usage or the completion, and it never fails.
 		return hostagent.Run(out, args[1:])
 	}
-	return fmt.Errorf("brig host has no %q command; it has status, env, verify, introspection and enroll", clean(args[0]))
+	return fmt.Errorf("brig host has no %q command; it has status, env, verify, introspection, enroll and leave", clean(args[0]))
 }
 
 // clean makes a word safe to put in a message: control characters go.

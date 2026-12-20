@@ -141,7 +141,8 @@ If the host record for the deployment is a managed host's, made by
 [`brig host enroll`](#brig-host-enroll), `brig login` keeps it, sends no
 enrollment request, and prints `Host enrollment skipped` with the reason. You
 are still signed in. A host record that Brig cannot read is treated the same
-way, as it may be a managed host's.
+way, as it may be a managed host's. [`brig host leave`](#brig-host-leave)
+deletes a managed host's record.
 
 ## The host lease
 
@@ -305,11 +306,13 @@ from the dashboard.
 `brig logout` also deletes the host record for that deployment from the
 keychain. It keeps a managed host's record, made by
 [`brig host enroll`](#brig-host-enroll), and says so: that record is not the
-sign-in's. A host record that it cannot read may be a managed host's, so
-`brig logout` keeps that one too. It stops the reporting agent, which can be a
-laptop's, and says how to remove the record later: run `brig logout` again once
-the keychain can read it, or delete the `brig host` item with the account that
-the message names. It still logs out of the sign-in.
+sign-in's, and [`brig host leave`](#brig-host-leave) deletes it. A host record
+that it cannot read may be a managed host's, so `brig logout` keeps that one
+too. It stops the reporting agent, which can be a laptop's, and says how to
+remove the record later: run `brig logout` again once the keychain can read
+it, or run `brig host leave URL --unreadable`, which deletes the `brig host`
+item with the account that the message names. It still logs out of the
+sign-in.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the
@@ -323,6 +326,7 @@ brig host status [URL] [--json]
 brig host env [URL]
 brig host introspection status|enable|disable [URL]
 brig host enroll URL --token-file PATH [--trust-env]
+brig host leave [URL] [--unreadable]
 ```
 
 `brig host` shows what the host record that `brig login` keeps holds. The
@@ -406,7 +410,8 @@ host records itself refuses to replace a record of the other kind, so a record
 that `brig login` saves while the enrollment request is out is kept too, and
 Brig says that the token is spent. It may enroll again over its own managed
 record, and the signing key pinned at the first
-enrollment stays pinned. If the deployment enrolled the host and Brig cannot
+enrollment stays pinned. To enroll with a deployment whose signing key
+changed, run [`brig host leave`](#brig-host-leave) first. If the deployment enrolled the host and Brig cannot
 keep the record, the answer is lost, or the answer is HTTP 500 or above, such
 as a gateway's 502 or 504 that can come after the deployment enrolled the
 host, Brig says so: the token may be spent, and a new one is needed. If the deployment answers that it revoked the host,
@@ -435,6 +440,42 @@ that item fails, Brig goes on.
 Nothing serves a managed host yet. No run, reporting agent or command uses its
 record: `brig run` on such a host goes as on a host with no record, and no
 reporting agent starts for it.
+
+### `brig host leave`
+
+```bash
+brig host leave [URL] [--unreadable]
+```
+
+`brig host leave` deletes a managed host's record, for a server that is
+retired or must enroll again, for example because the Control Room's signing
+key changed. `URL` is resolved as for the other `brig host` commands. It
+writes the reporting agent's stop marker and waits for a running agent as
+`brig logout` does, then deletes the stored leases, then the record. Once the
+record is gone and no agent runs, it removes the stop marker, so
+`brig host status` says that the host is not enrolled. It does not touch
+running sandboxes, and says so.
+
+It sends nothing to the deployment. Until an administrator revokes the host in
+the Control Room, the deployment still accepts the host key that the record
+held, so Brig prints the host name and the connector id to revoke. It never
+prints a key or a token.
+
+It asks nothing, as a server has nobody to answer, and waits at most 30
+seconds for each keyring call. If the keyring does not answer, or the record
+cannot be deleted, it exits `1` and says what it did and what is left. Running
+it again finishes the job. With no record it says that the host is not
+enrolled with that `URL`, deletes leftover leases and a leftover stop marker,
+and exits `0`, so a script can run it twice.
+
+It refuses a record that `brig login` made, which holds the policy its runs
+obey, and points to `brig logout`. It refuses the revocation marker that
+`brig login` leaves, with the text `brig host enroll` uses for it. A record
+that Brig cannot read may be of either kind, so it is refused too, with the
+reason and the keychain account of the item. `--unreadable` deletes such a
+record and nothing else. If the record was a laptop's, that throws away the
+policy its runs obeyed and the signing key it pinned. Given for a record that
+can be read, `--unreadable` is refused and Brig says that it is not needed.
 
 ### `brig host introspection`
 

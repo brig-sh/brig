@@ -923,7 +923,8 @@ this platform`, and `brig login`, in Brig Enterprise, fails before it
 contacts the deployment. `brig host enroll`, which enrolls a server as a
 managed host in Brig Enterprise, keeps its host record in the keyring too, so
 on such a server it refuses before it sends the enrollment token, and the
-token is not spent. Brig does not keep a secret in a file of its own instead.
+token is not spent. `brig host leave` deletes that record from the keyring
+again. Brig does not keep a secret in a file of its own instead.
 
 On Linux today, `brig secret`, `brig login` and `brig host enroll` need a
 Secret Service keyring.
