@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -595,5 +597,62 @@ func TestAPayloadThatFailsItsChecksumIsRefused(t *testing.T) {
 	d.apiBase = srv.URL + "/v1"
 	if _, _, err := d.Get(context.Background(), "brig-s-a"); err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("a payload with a wrong checksum: %v", err)
+	}
+}
+
+// Renewal takes a create-only write as its lock across processes, so a
+// create must be one conditional request. Many creates of one id at once
+// leave exactly one winner, every other gets ErrExists, the winner's value
+// is the one stored, and no create reads the secret before it writes.
+func TestConcurrentCreatesOfOneIDHaveOneWinner(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	if _, err := d.Token(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	// Every create request waits until all n have arrived, so they are at
+	// the server together and none is answered before another is sent.
+	var arrived sync.WaitGroup
+	arrived.Add(n)
+	inner := f.api.Config.Handler
+	f.api.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/secrets") {
+			arrived.Done()
+			arrived.Wait()
+		}
+		inner.ServeHTTP(w, r)
+	})
+	errs := make([]error, n)
+	var done sync.WaitGroup
+	for i := range n {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			errs[i] = d.Put(context.Background(), "brig-s-lock", []byte("value-"+strconv.Itoa(i)), remote.Meta{}, remote.CreateOnly)
+		}()
+	}
+	done.Wait()
+	winner := -1
+	for i, err := range errs {
+		switch {
+		case err == nil && winner >= 0:
+			t.Fatalf("creates %d and %d both succeeded", winner, i)
+		case err == nil:
+			winner = i
+		case !errors.Is(err, remote.ErrExists):
+			t.Errorf("create %d: %v, want ErrExists", i, err)
+		}
+	}
+	if winner < 0 {
+		t.Fatal("no create succeeded")
+	}
+	v, _, err := d.Get(context.Background(), "brig-s-lock")
+	if err != nil || string(v) != "value-"+strconv.Itoa(winner) {
+		t.Fatalf("the stored value is %q, %v; want the winner's", v, err)
+	}
+	if got := f.callsMatching("GET /v1/projects/" + f.project + "/secrets/brig-s-lock"); got != 2 {
+		// The Get above reads the secret and its latest version.
+		t.Fatalf("%d reads of the secret; a create read it before writing", got-2)
 	}
 }
