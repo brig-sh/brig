@@ -105,8 +105,8 @@ type ManagedPolicy struct {
 // when its digest is digest, and ErrPolicyNotLeased otherwise. An entry whose
 // spec this build cannot load is ErrPolicyUnreadable. It never falls back to
 // another revision or to any other policy of the host: a sandbox runs under
-// the revision it was created for, or not at all. The
-// result shares memory with the lease and is for reading only.
+// the revision it was created for, or not at all. The result shares memory
+// with the lease and is for reading only.
 func (l ManagedLease) SandboxPolicy(scope string, revision int64, digest string) (ManagedPolicy, error) {
 	for _, p := range l.policies {
 		if p.Scope == scope && p.Revision == revision && p.Digest == digest {
@@ -143,8 +143,10 @@ func (l ManagedLease) SandboxPolicy(scope string, revision int64, digest string)
 // itself is not one to act on in part. An entry that is sound but whose spec
 // this build cannot load is not that: it is kept, and SandboxPolicy refuses it.
 // Otherwise one policy written for a newer brig would cost the host its whole
-// lease, and with it the right to be told to stop a sandbox. An expired lease is valid, as for
-// VerifyLease; ask Expired. Every error matches ErrLeaseInvalid.
+// lease, and with it the right to be told to stop a sandbox.
+//
+// An expired lease is valid, as for VerifyLease; ask Expired. Every error
+// matches ErrLeaseInvalid.
 func VerifyManagedLease(rec HostRecord, statement, signature []byte, keyID string, now time.Time) (ManagedLease, error) {
 	if rec.Algorithm() != compsig.Algorithm {
 		return ManagedLease{}, ErrSigningAlgorithm
@@ -257,7 +259,7 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 	if nonEmptyString(meta["name"], &name) && name != slug {
 		return ManagedPolicy{}, ErrPolicy
 	}
-	p.unreadable = len(doc) != 4 || len(meta) != 1 || name == "" || v1alpha1.CheckName(slug) != nil ||
+	p.unreadable = len(doc) != 4 || len(meta) != 1 || name == "" ||
 		!nonEmptyString(doc["apiVersion"], &apiVersion) || apiVersion != v1alpha1.APIVersion ||
 		!nonEmptyString(doc["kind"], &kind) || kind != v1alpha1.Kind
 	if p.unreadable {
@@ -270,12 +272,16 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 	return p, nil
 }
 
-// slugShape reports whether s holds only what a scope's slug may: lower-case
-// letters, digits and hyphens. Whether this build's loader takes the name is a
-// separate question: it refuses on and 2025, which YAML reads as other types.
+// slugShape reports whether s holds only what a policy name may: lower-case
+// letters and digits, and after the first character dots, dashes and
+// underscores. Whether this build's loader takes the name is a separate
+// question: it refuses on and 2025, which YAML reads as other types.
 func slugShape(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if c := s[i]; c != '-' && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+		switch c := s[i]; {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case (c == '.' || c == '-' || c == '_') && i > 0:
+		default:
 			return false
 		}
 	}
