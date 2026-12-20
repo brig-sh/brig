@@ -543,10 +543,24 @@ func entryRuntime(entry sessionEntry, kind string) string {
 	if entry.Runtime != "" {
 		return entry.Runtime
 	}
-	if on := unrecordedRuntime(); on != "" && kind == "hull" {
+	// A reader with no runtime, as brig ls on a host with none, is no
+	// runtime's, so it reads such an entry as the runtime that booted it.
+	if on := unrecordedRuntime(); on != "" && (kind == "hull" || kind == "") {
 		return on
 	}
 	return kind
+}
+
+// RecordedOn is the runtime the session index records the sandbox vmName on,
+// as a reader on kind reads it (see entryRuntime), and false when no entry
+// names it. brig rm --forget asks it with no runtime to ask runtimeRefusal
+// with.
+func RecordedOn(vmName, kind string) (string, bool) {
+	entry, ok := recordedEntry(vmName)
+	if !ok {
+		return "", false
+	}
+	return entryRuntime(entry, kind), true
 }
 
 // recordedEntry is the session index entry of the sandbox vmName, and false
@@ -698,6 +712,9 @@ type OtherRuntimeSession struct {
 // their sandboxes, and without a row a session whose runtime is gone is one
 // the reader cannot find to forget. An entry that records no runtime is read
 // as entryRuntime says, so hull on Linux keeps and shows one of nerdctl's.
+// kind is "" when no runtime is found: every session is then of another
+// runtime, except one that records none on macOS, which is no runtime's to
+// name.
 func OtherRuntimeSessions(kind string) []OtherRuntimeSession {
 	var out []OtherRuntimeSession
 	for key, entry := range readSessionIndex() {
