@@ -212,7 +212,7 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 			strings.ToUpper(prefix) + "abc", // not the canonical spelling
 		}
 		for _, id := range foreign {
-			must(t, d.Put(ctx, id, value(t), remote.Meta{}, remote.CreateOnly))
+			plant(t, d, id)
 		}
 		if got := names(t, s); !slices.Equal(got, []string{"a-token", "b-token"}) {
 			t.Fatalf("List: %v, want [a-token b-token]", got)
@@ -353,7 +353,7 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 
 		echo.unsupported, echo.onRead = false, true
 		got := append(value(t), "&<>\"\\\n\x01"...)
-		must(t, d.Put(context.Background(), prefix+"read", got, remote.Meta{}, remote.CreateOnly))
+		plantValue(t, d, prefix+"read", got)
 		_, err = s.Read("read")
 		if err == nil {
 			t.Fatal("Read through an echoing driver succeeded")
@@ -405,6 +405,32 @@ func cleanup(t *testing.T, d remote.Driver, prefix string) {
 			}
 		}
 	})
+}
+
+// plant writes id through the driver, as another program would, and deletes
+// it by its exact id when the test ends.
+//
+// cleanup cannot be relied on for it. It lists under the prefix as the
+// codec spells it, in lower case, and an id planted in another case or
+// outside the codec is not under that prefix on a provider that compares ids
+// with case: every run against such a provider left the upper-case id
+// behind.
+func plant(t *testing.T, d remote.Driver, id string) {
+	t.Helper()
+	plantValue(t, d, id, value(t))
+}
+
+// plantValue is plant with the value given.
+func plantValue(t *testing.T, d remote.Driver, id string, v []byte) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), remote.DefaultTimeout)
+		defer cancel()
+		if err := d.Delete(ctx, id); err != nil && !errors.Is(err, remote.ErrNotFound) {
+			t.Errorf("cleaning up %s: %v", id, err)
+		}
+	})
+	must(t, d.Put(context.Background(), id, v, remote.Meta{}, remote.CreateOnly))
 }
 
 // value returns a value no other call writes, so a read that returns another
