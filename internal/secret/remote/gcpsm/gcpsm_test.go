@@ -23,7 +23,22 @@ import (
 )
 
 func TestTheDriverPassesTheConformanceSuite(t *testing.T) {
-	remotetest.RunDriverConformance(t, func(t *testing.T) remote.Driver { return newFake(t).driver(t) })
+	remotetest.RunDriverConformance(t, func(t *testing.T) remote.Driver {
+		f := newFake(t)
+		return damager{f.driver(t), f}
+	})
+}
+
+// damager is the driver with the fake's way to leave a secret with no
+// version, so the conformance suite checks a damaged id against this driver.
+type damager struct {
+	*Driver
+	f *fake
+}
+
+func (d damager) Damage(_ context.Context, id string) error {
+	d.f.put(id, nil, nil)
+	return nil
 }
 
 // Secret Manager compares ids with case, as the fake does, so the suite's
@@ -32,7 +47,7 @@ func TestTheDriverPassesTheConformanceSuite(t *testing.T) {
 func TestTheConformanceSuiteLeavesNothingBehind(t *testing.T) {
 	f := newFake(t)
 	t.Run("suite", func(t *testing.T) {
-		remotetest.RunDriverConformance(t, func(t *testing.T) remote.Driver { return f.driver(t) })
+		remotetest.RunDriverConformance(t, func(t *testing.T) remote.Driver { return damager{f.driver(t), f} })
 	})
 	if ids := f.ids(); len(ids) != 0 {
 		t.Fatalf("the suite left %v in the project", ids)
@@ -390,19 +405,72 @@ func TestAnUpdateKeepsAnnotationsThatAreNotBrigs(t *testing.T) {
 	}
 }
 
-// A secret with no version, or whose latest version is disabled, has no
-// value, and reads as absent.
-func TestASecretWithNoEnabledVersionIsNotFound(t *testing.T) {
+// A secret whose latest version is disabled has no value, and reads as
+// absent, as does one that is not there.
+func TestASecretWhoseLatestVersionIsDisabledIsNotFound(t *testing.T) {
 	f := newFake(t)
 	d := f.driver(t)
-	f.put("brig-s-empty", nil, nil)
 	f.put("brig-s-off", nil, []byte("v"))
 	f.secrets["brig-s-off"].disabled = true
-	for _, id := range []string{"brig-s-empty", "brig-s-off", "brig-s-missing"} {
+	for _, id := range []string{"brig-s-off", "brig-s-missing"} {
 		if _, _, err := d.Get(context.Background(), id); !errors.Is(err, remote.ErrNotFound) {
 			t.Errorf("Get %s: %v, want ErrNotFound", id, err)
 		}
 	}
+}
+
+// A secret with no version is half a create, and the API answers its access
+// with the 404 of a secret that is not there. The driver gets the secret to
+// tell them apart, and reports it damaged: a create of it still finds it
+// there, an update writes its value, and a delete removes it.
+func TestASecretWithNoVersionIsDamaged(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	s := store(t, d, "brig-s-")
+	ctx := context.Background()
+	f.put("brig-s-empty", nil, nil)
+	f.put("brig-s-gone", nil, nil)
+	if _, _, err := d.Get(ctx, "brig-s-empty"); !errors.Is(err, remote.ErrDamaged) || errors.Is(err, remote.ErrNotFound) {
+		t.Fatalf("Get of a secret with no version: %v, want ErrDamaged", err)
+	}
+	if err := s.Create("empty", []byte("value-create")); !errors.Is(err, remote.ErrExists) {
+		t.Fatalf("Create of a damaged secret: %v, want ErrExists: it is not adopted", err)
+	}
+	if err := s.Update("empty", []byte("value-healed")); err != nil {
+		t.Fatalf("Update of a damaged secret: %v, want it healed", err)
+	}
+	readIs(t, s, "empty", "value-healed")
+	if err := s.Delete("gone"); err != nil {
+		t.Fatalf("Delete of a damaged secret: %v", err)
+	}
+	if _, err := s.Read("gone"); !errors.Is(err, remote.ErrNotFound) {
+		t.Fatalf("Read after the delete: %v, want ErrNotFound", err)
+	}
+}
+
+// A create whose first version fails, and whose delete of the empty secret
+// fails too, returns an error that says both, and leaves a secret with no
+// version. That secret reads as damaged, not as absent, and the next update
+// heals it.
+func TestAFailedCleanupDeleteLeavesADamagedSecretThatAnUpdateHeals(t *testing.T) {
+	f := newFake(t)
+	f.failVersion, f.failDelete = http.StatusInternalServerError, http.StatusInternalServerError
+	s := store(t, f.driver(t), "brig-s-")
+	err := s.Create("gh-token", []byte("value-half"))
+	if err == nil || !strings.Contains(err.Error(), "deleting the empty secret") {
+		t.Fatalf("a create whose version and delete failed: %v", err)
+	}
+	f.lockedSet(func() { f.failVersion, f.failDelete = 0, 0 })
+	if _, err := s.Read("gh-token"); !errors.Is(err, remote.ErrDamaged) {
+		t.Fatalf("Read of what the create left: %v, want ErrDamaged", err)
+	}
+	if err := s.Create("gh-token", []byte("value-again")); !errors.Is(err, remote.ErrExists) {
+		t.Fatalf("Create over what the create left: %v, want ErrExists", err)
+	}
+	if err := s.Update("gh-token", []byte("value-whole")); err != nil {
+		t.Fatal(err)
+	}
+	readIs(t, s, "gh-token", "value-whole")
 }
 
 // A create whose first version fails deletes the empty secret it made, so

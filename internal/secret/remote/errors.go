@@ -34,6 +34,8 @@ func (s *Store) fail(ctx context.Context, op, name string, value []byte, err err
 		return ErrNotFound
 	case errors.Is(err, ErrExists):
 		return ErrExists
+	case errors.Is(err, ErrDamaged):
+		return ErrDamaged
 	}
 	e := &driverError{
 		op:          op,
