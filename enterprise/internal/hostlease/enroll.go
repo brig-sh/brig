@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
-	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 )
 
@@ -83,6 +82,11 @@ type Deps struct {
 	// report batches with. The default is compsig.GenerateKey. The public half
 	// goes to the deployment at enrollment and the private half into the record.
 	GenerateReportingKey func() (*compsig.PrivateKey, error)
+	// TPM makes the ECDSA half of a managed host's key; nil, the default, is
+	// no TPM. Enroll, for a laptop, never uses it.
+	TPM TPM
+	// Key is where a managed enrollment makes the host's key.
+	Key KeyChoice
 }
 
 func (d Deps) withDefaults() Deps {
@@ -131,8 +135,10 @@ type HostRecord struct {
 	// ReportingKeyID, ReportingKey and ReportingCustody are the host's own
 	// signing key, the one it signs its report batches with. ReportingKey is the
 	// secret half, kept in the keychain beside the host key; the others are safe
-	// to show. A record written before this field was added holds none, and such
-	// a host reports nothing until the next brig login mints one.
+	// to show. For a key whose ECDSA half is in the TPM it holds the ML-DSA-87
+	// seed and the TPM key reference instead; see HostRecord.Signer. A record
+	// written before this field was added holds none, and such a host reports
+	// nothing until the next brig login mints one.
 	ReportingKeyID   string `json:"reporting_key_id,omitempty"`
 	ReportingKey     string `json:"reporting_key,omitempty"`
 	ReportingCustody string `json:"reporting_custody,omitempty"`
@@ -174,6 +180,9 @@ type HostRecord struct {
 	// brig login reads it to ask about contain before the record is stored, and
 	// afterwards only the lease says what the deployment grants.
 	Offered []string `json:"-"`
+	// NoTPM is why a managed enrollment made the key in software rather than
+	// in the TPM, or nil. It is not kept: brig host enroll shows it once.
+	NoTPM error `json:"-"`
 }
 
 // The answers HostRecord.Contain holds.
@@ -201,9 +210,10 @@ type enrollRequest struct {
 
 // enrollSigningKey is the host's own signing key as the enroll request carries
 // it: the algorithm, the public half as base64, and the custody grade of how
-// the private half is held. The grade is user-readable, the one an in-memory
-// key reports: the server records with every later batch that the key is a
-// value any process of the user can read.
+// the private half is held. The grade is the one the key's signer reports:
+// user-readable for a key the record holds whole, which any process of the
+// user can read, and hardware for one whose ECDSA half is in the TPM. The
+// server records it with every later batch.
 type enrollSigningKey struct {
 	Algorithm string `json:"algorithm"`
 	PublicKey string `json:"public_key"`
@@ -260,7 +270,7 @@ func (e errorResponse) is(code string) bool {
 // and its text is safe to show: it holds no token and no key.
 func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token string) (HostRecord, error) {
 	deps = deps.withDefaults()
-	e, err := newEnrollment(deps)
+	e, err := newEnrollment(deps, false)
 	if err != nil {
 		return HostRecord{}, err
 	}
@@ -298,15 +308,15 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 // a successful enrollment, never written on a request that then fails.
 type enrollment struct {
 	host, mid string
-	key       *compsig.PrivateKey
-	keyStr    string
+	key       hostKey
 	body      []byte
 }
 
-// newEnrollment reads the host name and the machine id, mints the signing key
-// and builds the body. Brig enrolls a laptop and a managed host with the same
-// body, so the deployment reads both the same way.
-func newEnrollment(deps Deps) (enrollment, error) {
+// newEnrollment reads the host name and the machine id, mints the signing key,
+// in the TPM for a managed host when deps says so, and builds the body. Brig
+// enrolls a laptop and a managed host with the same body, so the deployment
+// reads both the same way.
+func newEnrollment(deps Deps, managed bool) (enrollment, error) {
 	host, err := deps.Hostname()
 	host = strings.ToLower(strings.TrimSpace(host))
 	if errors.Is(err, ErrInvalidHostName) {
@@ -319,24 +329,20 @@ func newEnrollment(deps Deps) (enrollment, error) {
 	if err != nil {
 		return enrollment{}, err
 	}
-	reportKey, err := deps.GenerateReportingKey()
+	key, err := makeKey(deps, managed)
 	if err != nil {
-		return enrollment{}, errors.New("cannot generate the host's signing key")
-	}
-	reportKeyStr, err := reportKey.MarshalString()
-	if err != nil {
-		return enrollment{}, errors.New("cannot encode the host's signing key")
+		return enrollment{}, err
 	}
 	signing := &enrollSigningKey{
 		Algorithm: compsig.Algorithm,
-		PublicKey: base64.StdEncoding.EncodeToString(reportKey.Public()),
-		Custody:   hoststmt.CustodyUserReadable,
+		PublicKey: base64.StdEncoding.EncodeToString(key.signer.Public()),
+		Custody:   key.signer.Custody(),
 	}
 	body, err := json.Marshal(enrollRequest{Host: host, MachineID: mid, HardwareSerial: deps.HardwareSerial(), BrigVersion: deps.Version, SigningKey: signing})
 	if err != nil {
 		return enrollment{}, errors.New("cannot build the enrollment request")
 	}
-	return enrollment{host: host, mid: mid, key: reportKey, keyStr: reportKeyStr, body: body}, nil
+	return enrollment{host: host, mid: mid, key: key, body: body}, nil
 }
 
 // post sends the request to path of d with token as the bearer, and returns
@@ -391,11 +397,12 @@ func (e enrollment) record(deps Deps, d nofireauth.Deployment, raw []byte, manag
 		SigningKeyID:     r.Signing.KeyID,
 		SigningPublicKey: pub,
 		SigningAlgorithm: compsig.Algorithm,
-		ReportingKeyID:   e.key.KeyID(),
-		ReportingKey:     e.keyStr,
-		ReportingCustody: hoststmt.CustodyUserReadable,
+		ReportingKeyID:   e.key.signer.KeyID(),
+		ReportingKey:     e.key.stored,
+		ReportingCustody: e.key.signer.Custody(),
 		EnrolledAt:       deps.Now().UTC(),
 		Offered:          r.Capabilities,
+		NoTPM:            e.key.noTPM,
 	}
 	if managed {
 		// Only a managed record carries these, so a laptop's stored record

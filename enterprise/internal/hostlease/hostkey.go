@@ -4,8 +4,10 @@
 package hostlease
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 
@@ -170,4 +172,99 @@ type tpmSigner struct{ HostSigner }
 func (s tpmSigner) Sign(statement []byte) ([]byte, error) {
 	sig, err := s.HostSigner.Sign(statement)
 	return sig, tpmError(err)
+}
+
+// KeyChoice is where a managed enrollment makes the host's key.
+type KeyChoice int
+
+const (
+	// KeyTPMIfAny makes the key in the TPM when one is usable, and in
+	// software when tpmkey.ErrUnavailable says there is none, with the reason
+	// in HostRecord.NoTPM.
+	KeyTPMIfAny KeyChoice = iota
+	// KeyRequireTPM refuses to enroll unless the key is made in the TPM.
+	KeyRequireTPM
+	// KeySoftware makes the key in software and never opens the TPM.
+	KeySoftware
+)
+
+// ErrTPMFailed is a TPM that is there and failed to make the new key or to
+// sign with it. The enrollment stops before the request, rather than fall
+// back to a software key the operator did not ask for.
+var ErrTPMFailed = errors.New("the TPM failed to make the host's signing key")
+
+// hostKey is a new key of this host: its signer, its record form, and why it
+// is in software when the TPM was asked first.
+type hostKey struct {
+	signer HostSigner
+	stored string
+	noTPM  error
+}
+
+// makeKey makes the host's new key and checks it with a test signature. Only
+// a managed enrollment uses the TPM; a laptop's key stays in software.
+func makeKey(deps Deps, managed bool) (hostKey, error) {
+	if !managed || deps.Key == KeySoftware {
+		return softwareKey(deps, nil)
+	}
+	if deps.TPM == nil {
+		if deps.Key == KeyRequireTPM {
+			return hostKey{}, fmt.Errorf("%w: Brig uses a TPM on Linux only", tpmkey.ErrUnavailable)
+		}
+		return softwareKey(deps, nil)
+	}
+	k, err := deps.TPM.Create()
+	if errors.Is(err, tpmkey.ErrUnavailable) {
+		if deps.Key == KeyRequireTPM {
+			return hostKey{}, err
+		}
+		return softwareKey(deps, err)
+	}
+	if err != nil {
+		return hostKey{}, fmt.Errorf("%w: %w", ErrTPMFailed, err)
+	}
+	seed := make([]byte, compsig.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		return hostKey{}, errors.New("cannot generate the host's signing key")
+	}
+	s, err := k.Signer(seed)
+	if err == nil {
+		err = selfTest(s)
+	}
+	if err != nil {
+		return hostKey{}, fmt.Errorf("%w: %w", ErrTPMFailed, err)
+	}
+	return hostKey{signer: tpmSigner{s}, stored: encodeTPMKey(seed, k.Ref())}, nil
+}
+
+func softwareKey(deps Deps, noTPM error) (hostKey, error) {
+	key, err := deps.GenerateReportingKey()
+	if err != nil {
+		return hostKey{}, errors.New("cannot generate the host's signing key")
+	}
+	s := hoststmt.NewMemorySigner(key)
+	if err := selfTest(s); err != nil {
+		return hostKey{}, err
+	}
+	stored, err := key.MarshalString()
+	if err != nil {
+		return hostKey{}, errors.New("cannot encode the host's signing key")
+	}
+	return hostKey{signer: s, stored: stored, noTPM: noTPM}, nil
+}
+
+// selfTest signs a fixed message with a new key and verifies the composite
+// signature with the key's own public half, before the public half goes to
+// the deployment and the token is spent on it.
+func selfTest(s HostSigner) error {
+	msg := []byte("brig host key self-test")
+	sig, err := s.Sign(msg)
+	if err != nil {
+		return fmt.Errorf("the host's new signing key cannot sign: %w", err)
+	}
+	pub, err := compsig.ParsePublicKey(s.Public())
+	if err != nil || !pub.Verify(msg, sig) {
+		return errors.New("the host's new signing key made a signature that does not verify")
+	}
+	return nil
 }

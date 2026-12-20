@@ -10,8 +10,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
@@ -27,10 +30,11 @@ type fakeTPM struct {
 	createErr, openErr, signErr error
 	// cleared makes every key gone, as a TPM clear does.
 	cleared bool
-	// badSig makes the ECDSA half sign the wrong digest.
-	badSig         bool
-	keys           map[string]*ecdsa.PrivateKey
-	creates, opens int
+	// badSig makes the ECDSA half sign the wrong digest; wrongPub makes the
+	// signer report the public key of another key.
+	badSig, wrongPub bool
+	keys             map[string]*ecdsa.PrivateKey
+	creates, opens   int
 }
 
 func (f *fakeTPM) Create() (TPMKey, error) {
@@ -85,7 +89,12 @@ func (k fakeTPMKey) Signer(seed []byte) (HostSigner, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fakeHWSigner{key}, nil
+	s := fakeHWSigner{key: key, pub: key.Public()}
+	if k.f.wrongPub {
+		other, _ := compsig.GenerateKey()
+		s.pub = other.Public()
+	}
+	return s, nil
 }
 
 // fakeEC is the ECDSA half as the TPM holds it: it signs only while the TPM
@@ -109,12 +118,25 @@ func (e fakeEC) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte
 }
 
 // fakeHWSigner reports hardware, as tpmkey.Signer does.
-type fakeHWSigner struct{ key *compsig.PrivateKey }
+type fakeHWSigner struct {
+	key *compsig.PrivateKey
+	pub []byte
+}
 
 func (s fakeHWSigner) Sign(m []byte) ([]byte, error) { return s.key.Sign(m) }
-func (s fakeHWSigner) KeyID() string                 { return s.key.KeyID() }
-func (s fakeHWSigner) Public() []byte                { return s.key.Public() }
+func (s fakeHWSigner) KeyID() string                 { return compsig.KeyID(s.pub) }
+func (s fakeHWSigner) Public() []byte                { return s.pub }
 func (s fakeHWSigner) Custody() string               { return hoststmt.CustodyHardware }
+
+// noTPM are the ErrUnavailable errors tpmkey returns, as it words them.
+var noTPM = map[string]error{
+	"no device": fmt.Errorf("%w: %w", tpmkey.ErrUnavailable,
+		&fs.PathError{Op: "open", Path: "/dev/tpmrm0", Err: syscall.ENOENT}),
+	"no permission": fmt.Errorf("%w: %w", tpmkey.ErrUnavailable,
+		&fs.PathError{Op: "open", Path: "/dev/tpmrm0", Err: syscall.EACCES}),
+	"not a device": fmt.Errorf("%w: /dev/tpmrm0 is not a character device", tpmkey.ErrUnavailable),
+	"no P-384":     fmt.Errorf("%w: the TPM has no ECC P-384", tpmkey.ErrUnavailable),
+}
 
 // tpmRecord is a managed record whose key the fake TPM f holds.
 func tpmRecord(t *testing.T, f *fakeTPM) HostRecord {

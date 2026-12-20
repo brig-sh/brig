@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/login"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/enterprise/internal/tpmkey"
 	"github.com/brig-sh/brig/internal/buildinfo"
 	"github.com/brig-sh/brig/internal/cli"
 	"github.com/brig-sh/brig/internal/wrap"
@@ -40,22 +42,29 @@ var (
 	// euid is the user a token file must belong to. A test cannot chown a
 	// file, so it changes this instead.
 	euid = os.Geteuid
+	// hostTPM is the TPM that holds the ECDSA half of a managed host's key,
+	// nil off Linux. Tests put a fake here, so none opens /dev/tpmrm0.
+	hostTPM = hostlease.SystemTPM()
 )
 
 // maxTokenFile bounds the read of a token. A token is 49 bytes.
 const maxTokenFile = 4 << 10
 
 // enrollCmd is brig host enroll <deployment URL> --token-file PATH
-// [--trust-env]. A server has no person signed in, so an administrator mints a
-// one-time token in the Control Room and the server enrolls with it. Each step
-// that can fail without the network fails before the request, so a token is
-// spent only on a request that can be kept.
+// [--trust-env] [--require-tpm | --software-key]. A server has no person
+// signed in, so an administrator mints a one-time token in the Control Room
+// and the server enrolls with it. Each step that can fail without the
+// network fails before the request, so a token is spent only on a request
+// that can be kept. The host's key is made in the TPM when one is usable,
+// so a copy of the record cannot sign as the host.
 func enrollCmd(out io.Writer, args []string) error {
 	var tokenFile string
-	var trustEnv bool
+	var trustEnv, requireTPM, softwareKey bool
 	arg, help, err := parse("enroll", args, func(fs *flag.FlagSet) {
 		fs.StringVar(&tokenFile, "token-file", "", "")
 		fs.BoolVar(&trustEnv, "trust-env", false, "")
+		fs.BoolVar(&requireTPM, "require-tpm", false, "")
+		fs.BoolVar(&softwareKey, "software-key", false, "")
 	})
 	if err != nil {
 		return err
@@ -65,7 +74,17 @@ func enrollCmd(out io.Writer, args []string) error {
 		return err
 	}
 	if arg == "" || tokenFile == "" {
-		return cli.Usagef("usage: brig host enroll URL --token-file PATH [--trust-env]")
+		return cli.Usagef("usage: brig host enroll URL --token-file PATH [--trust-env] [--require-tpm | --software-key]")
+	}
+	if requireTPM && softwareKey {
+		return cli.Usagef("brig host enroll: --require-tpm and --software-key cannot be given together")
+	}
+	keyChoice := hostlease.KeyTPMIfAny
+	switch {
+	case requireTPM:
+		keyChoice = hostlease.KeyRequireTPM
+	case softwareKey:
+		keyChoice = hostlease.KeySoftware
 	}
 	if err := hostlease.CheckHostNameEnv(); err != nil {
 		return err
@@ -121,7 +140,9 @@ func enrollCmd(out io.Writer, args []string) error {
 	}
 
 	login.PrintProxy(out, d)
-	rec, err := hostlease.EnrollManaged(context.Background(), enrollDeps(), d, token)
+	deps := enrollDeps()
+	deps.TPM, deps.Key = hostTPM, keyChoice
+	rec, err := hostlease.EnrollManaged(context.Background(), deps, d, token)
 	switch {
 	case errors.Is(err, hostlease.ErrRevoked):
 		// As brig login does: a managed record that stands is marked, so
@@ -137,6 +158,11 @@ func enrollCmd(out io.Writer, args []string) error {
 		return fmt.Errorf("%s contained this host, so it was not enrolled. An administrator of %s can release it; then run brig host enroll again", d, d)
 	case errors.Is(err, hostlease.ErrKeyOff):
 		return fmt.Errorf("%s turned this host's key off, so it was not enrolled. An owner or an administrator of %s can reinstate it; then run brig host enroll again", d, d)
+	case errors.Is(err, hostlease.ErrTPMFailed):
+		return fmt.Errorf("%s. Brig sent nothing and the token is not spent. To enroll with a key in software instead, run brig host enroll again with --software-key", clean(err.Error()))
+	case errors.Is(err, tpmkey.ErrUnavailable):
+		// Only --require-tpm turns a missing TPM into a refusal.
+		return fmt.Errorf("--require-tpm is set, and Brig cannot use a TPM here (%s), so it sent nothing and the token is not spent.%s", clean(err.Error()), tpmAccess(err, ""))
 	case err != nil:
 		return errors.New(nofireauth.CleanMessage(err.Error()))
 	}
@@ -172,10 +198,35 @@ func enrollCmd(out io.Writer, args []string) error {
 	row("Team", orNone(clean(rec.Team)))
 	row("Environment", orNone(clean(rec.Environment)))
 	row("Signing key", clean(rec.SigningKeyID)+" (pinned)")
+	row("Key location", keyLocation(rec))
 	row("Key custody", clean(rec.ReportingCustody))
 	row("Containment", "accepted, as a managed host's enrollment requires")
+	if rec.NoTPM != nil {
+		fmt.Fprintf(out, "The host's signing key is in software, in the host record, because Brig cannot use a TPM here (%s). A copy of the record can sign as this host.%s\n",
+			clean(rec.NoTPM.Error()), tpmAccess(rec.NoTPM, " then run brig host enroll again with a new token"))
+	}
 	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host and revoke their credentials.\nNothing serves a managed host yet: no run, agent or command uses this record.\n")
 	return nil
+}
+
+// keyLocation says where the host's own signing key is.
+func keyLocation(rec hostlease.HostRecord) string {
+	if rec.KeyInTPM() {
+		return "TPM (the ECDSA half; the ML-DSA half is in the host record)"
+	}
+	return "software, in the host record"
+}
+
+// tpmAccess is what to do when err says Brig may not open the TPM device, or
+// "" for another cause. then is what to run after, if anything.
+func tpmAccess(err error, then string) string {
+	if !errors.Is(err, fs.ErrPermission) {
+		return ""
+	}
+	if then != "" {
+		then = ";" + then
+	}
+	return " To use the TPM, give the user Brig runs as read and write access to /dev/tpmrm0, usually by adding it to the tss group" + then + "."
 }
 
 // laptopKept is the refusal to replace a record brig login made: marker says
