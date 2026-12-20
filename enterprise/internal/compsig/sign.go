@@ -25,6 +25,9 @@ import (
 // does not know the version refuses the key rather than guess its layout.
 const privateKeyVersion = 1
 
+// SeedSize is the size of the ML-DSA-87 seed, the whole of that half of a key.
+const SeedSize = mldsaSeedSize
+
 // PrivateKey is a composite private key: the ML-DSA-87 half and the ECDSA
 // P-384 half, together with the composite public key bytes they derive.
 //

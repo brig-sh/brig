@@ -64,5 +64,8 @@ func (s *MemorySigner) Sign(statement []byte) ([]byte, error) {
 // KeyID is the id of the wrapped key.
 func (s *MemorySigner) KeyID() string { return s.key.KeyID() }
 
+// Public is the composite public key bytes of the wrapped key.
+func (s *MemorySigner) Public() []byte { return s.key.Public() }
+
 // Custody is always user-readable for an in-memory key.
 func (s *MemorySigner) Custody() string { return CustodyUserReadable }

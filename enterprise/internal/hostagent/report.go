@@ -370,7 +370,7 @@ func (c Config) build(stateDir, gatewayDir string, files hostlease.ReportFiles, 
 	if err := os.MkdirAll(files.Chain, 0o700); err != nil {
 		return nil, nil, err
 	}
-	chain, err := hoststmt.NewChain(files.Chain, p.rec.ConnectorID, p.rec.MachineID, hoststmt.NewMemorySigner(p.signKey))
+	chain, err := hoststmt.NewChain(files.Chain, p.rec.ConnectorID, p.rec.MachineID, p.signer)
 	if err != nil {
 		return nil, nil, err
 	}
