@@ -3,7 +3,6 @@ package keyring
 import (
 	"fmt"
 	"slices"
-	"strings"
 )
 
 // The choice of store is one setting, read here and nowhere else, so it moves
@@ -149,9 +148,15 @@ func Select(c Config, getenv func(string) string, system func(Config) (Store, er
 	return s, nil
 }
 
-// validPrefix checks EnvPrefix: lower-case letters, digits and `-`, from a
-// letter, and not ending in `-`, which Select adds before the segment. The
-// alphabet is the remote id alphabet (see internal/secret/remote).
+// validPrefix checks EnvPrefix: lower-case letters and digits, from a letter.
+//
+// It holds no `-`, and that is what keeps two stores apart. Select puts a `-`
+// after the prefix, so the first `-` of an id ends its prefix. Were a `-`
+// allowed inside one, the stores of two hosts that share a project could
+// nest: under the prefix "brig" a secret's ids begin "brig-s-", and under the
+// prefix "brig-s" they begin "brig-s-s-", which begins with the first. The
+// first store would then list, read and overwrite the second's secrets as
+// its own, and different names would map to one id.
 func validPrefix(p string) error {
 	if len(p) > maxPrefix {
 		return fmt.Errorf("it is %d bytes, and a prefix is at most %d", len(p), maxPrefix)
@@ -160,13 +165,11 @@ func validPrefix(p string) error {
 		c := p[i]
 		switch {
 		case c >= 'a' && c <= 'z':
-		case (c >= '0' && c <= '9' || c == '-') && i > 0:
+		case c >= '0' && c <= '9' && i > 0:
 		default:
-			return fmt.Errorf("a prefix holds lower-case letters, digits and -, and starts with a letter")
+			return fmt.Errorf("a prefix holds lower-case letters and digits, and starts with a letter. " +
+				"It holds no -: brig adds one after it, and that is what keeps the ids of two prefixes apart")
 		}
-	}
-	if strings.HasSuffix(p, "-") {
-		return fmt.Errorf("a prefix does not end with -; brig adds one")
 	}
 	return nil
 }
