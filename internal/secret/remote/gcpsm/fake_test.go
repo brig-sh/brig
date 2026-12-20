@@ -17,8 +17,9 @@ import (
 
 // fake is just enough of the metadata server and the Secret Manager API v1
 // for the driver: the token, create with its conflict, addVersion, access of
-// the latest version, get, patch of the annotations, delete, and list with a
-// filter and pages, each with the status codes the real API returns. It is in
+// the latest version, get, patch of the annotations, delete, list with a
+// filter and pages, and the list and destroy of versions, each with the
+// status codes the real API returns. It is in
 // a _test.go file, so no binary can link it.
 type fake struct {
 	t       *testing.T
@@ -42,6 +43,8 @@ type fake struct {
 	noFlavor bool
 	// failVersion makes every addVersion fail with this status.
 	failVersion int
+	// failDestroy makes every destroy of a version fail with this status.
+	failDestroy int
 	// forbid makes every API call fail with 403, with forbidMessage as
 	// error.message when it is set.
 	forbid        bool
@@ -66,8 +69,23 @@ type fakeSecret struct {
 	annotations map[string]string
 	created     time.Time
 	seq         int
-	versions    [][]byte
-	disabled    bool
+	// versions are the payloads by version number less one; a destroyed
+	// version's payload is nil. states are their states: ENABLED or
+	// DESTROYED.
+	versions [][]byte
+	states   []string
+	disabled bool
+}
+
+// enabled returns the numbers of the versions of s that are not destroyed.
+func (s *fakeSecret) enabled() []int {
+	var out []int
+	for i, st := range s.states {
+		if st != "DESTROYED" {
+			out = append(out, i+1)
+		}
+	}
+	return out
 }
 
 // newFake starts the two servers, stopped when the test ends.
@@ -285,7 +303,28 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 			return
 		}
 		s.versions = append(s.versions, v)
-		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, len(s.versions))})
+		s.states = append(s.states, "ENABLED")
+		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, len(s.versions)),
+			"state": "ENABLED"})
+	case verb == "versions" && colon == "" && r.Method == http.MethodGet:
+		f.versions(w, r, s, fail)
+	case strings.HasPrefix(verb, "versions/") && strings.HasSuffix(verb, ":destroy") && r.Method == http.MethodPost:
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(verb, "versions/"), ":destroy"))
+		if err != nil || n < 1 || n > len(s.versions) {
+			fail(http.StatusNotFound, "NOT_FOUND", "Secret Version ["+r.URL.Path+"] not found.")
+			return
+		}
+		if f.failDestroy != 0 {
+			fail(f.failDestroy, "INTERNAL", "could not destroy the version")
+			return
+		}
+		if s.states[n-1] == "DESTROYED" {
+			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "Secret Version is in DESTROYED state.")
+			return
+		}
+		s.versions[n-1], s.states[n-1] = nil, "DESTROYED"
+		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, n),
+			"state": "DESTROYED"})
 	case verb == "versions/latest:access" && r.Method == http.MethodGet:
 		if len(s.versions) == 0 {
 			fail(http.StatusNotFound, "NOT_FOUND", "Secret Version [projects/"+f.number+"/secrets/"+id+"/versions/latest] not found.")
@@ -293,6 +332,10 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 		}
 		if s.disabled {
 			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "Secret Version is in DISABLED state.")
+			return
+		}
+		if s.states[len(s.states)-1] == "DESTROYED" {
+			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "Secret Version is in DESTROYED state.")
 			return
 		}
 		v := s.versions[len(s.versions)-1]
@@ -303,6 +346,46 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 	default:
 		fail(http.StatusNotFound, "NOT_FOUND", "no such method")
 	}
+}
+
+// versions serves a page of the versions of s, newest first, as the API
+// lists them. A page token is the offset of the next page.
+func (f *fake) versions(w http.ResponseWriter, r *http.Request, s *fakeSecret, fail func(int, string, string)) {
+	q := r.URL.Query()
+	size, err := strconv.Atoi(q.Get("pageSize"))
+	if err != nil || size <= 0 {
+		fail(http.StatusBadRequest, "INVALID_ARGUMENT", "pageSize")
+		return
+	}
+	if f.pageSize > 0 {
+		size = f.pageSize
+	}
+	from := 0
+	if tok := q.Get("pageToken"); tok != "" {
+		n, err := strconv.Atoi(strings.TrimPrefix(tok, "offset-"))
+		if err != nil || n < 0 || n > len(s.versions) {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "bad page token")
+			return
+		}
+		from = n
+	}
+	to := min(from+size, len(s.versions))
+	var page []map[string]any
+	for i := from; i < to; i++ {
+		n := len(s.versions) - i
+		page = append(page, map[string]any{
+			"name":  fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, s.id, n),
+			"state": s.states[n-1],
+		})
+	}
+	resp := map[string]any{"totalSize": len(s.versions)}
+	if len(page) > 0 {
+		resp["versions"] = page
+	}
+	if to < len(s.versions) {
+		resp["nextPageToken"] = "offset-" + strconv.Itoa(to)
+	}
+	f.reply(w, resp)
 }
 
 // list serves a page. The filter is `name:"x"` alone, matched as the API does:
@@ -363,7 +446,7 @@ func (f *fake) put(id string, annotations map[string]string, value []byte) {
 	f.seq++
 	s := &fakeSecret{id: id, annotations: annotations, created: time.Now(), seq: f.seq}
 	if value != nil {
-		s.versions = [][]byte{value}
+		s.versions, s.states = [][]byte{value}, []string{"ENABLED"}
 	}
 	f.secrets[id] = s
 }
@@ -380,6 +463,24 @@ func (f *fake) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.calls)
+}
+
+// enabledVersions returns the numbers of id's versions that are not
+// destroyed, and whether a destroyed one still holds a payload.
+func (f *fake) enabledVersions(id string) ([]int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.secrets[id]
+	if s == nil {
+		return nil, false
+	}
+	leaked := false
+	for i, st := range s.states {
+		if st == "DESTROYED" && s.versions[i] != nil {
+			leaked = true
+		}
+	}
+	return s.enabled(), leaked
 }
 
 // ids returns the ids the fake holds, sorted.

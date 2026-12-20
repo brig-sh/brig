@@ -963,12 +963,16 @@ and says so.
 **The service account needs these permissions** on the project:
 `secretmanager.secrets.create`, `secretmanager.secrets.get`,
 `secretmanager.secrets.update`, `secretmanager.secrets.list`,
-`secretmanager.secrets.delete`, `secretmanager.versions.add` and
-`secretmanager.versions.access`. `roles/secretmanager.admin` holds all of
-them. `roles/secretmanager.editor` holds all but
-`secretmanager.versions.access`, which `roles/secretmanager.secretAccessor`
-adds. The VM also needs the `cloud-platform` access scope, and the project
-needs the Secret Manager API enabled. A role granted on the project covers
+`secretmanager.secrets.delete`, `secretmanager.versions.add`,
+`secretmanager.versions.access`, `secretmanager.versions.list` and
+`secretmanager.versions.destroy`. The last two are for `update`, which
+destroys the versions it supersedes. `roles/secretmanager.admin` holds the
+first seven. This page has not confirmed which predefined roles
+hold `secretmanager.versions.list` and `secretmanager.versions.destroy`, or
+whether `roles/secretmanager.editor` with
+`roles/secretmanager.secretAccessor` covers all nine, so check the role you
+grant against the list. The VM also needs the `cloud-platform` access scope,
+and the project needs the Secret Manager API enabled. A role granted on the project covers
 every secret in it, not only those under the prefix. The prefix keeps names
 apart, and it is not an access boundary.
 
@@ -1010,9 +1014,12 @@ The limits:
 - A secret's id is at most 127 bytes, prefix included. Every upper-case
   letter, `-` and `_` in the name takes two. Brig refuses a name whose id
   would be longer, and never shortens it.
-- `update` adds a version and destroys none. Earlier values stay in Secret
-  Manager, readable by anyone who may access the secret's versions, until
-  someone destroys them. `delete` deletes the secret and every version.
+- `update` adds a version, then destroys every older version of the secret,
+  so a superseded value cannot be read or enabled again. If a destroy fails,
+  the new value is still stored, `update` fails with an error that says so
+  and names the older version by number, and the next `update` destroys it.
+  The broker writes a renewed credential back the same way. `delete`
+  deletes the secret and every version.
 - `brig secret ls` shows when Brig last wrote a value. A secret written
   outside Brig shows `-`.
 

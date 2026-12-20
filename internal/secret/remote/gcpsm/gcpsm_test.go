@@ -656,3 +656,138 @@ func TestConcurrentCreatesOfOneIDHaveOneWinner(t *testing.T) {
 		t.Fatalf("%d reads of the secret; a create read it before writing", got-2)
 	}
 }
+
+// A create leaves one version, and an update destroys every version but the
+// one it added, so a renewed credential leaves no superseded token readable.
+// A delete removes the secret and every version with it.
+func TestAnUpdateLeavesOneEnabledVersion(t *testing.T) {
+	f := newFake(t)
+	s := store(t, f.driver(t), "brig-s-")
+	if err := s.Create("gh-token", []byte("value-0")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.enabledVersions("brig-s-gh--token"); !slices.Equal(got, []int{1}) {
+		t.Fatalf("versions after a create: %v, want [1]", got)
+	}
+	for i := 1; i <= 3; i++ {
+		if err := s.Update("gh-token", []byte("value-"+strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+		got, leaked := f.enabledVersions("brig-s-gh--token")
+		if !slices.Equal(got, []int{i + 1}) || leaked {
+			t.Fatalf("versions after update %d: %v, leaked %v; want [%d], each older one destroyed", i, got, leaked, i+1)
+		}
+	}
+	readIs(t, s, "gh-token", "value-3")
+	if n := f.callsMatching(":disable"); n != 0 {
+		t.Fatalf("%d versions disabled; a superseded one is destroyed", n)
+	}
+	if err := s.Delete("gh-token"); err != nil {
+		t.Fatal(err)
+	}
+	if ids := f.ids(); len(ids) != 0 {
+		t.Fatalf("a delete left %v", ids)
+	}
+}
+
+// A destroy that fails does not undo the update: the new value is stored,
+// the error says so and names the version still there by number, and the
+// next update destroys it.
+func TestAFailedDestroyIsRetriedByTheNextUpdate(t *testing.T) {
+	f := newFake(t)
+	s := store(t, f.driver(t), "brig-s-")
+	if err := s.Create("gh-token", []byte("value-first")); err != nil {
+		t.Fatal(err)
+	}
+	f.lockedSet(func() { f.failDestroy = http.StatusInternalServerError })
+	err := s.Update("gh-token", []byte("value-second"))
+	if err == nil {
+		t.Fatal("an update whose destroy failed reported success")
+	}
+	for _, want := range []string{"new value", "is stored", "version 1 ", "could not be destroyed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error %q does not say %q", err, want)
+		}
+	}
+	if errors.Is(err, remote.ErrNotFound) || errors.Is(err, remote.ErrExists) {
+		t.Errorf("the error %v reads as a sentinel", err)
+	}
+	readIs(t, s, "gh-token", "value-second")
+	if got, _ := f.enabledVersions("brig-s-gh--token"); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("versions after a failed destroy: %v, want [1 2]", got)
+	}
+
+	f.lockedSet(func() { f.failDestroy = 0 })
+	if err := s.Update("gh-token", []byte("value-third")); err != nil {
+		t.Fatal(err)
+	}
+	got, leaked := f.enabledVersions("brig-s-gh--token")
+	if !slices.Equal(got, []int{3}) || leaked {
+		t.Fatalf("versions after the next update: %v, leaked %v; want [3]", got, leaked)
+	}
+	readIs(t, s, "gh-token", "value-third")
+}
+
+// The versions are listed in pages, so a secret with many older versions,
+// one that kept them before the destroy existed, loses all of them.
+func TestAnUpdateDestroysOlderVersionsOnEveryPage(t *testing.T) {
+	f := newFake(t)
+	f.pageSize = 2
+	d := f.driver(t)
+	f.put("brig-s-x", nil, []byte("value-old"))
+	f.lockedSet(func() {
+		s := f.secrets["brig-s-x"]
+		for range 6 {
+			s.versions = append(s.versions, []byte("value-old"))
+			s.states = append(s.states, "ENABLED")
+		}
+	})
+	if err := d.Put(context.Background(), "brig-s-x", []byte("value-new"), remote.Meta{}, remote.UpdateOnly); err != nil {
+		t.Fatal(err)
+	}
+	if got, leaked := f.enabledVersions("brig-s-x"); !slices.Equal(got, []int{8}) || leaked {
+		t.Fatalf("versions: %v, leaked %v; want [8]", got, leaked)
+	}
+}
+
+// A destroy that fails under a server that quotes its requests puts neither
+// the value nor the token into the error.
+func TestAFailedDestroyCarriesNoValueOrToken(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	s := store(t, d, "brig-s-")
+	if err := s.Create("gh-token", []byte("value-first")); err != nil {
+		t.Fatal(err)
+	}
+	value := []byte("value-that-must-never-be-quoted-on-destroy")
+	f.lockedSet(func() { f.echo, f.failDestroy = true, http.StatusInternalServerError })
+	for name, err := range map[string]error{
+		"store":  s.Update("gh-token", value),
+		"driver": d.Put(context.Background(), "brig-s-gh--token", value, remote.Meta{}, remote.UpdateOnly),
+	} {
+		if err == nil {
+			t.Fatalf("%s: the update succeeded", name)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "could not be destroyed") {
+			t.Errorf("%s: %q is not the destroy's error", name, msg)
+		}
+		for _, form := range valueForms(value) {
+			if strings.Contains(msg, form) {
+				t.Errorf("%s: the error carries the value: %q", name, msg)
+			}
+		}
+		if strings.Contains(msg, "fake-token") || strings.Contains(msg, "Bearer") {
+			t.Errorf("%s: the error carries the token: %q", name, msg)
+		}
+	}
+}
+
+// readIs fails unless name reads as want through s.
+func readIs(t *testing.T, s *remote.Store, name, want string) {
+	t.Helper()
+	v, err := s.Read(name)
+	if err != nil || string(v) != want {
+		t.Fatalf("Read %s: %q, %v; want %q", name, v, err, want)
+	}
+}
