@@ -578,6 +578,68 @@ func TestASuppliedMCPServerWithNoCredentialIsLeftOut(t *testing.T) {
 	}
 }
 
+// A claude-code run under a lease with the nofire server is refused on a run
+// path that cannot route brig.internal to the broker, as a run with an MCP
+// policy of the person's is, and in the same words: before the boot, naming
+// the lease's policy and its server. It is refused while the deployment is
+// unreachable too, when the server would not be served. A run that started
+// in an outage on such a path would be one that is refused as soon as the
+// deployment answers, and its sandbox would have the posture and the MCP
+// configuration of a server it can never reach.
+func TestASuppliedMCPServerRefusesARunPathThatCannotRouteBrigInternal(t *testing.T) {
+	// hull on the vz backend takes its network from vmnet, which routes no
+	// brig.internal. The route mode table says so on every host.
+	const cannot = " is served to the guest at brig.internal, and hull on vz cannot route it: vz takes its network " +
+		"from vmnet, and brig routes brig.internal at the user-mode network gateway that only the hvi backend uses; " +
+		"it runs on hull with the hvi backend (BRIG_HYPERVISOR=hvi) and on nerdctl with urunc; run there"
+	onVZ := func(*profile.Profile, *Options) { t.Setenv("BRIG_HYPERVISOR", "vz") }
+	refused := func(t *testing.T, c *Config, rt *mcpRuntime, want string) {
+		t.Helper()
+		broker := &fakeBroker{}
+		c.broker = broker
+		err := c.EnsureRunning(creds.Set{})
+		if err == nil || err.Error() != want {
+			t.Fatalf("EnsureRunning = %v, want the refusal %q", err, want)
+		}
+		if rt.boots != 0 || len(broker.calls) != 0 {
+			t.Errorf("a refused run booted %d times and asked the broker %v", rt.boots, broker.calls)
+		}
+		// A run of a target asks the same before it asks for an approval,
+		// so nobody approves a run that is refused.
+		if err := c.Refusal(); err == nil || err.Error() != want {
+			t.Errorf("Refusal = %v, want %q", err, want)
+		}
+	}
+
+	// What a policy of the person's is refused with, on the same path.
+	own, rt, _ := leaseRun(t, wideNofire, nil, nil, onVZ)
+	refused(t, own, rt, "each MCP server of policy mine (mcp nofire)"+cannot)
+
+	var runs []MCPCredentialRun
+	for name, hook := range map[string]MCPCredential{
+		"the lease's server is served":   buildsCredential(&runs),
+		"the lease's server is unserved": unreachableLease,
+		"the build has no credential":    nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, rt, _ := leaseRun(t, "", leaseSource(leaseSet(false, true)), hook, onVZ)
+			if served := name == "the lease's server is served"; (len(c.mcp) == 1) != served || (len(c.mcpUnserved) == 1) == served {
+				t.Fatalf("the run serves %+v and leaves %+v unserved: the fixture is wrong", c.mcp, c.mcpUnserved)
+			}
+			refused(t, c, rt, "each MCP server of policy fleet (mcp nofire)"+cannot)
+		})
+	}
+
+	// The same lease on a path that routes brig.internal starts, served or
+	// not, so the refusal above is the path's and not the lease's.
+	for _, hook := range []MCPCredential{buildsCredential(&runs), unreachableLease} {
+		c, rt, _ := leaseRun(t, "", leaseSource(leaseSet(false, true)), hook, nil)
+		if registeredMCP(t, c); rt.boots != 1 {
+			t.Errorf("on hull with hvi the run booted %d times, want 1", rt.boots)
+		}
+	}
+}
+
 // An offline run reaches no broker. A lease's server is left out of it and
 // named, and the run stays offline instead of being refused for a server the
 // person did not ask for.
