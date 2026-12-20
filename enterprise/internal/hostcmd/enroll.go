@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -143,6 +144,17 @@ func enrollCmd(out io.Writer, args []string) error {
 			return fmt.Errorf("%s enrolled this host, but its signing key is not the one the host record pinned, so Brig kept the record as it was. The token is spent; enrolling again needs a new one", d)
 		}
 		return fmt.Errorf("%s enrolled this host, but Brig could not keep the host record: %s. The token is spent; ask an administrator for a new one, then run brig host enroll again", d, clean(err.Error()))
+	}
+	// A fresh enrollment clears what an earlier one left, as brig login does:
+	// the stop marker that brig logout or a refusal wrote would show the new
+	// host as stopped, and the announced state would hide the reporting notice.
+	// Both are non-secret files beside the leases.
+	if ls, err := openLeases(); err == nil {
+		dir := filepath.Dir(ls.Dir())
+		if err := hostlease.RemoveStopMarker(dir, d.String()); err != nil {
+			fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s\n", d, clean(err.Error()))
+		}
+		_ = hostlease.RemoveAnnounced(dir, d.String())
 	}
 	row := func(label, v string) { fmt.Fprintf(out, "%-14s %s\n", label+":", v) }
 	fmt.Fprintf(out, "Host %s is enrolled with %s as a managed host.\n", clean(rec.Host), d)
