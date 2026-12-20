@@ -356,3 +356,22 @@ func TestManagedLeaseTakesEveryPolicyName(t *testing.T) {
 		}
 	}
 }
+
+// A policy with nothing this build enforces is readable: it comes back empty,
+// with what was dropped by name.
+func TestManagedLeaseReadsAPolicyOfRoutesOnly(t *testing.T) {
+	const spec = `{"routes":[]}`
+	sum := sha256.Sum256([]byte(spec))
+	digest := hex.EncodeToString(sum[:])
+	entry := `{"digest":"` + digest + `","document":{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"web"},"spec":` +
+		spec + `},"head_seq":2,"revision":1,"scope":"policy:web"}`
+	stmt := strings.Replace(managedNoPolicies, `"policies":[]`, `"policies":[`+entry+`]`, 1)
+	l, err := verifyManaged(newSigner(t), []byte(stmt), managedNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := l.SandboxPolicy("policy:web", 1, digest)
+	if err != nil || !p.Empty || len(p.Unenforced) != 1 || p.Unenforced[0] != "routes" {
+		t.Errorf("SandboxPolicy = empty %v, unenforced %q, %v; want empty, [routes]", p.Empty, p.Unenforced, err)
+	}
+}
