@@ -84,9 +84,15 @@ func helperCmd(out io.Writer, args []string) error {
 	// No token covers no login, an expired one and a trust store that was
 	// not accepted at brig login: each is fixed only by brig login. A
 	// keychain that does not answer is not: it can answer on the next try.
-	tok, _, timedOut, _ := accessToken(d, login.KeyringWait)
+	// Nor is a store that failed, such as a remote one that answered 403:
+	// brig login reads and writes the same store and would fail the same
+	// way, so the error names the store's failure and not brig login.
+	tok, _, timedOut, _, err := accessToken(d, login.KeyringWait)
 	if timedOut {
 		return fmt.Errorf("%s: the keychain did not answer within %v", verb, login.KeyringWait)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: the login could not be read from brig's secret store: %s", verb, nofireauth.CleanLine(err.Error()))
 	}
 	if tok == "" {
 		return answer(out, actionAnswer{Action: signInText})

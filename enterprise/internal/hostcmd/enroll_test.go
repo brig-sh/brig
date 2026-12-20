@@ -24,6 +24,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/compsig/compsigtest"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/internal/cli"
+	"github.com/brig-sh/brig/internal/secret"
 )
 
 var enrollToken = "crenr_" + strings.Repeat("B", 42) + "_"
@@ -478,7 +479,7 @@ func TestEnrollProvesTheKeyringWritableBeforeTheRequest(t *testing.T) {
 		e := newEnroll(t, nil)
 		openStore = func() (hostlease.Store, error) { return unwritableStore{e.store}, nil }
 		_, err := e.run(e.url, "--token-file", e.tokenFile)
-		if err == nil || !strings.Contains(err.Error(), "cannot write to the keyring") || !strings.Contains(err.Error(), "read-only") || !strings.Contains(err.Error(), "token is not spent") {
+		if err == nil || !strings.Contains(err.Error(), "cannot write to the secret store") || !strings.Contains(err.Error(), "read-only") || !strings.Contains(err.Error(), "token is not spent") {
 			t.Fatalf("err = %v", err)
 		}
 		if e.hits.Load() != 0 {
@@ -586,6 +587,25 @@ func TestEnrollWithNoKeyringNamesWhatIsMissing(t *testing.T) {
 		}
 	}
 	noSecret(t, "error", err.Error()+out, hostlease.HostRecord{})
+	if e.hits.Load() != 0 {
+		t.Error("a request was sent")
+	}
+}
+
+// A chosen store that does not open is refused with its own error, which names
+// the setting, and not as a missing keyring.
+func TestEnrollWithAFailingChosenStoreNamesTheSetting(t *testing.T) {
+	e := newEnroll(t, nil)
+	openStore = func() (hostlease.Store, error) {
+		return nil, &secret.SettingError{Err: errors.New("BRIG_SECRET_STORE=gcp-secret-manager needs BRIG_SECRET_STORE_PREFIX")}
+	}
+	_, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err == nil || !strings.Contains(err.Error(), "needs BRIG_SECRET_STORE_PREFIX") || !strings.Contains(err.Error(), "token is not spent") {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "keyring") {
+		t.Errorf("err blames the keyring: %v", err)
+	}
 	if e.hits.Load() != 0 {
 		t.Error("a request was sent")
 	}

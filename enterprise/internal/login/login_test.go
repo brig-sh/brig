@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -68,9 +69,9 @@ func (m *memLogins) Load(url string) (login.Token, error) {
 		return login.Token{}, login.ErrNotFound
 	}
 	// As the keychain store does: an item that names another deployment
-	// is an error, not a login.
+	// is an error that matches login.ErrDamaged, not a login.
 	if t.URL != url {
-		return login.Token{}, errors.New("the stored login for " + url + " names another deployment")
+		return login.Token{}, fmt.Errorf("the stored login for %s names another deployment: %w", url, login.ErrDamaged)
 	}
 	return t, nil
 }
@@ -465,7 +466,7 @@ func TestLogoutUnreadableLoginIsRemoved(t *testing.T) {
 	m := loginHost(t)
 	s := fakeDeployment(t, fakeas.Options{})
 	m.items[s.URL] = login.Token{URL: s.URL}
-	m.loadErr = errors.New("the stored login is unreadable")
+	m.loadErr = fmt.Errorf("the stored login is unreadable: %w", login.ErrDamaged)
 	err := logoutCmd(io.Discard, []string{s.URL})
 	want := "the stored login for " + s.URL + " is unreadable, so brig removed it without revoking the token. Revoke the token from the dashboard"
 	if err == nil || err.Error() != want || exitCode(err) != exitFailure {
@@ -473,6 +474,62 @@ func TestLogoutUnreadableLoginIsRemoved(t *testing.T) {
 	}
 	if _, ok := m.items[s.URL]; ok {
 		t.Error("the unreadable login is still stored")
+	}
+}
+
+// A login store that does not answer, such as a remote store that timed out
+// or answered 503, says nothing about the login: it may be intact, and its
+// token live. brig logout keeps it, sends nothing, and fails saying what
+// failed, so the next logout can revoke it.
+func TestLogoutKeepsALoginTheStoreFailedToRead(t *testing.T) {
+	m := loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	m.items[s.URL] = login.Token{URL: s.URL, AccessToken: "live", ExpiresAt: time.Now().Add(time.Hour)}
+	m.loadErr = errors.New(`reading "l" in the gcp-secret-manager secret store: Secret Manager answered 503 UNAVAILABLE`)
+	err := logoutCmd(io.Discard, []string{s.URL})
+	if err == nil || exitCode(err) != exitFailure {
+		t.Fatalf("err = %v (exit %d), want a failure", err, exitCode(err))
+	}
+	for _, w := range []string{"cannot read the stored login for " + s.URL, "kept it", "503", "brig logout " + s.URL + " again"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("err %q lacks %q", err, w)
+		}
+	}
+	if strings.Contains(err.Error(), "unreadable") || strings.Contains(err.Error(), "removed") {
+		t.Errorf("err %q says the login went", err)
+	}
+	if _, ok := m.items[s.URL]; !ok {
+		t.Error("logout deleted a login the store failed to read")
+	}
+	if r := s.Requests(); len(r) != 0 {
+		t.Errorf("requests = %v, want none", r)
+	}
+}
+
+// brig login reads the stored login before it replaces it, to revoke its
+// token. A store that does not answer says nothing about that login: replaced
+// unread, its token would stay live with no copy left to revoke it with. So
+// login keeps it, revokes the token it just obtained, and fails.
+func TestLoginKeepsALoginTheStoreFailedToRead(t *testing.T) {
+	m := loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	old := login.Token{URL: s.URL, AccessToken: "earlier", ExpiresAt: time.Now().Add(time.Hour)}
+	m.items[s.URL] = old
+	m.loadErr = errors.New(`reading "l" in the gcp-secret-manager secret store: Secret Manager answered 503 UNAVAILABLE`)
+	err := loginCmd(io.Discard, []string{s.URL, "--device"})
+	if err == nil {
+		t.Fatal("login succeeded over a login it could not read")
+	}
+	for _, w := range []string{"cannot read the stored login for " + s.URL, "did not replace it", "503", "revoked the token this sign-in obtained"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("err %q lacks %q", err, w)
+		}
+	}
+	if got := m.items[s.URL]; got.AccessToken != old.AccessToken || !got.ExpiresAt.Equal(old.ExpiresAt) {
+		t.Errorf("the stored login is %+v, want the earlier one kept", got)
+	}
+	if issued, revoked := s.Issued(), s.Revoked(); len(issued) != 1 || !slices.Equal(revoked, issued) {
+		t.Errorf("revoked %v of %v, want the new token revoked", revoked, issued)
 	}
 }
 

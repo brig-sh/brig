@@ -6,6 +6,7 @@ package hostcmd
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -332,7 +333,45 @@ func TestLeaveRefusesARecordBrigLoginMade(t *testing.T) {
 type unreadableStore struct{ hostlease.Store }
 
 func (unreadableStore) Load(dep string) (hostlease.HostRecord, error) {
-	return hostlease.HostRecord{}, errors.New("the stored host record for " + dep + " is unreadable")
+	return hostlease.HostRecord{}, fmt.Errorf("the stored host record for %s is unreadable: %w", dep, hostlease.ErrDamaged)
+}
+
+// downStore fails every read as a remote store that did not answer does,
+// and counts the deletes it is asked for.
+type downStore struct {
+	hostlease.Store
+	deletes *int
+}
+
+func (downStore) Load(string) (hostlease.HostRecord, error) {
+	return hostlease.HostRecord{}, errors.New(`reading "h" in the gcp-secret-manager secret store: Secret Manager answered 503 UNAVAILABLE`)
+}
+
+func (f downStore) Delete(dep string) error { *f.deletes++; return f.Store.Delete(dep) }
+
+// A store that does not answer is not a record that cannot be read: the
+// record may be intact. brig host leave changes nothing, with or without
+// --unreadable, does not offer --unreadable, and says what failed.
+func TestLeaveDeletesNothingWhenTheStoreFails(t *testing.T) {
+	e := newLeave(t)
+	deletes := 0
+	openStore = func() (hostlease.Store, error) { return downStore{e.store, &deletes}, nil }
+	for _, args := range [][]string{nil, {"--unreadable"}} {
+		out, err := e.run(t, args...)
+		if err == nil || !strings.Contains(err.Error(), "503") || !strings.Contains(err.Error(), "changed nothing") ||
+			!strings.Contains(err.Error(), "brig host leave "+e.dep+" again") {
+			t.Fatalf("leave %v: err = %v\n%s", args, err, out)
+		}
+		if strings.Contains(err.Error(), "--unreadable") {
+			t.Errorf("leave %v offers to delete a record that may be intact: %v", args, err)
+		}
+		if _, err := e.store.Load(e.dep); err != nil || deletes != 0 || !e.leaseKept() {
+			t.Fatalf("leave %v touched a record the store failed to read: %v, deletes %d, lease kept %v", args, err, deletes, e.leaseKept())
+		}
+		if _, stopped := hostlease.ReadStopMarker(e.stateDir, e.dep); stopped {
+			t.Fatalf("leave %v wrote the stop marker", args)
+		}
+	}
 }
 
 func TestLeaveDeletesAnUnreadableRecordOnlyWhenTold(t *testing.T) {

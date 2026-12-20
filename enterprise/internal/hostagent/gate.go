@@ -38,19 +38,42 @@ type pass struct {
 	rec    hostlease.HostRecord
 	signer hostlease.HostSigner
 	pub    *compsig.PublicKey
+	// unread is the store's failure when a recheck could not read the record
+	// and checked the one the agent holds instead, or nil.
+	unread error
 }
 
 // check reads the record and every condition. ok is true only when all hold. A
 // reason is returned whether ok or not, so the log can say why the agent did or
 // did not run. It reads no network.
-func (g gate) check() (p pass, ok bool, reason string) {
+func (g gate) check() (p pass, ok bool, reason string) { return g.checkHolding(nil) }
+
+// recheck is check for an agent that is running with held, its record.
+//
+// A store that fails to answer, such as a remote store that is down, says
+// nothing about the record, and the agent does not stop on it: stopped, it
+// reverted every relaxation it holds on a transient 503. It checks held
+// instead, so a stop marker, an expired lease or another machine still stops
+// it, and p.unread says what failed. A record that is not there, or is
+// damaged, stops the agent as before: logout deleted it, or it can no longer
+// be trusted.
+func (g gate) recheck(held hostlease.HostRecord) (p pass, ok bool, reason string) {
+	return g.checkHolding(&held)
+}
+
+func (g gate) checkHolding(held *hostlease.HostRecord) (p pass, ok bool, reason string) {
 	leases, now, readID, getenv := g.Leases, g.Now, g.MachineID, g.Getenv
 	// A stop marker from an earlier refusal stands until brig login removes it.
 	if _, stopped := hostlease.ReadStopMarker(g.StateDir, g.Deployment); stopped {
 		return pass{}, false, "a stop marker stands for this deployment"
 	}
 	rec, err := hostlease.LoadRecord(context.Background(), g.OpenStore, g.Deployment)
-	if err != nil {
+	var unread error
+	switch {
+	case err == nil:
+	case held != nil && hostlease.StoreFailed(err):
+		rec, unread = *held, err
+	default:
 		return pass{}, false, "the host record could not be read or this host is not enrolled: " + cleanReason(err)
 	}
 	switch {
@@ -105,7 +128,7 @@ func (g gate) check() (p pass, ok bool, reason string) {
 	if err != nil {
 		return pass{}, false, "the record's pinned signing key does not parse"
 	}
-	return pass{rec: rec, signer: signer, pub: pub}, true, "all gate checks passed"
+	return pass{rec: rec, signer: signer, pub: pub, unread: unread}, true, "all gate checks passed"
 }
 
 // cleanReason is an error as one short line of printable text, for a detail

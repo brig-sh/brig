@@ -159,6 +159,25 @@ func relaxSetup(t *testing.T) (*relaxServer, string, string) {
 	return s, srv.URL, filepath.Dir(ls.Dir())
 }
 
+// A login store that fails is not a sign-in that cannot be used: brig login
+// reads and writes the same store, so brig policy relax names the store's
+// failure, does not send the person to brig login, and files nothing.
+func TestRelaxReportsAFailingLoginStore(t *testing.T) {
+	s, url, _ := relaxSetup(t)
+	leaseToken = func(nofireauth.Deployment) hostlease.TokenResult {
+		return hostlease.TokenResult{Err: errors.New("Secret Manager answered 403 PERMISSION_DENIED")}
+	}
+	var out bytes.Buffer
+	err := policyCmd(&out, []string{"relax", "--lift", "all", "--reason", "deploy", url})
+	if err == nil || !strings.Contains(err.Error(), "secret store") || !strings.Contains(err.Error(), "403") ||
+		strings.Contains(err.Error(), "brig login") {
+		t.Fatalf("relax = %v, want the store's failure and no brig login", err)
+	}
+	if len(s.filed) != 0 {
+		t.Errorf("filed %q", s.filed)
+	}
+}
+
 // A request a policy approves at filing comes back active. It keeps the
 // pending id as one still pending does, so the agent renews every minute
 // until a lease carries the relaxation instead of keeping its half-life

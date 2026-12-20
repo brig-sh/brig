@@ -31,8 +31,8 @@ func main() {
 	host := &hostlease.Runner{
 		Deps: hostlease.Deps{Version: buildinfo.Read().Version},
 		Token: func(d nofireauth.Deployment) hostlease.TokenResult {
-			tok, unaccepted, timedOut, expired := recordings.LeaseToken(d)
-			return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired}
+			tok, unaccepted, timedOut, expired, err := recordings.LeaseToken(d)
+			return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired, Err: err}
 		},
 	}
 	cli.Main(cli.Options{
