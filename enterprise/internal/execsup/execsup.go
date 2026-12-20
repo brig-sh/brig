@@ -329,30 +329,24 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	case <-done:
 	case <-ectx.Done():
 	}
-	returned := false
-	select {
-	case <-done:
-		returned = inTime
-	default:
-	}
-	// code and execErr are read only when exec has returned.
-	switch {
-	case returned && execErr != nil:
-		out.ExitCode, out.Failure = -1, failNotStarted
-	case returned:
-		out.ExitCode = code
-	case sctx.Err() != nil:
-		out.Killed, out.ExitCode = true, 143
-	default:
-		out.TimedOut, out.ExitCode = true, 124
-	}
 	ended := true
-	if out.Killed || out.TimedOut {
+	if ectx.Err() != nil {
 		select {
 		case <-done:
 		case <-time.After(killGrace):
 			ended = false
 		}
+	}
+	// inTime, code and execErr are read only when exec has returned.
+	switch {
+	case ended && inTime && execErr != nil:
+		out.ExitCode, out.Failure = -1, failNotStarted
+	case ended && inTime:
+		out.ExitCode = code
+	case sctx.Err() != nil:
+		out.Killed, out.ExitCode = true, 143
+	default:
+		out.TimedOut, out.ExitCode = true, 124
 	}
 	// A process the command left behind can hold the pipe open, so the spool
 	// is drained for a bounded time, and not at all once exec is abandoned.
