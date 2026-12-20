@@ -104,7 +104,7 @@ as subprocesses and does not link them. That keeps the attack surface small
 for a tool that handles credentials. Do not add a dependency unless the pull
 request says why a subprocess or the standard library is not sufficient.
 
-The Brig Enterprise module requires three modules directly. `golang.org/x/sys` is
+The Brig Enterprise module requires four modules directly. `golang.org/x/sys` is
 one of the core's four, at the same version, and Brig Enterprise requires it
 directly for the session
 recorder's pseudo-terminal, terminal-mode and `select` calls. It adds no module
@@ -124,6 +124,16 @@ so a subprocess is not an option. Brig uses only its FIPS 204 package
 `enterprise/internal/compsig` uses it, so the move to `crypto/mldsa` changes
 that file only. It adds no other module to the
 build.
+The fourth is `github.com/google/go-tpm`, for the TPM 2.0 commands that keep
+the ECDSA half of a host's own signing key in the machine's TPM on Linux
+(`enterprise/internal/tpmkey`). The standard library has no TPM client, and
+the key signs every report batch, so a subprocess such as `tpm2-tools` would be
+a second program in the signing path and a package on every host. Brig uses
+only its `tpm2` package and opens `/dev/tpmrm0` itself. It links go-tpm's own
+packages and `golang.org/x/sys/unix`, which Brig Enterprise already requires,
+and adds no other module to the build. Its module graph also names
+`go-tpm-tools` and `go-cmp`, which no Brig binary links. Only the Linux build
+links go-tpm, and an architecture test fails if the macOS binary does.
 
 ## The two promises
 
