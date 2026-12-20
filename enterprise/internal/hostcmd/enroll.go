@@ -81,9 +81,13 @@ func enrollCmd(out io.Writer, args []string) error {
 	if err := hostlease.CheckEnrollmentToken(token); err != nil {
 		return err
 	}
+	// The record has no other home than the operating system's keyring, and a
+	// headless server often has none: no D-Bus session bus, so no Secret
+	// Service on Linux. The refusal names what is missing, and comes before the
+	// token is spent.
 	store, err := openStore()
 	if err != nil {
-		return fmt.Errorf("brig host enroll needs a keychain to keep the host record: %s", clean(err.Error()))
+		return fmt.Errorf("brig host enroll keeps the managed host record only in the operating system's keyring: the login keychain on macOS, or on Linux a Secret Service keyring (gnome-keyring or KWallet) on the D-Bus session bus. Brig could not open one, so it sent nothing and the token is not spent: %s", clean(err.Error()))
 	}
 	old, err := store.Load(d.String())
 	switch {

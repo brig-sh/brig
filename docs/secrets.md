@@ -920,10 +920,13 @@ store into.
 A server usually runs no D-Bus session bus and no keyring, so Brig has no
 store to write to there. `brig secret create` fails with `no secret store on
 this platform`, and `brig login`, in Brig Enterprise, fails before it
-contacts the deployment. Brig does not keep a secret in a file of its own
-instead.
+contacts the deployment. `brig host enroll`, which enrolls a server as a
+managed host in Brig Enterprise, keeps its host record in the keyring too, so
+on such a server it refuses before it sends the enrollment token, and the
+token is not spent. Brig does not keep a secret in a file of its own instead.
 
-On Linux today, `brig secret` and `brig login` need a Secret Service keyring.
+On Linux today, `brig secret`, `brig login` and `brig host enroll` need a
+Secret Service keyring.
 The one other store is read-only: `brig-broker --secret-dir` reads one file
 per secret from a directory, such as a mounted Kubernetes Secret. See
 [The secret directory](broker.md#the-secret-directory).
