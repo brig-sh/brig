@@ -24,6 +24,7 @@ var (
 	_ keyring.Store        = (*Store)(nil)
 	_ keyring.Annotator    = (*Store)(nil)
 	_ keyring.ContextStore = (*Store)(nil)
+	_ keyring.Checker      = (*Store)(nil)
 )
 
 // New returns the store over d whose ids all begin with prefix. The prefix
@@ -96,11 +97,11 @@ func (s *Store) Write(name string, value []byte, p keyring.Provenance, update bo
 	if err != nil {
 		return err
 	}
-	if len(value) > MaxValue {
+	if limit := valueCap(name); len(value) > limit {
 		// Before the driver, so the size is refused with Brig's message and
 		// no value leaves the host only to be turned away.
 		return fmt.Errorf("the value of %q is %d bytes, and the remote secret store takes at most %d",
-			name, len(value), MaxValue)
+			name, len(value), limit)
 	}
 	mode, op := CreateOnly, "creating"
 	if update {
@@ -117,6 +118,36 @@ func (s *Store) Write(name string, value []byte, p keyring.Provenance, update bo
 	return nil
 }
 
+// valueCap is the largest value name may hold: MaxValue for a renewal
+// journal, and MaxSecretValue, which leaves room for the journal, for a
+// secret.
+func valueCap(name string) int {
+	if strings.HasSuffix(name, keyring.JournalSuffix) {
+		return MaxValue
+	}
+	return MaxSecretValue
+}
+
+// Check makes the driver's cheap call under the store's prefix, when the
+// driver has one (see Checker), and returns its error as every other call
+// returns one. With a driver that has none, it returns nil, as before the
+// check existed.
+func (s *Store) Check() error {
+	c, ok := s.driver.(Checker)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := s.context()
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return s.fail(ctx, "checking", s.prefix+"*", nil, err)
+	}
+	if err := c.Check(ctx, s.prefix); err != nil {
+		return s.fail(ctx, "checking", s.prefix+"*", nil, err)
+	}
+	return nil
+}
+
 // Read returns the provider's current value of name, or ErrNotFound.
 func (s *Store) Read(name string) ([]byte, error) {
 	id, err := s.id(name)
@@ -128,7 +159,12 @@ func (s *Store) Read(name string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, s.fail(ctx, "reading", name, nil, err)
 	}
-	value, _, err := s.driver.Get(ctx, id)
+	var value []byte
+	if r, ok := s.driver.(Reader); ok {
+		value, err = r.Read(ctx, id)
+	} else {
+		value, _, err = s.driver.Get(ctx, id)
+	}
 	if err != nil {
 		// A driver that returned bytes beside its error may have quoted them
 		// in it, so they are what the message is checked against.

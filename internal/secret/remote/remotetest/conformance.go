@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -27,6 +28,15 @@ const prompt = 5 * time.Second
 // pass before Brig keeps a secret in its provider. newDriver returns a driver
 // for one subtest; each subtest works under a prefix of its own and deletes
 // what it wrote, so a real provider can be shared.
+//
+// What it does not prove: that a create-only write is atomic. It checks that
+// a create over an existing id is refused, which a read followed by a write
+// also passes, and the in-memory driver's Upsert shape passes it that way. A
+// race between two creates can only be lost by chance, so a check of it here
+// would pass a weak driver on most runs. Renewal relies on the create being
+// atomic (see remote.CreateOnly); a driver shows it by naming the provider's
+// own conditional create in its package comment, and by a test of its own
+// that two creates of one id at once leave exactly one winner.
 func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driver) {
 	t.Run("CreateThenRead", func(t *testing.T) {
 		s, _, _ := open(t, newDriver)
@@ -103,6 +113,40 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 		}
 	})
 
+	// A provider whose create is two requests can be left with an id that
+	// is there and holds no value. The subtest proves what the store makes
+	// of such an id, for a driver that can leave one (see Damager): a read
+	// is ErrDamaged, bare, as the keyring backends report a half-made item,
+	// and not ErrNotFound, which would make renewal take a half-made
+	// journal for none and then fail every create of it. A create is
+	// ErrExists and does not adopt the id: two creators could both adopt it
+	// and the create-only lock would break. An update writes the value and
+	// heals the id, and a delete removes it.
+	t.Run("DamagedID", func(t *testing.T) {
+		s, d, prefix := open(t, newDriver)
+		dm, ok := d.(Damager)
+		if !ok {
+			t.Skip("the driver cannot leave an id half-made")
+		}
+		ctx := context.Background()
+		must(t, dm.Damage(ctx, prefix+"healed"))
+		must(t, dm.Damage(ctx, prefix+"gone"))
+		if _, err := s.Read("healed"); err != keyring.ErrDamaged {
+			t.Fatalf("Read of a damaged id: %v, want keyring.ErrDamaged, bare", err)
+		}
+		v := value(t)
+		if err := s.Create("healed", v); !errors.Is(err, keyring.ErrExists) {
+			t.Fatalf("Create over a damaged id: %v, want ErrExists", err)
+		}
+		if _, err := s.Read("healed"); !errors.Is(err, keyring.ErrDamaged) {
+			t.Fatalf("Read after a refused create: %v, want ErrDamaged still", err)
+		}
+		must(t, s.Update("healed", v))
+		readIs(t, s, "healed", v)
+		must(t, s.Delete("gone"))
+		missing(t, s, "gone")
+	})
+
 	// The strictest provider compares ids without case. Two names that
 	// differ only by case, or by _ against -, are two secrets.
 	t.Run("NamesThatDifferOnlyByCase", func(t *testing.T) {
@@ -148,15 +192,15 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 
 	t.Run("ValueAtTheCapAndOneByteOver", func(t *testing.T) {
 		s, _, _ := open(t, newDriver)
-		at := bytes.Repeat([]byte{'v'}, remote.MaxValue)
+		at := bytes.Repeat([]byte{'v'}, remote.MaxSecretValue)
 		must(t, s.Create("at-cap", at))
 		readIs(t, s, "at-cap", at)
-		over := bytes.Repeat([]byte{'w'}, remote.MaxValue+1)
+		over := bytes.Repeat([]byte{'w'}, remote.MaxSecretValue+1)
 		err := s.Create("over-cap", over)
 		if err == nil {
 			t.Fatal("Create of a value one byte over the cap succeeded")
 		}
-		for _, want := range []string{strconv.Itoa(remote.MaxValue + 1), strconv.Itoa(remote.MaxValue)} {
+		for _, want := range []string{strconv.Itoa(remote.MaxSecretValue + 1), strconv.Itoa(remote.MaxSecretValue)} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("the error %q does not state %s", err, want)
 			}
@@ -167,6 +211,30 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 			t.Fatal("Update with a value one byte over the cap succeeded")
 		}
 		readIs(t, s, "at-cap", at)
+	})
+
+	// A renewal journal holds its secret's document in base64, so it keeps
+	// the full cap, and a secret's cap leaves room for it. The provider
+	// must take a journal at the full cap.
+	t.Run("JournalAtTheFullCapAndOneByteOver", func(t *testing.T) {
+		s, _, _ := open(t, newDriver)
+		journal := keyring.JournalName("at-cap")
+		at := bytes.Repeat([]byte{'j'}, remote.MaxValue)
+		must(t, s.Create(journal, at))
+		readIs(t, s, journal, at)
+		must(t, s.Update(journal, at))
+		over := bytes.Repeat([]byte{'k'}, remote.MaxValue+1)
+		err := s.Update(journal, over)
+		if err == nil {
+			t.Fatal("Update of a journal one byte over the full cap succeeded")
+		}
+		for _, want := range []string{strconv.Itoa(remote.MaxValue + 1), strconv.Itoa(remote.MaxValue)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error %q does not state %s", err, want)
+			}
+		}
+		noValue(t, err, over)
+		readIs(t, s, journal, at)
 	})
 
 	// List returns names, decoded, and never a value: neither the adapter's
@@ -187,7 +255,7 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 			strings.ToUpper(prefix) + "abc", // not the canonical spelling
 		}
 		for _, id := range foreign {
-			must(t, d.Put(ctx, id, value(t), remote.Meta{}, remote.CreateOnly))
+			plant(t, d, id)
 		}
 		if got := names(t, s); !slices.Equal(got, []string{"a-token", "b-token"}) {
 			t.Fatalf("List: %v, want [a-token b-token]", got)
@@ -297,20 +365,28 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 		echo := &echoDriver{Driver: d}
 		s, prefix := store(t, echo)
 		cleanup(t, d, prefix)
-		v := value(t)
-		for name, err := range map[string]error{
-			"Create": s.Create("gh-token", v),
-			"Write":  s.Write("gh-token", v, keyring.Provenance{}, true),
-		} {
-			if err == nil {
-				t.Fatalf("%s through an echoing driver succeeded", name)
-			}
-			noValue(t, err, v)
-			var e *echoError
-			if errors.As(err, &e) {
-				t.Errorf("%s: the driver's error, with the value in it, is reachable through errors.As", name)
+		// The bytes that a JSON string and a Go quoted string spell
+		// differently, so an echo of each form is a distinct spelling.
+		v := append(value(t), "&<>\"\\\n\x01"...)
+		// Each JSON spelling is echoed alone too, so the adapter is seen to
+		// catch it and not only the forms beside it.
+		for _, form := range []echoForm{echoAll, echoJSON, echoJSONNoHTML} {
+			echo.form = form
+			for name, err := range map[string]error{
+				"Create": s.Create("gh-token", v),
+				"Write":  s.Write("gh-token", v, keyring.Provenance{}, true),
+			} {
+				if err == nil {
+					t.Fatalf("%s through an echoing driver succeeded", name)
+				}
+				noValue(t, err, v)
+				var e *echoError
+				if errors.As(err, &e) {
+					t.Errorf("%s: the driver's error, with the value in it, is reachable through errors.As", name)
+				}
 			}
 		}
+		echo.form = echoAll
 		echo.unsupported = true
 		err := s.Create("gh-token", v)
 		if !errors.Is(err, keyring.ErrUnsupported) {
@@ -319,14 +395,25 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 		noValue(t, err, v)
 
 		echo.unsupported, echo.onRead = false, true
-		got := value(t)
-		must(t, d.Put(context.Background(), prefix+"read", got, remote.Meta{}, remote.CreateOnly))
+		got := append(value(t), "&<>\"\\\n\x01"...)
+		plantValue(t, d, prefix+"read", got)
 		_, err = s.Read("read")
 		if err == nil {
 			t.Fatal("Read through an echoing driver succeeded")
 		}
 		noValue(t, err, got)
 	})
+}
+
+// Damager is a driver that can leave an id there with no value, as a
+// provider whose create is two requests does when the process stops between
+// them. RunDriverConformance checks what the store makes of such an id with
+// a driver that implements it, and skips that check otherwise. A test can
+// wrap a real driver whose provider it fakes to implement it.
+type Damager interface {
+	remote.Driver
+	// Damage leaves id there with no value, whether or not it was there.
+	Damage(ctx context.Context, id string) error
 }
 
 // open returns a store over a new driver under a prefix of its own, the
@@ -372,6 +459,32 @@ func cleanup(t *testing.T, d remote.Driver, prefix string) {
 			}
 		}
 	})
+}
+
+// plant writes id through the driver, as another program would, and deletes
+// it by its exact id when the test ends.
+//
+// cleanup cannot be relied on for it. It lists under the prefix as the
+// codec spells it, in lower case, and an id planted in another case or
+// outside the codec is not under that prefix on a provider that compares ids
+// with case: every run against such a provider left the upper-case id
+// behind.
+func plant(t *testing.T, d remote.Driver, id string) {
+	t.Helper()
+	plantValue(t, d, id, value(t))
+}
+
+// plantValue is plant with the value given.
+func plantValue(t *testing.T, d remote.Driver, id string, v []byte) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), remote.DefaultTimeout)
+		defer cancel()
+		if err := d.Delete(ctx, id); err != nil && !errors.Is(err, remote.ErrNotFound) {
+			t.Errorf("cleaning up %s: %v", id, err)
+		}
+	})
+	must(t, d.Put(context.Background(), id, v, remote.Meta{}, remote.CreateOnly))
 }
 
 // value returns a value no other call writes, so a read that returns another
@@ -447,16 +560,34 @@ func noValue(t *testing.T, err error, v []byte) {
 		return
 	}
 	msg := err.Error()
+	q := strconv.Quote(string(v))
 	for _, form := range []string{
 		string(v),
 		base64.StdEncoding.EncodeToString(v),
 		base64.RawURLEncoding.EncodeToString(v),
 		hex.EncodeToString(v),
+		q[1 : len(q)-1],
+		jsonString(v, true),
+		jsonString(v, false),
 	} {
 		if strings.Contains(msg, form) {
 			t.Fatalf("the error carries the value: %q", msg)
 		}
 	}
+}
+
+// jsonString is v as encoding/json spells it inside a string, without the
+// quotes, with HTML escaping on (json.Marshal) or off (an Encoder with
+// SetEscapeHTML(false)). A driver that sends JSON may echo either.
+func jsonString(v []byte, escapeHTML bool) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(string(v)); err != nil {
+		panic(err)
+	}
+	s := strings.TrimSuffix(b.String(), "\n")
+	return s[1 : len(s)-1]
 }
 
 // echoDriver is a driver whose writes fail with an error that quotes the
@@ -465,22 +596,57 @@ type echoDriver struct {
 	remote.Driver
 	unsupported bool
 	onRead      bool
+	form        echoForm
+}
+
+// echoForm is which spellings of the value an echoing driver's error holds.
+type echoForm int
+
+const (
+	// echoAll is the bytes as a Go quoted string, base64 and hex.
+	echoAll echoForm = iota
+	// echoJSON is a JSON request body as json.Marshal writes it.
+	echoJSON
+	// echoJSONNoHTML is one written by an Encoder with SetEscapeHTML(false).
+	echoJSONNoHTML
+)
+
+// jsonBody is the request body {"data": v} as an encoder writes it, with
+// HTML escaping on or off. The encoder writes the whole body: quoting the
+// value by hand would be the wrong way to build one, and reads as such to a
+// code scanner.
+func jsonBody(v []byte, escapeHTML bool) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(struct {
+		Data string `json:"data"`
+	}{string(v)}); err != nil {
+		panic(err)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 type echoError struct{ msg string }
 
 func (e *echoError) Error() string { return e.msg }
 
-func echo(value []byte) error {
+func echo(value []byte, form echoForm) error {
+	switch form {
+	case echoJSON:
+		return &echoError{msg: "provider refused the request body " + jsonBody(value, true)}
+	case echoJSONNoHTML:
+		return &echoError{msg: "provider refused the request body " + jsonBody(value, false)}
+	}
 	return &echoError{msg: fmt.Sprintf("provider refused the request body {\"data\":%q} (%s, %x, %s)",
 		value, base64.StdEncoding.EncodeToString(value), value, base64.RawURLEncoding.EncodeToString(value))}
 }
 
 func (d *echoDriver) Put(_ context.Context, _ string, value []byte, _ remote.Meta, _ remote.Mode) error {
 	if d.unsupported {
-		return fmt.Errorf("%w: %w", remote.ErrUnsupported, echo(value))
+		return fmt.Errorf("%w: %w", remote.ErrUnsupported, echo(value, d.form))
 	}
-	return fmt.Errorf("writing: %w", echo(value))
+	return fmt.Errorf("writing: %w", echo(value, d.form))
 }
 
 func (d *echoDriver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error) {
@@ -488,5 +654,5 @@ func (d *echoDriver) Get(ctx context.Context, id string) ([]byte, remote.Meta, e
 	if err != nil || !d.onRead {
 		return value, meta, err
 	}
-	return value, meta, fmt.Errorf("decoding the response: %w", echo(value))
+	return value, meta, fmt.Errorf("decoding the response: %w", echo(value, d.form))
 }

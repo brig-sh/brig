@@ -127,6 +127,12 @@ func encodeName(prefix, name string) (string, error) {
 // refuses. The caller skips such an id, as the keyring backends skip a name
 // outside the grammar: it is not one Brig wrote, and every other verb would
 // refuse it.
+//
+// The bound is encodeName's: a journal's id is at most MaxID bytes, and a
+// secret's at most MaxID less the room its journal takes. Bounding a secret's
+// id by MaxID alone let List offer a name whose id another writer had made
+// 126 or 127 bytes long, which Read, Update and Delete then refused as too
+// long.
 func decodeID(prefix, id string) (string, bool) {
 	rest, ok := strings.CutPrefix(id, prefix)
 	if !ok || len(id) > MaxID {
@@ -158,6 +164,9 @@ func decodeID(prefix, id string) (string, bool) {
 		default:
 			return "", false
 		}
+	}
+	if !journal && len(id) > MaxID-len(journalEncoded) {
+		return "", false
 	}
 	name := b.String()
 	if journal {
