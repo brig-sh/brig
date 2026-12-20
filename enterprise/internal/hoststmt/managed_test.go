@@ -91,6 +91,29 @@ func TestCheckManagedVectors(t *testing.T) {
 	}
 }
 
+// A profile follows the profile name rule, and the sandbox's own name the label
+// rule: the same text can be good as one and refused as the other.
+func TestCheckManagedHoldsEachHalfToItsRule(t *testing.T) {
+	k, pub := managedKey(t)
+	for _, c := range []struct {
+		profile, name string
+		want          error
+	}{
+		{"dev-", "build-1", nil},
+		{"my--agent", "a.b_c", nil},
+		{"agent.", "_x", nil},
+		{"_x", "build-1", hoststmt.ErrManagedMalformed},
+		{"ubuntu", "dev-", hoststmt.ErrManagedMalformed},
+		{"ubuntu", ".hidden", hoststmt.ErrManagedMalformed},
+	} {
+		st := []byte(strings.NewReplacer("ubuntu@build-1", c.profile+"@"+c.name,
+			"brig-ubuntu-build-1", "brig-"+c.profile+"-"+c.name).Replace(managedStmt("stop", refArgs)))
+		if _, err := hoststmt.CheckManaged(st, k.Sign(st), pub, managedExpect, managedNow); !errors.Is(err, c.want) {
+			t.Errorf("%s@%s: %v, want %v", c.profile, c.name, err, c.want)
+		}
+	}
+}
+
 // Every refusal, each with a statement that is a valid vector but for the one
 // thing the case changes, signed with the right key, so the refusal is the
 // rule's and not the signature's.
