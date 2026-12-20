@@ -1,0 +1,328 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+// Package execsup supervises one long command in a sandbox from a process of
+// its own, so the command and its output outlive a restart of the host agent
+// that asked for it.
+//
+// The agent calls Start, which launches the supervisor in a session of its own
+// and hands it the Job on a pipe. The supervisor calls Run, which runs the
+// command through an injected ExecFunc, copies its output through a masker into
+// out.log, and writes exit.json when it ends. After any restart the agent reads
+// the directory back with Inspect, ReadOutput and Stop.
+//
+// The environment values of a Job travel only on that pipe. The masker
+// replaces each exact value of 4 bytes or more in the output with [masked]. A
+// shorter value, or one the command prints encoded (base64, URL-escaped,
+// split by other output), is not caught.
+//
+// At the timeout, or on SIGTERM, the supervisor cancels the context it gave
+// ExecFunc and waits KillGrace for it to return, then records the outcome
+// either way. That ends the host-side client, which is not proof that the
+// process inside the guest ended: a caller that must be sure stops the sandbox.
+package execsup
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	// MaxSpool is the most of the output out.log holds.
+	MaxSpool = 16 << 20
+	// KillGrace is how long the supervisor waits for ExecFunc to return once
+	// it has cancelled it.
+	KillGrace = 10 * time.Second
+	// maxJob bounds what the supervisor reads from its standard input.
+	maxJob = 8 << 20
+	// redacted is how a Value prints.
+	redacted = "[redacted]"
+)
+
+// Overridden by the tests, which cannot wait the real durations.
+var (
+	killGrace       = KillGrace
+	spoolCap  int64 = MaxSpool
+)
+
+// Job is the one command a supervisor runs. Exactly one of Argv and Script is
+// set. A Timeout of zero is none.
+type Job struct {
+	Argv    []string
+	Script  string
+	Timeout time.Duration
+	Env     []Var
+}
+
+// Var is one environment variable for the command.
+type Var struct {
+	Name  string
+	Value Value
+}
+
+// Value is an environment value. It prints as [redacted] however it is
+// formatted or logged, and json.Marshal refuses it: the pipe to the
+// supervisor is the one place it is written, so a log line or a stray
+// Marshal cannot carry it anywhere else.
+type Value struct{ s string }
+
+// NewValue wraps s.
+func NewValue(s string) Value { return Value{s} }
+
+// Reveal returns the value, for the ExecFunc that hands it to the runtime.
+func (v Value) Reveal() string { return v.s }
+
+func (Value) String() string               { return redacted }
+func (Value) GoString() string             { return redacted }
+func (Value) Format(f fmt.State, _ rune)   { _, _ = io.WriteString(f, redacted) }
+func (Value) LogValue() slog.Value         { return slog.StringValue(redacted) }
+func (Value) MarshalJSON() ([]byte, error) { return nil, errMarshal }
+func (Value) MarshalText() ([]byte, error) { return nil, errMarshal }
+
+var errMarshal = errors.New("execsup: a value is written only to the supervisor's pipe")
+
+// ExecFunc runs the job's command and returns its exit code. It makes the
+// command's stdout and stderr both out, and ends the command when ctx is
+// cancelled. An error means the command could not be started.
+type ExecFunc func(ctx context.Context, job Job, out *os.File) (exitCode int, err error)
+
+func (j Job) validate() error {
+	if (len(j.Argv) == 0) == (j.Script == "") {
+		return errors.New("execsup: a job has exactly one of argv and a script")
+	}
+	if j.Timeout < 0 {
+		return errors.New("execsup: the timeout is negative")
+	}
+	for _, v := range j.Env {
+		if v.Name == "" || strings.ContainsAny(v.Name, "=\x00") || strings.ContainsRune(v.Value.s, 0) {
+			return errors.New("execsup: an environment variable is not valid")
+		}
+	}
+	return nil
+}
+
+func (j Job) values() []string {
+	var vs []string
+	for _, v := range j.Env {
+		vs = append(vs, v.Value.s)
+	}
+	return vs
+}
+
+// wireJob is the job as it crosses the pipe.
+type wireJob struct {
+	Argv    []string  `json:"argv,omitempty"`
+	Script  string    `json:"script,omitempty"`
+	Timeout int64     `json:"timeout_ns"`
+	Env     []wireVar `json:"env,omitempty"`
+}
+
+type wireVar struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// writeJob is the one place a value is marshalled: onto the supervisor's pipe.
+func writeJob(w io.Writer, j Job) error {
+	wj := wireJob{Argv: j.Argv, Script: j.Script, Timeout: int64(j.Timeout)}
+	for _, v := range j.Env {
+		wj.Env = append(wj.Env, wireVar{v.Name, v.Value.s})
+	}
+	blob, err := json.Marshal(wj)
+	if err != nil {
+		return errors.New("execsup: cannot encode the job")
+	}
+	_, err = w.Write(blob)
+	return err
+}
+
+// readJob decodes the job. Its errors are fixed text: a decoder's message can
+// quote the input, and the input holds the values.
+func readJob(r io.Reader) (Job, error) {
+	blob, err := io.ReadAll(io.LimitReader(r, maxJob+1))
+	var wj wireJob
+	if err != nil || len(blob) > maxJob || json.Unmarshal(blob, &wj) != nil {
+		return Job{}, errors.New("execsup: cannot read the job")
+	}
+	j := Job{Argv: wj.Argv, Script: wj.Script, Timeout: time.Duration(wj.Timeout)}
+	for _, v := range wj.Env {
+		j.Env = append(j.Env, Var{v.Name, Value{v.Value}})
+	}
+	return j, j.validate()
+}
+
+// Start launches argv, the supervisor, in a session of its own, so a signal to
+// the agent's process group does not reach it. It records the supervisor's
+// pid, then hands it job on its standard input and does not wait for it.
+func Start(dir string, job Job, argv []string) error {
+	if len(argv) == 0 {
+		return errors.New("execsup: no supervisor command line")
+	}
+	if err := job.validate(); err != nil {
+		return err
+	}
+	root, err := openDir(dir, true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := unused(root); err != nil {
+		return err
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer pw.Close()
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = "/"
+	cmd.Env = launchEnv(os.Environ(), job)
+	cmd.Stdin = pr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	err = cmd.Start()
+	pr.Close()
+	if err != nil {
+		return fmt.Errorf("execsup: cannot start the supervisor: %w", err)
+	}
+	// Reaped, or its zombie keeps the pid and start time and reads as running.
+	go func() { _ = cmd.Wait() }()
+	// The pid is claimed before the job is sent, so it is on disk before the
+	// command can start, and a second Start on dir loses here.
+	if err := claim(root, cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill()
+		return err
+	}
+	if writeJob(pw, job) != nil || pw.Close() != nil {
+		return errors.New("execsup: cannot hand the job to the supervisor")
+	}
+	return nil
+}
+
+// launchEnv is the agent's environment for the supervisor, less any variable
+// that names or holds a value of the job, so no value is in the supervisor's
+// environment even when the agent's own holds it.
+func launchEnv(environ []string, job Job) []string {
+	var env []string
+	for _, kv := range environ {
+		name, val, _ := strings.Cut(kv, "=")
+		if !holdsVar(name, val, job.Env) {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+func holdsVar(name, val string, vars []Var) bool {
+	for _, v := range vars {
+		if name == v.Name || val == v.Value.s || (len(v.Value.s) >= minMask && strings.Contains(val, v.Value.s)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Run is the supervisor: it reads the job from stdin, runs it through exec
+// with its output spooled to out.log, and writes exit.json. It returns an
+// error only when it could not do that bookkeeping; the command's own failure
+// is in exit.json.
+func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error {
+	root, err := openDir(dir, false)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	job, err := readJob(stdin)
+	if err != nil {
+		return err
+	}
+	if err := claimed(root); err != nil {
+		return err
+	}
+	spool, err := root.OpenFile(outName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	defer spool.Close()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer pr.Close()
+	defer pw.Close()
+
+	sink := &capWriter{w: spool, room: spoolCap}
+	m := newMasker(sink, job.values())
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := pr.Read(buf)
+			_, _ = m.Write(buf[:n])
+			if err != nil {
+				_ = m.flush()
+				return
+			}
+		}
+	}()
+
+	// SIGTERM, or the caller's ctx, ends the command as the timeout does.
+	sctx, stopSignal := signal.NotifyContext(ctx, syscall.SIGTERM)
+	defer stopSignal()
+	ectx := sctx
+	if job.Timeout > 0 {
+		var cancel context.CancelFunc
+		ectx, cancel = context.WithTimeout(sctx, job.Timeout)
+		defer cancel()
+	}
+	out := Outcome{StartedAt: time.Now().UTC()}
+	var code int
+	var execErr error
+	done := make(chan struct{})
+	go func() { code, execErr = exec(ectx, job, pw); close(done) }()
+	select {
+	case <-done:
+	case <-ectx.Done():
+	}
+	// code and execErr are read only when exec has returned.
+	switch {
+	case sctx.Err() != nil:
+		out.Killed, out.ExitCode = true, 143
+	case ectx.Err() != nil:
+		out.TimedOut, out.ExitCode = true, 124
+	case execErr != nil:
+		out.ExitCode, out.Failure = -1, failNotStarted
+	default:
+		out.ExitCode = code
+	}
+	ended := true
+	if out.Killed || out.TimedOut {
+		select {
+		case <-done:
+		case <-time.After(killGrace):
+			ended = false
+		}
+	}
+	// A process the command left behind can hold the pipe open, so the spool
+	// is drained for a bounded time, and not at all once exec is abandoned.
+	pw.Close()
+	drain := killGrace
+	if !ended {
+		drain = 0
+	}
+	_ = pr.SetReadDeadline(time.Now().Add(drain))
+	<-copied
+	out.Truncated = sink.truncated
+	out.EndedAt = time.Now().UTC()
+	return writeExit(root, out)
+}
