@@ -188,6 +188,11 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	switch c.Kind {
 	case ManagedCreate:
 		c.Create, ok = parseCreateArgs(m["args"])
+		// The statement names the sandbox twice, and a later stop names it by
+		// sandbox_ref alone. Names that disagreed would create one sandbox and
+		// stop another.
+		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name &&
+			c.Sandbox == "brig-"+c.Create.Profile+"-"+c.Create.Name
 	case ManagedExec:
 		c.Exec, ok = parseExecArgs(m["args"])
 	case ManagedStop, ManagedRemove:
@@ -219,7 +224,7 @@ func parseCreateArgs(raw json.RawMessage) (*ManagedCreateArgs, bool) {
 		rev, ok3 := positiveInt(m["policy_revision"])
 		slug, ok4 := strings.CutPrefix(ref, "policy:")
 		if !ok1 || !ok2 || !ok3 || !ok4 || !validSlug(slug) || len(digest) != 64 ||
-			!isHex(digest) || rev > math.MaxInt32 {
+			!isHex(digest) {
 			return nil, false
 		}
 		a.Policy = &ManagedPolicy{Ref: ref, Digest: digest, Revision: rev}
@@ -304,14 +309,15 @@ func jsonString(raw json.RawMessage) (string, bool) {
 	return s, true
 }
 
-// positiveInt reads a JSON integer of at least 1, written with no sign,
-// fraction or exponent, that fits an int64.
+// positiveInt reads a JSON integer from 1 to math.MaxInt32, written with no
+// sign, fraction or exponent. The bound keeps a caller that turns timeout_s
+// into a time.Duration, or mem_mb into bytes, from overflowing.
 func positiveInt(raw json.RawMessage) (int64, bool) {
 	if len(raw) == 0 || raw[0] < '1' || raw[0] > '9' {
 		return 0, false
 	}
 	n, err := strconv.ParseInt(string(raw), 10, 64)
-	return n, err == nil
+	return n, err == nil && n <= math.MaxInt32
 }
 
 // validUUID reports whether s is a UUID in canonical lower-case text and not
