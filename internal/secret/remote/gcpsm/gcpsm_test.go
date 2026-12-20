@@ -38,6 +38,7 @@ type damager struct {
 
 func (d damager) Damage(_ context.Context, id string) error {
 	d.f.put(id, nil, nil)
+	d.f.age(id, d.now().Add(-time.Hour))
 	return nil
 }
 
@@ -450,6 +451,9 @@ func TestASecretWithNoVersionIsDamaged(t *testing.T) {
 	ctx := context.Background()
 	f.put("brig-s-empty", nil, nil)
 	f.put("brig-s-gone", nil, nil)
+	// Made long enough ago that it is no create still under way.
+	f.age("brig-s-empty", d.now().Add(-time.Hour))
+	f.age("brig-s-gone", d.now().Add(-time.Hour))
 	if _, _, err := d.Get(ctx, "brig-s-empty"); !errors.Is(err, remote.ErrDamaged) || errors.Is(err, remote.ErrNotFound) {
 		t.Fatalf("Get of a secret with no version: %v, want ErrDamaged", err)
 	}
@@ -468,6 +472,48 @@ func TestASecretWithNoVersionIsDamaged(t *testing.T) {
 	}
 }
 
+// A secret with no version that was made less than two minutes ago is
+// another process's create between its two requests, and reads as not found,
+// so renewal does not clear a journal still being created. One two minutes
+// old or older is damaged, and so is one whose createTime is missing or does
+// not parse. A createTime ahead of the host's clock, from a service clock
+// that runs ahead, is young. The age is measured on the driver's clock.
+func TestAYoungSecretWithNoVersionIsNotFound(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	c := newClock()
+	d.now = c.now
+	at := func(off time.Duration) *string {
+		v := c.now().Add(off).Format(time.RFC3339Nano)
+		return &v
+	}
+	text := func(v string) *string { return &v }
+	for name, tc := range map[string]struct {
+		createTime *string
+		want       error
+	}{
+		"made a moment ago":         {at(-time.Second), remote.ErrNotFound},
+		"made just under 2m ago":    {at(-creating + time.Second), remote.ErrNotFound},
+		"made ahead of the host":    {at(5 * time.Minute), remote.ErrNotFound},
+		"made 2m ago":               {at(-creating), remote.ErrDamaged},
+		"made an hour ago":          {at(-time.Hour), remote.ErrDamaged},
+		"with no createTime":        {text(""), remote.ErrDamaged},
+		"with a createTime of junk": {text("yesterday"), remote.ErrDamaged},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f.put("brig-s-half", nil, nil)
+			f.lockedSet(func() { f.secrets["brig-s-half"].createTime = tc.createTime })
+			_, _, err := d.Get(context.Background(), "brig-s-half")
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Get = %v, want %v", err, tc.want)
+			}
+			if err := d.Put(context.Background(), "brig-s-half", []byte("v"), remote.Meta{}, remote.CreateOnly); !errors.Is(err, remote.ErrExists) {
+				t.Fatalf("a create of it: %v, want ErrExists: it is there", err)
+			}
+		})
+	}
+}
+
 // A create whose first version fails, and whose delete of the empty secret
 // fails too, returns an error that says both, and leaves a secret with no
 // version. That secret reads as damaged, not as absent, and the next update
@@ -475,12 +521,15 @@ func TestASecretWithNoVersionIsDamaged(t *testing.T) {
 func TestAFailedCleanupDeleteLeavesADamagedSecretThatAnUpdateHeals(t *testing.T) {
 	f := newFake(t)
 	f.failVersion, f.failDelete = http.StatusInternalServerError, http.StatusInternalServerError
-	s := store(t, f.driver(t), "brig-s-")
+	d := f.driver(t)
+	s := store(t, d, "brig-s-")
 	err := s.Create("gh-token", []byte("value-half"))
 	if err == nil || !strings.Contains(err.Error(), "deleting the empty secret") {
 		t.Fatalf("a create whose version and delete failed: %v", err)
 	}
 	f.lockedSet(func() { f.failVersion, f.failDelete = 0, 0 })
+	// The create stopped long enough ago that it is not still under way.
+	f.age("brig-s-gh--token", d.now().Add(-time.Hour))
 	if _, err := s.Read("gh-token"); !errors.Is(err, remote.ErrDamaged) {
 		t.Fatalf("Read of what the create left: %v, want ErrDamaged", err)
 	}
