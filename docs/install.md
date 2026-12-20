@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | macOS | [Homebrew](#macos-with-homebrew) | `brig`, `brigd`, `brig-broker`, `hull`, `cosign`, shell completions |
 | macOS without Homebrew | [install.sh](#installsh) | `brig`, `brigd`, `brig-broker`, `hull`, `cosign` |
-| Linux | [install.sh](#linux) | the runtime bundle (`nerdctl`, containerd, the `urunc` shim), with `brig`, `brigd` and `brig-broker` from the Brig release, and `cosign` |
+| Linux | [install.sh](#linux) | the runtime bundle (`hull`, containerd, the `urunc` shim), with `brig`, `brigd` and `brig-broker` from the Brig release, and `cosign` |
 | Any | [A source build](#building-from-source) | `brig`, `brigd` and `brig-broker`, without a runtime |
 
 [Platform support](#platform-support) lists the hosts Brig runs on.
@@ -277,8 +277,9 @@ by hand and the directory to put it in.
 ### A runtime you already have
 
 **`BRIG_INSTALL_RUNTIME=0`** skips the bundle and installs `brig`, `brigd`
-and `brig-broker` alone. Use it on a host that already has `nerdctl`,
-containerd and `urunc`.
+and `brig-broker` alone. Use it on a host that already has `hull`,
+containerd and `urunc`. hull has no Linux release of its own, so that `hull`
+comes from a runtime bundle.
 
 - That `urunc` must be a build of the branch the bundle uses. A
   `genericBoot` profile never becomes ready on a urunc release. See
@@ -288,13 +289,8 @@ containerd and `urunc`.
 - [runtimes.md](runtimes.md) covers the full command surface each runtime
   needs.
 
-**`docker`** is accepted in place of `nerdctl` for an image that carries its
-own kernel. Brig refuses a `genericBoot` profile on `docker` and does not
-attempt the run.
-
-**`BRIG_CONTAINERD_RUNTIME`** can name another microVM shim. Brig refuses a
-shim that it knows shares the host kernel: `runc`, `crun` or the runc shim
-binaries `containerd-shim-runc-v1` and `-v2`, by name or by path.
+hull boots every sandbox through the urunc shim, `io.containerd.urunc.v2`.
+Brig names no other shim.
 
 ## Building from source
 
@@ -325,7 +321,7 @@ line per check, marked `ok`, `!!` or `--`.
 
 | Mark | Meaning |
 | --- | --- |
-| `ok` beside `runtime` | Brig found the `hull` or `nerdctl` it drives, and where |
+| `ok` beside `runtime` | Brig found the `hull` it drives, and where |
 | `!!` beside `boot` | Normal before you run an agent. Brig fetches boot assets on first use. |
 | `!!` beside any other check | The line under it names the fix |
 
@@ -402,7 +398,7 @@ Linux cannot run.
 
 | Requirement | Detail |
 | --- | --- |
-| macOS | The Linux runtime refuses a graphical profile, on `nerdctl` and on `docker`. The refusal names macOS as the host where the profile can run. |
+| macOS | hull on Linux refuses a graphical profile. The refusal names macOS as the host where the profile can run. |
 | Apple silicon | The image is published for `arm64` only |
 | The `vz` backend | `vz` is the only one of the three backends with a console. `hvi` and `qemu` refuse a graphical profile. |
 

@@ -10,9 +10,9 @@
 | `make all` | Runs vet, test and build, in that order. |
 
 `script/smoke.sh` runs the real binary against a stub runtime, so it needs
-no VM. It cannot catch a change to how Brig invokes the real runtime: `hull`
-on macOS, `nerdctl` on Linux. If your pull request touches the run, exec or
-credential path, boot a real sandbox before you open it.
+no VM. It cannot catch a change to how Brig invokes the real runtime, `hull`.
+If your pull request touches the run, exec or credential path, boot a real
+sandbox before you open it.
 
 On macOS, the tests of `internal/secret` use the real login keychain. They
 create and delete items under service names prefixed `sh.brig.secret.test.`
@@ -75,7 +75,7 @@ the `brig` built from the change. `script/hull-linux-boot.sh` holds the checks:
   denied name and a denied address both fail.
 - `brig rm` leaves no sandbox, hull instance or gateway behind.
 
-This job does not cover hull on macOS or nerdctl on Linux.
+This job does not cover hull on macOS.
 
 ## Brig Community and Brig Enterprise
 
