@@ -366,3 +366,44 @@ func TestADenialUnderTheShippedPolicyRunsCosignOnceWithoutTheHostDockerConfig(t 
 		}
 	}
 }
+
+// The boot assets policy names a repository, and its prefix test also takes a
+// repository whose name only starts the same. The pull reads a mirror like that
+// with the host's Docker config, so the check has to as well, or a private
+// mirror is pulled and then refused. The signature is still checked. The
+// repository brig publishes to is checked without the host's config, in any
+// spelling.
+func TestABootAssetsMirrorIsCheckedWithTheHostDockerConfig(t *testing.T) {
+	for ref, wantHost := range map[string]bool{
+		"ghcr.io/brig-sh/boot-assets-mirror:0.2.3-linux-amd64":          true,
+		"ghcr.io/brig-sh/boot-assets:0.2.3-linux-amd64":                 false,
+		"GHCR.io:443/brig-sh/boot-assets:0.2.3-linux-amd64":             false,
+		"ghcr.io/brig-sh/boot-assets@sha256:" + strings.Repeat("a", 64): false,
+	} {
+		t.Run(ref, func(t *testing.T) {
+			host := isolateDocker(t)
+			writeDockerConfig(t, host, `{"credsStore":"brigtesthelper"}`)
+			bin, seen := fakeCosign(t)
+			p := BootAssetsPolicy()
+			p.Cosign = bin
+
+			if got := p.Verify(ref, ""); got.Outcome != Verified {
+				t.Fatalf("Verify outcome = %v (%s), want Verified", got.Outcome, got.Detail)
+			}
+			if got := p.Image(ref); got.Outcome != Verified {
+				t.Fatalf("Image outcome = %v (%s), want Verified", got.Outcome, got.Detail)
+			}
+			b, err := os.ReadFile(seen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if wantHost {
+				want = 3 // triangulate, verify, verify
+			}
+			if n := strings.Count(string(b), "DOCKER_CONFIG="+host+"\n"); n != want {
+				t.Errorf("cosign ran %d times with the host's Docker config, want %d:\n%s", n, want, b)
+			}
+		})
+	}
+}
