@@ -1618,6 +1618,8 @@ token an administrator mints. It has nobody to ask, so it refuses when either
 variable is set unless `--trust-env` accepts it. It reads the token only from a
 file that only its owner can read, or from standard input that is not a
 terminal, never from an argument, and it prints, logs and keeps no part of it.
+An argument that holds the token's prefix, `crenr_`, anywhere is refused before
+the flags are parsed, so no flag error can quote it.
 
 A proxy from `HTTPS_PROXY` or `HTTP_PROXY` gets a notice and no question:
 `brig login` and `brig logout` print `Using the proxy <URL> (from <variable>)`,

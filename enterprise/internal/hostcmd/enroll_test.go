@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -157,10 +158,10 @@ func TestEnrollRefusesBeforeAnyRequest(t *testing.T) {
 		}, "--token-file", true},
 		{"a token with a space before it as the token file", func(t *testing.T, e *enrollEnv) []string {
 			return []string{e.url, "--token-file", " " + enrollToken}
-		}, "no such file", false},
+		}, "Brig did not print it", true},
 		{"a quoted token as the token file", func(t *testing.T, e *enrollEnv) []string {
 			return []string{e.url, "--token-file=\"" + enrollToken + "\""}
-		}, "no such file", false},
+		}, "Brig did not print it", true},
 		{"no token file", func(t *testing.T, e *enrollEnv) []string { return []string{e.url} }, "usage", true},
 		{"no URL", func(t *testing.T, e *enrollEnv) []string { return []string{"--token-file", e.tokenFile} }, "usage", true},
 		{"plain http", func(t *testing.T, e *enrollEnv) []string {
@@ -221,6 +222,59 @@ func TestEnrollRefusesBeforeAnyRequest(t *testing.T) {
 			}
 			if _, err := e.store.Load(e.url); !errors.Is(err, hostlease.ErrNotFound) {
 				t.Errorf("a record was kept: %v", err)
+			}
+		})
+	}
+}
+
+// An argument that holds the token's prefix anywhere is refused before the
+// flags are parsed, whatever its shape, and no part of it reaches standard
+// output or standard error. A path that holds the prefix is refused too, and
+// the refusal says that the file's name must not hold it.
+func TestEnrollRefusesTheTokenPrefixInAnyArgument(t *testing.T) {
+	for _, tc := range []struct{ name, arg string }{
+		{"glued to the flag", "--token-file-" + enrollToken},
+		{"glued to the single-dash flag", "-token-file" + enrollToken},
+		{"flag and token quoted as one argument", "--token-file " + enrollToken},
+		{"after =", "--token-file=" + enrollToken},
+		{"after = with a space", "--token-file= " + enrollToken},
+		{"a path whose name holds the prefix", "--token-file=/srv/keys/crenr_web-1"},
+		{"a path with the prefix inside a name", "--token-file=/srv/keys/xcrenr_web-1.txt"},
+		{"an unknown flag", "--tokenfile=" + enrollToken},
+		{"a value of --trust-env", "--trust-env=" + enrollToken},
+		{"the URL", enrollToken},
+		{"inside the URL", "https://cr.example.com/?t=" + enrollToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnroll(t, nil)
+			// An argument that stands for the token file is the only one.
+			args := []string{e.url, "--token-file", e.tokenFile, tc.arg}
+			if strings.HasPrefix(strings.TrimLeft(tc.arg, "-"), "token") {
+				args = []string{e.url, tc.arg}
+			}
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldStderr := os.Stderr
+			os.Stderr = w
+			out, err := e.run(args...)
+			os.Stderr = oldStderr
+			w.Close()
+			stderr, _ := io.ReadAll(r)
+			r.Close()
+			if err == nil || cli.ExitCode(err) != 2 || !strings.Contains(err.Error(), "Brig did not print it") || !strings.Contains(err.Error(), "whose name does not hold crenr_") {
+				t.Fatalf("err = %v", err)
+			}
+			_, after, _ := strings.Cut(tc.arg, "crenr_")
+			for stream, got := range map[string]string{"standard output": out, "standard error": string(stderr), "the error": err.Error()} {
+				noSecret(t, stream, got, hostlease.HostRecord{})
+				if strings.Contains(got, tc.arg) || (after != "" && strings.Contains(got, "crenr_"+after[:min(len(after), 5)])) {
+					t.Errorf("%s holds the argument: %q", stream, got)
+				}
+			}
+			if e.hits.Load() != 0 {
+				t.Error("a request was sent")
 			}
 		})
 	}
