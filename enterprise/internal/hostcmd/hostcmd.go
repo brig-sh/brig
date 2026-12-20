@@ -189,7 +189,7 @@ SIGTERM or SIGINT it exits 0 and leaves the sandboxes running. It exits 78 when
 a restart cannot help: the deployment revoked the host (it then marks the
 record revoked), refused it, or no longer leases it as a managed host, or the
 record is missing, damaged or brig login's, which brig host report serves, a
-stop marker stands, the runtime is not hull or nerdctl run as root, or the
+stop marker stands, the runtime is not hull, or the
 command line has no URL, more than one, a URL that is not valid, an unknown
 flag or an argument that holds crenr_. It exits 1 on any other failure, for
 systemd to restart it.

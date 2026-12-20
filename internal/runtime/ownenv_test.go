@@ -33,8 +33,10 @@ func recordingRuntime(t *testing.T) (bin, log string) {
 func adapterCalls(rt func(bin string) Runtime, env []Var) map[string]func(bin string) error {
 	return map[string]func(bin string) error{
 		"run": func(bin string) error {
-			// vz, which starts no network gateway before the boot.
-			return rt(bin).Run(RunSpec{Name: "brig-x", Image: "img", Mem: 1, CPUs: 1, Env: env, Hypervisor: "vz"})
+			// vz with no network, which starts no gateway before the boot
+			// on either platform.
+			return rt(bin).Run(RunSpec{Name: "brig-x", Image: "img", Mem: 1, CPUs: 1, Env: env, Hypervisor: "vz",
+				Net: "none"})
 		},
 		"exec": func(bin string) error {
 			_, err := rt(bin).Output(ExecSpec{Name: "brig-x", Cmd: []string{"true"}, Env: env})
@@ -79,16 +81,13 @@ func checkGuestHome(t *testing.T, flag string, rt func(bin string) Runtime) {
 // fails (#337).
 func TestHullRunsWithTheHostHome(t *testing.T) {
 	checkGuestHome(t, "--env", func(bin string) Runtime { return &hull{bin: bin} })
-}
-
-// A rootless nerdctl reads its registry config under the HOME it runs with,
-// and a normal user cannot open /root/work/.docker/config.json.
-func TestNerdctlRunsWithTheHostHome(t *testing.T) {
-	checkGuestHome(t, "-e", func(bin string) Runtime { return &nerdctl{bin: bin} })
+	t.Run("on Linux", func(t *testing.T) {
+		checkGuestHome(t, "--env", func(bin string) Runtime { return &hull{bin: bin, linux: true} })
+	})
 }
 
 // A stored secret bound to HOME is refused before the runtime is started, on
-// both adapters and on both paths. See splitEnv.
+// macOS and on Linux, and on both paths. See splitEnv.
 func TestAStoredSecretTheRuntimeReadsStartsNothing(t *testing.T) {
 	// A failed hull boot withdraws the sandbox's publications, which reads the
 	// gateway state under HOME. The directory and the socket are emptied after
@@ -98,8 +97,8 @@ func TestAStoredSecretTheRuntimeReadsStartsNothing(t *testing.T) {
 	t.Setenv("BRIG_GATEWAY_SOCK", "")
 	env := []Var{{Name: "HOME", Value: "sk-fromkeychain", Secret: true}}
 	adapters := map[string]func(bin string) Runtime{
-		"hull":    func(bin string) Runtime { return &hull{bin: bin} },
-		"nerdctl": func(bin string) Runtime { return &nerdctl{bin: bin} },
+		"hull":          func(bin string) Runtime { return &hull{bin: bin} },
+		"hull on Linux": func(bin string) Runtime { return &hull{bin: bin, linux: true} },
 	}
 	for kind, rt := range adapters {
 		for name, call := range adapterCalls(rt, env) {

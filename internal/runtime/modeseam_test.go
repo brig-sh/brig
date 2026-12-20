@@ -56,7 +56,7 @@ func TestARegisteredModeAddsItsRows(t *testing.T) {
 		if err := RequireRouteMode("relay", vz); err == nil || !strings.Contains(err.Error(), "vz has no gateway; relay needs one") {
 			t.Errorf("relay on vz: %v", err)
 		}
-		if r := ModeAnswer("relay", RunPath{"docker", anyBackend}); r.State != Unknown || r.Remedy != otherModeRemedy {
+		if r := ModeAnswer("relay", RunPath{"other", anyBackend}); r.State != Unknown || r.Remedy != otherModeRemedy {
 			t.Errorf("relay on a path with no row: %+v", r)
 		}
 	}()
@@ -99,17 +99,17 @@ func TestASetupIsCheckedAndCarried(t *testing.T) {
 	if got := argv(t, RunSpec{Name: "s", Image: "img"}, "hvi", "isolated", "", ""); strings.Contains(got, "--relay") {
 		t.Errorf("a run with no setup carries it: %s", got)
 	}
-	args, _, err := (&nerdctl{bin: "nerdctl"}).runArgs(spec)
-	if err != nil || !strings.Contains(strings.Join(args, " "), "--annotation relay=on") {
-		t.Errorf("the nerdctl run line does not carry the setup: %v, %v", args, err)
+	args, _, err := linuxRunArgs(spec, testGatewaySock, testGatewayCIDR, nil)
+	if err != nil || !strings.Contains(strings.Join(args, " "), " --relay on") {
+		t.Errorf("the hull on Linux run line does not carry the setup: %v, %v", args, err)
 	}
 	if len(s.asked) != 1 || s.asked[0] != (RunPath{"hull", "hvi"}) {
 		t.Errorf("the setup was asked about %v", s.asked)
 	}
 	s.refuse = errors.New("relay is not here")
 	for name, err := range map[string]error{
-		"hull":    supports(spec, "hvi"),
-		"nerdctl": (&nerdctl{bin: "nerdctl"}).CanRun(spec),
+		"hull":          supports(spec, "hvi"),
+		"hull on Linux": (&hull{bin: "hull", linux: true}).CanRun(spec),
 	} {
 		if !errors.Is(err, s.refuse) {
 			t.Errorf("%s: %v, want the setup's refusal", name, err)
@@ -119,7 +119,7 @@ func TestASetupIsCheckedAndCarried(t *testing.T) {
 
 // A destination diverted for a route mode is held to that mode's rows: off
 // the paths that serve it, and with no network, the run is refused as that
-// mode. A refusal at boot names it too.
+// mode.
 func TestADivertIsRefusedAsItsRouteMode(t *testing.T) {
 	scratchIsolatedDir(t)
 	t.Cleanup(relayRows())
@@ -138,8 +138,8 @@ func TestADivertIsRefusedAsItsRouteMode(t *testing.T) {
 	if err := supports(spec, "hvi"); err != nil {
 		t.Errorf("hvi: %v", err)
 	}
-	err := egressRefusal(spec.Egress, "nft failed", "Install nftables", nil)
-	if !errors.As(err, &ce) || ce.Property != "route mode relay" || ce.Remedy != "Install nftables, or use mode: endpoint" {
-		t.Errorf("a divert of relay alone: %+v", ce)
+	// hull on Linux has no row for relay, so it is refused there as relay.
+	if err := (&hull{bin: "hull", linux: true}).CanRun(spec); !errors.As(err, &ce) || ce.Property != "route mode relay" {
+		t.Errorf("hull on Linux: %v", err)
 	}
 }

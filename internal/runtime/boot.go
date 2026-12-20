@@ -16,10 +16,10 @@ import (
 // image's own metadata, so that an image cannot nominate a file on the host --
 // which is what makes finding them brig's job rather than the image's.
 //
-// Both backends read the same two annotations: hull on its command line, and
-// urunc from the container's OCI spec on Linux, where nerdctl passes them
-// through with --annotation. So the pair below is the whole contract, and it
-// is spelled once. On Linux that takes the urunc the runtime bundle builds,
+// Both hulls read the same two annotations on their command line: hull on
+// macOS itself, and urunc from the container's OCI spec on Linux, where hull
+// passes them through with --annotation. So the pair below is the whole
+// contract, and it is spelled once. On Linux that takes the urunc the runtime bundle builds,
 // since no urunc release reads the pair (docs/runtimes.md).
 const (
 	annotationBootKernel = "com.urunc.unikernel.bootKernel"
@@ -290,10 +290,7 @@ type BootResolver interface {
 // wrap finds a BootResolver through a type assertion, which an adapter whose
 // signature drifted fails without a word: the run then resolves inside Run,
 // after the checks. These fail the build instead.
-var (
-	_ BootResolver = (*hull)(nil)
-	_ BootResolver = (*nerdctl)(nil)
-)
+var _ BootResolver = (*hull)(nil)
 
 // resolveBootAssets is bootArtifacts in the shape BootResolver returns, for
 // the adapters' ResolveBootAssets.

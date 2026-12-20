@@ -137,11 +137,12 @@ func TestHullVersionSaysWhetherTheVersionWasRead(t *testing.T) {
 	if _, ok, err := HullVersion(rt); !ok || err == nil {
 		t.Errorf("HullVersion of a hull whose --version failed = ok %v, err %v; want a hull and an error", ok, err)
 	}
-	if _, ok, _ := HullVersion(&nerdctl{bin: bin}); ok {
-		t.Error("nerdctl was taken for a hull")
+	other := kindOnly{kind: "other"}
+	if _, ok, _ := HullVersion(other); ok {
+		t.Error("a runtime that is not hull was taken for a hull")
 	}
-	if err := CheckHull(&nerdctl{bin: bin}); err != nil {
-		t.Errorf("nerdctl was held to hull's minimum: %v", err)
+	if err := CheckHull(other); err != nil {
+		t.Errorf("a runtime that is not hull was held to hull's minimum: %v", err)
 	}
 }
 

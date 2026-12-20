@@ -48,7 +48,7 @@ func TestARouteInAModeNotInThisBuildIsRefused(t *testing.T) {
 	for _, c := range []struct{ name, kind, hypervisor string }{
 		{"hull on vz", "hull", "vz"},
 		{"hull on hvi", "hull", "hvi"},
-		{"nerdctl", "nerdctl", ""},
+		{"a runtime brig cannot name", "other", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()

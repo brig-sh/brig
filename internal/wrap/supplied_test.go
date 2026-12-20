@@ -592,7 +592,7 @@ func TestASuppliedMCPServerRefusesARunPathThatCannotRouteBrigInternal(t *testing
 	// brig.internal. The route mode table says so on every host.
 	const cannot = " is served to the guest at brig.internal, and hull on vz cannot route it: vz takes its network " +
 		"from vmnet, and brig routes brig.internal at the user-mode network gateway that only the hvi backend uses; " +
-		"it runs on hull with the hvi backend (BRIG_HYPERVISOR=hvi) and on nerdctl with urunc; run there"
+		"it runs on hull with the hvi backend (BRIG_HYPERVISOR=hvi); run there"
 	onVZ := func(*profile.Profile, *Options) { t.Setenv("BRIG_HYPERVISOR", "vz") }
 	refused := func(t *testing.T, c *Config, rt *mcpRuntime, want string) {
 		t.Helper()

@@ -574,9 +574,9 @@ func TestAgentArgsPassOneMCPConfig(t *testing.T) {
 // A sandbox gone from the namespace the listing did see is still pruned, all
 // three of its records with it.
 func TestListingFromAnotherNamespaceKeepsThatNamespacesRecords(t *testing.T) {
-	// Both runtimes that keep their sandboxes in a containerd namespace. hull
+	// The runtime that keeps its sandboxes in a containerd namespace. hull
 	// does so on Linux only, and elsewhere has no place to tell apart.
-	for _, kind := range []string{"nerdctl", "hull"} {
+	for _, kind := range []string{"hull"} {
 		t.Run(kind, func(t *testing.T) {
 			if runtime.ContainerdPlace(kind) == "" {
 				t.Skipf("%s keeps no sandbox in a containerd namespace on this host", kind)

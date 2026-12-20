@@ -84,11 +84,10 @@ type bundleRuntime struct {
 	linuxHull bool
 }
 
-// bundleRuntimes are the runtimes that boot the Linux runtime bundle's files.
-// The check of the record vouches for the files and not for the runtime, so a
-// test of it runs on each: one that ran on nerdctl alone would pass on a check
-// that hull on Linux skips.
-var bundleRuntimes = []bundleRuntime{{kind: "nerdctl"}, {kind: "hull", linuxHull: true}}
+// bundleRuntimes are the runtimes that boot the Linux runtime bundle's files:
+// hull built for Linux. The check of the record vouches for the files and not
+// for the runtime, so a test of it runs on each.
+var bundleRuntimes = []bundleRuntime{{kind: "hull", linuxHull: true}}
 
 // onBundleRuntimes runs body as a subtest on each of bundleRuntimes.
 func onBundleRuntimes(t *testing.T, body func(t *testing.T, on bundleRuntime)) {
@@ -353,9 +352,9 @@ func TestASHA256SUMSOnHullIsNotTheRuntimeBundle(t *testing.T) {
 	}
 }
 
-// hull on Linux boots the runtime bundle's files as nerdctl does, so the
-// record the bundle's release signed vouches for them there too, and the boot
-// bundle in the registry is not asked about. Its name is hull's, which is why
+// hull on Linux boots the runtime bundle's files, so the record the bundle's
+// release signed vouches for them there, and the boot bundle in the registry
+// is not asked about. Its name is hull's, which is why
 // the runtime is asked rather than its name: the name alone took this run to
 // the boot bundle's check, which lists neither file and refused every boot.
 func TestTheRuntimeBundleRecordVouchesOnALinuxHull(t *testing.T) {
@@ -378,8 +377,8 @@ func TestTheRuntimeBundleRecordVouchesOnALinuxHull(t *testing.T) {
 	}
 }
 
-// The record refuses on hull on Linux what it refuses on nerdctl: a kernel it
-// does not list, in every mode but off.
+// The record refuses on hull on Linux a kernel it does not list, in every mode
+// but off.
 func TestAKernelTheRuntimeBundleRecordDoesNotListRefusesOnALinuxHull(t *testing.T) {
 	for _, mode := range []verify.Mode{verify.Warn, verify.Require} {
 		c, rr, _ := bundleRecordRun(t, bundleRuntime{kind: "hull", linuxHull: true}, mode, runtimeBundleDir(t, modifiedKernel), "ok")
@@ -393,8 +392,8 @@ func TestAKernelTheRuntimeBundleRecordDoesNotListRefusesOnALinuxHull(t *testing.
 	}
 }
 
-// An older runtime bundle, with no record, is named on hull on Linux as on
-// nerdctl: its launcher is what put the directory in BRIG_BOOT_ASSETS.
+// An older runtime bundle, with no record, is named on hull on Linux: its
+// launcher is what put the directory in BRIG_BOOT_ASSETS.
 func TestAnOlderRuntimeBundleIsNamedOnALinuxHull(t *testing.T) {
 	registryServes(t, published())
 	c, rr := digestRun(t, verify.Warn, writeBootAssets(t, modifiedKernel, publishedInitrd, true))

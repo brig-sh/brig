@@ -143,7 +143,7 @@ func TestActivateLeavesOtherRunsStock(t *testing.T) {
 func TestActivateDoesNotOverrideThePersonsSettings(t *testing.T) {
 	stateDir, _ := runtimeFixture(t)
 	for k, v := range map[string]string{
-		"BRIG_RUNTIME":     "nerdctl",
+		"BRIG_RUNTIME":     "podman",
 		"BRIG_RUNTIME_BIN": "/opt/homebrew/bin/hull",
 		"BRIG_HYPERVISOR":  "vz",
 		"BRIG_BOOT_ASSETS": "/Users/u/my-kernel",

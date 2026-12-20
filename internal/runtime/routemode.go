@@ -60,14 +60,9 @@ const (
 	// EndpointHviWhy is why hull on hvi serves a route in mode endpoint.
 	EndpointHviWhy = "hull's gateway answers brig.internal with its own address and diverts port 443 of it " +
 		"to the broker, which serves it with TLS under the brig CA"
-	// EndpointNerdctlWhy is why nerdctl serves a route in mode endpoint.
-	EndpointNerdctlWhy = "the sandbox's resolver answers brig.internal with its bridge's own address, and its " +
-		"nftables table diverts port 443 of it to the broker, which serves it with TLS under the brig CA"
 	endpointVmnetWhy = "%s takes its network from vmnet, and brig routes brig.internal at the user-mode network " +
 		"gateway that only the hvi backend uses"
 	endpointVmnetRemedy = "Run it on hvi (BRIG_HYPERVISOR=hvi), or detach the policy"
-	endpointDockerWhy   = "brig routes brig.internal with nftables on nerdctl's bridge, and docker manages its own " +
-		"bridges and firewall"
 	endpointGuestRemedy = "Detach the policy"
 	endpointOfflineWhy  = "the guest reaches brig.internal over its network, and this run has none " +
 		"(BRIG_NETWORK=offline)"
@@ -76,15 +71,10 @@ const (
 	otherModeRemedy = "Use mode: endpoint, or detach the policy"
 )
 
-// runcBackend stands for every shim that boots a container on the host
-// kernel, in the route mode table. See modeKey.
-const runcBackend = "runc"
-
 // modeRecords is the one table of route mode answers. The endpoint rows say
 // where a guest reaches the broker: a guest behind a gateway brig owns at
-// brig.internal, which hull on vz and qemu and docker do not have. brig boots
-// no runc guest at all. The rows of hull on hvi, hull on Linux and nerdctl on
-// urunc hold only when CheckBrigInternal does.
+// brig.internal, which hull on vz and qemu does not have. The rows of hull on
+// hvi and hull on Linux hold only when CheckBrigInternal does.
 var modeRecords = []ModeRecord{
 	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"hull", "hvi"}, State: Enforced, Why: EndpointHviWhy,
 		Transport: transportBrigInternal, Remedy: endpointVmnetRemedy},
@@ -94,14 +84,6 @@ var modeRecords = []ModeRecord{
 		Why: fmt.Sprintf(endpointVmnetWhy, "qemu"), Remedy: endpointVmnetRemedy},
 	{Mode: v1alpha1.ModeEndpoint, Path: linuxHullPath, State: Enforced, Why: endpointLinuxHullWhy,
 		Transport: transportBrigInternal, Remedy: endpointGuestRemedy},
-	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"nerdctl", uruncShim}, State: Enforced, Why: EndpointNerdctlWhy,
-		Transport: transportBrigInternal, Remedy: endpointGuestRemedy},
-	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"nerdctl", runcBackend}, State: CannotEnforce,
-		Why:    "brig boots no shim that gives the guest the host's own kernel, so there is no guest to route brig.internal to",
-		Remedy: "Unset BRIG_CONTAINERD_RUNTIME to use urunc, or detach the policy"},
-	{Mode: v1alpha1.ModeEndpoint, Path: RunPath{"docker", anyBackend}, State: CannotEnforce,
-		Why:    endpointDockerWhy,
-		Remedy: "Use nerdctl (BRIG_RUNTIME_BIN=nerdctl), or detach the policy"},
 }
 
 // A host route is reached at brig.internal as an endpoint route is, so its
@@ -152,23 +134,6 @@ func ModeRecords(m v1alpha1.RouteMode) []ModeRecord {
 	return out
 }
 
-// modeKey is the path the table holds for path. nerdctl's backend is the
-// containerd runtime it names, placed by shimBoundary: every name that boots
-// a container on the host kernel shares one row, and every name that starts
-// the urunc shim shares another.
-func modeKey(path RunPath) RunPath {
-	if path.Runtime != "nerdctl" {
-		return path
-	}
-	switch shimBoundary(path.Backend) {
-	case BoundaryContainer:
-		return RunPath{path.Runtime, runcBackend}
-	case BoundaryVM:
-		return RunPath{path.Runtime, uruncShim}
-	}
-	return path
-}
-
 // ModeAnswer is the record for one route mode on one run path. A path with
 // no record answers Unknown, so a backend brig has not been taught about is
 // refused. A mode this build does not serve cannot be enforced anywhere.
@@ -177,14 +142,13 @@ func ModeAnswer(m v1alpha1.RouteMode, path RunPath) ModeRecord {
 		return ModeRecord{Mode: m, Path: path, State: CannotEnforce, Why: routemode.NotInBuild(m),
 			Remedy: otherModeRemedy}
 	}
-	key := modeKey(path)
 	table := modeTable()
 	for _, exact := range []bool{true, false} {
 		for _, r := range table {
-			if r.Mode != m || r.Path.Runtime != key.Runtime {
+			if r.Mode != m || r.Path.Runtime != path.Runtime {
 				continue
 			}
-			if (exact && r.Path.Backend == key.Backend) || (!exact && r.Path.Backend == anyBackend) {
+			if (exact && r.Path.Backend == path.Backend) || (!exact && r.Path.Backend == anyBackend) {
 				r.Path = path
 				return r
 			}
@@ -258,12 +222,8 @@ func CheckBrigInternal(rt Runtime, path RunPath, net string) error {
 		return refuse(CannotEnforce, endpointOfflineWhy, "Run it with a network, or detach the policy")
 	}
 	// hull gives a sandbox that reaches brig.internal a gateway of its own
-	// whatever the posture (see isolatedNet). nerdctl's sandbox table sits on
-	// a network of the sandbox's own, which the posture has to ask for.
-	if path.Runtime == "nerdctl" && net != "isolated" {
-		return refuse(CannotEnforce, "brig routes brig.internal on a network of the sandbox's own, and the run "+
-			"asks for the "+net+" network", "Run it with --network isolated, or detach the policy")
-	}
+	// whatever the posture (see isolatedNet), so the shared posture needs no
+	// refusal here.
 	if _, ok := rt.(BrigInternalRouter); !ok {
 		return refuse(Unknown, "brig cannot ask this runtime where its guest reaches brig.internal",
 			endpointGuestRemedy)
@@ -275,12 +235,9 @@ func CheckBrigInternal(rt Runtime, path RunPath, net string) error {
 }
 
 // RoutePath is the run path a route mode is answered for: the runtime, and
-// the hypervisor or the containerd shim the run resolves to. hypervisor is
-// the macOS backend the run asked for, or "" for hull's default.
+// the hypervisor the run resolves to. hypervisor is the macOS backend the run
+// asked for, or "" for hull's default.
 func RoutePath(rt Runtime, hypervisor string) RunPath {
-	if n, ok := rt.(*nerdctl); ok {
-		return RunPath{n.driver(), containerdRuntime()}
-	}
 	// hull on Linux boots on urunc whatever monitor it is told. Its path is
 	// never hull on hvi, whose row answers for the macOS gateway.
 	if h, ok := rt.(*hull); ok && h.linux {
@@ -289,8 +246,6 @@ func RoutePath(rt Runtime, hypervisor string) RunPath {
 	switch kind := rt.Kind(); kind {
 	case "hull":
 		return RunPath{kind, hypervisorOrDefault(hypervisor)}
-	case "nerdctl":
-		return RunPath{kind, containerdRuntime()}
 	default:
 		return RunPath{kind, anyBackend}
 	}
