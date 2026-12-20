@@ -92,7 +92,10 @@ func (d *Driver) do(ctx context.Context, r request, out any) error {
 	}
 	u := d.projectURL(r.path)
 	if len(r.query) > 0 {
-		u += "?" + r.query.Encode()
+		// A space, as in a filter, goes as %20, which every server reads as
+		// one; a + is read as a space only by a server that decodes a form.
+		// Encode writes a literal + as %2B, so every + it writes is a space.
+		u += "?" + strings.ReplaceAll(r.query.Encode(), "+", "%20")
 	}
 	req, err := http.NewRequestWithContext(ctx, r.method, u, body)
 	if err != nil {
