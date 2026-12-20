@@ -185,11 +185,30 @@ case "$out" in
   *) bad "brig login refuses a URL with user info -- got (exit $rc): $out" ;;
 esac
 
+# --- a stub hull on Linux ---
+# It logs its argv and answers what a run, plan or info asks it. inspect finds
+# no sandbox, so a run boots one, and every exec answers with nothing, so the
+# run stops at the mount check, which reads nothing back. LH_HULL_VERSION
+# lets a case play a hull older than the one this brig boots on.
+mkdir -p "$WORK/lh"
+cat > "$WORK/lh/hull" <<'STUB'
+#!/bin/sh
+{ printf 'argv:'; printf ' %s' "$@"; printf '\n'; } >> "${LH_LOG:-/dev/null}"
+case "$1" in
+--version) printf 'hull version %s (go1.26.8, linux/amd64)\n' "${LH_HULL_VERSION:-0.3.0}" ;;
+inspect) printf 'error: instance not found: %s\n' "$2" >&2; exit 1 ;;
+esac
+exit 0
+STUB
+chmod +x "$WORK/lh/hull"
+
 # --- the nofire MCP server on brig login ---
 # A nofire server with no credential is served by the login. brig plan names
 # the login and the MCP server the deployment publishes, and asks nothing: a
 # preview does not sign in. A deployment that publishes no MCP server is
-# refused. No runtime is on PATH, so the plan only reports.
+# refused. The runtime is the stub hull, named: with none named, brig picks
+# one from /usr/bin and /bin, which is whatever this host has there (a docker,
+# on many), and the plan would describe that runtime rather than the stub.
 mkdir -p "$WORK/mcp-policies" "$WORK/mcp-home"
 cat > "$WORK/mcp-policies/nofire-login.yaml" <<'YAML'
 apiVersion: brig.sh/v1alpha1
@@ -204,6 +223,7 @@ spec:
         allow: [nofire_search_entities]
 YAML
 mcp_env=(PATH=/usr/bin:/bin HOME="$WORK/mcp-home" HULL_TELEMETRY_DISABLED=1 BRIG_HYPERVISOR=hvi
+  BRIG_RUNTIME=hull BRIG_RUNTIME_BIN="$WORK/lh/hull"
   BRIG_POLICY_DIR="$WORK/mcp-policies" BRIG_STATE_DIR="$WORK/mcp-state")
 env -i "${mcp_env[@]}" "$WORK/brig" policy attach nofire-login claude-code > /dev/null 2>&1
 "$WORK/fakenofire" -addr 127.0.0.1:0 -approve auto -mcp-resource https://mcp.example.com/mcp \
@@ -310,6 +330,51 @@ STUB
     ok "a boot of brig run -d on nerdctl writes one run journal line bound to its boot record"
   else
     bad "brig run -d on nerdctl wrote $lines lines (exit $rc), booted_at $journal_at, boot record $record_at -- out: $(cat "$bj/run.out"); journal: $line"
+  fi
+fi
+
+# --- the boot binds the run journal line, on hull on Linux and detached ---
+# The same two cases on the stub hull, the runtime that is the default. hull
+# reads no BRIG_CONTAINERD_RUNTIME, so the run refused before its boot is one
+# on a hull older than the one this brig boots on, which brig refuses before
+# anything is fetched or booted. The stub runs no network gateway, so the
+# run is offline: the network is not what this checks. brig asks a hull for
+# its platform only on Linux, so on a Mac this stub is not the Linux hull and
+# the section is skipped.
+if [ "$(uname -s)" = Linux ]; then
+  bh="$WORK/bh"
+  mkdir -p "$bh/ws" "$bh/state/host" "$bh/gw" "$bh/home" "$bh/assets"
+  : > "$bh/state/host/runs.jsonl"
+  for f in Image bzImage container-initrd; do printf 'stand-in\n' > "$bh/assets/$f"; done
+  bh_brig() {
+    HOME="$bh/home" LH_LOG="$bh/argv.log" BRIG_RUNTIME=hull BRIG_RUNTIME_BIN="$WORK/lh/hull" \
+      BRIG_WORKSPACE="$bh/ws" BRIG_STATE_DIR="$bh/state" BRIG_GATEWAY_DIR="$bh/gw" \
+      BRIG_NETWORK=offline \
+      BRIG_VERIFY=off BRIG_BOOT_ASSETS="$bh/assets" BRIG_READY_TIMEOUT=5 \
+      BRIG_NOFIRE_URL="$LOGIN_URL" "$WORK/brig" "$@"
+  }
+  # A hull brig refuses: the run stops before anything boots.
+  LH_HULL_VERSION=0.2.0 bh_brig run claude -d > "$bh/refused.out" 2>&1; rc=$?
+  lines="$(wc -l < "$bh/state/host/runs.jsonl" | tr -d ' ')"
+  [ "$rc" = 4 ] && [ "$lines" = 0 ] && grep -q 'needs hull 0.3.0 or later' "$bh/refused.out" &&
+    ! grep -q '^argv: run ' "$bh/argv.log" 2>/dev/null && ok "a run refused before the boot on hull on Linux writes no run journal line" \
+    || bad "a refused run on hull on Linux wrote $lines run journal lines (exit $rc) -- got: $(cat "$bh/refused.out")"
+
+  bh_brig run claude -d > "$bh/run.out" 2>&1; rc=$?
+  lines="$(wc -l < "$bh/state/host/runs.jsonl" | tr -d ' ')"
+  line="$(cat "$bh/state/host/runs.jsonl")"
+  # Compared as times, and both required, for the reasons given above.
+  journal_at="$(printf '%s' "$line" | sed -n 's/.*"booted_at":"\([^"]*\)".*/\1/p')"
+  record_at="$(sed -n 's/.*"bootedAt": *"\([^"]*\)".*/\1/p' "$bh/state/boots.json" 2>/dev/null)"
+  journal_ns="$(date -u -d "$journal_at" +%s%N 2>/dev/null)"
+  record_ns="$(date -u -d "$record_at" +%s%N 2>/dev/null)"
+  if grep -q '^argv: run ' "$bh/argv.log" && [ "$lines" = 1 ] &&
+     [ "$(printf '%s\n' "$record_at" | wc -l | tr -d ' ')" = 1 ] &&
+     [ -n "$journal_at" ] && [ -n "$record_at" ] &&
+     [ -n "$journal_ns" ] && [ "$journal_ns" = "$record_ns" ]; then
+    ok "a boot of brig run -d on hull on Linux writes one run journal line bound to its boot record"
+  else
+    bad "brig run -d on hull on Linux wrote $lines lines (exit $rc), booted_at $journal_at, boot record $record_at -- out: $(cat "$bh/run.out"); journal: $line"
   fi
 fi
 
