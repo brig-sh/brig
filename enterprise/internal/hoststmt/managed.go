@@ -193,8 +193,7 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	switch c.Kind {
 	case ManagedCreate:
 		c.Create, ok = parseCreateArgs(m["args"])
-		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name &&
-			!strings.Contains(c.Create.Profile, "@")
+		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name
 	case ManagedExec:
 		c.Exec, ok = parseExecArgs(m["args"])
 	case ManagedStop, ManagedRemove:
