@@ -97,6 +97,9 @@ func (Value) LogValue() slog.Value         { return slog.StringValue(redacted) }
 func (Value) MarshalJSON() ([]byte, error) { return nil, errMarshal }
 func (Value) MarshalText() ([]byte, error) { return nil, errMarshal }
 
+// errTimedOut is the cause of the command's context when its timeout fires.
+var errTimedOut = errors.New("execsup: the job timed out")
+
 var errMarshal = errors.New("execsup: a value is written only to the supervisor's pipe")
 
 // ExecFunc runs the job's command and returns its exit code. It makes the
@@ -312,10 +315,12 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 		}
 	}()
 
+	// The cause of ectx is latched when it first fires, so a stop that lands
+	// in the grace after the timeout does not turn the timeout into a kill.
 	ectx := sctx
 	if job.Timeout > 0 {
 		var cancel context.CancelFunc
-		ectx, cancel = context.WithTimeout(sctx, job.Timeout)
+		ectx, cancel = context.WithTimeoutCause(sctx, job.Timeout, errTimedOut)
 		defer cancel()
 	}
 	out := Outcome{StartedAt: time.Now().UTC()}
@@ -354,10 +359,10 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 		out.ExitCode, out.Failure = -1, failNotStarted
 	case ended && inTime:
 		out.ExitCode = code
-	case sctx.Err() != nil:
-		out.Killed, out.ExitCode = true, 143
-	default:
+	case context.Cause(ectx) == errTimedOut:
 		out.TimedOut, out.ExitCode = true, 124
+	default:
+		out.Killed, out.ExitCode = true, 143
 	}
 	// A process the command left behind can hold the pipe open, so the spool
 	// is drained for a bounded time, and not at all once exec is abandoned.

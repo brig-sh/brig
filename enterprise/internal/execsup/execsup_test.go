@@ -509,3 +509,54 @@ func TestInspectSaysWhetherALostCommandBegan(t *testing.T) {
 		t.Errorf("after it is: %+v, %v", st, err)
 	}
 }
+
+// The outcome is whichever of the timeout and the stop came first: the other,
+// landing in the grace the first began, does not change it.
+func TestTheFirstOfTimeoutAndStopIsRecorded(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stopFirst bool
+		timedOut  bool
+		code      int
+	}{
+		{"stop after the timeout", false, true, 124},
+		{"timeout after the stop", true, false, 143},
+	} {
+		dir := filepath.Join(t.TempDir(), "job")
+		root, err := openDir(dir, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := claim(root, os.Getpid()); err != nil {
+			t.Fatal(err)
+		}
+		root.Close()
+		var pipe bytes.Buffer
+		if err := writeJob(&pipe, Job{Script: "true", Timeout: 20 * time.Millisecond}); err != nil {
+			t.Fatal(err)
+		}
+		// Run's ctx stands in for the stop: it ends the command as SIGTERM does.
+		ctx, stop := context.WithCancel(context.Background())
+		err = Run(ctx, dir, &pipe, func(ectx context.Context, _ Job, _ *os.File) (int, error) {
+			if tc.stopFirst {
+				stop()
+				<-ectx.Done()
+				// Return only once the timeout is due as well.
+				deadline, _ := ectx.Deadline()
+				time.Sleep(time.Until(deadline) + time.Millisecond)
+			} else {
+				<-ectx.Done()
+				stop()
+			}
+			return 0, nil
+		})
+		stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := Inspect(dir)
+		if o := st.Outcome; err != nil || o.TimedOut != tc.timedOut || o.Killed == tc.timedOut || o.ExitCode != tc.code {
+			t.Errorf("%s: Inspect = %+v, %v", tc.name, st, err)
+		}
+	}
+}
