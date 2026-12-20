@@ -34,7 +34,8 @@ var (
 	enrollDeps = func() hostlease.Deps {
 		return hostlease.Deps{Hostname: hostlease.HostName, Version: buildinfo.Read().Version}
 	}
-	// probeWait bounds the write that proves the keyring can keep the record.
+	// probeWait bounds the keyring before the request: the read of an earlier
+	// record and the write that proves it can keep a new one.
 	probeWait = 30 * time.Second
 	// euid is the user a token file must belong to. A test cannot chown a
 	// file, so it changes this instead.
@@ -50,10 +51,6 @@ const maxTokenFile = 4 << 10
 // that can fail without the network fails before the request, so a token is
 // spent only on a request that can be kept.
 func enrollCmd(out io.Writer, args []string) error {
-	// Before the flags are parsed: a flag error can quote the argument.
-	if tokenOnCommandLine(args) {
-		return cli.Usagef("brig host enroll: an argument holds crenr_, the prefix of an enrollment token, and a command line is visible to every process on this host. Brig did not print it. Put the token in a file whose name does not hold crenr_ and pass --token-file PATH, or pipe it to --token-file -")
-	}
 	var tokenFile string
 	var trustEnv bool
 	arg, help, err := parse("enroll", args, func(fs *flag.FlagSet) {
@@ -96,8 +93,14 @@ func enrollCmd(out io.Writer, args []string) error {
 	if err != nil {
 		return fmt.Errorf("brig host enroll keeps the managed host record only in the operating system's keyring: the login keychain on macOS, or on Linux a Secret Service keyring (gnome-keyring or KWallet) on the D-Bus session bus. Brig could not open one, so it sent nothing and the token is not spent: %s", clean(err.Error()))
 	}
-	old, err := store.Load(d.String())
+	// The read and the test write below share one bound: on a locked keyring
+	// either can wait on an unlock prompt nobody sees.
+	kctx, cancel := context.WithTimeout(context.Background(), probeWait)
+	defer cancel()
+	old, err := waitKeyring(kctx, func() (hostlease.HostRecord, error) { return store.Load(d.String()) })
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return errKeyringWait()
 	case errors.Is(err, hostlease.ErrNotFound):
 	case err != nil:
 		return fmt.Errorf("cannot read the host record for %s, so Brig sent nothing: %s", d, clean(err.Error()))
@@ -109,8 +112,12 @@ func enrollCmd(out io.Writer, args []string) error {
 	// token, and the read above does not show a keyring that cannot be
 	// written: on a locked collection a missing record reads as not found,
 	// with no prompt. So a write is proved first.
-	if err := probeStore(store); err != nil {
-		return err
+	_, err = waitKeyring(kctx, func() (struct{}, error) { return struct{}{}, store.Probe() })
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return errKeyringWait()
+	case err != nil:
+		return fmt.Errorf("Brig cannot write to the keyring that keeps the host record, so it sent nothing and the token is not spent: %s", clean(err.Error()))
 	}
 
 	login.PrintProxy(out, d)
@@ -192,24 +199,30 @@ func laptopKept(d nofireauth.Deployment, marker, spent bool) error {
 	return fmt.Errorf("this host is enrolled with %s by brig login, and its record holds the policy its runs must obey, so brig host enroll %s. brig host status %s shows the record%s", d, what, d, tail)
 }
 
-// probeStore writes and deletes a probe item in store, within probeWait. A
+// waitKeyring runs a keyring call and stops waiting for it when ctx ends. A
 // keyring that waits on an unlock prompt nobody sees would hold the command
-// without end, so the wait is cut off; the write left running ends with the
-// process.
-func probeStore(store hostlease.Store) error {
-	done := make(chan error, 1)
-	go func() { done <- store.Probe() }()
-	t := time.NewTimer(probeWait)
-	defer t.Stop()
-	select {
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("Brig cannot write to the keyring that keeps the host record, so it sent nothing and the token is not spent: %s", clean(err.Error()))
-		}
-		return nil
-	case <-t.C:
-		return fmt.Errorf("the keyring that keeps the host record did not take a test write within %s, probably because it is locked and waits on an unlock prompt that nobody answers. Brig sent nothing and the token is not spent. Unlock the keyring, then run brig host enroll again", probeWait)
+// without end; a call left running ends with the process.
+func waitKeyring[T any](ctx context.Context, f func() (T, error)) (T, error) {
+	type result struct {
+		v   T
+		err error
 	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := f()
+		done <- result{v, err}
+	}()
+	select {
+	case r := <-done:
+		return r.v, r.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
+func errKeyringWait() error {
+	return fmt.Errorf("the keyring that keeps the host record did not answer within %s, probably because it is locked and waits on an unlock prompt that nobody answers. Brig sent nothing and the token is not spent. Unlock the keyring, then run brig host enroll again", probeWait)
 }
 
 func orNone(s string) string {
@@ -217,6 +230,11 @@ func orNone(s string) string {
 		return none
 	}
 	return s
+}
+
+// errTokenOnCommandLine is the refusal of such an argument. It quotes none.
+func errTokenOnCommandLine() error {
+	return cli.Usagef("brig host enroll: an argument holds crenr_, the prefix of an enrollment token, and a command line is visible to every process on this host. Brig did not print it. Put the token in a file whose name does not hold crenr_ and pass --token-file PATH, or pipe it to --token-file -")
 }
 
 // tokenOnCommandLine reports whether an argument holds the prefix of an
