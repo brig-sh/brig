@@ -100,7 +100,7 @@ func enrollCmd(out io.Writer, args []string) error {
 	old, err := waitKeyring(kctx, func() (hostlease.HostRecord, error) { return store.Load(d.String()) })
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		return errKeyringWait()
+		return errKeyringWait("brig host enroll", "Brig sent nothing and the token is not spent")
 	case errors.Is(err, hostlease.ErrNotFound):
 	case err != nil:
 		return fmt.Errorf("cannot read the host record for %s, so Brig sent nothing: %s", d, clean(err.Error()))
@@ -115,7 +115,7 @@ func enrollCmd(out io.Writer, args []string) error {
 	_, err = waitKeyring(kctx, func() (struct{}, error) { return struct{}{}, store.Probe() })
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		return errKeyringWait()
+		return errKeyringWait("brig host enroll", "Brig sent nothing and the token is not spent")
 	case err != nil:
 		return fmt.Errorf("Brig cannot write to the keyring that keeps the host record, so it sent nothing and the token is not spent: %s", clean(err.Error()))
 	}
@@ -151,7 +151,7 @@ func enrollCmd(out io.Writer, args []string) error {
 			return laptopKept(d, kerr.Marker, true)
 		}
 		if errors.Is(err, hostlease.ErrSigningKeyChanged) {
-			return fmt.Errorf("%s enrolled this host, but its signing key is not the one the host record pinned, so Brig kept the record as it was. The token is spent; enrolling again needs a new one", d)
+			return fmt.Errorf("%s enrolled this host, but its signing key is not the one the host record pinned, so Brig kept the record as it was. The token is spent. To trust the new key, run brig host leave %s, then enroll again with a new token", d, d)
 		}
 		return fmt.Errorf("%s enrolled this host, but Brig could not keep the host record: %s. The token is spent; ask an administrator for a new one, then run brig host enroll again", d, clean(err.Error()))
 	}
@@ -190,13 +190,18 @@ func laptopKept(d nofireauth.Deployment, marker, spent bool) error {
 		what = "sent nothing"
 	}
 	if marker {
-		// brig login left this marker with no record behind it. It still
-		// refuses runs, so it is not replaced, but it holds no policy.
-		return fmt.Errorf("%s revoked this host when brig login tried to enroll it, and Brig keeps a marker of that, so brig host enroll %s. Ask an administrator of %s to restore the host, then run brig logout %s and try again%s", d, what, d, d, tail)
+		return revokedMarker(d, "brig host enroll "+what, tail)
 	}
 	// A laptop's record holds the policy its runs must obey, and its pin. An
 	// enrollment over it would drop both without anyone asking.
 	return fmt.Errorf("this host is enrolled with %s by brig login, and its record holds the policy its runs must obey, so brig host enroll %s. brig host status %s shows the record%s", d, what, d, tail)
+}
+
+// revokedMarker is the refusal of the marker brig login left with no record
+// behind it. It still refuses runs, so neither brig host enroll nor brig host
+// leave touches it, but it holds no policy. did is what the verb did.
+func revokedMarker(d nofireauth.Deployment, did, tail string) error {
+	return fmt.Errorf("%s revoked this host when brig login tried to enroll it, and Brig keeps a marker of that, so %s. Ask an administrator of %s to restore the host, then run brig logout %s and try again%s", d, did, d, d, tail)
 }
 
 // waitKeyring runs a keyring call and stops waiting for it when ctx ends. A
@@ -221,8 +226,10 @@ func waitKeyring[T any](ctx context.Context, f func() (T, error)) (T, error) {
 	}
 }
 
-func errKeyringWait() error {
-	return fmt.Errorf("the keyring that keeps the host record did not answer within %s, probably because it is locked and waits on an unlock prompt that nobody answers. Brig sent nothing and the token is not spent. Unlock the keyring, then run brig host enroll again", probeWait)
+// errKeyringWait is the refusal of a keyring that did not answer: done says
+// what verb did and did not do before it stopped waiting.
+func errKeyringWait(verb, done string) error {
+	return fmt.Errorf("the keyring that keeps the host record did not answer within %s, probably because it is locked and waits on an unlock prompt that nobody answers. %s. Unlock the keyring, then run %s again", probeWait, done, verb)
 }
 
 func orNone(s string) string {

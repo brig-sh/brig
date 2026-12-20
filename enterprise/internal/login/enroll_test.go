@@ -558,7 +558,7 @@ func TestLoginDoesNotReplaceAManagedRecord(t *testing.T) {
 	if got, _ := testHosts.Load(s.URL); !got.Managed || got.HostKey != "managed-key" {
 		t.Errorf("the managed record was replaced: %+v", got)
 	}
-	if !strings.Contains(out.String(), "as a managed host") || !strings.Contains(out.String(), "brig host status") || !strings.Contains(out.String(), "still signed in") {
+	if !strings.Contains(out.String(), "as a managed host") || !strings.Contains(out.String(), "brig host status") || !strings.Contains(out.String(), "brig host leave "+s.URL+" removes it") || !strings.Contains(out.String(), "still signed in") {
 		t.Errorf("out = %q", out.String())
 	}
 }
@@ -590,7 +590,7 @@ func TestLogoutKeepsAManagedRecord(t *testing.T) {
 	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
 		t.Error("logout wrote a stop marker for a managed host")
 	}
-	if !strings.Contains(out.String(), "managed host's") {
+	if !strings.Contains(out.String(), "managed host's") || !strings.Contains(out.String(), "brig host leave "+d.String()+" removes it") {
 		t.Errorf("out = %q", out.String())
 	}
 }
@@ -647,7 +647,7 @@ func TestLogoutKeepsAHostRecordItCannotRead(t *testing.T) {
 	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); !stopped {
 		t.Error("logout left a laptop's reporting agent running: no stop marker")
 	}
-	for _, w := range []string{"Cannot read the host record", hostlease.RecordAccount(d.String()), "kept it", "brig logout " + d.String() + " again", "Logged out of"} {
+	for _, w := range []string{"Cannot read the host record", hostlease.RecordAccount(d.String()), "kept it", "brig logout " + d.String() + " again", "brig host leave " + d.String() + " --unreadable", "Logged out of"} {
 		if !strings.Contains(out.String(), w) {
 			t.Errorf("out lacks %q: %q", w, out.String())
 		}
