@@ -155,8 +155,10 @@ func (s *blobStore) Delete(deployment string) error { return s.b.Delete(deployme
 // shows it. Every probe uses one key, so an item that a failed delete left
 // behind is replaced and deleted by the next one. Two enrollments at once may
 // delete each other's item. A delete that fails is no error. A write that
-// finds the item there and gone again before it replaces it answers
-// ErrNotFound, and is tried again.
+// finds the item there and gone again before it replaces it is tried again
+// when the store answers ErrNotFound. The keyrings word that case in other
+// ways too, and then the second enrollment is refused before it spends its
+// token: running it again works.
 func (s *blobStore) Probe() error {
 	var err error
 	for range probeWrites {
