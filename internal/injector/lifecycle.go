@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,7 +70,9 @@ var beforeAdd = func() {}
 // the start lock, so another brig can stop an idle broker after ensure found
 // it.
 func Register(dir string, s Sandbox) (*Broker, error) {
-	b, added, err := register(dir, func(c Client) (AddResponse, error) { return c.Add(s) })
+	b, added, err := register(dir, func(c Client) (AddResponse, error) {
+		return c.add(s, storeHeader(SecretStoreSettings(os.Getenv)))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +83,9 @@ func Register(dir string, s Sandbox) (*Broker, error) {
 // RegisterMCP registers the MCP servers of s with the broker serving dir,
 // and starts that broker when none is running, as Register does for routes.
 func RegisterMCP(dir string, s MCPSandbox) (*Broker, AddResponse, error) {
-	return register(dir, func(c Client) (AddResponse, error) { return c.AddMCP(s) })
+	return register(dir, func(c Client) (AddResponse, error) {
+		return c.addMCP(s, storeHeader(SecretStoreSettings(os.Getenv)))
+	})
 }
 
 // register runs add against the broker serving dir, starting one when none
@@ -95,16 +100,25 @@ func register(dir string, add func(Client) (AddResponse, error)) (*Broker, AddRe
 		// Checked here and not in ensure, which every broker call goes
 		// through: a revocation reads no secret, and refusing it on a store
 		// mismatch would fail the kill switch while the sandbox kept its
-		// credentials. A broker this call started has this call's settings.
-		if !started {
-			if err := sameStore(b.Status, os.Getenv); err != nil {
-				return nil, AddResponse{}, err
-			}
+		// credentials. Checked for a broker this call started too: start
+		// returns the status of whatever broker answers, which can be
+		// another one that was already serving. For a broker this call
+		// started it passes, since that broker has this call's settings.
+		if err := sameStore(b.Status, os.Getenv); err != nil {
+			return nil, AddResponse{}, err
 		}
 		beforeAdd()
 		added, err := add(b.Client)
 		if err == nil {
 			return b, added, nil
+		}
+		// The status read above and the add are two requests, and another
+		// broker can take the socket between them. The add carries this
+		// call's settings, and the broker refuses one that differs from its
+		// own with the message sameStore gives, said here as it is.
+		var ref *RefusedError
+		if errors.As(err, &ref) && ref.Kind == RefusalStore {
+			return nil, AddResponse{}, errors.New(ref.Message)
 		}
 		if !stopping(err) && !errors.Is(err, ErrNotRunning) {
 			// Nothing forgets a sandbox that was never registered, so a
@@ -538,7 +552,9 @@ func brokerEnv() []string {
 //
 // The broker opens its store once, at start, so they hold for its whole
 // life: it records them in its status, and register refuses to hand a run a
-// running broker whose settings differ from the run's (see sameStore).
+// running broker whose settings differ from the run's (see sameStore). The
+// registration carries them too, and the broker refuses it when they differ
+// from its own (see SecretStoreHeader).
 // They are spelled here because this package does not link the secret
 // store; a test in cmd/brig-broker, which links both, fails when the two
 // lists differ.
@@ -569,25 +585,35 @@ func SecretStoreSettings(getenv func(string) string) map[string]string {
 
 // sameStore refuses a running broker whose secret store settings differ from
 // the ones getenv reads. Only a run's registration asks: a revocation, a
-// reinstatement and a read of the revocations go to whatever broker runs. Without it a second run with another
-// BRIG_SECRET_STORE, project or prefix was served from, and renewed into, the
-// store the first run chose. An unset setting equals an unset one, and
-// BRIG_SECRET_STORE=keyring equals unset, since both select the keyring.
+// reinstatement and a read of the revocations go to whatever broker runs.
+// Without it a second run with another BRIG_SECRET_STORE, project or prefix
+// was served from, and renewed into, the store the first run chose. The
+// running broker is not stopped: other sandboxes may be using it.
+func sameStore(st Status, getenv func(string) string) error {
+	return SecretStoreMismatch(st.PID, st.SecretStore, SecretStoreSettings(getenv))
+}
+
+// SecretStoreMismatch returns nil when had, the secret store settings the
+// broker with pid was started with, and want, a caller's, select the same
+// store, and otherwise the error that names the first setting that differs
+// and both its values. brig asks it of a broker's status before it
+// registers, and the broker asks it of the settings a registration carries,
+// so the two sides cannot disagree. An unset setting equals an unset one,
+// and BRIG_SECRET_STORE=keyring equals unset, since both select the keyring.
 // When both select the keyring the project and the prefix are not compared:
 // the keyring ignores them, so a stray BRIG_SECRET_STORE_PREFIX in one shell
-// would refuse a run the same store serves. The running broker is not
-// stopped: other sandboxes may be using it.
-func sameStore(st Status, getenv func(string) string) error {
+// would refuse a run the same store serves.
+func SecretStoreMismatch(pid int, had, want map[string]string) error {
 	const store = "BRIG_SECRET_STORE"
-	if keyringIsUnset(st.SecretStore[store]) == "" && keyringIsUnset(getenv(store)) == "" {
+	if keyringIsUnset(had[store]) == "" && keyringIsUnset(want[store]) == "" {
 		return nil
 	}
 	for _, k := range secretStoreEnvNames {
-		had, want := st.SecretStore[k], getenv(k)
-		if k == "BRIG_SECRET_STORE" {
-			had, want = keyringIsUnset(had), keyringIsUnset(want)
+		h, w := had[k], want[k]
+		if k == store {
+			h, w = keyringIsUnset(h), keyringIsUnset(w)
 		}
-		if had == want {
+		if h == w {
 			continue
 		}
 		show := func(v string) string {
@@ -600,9 +626,38 @@ func sameStore(st Status, getenv func(string) string) error {
 			"its secret store once, so it would serve this run's credentials from the other store and renew them into "+
 			"it. Stop the running sandboxes that use the other store first (brig rm); the broker stops with the last "+
 			"of them, and the next run starts one with these settings",
-			st.PID, show(st.SecretStore[k]), show(getenv(k)))
+			pid, show(had[k]), show(want[k]))
 	}
 	return nil
+}
+
+// SecretStoreHeader carries a registration's secret store settings to the
+// broker, encoded by EncodeSecretStore. It is a header and not a field of
+// the body: the broker refuses a body with a field it does not know, so a
+// broker from an older brig would refuse every registration that carried
+// one, while it ignores a header. A brig older than the header sends none,
+// and the broker accepts a registration without it.
+const SecretStoreHeader = "X-Brig-Secret-Store"
+
+// EncodeSecretStore is the SecretStoreHeader value of settings: every
+// setting by name, an unset one empty, so the value is never empty and holds
+// no byte a header cannot.
+func EncodeSecretStore(settings map[string]string) string {
+	q := url.Values{}
+	for _, k := range secretStoreEnvNames {
+		q.Set(k, settings[k])
+	}
+	return q.Encode()
+}
+
+// ParseSecretStore reads a SecretStoreHeader value back into settings, the
+// unset ones left out, as SecretStoreSettings leaves them.
+func ParseSecretStore(v string) (map[string]string, error) {
+	q, err := url.ParseQuery(v)
+	if err != nil {
+		return nil, fmt.Errorf("the %s header is not one brig sends: %w", SecretStoreHeader, err)
+	}
+	return SecretStoreSettings(q.Get), nil
 }
 
 // BrokerEnvNames are the variables brokerEnv passes under their own names,

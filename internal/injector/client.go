@@ -86,6 +86,11 @@ func (c Client) call(method, path string, body, out any) error {
 
 // callWithin is call with its own bound on the answer.
 func (c Client) callWithin(timeout time.Duration, method, path string, body, out any) error {
+	return c.callHeader(timeout, method, path, nil, body, out)
+}
+
+// callHeader is callWithin with headers of its own on the request.
+func (c Client) callHeader(timeout time.Duration, method, path string, header http.Header, body, out any) error {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", c.Socket)
@@ -104,6 +109,9 @@ func (c Client) callWithin(timeout time.Duration, method, path string, body, out
 	req, err := http.NewRequest(method, "http://broker"+path, payload)
 	if err != nil {
 		return err
+	}
+	for k, v := range header {
+		req.Header[k] = v
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -131,6 +139,8 @@ func (c Client) callWithin(timeout time.Duration, method, path string, body, out
 			ref.Kind = RefusalCredential
 		case RefusalRevoked:
 			ref.Kind = RefusalRevoked
+		case RefusalStore:
+			ref.Kind = RefusalStore
 		}
 		return ref
 	}
@@ -162,6 +172,11 @@ const RefusalCredential = "credential"
 // RefusalRevoked is the RefusalHeader value of a registration refused
 // because the sandbox's broker access is revoked.
 const RefusalRevoked = "revoked"
+
+// RefusalStore is the RefusalHeader value of a registration refused because
+// it carried secret store settings that select another store than the
+// broker's (see SecretStoreMismatch). The message is that function's.
+const RefusalStore = "store"
 
 func (e *RefusedError) Error() string { return "the credential broker refused: " + e.Message }
 
@@ -198,6 +213,20 @@ func (c Client) Add(s Sandbox) (AddResponse, error) {
 	var out AddResponse
 	err := c.callWithin(addTimeoutFor(s), http.MethodPost, "/sandboxes", s, &out)
 	return out, err
+}
+
+// add is Add with header on the request: storeHeader, which the broker
+// refuses when its settings select another store than its own.
+func (c Client) add(s Sandbox, header http.Header) (AddResponse, error) {
+	var out AddResponse
+	err := c.callHeader(addTimeoutFor(s), http.MethodPost, "/sandboxes", header, s, &out)
+	return out, err
+}
+
+// storeHeader is the header that carries the secret store settings store,
+// all three of them, an unset one empty.
+func storeHeader(store map[string]string) http.Header {
+	return http.Header{http.CanonicalHeaderKey(SecretStoreHeader): {EncodeSecretStore(store)}}
 }
 
 // RemoveSandbox stops serving the sandbox id. Its tokens are refused from
@@ -299,8 +328,13 @@ func (c Client) Mint(r MintRequest) (string, error) {
 // bare 404 that names no cause. That refusal is returned with the cause and
 // the fix, still wrapping the broker's answer.
 func (c Client) AddMCP(s MCPSandbox) (AddResponse, error) {
+	return c.addMCP(s, nil)
+}
+
+// addMCP is AddMCP with header on the request, as add.
+func (c Client) addMCP(s MCPSandbox, header http.Header) (AddResponse, error) {
 	var out AddResponse
-	err := c.call(http.MethodPost, "/mcp/sandboxes", s, &out)
+	err := c.callHeader(callTimeout, http.MethodPost, "/mcp/sandboxes", header, s, &out)
 	var ref *RefusedError
 	if errors.As(err, &ref) && ref.Status == http.StatusNotFound && ref.Message == unroutedMessage {
 		return out, fmt.Errorf("the credential broker running now does not serve MCP servers, since an older brig "+
