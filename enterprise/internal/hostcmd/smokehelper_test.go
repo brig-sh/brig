@@ -22,7 +22,8 @@ import (
 )
 
 // hostcmdHelperEnv makes the test binary of this package one run of brig host
-// verify over a journal holding a good receipt and a forged one, so
+// verify over a journal holding a good receipt and a forged one, or two runs
+// of brig host leave over a managed record, so
 // script/smoke.sh can exercise the real command without a keychain: the record,
 // the pinned key and the journal live in this process. The Go tests cover the
 // same ground with injected seams; this is the end-to-end check.
@@ -39,8 +40,8 @@ func TestMain(m *testing.M) {
 }
 
 func hostcmdHelper(args []string) int {
-	if len(args) != 1 || args[0] != "verify" {
-		fmt.Fprintln(os.Stderr, "usage: BRIG_TEST_HOSTCMD_HELPER=1 helper verify")
+	if len(args) != 1 || (args[0] != "verify" && args[0] != "leave") {
+		fmt.Fprintln(os.Stderr, "usage: BRIG_TEST_HOSTCMD_HELPER=1 helper verify|leave")
 		return 2
 	}
 	fail := func(err error) int { fmt.Fprintln(os.Stderr, "hostcmd helper:", err); return 2 }
@@ -64,6 +65,9 @@ func hostcmdHelper(args []string) int {
 		HostKey: "smoke-host-key", SigningKeyID: key.KeyID(), SigningPublicKey: key.Public(),
 		SigningAlgorithm: compsig.Algorithm,
 	}
+	if args[0] == "leave" {
+		rec.Managed, rec.Contain = true, hostlease.ContainAccepted
+	}
 	store := hostlease.NewMemoryStore()
 	if err := store.Save(rec); err != nil {
 		return fail(err)
@@ -82,6 +86,16 @@ func hostcmdHelper(args []string) int {
 	stdoutIsTerminal = func() bool { return false }
 
 	sd := filepath.Dir(leases.Dir())
+	if args[0] == "leave" {
+		// The second run finds no record, says so, and exits 0 too.
+		if err := hostCmd(os.Stdout, []string{"leave", depStr}); err != nil {
+			return cli.ExitCode(err)
+		}
+		if _, err := store.Load(depStr); err == nil {
+			return fail(fmt.Errorf("the record is still kept"))
+		}
+		return cli.ExitCode(hostCmd(os.Stdout, []string{"leave", depStr}))
+	}
 	path := hostlease.ReportFilesFor(sd, depStr).Receipts
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fail(err)

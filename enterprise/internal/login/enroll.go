@@ -73,7 +73,7 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	// An enrollment over it would turn the host into a laptop that nobody
 	// asked for, so it is left alone, before any request.
 	keptManaged := func() {
-		skip(fmt.Sprintf("this host is enrolled with %s as a managed host, and brig login does not replace that record. brig host status %s shows it", d, d))
+		skip(fmt.Sprintf("this host is enrolled with %s as a managed host, and brig login does not replace that record. brig host status %s shows it, and brig host leave %s removes it", d, d, d))
 	}
 	switch managed, err := managedRecord(store, d); {
 	case err != nil:
