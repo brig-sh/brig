@@ -76,3 +76,25 @@ func goList(args ...string) ([]byte, error) {
 	}
 	return all, nil
 }
+
+// Every binary that opens a secret store links the driver, so its
+// registration has run by the time BRIG_SECRET_STORE is read. A binary that
+// did not would refuse the setting with "built without that store" rather
+// than fall back, which is safe and still wrong. Brig Enterprise's brig is
+// internal/cli with its own commands, so it links what cmd/brig does; a test
+// in enterprise/cmd/brig pins that.
+func TestEveryBinaryThatOpensAStoreLinksTheDriver(t *testing.T) {
+	for _, bin := range []string{
+		"github.com/brig-sh/brig/cmd/brig",
+		"github.com/brig-sh/brig/cmd/brigd",
+		"github.com/brig-sh/brig/cmd/brig-broker",
+	} {
+		out, err := goList("-deps", bin)
+		if err != nil {
+			t.Fatalf("go list -deps %s: %v", bin, err)
+		}
+		if !slices.Contains(strings.Split(string(out), "\n"), pkgPath) {
+			t.Errorf("%s does not link %s: BRIG_SECRET_STORE=%s would be refused there", bin, pkgPath, Kind)
+		}
+	}
+}

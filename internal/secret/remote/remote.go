@@ -38,12 +38,13 @@
 //     same name works, or return an error that says the id is waiting to be
 //     purged. It must not report that the secret exists.
 //
-// Nothing selects this store yet. secret.Open, internal/secret/login,
-// internal/secret/hostrecord and every command still use the system keyring
-// exactly as before, and no binary links this package, so the behaviour of
-// brig does not change. It has no driver of its own: the in-memory driver in
-// remotetest models the strictest provider, for tests, and remotetest's
-// RunDriverConformance is the suite a real driver must pass.
+// BRIG_SECRET_STORE selects this store, through keyring.Select, for
+// secret.Open, internal/secret/login and internal/secret/hostrecord at once;
+// unset, they use the system keyring exactly as before. The drivers are in
+// packages of their own, gcpsm for Google Cloud Secret Manager, each of which
+// registers with keyring.Select. The in-memory driver in remotetest models
+// the strictest provider, for tests, and remotetest's RunDriverConformance is
+// the suite a real driver must pass.
 //
 // The package is host-side storage. It imports the standard library and the
 // keyring types alone (see arch_test.go), so linking it gives a run nothing

@@ -739,9 +739,16 @@ func secretsCheck() check {
 		if errors.Is(err, secret.ErrUnsupported) {
 			return check{Name: "secrets", State: stateInfo, Finding: "no secret store on this platform"}
 		}
+		fix := "unlock your keychain, or check that brig can reach it"
+		var chosen *secret.SettingError
+		if errors.As(err, &chosen) {
+			// The store BRIG_SECRET_STORE names, which has no keychain to
+			// unlock. The finding says which setting is wrong.
+			fix = "correct BRIG_SECRET_STORE or the setting the finding names, or run brig where that store can be reached"
+		}
 		return check{Name: "secrets", State: stateFail,
 			Finding: "the secret store could not be opened: " + oneLine(err.Error()),
-			Fix:     "unlock your keychain, or check that brig can reach it",
+			Fix:     fix,
 			err:     &creds.StoreUnavailableError{Cause: err}}
 	}
 	if c, ok := store.(io.Closer); ok {

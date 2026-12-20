@@ -1,0 +1,174 @@
+package keyring
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+// env is a getenv over a map.
+func env(vars map[string]string) func(string) string {
+	return func(k string) string { return vars[k] }
+}
+
+// noSystem is a system keyring that fails the test if it is opened.
+func noSystem(t *testing.T) func(Config) (Store, error) {
+	return func(c Config) (Store, error) {
+		t.Helper()
+		t.Errorf("the system keyring was opened for %s", c.Service)
+		return nil, errors.New("the system keyring was opened")
+	}
+}
+
+// stubStore is a Store that is only ever compared by identity.
+type stubStore struct{ Store }
+
+// withRemote registers open as the gcp-secret-manager store for one test.
+func withRemote(t *testing.T, open RemoteOpener) {
+	t.Helper()
+	old, had := remotes[StoreGCP]
+	remotes[StoreGCP] = open
+	t.Cleanup(func() {
+		if had {
+			remotes[StoreGCP] = old
+		} else {
+			delete(remotes, StoreGCP)
+		}
+	})
+}
+
+// Unset, or set to keyring, the setting is today's behaviour exactly: the
+// system keyring with the caller's Config, and no remote store tried, even
+// with the remote store's other settings present.
+func TestSelectIsTheSystemKeyringByDefault(t *testing.T) {
+	withRemote(t, func(Remote) (Store, error) {
+		t.Error("the remote store was tried")
+		return nil, errors.New("tried")
+	})
+	want := stubStore{}
+	for _, v := range []string{"", StoreKeyring} {
+		var got Config
+		s, err := Select(Config{Service: "svc", Label: "l", Segment: SegmentSecrets},
+			env(map[string]string{EnvStore: v, EnvProject: "my-project", EnvPrefix: "brig"}),
+			func(c Config) (Store, error) { got = c; return want, nil })
+		if err != nil || s != want {
+			t.Fatalf("%s=%q: %v, %v; want the system keyring", EnvStore, v, s, err)
+		}
+		if got.Service != "svc" || got.Label != "l" {
+			t.Errorf("%s=%q: the system keyring was opened with %+v", EnvStore, v, got)
+		}
+	}
+}
+
+// Every refusal names the setting that is wrong, is not ErrUnsupported (which
+// callers take as "no store here" and go quiet on), and opens no keyring.
+func TestSelectRefusesWithoutFallingBack(t *testing.T) {
+	withRemote(t, func(Remote) (Store, error) { return nil, errors.New("cannot reach the metadata server") })
+	full := map[string]string{EnvStore: StoreGCP, EnvProject: "my-project"}
+	cases := []struct {
+		name string
+		vars map[string]string
+		cfg  Config
+		want []string
+	}{
+		{"unknown store", map[string]string{EnvStore: "vault"}, Config{Segment: SegmentSecrets},
+			[]string{EnvStore, `"vault"`, StoreKeyring, StoreGCP}},
+		{"a spelling that is not the value", map[string]string{EnvStore: "Keyring"}, Config{Segment: SegmentSecrets},
+			[]string{EnvStore, `"Keyring"`}},
+		{"no project", map[string]string{EnvStore: StoreGCP}, Config{Segment: SegmentSecrets},
+			[]string{EnvStore, EnvProject}},
+		{"upper-case prefix", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "Brig"},
+			Config{Segment: SegmentSecrets}, []string{EnvPrefix, `"Brig"`}},
+		{"prefix with an underscore", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "brig_x"},
+			Config{Segment: SegmentSecrets}, []string{EnvPrefix}},
+		{"prefix ending in -", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "brig-"},
+			Config{Segment: SegmentSecrets}, []string{EnvPrefix}},
+		{"prefix from a digit", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: "1brig"},
+			Config{Segment: SegmentSecrets}, []string{EnvPrefix}},
+		{"long prefix", map[string]string{EnvStore: StoreGCP, EnvProject: "p", EnvPrefix: strings.Repeat("a", maxPrefix+1)},
+			Config{Segment: SegmentSecrets}, []string{EnvPrefix}},
+		{"no segment", full, Config{Service: "svc"}, []string{EnvStore, "svc"}},
+		{"a segment that is not one of brig's", full, Config{Service: "svc", Segment: "x"}, []string{EnvStore}},
+		{"unreachable", full, Config{Segment: SegmentSecrets},
+			[]string{EnvStore, StoreGCP, EnvProject, "my-project", "cannot reach the metadata server"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, err := Select(c.cfg, env(c.vars), noSystem(t))
+			if err == nil {
+				t.Fatalf("Select succeeded with %v", s)
+			}
+			if errors.Is(err, ErrUnsupported) {
+				t.Errorf("%v matches ErrUnsupported, which callers read as no store at all", err)
+			}
+			var se *SettingError
+			if !errors.As(err, &se) {
+				t.Errorf("%v is not a SettingError", err)
+			}
+			if strings.Contains(err.Error(), "\n") {
+				t.Errorf("the error is more than one line: %q", err)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("the error %q does not say %q", err, w)
+				}
+			}
+		})
+	}
+}
+
+// A binary built without the driver says so rather than opening the keyring.
+func TestSelectRefusesAStoreThisBinaryLacks(t *testing.T) {
+	old, had := remotes[StoreGCP]
+	delete(remotes, StoreGCP)
+	t.Cleanup(func() {
+		if had {
+			remotes[StoreGCP] = old
+		}
+	})
+	_, err := Select(Config{Segment: SegmentSecrets},
+		env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project"}), noSystem(t))
+	if err == nil || !strings.Contains(err.Error(), "built without") {
+		t.Fatalf("Select with no driver registered: %v", err)
+	}
+}
+
+// Each service gets its own id prefix under the configured one, and none of
+// them begins another, so a List of one service never sees another's ids.
+func TestEachServiceHasItsOwnIDPrefix(t *testing.T) {
+	var got []string
+	withRemote(t, func(r Remote) (Store, error) {
+		if r.Project != "my-project" {
+			t.Errorf("the opener got the project %q", r.Project)
+		}
+		got = append(got, r.IDPrefix)
+		return stubStore{}, nil
+	})
+	for _, seg := range []string{SegmentSecrets, SegmentLogin, SegmentHost} {
+		if _, err := Select(Config{Segment: seg},
+			env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project"}), noSystem(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"brig-s-", "brig-l-", "brig-h-"}
+	for i := range want {
+		if i >= len(got) || got[i] != want[i] {
+			t.Fatalf("id prefixes %v, want %v", got, want)
+		}
+	}
+	for i, a := range got {
+		for j, b := range got {
+			if i != j && strings.HasPrefix(a, b) {
+				t.Errorf("%s begins with %s: one service would list the other's ids", a, b)
+			}
+		}
+	}
+	got = nil
+	if _, err := Select(Config{Segment: SegmentLogin},
+		env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: "brig-prod2"}), noSystem(t)); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "brig-prod2-l-" {
+		t.Fatalf("id prefix under a configured prefix: %v", got)
+	}
+}
