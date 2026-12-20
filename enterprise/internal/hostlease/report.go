@@ -120,6 +120,54 @@ func WaitForUnlock(stateDir, deployment string, timeout time.Duration) bool {
 	}
 }
 
+// AgentStopWait is how long brig logout waits for a running reporting agent
+// to let go of its lock after the stop marker is written.
+const AgentStopWait = 5 * time.Second
+
+// StopAgent writes the stop marker for a deployment with reason, so no run
+// starts a reporting agent for it, and waits up to AgentStopWait for a
+// running one to let go of its lock. stopping is true when one still holds it
+// then; it exits shortly, on the marker or on the record gone.
+func StopAgent(stateDir, deployment, reason string) (stopping bool, err error) {
+	if err := WriteStopMarker(stateDir, deployment, reason, time.Now()); err != nil {
+		return false, err
+	}
+	return !WaitForUnlock(stateDir, deployment, AgentStopWait), nil
+}
+
+// Forgotten is what Forget did, step by step, for its caller to report.
+type Forgotten struct {
+	// MarkerErr is why the stop marker could not be written. The agent
+	// still stops on its own once the record is gone.
+	MarkerErr error
+	// Stopping says an agent still held its lock after AgentStopWait.
+	Stopping bool
+	// LeasesErr is why the stored leases could not be deleted.
+	LeasesErr error
+	// RecordErr is why the record could not be deleted. A record that is
+	// not there is not an error.
+	RecordErr error
+}
+
+// Forget ends the reporting agent of a deployment and deletes what this host
+// keeps for it, in this order: it writes the stop marker and waits for the
+// agent, so no agent reports with a record that is going and no run starts
+// one; it deletes the stored leases with forgetLeases; then it deletes the
+// record with deleteRecord. Each step runs even when one before it failed, so
+// a damaged lease file does not keep a record. An empty stateDir skips the
+// stop marker. Forget leaves the marker in place for its caller.
+func Forget(stateDir, deployment, reason string, forgetLeases func(string) error, deleteRecord func() error) Forgotten {
+	var f Forgotten
+	if stateDir != "" {
+		f.Stopping, f.MarkerErr = StopAgent(stateDir, deployment, reason)
+	}
+	f.LeasesErr = forgetLeases(deployment)
+	if err := deleteRecord(); err != nil && !errors.Is(err, ErrNotFound) {
+		f.RecordErr = err
+	}
+	return f
+}
+
 // The reasons of a stop marker brig writes to end an agent it means to
 // replace: brig host introspection enable or disable, and a fresh
 // enrollment.
