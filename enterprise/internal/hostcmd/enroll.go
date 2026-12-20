@@ -276,10 +276,11 @@ func readToken(path string) (string, error) {
 }
 
 // openTokenFile opens a token file that is a regular file, owned by the user
-// Brig runs as, that only its owner can read. No error holds the path: a person who passes the token in its place,
-// with a quote or a space before it, would see it printed. O_NOFOLLOW refuses a symlink instead of following it, so the file
-// checked is the file read; O_NONBLOCK keeps a FIFO from holding the open, and
-// the check below refuses it.
+// Brig runs as, that only its owner can read. No error holds the path: a
+// person who passes the token in its place, with a quote or a space before it,
+// would see it printed. O_NOFOLLOW refuses a symlink instead of following it,
+// so the file checked is the file read; O_NONBLOCK keeps a FIFO from holding
+// the open, and the check below refuses it.
 func openTokenFile(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, syscall.ELOOP) {

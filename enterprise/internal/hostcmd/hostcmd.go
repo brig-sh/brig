@@ -129,19 +129,20 @@ and what is installed, and asks no server.
 
 brig host enroll enrolls a server, which has no person signed in, as a managed
 host of the deployment URL. An administrator mints a one-time token in the
-Control Room. Put it in a file you own and only you can read (no group or
-other bits, not a symlink) and pass --token-file PATH, or pipe it to --token-file -. No argument
-takes the token itself: an argument that holds crenr_, the token's prefix,
-anywhere is refused unprinted, so the file's name must not hold it either. A managed host's enrollment accepts containment: once
-enrolled, the Control Room may stop sandboxes on this host and revoke their
-credentials. The command prints the host, the connector, the team, the
-environment, the pinned signing key id and the custody of the host's own key,
-never the token or a key. With SSL_CERT_FILE or SSL_CERT_DIR set it refuses,
-as there is nobody to confirm the trust store, unless --trust-env accepts it
-and keeps it in the record. The record is kept only in the operating system's
-keyring: the login keychain on macOS, or on Linux a Secret Service keyring
-(gnome-keyring or KWallet) on the D-Bus session bus, which a headless server
-often lacks. Without one it refuses, says what is missing, and sends nothing.
+Control Room. Put it in a file you own and only you can read (no group or other
+bits, not a symlink) and pass --token-file PATH, or pipe it to --token-file -.
+No argument takes the token itself: an argument that holds crenr_, the token's
+prefix, anywhere is refused unprinted, so the file's name must not hold it
+either. A managed host's enrollment accepts containment: once enrolled, the
+Control Room may stop sandboxes on this host and revoke their credentials. The
+command prints the host, the connector, the team, the environment, the pinned
+signing key id and the custody of the host's own key, never the token or a key.
+With SSL_CERT_FILE or SSL_CERT_DIR set it refuses, as there is nobody to confirm
+the trust store, unless --trust-env accepts it and keeps it in the record. The
+record is kept only in the operating system's keyring: the login keychain on
+macOS, or on Linux a Secret Service keyring (gnome-keyring or KWallet) on the
+D-Bus session bus, which a headless server often lacks. Without one it refuses,
+says what is missing, and sends nothing.
 It does not replace a record brig login made, and brig login does not replace
 one it made. Nothing serves a managed host yet: no
 run, reporting agent or command uses its record, and brig host status shows it
