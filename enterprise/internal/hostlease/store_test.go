@@ -302,3 +302,32 @@ func TestStoreProbeWritesAndDeletesAnItemOfItsOwn(t *testing.T) {
 		t.Errorf("a failed write = %v", err)
 	}
 }
+
+// A refusal of a sign-in's enrollment marks a laptop's record and not a managed
+// host's, which keeps its host key.
+func TestMarkSignInRevokedLeavesAManagedRecord(t *testing.T) {
+	const dep = "https://one.example"
+	s := NewStore(&memBlobs{items: map[string][]byte{}})
+	managed := rec(dep, "k1", 1)
+	managed.Managed = true
+	if err := s.Save(managed); err != nil {
+		t.Fatal(err)
+	}
+	var kerr *KindError
+	if err := MarkSignInRevoked(s, dep, testNow); !errors.As(err, &kerr) || !kerr.Managed {
+		t.Errorf("err = %v, want a KindError for a managed record", err)
+	}
+	if got, err := s.Load(dep); err != nil || got.Revoked || got.HostKey != managed.HostKey {
+		t.Errorf("record = %+v, %v", got, err)
+	}
+	if err := MarkRevoked(s, dep, testNow); err != nil {
+		t.Errorf("MarkRevoked of a managed record: %v", err)
+	}
+	const other = "https://two.example"
+	if err := MarkSignInRevoked(s, other, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Load(other); err != nil || !got.Revoked {
+		t.Errorf("record = %+v, %v; want a revoked marker", got, err)
+	}
+}

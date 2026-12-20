@@ -88,15 +88,16 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	rec, err := hostlease.Enroll(ctx, hostDeps(), d, token)
 	switch {
 	case errors.Is(err, hostlease.ErrRevoked):
-		// The refusal is of this sign-in's enrollment. A managed record saved
-		// while the request was out is not its to mark.
-		if managed, _ := managedRecord(store, d); managed {
+		// A revoked enrollment leaves a marker, not a gap: with no record the
+		// next run would start as if this host were not enrolled. A managed
+		// record saved while the request was out is not this sign-in's to mark.
+		merr := hostlease.MarkSignInRevoked(store, d.String(), time.Now())
+		var kerr *hostlease.KindError
+		switch {
+		case errors.As(merr, &kerr):
 			keptManaged()
 			return
-		}
-		// A revoked enrollment leaves a marker, not a gap: with no record the
-		// next run would start as if this host were not enrolled.
-		if merr := hostlease.MarkRevoked(store, d.String(), time.Now()); merr != nil {
+		case merr != nil:
 			fmt.Fprintf(out, "Cannot record the revocation for %s: %s\n", d, nofireauth.CleanLine(merr.Error()))
 		}
 		fmt.Fprintf(out, "%s revoked this machine's enrollment, so this host does not report to it. You are still signed in, but a run on this host will not start until it is restored. Ask an administrator of %s to restore it.\n", d, d)
@@ -216,6 +217,23 @@ func firstLease(ctx context.Context, rec hostlease.HostRecord, token string) (ho
 	return l, true
 }
 
+// stopLoggedOut is the reason of the stop marker brig logout writes.
+const stopLoggedOut = "logged out"
+
+// clearLoggedOut removes a stop marker that brig logout wrote. It writes one
+// when it cannot read the host record, and a record that then turns out to be
+// a managed host's is not stopped by a logout. A marker with another reason
+// stays.
+func clearLoggedOut(d nofireauth.Deployment) {
+	dir, err := hostStateDir()
+	if err != nil {
+		return
+	}
+	if reason, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped && reason == stopLoggedOut {
+		_ = hostlease.RemoveStopMarker(dir, d.String())
+	}
+}
+
 // stopAgent ends a running reporting agent for d: it writes the stop marker, so
 // no run starts one, and waits briefly for the lock to free. A marker that
 // cannot be written is one line; the agent also stops on its own when the
@@ -225,7 +243,7 @@ func stopAgent(out io.Writer, d nofireauth.Deployment) {
 	if err != nil {
 		return
 	}
-	stopping, err := hostlease.StopAgent(dir, d.String(), "logged out")
+	stopping, err := hostlease.StopAgent(dir, d.String(), stopLoggedOut)
 	reportStop(out, d, stopping, err)
 }
 
@@ -260,7 +278,7 @@ func forgetHost(out io.Writer, d nofireauth.Deployment) {
 	if err != nil {
 		dir = ""
 	}
-	f := hostlease.Forget(dir, d.String(), "logged out", forgetLeases, func() error {
+	f := hostlease.Forget(dir, d.String(), stopLoggedOut, forgetLeases, func() error {
 		store, err := openHostStore()
 		if err != nil {
 			return nil
