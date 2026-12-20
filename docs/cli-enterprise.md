@@ -422,17 +422,19 @@ clears the reporting agent's stop marker and the shown reporting notice that
 an earlier enrollment or `brig logout` left, as `brig login` does, so
 `brig host status` does not show the new host as stopped.
 
-Brig keeps the managed host record only in the operating system's keyring: the
-login keychain on macOS, or on Linux a Secret Service keyring, such as
+Brig keeps the managed host record only in its secret store, never in a file of
+its own. The store is the operating system's keyring by default: the login
+keychain on macOS, or on Linux a Secret Service keyring, such as
 `gnome-keyring` or KWallet, on the D-Bus session bus. A headless server often
 runs no session bus and no keyring. Then `brig host enroll` refuses before it
 sends anything, so the token is not spent, and says what is missing: the
-session bus, a keyring on it, or its default collection. See
+session bus, a keyring on it, or its default collection. On a Google Cloud VM,
+`BRIG_SECRET_STORE` can choose Google Cloud Secret Manager instead. See
 [A server with no keyring](secrets.md#a-server-with-no-keyring).
 
-A keyring that opens may still refuse a write, and on a locked collection a
+A store that opens may still refuse a write, and on a locked collection a
 missing record reads as not found without a prompt. So before the request,
-Brig writes and deletes a small item of its own in the same keyring, which
+Brig writes and deletes a small item of its own in the same store, which
 holds nothing secret. If the write fails, or does not finish within 30
 seconds, as when it waits on an unlock prompt that nobody sees, Brig refuses,
 says so, and sends nothing, so the token is not spent. If only the delete of

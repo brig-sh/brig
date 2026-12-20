@@ -1660,7 +1660,7 @@ file that the user it runs as owns and that only its owner can read, or from
 standard input that is not a terminal, never from an argument, and it prints, logs and keeps no part of it.
 An argument of `brig host` that holds the token's prefix, `crenr_`, anywhere is
 refused before the command and the flags are parsed, so no error can quote it.
-Before it sends the token, it reads the keyring that will keep the host record,
+Before it sends the token, it reads the store that will keep the host record,
 then writes and deletes an item there that holds nothing secret. It waits at
 most 30 seconds for both, so a keyring that cannot keep the record fails before
 the token is spent.

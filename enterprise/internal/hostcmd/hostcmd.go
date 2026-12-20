@@ -142,10 +142,11 @@ command prints the host, the connector, the team, the environment, the pinned
 signing key id and the custody of the host's own key, never the token or a key.
 With SSL_CERT_FILE or SSL_CERT_DIR set it refuses, as there is nobody to confirm
 the trust store, unless --trust-env accepts it and keeps it in the record. The
-record is kept only in the operating system's keyring: the login keychain on
-macOS, or on Linux a Secret Service keyring (gnome-keyring or KWallet) on the
-D-Bus session bus, which a headless server often lacks. Without one it refuses,
-says what is missing, and sends nothing.
+record is kept only in brig's secret store. By default that is the operating
+system's keyring: the login keychain on macOS, or on Linux a Secret Service
+keyring (gnome-keyring or KWallet) on the D-Bus session bus, which a headless
+server often lacks. BRIG_SECRET_STORE can choose another store. Without one it
+refuses, says what is missing, and sends nothing.
 It does not replace a record brig login made, and brig login does not replace
 one it made. brig host leave deletes it. Nothing serves a managed host yet: no
 run, reporting agent or command uses its record, and brig host status shows it
