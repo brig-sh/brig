@@ -845,8 +845,10 @@ service account can read every secret in the store: a process on the host
 that can reach the metadata server, another VM or workload that runs as the
 same service account, and any principal that the project's IAM lets access
 secret versions. The prefix keeps names apart and is not an access boundary.
-An update adds a version and destroys none, so an earlier value stays
-readable to the same principals until someone destroys it. The setting
+An update destroys the older versions of the secret once its new version is
+in, so a superseded value does not stay readable. A destroy that fails
+leaves an older version readable until the next update, and the update's
+error names it. The setting
 names no store but the keyring and this one, and Brig never falls back from
 one to the other.
 

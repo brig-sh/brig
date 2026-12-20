@@ -136,7 +136,7 @@ func (d *Driver) create(ctx context.Context, id string, value []byte, meta remot
 	if err != nil {
 		return err
 	}
-	if err := d.addVersion(ctx, id, value); err != nil {
+	if _, err := d.addVersion(ctx, id, value); err != nil {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
 		if derr := d.Delete(cctx, id); derr != nil && !errors.Is(derr, remote.ErrNotFound) {
@@ -147,14 +147,27 @@ func (d *Driver) create(ctx context.Context, id string, value []byte, meta remot
 	return nil
 }
 
-// update adds a version to a secret that is there, then replaces brig's
-// annotations and keeps any other.
+// update adds a version to a secret that is there, replaces brig's
+// annotations and keeps any other, then destroys every other version.
+//
+// The destroy is what keeps a renewal from leaving its tokens behind: the
+// broker writes every renewed credential back through an update, and each
+// update added an enabled version and removed none, so a credential renewed
+// hourly kept hundreds of superseded tokens readable to anyone who may
+// access versions. A version is destroyed, not disabled: a disabled one can
+// be enabled again, and a superseded token must not be recoverable.
+//
+// The destroy runs once the new version is in, and its failure does not
+// undo that: the error says the new value is stored and which older version
+// is still there. The next update lists the versions again and destroys
+// whatever is left, so a destroy that failed is retried then.
 func (d *Driver) update(ctx context.Context, id string, value []byte, meta remote.Meta) error {
 	var s secret
 	if err := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &s); err != nil {
 		return err
 	}
-	if err := d.addVersion(ctx, id, value); err != nil {
+	version, err := d.addVersion(ctx, id, value)
+	if err != nil {
 		return err
 	}
 	ann := d.annotations(meta)
@@ -163,23 +176,138 @@ func (d *Driver) update(ctx context.Context, id string, value []byte, meta remot
 			ann[k] = v
 		}
 	}
-	return d.do(ctx, request{
+	err = d.do(ctx, request{
 		method: http.MethodPatch,
 		path:   secretPath(id),
 		query:  url.Values{"updateMask": {"annotations"}},
 		body:   secret{Annotations: ann},
 	}, nil)
+	// The older versions go even when the annotations failed: the new
+	// value is in either way, and the old ones hold superseded values.
+	derr := d.destroyOlder(ctx, id, version)
+	if err != nil {
+		return err
+	}
+	return derr
 }
 
-func (d *Driver) addVersion(ctx context.Context, id string, value []byte) error {
-	return d.do(ctx, request{
+// addVersion adds value as the newest version of id, and returns the new
+// version's number.
+func (d *Driver) addVersion(ctx context.Context, id string, value []byte) (string, error) {
+	var v struct {
+		Name string `json:"name"`
+	}
+	err := d.do(ctx, request{
 		method: http.MethodPost,
 		path:   secretPath(id) + ":addVersion",
 		body: struct {
 			Payload payload `json:"payload"`
 		}{payload{Data: base64.StdEncoding.EncodeToString(value), DataCrc32c: checksum(value)}},
 		value: value,
-	}, nil)
+	}, &v)
+	if err != nil {
+		return "", err
+	}
+	n, ok := versionNumber(v.Name)
+	if !ok {
+		// The value is in, and which version holds it is not known, so no
+		// version can be destroyed safely: the new one could be among them.
+		return "", fmt.Errorf("the new value of %s is stored, and Secret Manager did not name its version, "+
+			"so no older version was destroyed", id)
+	}
+	return n, nil
+}
+
+// versionNumber returns the number at the end of a version's resource name,
+// projects/<project>/secrets/<id>/versions/<n>.
+func versionNumber(name string) (string, bool) {
+	i := strings.LastIndex(name, "/versions/")
+	if i < 0 {
+		return "", false
+	}
+	n := name[i+len("/versions/"):]
+	if n == "" || len(n) > 20 {
+		return "", false
+	}
+	for j := 0; j < len(n); j++ {
+		if n[j] < '0' || n[j] > '9' {
+			return "", false
+		}
+	}
+	return n, true
+}
+
+// destroyOlder destroys every version of id that is not keep and not
+// already destroyed. It lists the versions rather than destroying the one
+// before keep, so a version a failed destroy left behind goes too. A failure
+// tries the rest, and returns an error that says the new value is stored
+// and names the versions still there by number, never by value.
+func (d *Driver) destroyOlder(ctx context.Context, id, keep string) error {
+	var older []string
+	token := ""
+	seen := map[string]bool{}
+	for page := 0; ; page++ {
+		if page == maxPages {
+			return fmt.Errorf("the new value of %s is stored, and listing its older versions to destroy them "+
+				"stopped after %d pages", id, maxPages)
+		}
+		q := url.Values{"pageSize": {strconv.Itoa(pageSize)}}
+		if token != "" {
+			q.Set("pageToken", token)
+		}
+		var resp struct {
+			Versions []struct {
+				Name  string `json:"name"`
+				State string `json:"state"`
+			} `json:"versions"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if err := d.do(ctx, request{method: http.MethodGet, path: secretPath(id) + "/versions", query: q}, &resp); err != nil {
+			// %v, not %w: the update stored its value, and a not-found
+			// here must not read as an update of a secret that is not there.
+			return fmt.Errorf("the new value of %s is stored, and its older versions could not be listed "+
+				"to destroy them: %v", id, err)
+		}
+		for _, v := range resp.Versions {
+			n, ok := versionNumber(v.Name)
+			if ok && n != keep && v.State != "DESTROYED" {
+				older = append(older, n)
+			}
+		}
+		if resp.NextPageToken == "" {
+			break
+		}
+		if seen[resp.NextPageToken] {
+			return fmt.Errorf("the new value of %s is stored, and listing its older versions to destroy them "+
+				"stopped: the server returned a page token it had returned before", id)
+		}
+		seen[resp.NextPageToken] = true
+		token = resp.NextPageToken
+	}
+	var failed []string
+	var first error
+	for _, n := range older {
+		err := d.do(ctx, request{
+			method: http.MethodPost,
+			path:   secretPath(id) + "/versions/" + n + ":destroy",
+			body:   struct{}{},
+		}, nil)
+		if err != nil {
+			failed = append(failed, n)
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	word := "version"
+	if len(failed) > 1 {
+		word = "versions"
+	}
+	return fmt.Errorf("the new value of %s is stored, and its older %s %s could not be destroyed, "+
+		"so the next update tries again: %v", id, word, strings.Join(failed, ", "), first)
 }
 
 // Delete deletes id and every version of it.
