@@ -112,7 +112,7 @@ func TestARefusingAPIIsAnErrorAndNoFallback(t *testing.T) {
 	}
 	_, err = s.List()
 	var pe *PermissionError
-	if err == nil || !strings.Contains(err.Error(), "roles/secretmanager.admin") || errors.As(err, &pe) {
+	if err == nil || !strings.Contains(err.Error(), "secretmanager.versions.destroy") || errors.As(err, &pe) {
 		// The adapter rebuilds the driver's error rather than wrapping it,
 		// so the message is what carries the role.
 		t.Fatalf("List under a refusing API: %v", err)
@@ -200,7 +200,7 @@ func TestCheckFailsOnEachRefusalThatOpeningMisses(t *testing.T) {
 			if err == nil {
 				t.Fatal("Check passed under a 403")
 			}
-			for _, want := range []string{"403", "PERMISSION_DENIED", f.project, "roles/secretmanager.admin",
+			for _, want := range []string{"403", "PERMISSION_DENIED", f.project, "secretmanager.versions.destroy",
 				"cloud-platform", "API enabled", message} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("the error %q does not say %q", err, want)

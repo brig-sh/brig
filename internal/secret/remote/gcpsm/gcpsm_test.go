@@ -290,10 +290,15 @@ func TestA403NamesTheProjectAndTheRole(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s: succeeded under a 403", name)
 		}
-		for _, want := range []string{f.project, "roles/secretmanager.admin", "403", "PERMISSION_DENIED"} {
+		for _, want := range append([]string{f.project, "403", "PERMISSION_DENIED"}, permissions...) {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: the error %q does not say %q", name, err, want)
 			}
+		}
+		// A role that can change IAM is not one to recommend: whoever acts as
+		// the VM's service account could grant anyone every secret.
+		if strings.Contains(err.Error(), "roles/secretmanager.admin") || strings.Contains(err.Error(), "roles/secretmanager.editor") {
+			t.Errorf("%s: the error %q recommends a predefined role", name, err)
 		}
 		if strings.Contains(err.Error(), f.token) {
 			t.Errorf("%s: the error carries the token: %v", name, err)

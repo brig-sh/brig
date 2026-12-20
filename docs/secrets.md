@@ -990,12 +990,23 @@ and says so.
 `secretmanager.versions.access`, `secretmanager.versions.list` and
 `secretmanager.versions.destroy`. The last two are for `update`, which
 destroys the versions it supersedes. Without them `update` still succeeds,
-and every superseded version stays readable. `roles/secretmanager.admin` holds the
-first seven. This page has not confirmed which predefined roles
-hold `secretmanager.versions.list` and `secretmanager.versions.destroy`, or
-whether `roles/secretmanager.editor` with
-`roles/secretmanager.secretAccessor` covers all nine, so check the role you
-grant against the list. The VM also needs the `cloud-platform` access scope,
+and every superseded version stays readable. Grant them through a custom
+role that holds these nine and nothing else:
+
+```bash
+gcloud iam roles create brigSecretStore --project=PROJECT \
+  --title="Brig secret store" --stage=GA \
+  --permissions=secretmanager.secrets.create,secretmanager.secrets.get,secretmanager.secrets.update,secretmanager.secrets.list,secretmanager.secrets.delete,secretmanager.versions.add,secretmanager.versions.access,secretmanager.versions.list,secretmanager.versions.destroy
+gcloud projects add-iam-policy-binding PROJECT \
+  --member=serviceAccount:SERVICE_ACCOUNT_EMAIL \
+  --role=projects/PROJECT/roles/brigSecretStore
+```
+
+Do not grant `roles/secretmanager.admin` for this. It also holds
+`secretmanager.secrets.setIamPolicy`, so whoever can act as the VM's service
+account could give anyone access to every secret in the project. When the
+service account is refused, the error lists the nine permissions and no
+role. The VM also needs the `cloud-platform` access scope,
 and the project needs the Secret Manager API enabled. A role granted on the project covers
 every secret in it, not only those under the prefix. The prefix keeps names
 apart, and it is not an access boundary.

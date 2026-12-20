@@ -67,11 +67,31 @@ type PermissionError struct {
 	api     *apiError
 }
 
+// Error names the permissions the driver uses rather than a predefined role.
+// The role that holds them all, roles/secretmanager.admin, also holds
+// secretmanager.secrets.setIamPolicy, and a VM granted it would let whoever
+// acts as its service account give anyone access to every secret in the
+// project.
 func (e *PermissionError) Error() string {
 	return fmt.Sprintf("the machine's identity may not use Secret Manager in project %s: its service account needs "+
-		"roles/secretmanager.admin on the project (or roles/secretmanager.editor with roles/secretmanager.secretAccessor), "+
+		"a role on the project, such as a custom one, with %s, "+
 		"the VM needs the cloud-platform access scope, and the project needs the Secret Manager API enabled (%v)",
-		e.project, e.api)
+		e.project, strings.Join(permissions, ", "), e.api)
+}
+
+// permissions are the IAM permissions the driver uses, and all it uses.
+// versions.list and versions.destroy serve only the cleanup of an update,
+// which succeeds without them and leaves superseded versions readable.
+var permissions = []string{
+	"secretmanager.secrets.create",
+	"secretmanager.secrets.get",
+	"secretmanager.secrets.update",
+	"secretmanager.secrets.list",
+	"secretmanager.secrets.delete",
+	"secretmanager.versions.add",
+	"secretmanager.versions.access",
+	"secretmanager.versions.list",
+	"secretmanager.versions.destroy",
 }
 
 // do sends r with the machine's token, and decodes a 2xx answer into out when
