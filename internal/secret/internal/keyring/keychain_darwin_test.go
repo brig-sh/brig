@@ -423,6 +423,9 @@ func TestReadExplainsAValueBrigDidNotWrite(t *testing.T) {
 	if err == nil {
 		t.Fatal("a value that is not brig's encoding was read as one")
 	}
+	if !errors.Is(err, ErrDamaged) {
+		t.Errorf("Read = %v, want ErrDamaged, so login, logout and leave --unreadable can clear it", err)
+	}
 	for _, want := range []string{"planted", "brig's encoding"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("Read = %v, want it to mention %q", err, want)
