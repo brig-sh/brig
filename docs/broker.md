@@ -537,6 +537,7 @@ changes:
 | 403 | On a route with `services`, the request has a header `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override`, or a query parameter `$httpMethod` or `httpMethod` in any case. The rule is `spec.routes[<route>]` | `request.method-override` |
 | 403 | On a route with `services`, the first path segment after the service is `batch`, in any case and with or without `;parameters`. A segment such as `batchGet` is not refused. The rule is `spec.routes[<route>].services[<service>]` | `request.batch` |
 | 403 | The route's policy sets `credential.grant: required`, and no grant is live for it: none was placed, or the last one was revoked, expired or dropped with its sandbox. Nothing is sent upstream, and the secret store is not read. See [Grants](#grants) | `grant.missing` |
+| 403 | The route's policy sets `credential.grant: required`, and the grant that is live was placed for another registration of the sandbox than the one the request was authorized under: the sandbox was registered again with other routes while the broker waited for the body of the request. Nothing is sent upstream, and the grant stays live for the registration it was placed for. See [Grants](#grants) | `grant.registration` |
 | 502 | The grant of the route ended while the request was in flight, before the answer started. When the answer had started, the connection is closed and the line keeps the status of the upstream | `grant.ended` |
 | 502 | The granted value cannot be sent as one header value | `grant.value` |
 | 502 | The credential cannot be resolved, or the field it names is missing, ambiguous or not a header value. The body ends in "brig's secret store is not available on this host" when the store did not open. On a `gcp` route, the token could not be minted. See [Minted tokens](#minted-tokens) | `credential` |
@@ -1016,6 +1017,18 @@ same routes, and would otherwise drop the grant each time. The broker knows
 a sandbox by its name and knows no boot of it. See
 [Granted credentials](security.md#granted-credentials) for what follows from
 that.
+
+A grant is used only by the registration it was placed for. The broker
+numbers each registration it takes, records the number on the grant, and
+checks it for each request against the registration the request was
+authorized under. The two differ in one case. A guest can hold a request on
+its body for up to 60 seconds, and an MCP call for up to 10 seconds, after
+the broker has checked its token. If the sandbox is registered again
+meanwhile, with the route or the server of the same name at another address,
+and a grant is placed for that registration, the held request still has the
+old address in hand. The broker refuses it with 403 and
+`check=grant.registration`, sends nothing upstream, and leaves the grant
+live for the registration it was placed for.
 
 A grant is placed only for a sandbox that is registered, so the order is:
 run the sandbox, then place the grant. Until then the target answers 403
@@ -1983,8 +1996,9 @@ host path:
 6. The body arrives within 10 seconds. If not, 400.
 7. The sandbox has fewer than 8 MCP calls in flight. If not, 503 with
    `Retry-After: 1`.
-8. A server with `credential.grant: required` has a live grant. If not,
-   403, and nothing is sent to the server.
+8. A server with `credential.grant: required` has a live grant, placed for
+   the MCP registration the call was authorized under. If not, 403, and
+   nothing is sent to the server.
 
 The proxy then answers a body over 1 MiB with 413, so a body that large can
 get 503 first. It decides on the JSON-RPC method, as
@@ -2096,7 +2110,7 @@ An MCP request writes `kind=mcp` in place of `route`, with these fields:
 | `tool` | For `tools/call`, the tool, cut to 64 bytes |
 | `verdict` | `forwarded`, `refused:tool`, `refused:method`, `refused:batch`, `refused:parse`, `refused:params`, `refused:server-request`, `refused:encoding` or `error` |
 | `status`, `dur` | As above |
-| `check` | On a request refused before the proxy: `upgrade`, `arrival`, `sandbox`, `token`, `server`, `read`, `busy` or `grant.missing` |
+| `check` | On a request refused before the proxy: `upgrade`, `arrival`, `sandbox`, `token`, `server`, `read`, `busy`, `grant.missing` or `grant.registration` |
 | `grant` | The id of the grant whose value the call used, and never the value |
 
 An MCP line never holds the arguments or results of a call, a header value

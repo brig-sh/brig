@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -13,11 +14,26 @@ import (
 // process implements this, so the package holds no grant of its own.
 type Grants interface {
 	// Use returns the grant that is live now for route of sandbox, counted
-	// as in use until its Done is called, or false when there is none. A
+	// as in use until its Done is called, or ErrNoGrant when there is none. A
 	// grant that has expired is not live, whether or not anything has
 	// removed it yet.
-	Use(sandbox, route string) (*GrantUse, bool)
+	//
+	// registration is the Handler's number of the registration the request
+	// was authorized under, as Registration returns it. A grant is for the
+	// registration it was placed for, and Use returns ErrGrantRegistration,
+	// and no grant, for any other. Without that check a request the guest
+	// held on its body while the sandbox was registered again would take a
+	// grant placed for the new registration and send its value to the
+	// upstream of the old one.
+	Use(sandbox, route string, registration uint64) (*GrantUse, error)
 }
+
+// ErrNoGrant is Use with no live grant for the route.
+var ErrNoGrant = errors.New("no grant is live for the route")
+
+// ErrGrantRegistration is Use with a live grant for the route that was placed
+// for another registration of the sandbox than the request's.
+var ErrGrantRegistration = errors.New("the grant was placed for another registration of the sandbox")
 
 // GrantUse is one request's hold on a grant.
 type GrantUse struct {
@@ -54,18 +70,23 @@ func grantOf(ctx context.Context) *GrantUse {
 	return g
 }
 
-// useGrant returns the live grant of route of sandbox. Without Grants there
-// is never one: a route with credential.grant is refused, and its credential
-// is not looked for anywhere else.
-func (h *Handler) useGrant(sandbox, route string) (*GrantUse, bool) {
+// useGrant returns the live grant of route of sandbox, for a request that
+// was authorized under registration. Without Grants there is never one: a
+// route with credential.grant is refused, and its credential is not looked
+// for anywhere else. Its error is ErrGrantRegistration for a grant of another
+// registration, and ErrNoGrant for everything else that is not a grant.
+func (h *Handler) useGrant(sandbox, route string, registration uint64) (*GrantUse, error) {
 	if h.grants == nil {
-		return nil, false
+		return nil, ErrNoGrant
 	}
-	g, ok := h.grants.Use(sandbox, route)
-	if !ok || g == nil {
-		return nil, false
+	g, err := h.grants.Use(sandbox, route, registration)
+	switch {
+	case errors.Is(err, ErrGrantRegistration):
+		return nil, ErrGrantRegistration
+	case err != nil || g == nil:
+		return nil, ErrNoGrant
 	}
-	return g, true
+	return g, nil
 }
 
 // bindGrant ties a request to the grant it uses. The request it returns

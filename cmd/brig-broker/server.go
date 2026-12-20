@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -190,6 +191,9 @@ type server struct {
 	// mcpGate bounds the MCP calls in flight per sandbox. See mcp.go.
 	mcpProxy *mcpproxy.Proxy
 	mcpGate  mcpGate
+	// mcpRegistrations numbers the MCP registrations. See
+	// mcpServers.registration.
+	mcpRegistrations atomic.Uint64
 	// helperTokens gets the token of a server with a credential source from
 	// the helper, and caches it. See mcpsource.go.
 	helperTokens *helperTokens
