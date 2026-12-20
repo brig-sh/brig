@@ -954,6 +954,8 @@ opens the store once, when it starts. While it runs, a run whose
 `BRIG_SECRET_STORE`, project or prefix differs from the broker's is refused,
 with an error that names the setting and both values: stop the sandboxes
 that use the other store first, and the broker stops with the last of them.
+When both select the keyring, the project and the prefix are not compared,
+since the keyring ignores them.
 
 **No proxy, and only the system's trust store.** The store reaches the
 metadata server and Secret Manager directly, and ignores `HTTPS_PROXY`,
