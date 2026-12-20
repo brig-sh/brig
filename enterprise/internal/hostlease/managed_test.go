@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -77,7 +78,9 @@ func TestEnrollManagedRefusals(t *testing.T) {
 			[]string{"already holds the host name dev-laptop (connector 0b6f4f2e-6a43-4c47-8f43-1d2b8e1c9a11)", "must revoke it"}},
 		{"rate limited", 429, `{}`, nil, []string{"HTTP 429", "try again"}},
 		{"signing unavailable", 503, `{"error":{"code":"signing_unavailable"}}`, nil, []string{"signing_unavailable", "Try again later"}},
-		{"other", 500, `{}`, nil, []string{"HTTP 500"}},
+		{"other", 500, `{}`, nil, []string{"HTTP 500", "token spent"}},
+		{"bad gateway", 502, `<html>bad gateway</html>`, nil, []string{"HTTP 502", "token spent"}},
+		{"gateway timeout", 504, ``, nil, []string{"HTTP 504", "token spent"}},
 		{"200, not 201", 200, managedAnswer(pub), nil, []string{"HTTP 200, not 201", "kept nothing", "token spent"}},
 		{"bad signing", 201, answer(pub, func(m map[string]any) { m["signing"].(map[string]any)["algorithm"] = "ed25519" }), nil,
 			[]string{"signing algorithm", "token spent"}},
@@ -92,6 +95,10 @@ func TestEnrollManagedRefusals(t *testing.T) {
 				if !strings.Contains(err.Error(), w) {
 					t.Errorf("err = %q, want %q in it", err, w)
 				}
+			}
+			// A refusal the server made before it committed spends nothing.
+			if !slices.Contains(tc.want, "token spent") && strings.Contains(err.Error(), "token spent") {
+				t.Errorf("err = %q says the token may be spent", err)
 			}
 		})
 	}
