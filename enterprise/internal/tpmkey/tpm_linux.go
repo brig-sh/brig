@@ -225,7 +225,13 @@ func template(unique [uniqueSize]byte) tpm2.TPMTPublic {
 			FixedParent:         true,
 			SensitiveDataOrigin: true,
 			UserWithAuth:        true,
-			SignEncrypt:         true,
+			// The key has an empty auth, so the lockout that guards against
+			// guessing one gives it nothing, and without this any other user
+			// of the TPM could bring on a lockout in which it cannot sign. It
+			// is part of what the key is derived from: to change any of these
+			// is to lose every key made so far.
+			NoDA:        true,
+			SignEncrypt: true,
 		},
 		Parameters: tpm2.NewTPMUPublicParms(tpm2.TPMAlgECC, &tpm2.TPMSECCParms{
 			Symmetric: tpm2.TPMTSymDefObject{Algorithm: tpm2.TPMAlgNull},
