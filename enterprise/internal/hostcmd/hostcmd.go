@@ -97,8 +97,11 @@ enrolled, the signing key id with its algorithm and the reporting key id with
 its custody, whether the reporting agent runs, when it last reported and why it
 stopped, your answer to containment at login, the last containment command
 (its op, sandbox, issuer, time and outcome), then the stored lease: its state (current, expired or none), expiry,
-policy scope and policy revision. It shows a lease only after it verifies it
-with the pinned key, and asks no server. It never prints the host key, the
+policy scope and policy revision. For a managed host it says where the host's
+own key is, and for a key in the TPM whether the TPM still holds it: it opens
+the TPM for that record only, and waits at most 10 seconds on it, so a TPM
+that does not answer leaves the rest printed. It shows a lease only after it
+verifies it with the pinned key, and asks no server. It never prints the host key, the
 public key or the reporting key.
 With --json it prints one JSON object with the same fields. With no record it
 says that this host is not enrolled, and exits 0.
@@ -180,6 +183,37 @@ obeyed and the signing key it pinned. Given for a record that can be read,
 
 brig help lists every command, every flag and every setting.
 `
+
+// keyWait bounds how long status waits on the TPM to say whether it still
+// holds the host's key, so a TPM that does not answer holds back nothing
+// else status prints.
+var keyWait = 10 * time.Second
+
+// tpmKeyState opens the record's key in the TPM, within keyWait. gone says
+// the TPM no longer makes it; unchecked says why status could not tell.
+func tpmKeyState(rec hostlease.HostRecord) (gone bool, unchecked string) {
+	tpm := hostTPM
+	done := make(chan error, 1)
+	go func() {
+		_, err := rec.Signer(tpm)
+		done <- err
+	}()
+	timer := time.NewTimer(keyWait)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		switch {
+		case err == nil:
+			return false, ""
+		case errors.Is(err, hostlease.ErrKeyGone):
+			return true, ""
+		default:
+			return false, clean(err.Error())
+		}
+	case <-timer.C:
+		return false, fmt.Sprintf("the TPM did not answer within %s", keyWait)
+	}
+}
 
 func completeHost(rest []string, cur string) []string {
 	switch {
@@ -362,6 +396,12 @@ type statusDTO struct {
 	// Such a record has no report_only.
 	Managed     bool   `json:"managed,omitempty"`
 	Environment string `json:"environment,omitempty"`
+	// KeyLocation is where a managed host's own key is: tpm or software.
+	// KeyGone says the TPM no longer holds it, and KeyUnchecked why status
+	// could not tell.
+	KeyLocation  string `json:"key_location,omitempty"`
+	KeyGone      bool   `json:"key_gone,omitempty"`
+	KeyUnchecked string `json:"key_unchecked,omitempty"`
 	// LastCommand is the last containment command the agent took or refused.
 	LastCommand *CommandFields `json:"last_command,omitempty"`
 	Lease       *LeaseFields   `json:"lease,omitempty"`
@@ -467,6 +507,13 @@ func statusCmd(out io.Writer, args []string) error {
 		}
 		if rec.Managed {
 			dto.Managed, dto.Environment, dto.ReportOnly = true, clean(rec.Environment), nil
+			switch {
+			case rec.KeyInTPM():
+				dto.KeyLocation = "tpm"
+				dto.KeyGone, dto.KeyUnchecked = tpmKeyState(rec)
+			case rec.ReportingKey != "":
+				dto.KeyLocation = "software"
+			}
 		}
 	}
 	if asJSON {
@@ -518,6 +565,14 @@ func statusCmd(out io.Writer, args []string) error {
 			reporting += " (" + clean(rec.ReportingCustody) + ")"
 		}
 		row("Reporting key", reporting)
+	}
+	switch {
+	case dto.KeyGone:
+		row("Key location", "TPM, but "+hostlease.ErrKeyGone.Error())
+	case dto.KeyUnchecked != "":
+		row("Key location", keyLocation(rec)+"; not checked: "+dto.KeyUnchecked)
+	case dto.KeyLocation != "":
+		row("Key location", keyLocation(rec))
 	}
 	if rec.Revoked {
 		row("Revoked", dto.RevokedAt)
