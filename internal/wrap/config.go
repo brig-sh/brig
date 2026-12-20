@@ -333,6 +333,9 @@ type Config struct {
 	mcpUnserved []policy.MCPEntry
 	mcpWhy      map[string]string
 	mcpSupplied []string
+	// mcpDeployment is the deployment the servers of the supplied set sign
+	// in at, as the set names it, or "". See PolicySet.Deployment.
+	mcpDeployment string
 	// refusedProject is the remembered project projectRefused is about. See
 	// KeptProject.
 	refusedProject string
@@ -890,9 +893,14 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	var mcpUnserved []policy.MCPEntry
 	var mcpWhy map[string]string
 	var ofSet []string
+	// mcpDeployment is where the servers of the set sign in, as the set
+	// names it. It is the set's word and not the credential hook's, so it is
+	// the same whether or not the hook could reach anything.
+	mcpDeployment := ""
 	if mcpErr == nil {
 		if over != nil {
 			ofSet = over.suppliedMCP()
+			mcpDeployment = supplied.Deployment
 		}
 		mcpCreds, err = askMCPCredential(o.MCPCredential, mcp, ofSet, MCPCredentialRun{Profile: t.Name,
 			Sandbox: vmName, NoTerminal: !IsTerminal(os.Stdin), Verbosity: o.Verbosity})
@@ -1129,6 +1137,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		mcpUnserved:    mcpUnserved,
 		mcpWhy:         mcpWhy,
 		mcpSupplied:    ofSet,
+		mcpDeployment:  mcpDeployment,
 		Verify:         verifyMode,
 		VerifyPolicy:   verifyPolicy(env),
 		RuntimePolicy:  runtimePolicy(env),

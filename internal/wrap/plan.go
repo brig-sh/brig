@@ -335,6 +335,11 @@ type PlanMCP struct {
 	// broker passes the helper for it, so the approval covers them too.
 	Source     string   `json:"source,omitempty"`
 	SourceArgs []string `json:"sourceArgs,omitempty"`
+	// Deployment is where a server of a supplied set signs in, as the set
+	// names it (see PolicySet.Deployment). Empty for a server of yours or of
+	// a Brigfile, and omitted then, so a run with no supplied set keeps its
+	// approval digest.
+	Deployment string `json:"deployment,omitempty"`
 }
 
 // PlanTarget is the Brigfile target a plan is of: which file, which profile
@@ -481,7 +486,7 @@ func (c *Config) planMCP() []PlanMCP {
 	origin := c.mcpOrigins()
 	var out []PlanMCP
 	for _, e := range c.mcp {
-		m := declaredMCP(e, origin)
+		m := c.declaredMCP(e, origin)
 		if src := mcpSourceFor(e, c.mcpSources); src != nil {
 			m.Source, m.URL, m.SourceArgs = src.Label, src.URL, slices.Clone(src.Args)
 		} else if cr := e.Server.Credential; cr != nil && cr.SecretRef.Name != "" {
@@ -514,12 +519,16 @@ func (c *Config) mcpOrigins() map[string]string {
 
 // declaredMCP is the server of e as its policy declares it: its name, where
 // the policy came from, its preset, its own URL and its tools, and nothing
-// of the credential it is served with.
-func declaredMCP(e policy.MCPEntry, origin map[string]string) PlanMCP {
+// of the credential it is served with. For a server of a supplied set it is
+// also where the set says the server signs in.
+func (c *Config) declaredMCP(e policy.MCPEntry, origin map[string]string) PlanMCP {
 	m := PlanMCP{Name: e.Server.Name, Policy: origin[e.Server.Name], Preset: string(e.Server.Preset),
 		URL: e.Server.URL, Secrets: []string{}}
 	if e.Server.Tools != nil {
 		m.Tools = slices.Clone(e.Server.Tools.Allow)
+	}
+	if slices.Contains(c.mcpSupplied, e.Server.Name) {
+		m.Deployment = c.mcpDeployment
 	}
 	return m
 }
@@ -537,6 +546,14 @@ func declaredMCP(e policy.MCPEntry, origin map[string]string) PlanMCP {
 // run that gets less than was approved. What the set declares is covered,
 // by the server here and by the set's document among the policies, so a set
 // that adds a tool or a server is still a new approval.
+//
+// Leaving the source out left out the one place that named the deployment
+// the person's sign-in is spent at. Another deployment can publish the same
+// scope, revision and document, and a target approved under the first would
+// be admitted under the second without a question. So the server is covered
+// with the deployment the set names (PolicySet.Deployment), which the source
+// of the set knows offline: the digest is the same through an outage, and
+// another one once the host is enrolled with another deployment.
 func (c *Config) approvalMCP() []PlanMCP {
 	origin := c.mcpOrigins()
 	out := c.planMCP()
@@ -546,12 +563,12 @@ func (c *Config) approvalMCP() []PlanMCP {
 		}
 		for _, e := range c.mcp {
 			if e.Server.Name == m.Name {
-				out[i] = declaredMCP(e, origin)
+				out[i] = c.declaredMCP(e, origin)
 			}
 		}
 	}
 	for _, e := range c.mcpUnserved {
-		out = append(out, declaredMCP(e, origin))
+		out = append(out, c.declaredMCP(e, origin))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -781,10 +798,10 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 	// is not approved for a server its prompt did not name.
 	origin := c.mcpOrigins()
 	for i, e := range c.mcpUnserved {
-		m := declaredMCP(e, origin)
-		rows = append(rows, envelopeRow{labelOnce(i, "MCP"), fmt.Sprintf("%s with %s, from %s: not served now (%s); "+
+		m := c.declaredMCP(e, origin)
+		rows = append(rows, envelopeRow{labelOnce(i, "MCP"), fmt.Sprintf("%s with %s, from %s%s: not served now (%s); "+
 			"an approval of this run covers it", printable(m.Name), toolsText(m.Tools), printable(m.Policy),
-			printable(c.mcpWhy[m.Name]))})
+			signsInAt(m), printable(c.mcpWhy[m.Name]))})
 	}
 	rows = append(rows, c.pluginRows(d.Plugins)...)
 	if len(d.Credentials) == 0 {
@@ -883,8 +900,20 @@ func mcpText(m PlanMCP) string {
 	case len(m.Secrets) > 0:
 		secrets = "your secret " + strings.Join(m.Secrets, ", ")
 	}
-	return fmt.Sprintf("mcp %s to %s with %s, %s, from %s", m.Name, printable(m.URL), secrets, toolsText(m.Tools),
-		m.Policy)
+	return fmt.Sprintf("mcp %s to %s with %s, %s, from %s%s", m.Name, printable(m.URL), secrets, toolsText(m.Tools),
+		m.Policy, signsInAt(m))
+}
+
+// signsInAt ends the row of a server of a supplied set with the deployment
+// the set says it signs in at, and is "" for any other server. The approval
+// covers that deployment, so the prompt shows it in the set's own words and
+// not only in the label a credential source chose, which an unserved server
+// has none of.
+func signsInAt(m PlanMCP) string {
+	if m.Deployment == "" {
+		return ""
+	}
+	return ", signing in at " + printable(m.Deployment)
 }
 
 // toolsText is a tools.allow list for a reader. "*" is every tool, and is

@@ -57,7 +57,8 @@ type ApprovalSubject struct {
 	// MCP is every MCP server, with where it sends calls, which of your
 	// secrets it reads and which tools it allows. Omitted when empty, so a
 	// run without one keeps its digest. A server of a supplied set is here
-	// as the set declares it. See approvalMCP.
+	// as the set declares it, with the deployment the set says it signs in
+	// at. See approvalMCP.
 	MCP []PlanMCP `json:"mcp,omitempty"`
 	// Plugins is every agent plugin brig installs in the guest, with the
 	// repository it comes from. Omitted when empty, as MCP is.
@@ -487,6 +488,9 @@ func ApprovalChanges(was, now ApprovalSubject) []string {
 			if !slices.Equal(a.Tools, b.Tools) {
 				add("%s allows %s, and allowed %s", k, toolsText(b.Tools), toolsText(a.Tools))
 			}
+			if a.Deployment != b.Deployment {
+				add("%s signs in at %s, and signed in at %s", k, deploymentOr(b.Deployment), deploymentOr(a.Deployment))
+			}
 			if a.Policy != b.Policy || a.Preset != b.Preset {
 				add("%s changed its policy or preset", k)
 			}
@@ -604,6 +608,16 @@ func sourceOr(label string) string {
 		return "no source"
 	}
 	return printable(label)
+}
+
+// deploymentOr is the deployment an MCP server of a supplied set signs in at
+// for a reader. An approval can name none: one given before approvals covered
+// the deployment, or one of a server that was not of a supplied set.
+func deploymentOr(deployment string) string {
+	if deployment == "" {
+		return "no named deployment"
+	}
+	return printable(deployment)
 }
 
 func imageWords(i ApprovalImage) string {
