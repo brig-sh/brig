@@ -111,7 +111,15 @@ type Config struct {
 // Open returns the store for this host. The platform files supply open(),
 // which is the whole of the backend auto-detection: a host has one system
 // keyring, and brig uses it.
-func Open(c Config) (Store, error) { return open(c) }
+//
+// StoreEnv overrides it with a file store, for a host that has no keyring:
+// see fileStore.
+func Open(c Config) (Store, error) {
+	if s, err := openFromEnv(c); s != nil || err != nil {
+		return s, err
+	}
+	return open(c)
+}
 
 // JournalSuffix ends the name of a renewal journal: `<name>.journal` holds
 // the refresh of name that is in flight, so a refresh the provider answered
