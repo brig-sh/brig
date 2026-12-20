@@ -3,8 +3,9 @@
 
 // Package hostcmd is brig host, the commands Brig Enterprise adds to show what
 // this host holds for a NOFire AI deployment: brig host status, which never
-// prints the host key, and brig host env, which prints it only to a pipe or a
-// file.
+// prints the host key, brig host env, which prints it only to a pipe or a
+// file, and brig host enroll, which enrolls a managed host with a one-time
+// token.
 package hostcmd
 
 import (
@@ -37,7 +38,8 @@ var (
 	openStore = hostlease.OpenStore
 	// stdoutIsTerminal reports whether brig's own stdout is a terminal.
 	stdoutIsTerminal = func() bool { return wrap.IsTerminal(os.Stdout) }
-	// getenv reads BRIG_NOFIRE_URL.
+	// getenv reads BRIG_NOFIRE_URL and, for brig host enroll, the trust-store
+	// variables.
 	getenv = os.Getenv
 	// openLeases opens the store of leases in brig's state directory.
 	openLeases = hostlease.DefaultLeaseStore
@@ -60,6 +62,9 @@ func Commands() []cli.Command {
   brig host introspection status|enable|disable [URL]
                                                  install the introspection
                                                  bundle the deployment grants
+  brig host enroll URL --token-file PATH [--trust-env]
+                                                 enroll a server as a managed
+                                                 host with a one-time token
 `,
 		Usage:    hostUsage,
 		Complete: completeHost,
@@ -76,6 +81,7 @@ usage:
   brig host introspection status [URL] [--json]
   brig host introspection enable [URL]
   brig host introspection disable [URL]
+  brig host enroll URL --token-file PATH [--trust-env]
 
 brig login enrolls this host with a deployment and keeps a host record in your
 keychain. The deployment is URL, else BRIG_NOFIRE_URL, else
@@ -121,26 +127,43 @@ introspection disable turns that reporting off and leaves the bundle installed.
 brig host introspection status shows your answer, whether the lease grants it,
 and what is installed, and asks no server.
 
+brig host enroll enrolls a server, which has no person signed in, as a managed
+host of the deployment URL. An administrator mints a one-time token in the
+Control Room. Put it in a file only you can read (no group or other bits, not a
+symlink) and pass --token-file PATH, or pipe it to --token-file -. No argument
+takes the token itself. A managed host's enrollment accepts containment: once
+enrolled, the Control Room may stop sandboxes on this host and revoke their
+credentials. The command prints the host, the connector, the team, the
+environment, the pinned signing key id and the custody of the host's own key,
+never the token or a key. With SSL_CERT_FILE or SSL_CERT_DIR set it refuses,
+as there is nobody to confirm the trust store, unless --trust-env accepts it
+and keeps it in the record. It does not replace a record brig login made, and
+brig login does not replace one it made. Nothing serves a managed host yet: no
+run, reporting agent or command uses its record, and brig host status shows it
+marked managed.
+
 brig help lists every command, every flag and every setting.
 `
 
 func completeHost(rest []string, cur string) []string {
 	switch {
 	case len(rest) == 0 && !strings.HasPrefix(cur, "-"):
-		return []string{"status", "env", "verify", "introspection"}
+		return []string{"status", "env", "verify", "introspection", "enroll"}
 	case len(rest) == 1 && rest[0] == "introspection" && !strings.HasPrefix(cur, "-"):
 		return []string{"status", "enable", "disable"}
 	case len(rest) == 1 && rest[0] == "status" && strings.HasPrefix(cur, "-"):
 		return []string{"--json"}
 	case len(rest) == 1 && rest[0] == "verify" && strings.HasPrefix(cur, "-"):
 		return []string{"--checkpoint", "--json"}
+	case len(rest) >= 1 && rest[0] == "enroll" && strings.HasPrefix(cur, "-"):
+		return []string{"--token-file", "--trust-env"}
 	}
 	return nil
 }
 
 func hostCmd(out io.Writer, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: brig host status|env|verify|introspection [URL]; brig host --help says more")
+		return errors.New("usage: brig host status|env|verify|introspection [URL], or brig host enroll URL --token-file PATH; brig host --help says more")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -154,12 +177,14 @@ func hostCmd(out io.Writer, args []string) error {
 		return verifyCmd(out, args[1:])
 	case "introspection":
 		return introspectionCmd(out, args[1:])
+	case "enroll":
+		return enrollCmd(out, args[1:])
 	case "report":
 		// Hidden: a run starts the reporting agent, a person has no reason to.
 		// It is not in the usage or the completion, and it never fails.
 		return hostagent.Run(out, args[1:])
 	}
-	return fmt.Errorf("brig host has no %q command; it has status, env, verify and introspection", clean(args[0]))
+	return fmt.Errorf("brig host has no %q command; it has status, env, verify, introspection and enroll", clean(args[0]))
 }
 
 // clean makes a word safe to put in a message: control characters go.
@@ -217,6 +242,15 @@ func load(arg string) (d nofireauth.Deployment, rec hostlease.HostRecord, found 
 		return d, rec, false, fmt.Errorf("cannot read the host record for %s: %s", d, clean(err.Error()))
 	}
 	return d, rec, true, nil
+}
+
+// laptopOnly refuses a managed host's record for a verb that serves a
+// laptop's. Nothing serves a managed host yet, so no verb but status reads one.
+func laptopOnly(d nofireauth.Deployment, rec hostlease.HostRecord, verb string) error {
+	if !rec.Managed {
+		return nil
+	}
+	return fmt.Errorf("the host record for %s is a managed host's, and nothing serves a managed host yet, so brig %s does not use it. brig host status %s shows it", d, verb, d)
 }
 
 // LeaseFields are the parts of status that come from a lease.
@@ -279,6 +313,10 @@ type statusDTO struct {
 	// Contain is the answer given at login to containment: accepted, declined,
 	// or empty when the deployment granted none to ask about.
 	Contain string `json:"contain,omitempty"`
+	// Managed and Environment are set for a host brig host enroll enrolled.
+	// Such a record has no report_only.
+	Managed     bool   `json:"managed,omitempty"`
+	Environment string `json:"environment,omitempty"`
 	// LastCommand is the last containment command the agent took or refused.
 	LastCommand *CommandFields `json:"last_command,omitempty"`
 	Lease       *LeaseFields   `json:"lease,omitempty"`
@@ -382,6 +420,9 @@ func statusCmd(out io.Writer, args []string) error {
 			Contain: rec.Contain, LastCommand: lastCommand(d.String(), rec.EnrolledAt),
 			Lease: &lf,
 		}
+		if rec.Managed {
+			dto.Managed, dto.Environment, dto.ReportOnly = true, clean(rec.Environment), nil
+		}
 	}
 	if asJSON {
 		enc := json.NewEncoder(out)
@@ -402,6 +443,9 @@ func statusCmd(out io.Writer, args []string) error {
 	row("Connector", clean(rec.ConnectorID))
 	row("Team", clean(team))
 	switch {
+	case rec.Managed:
+		row("Kind", "managed, enrolled with a one-time token; nothing serves it yet")
+		row("Environment", orNone(clean(rec.Environment)))
 	case rec.ReportOnly && rec.Contain == hostlease.ContainAccepted:
 		// The agent takes a containment command only after the person
 		// accepted it at login, so the key takes more than reports only then.
@@ -483,6 +527,9 @@ func envCmd(out io.Writer, args []string) error {
 	}
 	if !found {
 		return fmt.Errorf("this host is not enrolled with %s, so it has no host key. brig login enrolls it", d)
+	}
+	if err := laptopOnly(d, rec, "host env"); err != nil {
+		return err
 	}
 	if !plainKey(rec.HostKey) {
 		return fmt.Errorf("the host record for %s holds no usable host key. Run brig logout %s, then brig login %s", d, d, d)

@@ -162,6 +162,14 @@ type HostRecord struct {
 	// included, so the reporting agent leaves its broker_decision source out
 	// and a refusal reaches the deployment once.
 	Introspection bool `json:"introspection,omitempty"`
+	// Managed is set for a host that brig host enroll enrolled with a one-time
+	// token, with no person signed in. Nothing serves such a record yet: a run,
+	// the reporting agent, brig login and logout, and every brig host verb but
+	// status leave it alone. Environment is the Control Room environment of its
+	// connector. Both are left out of the stored form when empty, so a laptop's
+	// stored record reads as it did.
+	Managed     bool   `json:"managed,omitempty"`
+	Environment string `json:"environment,omitempty"`
 	// Offered is the capabilities the enrollment answer named. It is not kept:
 	// brig login reads it to ask about contain before the record is stored, and
 	// afterwards only the lease says what the deployment grants.
@@ -208,6 +216,8 @@ type enrollResponse struct {
 		Host       string `json:"host"`
 		Team       string `json:"team"`
 		ReportOnly bool   `json:"report_only"`
+		// Environment is sent for a managed host only.
+		Environment string `json:"environment"`
 	} `json:"connector"`
 	HostKey string `json:"host_key"`
 	// Capabilities is what the deployment grants this host, as a lease names
@@ -279,7 +289,7 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 	default:
 		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, status)
 	}
-	return e.record(deps, d, raw)
+	return e.record(deps, d, raw, false)
 }
 
 // enrollment is one enrollment request, made before it is sent: the host as it
@@ -294,7 +304,8 @@ type enrollment struct {
 }
 
 // newEnrollment reads the host name and the machine id, mints the signing key
-// and builds the body.
+// and builds the body. Brig enrolls a laptop and a managed host with the same
+// body, so the deployment reads both the same way.
 func newEnrollment(deps Deps) (enrollment, error) {
 	host, err := deps.Hostname()
 	host = strings.ToLower(strings.TrimSpace(host))
@@ -358,8 +369,9 @@ func (e enrollment) post(ctx context.Context, deps Deps, d nofireauth.Deployment
 	return resp.StatusCode, raw, true, nil
 }
 
-// record checks a successful answer and returns the record to keep.
-func (e enrollment) record(deps Deps, d nofireauth.Deployment, raw []byte) (HostRecord, error) {
+// record checks a successful answer and returns the record to keep, marked
+// managed when managed is true.
+func (e enrollment) record(deps Deps, d nofireauth.Deployment, raw []byte, managed bool) (HostRecord, error) {
 	var r enrollResponse
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid JSON", d)
@@ -384,6 +396,11 @@ func (e enrollment) record(deps Deps, d nofireauth.Deployment, raw []byte) (Host
 		ReportingCustody: hoststmt.CustodyUserReadable,
 		EnrolledAt:       deps.Now().UTC(),
 		Offered:          r.Capabilities,
+	}
+	if managed {
+		// Only a managed record carries these, so a laptop's stored record
+		// stays byte for byte what it was.
+		rec.Managed, rec.Environment = true, r.Connector.Environment
 	}
 	if h := strings.ToLower(strings.TrimSpace(r.Connector.Host)); h != "" {
 		rec.Host = h

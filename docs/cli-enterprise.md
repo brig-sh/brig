@@ -136,6 +136,11 @@ run does not start and keeps no marker. Both say to ask an owner or an
 administrator to reinstate the host. After the reinstate, run `brig login`
 again: it enrolls the host with a new signing key.
 
+If the host record for the deployment is a managed host's, made by
+[`brig host enroll`](#brig-host-enroll), `brig login` keeps it, sends no
+enrollment request, and prints `Host enrollment skipped` with the reason. You
+are still signed in.
+
 ## The host lease
 
 A host that `brig login` enrolled asks the deployment for a lease at the start
@@ -296,7 +301,9 @@ revocation, Brig still deletes the token, exits `1`, and says to revoke it
 from the dashboard.
 
 `brig logout` also deletes the host record for that deployment from the
-keychain.
+keychain. It keeps a managed host's record, made by
+[`brig host enroll`](#brig-host-enroll), and says so: that record is not the
+sign-in's.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the
@@ -309,6 +316,7 @@ there is no terminal, Brig sends nothing, keeps the token, and exits `1`.
 brig host status [URL] [--json]
 brig host env [URL]
 brig host introspection status|enable|disable [URL]
+brig host enroll URL --token-file PATH [--trust-env]
 ```
 
 `brig host` shows what the host record that `brig login` keeps holds. The
@@ -341,6 +349,59 @@ When its output is a terminal, it prints no key, says so, and exits `1`. It
 also exits `1` when this host has no record. The key is never written to
 standard error. Treat the file as a secret: it holds a key that lets this host
 report to the deployment.
+
+A managed host's record, made by `brig host enroll`, is shown by
+`brig host status`, marked `managed`, with its team and environment.
+`brig host env`, `brig host verify`, `brig host introspection` and
+`brig policy relax` refuse it and exit `1`.
+
+### `brig host enroll`
+
+```bash
+brig host enroll URL --token-file PATH [--trust-env]
+```
+
+A server has no person signed in, so it cannot enroll as `brig login` enrolls
+a laptop. An administrator mints a one-time enrollment token in the Control
+Room, and the server enrolls with it as a managed host of the deployment `URL`.
+
+Put the token in a file that only its owner can read, with no group or other
+permission bits, and pass `--token-file PATH`, or pipe it to
+`--token-file -`. Brig refuses a token file that is a symlink, is not a
+regular file, or can be read by others, and refuses standard input that is a
+terminal, so the token is not typed on a screen. No flag or argument takes the
+token itself: an argument that looks like one is refused, and not printed.
+Brig reads at most 4 KiB, trims one trailing newline, and checks that the token
+is `crenr_` followed by 43 base64url characters. Each of these checks happens
+before any request. The token is not printed, logged or kept.
+
+`URL` follows the rules of `brig login`: `https`, or `http` for a loopback
+address only, and no redirect followed. A server has nobody to answer a
+question about `SSL_CERT_FILE` or `SSL_CERT_DIR`, so `brig host enroll`
+refuses, names the variable and sends nothing when either is set, unless
+`--trust-env` accepts them. Then the host record keeps their absolute paths,
+as `brig login` keeps the ones you accept.
+
+The enrollment sends what `brig login` sends, with a new signing key of the
+host's own, and keeps the record only when the deployment answers `201`. A
+managed host's enrollment accepts containment: once it is enrolled, the Control
+Room may stop sandboxes on this host and revoke their credentials. On success
+Brig prints the host name, the connector id, the team, the environment, the
+pinned signing key id and the custody of the host's own key, never the token or
+a key.
+
+`brig host enroll` does not replace a record that `brig login` made, and sends
+nothing then: that record holds the policy its runs must obey. It may enroll
+again over its own managed record, and the signing key pinned at the first
+enrollment stays pinned. If the deployment enrolled the host and Brig cannot
+keep the record, or the answer is lost, Brig says so: the token may be spent,
+and a new one is needed. If the deployment answers that it revoked the host,
+Brig marks an existing managed record revoked. If it contained the host or
+turned its key off, Brig says so and marks nothing.
+
+Nothing serves a managed host yet. No run, reporting agent or command uses its
+record: `brig run` on such a host goes as on a host with no record, and no
+reporting agent starts for it.
 
 ### `brig host introspection`
 
@@ -818,4 +879,4 @@ supplies](broker.md#a-credential-the-build-supplies) lists the checks. See
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BRIG_NOFIRE_URL` | `https://my.nofire.ai` | the NOFire AI deployment `brig login` and `brig logout` use when no URL argument is given, and the one a run asks about recording. A value other than the default is confirmed before `brig login` contacts it. A run sends your token only to a deployment you signed in to (global only) |
-| `BRIG_HOST_NAME` | the OS host name | the name `brig login` enrolls this host under. 1 to 253 ASCII letters, digits, dots, dashes or underscores, starting with a letter or a digit; anything else fails `brig login` before it contacts the deployment (global only) |
+| `BRIG_HOST_NAME` | the OS host name | the name `brig login` and `brig host enroll` enroll this host under. 1 to 253 ASCII letters, digits, dots, dashes or underscores, starting with a letter or a digit; anything else fails `brig login` before it contacts the deployment (global only) |

@@ -535,3 +535,61 @@ func TestLoginStopsARunningAgentBeforeItClearsTheMarker(t *testing.T) {
 		t.Fatal("login left the stop marker in place")
 	}
 }
+
+// brig login does not replace a managed host's record, and sends no
+// enrollment request: brig host enroll made it, and a laptop enrollment over
+// it would turn the host into a laptop that nobody asked for.
+func TestLoginDoesNotReplaceAManagedRecord(t *testing.T) {
+	loginHost(t)
+	var seen http.Request
+	s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), &seen)})
+	managed := hostlease.HostRecord{Deployment: s.URL, HostKey: "managed-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32), Managed: true}
+	if err := testHosts.Save(managed); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if seen.Method != "" {
+		t.Error("login sent an enrollment request over a managed record")
+	}
+	if got, _ := testHosts.Load(s.URL); !got.Managed || got.HostKey != "managed-key" {
+		t.Errorf("the managed record was replaced: %+v", got)
+	}
+	if !strings.Contains(out.String(), "as a managed host") || !strings.Contains(out.String(), "brig host status") || !strings.Contains(out.String(), "still signed in") {
+		t.Errorf("out = %q", out.String())
+	}
+}
+
+// brig logout keeps a managed host's record and writes no stop marker: the
+// record is not the sign-in's.
+func TestLogoutKeepsAManagedRecord(t *testing.T) {
+	loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	d, err := nofireauth.ParseDeployment(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	managed := hostlease.HostRecord{Deployment: d.String(), HostKey: "managed-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32), Managed: true}
+	if err := testHosts.Save(managed); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := logoutCmd(&out, []string{s.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if got, err := testHosts.Load(d.String()); err != nil || !got.Managed {
+		t.Errorf("logout removed the managed record: %+v, %v", got, err)
+	}
+	dir, err := hostStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+		t.Error("logout wrote a stop marker for a managed host")
+	}
+	if !strings.Contains(out.String(), "managed host's") {
+		t.Errorf("out = %q", out.String())
+	}
+}
