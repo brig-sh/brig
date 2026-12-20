@@ -306,9 +306,10 @@ from the dashboard.
 keychain. It keeps a managed host's record, made by
 [`brig host enroll`](#brig-host-enroll), and says so: that record is not the
 sign-in's. A host record that it cannot read may be a managed host's, so
-`brig logout` keeps that one too, writes no stop marker for it, and says how to
-remove it later: run `brig logout` again once the keychain can read the record,
-or delete its `brig host` item yourself. It still logs out of the sign-in.
+`brig logout` keeps that one too. It stops the reporting agent, which can be a
+laptop's, and says how to remove the record later: run `brig logout` again once
+the keychain can read it, or delete the `brig host` item with the account that
+the message names. It still logs out of the sign-in.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the
