@@ -249,7 +249,10 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 	// signer contradicts itself: another apiVersion or a new key is how a
 	// policy written for a newer brig arrives, and costs the host that policy
 	// alone. A name that is not the scope's is a contradiction.
-	meta, _ := uniqueObject(doc["metadata"])
+	meta, ok := uniqueObject(doc["metadata"])
+	if !ok && bytes.HasPrefix(doc["metadata"], []byte("{")) {
+		return ManagedPolicy{}, ErrPolicy // a key twice
+	}
 	var apiVersion, kind, name string
 	if nonEmptyString(meta["name"], &name) && name != slug {
 		return ManagedPolicy{}, ErrPolicy
@@ -290,10 +293,10 @@ func exactObject(raw []byte, keys ...string) (map[string]json.RawMessage, bool) 
 }
 
 // uniqueObject reads raw as one JSON object with each key once and nothing
-// after it, and returns each value as its bytes stand. The
-// decoder of encoding/json keeps the last of two equal keys and matches a
-// struct field whatever its case, so the keys are read one by one instead: a
-// key the signer repeated or wrote in another case is refused, not resolved.
+// after it, and returns each value as its bytes stand. The decoder of
+// encoding/json keeps the last of two equal keys, and matches a struct field
+// whatever its case, so the keys are read one by one: a repeated key is
+// refused, and a key in another case is another key, which exactObject refuses.
 func uniqueObject(raw []byte) (map[string]json.RawMessage, bool) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
