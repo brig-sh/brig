@@ -185,6 +185,11 @@ func TestPolicySourceNotEnrolledHasNoOpinion(t *testing.T) {
 			rec := e.rec
 			rec.Managed = true
 			st, _ := e.r.OpenStore(context.Background())
+			// A managed record does not replace a laptop's, so it replaces
+			// none here.
+			if err := st.Delete(rec.Deployment); err != nil {
+				panic(err)
+			}
 			if err := st.Save(rec); err != nil {
 				panic(err)
 			}
