@@ -170,6 +170,49 @@ func TestLeaveSaysWhenTheLeasesAreKept(t *testing.T) {
 	}
 }
 
+// With no state directory Brig tells no agent to stop, so a delete that fails
+// after that does not say that one stopped.
+func TestLeaveClaimsNoStopWithoutAStateDirectory(t *testing.T) {
+	e := newLeave(t)
+	openLeases = func() (*hostlease.LeaseStore, error) { return nil, errors.New("no state directory") }
+	openStore = func() (hostlease.Store, error) { return refusedDelete{e.store}, nil }
+	_, err := e.run(t)
+	if err == nil || strings.Contains(err.Error(), "stopped the reporting agent") ||
+		!strings.Contains(err.Error(), "could not tell the reporting agent to stop") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// refusedDelete is a store whose deletes fail.
+type refusedDelete struct{ hostlease.Store }
+
+func (refusedDelete) Delete(string) error { return errors.New("the item is locked") }
+
+// A second run, with the record gone, keeps the stop marker while an agent
+// still holds the lock, and removes it once the agent is gone.
+func TestLeaveAgainKeepsTheMarkerWhileAnAgentRuns(t *testing.T) {
+	e := newLeave(t)
+	if err := e.store.Delete(e.dep); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostlease.WriteStopMarker(e.stateDir, e.dep, stopLeaving, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	unlock, ok, err := hostlease.TryLock(e.stateDir, e.dep)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	out, err := e.run(t)
+	if _, ok := e.marker(); err != nil || !ok || !strings.Contains(out, "still stopping") {
+		t.Fatalf("while the agent runs: %v, marker kept %v\n%s", err, ok, out)
+	}
+	unlock()
+	out, err = e.run(t)
+	if _, ok := e.marker(); err != nil || ok || strings.Contains(out, "still stopping") {
+		t.Fatalf("once it is gone: %v, marker kept %v\n%s", err, ok, out)
+	}
+}
+
 // An agent that sees the marker and exits frees the lock before the record
 // goes. One that does not is said to be stopping, and its marker stays.
 func TestLeaveStopsARunningAgent(t *testing.T) {
