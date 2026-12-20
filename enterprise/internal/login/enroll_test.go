@@ -673,3 +673,30 @@ func TestLoginDoesNotEnrollOverARecordItCannotRead(t *testing.T) {
 		t.Errorf("out = %q", out.String())
 	}
 }
+
+// A managed record that brig host enroll saved while brig login's request was
+// out is not replaced: the save refuses it, and login says what it says when
+// it finds one before the request.
+func TestLoginKeepsAManagedRecordSavedDuringItsRequest(t *testing.T) {
+	loginHost(t)
+	route := enrollRoute(200, enrollAnswer(t), nil)
+	answer := route[hostlease.EnrollPath]
+	route[hostlease.EnrollPath] = func(w http.ResponseWriter, r *http.Request) {
+		managed := hostlease.HostRecord{Deployment: "http://" + r.Host, HostKey: "managed-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32), Managed: true}
+		if err := testHosts.Save(managed); err != nil {
+			t.Error(err)
+		}
+		answer(w, r)
+	}
+	s := fakeDeployment(t, fakeas.Options{Extra: route})
+	var out bytes.Buffer
+	if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if got, err := testHosts.Load(s.URL); err != nil || !got.Managed || got.HostKey != "managed-key" {
+		t.Errorf("the managed record was replaced: %+v, %v", got, err)
+	}
+	if !strings.Contains(out.String(), "as a managed host") || !strings.Contains(out.String(), "still signed in") {
+		t.Errorf("out = %q", out.String())
+	}
+}

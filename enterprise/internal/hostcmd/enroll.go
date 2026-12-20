@@ -94,14 +94,8 @@ func enrollCmd(out io.Writer, args []string) error {
 	case errors.Is(err, hostlease.ErrNotFound):
 	case err != nil:
 		return fmt.Errorf("cannot read the host record for %s, so Brig sent nothing: %s", d, clean(err.Error()))
-	case !old.Managed && old.Revoked && old.ConnectorID == "":
-		// brig login left this marker with no record behind it. It still
-		// refuses runs, so it is not replaced, but it holds no policy.
-		return fmt.Errorf("%s revoked this host when brig login tried to enroll it, and Brig keeps a marker of that, so brig host enroll sent nothing. Ask an administrator of %s to restore the host, then run brig logout %s and try again", d, d, d)
 	case !old.Managed:
-		// A laptop's record holds the policy its runs must obey, and its pin.
-		// An enrollment over it would drop both without anyone asking.
-		return fmt.Errorf("this host is enrolled with %s by brig login, and its record holds the policy its runs must obey, so brig host enroll did not replace it and sent nothing. brig host status %s shows the record", d, d)
+		return laptopKept(d, old.Revoked && old.ConnectorID == "", false)
 	}
 
 	login.PrintProxy(out, d)
@@ -128,6 +122,12 @@ func enrollCmd(out io.Writer, args []string) error {
 		rec.Trust = trust
 	}
 	if err := store.Save(rec); err != nil {
+		// brig login saved a record since the check above. A managed record
+		// is never refused here: it is of the kind this saves.
+		var kerr *hostlease.KindError
+		if errors.As(err, &kerr) && !kerr.Managed {
+			return laptopKept(d, kerr.Marker, true)
+		}
 		if errors.Is(err, hostlease.ErrSigningKeyChanged) {
 			return fmt.Errorf("%s enrolled this host, but its signing key is not the one the host record pinned, so Brig kept the record as it was. The token is spent; enrolling again needs a new one", d)
 		}
@@ -143,6 +143,27 @@ func enrollCmd(out io.Writer, args []string) error {
 	row("Containment", "accepted, as a managed host's enrollment requires")
 	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host and revoke their credentials.\nNothing serves a managed host yet: no run, agent or command uses this record.\n")
 	return nil
+}
+
+// laptopKept is the refusal to replace a record brig login made: marker says
+// it is the revocation marker brig login leaves with no record behind it, and
+// spent says the deployment enrolled the host before the save found it.
+func laptopKept(d nofireauth.Deployment, marker, spent bool) error {
+	what, tail := "did not replace it and sent nothing", ""
+	switch {
+	case spent:
+		what, tail = "did not replace it", fmt.Sprintf(". %s enrolled this host before brig login made that record, so the token is spent; enrolling again needs a new one", d)
+	case marker:
+		what = "sent nothing"
+	}
+	if marker {
+		// brig login left this marker with no record behind it. It still
+		// refuses runs, so it is not replaced, but it holds no policy.
+		return fmt.Errorf("%s revoked this host when brig login tried to enroll it, and Brig keeps a marker of that, so brig host enroll %s. Ask an administrator of %s to restore the host, then run brig logout %s and try again%s", d, what, d, d, tail)
+	}
+	// A laptop's record holds the policy its runs must obey, and its pin. An
+	// enrollment over it would drop both without anyone asking.
+	return fmt.Errorf("this host is enrolled with %s by brig login, and its record holds the policy its runs must obey, so brig host enroll %s. brig host status %s shows the record%s", d, what, d, tail)
 }
 
 func orNone(s string) string {

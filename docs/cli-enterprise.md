@@ -396,8 +396,11 @@ pinned signing key id and the custody of the host's own key, never the token or
 a key.
 
 `brig host enroll` does not replace a record that `brig login` made, and sends
-nothing then: that record holds the policy its runs must obey. It may enroll
-again over its own managed record, and the signing key pinned at the first
+nothing then: that record holds the policy its runs must obey. The store of
+host records itself refuses to replace a record of the other kind, so a record
+that `brig login` saves while the enrollment request is out is kept too, and
+Brig says that the token is spent. It may enroll again over its own managed
+record, and the signing key pinned at the first
 enrollment stays pinned. If the deployment enrolled the host and Brig cannot
 keep the record, or the answer is lost, Brig says so: the token may be spent,
 and a new one is needed. If the deployment answers that it revoked the host,

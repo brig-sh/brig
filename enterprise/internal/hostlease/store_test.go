@@ -184,11 +184,60 @@ func TestStoredLaptopRecordIsUnchangedByTheManagedFields(t *testing.T) {
 	if got := string(b.items[dep]); got != want {
 		t.Errorf("stored laptop record =\n%s\nwant\n%s", got, want)
 	}
+	// A managed record does not replace a laptop's, so this one starts anew.
+	if err := NewStore(b).Delete(dep); err != nil {
+		t.Fatal(err)
+	}
 	r.Managed, r.Environment = true, "prod"
 	if err := NewStore(b).Save(r); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := NewStore(b).Load(dep); err != nil || !got.Managed || got.Environment != "prod" {
 		t.Errorf("managed record = %+v, %v", got, err)
+	}
+}
+
+// Neither kind of record replaces the other, even with the same pinned key:
+// an enrollment that checked the kind before its request can find another
+// kind saved since. The record kept is the earlier one, and the error says
+// which kind it is.
+func TestStoreRefusesARecordOfTheOtherKind(t *testing.T) {
+	const dep = "https://one.example"
+	laptop := rec(dep, "k1", 1)
+	managed := laptop
+	managed.Managed, managed.Environment, managed.HostKey = true, "prod", "key-managed"
+	marker := HostRecord{Deployment: dep, Revoked: true, RevokedAt: testNow}
+	for _, c := range []struct {
+		name                string
+		held, next          HostRecord
+		wantManaged, marker bool
+	}{
+		{"a laptop's over a managed host's", managed, laptop, true, false},
+		{"a managed host's over a laptop's", laptop, managed, false, false},
+		{"a managed host's over a revocation marker", marker, managed, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := NewMemoryStore()
+			if err := s.Save(c.held); err != nil {
+				t.Fatal(err)
+			}
+			var kerr *KindError
+			if err := s.Save(c.next); !errors.As(err, &kerr) || kerr.Managed != c.wantManaged || kerr.Marker != c.marker {
+				t.Fatalf("Save = %v (%+v)", err, kerr)
+			}
+			if got, _ := s.Load(dep); got.Managed != c.held.Managed || got.HostKey != c.held.HostKey || got.Revoked != c.held.Revoked {
+				t.Errorf("record = %+v, want the earlier one kept", got)
+			}
+		})
+	}
+	// A record of the same kind still replaces its own.
+	s := NewMemoryStore()
+	if err := s.Save(managed); err != nil {
+		t.Fatal(err)
+	}
+	again := managed
+	again.HostKey = "key-again"
+	if err := s.Save(again); err != nil {
+		t.Errorf("a managed record did not replace its own: %v", err)
 	}
 }
