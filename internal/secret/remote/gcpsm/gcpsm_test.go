@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -909,6 +910,52 @@ func TestAnUpdateDestroysOlderVersionsOnEveryPage(t *testing.T) {
 	}
 	if got, leaked := f.enabledVersions("brig-s-x"); !slices.Equal(got, []int{8}) || leaked {
 		t.Fatalf("versions: %v, leaked %v; want [8]", got, leaked)
+	}
+}
+
+// Destroyed versions stay in the API's list for good. The update lists only
+// the versions that are not destroyed, so a secret renewed hundreds of times
+// costs one page per update, not one more page per hundred renewals. A
+// disabled older version is listed, and destroyed.
+func TestManyDestroyedVersionsCostOneListPage(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	f.put("brig-s-x", nil, []byte("value-old"))
+	f.lockedSet(func() {
+		s := f.secrets["brig-s-x"]
+		s.versions[0], s.states[0] = nil, "DESTROYED"
+		for range 3 * pageSize {
+			s.versions, s.states = append(s.versions, nil), append(s.states, "DESTROYED")
+		}
+		s.versions, s.states = append(s.versions, []byte("value-disabled")), append(s.states, "DISABLED")
+		s.versions, s.states = append(s.versions, []byte("value-current")), append(s.states, "ENABLED")
+	})
+	n := f.callCount()
+	if err := d.Put(context.Background(), "brig-s-x", []byte("value-new"), remote.Meta{}, remote.UpdateOnly); err != nil {
+		t.Fatal(err)
+	}
+	var lists []string
+	for _, c := range f.callsSince(n) {
+		if strings.Contains(c, "/versions?") {
+			lists = append(lists, c)
+		}
+	}
+	if len(lists) != 1 {
+		t.Fatalf("the update listed %d pages of versions, want one: %q", len(lists), lists)
+	}
+	if !strings.Contains(lists[0], "filter=state%3AENABLED%20OR%20state%3ADISABLED") {
+		t.Errorf("the list %q does not ask for the versions that are not destroyed", lists[0])
+	}
+	if got, leaked := f.enabledVersions("brig-s-x"); !slices.Equal(got, []int{3*pageSize + 4}) || leaked {
+		t.Fatalf("versions: %v, leaked %v; want the new one alone, the disabled one destroyed", got, leaked)
+	}
+	// The fake refuses a filter it does not model, so the driver's filter
+	// above is one it honoured, not one it ignored.
+	err := d.do(context.Background(), request{method: http.MethodGet, path: secretPath("brig-s-x") + "/versions",
+		query: url.Values{"filter": {"state:ENABLED"}, "pageSize": {"1"}}}, nil)
+	var e *apiError
+	if !errors.As(err, &e) || e.code != http.StatusBadRequest {
+		t.Fatalf("a filter the fake does not model: %v, want 400", err)
 	}
 }
 

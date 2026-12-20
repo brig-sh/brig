@@ -265,7 +265,14 @@ func (d *Driver) destroyOlder(ctx context.Context, id, keep string) (left []stri
 		if page == maxPages {
 			return nil
 		}
-		q := url.Values{"pageSize": {strconv.Itoa(pageSize)}}
+		q := url.Values{
+			// Destroyed versions stay in the list for good, so without the
+			// filter every update fetched one more page per hundred renewals
+			// and never fewer. A disabled version holds a value that can be
+			// enabled again, so it is listed, and destroyed.
+			"filter":   {"state:ENABLED OR state:DISABLED"},
+			"pageSize": {strconv.Itoa(pageSize)},
+		}
 		if token != "" {
 			q.Set("pageToken", token)
 		}

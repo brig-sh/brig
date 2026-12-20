@@ -369,7 +369,10 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 }
 
 // versions serves a page of the versions of s, newest first, as the API
-// lists them. A page token is the offset of the next page.
+// lists them. A page token is the offset of the next page. The filter is one
+// of the two spellings the API takes for "not destroyed", or none; any other
+// is refused, so a driver that sends a filter the fake does not model fails
+// here rather than passing against a fake that ignored it.
 func (f *fake) versions(w http.ResponseWriter, r *http.Request, s *fakeSecret, fail func(int, string, string)) {
 	if f.failList != 0 {
 		fail(f.failList, "INTERNAL", "could not list the versions")
@@ -380,6 +383,22 @@ func (f *fake) versions(w http.ResponseWriter, r *http.Request, s *fakeSecret, f
 		f.raceVersion = nil
 	}
 	q := r.URL.Query()
+	var keep func(state string) bool
+	switch filter := q.Get("filter"); filter {
+	case "":
+		keep = func(string) bool { return true }
+	case "state:ENABLED OR state:DISABLED", "NOT state:DESTROYED":
+		keep = func(st string) bool { return st == "ENABLED" || st == "DISABLED" }
+	default:
+		fail(http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported filter "+filter)
+		return
+	}
+	var all []int
+	for n := len(s.versions); n >= 1; n-- {
+		if keep(s.states[n-1]) {
+			all = append(all, n)
+		}
+	}
 	size, err := strconv.Atoi(q.Get("pageSize"))
 	if err != nil || size <= 0 {
 		fail(http.StatusBadRequest, "INVALID_ARGUMENT", "pageSize")
@@ -391,26 +410,25 @@ func (f *fake) versions(w http.ResponseWriter, r *http.Request, s *fakeSecret, f
 	from := 0
 	if tok := q.Get("pageToken"); tok != "" {
 		n, err := strconv.Atoi(strings.TrimPrefix(tok, "offset-"))
-		if err != nil || n < 0 || n > len(s.versions) {
+		if err != nil || n < 0 || n > len(all) {
 			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "bad page token")
 			return
 		}
 		from = n
 	}
-	to := min(from+size, len(s.versions))
+	to := min(from+size, len(all))
 	var page []map[string]any
-	for i := from; i < to; i++ {
-		n := len(s.versions) - i
+	for _, n := range all[from:to] {
 		page = append(page, map[string]any{
 			"name":  fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, s.id, n),
 			"state": s.states[n-1],
 		})
 	}
-	resp := map[string]any{"totalSize": len(s.versions)}
+	resp := map[string]any{"totalSize": len(all)}
 	if len(page) > 0 {
 		resp["versions"] = page
 	}
-	if to < len(s.versions) {
+	if to < len(all) {
 		resp["nextPageToken"] = "offset-" + strconv.Itoa(to)
 	}
 	f.reply(w, resp)
