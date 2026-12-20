@@ -90,12 +90,17 @@ func enrollCmd(out io.Writer, args []string) error {
 	case errors.Is(err, hostlease.ErrNotFound):
 	case err != nil:
 		return fmt.Errorf("cannot read the host record for %s, so Brig sent nothing: %s", d, clean(err.Error()))
+	case !old.Managed && old.Revoked && old.ConnectorID == "":
+		// brig login left this marker with no record behind it. It still
+		// refuses runs, so it is not replaced, but it holds no policy.
+		return fmt.Errorf("%s revoked this host when brig login tried to enroll it, and Brig keeps a marker of that, so brig host enroll sent nothing. Ask an administrator of %s to restore the host, then run brig logout %s and try again", d, d, d)
 	case !old.Managed:
 		// A laptop's record holds the policy its runs must obey, and its pin.
 		// An enrollment over it would drop both without anyone asking.
 		return fmt.Errorf("this host is enrolled with %s by brig login, and its record holds the policy its runs must obey, so brig host enroll did not replace it and sent nothing. brig host status %s shows the record", d, d)
 	}
 
+	login.PrintProxy(out, d)
 	rec, err := hostlease.EnrollManaged(context.Background(), enrollDeps(), d, token)
 	switch {
 	case errors.Is(err, hostlease.ErrRevoked):
@@ -209,29 +214,39 @@ func readToken(path string) (string, error) {
 }
 
 // openTokenFile opens a token file that is a regular file only its owner can
-// read. O_NOFOLLOW refuses a symlink instead of following it, so the file
+// read. No error holds the path: a person who passes the token in its place,
+// with a quote or a space before it, would see it printed. O_NOFOLLOW refuses a symlink instead of following it, so the file
 // checked is the file read; O_NONBLOCK keeps a FIFO from holding the open, and
 // the check below refuses it.
 func openTokenFile(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, syscall.ELOOP) {
-		return nil, fmt.Errorf("the token file %s is a symlink, and Brig does not follow one to a token", clean(path))
+		return nil, errors.New("the --token-file path is a symlink, and Brig does not follow one to a token")
 	}
 	if err != nil {
-		return nil, fmt.Errorf("cannot open the token file: %s", clean(err.Error()))
+		return nil, fmt.Errorf("cannot open the --token-file path: %s", cause(err))
 	}
 	fi, err := f.Stat()
 	switch {
 	case err != nil:
-		err = fmt.Errorf("cannot read the token file: %s", clean(err.Error()))
+		err = fmt.Errorf("cannot read the --token-file path: %s", cause(err))
 	case !fi.Mode().IsRegular():
-		err = fmt.Errorf("the token file %s is not a regular file", clean(path))
+		err = errors.New("the --token-file path is not a regular file")
 	case fi.Mode().Perm()&0o077 != 0:
-		err = fmt.Errorf("the token file %s can be read by others than its owner (mode %04o). Run chmod 600 on it, or pipe the token to --token-file -", clean(path), fi.Mode().Perm())
+		err = fmt.Errorf("the token file can be read by others than its owner (mode %04o). Run chmod 600 on it, or pipe the token to --token-file -", fi.Mode().Perm())
 	}
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
 	return f, nil
+}
+
+// cause is a file error without the path it names.
+func cause(err error) string {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	}
+	return clean(err.Error())
 }
