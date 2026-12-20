@@ -3214,6 +3214,85 @@ YAML
     && ok "the forwarded value reaches hull on Linux through its environment" \
     || bad "the forwarded value reaches hull on Linux through its environment -- got: $(grep '^env-gh:' "$lh/argv.log")"
   lh_brig rm --all -y > /dev/null 2>&1
+
+  # info names the hull it found on PATH, as it names the docker or nerdctl it
+  # found above. The stub's directory goes first, so a hull installed on this
+  # host is not the one found.
+  mkdir -p "$lh/bin"
+  ln -sf "$WORK/hull" "$lh/bin/hull"
+  out="$(PATH="$lh/bin:$PATH" BRIG_RUNTIME_BIN= lh_brig info claude 2>&1)"; rc=$?
+  [ "$rc" = 0 ] && ok "info with hull found on PATH exits 0" \
+    || bad "info with hull found on PATH exits 0 -- got $rc: $out"
+  case "$out" in
+    *"runtime hull ($lh/bin/hull)"*) ok "info with hull found on PATH resolves the stub hull" ;;
+    *) bad "info with hull found on PATH resolves the stub hull -- got: $out" ;;
+  esac
+
+  # --isolation microvm, on the runtime that is the default. hull on Linux
+  # boots every sandbox in a microVM, so the requirement is met and the run
+  # boots; the refusals with exit 7 are the nerdctl section's, which has a
+  # shim that is not one.
+  : > "$lh/argv.log"
+  lh_brig run --isolation microvm claude -p hi > /dev/null 2> "$lh/iso-req.err"; rc=$?
+  { [ "$rc" = 0 ] && grep -q '^argv: run ' "$lh/argv.log"; } \
+    && ok "--isolation microvm on hull on Linux reaches run" \
+    || bad "--isolation microvm on hull on Linux reaches run -- got $rc: $(cat "$lh/iso-req.err")"
+
+  # The run above left its sandbox up, so a run with the flag finds it and
+  # boots nothing. hull cannot say what a running sandbox stands on and has no
+  # need to: every one is a microVM. The run joins it and starts the agent.
+  : > "$lh/argv.log"
+  lh_brig run --isolation microvm claude -p hi > /dev/null 2> "$lh/iso-join.err"; rc=$?
+  grep -q 'this run would stand on' "$lh/iso-join.err" \
+    && bad "--isolation microvm over a running microVM on hull on Linux was refused for its isolation: $(cat "$lh/iso-join.err")" \
+    || ok "--isolation microvm over a running microVM on hull on Linux is not refused for its isolation"
+  { [ "$rc" = 0 ] && ! grep -q '^argv: run ' "$lh/argv.log" &&
+    grep -q '^argv: exec .* -- claude -p hi$' "$lh/argv.log"; } \
+    && ok "--isolation microvm over a running microVM on hull on Linux joins it and runs the agent" \
+    || bad "--isolation microvm over a running microVM on hull on Linux joins it -- got $rc: $(cat "$lh/iso-join.err") $(grep '^argv: ' "$lh/argv.log")"
+  lh_brig rm --all -y > /dev/null 2>&1
+
+  # The flag is refused where it would be handed to the agent, and only there,
+  # on hull as on nerdctl: the grammar is brig's, not the runtime's.
+  : > "$lh/argv.log"
+  lh_brig run claude -p hi --isolation microvm > /dev/null 2> "$lh/tail.err"; rc=$?
+  { [ "$rc" = 2 ] && grep -q 'before the profile' "$lh/tail.err"; } \
+    && ok "--isolation in the agent's arguments on hull on Linux exits 2 and says where it goes" \
+    || bad "--isolation in the agent's arguments on hull on Linux exits 2 -- got $rc: $(cat "$lh/tail.err")"
+  if grep -E '^argv: (run|create|start|pull) ' "$lh/argv.log" > /dev/null; then
+    bad "--isolation in the agent's arguments reached hull on Linux"
+  else
+    ok "--isolation in the agent's arguments boots nothing on hull on Linux"
+  fi
+  # A run that should have been refused leaves a sandbox up, and the line
+  # below would join it rather than boot, failing for the wrong reason.
+  lh_brig rm --all -y > /dev/null 2>&1
+  : > "$lh/argv.log"
+  lh_brig run claude --resume -- --isolation x > /dev/null 2> "$lh/tail.err"
+  grep -q "stands here in the agent's arguments" "$lh/tail.err" \
+    && bad "--isolation after -- was refused on hull on Linux: $(cat "$lh/tail.err")" \
+    || ok "--isolation after -- is the agent's and is not refused on hull on Linux"
+  grep -q '^argv: run ' "$lh/argv.log" \
+    && ok "the line with --isolation after -- boots on hull on Linux" \
+    || bad "the line with --isolation after -- boots on hull on Linux -- got: $(cat "$lh/argv.log")"
+  # The sandbox that line booted is up, so the exec below reaches the guest,
+  # and the stub's log shows the command it was handed.
+  : > "$lh/argv.log"
+  lh_brig exec claude mytool --isolation strict > /dev/null 2> "$lh/tail.err"
+  grep -q "stands here in the agent's arguments" "$lh/tail.err" \
+    && bad "--isolation in an exec command was refused on hull on Linux: $(cat "$lh/tail.err")" \
+    || ok "--isolation in an exec command is the guest's and is not refused on hull on Linux"
+  grep -q '^argv: exec .* -- mytool --isolation strict$' "$lh/argv.log" \
+    && ok "the exec command reaches the guest on hull on Linux with --isolation in it" \
+    || bad "the exec command reaches the guest on hull on Linux with --isolation in it -- got: $(grep '^argv: exec' "$lh/argv.log")"
+  lh_brig rm --all -y > /dev/null 2>&1
+
+  # info, the check a script makes before a run, says yes where the run would.
+  out="$(lh_brig info --isolation microvm claude 2> "$lh/info.err")"; rc=$?
+  { [ "$rc" = 0 ] && printf '%s' "$out" | grep -q '^ISOLATION *microVM'; } \
+    && ok "info --isolation microvm on hull on Linux reports" \
+    || bad "info --isolation microvm on hull on Linux -- got $rc: $out $(cat "$lh/info.err")"
+
   # The rm stops the stub's shared gateway, which has no API socket, once hull
   # lists no sandbox on it. This takes whatever a failed case left behind.
   pkill -f "$lh/gw/" > /dev/null 2>&1
