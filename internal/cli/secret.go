@@ -16,6 +16,12 @@ import (
 	"github.com/brig-sh/brig/internal/secret"
 	"github.com/brig-sh/brig/internal/tlspem"
 	"github.com/brig-sh/brig/internal/wrap"
+
+	// The gcp-secret-manager store that BRIG_SECRET_STORE can name. It
+	// registers itself with secret.Open, which cannot import it: see the
+	// package's register.go. Every binary built on this package can then
+	// open it, the run's store and brig login's included.
+	_ "github.com/brig-sh/brig/internal/secret/remote/gcpsm"
 )
 
 // openStore is the seam the CLI tests replace. Everything else goes through

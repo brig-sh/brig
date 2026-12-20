@@ -38,6 +38,11 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/telemetry"
 	"github.com/brig-sh/brig/internal/wrap"
+
+	// The gcp-secret-manager store that BRIG_SECRET_STORE can name, which
+	// registers itself with secret.Open. brigd resolves a run's secrets, so
+	// without it a host that chose that store could not start a run here.
+	_ "github.com/brig-sh/brig/internal/secret/remote/gcpsm"
 )
 
 // protocolVersion is the wire protocol brigd speaks. It rides every request and
