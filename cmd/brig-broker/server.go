@@ -193,6 +193,11 @@ type server struct {
 	// helperTokens gets the token of a server with a credential source from
 	// the helper, and caches it. See mcpsource.go.
 	helperTokens *helperTokens
+
+	// secretStore is the secret store settings the broker was started with,
+	// read once, as the store is opened once. The status carries them, so
+	// brig refuses this broker to a run that chose another store.
+	secretStore map[string]string
 }
 
 // newServer takes the lock, the keys and both listeners. It returns
@@ -208,7 +213,7 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 		addrs: map[string]string{}, byAddr: map[string]string{}, uids: map[string]string{},
 		vends: map[string]map[string]vendRoute{}, stop: make(chan struct{}), internal: newConnListener(),
 		resolve: cfg.resolve, dial: cfg.dial, services: map[string]*guestService{},
-		serviceRegs: map[string]map[string]*serviceReg{}}
+		serviceRegs: map[string]map[string]*serviceReg{}, secretStore: injector.SecretStoreSettings(os.Getenv)}
 	if s.resolve == nil {
 		s.resolve = lookupHost
 	}
@@ -531,7 +536,7 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	// Refused before any check: a check of a route that vends runs aws
 	// with the host's credentials, for a sandbox that is not to have them.
-	if s.refuseRevoked(w, req.ID) {
+	if s.refuseRevoked(w, req.ID) || s.refuseOtherStore(w, r) {
 		return
 	}
 	sb := broker.Sandbox{ID: req.ID, Profile: req.Profile}
@@ -1033,6 +1038,32 @@ func (s *server) refuseRevoked(w http.ResponseWriter, id string) bool {
 	return ok
 }
 
+// refuseOtherStore refuses a registration whose secret store settings select
+// another store than the one this broker opened at start, and reports
+// whether it did. brig compares the settings with a status it read before
+// the registration, and another broker can take the socket between the two
+// requests, so the registration carries them and the check is made again
+// here, with the same function. A registration from a brig older than the
+// header carries none and is accepted, as it was.
+func (s *server) refuseOtherStore(w http.ResponseWriter, r *http.Request) bool {
+	vals := r.Header.Values(injector.SecretStoreHeader)
+	if len(vals) == 0 {
+		return false
+	}
+	want, err := injector.ParseSecretStore(vals[0])
+	if err == nil {
+		err = injector.SecretStoreMismatch(os.Getpid(), s.secretStore, want)
+		if err == nil {
+			return false
+		}
+		w.Header().Set(injector.RefusalHeader, injector.RefusalStore)
+		http.Error(w, err.Error(), http.StatusConflict)
+		return true
+	}
+	http.Error(w, err.Error(), http.StatusBadRequest)
+	return true
+}
+
 // refuseRevocation answers 403 with the revocation, and writes the refusal
 // to the audit log: a revoked sandbox that tries to register again is what
 // whoever revoked it wants to know about.
@@ -1092,7 +1123,8 @@ func (s *server) status(w http.ResponseWriter, _ *http.Request) {
 	sort.Strings(ids)
 	pending, failing, recovering := s.creds.report()
 	st := injector.Status{PID: os.Getpid(), Port: s.port, Sandboxes: ids,
-		Pending: pending, Failing: failing, Recovering: recovering, Vends: vends, Services: services}
+		Pending: pending, Failing: failing, Recovering: recovering, Vends: vends, Services: services,
+		SecretStore: s.secretStore}
 	if n := s.handler.Placeholders(); len(n) > 0 {
 		st.Placeholder = n
 	}

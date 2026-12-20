@@ -13,6 +13,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostagent"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/internal/secret"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -25,7 +26,7 @@ import (
 
 // allowedEnv are the only variables a started reporting agent inherits. Nothing
 // else is forwarded, so a secret in the run's environment never reaches it.
-var allowedEnv = []string{
+var allowedEnv = append([]string{
 	"HOME", "PATH", "TMPDIR",
 	"BRIG_STATE_DIR", "BRIG_GATEWAY_DIR", "BRIG_GATEWAY_SOCK",
 	"SSL_CERT_FILE", "SSL_CERT_DIR",
@@ -47,7 +48,15 @@ var allowedEnv = []string{
 	// Service, reached over the session bus. A bus address names a socket,
 	// not a secret.
 	"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
-}
+},
+	// The settings that select the secret store, which holds the host record
+	// the agent reads and markRevoked writes. Without them the agent opened
+	// the system keyring on a host that chose another store: on a server with
+	// no keyring it could not read the host record and never reported or
+	// contained anything, and with one it read and wrote the wrong store.
+	// They are the store's own list, so a setting added there reaches the
+	// agent too. They hold no credential.
+	secret.SettingEnvNames()...)
 
 // agentEnv is the allow-list of the agent's environment, built from getenv.
 func agentEnv(getenv func(string) string) []string {

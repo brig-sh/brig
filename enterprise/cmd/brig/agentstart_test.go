@@ -4,8 +4,12 @@
 package main
 
 import (
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/brig-sh/brig/internal/secret"
 )
 
 const (
@@ -83,6 +87,27 @@ func TestAgentEnvIsAnAllowList(t *testing.T) {
 	for _, k := range []string{"CONTROL_ROOM_BRIG_AGENT_KEY", "BRIG_REPORTING_PRIVATE_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN"} {
 		if _, ok := forwarded[k]; ok {
 			t.Errorf("a variable off the allow-list was forwarded: %s", k)
+		}
+	}
+}
+
+// The agent is started with every setting that selects the secret store, so
+// it opens the store the run opened: the host record it reads, and that
+// markRevoked writes, is there. The names come from the store's own list, so
+// this fails when a setting is added there and the agent is not given it.
+func TestTheAgentIsStartedWithEverySecretStoreSetting(t *testing.T) {
+	names := secret.SettingEnvNames()
+	if len(names) == 0 {
+		t.Fatal("the secret store has no settings")
+	}
+	env := map[string]string{}
+	for i, name := range names {
+		env[name] = "value" + strconv.Itoa(i)
+	}
+	cmd := agentCommand("/path/to/brig", "https://my.nofire.ai", func(k string) string { return env[k] })
+	for _, name := range names {
+		if !slices.Contains(cmd.Env, name+"="+env[name]) {
+			t.Errorf("the agent's environment %q lacks the store setting %s", cmd.Env, name)
 		}
 	}
 }
