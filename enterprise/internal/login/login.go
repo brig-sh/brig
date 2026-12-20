@@ -418,7 +418,7 @@ func heldContext() (context.Context, context.CancelFunc) {
 // its caller chose, so a run whose stderr is not a terminal still shows them.
 func runLogin(out, ask io.Writer, d nofireauth.Deployment, src nofireauth.URLSource, mode string, ttl time.Duration, held context.Context) error {
 	fmt.Fprintf(out, "Logging in to %s (%s)\n", d, src)
-	printProxy(out, d)
+	PrintProxy(out, d)
 	// The default deployment is the one a user gets with no setting at all, so
 	// an .envrc that names it adds no risk. Any other deployment from the
 	// environment is confirmed. Without a terminal nobody can confirm it, so
@@ -712,7 +712,7 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	printProxy(out, d)
+	PrintProxy(out, d)
 	// Logout sends the token, so a trust store from the environment is
 	// confirmed as for login: with its own CA, whoever set it can answer the
 	// revocation, keep the token live and let Brig print "Logged out".
@@ -778,7 +778,7 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	return nil
 }
 
-// printProxy names the proxy the requests to d go through, if the
+// PrintProxy names the proxy the requests to d go through, if the
 // environment sets one. It is a notice and not a question: TLS still runs end
 // to end through a proxy, so the proxy sees where Brig connects but not what
 // it sends. A trust store from the environment is different, and brig login
@@ -789,7 +789,7 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 // by Go's order for the scheme: HTTPS_PROXY then https_proxy for https,
 // HTTP_PROXY then http_proxy for http. Go does not read ALL_PROXY. The user
 // name and password in the proxy URL are never printed.
-func printProxy(out io.Writer, d nofireauth.Deployment) {
+func PrintProxy(out io.Writer, d nofireauth.Deployment) {
 	req, err := http.NewRequest(http.MethodGet, d.String(), nil)
 	if err != nil {
 		return
