@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/hullstub"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/verify"
 )
@@ -60,6 +61,13 @@ func loadRequiring(t *testing.T, bin, isolation string) *Config {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return loadRequiringOn(t, rt, isolation)
+}
+
+// loadRequiringOn is loadRequiring over the runtime rt, which the caller has
+// resolved.
+func loadRequiringOn(t *testing.T, rt runtime.Runtime, isolation string) *Config {
+	t.Helper()
 	c, err := Load(testProfile(t, planProfile), Options{Workspace: t.TempDir(), Isolation: isolation}, rt)
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +75,24 @@ func loadRequiring(t *testing.T, bin, isolation string) *Config {
 	c.Out, c.Err, c.Progress = io.Discard, io.Discard, io.Discard
 	c.Verify = verify.Off
 	return c
+}
+
+// boundaryRuntime is a runtime of no driver brig knows whose ISOLATION row
+// reports got. hull reports a microVM on every backend, so a rule about a
+// boundary short of one needs this to hold on a runtime that is not nerdctl.
+type boundaryRuntime struct {
+	*livenessRuntime
+	got runtime.Isolation
+}
+
+func (r *boundaryRuntime) Kind() string                                { return "other" }
+func (r *boundaryRuntime) Isolation(runtime.RunSpec) runtime.Isolation { return r.got }
+
+// shortOfAMicroVM is a boundaryRuntime that cannot say what its sandbox
+// stands on, as a shim brig cannot place leaves nerdctl.
+func shortOfAMicroVM() *boundaryRuntime {
+	return &boundaryRuntime{livenessRuntime: &livenessRuntime{}, got: runtime.Isolation{
+		Boundary: runtime.BoundaryUnknown, Detail: "a runtime brig cannot place", Setting: "BRIG_RUNTIME"}}
 }
 
 // Each way a run can end up on less than a microVM is refused when the run
@@ -191,13 +217,26 @@ func TestARunRequiringAMicroVMThatGetsOneIsNotRefused(t *testing.T) {
 // Nothing in the environment can weaken the requirement: it has one source, the
 // command line, and a variable that looks like a way to say otherwise is not
 // read. A shell profile that sets one cannot turn a refusal into a boot.
+//
+// On nerdctl, short of a microVM through a shim brig cannot place, and on a
+// runtime of no driver that reports less than a microVM itself.
 func TestNoVariableWeakensTheIsolationRequirement(t *testing.T) {
 	for _, v := range []string{"BRIG_ISOLATION", "BRIG_REQUIRE_ISOLATION", "BRIG_CLAUDE_CODE_ISOLATION"} {
-		t.Run(v, func(t *testing.T) {
+		t.Run(v+"/nerdctl", func(t *testing.T) {
 			t.Setenv("BRIG_CONTAINERD_RUNTIME", "io.containerd.kata.v2")
 			t.Setenv(v, "container")
 			bin, _ := logStub(t, t.TempDir(), "nerdctl")
 			c := loadRequiring(t, bin, "microvm")
+
+			var refusal *runtime.IsolationError
+			if err := c.checkBackend(c.hypervisor()); !errors.As(err, &refusal) {
+				t.Errorf("%s=container lifted the requirement: %v", v, err)
+			}
+		})
+		t.Run(v+"/another runtime", func(t *testing.T) {
+			t.Setenv(v, "container")
+			isolateState(t)
+			c := loadRequiringOn(t, shortOfAMicroVM(), "microvm")
 
 			var refusal *runtime.IsolationError
 			if err := c.checkBackend(c.hypervisor()); !errors.As(err, &refusal) {
@@ -224,20 +263,39 @@ func TestARunRequiringAMicroVMWithNoRuntimeIsRefused(t *testing.T) {
 // A value Load does not know is refused, not read as no requirement: a typo in
 // a caller that is not the command line, brigd's request, must not boot the
 // sandbox the requirement was written to stop.
+//
+// On nerdctl and on hull, each over a stub of its binary through the detection
+// a run makes. The refusal is Load's, before any runtime is asked anything.
 func TestLoadRefusesAnIsolationRequirementItDoesNotKnow(t *testing.T) {
-	isolateState(t)
-	t.Setenv("BRIG_RUNTIME", "nerdctl")
-	bin, _ := logStub(t, t.TempDir(), "nerdctl")
-	t.Setenv("BRIG_RUNTIME_BIN", bin)
-	rt, err := runtime.Detect()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range []string{"container", "microVM", "micro-vm", " microvm", "auto", "true"} {
-		_, err := Load(testProfile(t, planProfile), Options{Workspace: t.TempDir(), Isolation: v}, rt)
-		if err == nil || !strings.Contains(err.Error(), "microvm") {
-			t.Errorf("Isolation %q: Load = %v, want a refusal that names microvm", v, err)
-		}
+	for _, kind := range []string{"nerdctl", "hull"} {
+		t.Run(kind, func(t *testing.T) {
+			isolateState(t)
+			t.Setenv("BRIG_RUNTIME", kind)
+			bin, _ := logStub(t, t.TempDir(), kind)
+			if kind == "hull" {
+				script, err := os.ReadFile(bin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(bin, []byte(hullstub.Linux(string(script))), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("BRIG_RUNTIME_BIN", bin)
+			rt, err := runtime.Detect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rt.Kind() != kind {
+				t.Fatalf("the stub was taken for %s, want %s", rt.Kind(), kind)
+			}
+			for _, v := range []string{"container", "microVM", "micro-vm", " microvm", "auto", "true"} {
+				_, err := Load(testProfile(t, planProfile), Options{Workspace: t.TempDir(), Isolation: v}, rt)
+				if err == nil || !strings.Contains(err.Error(), "microvm") {
+					t.Errorf("Isolation %q: Load = %v, want a refusal that names microvm", v, err)
+				}
+			}
+		})
 	}
 }
 
@@ -266,6 +324,29 @@ func TestIsolationRefusalIsTheCheckARunMakes(t *testing.T) {
 	if err := loadRequiring(t, bin, "microvm").IsolationRefusal(); err != nil {
 		t.Errorf("a microVM was refused: %v", err)
 	}
+
+	// The same on a runtime of no driver that reports less than a microVM.
+	t.Run("another runtime", func(t *testing.T) {
+		isolateState(t)
+		rt := shortOfAMicroVM()
+		c := loadRequiringOn(t, rt, "microvm")
+		err := c.IsolationRefusal()
+		if !errors.As(err, &refusal) {
+			t.Fatalf("IsolationRefusal = %v, want the isolation refusal", err)
+		}
+		if run := c.checkBackend(c.hypervisor()); run == nil || run.Error() != err.Error() {
+			t.Errorf("a run says %v, and the check for info says %v: they must be the same", run, err)
+		}
+
+		if err := loadRequiringOn(t, rt, "").IsolationRefusal(); err != nil {
+			t.Errorf("a line that required nothing was refused: %v", err)
+		}
+
+		rt.got = runtime.Isolation{Boundary: runtime.BoundaryVM, Detail: "a runtime that boots a microVM"}
+		if err := loadRequiringOn(t, rt, "microvm").IsolationRefusal(); err != nil {
+			t.Errorf("a microVM was refused: %v", err)
+		}
+	})
 }
 
 // joinStub is a nerdctl that logs every command and answers the two a run that

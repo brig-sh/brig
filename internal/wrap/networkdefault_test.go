@@ -94,9 +94,12 @@ func TestHviIsTheMacOSDefault(t *testing.T) {
 	}
 }
 
+// On nerdctl and on hull on Linux. A fake of kind hull is the macOS hull, which
+// does fall back, so the hull case drives the real adapter over a stub of the
+// Linux hull, through the detection a run makes.
 func TestLinuxDoesNotInheritTheVZNetworkFallback(t *testing.T) {
 	for _, hv := range []string{"vz", "qemu"} {
-		t.Run(hv, func(t *testing.T) {
+		t.Run(hv+"/nerdctl", func(t *testing.T) {
 			isolateState(t)
 			t.Setenv("BRIG_HYPERVISOR", hv)
 			rt := &networkDefaultRuntime{livenessRuntime: &livenessRuntime{}, kind: "nerdctl"}
@@ -106,6 +109,34 @@ func TestLinuxDoesNotInheritTheVZNetworkFallback(t *testing.T) {
 			}
 			if c.Network != NetIsolated {
 				t.Errorf("Linux resolved %q from a macOS-only hypervisor setting", c.Network)
+			}
+		})
+		t.Run(hv+"/hull", func(t *testing.T) {
+			if goruntime.GOOS != "linux" {
+				t.Skip("brig marks a hull as the Linux one only on a Linux host")
+			}
+			isolateState(t)
+			t.Setenv("BRIG_HYPERVISOR", hv)
+			t.Setenv("BRIG_RUNTIME", "hull")
+			bin := filepath.Join(t.TempDir(), "hull")
+			script := "#!/bin/sh\necho \"instance not found: $2\" >&2\nexit 1\n"
+			if err := os.WriteFile(bin, []byte(hullstub.Linux(script)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("BRIG_RUNTIME_BIN", bin)
+			rt, err := runtime.Detect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !runtime.IsLinuxHull(rt) {
+				t.Fatal("the stub was not taken for hull on Linux")
+			}
+			c, err := Load(testProfile(t, ""), Options{Workspace: t.TempDir()}, rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Network != NetIsolated {
+				t.Errorf("hull on Linux resolved %q from a macOS-only hypervisor setting", c.Network)
 			}
 		})
 	}

@@ -235,7 +235,9 @@ func TestAMountMayNotReachTheGatewayDirectory(t *testing.T) {
 // host unix socket through a bind mount; a hull microVM, on vz, hvi or
 // Linux, gets its shares over virtio-fs or 9p, where a socket file has
 // nothing behind it in the guest. So `--home ~` holding the gateway directory
-// is refused on nerdctl and docker, and runs on hull.
+// is refused on nerdctl and docker, and runs on hull. A runtime brig cannot
+// name is held to it too: only hull is known to mount over virtio-fs or 9p,
+// and the refusal must not rest on nerdctl being there to test it.
 func TestTheGatewayRefusalFollowsTheBackend(t *testing.T) {
 	isolateState(t)
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -256,7 +258,7 @@ func TestTheGatewayRefusalFollowsTheBackend(t *testing.T) {
 		},
 	}
 	for name, mount := range mounts {
-		for _, kind := range []string{"nerdctl", "docker"} {
+		for _, kind := range []string{"nerdctl", "docker", "other"} {
 			if err := mount(&kindRecorder{kind: kind}).mountRefusal(); err == nil {
 				t.Errorf("%s on %s was not refused", name, kind)
 			}

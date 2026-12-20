@@ -25,6 +25,14 @@ func (r *indexedHVIRuntime) NetworkStale(_, _, net string, _ runtime.Egress) boo
 	return net != r.network
 }
 
+// hullIndexedRuntime is indexedNetworkRuntime as hull, which answers
+// NetworkStale as hullStale says.
+type hullIndexedRuntime struct{ *indexedNetworkRuntime }
+
+func (r *hullIndexedRuntime) NetworkStale(_, _, net string, e runtime.Egress) bool {
+	return hullStale(r.network, net, e)
+}
+
 func TestExistingNetworksSurviveMissingOrMismatchedSessionIndexes(t *testing.T) {
 	for _, kind := range []string{"hull", "nerdctl"} {
 		for _, posture := range AllNetworks() {
@@ -113,23 +121,33 @@ func TestUnindexedNetworkDiscoveryErrorsDoNotAuthorizeRecreation(t *testing.T) {
 	}
 }
 
+// On nerdctl and on hull: only hull is asked whether the network of the guest
+// that appeared is stale, and the refusal must not wait on that answer.
 func TestAnUnindexedSandboxAppearingAfterDiscoveryIsNotJoined(t *testing.T) {
-	p, home := legacySession(t, "ubuntu")
-	if err := writeSessionIndex(map[string]sessionEntry{}); err != nil {
-		t.Fatal(err)
-	}
-	live := &indexedNetworkRuntime{legacyNetworkRuntime: &legacyNetworkRuntime{
-		livenessRuntime: &livenessRuntime{workspace: home}, kind: "nerdctl",
-	}}
-	c, err := Load(p, Options{Workspace: home, NoProject: true}, live)
-	if err != nil {
-		t.Fatal(err)
-	}
-	live.running, live.network = true, "shared"
-	if err := c.EnsureRunning(creds.Set{}); err == nil || !strings.Contains(err.Error(), "appeared") {
-		t.Fatalf("newly appeared guest was accepted: %v", err)
-	}
-	if live.stops != 0 || live.removes != 0 || live.boots != 0 {
-		t.Fatal("newly appeared guest was mutated")
+	for _, kind := range []string{"nerdctl", "hull"} {
+		t.Run(kind, func(t *testing.T) {
+			p, home := legacySession(t, "ubuntu")
+			if err := writeSessionIndex(map[string]sessionEntry{}); err != nil {
+				t.Fatal(err)
+			}
+			live := &indexedNetworkRuntime{legacyNetworkRuntime: &legacyNetworkRuntime{
+				livenessRuntime: &livenessRuntime{workspace: home}, kind: kind,
+			}}
+			var rt runtime.Runtime = live
+			if kind == "hull" {
+				rt = &hullIndexedRuntime{live}
+			}
+			c, err := Load(p, Options{Workspace: home, NoProject: true}, rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live.running, live.network = true, "shared"
+			if err := c.EnsureRunning(creds.Set{}); err == nil || !strings.Contains(err.Error(), "appeared") {
+				t.Fatalf("newly appeared guest was accepted: %v", err)
+			}
+			if live.stops != 0 || live.removes != 0 || live.boots != 0 {
+				t.Fatal("newly appeared guest was mutated")
+			}
+		})
 	}
 }
