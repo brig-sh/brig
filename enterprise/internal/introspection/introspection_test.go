@@ -835,22 +835,37 @@ func TestAnAnonymousPullNeverReadsTheHostDockerConfig(t *testing.T) {
 }
 
 // A registry that refuses an anonymous call says only denied, so the error adds
-// that no login was used. With a vended token that would be untrue, and the
-// error stays as it was.
+// that no login was used. With a vended token that would be untrue, and on a
+// failure that is not a refusal it would point at the wrong thing.
 func TestARefusedAnonymousPullSaysNoLoginWasUsed(t *testing.T) {
-	denied := func(*exec.Cmd) ([]byte, error) { return []byte("denied: denied\n"), errors.New("exit status 1") }
+	const orasDenied = "Error response from registry: denied: requested access to the resource is denied\n"
+	const cosignDenied = "Error: GET https://ghcr.io/token?service=ghcr.io: DENIED: requested access to the resource is denied\n"
 	ref := testRepo + "@" + testManifest
-	for _, cred := range []Credential{{}, {Registry: "ghcr.io", Token: "tok"}} {
-		for what, err := range map[string]error{
-			"oras":   (ORASPuller{Run: denied}).Pull(context.Background(), ref, cred, t.TempDir()),
-			"cosign": (CosignVerifier{Run: denied}).VerifyImage(context.Background(), ref, Signer{IdentityRegexp: testIdentity, Issuer: testIssuer}, cred),
-		} {
-			if err == nil || !strings.Contains(err.Error(), "denied") {
-				t.Fatalf("%s: %v, want the registry's refusal", what, err)
+	for _, tc := range []struct {
+		what, out, token string
+		want             bool
+	}{
+		{"oras refused", orasDenied, "", true},
+		{"cosign refused", cosignDenied, "", true},
+		{"unauthorized", "Error: UNAUTHORIZED: authentication required\n", "", true},
+		{"refused with a token", cosignDenied, "tok", false},
+		{"another signer", "Error: no matching signatures: none of the expected identities matched\n", "", false},
+		{"no network", "Error: dial tcp: lookup ghcr.io: no such host\n", "", false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			fail := func(*exec.Cmd) ([]byte, error) { return []byte(tc.out), errors.New("exit status 1") }
+			cred := Credential{Registry: "ghcr.io", Token: tc.token}
+			for tool, err := range map[string]error{
+				"oras":   (ORASPuller{Run: fail}).Pull(context.Background(), ref, cred, t.TempDir()),
+				"cosign": (CosignVerifier{Run: fail}).VerifyImage(context.Background(), ref, Signer{IdentityRegexp: testIdentity, Issuer: testIssuer}, cred),
+			} {
+				if err == nil || !strings.Contains(err.Error(), strings.TrimSpace(tc.out)) {
+					t.Fatalf("%s: %v, want what the tool said", tool, err)
+				}
+				if got := strings.Contains(err.Error(), "ran without a login"); got != tc.want {
+					t.Errorf("%s: says no login was used = %v, want %v: %v", tool, got, tc.want, err)
+				}
 			}
-			if got, want := strings.Contains(err.Error(), "ran without a login"), cred.Token == ""; got != want {
-				t.Errorf("%s with token %q: says no login was used = %v, want %v: %v", what, cred.Token, got, want, err)
-			}
-		}
+		})
 	}
 }

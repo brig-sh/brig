@@ -176,11 +176,17 @@ func toolEnv(dockerConfig string) []string {
 	return env
 }
 
-// anonymousHint adds to a failed call with no token that it ran without a
-// login. The registry only says denied, and a person who ran `oras login` or
-// `docker login` would look for the fault there, where nothing is read.
+// anonymousHint adds to a call the registry refused that it ran without a
+// login, when it had no token. The registry only says denied, and a person who
+// ran `oras login` or `docker login` would look for the fault there, where
+// nothing is read. Any other failure, such as a signer that does not match, is
+// not about a login and stays as it is.
 func anonymousHint(cred Credential, err error) error {
 	if err == nil || cred.Token != "" {
+		return err
+	}
+	said := strings.ToLower(err.Error())
+	if !strings.Contains(said, "denied:") && !strings.Contains(said, "unauthorized") {
 		return err
 	}
 	return fmt.Errorf("%w (the deployment gave no pull token, so this ran without a login; "+
