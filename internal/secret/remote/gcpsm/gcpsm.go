@@ -112,6 +112,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brig-sh/brig/internal/secret/internal/keyring"
 	"github.com/brig-sh/brig/internal/secret/remote"
 )
 
@@ -126,7 +127,7 @@ const (
 )
 
 // Kind is the provider's name, the value of BRIG_SECRET_STORE that picks it.
-const Kind = "gcp-secret-manager"
+const Kind = keyring.StoreGCP
 
 // Bounds. Each request gets its own timeout under the caller's context, so a
 // List of many pages is bounded per page and by the caller as a whole.
