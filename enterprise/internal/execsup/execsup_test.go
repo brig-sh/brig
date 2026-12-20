@@ -445,7 +445,10 @@ func TestStopBeforeTheJobIsReadIsRecorded(t *testing.T) {
 	if err := writeJob(&pipe, Job{Script: "echo ran"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(context.Background(), dir, &termReader{Reader: &pipe}, shellExec); err != nil {
+	if err := Run(context.Background(), dir, &termReader{Reader: &pipe}, func(context.Context, Job, *os.File) (int, error) {
+		t.Error("the command was started after the stop")
+		return 0, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := Inspect(dir)

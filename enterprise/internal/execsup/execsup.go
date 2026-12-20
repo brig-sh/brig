@@ -293,7 +293,13 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	var code int
 	var execErr error
 	done := make(chan struct{})
-	go func() { code, execErr = exec(ectx, job, pw); close(done) }()
+	if sctx.Err() != nil {
+		// Stopped before the command began, so it never begins: a runtime
+		// may start it whatever the state of its context.
+		close(done)
+	} else {
+		go func() { code, execErr = exec(ectx, job, pw); close(done) }()
+	}
 	select {
 	case <-done:
 	case <-ectx.Done():
