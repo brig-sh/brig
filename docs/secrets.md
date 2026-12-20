@@ -947,6 +947,10 @@ the encoding of a name.
 
 Brig reads the setting from its own environment. A run does not forward it
 into a guest unless you name it in `BRIG_FORWARD_ENV` or a profile's `env:`.
+Brig does pass it to the route broker it starts on the host, and the broker
+to the MCP credential helper, so both open the store Brig opened. The broker
+is not given your shell's proxy variables, so it reaches Secret Manager
+directly and not through `HTTPS_PROXY`.
 
 **The identity is the VM's.** Brig asks the VM's metadata server for an
 access token of the VM's default service account, and keeps it in memory

@@ -1636,6 +1636,23 @@ func TestBrokerEnvCarriesTheStateDir(t *testing.T) {
 	}
 }
 
+// The broker opens the secret store, so it must be told which one. Without
+// the settings it opens the system keyring on a host that chose another
+// store, which is the fallback the setting promises never happens.
+func TestBrokerEnvCarriesTheSecretStoreSettings(t *testing.T) {
+	set := map[string]string{"BRIG_SECRET_STORE": "gcp-secret-manager",
+		"BRIG_SECRET_STORE_GCP_PROJECT": "my-project", "BRIG_SECRET_STORE_PREFIX": "brigprod"}
+	for k, v := range set {
+		t.Setenv(k, v)
+	}
+	env := brokerEnv()
+	for k, v := range set {
+		if !slices.Contains(env, k+"="+v) {
+			t.Errorf("brokerEnv = %q, want %s=%s", env, k, v)
+		}
+	}
+}
+
 // The broker passes the proxy and trust-store variables on to the MCP
 // credential helper, which reaches the network as brig does. They reach the
 // broker under the helper's prefix alone: under their own names Go would
