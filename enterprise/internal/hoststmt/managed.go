@@ -53,6 +53,10 @@ type ManagedCommand struct {
 	Connector  string
 	Invocation string
 	Kind       string
+	// Sandbox and SandboxRef always agree, but SandboxRef alone identifies
+	// the sandbox: profiles hold dashes, so a@b-c and a-b@c are both
+	// brig-a-b-c. A caller compares SandboxRef with the one it recorded at
+	// the create before it acts on an existing sandbox.
 	Sandbox    string
 	SandboxRef string
 	Nonce      string
@@ -198,8 +202,8 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	}
 	// The statement names the sandbox twice. Names that disagreed would have
 	// the host act on one sandbox and answer for another.
-	profile, name, cut := strings.Cut(c.SandboxRef, "@")
-	return c, ok && cut && c.Sandbox == "brig-"+profile+"-"+name
+	profile, name, _ := strings.Cut(c.SandboxRef, "@")
+	return c, ok && profile != "" && name != "" && c.Sandbox == "brig-"+profile+"-"+name
 }
 
 // parseCreateArgs reads the four keys of a create, and the policy triple when
