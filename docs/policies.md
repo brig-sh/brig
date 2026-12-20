@@ -26,7 +26,7 @@ spec:
   <img alt="The locked-down policy on hull's hvi backend. Every connection from the sandbox goes through its network gateway, which enforces the policy. api.anthropic.com and 10.0.0.0/8 are allowed. A name the policy does not allow does not resolve, and a connection to an address it does not allow does not open." src="../assets/egress-policy.svg" width="820">
 </p>
 
-Brig enforces a policy on Linux with hull or nerdctl, and on macOS with the
+Brig enforces a policy on Linux with hull, and on macOS with the
 `hvi` backend. It refuses a policy-bound run anywhere else. See
 [Where a policy is enforced](#where-a-policy-is-enforced-and-where-it-is-not).
 
@@ -44,11 +44,11 @@ checks and writes that document instead and opens no editor.
 `brig policy check` names each policy bound to the profile, and says where
 Brig can enforce it. On a host where a run of the profile cannot enforce the
 egress rules, check refuses them with exit status `7`, as the run does. On
-Linux with nerdctl, or on macOS on `hvi`, the default backend, it prints:
+Linux, or on macOS on `hvi`, the default backend, it prints:
 
 ```
 locked-down
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 ```
 
 Then run the agent as usual, with `brig run claude`. A sandbox that is
@@ -67,7 +67,7 @@ Every sandbox runs under one of three postures:
 | posture | what it permits |
 | --- | --- |
 | `shared` | one network for every sandbox using this posture on the host. Opt-in, except for the `vz` profiles and retained older sessions |
-| `isolated` | a network of this sandbox's own. The default for new `hvi` and nerdctl sandboxes |
+| `isolated` | a network of this sandbox's own. The default for new `hvi` and hull on Linux sandboxes |
 | `offline` | no route out. The agent runs, the guest home is mounted, nothing leaves |
 
 ```bash
@@ -104,14 +104,14 @@ brig: BRIG_NETWORK "bogus" is not a posture: use shared, isolated or offline
 
 ### Posture by backend and profile
 
-On macOS, `isolated` needs the `hvi` backend. On Linux, nerdctl and hull both provide it. hull gives the sandbox a network gateway of its own, as `hvi` does, and needs the `hvi` monitor for it.
+On macOS, `isolated` needs the `hvi` backend. On Linux, hull provides it. hull gives the sandbox a network gateway of its own, as `hvi` does, and needs the `hvi` monitor for it.
 
 | Case | Posture |
 | --- | --- |
-| A new sandbox on `hvi`, or on Linux with nerdctl or hull | `isolated` |
+| A new sandbox on `hvi`, or on Linux | `isolated` |
 | [The `hvi` profiles](profiles.md#the-hvi-profiles) | `isolated`. Each profile names that posture |
 | `claude-desktop` | `shared`. The profile names that posture, because its GUI requires `vz`, where Brig cannot give a sandbox its own network |
-| The unpublished `cursor` profile | The profile names no posture. It gets `isolated` on nerdctl, `hvi` and hull on Linux, and the `shared` fallback on `vz` and `qemu` |
+| The unpublished `cursor` profile | The profile names no posture. It gets `isolated` on `hvi` and hull on Linux, and the `shared` fallback on `vz` and `qemu` |
 | A custom profile with no `network:` field, on `vz` or `qemu` | `shared`, only when no flag, environment setting or retained posture names a network. The `NETWORK` row in `brig info` names that backend fallback |
 | An explicit `isolated`, such as `--network isolated`, on `vz` or `qemu` | Refused |
 | One of the `hvi` profiles overridden to `vz` or `qemu` | Needs `--network shared` or `BRIG_NETWORK=shared`, because the profile asks for isolation |
@@ -291,10 +291,9 @@ credential.
 [broker.md](broker.md) describes how the broker handles each request.
 
 > [!NOTE]
-> A guest on `hvi`, or on Linux with nerdctl or hull, reaches a route at
+> A guest on `hvi`, or on Linux, reaches a route at
 > `https://brig.internal`, with the brig CA (see
-> [Transports](broker.md#transports)). On hull on `vz` or `qemu`, and on
-> docker, Brig refuses a run bound to a policy with routes before anything
+> [Transports](broker.md#transports)). On hull on `vz` or `qemu`, Brig refuses a run bound to a policy with routes before anything
 > boots, with exit `7`:
 >
 > ```
@@ -1008,7 +1007,7 @@ github-brig-sh
   route github  preset github-token  mode endpoint
     ...
 posture: isolated
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 ```
 
 A run with a route needs the `isolated` posture. The `posture:` line is that
@@ -1256,10 +1255,10 @@ They do not change the policy or the profile.
 ```console
 $ brig policy attach locked-down claude-code
 attached locked-down to claude-code
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 $ brig policy attach locked-down claude-code -n refactor
 attached locked-down to claude-code -n refactor
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 $ brig policy attach locked-down ubuntu
 brig: cannot attach locked-down to ubuntu: ubuntu is kind: shell, which has no agent to hook an egress rule into. Nothing was written
 ```
@@ -1283,13 +1282,13 @@ bindings.
 
 `check` lists every policy that applies to one profile or, with `-n`, to one
 of its sessions. It covers inline, profile-level and session-level bindings.
-It also runs the same refusal as `attach`. On Linux with hull or nerdctl, or on
-macOS on `hvi`, the default backend:
+It also runs the same refusal as `attach`. On Linux, or on macOS on `hvi`,
+the default backend:
 
 ```console
 $ brig policy check claude-code
 locked-down
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 $ brig policy check ubuntu
 no policy applies to ubuntu
 brig: cannot enforce any policy on ubuntu: ubuntu is kind: shell, which has no agent to hook an egress rule into
@@ -1305,7 +1304,7 @@ brig: cannot enforce any policy on ubuntu: ubuntu is kind: shell, which has no a
 4. Does the merged egress refuse the upstream of every passthrough route?
    See [Passthrough routes](#passthrough-routes).
 5. Can a run of the profile on this host enforce the egress rules? Where it
-   cannot, on `vz`, `qemu` or docker, `check` refuses them
+   cannot, on `vz` or `qemu`, `check` refuses them
    with exit status `7`, as the run does. An offline run passes, and with no
    runtime on the host this check is skipped.
 
@@ -1641,7 +1640,7 @@ brig: no-net is recorded under "My Work", which no run reaches
   ↳ a session named "My Work" starts "my-work"
   → to remove it:  brig policy detach no-net claude-code -n "My Work"
 no-net
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 ```
 
 One gap remains. `attach -n` refuses a name that any reserved profile ends
@@ -1742,7 +1741,7 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `route x: … names Host, which the broker sets itself` | a header list names a header that the broker owns |
 | `route x: preset claude-code keeps its credential fresh (anthropic-oauth) …` | a route changes the `upstream` or `credential.field` of a preset with a lifecycle |
 | `guest.git.insteadOf PREFIX is rewritten by route x of a and by route y of b; …` | two bound routes rewrite the same git prefix |
-| `policy x (route y) declares a route in mode endpoint, which the guest reaches at brig.internal: …` | a run, `sh` or plan of a profile bound to a policy with routes, on hull on `vz` or `qemu`, on docker, or on a hull whose gateway takes no `--divert`. It exits `7` |
+| `policy x (route y) declares a route in mode endpoint, which the guest reaches at brig.internal: …` | a run, `sh` or plan of a profile bound to a policy with routes, on hull on `vz` or `qemu`, or on a hull whose gateway takes no `--divert`. It exits `7` |
 | `policy x (route y) declares a route in mode endpoint, and brig refuses the run before boot: …` | `check` on a profile bound to such a route |
 | `policy x (route y) declares routes, and this run has no network (BRIG_NETWORK=none) to reach them on; …` | a run with routes and `--offline` |
 | `could not register the routes of brig-x with the credential broker: …` | `brig-broker` is not installed, did not start, or refused the routes. `broker.log` in `~/.brig/host/broker` says why |
@@ -1766,15 +1765,7 @@ removed /home/you/.config/brig/policies/locked-down.yaml
 | `x is already declared inline in y's policy: list, which binds every run already. Nothing was written` | `attach` naming a policy the profile's own `policy:` list already declares |
 | `x is declared inline in y's policy: list, not attached; edit the profile directly to remove it` | `detach` naming a policy the profile's own `policy:` list declares, without `-n` |
 | `x is bound to y. Detach it first, or pass --force to remove it anyway` | `rm` on a policy attached to a profile or a session (a policy declared only inline says "edit the profile's policy: list" instead) |
-| `a policy applies to this sandbox, and hull on vz cannot enforce the egress policy: …` | a policy on a run path whose answer is `cannot enforce`: hull's `vz` or `qemu` backend, or docker. See [Where a policy is enforced](#where-a-policy-is-enforced-and-where-it-is-not) |
-| `a policy applies to this sandbox, and whether nerdctl on <shim> enforces the egress policy is unknown: brig cannot find the network namespace of the container network: …` | rootless containerd is not running, `XDG_RUNTIME_DIR` is not set, or `nsenter` is not installed |
-| `… is unknown: brig puts the sandbox's rules in place with nftables: nft is not installed` | `nft` is not installed |
-| ``… is unknown: the probe `<nsenter …> /usr/sbin/nft list tables` failed: …`` | nft ran in the namespace and failed, for instance on a kernel without nftables |
-| `… is unknown: brig could not start the egress resolver: …` | the resolver cannot install the table or bind the bridge address. The error quotes its log |
-| `… is unknown: the sandbox's bridge is not where brig put the rules: …` | `BRIG_RUNTIME_BIN` reaches a containerd other than the rootless one Brig found. Brig removes the container |
-| `a policy applies to this sandbox, and whether nerdctl on <shim> enforces the route mode endpoint is unknown: …` | a run with routes and no egress policy, whose [brig.internal routing](#routing-briginternal) Brig could not put in place. The reasons are those of the egress policy rows above |
-| `<sandbox> is already running, so brig leaves its egress rules alone` | another `brig` booted the sandbox between this one's check and its boot. Run the command again |
-| `a policy applies to this sandbox, and nerdctl on <shim> cannot enforce the egress policy: its rules need a network of its own, and the run asks for the shared network` | a run reached nerdctl with a policy and the `shared` posture, which a policy normally narrows to `isolated`. Run it with `--network isolated`. It exits `7` |
+| `a policy applies to this sandbox, and hull on vz cannot enforce the egress policy: …` | a policy on a run path whose answer is `cannot enforce`: hull's `vz` or `qemu` backend. See [Where a policy is enforced](#where-a-policy-is-enforced-and-where-it-is-not) |
 | `a policy applies to this sandbox, and hull on hvi cannot enforce the egress policy: the network-gateway of <bin> has no --egress-default. Upgrade the runtime, or detach the policy` | hull is too old to enforce a policy. Upgrade it |
 | ``a policy applies to this sandbox, and whether hull on hvi enforces the egress policy is unknown: the probe `<bin> network-gateway --help` failed: …`` | the probe of the runtime did not run, exited non-zero, or gave no answer within 30 seconds |
 | `a policy applies to this sandbox, and whether hull on krun enforces the egress policy is unknown: brig holds no answer for this run path. Run it on hull's hvi backend (BRIG_HYPERVISOR=hvi), or detach the policy` | `BRIG_HYPERVISOR` names a backend brig holds no record for, such as `krun` |
@@ -1797,37 +1788,32 @@ Two defaults are easy to confuse:
 ## Where a policy is enforced, and where it is not
 
 Brig holds one answer for each run path, which is a runtime with one
-backend. The answer is `enforced`, `cannot enforce` or `unknown`. On `hvi`
-and on nerdctl, a check at boot confirms the answer or overturns it.
+backend. The answer is `enforced`, `cannot enforce` or `unknown`. On `hvi`,
+a check at boot confirms the answer or overturns it.
 [Egress policy answers](runtimes.md#egress-policy-answers) lists each check.
 
 | Run path | Egress policy | Why | What the host needs |
 |---|---|---|---|
 | hull on `hvi` (macOS) | `enforced` | the rules apply at the network gateway of the sandbox, its only way out | macOS 15 or newer, and a hull recent enough to enforce a policy |
-| nerdctl (Linux), on any shim | `enforced` | Brig applies the rules on the sandbox's own network, and answers its DNS | `nft` (the nftables package) and `nsenter` (util-linux) |
 | hull on `vz` | `cannot enforce` | Brig does not filter the network of `vz` | |
 | hull on `qemu` | `cannot enforce` | Brig does not filter the network of `qemu` | |
 | hull on Linux, on `hvi` (its default) | `enforced` | the rules apply at the network gateway of the sandbox, its only way out. A run on 2026-11-18 refused `github.com` and `one.one.one.one` and served `example.com` and `www.example.com` ([measured](manual-tests/egress-policy-hull-linux.md)) | a hull whose gateway passes the same probe as on `hvi` |
 | hull on Linux, on another monitor | `cannot enforce` | urunc joins only `hvi` to a network gateway, so Brig refuses a networked run there with exit 7 | |
-| docker, on any shim | `cannot enforce` | Brig does not filter docker's network | |
 | hull on any other backend | `unknown` | Brig holds no answer for it | |
-
-Enforcement on nerdctl is measured on rootless nerdctl. Brig treats nerdctl
-as rootful when Brig runs as root, and that case is not measured yet.
 
 What Brig does with a run:
 
 | Run | Result |
 | --- | --- |
 | A policy, on an `enforced` run path | Brig boots the sandbox |
-| A policy, on a `cannot enforce` or `unknown` run path | Brig refuses the boot with exit code `7`. The refusal names the property, the runtime and the backend. `vz`, `qemu` and docker also name the backend that does enforce |
+| A policy, on a `cannot enforce` or `unknown` run path | Brig refuses the boot with exit code `7`. The refusal names the property, the runtime and the backend. `vz` and `qemu` also name the backend that does enforce |
 | A policy, with `--network offline`, on any run path | Brig does not refuse the run. A sandbox with no route out reaches no network, so it satisfies every rule set |
 | No policy | Brig asks nothing of the run path |
 
 Brig checks for the refusal before anything starts, and again when it finds
 the sandbox already running.
 
-Every runtime that Brig ships refuses a policy that it cannot enforce. See
+The runtime that Brig ships refuses a policy that it cannot enforce. See
 [Network egress](security.md#network-egress).
 
 ### How hull enforces a policy
@@ -1839,92 +1825,13 @@ refuses a hull that is too old to enforce the rules:
 ```console
 $ brig policy attach locked-down claude-code
 attached locked-down to claude-code
-note: enforced on the hvi backend and on Linux with nerdctl or hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
+note: enforced on the hvi backend and on Linux with hull, which give the sandbox a network of its own; a run on any other backend is refused rather than left unenforced
 $ brig run claude
 brig: a policy applies to this sandbox, and hull on hvi cannot enforce the egress policy: the network-gateway of /opt/homebrew/bin/hull has no --egress-default. Upgrade the runtime, or detach the policy. brig will not boot a sandbox under a policy nothing enforces
 ```
 
 If Brig cannot check the hull binary, the answer is `unknown` and Brig
 refuses the boot. The refusal names the binary and the error.
-
-### How nerdctl enforces a policy
-
-On nerdctl, Brig enforces a policy itself. A sandbox under a policy always
-has its own network. Before it boots, Brig puts an nftables table and a
-DNS resolver on the bridge of that network. If `nft` or `nsenter` is missing or fails, Brig
-refuses the boot with exit code `7`.
-
-| Policy default | What the resolver does |
-| --- | --- |
-| `default: deny` | It answers only names that an `allow` glob covers. The guest can connect to an address that it resolved there for two minutes |
-| `default: allow` | It answers every name. The guest cannot connect to the addresses of a name that a `deny` glob covers |
-
-The table limits what leaves the sandbox:
-
-- It refuses a connection to an address that no rule allows. TCP gets a
-  reset, and anything else is dropped.
-- It carries TCP, UDP and ping, and refuses every other protocol.
-- It refuses IPv6 and `169.254.0.0/16`. On a run with a route that vends,
-  port 80 of `169.254.170.2` goes to the broker, and the rest of that range
-  stays refused. See [Routing brig.internal](#routing-briginternal).
-- DNS for any server other than Brig's resolver is ordinary traffic under
-  the policy, as it is on `hvi`.
-
-| nerdctl | Host addresses |
-| --- | --- |
-| rootless | the rules treat them like any other address |
-| rootful | every address of the host is refused under either default |
-
-#### Differences from `hvi`
-
-A rule means the same on nerdctl and on `hvi`. Ping differs. On nerdctl, it
-reaches an address that the rules allow and no other. On `hvi`, the gateway
-answers every ping itself. On nerdctl, a refused connection is not logged,
-and a refused name is.
-
-#### While the sandbox runs
-
-`brig stop` and `brig rm` remove the rules only after the sandbox is
-confirmed stopped. A stop that failed leaves them in place. A connection
-left from an earlier boot is judged again under the new rules.
-
-| Failure | Result |
-| --- | --- |
-| Something removes the table, such as a `flush ruleset` on a rootful host | The sandbox is not filtered for up to 5 seconds, until the resolver installs the table again. Under `default: deny`, the addresses that the guest looked up before are refused until it asks for them again |
-| The resolver dies | Within 15 seconds, every new connection is refused under either default. Connections that are already open stay open. The next `brig run` or `brig sh` reboots the sandbox |
-| The resolver and the table are both gone | The sandbox is not filtered until the next `brig run` or `brig sh` reboots it |
-
-#### Resolver log
-
-The resolver logs to `~/.brig/egress/<sandbox>.log`, or under
-`BRIG_GATEWAY_DIR` when that is set. The log starts afresh at each boot, and
-`brig stop` removes it. It logs a refused name at most once every 30
-seconds, at most 20 such lines every 30 seconds, and at most 4 MiB of them
-in all.
-
-#### Routing brig.internal
-
-A guest of nerdctl reaches its routes at `brig.internal` (see
-[Transports](broker.md#transports)). The run needs the `isolated` posture. A
-sandbox with routes and no policy gets the same resolver and table, which
-then filter nothing else.
-
-The resolver answers `brig.internal`, and each host route's
-`<route>.brig.internal`, with the bridge address, under any policy.
-The table sends a connection to port 443 of that address to a
-relay of the resolver, which passes it to the broker. On a run with a route
-that vends, it also sends a connection to port 80 of `169.254.170.2` to the
-relay. Under a policy with a default, every other address and port of
-`169.254.0.0/16` stays refused.
-The table refuses every other port of the bridge address, except DNS.
-The relay passes the bytes on unchanged, and never logs them.
-
-| Failure | Result |
-| --- | --- |
-| The run is not `isolated`, or it runs on docker | Brig refuses the run |
-| The broker is not running, or refuses the connection | The guest's connection is reset |
-| 256 connections are already open | The new connection is reset |
-| The resolver dies | The guest's connection is refused |
 
 ### Properties of a bound policy
 
@@ -1952,7 +1859,7 @@ guest reach its upstream.
 
 **Brig's merge applies no priority.** It concatenates the `allow` and `deny`
 lists from every bound policy. On `hvi` and on hull on Linux, the gateway
-orders deny, allow and default. On nerdctl, Brig's table does.
+orders deny, allow and default.
 
 **The manual tests cover these cases:**
 

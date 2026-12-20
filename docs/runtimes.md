@@ -1,21 +1,21 @@
 # The runtimes Brig drives
 
-Brig boots a sandbox through a runtime: `hull` on macOS. On Linux it drives
-`hull` when a `hull` is on `PATH`, and `nerdctl` otherwise.
+Brig boots a sandbox through a runtime: `hull`, on macOS and on Linux.
 See [A container runtime or a VMM](non-goals.md#a-container-runtime-or-a-vmm)
 for the reason.
 
-`hull` and `nerdctl` are runtimes. Under hull, `vz`, `hvi` and `qemu` are
-hypervisor backends, or backends for short.
+`hull` is the runtime. Under hull, `vz`, `hvi` and `qemu` are hypervisor
+backends, or backends for short.
 
 | platform | what you adopt |
 | --- | --- |
 | macOS | Brig and hull |
-| Linux | Brig, plus three projects that Brig does not own: nerdctl, containerd and urunc |
+| Linux | Brig and hull, plus two projects that Brig does not own: containerd and urunc |
 
-On Linux, `install.sh` installs those three projects from the bundle that
-[Linux install](install.md#linux) describes. The nerdctl and containerd in
-that bundle are upstream releases. Its urunc is built from a branch. See
+On Linux, `install.sh` installs hull, containerd and urunc from the bundle
+that [Linux install](install.md#linux) describes. hull has no Linux release
+of its own, so that bundle is where hull on Linux comes from. The containerd
+in it is an upstream release. Its urunc is built from a branch. See
 [What Brig requires of each](#what-brig-requires-of-each).
 
 ## What you are installing
@@ -26,20 +26,19 @@ The license column comes from the `LICENSE` file of each repository, read on
 | component | what it does | where it comes from | license |
 | --- | --- | --- | --- |
 | `brig`, `brigd` | resolves the profile, the guest home and the credentials, then drives the runtime | this repository | Apache-2.0 |
-| `hull` | CLI that pulls an OCI image and boots it as a microVM on Apple Silicon | [brig-sh/hull](https://github.com/brig-sh/hull) | Apache-2.0 |
+| `hull` | CLI that pulls an OCI image and boots it as a microVM, on Apple Silicon and, through containerd and urunc, on Linux | [brig-sh/hull](https://github.com/brig-sh/hull) | Apache-2.0 |
 | `vz-runner` | Swift helper hull launches for its `vz` backend, which is what talks to Virtualization.framework | same repository as hull, installed beside it | Apache-2.0 |
 | `hvi` | separate microVM monitor for hull's `hvi` backend, which talks to Hypervisor.framework directly | [brig-sh/hvi-vmm](https://github.com/brig-sh/hvi-vmm), a git submodule of hull, installed beside hull | Apache-2.0 |
-| `nerdctl` | Docker-compatible CLI for containerd, the binary Brig drives on Linux when no `hull` is on `PATH`, or with `BRIG_RUNTIME=nerdctl` | [containerd/nerdctl](https://github.com/containerd/nerdctl) | Apache-2.0 |
-| `containerd` | daemon underneath nerdctl: it holds the image store and hands each container to a shim | [containerd/containerd](https://github.com/containerd/containerd) | Apache-2.0 |
+| `containerd` | daemon underneath hull on Linux: it holds the image store and hands each container to a shim | [containerd/containerd](https://github.com/containerd/containerd) | Apache-2.0 |
 | `urunc` | the containerd shim `io.containerd.urunc.v2`, which boots the container as a microVM instead of a process | [urunc-dev/urunc](https://github.com/urunc-dev/urunc), built by the Linux runtime bundle from the `feat/unchanged_containers-exec-fixes` branch | Apache-2.0 |
 | `cosign` | verifies the signature on a guest image before it boots. Optional, and verification degrades to a warning without it | [sigstore/cosign](https://github.com/sigstore/cosign) | Apache-2.0 |
 | `oras` | pulls the boot bundle on Linux for a `genericBoot` profile. Optional otherwise | [oras-project/oras](https://github.com/oras-project/oras) | Apache-2.0 |
 | boot bundle | the kernel, `container-initrd` and the in-guest agent that let Brig exec into an image built as an ordinary container. Published as an OCI artifact at `ghcr.io/brig-sh/boot-assets`, one tag per release and guest platform | [brig-sh/boot-assets](https://github.com/brig-sh/boot-assets), signed with keyless cosign. Fetched by hull on macOS. On Linux the runtime bundle carries its own kernel and initrd, and oras fetches this one only on a host without that bundle | Apache-2.0 for the repository that builds it. The kernel in it is Linux, GPL-2.0 |
 
 The organization that publishes Brig also publishes hull, which also works
-as a runtime without Brig, with its own command surface. nerdctl,
-containerd and urunc are older than Brig and have many users outside it.
-Brig calls all three with flags that any other caller can pass.
+as a runtime without Brig, with its own command surface. containerd and
+urunc are older than Brig and have many users outside it. hull calls both
+the way any other containerd client can.
 
 ## Run paths compared
 
@@ -53,8 +52,7 @@ backend.
 | hull on `vz` | Virtualization.framework, through the `vz-runner` helper | macOS, when the profile or `BRIG_HYPERVISOR` names it, and for a graphical profile that names no backend | yes. It is the only backend that can show a graphical console | refused |
 | hull on `hvi` | Hypervisor.framework directly, through the `hvi` microVM monitor | macOS, by default: when the profile or `BRIG_HYPERVISOR` names it, and when neither names a backend | refused | yes. It is the only backend that runs a network gateway of its own |
 | hull on `qemu` | see the hull documentation. The source of Brig does not say which framework `qemu` uses, or what it needs on the host | macOS, when the profile or `BRIG_HYPERVISOR` names it | refused | refused |
-| nerdctl with urunc | the containerd shim `io.containerd.urunc.v2`, which boots the container as a microVM | Linux, when no `hull` is on `PATH`, or with `BRIG_RUNTIME=nerdctl` | refused | yes. Brig creates a network for each sandbox |
-| hull on Linux | the containerd shim `io.containerd.urunc.v2`, as nerdctl does. A networked sandbox boots on the `hvi` monitor | Linux, by default when a `hull` is on `PATH`. brig-standalone-linux carries one from v0.1.0-rc22 | refused | yes. Brig starts a network gateway for each isolated sandbox, as on `hvi` |
+| hull on Linux | the containerd shim `io.containerd.urunc.v2`, which boots the container as a microVM. A networked sandbox boots on the `hvi` monitor | Linux, always. The runtime bundle carries hull | refused | yes. Brig starts a network gateway for each isolated sandbox, as on `hvi` |
 
 The built-in profiles use these defaults on macOS:
 
@@ -86,11 +84,9 @@ comes from one table, shown in
 | hull on `hvi`, with no report | `enforced` | `network-gateway --help` exits zero within 30 seconds and lists `--egress-default` |
 | hull on `hvi`, with no report | `cannot enforce` | the gateway does not take `--egress-default`, so it cannot apply the rules |
 | hull on `hvi`, with no report | `unknown` | the probe fails: the binary does not run, it exits non-zero, or it gives no answer within 30 seconds |
-| nerdctl on any shim | `enforced` | `nft list tables` runs in the network namespace that holds its bridges. Brig enters that namespace with `nsenter` when nerdctl is rootless |
 | hull on `vz` or `qemu` | `cannot enforce` | no probe runs |
 | hull on Linux, on `hvi` (its default) | `enforced` | the same probe as hull on `hvi`, for the same gateway: the capability report, or else `network-gateway --help` listing `--egress-default`. A gateway that fails it answers `cannot enforce` or `unknown`, and the refusal names `hull on io.containerd.urunc.v2`. Measured on 2026-11-18 (hull `4bf76a6`, urunc `5c6bc70`, hvi 0.1.0-rc.3): `example.com` and `www.example.com` answered 200, while `github.com` and `one.one.one.one` failed with curl rc 6 and the gateway logged the refused queries. See [the manual test](manual-tests/egress-policy-hull-linux.md) |
 | hull on Linux, on another monitor | `cannot enforce` | no probe runs: urunc joins only `hvi` to a network gateway |
-| docker on any shim | `cannot enforce` | no probe runs |
 | hull on a backend that the policies table does not name | `unknown` | |
 
 Brig boots a policy-bound run only on `enforced`. The refusal names the
@@ -133,10 +129,7 @@ transport where the mode is served.
 | hull on `qemu` | `cannot enforce`, as on `vz` |
 | hull on Linux, on `hvi` (its default) | `enforced` over `brig.internal`, as on `hvi`: the same gateway, the same probe for `--divert`, and the run has a network. A run on 2026-11-18 showed it. See [the record](manual-tests/hull-linux-gateway-2026-11-18.md) |
 | hull on Linux, on another monitor | `cannot enforce`: urunc joins only `hvi` to a network gateway, so Brig refuses a networked run with a route there with exit 7 |
-| nerdctl on urunc | `enforced` over `brig.internal`, when `nft` is installed. A run with a route takes the `isolated` posture |
-| nerdctl on runc | `cannot enforce`: Brig boots no shim that gives the guest the host's own kernel |
-| docker | `cannot enforce`: docker manages its own bridges and firewall |
-| hull on a backend, or nerdctl on a shim, that the table does not name | `unknown` |
+| hull on a backend that the table does not name | `unknown` |
 
 This build of Brig serves the `endpoint` and `host` modes alone. A route in any other
 mode is refused on every run path, with exit `7`.
@@ -245,39 +238,27 @@ range and almost nothing uses it, so a sandbox network is unlikely to
 collide with a network that you need to reach. Brig does not use the
 sibling 198.19.0.0/16, because OrbStack uses it.
 
-On Linux, from `internal/runtime/nerdctl.go`:
+On Linux, hull boots with another `hull run`, from `linuxRunArgs` in
+`internal/runtime/hull.go`. It does not ask `hull assets`: oras fetches the
+boot bundle. The other commands are the ones above.
 
 ```
-nerdctl image inspect --format {{index .RepoDigests 0}} <ref>   # the digest to pin
-nerdctl ps --filter name=^<name>$ --format {{.Names}}
-nerdctl ps -a --format {{.Names}}\t{{.Status}}
-nerdctl inspect --format {{json .}} <name>   # its network: networkinspect.go
-nerdctl network ls --format {{.Name}}
-nerdctl network create <name>            # --network isolated: a network per sandbox
-nerdctl network inspect --mode native <name>   # its bridge, under a policy
-nerdctl network rm <name>                # with the sandbox, and by rm --all
-nerdctl run --detach --name <name>
-     --runtime io.containerd.urunc.v2         # BRIG_CONTAINERD_RUNTIME overrides
-     --memory <MB>m --cpus <n>
-     --hostname <name>-<hash>                 # the guest's host name
-     [--pull <missing|always|never>]
-     [--network none | --network <name>]      # offline, or isolated
-     [--publish <addr>:<host port>:<guest port>/<proto>]...
+hull run --detach --name <name>
+     --net <shared|none> --pull <missing|always|never> --mem <MB> --cpus <n>
+     [--hostname <name>-<hash>]
+     [--hypervisor <hvi|cloud-hypervisor|qemu>]       # a generic boot
      [--annotation com.urunc.unikernel.bootKernel=<path>]
      [--annotation com.urunc.unikernel.bootInitrd=<path>]
-     [--annotation com.urunc.unikernel.hypervisor=<hvi|cloud-hypervisor|qemu|firecracker>]
      [--annotation com.urunc.unikernel.rootfsMode=overlay-block]   # an overlay root
-     [-v <host>:<guest>[:ro]]... [--tmpfs <path>:<options>]...
-     [-e <NAME>|<NAME>=<value>]... <image> sleep infinity
-nerdctl exec -i [-t] [-w <dir>] [-u <user>] [-e <NAME>|<NAME>=<value>]... <name> <cmd>...
-nerdctl logs [--follow] [--tail <n>] <name>
-nerdctl stop <name>
-nerdctl rm <name>
+     [--no-boot-assets]                               # an image with its own kernel
+     [--gateway-sock <path> --gateway-cidr <cidr>]    # every networked run
+     --snapshotter <name>
+     [--shared-dir <host>:<guest>[:ro]]...
+     [--env <NAME>|<NAME>=<value>]... <image> sleep infinity
 ```
 
 The container runs `sleep infinity`, because a container exits when its
 command exits. The sandbox must outlive the exec that used it.
-`brig logs <ref>` runs `nerdctl logs <name>`.
 
 Two more tools run on the same paths:
 
@@ -321,7 +302,7 @@ secret.
 | --- | --- |
 | an ordinary value with `BRIG_ENV_ARGV=1` | the command line. Use this for a runtime build that cannot take a bare `--env NAME` |
 | a value that Brig resolved for you | the environment, also with `BRIG_ENV_ARGV=1` |
-| the `HOME`, `PATH`, `TMPDIR` and `XDG_*` of the guest | the command line, as `--env NAME=value` (`-e NAME=value` for nerdctl), because the runtime reads those names for itself |
+| the `HOME`, `PATH`, `TMPDIR` and `XDG_*` of the guest | the command line, as `--env NAME=value`, because the runtime reads those names for itself |
 
 See [Not in argv](security.md#not-in-argv).
 
@@ -329,51 +310,39 @@ See [Not in argv](security.md#not-in-argv).
 
 Brig finds the runtime in this order (`internal/runtime/runtime.go`):
 
-1. `BRIG_RUNTIME` names the runtime, `hull` or `nerdctl`. Brig refuses any
-   other value by name. If the variable is unset, the runtime is `hull` on
-   macOS. Everywhere else it is `hull` when a `hull` is on `PATH`, and
-   `nerdctl` otherwise.
+1. `BRIG_RUNTIME` names the runtime. The one value it takes is `hull`, and
+   Brig refuses any other value by name, with exit `4` on every verb. For
+   `nerdctl` the refusal says to unset the variable, and to install the
+   current [runtime bundle](install.md#linux) if the bundle set it.
 2. `BRIG_RUNTIME_BIN` is the executable to run. Brig takes a path as it
    stands, and looks up a bare name on PATH. If the executable is missing or
    not executable, Brig reports that against the variable before anything
-   runs. Brig also refuses an executable that is the other runtime: under
-   `hull`, one named `nerdctl` or `docker`, or one of another name than
-   `hull` whose `--version` names one of them; under `nerdctl`, one named
-   `hull`.
+   runs. Brig also refuses an executable that is another runtime: one named
+   `nerdctl` or `docker`, or one of another name than `hull` whose
+   `--version` names one of them.
 3. A `runtimeBin` in a profile does the same thing without a variable in each
    shell. `BRIG_RUNTIME_BIN` wins over it. Brig expands a leading `~`. If the
    path is missing or not executable, Brig reports that against the profile
-   that named it. `runtimeBin` does no PATH lookup, so Brig refuses a bare
-   `docker` there as missing.
-4. Otherwise Brig searches PATH: `hull` for the hull runtime, and `nerdctl`
-   then `docker` for the other runtime.
-
-If PATH has no `nerdctl` and Brig takes `docker`, Brig says so in one line:
-`brig` on stderr, `brigd` in the warnings of the response. To make docker
-your choice and remove that line, name `docker` in `BRIG_RUNTIME_BIN`, or its
-full path in `runtimeBin`.
+   that named it. `runtimeBin` does no PATH lookup.
+4. Otherwise Brig looks for `hull` on PATH. On a Linux host with none, the
+   error names the runtime bundle, which carries one, and `BRIG_RUNTIME_BIN`.
 
 A session stays on the runtime that booted it. Brig records that runtime
-with the session, and refuses a run, `brig sh`, `brig stop`, `brig rm <ref>`
-or `brig rm --target` of the session under another runtime. The refusal
-names the setting that selects the session's runtime. If that runtime is
-gone, `brig rm --forget <ref>` forgets the session, touches no sandbox and
-keeps its guest home. Brig never decides by itself that a runtime is gone: a
-runtime that `BRIG_RUNTIME_BIN` or a profile's `runtimeBin` reaches need not
-be on `PATH`, and its sandbox may still run. The runtimes do not see each
-other's sandboxes, so another runtime would boot a second VM on the same
-guest home. `brig ls` lists the sandboxes of the runtime that Brig finds,
-and the sessions of the other runtimes as `on <runtime>`. `brig rm --all`
-removes only the sandboxes of the runtime that Brig finds, and keeps the
-sessions of the other runtimes, but it revokes every session token the
-credential broker holds, including those of sandboxes that run on another
-runtime.
+with the session. A session recorded on `nerdctl` or `docker`, runtimes that
+Brig no longer drives, is refused under hull by a run, `brig sh`,
+`brig plan`, `brig stop`, `brig rm <ref>` and `brig rm --target`, with exit
+`1`. hull does not see that sandbox, and booting it again would put a second
+VM on the same guest home. `brig rm --forget <ref>` forgets the session,
+touches no sandbox and keeps its guest home. A sandbox that still runs has
+to be removed with nerdctl itself: see
+[The nerdctl runtime](migration.md#the-nerdctl-runtime). `brig ls` lists those
+sessions as `on nerdctl` or `on docker`. `brig rm --all` keeps them, but it
+revokes every session token the credential broker holds, theirs included.
 
 An older release recorded no runtime with a session. On Linux every such
 session was booted on nerdctl, the default then. So hull on Linux refuses it
-as a session of nerdctl, and its `brig ls` lists it as `on nerdctl`.
-`BRIG_RUNTIME=nerdctl` reaches it, and a run there records nerdctl with it.
-On macOS such a session belongs to whichever runtime reads it.
+as a session of nerdctl, and its `brig ls` lists it as `on nerdctl`. On
+macOS such a session is hull's.
 
 `brig info <ref>` prints the runtime that Brig found, as
 `runtime hull (/opt/homebrew/bin/hull)`. `brig doctor` reports the version of
@@ -385,8 +354,8 @@ Brig asks the runtime few questions about itself:
 | --- | --- |
 | where do the boot assets live? They are under the store of hull, and a path compiled into Brig can go out of date | `hull assets dir` |
 | which boot bundle does this hull boot? Asked only before Brig hands hull a bundle that Brig chose | the `reference:` line of `hull assets show`, with `HULL_BOOT_ASSETS_REF` removed from its environment |
-| which sandboxes exist, and in what state? | `ps`, on either runtime |
-| which network does a sandbox have? | `inspect`, on either runtime |
+| which sandboxes exist, and in what state? | `hull ps` |
+| which network does a sandbox have? | `hull inspect` |
 | is this hull at least the release Brig needs, and can it pin a digest? Asked once per command | `hull --version` |
 | does this hull enforce a policy? | `version --json`, and `network-gateway --help` on a hull with no capability report. See [Egress policy answers](#egress-policy-answers) |
 | does this hull route `brig.internal`? | `version --json`, and on a hull with no capability report whether `network-gateway --help` lists `--divert`. See [Route mode answers](#route-mode-answers) |
@@ -400,7 +369,7 @@ and otherwise drops one feature at a time:
 | hull 0.3.0 or later | hull boots a digest reference from its own store, so Brig pins the image that it verified |
 | a hull with an unreadable `hull --version` answer | Brig pins the image |
 | a hull without `assets dir` | Brig falls back to `~/.hull/assets` |
-| a runtime without `ps -a` | Brig falls back to the plain listing |
+| a hull without `ps -a` | Brig falls back to the plain listing |
 | a gateway that cannot enforce a policy | Brig refuses a run that carries a policy |
 | on macOS, a hull that boots `ghcr.io/nofireai/hull-assets`, on a host that has to fetch the boot bundle | Brig refuses the fetch and says to upgrade hull. On Linux Brig fetches the bundle itself, with oras, and does not ask hull. That hull refuses Brig's bundle as foreign, and starts an initrd through an early init that the boot-assets initrd no longer carries |
 | a hull too old for a flag that Brig passes | the run fails at that flag, with the message of hull |
@@ -414,8 +383,7 @@ and otherwise drops one feature at a time:
   Without it, the only way to forward a credential is `BRIG_ENV_ARGV=1`,
   which puts values where `ps` can read them. hull must also take
   `--env NAME=value`.
-- `exec -u root`. Brig uses it to mount a tmpfs inside a running sandbox.
-  Container runtimes get their tmpfs at create time
+- `exec -u root`. Brig uses it to mount a tmpfs inside a running sandbox
   (`internal/wrap/secretfiles.go`).
 - `network-gateway`, for the `hvi` backend, which has no egress of its own,
   and for every networked sandbox on hull on Linux, which urunc joins to the
@@ -461,38 +429,12 @@ the sandbox. With no sandbox running, stop the gateway process. Its pid is in
 
 </details>
 
-**nerdctl** must carry `--annotation` through to the shim, take `--runtime`,
-and honor `-v`, `--tmpfs` and a bare `-e NAME`.
-
-Brig accepts `docker` in place of nerdctl for an image that carries its own
-kernel. docker does not pass annotations to the runtime, so a `genericBoot`
-sandbox has no kernel to boot on it, and Brig refuses the profile.
-
-Under an egress policy, nerdctl must also report the bridge of a sandbox
-network in `network inspect --mode native` and take `--dns`. The host must
-have `nft` and `nsenter`. Brig probes `nft` in the network namespace that
-holds the bridge, and starts its own resolver there, which installs the
-rules. See
-[How nerdctl enforces a policy](policies.md#how-nerdctl-enforces-a-policy).
-
-A guest that reaches `brig.internal` needs the same, with or without a
-policy, and the `isolated` posture. Brig refuses it on docker. The table
-redirects port 80 of `169.254.170.2` to the same relay on a run with a route
-that vends. See [Routing brig.internal](policies.md#routing-briginternal).
-
-That bridge is the Linux enforcement point. It is the first hop outside the
-guest that all of the sandbox's traffic crosses, and Brig owns it. The
-network belongs to the sandbox, and the user owns its namespace, rootless or
-not. The bridge covers any shim that attaches the sandbox to it. A filter
-inside the guest is one that the guest can remove, and the user-mode
-gateway of hull is not on nerdctl's path.
-
 **urunc** must read `com.urunc.unikernel.bootKernel` and
 `com.urunc.unikernel.bootInitrd` from the OCI spec of the container, and boot
-the image with them. hull takes the same pair on its command line. Brig also
-passes `com.urunc.unikernel.hypervisor` on every `genericBoot` run: `hvi`
-unless `BRIG_HYPERVISOR` names another monitor urunc runs. So urunc must know
-that monitor and find its binary. An overlay root adds
+the image with them. hull takes the same pair on its command line. On every
+`genericBoot` run Brig also names the monitor with hull's `--hypervisor`:
+`hvi` unless `BRIG_HYPERVISOR` names another monitor urunc runs. So urunc
+must know that monitor and find its binary. An overlay root adds
 `com.urunc.unikernel.rootfsMode=overlay-block`, which needs the urunc of the
 `feat/linux-overlay-block` branch. See
 [The guest root of a generic boot](#the-guest-root-of-a-generic-boot).
@@ -515,10 +457,8 @@ still reports the runtime and the boot assets as `ok`. The runtime bundle
 builds its urunc from the branch that implements the pair, and its
 `container-initrd` from the same commit.
 
-**containerd** must run with the urunc shim installed.
-`BRIG_CONTAINERD_RUNTIME` can point at another microVM shim. Brig refuses a
-shim that it knows shares the host kernel: `runc`, `crun` or the runc shim
-binaries `containerd-shim-runc-v1` and `-v2`, by name or by path.
+**containerd** must run with the urunc shim installed. hull boots every
+sandbox through `io.containerd.urunc.v2`, and Brig names no other shim.
 [security.md](security.md) explains why a kernel of its own for the guest
 is the boundary that Brig provides.
 
@@ -542,17 +482,16 @@ Brig asks urunc for it with the `com.urunc.unikernel.rootfsMode` annotation,
 on `hvi`, `cloud-hypervisor` and `qemu`. urunc builds the disks from the
 overlayfs snapshot of the container and refuses any other snapshotter. So
 the host needs the overlayfs snapshotter and `mke2fs`, on `PATH` or in
-`/usr/sbin`. Brig reads the
-snapshotter the way nerdctl does: `CONTAINERD_SNAPSHOTTER`, then the
-`snapshotter` key of the `nerdctl.toml` that `NERDCTL_TOML` names, then
-overlayfs. The runtime bundle sets both to overlayfs, and
+`/usr/sbin`. Brig reads the snapshotter setting of the runtime bundle:
+`CONTAINERD_SNAPSHOTTER`, then the `snapshotter` key of the `nerdctl.toml`
+that `NERDCTL_TOML` names, then overlayfs. It passes that snapshotter to hull
+with `--snapshotter`. The runtime bundle sets both to overlayfs, and
 `CONTAINERD_SNAPSHOTTER=devmapper` turns the overlay off.
 
 Where the host cannot build the overlay, Brig passes no mode, and the runtime
 boots its own root, which is virtio-fs under both. It does the same for a
-`rootfsType` of `block` or `9pfs`, for docker, for a shim other than urunc,
-and for a monitor that does not take the overlay (`qemu` under hull,
-`firecracker` under urunc). `brig doctor` says whether the overlay is
+`rootfsType` of `block` or `9pfs`, and for `qemu` on macOS, which does not
+take the overlay. `brig doctor` says whether the overlay is
 available and, if not, what is missing. `BRIG_ROOTFS_MODE=overlay-block`
 insists on the overlay and
 refuses the run where it is not available. `BRIG_ROOTFS_MODE=virtiofs` keeps
@@ -562,7 +501,7 @@ The `ISOLATION` row names the root that boots, for instance:
 
 ```
 ISOLATION    microVM (hull, hvi backend, rootfs overlay-block)
-ISOLATION    microVM (nerdctl over containerd, io.containerd.urunc.v2, hypervisor hvi, rootfs urunc default)
+ISOLATION    microVM (hull over containerd, io.containerd.urunc.v2, hypervisor hvi, rootfs overlay-block)
 ```
 
 Writes to the guest root do not survive `brig stop` in either mode. A stopped
@@ -571,7 +510,7 @@ hull's refusal to checkpoint an overlay root does not apply.
 
 ### Versions and pins
 
-The source of Brig pins no version of hull, nerdctl, containerd or urunc, and
+The source of Brig pins no version of hull, containerd or urunc, and
 verifies no digest of any of them. The pin is on the install path.
 
 | platform | the pin |
@@ -645,8 +584,19 @@ there, run a root image.
   gateway's socket. The guest boots with no network. hull warns, and Brig
   prints the warning after the boot.
 
-hull is the Linux default when a `hull` is on `PATH`. For an image these limits
-refuse, `BRIG_RUNTIME=nerdctl` runs it on nerdctl, which takes a named user.
+For an image that names its user, build it with `USER 0`. Or give a numeric
+`USER`, and expect the guest to have no network.
+
+Brig refuses three more runs on hull on Linux, before anything boots:
+
+- A run with a network on a monitor other than `hvi`. urunc joins only `hvi`
+  to a network gateway. Unset `BRIG_HYPERVISOR`, or run with
+  `--network offline`.
+- A run on `firecracker`. Every run shares at least its workspace, and
+  firecracker has no shared filesystem.
+- A run with `BRIG_CONTAINERD_RUNTIME` set. hull boots every sandbox
+  through `io.containerd.urunc.v2`, so no other containerd shim can be
+  chosen.
 
 ## Swapping one out
 
@@ -655,15 +605,9 @@ These swaps need no code:
 | swap | how |
 | --- | --- |
 | a different build of the same runtime | `BRIG_RUNTIME_BIN`, or `runtimeBin` in a profile |
-| docker in place of nerdctl | docker is already in the PATH search. Brig refuses a `genericBoot` profile on it |
-| a different containerd shim | `BRIG_CONTAINERD_RUNTIME`. Any shim that reads the two boot annotations can replace urunc. Brig refuses the runc and crun shims that [containerd](#what-brig-requires-of-each) lists |
 | a different hypervisor backend under hull | `BRIG_HYPERVISOR`, or `hypervisor:` in a profile |
 
-The `ISOLATION` row of the envelope names the shim that you set. For a shim
-that is not urunc and that Brig cannot place, that row calls the boundary
-unknown and does not call it a microVM.
-
-A third runtime in place of hull or nerdctl is a code change. Implement the
+Another runtime in place of hull is a code change. Implement the
 `Runtime` interface in `internal/runtime/runtime.go`, and add a case to
 `DetectFor`. A runtime must name itself and its isolation, list sandboxes,
 read the digest of an image, run a sandbox, exec into it in several ways,
@@ -684,14 +628,14 @@ The rest of what Brig asks of a runtime is in optional interfaces in
   that went stale, and networks left behind.
 - `Publisher`: ports opened on a running sandbox.
 - `BootResolver`: the boot assets, fetched before the boot.
-- `FeedLimiter` and `FallbackReporter`: a size limit on stdin, and a
-  stand-in binary such as docker.
+- `FeedLimiter` and `FallbackReporter`: a size limit on stdin, and a line
+  that says the run is not the one the reader set up.
 
 ### Shared and Brig-only parts
 
 | shared with | what |
 | --- | --- |
-| other projects | containerd, nerdctl, urunc, cosign and oras |
+| other projects | containerd, urunc, cosign and oras |
 | hull | the boot bundle, the on-disk layout it lands in, and the two annotation names. A machine that ran either runtime already has the other one seeded |
 | nobody (Brig only) | profiles, the secret store and its provenance records, the credential forwarding rules, the billing denylist, the guest home contract, the image verification policy and `brigd` |
 

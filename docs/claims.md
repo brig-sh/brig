@@ -62,7 +62,7 @@ resolves a `vm` row by name and lists it as not yet run.
 
 Before a merge that touches the run path, run `make claims-vm`. It builds
 `brig` from this checkout and runs the `vm` checks against that binary where
-hull or nerdctl is on `PATH`. It skips where neither is. Run by hand,
+hull is on `PATH`. It skips where hull is not. Run by hand,
 `script/claims-vm.sh` tests the `brig` on `PATH` unless `BRIG` names another.
 
 CI does run `script/claims-vm.sh --self-test`. The self-test answers every
@@ -118,7 +118,7 @@ the guest has none.
 | "`--home` pointed at a symlink is refused for the same reason, with the same kind of message, and is fixed by naming the real directory." | Writing into the workspace | `go:TestWorkspaceStillRefusesASymlinkAtTheWorkspace` `go:TestSymlinkedWorkspaceRootIsRefused` `go:TestWorkspaceRefusesASymlinkedParentComponent` |
 | "An image under our registry whose signature does not verify stops the boot, under `warn` too." (an image under `ghcr.io/brig-sh/`) | Guest images | `smoke:a bad signature on our own image is reported` `smoke:a bad signature stops the boot (exit 5) with no terminal to ask` `go:TestVerifyRefusesAFailedSignatureWithNoTerminal` `go:TestVerifyRefusesAFailedSignatureWithStdinOnDevNull` |
 | "A `scheme://` value read from the environment is refused as an unresolved secret-manager reference." | Credentials | `smoke:a secret-manager reference is not forwarded` `go:TestUnresolvedReferencesAreRejectedButOrdinaryURLsAreNot` `go:TestEnvRefsStillGetTheUnresolvedRefGuard` |
-| "The object cosign checked is the object that runs, and the success line names the digest instead of the tag it came from." (the object that runs) | Digest pinning | `go:TestVerifyResolvesVerifiesAndPinsAMatchingDigest` `go:TestRunArgsBootsThePinnedDigest` `go:TestNerdctlBootsTheVerifiedDigest` `smoke:the verified digest is what hull was told to boot` |
+| "The object cosign checked is the object that runs, and the success line names the digest instead of the tag it came from." (the object that runs) | Digest pinning | `go:TestVerifyResolvesVerifiesAndPinsAMatchingDigest` `go:TestRunArgsBootsThePinnedDigest` `smoke:the verified digest is what hull was told to boot` |
 | "`brig info --json` names the channel of each credential as its `source`: `environment`, `secret`, `file` or `broker`." (`broker`) | Credentials | `go:TestEnvelopeHasABrokerRow` |
 | "A request that fails one step gets the error of that step, and the upstream is never dialed." | broker.md: Request path | `go:TestTokenOfAnotherSandboxIsRefused` `go:TestTokenForAnotherRouteIsRefused` `go:TestPlaceholderInEveryPositionAndEncodingIsRefused` `go:TestRequestAllowMissIsRefusedBeforeResolve` `go:TestNonCanonicalPathIsRefused` `go:TestUpgradeIsRefused` |
 | "every request trailer. The rules here edit the headers, and a trailer would carry past them what they remove" | broker.md: Headers | `go:TestRequestTrailersAreNotForwarded` |
@@ -135,7 +135,6 @@ the guest has none.
 | "It refuses by closing the socket, and the diverter then resets the guest's connection." | broker.md: Transports | `go:TestDivertClosesOnABadPreamble` `go:TestBrigInternalServesTLSOnPort443Alone` |
 | "A connection over either is closed." | broker.md: Transports | `go:TestDivertCapsConnectionsAcrossSandboxes` |
 | "`brig policy check` refuses the same runs, with the same words, before a run is tried." | policies.md: MCP servers | `go:TestCheckRefusesMCPServersTheRunRefuses` |
-| "The table refuses every other port of the bridge address, except DNS." | policies.md: Routing brig.internal | `go:TestRulesetDivertsBrigInternalOnPort443Alone` |
 | "A policy that names another mode still parses." | broker.md: Route modes | `go:TestRouteValidateLeavesAnotherModeToTheBuild` `go:TestAPresetRefusesAModeItDoesNotList` |
 | "`brig policy check` refuses the route, and a run refuses it before boot with exit `7`:" | broker.md: Route modes | `go:TestCheckRefusesARouteInAModeNotInThisBuild` `go:TestARouteInAModeNotInThisBuildIsRefused` `macos-smoke:policy check refuses a route in a mode this build does not serve, with stdout one name per line` `macos-smoke:a run bound to a route in a mode this build does not serve is refused with exit 7` `macos-smoke:nothing reached the runtime for a run refused for its route mode` |
 | "A route in mode `endpoint` or `host` is refused where its run path cannot reach the broker:" | broker.md: Route modes | `go:TestARunBoundToARouteIsRefusedBeforeBoot` `go:TestCheckRefusesAnEndpointRouteItCannotServe` `go:TestCheckBrigInternal` `go:TestHullRefusesBrigInternalOffTheGateway` `macos-smoke:policy check refuses an endpoint route on vz, naming why` `macos-smoke:a run bound to a route on vz is refused with exit 7, naming why` |
