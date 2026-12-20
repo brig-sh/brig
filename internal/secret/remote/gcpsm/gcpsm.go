@@ -30,7 +30,10 @@
 //     annotations, then adds its first version. If that version fails, the
 //     empty secret is deleted again, so a failed create leaves nothing behind.
 //     A 409 on the create is remote.ErrExists. The create is the provider's
-//     own conditional, so this is not a read followed by a write.
+//     own conditional: one request, which Secret Manager refuses with 409
+//     for an id that exists, and nothing is read before it. So it is atomic,
+//     and the driver can serve renewal, which takes a create-only write as
+//     its lock across processes (see remote.CreateOnly).
 //   - Put update-only gets the secret (404 is remote.ErrNotFound), adds a
 //     version, then replaces brig's annotations. A failure between the last
 //     two leaves the new value under the old annotations, and is returned.

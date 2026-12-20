@@ -34,7 +34,8 @@
 //
 //   - On a provider whose write is an upsert, a driver's create-only write is
 //     a read followed by a write. It is not atomic: two writers that create
-//     the same name at once can both succeed, and the later value wins.
+//     the same name at once can both succeed, and the later value wins. Such
+//     a driver must not be used with renewal (see CreateOnly).
 //   - On a provider that deletes softly, a deleted id can stay reserved until
 //     it is purged. The driver must either purge it, so a later create of the
 //     same name works, or return an error that says the id is waiting to be
@@ -117,6 +118,15 @@ type Mode int
 const (
 	// CreateOnly writes an id that is not there, and returns ErrExists for
 	// one that is.
+	//
+	// internal/renew uses it as its lock across processes: a renewal
+	// creates the secret's "renewing" journal create-only before it sends
+	// the refresh, and a second renewer whose create fails stands back. On
+	// a driver whose create is a read followed by a write, two renewers can
+	// both pass, both send the same single-use refresh token, and one login
+	// dies. So a driver whose create is not one atomic, conditional call to
+	// the provider must not be used with renewal, and a driver's package
+	// comment says which kind its create is.
 	CreateOnly Mode = iota + 1
 	// UpdateOnly replaces the value of an id that is there, and returns
 	// ErrNotFound for one that is not.
@@ -180,7 +190,8 @@ type Driver interface {
 	// Put writes the value of id and its metadata, as mode allows:
 	// CreateOnly returns ErrExists for an id that is there, and UpdateOnly
 	// returns ErrNotFound for one that is not. An update replaces the
-	// metadata too, an empty field included.
+	// metadata too, an empty field included. Whether CreateOnly is atomic
+	// decides whether the driver can serve renewal: see CreateOnly.
 	Put(ctx context.Context, id string, value []byte, meta Meta, mode Mode) error
 	// Delete removes id, or returns ErrNotFound.
 	Delete(ctx context.Context, id string) error
