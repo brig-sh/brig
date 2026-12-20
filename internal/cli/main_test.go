@@ -574,59 +574,68 @@ func TestAgentArgsPassOneMCPConfig(t *testing.T) {
 // A sandbox gone from the namespace the listing did see is still pruned, all
 // three of its records with it.
 func TestListingFromAnotherNamespaceKeepsThatNamespacesRecords(t *testing.T) {
-	dir := t.TempDir()
-	gw := t.TempDir()
-	t.Setenv("BRIG_STATE_DIR", dir)
-	t.Setenv("BRIG_GATEWAY_DIR", gw)
-	t.Setenv("CONTAINERD_NAMESPACE", "")
-	t.Setenv("CONTAINERD_ADDRESS", "")
+	// Both runtimes that keep their sandboxes in a containerd namespace. hull
+	// does so on Linux only, and elsewhere has no place to tell apart.
+	for _, kind := range []string{"nerdctl", "hull"} {
+		t.Run(kind, func(t *testing.T) {
+			if runtime.ContainerdPlace(kind) == "" {
+				t.Skipf("%s keeps no sandbox in a containerd namespace on this host", kind)
+			}
+			dir := t.TempDir()
+			gw := t.TempDir()
+			t.Setenv("BRIG_STATE_DIR", dir)
+			t.Setenv("BRIG_GATEWAY_DIR", gw)
+			t.Setenv("CONTAINERD_NAMESPACE", "")
+			t.Setenv("CONTAINERD_ADDRESS", "")
 
-	write := func(path, body string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(filepath.Join(dir, "sessions.json"), `{`+
-		`"ubuntu@brig": {"home": "/ws/brig", "sandbox": "brig-ubuntu", "runtime": "nerdctl", "place": "brig"},`+
-		`"ubuntu@gone": {"home": "/ws/gone", "sandbox": "brig-ubuntu-gone", "runtime": "nerdctl", "place": "default"}}`)
-	write(filepath.Join(gw, "networks.json"), `{"brig-ubuntu": "isolated", "brig-ubuntu-gone": "isolated"}`)
-	write(filepath.Join(dir, "boots.json"), `{`+
-		`"brig-ubuntu": {"bootedAt": "2026-12-05T19:36:12.59094605Z"},`+
-		`"brig-ubuntu-gone": {"bootedAt": "2026-12-05T19:30:00Z"}}`)
+			write := func(path, body string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(filepath.Join(dir, "sessions.json"), `{`+
+				`"ubuntu@brig": {"home": "/ws/brig", "sandbox": "brig-ubuntu", "runtime": "`+kind+`", "place": "brig"},`+
+				`"ubuntu@gone": {"home": "/ws/gone", "sandbox": "brig-ubuntu-gone", "runtime": "`+kind+`", "place": "default"}}`)
+			write(filepath.Join(gw, "networks.json"), `{"brig-ubuntu": "isolated", "brig-ubuntu-gone": "isolated"}`)
+			write(filepath.Join(dir, "boots.json"), `{`+
+				`"brig-ubuntu": {"bootedAt": "2026-12-05T19:36:12.59094605Z"},`+
+				`"brig-ubuntu-gone": {"bootedAt": "2026-12-05T19:30:00Z"}}`)
 
-	// The listing of the default namespace: neither sandbox is in it.
-	pruneSessionIndex("nerdctl", nil)
+			// The listing of the default namespace: neither sandbox is in it.
+			pruneSessionIndex(kind, nil)
 
-	keys := func(path string) map[string]bool {
-		t.Helper()
-		blob, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var m map[string]json.RawMessage
-		if err := json.Unmarshal(blob, &m); err != nil {
-			t.Fatal(err)
-		}
-		out := map[string]bool{}
-		for k := range m {
-			out[k] = true
-		}
-		return out
-	}
-	if got := wrap.WorkspaceOfSandbox("brig-ubuntu"); got != "/ws/brig" {
-		t.Errorf("a listing of another namespace pruned the session of brig-ubuntu: %q", got)
-	}
-	for _, f := range []string{filepath.Join(gw, "networks.json"), filepath.Join(dir, "boots.json")} {
-		got := keys(f)
-		if !got["brig-ubuntu"] {
-			t.Errorf("a listing of another namespace pruned brig-ubuntu from %s", filepath.Base(f))
-		}
-		if got["brig-ubuntu-gone"] {
-			t.Errorf("%s kept brig-ubuntu-gone, which is gone from the namespace that was listed", filepath.Base(f))
-		}
-	}
-	if got := wrap.WorkspaceOfSandbox("brig-ubuntu-gone"); got != "" {
-		t.Errorf("ls kept %q for a sandbox gone from the namespace it listed", got)
+			keys := func(path string) map[string]bool {
+				t.Helper()
+				blob, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var m map[string]json.RawMessage
+				if err := json.Unmarshal(blob, &m); err != nil {
+					t.Fatal(err)
+				}
+				out := map[string]bool{}
+				for k := range m {
+					out[k] = true
+				}
+				return out
+			}
+			if got := wrap.WorkspaceOfSandbox("brig-ubuntu"); got != "/ws/brig" {
+				t.Errorf("a listing of another namespace pruned the session of brig-ubuntu: %q", got)
+			}
+			for _, f := range []string{filepath.Join(gw, "networks.json"), filepath.Join(dir, "boots.json")} {
+				got := keys(f)
+				if !got["brig-ubuntu"] {
+					t.Errorf("a listing of another namespace pruned brig-ubuntu from %s", filepath.Base(f))
+				}
+				if got["brig-ubuntu-gone"] {
+					t.Errorf("%s kept brig-ubuntu-gone, which is gone from the namespace that was listed", filepath.Base(f))
+				}
+			}
+			if got := wrap.WorkspaceOfSandbox("brig-ubuntu-gone"); got != "" {
+				t.Errorf("ls kept %q for a sandbox gone from the namespace it listed", got)
+			}
+		})
 	}
 }

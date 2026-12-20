@@ -78,39 +78,48 @@ func TestDevicesCheckRefusesAGroupOnlyDevice(t *testing.T) {
 }
 
 // /dev/kvm opens through the kvm group at the prompt. The virtual line asks
-// again for a rootless nerdctl run, and only for one.
+// again for a rootless run of a runtime that boots the runtime bundle's files,
+// nerdctl or hull on Linux, and only for one.
 func TestVirtualLineAsksWhatARootlessRunKeeps(t *testing.T) {
-	swap(t, &hostOS, "linux")
-	swap(t, &geteuid, func() int { return 1000 })
-	asked := ""
-	swap(t, &rootlessDeviceDenied, func(dev string) string {
-		asked = dev
-		return dev + " opens for this user only through a group"
-	})
-	pass := check{Name: "virtual", State: statePass, Finding: "/dev/kvm is present and openable"}
-	c := rootlessKVM(pass, nerdctlDoctorRuntime{})
-	if c.State != stateFail || asked != "/dev/kvm" || !strings.Contains(c.Fix, "install.sh") {
-		t.Errorf("a group-only /dev/kvm under a rootless run: %+v", c)
-	}
-	if c := rootlessKVM(pass, nil); c.State != stateFail {
-		t.Errorf("no runtime yet: %+v", c)
-	}
-	for name, rt := range map[string]runtime.Runtime{"hull": doctorRuntime{}} {
-		if c := rootlessKVM(pass, rt); c.State != statePass {
-			t.Errorf("%s: %+v", name, c)
-		}
-	}
-	failed := check{Name: "virtual", State: stateFail, Finding: "/dev/kvm could not be opened"}
-	if c := rootlessKVM(failed, nerdctlDoctorRuntime{}); c != failed {
-		t.Errorf("a failed line was replaced: %+v", c)
-	}
-	swap(t, &geteuid, func() int { return 0 })
-	if c := rootlessKVM(pass, nerdctlDoctorRuntime{}); c.State != statePass {
-		t.Errorf("root: %+v", c)
-	}
-	swap(t, &geteuid, func() int { return 1000 })
-	swap(t, &hostOS, "darwin")
-	if c := rootlessKVM(pass, nerdctlDoctorRuntime{}); c.State != statePass {
-		t.Errorf("macOS: %+v", c)
+	for kind, booter := range map[string]runtime.Runtime{
+		"nerdctl":       nerdctlDoctorRuntime{},
+		"hull on Linux": linuxHullDoctorRuntime{},
+	} {
+		t.Run(kind, func(t *testing.T) {
+			swap(t, &hostOS, "linux")
+			swap(t, &geteuid, func() int { return 1000 })
+			asked := ""
+			swap(t, &rootlessDeviceDenied, func(dev string) string {
+				asked = dev
+				return dev + " opens for this user only through a group"
+			})
+			pass := check{Name: "virtual", State: statePass, Finding: "/dev/kvm is present and openable"}
+			c := rootlessKVM(pass, booter)
+			if c.State != stateFail || asked != "/dev/kvm" || !strings.Contains(c.Fix, "install.sh") {
+				t.Errorf("a group-only /dev/kvm under a rootless run: %+v", c)
+			}
+			if c := rootlessKVM(pass, nil); c.State != stateFail {
+				t.Errorf("no runtime yet: %+v", c)
+			}
+			// doctorRuntime is a hull that boots no bundle: the macOS one.
+			for name, rt := range map[string]runtime.Runtime{"hull": doctorRuntime{}} {
+				if c := rootlessKVM(pass, rt); c.State != statePass {
+					t.Errorf("%s: %+v", name, c)
+				}
+			}
+			failed := check{Name: "virtual", State: stateFail, Finding: "/dev/kvm could not be opened"}
+			if c := rootlessKVM(failed, booter); c != failed {
+				t.Errorf("a failed line was replaced: %+v", c)
+			}
+			swap(t, &geteuid, func() int { return 0 })
+			if c := rootlessKVM(pass, booter); c.State != statePass {
+				t.Errorf("root: %+v", c)
+			}
+			swap(t, &geteuid, func() int { return 1000 })
+			swap(t, &hostOS, "darwin")
+			if c := rootlessKVM(pass, booter); c.State != statePass {
+				t.Errorf("macOS: %+v", c)
+			}
+		})
 	}
 }
