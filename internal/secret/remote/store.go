@@ -96,11 +96,11 @@ func (s *Store) Write(name string, value []byte, p keyring.Provenance, update bo
 	if err != nil {
 		return err
 	}
-	if len(value) > MaxValue {
+	if limit := valueCap(name); len(value) > limit {
 		// Before the driver, so the size is refused with Brig's message and
 		// no value leaves the host only to be turned away.
 		return fmt.Errorf("the value of %q is %d bytes, and the remote secret store takes at most %d",
-			name, len(value), MaxValue)
+			name, len(value), limit)
 	}
 	mode, op := CreateOnly, "creating"
 	if update {
@@ -115,6 +115,16 @@ func (s *Store) Write(name string, value []byte, p keyring.Provenance, update bo
 		return s.fail(ctx, op, name, value, err)
 	}
 	return nil
+}
+
+// valueCap is the largest value name may hold: MaxValue for a renewal
+// journal, and MaxSecretValue, which leaves room for the journal, for a
+// secret.
+func valueCap(name string) int {
+	if strings.HasSuffix(name, keyring.JournalSuffix) {
+		return MaxValue
+	}
+	return MaxSecretValue
 }
 
 // Read returns the provider's current value of name, or ErrNotFound.

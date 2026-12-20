@@ -143,9 +143,9 @@ func TestWithContextReachesTheDriver(t *testing.T) {
 func TestRefusalsComeBeforeTheDriver(t *testing.T) {
 	d := newSpy()
 	s := open(t, d)
-	over := make([]byte, remote.MaxValue+1)
+	over := make([]byte, remote.MaxSecretValue+1)
 	err := s.Create("big", over)
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprint(remote.MaxValue+1)) || !strings.Contains(err.Error(), fmt.Sprint(remote.MaxValue)) {
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprint(remote.MaxSecretValue+1)) || !strings.Contains(err.Error(), fmt.Sprint(remote.MaxSecretValue)) {
 		t.Errorf("a value over the cap: %v, want the size and the cap", err)
 	}
 	if err := s.Write("big", over, keyring.Provenance{}, true); err == nil {

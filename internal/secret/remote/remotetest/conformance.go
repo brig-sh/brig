@@ -148,15 +148,15 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 
 	t.Run("ValueAtTheCapAndOneByteOver", func(t *testing.T) {
 		s, _, _ := open(t, newDriver)
-		at := bytes.Repeat([]byte{'v'}, remote.MaxValue)
+		at := bytes.Repeat([]byte{'v'}, remote.MaxSecretValue)
 		must(t, s.Create("at-cap", at))
 		readIs(t, s, "at-cap", at)
-		over := bytes.Repeat([]byte{'w'}, remote.MaxValue+1)
+		over := bytes.Repeat([]byte{'w'}, remote.MaxSecretValue+1)
 		err := s.Create("over-cap", over)
 		if err == nil {
 			t.Fatal("Create of a value one byte over the cap succeeded")
 		}
-		for _, want := range []string{strconv.Itoa(remote.MaxValue + 1), strconv.Itoa(remote.MaxValue)} {
+		for _, want := range []string{strconv.Itoa(remote.MaxSecretValue + 1), strconv.Itoa(remote.MaxSecretValue)} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("the error %q does not state %s", err, want)
 			}
@@ -167,6 +167,30 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 			t.Fatal("Update with a value one byte over the cap succeeded")
 		}
 		readIs(t, s, "at-cap", at)
+	})
+
+	// A renewal journal holds its secret's document in base64, so it keeps
+	// the full cap, and a secret's cap leaves room for it. The provider
+	// must take a journal at the full cap.
+	t.Run("JournalAtTheFullCapAndOneByteOver", func(t *testing.T) {
+		s, _, _ := open(t, newDriver)
+		journal := keyring.JournalName("at-cap")
+		at := bytes.Repeat([]byte{'j'}, remote.MaxValue)
+		must(t, s.Create(journal, at))
+		readIs(t, s, journal, at)
+		must(t, s.Update(journal, at))
+		over := bytes.Repeat([]byte{'k'}, remote.MaxValue+1)
+		err := s.Update(journal, over)
+		if err == nil {
+			t.Fatal("Update of a journal one byte over the full cap succeeded")
+		}
+		for _, want := range []string{strconv.Itoa(remote.MaxValue + 1), strconv.Itoa(remote.MaxValue)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error %q does not state %s", err, want)
+			}
+		}
+		noValue(t, err, over)
+		readIs(t, s, journal, at)
 	})
 
 	// List returns names, decoded, and never a value: neither the adapter's
