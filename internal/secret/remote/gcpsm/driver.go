@@ -31,11 +31,21 @@ const (
 // and renewal clears a journal that reads as damaged: read so, the journal
 // another process was creating was deleted under it. A version normally
 // follows within a second; two minutes covers a slow network and the
-// cleanup delete's own bound (cleanupTimeout). The service's clock can be
-// ahead of the host's, so a createTime in the future is young too. An older
-// one, or one that is missing or does not parse, is a create that stopped
-// half way: damaged.
+// cleanup delete's own bound (cleanupTimeout). An older one, or one that is
+// missing or does not parse, is a create that stopped half way: damaged.
 const creating = 2 * time.Minute
+
+// clockLead is how far ahead of the host's clock a createTime may be and
+// still count as young: the service's clock can lead a little. One further
+// ahead means that the host's clock is wrong, and its age cannot be told. It
+// reads as damaged: taken as young, a half-made secret would read as not found,
+// with every create of it saying it exists, for as long as the clock lags.
+const clockLead = 30 * time.Second
+
+// patchTries bounds how often an update writes its annotations. Each refusal
+// means that another writer's patch landed, so more than a few are not
+// expected; the annotations are best-effort and the value is already in.
+const patchTries = 5
 
 // cleanupTimeout bounds the delete that undoes a half-made create. It runs
 // even when the caller's context has ended, since the caller is owed a
@@ -130,8 +140,10 @@ func (d *Driver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error
 		if gerr := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &got); gerr != nil {
 			return nil, remote.Meta{}, gerr
 		}
-		if created, perr := time.Parse(time.RFC3339Nano, got.CreateTime); perr == nil && d.now().Sub(created) < creating {
-			return nil, remote.Meta{}, remote.ErrNotFound
+		if created, perr := time.Parse(time.RFC3339Nano, got.CreateTime); perr == nil {
+			if age := d.now().Sub(created); age >= -clockLead && age < creating {
+				return nil, remote.Meta{}, remote.ErrNotFound
+			}
 		}
 		return nil, remote.Meta{}, remote.ErrDamaged
 	}
@@ -249,26 +261,30 @@ func withOthers(own, a map[string]string) map[string]string {
 // writer's provenance on the second writer's value whenever the second
 // writer's version was the newer, and renewal reads the expiry from that
 // provenance. So a stale refusal reads the secret again and lists the newest
-// version, and patches once more with the fresh etag only while the newest
-// is still the version this update added. The read comes first: a writer
+// version, and patches again with the fresh etag, for as long as the newest
+// is still the version this update added and at most patchTries times in all:
+// with three writers, an older one's second patch can land before the newest
+// one's. The read comes first: a writer
 // that adds a version after the list then patches with the etag this retry
 // also holds, and one of the two patches is refused, so a newer writer's
 // provenance is never replaced. When another version is newer, its writer's
-// provenance is the right one, and nothing is patched. One retry only.
+// provenance is the right one, and nothing is patched.
 func (d *Driver) patchAnnotations(ctx context.Context, id string, own map[string]string, s secret, version added) {
-	err := d.patch(ctx, id, withOthers(own, s.Annotations), s.Etag)
-	var e *apiError
-	if !errors.As(err, &e) || e.code != http.StatusBadRequest || e.status != "FAILED_PRECONDITION" {
-		return
+	for try := 1; ; try++ {
+		err := d.patch(ctx, id, withOthers(own, s.Annotations), s.Etag)
+		var e *apiError
+		if !errors.As(err, &e) || e.code != http.StatusBadRequest || e.status != "FAILED_PRECONDITION" || try == patchTries {
+			return
+		}
+		// A new value: a field the answer leaves out must not keep the old one.
+		s = secret{}
+		if err := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &s); err != nil {
+			return
+		}
+		if !d.isNewest(ctx, id, version) {
+			return
+		}
 	}
-	var fresh secret
-	if err := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &fresh); err != nil {
-		return
-	}
-	if !d.isNewest(ctx, id, version) {
-		return
-	}
-	_ = d.patch(ctx, id, withOthers(own, fresh.Annotations), fresh.Etag)
 }
 
 // patch sends one patch of id's annotations under etag.

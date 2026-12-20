@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -494,7 +495,8 @@ func TestAYoungSecretWithNoVersionIsNotFound(t *testing.T) {
 	}{
 		"made a moment ago":         {at(-time.Second), remote.ErrNotFound},
 		"made just under 2m ago":    {at(-creating + time.Second), remote.ErrNotFound},
-		"made ahead of the host":    {at(5 * time.Minute), remote.ErrNotFound},
+		"made ahead of the host":    {at(clockLead), remote.ErrNotFound},
+		"made too far ahead of it":  {at(clockLead + time.Second), remote.ErrDamaged},
 		"made 2m ago":               {at(-creating), remote.ErrDamaged},
 		"made an hour ago":          {at(-time.Hour), remote.ErrDamaged},
 		"with no createTime":        {text(""), remote.ErrDamaged},
@@ -913,6 +915,60 @@ func TestOverlappingUpdatesLeaveTheProvenanceOfTheValue(t *testing.T) {
 			}
 			if string(v) != "value-"+tc.want || meta.From != tc.want {
 				t.Fatalf("the secret reads %q with the provenance of %q; want %q with its own", v, meta.From, "value-"+tc.want)
+			}
+		})
+	}
+}
+
+// The newest writer's patch is tried again each time another patch lands
+// before it, as older writers' retries do, and not without end.
+func TestTheNewestWriterPatchesUntilItLands(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		refusals, patches int
+		want              string
+	}{
+		{2, 3, "this"},
+		{patchTries - 1, patchTries, "this"},
+		{patchTries + 3, patchTries, "older"},
+	} {
+		t.Run(fmt.Sprintf("%d refusals", tc.refusals), func(t *testing.T) {
+			f := newFake(t)
+			this, older := f.driver(t), f.driver(t)
+			const id = "brig-s-gh--token"
+			if err := this.Put(ctx, id, []byte("value-0"), remote.Meta{From: "first"}, remote.CreateOnly); err != nil {
+				t.Fatal(err)
+			}
+			left := tc.refusals
+			var arm func()
+			arm = func() {
+				f.lockedSet(func() {
+					f.beforeCall = "PATCH"
+					f.before = func() {
+						var s secret
+						if err := older.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &s); err != nil {
+							t.Error(err)
+						}
+						if err := older.patch(ctx, id, older.annotations(remote.Meta{From: "older"}), s.Etag); err != nil {
+							t.Error(err)
+						}
+						if left--; left > 0 {
+							arm()
+						}
+					}
+				})
+			}
+			arm()
+			if err := this.Put(ctx, id, []byte("value-this"), remote.Meta{From: "this"}, remote.UpdateOnly); err != nil {
+				t.Fatal(err)
+			}
+			f.lockedSet(func() { f.before = nil })
+			if n := f.callsMatching("PATCH") - (tc.refusals - max(left, 0)); n != tc.patches {
+				t.Errorf("this update sent %d patches, want %d", n, tc.patches)
+			}
+			v, meta, err := this.Get(ctx, id)
+			if err != nil || string(v) != "value-this" || meta.From != tc.want {
+				t.Errorf("Get = %q from %q, %v; want value-this from %q", v, meta.From, err, tc.want)
 			}
 		})
 	}

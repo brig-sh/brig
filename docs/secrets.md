@@ -1049,8 +1049,8 @@ The limits:
   `secretmanager.versions.destroy` keeps every superseded version readable.
   An `update` never destroys a version newer than its own, so two that
   overlap leave the later one's value, and the provenance written with it:
-  an `update` whose annotations are refused because the other wrote first
-  writes them once more while its value is the newest.
+  an `update` whose annotations are refused because another wrote first
+  writes them again while its value is the newest, at most five times in all.
   The broker writes a renewed credential back the same way. `delete`
   deletes the secret and every version.
 - A create is two requests: it makes the secret, then adds its value. If
@@ -1060,7 +1060,9 @@ The limits:
   it exists, `update` stores a value in it, `delete` removes it, and renewal
   clears such a journal. A younger one reads as missing, since it can be
   another process's create between its two requests, so renewal leaves that
-  journal alone; `create` still says it exists.
+  journal alone; `create` still says it exists. If the host's clock is more
+  than 30 seconds behind the service's, a new secret with no value reads as
+  damaged.
 - `brig secret ls` shows when Brig last wrote a value. A secret written
   outside Brig shows `-`.
 
