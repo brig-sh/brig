@@ -668,3 +668,128 @@ func TestLinuxHullServesARouteOnlyOnHvi(t *testing.T) {
 		}
 	}
 }
+
+// The monitor asked for is the one hull on Linux boots: named once on the
+// command line Run hands hull, and the one brig plan names. vz, which macOS
+// alone has, and no setting at all boot on the bundle's hvi. Offline, so a
+// monitor other than hvi needs no gateway. A monitor urunc does not run is
+// refused by name, by CanRun, by the command line and by Run, and hull is
+// never started for it. firecracker is refused by name too, by Run before
+// hull is started: it has no shared filesystem, and every brig run shares
+// its workspace (see linuxHullShareMonitors).
+func TestLinuxHullRunsTheHypervisorAsked(t *testing.T) {
+	spec := func(hv string) RunSpec {
+		return RunSpec{Name: "brig-s", Image: "img", Net: "none", GenericBoot: true, Hypervisor: hv,
+			BootAssets: BootAssets{Kernel: "/assets/vmlinux", Initrd: "/assets/initrd"}}
+	}
+	for asked, want := range map[string]string{
+		"":                 "hvi",
+		"vz":               "hvi",
+		"hvi":              "hvi",
+		"cloud-hypervisor": "cloud-hypervisor",
+		"qemu":             "qemu",
+	} {
+		t.Run("hypervisor="+asked, func(t *testing.T) {
+			h, d := newLinuxHullDouble(t, egressHelp, "0")
+			if err := h.CanRun(spec(asked)); err != nil {
+				t.Errorf("CanRun refused it: %v", err)
+			}
+			if err := h.Run(spec(asked)); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			var run string
+			for _, line := range strings.Split(strings.TrimSpace(d.calls()), "\n") {
+				if strings.HasPrefix(line, "run ") {
+					if run != "" {
+						t.Fatalf("hull was asked to boot twice: %q", d.calls())
+					}
+					run = line
+				}
+			}
+			if !strings.Contains(run, " --hypervisor "+want+" ") {
+				t.Errorf("want monitor %s: %s", want, run)
+			}
+			if n := strings.Count(run, "--hypervisor"); n != 1 {
+				t.Errorf("the monitor is named %d times, want once: %s", n, run)
+			}
+			if b := h.Backend(spec(asked)); b != want {
+				t.Errorf("Backend says %q, the run boots %q", b, want)
+			}
+		})
+	}
+
+	h, d := newLinuxHullDouble(t, egressHelp, "0")
+	if err := h.CanRun(spec("bhyve")); err == nil || !strings.Contains(err.Error(), "bhyve") {
+		t.Errorf("an unknown monitor must be refused by name: %v", err)
+	}
+	if _, _, err := linuxRunArgs(spec("bhyve"), "", "", nil); err == nil {
+		t.Error("linuxRunArgs must refuse an unknown monitor too")
+	}
+	for _, hv := range []string{"bhyve", "firecracker"} {
+		if err := h.Run(spec(hv)); err == nil || !strings.Contains(err.Error(), hv) {
+			t.Errorf("Run must refuse %s by name: %v", hv, err)
+		}
+	}
+	if got := d.calls(); got != "" {
+		t.Errorf("hull was started for a monitor it does not boot: %q", got)
+	}
+}
+
+// A window is refused before hull is started at all, with why hull on Linux
+// cannot show one and where it can. Nothing of the run is spent on a boot
+// that cannot be what was asked: no gateway, no probe, no `hull run`.
+func TestLinuxHullRefusesGUIBeforeRunning(t *testing.T) {
+	for _, net := range []string{"", "isolated", "none"} {
+		h, d := newLinuxHullDouble(t, egressHelp, "0")
+		spec := linuxBootSpec()
+		spec.Net, spec.GUI = net, true
+		err := h.Run(spec)
+		if err == nil {
+			t.Fatalf("net %q: a GUI profile was not refused", net)
+		}
+		if got := d.calls(); got != "" {
+			t.Errorf("net %q: hull was started before the refusal: %q", net, got)
+		}
+		if !strings.Contains(err.Error(), "cannot display on Linux") {
+			t.Errorf("net %q: the refusal does not say why this path cannot show a window: %v", net, err)
+		}
+		if !strings.Contains(err.Error(), "macOS") {
+			t.Errorf("net %q: the refusal does not point at where it can run: %v", net, err)
+		}
+	}
+}
+
+// urunc builds the overlay root from an overlayfs snapshot and formats it
+// with mke2fs, whichever client hands it the container. On devmapper, or with
+// no mke2fs, there is none: doctor says why, the run hands urunc none by
+// default, and a run that asks for it is refused by name.
+func TestLinuxHullOverlayRoot(t *testing.T) {
+	overlayHost(t)
+	h := linuxHull()
+	if got := OverlayRootFor(h); !got.Available {
+		t.Fatalf("everything there: %+v", got)
+	}
+	asked := RunSpec{Name: "brig-s", Image: "img", GenericBoot: true, RootfsMode: RootfsModeOverlayBlock}
+	refused := func(why string) {
+		t.Helper()
+		if mode, _ := linuxHullRootfsMode(RunSpec{GenericBoot: true}); mode != "" {
+			t.Errorf("%s: the run hands urunc %q by default", why, mode)
+		}
+		if err := h.CanRun(asked); err == nil || !strings.Contains(err.Error(), why) {
+			t.Errorf("an overlay root asked for: want a refusal naming %q, got %v", why, err)
+		}
+	}
+
+	t.Setenv("CONTAINERD_SNAPSHOTTER", "devmapper")
+	if got := OverlayRootFor(h); got.Available || !strings.Contains(got.Why, "devmapper (CONTAINERD_SNAPSHOTTER)") {
+		t.Errorf("devmapper: %+v", got)
+	}
+	refused("devmapper")
+	t.Setenv("CONTAINERD_SNAPSHOTTER", "")
+
+	lookMke2fs = func() bool { return false }
+	if got := OverlayRootFor(h); got.Available || !strings.Contains(got.Why, "e2fsprogs") {
+		t.Errorf("no mke2fs: %+v", got)
+	}
+	refused("e2fsprogs")
+}
