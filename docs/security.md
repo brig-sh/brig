@@ -797,8 +797,11 @@ So a process that runs as you can do these things to a granted target:
 No control call answers with a value, so the socket does not give a grant
 back. A registration of other routes under the sandbox's name, such as one
 that points the route at another upstream, drops the grants of the sandbox
-before it takes effect, so it does not receive a value that was placed for
-the earlier upstream.
+when the broker takes it. Until they are dropped the broker refuses them to
+the requests of the new registration, so the new upstream does not receive a
+value that was placed for the earlier one. A registration that the broker
+refuses changes nothing: the registration before it keeps serving, with its
+grants.
 
 **What a grant is bound to.** A grant is bound to the registration of the
 sandbox under its name, and to one route or one MCP server of it. The broker

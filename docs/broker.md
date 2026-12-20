@@ -1013,10 +1013,12 @@ server until its own registration goes. `brig stop`, `brig rm` and a
 revocation remove both. The same registration again changes nothing, as
 [the control protocol](#control-protocol) says, so it keeps the grants too:
 every `brig sh` and exec into a running sandbox registers it again with the
-same routes, and would otherwise drop the grant each time. The broker knows
-a sandbox by its name and knows no boot of it. See
-[Granted credentials](security.md#granted-credentials) for what follows from
-that.
+same routes, and would otherwise drop the grant each time. A registration
+of other routes that the broker refuses, such as one that names a route
+twice, changes nothing either: the registration before it keeps serving,
+and its grants stay. The broker knows a sandbox by its name and knows no
+boot of it. See [Granted credentials](security.md#granted-credentials) for
+what follows from that.
 
 A grant is used only by the registration it was placed for. The broker
 numbers each registration it takes, records the number on the grant, and
