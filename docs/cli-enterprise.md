@@ -343,6 +343,26 @@ restart, and the tokens minted before it stop working. That holds in an
 outage too. The narrower server is then registered when the deployment
 answers again.
 
+The broker keeps the registration only when its credential is the lease's
+own: one registered for the lease's server, signing in at the deployment the
+lease names. A sandbox can hold another credential for the same server. It
+was started with your own identical `nofire` server before the lease named
+it, or under a lease from a deployment the host was enrolled with before.
+Brig does not let that credential answer for the lease's server while the
+lease's deployment is unreachable. The call removes the registration and
+says so:
+
+```
+brig: the MCP server nofire does not stay in this sandbox: the credential broker holds a credential for it that is not the one that signs in at https://nofire.example.com, so the registration it holds is removed
+```
+
+The MCP token of the agent that is already running stops working, and the
+sandbox has no `nofire` server until a call reaches the lease's deployment.
+A `brig-broker` that was started by an earlier Brig does not know how a
+lease's server is marked, and refuses to register it. The broker exits when
+its last sandbox is removed, so run `brig stop` on your running sandboxes
+once after an upgrade.
+
 Your own `nofire` server stays out of the run in these cases too, so the run
 does not fall back to a wider tool list. A local policy of yours that names
 an MCP server still refuses a run of another profile, as it does without a

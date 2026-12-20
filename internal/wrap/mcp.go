@@ -449,13 +449,26 @@ func (c *Config) serveMCP() error {
 // cmd/brig-broker). The sandbox then still has the server, and its MCP
 // configuration names it.
 //
-// The broker refuses that registration in two cases, and each goes on as
+// The broker refuses that registration in three cases, and each goes on as
 // serveMCP does. With none to keep, a server with no credential and no
 // source cannot be registered, and the servers that are served are
 // registered alone. With another one, the set changed since: the set
 // declares another tool list, or the person changed their servers. The
 // registration is then replaced, which is how a narrower list from the
 // organization reaches a sandbox with no restart, in an outage too.
+//
+// The third is a registration of the same servers whose source is not the
+// set's own. The broker compares servers and not sources, and the source it
+// holds can be the person's own for an identical server, at the deployment
+// brig login uses, or the set's from a deployment the host was enrolled with
+// before. Kept, it would answer for the set's server with a credential of
+// another deployment until a run reached the set's own. So each server of
+// the set is registered as the set's, with the deployment the set names
+// (see mcpSandbox), and the broker keeps a source only when it was
+// registered as the same (keepMCP in cmd/brig-broker). Otherwise it refuses,
+// the registration is removed here as one of other servers is, and the
+// server is not served until its deployment answers. The call says so: the
+// agent already running loses a server it had.
 func (c *Config) serveLiveMCP() error {
 	if len(c.mcpUnserved) == 0 {
 		return c.serveMCP()
@@ -469,6 +482,11 @@ func (c *Config) serveLiveMCP() error {
 	added, err := b.RegisterMCP(reg)
 	var ref *injector.RefusedError
 	if errors.As(err, &ref) && ref.Kind != injector.RefusalRevoked {
+		if ref.Kind == injector.RefusalMCPSource {
+			c.warnf("%s in this sandbox: the credential broker holds a credential for it that is not the one %s, "+
+				"so the registration it holds is removed", unservedNames(c.mcpUnserved, "does not stay", "do not stay"),
+				c.suppliedSignIn())
+		}
 		// Nothing to keep. A registration of other servers must not outlive
 		// this call when no server is left to replace it with.
 		if len(c.mcp) == 0 {
@@ -479,10 +497,8 @@ func (c *Config) serveLiveMCP() error {
 	if err := c.takeMCP(b, added, err); err != nil {
 		return err
 	}
-	var kept []string
 	for _, e := range c.mcpUnserved {
 		name := e.Server.Name
-		kept = append(kept, name)
 		if !slices.ContainsFunc(c.mcpEntries, func(o MCPEntry) bool { return o.Name == name }) {
 			c.mcpEntries = append(c.mcpEntries, c.mcpEntry(name))
 		}
@@ -490,15 +506,32 @@ func (c *Config) serveLiveMCP() error {
 	// Load said the server is not applied, which is true of this call's
 	// credential and not of the sandbox. Said, so the two lines do not leave
 	// the person thinking the running agent lost it.
-	what := "the MCP server " + printable(kept[0]) + " stays"
-	if len(kept) > 1 {
-		for i, name := range kept {
-			kept[i] = printable(name)
-		}
-		what = "the MCP servers " + strings.Join(kept, ", ") + " stay"
-	}
-	c.warnf("%s in this sandbox as it was started with: the credential broker keeps the registration it holds", what)
+	c.warnf("%s in this sandbox as it was started with: the credential broker keeps the registration it holds",
+		unservedNames(c.mcpUnserved, "stays", "stay"))
 	return nil
+}
+
+// unservedNames opens a line about servers, the unserved servers of a
+// supplied set: "the MCP server x <one>", or "the MCP servers x, y <many>".
+func unservedNames(servers []policy.MCPEntry, one, many string) string {
+	names := make([]string, len(servers))
+	for i, e := range servers {
+		names[i] = printable(e.Server.Name)
+	}
+	if len(names) == 1 {
+		return "the MCP server " + names[0] + " " + one
+	}
+	return "the MCP servers " + strings.Join(names, ", ") + " " + many
+}
+
+// suppliedSignIn says whose credential the servers of the supplied set are
+// served with, to end "a credential that is not the one ...": the sign-in to
+// the deployment the set names, or the set's own when it names none.
+func (c *Config) suppliedSignIn() string {
+	if c.mcpDeployment == "" {
+		return "its policy source supplies"
+	}
+	return "that signs in at " + printable(c.mcpDeployment)
 }
 
 // mcpDeclared are the MCP servers this run declares, served and unserved, in
@@ -520,7 +553,8 @@ func (c *Config) mcpDeclared() []policy.MCPEntry {
 }
 
 // mcpSandbox is the registration of servers for this sandbox, each with the
-// credential source the build gave it, if any.
+// credential source the build gave it, if any, and each server of the
+// supplied set marked as the set's.
 func (c *Config) mcpSandbox(servers []policy.MCPEntry) (injector.MCPSandbox, error) {
 	router, ok := c.Runtime.(runtime.BrigInternalRouter)
 	if !ok {
@@ -537,6 +571,14 @@ func (c *Config) mcpSandbox(servers []policy.MCPEntry) (injector.MCPSandbox, err
 		sv := injector.MCPServer{Policy: e.Policy, Server: e.Server}
 		if src := mcpSourceFor(e, c.mcpSources); src != nil {
 			sv.Source = &injector.MCPSource{URL: src.URL, Args: slices.Clone(src.Args)}
+		}
+		// A server of the supplied set is registered as the set's, served or
+		// not. With its source that marks the source as the set's own. With
+		// none, in an outage, it tells the broker which source it may keep:
+		// one that was registered as the same set's, and never the person's
+		// own for an identical server or one of another deployment.
+		if slices.Contains(c.mcpSupplied, e.Server.Name) {
+			sv.Supplied = &injector.MCPSupplied{Deployment: c.mcpDeployment}
 		}
 		reg.Servers = append(reg.Servers, sv)
 	}

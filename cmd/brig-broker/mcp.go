@@ -103,9 +103,17 @@ type mcpServers struct {
 // registration of the same servers with a source replaces the stored one in
 // place, and one without keeps it, so neither revokes the running agent's
 // token. source holds nil for a server with no source.
+//
+// supplied is what the registration that carried the stored source said of
+// the server: the injector.MCPSupplied of a server of a supplied set, or nil
+// for a server of the person's. It says whose credential source holds, which
+// the source alone does not: its arguments mean nothing to the broker. It is
+// stored with source and read by keepMCP, both under s.mu. On the data of a
+// registration that is being judged, it is what that registration names.
 type mcpServer struct {
-	server v1alpha1.MCPServer
-	source *atomic.Pointer[mcpproxy.Source]
+	server   v1alpha1.MCPServer
+	source   *atomic.Pointer[mcpproxy.Source]
+	supplied *atomic.Pointer[injector.MCPSupplied]
 }
 
 // sameMCP reports whether two registrations name the same workload and the
@@ -124,9 +132,69 @@ func sameMCP(prev, next any) bool {
 	return true
 }
 
-// updateMCP takes into prev each source next carries, for a registration
-// sameMCP accepted, and drops the cached token of a source no registration
-// uses any more. s.mu is held.
+// foreignSourceError refuses a registration that would keep a credential
+// source that is not its own. See keepMCP.
+type foreignSourceError struct{ server, want, held string }
+
+func (e foreignSourceError) Error() string {
+	return fmt.Sprintf("mcp %s: the registration names it a server of %s and carries no credential source, and "+
+		"the source held for it is of %s", e.server, e.want, e.held)
+}
+
+// suppliedBy names whose credential source a server's is, for a refusal:
+// the supplied set by the deployment it signs in at, or a policy of the
+// person's. A deployment comes from the control socket and is quoted, so it
+// cannot make the refusal read as something else.
+func suppliedBy(sup *injector.MCPSupplied) string {
+	switch {
+	case sup == nil:
+		return "a policy on this host"
+	case sup.Deployment == "":
+		return "a supplied policy that names no deployment"
+	}
+	return fmt.Sprintf("a supplied policy that signs in at %q", sup.Deployment)
+}
+
+// keepMCP refuses a registration sameMCP accepted that would keep, for a
+// server of a supplied set, a credential source that is not that set's own.
+//
+// brig registers the servers of a supplied set with no source when the
+// deployment that names their address does not answer, so that the source
+// held, and the token of the agent already running, outlive the outage. But
+// sameMCP compares servers, not sources, and the source held can be another
+// one for the same server: the person's own nofire server at the deployment
+// brig login uses, registered before the set named the preset, or the set's
+// own from a deployment the host was enrolled with before. Kept, it would
+// answer for the set's server with a credential of another deployment until
+// a run reached the set's own.
+//
+// So a registration that names a supplied set for a server and carries no
+// source keeps the source held only when that source was registered for the
+// same: a supplied set that signs in at the same deployment. A registration
+// that names no set keeps the source held as it always did, which is how
+// brigd registers. One that carries a source replaces the one held, and has
+// nothing to keep. s.mu is held.
+func keepMCP(prev, next any) error {
+	p, n := prev.(mcpServers), next.(mcpServers)
+	for name, ns := range n.servers {
+		want := ns.supplied.Load()
+		held := p.servers[name]
+		// A server with no source held is served with the secret it names,
+		// and sameMCP found the two servers equal, the secret included.
+		if want == nil || ns.source.Load() != nil || held.source.Load() == nil {
+			continue
+		}
+		if by := held.supplied.Load(); by == nil || *by != *want {
+			return foreignSourceError{server: name, want: suppliedBy(want), held: suppliedBy(by)}
+		}
+	}
+	return nil
+}
+
+// updateMCP takes into prev each source next carries, with what next says of
+// whose it is, for a registration sameMCP accepted and keepMCP did not
+// refuse, and drops the cached token of a source no registration uses any
+// more. s.mu is held.
 func (s *server) updateMCP(prev, next any) {
 	p, n := prev.(mcpServers), next.(mcpServers)
 	var replaced []mcpproxy.Source
@@ -135,6 +203,7 @@ func (s *server) updateMCP(prev, next any) {
 		if src == nil {
 			continue
 		}
+		p.servers[name].supplied.Store(ns.supplied.Load())
 		if old := p.servers[name].source.Swap(src); old != nil {
 			replaced = append(replaced, *old)
 		}
@@ -200,6 +269,7 @@ func (s *server) mcpService(hostKey []byte) *guestService {
 		tokenType: mcpTokenType,
 		hostKey:   hostKey,
 		same:      sameMCP,
+		keeps:     keepMCP,
 		update:    s.updateMCP,
 		fresh:     freshMCP,
 		dropped:   s.droppedMCP,
@@ -330,7 +400,12 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 			source.Store(&mcpproxy.Source{URL: src.URL, Args: slices.Clone(src.Args)})
 			sources = append(sources, *source.Load())
 		}
-		servers[e.Name] = mcpServer{server: e, source: source}
+		// Copied, so the registration holds nothing of the request.
+		supplied := new(atomic.Pointer[injector.MCPSupplied])
+		if sup := sv.Supplied; sup != nil {
+			supplied.Store(&injector.MCPSupplied{Deployment: sup.Deployment})
+		}
+		servers[e.Name] = mcpServer{server: e, source: source, supplied: supplied}
 	}
 	data := mcpServers{workload: secret.Workload{Sandbox: req.ID, Profile: req.Profile}, servers: servers}
 	resp, status, err := s.registerService(mcpKind, req.ID, internal, data)
@@ -374,12 +449,18 @@ func (s *server) mintMCP(w http.ResponseWriter, r *http.Request) {
 
 // serviceRefusal answers a refused registration or mint with status. A
 // revoked sandbox is a 403 with the revoked refusal header, so brig names
-// the revocation as it does for a refused registration of routes.
+// the revocation as it does for a refused registration of routes. A
+// registration keepMCP refused carries the mcp-source header on its 409, so
+// brig can tell the person why a server left a running sandbox, where any
+// other 409 is a set of servers that changed.
 func serviceRefusal(w http.ResponseWriter, err error, status int) {
 	var rev revokedError
 	if errors.As(err, &rev) {
 		w.Header().Set(injector.RefusalHeader, injector.RefusalRevoked)
 		status = http.StatusForbidden
+	}
+	if errors.As(err, new(foreignSourceError)) {
+		w.Header().Set(injector.RefusalHeader, injector.RefusalMCPSource)
 	}
 	http.Error(w, err.Error(), status)
 }

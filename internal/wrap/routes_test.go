@@ -155,9 +155,16 @@ func (f *fakeBroker) refuseRevoked(id string) error {
 //
 // A credential source is not part of what makes servers the same, as in the
 // broker (sameMCP in cmd/brig-broker): the same servers with a source take
-// it in place, and without one keep the source held. A first registration
-// with a preset server that has neither a credential nor a source is
-// refused, as freshMCP refuses it there.
+// it in place, and without one keep the source held. Neither is the policy
+// that declares a server, which the broker does not hold, nor whether the
+// server is of a supplied set. A first registration with a preset server
+// that has neither a credential nor a source is refused, as freshMCP refuses
+// it there.
+//
+// A server registered as a supplied set's, with no source, keeps the source
+// held only when that source was registered as the same set's, as keepMCP
+// decides there. Any other is refused with RefusalMCPSource, and the
+// registration held stays as it was.
 func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, error) {
 	if f.registerErr != nil {
 		return injector.AddResponse{}, f.registerErr
@@ -166,12 +173,15 @@ func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, e
 		return injector.AddResponse{}, err
 	}
 	f.calls = append(f.calls, "register mcp "+s.ID)
+	// bare is a registration as sameMCP compares it: the workload, and the
+	// servers by name, in no order.
 	bare := func(in injector.MCPSandbox) injector.MCPSandbox {
 		out := in
 		out.Servers = slices.Clone(in.Servers)
 		for i := range out.Servers {
-			out.Servers[i].Source = nil
+			out.Servers[i].Source, out.Servers[i].Supplied, out.Servers[i].Policy = nil, nil, ""
 		}
+		slices.SortFunc(out.Servers, func(a, b injector.MCPServer) int { return cmp.Compare(a.Server.Name, b.Server.Name) })
 		return out
 	}
 	old, held := f.mcp[s.ID]
@@ -180,10 +190,26 @@ func (f *fakeBroker) RegisterMCP(s injector.MCPSandbox) (injector.AddResponse, e
 			Message: "sandbox " + s.ID + " is registered for mcp with other settings"}
 	}
 	if held {
+		was := map[string]injector.MCPServer{}
+		for _, sv := range old.Servers {
+			was[sv.Server.Name] = sv
+		}
+		for _, sv := range s.Servers {
+			had := was[sv.Server.Name]
+			if sv.Supplied == nil || sv.Source != nil || had.Source == nil {
+				continue
+			}
+			if had.Supplied == nil || *had.Supplied != *sv.Supplied {
+				return injector.AddResponse{}, &injector.RefusedError{Status: http.StatusConflict,
+					Kind:    injector.RefusalMCPSource,
+					Message: "mcp " + sv.Server.Name + ": the source held for it is not of the supplied policy the registration names"}
+			}
+		}
 		s.Servers = slices.Clone(s.Servers)
 		for i := range s.Servers {
 			if s.Servers[i].Source == nil {
-				s.Servers[i].Source = old.Servers[i].Source
+				had := was[s.Servers[i].Server.Name]
+				s.Servers[i].Source, s.Servers[i].Supplied = had.Source, had.Supplied
 			}
 		}
 	}
