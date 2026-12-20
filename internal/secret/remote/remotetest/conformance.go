@@ -566,6 +566,22 @@ const (
 	echoJSONNoHTML
 )
 
+// jsonBody is the request body {"data": v} as an encoder writes it, with
+// HTML escaping on or off. The encoder writes the whole body: quoting the
+// value by hand would be the wrong way to build one, and reads as such to a
+// code scanner.
+func jsonBody(v []byte, escapeHTML bool) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(struct {
+		Data string `json:"data"`
+	}{string(v)}); err != nil {
+		panic(err)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
 type echoError struct{ msg string }
 
 func (e *echoError) Error() string { return e.msg }
@@ -573,9 +589,9 @@ func (e *echoError) Error() string { return e.msg }
 func echo(value []byte, form echoForm) error {
 	switch form {
 	case echoJSON:
-		return &echoError{msg: fmt.Sprintf("provider refused the request body {\"data\":\"%s\"}", jsonString(value, true))}
+		return &echoError{msg: "provider refused the request body " + jsonBody(value, true)}
 	case echoJSONNoHTML:
-		return &echoError{msg: fmt.Sprintf("provider refused the request body {\"data\":\"%s\"}", jsonString(value, false))}
+		return &echoError{msg: "provider refused the request body " + jsonBody(value, false)}
 	}
 	return &echoError{msg: fmt.Sprintf("provider refused the request body {\"data\":%q} (%s, %x, %s)",
 		value, base64.StdEncoding.EncodeToString(value), value, base64.RawURLEncoding.EncodeToString(value))}
