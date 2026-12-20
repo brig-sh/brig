@@ -1797,11 +1797,18 @@ func TestAddMCPOnABrokerWithoutMCP(t *testing.T) {
 // this process, so ensure takes it as running. Its status answers status.
 func liveFakeBroker(t *testing.T, status string) (dir string, calls func() []string) {
 	t.Helper()
+	return liveFakeBrokerAnswering(t, status, 500, "unexpected")
+}
+
+// liveFakeBrokerAnswering is liveFakeBroker whose every other request gets
+// code and body.
+func liveFakeBrokerAnswering(t *testing.T, status string, code int, body string) (dir string, calls func() []string) {
+	t.Helper()
 	dir, calls = controlServer(t, func(method, path string) (int, string) {
 		if method == http.MethodGet && path == "/status" {
 			return 200, status
 		}
-		return 500, "unexpected"
+		return code, body
 	})
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -1906,17 +1913,16 @@ func TestARunReusesABrokerOnTheSameSecretStore(t *testing.T) {
 func TestARevocationReachesABrokerOnAnotherSecretStore(t *testing.T) {
 	status := fmt.Sprintf(`{"pid":%d,"port":1,"sandboxes":["brig-a"],"secretStore":{"BRIG_SECRET_STORE":"gcp-secret-manager",`+
 		`"BRIG_SECRET_STORE_GCP_PROJECT":"my-project","BRIG_SECRET_STORE_PREFIX":"web1"}}`, os.Getpid())
-	dir, calls := controlServer(t, func(method, path string) (int, string) {
-		if method == http.MethodGet && path == "/status" {
-			return 200, status
-		}
-		return 200, "{}"
-	})
+	// The pid file names this process, so the fake is the running broker:
+	// without it ensure would start a real one, with this call's own
+	// settings, and the check under test would never be reached.
+	dir, calls := liveFakeBrokerAnswering(t, status, 200, "{}")
 	setStore(t, "", "", "")
 	if _, err := Revoke(dir, "brig-a", RevokeRequest{}); err != nil {
 		t.Fatalf("Revoke from a shell on another store: %v", err)
 	}
-	if got := calls(); !slices.Contains(got, "POST /sandboxes/brig-a/revoke") {
-		t.Fatalf("calls = %q, want the revocation sent to the running broker", got)
+	got := calls()
+	if len(got) == 0 || got[0] != "GET /status" || !slices.Contains(got, "POST /sandboxes/brig-a/revoke") {
+		t.Fatalf("calls = %q, want the running broker asked for its status and then sent the revocation", got)
 	}
 }
