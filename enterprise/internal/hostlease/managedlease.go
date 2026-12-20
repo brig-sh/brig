@@ -259,7 +259,9 @@ func parseManagedPolicy(raw []byte) (ManagedPolicy, error) {
 	if nonEmptyString(meta["name"], &name) && name != slug {
 		return ManagedPolicy{}, ErrPolicy
 	}
-	p.unreadable = len(doc) != 4 || len(meta) != 1 || name == "" ||
+	// CheckName is called here because the loader does not reach its own call
+	// for a spec with nothing this build enforces.
+	p.unreadable = len(doc) != 4 || len(meta) != 1 || name == "" || v1alpha1.CheckName(slug) != nil ||
 		!nonEmptyString(doc["apiVersion"], &apiVersion) || apiVersion != v1alpha1.APIVersion ||
 		!nonEmptyString(doc["kind"], &kind) || kind != v1alpha1.Kind
 	if p.unreadable {

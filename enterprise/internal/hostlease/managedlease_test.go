@@ -311,6 +311,7 @@ func TestManagedLeaseKeepsALeaseWithAPolicyItCannotLoad(t *testing.T) {
 		"a new document key":          {"newer", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"newer"},"spec":SPEC,"status":{}}`, spec},
 		"a new metadata key":          {"newer", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"labels":{},"name":"newer"},"spec":SPEC}`, spec},
 		"no name":                     {"newer", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{},"spec":SPEC}`, spec},
+		"such a name, routes only":    {"on", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"on"},"spec":SPEC}`, `{"routes":[]}`},
 		"a name YAML reads as a bool": {"on", `{"apiVersion":"brig.sh/v1alpha1","kind":"Policy","metadata":{"name":"on"},"spec":SPEC}`, spec},
 	} {
 		t.Run(name, func(t *testing.T) {
