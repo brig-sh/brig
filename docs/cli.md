@@ -311,6 +311,16 @@ keeps its guest home, which the next run of the ref deletes. `--forget`
 refuses a session of the runtime that Brig finds, which `rm` removes, and
 does not go with `--all`.
 
+`--forget` works with no runtime on `PATH` too. It then forgets a session
+only when the session is recorded on a runtime that Brig would not drive
+here: not the one `BRIG_RUNTIME` names, or with `BRIG_RUNTIME` unset, not
+the default. On Linux with nothing on `PATH` the default could be hull or
+nerdctl, so a session of either is refused, and docker goes with nerdctl.
+The refusal exits `4`. Put the runtime back on `PATH`, or point
+`BRIG_RUNTIME_BIN` at it, and `rm` removes the session. An unknown
+`BRIG_RUNTIME` still exits `4`, and `rm` without `--forget` and `stop` still
+need a runtime.
+
 `rm` and `stop` each take a single ref.
 
 ### `brig ls`
@@ -336,6 +346,10 @@ cannot list its sandbox. Brig refuses its ref under this runtime, so `-q`
 leaves it out. In `brig --json ls` its `state` is `other-runtime`, and
 `recordedRuntime` names the runtime. If that runtime is gone,
 `brig rm --forget <ref>` forgets the session.
+
+With no runtime on `PATH`, `brig ls` lists no sandbox, but still lists the
+sessions that Brig records, each with `on <runtime>`. `brig --json ls` lists
+them the same way, and `-q` prints nothing. Nothing is pruned.
 
 The sessions of [Brigfile targets](brigfile.md#what-brig-ls-shows) follow
 in a second table, with the columns `TARGET`, `SESSION`, `SANDBOX`, `STATE`

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -805,7 +806,8 @@ func dispatch(args []string) error {
 		// person most likely to run it is the one whose runtime is not on PATH.
 		// So it carries on without one, and the report marks that single line
 		// unavailable. plan is a preview of the same kind and answers the same
-		// way.
+		// way. rm --forget touches no runtime, and a host whose runtime is
+		// gone is the one it is for; forgetSession decides what it forgets.
 		// Every other verb needs the runtime to do its work, so they
 		// still fail here, naming what is missing.
 		//
@@ -815,7 +817,7 @@ func dispatch(args []string) error {
 		// surface here as they do for run, naming the real cause. Match the
 		// sentinel, not any error, or a future error type silently rejoins the
 		// swallow.
-		reports := verb == "info" || verb == "plan"
+		reports := verb == "info" || verb == "plan" || (verb == "rm" && rmForget)
 		if !reports || !errors.Is(err, runtime.ErrNoRuntime) {
 			return err
 		}
@@ -2344,8 +2346,14 @@ func listSandboxes(args []string, quiet, jsonOut bool) error {
 		// that -- an empty list, the runtime marked unavailable -- and exits 0, the
 		// same answer the text form gives without the prose a parser would have to
 		// skip.
+		//
+		// But the sessions the index records are still listed, as ls lists the
+		// sessions of another runtime: a host whose runtime is gone is the one
+		// where a reader needs to find a session to forget. Nothing is pruned,
+		// since there is no listing to prune against.
+		rows := recordedRows()
 		if jsonOut {
-			return writeJSONDocument(os.Stdout, "SandboxList", sandboxListData(nil, nil))
+			return writeJSONDocument(os.Stdout, "SandboxList", sandboxListData(rows, nil))
 		}
 		// No runtime on PATH means nothing is running and nothing is holding a
 		// name: there is nothing to list. Answer the question that was asked --
@@ -2362,9 +2370,20 @@ func listSandboxes(args []string, quiet, jsonOut bool) error {
 		if quiet {
 			return nil
 		}
-		printSandboxes(os.Stdout, nil)
-		fmt.Println("(none -- no runtime found on PATH, so there are no sandboxes)")
+		if len(rows) == 0 {
+			printSandboxes(os.Stdout, nil)
+			fmt.Println("(none -- no runtime found on PATH, so there are no sandboxes)")
+			fmt.Printf("  %s\n", strings.TrimPrefix(err.Error(), "no runtime found on PATH: "))
+			return nil
+		}
+		// Rows follow, so "there are no sandboxes" would not be true.
+		fmt.Println("(none -- no runtime found on PATH, so brig lists no sandbox, only the sessions it records)")
 		fmt.Printf("  %s\n", strings.TrimPrefix(err.Error(), "no runtime found on PATH: "))
+		if slices.ContainsFunc(rows, func(r sandboxRow) bool { return !r.projectSandbox }) {
+			fmt.Println()
+			printSandboxes(os.Stdout, rows)
+		}
+		printProjects(os.Stdout, rows)
 		return nil
 	}
 	// ls -q is read by a script and does not lower verbosity, so it is
@@ -2487,6 +2506,29 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 	}
 	sort.Slice(unlisted, func(i, j int) bool { return unlisted[i].name < unlisted[j].name })
 	return append(rows, unlisted...)
+}
+
+// recordedRows is the listing with no runtime: every session the index
+// records, each as a session of another runtime, the rows sandboxRows makes
+// for them when a runtime is found. A target's session carries what the
+// project index records about it.
+func recordedRows() []sandboxRow {
+	projects := map[string]wrap.ProjectSession{}
+	for _, ps := range wrap.ProjectSessions() {
+		projects[ps.Sandbox] = ps
+	}
+	var rows []sandboxRow
+	for _, s := range wrap.OtherRuntimeSessions("") {
+		row := sandboxRow{ref: s.Ref, name: s.Sandbox, state: stateOtherRuntime, workspace: s.Home, runtime: s.Runtime}
+		if wrap.IsProjectSandbox(s.Sandbox) {
+			row.projectSandbox = true
+			if ps, ok := projects[s.Sandbox]; ok {
+				row.project, row.workspace = &ps, ps.Home
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // stateUnlisted is the state of a session of a target that the project index
@@ -2945,6 +2987,11 @@ func takeRemoveFlags(args []string) (rest []string, o removeOpts, err error) {
 // nil for a profile's session.
 func forgetSession(cfg *wrap.Config, ref, command string, dryRun bool, forgetProject func() error) error {
 	err := cfg.RuntimeRefusal()
+	if cfg.Runtime == nil {
+		// RuntimeRefusal refuses nothing with no runtime, so plan and info
+		// answer on such a host. Here that would forget every session.
+		err = noRuntimeRefusal(cfg, ref, command)
+	}
 	var other *wrap.OtherRuntimeError
 	if !errors.As(err, &other) {
 		if err != nil {
@@ -2979,6 +3026,51 @@ func forgetSession(cfg *wrap.Config, ref, command string, dryRun bool, forgetPro
 	wrap.ForgetSlugClaim(cfg.VMName)
 	warnf("%s", notes(notice.New("forgot "+ref+", which "+other.Recorded+" booted; no sandbox was touched"), stays))
 	return nil
+}
+
+// noRuntimeRefusal is RuntimeRefusal for --forget when no runtime is found.
+// It is an OtherRuntimeError when the session is recorded on a runtime other
+// than every kind detection could have picked, a refusal when it is recorded
+// on one of them, and nil when no entry names the sandbox.
+//
+// A runtime off PATH is not a runtime gone: BRIG_RUNTIME_BIN may reach it,
+// and its sandbox may still be running. Forgetting the session of the runtime
+// brig would drive would leave that sandbox running with no record, and the
+// next run would delete its home as one no session owns. So with BRIG_RUNTIME
+// unset on Linux, where the default is hull when a hull is on PATH and nerdctl
+// otherwise, a session of either is refused. docker is the nerdctl runtime
+// with no nerdctl on PATH, so it goes with nerdctl.
+func noRuntimeRefusal(cfg *wrap.Config, ref, command string) error {
+	var kinds []string
+	switch os.Getenv("BRIG_RUNTIME") {
+	case "hull":
+		kinds = []string{"hull"}
+	case "nerdctl":
+		kinds = []string{"nerdctl", "docker"}
+	default:
+		// Detection has already refused any other value.
+		kinds = []string{"hull"}
+		if goruntime.GOOS != "darwin" {
+			kinds = append(kinds, "nerdctl", "docker")
+		}
+	}
+	other := &wrap.OtherRuntimeError{Sandbox: cfg.VMName}
+	for _, kind := range kinds {
+		recorded, ok := wrap.RecordedOn(cfg.VMName, kind)
+		if !ok {
+			return nil
+		}
+		if recorded == kind {
+			return fmt.Errorf("%w: %s is recorded on %s, and brig could drive %s here, so its sandbox "+
+				"may still be running and --forget would leave it with no record. Put %s back on PATH, "+
+				"or point BRIG_RUNTIME_BIN at it, and `%s` removes it",
+				runtime.ErrNoRuntime, ref, recorded, recorded, recorded, command)
+		}
+		if other.Recorded == "" {
+			other.Recorded = recorded
+		}
+	}
+	return other
 }
 
 // removeSandbox is `brig rm <ref>`: be rid of the one sandbox the ref names.
