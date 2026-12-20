@@ -245,4 +245,16 @@ func TestValidPrefix(t *testing.T) {
 			t.Errorf("validPrefix(%q) took it", p)
 		}
 	}
+	// The longest prefix is the one under which a one-byte secret name and
+	// its journal both still fit. One byte more leaves no name that does.
+	longest := strings.Repeat("a", MaxID-len(journalEncoded)-2) + "-"
+	if err := validPrefix(longest); err != nil {
+		t.Errorf("validPrefix of a %d-byte prefix: %v", len(longest), err)
+	}
+	if _, err := encodeName(longest, keyring.JournalName("a")); err != nil {
+		t.Errorf("the journal of a one-byte name under the longest prefix: %v", err)
+	}
+	if err := validPrefix("a" + longest); err == nil {
+		t.Errorf("validPrefix took a %d-byte prefix, under which no secret name fits", len(longest)+1)
+	}
 }
