@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -146,6 +147,9 @@ flags (before the agent's own arguments; -- ends brig's parsing):
                          stdin or stdout is a pipe
       --no-tty           run the command on plain pipes, even at a terminal:
                          stdout and stderr stay apart and bytes are unchanged
+      --user USER        with sh: run the command as this guest user, a name
+                         or a number, optionally USER:GROUP
+      --workdir DIR      with sh: run the command in this guest directory
       --isolation MODE   microvm: refuse the run unless brig can show the guest
                          gets a kernel of its own. No variable sets it, so
                          none can weaken it
@@ -726,6 +730,9 @@ func dispatch(args []string) error {
 	if opts.all && verb != "network unpublish" {
 		return usagef("--all goes with `brig network unpublish`, not `brig %s`", verb)
 	}
+	if err := refuseExecFlags(verb, opts); err != nil {
+		return err
+	}
 	// --no-project is run's, like the positional it answers, and plan's, which
 	// previews that run. Elsewhere it is a flag that does nothing, which is
 	// worse than one that is refused.
@@ -843,6 +850,7 @@ func dispatch(args []string) error {
 		return err
 	}
 	cfg.TTY = opts.ttyMode
+	cfg.ExecUser, cfg.ExecCwd = opts.user, opts.cwd
 	// Every verb reads the store `brig secret ls` lists, through the same
 	// seam, so a run looks for a route's secret where the import put it.
 	cfg.OpenStore = func() (creds.SecretReader, error) { return openStore() }
@@ -1150,7 +1158,11 @@ type options struct {
 	// and leaves the answer in ttyMode.
 	tty, noTTY bool
 	ttyMode    wrap.TTYMode
-	json       bool
+	// user and cwd are --user and --workdir; the Given pair says the flag was on
+	// the line, so an empty value is refused and not read as "not set".
+	user, cwd           string
+	userGiven, cwdGiven bool
+	json                bool
 	// all is `brig network unpublish --all`, which withdraws every port this
 	// sandbox offers.
 	all bool
@@ -1292,6 +1304,15 @@ var brigFlags = []struct {
 	// every exec.
 	{long: "tty", position: posRun},
 	{long: "no-tty", position: posRun},
+	// --user and --workdir are the guest user and the guest directory of the one
+	// command `brig sh` runs. They take a value, and split has to know it, or
+	// `brig sh --user nobody claude ls` reads nobody as the ref. Only sh and
+	// exec act on them; every other verb refuses them by name, see
+	// refuseExecFlags. No short forms: -u and -w are the agents' to use. The
+	// directory is --workdir and not --cwd, which pi has as a flag of its own:
+	// brig reads its flags first, so `brig run pi --cwd x` would stop reaching pi.
+	{long: "user", value: true, position: posRun},
+	{long: "workdir", value: true, position: posRun},
 	// --isolation microvm requires a boundary brig can establish, and refuses
 	// the run when the ISOLATION row would say less. It is read on every verb
 	// that boots or joins a sandbox, as --network is, and nowhere else, so it
@@ -2121,6 +2142,8 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 		{"offline", "", func(n string) { fs.BoolVar(&o.offline, n, false, "") }},
 		{"tty", "", func(n string) { fs.BoolVar(&o.tty, n, false, "") }},
 		{"no-tty", "", func(n string) { fs.BoolVar(&o.noTTY, n, false, "") }},
+		{"user", "", func(n string) { fs.StringVar(&o.user, n, "", "") }},
+		{"workdir", "", func(n string) { fs.StringVar(&o.cwd, n, "", "") }},
 		// The run-line spelling of --json. info answers it; every other run-line
 		// verb refuses it by name -- see the run() dispatch. Its being brig's own
 		// token here rather than the agent's is what makes that refusal possible.
@@ -2159,6 +2182,10 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 	}
 	o.targetGiven, o.fileGiven = seen(fs, "target"), seen(fs, "file", "f")
 	o.sessionGiven = seen(fs, "session")
+	o.userGiven, o.cwdGiven = seen(fs, "user"), seen(fs, "workdir")
+	if err := checkExecFlags(o); err != nil {
+		return options{}, "", nil, err
+	}
 	o.approveGiven = seen(fs, "approve")
 	if verb == "run" && runTargetLine(args) {
 		o.targetLine, o.argsGiven = true, hasArgsMarker(args)
@@ -4640,6 +4667,49 @@ func warnf(format string, a ...any) {
 		return
 	}
 	wrap.Stderr.Say(fmt.Sprintf(format, a...))
+}
+
+// guestUserRE is what --user takes: a name or a number, and optionally a group
+// after a colon, as the runtimes' own exec flag reads it. The value reaches
+// the runtime as one argument, so nothing here is shell syntax. The pattern
+// keeps out an empty half and a leading dash, which the runtime would read as
+// a flag of its own.
+var guestUserRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$`)
+
+// checkExecFlags refuses a --user or --workdir value no guest could mean, before
+// anything boots. Whether the user exists and the directory is there is the
+// guest's to say, when the command starts.
+func checkExecFlags(o options) error {
+	if o.userGiven && !guestUserRE.MatchString(o.user) {
+		return usagef("--user needs a guest user, as a name or a number, optionally with a group: "+
+			"nobody, 1000 or 1000:1000, not %q", o.user)
+	}
+	if o.cwdGiven && !strings.HasPrefix(o.cwd, "/") {
+		return usagef("--workdir needs an absolute directory in the guest, such as /work, not %q", o.cwd)
+	}
+	return nil
+}
+
+// refuseExecFlags refuses --user and --workdir on a verb that runs no command of
+// the reader's. They are read in every run-line position, because split has
+// to know they take a value, so a verb that ignored them would accept a flag
+// and do nothing with it.
+//
+// run is refused too. The user an agent runs as is the profile's, and the
+// directory is the project's: a run line that changed either would start a
+// session the plan and the approval of a target do not describe.
+func refuseExecFlags(verb string, opts options) error {
+	if !opts.userGiven && !opts.cwdGiven {
+		return nil
+	}
+	if verb == "sh" || verb == "exec" {
+		return nil
+	}
+	name := "--user"
+	if !opts.userGiven {
+		name = "--workdir"
+	}
+	return usagef("%s goes with `brig sh`, which runs one command in a sandbox, not `brig %s`", name, verb)
 }
 
 // isTerminal reports whether stdin is a tty. It decides the guest terminal for

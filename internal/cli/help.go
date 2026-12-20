@@ -100,6 +100,9 @@ flags:
       --offline       shorthand for --network offline
       --tty           run on a guest terminal, even through a pipe
       --no-tty        run on plain pipes, even at a terminal
+      --user USER     run the command as this guest user: a name or a
+                      number, optionally USER:GROUP
+      --workdir DIR   run the command in this guest directory
       --isolation MODE
                       microvm: refuse a run not shown to be a microVM
       --publish PORT  open a guest port on the host; repeatable
