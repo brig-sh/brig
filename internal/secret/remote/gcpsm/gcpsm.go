@@ -3,7 +3,8 @@
 //
 // It speaks the Secret Manager REST API v1 with net/http and encoding/json.
 // The surface is small (create a secret, add a version, access the latest
-// version, get, patch the annotations, delete, list), and a cloud SDK would
+// version, get, patch the annotations, delete, list, and list and destroy
+// versions), and a cloud SDK would
 // be the largest dependency brig links, for a tool that handles credentials.
 //
 // # Identity
@@ -35,8 +36,12 @@
 //     and the driver can serve renewal, which takes a create-only write as
 //     its lock across processes (see remote.CreateOnly).
 //   - Put update-only gets the secret (404 is remote.ErrNotFound), adds a
-//     version, then replaces brig's annotations. A failure between the last
-//     two leaves the new value under the old annotations, and is returned.
+//     version, replaces brig's annotations, then lists the secret's versions
+//     and destroys every one but the new one that is not already destroyed.
+//     A failure of the annotations leaves the new value under the old ones,
+//     and is returned. A failed destroy leaves the new value stored, and the
+//     error says so and names the version left by number; the next update
+//     lists the versions again, so it destroys what this one could not.
 //   - Get reads the secret's annotations and accesses its latest version. A
 //     secret with no version, or whose latest version is disabled, is
 //     remote.ErrNotFound: there is no value to give.
@@ -48,10 +53,12 @@
 //     match without regard to case, and may match the project's own name. It
 //     reads no value.
 //
-// Earlier versions stay in Secret Manager after an update, enabled, as the
-// API keeps them: an update adds a version and destroys none. Anything that
-// may access the secret's versions can read an earlier value until someone
-// destroys it, and a delete removes them all.
+// An update destroys the versions it supersedes, and does not disable them: a
+// disabled version can be enabled and read again. The broker writes every
+// renewed credential back through an update, and before this a credential
+// renewed hourly kept hundreds of superseded tokens readable to anyone who
+// may access the secret's versions. A create leaves one version, and a
+// delete removes them all.
 //
 // A secret has a createTime and no update time, so List would need one
 // request per secret to learn when a value changed. Instead every Put writes
