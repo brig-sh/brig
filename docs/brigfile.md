@@ -327,6 +327,8 @@ The approval holds names, paths and digests. It holds no secret value.
 - **The value of a secret.** The plan names each secret that a route or a
   binding uses, and where each route sends it. If the secret is in your
   store, the run uses it. Read the route rows before you approve.
+  Nor does it cover which store holds it: `BRIG_SECRET_STORE` and the
+  settings beside it are not part of the approval.
 - **What the agent does** once it runs.
 
 ### Where approvals are kept

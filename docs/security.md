@@ -834,6 +834,31 @@ gnome-keyring or KWallet (see [Linux](secrets.md#linux)). A host with no
 keyring has no store. `brig secret` says which half is missing. It does not
 fall back to a file.
 
+**A remote store moves the value off the host, and widens who can read it.**
+With `BRIG_SECRET_STORE=gcp-secret-manager`, every secret Brig keeps lives in
+Google Cloud Secret Manager, in the project the setting names, and not on the
+host's disk (see [A server with no keyring](secrets.md#a-server-with-no-keyring)).
+The login token and the host record of Brig Enterprise move with it. Brig
+reaches the store as the VM's service account, with a token from the VM's
+metadata server that it holds in memory. Anything that can act as that
+service account can read every secret in the store: a process on the host
+that can reach the metadata server, another VM or workload that runs as the
+same service account, and any principal that the project's IAM lets access
+secret versions. The prefix keeps names apart and is not an access boundary.
+An update adds a version and destroys none, so an earlier value stays
+readable to the same principals until someone destroys it. The setting
+names no store but the keyring and this one, and Brig never falls back from
+one to the other.
+
+**A guest that reaches the metadata server gets that identity.** A request
+from the guest to `metadata.google.internal` (`169.254.169.254`) that
+arrived would return the VM's token, and with it every secret in the store,
+not only the ones a run is given. Brig makes no claim that its default
+network keeps a guest from that address: see [Host services](#host-services),
+which names the one control, an egress policy on `hvi` or on nerdctl with
+`default: deny`. A run does not forward the store's settings into a guest
+unless you name one to forward. They hold no credential.
+
 ## Writing into the workspace
 
 Brig refuses a symlink in the guest home that it is about to write through.
