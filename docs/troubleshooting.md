@@ -459,9 +459,11 @@ usual cause is an offline host, or a captive portal.
 If the detail ends in `DENIED`, the registry answered and refused: no public
 image has that name. Check the image reference. Brig checks images under
 `ghcr.io/brig-sh/` without your Docker login, so `docker login` does not
-change the answer. To check a private package there, set
-`BRIG_VERIFY_REGISTRY` to that package, for example
-`ghcr.io/brig-sh/<name>`. Brig then uses your Docker login.
+change the answer. To check a private package there, set the agent's own
+`BRIG_<AGENT>_VERIFY_REGISTRY` to that package, for example
+`BRIG_CODEX_VERIFY_REGISTRY=ghcr.io/brig-sh/<name>`. Brig then uses your
+Docker login for that agent. Do not use `BRIG_VERIFY_REGISTRY` for this. It
+applies to every agent, and Brig does not check an image outside it.
 
 **Fix:** Reconnect and run again. If you trust the copy on disk enough to
 boot it once unverified, answer `y` at the prompt.
