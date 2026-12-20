@@ -59,7 +59,8 @@ func CheckEnrollmentToken(t string) error {
 //
 // ErrEnrollmentTokenInvalid, ErrRevoked, ErrContained and ErrKeyOff are the
 // server's refusals. An error once the request went out and before a valid
-// 201 was read says that the token may be spent. No error holds the token,
+// 201 was read, and a status of 500 or above, say that the token may be
+// spent. No error holds the token,
 // the host key or a signing key.
 func EnrollManaged(ctx context.Context, deps Deps, d nofireauth.Deployment, token string) (HostRecord, error) {
 	if err := CheckEnrollmentToken(token); err != nil {
@@ -110,6 +111,11 @@ func EnrollManaged(ctx context.Context, deps Deps, d nofireauth.Deployment, toke
 		return HostRecord{}, fmt.Errorf("%s cannot sign for a new host now (signing_unavailable). Try again later", d)
 	case status == http.StatusNotFound:
 		return HostRecord{}, fmt.Errorf("%s does not support managed host enrollment (HTTP 404)", d)
+	case status >= 500:
+		// A gateway's 502 or 504 can come after the Control Room committed
+		// the enrollment, as a lost answer can. signing_unavailable, above, is
+		// the server's own refusal and spends nothing.
+		return HostRecord{}, spent(fmt.Errorf("%s answered the enrollment with HTTP %d", d, status))
 	}
 	return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, status)
 }

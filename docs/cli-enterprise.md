@@ -405,8 +405,9 @@ that `brig login` saves while the enrollment request is out is kept too, and
 Brig says that the token is spent. It may enroll again over its own managed
 record, and the signing key pinned at the first
 enrollment stays pinned. If the deployment enrolled the host and Brig cannot
-keep the record, or the answer is lost, Brig says so: the token may be spent,
-and a new one is needed. If the deployment answers that it revoked the host,
+keep the record, the answer is lost, or the answer is HTTP 500 or above, such
+as a gateway's 502 or 504 that can come after the deployment enrolled the
+host, Brig says so: the token may be spent, and a new one is needed. If the deployment answers that it revoked the host,
 Brig marks an existing managed record revoked. If it contained the host or
 turned its key off, Brig says so and marks nothing. A record that is kept
 clears the reporting agent's stop marker and the shown reporting notice that
