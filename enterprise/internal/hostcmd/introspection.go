@@ -62,6 +62,9 @@ func introspectionCmd(out io.Writer, args []string) error {
 		_, err := fmt.Fprintf(out, "This host is not enrolled with %s. brig login enrolls it.\n", d)
 		return err
 	}
+	if err := laptopOnly(d, rec, "host introspection"); err != nil {
+		return err
+	}
 	ls, err := openLeases()
 	if err != nil {
 		return fmt.Errorf("cannot open the lease store: %s", clean(err.Error()))

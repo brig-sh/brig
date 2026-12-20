@@ -134,6 +134,27 @@ func UnacceptedTrust(accepted map[string]string, getenv func(string) string) str
 	return ""
 }
 
+// TrustFromEnv is the trust stores getenv sets, each made absolute as brig
+// login makes the ones it stores, for brig host enroll --trust-env, which has
+// no person to ask. A value it cannot make absolute is an error that names the
+// variable.
+func TrustFromEnv(getenv func(string) string) (map[string]string, error) {
+	trust := map[string]string{}
+	for _, v := range TrustStoreVars {
+		if val := getenv(v); val != "" {
+			canon, err := canonicalTrust(v, val)
+			if errors.Is(err, errParentElement) {
+				return nil, fmt.Errorf("Brig does not trust a certificate path with .. in it, and %s has one. Set an absolute path", v)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%s is a relative path, and Brig cannot read the working directory to make it absolute. Set an absolute path", v)
+			}
+			trust[v] = canon
+		}
+	}
+	return trust, nil
+}
+
 // KeyringWait is how long a run waits for the keychain to give up the login. A
 // locked keychain can show an unlock prompt that nobody sees, and a run must not
 // wait on it: past this the run goes on unrecorded.
@@ -701,8 +722,16 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	// Stop a running reporting agent before the record goes, so the stop marker
 	// stands and no run starts another; then the host record goes with the
 	// sign-in, whatever else logout finds.
-	stopAgent(out, d)
-	forgetHost(out, d)
+	//
+	// A managed host's record is kept, with its lease and with no stop
+	// marker: brig host enroll made it with a one-time token, and it is not
+	// this sign-in's to remove.
+	if store, err := openHostStore(); err == nil && managedRecord(store, d) {
+		fmt.Fprintf(out, "The host record for %s is a managed host's, which brig host enroll made, so brig logout kept it. brig host status %s shows it.\n", d, d)
+	} else {
+		stopAgent(out, d)
+		forgetHost(out, d)
+	}
 	store, err := openLoginStore()
 	if err != nil {
 		return fmt.Errorf("brig logout needs the keychain to find the token: %w", err)

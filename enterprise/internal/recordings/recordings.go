@@ -163,7 +163,9 @@ func recordingHost(d nofireauth.Deployment, dec *hostlease.Decision, osHost stri
 		return osHost
 	}
 	rec, err := hostlease.LoadRecord(context.Background(), openHostStore, d.String())
-	if err != nil || rec.Host == "" {
+	// A managed host's record is not read as a laptop's: a run on it goes as
+	// on a host with no record, and its recording carries the OS name too.
+	if err != nil || rec.Host == "" || rec.Managed {
 		return osHost
 	}
 	return rec.Host

@@ -381,7 +381,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s: err %v, out %q", flag, err, out.String())
 		}
 	}
-	for _, sub := range []string{"status", "env", "verify"} {
+	for _, sub := range []string{"status", "env", "verify", "enroll"} {
 		if !strings.Contains(c.Usage, "brig host "+sub) || !strings.Contains(c.Synopsis, "brig host "+sub) {
 			t.Errorf("help does not list %s", sub)
 		}
@@ -390,7 +390,7 @@ func TestHostHelp(t *testing.T) {
 			t.Errorf("%s --help: err %v", sub, err)
 		}
 	}
-	if got := c.Complete(nil, ""); len(got) != 4 || got[0] != "status" || got[1] != "env" || got[2] != "verify" || got[3] != "introspection" {
+	if got := c.Complete(nil, ""); len(got) != 5 || got[0] != "status" || got[1] != "env" || got[2] != "verify" || got[3] != "introspection" || got[4] != "enroll" {
 		t.Errorf("completion = %v", got)
 	}
 }
