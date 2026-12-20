@@ -280,6 +280,43 @@ func TestEnrollRefusesTheTokenPrefixInAnyArgument(t *testing.T) {
 	}
 }
 
+// A token file that belongs to another user than the one Brig runs as is
+// refused before any request, root included, from the stat of the file that
+// was opened. A test cannot chown, so it changes the expected owner instead.
+func TestEnrollRefusesATokenFileOfAnotherUser(t *testing.T) {
+	mine := os.Geteuid()
+	for _, tc := range []struct {
+		name string
+		uid  int
+	}{
+		{"another user", mine + 1},
+		{"root, reading a file of another user", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.uid == mine {
+				t.Skip("the test runs as root, whose file this is")
+			}
+			e := newEnroll(t, nil)
+			old := euid
+			euid = func() int { return tc.uid }
+			t.Cleanup(func() { euid = old })
+			out, err := e.run(e.url, "--token-file", e.tokenFile)
+			if err == nil || !strings.Contains(err.Error(), "belongs to another user") || strings.Contains(err.Error(), e.tokenFile) {
+				t.Fatalf("err = %v", err)
+			}
+			noSecret(t, "error", err.Error()+out, hostlease.HostRecord{})
+			if e.hits.Load() != 0 {
+				t.Error("a request was sent")
+			}
+		})
+	}
+	// The file of the user Brig runs as is read.
+	e := newEnroll(t, nil)
+	if out, err := e.run(e.url, "--token-file", e.tokenFile); err != nil {
+		t.Fatalf("own file: %v\n%s", err, out)
+	}
+}
+
 // --trust-env accepts the trust store and the record keeps it, as brig login
 // keeps the one the person accepted.
 func TestEnrollWithTrustEnvKeepsTheTrustStore(t *testing.T) {
