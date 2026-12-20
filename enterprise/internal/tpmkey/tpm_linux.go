@@ -53,14 +53,14 @@ func (d fileDevice) Send(cmd []byte) ([]byte, error) {
 	if _, err := d.f.Write(cmd); err != nil {
 		return nil, err
 	}
-	return readResponse(d.f)
+	return readResponse(d.f, unix.Read)
 }
 
 // readResponse waits for the TPM to answer. Go opens the device non-blocking,
 // and there the kernel runs a command after the write returns: until the
 // response is ready a read gives 0 bytes and no error, which File.Read reports
 // as the end of the file. Here it means wait, and closing f ends the wait.
-func readResponse(f *os.File) ([]byte, error) {
+func readResponse(f *os.File, read func(fd int, p []byte) (int, error)) ([]byte, error) {
 	rc, err := f.SyscallConn()
 	if err != nil {
 		return nil, err
@@ -70,7 +70,7 @@ func readResponse(f *os.File) ([]byte, error) {
 	var rerr error
 	err = rc.Read(func(fd uintptr) bool {
 		for {
-			n, rerr = unix.Read(int(fd), buf)
+			n, rerr = read(int(fd), buf)
 			if rerr != unix.EINTR {
 				break
 			}
