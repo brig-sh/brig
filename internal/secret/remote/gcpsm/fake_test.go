@@ -45,6 +45,10 @@ type fake struct {
 	failVersion int
 	// failDestroy makes every destroy of a version fail with this status.
 	failDestroy int
+	// failPatch makes every patch of a secret fail with this status, and
+	// failList every list of a secret's versions.
+	failPatch int
+	failList  int
 	// raceVersion, when set, is added to a secret as a new enabled version
 	// the next time its versions are listed, once: another writer's update
 	// that lands between this writer's add and its list.
@@ -269,6 +273,10 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 		delete(f.secrets, id)
 		f.reply(w, map[string]any{})
 	case verb == "" && colon == "" && r.Method == http.MethodPatch:
+		if f.failPatch != 0 {
+			fail(f.failPatch, "INTERNAL", "could not patch the secret")
+			return
+		}
 		if r.URL.Query().Get("updateMask") != "annotations" {
 			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported update mask")
 			return
@@ -355,6 +363,10 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 // versions serves a page of the versions of s, newest first, as the API
 // lists them. A page token is the offset of the next page.
 func (f *fake) versions(w http.ResponseWriter, r *http.Request, s *fakeSecret, fail func(int, string, string)) {
+	if f.failList != 0 {
+		fail(f.failList, "INTERNAL", "could not list the versions")
+		return
+	}
 	if f.raceVersion != nil {
 		s.versions, s.states = append(s.versions, f.raceVersion), append(s.states, "ENABLED")
 		f.raceVersion = nil

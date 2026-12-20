@@ -38,10 +38,10 @@
 //   - Put update-only gets the secret (404 is remote.ErrNotFound), adds a
 //     version, replaces brig's annotations, then lists the secret's versions
 //     and destroys every one but the new one that is not already destroyed.
-//     A failure of the annotations leaves the new value under the old ones,
-//     and is returned. A failed destroy leaves the new value stored, and the
-//     error says so and names the version left by number; the next update
-//     lists the versions again, so it destroys what this one could not.
+//     Once the version is added the update has succeeded: the annotations
+//     and the destroy are cleanup, and their failure is not returned. The
+//     next update patches the annotations again and lists the versions
+//     again, so it does what this one could not.
 //   - Get reads the secret's annotations and accesses its latest version. A
 //     secret with no version, or whose latest version is disabled, is
 //     remote.ErrNotFound: there is no value to give.
