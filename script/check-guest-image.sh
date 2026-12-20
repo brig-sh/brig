@@ -27,8 +27,8 @@
 #
 # The checks run as root through the runtime's own exec against the sandbox
 # brig created, one exec per requirement, so what they report is behaviour
-# rather than a file being present. An image that will not boot falls back to
-# listing the image filesystem, and says so: those checks are presence only.
+# rather than a file being present. An image that will not boot is not
+# checked: hull has no verb that lists an image without booting it.
 #
 # The boot is a real run of a real profile, so whatever credentials that
 # profile delivers reach the image under test. Point this at an image you are
@@ -40,8 +40,8 @@
 # can be checked on a machine with no runtime.
 #
 # Exit status: 0 every requirement met, 1 something is missing, 2 there was
-# nothing to check with -- no brig, no runtime, or no such profile. It never
-# reports a pass it did not perform.
+# nothing to check with -- no brig, no runtime, no such profile, or an image
+# that did not boot. It never reports a pass it did not perform.
 #
 # Not checked here, because neither is a property of the image: that the guest
 # has no swap, and that a tmpfs brig mounted reads back as tmpfs. brig verifies
@@ -116,32 +116,13 @@ fi
 # --- the runtime ---
 # The checks exec into the sandbox brig booted, which means finding the same
 # runtime brig will find: BRIG_RUNTIME picks the backend, and BRIG_RUNTIME_BIN
-# then the profile's runtimeBin pick the binary. Unset, the backend is hull on
-# macOS. Elsewhere it is hull when a hull is on PATH, and nerdctl otherwise.
-# A Linux host with hull boots through hull, and a nerdctl exec there finds no
-# sandbox of that name. See DetectFor in internal/runtime/runtime.go and
-# defaultKind in internal/runtime/default_other.go.
-KIND="${BRIG_RUNTIME:-}"
-if [ -z "$KIND" ]; then
-	case "$(uname -s)" in
-	Darwin) KIND=hull ;;
-	*)
-		if command -v hull >/dev/null 2>&1; then
-			KIND=hull
-		else
-			KIND=nerdctl
-		fi
-		;;
-	esac
-fi
-case "$KIND" in
-hull) CANDIDATES='hull' ;;
-nerdctl) CANDIDATES='nerdctl docker' ;;
-*)
-	printf 'unknown BRIG_RUNTIME "%s" (want hull or nerdctl). Nothing was checked.\n' "$KIND" >&2
+# then the profile's runtimeBin pick the binary. hull is the one backend, on
+# macOS and on Linux. See DetectFor in internal/runtime/runtime.go.
+KIND="${BRIG_RUNTIME:-hull}"
+if [ "$KIND" != hull ]; then
+	printf 'unknown BRIG_RUNTIME "%s" (want hull). Nothing was checked.\n' "$KIND" >&2
 	exit 2
-	;;
-esac
+fi
 RT="${BRIG_RUNTIME_BIN:-$PROFILE_RUNTIME_BIN}"
 case "$RT" in
 # The ~ is escaped in the strip too: bash tilde-expands the pattern of
@@ -149,10 +130,7 @@ case "$RT" in
 \~/*) RT="$HOME/${RT#\~/}" ;;
 esac
 if [ -z "$RT" ]; then
-	for candidate in $CANDIDATES; do
-		if RT="$(command -v "$candidate" 2>/dev/null)"; then break; fi
-		RT=""
-	done
+	RT="$(command -v hull 2>/dev/null)" || RT=""
 fi
 
 printf 'brig guest image contract: %s\n' "$IMAGE"
@@ -173,24 +151,20 @@ if dry; then
 fi
 
 if [ -z "$RT" ]; then
-	printf '\nno container runtime found: install %s, or set BRIG_RUNTIME_BIN.\n' \
-		"${CANDIDATES// / or }" >&2
+	printf '\nno container runtime found: install hull, or set BRIG_RUNTIME_BIN.\n' >&2
 	printf 'Nothing was checked.\n' >&2
 	exit 2
 fi
 
 FAILED=0
-MODE='exec'    # or "list", when the image would not boot
 NAME=""        # the sandbox, once brig has named it
 BOOT_FAILED="" # brig's create returned an error, whatever came up
-LISTED=""      # the container the fallback listing was taken from
 
 WORK="$(mktemp -d)"
 # brig suffixes the session slug onto the workspace it is given, so the
 # directory it actually uses is <WORKSPACE>-image-chec. Keeping the base inside
 # a directory of our own means one rm -rf covers whatever it created.
 WORKSPACE="$WORK/workspace"
-LISTING="$WORK/listing"
 BOOTLOG="$WORK/boot.log"
 
 # shellcheck disable=SC2329 # invoked by the trap below
@@ -199,9 +173,6 @@ cleanup() {
 	# failed after the sandbox was up leaves one behind holding the name, and
 	# `brig rm` on a sandbox that was never created is a no-op.
 	"$BRIG_BIN" rm "$PROFILE@image-check" --home "$WORKSPACE" >/dev/null 2>&1
-	if [ -n "$LISTED" ]; then
-		"$RT" rm -f "$LISTED" >/dev/null 2>&1
-	fi
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -241,25 +212,7 @@ fi
 # command after --, on macOS and on Linux alike. See execArgs in
 # internal/runtime/hull.go.
 guest() {
-	if [ "$KIND" = hull ]; then
-		"$RT" exec -u root "$NAME" -- "$@" 2>/dev/null
-	else
-		"$RT" exec -u root "$NAME" "$@" 2>/dev/null
-	fi
-}
-
-# The fallback: create the container without starting it and list its
-# filesystem. This is the only thing that works for an image that cannot run at
-# all, which is exactly the scratch case worth reporting on. hull has no such
-# verb, on macOS or on Linux, so under hull there is nothing to fall back to.
-build_listing() {
-	if [ "$KIND" = hull ]; then
-		return 1
-	fi
-	LISTED="brig-image-check-list-$$"
-	"$RT" create --name "$LISTED" "$IMAGE" /bin/true >/dev/null 2>&1 || return 1
-	"$RT" export "$LISTED" 2>/dev/null | tar -tf - >"$LISTING" 2>/dev/null || return 1
-	[ -s "$LISTING" ]
+	"$RT" exec -u root "$NAME" -- "$@" 2>/dev/null
 }
 
 brig_said() { sed -n '1,10p' "$BOOTLOG" | sed 's/^/  /'; }
@@ -276,63 +229,26 @@ else
 	printf 'brig could not bring this image up as a %s sandbox, so there is nothing\n' "$PROFILE"
 	printf 'to exec into. What brig said:\n\n'
 	brig_said
-	printf '\n'
-	if build_listing; then
-		MODE=list
-		printf 'Falling back to the image filesystem: the checks below are presence\n'
-		printf 'only, and cannot tell you whether a binary actually works.\n\n'
-	else
-		printf 'The image filesystem could not be listed either, so nothing was checked.\n' >&2
-		exit 2
-	fi
+	printf '\nNothing was checked.\n' >&2
+	exit 2
 fi
 
 # --- the checks ---
-# In exec mode each one runs in the guest; in list mode each one looks for the
-# binary on the usual paths. run takes the label, the note, and the argv.
-# tar lists paths without a leading slash, and with or without a ./ prefix
-# depending on how the layer was built. Accept either, and a trailing slash for
-# a directory entry.
-have_path() {
-	local p="${1#/}"
-	grep -qx "\(\./\)\{0,1\}${p}/\{0,1\}" "$LISTING" 2>/dev/null
-}
-
-have_binary() {
-	local b="$1" d
-	case "$b" in
-	/*)
-		have_path "$b"
-		return
-		;;
-	esac
-	for d in /bin /usr/bin /sbin /usr/sbin /usr/local/bin /usr/local/sbin; do
-		have_path "$d/$b" && return 0
-	done
-	return 1
-}
-
-# run <label> <binary-for-list-mode> <note> -- <argv...>
+# Each one runs in the guest.
+#
+# run <label> <note> -- <argv...>
 run() {
-	local label="$1" bin="$2" note="$3"
-	shift 4 # label, bin, note, --
-	if [ "$MODE" = list ]; then
-		if have_binary "$bin"; then ok "$label" "$note"; else bad "$label" "$note"; fi
-		return
-	fi
+	local label="$1" note="$2"
+	shift 3 # label, note, --
 	if guest "$@" >/dev/null; then ok "$label" "$note"; else bad "$label" "$note"; fi
 }
 
-# expect <label> <binary-for-list-mode> <note> <wanted> -- <argv...>
+# expect <label> <note> <wanted> -- <argv...>
 # For the two checks where succeeding is not enough: stat has to answer in the
 # format brig parses, not merely exit 0.
 expect() {
-	local label="$1" bin="$2" note="$3" want="$4"
-	shift 5
-	if [ "$MODE" = list ]; then
-		if have_binary "$bin"; then ok "$label" "$note"; else bad "$label" "$note"; fi
-		return
-	fi
+	local label="$1" note="$2" want="$3"
+	shift 4
 	local got
 	got="$(guest "$@")"
 	got="${got%%$'\n'*}"
@@ -349,10 +265,6 @@ expect() {
 # delivery, and the line that says so has to name the user it looked for.
 chown_check() {
 	local label='chown, guest user' note="hands directories to $GUEST_USER and back"
-	if [ "$MODE" = list ]; then
-		if have_binary chown; then ok "$label" "$note"; else bad "$label" "$note"; fi
-		return
-	fi
 	if guest chown "$GUEST_USER" "$SCRATCH/d" >/dev/null; then
 		ok "$label" "$note"
 		return
@@ -372,42 +284,32 @@ chown_check() {
 
 SCRATCH=/run/brig-image-check
 
-run '/bin/true' /bin/true 'readiness probe' -- /bin/true
-run 'cat' cat 'workspace marker, mount table' -- cat /proc/self/mountinfo
-run '/proc/swaps' cat 'the swap tripwire' -- cat /proc/swaps
-run 'sh' sh 'the credential write scripts' -- sh -c 'exit 0'
-expect 'stat -c' stat 'file kind, owner and mode' 'directory' -- stat -c %F /
-run 'stat -f -c' stat 'which filesystem a path is on' -- stat -f -c %T /
-run 'mkdir, /run writable' mkdir 'mount targets, pin directory' -- mkdir -p "$SCRATCH/d"
-run 'dirname' dirname 'inside createGuestTarget' -- dirname /a/b
-run 'chmod' chmod 'the mode a files: binding declares' -- chmod 0700 "$SCRATCH/d"
+run '/bin/true' 'readiness probe' -- /bin/true
+run 'cat' 'workspace marker, mount table' -- cat /proc/self/mountinfo
+run '/proc/swaps' 'the swap tripwire' -- cat /proc/swaps
+run 'sh' 'the credential write scripts' -- sh -c 'exit 0'
+expect 'stat -c' 'file kind, owner and mode' 'directory' -- stat -c %F /
+run 'stat -f -c' 'which filesystem a path is on' -- stat -f -c %T /
+run 'mkdir, /run writable' 'mount targets, pin directory' -- mkdir -p "$SCRATCH/d"
+run 'dirname' 'inside createGuestTarget' -- dirname /a/b
+run 'chmod' 'the mode a files: binding declares' -- chmod 0700 "$SCRATCH/d"
 chown_check
-run 'rm' rm 'removes a planted symlink rather than following it' -- \
+run 'rm' 'removes a planted symlink rather than following it' -- \
 	rm -f "$SCRATCH/absent"
-run 'mount, tmpfs' mount 'covers a directory so a credential stays off disk' -- \
+run 'mount, tmpfs' 'covers a directory so a credential stays off disk' -- \
 	mount -t tmpfs -o size=1m,mode=0700,nodev,nosuid tmpfs "$SCRATCH/d"
-run 'sleep' sleep 'the container command on the nerdctl path' -- sleep 0
-run 'bash' bash 'brig sh' -- bash -lc '"$@"' bash true
+run 'sleep' 'the container command' -- sleep 0
+run 'bash' 'brig sh' -- bash -lc '"$@"' bash true
 
 if [ -n "$BINARY" ]; then
-	run "$BINARY" "$BINARY" "the profile's binary:" -- "$BINARY" --version
+	run "$BINARY" "the profile's binary:" -- "$BINARY" --version
 else
 	skip 'binary:' "the $PROFILE profile names none, so no agent CLI was checked"
 fi
 
-# The guest home is created by the workspace mount, so its absence is not a
-# failure. Said out loud because an image that ships content there is a mistake
-# worth knowing about: the mount hides all of it. Only visible in list mode --
-# in a booted sandbox the workspace is already over it, which is the whole
-# point.
-if [ "$MODE" = list ] && have_path "$GUEST_HOME"; then
-	printf '\nnote: %s exists in the image. The workspace is mounted over it, so\n' "$GUEST_HOME"
-	printf '      anything the image ships there is invisible in the sandbox.\n'
-fi
-
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then
-	if [ -n "$BOOT_FAILED" ] && [ "$MODE" = exec ]; then
+	if [ -n "$BOOT_FAILED" ]; then
 		# Every requirement passed and brig still could not finish, so whatever
 		# stopped it is outside this list. Not a pass: the run it was asked
 		# about does not work.
@@ -415,11 +317,7 @@ if [ "$FAILED" -eq 0 ]; then
 		printf 'boot. What stopped it is above and is not something this list covers.\n'
 		exit 1
 	fi
-	if [ "$MODE" = list ]; then
-		printf 'Every binary is present. Boot the image to check they work.\n'
-	else
-		printf 'This image satisfies the contract in docs/guest-image.md.\n'
-	fi
+	printf 'This image satisfies the contract in docs/guest-image.md.\n'
 	exit 0
 fi
 printf 'This image does not satisfy the contract. See docs/guest-image.md.\n'

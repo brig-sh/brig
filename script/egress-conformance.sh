@@ -10,17 +10,15 @@
 #   script/egress-conformance.sh [-backend hull-linux] [-image REF] [-record PATH]
 #
 # On macOS 15 or newer it boots hvi, with hull on PATH or BRIG_RUNTIME_BIN
-# naming it. On Linux it boots nerdctl from the runtime bundle install.sh
-# installs, with brig-ctl on PATH, and the record is filed under the bundle's
-# version. With -backend hull-linux it boots the bundle's hull instead, and
-# that record is filed under the bundle's version too. With no runtime the
-# run fails. It never skips, because docs/releasing.md reads the result. See
+# naming it. On Linux it boots hull-linux, the hull of the runtime bundle
+# install.sh installs, and the record is filed under the bundle's version.
+# With no runtime the run fails. It never skips, because docs/releasing.md reads the result. See
 # test/conformance for the cases and the verdict rules.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The backend, read from the arguments the way the runner's flags read it.
-# The bundle's environment below depends on it, and the runner gets the
+# The backend, read from the arguments the way the runner's flags read it, so
+# that hull-linux off Linux stops before the build. The runner gets the
 # arguments as they are.
 backend=""
 prev=""
@@ -65,8 +63,14 @@ fi
 # for where install.sh puts it too: under the XDG data directory for a user,
 # and under /var/lib/brig for root. brig-env.sh then puts the bundle's bin on
 # PATH, which is where the runner finds brig-ctl for the bundle's pins.
+#
+# brig-env.sh points BRIG_RUNTIME_BIN at the runtime BRIG_RUNTIME names, and a
+# bundle up to v0.1.0-rc23 names nerdctl when nothing is set, which brig
+# refuses. hull is asked for before the environment is read, so the hull the
+# runner checks against the bundle's pins is the bundle's own.
 ctl=""
 if [ "$(uname -s)" = Linux ]; then
+  export BRIG_RUNTIME=hull
   ctl=$(command -v brig-ctl || true)
   for c in "${XDG_DATA_HOME:-$HOME/.local/share}/brig/data/bin/brig-ctl" /var/lib/brig/data/bin/brig-ctl; do
     [ -n "$ctl" ] && break
@@ -76,18 +80,8 @@ fi
 if [ "$(uname -s)" = Linux ] && [ -z "${CONTAINERD_ADDRESS:-}" ]; then
   if [ -z "$ctl" ]; then
     echo "egress-conformance: no brig-ctl, so no runtime bundle to boot." >&2
-    if [ "$backend" = hull-linux ]; then
-      echo "Install it with install.sh: hull on Linux is measured as the bundle ships it" >&2
-    else
-      echo "Install it with install.sh, or set CONTAINERD_ADDRESS and BRIG_RUNTIME_BIN for a nerdctl of your own" >&2
-    fi
+    echo "Install it with install.sh: hull on Linux is measured as the bundle ships it" >&2
     exit 1
-  fi
-  # brig-env.sh points BRIG_RUNTIME_BIN at the runtime BRIG_RUNTIME names, and
-  # at nerdctl when it names none. hull is asked for here, so the hull the
-  # runner checks against the bundle's pins is the bundle's own.
-  if [ "$backend" = hull-linux ]; then
-    export BRIG_RUNTIME=hull
   fi
   # Two steps, because eval returns its own status: a brig-ctl env that
   # failed inside it would not stop the script under set -e, and the suite
@@ -102,7 +96,7 @@ go build -o "$BIN/conformance" ./test/conformance
 
 # The brig-ctl found above goes to the runner, which would otherwise take the
 # first one on PATH, and the pins it reads name that bundle. The runner then
-# checks the nerdctl or hull that boots is the one those pins ship. A flag of
+# checks the hull that boots is the one those pins ship. A flag of
 # the caller's own comes later and wins. The array expansion is written for
 # bash 3.2, where an empty one is an unbound variable under set -u.
 ctl_args=()
