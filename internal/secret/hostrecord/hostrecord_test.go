@@ -126,3 +126,41 @@ func TestAccountIsAValidNameAndHoldsNoURL(t *testing.T) {
 		t.Error("account looks like a login account")
 	}
 }
+
+// Under a remote store the host records have ids of their own, apart from the
+// secrets brig secret keeps and from the other service's.
+func TestTheStoreHasItsOwnRemoteSegment(t *testing.T) {
+	_, f := open(t)
+	if f.cfg.Segment != keyring.SegmentHost {
+		t.Errorf("segment = %q, want %q", f.cfg.Segment, keyring.SegmentHost)
+	}
+}
+
+// A store that BRIG_SECRET_STORE chose and that failed comes back as its own
+// error, not ErrUnsupported: callers read ErrUnsupported as a host with no
+// keychain and carry on without one, which would be the fallback the setting
+// forbids. A keyring that will not open is still ErrUnsupported.
+func TestAFailedChosenStoreIsNotUnsupported(t *testing.T) {
+	old := openKeyring
+	t.Cleanup(func() { openKeyring = old })
+	openKeyring = func(c keyring.Config) (keyring.Store, error) {
+		getenv := func(k string) string {
+			if k == keyring.EnvStore {
+				return keyring.StoreGCP
+			}
+			return ""
+		}
+		return keyring.Select(c, getenv, func(keyring.Config) (keyring.Store, error) {
+			t.Error("the system keyring was opened")
+			return nil, errors.New("opened")
+		})
+	}
+	_, err := Open()
+	if err == nil || errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), keyring.EnvProject) {
+		t.Fatalf("Open under a chosen store with no project: %v", err)
+	}
+	openKeyring = func(keyring.Config) (keyring.Store, error) { return nil, errors.New("no session bus") }
+	if _, err := Open(); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Open with a keyring that will not open: %v, want ErrUnsupported", err)
+	}
+}
