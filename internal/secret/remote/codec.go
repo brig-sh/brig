@@ -31,7 +31,8 @@ import (
 //
 // An id begins with the store's prefix, so List can tell Brig's ids from the
 // rest of a project, and every name is checked against MaxID once it is
-// encoded. A name that does not fit is an error. It is never shortened: two
+// encoded: a journal against MaxID itself, and a secret against MaxID less
+// the two bytes its journal adds. A name that does not fit is an error. It is never shortened: two
 // names cut down to one id would read and overwrite each other.
 
 // Escapes, after the escape byte.
@@ -50,7 +51,8 @@ func validPrefix(p string) error {
 	if p == "" {
 		return errors.New("a remote secret store needs an id prefix, for example \"brig-\"")
 	}
-	if len(p) >= MaxID {
+	// The shortest secret name is one byte, and its journal adds two.
+	if len(p) > MaxID-len(journalEncoded)-1 {
 		return fmt.Errorf("the remote id prefix %q is %d bytes, and leaves no room for a name in a %d-byte id",
 			p, len(p), MaxID)
 	}
