@@ -158,7 +158,8 @@ Room; the command prints the host name and the connector id to revoke, never a
 key. Running sandboxes are left running. It asks nothing, and waits at most
 30 seconds for each keyring call. If the record cannot be deleted it exits 1,
 and running it again finishes the job. With no record it says that the host is
-not enrolled, removes leftover leases and stop marker, and exits 0. It refuses
+not enrolled, removes leftover leases and stop marker, and exits 0, or 1 when
+the leases cannot be deleted. It refuses
 a record brig login made, which brig logout removes, and the revocation marker
 brig login leaves. It refuses a record it cannot read, which may be either
 kind, and names its keychain account. --unreadable deletes such a record and
