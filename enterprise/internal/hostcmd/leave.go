@@ -15,10 +15,11 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
 )
 
-// stopLeaving is the reason of the stop marker brig host leave writes. It
-// stands after a leave only when the record could not be deleted, and then
-// brig host status shows it.
-const stopLeaving = "brig host leave did not finish"
+// stopLeaving is the reason of the stop marker brig host leave writes. The
+// marker stands after a leave when the record could not be deleted, and then
+// brig host status shows it, and when an agent was still stopping, which
+// exits on it.
+const stopLeaving = "brig host leave"
 
 // leaveCmd is brig host leave [URL] [--unreadable]. It deletes a managed
 // host's record and what this host keeps beside it, and sends nothing: the
@@ -83,6 +84,13 @@ func leaveCmd(out io.Writer, args []string) error {
 	} else {
 		fmt.Fprintf(out, "Deleting the unreadable host record for %s, the keychain item with the account %s.\n", d, account)
 	}
+	// Before anything is deleted: a step that fails ends the command early,
+	// and once the record is gone no later run knows the connector.
+	who := "the host"
+	if loadErr == nil && rec.ConnectorID != "" {
+		who = "connector " + clean(rec.ConnectorID)
+	}
+	fmt.Fprintf(out, "Brig sends nothing to %s. Until an administrator revokes %s in the Control Room, the Control Room still accepts the host key in this record.\n", d, who)
 	timedOut := false
 	f := hostlease.Forget(dir, d.String(), stopLeaving, forgetLeases, func() error {
 		dctx, cancel := context.WithTimeout(context.Background(), probeWait)
@@ -103,11 +111,6 @@ func leaveCmd(out io.Writer, args []string) error {
 		return err
 	}
 	fmt.Fprintf(out, "Deleted the host record and the stored leases for %s.\n", d)
-	who := "the host"
-	if loadErr == nil && rec.ConnectorID != "" {
-		who = "connector " + clean(rec.ConnectorID)
-	}
-	fmt.Fprintf(out, "Brig sent nothing to %s. Until an administrator revokes %s in the Control Room, the Control Room still accepts the host key that this record held.\n", d, who)
 	fmt.Fprintln(out, "Sandboxes running on this host were left running.")
 	return nil
 }
