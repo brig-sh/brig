@@ -88,6 +88,12 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	rec, err := hostlease.Enroll(ctx, hostDeps(), d, token)
 	switch {
 	case errors.Is(err, hostlease.ErrRevoked):
+		// The refusal is of this sign-in's enrollment. A managed record saved
+		// while the request was out is not its to mark.
+		if managed, _ := managedRecord(store, d); managed {
+			keptManaged()
+			return
+		}
 		// A revoked enrollment leaves a marker, not a gap: with no record the
 		// next run would start as if this host were not enrolled.
 		if merr := hostlease.MarkRevoked(store, d.String(), time.Now()); merr != nil {
