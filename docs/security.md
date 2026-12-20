@@ -1616,8 +1616,8 @@ accepted from what was set since.
 `brig host enroll` enrolls a server, where nobody is signed in, with a one-time
 token an administrator mints. It has nobody to ask, so it refuses when either
 variable is set unless `--trust-env` accepts it. It reads the token only from a
-file that only its owner can read, or from standard input that is not a
-terminal, never from an argument, and it prints, logs and keeps no part of it.
+file that the user it runs as owns and that only its owner can read, or from
+standard input that is not a terminal, never from an argument, and it prints, logs and keeps no part of it.
 An argument that holds the token's prefix, `crenr_`, anywhere is refused before
 the flags are parsed, so no flag error can quote it. Before it sends the token, it
 writes and deletes an item that holds nothing secret in the keyring that will
