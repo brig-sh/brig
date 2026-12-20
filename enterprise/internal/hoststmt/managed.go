@@ -188,11 +188,7 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	switch c.Kind {
 	case ManagedCreate:
 		c.Create, ok = parseCreateArgs(m["args"])
-		// The statement names the sandbox twice, and a later stop names it by
-		// sandbox_ref alone. Names that disagreed would create one sandbox and
-		// stop another.
-		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name &&
-			c.Sandbox == "brig-"+c.Create.Profile+"-"+c.Create.Name
+		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name
 	case ManagedExec:
 		c.Exec, ok = parseExecArgs(m["args"])
 	case ManagedStop, ManagedRemove:
@@ -200,7 +196,10 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	default:
 		ok = false
 	}
-	return c, ok
+	// The statement names the sandbox twice. Names that disagreed would have
+	// the host act on one sandbox and answer for another.
+	profile, name, cut := strings.Cut(c.SandboxRef, "@")
+	return c, ok && cut && c.Sandbox == "brig-"+profile+"-"+name
 }
 
 // parseCreateArgs reads the four keys of a create, and the policy triple when
