@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/login"
@@ -32,6 +33,8 @@ var (
 	enrollDeps = func() hostlease.Deps {
 		return hostlease.Deps{Hostname: hostlease.HostName, Version: buildinfo.Read().Version}
 	}
+	// probeWait bounds the write that proves the keyring can keep the record.
+	probeWait = 30 * time.Second
 )
 
 // maxTokenFile bounds the read of a token. A token is 49 bytes.
@@ -96,6 +99,14 @@ func enrollCmd(out io.Writer, args []string) error {
 		return fmt.Errorf("cannot read the host record for %s, so Brig sent nothing: %s", d, clean(err.Error()))
 	case !old.Managed:
 		return laptopKept(d, old.Revoked && old.ConnectorID == "", false)
+	}
+
+	// The first write of the record comes after the Control Room took the
+	// token, and the read above does not show a keyring that cannot be
+	// written: on a locked collection a missing record reads as not found,
+	// with no prompt. So a write is proved first.
+	if err := probeStore(store); err != nil {
+		return err
 	}
 
 	login.PrintProxy(out, d)
@@ -164,6 +175,26 @@ func laptopKept(d nofireauth.Deployment, marker, spent bool) error {
 	// A laptop's record holds the policy its runs must obey, and its pin. An
 	// enrollment over it would drop both without anyone asking.
 	return fmt.Errorf("this host is enrolled with %s by brig login, and its record holds the policy its runs must obey, so brig host enroll %s. brig host status %s shows the record%s", d, what, d, tail)
+}
+
+// probeStore writes and deletes a probe item in store, within probeWait. A
+// keyring that waits on an unlock prompt nobody sees would hold the command
+// without end, so the wait is cut off; the write left running ends with the
+// process.
+func probeStore(store hostlease.Store) error {
+	done := make(chan error, 1)
+	go func() { done <- store.Probe() }()
+	t := time.NewTimer(probeWait)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("Brig cannot write to the keyring that keeps the host record, so it sent nothing and the token is not spent: %s", clean(err.Error()))
+		}
+		return nil
+	case <-t.C:
+		return fmt.Errorf("the keyring that keeps the host record did not take a test write within %s, probably because it is locked and waits on an unlock prompt that nobody answers. Brig sent nothing and the token is not spent. Unlock the keyring, then run brig host enroll again", probeWait)
+	}
 }
 
 func orNone(s string) string {
