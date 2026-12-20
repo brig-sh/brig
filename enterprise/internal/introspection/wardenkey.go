@@ -82,7 +82,10 @@ func enrollWarden(ctx context.Context, client *http.Client, rec hostlease.HostRe
 	if rec.ReportingKey == "" || rec.ReportingKeyID == "" {
 		return WardenEnrollment{}, ErrNoReportingKey
 	}
-	host, err := compsig.ParsePrivateKeyString(rec.ReportingKey)
+	host, err := rec.Signer(hostlease.SystemTPM())
+	if errors.Is(err, hostlease.ErrKeyGone) {
+		return WardenEnrollment{}, err
+	}
 	if err != nil {
 		return WardenEnrollment{}, ErrNoReportingKey
 	}
