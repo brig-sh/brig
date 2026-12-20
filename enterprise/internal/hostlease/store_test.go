@@ -310,6 +310,32 @@ func TestStoreProbeWritesAndDeletesAnItemOfItsOwn(t *testing.T) {
 	}
 }
 
+// vanishingBlobs answers ErrNotFound to its first misses saves, as a save does
+// when another enrollment deletes the item while it is being replaced.
+type vanishingBlobs struct {
+	*memBlobs
+	misses int
+}
+
+func (v *vanishingBlobs) Save(k string, b []byte) error {
+	if v.misses > 0 {
+		v.misses--
+		return ErrNotFound
+	}
+	return v.memBlobs.Save(k, b)
+}
+
+// Another enrollment that deletes the shared item does not fail the probe, and
+// a store that never takes the write still does.
+func TestStoreProbeWritesAgainWhenItsItemVanishes(t *testing.T) {
+	if err := NewStore(&vanishingBlobs{&memBlobs{items: map[string][]byte{}}, 1}).Probe(); err != nil {
+		t.Errorf("one lost write failed the probe: %v", err)
+	}
+	if err := NewStore(&vanishingBlobs{&memBlobs{items: map[string][]byte{}}, 100}).Probe(); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a store that never takes the write = %v", err)
+	}
+}
+
 // A refusal of a sign-in's enrollment marks a laptop's record and not a managed
 // host's, which keeps its host key.
 func TestMarkSignInRevokedLeavesAManagedRecord(t *testing.T) {

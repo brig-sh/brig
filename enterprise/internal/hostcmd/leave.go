@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
@@ -81,7 +82,7 @@ func leaveCmd(out io.Writer, args []string) error {
 		f := hostlease.Forgotten{LeasesErr: forgetLeases(d.String())}
 		if dir != "" {
 			if _, marked := hostlease.ReadStopMarker(dir, d.String()); marked {
-				f.Stopping = hostlease.LockHeld(dir, d.String())
+				f.Stopping = !hostlease.WaitForUnlock(dir, d.String(), probeLockWait)
 			}
 		}
 		return finishLeave(out, d, dir, f)
@@ -138,6 +139,11 @@ func finishLeave(out io.Writer, d nofireauth.Deployment, dir string, f hostlease
 	}
 	return nil
 }
+
+// probeLockWait is how long a leave with no record waits for the agent's lock.
+// It is longer than another command's own look at the lock, which takes it for
+// a moment, and not a wait for an agent to stop.
+const probeLockWait = 500 * time.Millisecond
 
 // leaveDone says what Forget did before the record delete failed. With no
 // state directory dir, Forget told no agent to stop.
