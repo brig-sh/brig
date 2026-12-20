@@ -225,6 +225,9 @@ func (c *Config) installPlugins(set creds.Set) {
 		spec := c.execSpec(set, []string{"sh", "-c", pluginScript, "sh", c.Profile.PluginInstall, name,
 			pl.Repo, pl.Ref, strconv.Itoa(int(limit.Seconds()))}, false)
 		spec.Cwd, spec.Counted, spec.Relay = c.Profile.GuestHome, false, nil
+		// An install runs as the image's user, whatever user a line asked
+		// for its own command.
+		spec.User = ""
 		spec.Timeout = limit + pluginExecGrace
 		out, err := c.Runtime.Output(spec)
 		end()

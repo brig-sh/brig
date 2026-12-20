@@ -108,6 +108,12 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	if t.IsGUI() && len(args) > 0 {
 		return fmt.Errorf("target %s runs a graphical agent, which takes no arguments", tr.resolved.Name)
 	}
+	// As on `brig run <profile>`: a graphical agent runs in its own window,
+	// so the terminal flags decide nothing.
+	if t.IsGUI() && opts.ttyMode != wrap.TTYAuto {
+		return usagef("%s decides the terminal of a command, and target %s runs in its own window: drop the flag",
+			ttyFlagName(opts.ttyMode), tr.resolved.Name)
+	}
 	if t.IsShell() && !opts.detach {
 		if err := checkShellCommand(args); err != nil {
 			return err

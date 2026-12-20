@@ -1406,11 +1406,20 @@ func bootRevocationText(r injector.Revocation) string {
 // execSpec is the one request Exec and ExecAttached both hand the runtime, so
 // the terminal handover and the --json child are the same exec asked for two
 // ways rather than two specs that can disagree.
+//
+// ExecCwd and ExecUser are the line's own --workdir and --user. HOME and the rest
+// of the environment stay the profile's whichever user runs the command: the
+// line asked for another user, not for another session.
 func (c *Config) execSpec(set creds.Set, argv []string, tty bool) runtime.ExecSpec {
+	cwd := c.GuestCwd
+	if c.ExecCwd != "" {
+		cwd = c.ExecCwd
+	}
 	return runtime.ExecSpec{
 		Name:    c.VMName,
 		Cmd:     argv,
-		Cwd:     c.GuestCwd,
+		Cwd:     cwd,
+		User:    c.ExecUser,
 		TTY:     tty,
 		Env:     c.guestEnv(set),
 		Counted: true,

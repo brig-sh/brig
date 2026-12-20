@@ -73,6 +73,12 @@ type Config struct {
 	// TTY is what the run line said about the guest terminal: --tty, --no-tty
 	// or neither. The CLI sets it and reads it back through GuestTTY.
 	TTY TTYMode
+	// ExecUser and ExecCwd are --user and --workdir of `brig sh`: the guest user
+	// and the guest directory of the one command this line runs. Empty leaves
+	// the image's user and GuestCwd. They shape an exec in a sandbox that is
+	// already up, and nothing about the sandbox itself.
+	ExecUser string
+	ExecCwd  string
 
 	Workspace string
 	// EphemeralHome is set when brig chose Workspace because the run named

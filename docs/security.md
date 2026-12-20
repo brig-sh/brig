@@ -770,6 +770,16 @@ cannot read it. It is on the sandbox's own disk, not on `tmpfs`, until the
 next exec replaces it or the sandbox is removed. `brig stop` revokes the
 token it holds.
 
+`brig sh --user` is the exception. It changes the guest user of one command
+and withholds no credential: that command has `BRIG_GCP_TOKEN`, and every
+other variable and token the session binds, in its environment. The file's
+mode protects the token from a process that was not given it.
+
+`brig sh --user` keeps the session's `HOME`. A command run as root that way
+starts under a login shell that reads the startup files of the profile's
+guest user, and the agent can write those files. Whatever the agent put there
+then runs as root in the guest.
+
 **Not yet done.** A
 `CLOUDSDK_API_ENDPOINT_OVERRIDES_<SERVICE>` for a service the route does not
 list is refused on another route's `guest.env`, but not when it comes in
