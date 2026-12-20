@@ -63,7 +63,7 @@ func Commands() []cli.Command {
                                                  install the introspection
                                                  bundle the deployment grants
   brig host enroll URL --token-file PATH [--trust-env]
-                                                 enroll a server as a managed
+      [--require-tpm | --software-key]           enroll a server as a managed
                                                  host with a one-time token
   brig host leave [URL] [--unreadable]           delete a managed host's record
                                                  from this host
@@ -84,6 +84,7 @@ usage:
   brig host introspection enable [URL]
   brig host introspection disable [URL]
   brig host enroll URL --token-file PATH [--trust-env]
+                   [--require-tpm | --software-key]
   brig host leave [URL] [--unreadable]
 
 brig login enrolls this host with a deployment and keeps a host record in your
@@ -139,7 +140,17 @@ prefix, anywhere is refused unprinted, so the file's name must not hold it
 either. A managed host's enrollment accepts containment: once enrolled, the
 Control Room may stop sandboxes on this host and revoke their credentials. The
 command prints the host, the connector, the team, the environment, the pinned
-signing key id and the custody of the host's own key, never the token or a key.
+signing key id, and where the host's own key is and its custody, never the
+token or a key.
+On Linux it makes the ECDSA half of the host's own key in the TPM, through
+/dev/tpmrm0, so a copy of the record, a backup or a disk image cannot sign as
+the host; the ML-DSA half stays in the record. Root on the running host can
+still ask the TPM to sign. With no TPM it can use (no device, no read and write
+access to /dev/tpmrm0, which usually takes the tss group, or no ECC P-384) it
+makes the key in software and says so and why. --require-tpm refuses instead.
+A TPM that is there but fails refuses the enrollment; --software-key makes the
+key in software and never opens the TPM. Every refusal of the TPM comes before
+the request, so the token is not spent. On macOS the key is in software.
 With SSL_CERT_FILE or SSL_CERT_DIR set it refuses, as there is nobody to confirm
 the trust store, unless --trust-env accepts it and keeps it in the record. The
 record is kept only in the operating system's keyring: the login keychain on
@@ -181,7 +192,7 @@ func completeHost(rest []string, cur string) []string {
 	case len(rest) == 1 && rest[0] == "verify" && strings.HasPrefix(cur, "-"):
 		return []string{"--checkpoint", "--json"}
 	case len(rest) >= 1 && rest[0] == "enroll" && strings.HasPrefix(cur, "-"):
-		return []string{"--token-file", "--trust-env"}
+		return []string{"--token-file", "--trust-env", "--require-tpm", "--software-key"}
 	case len(rest) >= 1 && rest[0] == "leave" && strings.HasPrefix(cur, "-"):
 		return []string{"--unreadable"}
 	}

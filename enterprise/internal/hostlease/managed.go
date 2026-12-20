@@ -55,18 +55,20 @@ func CheckEnrollmentToken(t string) error {
 // with the one-time enrollment token an administrator minted, and returns the
 // record to keep, marked managed and with containment accepted: the
 // deployment enrolls a managed host only on that term. The request is the one
-// Enroll sends, with a new signing key.
+// Enroll sends, with a new signing key, made where deps.Key says.
 //
 // ErrEnrollmentTokenInvalid, ErrRevoked, ErrContained and ErrKeyOff are the
 // server's refusals. An error once the request went out and before a valid
 // 201 was read, and a status of 500 or above, say that the token may be
-// spent. No error holds the token, the host key or a signing key.
+// spent. An error of the TPM, ErrTPMFailed or tpmkey.ErrUnavailable under
+// KeyRequireTPM, comes before the request, so the token is not spent. No
+// error holds the token, the host key or a signing key.
 func EnrollManaged(ctx context.Context, deps Deps, d nofireauth.Deployment, token string) (HostRecord, error) {
 	if err := CheckEnrollmentToken(token); err != nil {
 		return HostRecord{}, err
 	}
 	deps = deps.withDefaults()
-	e, err := newEnrollment(deps)
+	e, err := newEnrollment(deps, true)
 	if err != nil {
 		return HostRecord{}, err
 	}
