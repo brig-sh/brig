@@ -1,7 +1,9 @@
 package keyring
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -207,5 +209,49 @@ func TestIDPrefixesOfTwoPrefixesNeverNest(t *testing.T) {
 		if validPrefix(p) == nil {
 			t.Errorf("validPrefix(%q) accepted a prefix that holds a -", p)
 		}
+	}
+}
+
+// An opener's error can wrap ErrUnsupported or another answer, as the remote
+// adapter's errors do for a provider that cannot serve as a store. Through
+// Select it is still a store that failed: read as ErrUnsupported, a caller
+// went on as a host with no store, and logout deleted what the store keeps.
+func TestASettingErrorNeverReadsAsAnAnswer(t *testing.T) {
+	full := map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: "brig"}
+	for _, a := range answers {
+		t.Run(a.Error(), func(t *testing.T) {
+			withRemote(t, func(Remote) (Store, error) {
+				return nil, fmt.Errorf("%w: the provider cannot serve", a)
+			})
+			_, err := Select(Config{Segment: SegmentHost}, env(full), noSystem(t))
+			if err == nil {
+				t.Fatal("Select succeeded")
+			}
+			for _, b := range answers {
+				if errors.Is(err, b) {
+					t.Errorf("%v matches %v, which callers read as the store's answer", err, b)
+				}
+			}
+			var se *SettingError
+			if !errors.As(err, &se) {
+				t.Errorf("%v is not a SettingError", err)
+			}
+			if !strings.Contains(err.Error(), "the provider cannot serve") {
+				t.Errorf("%q does not say what failed", err)
+			}
+		})
+	}
+}
+
+// What a SettingError wraps and is not an answer still unwraps, so a caller
+// can tell a deadline.
+func TestASettingErrorStillUnwrapsAFailure(t *testing.T) {
+	withRemote(t, func(Remote) (Store, error) {
+		return nil, fmt.Errorf("asking the metadata server: %w", context.DeadlineExceeded)
+	})
+	_, err := Select(Config{Segment: SegmentHost},
+		env(map[string]string{EnvStore: StoreGCP, EnvProject: "my-project", EnvPrefix: "brig"}), noSystem(t))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("%v does not match context.DeadlineExceeded", err)
 	}
 }

@@ -1,6 +1,7 @@
 package keyring
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 )
@@ -96,13 +97,32 @@ func RegisterRemote(kind string, open RemoteOpener) {
 
 // SettingError is a failure of the store that EnvStore names: a setting that
 // is missing or wrong, or a remote store that cannot be reached or used. It
-// never matches ErrUnsupported. Callers read ErrUnsupported as "this host has
-// no store" and carry on without one, and here the host has a store, chosen
-// on purpose, that failed.
+// never matches ErrUnsupported, nor any other of the errors a caller reads as
+// an answer about a value (see answers). Callers read ErrUnsupported as "this
+// host has no store" and carry on without one, and here the host has a
+// store, chosen on purpose, that failed.
 type SettingError struct{ Err error }
 
 func (e *SettingError) Error() string { return e.Err.Error() }
-func (e *SettingError) Unwrap() error { return e.Err }
+
+// Unwrap hides an error that matches one of answers. An opener's error can
+// wrap one: a provider that cannot serve as a store wraps ErrUnsupported, as
+// the remote adapter's errors do. Unwrapped, that SettingError read as a host
+// with no store, and a caller that saw it went on without one, or deleted
+// and stopped what the store's record would have kept.
+func (e *SettingError) Unwrap() error {
+	for _, a := range answers {
+		if errors.Is(e.Err, a) {
+			return nil
+		}
+	}
+	return e.Err
+}
+
+// answers are the errors callers read as the store's answer: no store, no
+// value, a damaged value, a name taken, a store that takes no write. None of
+// them is a store that failed to open.
+var answers = []error{ErrUnsupported, ErrNotFound, ErrDamaged, ErrExists, ErrReadOnly}
 
 func settingErr(format string, a ...any) error {
 	return &SettingError{Err: fmt.Errorf(format, a...)}
