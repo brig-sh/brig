@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1908,6 +1909,130 @@ func TestARunReusesABrokerOnTheSameSecretStore(t *testing.T) {
 	_, _, err := register(dir, func(Client) (AddResponse, error) { return AddResponse{}, nil })
 	if err == nil || !strings.Contains(err.Error(), "BRIG_SECRET_STORE unset") {
 		t.Fatalf("an older broker for a run on a remote store: %v, want a refusal", err)
+	}
+}
+
+// ensure reports that it started a broker when it ran one, but start returns
+// the status of whatever broker answers on the socket, which can be another
+// broker that was already serving: the one it ran exits saying so. The store
+// check runs for a started broker too, so such a broker on another store is
+// refused, and nothing is registered with it or stopped.
+func TestARunIsRefusedAnotherStoresBrokerThatAnsweredItsStart(t *testing.T) {
+	status := fmt.Sprintf(`{"pid":%d,"port":1,"sandboxes":["brig-a"],"secretStore":{"BRIG_SECRET_STORE":"gcp-secret-manager",`+
+		`"BRIG_SECRET_STORE_GCP_PROJECT":"my-project","BRIG_SECRET_STORE_PREFIX":"web1"}}`, os.Getpid())
+	// No pid file: ensure finds no broker running and starts one.
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		if method == http.MethodGet && path == "/status" {
+			return 200, status
+		}
+		return 500, "unexpected"
+	})
+	stub := filepath.Join(t.TempDir(), "brig-broker")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho 'another broker is serving'\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(BinEnv, stub)
+	setStore(t, "", "", "")
+	b, _, err := register(dir, func(Client) (AddResponse, error) {
+		t.Error("the sandbox was registered with a broker on another store")
+		return AddResponse{}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "BRIG_SECRET_STORE=gcp-secret-manager") {
+		t.Fatalf("register = %+v, %v; want the store refusal", b, err)
+	}
+	for _, c := range calls() {
+		if c != "GET /status" {
+			t.Errorf("calls = %q, want status reads alone: the other broker is not stopped", calls())
+		}
+	}
+}
+
+// liveHandlerBroker is liveFakeBroker served by h.
+func liveHandlerBroker(t *testing.T, h http.HandlerFunc) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "brk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ln, err := net.Listen("unix", filepath.Join(dir, SocketName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	start, err := ProcessStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, PIDName), []byte(PIDLine(os.Getpid(), start)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// The status brig compares and the registration are two requests, and
+// another broker can take the socket between them. So a registration, of
+// routes and of MCP servers alike, carries all three settings, an unset one
+// empty, and a broker that refuses it as another store's gets the message a
+// status that differs gets, with nothing of the refusal's wrapping.
+func TestARegistrationCarriesTheSecretStoreSettings(t *testing.T) {
+	refusal := SecretStoreMismatch(4242, map[string]string{"BRIG_SECRET_STORE": "gcp-secret-manager"}, nil).Error()
+	for name, reg := range map[string]func(dir string) error{
+		"routes": func(dir string) error {
+			_, err := Register(dir, Sandbox{ID: "brig-a", Profile: "claude-code"})
+			return err
+		},
+		"mcp": func(dir string) error {
+			_, _, err := RegisterMCP(dir, MCPSandbox{ID: "brig-a", Profile: "claude-code", BrigInternal: "192.168.64.1"})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var sent []string
+			refuse := true
+			dir := liveHandlerBroker(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					// The status read before the add: the same store.
+					_, _ = fmt.Fprintf(w, `{"pid":%d,"port":1}`, os.Getpid())
+					return
+				}
+				mu.Lock()
+				sent = append(sent, r.Header.Values(SecretStoreHeader)...)
+				no := refuse
+				mu.Unlock()
+				if no {
+					w.Header().Set(RefusalHeader, RefusalStore)
+					http.Error(w, refusal, http.StatusConflict)
+					return
+				}
+				_, _ = w.Write([]byte("{}"))
+			})
+			setStore(t, "", "", "web2")
+			if err := reg(dir); err == nil || err.Error() != refusal {
+				t.Fatalf("register = %v, want the store refusal as it is: %q", err, refusal)
+			}
+			mu.Lock()
+			refuse = false
+			mu.Unlock()
+			if err := reg(dir); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(sent) != 2 {
+				t.Fatalf("the registrations sent %q, want the settings on each", sent)
+			}
+			for _, v := range sent {
+				q, err := url.ParseQuery(v)
+				if err != nil || len(q) != 3 || q.Get("BRIG_SECRET_STORE") != "" || q.Get("BRIG_SECRET_STORE_PREFIX") != "web2" ||
+					!q.Has("BRIG_SECRET_STORE") || !q.Has("BRIG_SECRET_STORE_GCP_PROJECT") {
+					t.Errorf("the registration sent %q, want all three settings, the unset ones empty", v)
+				}
+			}
+		})
 	}
 }
 

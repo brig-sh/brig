@@ -272,6 +272,11 @@ func (s *server) addMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Refused before anything is checked or registered, as a route
+	// registration is.
+	if s.refuseOtherStore(w, r) {
+		return
+	}
 	internal, err := brigInternalAddr(req.BrigInternal)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
