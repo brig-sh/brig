@@ -35,6 +35,9 @@ type secret struct {
 	Name        string            `json:"name,omitempty"`
 	Replication *replication      `json:"replication,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
+	// Etag is the secret's etag, which a patch sends back so that it
+	// applies only to the secret it was read from.
+	Etag string `json:"etag,omitempty"`
 }
 
 type replication struct {
@@ -183,25 +186,36 @@ func (d *Driver) update(ctx context.Context, id string, value []byte, meta remot
 	}
 	// Best-effort, as the comment above says. The older versions go even
 	// when the annotations failed: they hold superseded values either way.
+	// The etag is the one the GET above read, so if the id was deleted and
+	// created again since, the patch is refused rather than replacing the
+	// new secret's annotations; that refusal is a cleanup failure too.
 	_ = d.do(ctx, request{
 		method: http.MethodPatch,
 		path:   secretPath(id),
 		query:  url.Values{"updateMask": {"annotations"}},
-		body:   secret{Annotations: ann},
+		body:   secret{Annotations: ann, Etag: s.Etag},
 	}, nil)
-	if version != "" {
+	if version.number != "" {
 		d.destroyOlder(ctx, id, version)
 	}
 	return nil
 }
 
-// addVersion adds value as the newest version of id, and returns the new
-// version's number, or "" when the answer did not name one. The value is in
-// either way; with no number, no older version can be destroyed safely,
-// since the new one could be among them.
-func (d *Driver) addVersion(ctx context.Context, id string, value []byte) (string, error) {
+// added is the version an addVersion made: its number, "" when the answer
+// did not name one, and its createTime, zero when the answer gave none that
+// parses.
+type added struct {
+	number  string
+	created time.Time
+}
+
+// addVersion adds value as the newest version of id, and returns it. The
+// value is in whatever the answer names; with no number, no older version
+// can be destroyed safely, since the new one could be among them.
+func (d *Driver) addVersion(ctx context.Context, id string, value []byte) (added, error) {
 	var v struct {
-		Name string `json:"name"`
+		Name       string `json:"name"`
+		CreateTime string `json:"createTime"`
 	}
 	err := d.do(ctx, request{
 		method: http.MethodPost,
@@ -212,10 +226,11 @@ func (d *Driver) addVersion(ctx context.Context, id string, value []byte) (strin
 		value: value,
 	}, &v)
 	if err != nil {
-		return "", err
+		return added{}, err
 	}
 	n, _ := versionNumber(v.Name)
-	return n, nil
+	created, _ := time.Parse(time.RFC3339Nano, v.CreateTime)
+	return added{number: n, created: created}, nil
 }
 
 // versionNumber returns the number at the end of a version's resource name,
@@ -241,6 +256,17 @@ func versionNumber(name string) (string, bool) {
 // already destroyed. It lists the versions rather than destroying the one
 // before keep, so a version a failed destroy left behind goes too.
 //
+// A version is older only if its number is below keep's and its createTime
+// is not after keep's. The number alone is not enough: if the id is deleted
+// and created again between this update's add and its list, numbering starts
+// again at 1, and the new secret's only version would be "below" keep and
+// destroyed. That version was created after keep, so the time leaves it
+// alone. A version whose createTime is missing or does not parse is left
+// alone, and so is every version when keep's own is. Each destroy sends the
+// etag the list gave, so a version that changed since is not destroyed
+// blind (see destroyVersion), and a version listed with no etag is left
+// alone, since a destroy without one is unconditional.
+//
 // It never destroys a version newer than keep. Version numbers only grow, so
 // a newer one is another writer's update that landed after this one's. Were
 // it destroyed too, two updates that overlap would each destroy the other's
@@ -253,12 +279,13 @@ func versionNumber(name string) (string, bool) {
 // It is the update's best-effort cleanup, and returns only the versions it
 // left, for a test. A list that fails destroys nothing, and a destroy that
 // fails leaves its version; the next update lists again and destroys both.
-func (d *Driver) destroyOlder(ctx context.Context, id, keep string) (left []string) {
-	kept, err := strconv.ParseUint(keep, 10, 64)
-	if err != nil {
+func (d *Driver) destroyOlder(ctx context.Context, id string, keep added) (left []string) {
+	kept, err := strconv.ParseUint(keep.number, 10, 64)
+	if err != nil || keep.created.IsZero() {
 		return nil
 	}
-	var older []string
+	type version struct{ number, etag string }
+	var older []version
 	token := ""
 	seen := map[string]bool{}
 	for page := 0; ; page++ {
@@ -278,8 +305,10 @@ func (d *Driver) destroyOlder(ctx context.Context, id, keep string) (left []stri
 		}
 		var resp struct {
 			Versions []struct {
-				Name  string `json:"name"`
-				State string `json:"state"`
+				Name       string `json:"name"`
+				State      string `json:"state"`
+				Etag       string `json:"etag"`
+				CreateTime string `json:"createTime"`
 			} `json:"versions"`
 			NextPageToken string `json:"nextPageToken"`
 		}
@@ -291,9 +320,16 @@ func (d *Driver) destroyOlder(ctx context.Context, id, keep string) (left []stri
 			if !ok || v.State == "DESTROYED" {
 				continue
 			}
-			if num, err := strconv.ParseUint(n, 10, 64); err == nil && num < kept {
-				older = append(older, n)
+			num, err := strconv.ParseUint(n, 10, 64)
+			if err != nil || num >= kept {
+				continue
 			}
+			created, err := time.Parse(time.RFC3339Nano, v.CreateTime)
+			if err != nil || created.After(keep.created) || v.Etag == "" {
+				// With no etag the destroy would be unconditional.
+				continue
+			}
+			older = append(older, version{n, v.Etag})
 		}
 		if resp.NextPageToken == "" {
 			break
@@ -306,26 +342,29 @@ func (d *Driver) destroyOlder(ctx context.Context, id, keep string) (left []stri
 		seen[resp.NextPageToken] = true
 		token = resp.NextPageToken
 	}
-	for _, n := range older {
-		if !d.destroyVersion(ctx, id, n) {
-			left = append(left, n)
+	for _, v := range older {
+		if !d.destroyVersion(ctx, id, v.number, v.etag) {
+			left = append(left, v.number)
 		}
 	}
 	return left
 }
 
-// destroyVersion destroys version n of id, and reports whether it is
-// destroyed now, by this call or by another writer's.
+// destroyVersion destroys version n of id, if its etag is still etag, and
+// reports whether it is destroyed now, by this call or by another writer's.
 //
 // Two updates that overlap can list the same older version, and both destroy
 // it: the second is refused because the version is already destroyed, which
-// is what it wanted. Any other refusal of the precondition means the version
-// changed since it was listed, so it is read again: destroyed by another
-// writer is done, and anything else is left for the next update, which
-// lists afresh.
-func (d *Driver) destroyVersion(ctx context.Context, id, n string) bool {
+// is what it wanted. Any other refusal of the precondition, a stale etag,
+// means the version changed since it was listed, so it is read again:
+// destroyed by another writer is done, and anything else is left for the
+// next update, which lists afresh.
+func (d *Driver) destroyVersion(ctx context.Context, id, n, etag string) bool {
 	path := secretPath(id) + "/versions/" + n
-	err := d.do(ctx, request{method: http.MethodPost, path: path + ":destroy", body: struct{}{}}, nil)
+	body := struct {
+		Etag string `json:"etag"`
+	}{etag}
+	err := d.do(ctx, request{method: http.MethodPost, path: path + ":destroy", body: body}, nil)
 	var e *apiError
 	switch {
 	case err == nil || alreadyDestroyed(err):

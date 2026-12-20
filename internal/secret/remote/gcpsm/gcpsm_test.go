@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -835,8 +836,8 @@ func TestTwoUpdatesThatDestroyOneVersionBothSucceed(t *testing.T) {
 	})
 	// Each adds its version first, so both versions are in before either
 	// lists, then runs the update's destroy.
-	var added sync.WaitGroup
-	added.Add(2)
+	var adds sync.WaitGroup
+	adds.Add(2)
 	left := make([][]string, 2)
 	var done sync.WaitGroup
 	for i := range 2 {
@@ -844,12 +845,12 @@ func TestTwoUpdatesThatDestroyOneVersionBothSucceed(t *testing.T) {
 		go func() {
 			defer done.Done()
 			v, err := d.addVersion(ctx, "brig-s-x", []byte("value-"+strconv.Itoa(i)))
-			added.Done()
-			if err != nil || v == "" {
-				t.Errorf("update %d: the add gave %q, %v", i, v, err)
+			adds.Done()
+			if err != nil || v.number == "" {
+				t.Errorf("update %d: the add gave %+v, %v", i, v, err)
 				return
 			}
-			added.Wait()
+			adds.Wait()
 			left[i] = d.destroyOlder(ctx, "brig-s-x", v)
 		}()
 	}
@@ -901,8 +902,7 @@ func TestAnUpdateDestroysOlderVersionsOnEveryPage(t *testing.T) {
 	f.lockedSet(func() {
 		s := f.secrets["brig-s-x"]
 		for range 6 {
-			s.versions = append(s.versions, []byte("value-old"))
-			s.states = append(s.states, "ENABLED")
+			f.appendVersion(s, []byte("value-old"), "ENABLED")
 		}
 	})
 	if err := d.Put(context.Background(), "brig-s-x", []byte("value-new"), remote.Meta{}, remote.UpdateOnly); err != nil {
@@ -910,6 +910,86 @@ func TestAnUpdateDestroysOlderVersionsOnEveryPage(t *testing.T) {
 	}
 	if got, leaked := f.enabledVersions("brig-s-x"); !slices.Equal(got, []int{8}) || leaked {
 		t.Fatalf("versions: %v, leaked %v; want [8]", got, leaked)
+	}
+}
+
+// The id is deleted and created again between this update's add and the
+// rest of it. Numbering starts again at 1, so the new secret's only version
+// is "below" the version this update added; it was created after it, so it
+// is not destroyed. The patch carries the etag of the secret the update read,
+// so it is refused and the new secret keeps the annotations it was created
+// with. The update still succeeds: its value was stored.
+func TestAnUpdateLeavesASecretCreatedAgainUnderItAlone(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	f.put("brig-s-x", map[string]string{"owner": "old"}, []byte("value-old"))
+	var once sync.Once
+	inner := f.api.Config.Handler
+	f.api.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(w, r)
+		if strings.HasSuffix(r.URL.Path, ":addVersion") {
+			once.Do(func() {
+				f.lockedSet(func() {
+					delete(f.secrets, "brig-s-x")
+					s := f.newSecret("brig-s-x", map[string]string{"owner": "new"})
+					f.appendVersion(s, []byte("value-of-the-new-secret"), "ENABLED")
+					f.secrets["brig-s-x"] = s
+				})
+			})
+		}
+	})
+	if err := d.Put(context.Background(), "brig-s-x", []byte("value-new"), remote.Meta{}, remote.UpdateOnly); err != nil {
+		t.Fatalf("the update: %v, want nil: its value was stored", err)
+	}
+	if got, _ := f.enabledVersions("brig-s-x"); !slices.Equal(got, []int{1}) {
+		t.Fatalf("the new secret's versions: %v, want [1] still enabled", got)
+	}
+	f.mu.Lock()
+	a := maps.Clone(f.secrets["brig-s-x"].annotations)
+	f.mu.Unlock()
+	if !maps.Equal(a, map[string]string{"owner": "new"}) {
+		t.Fatalf("the new secret's annotations: %v, want those it was created with", a)
+	}
+	if n := f.callsMatching("PATCH"); n != 1 {
+		t.Fatalf("%d patches, want the one that was refused", n)
+	}
+	if v, _, err := d.Get(context.Background(), "brig-s-x"); err != nil || string(v) != "value-of-the-new-secret" {
+		t.Fatalf("Get: %q, %v; want the new secret's value", v, err)
+	}
+}
+
+// Each destroy carries the etag the list gave. A version another writer
+// changed after the list, here by disabling it, is refused for its stale
+// etag, read again, and left, since it is not destroyed; the next update
+// lists it afresh and destroys it.
+func TestADestroyWithAStaleEtagLeavesTheVersionForTheNextUpdate(t *testing.T) {
+	f := newFake(t)
+	s := store(t, f.driver(t), "brig-s-")
+	if err := s.Create("gh-token", []byte("value-first")); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	inner := f.api.Config.Handler
+	f.api.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(w, r)
+		if strings.HasSuffix(r.URL.Path, "/versions") {
+			once.Do(func() { f.lockedSet(func() { f.setState(f.secrets["brig-s-gh--token"], 1, "DISABLED") }) })
+		}
+	})
+	if err := s.Update("gh-token", []byte("value-second")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.enabledVersions("brig-s-gh--token"); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("versions after a destroy with a stale etag: %v, want [1 2]: version 1 left", got)
+	}
+	if n := f.callsMatching("GET /v1/projects/" + f.project + "/secrets/brig-s-gh--token/versions/1"); n != 1 {
+		t.Fatalf("version 1 was read again %d times after its stale etag, want once", n)
+	}
+	if err := s.Update("gh-token", []byte("value-third")); err != nil {
+		t.Fatal(err)
+	}
+	if got, leaked := f.enabledVersions("brig-s-gh--token"); !slices.Equal(got, []int{3}) || leaked {
+		t.Fatalf("versions after the next update: %v, leaked %v; want [3]", got, leaked)
 	}
 }
 
@@ -923,12 +1003,12 @@ func TestManyDestroyedVersionsCostOneListPage(t *testing.T) {
 	f.put("brig-s-x", nil, []byte("value-old"))
 	f.lockedSet(func() {
 		s := f.secrets["brig-s-x"]
-		s.versions[0], s.states[0] = nil, "DESTROYED"
+		f.setState(s, 1, "DESTROYED")
 		for range 3 * pageSize {
-			s.versions, s.states = append(s.versions, nil), append(s.states, "DESTROYED")
+			f.appendVersion(s, nil, "DESTROYED")
 		}
-		s.versions, s.states = append(s.versions, []byte("value-disabled")), append(s.states, "DISABLED")
-		s.versions, s.states = append(s.versions, []byte("value-current")), append(s.states, "ENABLED")
+		f.appendVersion(s, []byte("value-disabled"), "DISABLED")
+		f.appendVersion(s, []byte("value-current"), "ENABLED")
 	})
 	n := f.callCount()
 	if err := d.Put(context.Background(), "brig-s-x", []byte("value-new"), remote.Meta{}, remote.UpdateOnly); err != nil {

@@ -31,6 +31,12 @@ type fake struct {
 	mu      sync.Mutex
 	secrets map[string]*fakeSecret
 	seq     int
+	// etags numbers every etag the fake hands out, of a secret or of a
+	// version, so no two are alike, across a delete and a create too.
+	etags int
+	// ticks is the fake's clock: each createTime is a millisecond after the
+	// one before, so two are never equal, as two real ones are not.
+	ticks int
 	// tokens is the number of tokens the metadata server handed out, token
 	// the latest, and valid those the API takes. Each token stays valid
 	// until a test revokes it, as a real one does until it expires.
@@ -77,12 +83,63 @@ type fakeSecret struct {
 	annotations map[string]string
 	created     time.Time
 	seq         int
+	// etag is the secret's etag. A patch changes it; a new version does not.
+	etag string
 	// versions are the payloads by version number less one; a destroyed
-	// version's payload is nil. states are their states: ENABLED or
-	// DESTROYED.
+	// version's payload is nil. states are their states: ENABLED, DISABLED
+	// or DESTROYED. vetags and vcreated are their etags and createTimes; a
+	// version's etag changes with its state.
 	versions [][]byte
 	states   []string
+	vetags   []string
+	vcreated []time.Time
 	disabled bool
+}
+
+// nextEtag is an etag no other secret or version has had. The caller holds
+// f.mu.
+func (f *fake) nextEtag() string {
+	f.etags++
+	return `"` + strconv.Itoa(f.etags) + `"`
+}
+
+// now is the fake's clock. The caller holds f.mu.
+func (f *fake) now() time.Time {
+	f.ticks++
+	return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).Add(time.Duration(f.ticks) * time.Millisecond)
+}
+
+// newSecret makes a secret with no version. The caller holds f.mu.
+func (f *fake) newSecret(id string, annotations map[string]string) *fakeSecret {
+	f.seq++
+	return &fakeSecret{id: id, annotations: annotations, created: f.now(), seq: f.seq, etag: f.nextEtag()}
+}
+
+// appendVersion adds a version to s in state, and returns its number. The
+// caller holds f.mu.
+func (f *fake) appendVersion(s *fakeSecret, value []byte, state string) int {
+	s.versions, s.states = append(s.versions, value), append(s.states, state)
+	s.vetags, s.vcreated = append(s.vetags, f.nextEtag()), append(s.vcreated, f.now())
+	return len(s.versions)
+}
+
+// setState moves version n of s to state, with a new etag. The caller holds
+// f.mu.
+func (f *fake) setState(s *fakeSecret, n int, state string) {
+	s.states[n-1], s.vetags[n-1] = state, f.nextEtag()
+	if state == "DESTROYED" {
+		s.versions[n-1] = nil
+	}
+}
+
+// version renders version n of s as the API does.
+func (f *fake) version(s *fakeSecret, n int) map[string]any {
+	return map[string]any{
+		"name":       fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, s.id, n),
+		"state":      s.states[n-1],
+		"etag":       s.vetags[n-1],
+		"createTime": s.vcreated[n-1].Format(time.RFC3339Nano),
+	}
 }
 
 // enabled returns the numbers of the versions of s that are not destroyed.
@@ -178,7 +235,7 @@ func (f *fake) resource(s *fakeSecret) map[string]any {
 		"name":        "projects/" + f.number + "/secrets/" + s.id,
 		"replication": map[string]any{"automatic": map[string]any{}},
 		"createTime":  s.created.Format(time.RFC3339Nano),
-		"etag":        `"` + strconv.Itoa(s.seq) + `"`,
+		"etag":        s.etag,
 	}
 	if len(s.annotations) > 0 {
 		m["annotations"] = s.annotations
@@ -245,8 +302,7 @@ func (f *fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 			fail(http.StatusConflict, "ALREADY_EXISTS", "Secret [projects/"+f.number+"/secrets/"+id+"] already exists.")
 			return
 		}
-		f.seq++
-		s := &fakeSecret{id: id, annotations: in.Annotations, created: time.Now(), seq: f.seq}
+		s := f.newSecret(id, in.Annotations)
 		f.secrets[id] = s
 		f.reply(w, f.resource(s))
 	case rest == "" && r.Method == http.MethodGet:
@@ -283,12 +339,17 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 		}
 		var in struct {
 			Annotations map[string]string `json:"annotations"`
+			Etag        string            `json:"etag"`
 		}
 		if json.Unmarshal(body, &in) != nil {
 			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "bad body")
 			return
 		}
-		s.annotations = in.Annotations
+		if in.Etag != "" && in.Etag != s.etag {
+			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "The etag provided does not match the etag of the resource.")
+			return
+		}
+		s.annotations, s.etag = in.Annotations, f.nextEtag()
 		f.reply(w, f.resource(s))
 	case verb == "" && colon == "addVersion" && r.Method == http.MethodPost:
 		if f.failVersion != 0 {
@@ -314,10 +375,7 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "Checksum mismatch.")
 			return
 		}
-		s.versions = append(s.versions, v)
-		s.states = append(s.states, "ENABLED")
-		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, len(s.versions)),
-			"state": "ENABLED"})
+		f.reply(w, f.version(s, f.appendVersion(s, v, "ENABLED")))
 	case verb == "versions" && colon == "" && r.Method == http.MethodGet:
 		f.versions(w, r, s, fail)
 	case strings.HasPrefix(verb, "versions/") && strings.HasSuffix(verb, ":destroy") && r.Method == http.MethodPost:
@@ -334,17 +392,26 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "SecretVersion.state is already DESTROYED.")
 			return
 		}
-		s.versions[n-1], s.states[n-1] = nil, "DESTROYED"
-		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, n),
-			"state": "DESTROYED"})
+		var in struct {
+			Etag string `json:"etag"`
+		}
+		if json.Unmarshal(body, &in) != nil {
+			fail(http.StatusBadRequest, "INVALID_ARGUMENT", "bad body")
+			return
+		}
+		if in.Etag != "" && in.Etag != s.vetags[n-1] {
+			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "The etag provided does not match the etag of the resource.")
+			return
+		}
+		f.setState(s, n, "DESTROYED")
+		f.reply(w, f.version(s, n))
 	case strings.HasPrefix(verb, "versions/") && !strings.Contains(verb, ":") && r.Method == http.MethodGet:
 		n, err := strconv.Atoi(strings.TrimPrefix(verb, "versions/"))
 		if err != nil || n < 1 || n > len(s.versions) {
 			fail(http.StatusNotFound, "NOT_FOUND", "Secret Version ["+r.URL.Path+"] not found.")
 			return
 		}
-		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, n),
-			"state": s.states[n-1]})
+		f.reply(w, f.version(s, n))
 	case verb == "versions/latest:access" && r.Method == http.MethodGet:
 		if len(s.versions) == 0 {
 			fail(http.StatusNotFound, "NOT_FOUND", "Secret Version [projects/"+f.number+"/secrets/"+id+"/versions/latest] not found.")
@@ -379,7 +446,7 @@ func (f *fake) versions(w http.ResponseWriter, r *http.Request, s *fakeSecret, f
 		return
 	}
 	if f.raceVersion != nil {
-		s.versions, s.states = append(s.versions, f.raceVersion), append(s.states, "ENABLED")
+		f.appendVersion(s, f.raceVersion, "ENABLED")
 		f.raceVersion = nil
 	}
 	q := r.URL.Query()
@@ -419,10 +486,7 @@ func (f *fake) versions(w http.ResponseWriter, r *http.Request, s *fakeSecret, f
 	to := min(from+size, len(all))
 	var page []map[string]any
 	for _, n := range all[from:to] {
-		page = append(page, map[string]any{
-			"name":  fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, s.id, n),
-			"state": s.states[n-1],
-		})
+		page = append(page, f.version(s, n))
 	}
 	resp := map[string]any{"totalSize": len(all)}
 	if len(page) > 0 {
@@ -489,10 +553,9 @@ func (f *fake) list(w http.ResponseWriter, r *http.Request, fail func(int, strin
 func (f *fake) put(id string, annotations map[string]string, value []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.seq++
-	s := &fakeSecret{id: id, annotations: annotations, created: time.Now(), seq: f.seq}
+	s := f.newSecret(id, annotations)
 	if value != nil {
-		s.versions, s.states = [][]byte{value}, []string{"ENABLED"}
+		f.appendVersion(s, value, "ENABLED")
 	}
 	f.secrets[id] = s
 }
