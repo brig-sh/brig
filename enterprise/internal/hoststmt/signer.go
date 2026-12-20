@@ -13,11 +13,12 @@ import "github.com/brig-sh/brig/enterprise/internal/compsig"
 const (
 	// CustodyHardware: a signature needs a key that a TPM holds and that
 	// cannot be copied off the machine, and that key signs inside the TPM. For
-	// the composite key that is the ECDSA P-384 half; the ML-DSA-87 half is
-	// software, because Brig does not put ML-DSA keys in a TPM. So a copy of
-	// the host's record cannot sign, but a process that can use the TPM on
-	// that machine can still ask it to sign: the key has no password. Only
-	// internal/tpmkey's Signer reports it.
+	// the composite key that is the ECDSA P-384 half. The ML-DSA-87 half is in
+	// software: Brig asks a TPM only for ECC P-384, as few TPMs implement the
+	// ML-DSA of TPM 2.0 library specification 1.85 (see internal/tpmkey). So a
+	// copy of the host's record cannot sign, but a process that can use the
+	// TPM on that machine can still ask it to sign: the key has no password.
+	// Only internal/tpmkey's Signer reports it.
 	CustodyHardware = "hardware"
 	// CustodyOSProtected: the key is held by an operating-system keystore that
 	// gates its use, such as a keychain behind the login session.
