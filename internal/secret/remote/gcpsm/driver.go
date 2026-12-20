@@ -35,11 +35,12 @@ const (
 // missing or does not parse, is a create that stopped half way: damaged.
 const creating = 2 * time.Minute
 
-// clockLead is how far ahead of the host's clock a createTime may be and
-// still count as young: the service's clock can lead a little. One further
-// ahead means that the host's clock is wrong, and its age cannot be told. It
-// reads as damaged: taken as young, a half-made secret would read as not found,
-// with every create of it saying it exists, for as long as the clock lags.
+// clockLead is how far ahead of the answer's Date a createTime may be and
+// still count as young. Both are the service's, so the host's clock does not
+// matter: the Date is cut to the second, and the service's own machines can
+// differ a little. One further ahead has no age that can be told, and reads as
+// damaged: taken as young, a half-made secret could read as not found, with
+// every create of it saying it exists, for as long as the clocks differ.
 const clockLead = 30 * time.Second
 
 // patchTries bounds how often an update writes its annotations. Each refusal
@@ -137,11 +138,16 @@ func (d *Driver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error
 		var got struct {
 			CreateTime string `json:"createTime"`
 		}
-		if gerr := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &got); gerr != nil {
+		// The age is taken on the service's clock: on a host whose clock is
+		// behind, another process's create would else read as damaged, and
+		// renewal would delete its journal. The host's clock serves an answer
+		// with no Date.
+		now := d.now()
+		if gerr := d.do(ctx, request{method: http.MethodGet, path: secretPath(id), date: &now}, &got); gerr != nil {
 			return nil, remote.Meta{}, gerr
 		}
 		if created, perr := time.Parse(time.RFC3339Nano, got.CreateTime); perr == nil {
-			if age := d.now().Sub(created); age >= -clockLead && age < creating {
+			if age := now.Sub(created); age >= -clockLead && age < creating {
 				return nil, remote.Meta{}, remote.ErrNotFound
 			}
 		}

@@ -477,8 +477,8 @@ func TestASecretWithNoVersionIsDamaged(t *testing.T) {
 // another process's create between its two requests, and reads as not found,
 // so renewal does not clear a journal still being created. One two minutes
 // old or older is damaged, and so is one whose createTime is missing or does
-// not parse. A createTime ahead of the host's clock, from a service clock
-// that runs ahead, is young. The age is measured on the driver's clock.
+// not parse. The age is measured on the service's clock, the Date of its answer,
+// however wrong the host's clock is, and on the host's when there is no Date.
 func TestAYoungSecretWithNoVersionIsNotFound(t *testing.T) {
 	f := newFake(t)
 	d := f.driver(t)
@@ -495,7 +495,7 @@ func TestAYoungSecretWithNoVersionIsNotFound(t *testing.T) {
 	}{
 		"made a moment ago":         {at(-time.Second), remote.ErrNotFound},
 		"made just under 2m ago":    {at(-creating + time.Second), remote.ErrNotFound},
-		"made ahead of the host":    {at(clockLead), remote.ErrNotFound},
+		"made ahead of the Date":    {at(clockLead), remote.ErrNotFound},
 		"made too far ahead of it":  {at(clockLead + time.Second), remote.ErrDamaged},
 		"made 2m ago":               {at(-creating), remote.ErrDamaged},
 		"made an hour ago":          {at(-time.Hour), remote.ErrDamaged},
@@ -504,11 +504,27 @@ func TestAYoungSecretWithNoVersionIsNotFound(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f.put("brig-s-half", nil, nil)
-			f.lockedSet(func() { f.secrets["brig-s-half"].createTime = tc.createTime })
-			_, _, err := d.Get(context.Background(), "brig-s-half")
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("Get = %v, want %v", err, tc.want)
+			for _, clock := range []struct {
+				host time.Duration
+				date string
+			}{
+				{0, c.now().UTC().Format(http.TimeFormat)},
+				{-time.Hour, c.now().UTC().Format(http.TimeFormat)},
+				{time.Hour, c.now().UTC().Format(http.TimeFormat)},
+				{0, ""},
+				{0, "junk"},
+			} {
+				d.now = func() time.Time { return c.now().Add(clock.host) }
+				f.lockedSet(func() {
+					f.secrets["brig-s-half"].createTime = tc.createTime
+					f.date = &clock.date
+				})
+				_, _, err := d.Get(context.Background(), "brig-s-half")
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("with the host's clock %v off and Date %q, Get = %v, want %v", clock.host, clock.date, err, tc.want)
+				}
 			}
+			d.now = c.now
 			if err := d.Put(context.Background(), "brig-s-half", []byte("v"), remote.Meta{}, remote.CreateOnly); !errors.Is(err, remote.ErrExists) {
 				t.Fatalf("a create of it: %v, want ErrExists: it is there", err)
 			}

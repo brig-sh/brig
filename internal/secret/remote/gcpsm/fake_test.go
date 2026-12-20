@@ -76,6 +76,8 @@ type fake struct {
 	// it puts that writer's whole update between two requests of this one.
 	before     func()
 	beforeCall string
+	// date, when set, is the Date of each answer, and "" sends none.
+	date *string
 	// pageSize, when set, overrides the page size the client asks for.
 	pageSize int
 	// calls records each API request as "METHOD path", and "?query" when
@@ -223,6 +225,13 @@ func (f *fake) fail(w http.ResponseWriter, code int, status, message string) {
 }
 
 func (f *fake) reply(w http.ResponseWriter, v any) {
+	if f.date != nil {
+		// A nil value keeps net/http from adding a Date of its own.
+		w.Header()["Date"] = nil
+		if *f.date != "" {
+			w.Header().Set("Date", *f.date)
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
 }

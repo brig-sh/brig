@@ -1060,9 +1060,8 @@ The limits:
   it exists, `update` stores a value in it, `delete` removes it, and renewal
   clears such a journal. A younger one reads as missing, since it can be
   another process's create between its two requests, so renewal leaves that
-  journal alone; `create` still says it exists. If the host's clock is more
-  than 30 seconds behind the service's, a new secret with no value reads as
-  damaged.
+  journal alone; `create` still says it exists. Brig takes the age on the
+  service's clock, so a wrong clock on the host does not matter.
 - `brig secret ls` shows when Brig last wrote a value. A secret written
   outside Brig shows `-`.
 

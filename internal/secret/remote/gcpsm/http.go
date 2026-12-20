@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/brig-sh/brig/internal/secret/remote"
 )
@@ -26,6 +27,9 @@ type request struct {
 	// value is the secret value body carries, or nil. An error of this
 	// request never holds the API's message, which could quote it.
 	value []byte
+	// date, when not nil, is set to the service's time of a 2xx answer, and
+	// left alone when the answer has no Date that parses.
+	date *time.Time
 }
 
 // apiError is a non-2xx answer from the API.
@@ -125,6 +129,11 @@ func (d *Driver) do(ctx context.Context, r request, out any) error {
 			return &PermissionError{project: d.project, api: e}
 		}
 		return e
+	}
+	if r.date != nil {
+		if t, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+			*r.date = t
+		}
 	}
 	if out == nil {
 		return nil
