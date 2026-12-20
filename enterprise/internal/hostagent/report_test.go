@@ -350,6 +350,45 @@ func TestAgentResumesOnAHeadMismatch(t *testing.T) {
 	}
 }
 
+// A run journal line written after the tick took its set and read the boot
+// records still reaches the room: the reporter judges the line on the boot
+// record rather than dropping it, and the sandbox is reported once.
+func TestAgentSendsAJournalLineWrittenAfterTheTickSetIsTaken(t *testing.T) {
+	e, room, srv := startAgentRoom(t)
+	defer srv.Close()
+
+	touchJournal(t, e.stateDir)
+	cfg := e.config(srv, func() map[string]bool { return map[string]bool{} })
+	if err := cfg.baseline(); err != nil {
+		t.Fatal(err)
+	}
+	// The run writes its line inside the gap: after the tick's view reads the
+	// boot records, before the reporter reads the journal.
+	var once sync.Once
+	cfg.boots = func() map[string]bootInfo {
+		once.Do(func() { journal(t, e.stateDir, "brig-a", e.deployment) })
+		return map[string]bootInfo{"brig-a": {BootedAt: testBoot}}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { cfg.run(ctx); close(done) }()
+	ok := waitFor(t, func() bool {
+		_, evs, _ := room.snapshot()
+		for _, ev := range evs {
+			if ev.Sandbox == "brig-a" && ev.Kind == controlroom.KindRunStarted {
+				return true
+			}
+		}
+		return false
+	})
+	cancel()
+	<-done
+	if !ok {
+		_, evs, _ := room.snapshot()
+		t.Fatalf("no run_started event for brig-a arrived: %+v", evs)
+	}
+}
+
 // A 403 reporting_not_granted writes the stop marker and ends the agent.
 func TestAgentStopsAndMarksOnARefusal(t *testing.T) {
 	e, room, srv := startAgentRoom(t)
