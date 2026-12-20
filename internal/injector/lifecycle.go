@@ -572,9 +572,16 @@ func SecretStoreSettings(getenv func(string) string) map[string]string {
 // reinstatement and a read of the revocations go to whatever broker runs. Without it a second run with another
 // BRIG_SECRET_STORE, project or prefix was served from, and renewed into, the
 // store the first run chose. An unset setting equals an unset one, and
-// BRIG_SECRET_STORE=keyring equals unset, since both select the keyring. The
-// running broker is not stopped: other sandboxes may be using it.
+// BRIG_SECRET_STORE=keyring equals unset, since both select the keyring.
+// When both select the keyring the project and the prefix are not compared:
+// the keyring ignores them, so a stray BRIG_SECRET_STORE_PREFIX in one shell
+// would refuse a run the same store serves. The running broker is not
+// stopped: other sandboxes may be using it.
 func sameStore(st Status, getenv func(string) string) error {
+	const store = "BRIG_SECRET_STORE"
+	if keyringIsUnset(st.SecretStore[store]) == "" && keyringIsUnset(getenv(store)) == "" {
+		return nil
+	}
 	for _, k := range secretStoreEnvNames {
 		had, want := st.SecretStore[k], getenv(k)
 		if k == "BRIG_SECRET_STORE" {
