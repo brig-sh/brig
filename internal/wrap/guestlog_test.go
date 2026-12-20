@@ -66,7 +66,7 @@ func (d *deadGuest) Output(runtime.ExecSpec) (string, error) {
 	return "", errors.New("exit status 1: connection to guest agent lost: EOF")
 }
 func (d *deadGuest) Logs(spec runtime.LogsSpec) error {
-	// As nerdctl 2.3.5 answers --tail: a fragment of the last line. The line
+	// As a runtime can answer --tail: a fragment of the last line. The line
 	// that says why the guest died is only in the whole log.
 	if spec.Tail >= 0 {
 		_, err := io.WriteString(spec.Out, "  0.333049] reboot: Restarting system\n")

@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -43,64 +41,13 @@ func (h *hull) VM(ctx context.Context, name string) (VM, error) {
 	}, nil
 }
 
-// VM reads `nerdctl inspect`. Under urunc the container's pid is the
-// monitor itself: urunc execs it in place (seen with hvi on Debian 13 and the
-// rc21 runtime bundle).
-func (n *nerdctl) VM(ctx context.Context, name string) (VM, error) {
-	out, err := inspectOutput(ctx, n.bin, "inspect", "--format", "{{json .}}", name)
-	if err != nil {
-		return VM{}, err
-	}
-	var doc struct {
-		State struct {
-			Pid    int    `json:"Pid"`
-			Status string `json:"Status"`
-			// A string, not a time: nerdctl prints "" for a container
-			// with no running task.
-			StartedAt string `json:"StartedAt"`
-		} `json:"State"`
-	}
-	if err := json.Unmarshal(out, &doc); err != nil {
-		return VM{}, fmt.Errorf("%s inspect %s: %w", n.bin, name, err)
-	}
-	vm := VM{PID: doc.State.Pid, Status: doc.State.Status}
-	if doc.State.StartedAt != "" {
-		if t, err := time.Parse(time.RFC3339Nano, doc.State.StartedAt); err == nil {
-			vm.Started = t
-		}
-	}
-	// nerdctl reports no memory or vCPUs for a microVM, but urunc execs the
-	// monitor in place, so the pid is the monitor's and its command line says
-	// what the VM booted with. Only while it runs: the pid of an exited task
-	// may since belong to another process.
-	if vm.PID > 0 && vm.Status == "running" {
-		// A zombie's command line is empty.
-		if argv, err := procCmdline(vm.PID); err == nil && len(argv) > 0 && argv[0] != "" {
-			vm.Backend = filepath.Base(argv[0])
-			vm.MemMiB, vm.CPUs = vmSize(argv)
-		}
-	}
-	return vm, nil
-}
-
-// procCmdline reads a process's argv from /proc. A test replaces it.
-var procCmdline = func(pid int) ([]string, error) {
-	blob, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil {
-		return nil, err
-	}
-	return strings.Split(strings.TrimRight(string(blob), "\x00"), "\x00"), nil
-}
-
 // GatewayFiles names the files of the network gateway that serves one
 // sandbox alone.
 type GatewayFiles struct {
+	// hull runs such a gateway for every isolated sandbox, so missing files
+	// are a fault. The runtime cannot tell from the name alone whether the
+	// sandbox is isolated: the caller checks its network posture first.
 	Log, PID string
-	// Always is whether the runtime runs such a gateway for every isolated
-	// sandbox. Where it does not, missing files mean no gateway was needed.
-	// Neither runtime can tell from the name alone whether the sandbox is
-	// isolated: the caller checks its network posture first.
-	Always bool
 	// Owns reports whether pid is this gateway. A gateway that died gives
 	// its pid back, and a live process at the recorded pid may be any
 	// other; the runtime tells its own by the command line.
@@ -119,29 +66,10 @@ func (h *hull) GatewayFiles(name string) (GatewayFiles, error) {
 		return GatewayFiles{}, err
 	}
 	return GatewayFiles{
-		Log:    gatewayLogPath(sock),
-		PID:    gatewayPIDPath(sock),
-		Always: true,
-		Owns:   func(pid int) bool { return ownsGateway(pid, sock) },
+		Log:  gatewayLogPath(sock),
+		PID:  gatewayPIDPath(sock),
+		Owns: func(pid int) bool { return ownsGateway(pid, sock) },
 	}, nil
-}
-
-// GatewayFiles: on nerdctl the bridge carries an isolated sandbox's traffic,
-// and a host process runs beside it only when a policy filters egress.
-func (n *nerdctl) GatewayFiles(name string) (GatewayFiles, error) {
-	log, err := egressFile(name, ".log")
-	if err != nil {
-		return GatewayFiles{}, err
-	}
-	pid, err := egressFile(name, ".pid")
-	if err != nil {
-		return GatewayFiles{}, err
-	}
-	owns := func(p int) bool {
-		got, ok := resolverPID(name)
-		return ok && got == p
-	}
-	return GatewayFiles{Log: log, PID: pid, Owns: owns}, nil
 }
 
 func inspectOutput(ctx context.Context, bin string, args ...string) ([]byte, error) {

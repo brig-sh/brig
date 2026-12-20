@@ -16,8 +16,6 @@ func TestCursorUsesTheBackendNetworkDefault(t *testing.T) {
 	for _, tc := range []struct {
 		kind, hypervisor, want string
 	}{
-		{"nerdctl", "", "isolated"},
-		{"nerdctl", "vz", "isolated"},
 		{"hull", "", "isolated"},
 		{"hull", "hvi", "isolated"},
 		{"hull", "vz", "shared"},

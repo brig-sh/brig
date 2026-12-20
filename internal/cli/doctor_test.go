@@ -303,7 +303,6 @@ func TestShortVersion(t *testing.T) {
 		{"hull version 0.1.0-rc28", "0.1.0-rc28"},
 		{"hull v0.1.0-rc27.0.20260925084401-44b53facb020 (44b53fa, 2026-09-25, go1.26.5, darwin/arm64)",
 			"0.1.0-rc27.0.20260925084401-44b53facb020"},
-		{"nerdctl version 2.3.5", "2.3.5"},
 		{"hull dev (go1.26.5, darwin/arm64)", "dev (go1.26.5, darwin/arm64)"},
 	}
 	for _, tc := range cases {
@@ -446,9 +445,8 @@ func TestDoctorBrokerCheck(t *testing.T) {
 	t.Logf("doctor: %s", c.Finding)
 }
 
-// The report has a broker row on every host: nerdctl on Linux serves routes
-// through brig-broker as hull on macOS does. The row does not gate the exit
-// status.
+// The report has a broker row on every host: hull serves routes through
+// brig-broker on Linux as on macOS. The row does not gate the exit status.
 func TestDoctorHasABrokerRowOnEveryHost(t *testing.T) {
 	healthyHost(t)
 	t.Setenv("BRIG_STATE_DIR", t.TempDir())

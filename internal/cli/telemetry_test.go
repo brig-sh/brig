@@ -128,8 +128,7 @@ func TestTelemetryOnReportsTheVariableThatStillWins(t *testing.T) {
 }
 
 // brig sends its own events, so the runtime underneath does not decide the
-// answer. A runtime that collects nothing, which is what nerdctl is, is never
-// asked: the report is the answer on this machine, and `on` turns brig's own
+// answer. A runtime that collects nothing is never asked: the report is the answer on this machine, and `on` turns brig's own
 // events on there too.
 func TestTelemetryOnARuntimeThatCollectsNothing(t *testing.T) {
 	telemetryHome(t)

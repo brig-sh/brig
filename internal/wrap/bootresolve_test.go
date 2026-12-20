@@ -45,10 +45,10 @@ func (r *resolvingRuntime) Kind() string {
 	return r.verifyRuntime.Kind()
 }
 
-// BootsLinuxBundle answers as the real adapters do: nerdctl boots the Linux
-// runtime bundle's files, and hull does only on Linux, which linuxHull marks.
+// BootsLinuxBundle answers as the real adapter does: hull boots the Linux
+// runtime bundle's files only on Linux, which linuxHull marks.
 func (r *resolvingRuntime) BootsLinuxBundle() bool {
-	return r.Kind() == "nerdctl" || (r.Kind() == "hull" && r.linuxHull)
+	return r.Kind() == "hull" && r.linuxHull
 }
 
 func (r *resolvingRuntime) ResolveBootAssets(fetch runtime.BootFetch, _, _ io.Writer) (runtime.BootAssets, error) {

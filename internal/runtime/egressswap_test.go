@@ -6,9 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,10 +14,7 @@ import (
 	"github.com/brig-sh/brig/internal/egress"
 )
 
-var (
-	_ EgressSwapper = (*hull)(nil)
-	_ EgressSwapper = (*nerdctl)(nil)
-)
+var _ EgressSwapper = (*hull)(nil)
 
 func TestSwapOfSpellsTheRulesAndRefuses(t *testing.T) {
 	until := time.Now().Add(time.Hour)
@@ -182,148 +177,6 @@ func TestAGatewayWithoutTheSwapSaysSo(t *testing.T) {
 	}
 }
 
-// A sandbox's control socket is never another sandbox's lock file: names may
-// contain dots, so the socket of x must not be the lock of x.api, which
-// stopping x would remove without holding its lock.
-func TestEgressControlIsNoOtherSandboxesLock(t *testing.T) {
-	scratchIsolatedDir(t)
-	sock, err := egressControl("x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, other := range []string{"x.api", "ctl-x.api"} {
-		lock, err := egressFile(other, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if sock == lock {
-			t.Errorf("the control socket of x is %q, the lock file of %s", sock, other)
-		}
-	}
-	if dir, _ := egressDir(); filepath.Dir(sock) == dir {
-		t.Errorf("the control socket %q sits beside the lock files in %s", sock, dir)
-	}
-}
-
-func TestEgressControlFitsAUnixSocket(t *testing.T) {
-	scratchIsolatedDir(t)
-	short, err := egressControl("brig-x")
-	if err != nil || filepath.Base(short) != "brig-x.api" {
-		t.Errorf("egressControl(brig-x) = %q, %v", short, err)
-	}
-	long := "brig-" + strings.Repeat("a", 120)
-	sock, err := egressControl(long)
-	if err != nil || len(sock) > sockaddrUnMax {
-		t.Errorf("egressControl of a long name = %q (%d bytes), %v", sock, len(sock), err)
-	}
-	if again, _ := egressControl(long); again != sock {
-		t.Errorf("a long name maps to %q, then %q", sock, again)
-	}
-}
-
-// fakeResolver records a process as the sandbox's resolver, with argv as its
-// command line after the resolver's own.
-func fakeResolver(t *testing.T, name string, argv ...string) {
-	t.Helper()
-	table, err := egress.TableName(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The command after sleep keeps sh from exec'ing it, which would take
-	// the resolver's argv away.
-	args := append([]string{"-c", "sleep 30; :", egress.Verb, "--table", table, "--nft", "nft"}, argv...)
-	cmd := exec.Command("sh", args...)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		if a, ok := procArgv(cmd.Process.Pid); ok && strings.Contains(a, egress.Verb) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the fake resolver never started")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	dir, _ := egressDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	pid, _ := egressFile(name, ".pid")
-	if err := os.WriteFile(pid, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// nerdctl swaps through the control socket of the sandbox's own resolver.
-func TestNerdctlSwapsThroughTheResolver(t *testing.T) {
-	// A unix socket path is capped, which t.TempDir's test-named
-	// directories exceed.
-	dir, err := os.MkdirTemp("/tmp", "brig-swap-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	scratchIsolatedDir(t)
-	t.Setenv("BRIG_GATEWAY_DIR", dir)
-	const name = "brig-x"
-	n := &nerdctl{bin: "nerdctl"}
-	until := time.Now().Add(time.Hour)
-
-	if err := n.SwapEgress(name, Egress{Default: "allow"}, until); err == nil ||
-		!strings.Contains(err.Error(), "no egress resolver runs") {
-		t.Errorf("a sandbox with no resolver: %v", err)
-	}
-
-	sock, err := egressControl(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fakeResolver(t, name)
-	if err := n.SwapEgress(name, Egress{Default: "allow"}, until); !errors.Is(err, ErrNoSwapAPI) {
-		t.Errorf("a resolver started without a control socket: %v, want ErrNoSwapAPI", err)
-	}
-
-	fakeResolver(t, name, "--control", sock)
-	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	got := make(chan egress.Control, 2)
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			var c egress.Control
-			_ = json.NewDecoder(conn).Decode(&c)
-			got <- c
-			_ = json.NewEncoder(conn).Encode(egress.Reply{})
-			_ = conn.Close()
-		}
-	}()
-	if err := n.SwapEgress(name, Egress{Default: "deny", Allow: []Rule{{Host: "example.com"}}}, until); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.RevertEgress(name); err != nil {
-		t.Fatal(err)
-	}
-	swap, revert := <-got, <-got
-	if swap.Swap == nil || swap.Revert || swap.Swap.Default != "deny" || len(swap.Swap.Allow) != 1 ||
-		swap.Swap.Allow[0] != "host=example.com" || !swap.Swap.Until.Equal(until) {
-		t.Errorf("the resolver was asked for %+v", swap)
-	}
-	if !revert.Revert || revert.Swap != nil {
-		t.Errorf("the resolver was asked for %+v, want a revert", revert)
-	}
-}
-
 // A gateway with no API socket cannot swap, and the swap says so with
 // ErrNoSwapAPI, so a caller stops asking. A revert to the same gateway stays
 // a plain error that a caller tries again: the gateway may come back holding
@@ -355,31 +208,6 @@ func TestASwapToAGatewayWithNoSocketCannotSwap(t *testing.T) {
 		if err := deleteSwap(sock); err == nil || errors.Is(err, ErrNoSwapAPI) {
 			t.Errorf("DELETE to %s: %v, want a plain error to try again", filepath.Base(sock), err)
 		}
-	}
-}
-
-// A resolver whose control socket is not there cannot swap, and says so
-// with ErrNoSwapAPI. Its revert stays a plain error, tried again.
-func TestNerdctlSwapToADeadControlSocketCannotSwap(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "brig-swap-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	scratchIsolatedDir(t)
-	t.Setenv("BRIG_GATEWAY_DIR", dir)
-	const name = "brig-x"
-	n := &nerdctl{bin: "nerdctl"}
-	sock, err := egressControl(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fakeResolver(t, name, "--control", sock)
-	if err := n.SwapEgress(name, Egress{Default: "allow"}, time.Now().Add(time.Hour)); !errors.Is(err, ErrNoSwapAPI) {
-		t.Errorf("swap: %v, want ErrNoSwapAPI", err)
-	}
-	if err := n.RevertEgress(name); err == nil || errors.Is(err, ErrNoSwapAPI) {
-		t.Errorf("revert: %v, want a plain error to try again", err)
 	}
 }
 
@@ -430,8 +258,8 @@ func TestHullRetriesAnIsolatedGatewayThatDoesNotAnswer(t *testing.T) {
 }
 
 // A sandbox with no egress enforcer answers a swap and a revert with an error
-// that reads as ErrNoEgressEnforcer, on both runtimes, so the host agent can
-// refuse it once instead of asking every step for a relaxation's life.
+// that reads as ErrNoEgressEnforcer, so the host agent can refuse it once
+// instead of asking every step for a relaxation's life.
 func TestSwapOfASandboxWithNoEnforcerIsRecognisable(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "brig-swap-")
 	if err != nil {
@@ -442,18 +270,14 @@ func TestSwapOfASandboxWithNoEnforcerIsRecognisable(t *testing.T) {
 	t.Setenv("BRIG_GATEWAY_DIR", dir)
 	until := time.Now().Add(time.Hour)
 
-	n := &nerdctl{bin: "nerdctl"}
-	if err := n.SwapEgress("brig-gone", Egress{Default: "allow"}, until); !errors.Is(err, ErrNoEgressEnforcer) {
-		t.Errorf("nerdctl, no resolver: %v, want ErrNoEgressEnforcer", err)
-	}
-	if err := n.RevertEgress("brig-gone"); !errors.Is(err, ErrNoEgressEnforcer) {
-		t.Errorf("nerdctl revert, no resolver: %v, want ErrNoEgressEnforcer", err)
-	}
 	h := &hull{}
 	if err := h.SwapEgress("brig-offline", Egress{Default: "allow"}, until); !errors.Is(err, ErrNoEgressEnforcer) {
 		t.Errorf("hull, on no network brig owns: %v, want ErrNoEgressEnforcer", err)
 	} else if !strings.Contains(err.Error(), "--network offline") {
 		t.Errorf("hull: the message changed: %v", err)
+	}
+	if err := h.RevertEgress("brig-offline"); !errors.Is(err, ErrNoEgressEnforcer) {
+		t.Errorf("hull revert, on no network brig owns: %v, want ErrNoEgressEnforcer", err)
 	}
 }
 

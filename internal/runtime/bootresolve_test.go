@@ -38,6 +38,19 @@ func TestRunArgsGivenBootAssetsNeitherLocatesNorFetches(t *testing.T) {
 	if !strings.Contains(got, "--annotation "+annotationBootInitrd+"="+given.Initrd) {
 		t.Errorf("the given initrd is not the one that boots: %s", got)
 	}
+
+	// The same on Linux, where hull is not asked and the fetch is oras.
+	spec := linuxBootSpec()
+	spec.BootAssets = given
+	args, _, err = linuxRunArgs(spec, testGatewaySock, testGatewayCIDR, fetch)
+	if err != nil {
+		t.Fatalf("given boot assets were refused on Linux: %v", err)
+	}
+	got = strings.Join(args, " ")
+	if !strings.Contains(got, annotationBootKernel+"="+given.Kernel) ||
+		!strings.Contains(got, annotationBootInitrd+"="+given.Initrd) {
+		t.Errorf("the given paths are not the ones that boot on Linux: %s", got)
+	}
 }
 
 // One path alone is not a resolve. The adapter resolves both itself, so a
@@ -53,58 +66,13 @@ func TestRunArgsHalfGivenBootAssetsResolveAsBefore(t *testing.T) {
 	}
 }
 
-// The same on Linux. The default asset directory is empty, so a run that
-// resolves for itself goes to oras, and the stub below fails the test.
-func TestNerdctlGivenBootAssetsDoesNotFetch(t *testing.T) {
-	emptyAssetHome(t)
-	was := lookPath
-	lookPath = func(string) (string, error) {
-		t.Error("looked for oras to fetch the boot assets")
-		return "", errors.New("test: no oras")
-	}
-	t.Cleanup(func() { lookPath = was })
-	given := BootAssets{Kernel: "/given/" + bootKernelName(), Initrd: "/given/" + bootInitrdName}
-
-	n := &nerdctl{bin: "/usr/local/bin/nerdctl"}
-	args, _, err := n.runArgs(RunSpec{Name: "s", Image: "ubuntu:latest", GenericBoot: true, BootAssets: given})
-	if err != nil {
-		t.Fatalf("given boot assets were refused: %v", err)
-	}
-	got := strings.Join(args, " ")
-	if !strings.Contains(got, "--annotation "+annotationBootKernel+"="+given.Kernel) ||
-		!strings.Contains(got, "--annotation "+annotationBootInitrd+"="+given.Initrd) {
-		t.Errorf("the given paths are not the ones that boot: %s", got)
-	}
-}
-
-// docker is refused before the resolve reaches oras. A docker user gets the
-// refusal that names the cause, not a download or "oras is not installed".
-func TestNerdctlResolveRefusesDockerBeforeFetching(t *testing.T) {
-	emptyAssetHome(t)
-	was := lookPath
-	lookPath = func(string) (string, error) {
-		t.Error("looked for oras on docker")
-		return "", errors.New("test: no oras")
-	}
-	t.Cleanup(func() { lookPath = was })
-
-	d := &nerdctl{bin: "/usr/bin/docker"}
-	_, err := d.ResolveBootAssets(BootFetch{}, nil, nil)
-	if err == nil {
-		t.Fatal("resolved boot assets for docker, which cannot pass them on")
-	}
-	if !strings.Contains(err.Error(), "nerdctl") {
-		t.Errorf("the refusal does not say what to use instead: %v", err)
-	}
-}
-
-// Both resolvers return the paths bootArtifacts finds, the ones Run used to
-// find for itself.
+// The resolver returns the paths bootArtifacts finds, the ones Run used to
+// find for itself, on macOS and on Linux.
 func TestResolveBootAssetsReturnsThePair(t *testing.T) {
 	kernel, initrd := stageBootAssets(t)
 	for _, rt := range []BootResolver{
 		&hull{bin: "/nonexistent/hull"},
-		&nerdctl{bin: "/usr/local/bin/nerdctl"},
+		&hull{bin: "/nonexistent/hull", linux: true},
 	} {
 		got, err := rt.ResolveBootAssets(BootFetch{}, nil, nil)
 		if err != nil {

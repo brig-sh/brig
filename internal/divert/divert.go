@@ -5,16 +5,16 @@
 // (cmd/brig-broker), which serves it. The connection must never be routed to
 // the destination directly.
 //
-// On nerdctl, an nftables rule redirects such a connection to a relay on the
-// sandbox's bridge address. The relay reads where the connection was going,
-// checks that it is a diverted destination, and copies the bytes to the
-// injector's unix socket after a one-line preamble. It never reads or logs
-// the payload. internal/egress installs the rule and runs the relay in its
-// resolver. A destination named by host is diverted at the addresses the
-// resolver's answers to the guest give it.
+// hull's network gateway, on macOS and on Linux, diverts such a connection to
+// the injector's unix socket after a one-line preamble. The preamble and the
+// socket are the divert contract. See Preamble.
 //
-// The preamble and the socket are the divert contract, shared with hull's
-// gateway on macOS. See Preamble.
+// The relay here served the nerdctl runtime, which brig no longer drives. An
+// nftables rule redirected the connection to it on the sandbox's bridge
+// address. It reads where the connection was going, checks that it is a
+// diverted destination, and copies the bytes to the injector's socket after
+// the preamble. It never reads or logs the payload. internal/egress installed
+// the rule and ran the relay in its resolver.
 package divert
 
 import (

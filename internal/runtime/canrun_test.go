@@ -5,48 +5,12 @@ import (
 	"testing"
 )
 
-// A policy on a container runtime was once dropped in silence, and printed a
-// POLICY row over a sandbox with unrestricted egress. nerdctl now enforces
-// one. docker, which the same adapter drives, still does not, and must refuse.
-func TestDockerRefusesAPolicyItCannotEnforce(t *testing.T) {
-	spec := RunSpec{Name: "brig-s", Image: "img", Net: "isolated",
-		Egress: Egress{Default: "deny", Allow: []Rule{{Host: "example.com"}}}}
-
-	if err := (&nerdctl{bin: "/usr/local/bin/nerdctl"}).CanRun(spec); err != nil {
-		t.Errorf("nerdctl refused a policy it enforces: %v", err)
-	}
-
-	d := &nerdctl{bin: "/usr/local/bin/docker"}
-	err := d.CanRun(spec)
-	if err == nil {
-		t.Fatal("docker accepted a policy it cannot enforce")
-	}
-	if !strings.Contains(err.Error(), "enforce") {
-		t.Errorf("the error does not say the rules would not be enforced: %v", err)
-	}
-	// Run refuses it too, so a caller that never asks CanRun is still covered.
-	if err := d.Run(spec); err == nil {
-		t.Error("Run booted a docker sandbox whose policy it cannot enforce")
-	}
-
-	// An offline sandbox reaches nothing, which satisfies every rule set.
-	spec.Net = "none"
-	if err := d.CanRun(spec); err != nil {
-		t.Errorf("an offline sandbox with a policy was refused: %v", err)
-	}
-	// And an ordinary run is untouched.
-	if err := d.CanRun(RunSpec{Name: "brig-s", Image: "img", Net: "shared"}); err != nil {
-		t.Errorf("a sandbox with no policy was refused: %v", err)
-	}
-}
-
-// Both adapters answer the same question through the same interface, so the
-// check can run on the path that boots nothing. A backend that gained a
+// The adapter answers the same question through an interface of its own, so
+// the check can run on the path that boots nothing. A backend that gained a
 // refusal inside Run alone would be a backend where an already-running sandbox
 // is waved through.
 func TestBothAdaptersAnswerCanRun(t *testing.T) {
 	var _ RunChecker = &hull{}
-	var _ RunChecker = &nerdctl{}
 
 	policied := RunSpec{Name: "brig-s", Image: "img", Net: "shared",
 		Egress: Egress{Default: "deny"}}
@@ -56,7 +20,7 @@ func TestBothAdaptersAnswerCanRun(t *testing.T) {
 		hv   string
 	}{
 		{"hull on vz", &hull{bin: "hull"}, "vz"},
-		{"docker", &nerdctl{bin: "docker"}, ""},
+		{"hull on qemu", &hull{bin: "hull"}, "qemu"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			spec := policied
@@ -66,10 +30,7 @@ func TestBothAdaptersAnswerCanRun(t *testing.T) {
 			}
 		})
 	}
-	// nerdctl and hull on hvi can, and must not refuse it.
-	if err := (&nerdctl{bin: "nerdctl"}).CanRun(policied); err != nil {
-		t.Errorf("nerdctl refused a policy it can enforce: %v", err)
-	}
+	// hull on hvi can, and must not refuse it.
 	policied.Hypervisor = "hvi"
 	if err := (&hull{bin: "hull"}).CanRun(policied); err != nil {
 		t.Errorf("hvi refused a policy it can enforce: %v", err)

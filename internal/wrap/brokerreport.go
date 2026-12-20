@@ -268,8 +268,8 @@ type InfoBroker struct {
 	StoreError string   `json:"storeError,omitempty"`
 	Refused    string   `json:"refused,omitempty"`
 	// Modes are the route modes this run path serves: endpoint on hull on
-	// hvi and nerdctl on urunc when brig.internal is routed there, and none
-	// elsewhere.
+	// hvi, on macOS and on Linux, when brig.internal is routed there, and
+	// none elsewhere.
 	Modes []string `json:"modes"`
 	// Unavailable names each route mode this build serves that this run
 	// path does not, with the reason.

@@ -62,14 +62,13 @@ func TestAFailedVersionProbeReportsNoBudget(t *testing.T) {
 	}
 }
 
-// Neither runtime brig drives enforces a budget today, and BudgetsLine says
+// hull enforces no budget today on either host, and BudgetsLine says
 // none was confirmed by naming each one.
 func TestRuntimesReportNoBudget(t *testing.T) {
 	bin, _ := reportHull(t, `{"version": "v0.3.2", "capabilities": {"run": {"hostname": true}}}`, 0, helpWithout)
 	for _, rt := range []Runtime{
 		&hull{bin: bin},
 		&hull{bin: bin, linux: true},
-		&nerdctl{bin: "/usr/local/bin/nerdctl"},
 	} {
 		got := rt.Budgets(RunSpec{GenericBoot: true})
 		if got != nil {

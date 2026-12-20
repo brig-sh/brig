@@ -79,10 +79,9 @@ func TestDevicesCheckRefusesAGroupOnlyDevice(t *testing.T) {
 
 // /dev/kvm opens through the kvm group at the prompt. The virtual line asks
 // again for a rootless run of a runtime that boots the runtime bundle's files,
-// nerdctl or hull on Linux, and only for one.
+// hull on Linux, and only for one.
 func TestVirtualLineAsksWhatARootlessRunKeeps(t *testing.T) {
 	for kind, booter := range map[string]runtime.Runtime{
-		"nerdctl":       nerdctlDoctorRuntime{},
 		"hull on Linux": linuxHullDoctorRuntime{},
 	} {
 		t.Run(kind, func(t *testing.T) {

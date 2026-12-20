@@ -23,10 +23,10 @@ func (r *reportingRuntime) Isolation(runtime.RunSpec) runtime.Isolation {
 // and a detached or --json run on any runtime was a sandbox no build knew
 // of. The verbs that report or stop boot nothing and never tell it.
 func TestTheBootedHookIsToldOfEachBootOnAnyRuntime(t *testing.T) {
-	// On each runtime brig drives on Linux, since the promise is for any of
-	// them. On hull this build sets no attach hook, so the Booted hook is the
-	// only one that hears of the run.
-	for _, kind := range []string{"nerdctl", "hull"} {
+	// On hull and on a runtime brig cannot name, since the promise is for any
+	// runtime. On hull this build sets no attach hook, so the Booted hook is
+	// the only one that hears of the run.
+	for _, kind := range []string{"other", "hull"} {
 		t.Run(kind, func(t *testing.T) {
 			for _, tc := range []struct {
 				args  []string
@@ -142,7 +142,7 @@ func (r *unhealthyRuntime) Run(runtime.RunSpec) error {
 // A guest that was up and stopped answering is restarted by the run. The
 // restart is a boot this run made, and the hook is told of it once.
 func TestTheBootedHookIsToldOnceWhenAnUnhealthyGuestIsRestarted(t *testing.T) {
-	for _, kind := range []string{"nerdctl", "hull"} {
+	for _, kind := range []string{"other", "hull"} {
 		t.Run(kind, func(t *testing.T) {
 			rt := &unhealthyRuntime{relayRuntime: &relayRuntime{kind: kind}, running: true}
 			var told []wrap.BootedRun

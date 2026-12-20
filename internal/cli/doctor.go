@@ -459,12 +459,12 @@ func runtimeCheck(agent *profile.Profile) (check, runtime.Runtime) {
 		}
 		finding = fmt.Sprintf("hull %s at %s", shortVersion(out), bin)
 	} else if v, verr := runtime.Version(bin); verr == nil && v != "" {
-		// Best-effort for nerdctl: one that will not answer --version is still
-		// a runtime, and brig holds it to no version, so the version is added
-		// when it is there and left out when it is not.
+		// Best-effort for a runtime other than hull: one that will not answer
+		// --version is still a runtime, and brig holds it to no version, so the
+		// version is added when it is there and left out when it is not.
 		finding = fmt.Sprintf("%s %s at %s", rt.Kind(), shortVersion(v), bin)
 	}
-	return check{Name: "runtime", State: statePass, Finding: finding + gatewayNote(rt) + notTheBundle(rt)}, rt
+	return check{Name: "runtime", State: statePass, Finding: finding + gatewayNote(rt)}, rt
 }
 
 // hullVersionCheck is the runtime row for a hull that brig holds to

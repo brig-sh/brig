@@ -55,8 +55,8 @@ var pluginInstallsTimeout = 5 * time.Minute
 // whose target is its owner, so it is whole when it appears: a run never reads
 // a lock whose owner is not written yet. The owner is the boot, the pid
 // namespace and the pid, so a lock left by a sandbox that stopped is taken
-// over. After a restart the pid may be another process's, and on nerdctl the
-// boot id is the host's, so the namespace is what tells them apart. A lock
+// over. After a restart the pid may be another process's, and a runtime may
+// give the guest the host's boot id, so the namespace is what tells them apart. A lock
 // is taken over by renaming it to a name of this run's first, so of two runs
 // that find it, one wins. A run removes the lock at exit only while it is
 // still its own.

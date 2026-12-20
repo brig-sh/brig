@@ -284,8 +284,9 @@ func TestChangingThePostureRestartsAndSaysSo(t *testing.T) {
 
 // Asking for a different posture restarts the sandbox even when the runtime
 // cannot see the difference. hull reports nothing stale for offline, vz reports
-// nothing stale at all, and nerdctl is never asked. Kept running, the sandbox
-// stays online while every later command reads offline from the record.
+// nothing stale at all, and a runtime that does not answer is never asked.
+// Kept running, the sandbox stays online while every later command reads
+// offline from the record.
 func TestAPostureChangeRestartsWhenTheRuntimeCannotTell(t *testing.T) {
 	for name, wrap := range map[string]func(*livenessRuntime) runtime.Runtime{
 		"a runtime that sees nothing stale": func(l *livenessRuntime) runtime.Runtime { return &blindRuntime{l} },

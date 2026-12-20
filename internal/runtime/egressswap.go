@@ -14,29 +14,23 @@ import (
 //
 // A host lease can relax a sandbox's egress for a while: a whole egress
 // section and a deadline. The sandbox keeps running through the swap and
-// through the revert. The enforcer, which is the egress resolver that keeps
-// the sandbox's nftables table on nerdctl, and the network gateway on hull,
-// holds the deadline and the base egress itself. It reverts at the deadline
-// with no other process, no network and no lease fetch, so a host that went
-// offline, or a host agent that crashed after the swap, still reverts. On
-// nerdctl the kernel holds the deadline too: the relaxed table refuses every
-// packet from the guest past it, so a relaxed flow is cut there even if the
-// resolver died. A host whose nftables cannot do that refuses the swap with
-// egress.ErrNoKernelDeadline.
+// through the revert. The enforcer, which is the network gateway that serves
+// the sandbox, holds the deadline and the base egress itself. It reverts at
+// the deadline with no other process, no network and no lease fetch, so a
+// host that went offline, or a host agent that crashed after the swap, still
+// reverts.
 //
-// Both enforcers take an egress.Swap. hull's gateway takes it as a PUT to
-// gatewaySwapPath on the API socket it publishes ports through, and a DELETE
-// there reverts at once; that half lives in hull. The resolver takes it on a
-// control socket of its own, in internal/egress.
+// The gateway takes an egress.Swap as a PUT to gatewaySwapPath on the API
+// socket it publishes ports through, and a DELETE there reverts at once; that
+// half lives in hull.
 //
-// A swap on hull reaches the gateway that serves the sandbox. An isolated
-// sandbox, which every sandbox under a policy is, has a gateway of its own.
-// A sandbox on the shared network shares the one gateway ensureSharedGateway
-// starts with every sandbox on that network, and its rules cover all of
-// them. A swap or a revert aimed at one of those sandboxes would change or
-// cancel the egress of every other, so hull refuses both for a sandbox on the
-// shared gateway, with ErrNoSwapAPI, before any request is sent. nerdctl
-// refuses the same call too: a sandbox there has no resolver of its own.
+// A swap reaches the gateway that serves the sandbox. An isolated sandbox,
+// which every sandbox under a policy is, has a gateway of its own. A sandbox
+// on the shared network shares the one gateway ensureSharedGateway starts
+// with every sandbox on that network, and its rules cover all of them. A swap
+// or a revert aimed at one of those sandboxes would change or cancel the
+// egress of every other, so hull refuses both for a sandbox on the shared
+// gateway, with ErrNoSwapAPI, before any request is sent.
 
 // gatewaySwapPath is the swap on the gateway's API.
 const gatewaySwapPath = "/egress"
@@ -46,9 +40,9 @@ var ErrNoSwapAPI = errors.New("this sandbox's egress enforcer cannot swap its ru
 
 // ErrNoEgressEnforcer is what a swap or a revert of a sandbox with no egress
 // enforcer answers with: one run with --network offline, which is on no
-// network brig owns, or one whose resolver is gone. Like ErrNoSwapAPI,
-// asking again while it runs does not help, so the host agent refuses it
-// once rather than retrying it for the life of a relaxation.
+// network brig owns. Like ErrNoSwapAPI, asking again while it runs does not
+// help, so the host agent refuses it once rather than retrying it for the
+// life of a relaxation.
 var ErrNoEgressEnforcer = errors.New("this sandbox has no egress enforcer")
 
 // noEnforcerError is a message that errors.Is reads as ErrNoEgressEnforcer.
@@ -78,18 +72,13 @@ type EgressSwapper interface {
 	// Under a deny default the sandbox booted with an allow for the host of
 	// each diverted route (see allowDiverted in internal/wrap). The enforcer
 	// keeps those allows under a relaxed deny default too, as it knows the
-	// diverts it was started with, so neither relaxed nor the swap request
-	// carries them: not the control socket's on nerdctl, and not the PUT
-	// body to hull's gateway, which knows its own diverts. A deny rule in
-	// relaxed that names a diverted host still wins.
+	// diverts it was started with, so neither relaxed nor the PUT body to
+	// hull's gateway carries them. A deny rule in relaxed that names a
+	// diverted host still wins.
 	//
 	// Every connection is judged again under the rules in force on its next
 	// packet, so a connection opened under relaxed and refused by the base is
 	// cut at the revert.
-	//
-	// On nerdctl, a host whose nft or kernel cannot hold the deadline in the
-	// table refuses the swap with an error that wraps
-	// egress.ErrNoKernelDeadline, and the base stays in force.
 	SwapEgress(name string, relaxed Egress, until time.Time) error
 	// RevertEgress puts the rules the sandbox booted with back now.
 	RevertEgress(name string) error
@@ -106,8 +95,8 @@ func swapOf(relaxed Egress, until time.Time) (egress.Swap, error) {
 	if !until.After(time.Now()) {
 		return egress.Swap{}, fmt.Errorf("the deadline %s has passed", until.Format(time.RFC3339))
 	}
-	// The resolver refuses a deadline this far out, but a hull gateway that
-	// predates the bound would take it and hold the relaxed rules for as long.
+	// A hull gateway that predates the bound would take a deadline this far
+	// out and hold the relaxed rules for as long.
 	if until.After(time.Now().Add(egress.MaxSwapSpan)) {
 		return egress.Swap{}, fmt.Errorf("the deadline %s is more than %s away", until.Format(time.RFC3339), egress.MaxSwapSpan)
 	}
@@ -222,48 +211,4 @@ func ownGateway(name string) (string, error) {
 			"sandboxes too, so its egress cannot be swapped or reverted alone: %w", name, ErrNoSwapAPI)
 	}
 	return sock, nil
-}
-
-// SwapEgress swaps the table of the sandbox's egress resolver. It holds the
-// sandbox's egress lock, so no boot or stop replaces the resolver meanwhile.
-func (n *nerdctl) SwapEgress(name string, relaxed Egress, until time.Time) error {
-	sw, err := swapOf(relaxed, until)
-	if err != nil {
-		return err
-	}
-	unlock, err := egressLock(name)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	sock, err := resolverControl(name)
-	if err != nil {
-		return err
-	}
-	// A resolver whose control socket failed to bind took no swaps, and
-	// logged that it would take none. It cannot swap, as putSwap reads a
-	// gateway with no API socket. RevertEgress keeps these errors plain, so
-	// a revert is tried again.
-	if err := egress.SwapOn(sock, sw); noForwardAPI(err) {
-		return fmt.Errorf("%w: %w", ErrNoSwapAPI, err)
-	} else if err != nil {
-		return err
-	}
-	return nil
-}
-
-// RevertEgress reverts the table of the sandbox's egress resolver now. A
-// control socket that is missing or refuses the connection is returned as it
-// is, not as ErrNoSwapAPI, so the caller tries the revert again.
-func (n *nerdctl) RevertEgress(name string) error {
-	unlock, err := egressLock(name)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	sock, err := resolverControl(name)
-	if err != nil {
-		return err
-	}
-	return egress.RevertOn(sock)
 }

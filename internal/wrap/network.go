@@ -74,7 +74,7 @@ func ParseNetworkStrict(s, source string) (Network, error) {
 // hull on Linux needs none. It gives a networked sandbox a hull network
 // gateway on hvi, one of its own when it is isolated, as hvi does on macOS,
 // whatever BRIG_HYPERVISOR says: vz is a macOS backend, and a Linux host
-// boots it on hvi. Its unset posture is isolated, as on hvi and nerdctl.
+// boots it on hvi. Its unset posture is isolated, as on hvi.
 func sharedNetworkBackend(rt runtime.Runtime, hypervisor string) string {
 	kind := os.Getenv("BRIG_RUNTIME")
 	if rt != nil {
@@ -358,8 +358,8 @@ func (c *Config) networkStale() bool {
 // the one the running sandbox was booted with.
 //
 // Decided from the record or recovered legacy configuration. hull on hvi can compare
-// an isolated gateway, but it has no answer for offline, vz has none at all, and
-// nerdctl is not asked. A running sandbox kept on any of them would leave this
+// an isolated gateway, but it has no answer for offline, and vz has none at
+// all. A running sandbox kept on either would leave this
 // run reporting a posture the sandbox does not have. If legacy inspection
 // failed, an explicit choice authorizes recreation without guessing its old
 // posture; a flagless run is refused before this check.
@@ -394,11 +394,10 @@ func (c *Config) recordPosture() {
 // to isolated without changing it (see recordPosture). So a shared record is
 // checked against the runtime: asked about shared with no rules, hull on hvi
 // reports stale exactly when an isolated gateway is up for this sandbox. That
-// is the "the policy detached" case of runtime's TestNetworkStale. nerdctl
-// answers the same way from its egress records. A policy narrows the posture
-// on hvi and nerdctl alone, because every other backend refuses one unless the
-// sandbox is offline, so a runtime that cannot answer leaves the record as it
-// is. A gateway left up by a sandbox that died without a stop
+// is the "the policy detached" case of runtime's TestNetworkStale. A policy
+// narrows the posture on hvi alone, because every other backend refuses one
+// unless the sandbox is offline, so a runtime that cannot answer leaves the
+// record as it is. A gateway left up by a sandbox that died without a stop
 // answers the same way, but nothing reads that answer. networkLine asks
 // whether the sandbox is running and reports the next boot when it is not.
 // networkChange and keepsPosture are reached only for a sandbox that is

@@ -118,7 +118,7 @@ func TestSandboxOpsRefuseASandboxOfAnotherRuntime(t *testing.T) {
 				act = o.remove
 			}
 			rb := act(managedSandbox, nil)
-			if rb.Confirmed || !strings.Contains(rb.Detail, "runs on nerdctl, not hull") {
+			if rb.Confirmed || !strings.Contains(rb.Detail, "was booted on nerdctl, which brig no longer drives") {
 				t.Errorf("read-back %+v, want unconfirmed with the refusal", rb)
 			}
 			if len(rt.acted) != 0 {
@@ -135,20 +135,15 @@ func TestSandboxOpsRefuseASandboxOfAnotherRuntime(t *testing.T) {
 	}
 }
 
-// skipUnlessPlaced skips a case of kind on a host where that runtime keeps no
-// sandbox in containerd: hull does so on Linux only, nerdctl everywhere.
-func skipUnlessPlaced(t *testing.T, kind string) {
-	t.Helper()
-	if kind == "hull" && goruntime.GOOS != "linux" {
-		t.Skip("hull keeps no sandbox in containerd on " + goruntime.GOOS)
-	}
-}
-
 // A sandbox recorded on the agent's runtime kind in another containerd
 // namespace, or at another address, is not in the agent's list either. Its
 // stop and remove are answered unconfirmed and nothing is acted on. One
 // recorded in the agent's own place is acted on.
 func TestSandboxOpsRefuseASandboxOfAnotherPlace(t *testing.T) {
+	// Only hull on Linux keeps its sandboxes in containerd.
+	if goruntime.GOOS != "linux" {
+		t.Skip("hull keeps no sandbox in containerd on " + goruntime.GOOS)
+	}
 	for _, c := range []struct {
 		name, place string
 		acts        bool
@@ -157,49 +152,46 @@ func TestSandboxOpsRefuseASandboxOfAnotherPlace(t *testing.T) {
 		{"another address", "default at /run/other/containerd.sock", false},
 		{"the agent's place", "default", true},
 	} {
-		for _, kind := range []string{"nerdctl", "hull"} {
-			for _, op := range []string{"stop", "remove"} {
-				t.Run(c.name+"/"+kind+"/"+op, func(t *testing.T) {
-					skipUnlessPlaced(t, kind)
-					state := t.TempDir()
-					t.Setenv("BRIG_STATE_DIR", state)
-					t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
-					t.Setenv("CONTAINERD_NAMESPACE", "")
-					t.Setenv("CONTAINERD_ADDRESS", "")
-					index := filepath.Join(state, "sessions.json")
-					before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
-						`","runtime":"` + kind + `","place":"` + c.place + `"}}`)
-					if err := os.WriteFile(index, before, 0o600); err != nil {
-						t.Fatal(err)
+		for _, op := range []string{"stop", "remove"} {
+			t.Run(c.name+"/"+op, func(t *testing.T) {
+				state := t.TempDir()
+				t.Setenv("BRIG_STATE_DIR", state)
+				t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+				t.Setenv("CONTAINERD_NAMESPACE", "")
+				t.Setenv("CONTAINERD_ADDRESS", "")
+				index := filepath.Join(state, "sessions.json")
+				before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
+					`","runtime":"hull","place":"` + c.place + `"}}`)
+				if err := os.WriteFile(index, before, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				rt := &opsRuntime{kind: "hull"}
+				o := sandboxOps{rt: rt, logf: t.Logf}
+				act := o.stop
+				if op == "remove" {
+					act = o.remove
+				}
+				rb := act(managedSandbox, nil)
+				if c.acts {
+					if !rb.Confirmed || len(rt.acted) == 0 {
+						t.Errorf("read-back %+v after %q, want the %s run and confirmed", rb, rt.acted, op)
 					}
-					rt := &opsRuntime{kind: kind}
-					o := sandboxOps{rt: rt, logf: t.Logf}
-					act := o.stop
-					if op == "remove" {
-						act = o.remove
-					}
-					rb := act(managedSandbox, nil)
-					if c.acts {
-						if !rb.Confirmed || len(rt.acted) == 0 {
-							t.Errorf("read-back %+v after %q, want the %s run and confirmed", rb, rt.acted, op)
-						}
-						return
-					}
-					if rb.Confirmed || !strings.Contains(rb.Detail, "another containerd namespace or address") {
-						t.Errorf("read-back %+v, want unconfirmed with the refusal", rb)
-					}
-					if len(rt.acted) != 0 {
-						t.Errorf("the runtime was asked to %q", rt.acted)
-					}
-					after, err := os.ReadFile(index)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if !bytes.Equal(after, before) {
-						t.Errorf("the session index was rewritten: %s", after)
-					}
-				})
-			}
+					return
+				}
+				if rb.Confirmed || !strings.Contains(rb.Detail, "another containerd namespace or address") {
+					t.Errorf("read-back %+v, want unconfirmed with the refusal", rb)
+				}
+				if len(rt.acted) != 0 {
+					t.Errorf("the runtime was asked to %q", rt.acted)
+				}
+				after, err := os.ReadFile(index)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(after, before) {
+					t.Errorf("the session index was rewritten: %s", after)
+				}
+			})
 		}
 	}
 }
