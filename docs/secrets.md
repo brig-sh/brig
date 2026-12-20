@@ -933,7 +933,7 @@ printf %s "$TOKEN" | brig secret create gh-token
 | --- | --- | --- |
 | `BRIG_SECRET_STORE` | `keyring` | `keyring` is the system keyring. `gcp-secret-manager` is Google Cloud Secret Manager |
 | `BRIG_SECRET_STORE_GCP_PROJECT` | (none) | the project that holds the secrets. Required with `gcp-secret-manager` |
-| `BRIG_SECRET_STORE_PREFIX` | `brig` | begins every secret id Brig writes: lower-case letters, digits and `-`, from a letter, at most 40 bytes, not ending in `-` |
+| `BRIG_SECRET_STORE_PREFIX` | `brig` | begins every secret id Brig writes: lower-case letters and digits, from a letter, at most 40 bytes. It holds no `-`: Brig adds one after it, which keeps the ids of two prefixes apart |
 
 The setting moves every secret Brig keeps: the secrets of `brig secret`, the
 token of `brig login` and the host record, both in Brig Enterprise. Each has
