@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -192,7 +193,8 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	switch c.Kind {
 	case ManagedCreate:
 		c.Create, ok = parseCreateArgs(m["args"])
-		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name
+		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name &&
+			!strings.Contains(c.Create.Profile, "@")
 	case ManagedExec:
 		c.Exec, ok = parseExecArgs(m["args"])
 	case ManagedStop, ManagedRemove:
@@ -203,7 +205,9 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	// The statement names the sandbox twice. Names that disagreed would have
 	// the host act on one sandbox and answer for another.
 	profile, name, _ := strings.Cut(c.SandboxRef, "@")
-	return c, ok && profile != "" && name != "" && c.Sandbox == "brig-"+profile+"-"+name
+	// One @ only: with two, a@b@c could be the profile a or the profile a@b.
+	return c, ok && profile != "" && name != "" && !strings.Contains(name, "@") &&
+		c.Sandbox == "brig-"+profile+"-"+name
 }
 
 // parseCreateArgs reads the four keys of a create, and the policy triple when
@@ -256,6 +260,11 @@ func parseExecArgs(raw json.RawMessage) (*ManagedExecArgs, bool) {
 				return nil, false
 			}
 			a.Argv = append(a.Argv, string(b))
+		}
+		// No process can be started with either, so the refusal comes here
+		// and not from the runtime.
+		if a.Argv[0] == "" || slices.ContainsFunc(a.Argv, func(w string) bool { return strings.ContainsRune(w, 0) }) {
+			return nil, false
 		}
 		return a, true
 	}
