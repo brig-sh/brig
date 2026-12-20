@@ -273,6 +273,15 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	// SIGTERM, or the caller's ctx, ends the command as the timeout does. It is
 	// caught before anything else: Inspect reports running from the claimed
 	// pid, so a Stop can come before the job is read.
+	//
+	// A Stop earlier still is not caught. Start records the pid as soon as the
+	// supervisor is launched, and from then until this line runs (the exec,
+	// the Go runtime's start, the caller's main) SIGTERM takes its default
+	// action and ends the supervisor before it reads the job: the command
+	// never starts, and Inspect reports Lost with Began false. The window is
+	// there by construction. Start writes the pid from another process and
+	// cannot know when this line has run; only a handshake back from the
+	// supervisor before the pid is recorded would close it.
 	sctx, stopSignal := signal.NotifyContext(ctx, syscall.SIGTERM)
 	defer stopSignal()
 	root, err := openDir(dir, false)

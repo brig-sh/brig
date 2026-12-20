@@ -55,8 +55,9 @@ const (
 	// Running has no exit.json, and the supervisor recorded in pid is alive.
 	Running Status = "running"
 	// Lost has neither: the supervisor ended without recording an outcome. A
-	// Stop in the instant before the supervisor catches signals also ends so.
-	// State.Began tells the two apart: the command never ran.
+	// Stop after Start has recorded the pid and before the supervisor catches
+	// SIGTERM also ends so (see Run), with State.Began false: the command
+	// never ran.
 	Lost Status = "lost"
 )
 
