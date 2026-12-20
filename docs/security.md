@@ -840,7 +840,12 @@ Google Cloud Secret Manager, in the project the setting names, and not on the
 host's disk (see [A server with no keyring](secrets.md#a-server-with-no-keyring)).
 The login token and the host record of Brig Enterprise move with it. Brig
 reaches the store as the VM's service account, with a token from the VM's
-metadata server that it holds in memory. Anything that can act as that
+metadata server that it holds in memory. It sends that token and every
+value only directly and over the system's own trust store: it ignores the
+proxy variables, and it does not open when `SSL_CERT_FILE` or `SSL_CERT_DIR`
+is set, because on Linux Go reads those for its trust store itself and a
+certificate authority from the environment could read the token in transit.
+Anything that can act as that
 service account can read every secret in the store: a process on the host
 that can reach the metadata server, another VM or workload that runs as the
 same service account, and any principal that the project's IAM lets access

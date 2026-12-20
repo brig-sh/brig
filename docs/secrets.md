@@ -949,9 +949,24 @@ the encoding of a name.
 Brig reads the setting from its own environment. A run does not forward it
 into a guest unless you name it in `BRIG_FORWARD_ENV` or a profile's `env:`.
 Brig does pass it to the route broker it starts on the host, and the broker
-to the MCP credential helper, so both open the store Brig opened. The broker
-is not given your shell's proxy variables, so it reaches Secret Manager
-directly and not through `HTTPS_PROXY`.
+to the MCP credential helper, so both open the store Brig opened.
+
+**No proxy, and only the system's trust store.** The store reaches the
+metadata server and Secret Manager directly, and ignores `HTTPS_PROXY`,
+`HTTP_PROXY` and `NO_PROXY`. It does not open when `SSL_CERT_FILE` or
+`SSL_CERT_DIR` is set in the environment of the process that opens it, and
+the error names the variable. Every request carries the VM's token, and a
+write carries the value, so a proxy or a certificate authority set in the
+environment would see them, and the store has no one to ask before it
+trusts one. It refuses the trust-store variables rather than ignoring them
+because on Linux Go reads them itself when it loads the system roots. With
+either set, every command that opens the store fails. Brig starts the route
+broker without either variable under its own name, so the broker opens the
+store. The broker hands both back to the MCP credential helper, so with
+either set where the broker started, the helper cannot read the login token.
+In Brig Enterprise the host agent inherits both, so with either set it
+cannot read the host record, and it neither reports nor contains. Unset both
+for Brig on a host that uses this store.
 
 **The identity is the VM's.** Brig asks the VM's metadata server for an
 access token of the VM's default service account, and keeps it in memory

@@ -67,6 +67,9 @@ type Remote struct {
 	// IDPrefix begins every id of the service being opened: the configured
 	// prefix, `-`, the service's segment, `-`.
 	IDPrefix string
+	// Getenv reads the environment Select read the settings from, so an
+	// opener that refuses a variable is tested as Select is.
+	Getenv func(string) string
 }
 
 // RemoteOpener opens a remote store. It may reach the provider to check that
@@ -147,7 +150,7 @@ func Select(c Config, getenv func(string) string, system func(Config) (Store, er
 	if !ok {
 		return nil, settingErr("%s=%s, and this brig binary was built without that store", EnvStore, kind)
 	}
-	s, err := open(Remote{Project: project, IDPrefix: prefix + "-" + c.Segment + "-"})
+	s, err := open(Remote{Project: project, IDPrefix: prefix + "-" + c.Segment + "-", Getenv: getenv})
 	if err != nil {
 		return nil, settingErr("%s=%s with %s=%q: %w", EnvStore, kind, EnvProject, project, err)
 	}

@@ -15,9 +15,12 @@
 // variable that holds a credential, no gcloud. An answer from the metadata
 // address that does not carry the header `Metadata-Flavor: Google` is
 // refused, as the metadata protocol requires, so a proxy or a captive portal
-// on that name cannot hand brig a token of its choosing. The metadata request
-// never goes through an HTTP proxy, and no request follows a redirect: a
-// redirect would take the bearer token, or the value, to another host.
+// on that name cannot hand brig a token of its choosing. No request goes
+// through an HTTP proxy, whatever the environment says, and no request
+// follows a redirect: a redirect would take the bearer token, or the value,
+// to another host. The store does not open when SSL_CERT_FILE or
+// SSL_CERT_DIR is set (see open), so the token goes only over the system's
+// own trust store.
 //
 // # Mapping
 //
@@ -165,7 +168,13 @@ func New(project string) (*Driver, error) {
 	}
 	d := &Driver{project: project, metadataBase: metadataBase, apiBase: apiBase, now: time.Now}
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.Proxy = d.proxy
+	// No proxy, for either endpoint. The metadata server is on the machine's
+	// own link and refuses a proxied request, and a proxy that answered for
+	// it would choose the identity brig runs as. The API gets the machine's
+	// bearer token and every value, and a proxy taken from the environment,
+	// with no one asked, would see which secrets are read and when, and
+	// everything if it also holds a trusted root.
+	t.Proxy = nil
 	d.client = &http.Client{
 		Transport: t,
 		// The backstop behind the per-request timeouts.
@@ -183,17 +192,6 @@ var errRedirect = errors.New("refused to follow a redirect")
 
 // Kind names the provider and the project, for reporting.
 func (d *Driver) Kind() string { return Kind + " (project " + d.project + ")" }
-
-// proxy is the transport's proxy: the environment's for the API, and none
-// for the metadata server. The metadata server is on the machine's own link,
-// refuses a proxied request, and a proxy that answered for it would choose
-// the identity brig runs as.
-func (d *Driver) proxy(r *http.Request) (*url.URL, error) {
-	if strings.HasPrefix(r.URL.String(), d.metadataBase+"/") {
-		return nil, nil
-	}
-	return http.ProxyFromEnvironment(r)
-}
 
 // validProject checks the project id grammar Google Cloud documents: 6 to 30
 // characters of lower-case letters, digits and `-`, starting with a letter
