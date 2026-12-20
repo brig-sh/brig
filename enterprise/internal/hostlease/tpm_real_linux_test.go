@@ -6,7 +6,6 @@
 package hostlease
 
 import (
-	"crypto/rand"
 	"encoding/json"
 	"os"
 	"testing"
@@ -16,23 +15,18 @@ import (
 )
 
 // TestRealTPMRecord runs the record path against /dev/tpmrm0, under the
-// variable tpmkey's TestRealTPM reads: a key made in the TPM goes into a
-// record, through the store's JSON and back, and signs through Signer.
+// variable tpmkey's TestRealTPM reads: the key a managed enrollment makes in
+// the TPM, test signature included, goes into a record, through the store's
+// JSON and back, and signs through Signer.
 func TestRealTPMRecord(t *testing.T) {
 	if os.Getenv("BRIG_TEST_REAL_TPM") != "1" {
 		t.Skip("set BRIG_TEST_REAL_TPM=1 to run against /dev/tpmrm0")
 	}
-	k, err := SystemTPM().Create()
+	made, err := makeKey(Deps{TPM: SystemTPM(), Key: KeyRequireTPM}.withDefaults(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed := make([]byte, compsig.SeedSize)
-	rand.Read(seed)
-	made, err := k.Signer(seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := json.Marshal(HostRecord{ReportingKeyID: made.KeyID(), ReportingKey: encodeTPMKey(seed, k.Ref())})
+	raw, err := json.Marshal(HostRecord{ReportingKeyID: made.signer.KeyID(), ReportingKey: made.stored})
 	if err != nil {
 		t.Fatal(err)
 	}
