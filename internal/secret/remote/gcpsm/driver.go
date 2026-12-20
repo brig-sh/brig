@@ -25,6 +25,18 @@ const (
 	annPrefix   = "brig-"
 )
 
+// creating is how long a secret with no version is taken as a create still
+// in progress, and read as not found rather than damaged. A create is two
+// requests, so another live process's secret has no version between them,
+// and renewal clears a journal that reads as damaged: read so, the journal
+// another process was creating was deleted under it. A version normally
+// follows within a second; two minutes covers a slow network and the
+// cleanup delete's own bound (cleanupTimeout). The service's clock can be
+// ahead of the host's, so a createTime in the future is young too. An older
+// one, or one that is missing or does not parse, is a create that stopped
+// half way: damaged.
+const creating = 2 * time.Minute
+
 // cleanupTimeout bounds the delete that undoes a half-made create. It runs
 // even when the caller's context has ended, since the caller is owed a
 // store with nothing half-made in it.
@@ -109,9 +121,17 @@ func (d *Driver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error
 		// between the two requests, or the delete that undoes a failed
 		// version failed too. Reported as absent, every create of it would
 		// say it exists, and renewal would never clear such a journal and
-		// fail every renewal after it; so it is damaged.
-		if gerr := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, nil); gerr != nil {
+		// fail every renewal after it; so it is damaged. One made less than
+		// creating ago is another process's create still under way, and
+		// reads as absent, as a secret not yet made does.
+		var got struct {
+			CreateTime string `json:"createTime"`
+		}
+		if gerr := d.do(ctx, request{method: http.MethodGet, path: secretPath(id)}, &got); gerr != nil {
 			return nil, remote.Meta{}, gerr
+		}
+		if created, perr := time.Parse(time.RFC3339Nano, got.CreateTime); perr == nil && d.now().Sub(created) < creating {
+			return nil, remote.Meta{}, remote.ErrNotFound
 		}
 		return nil, remote.Meta{}, remote.ErrDamaged
 	}

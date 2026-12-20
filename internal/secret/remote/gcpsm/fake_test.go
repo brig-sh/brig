@@ -84,7 +84,10 @@ type fakeSecret struct {
 	id          string
 	annotations map[string]string
 	created     time.Time
-	seq         int
+	// createTime, when set, is the secret's createTime as the fake answers
+	// it, verbatim, in place of created; "" leaves it out.
+	createTime *string
+	seq        int
 	// etag is the secret's etag. A patch changes it; a new version does not.
 	etag string
 	// versions are the payloads by version number less one; a destroyed
@@ -238,6 +241,12 @@ func (f *fake) resource(s *fakeSecret) map[string]any {
 		"replication": map[string]any{"automatic": map[string]any{}},
 		"createTime":  s.created.Format(time.RFC3339Nano),
 		"etag":        s.etag,
+	}
+	if s.createTime != nil {
+		m["createTime"] = *s.createTime
+		if *s.createTime == "" {
+			delete(m, "createTime")
+		}
 	}
 	if len(s.annotations) > 0 {
 		m["annotations"] = s.annotations
@@ -565,6 +574,13 @@ func (f *fake) put(id string, annotations map[string]string, value []byte) {
 		f.appendVersion(s, value, "ENABLED")
 	}
 	f.secrets[id] = s
+}
+
+// age sets the createTime of the secret id to created.
+func (f *fake) age(id string, created time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.secrets[id].created = created
 }
 
 // callsSince returns the calls recorded after the first n.
