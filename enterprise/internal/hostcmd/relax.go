@@ -29,8 +29,8 @@ import (
 var (
 	// leaseToken reads the sign-in the way a run reads it for its lease.
 	leaseToken = func(d nofireauth.Deployment) hostlease.TokenResult {
-		tok, unaccepted, timedOut, expired := recordings.LeaseToken(d)
-		return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired}
+		tok, unaccepted, timedOut, expired, err := recordings.LeaseToken(d)
+		return hostlease.TokenResult{Token: tok, Unaccepted: unaccepted, TimedOut: timedOut, Expired: expired, Err: err}
 	}
 	// relaxDeps is what the relaxation requests need from the host.
 	relaxDeps = func() hostlease.Deps { return hostlease.Deps{Version: buildinfo.Read().Version} }
@@ -305,6 +305,11 @@ func openRelaxHost(arg string) (relaxHost, error) {
 		return relaxHost{}, err
 	}
 	tok := leaseToken(d)
+	if tok.Err != nil {
+		// brig login reads and writes the same store, so it is not the fix.
+		return relaxHost{}, fmt.Errorf("the sign-in to %s could not be read from brig's secret store: %s",
+			d, nofireauth.CleanLine(tok.Err.Error()))
+	}
 	if tok.Token == "" {
 		return relaxHost{}, fmt.Errorf("the sign-in to %s cannot be used. Run `brig login %s`", d, d)
 	}

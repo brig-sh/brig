@@ -6,6 +6,7 @@ package mcplogin
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -367,6 +368,35 @@ func TestCredentialNoTerminalWarns(t *testing.T) {
 		}
 		if strings.Join(h.said, "|") != strings.Join(want, "|") || h.prompt.Len() != 0 || len(h.signIns) != 0 {
 			t.Errorf("%s: said %q, prompt %q, sign-ins %q, want only %q", name, h.said, h.prompt, h.signIns, want)
+		}
+	}
+}
+
+// A login store that fails is not a person who never signed in. The run goes
+// on as without a login, the server with a secretRef keeping it, and Prepare
+// says once that the login could not be read, naming the store's failure. No
+// sign-in is offered, at a terminal or not: it would write to the store that
+// just failed.
+func TestCredentialFailingLoginStoreWarnsAndOffersNoSignIn(t *testing.T) {
+	for _, secretRef := range []bool{false, true} {
+		h := newHookHost(t, fakeas.Options{MCPResource: mcpResource})
+		h.onTerminal("y\n")
+		storeFails(t, errors.New("Secret Manager answered 403 PERMISSION_DENIED"))
+		src, err := h.ask(t, nofireRun(secretRef))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if secretRef && src != nil {
+			t.Errorf("secretRef %v: source %+v, want the secretRef kept", secretRef, src)
+		}
+		if !secretRef {
+			h.wantSource(t, src)
+		}
+		if len(h.said) != 1 || !strings.Contains(h.said[0], "secret store") || !strings.Contains(h.said[0], "403") {
+			t.Errorf("secretRef %v: said %q, want one line that names the store's failure", secretRef, h.said)
+		}
+		if h.prompt.Len() != 0 || len(h.signIns) != 0 {
+			t.Errorf("secretRef %v: prompt %q, sign-ins %q, want none", secretRef, h.prompt, h.signIns)
 		}
 	}
 }

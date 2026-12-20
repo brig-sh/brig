@@ -318,6 +318,116 @@ func TestPolicySourceExpiredSignInIsAnOutage(t *testing.T) {
 	}
 }
 
+// A login store that fails, such as a remote one that answered 403, is not a
+// sign-out: with no lease held the run goes on under the local policies, and
+// says once that the sign-in could not be read, naming the store's failure.
+// Nothing is asked of the deployment.
+func TestPolicySourceFailingLoginStoreSaysSoAndUsesTheLocalPolicies(t *testing.T) {
+	e := newSourceEnv(t, true)
+	*e.token = TokenResult{Err: errors.New("Secret Manager answered 403 PERMISSION_DENIED")}
+	e.status(500, "")
+	set, err := e.ask(wrap.Normal)
+	if set != nil || err != nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if e.hits.Load() != 0 {
+		t.Error("a request was sent with no token")
+	}
+	out := e.out.String()
+	if strings.Count(out, "secret store") != 1 || !strings.Contains(out, "403") ||
+		!strings.Contains(out, "local policies") {
+		t.Errorf("out = %q, want one line that names the store's failure, and the local policies", out)
+	}
+}
+
+// A login store that answers fast with an error and one that does not answer
+// in time decide the run alike: both go through Decide, so the revoked marker,
+// the machine check and the refusal of an expired lease apply to both, and a
+// held lease that is current binds both. The store's error is told once
+// besides.
+func TestPolicySourceAFailingAndATimedOutLoginStoreDecideAlike(t *testing.T) {
+	type result struct {
+		outcome Outcome
+		message string
+		bound   bool
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, e *sourceEnv)
+		want  Outcome
+	}{
+		{"no lease held", func(*testing.T, *sourceEnv) {}, NoLease},
+		{"the revoked marker", func(t *testing.T, e *sourceEnv) {
+			hosts := NewMemoryStore()
+			rec := e.rec
+			rec.Revoked, rec.RevokedAt = true, testNow
+			if err := hosts.Save(rec); err != nil {
+				t.Fatal(err)
+			}
+			e.r.OpenStore = func(context.Context) (Store, error) { return hosts, nil }
+		}, Refused},
+		{"another machine", func(t *testing.T, e *sourceEnv) {
+			e.r.MachineID = func() (string, error) { return "MACHINE-2", nil }
+		}, Refused},
+		{"a held lease that expired", func(t *testing.T, e *sourceEnv) {
+			holdLease(t, e)
+			e.r.Now = func() time.Time { return testNow.Add(time.Hour) }
+		}, Refused},
+		{"a held lease that is current", holdLease, Cached},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := map[string]result{}
+			for name, tok := range map[string]TokenResult{
+				"timed out": {TimedOut: true},
+				"failing":   {Err: errors.New("Secret Manager answered 403 PERMISSION_DENIED")},
+			} {
+				e := newSourceEnv(t, true)
+				tc.setup(t, e)
+				*e.token = tok
+				hits := e.hits.Load()
+				set, err := e.ask(wrap.Normal)
+				var refusal *wrap.PolicyRefusal
+				errors.As(err, &refusal)
+				if err != nil && refusal == nil {
+					t.Fatalf("%s: err = %v", name, err)
+				}
+				if e.hits.Load() != hits {
+					t.Errorf("%s: a request was sent with no token", name)
+				}
+				d := e.r.Decision()
+				r := result{outcome: d.Outcome, message: d.Refusal + d.Notice + d.Verbose, bound: set != nil}
+				if refusal != nil {
+					r.message = refusal.Message
+				}
+				// Each env has a server of its own, so the deployment is named
+				// out of the message before the two are compared.
+				r.message = strings.ReplaceAll(r.message, e.srv.URL, "DEPLOYMENT")
+				got[name] = r
+				if says := strings.Count(e.out.String(), "brig's secret store"); (name == "failing") != (says == 1) {
+					t.Errorf("%s: out = %q, want the store's failure told once, and only for it", name, e.out.String())
+				}
+			}
+			if got["timed out"] != got["failing"] {
+				t.Fatalf("a timed-out read decided %+v and a failing one %+v; want the same", got["timed out"], got["failing"])
+			}
+			if got["failing"].outcome != tc.want {
+				t.Errorf("outcome = %s, want %s", got["failing"].outcome, tc.want)
+			}
+		})
+	}
+}
+
+// holdLease has the run of e fetch and keep a lease, which expires 15
+// minutes after testNow.
+func holdLease(t *testing.T, e *sourceEnv) {
+	t.Helper()
+	e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+	if _, err := e.ask(wrap.Normal); err != nil {
+		t.Fatal(err)
+	}
+	e.out.Reset()
+}
+
 func TestPolicySourceBadFreshLeaseDoesNotFallBack(t *testing.T) {
 	e := newSourceEnv(t, true)
 	e.serve(t, statementMap(policyMap("team", 5, docYAML)))

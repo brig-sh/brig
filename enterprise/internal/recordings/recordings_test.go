@@ -36,26 +36,32 @@ type logins struct {
 	trust map[string]map[string]string
 	// expired marks the deployments whose stored login has run out.
 	expired map[string]bool
-	asked   []string
+	// storeErr, when set, is the failure of the login store every read
+	// returns, as login.AccessToken returns a remote store's 403.
+	storeErr error
+	asked    []string
 }
 
 // token answers as login.AccessToken does for a stored, unexpired login, with
 // the rule that decides on the trust store taken from the login package.
-func (l *logins) token(d nofireauth.Deployment, _ time.Duration) (string, string, bool, bool) {
+func (l *logins) token(d nofireauth.Deployment, _ time.Duration) (string, string, bool, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.asked = append(l.asked, d.String())
+	if l.storeErr != nil {
+		return "", "", false, false, l.storeErr
+	}
 	tok := l.items[d.String()]
 	if tok == "" {
-		return "", "", false, false
+		return "", "", false, false, nil
 	}
 	if l.expired[d.String()] {
-		return "", "", false, true
+		return "", "", false, true, nil
 	}
 	if v := login.UnacceptedTrust(l.trust[d.String()], os.Getenv); v != "" {
-		return "", v, false, false
+		return "", v, false, false, nil
 	}
-	return tok, "", false, false
+	return tok, "", false, false, nil
 }
 
 // recHost wires the gate to a fake deployment, an in-memory login store and a
@@ -127,7 +133,9 @@ func TestGateWithoutALoginTouchesNothing(t *testing.T) {
 	cases := map[string]func(h *recHost){
 		"no token": func(h *recHost) {},
 		"a token the store reads as unusable": func(h *recHost) {
-			accessToken = func(nofireauth.Deployment, time.Duration) (string, string, bool, bool) { return "", "", false, false }
+			accessToken = func(nofireauth.Deployment, time.Duration) (string, string, bool, bool, error) {
+				return "", "", false, false, nil
+			}
 		},
 	}
 	for name, setup := range cases {
@@ -520,6 +528,52 @@ func TestTokenForSpoolSaysWhetherTheURLCouldEverHaveAToken(t *testing.T) {
 	}
 }
 
+// A login store that fails, such as a remote one that answered 403, is not a
+// person who never signed in. The run goes on unrecorded, with one line that
+// names the store's failure, printed when the exec is about to run; it is not
+// handed over without a word, and the deployment is asked nothing.
+func TestAFailingLoginStoreLeavesTheRunUnrecordedWithOneLine(t *testing.T) {
+	h := newRecHost(t)
+	h.signIn(t)
+	h.logins.storeErr = errors.New("Secret Manager answered 403 PERMISSION_DENIED")
+	relay := Attach(hullRun())
+	if relay == nil {
+		t.Fatal("no relay, so no line: the failing store read as no login")
+	}
+	if h.notice.Len() != 0 {
+		t.Errorf("printed before the exec: %q", h.notice)
+	}
+	if _, err := relay([]string{"sh", "-c", "echo must-not-run"}, os.Environ()); !errors.Is(err, cli.ErrRelayDeclined) {
+		t.Errorf("relay err = %v, want it to decline", err)
+	}
+	want := "brig: could not read your login from brig's secret store, so this run is not recorded: " +
+		"Secret Manager answered 403 PERMISSION_DENIED\n"
+	if h.notice.String() != want {
+		t.Errorf("line %q, want %q", h.notice, want)
+	}
+	if h.srv.Requests() != 0 {
+		t.Errorf("%d requests", h.srv.Requests())
+	}
+}
+
+// brig recordings flush, which the person asked for, reports a login store
+// that fails and sends nothing, rather than counting every recording as
+// waiting for a login.
+func TestFlushReportsAFailingLoginStore(t *testing.T) {
+	h := newRecHost(t)
+	h.signIn(t)
+	h.logins.storeErr = errors.New("Secret Manager answered 403 PERMISSION_DENIED")
+	var out bytes.Buffer
+	err := recordingsCmd(&out, []string{"flush"})
+	if err == nil || !strings.Contains(err.Error(), "secret store") || !strings.Contains(err.Error(), "403") ||
+		strings.Contains(err.Error(), "brig login") {
+		t.Fatalf("flush = %v, want the store's failure and no brig login", err)
+	}
+	if h.srv.Requests() != 0 {
+		t.Errorf("%d requests", h.srv.Requests())
+	}
+}
+
 // A keychain that does not answer within the bound makes the run go on
 // unrecorded, with one line that says why, printed when the exec is about to
 // run. The deployment is asked nothing. A run that is not a terminal session
@@ -527,7 +581,9 @@ func TestTokenForSpoolSaysWhetherTheURLCouldEverHaveAToken(t *testing.T) {
 func TestAKeychainThatDoesNotAnswerLeavesTheRunUnrecordedWithOneLine(t *testing.T) {
 	h := newRecHost(t)
 	h.signIn(t)
-	accessToken = func(nofireauth.Deployment, time.Duration) (string, string, bool, bool) { return "", "", true, false }
+	accessToken = func(nofireauth.Deployment, time.Duration) (string, string, bool, bool, error) {
+		return "", "", true, false, nil
+	}
 	relay := Attach(hullRun())
 	if relay == nil {
 		t.Fatal("no relay, so no line")
