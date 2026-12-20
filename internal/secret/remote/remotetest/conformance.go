@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -321,20 +322,28 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 		echo := &echoDriver{Driver: d}
 		s, prefix := store(t, echo)
 		cleanup(t, d, prefix)
-		v := value(t)
-		for name, err := range map[string]error{
-			"Create": s.Create("gh-token", v),
-			"Write":  s.Write("gh-token", v, keyring.Provenance{}, true),
-		} {
-			if err == nil {
-				t.Fatalf("%s through an echoing driver succeeded", name)
-			}
-			noValue(t, err, v)
-			var e *echoError
-			if errors.As(err, &e) {
-				t.Errorf("%s: the driver's error, with the value in it, is reachable through errors.As", name)
+		// The bytes that a JSON string and a Go quoted string spell
+		// differently, so an echo of each form is a distinct spelling.
+		v := append(value(t), "&<>\"\\\n\x01"...)
+		// Each JSON spelling is echoed alone too, so the adapter is seen to
+		// catch it and not only the forms beside it.
+		for _, form := range []echoForm{echoAll, echoJSON, echoJSONNoHTML} {
+			echo.form = form
+			for name, err := range map[string]error{
+				"Create": s.Create("gh-token", v),
+				"Write":  s.Write("gh-token", v, keyring.Provenance{}, true),
+			} {
+				if err == nil {
+					t.Fatalf("%s through an echoing driver succeeded", name)
+				}
+				noValue(t, err, v)
+				var e *echoError
+				if errors.As(err, &e) {
+					t.Errorf("%s: the driver's error, with the value in it, is reachable through errors.As", name)
+				}
 			}
 		}
+		echo.form = echoAll
 		echo.unsupported = true
 		err := s.Create("gh-token", v)
 		if !errors.Is(err, keyring.ErrUnsupported) {
@@ -343,7 +352,7 @@ func RunDriverConformance(t *testing.T, newDriver func(t *testing.T) remote.Driv
 		noValue(t, err, v)
 
 		echo.unsupported, echo.onRead = false, true
-		got := value(t)
+		got := append(value(t), "&<>\"\\\n\x01"...)
 		must(t, d.Put(context.Background(), prefix+"read", got, remote.Meta{}, remote.CreateOnly))
 		_, err = s.Read("read")
 		if err == nil {
@@ -471,16 +480,34 @@ func noValue(t *testing.T, err error, v []byte) {
 		return
 	}
 	msg := err.Error()
+	q := strconv.Quote(string(v))
 	for _, form := range []string{
 		string(v),
 		base64.StdEncoding.EncodeToString(v),
 		base64.RawURLEncoding.EncodeToString(v),
 		hex.EncodeToString(v),
+		q[1 : len(q)-1],
+		jsonString(v, true),
+		jsonString(v, false),
 	} {
 		if strings.Contains(msg, form) {
 			t.Fatalf("the error carries the value: %q", msg)
 		}
 	}
+}
+
+// jsonString is v as encoding/json spells it inside a string, without the
+// quotes, with HTML escaping on (json.Marshal) or off (an Encoder with
+// SetEscapeHTML(false)). A driver that sends JSON may echo either.
+func jsonString(v []byte, escapeHTML bool) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(string(v)); err != nil {
+		panic(err)
+	}
+	s := strings.TrimSuffix(b.String(), "\n")
+	return s[1 : len(s)-1]
 }
 
 // echoDriver is a driver whose writes fail with an error that quotes the
@@ -489,22 +516,41 @@ type echoDriver struct {
 	remote.Driver
 	unsupported bool
 	onRead      bool
+	form        echoForm
 }
+
+// echoForm is which spellings of the value an echoing driver's error holds.
+type echoForm int
+
+const (
+	// echoAll is the bytes as a Go quoted string, base64 and hex.
+	echoAll echoForm = iota
+	// echoJSON is a JSON request body as json.Marshal writes it.
+	echoJSON
+	// echoJSONNoHTML is one written by an Encoder with SetEscapeHTML(false).
+	echoJSONNoHTML
+)
 
 type echoError struct{ msg string }
 
 func (e *echoError) Error() string { return e.msg }
 
-func echo(value []byte) error {
+func echo(value []byte, form echoForm) error {
+	switch form {
+	case echoJSON:
+		return &echoError{msg: fmt.Sprintf("provider refused the request body {\"data\":\"%s\"}", jsonString(value, true))}
+	case echoJSONNoHTML:
+		return &echoError{msg: fmt.Sprintf("provider refused the request body {\"data\":\"%s\"}", jsonString(value, false))}
+	}
 	return &echoError{msg: fmt.Sprintf("provider refused the request body {\"data\":%q} (%s, %x, %s)",
 		value, base64.StdEncoding.EncodeToString(value), value, base64.RawURLEncoding.EncodeToString(value))}
 }
 
 func (d *echoDriver) Put(_ context.Context, _ string, value []byte, _ remote.Meta, _ remote.Mode) error {
 	if d.unsupported {
-		return fmt.Errorf("%w: %w", remote.ErrUnsupported, echo(value))
+		return fmt.Errorf("%w: %w", remote.ErrUnsupported, echo(value, d.form))
 	}
-	return fmt.Errorf("writing: %w", echo(value))
+	return fmt.Errorf("writing: %w", echo(value, d.form))
 }
 
 func (d *echoDriver) Get(ctx context.Context, id string) ([]byte, remote.Meta, error) {
@@ -512,5 +558,5 @@ func (d *echoDriver) Get(ctx context.Context, id string) ([]byte, remote.Meta, e
 	if err != nil || !d.onRead {
 		return value, meta, err
 	}
-	return value, meta, fmt.Errorf("decoding the response: %w", echo(value))
+	return value, meta, fmt.Errorf("decoding the response: %w", echo(value, d.form))
 }
