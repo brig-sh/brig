@@ -548,6 +548,7 @@ func (f failingStore) Load(string) (HostRecord, error) {
 	return HostRecord{}, f.loadErr
 }
 func (f failingStore) Delete(string) error { return errors.New("not used") }
+func (f failingStore) Probe() error        { return errors.New("not used") }
 
 // Only a record that is not there means not enrolled. A record that cannot be
 // read starts the run under the local policies, with one line, and sends no

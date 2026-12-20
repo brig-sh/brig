@@ -418,6 +418,14 @@ sends anything, so the token is not spent, and says what is missing: the
 session bus, a keyring on it, or its default collection. See
 [A server with no keyring](secrets.md#a-server-with-no-keyring).
 
+A keyring that opens may still refuse a write, and on a locked collection a
+missing record reads as not found without a prompt. So before the request,
+Brig writes and deletes a small item of its own in the same keyring, which
+holds nothing secret. If the write fails, or does not finish within 30
+seconds, as when it waits on an unlock prompt that nobody sees, Brig refuses,
+says so, and sends nothing, so the token is not spent. If only the delete of
+that item fails, Brig goes on.
+
 Nothing serves a managed host yet. No run, reporting agent or command uses its
 record: `brig run` on such a host goes as on a host with no record, and no
 reporting agent starts for it.

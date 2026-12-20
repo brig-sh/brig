@@ -383,6 +383,60 @@ func TestEnrollKeepsALaptopRecordSavedDuringTheRequest(t *testing.T) {
 	}
 }
 
+// unwritableStore reads as the store it wraps and cannot be written.
+type unwritableStore struct{ hostlease.Store }
+
+func (unwritableStore) Probe() error { return errors.New("the collection is read-only") }
+
+// hangingStore reads as the store it wraps, and its write waits until release
+// is closed, as a write waits on an unlock prompt nobody answers.
+type hangingStore struct {
+	hostlease.Store
+	release chan struct{}
+}
+
+func (h hangingStore) Probe() error { <-h.release; return nil }
+
+// The keyring is proved writable before the request. A store that reads but
+// cannot be written, or whose write hangs, sends nothing and keeps the token
+// unspent, and the hang is cut off with a message that names the unlock prompt.
+func TestEnrollProvesTheKeyringWritableBeforeTheRequest(t *testing.T) {
+	t.Run("cannot write", func(t *testing.T) {
+		e := newEnroll(t, nil)
+		openStore = func() (hostlease.Store, error) { return unwritableStore{e.store}, nil }
+		_, err := e.run(e.url, "--token-file", e.tokenFile)
+		if err == nil || !strings.Contains(err.Error(), "cannot write to the keyring") || !strings.Contains(err.Error(), "read-only") || !strings.Contains(err.Error(), "token is not spent") {
+			t.Fatalf("err = %v", err)
+		}
+		if e.hits.Load() != 0 {
+			t.Error("a request was sent")
+		}
+	})
+	t.Run("a write that hangs", func(t *testing.T) {
+		e := newEnroll(t, nil)
+		h := hangingStore{e.store, make(chan struct{})}
+		defer close(h.release)
+		openStore = func() (hostlease.Store, error) { return h, nil }
+		old := probeWait
+		probeWait = 50 * time.Millisecond
+		t.Cleanup(func() { probeWait = old })
+		start := time.Now()
+		_, err := e.run(e.url, "--token-file", e.tokenFile)
+		if err == nil || !strings.Contains(err.Error(), "unlock prompt") || !strings.Contains(err.Error(), "token is not spent") {
+			t.Fatalf("err = %v", err)
+		}
+		if waited := time.Since(start); waited > 5*time.Second {
+			t.Errorf("waited %s for a write that hangs", waited)
+		}
+		if e.hits.Load() != 0 {
+			t.Error("a request was sent")
+		}
+	})
+	if probeWait != 30*time.Second {
+		t.Errorf("probeWait = %s, want 30s", probeWait)
+	}
+}
+
 type failingStore struct{ hostlease.Store }
 
 func (failingStore) Save(hostlease.HostRecord) error { return errors.New("keychain locked") }

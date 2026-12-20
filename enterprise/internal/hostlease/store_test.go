@@ -241,3 +241,64 @@ func TestStoreRefusesARecordOfTheOtherKind(t *testing.T) {
 		t.Errorf("a managed record did not replace its own: %v", err)
 	}
 }
+
+// probeBlobs records what the probe does to the blobs: each key written, each
+// key deleted, and a write or delete that fails.
+type probeBlobs struct {
+	*memBlobs
+	saved, deleted  []string
+	saveErr, delErr error
+}
+
+func (p *probeBlobs) Save(k string, v []byte) error {
+	if p.saveErr != nil {
+		return p.saveErr
+	}
+	p.saved = append(p.saved, k)
+	return p.memBlobs.Save(k, v)
+}
+
+func (p *probeBlobs) Delete(k string) error {
+	p.deleted = append(p.deleted, k)
+	if p.delErr != nil {
+		return p.delErr
+	}
+	return p.memBlobs.Delete(k)
+}
+
+// The probe writes and deletes an item of its own, which no deployment's
+// record shares and which holds nothing secret, and leaves a record alone. A
+// write that fails is the probe's error; a delete that fails is not.
+func TestStoreProbeWritesAndDeletesAnItemOfItsOwn(t *testing.T) {
+	const dep = "https://one.example"
+	b := &probeBlobs{memBlobs: &memBlobs{items: map[string][]byte{}}}
+	s := NewStore(b)
+	if err := s.Save(rec(dep, "k1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	b.saved = nil
+	if err := s.Probe(); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.saved) != 1 || len(b.deleted) != 1 || b.saved[0] != b.deleted[0] || b.saved[0] == dep || strings.HasPrefix(b.saved[0], "http") {
+		t.Fatalf("saved %q, deleted %q", b.saved, b.deleted)
+	}
+	if hostrecord.Account(b.saved[0]) == hostrecord.Account(dep) {
+		t.Error("the probe shares a deployment's account")
+	}
+	if len(b.items) != 1 {
+		t.Errorf("items left = %d, want the record alone", len(b.items))
+	}
+	if got, err := s.Load(dep); err != nil || got.HostKey != "key-k1" {
+		t.Errorf("record = %+v, %v", got, err)
+	}
+
+	b.delErr = errors.New("delete refused")
+	if err := s.Probe(); err != nil {
+		t.Errorf("a failed delete failed the probe: %v", err)
+	}
+	b.saveErr = errors.New("write refused")
+	if err := s.Probe(); err == nil || !strings.Contains(err.Error(), "write refused") {
+		t.Errorf("a failed write = %v", err)
+	}
+}

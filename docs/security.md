@@ -1619,7 +1619,10 @@ variable is set unless `--trust-env` accepts it. It reads the token only from a
 file that only its owner can read, or from standard input that is not a
 terminal, never from an argument, and it prints, logs and keeps no part of it.
 An argument that holds the token's prefix, `crenr_`, anywhere is refused before
-the flags are parsed, so no flag error can quote it.
+the flags are parsed, so no flag error can quote it. Before it sends the token, it
+writes and deletes an item that holds nothing secret in the keyring that will
+keep the host record, and waits at most 30 seconds for it, so a keyring that
+cannot keep the record fails before the token is spent.
 
 A proxy from `HTTPS_PROXY` or `HTTP_PROXY` gets a notice and no question:
 `brig login` and `brig logout` print `Using the proxy <URL> (from <variable>)`,
