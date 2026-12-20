@@ -41,7 +41,10 @@
 //     Once the version is added the update has succeeded: the annotations
 //     and the destroy are cleanup, and their failure is not returned. The
 //     next update patches the annotations again and lists the versions
-//     again, so it does what this one could not.
+//     again, so it does what this one could not. The patch and each destroy
+//     carry the etag that was read, and a version created after the new one
+//     is never destroyed, so the cleanup cannot reach a secret deleted and
+//     created again under the same id meanwhile.
 //   - Get reads the secret's annotations and accesses its latest version. A
 //     secret with no version, or whose latest version is disabled, is
 //     remote.ErrNotFound: there is no value to give.
