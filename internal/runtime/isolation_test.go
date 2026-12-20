@@ -517,6 +517,23 @@ func TestIsolationRefusalNamesTheBoundaryAndTheSetting(t *testing.T) {
 			t.Errorf("the refusal does not say %q:\n%s", want, msg)
 		}
 	}
+
+	// The refusal is built from the row alone, whatever driver read it: a
+	// row no adapter produced is refused with its own boundary, detail and
+	// setting.
+	t.Run("a row with no driver", func(t *testing.T) {
+		row := Isolation{Boundary: BoundaryContainer, Detail: "a runtime brig made up, shared kernel",
+			Setting: "BRIG_MADE_UP_SETTING"}
+		err := RequireMicroVM(row)
+		if err == nil {
+			t.Fatal("a container row was not refused")
+		}
+		for _, want := range []string{"--isolation microvm", row.Line(), "Change BRIG_MADE_UP_SETTING"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal does not say %q:\n%s", want, err)
+			}
+		}
+	})
 }
 
 // With no setting to name the refusal says nothing about one, rather than
