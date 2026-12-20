@@ -3,8 +3,8 @@
 //
 // It speaks the Secret Manager REST API v1 with net/http and encoding/json.
 // The surface is small (create a secret, add a version, access the latest
-// version, get, patch the annotations, delete, list, and list and destroy
-// versions), and a cloud SDK would
+// version, get, patch the annotations, delete, list, and list, get and
+// destroy versions), and a cloud SDK would
 // be the largest dependency brig links, for a tool that handles credentials.
 //
 // # Identity

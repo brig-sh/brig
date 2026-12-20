@@ -250,20 +250,20 @@ func versionNumber(name string) (string, bool) {
 // number that cannot be compared with keep is left alone for the same
 // reason.
 //
-// It returns nothing: it is the update's best-effort cleanup. A list that
-// fails destroys nothing, and a destroy that fails leaves its version; the
-// next update lists again and destroys both.
-func (d *Driver) destroyOlder(ctx context.Context, id, keep string) {
+// It is the update's best-effort cleanup, and returns only the versions it
+// left, for a test. A list that fails destroys nothing, and a destroy that
+// fails leaves its version; the next update lists again and destroys both.
+func (d *Driver) destroyOlder(ctx context.Context, id, keep string) (left []string) {
 	kept, err := strconv.ParseUint(keep, 10, 64)
 	if err != nil {
-		return
+		return nil
 	}
 	var older []string
 	token := ""
 	seen := map[string]bool{}
 	for page := 0; ; page++ {
 		if page == maxPages {
-			return
+			return nil
 		}
 		q := url.Values{"pageSize": {strconv.Itoa(pageSize)}}
 		if token != "" {
@@ -277,7 +277,7 @@ func (d *Driver) destroyOlder(ctx context.Context, id, keep string) {
 			NextPageToken string `json:"nextPageToken"`
 		}
 		if err := d.do(ctx, request{method: http.MethodGet, path: secretPath(id) + "/versions", query: q}, &resp); err != nil {
-			return
+			return nil
 		}
 		for _, v := range resp.Versions {
 			n, ok := versionNumber(v.Name)
@@ -294,18 +294,56 @@ func (d *Driver) destroyOlder(ctx context.Context, id, keep string) {
 		if seen[resp.NextPageToken] {
 			// The server returned a page token it had returned before, and
 			// would page forever.
-			return
+			return nil
 		}
 		seen[resp.NextPageToken] = true
 		token = resp.NextPageToken
 	}
 	for _, n := range older {
-		_ = d.do(ctx, request{
-			method: http.MethodPost,
-			path:   secretPath(id) + "/versions/" + n + ":destroy",
-			body:   struct{}{},
-		}, nil)
+		if !d.destroyVersion(ctx, id, n) {
+			left = append(left, n)
+		}
 	}
+	return left
+}
+
+// destroyVersion destroys version n of id, and reports whether it is
+// destroyed now, by this call or by another writer's.
+//
+// Two updates that overlap can list the same older version, and both destroy
+// it: the second is refused because the version is already destroyed, which
+// is what it wanted. Any other refusal of the precondition means the version
+// changed since it was listed, so it is read again: destroyed by another
+// writer is done, and anything else is left for the next update, which
+// lists afresh.
+func (d *Driver) destroyVersion(ctx context.Context, id, n string) bool {
+	path := secretPath(id) + "/versions/" + n
+	err := d.do(ctx, request{method: http.MethodPost, path: path + ":destroy", body: struct{}{}}, nil)
+	var e *apiError
+	switch {
+	case err == nil || alreadyDestroyed(err):
+		return true
+	case !errors.As(err, &e) || e.code != http.StatusBadRequest || e.status != "FAILED_PRECONDITION":
+		return false
+	}
+	var v struct {
+		State string `json:"state"`
+	}
+	if d.do(ctx, request{method: http.MethodGet, path: path}, &v) != nil {
+		return false
+	}
+	return v.State == "DESTROYED"
+}
+
+// alreadyDestroyed reports whether err is Secret Manager's refusal to destroy
+// a version that is destroyed already: 400 FAILED_PRECONDITION, with the
+// message "SecretVersion.state is already DESTROYED.". The text is the
+// service's and not brig's, so only its distinctive part is matched, without
+// regard to case.
+func alreadyDestroyed(err error) bool {
+	var e *apiError
+	return errors.As(err, &e) && e.code == http.StatusBadRequest && e.status == "FAILED_PRECONDITION" &&
+		strings.Contains(strings.ToLower(e.message), "already destroyed")
 }
 
 // Delete deletes id and every version of it.

@@ -805,6 +805,91 @@ func TestAFailedVersionListIsRetriedByTheNextUpdate(t *testing.T) {
 	}
 }
 
+// Two updates that overlap can list the same older version, and both
+// destroy it. The second destroy is refused because the version is already
+// destroyed, and that is success, not a version left behind.
+func TestTwoUpdatesThatDestroyOneVersionBothSucceed(t *testing.T) {
+	f := newFake(t)
+	d := f.driver(t)
+	ctx := context.Background()
+	f.put("brig-s-x", nil, []byte("value-old"))
+	if _, err := d.Token(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// No destroy is answered until both updates have listed, so both see
+	// version 1 and both destroy it.
+	var listed sync.WaitGroup
+	listed.Add(2)
+	inner := f.api.Config.Handler
+	f.api.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/versions"):
+			inner.ServeHTTP(w, r)
+			listed.Done()
+			return
+		case strings.HasSuffix(r.URL.Path, ":destroy"):
+			listed.Wait()
+		}
+		inner.ServeHTTP(w, r)
+	})
+	// Each adds its version first, so both versions are in before either
+	// lists, then runs the update's destroy.
+	var added sync.WaitGroup
+	added.Add(2)
+	left := make([][]string, 2)
+	var done sync.WaitGroup
+	for i := range 2 {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			v, err := d.addVersion(ctx, "brig-s-x", []byte("value-"+strconv.Itoa(i)))
+			added.Done()
+			if err != nil || v == "" {
+				t.Errorf("update %d: the add gave %q, %v", i, v, err)
+				return
+			}
+			added.Wait()
+			left[i] = d.destroyOlder(ctx, "brig-s-x", v)
+		}()
+	}
+	done.Wait()
+	for i, l := range left {
+		if len(l) != 0 {
+			t.Errorf("update %d left versions %v, which the other update destroyed", i, l)
+		}
+	}
+	if n := f.callsMatching("/versions/1:destroy"); n != 2 {
+		t.Fatalf("version 1 was destroyed %d times, want once by each update", n)
+	}
+	if n := f.callsMatching("GET /v1/projects/" + f.project + "/secrets/brig-s-x/versions/1"); n != 0 {
+		t.Errorf("version 1 was read again %d times; the refusal says it is destroyed", n)
+	}
+	if got, leaked := f.enabledVersions("brig-s-x"); !slices.Equal(got, []int{3}) || leaked {
+		t.Fatalf("versions: %v, leaked %v; want [3]", got, leaked)
+	}
+}
+
+// The refusal the service gives for a version destroyed already is told
+// from every other refusal, on its status and the words of its message.
+func TestAlreadyDestroyedMatchesOnlyThatRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{&apiError{code: 400, status: "FAILED_PRECONDITION", message: "SecretVersion.state is already DESTROYED."}, true},
+		{&apiError{code: 400, status: "FAILED_PRECONDITION", message: "secretversion.state is ALREADY destroyed"}, true},
+		{&apiError{code: 400, status: "FAILED_PRECONDITION", message: "The etag provided does not match the etag of the resource."}, false},
+		{&apiError{code: 400, status: "INVALID_ARGUMENT", message: "already DESTROYED"}, false},
+		{&apiError{code: 500, status: "FAILED_PRECONDITION", message: "already DESTROYED"}, false},
+		{errors.New("already DESTROYED"), false},
+		{nil, false},
+	} {
+		if got := alreadyDestroyed(tc.err); got != tc.want {
+			t.Errorf("alreadyDestroyed(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
 // The versions are listed in pages, so a secret with many older versions,
 // one that kept them before the destroy existed, loses all of them.
 func TestAnUpdateDestroysOlderVersionsOnEveryPage(t *testing.T) {

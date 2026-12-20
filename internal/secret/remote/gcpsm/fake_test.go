@@ -18,7 +18,7 @@ import (
 // fake is just enough of the metadata server and the Secret Manager API v1
 // for the driver: the token, create with its conflict, addVersion, access of
 // the latest version, get, patch of the annotations, delete, list with a
-// filter and pages, and the list and destroy of versions, each with the
+// filter and pages, and the list, get and destroy of versions, each with the
 // status codes the real API returns. It is in
 // a _test.go file, so no binary can link it.
 type fake struct {
@@ -331,12 +331,20 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 			return
 		}
 		if s.states[n-1] == "DESTROYED" {
-			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "Secret Version is in DESTROYED state.")
+			fail(http.StatusBadRequest, "FAILED_PRECONDITION", "SecretVersion.state is already DESTROYED.")
 			return
 		}
 		s.versions[n-1], s.states[n-1] = nil, "DESTROYED"
 		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, n),
 			"state": "DESTROYED"})
+	case strings.HasPrefix(verb, "versions/") && !strings.Contains(verb, ":") && r.Method == http.MethodGet:
+		n, err := strconv.Atoi(strings.TrimPrefix(verb, "versions/"))
+		if err != nil || n < 1 || n > len(s.versions) {
+			fail(http.StatusNotFound, "NOT_FOUND", "Secret Version ["+r.URL.Path+"] not found.")
+			return
+		}
+		f.reply(w, map[string]any{"name": fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.number, id, n),
+			"state": s.states[n-1]})
 	case verb == "versions/latest:access" && r.Method == http.MethodGet:
 		if len(s.versions) == 0 {
 			fail(http.StatusNotFound, "NOT_FOUND", "Secret Version [projects/"+f.number+"/secrets/"+id+"/versions/latest] not found.")
