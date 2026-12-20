@@ -721,18 +721,30 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			tracked = append(tracked, name)
 		}
 	}
-	// This registration replaces the one before it, with a new key, so the
-	// grants placed for that one go first: a grant is for the registration it
-	// was placed on, and must not be found under the next one. They go before
-	// the new key exists, so no token of the new registration ever meets a
-	// grant of the old. The same registration again returned above and kept
-	// them, as it keeps the tokens.
-	s.grants.drop(req.ID, causeSandbox, grantOfRoute)
 	if err := s.handler.AddSandbox(sb); err != nil {
+		// A refused registration changes nothing: the one before it keeps
+		// serving, and keeps its grants. Dropping them before this call
+		// revoked the grants of a sandbox whose routes did not change, its
+		// requests were refused with grant.missing, and whoever placed the
+		// grants was not told.
 		refused()
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// This registration has replaced the one before it, with a new key, so
+	// the grants placed for that one go: a grant is for the registration it
+	// was placed on, and must not be found under the next one. The same
+	// registration again returned above and kept them, as it keeps the
+	// tokens.
+	//
+	// They go after the Handler took the registration, and not before, so
+	// that a refusal above keeps them. A request of the new registration can
+	// therefore arrive before this line runs. It is not served a grant of the
+	// old one: the grant records the registration it was placed for, and the
+	// table refuses it to any other (see grantTable.use). No grant is placed
+	// for the new registration in between either, since placeGrant takes
+	// s.mu, which is held here.
+	s.grants.drop(req.ID, causeSandbox, grantOfRoute)
 	// One socket for brig.internal and every route mode besides endpoint.
 	// The socket path is the sandbox's, so the listener of a registration
 	// this one replaces goes first. A socket that guest services hold stays,

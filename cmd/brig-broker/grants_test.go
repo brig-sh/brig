@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/broker"
 	"github.com/brig-sh/brig/internal/injector"
 )
 
@@ -810,6 +811,113 @@ func TestGrantsGoWithTheRegistration(t *testing.T) {
 				t.Errorf("the upstream saw %d requests, want the two before the drop", n)
 			}
 		})
+	}
+}
+
+// A registration the broker refuses changes nothing: the registration before
+// it keeps serving, and so do its grants. The grants of a sandbox go when a
+// changed registration is taken, and not when one is sent.
+//
+// Measured before the drop moved behind the registration: each of these
+// refused registrations revoked the grant with cause=sandbox, the request
+// through the old registration was answered 403 with check=grant.missing,
+// and whoever placed the grant was not told.
+func TestARefusedRegistrationKeepsTheGrants(t *testing.T) {
+	plain := grantedRoute()
+	plain.Route.Upstream = "http://inventory.example.com"
+	relayed := grantedRoute()
+	relayed.Route.Mode = "relay"
+	for name, routes := range map[string][]injector.Route{
+		// The Handler refuses these two, after every check of the server.
+		"a route name twice":           {grantedRoute(), grantedRoute()},
+		"a mode with nothing to serve": {relayed},
+		// The expansion of the route refuses this one, before the Handler
+		// sees it. It kept the grants before the drop moved, too.
+		"an upstream that is not https": {plain},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := newGrantRig(t)
+			rig.register(t)
+			g := in("g-1", fakeGrantValue, time.Hour)
+			rig.grant(t, "inventory", g)
+			token := rig.mint(t, "brig-a", "inventory")
+
+			var refused *injector.RefusedError
+			err := rig.client.AddSandbox(injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: routes})
+			if !errors.As(err, &refused) || refused.Status != http.StatusBadRequest {
+				t.Fatalf("the changed registration = %v, want a 400 refusal", err)
+			}
+
+			if got := rig.grantsOf(t, "brig-a"); len(got) != 1 || got[0].GrantID != "g-1" ||
+				got[0].Route != "inventory" || !got[0].ExpiresAt.Equal(g.ExpiresAt) {
+				t.Errorf("status lists %+v after the refused registration, want g-1 as it was placed", got)
+			}
+			// The token of the old registration is still good, and its request
+			// still carries the granted value to the old upstream.
+			if got := rig.send(t, "brig-a", "inventory", token, "/v2/items"); got != http.StatusOK {
+				t.Errorf("a request through the old registration got %d, want 200", got)
+			}
+			seen, hosts := rig.up.requests(), rig.up.sentTo()
+			if len(seen) != 1 || seen[0].Get("X-Api-Key") != fakeGrantValue || hosts[0] != "inventory.example.com" {
+				t.Errorf("the upstream saw %d requests, to %q, want one to the old upstream with the granted value",
+					len(seen), hosts)
+			}
+			// The request's own line is the last one written. Once it is there,
+			// a line of a revoke would be there too.
+			if lines := auditWith(t, rig.dir, "sandbox=brig-a", "route=inventory", "status="); len(lines) != 1 ||
+				!strings.Contains(lines[0], "status=200") || !strings.Contains(lines[0], "grant=g-1") {
+				t.Errorf("the audit lines of the request through the old registration: %q", lines)
+			}
+			blob, err := os.ReadFile(filepath.Join(rig.dir, injector.AuditName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, gone := range []string{"msg=grant.revoke", "msg=grant.expire", "check=grant.missing"} {
+				if strings.Contains(string(blob), gone) {
+					t.Errorf("the audit log holds %s after a registration that was refused:\n%s", gone, blob)
+				}
+			}
+			// The grant is still one that a revoke finds, and ends.
+			if got, err := rig.client.Ungrant("brig-a", "g-1"); err != nil || got.State != injector.GrantRevoked {
+				t.Errorf("ungrant after the refused registration = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+// A changed registration is taken before the grants of the one it replaces
+// are dropped, so a request of the new registration can find a grant of the
+// old one in the table. The table refuses it: the grant is for the
+// registration it was placed for, and that one alone is handed its value.
+func TestAGrantOfTheRegistrationBeforeIsRefusedToTheNext(t *testing.T) {
+	var lines []string
+	table := newGrantTable(nil, time.Now, func(msg string, _ ...any) { lines = append(lines, msg) })
+	target := grantTarget{kind: grantOfRoute, sandbox: "brig-a", name: "inventory"}
+	if _, err := table.put(target, 7, "g-1", []byte(fakeGrantValue), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, next := range []uint64{8, 6, 0} {
+		if use, err := table.Use("brig-a", "inventory", next); !errors.Is(err, broker.ErrGrantRegistration) || use != nil {
+			t.Errorf("a request under registration %d was handed a grant placed for 7 (%t), with the error %v, "+
+				"want ErrGrantRegistration and no grant", next, use != nil, err)
+		}
+		if g, err := table.use(target, next); !errors.Is(err, broker.ErrGrantRegistration) || g != nil {
+			t.Errorf("use, which an MCP call goes through, under registration %d was handed a grant placed for 7 (%t), with the error %v",
+				next, g != nil, err)
+		}
+	}
+	// The refusals ended nothing, and its own registration is still served.
+	use, err := table.Use("brig-a", "inventory", 7)
+	if err != nil || use.ID != "g-1" || string(use.Value) != fakeGrantValue {
+		t.Fatalf("a use under the grant's own registration failed or carried another grant: %v", err)
+	}
+	use.Done()
+	if len(lines) != 0 {
+		t.Errorf("the refusals wrote the audit lines %q, want the grant left as it was", lines)
+	}
+	table.drop("brig-a", causeSandbox, grantOfRoute)
+	if _, err := table.Use("brig-a", "inventory", 7); !errors.Is(err, broker.ErrNoGrant) {
+		t.Errorf("a use after the drop = %v, want ErrNoGrant", err)
 	}
 }
 
