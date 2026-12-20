@@ -353,8 +353,9 @@ For a managed host, `brig host status` also says where the host's own key is,
 `TPM` or `software`, and its custody, and `--json` has `key_location` set to
 `tpm` or `software`. For a key in the TPM it opens the TPM to check that the
 TPM still holds the key. If the TPM no longer holds it, the row says so and
-says what to do, and `--json` sets `key_gone`. If the TPM fails, or does not
-answer within 10 seconds, the row says the key was not checked and why, and
+says what to do, and `--json` sets `key_gone`. If the TPM fails, cannot be
+opened (no `/dev/tpmrm0`, or no access to it), or does not answer within 10
+seconds, the row says the key was not checked and why, and
 `--json` puts the reason in `key_unchecked`. Every other row is printed either
 way. For a key in software, or a laptop's record, it does not open the TPM.
 
@@ -441,10 +442,12 @@ comes before the request, so the token is not spent. `--require-tpm` and
 `--software-key` together are a usage error. On macOS the key is in software,
 as before.
 
-If the TPM is cleared, or the record is copied to another machine, the TPM no
-longer holds the key and nothing can sign as the host: run
+If the TPM is cleared, or the record is copied to another machine with a TPM,
+the TPM no longer holds the key and nothing can sign as the host: run
 [`brig host leave`](#brig-host-leave), then `brig host enroll` with a new
-token. `brig host leave` does not open the TPM.
+token. `brig host leave` does not open the TPM. On a machine with no TPM
+device, or with the TPM off in its firmware, `brig host status` says the key
+was not checked and why: turned back on, the TPM holds the key again.
 
 `brig host enroll` does not replace a record that `brig login` made, and sends
 nothing then: that record holds the policy its runs must obey. The store of
