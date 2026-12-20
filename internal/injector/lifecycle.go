@@ -92,6 +92,15 @@ func register(dir string, add func(Client) (AddResponse, error)) (*Broker, AddRe
 		if err != nil {
 			return nil, AddResponse{}, err
 		}
+		// Checked here and not in ensure, which every broker call goes
+		// through: a revocation reads no secret, and refusing it on a store
+		// mismatch would fail the kill switch while the sandbox kept its
+		// credentials. A broker this call started has this call's settings.
+		if !started {
+			if err := sameStore(b.Status, os.Getenv); err != nil {
+				return nil, AddResponse{}, err
+			}
+		}
 		beforeAdd()
 		added, err := add(b.Client)
 		if err == nil {
@@ -346,9 +355,6 @@ func ensure(dir string) (*Broker, bool, error) {
 	c := Client{Socket: sock}
 	if pid, ok := livePID(dir); ok {
 		if st, err := waitAnswer(c, pid); err == nil {
-			if err := sameStore(st, os.Getenv); err != nil {
-				return nil, false, err
-			}
 			return &Broker{Client: c, Status: st}, false, nil
 		}
 		// A broker on its way out answers nothing and then exits.
@@ -531,7 +537,7 @@ func brokerEnv() []string {
 // would fail to read.
 //
 // The broker opens its store once, at start, so they hold for its whole
-// life: it records them in its status, and ensure refuses to hand a run a
+// life: it records them in its status, and register refuses to hand a run a
 // running broker whose settings differ from the run's (see sameStore).
 // They are spelled here because this package does not link the secret
 // store; a test in cmd/brig-broker, which links both, fails when the two
@@ -562,7 +568,8 @@ func SecretStoreSettings(getenv func(string) string) map[string]string {
 }
 
 // sameStore refuses a running broker whose secret store settings differ from
-// the ones getenv reads. Without it a second run with another
+// the ones getenv reads. Only a run's registration asks: a revocation, a
+// reinstatement and a read of the revocations go to whatever broker runs. Without it a second run with another
 // BRIG_SECRET_STORE, project or prefix was served from, and renewed into, the
 // store the first run chose. An unset setting equals an unset one, and
 // BRIG_SECRET_STORE=keyring equals unset, since both select the keyring. The

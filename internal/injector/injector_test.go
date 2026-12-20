@@ -1825,10 +1825,10 @@ func setStore(t *testing.T, store, project, prefix string) {
 }
 
 // The broker opens its secret store once, at start. A run whose settings
-// name another store is refused the running broker, with an error that names
+// name another store is refused the running broker at registration, with an error that names
 // the setting and both values, rather than having its credentials served
 // from, and renewed into, the other store. The broker is not stopped.
-func TestEnsureRefusesABrokerOnAnotherSecretStore(t *testing.T) {
+func TestARunIsRefusedABrokerOnAnotherSecretStore(t *testing.T) {
 	status := fmt.Sprintf(`{"pid":%d,"port":1,"sandboxes":["brig-a"],"secretStore":{"BRIG_SECRET_STORE":"gcp-secret-manager",`+
 		`"BRIG_SECRET_STORE_GCP_PROJECT":"my-project","BRIG_SECRET_STORE_PREFIX":"web1"}}`, os.Getpid())
 	for name, tc := range map[string]struct {
@@ -1843,9 +1843,12 @@ func TestEnsureRefusesABrokerOnAnotherSecretStore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir, calls := liveFakeBroker(t, status)
 			setStore(t, tc.store, tc.project, tc.prefix)
-			b, started, err := ensure(dir)
+			b, _, err := register(dir, func(Client) (AddResponse, error) {
+				t.Error("the sandbox was registered with a broker on another store")
+				return AddResponse{}, nil
+			})
 			if err == nil {
-				t.Fatalf("ensure handed over a broker on another store: %+v, started %v", b, started)
+				t.Fatalf("register handed over a broker on another store: %+v", b)
 			}
 			for _, want := range append(tc.want, "Stop the running sandboxes") {
 				if !strings.Contains(err.Error(), want) {
@@ -1862,7 +1865,7 @@ func TestEnsureRefusesABrokerOnAnotherSecretStore(t *testing.T) {
 // A run whose settings match the running broker's is handed it. keyring and
 // unset are one store, and a broker from an older brig, which records no
 // settings, counts as started with all of them unset.
-func TestEnsureReusesABrokerOnTheSameSecretStore(t *testing.T) {
+func TestARunReusesABrokerOnTheSameSecretStore(t *testing.T) {
 	gcp := fmt.Sprintf(`{"pid":%d,"port":1,"secretStore":{"BRIG_SECRET_STORE":"gcp-secret-manager",`+
 		`"BRIG_SECRET_STORE_GCP_PROJECT":"my-project","BRIG_SECRET_STORE_PREFIX":"web1"}}`, os.Getpid())
 	keyring := fmt.Sprintf(`{"pid":%d,"port":1,"secretStore":{"BRIG_SECRET_STORE":"keyring"}}`, os.Getpid())
@@ -1879,16 +1882,41 @@ func TestEnsureReusesABrokerOnTheSameSecretStore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir, _ := liveFakeBroker(t, tc.status)
 			setStore(t, tc.store, tc.project, tc.prefix)
-			b, started, err := ensure(dir)
-			if err != nil || started || b.Status.PID != os.Getpid() {
-				t.Fatalf("ensure = %+v, %v, %v; want the running broker", b, started, err)
+			b, _, err := register(dir, func(Client) (AddResponse, error) { return AddResponse{}, nil })
+			if err != nil || b.Status.PID != os.Getpid() {
+				t.Fatalf("register = %+v, %v; want the running broker", b, err)
 			}
 		})
 	}
 	// A broker from an older brig and a run that chose a remote store differ.
 	dir, _ := liveFakeBroker(t, older)
 	setStore(t, "gcp-secret-manager", "my-project", "web1")
-	if _, _, err := ensure(dir); err == nil || !strings.Contains(err.Error(), "BRIG_SECRET_STORE unset") {
+	_, _, err := register(dir, func(Client) (AddResponse, error) { return AddResponse{}, nil })
+	if err == nil || !strings.Contains(err.Error(), "BRIG_SECRET_STORE unset") {
 		t.Fatalf("an older broker for a run on a remote store: %v, want a refusal", err)
+	}
+}
+
+// A revocation reaches the running broker whatever store it was started on.
+// It reads no secret: it writes the revocation in the broker's directory. A
+// shell without the run's settings, or a host agent started earlier with
+// others, must still be able to cut a sandbox off, so the store check is the
+// registration's alone. Refusing here would fail the kill switch while the
+// sandbox kept its credentials.
+func TestARevocationReachesABrokerOnAnotherSecretStore(t *testing.T) {
+	status := fmt.Sprintf(`{"pid":%d,"port":1,"sandboxes":["brig-a"],"secretStore":{"BRIG_SECRET_STORE":"gcp-secret-manager",`+
+		`"BRIG_SECRET_STORE_GCP_PROJECT":"my-project","BRIG_SECRET_STORE_PREFIX":"web1"}}`, os.Getpid())
+	dir, calls := controlServer(t, func(method, path string) (int, string) {
+		if method == http.MethodGet && path == "/status" {
+			return 200, status
+		}
+		return 200, "{}"
+	})
+	setStore(t, "", "", "")
+	if _, err := Revoke(dir, "brig-a", RevokeRequest{}); err != nil {
+		t.Fatalf("Revoke from a shell on another store: %v", err)
+	}
+	if got := calls(); !slices.Contains(got, "POST /sandboxes/brig-a/revoke") {
+		t.Fatalf("calls = %q, want the revocation sent to the running broker", got)
 	}
 }

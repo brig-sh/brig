@@ -44,7 +44,7 @@
 //     its lock across processes (see remote.CreateOnly).
 //   - Put update-only gets the secret (404 is remote.ErrNotFound), adds a
 //     version, replaces brig's annotations, then lists the secret's versions
-//     and destroys every one but the new one that is not already destroyed.
+//     and destroys every older one that is not already destroyed.
 //     Once the version is added the update has succeeded: the annotations
 //     and the destroy are cleanup, and their failure is not returned. The
 //     next update patches the annotations again and lists the versions
