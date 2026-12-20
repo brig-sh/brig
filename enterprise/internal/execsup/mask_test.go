@@ -5,6 +5,7 @@ package execsup
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -85,5 +86,134 @@ func TestLaunchEnvDropsOnlyWhatHoldsAValue(t *testing.T) {
 	got := launchEnv([]string{"PATH=/bin:/opt/s3cret-value", "HOME=/root", "TOKEN=other", "URL=https://s3cret-value@host", "VERBOSE=1", "FLAG=0", "BLANK="}, job)
 	if want := []string{"PATH=/bin:/opt/s3cret-value", "HOME=/root", "VERBOSE=1", "BLANK="}; !slices.Equal(got, want) {
 		t.Errorf("launchEnv = %q, want %q", got, want)
+	}
+}
+
+// refMask is the masker's rule applied to the whole input at once: at each
+// position the longest value that starts there, or at the end a start of a
+// value of minMask bytes or more, opens a mask, and every value that starts
+// inside it extends it. The streaming masker must write exactly this.
+func refMask(values []string, data string) string {
+	var vs []string
+	for _, v := range values {
+		if len(v) >= minMask {
+			vs = append(vs, v)
+		}
+	}
+	at := func(k int) int {
+		n := 0
+		for _, v := range vs {
+			rest := data[k:]
+			if strings.HasPrefix(rest, v) {
+				n = max(n, len(v))
+			} else if len(rest) >= minMask && strings.HasPrefix(v, rest) {
+				n = max(n, len(rest))
+			}
+		}
+		return n
+	}
+	var out strings.Builder
+	for i := 0; i < len(data); {
+		n := at(i)
+		if n == 0 {
+			out.WriteByte(data[i])
+			i++
+			continue
+		}
+		end := i + n
+		for k := i + 1; k < end; k++ {
+			end = max(end, k+at(k))
+		}
+		out.WriteString(masked)
+		i = end
+	}
+	return out.String()
+}
+
+// The masker writes what refMask does for any input split into any writes.
+func TestMaskerMatchesTheWholeInputRule(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	word := func(alphabet string, n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = alphabet[rng.IntN(len(alphabet))]
+		}
+		return string(b)
+	}
+	fixed := [][]string{
+		{"abab"}, {"aaaa"}, {"abab", "babab", "ababab"}, {"abaab", "aab", "baab"},
+		{"0000", "8080", "080808"}, {"abcd", "cdef", "efgh"}, {"abcdefgh", "bcde"},
+	}
+	for iter := range 20000 {
+		var values []string
+		if iter < len(fixed)*500 {
+			values = fixed[iter%len(fixed)]
+		} else {
+			for range 1 + rng.IntN(4) {
+				values = append(values, word("ab", 2+rng.IntN(6)))
+			}
+		}
+		alphabet := "abc"
+		if strings.ContainsAny(strings.Join(values, ""), "08") {
+			alphabet = "08x"
+		}
+		data := word(alphabet, rng.IntN(120))
+		var spool bytes.Buffer
+		m := newMasker(&spool, values)
+		for rest := data; rest != ""; {
+			n := 1 + rng.IntN(min(len(rest), 1+rng.IntN(16)))
+			if _, err := m.Write([]byte(rest[:n])); err != nil {
+				t.Fatal(err)
+			}
+			rest = rest[n:]
+		}
+		if err := m.flush(); err != nil {
+			t.Fatal(err)
+		}
+		if want := refMask(values, data); spool.String() != want {
+			t.Fatalf("values %q, input %q: spool %q, want %q", values, data, spool.String(), want)
+		}
+	}
+}
+
+// A value that repeats into itself, printed without end, is masked once and
+// at once, and never held whole: whatever the size of the writes, the masker
+// holds less than the longest value, and the work is linear in the output.
+func TestMaskerHoldsARepeatingValueWithinABound(t *testing.T) {
+	values := []string{"0000", "8080", "abab", "abcabcab"}
+	longest := 8
+	for _, run := range []string{"0", "80", "ab"} {
+		for _, size := range []int{1, 3, 7, 4096} {
+			var spool bytes.Buffer
+			m := newMasker(&spool, values)
+			if _, err := m.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			stream := []byte(strings.Repeat(run, (1<<18)/len(run)))
+			total, writes := 1, 1
+			for off := 0; off < len(stream); off += size {
+				if _, err := m.Write(stream[off:min(off+size, len(stream))]); err != nil {
+					t.Fatal(err)
+				}
+				total, writes = min(off+size, len(stream))+1, writes+1
+				if len(m.held) > longest-1 || m.runEnd > len(m.held) {
+					t.Fatalf("run %q in writes of %d: holds %d bytes, run end %d", run, size, len(m.held), m.runEnd)
+				}
+			}
+			if spool.String() != "x"+masked {
+				t.Fatalf("run %q in writes of %d: before the flush the spool is %.40q", run, size, spool.String())
+			}
+			// Each position is looked up once, and those held again on the
+			// next write: never more than the longest value per write.
+			if m.examined > total+writes*(longest-1) {
+				t.Errorf("run %q in writes of %d: %d positions examined for %d bytes", run, size, m.examined, total)
+			}
+			if err := m.flush(); err != nil {
+				t.Fatal(err)
+			}
+			if spool.String() != "x"+masked || len(m.held) != 0 {
+				t.Errorf("run %q in writes of %d: after the flush the spool is %.40q", run, size, spool.String())
+			}
+		}
 	}
 }

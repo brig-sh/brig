@@ -26,6 +26,13 @@ const minMask = 4
 // A value can span two writes and can hold a newline. The masker holds back
 // only an end of what it has that is the start of a value, so output that
 // cannot begin one reaches the spool at once.
+//
+// Values that overlap are one mask, however long the chain of them runs. The
+// mask is written as soon as the first value of a chain is certain, and the
+// bytes it covers are dropped: a value that repeats into itself, a "0000" in
+// a run of zeros, would otherwise be held without bound and rescanned on
+// every write. What stays held is never more than the longest value less one
+// byte, so the work of a write is in proportion to its length.
 type masker struct {
 	w io.Writer
 	// values is longest first, so a value that holds a shorter one is masked
@@ -33,6 +40,12 @@ type masker struct {
 	values [][]byte
 	first  [256]bool
 	held   []byte
+	// runEnd is where in held the open masked run ends, or 0 when none is
+	// open. A value that starts before it is part of the run already masked.
+	runEnd int
+	// examined counts the positions looked up, for the test that the work
+	// is linear.
+	examined int
 }
 
 func newMasker(w io.Writer, values []string) *masker {
@@ -60,7 +73,9 @@ func (m *masker) flush() error { return m.scan(true) }
 func (m *masker) scan(final bool) error {
 	data := m.held
 	var out []byte
-	i, plain := 0, 0
+	// plain is where the bytes still to be written in the clear begin: after
+	// a mask, the end of its run.
+	i, plain, end := 0, 0, m.runEnd
 	for i < len(data) {
 		if !m.first[data[i]] {
 			i++
@@ -70,20 +85,23 @@ func (m *masker) scan(final bool) error {
 		if wait {
 			break
 		}
-		if n == 0 {
-			i++
-			continue
+		switch {
+		case i < end:
+			// A value that starts inside the run extends it, so the tail of
+			// a value that overlaps another is not left in the clear.
+			end = max(end, i+n)
+			plain = end
+		case n > 0:
+			out = append(append(out, data[plain:i]...), masked...)
+			end, plain = i+n, i+n
 		}
-		end, wait := m.span(data, i, i+n, final)
-		if wait {
-			break
-		}
-		out = append(append(out, data[plain:i]...), masked...)
-		i = end
-		plain = i
+		i++
 	}
-	out = append(out, data[plain:i]...)
+	if plain < i {
+		out = append(out, data[plain:i]...)
+	}
 	m.held = append(m.held[:0], data[i:]...)
+	m.runEnd = max(end-i, 0)
 	if len(out) == 0 {
 		return nil
 	}
@@ -91,26 +109,10 @@ func (m *masker) scan(final bool) error {
 	return err
 }
 
-// span extends the match data[i:end] over every value that starts inside it,
-// so the tail of a value that overlaps another is not left in the clear. It
-// waits when such a value could still be completed.
-func (m *masker) span(data []byte, i, end int, final bool) (int, bool) {
-	for k := i + 1; k < end; k++ {
-		if !m.first[data[k]] {
-			continue
-		}
-		n, wait := m.at(data[k:], final)
-		if wait {
-			return 0, true
-		}
-		end = max(end, k+n)
-	}
-	return end, false
-}
-
 // at returns the length of the value that rest starts with, or wait when
 // rest is the start of a longer value that more output could complete.
 func (m *masker) at(rest []byte, final bool) (n int, wait bool) {
+	m.examined++
 	for _, v := range m.values {
 		if len(rest) >= len(v) {
 			if bytes.HasPrefix(rest, v) {
