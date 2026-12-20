@@ -85,13 +85,17 @@ func enrollCmd(out io.Writer, args []string) error {
 	if err := hostlease.CheckEnrollmentToken(token); err != nil {
 		return err
 	}
-	// The record has no other home than the operating system's keyring, and a
-	// headless server often has none: no D-Bus session bus, so no Secret
-	// Service on Linux. The refusal names what is missing, and comes before the
-	// token is spent.
+	// The record has no other home than brig's secret store. By default that
+	// is the operating system's keyring, and a headless server often has none:
+	// no D-Bus session bus, so no Secret Service on Linux. A store that
+	// BRIG_SECRET_STORE chose says what is wrong with it. Either refusal comes
+	// before the token is spent.
 	store, err := openStore()
+	if err != nil && !errors.Is(err, hostlease.ErrNoKeychain) {
+		return fmt.Errorf("Brig could not open the secret store that keeps the host record, so it sent nothing and the token is not spent: %s", clean(err.Error()))
+	}
 	if err != nil {
-		return fmt.Errorf("brig host enroll keeps the managed host record only in the operating system's keyring: the login keychain on macOS, or on Linux a Secret Service keyring (gnome-keyring or KWallet) on the D-Bus session bus. Brig could not open one, so it sent nothing and the token is not spent: %s", clean(err.Error()))
+		return fmt.Errorf("with no other secret store chosen, brig host enroll keeps the managed host record in the operating system's keyring: the login keychain on macOS, or on Linux a Secret Service keyring (gnome-keyring or KWallet) on the D-Bus session bus. Brig could not open one, so it sent nothing and the token is not spent: %s", clean(err.Error()))
 	}
 	// The read and the test write below share one bound: on a locked keyring
 	// either can wait on an unlock prompt nobody sees.
@@ -117,7 +121,7 @@ func enrollCmd(out io.Writer, args []string) error {
 	case errors.Is(err, context.DeadlineExceeded):
 		return errKeyringWait("brig host enroll", "Brig sent nothing and the token is not spent")
 	case err != nil:
-		return fmt.Errorf("Brig cannot write to the keyring that keeps the host record, so it sent nothing and the token is not spent: %s", clean(err.Error()))
+		return fmt.Errorf("Brig cannot write to the secret store that keeps the host record, so it sent nothing and the token is not spent: %s", clean(err.Error()))
 	}
 
 	login.PrintProxy(out, d)
@@ -226,10 +230,10 @@ func waitKeyring[T any](ctx context.Context, f func() (T, error)) (T, error) {
 	}
 }
 
-// errKeyringWait is the refusal of a keyring that did not answer: done says
-// what verb did and did not do before it stopped waiting.
+// errKeyringWait is the refusal of a secret store that did not answer: done
+// says what verb did and did not do before it stopped waiting.
 func errKeyringWait(verb, done string) error {
-	return fmt.Errorf("the keyring that keeps the host record did not answer within %s, probably because it is locked and waits on an unlock prompt that nobody answers. %s. Unlock the keyring, then run %s again", probeWait, done, verb)
+	return fmt.Errorf("the secret store that keeps the host record did not answer within %s. If it is the keyring, it is probably locked and waits on an unlock prompt that nobody answers: unlock it. %s, so run %s again once the store answers", probeWait, done, verb)
 }
 
 func orNone(s string) string {
