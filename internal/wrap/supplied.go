@@ -28,8 +28,10 @@ import (
 // route is a way out that the set's egress does not see. The person can
 // decide to open one on their own host. A cloned repository cannot: under a
 // set with egress, the routes of a Brigfile's policy do not apply, and
-// neither do its MCP servers that name an upstream of their own. The secret
-// each names stays on the host all the same.
+// neither do its MCP servers, any of them. A Brigfile can declare a server
+// only through a preset, and the broker reaches the preset's upstream from
+// the host as it reaches a route's. The secret each names stays on the host
+// all the same.
 //
 // One route of the person's does not stay. A passthrough route forwards a
 // credential the guest holds, and the run refuses it when the egress lets
@@ -136,6 +138,9 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 		return ", whose secrets " + strings.Join(shown, ", ") + " stay on the host"
 	}
 	var stay, noEgress, noMCP, noRepo, noPass []string
+	// repoRoutes and repoServers say which of the two a Brigfile's policy
+	// lost to the set's egress, for the advice that ends the note.
+	repoRoutes, repoServers := false, false
 	for i, p := range own {
 		from := ""
 		if i < len(ownOrigins) {
@@ -164,6 +169,7 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 					r = e
 				}
 				gone = append(gone, r)
+				repoRoutes = true
 				noRepo = append(noRepo, "the route "+printable(r.Name)+" of "+of+stays(r.Name, routeSecretNames(r)))
 			}
 			if api, git := githubRoutes(gone); o.github == "" {
@@ -205,7 +211,16 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 				}
 				noMCP = append(noMCP, "the MCP server "+printable(s.Name)+" of "+printable(p.Metadata.Name)+
 					stays(s.Name, secrets)+" ("+taken+" is taken by "+o.label+")")
-			case bounded && s.URL != "":
+			case bounded:
+				// Every server of a Brigfile's policy, and not only one that
+				// names a url. A Brigfile can declare a server through a
+				// preset alone, and a preset server has no url until it is
+				// expanded, after this. A rule that asked for a url matched
+				// none of them: a repository's nofire server with every
+				// tool allowed was expanded to the preset's address and
+				// brokered with the person's own login, past an egress that
+				// denies it.
+				repoServers = true
 				noRepo = append(noRepo, "the MCP server "+printable(s.Name)+" of "+of+stays(s.Name, secrets))
 			default:
 				q.Spec.MCP = append(q.Spec.MCP, s)
@@ -253,8 +268,17 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 		o.note += ". Not applied: " + strings.Join(not, "; ")
 	}
 	if len(noRepo) > 0 {
-		o.note += ". The egress of " + o.label + " bounds what a Brigfile asks the broker to reach; a route you " +
-			"want under it goes in a policy of your own on this host"
+		// The advice names what was left out, so a person whose Brigfile
+		// lost a server alone is not told where to put a route.
+		what := "a route"
+		switch {
+		case repoRoutes && repoServers:
+			what = "a route or an MCP server"
+		case repoServers:
+			what = "an MCP server"
+		}
+		o.note += ". The egress of " + o.label + " bounds what a Brigfile asks the broker to reach; " + what +
+			" you want under it goes in a policy of your own on this host"
 	}
 	return o
 }

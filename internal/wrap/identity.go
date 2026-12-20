@@ -151,9 +151,9 @@ type PolicyRun struct {
 // the other local MCP servers, and the local egress when the set has none,
 // stay as in a run with no source, with one exception: under a set with
 // egress, the routes of a policy a Brigfile declares do not apply, and
-// neither do its MCP servers with an upstream of their own. The broker would
-// reach those upstreams from the host, past the set's egress, on the word of
-// a repository. A set may hold egress and preset MCP servers with no
+// neither do its MCP servers, preset or not. The broker would reach those
+// upstreams from the host, past the set's egress, on the word of a
+// repository. A set may hold egress and preset MCP servers with no
 // credential, and nothing else: one with a route, or with a server that
 // names an upstream or a secret, stops the run. See supplied.go.
 //

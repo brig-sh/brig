@@ -1794,10 +1794,15 @@ What this does to the two promises:
   does not decide whether it does.
 - A policy that a Brigfile declares is the repository's, not yours. Under a
   lease that carries egress, the routes of a Brigfile's policy do not apply,
-  and neither do its MCP servers that name a `url`. The secret that each one
-  names stays on the host. Brig names each one, and the policy it came from,
-  in the line it prints. Under a lease with no egress, they apply as in a run
-  with no lease. A route that you want under a lease goes in a policy of your
+  and neither do its MCP servers. A Brigfile can declare an MCP server only
+  through a preset, and the broker reaches the server of a preset from the
+  host, with your login or your secret, as it reaches the upstream of a
+  route. So a preset server of a Brigfile is left out with the rest. The
+  secret that each one names stays on the host. Brig names each one, and the
+  policy it came from, in the line it prints. Under a lease with no egress,
+  they apply as in a run with no lease. A lease that names `nofire` still
+  takes the place of a Brigfile's `nofire` server, as it does of yours. A
+  route or an MCP server that you want under a lease goes in a policy of your
   own on the host: for a target that runs a profile Brig ships, attach the
   policy to that profile with `brig policy attach`.
 - A passthrough route of yours does not apply when the egress of the lease
@@ -1846,8 +1851,8 @@ What it does not do:
   lease's egress bounds what the guest's own network reaches, and what a
   repository asks the broker to reach. It does not bound what your own
   policies on the host broker for the guest. A route that a Brigfile
-  declares, or an MCP server with a `url` that it declares, does not apply
-  under a lease with egress, as said above.
+  declares, or an MCP server that it declares, does not apply under a lease
+  with egress, as said above.
 - **A server that cannot be served is left out.** If the deployment cannot be
   reached for its MCP address, or publishes none, the run starts without the
   lease's server and says so. An offline run starts without it too. Your own
