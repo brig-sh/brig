@@ -644,10 +644,10 @@ func TestLogoutKeepsAHostRecordItCannotRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
-		t.Error("logout wrote a stop marker for a record it could not read")
+	if _, stopped := hostlease.ReadStopMarker(dir, d.String()); !stopped {
+		t.Error("logout left a laptop's reporting agent running: no stop marker")
 	}
-	for _, w := range []string{"Cannot read the host record", "kept it", "brig logout " + d.String() + " again", "Logged out of"} {
+	for _, w := range []string{"Cannot read the host record", hostlease.RecordAccount(d.String()), "kept it", "brig logout " + d.String() + " again", "Logged out of"} {
 		if !strings.Contains(out.String(), w) {
 			t.Errorf("out lacks %q: %q", w, out.String())
 		}

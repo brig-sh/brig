@@ -62,6 +62,10 @@ type Store interface {
 // account is no deployment's.
 const probeKey = "brig host write probe"
 
+// RecordAccount is the keychain account of a deployment's host record. Every
+// record has the same label, so a person who must delete one by hand needs it.
+func RecordAccount(deployment string) string { return hostrecord.Account(deployment) }
+
 // OpenStore opens the host record store in the keychain, under its own service.
 // The whole record, secret and not, is one keychain item,
 // as the sign-in is one item.
