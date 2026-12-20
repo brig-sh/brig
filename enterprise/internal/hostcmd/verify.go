@@ -106,6 +106,9 @@ func verifyCmd(out io.Writer, args []string) error {
 		fmt.Fprintf(out, "This host is not enrolled with %s. brig login enrolls it.\n", d)
 		return nil
 	}
+	if err := laptopOnly(d, rec, "host verify"); err != nil {
+		return err
+	}
 
 	pub, err := compsig.ParsePublicKey(rec.SigningPublicKey)
 	if err != nil {

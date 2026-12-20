@@ -168,3 +168,27 @@ func TestMarkRevokedWithNoRecordPinsNothing(t *testing.T) {
 		t.Errorf("a key was pinned by an empty marker: %v", err)
 	}
 }
+
+// A laptop's stored record is byte for byte what it was before a record could
+// be managed: both new fields are left out when empty. A managed record keeps
+// them.
+func TestStoredLaptopRecordIsUnchangedByTheManagedFields(t *testing.T) {
+	b := &memBlobs{items: map[string][]byte{}}
+	const dep = "https://one.example"
+	r := rec(dep, "k1", 1)
+	r.SigningPublicKey = []byte{1}
+	if err := NewStore(b).Save(r); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"deployment":"https://one.example","connector_id":"c-https://one.example","host":"h","machine_id":"m","report_only":false,"host_key":"key-k1","signing_key_id":"k1","signing_public_key":"AQ==","enrolled_at":"0001-01-01T00:00:00Z"}`
+	if got := string(b.items[dep]); got != want {
+		t.Errorf("stored laptop record =\n%s\nwant\n%s", got, want)
+	}
+	r.Managed, r.Environment = true, "prod"
+	if err := NewStore(b).Save(r); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := NewStore(b).Load(dep); err != nil || !got.Managed || got.Environment != "prod" {
+		t.Errorf("managed record = %+v, %v", got, err)
+	}
+}

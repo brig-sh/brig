@@ -179,6 +179,16 @@ func TestPolicySourceNotEnrolledHasNoOpinion(t *testing.T) {
 	}{
 		{"no host record", func(*sourceEnv) {}},
 		{"not signed in", func(e *sourceEnv) { *e.token = TokenResult{} }},
+		// A run started by hand on a managed host goes as on a host with no
+		// record: nothing serves a managed host yet.
+		{"a managed host record", func(e *sourceEnv) {
+			rec := e.rec
+			rec.Managed = true
+			st, _ := e.r.OpenStore(context.Background())
+			if err := st.Save(rec); err != nil {
+				panic(err)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newSourceEnv(t, tc.name != "no host record")

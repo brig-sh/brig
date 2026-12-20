@@ -56,6 +56,10 @@ func (g gate) check() (p pass, ok bool, reason string) {
 	switch {
 	case rec.Deployment != g.Deployment:
 		return pass{}, false, "the host record is for another deployment"
+	case rec.Managed:
+		// brig host enroll made it; this agent serves a laptop's record, and
+		// nothing serves a managed host yet.
+		return pass{}, false, "the host record is a managed host's, and nothing serves a managed host yet"
 	case rec.Revoked:
 		return pass{}, false, "the host enrollment is revoked"
 	case rec.HostKey == "":
