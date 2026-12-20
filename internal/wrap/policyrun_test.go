@@ -354,6 +354,11 @@ func TestARunBoundToARouteIsRefusedBeforeBoot(t *testing.T) {
 			"      credential: {secretRef: {name: gh-token}}\n", "vz takes its network from vmnet"},
 		{"nerdctl that reports no address", "nerdctl", "", "", "  routes:\n    - name: github\n      preset: github-token\n" +
 			"      credential: {secretRef: {name: gh-token}}\n", "cannot ask this runtime where its guest reaches brig.internal"},
+		// hull answers where its guest reaches the name, so the run that holds
+		// this refusal to more than nerdctl is on a runtime brig cannot name.
+		// brig has no row for one, and refuses it as a mode nothing enforces.
+		{"a runtime brig cannot name", "other", "", "", "  routes:\n    - name: github\n      preset: github-token\n" +
+			"      credential: {secretRef: {name: gh-token}}\n", "whether other enforces the route mode endpoint is unknown"},
 		{"hull on hvi offline", "hull", "hvi", "offline", "  routes:\n    - name: github\n      preset: github-token\n" +
 			"      credential: {secretRef: {name: gh-token}}\n", "BRIG_NETWORK=offline"},
 	} {
