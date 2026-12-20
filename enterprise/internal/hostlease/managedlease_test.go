@@ -187,6 +187,9 @@ func TestVerifyManagedLeaseChecks(t *testing.T) {
 		{name: "scopes out of order", mutate: entries(review1, ci1), want: ErrPolicy},
 		{name: "a repeated entry", mutate: entries(ci1, ci1), want: ErrPolicy},
 		{name: "an extra key in an entry", mutate: setEntry("note", "x"), want: ErrPolicy},
+		{name: "a repeated key in metadata", edit: func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"metadata":{`), []byte(`"metadata":{"name":"ci",`), 1)
+		}, want: ErrPolicy},
 		{name: "a repeated key in an entry", edit: func(b []byte) []byte {
 			return bytes.Replace(b, []byte(`"head_seq":3,`), []byte(`"head_seq":3,"head_seq":3,`), 1)
 		}, want: ErrPolicy},
