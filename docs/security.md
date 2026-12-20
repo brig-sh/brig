@@ -1871,6 +1871,16 @@ What it does not do:
   the agent that is already running keeps its MCP token. A lease that no
   longer names the server, or names another tool list, replaces the
   registration at the next call, in an outage too.
+- **An outage does not leave the lease's server to another credential.** The
+  broker keeps a registration through an outage only when its credential was
+  registered for the lease's server, signing in at the deployment the lease
+  names. A sandbox can hold another one for the same server: your own
+  identical `nofire` server from before the lease named it, served with your
+  `brig login`, or the lease's server from a deployment the host was
+  enrolled with before. The broker refuses to keep either one. Brig then
+  removes the registration, which revokes the MCP token of the agent that is
+  already running, and says that the server does not stay. The server is
+  served again by the first call that reaches the lease's deployment.
 - **The lease binds a person who cooperates.** Whoever runs Brig on the host
   can leave the lease behind. See
   [What the lease does not do](cli-enterprise.md#what-the-lease-does-not-do).

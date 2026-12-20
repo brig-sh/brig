@@ -141,6 +141,8 @@ func (c Client) callHeader(timeout time.Duration, method, path string, header ht
 			ref.Kind = RefusalRevoked
 		case RefusalStore:
 			ref.Kind = RefusalStore
+		case RefusalMCPSource:
+			ref.Kind = RefusalMCPSource
 		}
 		return ref
 	}
@@ -156,8 +158,9 @@ type RefusedError struct {
 	Status  int
 	Message string
 	// Kind is "credential" for a refusal the user fixes by fixing a
-	// credential on the host, such as an expired AWS login, and "revoked"
-	// for a sandbox whose broker access is revoked.
+	// credential on the host, such as an expired AWS login, "revoked" for a
+	// sandbox whose broker access is revoked, and "mcp-source" for an MCP
+	// registration that may not keep the credential source the broker holds.
 	Kind string
 }
 
@@ -177,6 +180,13 @@ const RefusalRevoked = "revoked"
 // it carried secret store settings that select another store than the
 // broker's (see SecretStoreMismatch). The message is that function's.
 const RefusalStore = "store"
+
+// RefusalMCPSource is the RefusalHeader value of an MCP registration refused
+// because it would keep a credential source that is not its own: it names a
+// supplied set for a server and carries no source, and the source the broker
+// holds for that server was registered for a server of the person's or for
+// another deployment. See MCPServer.Supplied.
+const RefusalMCPSource = "mcp-source"
 
 func (e *RefusedError) Error() string { return "the credential broker refused: " + e.Message }
 

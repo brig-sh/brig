@@ -899,6 +899,134 @@ func TestACallIntoALiveSandboxKeepsTheSuppliedServerThroughAnOutage(t *testing.T
 	}
 }
 
+// ownSameNofire is a nofire server of the person's that is the lease's server
+// to the letter: the same name, preset and tools, and no secret, so the build
+// serves it with the person's own login. beside is ownOtherServer's server,
+// for a policy that holds both.
+const ownSameNofire = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: mine}
+spec:
+  mcp:
+    - name: nofire
+      preset: nofire
+      tools: {allow: [nofire_search_entities, nofire_list_clusters]}
+`
+
+const beside = `    - name: other
+      transport: http
+      url: https://mcp.example.com/mcp
+      credential: {secretRef: {name: other-mcp}}
+      inject: {headers: {set: [{name: Authorization, value: "Bearer {value}"}]}}
+      tools: {allow: [lookup]}
+`
+
+// In an outage, a call into a live sandbox registers the lease's server with
+// no credential source, and the broker keeps the registration it holds. It
+// must not keep one whose source is not the lease's own. The broker compares
+// servers and not sources, so two sources can sit behind the same server:
+// the person's own identical nofire server, served with their login at the
+// deployment brig login uses, from before the lease named the preset, and
+// the lease's server from a deployment the host was enrolled with before.
+// Kept, either would answer for the lease's server with a credential of
+// another deployment for as long as the lease's own is unreachable.
+//
+// So the call registers the server as the lease's, with the deployment the
+// lease names, the broker refuses to keep the other source, and the call
+// goes on as with no registration to keep: the registration is removed,
+// which revokes the token minted under the other source, the server is not
+// in the guest's MCP configuration, and the call says the server does not
+// stay and why.
+func TestACallIntoALiveSandboxDoesNotKeepACredentialThatIsNotTheLeases(t *testing.T) {
+	const lease, other = "https://a.example", "https://b.example"
+	loginElsewhere := func() MCPCredential {
+		src := testSource(other)
+		var runs []MCPCredentialRun
+		return sourceHook(&src, &runs)
+	}
+	for name, tc := range map[string]struct {
+		// doc is the person's policy mine, on both calls. started is the
+		// lease the sandbox was started under, or nil for none.
+		doc     string
+		started *PolicySet
+		// rest are the servers of the person's that stay registered.
+		rest []string
+	}{
+		"the person's own identical server":                      {ownSameNofire, nil, nil},
+		"the person's own identical server, beside another":      {ownSameNofire + beside, nil, []string{"other"}},
+		"the lease's server from another deployment":             {"", leaseSetOf(other, true, true), nil},
+		"the lease's server from a set that named no deployment": {"", leaseSet(true, true), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, home, rt := runningMCPSandbox(t)
+			broker := &fakeBroker{}
+			leaseExec(t, p, home, rt, broker, tc.doc, tc.started, loginElsewhere())
+			var held *injector.MCPServer
+			for i, sv := range broker.mcp["brig-claude-code"].Servers {
+				if sv.Server.Name == "nofire" {
+					held = &broker.mcp["brig-claude-code"].Servers[i]
+				}
+			}
+			if held == nil || held.Source == nil || !slices.Equal(held.Source.Args, []string{other}) {
+				t.Fatalf("the sandbox was started with %+v, want nofire served with the credential of %s: the fixture is wrong",
+					broker.mcp["brig-claude-code"].Servers, other)
+			}
+			minted := len(broker.mcpMinted)
+
+			c, out := leaseExec(t, p, home, rt, broker, tc.doc, leaseSetOf(lease, true, true), unreachableLease)
+			if len(broker.mcpForgotten) != 1 {
+				t.Errorf("the registration was removed %d times, want once: the token minted under the other credential must go",
+					len(broker.mcpForgotten))
+			}
+			var now []string
+			for _, sv := range broker.mcp["brig-claude-code"].Servers {
+				now = append(now, sv.Server.Name)
+				if sv.Server.Name == "nofire" {
+					t.Errorf("the broker still holds the lease's server, with the source %+v registered as %+v", sv.Source, sv.Supplied)
+				}
+			}
+			if !slices.Equal(now, tc.rest) {
+				t.Errorf("the broker holds the servers %v, want %v", now, tc.rest)
+			}
+			if got := len(broker.mcpMinted) - minted; got != len(tc.rest) || (len(c.mcpVars) > 0) != (len(tc.rest) > 0) {
+				t.Errorf("minted %d tokens for the call and handed it %v, want a token only for a server that is served", got, c.mcpVars)
+			}
+			if body := rt.guestFiles[GuestMCPConfigPath]; strings.Contains(body, `"nofire"`) {
+				t.Errorf("%s holds %s, want no entry for the server that is not served", GuestMCPConfigPath, body)
+			}
+			for _, want := range []string{
+				"the MCP server nofire of lease:team@12 is not applied: https://lease.example could not be reached",
+				"the MCP server nofire does not stay in this sandbox: the credential broker holds a credential for it " +
+					"that is not the one that signs in at " + lease + ", so the registration it holds is removed",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the call printed %q, want %q", out, want)
+				}
+			}
+			if strings.Contains(out, "stays in this sandbox") {
+				t.Errorf("the call printed %q, and the server did not stay", out)
+			}
+		})
+	}
+
+	// The lease's own is kept, as before, when the lease names a deployment
+	// too: the same lease on both calls, and nothing is removed.
+	var runs []MCPCredentialRun
+	p, home, rt := runningMCPSandbox(t)
+	broker := &fakeBroker{}
+	leaseExec(t, p, home, rt, broker, "", leaseSetOf(lease, true, true), buildsCredential(&runs))
+	started := broker.mcp["brig-claude-code"]
+	if len(started.Servers) != 1 || started.Servers[0].Supplied == nil || started.Servers[0].Supplied.Deployment != lease {
+		t.Fatalf("the sandbox was started with %+v, want the server registered as the lease's at %s", started.Servers, lease)
+	}
+	_, out := leaseExec(t, p, home, rt, broker, "", leaseSetOf(lease, true, true), unreachableLease)
+	if len(broker.mcpForgotten) != 0 || !reflect.DeepEqual(broker.mcp["brig-claude-code"], started) ||
+		!strings.Contains(out, "the MCP server nofire stays in this sandbox as it was started with") {
+		t.Errorf("removed %d times, the broker holds %+v and the call printed %q: want the lease's own registration kept",
+			len(broker.mcpForgotten), broker.mcp["brig-claude-code"], out)
+	}
+}
+
 // The organization narrowing a run still reaches a live sandbox with no
 // restart. A call under a lease with a narrower tool list replaces the
 // registration, which revokes the tokens minted for the wider one. That
