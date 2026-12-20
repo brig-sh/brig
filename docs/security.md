@@ -53,9 +53,9 @@ use a delivered credential, as any holder can, for as long as it holds it.
 
 | Case | Posture |
 | --- | --- |
-| New sandbox on `hvi`, or on Linux with nerdctl or hull | `isolated` |
+| New sandbox on `hvi`, or on Linux | `isolated` |
 | The graphical `claude-desktop` profile | `shared`, set explicitly in the profile |
-| The unpublished `cursor` profile, which leaves its posture unset | `isolated` on nerdctl, `hvi` and hull on Linux. The backend fallback on `vz` or `qemu` |
+| The unpublished `cursor` profile, which leaves its posture unset | `isolated` on `hvi` and on Linux. The backend fallback on `vz` or `qemu` |
 | Custom profile without a network choice, on `vz` or `qemu` | `shared`. `brig info` names that fallback |
 | Existing sandbox | Its recorded posture |
 | Existing sandbox from an older session with no record | The actual posture, inspected from the runtime |
@@ -76,23 +76,14 @@ The sandbox is a microVM on macOS and on Linux.
 | Host | How the microVM boots |
 | --- | --- |
 | macOS | [hull](https://github.com/brig-sh/hull) boots it. Its `hvi` backend uses Hypervisor.framework, and [the `hvi` profiles](profiles.md#the-hvi-profiles) ask for it. Its `vz` backend uses Virtualization.framework, and `claude-desktop` runs on `vz`. `cursor` names no backend and gets `hvi`. `BRIG_HYPERVISOR` overrides the profile. See [Run paths compared](runtimes.md#run-paths-compared). `brew install --cask brig` installs hull |
-| Linux | Brig drives `hull` when a `hull` is on `PATH`, and `nerdctl` otherwise. `BRIG_RUNTIME` names either one. Both hand the container to the urunc shim (`io.containerd.urunc.v2`), which on nerdctl is the default. The guest gets its own kernel |
+| Linux | Brig drives `hull`, which hands the container to the urunc shim (`io.containerd.urunc.v2`). The guest gets its own kernel |
 
-On a Linux host that has another microVM shim, `BRIG_CONTAINERD_RUNTIME` can
-name that shim on nerdctl. hull does not read it. Brig refuses a shim that it
-knows shares the host kernel: `runc`, `crun` or the runc shim binaries
-`containerd-shim-runc-v1` and `-v2`, by name or by path. A container that shares the host kernel is not the
-boundary Brig provides.
+A container that shares the host kernel is not the boundary Brig provides.
 
-`--isolation microvm` goes further and refuses every run whose `ISOLATION` row
-is not `microVM`, with exit `7`. That includes a shim that Brig cannot place,
-and docker: Brig tells docker to use the shim and cannot see whether docker
-has it, so docker reads `unknown`. The flag is the only way to state the
-requirement. No variable sets it, so none can weaken it. A run that joins a
-sandbox that is already up is checked against the shim that sandbox was created
-with, read off the runtime, and not only against what a new boot would get. A
-profile cannot name it yet, because the profile format has no schema version to
-name it in.
+`--isolation microvm` refuses every run whose `ISOLATION` row is not
+`microVM`, with exit `7`. The flag is the only way to state the requirement.
+No variable sets it, so none can weaken it. A profile cannot name it yet,
+because the profile format has no schema version to name it in.
 
 The `ISOLATION` row of the execution envelope names the boundary this run
 resolved. `brig info` prints it and boots nothing. `brig --verbose run`
@@ -102,19 +93,10 @@ prints it before the boot:
 ISOLATION    microVM (hull, hvi backend, rootfs overlay-block)
 ISOLATION    microVM (hull, vz backend, rootfs block)
 ISOLATION    microVM (hull over containerd, io.containerd.urunc.v2, hypervisor hvi, rootfs overlay-block)
-ISOLATION    microVM (nerdctl over containerd, io.containerd.urunc.v2, hypervisor urunc default)
-ISOLATION    microVM (nerdctl over containerd, io.containerd.urunc.v2, hypervisor hvi, rootfs overlay-block)
-ISOLATION    microVM (nerdctl over containerd, io.containerd.urunc.v2, hypervisor hvi, rootfs urunc default)
-ISOLATION    container (nerdctl over containerd, BRIG_CONTAINERD_RUNTIME=runc: the guest shares the host kernel)
-ISOLATION    unknown (nerdctl over containerd, BRIG_CONTAINERD_RUNTIME=io.containerd.kata.v2: brig cannot tell whether that shim boots a kernel of its own)
-ISOLATION    unknown (docker over containerd, io.containerd.urunc.v2: brig cannot tell whether docker has that shim, so it cannot tell whether the guest gets a kernel of its own)
+ISOLATION    microVM (hull over containerd, io.containerd.urunc.v2, hypervisor urunc default)
 ```
 
-Brig can boot with a shim it does not recognise, but cannot tell from the
-name whether it boots its own kernel, so the row says `unknown`. A shim
-Brig recognises as sharing the host kernel is named by `brig info`, and the
-run is refused. A shim that `BRIG_CONTAINERD_RUNTIME` chose is printed with
-the variable. The row also names the guest root. See
+The row also names the guest root. See
 [The guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot).
 
 Inside Brig, the guest has your guest home mounted as its home, read-write.
@@ -136,8 +118,7 @@ credential for itself, so you must deliver each credential explicitly. See
 Nothing on the host can open a connection into the sandbox until you publish
 a port. To publish a port, use `--publish` on a run. On macOS, `brig network
 publish` also opens one on a sandbox that is up, and so does hull on
-Linux. On nerdctl a port can be published only when the sandbox is created. `brig network unpublish` closes
-the port.
+Linux. `brig network unpublish` closes the port.
 
 **The port binds to loopback by default.** A published port binds to
 `127.0.0.1` unless you write an address, so it is reachable from this
@@ -200,7 +181,7 @@ A credential reaches the guest by one of two channels, which the profile
 picks for each secret. A third channel, `broker`, keeps the credential on
 the host. A policy's [route](policies.md#routes) names the secret, and the
 guest gets a session token for the route in its place. Routes work on `hvi`,
-and on Linux with hull or nerdctl.
+and on Linux.
 
 | Channel | What it does |
 | --- | --- |
@@ -969,19 +950,8 @@ of sessions and their guest homes there, and the guest could change them.
 Brig does not check this for a project that you name on the run line of a
 profile.
 
-On nerdctl, and on docker, no guest home and no project may hold Brig's
-gateway directory (`~/.brig`, or `BRIG_GATEWAY_DIR`), or lie inside its
-`egress` directory. That directory holds the control socket of each
-sandbox's egress resolver, which takes a request to relax the sandbox's
-egress for up to a day. The socket's file mode keeps other users out, but the
-guest writes as you. These runtimes mount the guest home and the project
-with a bind mount, and a guest that shares the host kernel can connect to a
-host socket through one. Brig checks this before the boot of every run, once
-it knows the backend, for a project of a target and for one you name on the
-run line, and for a guest home you name with `--home`. A guest home that
-Brig chose, under `homes` in `~/.brig`, is outside the `egress` directory.
-
-hull does not refuse these mounts, on vz, hvi, qemu or Linux. It shares a
+A guest home or a project may hold Brig's gateway directory (`~/.brig`, or
+`BRIG_GATEWAY_DIR`), on vz, hvi, qemu or Linux. hull shares a
 directory into the microVM over virtio-fs or 9p. A socket file on such a
 share has no socket behind it in the guest's kernel, so the guest cannot
 connect to a host socket through it. `--home ~` therefore runs on hull.
@@ -1457,10 +1427,9 @@ put the files back, reinstall the bundle with `install.sh`.
 The first two checks need no network, so a changed file refuses even where
 the signature cannot be checked.
 
-On nerdctl and on hull on Linux, a `SHA256SUMS` alone takes a named
+On hull on Linux, a `SHA256SUMS` alone takes a named
 directory to this check, so a bundle with a signature file missing is
-reported as one that cannot be checked. On any other runtime, hull on macOS
-among them, Brig reads the record only when all four files are beside the
+reported as one that cannot be checked. On hull on macOS, Brig reads the record only when all four files are beside the
 kernel, each a regular file: `SHA256SUMS`, `checksums.txt`,
 `checksums.txt.sig` and `checksums.txt.pem`. A `SHA256SUMS` alone, such as
 hull keeps in its own asset directory, is ignored there, and the directory
@@ -1870,7 +1839,7 @@ If you find an excluded item in a payload, that is a bug. Report it as
 
 ### Network egress
 
-To restrict egress, attach a policy on `hvi`, or on Linux with hull or nerdctl.
+To restrict egress, attach a policy on `hvi`, or on Linux.
 `--network offline` is the one posture with no route out at all, on every
 backend.
 
@@ -1881,31 +1850,20 @@ A sandbox with no policy has unrestricted egress, and that is what
 | Backend | Where a policy is enforced |
 | --- | --- |
 | `hvi`, hull on Linux | At the network gateway Brig gives that sandbox |
-| Linux with nerdctl | In nftables on the sandbox's own bridge, with a resolver of Brig's that answers the guest's DNS |
-| `vz`, `qemu`, docker | No policy is available. Outbound traffic is whatever the runtime allows |
+| `vz`, `qemu` | No policy is available. Outbound traffic is whatever the runtime allows |
 
-Both enforcement points are outside the guest's kernel.
+That enforcement point is outside the guest's kernel.
 
-Every runtime Brig ships refuses to boot a policy it cannot enforce, and does
+The runtime Brig ships refuses to boot a policy it cannot enforce, and does
 not boot that sandbox unconstrained (see
-[Networking and egress policy](policies.md)). That refusal is each adapter's
+[Networking and egress policy](policies.md)). That refusal is the adapter's
 own choice, not a guarantee Brig imposes on every runtime it will ever
 drive. The one exception is `--network offline`: a sandbox with a policy and
 no route out satisfies every rule set, so no backend refuses it.
 
-On nerdctl the nftables table is the sandbox's only filter. It outlives
-Brig's resolver:
-
-- If the resolver dies, the table refuses every new connection.
-- If something removes the table, the sandbox is unfiltered until the
-  resolver installs the table again, within 5 seconds. If the resolver is
-  gone too, the sandbox is unfiltered until the next boot.
-- A table installed again has lost the addresses the guest looked up. It
-  refuses them until the guest asks again.
-
 ### Host services
 
-The one control is an egress policy on `hvi` or on nerdctl, with
+The one control is an egress policy on `hvi`, with
 `default: deny` and no `cidr` allow for the host's own ranges.
 
 Brig does not say whether the guest can reach services bound on the host
@@ -1914,32 +1872,19 @@ endpoint. With no policy bound, Brig adds nothing to narrow that. What the
 guest's network reaches is the runtime's default. Whether that includes the
 host is unmeasured on every backend.
 
-On nerdctl a policy of either default also refuses the addresses of the
-network namespace that holds the sandbox's bridge. DNS and ping to the bridge
-address are the exception, and so is port 443 of the bridge address on a
-run with a route.
-
-| nerdctl | Whose namespace | Effect |
-| --- | --- | --- |
-| Rootful | The host's | The policy covers every address of the host |
-| Rootless | rootlesskit's | The rules judge the host's own addresses like any other |
-
-There is no equivalent on `vz`, `qemu` or docker.
-
 A run with a route reaches one host service by design: the credential
 broker, at `brig.internal` on port 443. A run with a route that vends also
 reaches the broker at `169.254.170.2` on port 80. Brig adds no `allow`
-rule for it. The rest of `169.254.0.0/16` is refused on `hvi`, and on
-nerdctl under a policy with a default. A connection to `169.254.170.2`
+rule for it. The rest of `169.254.0.0/16` is refused on `hvi`. A connection to `169.254.170.2`
 reaches only the broker. See [Transports](broker.md#transports).
 
 ### Sandbox to sandbox
 
 If two agents must not reach each other, run both with `--network isolated`
-on `hvi`, or on Linux with nerdctl or hull. On `vz` and on `qemu`, where that
+on `hvi`, or on Linux. On `vz` and on `qemu`, where that
 posture is refused, run them on separate hosts.
 
-`isolated` is the guarantee. It is the default for new `hvi`, nerdctl and
+`isolated` is the guarantee. It is the default for new `hvi` and
 hull on Linux sandboxes unless another posture is named (see
 [Network posture](#network-posture)). `--network isolated` also moves an
 existing shared sandbox onto it.
@@ -2242,7 +2187,7 @@ profile is only as careful as its author. For a Brigfile target, that author
 is whoever wrote the repository, and the [approval](#brigfile-targets) is
 where you accept what they ask for.
 
-**hull or nerdctl.** The kernel boundary, whether the shared network
+**hull.** The kernel boundary, whether the shared network
 forwards traffic between guests, and every device and namespace decision
 belong to the runtime, not to Brig. Brig reports what it resolved. It
 neither hardens nor weakens what the runtime does.

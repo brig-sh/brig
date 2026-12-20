@@ -442,10 +442,11 @@ the target is gone from it.
   profile that names them is in the Brigfile, which `sh` does not read. A
   session that an older Brig started has no `HOME` on record, so the
   runtime sets it.
-- The sandbox keeps the environment that the run booted it with. On
-  nerdctl every process in it sees that environment, so the command sees
-  the values the run bound, such as `GH_TOKEN`, as `brig sh <ref>` does.
-  It sees the value from the boot, not the one in your shell now. Nothing
+- The sandbox keeps the environment that the run booted it with, which can
+  hold the values the run bound, such as `GH_TOKEN`. Where the runtime gives
+  that environment to every process in the sandbox, the command sees those
+  values, as `brig sh <ref>` does. It sees the value from the boot, not the
+  one in your shell now. Nothing
   reaches the guest that the approved run did not give it.
 - `brig sh --target` refuses the flags that only shape a boot, such as
   `--image`, `--mem`, `--network` and `--publish`.

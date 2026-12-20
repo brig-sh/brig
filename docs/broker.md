@@ -8,8 +8,8 @@ the credential. A route on the `aws` preset is the exception: it answers the
 guest with temporary AWS keys. See [Routes that vend](#routes-that-vend).
 
 `internal/broker` is the request handler, and `brig-broker` the process
-that hosts it. hull on `hvi`, hull on Linux and nerdctl with
-urunc reach a route at `brig.internal`, and a route that vends at
+that hosts it. hull on `hvi` and hull on Linux reach a route at
+`brig.internal`, and a route that vends at
 `169.254.170.2`. A pod on a Kubernetes node reaches a broker that the node's
 shim started with `--listen` at `brig.internal`, over the network. See
 [Running the broker on a node](#running-the-broker-on-a-node). A run bound to
@@ -1423,7 +1423,7 @@ and sends the request upstream on a TLS connection of its own.
 An `endpoint` route can never:
 
 - leave the tool as it is. The tool is pointed at the route URL, and on
-  hull and nerdctl it trusts the brig CA for `brig.internal`.
+  hull it trusts the brig CA for `brig.internal`.
 - serve a tool that pins the upstream's certificate, or that has no setting
   for its endpoint. A `host` route serves a tool of this kind that takes a
   host name, such as `gh`: see [The github-api preset](#the-github-api-preset).
@@ -1456,7 +1456,7 @@ broker:
 | Where | What is refused |
 | --- | --- |
 | `brig policy check` | a route that the run would refuse, on the runtime and hypervisor the run would use. It prints a row per run path and exits non-zero |
-| `brig run`, `brig sh` and `brig plan` | a route on hull on `vz` or `qemu`, on docker, on hull or nerdctl with no network, or on a hull whose gateway takes no `--divert`. A route that vends on a hull whose gateway cannot divert `169.254.170.2`. Nothing is started, and Brig exits `7`. See [Route mode answers](runtimes.md#route-mode-answers) |
+| `brig run`, `brig sh` and `brig plan` | a route on hull on `vz` or `qemu`, on hull with no network, or on a hull whose gateway takes no `--divert`. A route that vends on a hull whose gateway cannot divert `169.254.170.2`. Nothing is started, and Brig exits `7`. See [Route mode answers](runtimes.md#route-mode-answers) |
 
 `brig info` names the modes the run path serves in its `BROKER` row.
 
@@ -1466,8 +1466,8 @@ broker:
 
 | Transport | Runtime | Route URL |
 | --- | --- | --- |
-| `brig.internal` | hull on `hvi`, hull on Linux, nerdctl with urunc | `https://brig.internal/<sandbox-id>/r/<route>`, or `https://<route>.brig.internal` for a `host` route |
-| link-local | hull on `hvi`, hull on Linux, nerdctl with urunc, for a route that vends | `http://169.254.170.2/<sandbox-id>/r/<route>` |
+| `brig.internal` | hull on `hvi`, hull on Linux | `https://brig.internal/<sandbox-id>/r/<route>`, or `https://<route>.brig.internal` for a `host` route |
+| link-local | hull on `hvi`, hull on Linux, for a route that vends | `http://169.254.170.2/<sandbox-id>/r/<route>` |
 
 **brig.internal.** TLS to a name only Brig serves, with the brig CA trusted
 in the guest. At first start the broker creates the CA, an ECDSA P-256 key in
@@ -1482,7 +1482,6 @@ broker through the sandbox's divert socket:
 | Runtime | Name | Port 443 | Other ports of the address |
 | --- | --- | --- | --- |
 | hull on `hvi` and hull on Linux | a `--host` record of the gateway's address on `hull network-gateway` | a `--divert` of the address to the divert socket | reset. The gateway never dials its own address |
-| nerdctl | a record the egress resolver answers with the bridge's address, whatever the policy | the sandbox's nftables table redirects it to the relay of the resolver. See [Routing brig.internal](policies.md#routing-briginternal) | refused by the table |
 
 The broker learns the address when Brig registers the sandbox. A diverted
 connection to it is served as `brig.internal` and never dialed. The broker
@@ -1511,11 +1510,9 @@ Brig takes the first of `/etc/ssl/certs/ca-certificates.crt`,
 has. An image with none gets the CA alone.
 
 `brig.internal` needs a network of the sandbox's own. hull starts a gateway
-for the sandbox whatever the posture. On nerdctl, a run with a route always
-takes the `isolated` posture, which gives the sandbox a network of its own.
-hull on `vz` and `qemu` takes its network from vmnet, and docker manages its
-own bridges, so neither has a gateway to answer the name on. A
-run with a route there is refused before boot, with exit `7`.
+for the sandbox whatever the posture. hull on `vz` and `qemu` takes its
+network from vmnet, so it has no gateway to answer the name on. A run with a
+route there is refused before boot, with exit `7`.
 
 **The address listener.** A pod has no divert socket. A broker started with
 `--listen` serves the same routes on a TCP address, with TLS and the same
@@ -1554,7 +1551,6 @@ states the bounds of the token that does cross.
 | Runtime | Port 80 | Other ports, and the rest of `169.254.0.0/16` |
 | --- | --- | --- |
 | hull on `hvi` and hull on Linux | a `--divert` of the address to the divert socket | reset by the gateway |
-| nerdctl | the sandbox's nftables table redirects it to the relay of the resolver. See [Routing brig.internal](policies.md#routing-briginternal) | refused by the table under a policy with a default |
 
 No `allow` rule is needed for the address, and Brig adds none under
 `default: deny`. On hull, the gateway must take a divert of a link-local
