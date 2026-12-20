@@ -445,11 +445,15 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		}
 		if now.Sub(lastGate) >= ge {
 			lastGate = now
-			np, ok, reason := g.check()
+			np, ok, reason := g.recheck(p.rec)
 			if !ok {
 				logf("stopping: %s", reason)
 				c.releaseAndSend(ctx, rs, rx)
 				return
+			}
+			if np.unread != nil {
+				logf("the host record could not be read from brig's secret store (%s); going on with the record this agent holds",
+					cleanReason(np.unread))
 			}
 			p = np
 			rs.rec.Store(&np.rec)
@@ -479,12 +483,23 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		if live && now.Sub(lastHeartbeat) >= hb {
 			lastHeartbeat = now
 			if refused, reason := c.beat(ctx, rs.r); refused {
-				if c.reenrolled(p.rec) {
+				again, unread := c.reenrolled(p.rec)
+				if again {
 					// brig login enrolled the host again and the deployment
 					// renewed its key: the refusal is of the key this agent
 					// started with, not of the host. It exits without the stop
 					// marker, so the next run starts an agent with the new key.
 					logf("the host was enrolled again since this agent started; exiting")
+					return
+				}
+				if unread != nil {
+					// Whether the host was enrolled again is not known, so
+					// the refusal may be of a key a login replaced. The marker
+					// would then keep the host silent until the next login;
+					// without it, the next run starts an agent that asks again.
+					logf("the deployment refused this host: %s; the host record could not be read from brig's secret store (%s), so the agent exits without the stop marker",
+						reason, cleanReason(unread))
+					c.releaseAndSend(ctx, rs, rx)
 					return
 				}
 				c.markStopped(stateDir, reason, logf)
@@ -584,9 +599,14 @@ func (c Config) beat(ctx context.Context, r *controlroom.Reporter) (refused bool
 
 // reenrolled reports whether the host record now holds another host key than
 // rec, the record this agent started with: brig login enrolled the host again.
-func (c Config) reenrolled(rec hostlease.HostRecord) bool {
+// A store that failed to answer is returned as unread: then it is not known.
+// A record that is gone or damaged was not enrolled again.
+func (c Config) reenrolled(rec hostlease.HostRecord) (again bool, unread error) {
 	now, err := hostlease.LoadRecord(context.Background(), c.OpenStore, c.Deployment)
-	return err == nil && now.HostKey != rec.HostKey
+	if hostlease.StoreFailed(err) {
+		return false, err
+	}
+	return err == nil && now.HostKey != rec.HostKey, nil
 }
 
 // markStopped writes the stop marker so no run starts an agent for this
