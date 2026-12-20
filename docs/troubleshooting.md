@@ -25,7 +25,7 @@ the same two codes ([Exit codes](cli.md#exit-codes)).
 | Line | Exit status |
 |---|---|
 | `runtime`, with a missing or broken runtime, or a hull older than Brig needs | `4` |
-| `secrets`, with a secret store that does not open | `6` |
+| `secrets`, with a secret store that does not open, or a remote store that refuses a list | `6` |
 | Every other line, a `!!` line included | `0`. The line prints its fix. |
 
 `brig doctor` prints `!!` and exits `0` in these two verification cases, but
@@ -44,6 +44,13 @@ echo "$BRIG_VERIFY"
 `require` also refuses every image outside the Brig registry,
 `ghcr.io/brig-sh/`. `claude-desktop` and `ubuntu` are both outside it.
 `brig doctor claude-desktop` does not report that refusal.
+
+With `BRIG_SECRET_STORE=gcp-secret-manager`, the `secrets` line lists at
+most one secret and destroys nothing, so `brig doctor` cannot see that the
+service account lacks `secretmanager.versions.destroy`. Without that
+permission every `brig secret update`, and every renewal the broker writes
+back, still succeeds, and each superseded version stays readable. See
+[A server with no keyring](secrets.md#a-server-with-no-keyring).
 
 ## No runtime found on PATH
 

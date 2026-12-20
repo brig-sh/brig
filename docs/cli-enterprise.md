@@ -204,7 +204,7 @@ that is not there means the host is not enrolled. If Brig cannot read the
 machine id, it prints one line and checks the lease against the machine only as
 far as the lease itself allows.
 
-If the sign-in has expired or the keychain does not answer, Brig sends no request and treats it as an outage, and says the sign-in could not be used.
+If the sign-in has expired or the keychain does not answer, Brig sends no request and treats it as an outage, and says the sign-in could not be used. A secret store that answers with an error, such as a 403 from a remote one, is treated the same way, and Brig first prints one line that names the store's failure.
 
 A lease that fails verification is never replaced by the kept one. A host that
 is not enrolled, or a person who is not signed in, gets the stock behavior and
@@ -276,6 +276,13 @@ After `brig logout`, a refusal, a revocation, a failed gate check, or a new
 `brig login`, the agent puts the base back on the sandboxes it relaxed before
 it exits.
 
+A secret store that does not answer, such as a remote store that is down, is
+not a failed gate check. The agent goes on with the host record it holds, still
+checks the stop marker, the lease and the machine, and logs what failed. A
+sign-in it cannot read for that reason is retried on the renewal back-off. If
+the deployment refuses the agent while the store fails, the agent exits
+without writing the stop marker, so the next run starts one that asks again.
+
 An early end reaches the host only through a fresh lease. While none can be
 fetched, as with an expired sign-in or the deployment out of reach, the
 relaxation stays until the kept lease expires, when the agent stops and puts
@@ -301,7 +308,12 @@ keychain. It picks the deployment as `brig login` does, but it does not ask
 about a deployment from `BRIG_NOFIRE_URL`: it sends a token only to the
 deployment the token was stored for. If the deployment does not confirm the
 revocation, Brig still deletes the token, exits `1`, and says to revoke it
-from the dashboard.
+from the dashboard. A stored login that is damaged is deleted without a
+revocation, as there is no token to send. A store that does not answer, such
+as a remote store that times out, is not a damaged login: `brig logout` keeps
+the login, sends nothing, exits `1` and says what failed, so the next
+`brig logout` can still revoke it. `brig login` keeps a stored login that it
+cannot read for the same reason, and revokes the token it just obtained.
 
 `brig logout` also deletes the host record for that deployment from the
 keychain. It keeps a managed host's record, made by
@@ -313,7 +325,11 @@ remove the record later: run `brig logout` again once the keychain can read
 it, or run `brig host leave URL --unreadable`, which deletes the `brig host`
 item with the account that the message names. It still logs out of the
 sign-in. If the record turns out to be a managed host's, the next
-`brig logout` that can read it removes the stop marker it wrote.
+`brig logout` that can read it removes the stop marker it wrote. A store that
+does not answer, or does not open, says nothing about the record, which may be
+there and intact: `brig logout` keeps the record and the stored lease, leaves
+the reporting agent running, says what failed, and still logs out of the
+sign-in. Run `brig logout` again once the store answers.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the
@@ -466,17 +482,19 @@ clears the reporting agent's stop marker and the shown reporting notice that
 an earlier enrollment or `brig logout` left, as `brig login` does, so
 `brig host status` does not show the new host as stopped.
 
-Brig keeps the managed host record only in the operating system's keyring: the
-login keychain on macOS, or on Linux a Secret Service keyring, such as
+Brig keeps the managed host record only in its secret store, never in a file of
+its own. The store is the operating system's keyring by default: the login
+keychain on macOS, or on Linux a Secret Service keyring, such as
 `gnome-keyring` or KWallet, on the D-Bus session bus. A headless server often
 runs no session bus and no keyring. Then `brig host enroll` refuses before it
 sends anything, so the token is not spent, and says what is missing: the
-session bus, a keyring on it, or its default collection. See
+session bus, a keyring on it, or its default collection. On a Google Cloud VM,
+`BRIG_SECRET_STORE` can choose Google Cloud Secret Manager instead. See
 [A server with no keyring](secrets.md#a-server-with-no-keyring).
 
-A keyring that opens may still refuse a write, and on a locked collection a
+A store that opens may still refuse a write, and on a locked collection a
 missing record reads as not found without a prompt. So before the request,
-Brig writes and deletes a small item of its own in the same keyring, which
+Brig writes and deletes a small item of its own in the same store, which
 holds nothing secret. If the write fails, or does not finish within 30
 seconds, as when it waits on an unlock prompt that nobody sees, Brig refuses,
 says so, and sends nothing, so the token is not spent. If only the delete of
@@ -523,6 +541,10 @@ reason and the keychain account of the item. `--unreadable` deletes such a
 record and nothing else. If the record was a laptop's, that throws away the
 policy its runs obeyed and the signing key it pinned. Given for a record that
 can be read, `--unreadable` is refused and Brig says that it is not needed.
+A secret store that does not answer, such as a remote store that is down, is
+not a record that Brig cannot read: the record may be there and intact, so
+`brig host leave` changes nothing, with or without `--unreadable`, says what
+failed and exits 1. Run it again once the store answers.
 
 ### `brig host introspection`
 
