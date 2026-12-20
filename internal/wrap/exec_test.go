@@ -262,3 +262,35 @@ func TestShellScriptFlagNeedsAScript(t *testing.T) {
 		}
 	}
 }
+
+// --user and --workdir of the line reach the runtime on the exec, on both the
+// handover and the child path, and nothing else about the exec moves: the
+// command, and HOME, are the session's whoever runs it. Without them the exec
+// starts where the session does and as the image's own user.
+func TestExecCarriesTheLinesUserAndCwd(t *testing.T) {
+	rec := &recordingRuntime{}
+	c := &Config{VMName: "vm", Runtime: rec, GuestCwd: "/work/p", ExecUser: "65534:65534", ExecCwd: "/tmp/run"}
+	if err := c.Shell(creds.Set{}, []string{"id"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rec.spec.User != "65534:65534" || rec.spec.Cwd != "/tmp/run" {
+		t.Errorf("Shell ran as %q in %q, want 65534:65534 in /tmp/run", rec.spec.User, rec.spec.Cwd)
+	}
+	rec = &recordingRuntime{}
+	c.Runtime = rec
+	if _, err := c.ExecAttached(creds.Set{}, []string{"id"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rec.spec.User != "65534:65534" || rec.spec.Cwd != "/tmp/run" {
+		t.Errorf("ExecAttached ran as %q in %q, want 65534:65534 in /tmp/run", rec.spec.User, rec.spec.Cwd)
+	}
+
+	rec = &recordingRuntime{}
+	c = &Config{VMName: "vm", Runtime: rec, GuestCwd: "/work/p"}
+	if err := c.Shell(creds.Set{}, []string{"id"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rec.spec.User != "" || rec.spec.Cwd != "/work/p" {
+		t.Errorf("with no flags Shell ran as %q in %q, want the image's user in /work/p", rec.spec.User, rec.spec.Cwd)
+	}
+}

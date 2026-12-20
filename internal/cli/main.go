@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -146,6 +147,9 @@ flags (before the agent's own arguments; -- ends brig's parsing):
                          stdin or stdout is a pipe
       --no-tty           run the command on plain pipes, even at a terminal:
                          stdout and stderr stay apart and bytes are unchanged
+      --user USER        with sh: run the command as this guest user, a name
+                         or a number, optionally USER:GROUP
+      --workdir DIR      with sh: run the command in this guest directory
       --isolation MODE   microvm: refuse the run unless brig can show the guest
                          gets a kernel of its own. No variable sets it, so
                          none can weaken it
@@ -725,6 +729,9 @@ func dispatch(args []string) error {
 	if opts.all && verb != "network unpublish" {
 		return usagef("--all goes with `brig network unpublish`, not `brig %s`", verb)
 	}
+	if err := refuseExecFlags(verb, opts); err != nil {
+		return err
+	}
 	// --no-project is run's, like the positional it answers, and plan's, which
 	// previews that run. Elsewhere it is a flag that does nothing, which is
 	// worse than one that is refused.
@@ -782,6 +789,12 @@ func dispatch(args []string) error {
 	telemetry.SetAgent(t.Name, profile.Embedded(t.Name))
 	if verb == "run" && !wantJSON {
 		brigfileHint(opts.load.Project)
+	}
+	// A graphical profile hands the console to its app, and brig runs no
+	// command of the reader's there, so the terminal flags decide nothing.
+	if verb == "run" && t.IsGUI() && opts.ttyMode != wrap.TTYAuto {
+		return usagef("%s decides the terminal of a command, and %s runs in its own window: drop the flag",
+			ttyFlagName(opts.ttyMode), t.Name)
 	}
 	// sh, and run on a shell profile, hand their words to the login shell.
 	// Read them before anything boots, so a -c missing its script is a usage
@@ -842,6 +855,7 @@ func dispatch(args []string) error {
 		return err
 	}
 	cfg.TTY = opts.ttyMode
+	cfg.ExecUser, cfg.ExecCwd = opts.user, opts.cwd
 	// Every verb reads the store `brig secret ls` lists, through the same
 	// seam, so a run looks for a route's secret where the import put it.
 	cfg.OpenStore = func() (creds.SecretReader, error) { return openStore() }
@@ -1149,7 +1163,11 @@ type options struct {
 	// and leaves the answer in ttyMode.
 	tty, noTTY bool
 	ttyMode    wrap.TTYMode
-	json       bool
+	// user and cwd are --user and --workdir; the Given pair says the flag was on
+	// the line, so an empty value is refused and not read as "not set".
+	user, cwd           string
+	userGiven, cwdGiven bool
+	json                bool
 	// all is `brig network unpublish --all`, which withdraws every port this
 	// sandbox offers.
 	all bool
@@ -1261,6 +1279,13 @@ var brigFlags = []struct {
 	// marks a flag that only `brig run --target` reads, and plan, stop and rm
 	// do not offer it.
 	runOnly bool
+	// commandOnly marks a run-line flag about the command a verb runs in the
+	// guest. run, sh and exec read it. A verb that runs no command refuses it;
+	// see refuseExecFlags.
+	commandOnly bool
+	// shOnly marks a run-line flag that only sh and exec read, and that run
+	// refuses with the rest.
+	shOnly bool
 }{
 	{long: "image", value: true, position: posRun},
 	// --home is the guest home. The home and the project are two directories
@@ -1283,14 +1308,23 @@ var brigFlags = []struct {
 	{long: "offline", position: posRun},
 	// --tty and --no-tty override what brig reads from its own stdin and
 	// stdout; see wrap.GuestTTY. Read on every verb that runs something in the
-	// guest, so they are not runOnly.
+	// guest, and refused on a verb that runs nothing there.
 	//
 	// Neither has a short form. -t was the short of --image and is refused by
 	// name, and brig does not give a retired letter a second meaning. -i means
 	// "keep stdin open" in docker, kubectl and nerdctl, which brig does on
 	// every exec.
-	{long: "tty", position: posRun},
-	{long: "no-tty", position: posRun},
+	{long: "tty", position: posRun, commandOnly: true},
+	{long: "no-tty", position: posRun, commandOnly: true},
+	// --user and --workdir are the guest user and the guest directory of the one
+	// command `brig sh` runs. They take a value, and split has to know it, or
+	// `brig sh --user nobody claude ls` reads nobody as the ref. Only sh and
+	// exec act on them; every other verb refuses them by name, see
+	// refuseExecFlags. No short forms: -u and -w are the agents' to use. The
+	// directory is --workdir and not --cwd, which pi has as a flag of its own:
+	// brig reads its flags first, so `brig run pi --cwd x` would stop reaching pi.
+	{long: "user", value: true, position: posRun, shOnly: true},
+	{long: "workdir", value: true, position: posRun, shOnly: true},
 	// --isolation microvm requires a boundary brig can establish, and refuses
 	// the run when the ISOLATION row would say less. It is read on every verb
 	// that boots or joins a sandbox, as --network is, and nowhere else, so it
@@ -2021,6 +2055,20 @@ func tailAdvice(verb, arg string) (where string, readable bool) {
 // read in no run-line position on them. The table is the one source: a flag
 // that only run acts on says so on its row, the way its position does.
 func honorsRunLine(verb, long string) bool {
+	// --user and --workdir are sh's, and --tty and --no-tty belong to the verbs
+	// that run a command. Asked first: run reads every other run-line flag,
+	// and it refuses the first pair.
+	for _, f := range brigFlags {
+		if f.long != long || f.position != posRun {
+			continue
+		}
+		switch {
+		case f.shOnly:
+			return verb == "sh" || verb == "exec"
+		case f.commandOnly:
+			return runsACommand(verb)
+		}
+	}
 	if verb == "run" {
 		return true
 	}
@@ -2120,6 +2168,8 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 		{"offline", "", func(n string) { fs.BoolVar(&o.offline, n, false, "") }},
 		{"tty", "", func(n string) { fs.BoolVar(&o.tty, n, false, "") }},
 		{"no-tty", "", func(n string) { fs.BoolVar(&o.noTTY, n, false, "") }},
+		{"user", "", func(n string) { fs.StringVar(&o.user, n, "", "") }},
+		{"workdir", "", func(n string) { fs.StringVar(&o.cwd, n, "", "") }},
 		// The run-line spelling of --json. info answers it; every other run-line
 		// verb refuses it by name -- see the run() dispatch. Its being brig's own
 		// token here rather than the agent's is what makes that refusal possible.
@@ -2158,6 +2208,10 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 	}
 	o.targetGiven, o.fileGiven = seen(fs, "target"), seen(fs, "file", "f")
 	o.sessionGiven = seen(fs, "session")
+	o.userGiven, o.cwdGiven = seen(fs, "user"), seen(fs, "workdir")
+	if err := checkExecFlags(o); err != nil {
+		return options{}, "", nil, err
+	}
 	o.approveGiven = seen(fs, "approve")
 	if verb == "run" && runTargetLine(args) {
 		o.targetLine, o.argsGiven = true, hasArgsMarker(args)
@@ -4656,6 +4710,73 @@ func warnf(format string, a ...any) {
 	}
 	wrap.Stderr.Say(fmt.Sprintf(format, a...))
 }
+
+// guestUserRE is what --user takes: a name or a number, and optionally a group
+// after a colon, as the runtimes' own exec flag reads it. The value reaches
+// the runtime as one argument, so nothing here is shell syntax. The pattern
+// keeps out an empty half and a leading dash, which the runtime would read as
+// a flag of its own.
+var guestUserRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$`)
+
+// checkExecFlags refuses a --user or --workdir value no guest could mean, before
+// anything boots. Whether the user exists and the directory is there is the
+// guest's to say, when the command starts.
+func checkExecFlags(o options) error {
+	if o.userGiven && !guestUserRE.MatchString(o.user) {
+		return usagef("--user needs a guest user, as a name or a number, optionally with a group: "+
+			"nobody, 1000 or 1000:1000, not %q", o.user)
+	}
+	if o.cwdGiven && !strings.HasPrefix(o.cwd, "/") {
+		return usagef("--workdir needs an absolute directory in the guest, such as /work, not %q", o.cwd)
+	}
+	return nil
+}
+
+// refuseExecFlags refuses --user and --workdir on a verb that runs no command of
+// the reader's. They are read in every run-line position, because split has
+// to know they take a value, so a verb that ignored them would accept a flag
+// and do nothing with it.
+//
+// run is refused too. The user an agent runs as is the profile's, and the
+// directory is the project's: a run line that changed either would start a
+// session the plan and the approval of a target do not describe.
+func refuseExecFlags(verb string, opts options) error {
+	// --tty and --no-tty decide the terminal of a command. On a verb that
+	// runs none they would be accepted and do nothing.
+	if opts.ttyMode != wrap.TTYAuto && !runsACommand(verb) {
+		return usagef("%s goes with `brig run` and `brig sh`, which run a command in a sandbox, "+
+			"not `brig %s`", ttyFlagName(opts.ttyMode), verb)
+	}
+	// run -d boots the sandbox and runs nothing in it. sh reads -d and
+	// ignores it, so its command still runs and the flags still apply.
+	if verb == "run" && opts.ttyMode != wrap.TTYAuto && opts.detach {
+		return usagef("%s decides the terminal of a command, and -d runs none: drop one",
+			ttyFlagName(opts.ttyMode))
+	}
+	if !opts.userGiven && !opts.cwdGiven {
+		return nil
+	}
+	if verb == "sh" || verb == "exec" {
+		return nil
+	}
+	name := "--user"
+	if !opts.userGiven {
+		name = "--workdir"
+	}
+	return usagef("%s goes with `brig sh`, which runs one command in a sandbox, not `brig %s`", name, verb)
+}
+
+// ttyFlagName is the flag that set mode, for a refusal to name.
+func ttyFlagName(mode wrap.TTYMode) string {
+	if mode == wrap.TTYNever {
+		return "--no-tty"
+	}
+	return "--tty"
+}
+
+// runsACommand reports whether verb runs a command in the guest, which is
+// what --tty and --no-tty are about.
+func runsACommand(verb string) bool { return verb == "run" || verb == "sh" || verb == "exec" }
 
 // isTerminal reports whether stdin is a tty. It decides the guest terminal for
 // `brig exec` only; see execTTY. Every other verb asks commandTTY or shellTTY.

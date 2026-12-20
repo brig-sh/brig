@@ -44,8 +44,10 @@ the `herdr-stock` image does not have: replace the block with the one above.
 A block whose `ProxyCommand` ends in `sh %n`, without quotes, predates the
 quoting fix described below. It works for ordinary names, but replace it too.
 
-- `brig exec`, not `brig sh`. `brig sh` always asks for a terminal in the
-  guest, and a terminal in the middle of the SSH stream hangs it.
+- `brig exec`, not `brig sh`. `brig sh` runs the command under a login shell,
+  and what that shell's startup files print would land in the SSH stream.
+  `brig exec` runs the wrapper directly. Neither asks for a guest terminal here,
+  because the `ProxyCommand` gives Brig pipes, not a terminal.
 - The host key is read through `brig exec`, not from a known_hosts file. The
   image ships no host keys and the guest root does not survive `brig stop`, so
   a sandbox has new keys after every boot. herdr checks a machine with strict

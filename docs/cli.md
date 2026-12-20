@@ -209,9 +209,13 @@ A single word with a space or a shell operator in it, such as
 a hint that names `-c` before the command runs.
 
 A command runs on a guest terminal only when Brig's stdin and stdout are both
-terminals. Piped or redirected, it runs on plain pipes: stdout and stderr stay
-separate, the bytes arrive unchanged, and the command sees the end of its
-stdin when Brig's stdin closes.
+terminals. With either one piped or redirected, it runs on plain pipes: stdout
+and stderr stay separate, the bytes arrive unchanged, and the command sees the
+end of its stdin when Brig's stdin closes.
+
+Redirecting only stderr keeps the guest terminal. On hull the command's stderr
+then arrives on stdout, so `brig sh claude make 2> build.err` at a terminal
+leaves `build.err` empty. Add `--no-tty` for that case.
 
 ```bash
 brig sh claude cat /work/data.json > data.json
@@ -233,6 +237,44 @@ the runtime:
 
 A signal that ends Brig also ends a command that runs without a guest
 terminal. Checked on hull for `SIGINT`, `SIGTERM` and `SIGHUP`.
+`--user` runs the command as another guest user, and `--workdir` runs it in
+another guest directory. Both stand between `sh` and the ref:
+
+```bash
+brig sh --user 65534:65534 --workdir /tmp claude id
+```
+
+| Flag | Value | Without it |
+| --- | --- | --- |
+| `--user` | a guest user as a name or a number, optionally `USER:GROUP` | the image's own user |
+| `--workdir` | an absolute directory in the guest | the project, or the guest home when the session has no project |
+
+With `USER:GROUP` as numbers, the command has that user, that group and no
+other group. `HOME` and the rest of the environment stay the session's.
+
+`HOME` is not changed for the user you name. With `--user root` on a profile
+whose guest user is not root, the login shell runs as root and reads the
+startup files in that user's home, which the agent can write. Do not use
+`--user root` in a session whose agent you do not trust with root in the
+guest.
+
+`--user` does not withhold credentials. The command gets every variable and
+token the session binds, whatever user it runs as. To run code that must not
+hold them, use a session whose profile binds none.
+
+A user that cannot read the guest home gets a `Permission denied` line from the
+login shell about its profile, and the command still runs.
+
+The command does not start, and `brig sh` exits `1`, in these cases:
+
+- The guest has no such user.
+- The directory does not exist.
+- The user cannot enter the directory. This includes the default directory:
+  with `--user` and no `--workdir`, a user that cannot enter the project or the
+  guest home starts nothing.
+
+These were checked on hull. `brig run`, and every verb but `sh` and `exec`, refuse both
+flags as a usage error.
 
 ```bash
 brig sh --target dev [--session <name>] [-f <path>] [-- command...]
@@ -1300,7 +1342,7 @@ the agent.
 | Position | Flags |
 | --- | --- |
 | Global | `--verbose`, `-q`/`--quiet`, `--json` |
-| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--isolation`, `--publish` and `--json` |
+| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--isolation`, `--publish` and `--json` |
 
 Brig refuses any other flag in the global position by name:
 
@@ -1358,8 +1400,10 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `-d`, `--detach` | (none) | off | start the sandbox, print its name and exit, without attaching. Only `run` acts on it. `sh`, `stop`, `rm`, `info` and `plan` accept it and ignore it |
 | `--skills` | (none) | off | copy your own `~/.claude` skills and plugins into the guest home. The host copy is never written. Same as `BRIG_SKILLS=1` |
 | `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
-| `--tty` | (none) | off | run the agent or the command on a guest terminal, even when Brig's stdin or stdout is not a terminal. Refused together with `--no-tty` as a usage error |
+| `--tty` | (none) | off | run the agent or the command on a guest terminal, even when Brig's stdin or stdout is not a terminal. Refused together with `--no-tty` as a usage error. `run`, `sh` and `exec` take both flags; a verb that runs no command refuses them |
 | `--no-tty` | (none) | off | run the agent or the command on plain pipes, even at a terminal. Without either flag, Brig uses a guest terminal when its stdin and stdout are both terminals, and always for `brig sh` with no command |
+| `--user USER` | a guest user, optionally `USER:GROUP` | the image's own user | with `sh` and `exec`: run the command as this guest user. No other verb takes it. See [`brig sh`](#brig-sh) |
+| `--workdir DIR` | an absolute guest directory | the project, or the guest home | with `sh` and `exec`: run the command in this guest directory. No other verb takes it |
 | `--offline` | (none) | off | shorthand for `--network offline`: the agent runs with its guest home, and nothing leaves the sandbox. Refused together with a different `--network` value. `pi` has its own `--offline`, which Brig reads first, so `brig run pi -- --offline` is how to pass it through |
 | `--isolation MODE` | `microvm` | off | require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container`, an `unknown` boundary and docker are all refused, and the refusal names the setting to change. It has no variable and no profile field, so nothing a run inherits can weaken it. It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `container` is not a value: a shim that shares the host kernel is refused without being asked. See [Exit 7 cases](#exit-7-cases) |
 | `--publish PORT` | `3000`, `8080:80`, `127.0.0.1:8080:80`, `5353:53/udp` | nothing published | open a guest port on the host. Repeatable. Binds to `127.0.0.1` unless the address says otherwise. There is no `-p`, which stays the agent's flag. See [`brig network`](#brig-network) |

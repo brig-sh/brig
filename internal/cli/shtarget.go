@@ -53,6 +53,7 @@ func shTarget(verb string, opts options, tail []string, wantJSON bool) error {
 	}
 	cfg, ref := at.cfg, at.ref
 	cfg.TTY = opts.ttyMode
+	cfg.ExecUser, cfg.ExecCwd = opts.user, opts.cwd
 	if err := askPolicySource(cfg, ref); err != nil {
 		return err
 	}
