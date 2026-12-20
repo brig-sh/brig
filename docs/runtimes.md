@@ -399,11 +399,10 @@ and otherwise drops one feature at a time:
   goes once hull lists no instance on it. Brig keeps a gateway whose answer
   fails, and one it cannot check.
   On Linux, hvi joins the gateway as the image's user, and only the user
-  who runs Brig may write to the gateway's socket. A guest whose image user
-  maps to another host user boots with no network. On a rootless install
-  that is any image with a non-root `USER`. hull warns and the boot goes on,
-  and Brig prints that warning. Letting the image's user join is hull's and
-  urunc's to change.
+  who runs Brig may write to the gateway's socket. When the image's user maps
+  to another host user, hvi is refused and exits, so the sandbox does not
+  boot. On a rootless install that is any image with a non-root `USER`. hull
+  warns before the boot. Letting the image's user join is hull's to change.
   See
   [Things Brig does not claim](security.md#things-brig-does-not-claim) for the
   answer per backend.
@@ -611,11 +610,9 @@ there, run a root image.
   images name their user, so they cannot run on hull on Linux, and the shipped
   profiles pin the `:root` tags there.
 - A numeric non-root user joins the gateway as that user, and cannot write the
-  gateway's socket. The guest boots with no network. hull warns, and Brig
-  prints the warning after the boot.
+  gateway's socket. hvi exits, and a sandbox with a network does not boot.
 
-For an image that names its user, build it with `USER 0`. Or give a numeric
-`USER`, and expect the guest to have no network.
+Build such an image with `USER 0`.
 
 Brig refuses three more runs on hull on Linux, before anything boots:
 

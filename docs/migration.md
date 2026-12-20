@@ -666,13 +666,13 @@ rm -f brig-ubuntu-x1.pid brig-ubuntu-x1.spec brig-ubuntu-x1.log brig-ubuntu-x1 c
 
 ### What hull on Linux does not do
 
-Brig passed these runs to nerdctl. hull on Linux refuses them, or boots them
-with no network. See
+Brig passed these runs to nerdctl. hull on Linux refuses them, or they do not
+boot. See
 [Limitations of hull on Linux](runtimes.md#limitations-of-hull-on-linux).
 
 - hull refuses an image whose `USER` is a name. Build the image with
-  `USER 0`, or give a numeric `USER`.
-- An image with a numeric non-root `USER` can boot with no network.
+  `USER 0`.
+- An image with a numeric non-root `USER` does not boot with a network.
 - A run with a network boots only on the `hvi` monitor.
 - A run on `firecracker` is refused.
 - No other containerd shim can be chosen.
