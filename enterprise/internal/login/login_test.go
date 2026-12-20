@@ -506,6 +506,33 @@ func TestLogoutKeepsALoginTheStoreFailedToRead(t *testing.T) {
 	}
 }
 
+// brig login reads the stored login before it replaces it, to revoke its
+// token. A store that does not answer says nothing about that login: replaced
+// unread, its token would stay live with no copy left to revoke it with. So
+// login keeps it, revokes the token it just obtained, and fails.
+func TestLoginKeepsALoginTheStoreFailedToRead(t *testing.T) {
+	m := loginHost(t)
+	s := fakeDeployment(t, fakeas.Options{})
+	old := login.Token{URL: s.URL, AccessToken: "earlier", ExpiresAt: time.Now().Add(time.Hour)}
+	m.items[s.URL] = old
+	m.loadErr = errors.New(`reading "l" in the gcp-secret-manager secret store: Secret Manager answered 503 UNAVAILABLE`)
+	err := loginCmd(io.Discard, []string{s.URL, "--device"})
+	if err == nil {
+		t.Fatal("login succeeded over a login it could not read")
+	}
+	for _, w := range []string{"cannot read the stored login for " + s.URL, "did not replace it", "503", "revoked the token this sign-in obtained"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("err %q lacks %q", err, w)
+		}
+	}
+	if got := m.items[s.URL]; got.AccessToken != old.AccessToken || !got.ExpiresAt.Equal(old.ExpiresAt) {
+		t.Errorf("the stored login is %+v, want the earlier one kept", got)
+	}
+	if issued, revoked := s.Issued(), s.Revoked(); len(issued) != 1 || !slices.Equal(revoked, issued) {
+		t.Errorf("revoked %v of %v, want the new token revoked", revoked, issued)
+	}
+}
+
 // When both the revocation and the removal fail, both are said: the token
 // may be live on the server and still here.
 func TestLogoutReportsRevokeAndDeleteFailures(t *testing.T) {

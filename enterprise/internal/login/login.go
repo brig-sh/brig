@@ -518,7 +518,20 @@ func runLogin(out, ask io.Writer, d nofireauth.Deployment, src nofireauth.URLSou
 
 	// The token this login replaces. Once the new one is saved nothing here
 	// can log the old one out, so it is revoked below.
-	prev, _ := loadLogin(held, store, d.String())
+	//
+	// A store that did not answer is not a login that is not there: the
+	// stored one may be intact, its token live, and replaced unread it could
+	// never be revoked. So the stored login is kept and the new token goes.
+	// A damaged login is replaced, as brig login is the repair for one.
+	prev, err := loadLogin(held, store, d.String())
+	if err != nil && !errors.Is(err, login.ErrNotFound) && !errors.Is(err, login.ErrDamaged) {
+		kept := fmt.Sprintf("cannot read the stored login for %s, so brig login did not replace it: %s", d, nofireauth.CleanLine(err.Error()))
+		if rerr := c.Revoke(context.Background(), m, g.AccessToken); rerr != nil {
+			return fmt.Errorf("%s. Brig also could not revoke the token this sign-in obtained, so it stays valid until it expires: %s. Revoke it from the dashboard",
+				kept, nofireauth.CleanLine(rerr.Error()))
+		}
+		return fmt.Errorf("%s. Brig revoked the token this sign-in obtained. Run brig login %s again once the store answers", kept, d)
+	}
 	if held != nil && usable(prev) {
 		// The stored login is unexpired, so it is not the one this sign-in set
 		// out to replace: another run signed in while this one did, and its
