@@ -38,7 +38,8 @@ import (
 
 var (
 	// ErrUnavailable means there is no TPM this package can use: not Linux,
-	// no /dev/tpmrm0, no permission to open it, or a TPM without ECC P-384.
+	// no /dev/tpmrm0, no permission to open it, a TPM without ECC P-384, or,
+	// from Create, one whose owner hierarchy has a password or is disabled.
 	// The error that wraps it names the cause.
 	ErrUnavailable = errors.New("no TPM is available")
 	// ErrKeyGone means the TPM made a key other than the one a Ref names: the

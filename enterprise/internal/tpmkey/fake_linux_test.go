@@ -40,9 +40,11 @@ type fakeTPM struct {
 
 	curves []tpm2.TPMECCCurve
 	signRC tpm2.TPMRC
-	badSig bool
-	p256   bool
-	mutate func(cc tpm2.TPMCC, rsp []byte) []byte
+	// primaryRC, when set, is the answer to every CreatePrimary.
+	primaryRC tpm2.TPMRC
+	badSig    bool
+	p256      bool
+	mutate    func(cc tpm2.TPMCC, rsp []byte) []byte
 }
 
 func newFake(t *testing.T) *fakeTPM {
@@ -196,6 +198,9 @@ func read2B(b []byte) (val, rest []byte) {
 }
 
 func (f *fakeTPM) createPrimary(cmd []byte) []byte {
+	if f.primaryRC != 0 {
+		return errorRsp(f.primaryRC)
+	}
 	params := readAuthArea(cmd, 1)
 	_, params = read2B(params) // inSensitive
 	pubBytes, _ := read2B(params)

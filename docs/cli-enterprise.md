@@ -423,14 +423,16 @@ The host's own key is a composite of ML-DSA-87 and ECDSA P-384. On Linux,
 `/dev/tpmrm0`, and its custody is `hardware`. The host record keeps the
 ML-DSA-87 half and a reference to the TPM key, not the ECDSA private key, so a
 copy of the record, a backup of it or an image of the disk cannot sign as the
-host. This does not stop root on the running host, who can ask the TPM to sign.
+host on another machine. On the running host, root can ask the TPM to sign, and
+so can any user who can open `/dev/tpmrm0` and has a copy of the record.
 Only the ECDSA half is in the TPM: no TPM holds ML-DSA keys.
 
 When Brig cannot use a TPM, because there is no device, the user Brig runs as
-has no read and write access to `/dev/tpmrm0`, or the TPM has no ECC P-384, it
-makes the key in software, in the host record, with custody `user-readable`,
-and says so and why. Access to `/dev/tpmrm0` usually comes from the `tss`
-group. With `--require-tpm` it refuses instead. A TPM that is there but fails
+has no read and write access to `/dev/tpmrm0`, the TPM has no ECC P-384, or its
+owner hierarchy has a password or is disabled, it makes the key in software, in
+the host record, with custody `user-readable`, and says so and why. Access to
+`/dev/tpmrm0` usually comes from the `tss` group, and every member of that group
+gets it. With `--require-tpm` it refuses instead. A TPM that is there but fails
 to make the key, or to sign with it, makes Brig refuse and name
 `--software-key`, which makes the key in software and never opens the TPM.
 Before the request, a new key, in the TPM or in software, signs a test message
