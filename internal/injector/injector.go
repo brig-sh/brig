@@ -381,4 +381,9 @@ type Status struct {
 	// Services maps each guest service with a sandbox registered for it to
 	// those sandbox ids, sorted.
 	Services map[string][]string `json:"services,omitempty"`
+	// SecretStore is the secret store settings the broker was started with,
+	// by name, the unset ones left out (see SecretStoreSettings). They name
+	// a store and hold no credential. A broker older than the field sends
+	// none, and counts as started with all of them unset.
+	SecretStore map[string]string `json:"secretStore,omitempty"`
 }

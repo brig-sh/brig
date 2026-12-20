@@ -257,6 +257,25 @@ func startBrokerWith(t *testing.T, cfg serverConfig, u *upstream) *running {
 	return r
 }
 
+// The broker opens its secret store once, so it records the settings it was
+// started with in its status, where brig compares them with a later run's.
+// The unset ones are left out, and nothing else of its environment is there.
+func TestStatusRecordsTheSecretStoreSettings(t *testing.T) {
+	t.Setenv("BRIG_SECRET_STORE", "gcp-secret-manager")
+	t.Setenv("BRIG_SECRET_STORE_GCP_PROJECT", "my-project")
+	t.Setenv("BRIG_SECRET_STORE_PREFIX", "")
+	t.Setenv("HOME", "/home/someone")
+	r := startBroker(t, shortDir(t), nil, nil)
+	st, err := r.client.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"BRIG_SECRET_STORE": "gcp-secret-manager", "BRIG_SECRET_STORE_GCP_PROJECT": "my-project"}
+	if !maps.Equal(st.SecretStore, want) {
+		t.Fatalf("status records %v, want %v", st.SecretStore, want)
+	}
+}
+
 // claudeRoute is the claude-code route as policy.Routes hands it to brig.
 func claudeRoute() injector.Route {
 	r := v1alpha1.Route{Name: "anthropic", Preset: v1alpha1.PresetClaudeCode,

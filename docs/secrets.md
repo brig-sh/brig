@@ -949,7 +949,11 @@ the encoding of a name.
 Brig reads the setting from its own environment. A run does not forward it
 into a guest unless you name it in `BRIG_FORWARD_ENV` or a profile's `env:`.
 Brig does pass it to the route broker it starts on the host, and the broker
-to the MCP credential helper, so both open the store Brig opened.
+to the MCP credential helper, so both open the store Brig opened. The broker
+opens the store once, when it starts. While it runs, a run whose
+`BRIG_SECRET_STORE`, project or prefix differs from the broker's is refused,
+with an error that names the setting and both values: stop the sandboxes
+that use the other store first, and the broker stops with the last of them.
 
 **No proxy, and only the system's trust store.** The store reaches the
 metadata server and Secret Manager directly, and ignores `HTTPS_PROXY`,
