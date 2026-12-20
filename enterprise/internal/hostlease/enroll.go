@@ -250,28 +250,71 @@ func (e errorResponse) is(code string) bool {
 // and its text is safe to show: it holds no token and no key.
 func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token string) (HostRecord, error) {
 	deps = deps.withDefaults()
+	e, err := newEnrollment(deps)
+	if err != nil {
+		return HostRecord{}, err
+	}
+	status, raw, _, err := e.post(ctx, deps, d, EnrollPath, token)
+	if err != nil {
+		return HostRecord{}, err
+	}
+
+	switch status {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return HostRecord{}, ErrSignInInvalid
+	case http.StatusForbidden:
+		var er errorResponse
+		if json.Unmarshal(raw, &er) == nil && er.is("host_revoked") {
+			return HostRecord{}, revokedOrContained(raw)
+		}
+		return HostRecord{}, fmt.Errorf("%s refused the enrollment (HTTP 403)", d)
+	case http.StatusConflict:
+		if err := connectorTaken(d, e.host, raw); err != nil {
+			return HostRecord{}, err
+		}
+		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, status)
+	case http.StatusNotFound:
+		return HostRecord{}, fmt.Errorf("%s does not support host enrollment (HTTP 404)", d)
+	default:
+		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, status)
+	}
+	return e.record(deps, d, raw)
+}
+
+// enrollment is one enrollment request, made before it is sent: the host as it
+// describes itself, and the host's own signing key, minted here so its public
+// half can go in the request. The private half is kept only in the record of
+// a successful enrollment, never written on a request that then fails.
+type enrollment struct {
+	host, mid string
+	key       *compsig.PrivateKey
+	keyStr    string
+	body      []byte
+}
+
+// newEnrollment reads the host name and the machine id, mints the signing key
+// and builds the body.
+func newEnrollment(deps Deps) (enrollment, error) {
 	host, err := deps.Hostname()
 	host = strings.ToLower(strings.TrimSpace(host))
 	if errors.Is(err, ErrInvalidHostName) {
-		return HostRecord{}, err
+		return enrollment{}, err
 	}
 	if err != nil || host == "" {
-		return HostRecord{}, errors.New("cannot read the host name")
+		return enrollment{}, errors.New("cannot read the host name")
 	}
 	mid, err := deps.MachineID()
 	if err != nil {
-		return HostRecord{}, err
+		return enrollment{}, err
 	}
-	// The host's own signing key is minted here so its public half can go in the
-	// enrollment request. Its private half is kept only on a successful
-	// enrollment, below, never written on a request that then fails.
 	reportKey, err := deps.GenerateReportingKey()
 	if err != nil {
-		return HostRecord{}, errors.New("cannot generate the host's signing key")
+		return enrollment{}, errors.New("cannot generate the host's signing key")
 	}
 	reportKeyStr, err := reportKey.MarshalString()
 	if err != nil {
-		return HostRecord{}, errors.New("cannot encode the host's signing key")
+		return enrollment{}, errors.New("cannot encode the host's signing key")
 	}
 	signing := &enrollSigningKey{
 		Algorithm: compsig.Algorithm,
@@ -280,14 +323,20 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 	}
 	body, err := json.Marshal(enrollRequest{Host: host, MachineID: mid, HardwareSerial: deps.HardwareSerial(), BrigVersion: deps.Version, SigningKey: signing})
 	if err != nil {
-		return HostRecord{}, errors.New("cannot build the enrollment request")
+		return enrollment{}, errors.New("cannot build the enrollment request")
 	}
+	return enrollment{host: host, mid: mid, key: reportKey, keyStr: reportKeyStr, body: body}, nil
+}
 
+// post sends the request to path of d with token as the bearer, and returns
+// the status and the body of the answer. sent is false only when the request
+// never left this host. No error holds the token.
+func (e enrollment) post(ctx context.Context, deps Deps, d nofireauth.Deployment, path, token string) (status int, raw []byte, sent bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, deps.Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.String()+EnrollPath, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.String()+path, bytes.NewReader(e.body))
 	if err != nil {
-		return HostRecord{}, errors.New("the enrollment address is not valid")
+		return 0, nil, false, errors.New("the enrollment address is not valid")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -296,49 +345,21 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 	resp, err := deps.HTTP.Do(req)
 	if err != nil {
 		// The text of a transport error names the URL, never a header.
-		return HostRecord{}, fmt.Errorf("cannot reach %s: %s", d, nofireauth.CleanLine(redact(err.Error(), token)))
+		return 0, nil, true, fmt.Errorf("cannot reach %s: %s", d, nofireauth.CleanLine(redact(err.Error(), token)))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	raw, err = io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return HostRecord{}, fmt.Errorf("cannot read the answer of %s", d)
+		return 0, nil, true, fmt.Errorf("cannot read the answer of %s", d)
 	}
 	if len(raw) > maxBody {
-		return HostRecord{}, fmt.Errorf("the answer of %s is larger than %d KiB", d, maxBody>>10)
+		return 0, nil, true, fmt.Errorf("the answer of %s is larger than %d KiB", d, maxBody>>10)
 	}
+	return resp.StatusCode, raw, true, nil
+}
 
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusUnauthorized:
-		return HostRecord{}, ErrSignInInvalid
-	case http.StatusForbidden:
-		var e errorResponse
-		if json.Unmarshal(raw, &e) == nil && e.is("host_revoked") {
-			return HostRecord{}, revokedOrContained(raw)
-		}
-		return HostRecord{}, fmt.Errorf("%s refused the enrollment (HTTP 403)", d)
-	case http.StatusConflict:
-		// A laptop enrollment never takes over a host name that another
-		// connector holds, so only an administrator can free it. The text is
-		// Brig's own: of the server's answer only a connector id that parses as
-		// a UUID reaches it, so the server cannot put words on the terminal.
-		var e errorResponse
-		if json.Unmarshal(raw, &e) == nil && e.is("host_connector_taken") {
-			held := ""
-			if e.Holder != nil && isUUID(e.Holder.ConnectorID) {
-				held = " (connector " + e.Holder.ConnectorID + ")"
-			}
-			return HostRecord{}, errors.New(nofireauth.CleanMessage(fmt.Sprintf(
-				"another connector of %s already holds the host name %s%s; an administrator of %s must revoke it before this host can enroll",
-				d, host, held, d)))
-		}
-		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, resp.StatusCode)
-	case http.StatusNotFound:
-		return HostRecord{}, fmt.Errorf("%s does not support host enrollment (HTTP 404)", d)
-	default:
-		return HostRecord{}, fmt.Errorf("%s answered the enrollment with HTTP %d", d, resp.StatusCode)
-	}
-
+// record checks a successful answer and returns the record to keep.
+func (e enrollment) record(deps Deps, d nofireauth.Deployment, raw []byte) (HostRecord, error) {
 	var r enrollResponse
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid JSON", d)
@@ -350,16 +371,16 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 	rec := HostRecord{
 		Deployment:       d.String(),
 		ConnectorID:      r.Connector.ID,
-		Host:             host,
-		MachineID:        mid,
+		Host:             e.host,
+		MachineID:        e.mid,
 		Team:             r.Connector.Team,
 		ReportOnly:       r.Connector.ReportOnly,
 		HostKey:          r.HostKey,
 		SigningKeyID:     r.Signing.KeyID,
 		SigningPublicKey: pub,
 		SigningAlgorithm: compsig.Algorithm,
-		ReportingKeyID:   reportKey.KeyID(),
-		ReportingKey:     reportKeyStr,
+		ReportingKeyID:   e.key.KeyID(),
+		ReportingKey:     e.keyStr,
 		ReportingCustody: hoststmt.CustodyUserReadable,
 		EnrolledAt:       deps.Now().UTC(),
 		Offered:          r.Capabilities,
@@ -368,6 +389,25 @@ func Enroll(ctx context.Context, deps Deps, d nofireauth.Deployment, token strin
 		rec.Host = h
 	}
 	return rec, nil
+}
+
+// connectorTaken is the error of a 409 host_connector_taken, or nil for any
+// other answer. An enrollment never takes over a host name that another
+// connector holds, so only an administrator can free it. The text is Brig's
+// own: of the server's answer only a connector id that parses as a UUID
+// reaches it, so the server cannot put words on the terminal.
+func connectorTaken(d nofireauth.Deployment, host string, raw []byte) error {
+	var e errorResponse
+	if json.Unmarshal(raw, &e) != nil || !e.is("host_connector_taken") {
+		return nil
+	}
+	held := ""
+	if e.Holder != nil && isUUID(e.Holder.ConnectorID) {
+		held = " (connector " + e.Holder.ConnectorID + ")"
+	}
+	return errors.New(nofireauth.CleanMessage(fmt.Sprintf(
+		"another connector of %s already holds the host name %s%s; an administrator of %s must revoke it before this host can enroll",
+		d, host, held, d)))
 }
 
 // checkAnswer validates a 200 answer and returns the signing public key. The
