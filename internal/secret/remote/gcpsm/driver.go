@@ -237,12 +237,26 @@ func versionNumber(name string) (string, bool) {
 	return n, true
 }
 
-// destroyOlder destroys every version of id that is not keep and not
+// destroyOlder destroys every version of id older than keep that is not
 // already destroyed. It lists the versions rather than destroying the one
-// before keep, so a version a failed destroy left behind goes too. A failure
+// before keep, so a version a failed destroy left behind goes too.
+//
+// It never destroys a version newer than keep. Version numbers only grow, so
+// a newer one is another writer's update that landed after this one's. Were
+// it destroyed too, two updates that overlap would each destroy the other's
+// version: every version gone, the secret reading as not found, and, when
+// one of them was a renewal, the only valid refresh token lost. The newer
+// writer destroys this one's version instead, and one value always stays. A
+// number that cannot be compared with keep is left alone for the same
+// reason. A failure
 // tries the rest, and returns an error that says the new value is stored
 // and names the versions still there by number, never by value.
 func (d *Driver) destroyOlder(ctx context.Context, id, keep string) error {
+	kept, err := strconv.ParseUint(keep, 10, 64)
+	if err != nil {
+		return fmt.Errorf("the new value of %s is stored, and its older versions were not destroyed: "+
+			"the new version's number %q is not a number", id, keep)
+	}
 	var older []string
 	token := ""
 	seen := map[string]bool{}
@@ -270,7 +284,10 @@ func (d *Driver) destroyOlder(ctx context.Context, id, keep string) error {
 		}
 		for _, v := range resp.Versions {
 			n, ok := versionNumber(v.Name)
-			if ok && n != keep && v.State != "DESTROYED" {
+			if !ok || v.State == "DESTROYED" {
+				continue
+			}
+			if num, err := strconv.ParseUint(n, 10, 64); err == nil && num < kept {
 				older = append(older, n)
 			}
 		}

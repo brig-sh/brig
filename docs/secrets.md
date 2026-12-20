@@ -1018,6 +1018,10 @@ The limits:
   so a superseded value cannot be read or enabled again. If a destroy fails,
   the new value is still stored, `update` fails with an error that says so
   and names the older version by number, and the next `update` destroys it.
+  Without `secretmanager.versions.destroy` every `update` fails this way, and
+  a route's credential stops being renewed once its current token expires.
+  An `update` never destroys a version newer than its own, so two that
+  overlap leave the later one's value.
   The broker writes a renewed credential back the same way. `delete`
   deletes the secret and every version.
 - `brig secret ls` shows when Brig last wrote a value. A secret written

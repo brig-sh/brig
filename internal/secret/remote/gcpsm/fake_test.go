@@ -45,6 +45,10 @@ type fake struct {
 	failVersion int
 	// failDestroy makes every destroy of a version fail with this status.
 	failDestroy int
+	// raceVersion, when set, is added to a secret as a new enabled version
+	// the next time its versions are listed, once: another writer's update
+	// that lands between this writer's add and its list.
+	raceVersion []byte
 	// forbid makes every API call fail with 403, with forbidMessage as
 	// error.message when it is set.
 	forbid        bool
@@ -351,6 +355,10 @@ func (f *fake) one(w http.ResponseWriter, r *http.Request, rest string, body []b
 // versions serves a page of the versions of s, newest first, as the API
 // lists them. A page token is the offset of the next page.
 func (f *fake) versions(w http.ResponseWriter, r *http.Request, s *fakeSecret, fail func(int, string, string)) {
+	if f.raceVersion != nil {
+		s.versions, s.states = append(s.versions, f.raceVersion), append(s.states, "ENABLED")
+		f.raceVersion = nil
+	}
 	q := r.URL.Query()
 	size, err := strconv.Atoi(q.Get("pageSize"))
 	if err != nil || size <= 0 {
