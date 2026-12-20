@@ -35,7 +35,9 @@ The guest cannot reach:
 - any other host directory
 - your keychain
 - your SSH agent
-- your secret manager
+- your secret manager, with the keyring store. With a remote store that Brig
+  reaches with the machine's identity, only where the guest cannot reach the
+  metadata server (see [The secret store](#the-secret-store))
 - an environment variable a profile's `deny` list refuses. A `deny` list does
   not cover a `files:` binding (see
   [file delivery](#what-file-delivery-buys-and-what-it-costs)).
@@ -127,8 +129,13 @@ more. A hostmount that your own profile declares outside a tmpfs cover is a
 host path the guest can see.
 
 Beyond those, the guest does not have your keychain, your SSH agent, your
-secret manager, or any other directory on the host. The guest cannot fetch a
-credential for itself, so you must deliver each credential explicitly. See
+secret manager, or any other directory on the host, except that with a
+remote secret store reached with the machine's identity, it lacks your secret
+manager only where it cannot reach the metadata server. With the keyring
+store, the guest cannot fetch a credential for itself, so you must deliver
+each credential explicitly. With a remote store reached with the machine's
+identity, that holds only where the guest cannot reach the metadata server
+(see [The secret store](#the-secret-store)). See
 [Credentials](#credentials).
 
 ### Published ports
@@ -835,6 +842,53 @@ On Linux the store is a Secret Service keyring on your session bus,
 gnome-keyring or KWallet (see [Linux](secrets.md#linux)). A host with no
 keyring has no store. `brig secret` says which half is missing. It does not
 fall back to a file.
+
+**A remote store moves the value off the host, and widens who can read it.**
+With `BRIG_SECRET_STORE=gcp-secret-manager`, every secret Brig keeps lives in
+Google Cloud Secret Manager, in the project the setting names, and not on the
+host's disk (see [A server with no keyring](secrets.md#a-server-with-no-keyring)).
+The login token and the host record of Brig Enterprise move with it. Brig
+reaches the store as the VM's service account, with a token from the VM's
+metadata server that it holds in memory. It sends that token and every
+value directly, ignoring the proxy variables, and verifies Google's
+certificates against the roots Go loads. On Linux Go reads `SSL_CERT_FILE`
+and `SSL_CERT_DIR` for those roots, and the store honours them, so it can be
+used with a deployment's own trust store. So whoever can set `SSL_CERT_FILE`
+or `SSL_CERT_DIR` in the environment of a Brig process that uses this store
+can intercept its calls to Secret Manager, and read every secret and the
+access token in transit. Brig does not ask before it trusts them.
+Anything that can act as that
+service account can read every secret in the store: a process on the host
+that can reach the metadata server, another VM or workload that runs as the
+same service account, and any principal that the project's IAM lets access
+secret versions. The prefix keeps names apart and is not an access boundary.
+Reading is not all. Whatever can act as that service account, and any
+principal that the project's IAM lets write or delete secrets, can delete the
+host record of Brig Enterprise, or replace it with one it made. A run on a
+host with no record is a run on a host that is not enrolled: it asks for no
+lease and goes under your local policies, and nothing on the host says the
+record went. A replaced record can
+pin a signing key of its maker's choosing, so a lease that key signs
+verifies, and it can hold another host key or another trust store. The lease
+binds a host only against people who cannot act as the VM's service account.
+They can delete or replace the login token as well, so a run finds no
+sign-in.
+An update destroys the older versions of the secret once its new version is
+in, so a superseded value does not stay readable. A destroy that fails
+does not fail the update: the older version stays readable until the next
+update of that secret, and under a role without the destroy permission every
+superseded version stays readable. `brig doctor` cannot see that. The setting
+names no store but the keyring and this one, and Brig never falls back from
+one to the other.
+
+**A guest that reaches the metadata server gets that identity.** A request
+from the guest to `metadata.google.internal` (`169.254.169.254`) that
+arrived would return the VM's token, and with it every secret in the store,
+not only the ones a run is given. Brig makes no claim that its default
+network keeps a guest from that address: see [Host services](#host-services),
+which names the one control, an egress policy on `hvi` or on nerdctl with
+`default: deny`. A run does not forward the store's settings into a guest
+unless you name one to forward. They hold no credential.
 
 ## Writing into the workspace
 
@@ -1620,7 +1674,7 @@ file that the user it runs as owns and that only its owner can read, or from
 standard input that is not a terminal, never from an argument, and it prints, logs and keeps no part of it.
 An argument of `brig host` that holds the token's prefix, `crenr_`, anywhere is
 refused before the command and the flags are parsed, so no error can quote it.
-Before it sends the token, it reads the keyring that will keep the host record,
+Before it sends the token, it reads the store that will keep the host record,
 then writes and deletes an item there that holds nothing secret. It waits at
 most 30 seconds for both, so a keyring that cannot keep the record fails before
 the token is spent.
