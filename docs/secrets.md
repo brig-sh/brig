@@ -1061,7 +1061,8 @@ The limits:
   clears such a journal. A younger one reads as missing, since it can be
   another process's create between its two requests, so renewal leaves that
   journal alone; `create` still says it exists. Brig takes the age on the
-  service's clock, so a wrong clock on the host does not matter.
+  service's clock, from the `Date` of its answer, and on the host's clock only
+  when the answer has none it can read.
 - `brig secret ls` shows when Brig last wrote a value. A secret written
   outside Brig shows `-`.
 
