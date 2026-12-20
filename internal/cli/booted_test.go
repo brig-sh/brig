@@ -23,34 +23,41 @@ func (r *reportingRuntime) Isolation(runtime.RunSpec) runtime.Isolation {
 // and a detached or --json run on any runtime was a sandbox no build knew
 // of. The verbs that report or stop boot nothing and never tell it.
 func TestTheBootedHookIsToldOfEachBootOnAnyRuntime(t *testing.T) {
-	for _, tc := range []struct {
-		args  []string
-		boots int
-	}{
-		{[]string{"run", "faker"}, 1},
-		{[]string{"sh", "faker"}, 1},
-		{[]string{"exec", "faker", "--", "ls"}, 1},
-		{[]string{"run", "faker", "-d"}, 1},
-		{[]string{"--json", "run", "faker"}, 1},
-		{[]string{"plan", "faker"}, 0},
-		{[]string{"info", "faker"}, 0},
-		{[]string{"stop", "faker"}, 0},
-	} {
-		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
-			rt := &reportingRuntime{&relayRuntime{kind: "nerdctl"}}
-			var told []wrap.BootedRun
-			jsonRunHost(t, rt)
-			registerForTest(t, Options{Edition: "enterprise", Booted: func(r wrap.BootedRun) { told = append(told, r) }})
-			// Under --json an agent that ran is an error carrying its status,
-			// 0 here, so the status is what is checked.
-			if _, err := captureStdout(t, func() error { return run(tc.args) }); exitCode(err) != 0 {
-				t.Fatalf("brig %v: %v", tc.args, err)
-			}
-			if len(told) != tc.boots {
-				t.Fatalf("brig %v told the hook of %d boots, want %d", tc.args, len(told), tc.boots)
-			}
-			if tc.boots == 1 && (told[0].Sandbox == "" || told[0].Ref != "faker" || told[0].Boot.BootedAt.IsZero()) {
-				t.Errorf("brig %v told the hook %+v", tc.args, told[0])
+	// On each runtime brig drives on Linux, since the promise is for any of
+	// them. On hull this build sets no attach hook, so the Booted hook is the
+	// only one that hears of the run.
+	for _, kind := range []string{"nerdctl", "hull"} {
+		t.Run(kind, func(t *testing.T) {
+			for _, tc := range []struct {
+				args  []string
+				boots int
+			}{
+				{[]string{"run", "faker"}, 1},
+				{[]string{"sh", "faker"}, 1},
+				{[]string{"exec", "faker", "--", "ls"}, 1},
+				{[]string{"run", "faker", "-d"}, 1},
+				{[]string{"--json", "run", "faker"}, 1},
+				{[]string{"plan", "faker"}, 0},
+				{[]string{"info", "faker"}, 0},
+				{[]string{"stop", "faker"}, 0},
+			} {
+				t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+					rt := &reportingRuntime{&relayRuntime{kind: kind}}
+					var told []wrap.BootedRun
+					jsonRunHost(t, rt)
+					registerForTest(t, Options{Edition: "enterprise", Booted: func(r wrap.BootedRun) { told = append(told, r) }})
+					// Under --json an agent that ran is an error carrying its status,
+					// 0 here, so the status is what is checked.
+					if _, err := captureStdout(t, func() error { return run(tc.args) }); exitCode(err) != 0 {
+						t.Fatalf("brig %v: %v", tc.args, err)
+					}
+					if len(told) != tc.boots {
+						t.Fatalf("brig %v told the hook of %d boots, want %d", tc.args, len(told), tc.boots)
+					}
+					if tc.boots == 1 && (told[0].Sandbox == "" || told[0].Ref != "faker" || told[0].Boot.BootedAt.IsZero()) {
+						t.Errorf("brig %v told the hook %+v", tc.args, told[0])
+					}
+				})
 			}
 		})
 	}
@@ -135,19 +142,23 @@ func (r *unhealthyRuntime) Run(runtime.RunSpec) error {
 // A guest that was up and stopped answering is restarted by the run. The
 // restart is a boot this run made, and the hook is told of it once.
 func TestTheBootedHookIsToldOnceWhenAnUnhealthyGuestIsRestarted(t *testing.T) {
-	rt := &unhealthyRuntime{relayRuntime: &relayRuntime{kind: "nerdctl"}, running: true}
-	var told []wrap.BootedRun
-	jsonRunHost(t, rt)
-	// A second for the guest, not the 30 a real one is given.
-	t.Setenv("BRIG_READY_TIMEOUT", "1")
-	registerForTest(t, Options{Edition: "enterprise", Booted: func(r wrap.BootedRun) { told = append(told, r) }})
-	if _, err := captureStdout(t, func() error { return run([]string{"sh", "faker"}) }); exitCode(err) != 0 {
-		t.Fatalf("brig sh: %v", err)
-	}
-	if rt.stops != 1 || rt.boots != 1 {
-		t.Fatalf("stopped %d and booted %d times, want the restart this case is about", rt.stops, rt.boots)
-	}
-	if len(told) != 1 || told[0].Ref != "faker" {
-		t.Errorf("the hook was told %+v for one restart, want one call", told)
+	for _, kind := range []string{"nerdctl", "hull"} {
+		t.Run(kind, func(t *testing.T) {
+			rt := &unhealthyRuntime{relayRuntime: &relayRuntime{kind: kind}, running: true}
+			var told []wrap.BootedRun
+			jsonRunHost(t, rt)
+			// A second for the guest, not the 30 a real one is given.
+			t.Setenv("BRIG_READY_TIMEOUT", "1")
+			registerForTest(t, Options{Edition: "enterprise", Booted: func(r wrap.BootedRun) { told = append(told, r) }})
+			if _, err := captureStdout(t, func() error { return run([]string{"sh", "faker"}) }); exitCode(err) != 0 {
+				t.Fatalf("brig sh: %v", err)
+			}
+			if rt.stops != 1 || rt.boots != 1 {
+				t.Fatalf("stopped %d and booted %d times, want the restart this case is about", rt.stops, rt.boots)
+			}
+			if len(told) != 1 || told[0].Ref != "faker" {
+				t.Errorf("the hook was told %+v for one restart, want one call", told)
+			}
+		})
 	}
 }
