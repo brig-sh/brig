@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -382,40 +383,58 @@ func TestTheRefusalOfAnUnrecordedSessionCountsDockerAsReachingIt(t *testing.T) {
 // the place it lists, or in none because brig did not record it yet, is
 // pruned as before when it is not listed. One of another runtime is left to
 // SandboxesOfOtherRuntimes.
+//
+// Both runtimes that keep a sandbox in a containerd place are read this way,
+// each with a sandbox of the other in a place it does not list.
 func TestSandboxesOfOtherPlaces(t *testing.T) {
-	isolateState(t)
-	readIndexAs(t, "linux")
-	if err := writeSessionIndex(map[string]sessionEntry{
-		"probe@brig":   {Home: "/a", Sandbox: "brig-probe-brig", Runtime: "nerdctl", Place: "brig"},
-		"probe@here":   {Home: "/b", Sandbox: "brig-probe-here", Runtime: "nerdctl", Place: "default"},
-		"probe@legacy": {Home: "/c", Sandbox: "brig-probe-legacy", Runtime: "nerdctl"},
-		"probe@hull":   {Home: "/d", Sandbox: "brig-probe-hull", Runtime: "hull", Place: "brig"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	got := SandboxesOfOtherPlaces("nerdctl", "default")
-	if len(got) != 1 || got[0] != "brig-probe-brig" {
-		t.Errorf("SandboxesOfOtherPlaces(nerdctl, default) = %v, want only the one in namespace brig", got)
+	for _, kinds := range [][2]string{{"nerdctl", "hull"}, {"hull", "nerdctl"}} {
+		kind, other := kinds[0], kinds[1]
+		t.Run(kind, func(t *testing.T) {
+			isolateState(t)
+			readIndexAs(t, "linux")
+			if err := writeSessionIndex(map[string]sessionEntry{
+				"probe@brig":     {Home: "/a", Sandbox: "brig-probe-brig", Runtime: kind, Place: "brig"},
+				"probe@here":     {Home: "/b", Sandbox: "brig-probe-here", Runtime: kind, Place: "default"},
+				"probe@legacy":   {Home: "/c", Sandbox: "brig-probe-legacy", Runtime: kind},
+				"probe@" + other: {Home: "/d", Sandbox: "brig-probe-" + other, Runtime: other, Place: "brig"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got := SandboxesOfOtherPlaces(kind, "default")
+			if len(got) != 1 || got[0] != "brig-probe-brig" {
+				t.Errorf("SandboxesOfOtherPlaces(%s, default) = %v, want only the one in namespace brig", kind, got)
+			}
+		})
 	}
 }
 
 // A run records the place its runtime keeps the sandbox, so a later listing
 // from another place knows the sandbox is not its to prune.
+//
+// On nerdctl and on hull on Linux, which is a containerd client too. hull
+// anywhere else keeps no sandbox in a containerd place.
 func TestARunRecordsThePlaceOfItsSandbox(t *testing.T) {
-	isolateState(t)
-	t.Setenv("BRIG_POLICY_DIR", t.TempDir())
-	t.Setenv("BRIG_HYPERVISOR", "")
-	t.Setenv("CONTAINERD_NAMESPACE", "brig")
-	t.Setenv("CONTAINERD_ADDRESS", "")
-	c, _, err := bootOn(t, testProfile(t, "hypervisor: hvi\n"), "nerdctl")
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry, ok := recordedEntry(c.VMName)
-	if !ok {
-		t.Fatalf("no session entry for %s", c.VMName)
-	}
-	if entry.Place != "brig" {
-		t.Errorf("the session of %s records place %q, want brig", c.VMName, entry.Place)
+	for _, kind := range []string{"nerdctl", "hull"} {
+		t.Run(kind, func(t *testing.T) {
+			if kind == "hull" && goruntime.GOOS != "linux" {
+				t.Skip("hull keeps its sandboxes in a containerd place only on Linux")
+			}
+			isolateState(t)
+			t.Setenv("BRIG_POLICY_DIR", t.TempDir())
+			t.Setenv("BRIG_HYPERVISOR", "")
+			t.Setenv("CONTAINERD_NAMESPACE", "brig")
+			t.Setenv("CONTAINERD_ADDRESS", "")
+			c, _, err := bootOn(t, testProfile(t, "hypervisor: hvi\n"), kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry, ok := recordedEntry(c.VMName)
+			if !ok {
+				t.Fatalf("no session entry for %s", c.VMName)
+			}
+			if entry.Place != "brig" {
+				t.Errorf("the session of %s records place %q, want brig", c.VMName, entry.Place)
+			}
+		})
 	}
 }
