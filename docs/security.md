@@ -35,7 +35,9 @@ The guest cannot reach:
 - any other host directory
 - your keychain
 - your SSH agent
-- your secret manager
+- your secret manager, with the keyring store. With a remote store that Brig
+  reaches with the machine's identity, only where the guest cannot reach the
+  metadata server (see [The secret store](#the-secret-store))
 - an environment variable a profile's `deny` list refuses. A `deny` list does
   not cover a `files:` binding (see
   [file delivery](#what-file-delivery-buys-and-what-it-costs)).
@@ -127,8 +129,13 @@ more. A hostmount that your own profile declares outside a tmpfs cover is a
 host path the guest can see.
 
 Beyond those, the guest does not have your keychain, your SSH agent, your
-secret manager, or any other directory on the host. The guest cannot fetch a
-credential for itself, so you must deliver each credential explicitly. See
+secret manager, or any other directory on the host, except that with a
+remote secret store reached with the machine's identity, it lacks your secret
+manager only where it cannot reach the metadata server. With the keyring
+store, the guest cannot fetch a credential for itself, so you must deliver
+each credential explicitly. With a remote store reached with the machine's
+identity, that holds only where the guest cannot reach the metadata server
+(see [The secret store](#the-secret-store)). See
 [Credentials](#credentials).
 
 ### Published ports
