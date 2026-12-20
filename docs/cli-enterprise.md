@@ -426,7 +426,7 @@ ML-DSA-87 half and a reference to the TPM key, not the ECDSA private key, so a
 copy of the record, a backup of it or an image of the disk cannot sign as the
 host on another machine. On the running host, root can ask the TPM to sign, and
 so can any user who can open `/dev/tpmrm0` and has a copy of the record.
-Only the ECDSA half is in the TPM: no TPM holds ML-DSA keys.
+Only the ECDSA half is in the TPM: Brig does not put ML-DSA keys in a TPM.
 
 When Brig cannot use a TPM, because there is no device, the user Brig runs as
 has no read and write access to `/dev/tpmrm0`, the TPM has no ECC P-384, or its
