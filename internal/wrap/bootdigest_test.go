@@ -188,8 +188,9 @@ func TestANamedDirectoryOnHullDoesNotNameTheLinuxBundle(t *testing.T) {
 }
 
 // A directory named in BRIG_BOOT_ASSETS is someone's build. Under warn the
-// difference is stated and it boots. Under require it refuses, and on nerdctl
-// says why a directory from the Linux runtime bundle lands here.
+// difference is stated and it boots. Under require it refuses, and on a
+// runtime that boots the Linux runtime bundle's files says why a directory
+// from that bundle lands here.
 func TestAModifiedKernelInANamedDirectory(t *testing.T) {
 	registryServes(t, published())
 
@@ -202,16 +203,18 @@ func TestAModifiedKernelInANamedDirectory(t *testing.T) {
 		t.Errorf("warn did not state the difference, the file and the expected digest:\n%s", said)
 	}
 
-	c, rr = digestRun(t, verify.Require, writeBootAssets(t, modifiedKernel, publishedInitrd, true))
-	rr.kind = "nerdctl"
-	err := c.EnsureRunning(creds.Set{})
-	refused(t, "require", err, rr)
-	if !strings.Contains(err.Error(), "Linux runtime bundle") {
-		t.Errorf("the refusal does not say why a Linux bundle directory refuses: %v", err)
-	}
-	if !strings.Contains(err.Error(), "BRIG_VERIFY=warn") {
-		t.Errorf("the refusal names no way forward: %v", err)
-	}
+	onBundleRuntimes(t, func(t *testing.T, on bundleRuntime) {
+		c, rr := digestRun(t, verify.Require, writeBootAssets(t, modifiedKernel, publishedInitrd, true))
+		rr.kind, rr.linuxHull = on.kind, on.linuxHull
+		err := c.EnsureRunning(creds.Set{})
+		refused(t, "require", err, rr)
+		if !strings.Contains(err.Error(), "Linux runtime bundle") {
+			t.Errorf("the refusal does not say why a Linux bundle directory refuses: %v", err)
+		}
+		if !strings.Contains(err.Error(), "BRIG_VERIFY=warn") {
+			t.Errorf("the refusal names no way forward: %v", err)
+		}
+	})
 }
 
 // With no registry answer and no record to fall back on, nothing says what
