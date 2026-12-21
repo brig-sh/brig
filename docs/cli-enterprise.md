@@ -817,7 +817,8 @@ a network of its own, detached. The agent keeps a record of each sandbox it
 created, with the signed lease that carried its policy, beside the journal. It
 also writes the `runs.jsonl` line that `brig run` writes for a boot, so the
 sandbox is in its reports, and a kill or a credential revoke reaches it. A
-create whose line cannot be written is answered failed, and the sandbox is
+create whose line cannot be written, or whose boot is not in Brig's own boot
+records (`boots.json`) after the start, is answered failed, and the sandbox is
 removed. A name already taken by a sandbox is refused: the agent does not take over or
 replace a sandbox it did not create. A stop or remove that names a sandbox the
 agent created as another `profile@name` is answered failed, and nothing is
