@@ -36,10 +36,16 @@ var managedCapabilities = []string{controlroom.CapabilitySandboxPolicy}
 // deployment grants now, and polls again on the back-off.
 var grantRefusals = map[string]bool{"manage_not_granted": true, "contain_not_granted": true}
 
-// maxManagedInFlight bounds the commands acted on at once. A command
-// delivered while the bound is reached is left for a later poll, which
-// delivers it again.
-const maxManagedInFlight = 8
+// maxManagedInFlight and maxHostInFlight bound the commands taken at once,
+// the first the managed commands and the second the host commands, a kill or
+// a credential revoke. A command delivered while its bound is reached is
+// left for a later poll, which delivers it again. The two are counted apart
+// so that stops and removes queued behind a slow one never use up the slots
+// a kill needs.
+const (
+	maxManagedInFlight = 8
+	maxHostInFlight    = 8
+)
 
 // managedClient is the part of the controlroom client the managed command
 // loop uses.
@@ -69,7 +75,8 @@ type managedRecord struct {
 // managed gate is open and hands each command to a goroutine of its own, so
 // a slow stop does not hold up the poll or a kill of another sandbox. Two
 // commands for one sandbox run one after the other, and so do any two stops
-// or removes.
+// or removes. A stop or remove that waits for another holds nothing a kill
+// needs, so a kill waits only for one of its own sandbox that has started.
 //
 // A brig.host-command/v0 statement, a kill or a credential revoke, goes to
 // host, the commander a laptop uses, with its journal and its nonce store.
@@ -100,14 +107,19 @@ type managedCommander struct {
 	hostMu sync.Mutex
 	// actMu runs one stop or remove at a time, whatever its sandbox: each
 	// reads and rewrites whole files that every sandbox shares, such as the
-	// session index, and two at once could lose one's change. A host command
-	// does not take it, so a kill of another sandbox does not wait for a
-	// slow stop.
+	// session index, and two at once could lose one's change. It is taken
+	// before the sandbox's lock, never after, so a stop or remove that waits
+	// here does not hold up a kill of its own sandbox. A host command does
+	// not take it, so a kill does not wait for a slow stop of another
+	// sandbox.
 	actMu sync.Mutex
 
-	mu       sync.Mutex
-	inFlight map[string]bool
-	wg       sync.WaitGroup
+	// mu guards the commands in flight, by id, and the count of each class.
+	mu              sync.Mutex
+	inFlight        map[string]bool
+	managedInFlight int
+	hostInFlight    int
+	wg              sync.WaitGroup
 }
 
 // run polls until ctx ends. It returns only once every command it started
@@ -178,7 +190,7 @@ func (m *managedCommander) run(ctx context.Context) {
 }
 
 // dispatch starts one delivered command in its own goroutine, unless it is
-// already in flight or the bound is reached.
+// already in flight or the bound of its class is reached.
 func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command) {
 	// A run's values come only with an exec, which this agent does not run
 	// yet. They are secrets, so they are dropped here, before anything could
@@ -190,17 +202,24 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 		m.logf("dropped a delivered command whose id is not valid")
 		return
 	}
+	// The class is what the statement claims, before it is verified. It only
+	// picks which bound the command counts against.
+	count, bound := &m.managedInFlight, maxManagedInFlight
+	if stmt, err := base64.StdEncoding.DecodeString(raw.Statement); err == nil && peekType(stmt) == hoststmt.CommandType {
+		count, bound = &m.hostInFlight, maxHostInFlight
+	}
 	m.mu.Lock()
 	if m.inFlight == nil {
 		m.inFlight = map[string]bool{}
 	}
 	// The deployment delivers a command on each poll until it is answered,
 	// so one still being acted on comes again meanwhile.
-	if m.inFlight[raw.ID] || len(m.inFlight) >= maxManagedInFlight {
+	if m.inFlight[raw.ID] || *count >= bound {
 		m.mu.Unlock()
 		return
 	}
 	m.inFlight[raw.ID] = true
+	*count++
 	m.mu.Unlock()
 	m.wg.Add(1)
 	go func() {
@@ -208,6 +227,7 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 		defer func() {
 			m.mu.Lock()
 			delete(m.inFlight, raw.ID)
+			*count--
 			m.mu.Unlock()
 		}()
 		m.handle(ctx, raw)
@@ -222,11 +242,7 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 		m.refuse(ctx, raw.ID, managedClaim{}, reasonMalformed)
 		return
 	}
-	var typed struct {
-		Type string `json:"type"`
-	}
-	_ = json.Unmarshal(stmt, &typed)
-	switch typed.Type {
+	switch peekType(stmt) {
 	case hoststmt.CommandType:
 		// The lock is keyed by what the statement claims, before it is
 		// verified; it only orders work, and host verifies before it acts.
@@ -271,9 +287,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.refuse(ctx, id, managedClaim{Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}, reasonWrongCommand)
 		return
 	}
-	unlock := m.locks.lock(cmd.Sandbox)
-	defer unlock()
 	record := managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}
+	// Read before any lock: an id is in flight only once, so no other command
+	// writes its line meanwhile, and an answer the journal holds does not
+	// wait for another sandbox's stop.
 	prev, seen, err := m.journal.find(id)
 	if err != nil {
 		m.logf("could not read the managed command journal: %s", cleanReason(err))
@@ -286,10 +303,21 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.post(ctx, id, *prev.Result)
 		return
 	}
+	acts := cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove
+	expired := cmd.Expired(now)
+	releaseAct := func() {}
+	if acts && !expired {
+		// Before the sandbox's lock: see actMu.
+		m.actMu.Lock()
+		releaseAct = sync.OnceFunc(m.actMu.Unlock)
+		defer releaseAct()
+	}
+	unlock := m.locks.lock(cmd.Sandbox)
+	defer unlock()
 	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	var res managedResult
-	switch acts := cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove; {
-	case seen && (!acts || cmd.Expired(now)):
+	switch {
+	case seen && (!acts || expired):
 		// Accepted, and the agent died before it was done. Only a stop or
 		// a remove is ever accepted.
 		res = managedResult{Detail: "the agent stopped while it acted on the command, and the command is now past its not_after", Result: record}
@@ -297,7 +325,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		// A stop or a remove is idempotent on the runtime, so acting again
 		// on one the agent died during is safe, while it is still valid.
 		res = m.act(cmd, record)
-	case cmd.Expired(now):
+	case expired:
 		// Only a command the journal does not know is judged by its
 		// not_after: one it knows is answered as above, however late.
 		res = managedResult{Detail: "expired", Result: record}
@@ -307,11 +335,15 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		entry.Time, entry.State = now.UTC(), managedAccepted
 		if err := m.journal.append(entry); err != nil {
 			m.logf("could not write the managed command journal: %s", cleanReason(err))
+			releaseAct()
 			m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
 			return
 		}
 		res = m.act(cmd, record)
 	}
+	// Released before the result is posted, so the next stop or remove does
+	// not wait for the deployment to answer.
+	releaseAct()
 	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
 	if err := m.journal.append(entry); err != nil {
 		m.logf("could not write the managed command journal: %s", cleanReason(err))
@@ -324,10 +356,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	m.post(ctx, id, res)
 }
 
-// act runs a stop or a remove, one at a time, and words its result.
+// act runs a stop or a remove and words its result. The caller holds actMu
+// and the sandbox's lock.
 func (m *managedCommander) act(cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
-	m.actMu.Lock()
-	defer m.actMu.Unlock()
 	var rb readBack
 	if cmd.Kind == hoststmt.ManagedStop {
 		rb = m.stop(cmd.Sandbox)
@@ -358,6 +389,15 @@ func (m *managedCommander) post(ctx context.Context, id string, res managedResul
 		return
 	}
 	m.logf("could not send the result of command %s: %s", id, cleanReason(err))
+}
+
+// peekType is the type a statement claims, read before it is verified.
+func peekType(stmt []byte) string {
+	var typed struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(stmt, &typed)
+	return typed.Type
 }
 
 // managedClaim is what a managed statement says about itself, read before it
