@@ -5,6 +5,7 @@ package hostagent
 
 import (
 	"errors"
+	"slices"
 
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
@@ -45,7 +46,7 @@ func (o sandboxOps) stop(sandbox string) readBack {
 	if !ok {
 		return rb
 	}
-	if rb, refused := otherRuntime(cfg); refused {
+	if rb, refused := elsewhere(cfg); refused {
 		return rb
 	}
 	return readBackStopped(o.rt, sandbox, cfg.Stop())
@@ -58,7 +59,7 @@ func (o sandboxOps) remove(sandbox string) readBack {
 	if !ok {
 		return rb
 	}
-	if rb, refused := otherRuntime(cfg); refused {
+	if rb, refused := elsewhere(cfg); refused {
 		return rb
 	}
 	rmErr := cfg.Remove()
@@ -81,14 +82,20 @@ func (o sandboxOps) remove(sandbox string) readBack {
 	return readBack{State: stateAbsent, Confirmed: true}
 }
 
-// otherRuntime is the read-back of a sandbox the session index records on a
-// runtime other than the agent's. It is asked before a stop or a remove, as
-// brig rm asks it: the agent's runtime does not list such a sandbox, so a
-// read-back would take it as gone and confirm an op that did nothing while
-// the sandbox still runs. refused is false when the agent may act.
-func otherRuntime(cfg *wrap.Config) (rb readBack, refused bool) {
+// elsewhere is the read-back of a sandbox the session index records on a
+// runtime other than the agent's, or on the same kind in another containerd
+// namespace or address. It is asked before a stop or a remove, the first as
+// brig rm asks it and the second as brig ls does before it prunes: the
+// agent's runtime does not list such a sandbox, so a read-back would take it
+// as gone and confirm an op that did nothing while the sandbox still runs.
+// refused is false when the agent may act.
+func elsewhere(cfg *wrap.Config) (rb readBack, refused bool) {
 	if err := cfg.RuntimeRefusal(); err != nil {
 		return readBack{State: stateUnknown, Detail: cleanReason(err)}, true
+	}
+	kind := cfg.Runtime.Kind()
+	if slices.Contains(wrap.SandboxesOfOtherPlaces(kind, brigruntime.ContainerdPlace(kind)), cfg.VMName) {
+		return readBack{State: stateUnknown, Detail: "the sandbox is recorded in another containerd namespace or address; nothing was stopped or removed"}, true
 	}
 	return readBack{}, false
 }
