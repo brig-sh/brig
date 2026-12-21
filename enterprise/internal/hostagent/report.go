@@ -24,6 +24,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -72,6 +73,9 @@ type Config struct {
 	// bootRecords. The view and the command loop's check before an op both
 	// read through it.
 	boots func() map[string]bootInfo
+	// rootless reports whether nerdctl runs rootless here; the default is
+	// the runtime package's own answer.
+	rootless func() bool
 
 	// serve says the agent is brig host serve, which serves a managed host's
 	// record under systemd: run returns why it ended, for the exit status,
@@ -214,6 +218,9 @@ func (c Config) resolved() Config {
 	if c.boots == nil {
 		c.boots = bootRecords
 	}
+	if c.rootless == nil {
+		c.rootless = brigruntime.Rootless
+	}
 	if c.contain.boot == nil {
 		boots := c.boots
 		c.contain.boot = func(sandbox string) bootInfo { return boots()[sandbox] }
@@ -289,6 +296,14 @@ func (c Config) run(ctx context.Context) error {
 	}
 
 	rt, rtErr := c.runtime()
+	if p.rec.Managed {
+		// A managed host runs other people's sandboxes. Before the gate can
+		// open, the agent holds it to the runtimes it is built against.
+		if err := managedRuntimeError(rt, rtErr, c.rootless); err != nil {
+			logf("not serving: %v", err)
+			return c.end(err)
+		}
+	}
 	if rtErr != nil {
 		rt = nil
 		logf("no runtime to list or stop sandboxes with: %s", cleanReason(rtErr))
