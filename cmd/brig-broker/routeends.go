@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/broker"
@@ -20,6 +21,22 @@ import (
 // deadline, and end-routes ends one now. Both are recorded in routeends.json,
 // because the registrations are not: after a restart the sandbox registers
 // again, and a route that ended must not come back with it.
+//
+// Removing a sandbox drops no record: brig removes it before every boot, and
+// the broker cannot tell that from the end of its use. A record goes by the
+// clock instead, so each one needs a deadline.
+
+const (
+	// maxRouteSpan bounds how far ahead a deadline may be, and with it how
+	// long a record can last.
+	maxRouteSpan = 8 * time.Hour
+	// routeEndKept is how long a record outlives its deadline. Dropped at the
+	// deadline, it would let a registration that carries no notAfter serve
+	// the route again, and so would a clock set back to before the deadline
+	// for one that carries the same. It is as long again as the longest
+	// deadline.
+	routeEndKept = maxRouteSpan
+)
 
 // routeKey names a route of a sandbox in the records. The policy is part of
 // it, so a record of one policy's route never ends the route of the same
@@ -41,8 +58,29 @@ func brokerEnd(r injector.RouteEnd) broker.RouteEnd {
 	return end
 }
 
-// checkNotAfter refuses a deadline the broker could not keep.
-func checkNotAfter(rt injector.Route, expanded v1alpha1.Route) error {
+// expired reports whether the record r has served its use at now.
+func expired(r injector.RouteEnd, now time.Time) bool {
+	return !now.Before(r.NotAfter.Add(routeEndKept))
+}
+
+// pruneRouteEnds returns all without the records that expired at now. The
+// maps are new ones: a registration goes on to read the map it recorded, and
+// a route whose deadline is long past must still end by it.
+func pruneRouteEnds(all map[string]map[routeKey]injector.RouteEnd, now time.Time) map[string]map[routeKey]injector.RouteEnd {
+	out := map[string]map[routeKey]injector.RouteEnd{}
+	for id, ends := range all {
+		kept := maps.Clone(ends)
+		maps.DeleteFunc(kept, func(_ routeKey, r injector.RouteEnd) bool { return expired(r, now) })
+		if len(kept) > 0 {
+			out[id] = kept
+		}
+	}
+	return out
+}
+
+// checkNotAfter refuses a deadline the broker could not keep, or would have
+// to keep a record of for longer than maxRouteSpan.
+func checkNotAfter(rt injector.Route, expanded v1alpha1.Route, now time.Time) error {
 	if rt.NotAfter == nil {
 		return nil
 	}
@@ -54,6 +92,10 @@ func checkNotAfter(rt injector.Route, expanded v1alpha1.Route) error {
 	if !expanded.Mode.AtBrigInternal() {
 		return errCannotEnd(expanded)
 	}
+	if rt.NotAfter.After(now.Add(maxRouteSpan)) {
+		return fmt.Errorf("route %s: notAfter %s is more than %s ahead", expanded.Name,
+			rt.NotAfter.UTC().Format(time.RFC3339), maxRouteSpan)
+	}
 	return nil
 }
 
@@ -64,10 +106,10 @@ func errCannotEnd(rt v1alpha1.Route) error {
 	return fmt.Errorf("route %s is mode %q, and the broker ends only a route it serves at brig.internal", rt.Name, rt.Mode)
 }
 
-// loadRouteEnds reads the records in dir. A missing file is none. A file that
-// does not parse stops the broker, as revoked.json does: reading it as empty
-// would serve every route it ends.
-func loadRouteEnds(dir string) (map[string]map[routeKey]injector.RouteEnd, error) {
+// loadRouteEnds reads the records in dir that have not expired at now. A
+// missing file is none. A file that does not parse stops the broker, as
+// revoked.json does: reading it as empty would serve every route it ends.
+func loadRouteEnds(dir string, now time.Time) (map[string]map[routeKey]injector.RouteEnd, error) {
 	path := filepath.Join(dir, injector.RouteEndsName)
 	out := map[string]map[routeKey]injector.RouteEnd{}
 	f, err := openExisting(path)
@@ -87,19 +129,23 @@ func loadRouteEnds(dir string) (map[string]map[routeKey]injector.RouteEnd, error
 		if err := broker.ValidID(r.ID); err != nil {
 			return nil, fmt.Errorf("the route ends in %s name a sandbox that is not valid: %w", path, err)
 		}
-		if end := brokerEnd(r); r.Route == "" || (end.NotAfter.IsZero() && end.EndedAt.IsZero()) {
-			return nil, fmt.Errorf("the route ends in %s hold a record of sandbox %s with no route or no time", path, r.ID)
+		// A record with no deadline would never expire, and the broker writes
+		// none.
+		if r.Route == "" || brokerEnd(r).NotAfter.IsZero() {
+			return nil, fmt.Errorf("the route ends in %s hold a record of sandbox %s with no route or no notAfter", path, r.ID)
 		}
 		if out[r.ID] == nil {
 			out[r.ID] = map[routeKey]injector.RouteEnd{}
 		}
 		out[r.ID][routeKey{r.Policy, r.Route}] = r
 	}
-	return out, nil
+	return pruneRouteEnds(out, now), nil
 }
 
-// saveRouteEnds writes the records whole. s.mu is held.
+// saveRouteEnds drops the records that expired and writes the others whole.
+// s.mu is held.
 func (s *server) saveRouteEnds() error {
+	s.routeEnds = pruneRouteEnds(s.routeEnds, s.clock())
 	list := []injector.RouteEnd{}
 	for _, ends := range s.routeEnds {
 		list = slices.AppendSeq(list, maps.Values(ends))
@@ -119,9 +165,12 @@ func (s *server) saveRouteEnds() error {
 // ahead of that deadline included: a run that read the relaxation before it
 // was ended would otherwise bring the route back. So does a route that
 // carries none. Another deadline is another relaxation, and starts a record.
+// A record that expired holds nothing, also when no write has dropped it yet.
 // s.mu is held.
 func (s *server) nextRouteEnds(id string, routes []injector.Route) map[routeKey]injector.RouteEnd {
 	next := maps.Clone(s.routeEnds[id])
+	now := s.clock()
+	maps.DeleteFunc(next, func(_ routeKey, r injector.RouteEnd) bool { return expired(r, now) })
 	for _, rt := range routes {
 		if rt.NotAfter == nil {
 			continue
@@ -169,15 +218,6 @@ func (s *server) setRouteEnds(id string, next map[routeKey]injector.RouteEnd) (u
 	}, nil
 }
 
-// dropRouteEnds forgets when the routes of sandbox id end, once the sandbox
-// is removed. Records that cannot be removed from the file stay in force.
-// s.mu is held.
-func (s *server) dropRouteEnds(id string) {
-	if _, err := s.setRouteEnds(id, nil); err != nil {
-		s.logger.Printf("sandbox %s was removed, and its records stay: %v", id, err)
-	}
-}
-
 // liveRoutes returns sb with the routes that a registration of routes leaves
 // serving.
 func (s *server) liveRoutes(sb broker.Sandbox, routes []injector.Route) broker.Sandbox {
@@ -198,6 +238,10 @@ func (s *server) liveRoutes(sb broker.Sandbox, routes []injector.Route) broker.S
 // endRoutes ends the named routes of a registered sandbox now. The sandbox
 // keeps its key and its other routes, so their tokens stay valid. Every name
 // is checked first, and a request with one that cannot be ended ends none.
+//
+// A route with no deadline cannot be ended. Its record would have no time to
+// expire at, and dropping it with the sandbox would bring the route back at
+// the next boot.
 func (s *server) endRoutes(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := broker.ValidID(id); err != nil {
@@ -232,6 +276,8 @@ func (s *server) endRoutes(w http.ResponseWriter, r *http.Request) {
 		next = map[routeKey]injector.RouteEnd{}
 	}
 	var resp injector.EndRoutesResponse
+	// endless is the first route named that has no deadline.
+	var endless string
 	for i, name := range req.Routes {
 		if slices.Contains(req.Routes[:i], name) {
 			continue
@@ -247,7 +293,19 @@ func (s *server) endRoutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		k := keyOf(rt)
-		rec := next[k]
+		rec, ok := next[k]
+		if !ok {
+			if rt.End.NotAfter.IsZero() {
+				endless = cmp.Or(endless, name)
+				continue
+			}
+			// The record expired, and the registration still ends by it.
+			at := rt.End.NotAfter
+			rec = injector.RouteEnd{ID: id, Policy: rt.Policy, Route: name, NotAfter: &at}
+			if ended := rt.End.EndedAt; !ended.IsZero() {
+				rec.EndedAt = &ended
+			}
+		}
 		if _, ended := brokerEnd(rec).Ended(now); ended {
 			resp.Already = append(resp.Already, name)
 		} else {
@@ -256,6 +314,12 @@ func (s *server) endRoutes(w http.ResponseWriter, r *http.Request) {
 			next[k] = rec
 		}
 		resp.Ended = append(resp.Ended, rec)
+	}
+	if endless != "" {
+		http.Error(w, fmt.Sprintf("sandbox %s: route %s has no notAfter, and the broker ends only a route "+
+			"with one, so no route was ended. Revoke the sandbox to end all its routes", id, endless),
+			http.StatusBadRequest)
+		return
 	}
 	_, err = s.setRouteEnds(id, next)
 	// Also when the record failed: whoever asked wants the routes refused,
