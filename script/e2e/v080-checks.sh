@@ -75,7 +75,7 @@ check_v080_cli() {
   out2="$(bto 30 "$bin" --version extra < /dev/null 2>&1)" || rc2=$?
   echo "brig-broker --version: exit $rc: $out"
   echo "brig-broker --version extra: exit $rc2: $out2"
-  if [ "$rc" = 0 ] && echo "$out" | grep -Eq '^brig-broker [^ ]+ \([0-9a-f]{7}, ' && [ "$rc2" = 2 ] && echo "$out2" | grep -q 'usage: brig-broker'; then
+  if [ "$rc" = 0 ] && echo "$out" | gq -E '^brig-broker [^ ]+ \([0-9a-f]{7}, ' && [ "$rc2" = 2 ] && echo "$out2" | gq 'usage: brig-broker'; then
     res check Broker "$G_BVER" pass "$(echo "$out" | one_line 160); with an extra argument exit 2 and the usage"
   else
     res check Broker "$G_BVER" fail "--version exit $rc: $(echo "$out" | one_line 160); --version extra exit $rc2: $(echo "$out2" | one_line 160)"
@@ -86,8 +86,8 @@ check_v080_cli() {
   out2="$(bto 30 brig policy relax --help < /dev/null 2>&1)" || rc2=$?
   echo "brig host status: exit $rc: $out"
   echo "brig policy relax --help: exit $rc2: $out2"
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'is part of Brig Enterprise, and this is Brig Community' &&
-     [ "$rc2" != 0 ] && echo "$out2" | grep -q 'unknown policy subcommand "relax"'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq 'is part of Brig Enterprise, and this is Brig Community' &&
+     [ "$rc2" != 0 ] && echo "$out2" | gq 'unknown policy subcommand "relax"'; then
     res check Enterprise "$G_ENT" pass "brig host: exit $rc, $(echo "$out" | one_line 140); brig policy relax: exit $rc2, $(echo "$out2" | one_line 120)"
   else
     res check Enterprise "$G_ENT" fail "brig host: exit $rc: $(echo "$out" | one_line 200); brig policy relax: exit $rc2: $(echo "$out2" | one_line 200)"
@@ -98,8 +98,8 @@ check_v080_cli() {
   out2="$(BRIG_SECRET_STORE=gcp-secret-manager BRIG_SECRET_STORE_GCP_PROJECT='' bto 30 brig secret ls < /dev/null 2>&1)" || rc2=$?
   echo "BRIG_SECRET_STORE=vault brig secret ls: exit $rc: $out"
   echo "BRIG_SECRET_STORE=gcp-secret-manager brig secret ls: exit $rc2: $out2"
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'which is not a secret store: it is keyring (the default) or gcp-secret-manager' &&
-     [ "$rc2" != 0 ] && echo "$out2" | grep -q 'needs BRIG_SECRET_STORE_GCP_PROJECT'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq 'which is not a secret store: it is keyring (the default) or gcp-secret-manager' &&
+     [ "$rc2" != 0 ] && echo "$out2" | gq 'needs BRIG_SECRET_STORE_GCP_PROJECT'; then
     res check Secrets "$G_STORE" pass "vault: exit $rc, $(echo "$out" | one_line 160); gcp-secret-manager with no project: exit $rc2"
   else
     res check Secrets "$G_STORE" fail "vault: exit $rc: $(echo "$out" | one_line 200); gcp-secret-manager with no project: exit $rc2: $(echo "$out2" | one_line 200)"
@@ -111,7 +111,7 @@ check_v080_cli() {
   rc=0
   out="$(bto 60 brig secret import claude-code claude-credentials --from-command "touch '$f'" --aws-profile default < /dev/null 2>&1)" || rc=$?
   echo "secret import --from-command --aws-profile: exit $rc: $out"
-  if [ "$rc" != 0 ] && echo "$out" | grep -q -- '--aws-profile does not combine with --from-command' && [ ! -e "$f" ]; then
+  if [ "$rc" != 0 ] && echo "$out" | gq -- '--aws-profile does not combine with --from-command' && [ ! -e "$f" ]; then
     res check Secrets "$G_FCMD" pass "exit $rc: $(echo "$out" | one_line 200); the command did not run"
   else
     res check Secrets "$G_FCMD" fail "exit $rc, the command ran: $([ -e "$f" ] && echo yes || echo no): $(echo "$out" | one_line 240)"
@@ -175,7 +175,7 @@ EOF
   m="$(echo "$ls" | grep 'e2e-bad-rules-mixed' | grep -c 'sets rules and methods or paths' || true)"
   b="$(echo "$ls" | grep 'e2e-bad-rules-bare' | grep -c 'lists no methods and no paths' || true)"
   rm -f "$POLICY_DIR/e2e-rules.yaml" "$POLICY_DIR"/e2e-bad-rules-*.yaml
-  if echo "$out" | grep -q 'allow rule  methods GET  paths /get' && echo "$out" | grep -q 'allow rule  methods POST  paths /post' &&
+  if echo "$out" | gq 'allow rule  methods GET  paths /get' && echo "$out" | gq 'allow rule  methods POST  paths /post' &&
      [ "$e" -ge 1 ] && [ "$m" -ge 1 ] && [ "$b" -ge 1 ]; then
     res check Policy "$G_RULES" pass "check prints both rules: $(echo "$out" | grep 'allow rule' | one_line 160); refused: an empty list, rules beside methods, a rule with neither"
   else
@@ -200,7 +200,7 @@ EOF
   rm -f "$POLICY_DIR/e2e-bad-gcpenv.yaml"
   out="$(echo "$ls" | grep 'e2e-bad-gcpenv' || true)"
   echo "policy ls: $out"
-  if echo "$out" | grep -q 'brig writes the gcloud token file variable itself'; then
+  if echo "$out" | gq 'brig writes the gcloud token file variable itself'; then
     res check Policy "$G_GCPENV" pass "$(echo "$out" | one_line 240)"
   else
     res check Policy "$G_GCPENV" fail "policy ls: [$(echo "$out" | one_line 240)]"
@@ -220,9 +220,9 @@ EOF
   done
   out="$(bto 60 brig agent ls < /dev/null 2>&1 || true)"
   echo "agent ls: $(echo "$out" | grep e2e-ulim | one_line 900)"
-  echo "$out" | grep 'e2e-ulim-unknown' | grep -q 'unknown limit "e2elimit"' || bad_u="$bad_u unknown"
-  echo "$out" | grep 'e2e-ulim-softhard' | grep -q 'soft 8192 is above hard 4096' || bad_u="$bad_u softhard"
-  echo "$out" | grep 'e2e-ulim-nofile' | grep -q 'no limit is not an option for nofile' || bad_u="$bad_u nofile"
+  echo "$out" | grep 'e2e-ulim-unknown' | gq 'unknown limit "e2elimit"' || bad_u="$bad_u unknown"
+  echo "$out" | grep 'e2e-ulim-softhard' | gq 'soft 8192 is above hard 4096' || bad_u="$bad_u softhard"
+  echo "$out" | grep 'e2e-ulim-nofile' | gq 'no limit is not an option for nofile' || bad_u="$bad_u nofile"
   for name in unknown softhard nofile; do rm -f "$(dirname "${f:-/nonexistent}")/e2e-ulim-$name.yaml"; done
   if [ -z "$bad_u" ]; then
     res check Profile "$G_ULIM" pass "$(echo "$out" | grep e2e-ulim | one_line 300)"
@@ -243,10 +243,10 @@ EOF
   done
   out="$(bto 60 brig agent ls < /dev/null 2>&1 || true)"
   echo "agent ls: $(echo "$out" | grep e2e-pspec | one_line 900)"
-  echo "$out" | grep 'e2e-pspec-repo' | grep -q 'must be a GitHub owner/name' || bad_p="$bad_p repo"
-  echo "$out" | grep 'e2e-pspec-ref' | grep -q 'must be a branch, tag or full commit SHA' || bad_p="$bad_p ref"
-  echo "$out" | grep 'e2e-pspec-twice' | grep -q 'is listed twice' || bad_p="$bad_p twice"
-  echo "$out" | grep 'e2e-pspec-noinstall' | grep -q 'plugins needs pluginInstall' || bad_p="$bad_p noinstall"
+  echo "$out" | grep 'e2e-pspec-repo' | gq 'must be a GitHub owner/name' || bad_p="$bad_p repo"
+  echo "$out" | grep 'e2e-pspec-ref' | gq 'must be a branch, tag or full commit SHA' || bad_p="$bad_p ref"
+  echo "$out" | grep 'e2e-pspec-twice' | gq 'is listed twice' || bad_p="$bad_p twice"
+  echo "$out" | grep 'e2e-pspec-noinstall' | gq 'plugins needs pluginInstall' || bad_p="$bad_p noinstall"
   for name in repo ref twice noinstall; do rm -f "$(dirname "${f:-/nonexistent}")/e2e-pspec-$name.yaml"; done
   if [ -z "$bad_p" ]; then
     res check Profile "$G_PSPEC" pass "$(echo "$out" | grep e2e-pspec | one_line 300)"
@@ -280,11 +280,11 @@ check_v080_projectdir() {
     out="$(cd "$d" && bto 60 brig plan --target t < /dev/null 2>&1)" || rc=$?
     echo "plan --target t ($c): exit $rc: $out"
     case "$c" in
-      abs)     echo "$out" | grep -q 'is absolute' ;;
-      up)      echo "$out" | grep -q 'has a .. component' ;;
-      missing) echo "$out" | grep -q 'does not exist' ;;
-      file)    echo "$out" | grep -q 'is not a directory' ;;
-      link)    echo "$out" | grep -q 'is a symlink to' ;;
+      abs)     echo "$out" | gq 'is absolute' ;;
+      up)      echo "$out" | gq 'has a .. component' ;;
+      missing) echo "$out" | gq 'does not exist' ;;
+      file)    echo "$out" | gq 'is not a directory' ;;
+      link)    echo "$out" | gq 'is a symlink to' ;;
     esac || bad="$bad $c(exit $rc)"
     [ "$rc" != 0 ] || bad="$bad $c:exit0"
     said="$said $c: $(echo "$out" | grep -E 'projectDir|absolute|component|exist|directory|symlink' | head -n 1 | one_line 110);"
@@ -306,8 +306,8 @@ check_v080_projectdir() {
   echo "sh --target t true: exit $r2: $o2"
   # A session brig never started has no record; one that stopped is not
   # running. Both are exit 3 and name the run that starts it.
-  if [ "$r1" = 3 ] && echo "$o1" | grep -q 'brig run --target t' &&
-     echo "$o1" | grep -Eq 'does not start it|starts it, after you approve' &&
+  if [ "$r1" = 3 ] && echo "$o1" | gq 'brig run --target t' &&
+     echo "$o1" | gq -E 'does not start it|starts it, after you approve' &&
      [ "$r2" = 2 ] && [ -z "$(sandboxes)" ]; then
     res check Brigfile "$G_SHT" pass "sh -- true: exit 3, $(echo "$o1" | one_line 200); a command before --: exit 2; nothing booted"
   else
@@ -337,7 +337,7 @@ check_v080_hull_min() {
   out="$(BRIG_RUNTIME=hull BRIG_RUNTIME_BIN="$d/old/hull" bto 120 brig run -d ubuntu@oldhull < /dev/null 2>&1)" || rc=$?
   echo "brig run -d ubuntu@oldhull with hull 0.2.0: exit $rc: $out"
   echo "the old hull was asked: $(cat "$d/old/called" 2> /dev/null | one_line 300)"
-  if [ "$rc" = 4 ] && echo "$out" | grep -q "hull at $d/old/hull is 0.2.0, and this brig needs hull" &&
+  if [ "$rc" = 4 ] && echo "$out" | gq "hull at $d/old/hull is 0.2.0, and this brig needs hull" &&
      ! grep -qE '^(run|create|start|pull|load|network-gateway)' "$d/old/called" 2> /dev/null; then
     res check Runtime "$G_RUN" pass "exit 4: $(echo "$out" | grep 'this brig needs' | one_line 240); the hull was asked only $(sort -u "$d/old/called" | awk '{ print $1 }' | paste -s -d, -)"
   else
@@ -350,8 +350,8 @@ check_v080_hull_min() {
   echo "doctor with hull 0.2.0:"; echo "$dold"
   echo "doctor with a development hull:"; echo "$ddev"
   ver="$(echo "$ddev" | grep -E '^ *[a-z!-]+ +runtime ' | head -n 1)"
-  if echo "$dold" | grep -E '^ *[a-z!-]+ +runtime ' | grep -q 'older than the hull' &&
-     [ -n "$ver" ] && ! echo "$ver" | grep -q 'older than'; then
+  if echo "$dold" | grep -E '^ *[a-z!-]+ +runtime ' | gq 'older than the hull' &&
+     [ -n "$ver" ] && ! echo "$ver" | gq 'older than'; then
     res check Runtime "$G_DOC" pass "0.2.0: $(echo "$dold" | grep -E ' runtime ' | one_line 200); dev: $(echo "$ver" | one_line 160)"
   else
     res check Runtime "$G_DOC" fail "0.2.0: [$(echo "$dold" | grep -E ' runtime ' | one_line 200)]; dev: [$(echo "$ver" | one_line 160)]"
@@ -376,7 +376,7 @@ check_v080_ulimits() {
   out="$(bto 900 brig run -d e2e-ulim < /dev/null 2>&1)" || rc=$?
   echo "brig run -d e2e-ulim: exit $rc: $out"
   if ! is_mac; then
-    if [ "$rc" != 0 ] && echo "$out" | grep -q 'which only hull on macOS applies for now' && [ -z "$(sandboxes)" ]; then
+    if [ "$rc" != 0 ] && echo "$out" | gq 'which only hull on macOS applies for now' && [ -z "$(sandboxes)" ]; then
       res check Profile "$G_LNX" pass "exit $rc: $(echo "$out" | grep 'ulimits' | one_line 240)"
     else
       res check Profile "$G_LNX" fail "exit $rc: $(echo "$out" | one_line 300); brig ls: [$(sandboxes)]"
@@ -423,8 +423,8 @@ check_v080_plugins() {
   out="$(bto 60 brig plan e2e-plug < /dev/null 2>&1)" || rc=$?
   echo "brig plan e2e-plug: exit $rc"; echo "$out"
   # One row per plugin, sorted by name; PLUGINS labels the first.
-  if echo "$out" | grep -q '^PLUGINS *bad from github.com/brig-sh/hull, installed by the profile.s own script' &&
-     echo "$out" | grep -Eq '^ +good from github.com/brig-sh/brig@main, installed by the profile.s own script'; then
+  if echo "$out" | gq '^PLUGINS *bad from github.com/brig-sh/hull, installed by the profile.s own script' &&
+     echo "$out" | gq -E '^ +good from github.com/brig-sh/brig@main, installed by the profile.s own script'; then
     res check Plugins "$G_PLAN" pass "$(echo "$out" | grep -A1 '^PLUGINS' | one_line 240)"
   else
     res check Plugins "$G_PLAN" fail "exit $rc: $(echo "$out" | grep -iE 'plugin|error' | one_line 300)"
@@ -454,8 +454,8 @@ EOF
   echo "brig run -d e2e-plug@off --offline: exit $r2: $out2"
   run 60 brig policy detach e2e-plug-deny e2e-plugcc -n deny < /dev/null || true
   rm -f "$POLICY_DIR/e2e-plug-deny.yaml"
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'plugin "good" needs github.com. Allow it in policy "e2e-plug-deny"' &&
-     [ "$r2" != 0 ] && echo "$out2" | grep -q 'needs github.com, but the run is offline' && [ -z "$(sandboxes)" ]; then
+  if [ "$rc" != 0 ] && echo "$out" | gq 'plugin "good" needs github.com. Allow it in policy "e2e-plug-deny"' &&
+     [ "$r2" != 0 ] && echo "$out2" | gq 'needs github.com, but the run is offline' && [ -z "$(sandboxes)" ]; then
     res check Plugins "$G_EGR" pass "deny: exit $rc, $(echo "$out" | grep 'needs github.com' | one_line 160); --offline: exit $r2; nothing booted"
   else
     res check Plugins "$G_EGR" fail "deny: exit $rc: $(echo "$out" | one_line 200); --offline: exit $r2: $(echo "$out2" | one_line 160); brig ls: [$(sandboxes)]"
@@ -478,8 +478,8 @@ EOF
   else
     res check Plugins "$G_INST" fail "runs exit $rc and $r2; installer log [$log], want [good brig-sh/brig main;]; marker [$mark]; bad marker [$badmark]; locks [$locks]"
   fi
-  if [ "$rc" = 0 ] && echo "$out" | grep -q 'could not install plugin "bad" from' && echo "$out" | grep -q 'e2e: bad fails on purpose' &&
-     echo "$out2" | grep -q 'could not install plugin "bad"' && ! echo "$out" | grep -q 'could not install plugin "good"'; then
+  if [ "$rc" = 0 ] && echo "$out" | gq 'could not install plugin "bad" from' && echo "$out" | gq 'e2e: bad fails on purpose' &&
+     echo "$out2" | gq 'could not install plugin "bad"' && ! echo "$out" | gq 'could not install plugin "good"'; then
     res check Plugins "$G_FAIL" pass "$(echo "$out" | grep -A2 'could not install plugin' | one_line 240); the second run tried again"
   else
     res check Plugins "$G_FAIL" fail "exit $rc: $(echo "$out" | grep -iE -A2 'plugin' | one_line 300); second run: $(echo "$out2" | grep -i plugin | one_line 160)"
@@ -515,7 +515,7 @@ check_v080_targets() {
   out="$(cd "$d" && bto 120 brig run --target scratch -d < /dev/null 2>&1)" || rc=$?
   echo "brig run --target scratch -d, no terminal: exit $rc"; echo "$out"
   dg="$(echo "$out" | grep -o -- '--approve sha256:[0-9a-f]*' | head -n 1 | sed 's/^--approve //' || true)"
-  if [ "$rc" = 8 ] && echo "$out" | grep -q 'is not approved to run as shown above, and there is no terminal to ask on' &&
+  if [ "$rc" = 8 ] && echo "$out" | gq 'is not approved to run as shown above, and there is no terminal to ask on' &&
      [ -n "$dg" ] && [ -z "$(sandboxes)" ]; then
     res check Brigfile "$G_APP" pass "exit 8, the digest $(echo "$dg" | cut -c1-19)...; nothing booted"
   else
@@ -541,7 +541,7 @@ check_v080_targets() {
   echo "brig run --target web -d --approve: exit $rc"; echo "$out"
   g="$(v080_sh web "$d" 'echo PWD=$(pwd); echo PROJ=$BRIG_PROJECT; echo APP=$(test -e e2e-in-app && echo yes || echo no); echo ROOT=$(ls /work | tr "\n" " "); echo hi > e2e-written')"
   if [ "$rc" = 0 ] && [ "$(kv PWD "$g")" = /work/app ] && [ "$(kv PROJ "$g")" = /work/app ] && [ "$(kv APP "$g")" = yes ] &&
-     ! kv ROOT "$g" | grep -q 'e2e-in-root'; then
+     ! kv ROOT "$g" | gq 'e2e-in-root'; then
     res check Brigfile "$G_SUB" pass "pwd /work/app, BRIG_PROJECT /work/app, web/app's file there, /work holds [$(kv ROOT "$g")]"
   else
     res check Brigfile "$G_SUB" fail "run exit $rc; pwd [$(kv PWD "$g")], BRIG_PROJECT [$(kv PROJ "$g")], app file [$(kv APP "$g")], /work [$(kv ROOT "$g")]"
@@ -552,8 +552,8 @@ check_v080_targets() {
   ls1="$(bto 60 brig ls < /dev/null 2>&1 || true)"
   echo "info --target web --json: $js"
   echo "brig ls: $ls1"
-  if echo "$js" | grep -q '"kind": *"TargetSession"' && echo "$js" | grep -q '"guest": *"/work/app"' &&
-     echo "$ls1" | grep -q '^TARGET' && echo "$ls1" | grep -Eq '^web +.* running '; then
+  if echo "$js" | gq '"kind": *"TargetSession"' && echo "$js" | gq '"guest": *"/work/app"' &&
+     echo "$ls1" | gq '^TARGET' && echo "$ls1" | gq -E '^web +.* running '; then
     res check Brigfile "$G_INFO" pass "kind TargetSession, project /work/app; brig ls: $(echo "$ls1" | grep -E '^(TARGET|web) ' | one_line 200)"
   else
     res check Brigfile "$G_INFO" fail "info: $(echo "$js" | one_line 240); ls: $(echo "$ls1" | one_line 200)"
@@ -563,7 +563,7 @@ check_v080_targets() {
   g="$(v080_sh web "$d" 'cat e2e-written; exit 7')"
   st="$(kv EXIT "$g")"
   mv "$d/Brigfile.away" "$d/Brigfile"
-  if [ "$st" = 7 ] && echo "$g" | grep -qx hi && [ "$(cat "$d/web/app/e2e-written" 2> /dev/null)" = hi ]; then
+  if [ "$st" = 7 ] && echo "$g" | gq -x hi && [ "$(cat "$d/web/app/e2e-written" 2> /dev/null)" = hi ]; then
     res check Brigfile "$G_SH" pass "with no Brigfile: exit 7 from the command, the file it wrote before, and that file on the host"
   else
     res check Brigfile "$G_SH" fail "with no Brigfile: exit [$st], want 7: $(echo "$g" | one_line 240); on the host: [$(cat "$d/web/app/e2e-written" 2>&1 | one_line 60)]"
@@ -637,7 +637,7 @@ EOF
   host_ctl="$(curl -sS -m 30 -o /dev/null -w '%{http_code}' "$ECHO_ORIGIN/get" 2> /dev/null || echo 000)"
   echo "GET /get $c_get, POST /post $c_post, POST /get $c_xpost, GET /post $c_xget; host control $host_ctl"
   echo "POST /get body: $b_xpost"
-  if [ "$c_xpost" = 403 ] && [ "$c_xget" = 403 ] && echo "$b_xpost" | grep -q 'request.allow.rules' &&
+  if [ "$c_xpost" = 403 ] && [ "$c_xget" = 403 ] && echo "$b_xpost" | gq 'request.allow.rules' &&
      grep -q 'check=request.allow.rules' "$BROKER_DIR/audit.log" 2> /dev/null; then
     if [ "$c_get" = 200 ] && [ "$c_post" = 200 ]; then
       res check Broker "$G_RULE" pass "GET /get 200 and POST /post 200; POST /get and GET /post 403: $(echo "$b_xpost" | one_line 160); audit check=request.allow.rules"

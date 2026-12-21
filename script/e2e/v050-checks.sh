@@ -31,7 +31,7 @@ check_removed_spellings() {
     rc=0
     out="$(bto 60 brig "${verb%%=*}" ubuntu < /dev/null 2>&1)" || rc=$?
     echo "brig ${verb%%=*} ubuntu: exit $rc: $(echo "$out" | one_line 160)"
-    if [ "$rc" = 2 ] && echo "$out" | grep -q 'was removed' && echo "$out" | grep -q "brig ${verb#*=}"; then
+    if [ "$rc" = 2 ] && echo "$out" | gq 'was removed' && echo "$out" | gq "brig ${verb#*=}"; then
       ok=$((ok + 1))
     else
       bad="$bad ${verb%%=*}:exit=$rc"
@@ -54,7 +54,7 @@ check_removed_spellings() {
   ls="$(bto 60 brig agent ls < /dev/null 2>&1)" || rc2=$?
   echo "agent ls with statePaths: exit $rc2: $(echo "$ls" | one_line 400)"
   rm -f "$f"
-  if echo "$ls" | grep -q 'statePaths: was removed in v0.5.0; use volumes:'; then
+  if echo "$ls" | gq 'statePaths: was removed in v0.5.0; use volumes:'; then
     res check Profile "$G_KEYS" pass "$(echo "$ls" | grep 'statePaths' | one_line 200)"
   else
     res check Profile "$G_KEYS" fail "exit $rc2: $(echo "$ls" | one_line 300)"
@@ -97,9 +97,9 @@ check_project_git() {
   echo "brig run -d e2e-proj@proj $proj: exit $rc: $(echo "$out" | one_line 300)"
   g="$(gsh e2e-proj@proj 'echo P=$BRIG_PROJECT; test -d "$BRIG_PROJECT" && echo DIR=yes; cat "$BRIG_PROJECT/README"')" || true
   v="$(printf '%s\n' "$g" | sed -n 's/^P=//p' | head -n 1)"
-  if [ "$rc" = 0 ] && [ "$v" = "/work/$base" ] && echo "$g" | grep -qx 'DIR=yes' && echo "$g" | grep -qx hello &&
-     echo "$out" | grep -q 'ignoring BRIG_PROJECT from the profile' &&
-     echo "$out" | grep -Eq 'where the project is mounted|brig sets it to the project.s path in the guest'; then
+  if [ "$rc" = 0 ] && [ "$v" = "/work/$base" ] && echo "$g" | gq -x 'DIR=yes' && echo "$g" | gq -x hello &&
+     echo "$out" | gq 'ignoring BRIG_PROJECT from the profile' &&
+     echo "$out" | gq -E 'where the project is mounted|brig sets it to the project.s path in the guest'; then
     res check Guest "$G_VAR" pass "BRIG_PROJECT=$v, README read; the profile's own BRIG_PROJECT was dropped: $(echo "$out" | grep 'BRIG_PROJECT' | head -n 1 | one_line 160)"
   else
     res check Guest "$G_VAR" fail "exit $rc; guest: [$(echo "$g" | one_line 160)]; run said: $(echo "$out" | one_line 240)"
@@ -125,15 +125,15 @@ check_project_git() {
   echo "brig stop after the hook: $(echo "$st" | one_line 400)"
   rmo="$(bto 300 brig rm e2e-proj@proj < /dev/null 2>&1)" || true
   echo "brig rm after the stop: $(echo "$rmo" | one_line 300)"
-  if echo "$st" | grep -q '/.git changed while .* could write to it' &&
-     echo "$st" | grep -q 'hooks/pre-commit' && echo "$st" | grep -q 'runs these files as you'; then
+  if echo "$st" | gq '/.git changed while .* could write to it' &&
+     echo "$st" | gq 'hooks/pre-commit' && echo "$st" | gq 'runs these files as you'; then
     res check Guest "$G_WATCH" pass "$(echo "$st" | grep -E 'changed while|pre-commit' | one_line 240)"
   else
     res check Guest "$G_WATCH" fail "brig stop said: [$(echo "$st" | one_line 200)]; the hook is $onhost on the host, and brig had recorded a look for $looked"
   fi
   if [ "$rc" != 0 ] || [ "$onhost" != present ]; then
     res check Guest "$G_ONCE" fail "not exercised: run exit $rc, hook $onhost on the host"
-  elif ! echo "$w" | grep -q '.git changed' && ! echo "$rmo" | grep -q '.git changed'; then
+  elif ! echo "$w" | gq '.git changed' && ! echo "$rmo" | gq '.git changed'; then
     res check Guest "$G_ONCE" pass "nothing from the sh that wrote the hook, nothing from the rm after the stop that named it"
   else
     res check Guest "$G_ONCE" fail "sh: $(echo "$w" | grep '.git changed' | one_line 120); rm: $(echo "$rmo" | grep '.git changed' | one_line 120)"
@@ -211,9 +211,9 @@ check_client_certs() {
   bad_out="$(printf 'not a certificate %s\n' "$(rand_hex 8)" | bto 60 brig secret create "$bad" --type tls 2>&1)" || rc_bad=$?
   echo "secret create $bad --type tls with a non-certificate: exit $rc_bad: $(echo "$bad_out" | one_line 200)"
   ls="$(bto 60 brig secret ls < /dev/null 2> /dev/null || true)"
-  if [ "$rc" = 0 ] && echo "$out" | grep -q '1 certificate(s) will be sent' && [ "$rc2" = 0 ] && [ "$rc_ca" = 0 ] &&
-     [ "$rc_bad" != 0 ] && echo "$bad_out" | grep -q 'the value is not a client certificate' &&
-     echo "$ls" | grep -qw "$cc" && echo "$ls" | grep -qw "$ca" && ! echo "$ls" | grep -qw "$bad"; then
+  if [ "$rc" = 0 ] && echo "$out" | gq '1 certificate(s) will be sent' && [ "$rc2" = 0 ] && [ "$rc_ca" = 0 ] &&
+     [ "$rc_bad" != 0 ] && echo "$bad_out" | gq 'the value is not a client certificate' &&
+     echo "$ls" | gq -w "$cc" && echo "$ls" | gq -w "$ca" && ! echo "$ls" | gq -w "$bad"; then
     res check Broker "$G_TYPE" pass "tls: $(echo "$out" | grep 'will be sent' | one_line 120); ca stored; a non-certificate: exit $rc_bad, not stored"
   else
     res check Broker "$G_TYPE" fail "tls exit $rc: $(echo "$out" | one_line 160); soon exit $rc2; ca exit $rc_ca; non-certificate exit $rc_bad: $(echo "$bad_out" | one_line 160); ls: $(echo "$ls" | one_line 120)"
@@ -254,7 +254,7 @@ EOF
   chk="$(bto 60 brig policy check claude-code -n tls < /dev/null 2>&1)" || rc_chk=$?
   echo "policy check claude-code -n tls: exit $rc_chk: $(echo "$chk" | one_line 400)"
   ls="$(bto 60 brig policy ls < /dev/null 2>&1 || true)"
-  if echo "$chk" | grep -q "tls  clientCertificate $soon  ca $ca" && echo "$ls" | grep -qE "^e2e-tls( |$)"; then
+  if echo "$chk" | gq "tls  clientCertificate $soon  ca $ca" && echo "$ls" | gq -E "^e2e-tls( |$)"; then
     res check Broker "$G_ROW" pass "$(echo "$chk" | grep 'tls  clientCertificate' | one_line 160)"
   else
     res check Broker "$G_ROW" fail "exit $rc_chk: $(echo "$chk" | one_line 300); policy ls: $(echo "$ls" | grep e2e-tls | one_line 120)"
@@ -324,7 +324,7 @@ EOF
         ;;
     esac
     out="$(bto 60 brig policy ls < /dev/null 2>&1 || true)"
-    if echo "$out" | grep -q "e2e-bad-tls-$name" && echo "$out" | grep -qF "$want"; then
+    if echo "$out" | gq "e2e-bad-tls-$name" && echo "$out" | gq -F "$want"; then
       echo "e2e-bad-tls-$name: refused: $(echo "$out" | grep -F "$want" | one_line 160)"
     else
       missing="$missing $name"
@@ -357,8 +357,8 @@ EOF
   toklen="$(printf '%s\n' "$g" | sed -n 's/^TOKLEN=//p' | tr -d ' ' | head -n 1)"
   url="$(printf '%s\n' "$g" | sed -n 's/^URL=//p' | head -n 1)"
   echo "guest: URL=$url TOKLEN=$toklen files holding this run's key: [$keys] env: [$(printf '%s\n' "$g" | sed -n 's/^ENVKEYS=//p' | head -n 1)]"
-  if [ "$rc" = 0 ] && echo "$out" | grep -q "the client certificate $soon (route mtls) expires in" &&
-     echo "$out" | grep -q "brig secret update $soon --type tls" && ! echo "$out" | grep -q "the client certificate $cc" &&
+  if [ "$rc" = 0 ] && echo "$out" | gq "the client certificate $soon (route mtls) expires in" &&
+     echo "$out" | gq "brig secret update $soon --type tls" && ! echo "$out" | gq "the client certificate $cc" &&
      [ "$keys" = 0 ] && [ "${url#https://brig.internal}" != "$url" ] && [ "${toklen:-0}" -gt 20 ]; then
     res check Broker "$G_EXPIRY" pass "$(echo "$out" | grep 'expires in' | one_line 160); the guest holds the route URL and a token, and no file or variable carries the key"
   else
@@ -386,7 +386,7 @@ check_vend_presets() {
     rc=0
     out="$(bto 60 brig policy show --preset "$p" < /dev/null 2>&1)" || rc=$?
     echo "policy show --preset $p: exit $rc: $(echo "$out" | one_line 300)"
-    if [ "$rc" != 0 ] || ! echo "$out" | grep -q '^modes:' || ! echo "$out" | grep -q 'endpoint'; then
+    if [ "$rc" != 0 ] || ! echo "$out" | gq '^modes:' || ! echo "$out" | gq 'endpoint'; then
       bad="$bad $p:exit=$rc"
     fi
   done

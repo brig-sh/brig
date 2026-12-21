@@ -72,7 +72,7 @@ kv() { printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n 1 | tr -d '\r'; }
 broker_pids() {
   local p
   { pgrep -u "$(id -u)" -f '[b]rig-broker' 2> /dev/null || true; } | while read -r p; do
-    if [ "$(uname -s)" != Darwin ] || ps -o command= -p "$p" 2> /dev/null | grep -q -F "$HOME/"; then
+    if [ "$(uname -s)" != Darwin ] || ps -o command= -p "$p" 2> /dev/null | gq -F "$HOME/"; then
       echo "$p"
     fi
   done
@@ -151,7 +151,7 @@ EOF
   out="$(bto 60 brig policy show e2e-env < /dev/null 2>&1)" || rc=$?
   echo "policy show e2e-env: exit $rc"
   echo "$out"
-  if [ "$rc" = 0 ] && echo "$out" | grep -q '^kind: Policy' && echo "$out" | grep -q 'name: echo-1'; then
+  if [ "$rc" = 0 ] && echo "$out" | gq '^kind: Policy' && echo "$out" | gq 'name: echo-1'; then
     res check Policy "A v1alpha1 policy with a route loads (#516)" pass \
       "policy show prints it as kind: Policy, with route echo-1"
   else
@@ -171,7 +171,7 @@ EOF
   echo "policy check claude-code -n flat: exit $rc2"
   echo "$out2"
   run 60 brig policy detach e2e-flat claude-code -n flat < /dev/null || true
-  if [ "$rc2" != 0 ] && echo "$out2" | grep -q 'e2e-flat.yaml' && echo "$out2" | grep -q 'was removed in v0.7.0'; then
+  if [ "$rc2" != 0 ] && echo "$out2" | gq 'e2e-flat.yaml' && echo "$out2" | gq 'was removed in v0.7.0'; then
     res check Policy "policy check refuses a policy in the flat form, naming the file and the change (#749)" pass \
       "exit $rc2: $(echo "$out2" | grep 'removed in v0.7.0' | one_line 240)"
   else
@@ -227,7 +227,7 @@ EOF
     name="${bad%%|*}"
     want="${bad#*|}"
     # The reason is on the line that names the file.
-    if ! echo "$out" | grep -F "$name.yaml" | grep -q -F -- "$want"; then
+    if ! echo "$out" | grep -F "$name.yaml" | gq -F -- "$want"; then
       missing+="$name ($want); "
     fi
   done
@@ -244,8 +244,8 @@ EOF
   out="$(bto 60 brig policy show --preset claude-code < /dev/null 2>&1)" || rc=$?
   echo "policy show --preset claude-code: exit $rc"
   echo "$out"
-  if [ "$rc" = 0 ] && echo "$out" | grep -q 'upstream: https://api.anthropic.com' &&
-     echo "$out" | grep -q 'CLAUDE_CODE_OAUTH_TOKEN' && echo "$out" | grep -A3 '^modes:' | grep -q endpoint; then
+  if [ "$rc" = 0 ] && echo "$out" | gq 'upstream: https://api.anthropic.com' &&
+     echo "$out" | gq 'CLAUDE_CODE_OAUTH_TOKEN' && echo "$out" | grep -A3 '^modes:' | gq endpoint; then
     res check Policy "policy show --preset prints the claude-code route (#516)" pass \
       "upstream https://api.anthropic.com, CLAUDE_CODE_OAUTH_TOKEN for the session token, modes: endpoint"
   else
@@ -261,7 +261,7 @@ EOF
   echo "policy check claude-code -n relay: exit $rc"
   echo "$out"
   run 60 brig policy detach e2e-relay claude-code -n relay < /dev/null || true
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'route mode relay is not part of this build'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq 'route mode relay is not part of this build'; then
     res check Policy "policy check refuses a route in a mode this build does not serve (#521)" pass \
       "exit $rc: $(echo "$out" | grep 'relay is not part' | one_line 240)"
   else
@@ -337,7 +337,7 @@ check_broker() {
   dummy="e2e-dummy-$(rand_hex 16)"
   oauth_at="e2e-dummy-at-$(rand_hex 16)"
   oauth_rt="e2e-dummy-rt-$(rand_hex 16)"
-  if bto 60 brig secret ls < /dev/null 2> /dev/null | awk '{ print $1 }' | grep -qx claude-credentials; then
+  if bto 60 brig secret ls < /dev/null 2> /dev/null | awk '{ print $1 }' | gq -x claude-credentials; then
     # Never replace a real login. The files: drop is then not checked.
     cc_name="e2e-cc-$(rand_hex 4)"
   else
@@ -388,8 +388,8 @@ EOF
   out="$(bto 60 brig policy check claude-code -n rt < /dev/null 2>&1)" || rc=$?
   echo "policy check claude-code -n rt: exit $rc"
   echo "$out"
-  if [ "$rc" = 0 ] && echo "$out" | grep -q 'route echo .*mode endpoint' &&
-     echo "$out" | grep -q 'route anthropic .*preset claude-code' && echo "$out" | grep -q '^posture: isolated'; then
+  if [ "$rc" = 0 ] && echo "$out" | gq 'route echo .*mode endpoint' &&
+     echo "$out" | gq 'route anthropic .*preset claude-code' && echo "$out" | gq '^posture: isolated'; then
     res check Policy "policy check reports each route, its mode and the posture (#516, #521)" pass \
       "exit 0: $(echo "$out" | grep -E '^ *route [a-z]|^posture:' | one_line 240)"
   else
@@ -423,8 +423,8 @@ EOF
   sb="${sb%%/*}"
   local shape='^[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}$'
   local tok_ok=no cct_ok=no
-  printf '%s\n' "$tok" | grep -Eq "$shape" && tok_ok=yes
-  printf '%s\n' "$cct" | grep -Eq "$shape" && cct_ok=yes
+  printf '%s\n' "$tok" | gq -E "$shape" && tok_ok=yes
+  printf '%s\n' "$cct" | gq -E "$shape" && cct_ok=yes
   echo "guest: URL=$url ABU=$abu tokens: echo ${#tok} chars (shape $tok_ok), claude ${#cct} chars (shape $cct_ok);" \
     "ANTHROPIC_API_KEY=$akey SSL_CERT_FILE=$scf NODE_EXTRA_CA_CERTS=$nec CA certs=$ca .credentials.json $cred brig.internal=$dns curl=$(kv CURL "$g")"
   local drop_note="claude-credentials is not ours here, so the files: drop is not checked"
@@ -470,8 +470,8 @@ EOF
   local fwd_tok fwd_dummy
   fwd_tok="$(count_of "$tok" "$body")"
   fwd_dummy="$(count_of "$dummy" "$body")"
-  if [ "$code" = 200 ] && echo "$body" | grep -q '"x-e2e-credential":"\[redacted\]"' &&
-     echo "$body" | grep -q '"x-e2e-beta":"e2e-reviewed"' && ! echo "$body" | grep -q -i '"authorization"' &&
+  if [ "$code" = 200 ] && echo "$body" | gq '"x-e2e-credential":"\[redacted\]"' &&
+     echo "$body" | gq '"x-e2e-beta":"e2e-reviewed"' && ! echo "$body" | gq -i '"authorization"' &&
      [ "$fwd_tok" = 0 ] && [ "$fwd_dummy" = 0 ]; then
     res check Broker "$G_FWD" pass \
       "200 from $ECHO_ORIGIN/headers through https://brig.internal/$sb/r/echo: the upstream got x-e2e-credential, which the broker redacted on the way back as [redacted]; no Authorization reached it; X-E2e-Beta kept e2e-reviewed and dropped e2e-unreviewed; neither the token nor the dummy is in the answer"
@@ -490,7 +490,7 @@ EOF
   p_body="$(printf '%s\n' "$r" | sed -n 's/^BODY=//p' | sed -n 1p)"
   echo "GET /get: $p_code: $p_body"
   echo "POST /headers: $m_code"
-  if [ "$p_code" = 403 ] && echo "$p_body" | grep -q 'rule: *spec.routes\[echo\].request.allow.paths' &&
+  if [ "$p_code" = 403 ] && echo "$p_body" | gq 'rule: *spec.routes\[echo\].request.allow.paths' &&
      [ "$m_code" = 403 ] && grep -q 'check=request.allow.methods' "$BROKER_DIR/audit.log" &&
      grep -q 'check=request.allow.paths' "$BROKER_DIR/audit.log"; then
     res check Broker "$G_ALLOW" pass \
@@ -505,7 +505,7 @@ EOF
   c_code="$(kv HTTP "$r")"
   c_body="$(kv BODY "$r")"
   echo "token in the query: $c_code: $c_body"
-  if [ "$c_code" = 403 ] && echo "$c_body" | grep -q 'the session token was sent outside its carrier (route echo, in query' &&
+  if [ "$c_code" = 403 ] && echo "$c_body" | gq 'the session token was sent outside its carrier (route echo, in query' &&
      grep -q 'check=placeholder' "$BROKER_DIR/audit.log"; then
     res check Broker "$G_CARRIER" pass "403: $(echo "$c_body" | one_line 160); audit: check=placeholder"
   else
@@ -569,8 +569,8 @@ EOF
   echo "info --json broker: running $jrun, pid $jpid, transport $jtr, modes $jmodes, placeholder $jph; broker.pid names $pidf"
   local leak
   leak=$(( $(count_of "$dummy" "$info$infoj") + $(count_of "$oauth_at" "$info$infoj") + $(count_of "$tok" "$info$infoj") ))
-  if echo "$info" | grep -q 'transport brig.internal, routes echo, anthropic' && echo "$info" | grep -q "brig-broker pid $pidf on 127.0.0.1:" &&
-     echo "$info" | grep -q 'modes endpoint' && [ "$jrun" = true ] && [ "$jpid" = "$pidf" ] && [ "$jtr" = brig.internal ] &&
+  if echo "$info" | gq 'transport brig.internal, routes echo, anthropic' && echo "$info" | gq "brig-broker pid $pidf on 127.0.0.1:" &&
+     echo "$info" | gq 'modes endpoint' && [ "$jrun" = true ] && [ "$jpid" = "$pidf" ] && [ "$jtr" = brig.internal ] &&
      case ",$jmodes," in *,endpoint,*) true ;; *) false ;; esac && [ "${jph:-0}" -ge 1 ] 2> /dev/null && [ "$leak" = 0 ]; then
     res check Broker "$G_INFO" pass \
       "$(echo "$info" | one_line 300). --json: running, pid $jpid as broker.pid says, transport $jtr, modes $jmodes, placeholder refusals $jph. No dummy or token in either"
@@ -626,7 +626,7 @@ EOF
   [ -S "$(divert_sock "$sb")" ] || sock_after=gone
   alive="$(broker_pids | paste -s -d, -)"
   echo "after rm: divert socket $sock_after; brig-broker [$alive]; status: $(echo "$st_after" | one_line 200)"
-  if [ "$sock_after" = gone ] && ! echo "$st_after" | grep -q "\"$sb\"" && echo "$st_after" | grep -q 'brig-claude-code-rt2' && [ -n "$alive" ]; then
+  if [ "$sock_after" = gone ] && ! echo "$st_after" | gq "\"$sb\"" && echo "$st_after" | gq 'brig-claude-code-rt2' && [ -n "$alive" ]; then
     res check Broker "$G_RM" pass "the divert socket is gone, /status no longer lists $sb, and the broker stays up for claude-code@rt2"
   else
     res check Broker "$G_RM" fail "divert socket $sock_after; brig-broker [$alive]; /status: $(echo "$st_after" | one_line 200)"
@@ -641,7 +641,7 @@ EOF
   left="$(broker_pids | paste -s -d, -)"
   lastrow="$(bto 60 brig info claude-code@rt < /dev/null 2> /dev/null | grep -E '^BROKER' || true)"
   echo "after the last rm: brig-broker [$left] after $waited s; broker.pid $(ls "$BROKER_DIR/broker.pid" 2>&1); $lastrow"
-  if [ -z "$left" ] && [ ! -e "$BROKER_DIR/broker.pid" ] && echo "$lastrow" | grep -q 'brig-broker not running'; then
+  if [ -z "$left" ] && [ ! -e "$BROKER_DIR/broker.pid" ] && echo "$lastrow" | gq 'brig-broker not running'; then
     res check Broker "$G_LAST" pass "no brig-broker $waited s after the last brig rm, no broker.pid, and brig info says: brig-broker not running; the run starts it"
   else
     res check Broker "$G_LAST" fail "brig-broker [$left] after $waited s; broker.pid: $(ls "$BROKER_DIR/broker.pid" 2>&1); row: $(echo "$lastrow" | one_line 200)"
@@ -678,7 +678,7 @@ broker_missing_secret() {
   run 60 brig policy detach e2e-miss claude-code -n miss < /dev/null || true
   rm -f "$POLICY_DIR/e2e-miss.yaml"
   bto 60 brig rm claude-code@miss < /dev/null > /dev/null 2>&1 || true
-  if [ "$rc" = 6 ] && echo "$out" | grep -q "does not hold" && echo "$out" | grep -q -F "$miss" && [ -z "$ls" ]; then
+  if [ "$rc" = 6 ] && echo "$out" | gq "does not hold" && echo "$out" | gq -F "$miss" && [ -z "$ls" ]; then
     res check Broker "A run whose route secret is not in the store is refused with exit 6 (#519)" pass \
       "exit 6, nothing booted: $(echo "$out" | grep 'does not hold' | one_line 240)"
   else

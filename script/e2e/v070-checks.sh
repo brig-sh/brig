@@ -67,8 +67,8 @@ EOF
   out="$(bto 60 brig policy render-cilium "$f" < /dev/null 2>&1)" || rc=$?
   echo "policy render-cilium: exit $rc"
   echo "$out"
-  if [ "$rc" = 0 ] && echo "$out" | grep -q '^kind: CiliumNetworkPolicy' &&
-     echo "$out" | grep -q 'example.com' && echo "$out" | grep -q '169.254.0.0/16'; then
+  if [ "$rc" = 0 ] && echo "$out" | gq '^kind: CiliumNetworkPolicy' &&
+     echo "$out" | gq 'example.com' && echo "$out" | gq '169.254.0.0/16'; then
     res check Policy "$G_CNP" pass "exit 0: kind CiliumNetworkPolicy, example.com allowed, 169.254.0.0/16 denied"
   else
     res check Policy "$G_CNP" fail "exit $rc: $(echo "$out" | one_line 300)"
@@ -95,7 +95,7 @@ EOF
   echo "policy check claude-code -n pt: exit $rc"
   echo "$out"
   run 60 brig policy detach e2e-pt claude-code -n pt < /dev/null || true
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'passthrough'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq 'passthrough'; then
     res check Policy "$G_PT" pass "exit $rc: $(echo "$out" | grep -i 'passthrough' | one_line 240)"
   else
     res check Policy "$G_PT" fail "exit $rc: $(echo "$out" | one_line 300)"
@@ -108,7 +108,7 @@ EOF
   echo "policy check codex -n mcpx: exit $rc"
   echo "$out"
   run 60 brig policy detach e2e-mcpx codex -n mcpx < /dev/null || true
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'serves only to claude-code'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq 'serves only to claude-code'; then
     res check Policy "$G_MCPX" pass "exit $rc: $(echo "$out" | grep 'claude-code' | one_line 240)"
   else
     res check Policy "$G_MCPX" fail "exit $rc: $(echo "$out" | one_line 300)"
@@ -117,7 +117,7 @@ EOF
 
   rc=0
   out="$(bto 60 brig agent ls < /dev/null 2>&1)" || rc=$?
-  if [ "$rc" = 0 ] && echo "$out" | awk '{ print $1 }' | grep -qx pi; then
+  if [ "$rc" = 0 ] && echo "$out" | awk '{ print $1 }' | gq -x pi; then
     res check Profile "$G_PI" pass "brig agent ls lists pi: $(echo "$out" | awk '$1 == "pi"' | one_line 200)"
   else
     res check Profile "$G_PI" fail "exit $rc: $(echo "$out" | one_line 300)"
@@ -234,7 +234,7 @@ check_mcp() {
     res check MCP "$G_SCAN" fail "guest hits $hits in ${#dump} bytes; broker log hits $lhits"
   fi
 
-  if echo "$host" | grep -Eq '^claude-code-mcp-[0-9a-f]{8}$'; then
+  if echo "$host" | gq -E '^claude-code-mcp-[0-9a-f]{8}$'; then
     res check Runtime "$G_HOST" pass "hostname in the guest: $host"
   else
     res check Runtime "$G_HOST" fail "hostname in the guest: [$host], want claude-code-mcp-<8 hex digits>"
@@ -250,8 +250,8 @@ check_mcp() {
   echo "revoked: $(echo "$listed" | one_line 200)"
   echo "sh while revoked: exit $r2: $(echo "$o2" | one_line 300)"
   echo "sh after reinstate: exit $r3: $(echo "$o3" | one_line 200)"
-  if [ "$r1" = 0 ] && echo "$listed" | grep -q "$sb" && [ "$r2" != 0 ] && echo "$o2" | grep -qi 'revoked' &&
-     echo "$o3" | grep -q 'E2E_BACK=yes'; then
+  if [ "$r1" = 0 ] && echo "$listed" | gq "$sb" && [ "$r2" != 0 ] && echo "$o2" | gq -i 'revoked' &&
+     echo "$o3" | gq 'E2E_BACK=yes'; then
     res check Broker "$G_REV" pass "revoke exit 0 and listed; brig sh while revoked exit $r2: $(echo "$o2" | grep -i revoked | one_line 200); reinstate lets brig sh in"
   else
     res check Broker "$G_REV" fail "revoke exit $r1, listed: $(echo "$listed" | grep -c "$sb"); sh while revoked exit $r2: $(echo "$o2" | one_line 200); after reinstate: $(echo "$o3" | one_line 120)"

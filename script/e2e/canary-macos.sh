@@ -114,6 +114,12 @@ run() {
   return "$rc"
 }
 
+# gq ARGS...: grep ARGS with no output, for a test. Not grep -q: under
+# pipefail, a grep -q that exits at its first match can leave the writer of
+# the pipe on SIGPIPE, and the pipeline then fails although the line was
+# there. On an Ubuntu 24.04 VM, `echo "$x" | grep -q` failed 48 times in 20000.
+gq() { grep "$@" > /dev/null; }
+
 # unpty: what a terminal shows of the pty output on stdin, line by line: the
 # text after the last carriage return, with no control sequence. With TERM
 # set, brig draws its progress on the pty as \r\033[K<frame>, and the clear
@@ -250,7 +256,7 @@ setup() {
   # newest hull@main channel build, or the one E2E_HULL_CHANNEL names.
   local rel tag url sums
   if [ -n "${E2E_HULL_CHANNEL:-}" ]; then
-    if ! printf '%s\n' "$E2E_HULL_CHANNEL" | grep -Eq '^channel-main-[0-9A-Za-z.-]+$'; then
+    if ! printf '%s\n' "$E2E_HULL_CHANNEL" | gq -E '^channel-main-[0-9A-Za-z.-]+$'; then
       echo "E2E_HULL_CHANNEL must name a channel-main- tag, not $E2E_HULL_CHANNEL"
       return 1
     fi
@@ -306,7 +312,7 @@ for a in r["assets"]:
   # pipefail would take its SIGPIPE for the answer.
   local gwhelp
   gwhelp="$(tmo 30 hull network-gateway --help < /dev/null 2>&1 || true)"
-  if printf '%s\n' "$gwhelp" | grep -Eq '^[[:space:]]*--divert([[:space:]=,]|$)'; then
+  if printf '%s\n' "$gwhelp" | gq -E '^[[:space:]]*--divert([[:space:]=,]|$)'; then
     res check Install "hull's network-gateway takes --divert, which routes need" pass \
       "hull ${tag#channel-main-} lists --divert host:port=socket"
   else
@@ -422,7 +428,7 @@ gate_gatekeeper() {
   echo "$spctl"
   local note
   note="Quarantined $tag answered in $(dt "$t0" "$t1") s (exit $rc): $(echo "$out" | one_line 120). spctl: $(echo "$spctl" | sed "s|$dir/||" | one_line 160)"
-  if [ "$rc" = 0 ] && echo "$out" | grep -q "${head:0:7}"; then
+  if [ "$rc" = 0 ] && echo "$out" | gq "${head:0:7}"; then
     res gate gatekeeper pass "$note"
   else
     res gate gatekeeper fail "$note"
@@ -452,7 +458,7 @@ check_profiles() {
       ubuntu | claude-code) ;;
       *) run 300 hull rmi "$img" || true ;;
     esac
-    if [ "$rc_run" = 0 ] && [ "$rc_sh" = 0 ] && echo "$out" | grep -q "/$bin\$"; then
+    if [ "$rc_run" = 0 ] && [ "$rc_sh" = 0 ] && echo "$out" | gq "/$bin\$"; then
       res check Profiles "$p boots" pass "brig run -d in $(dt "$t0" "$t1") s, pull included; guest: $(echo "$out" | one_line 200)"
     else
       res check Profiles "$p boots" fail "run exit $rc_run, sh exit $rc_sh; guest: $(echo "$out" | one_line 200)"
@@ -461,7 +467,7 @@ check_profiles() {
   local c rc_c=0
   c="$(tmo 120 brig run -d cursor < /dev/null 2>&1)" || rc_c=$?
   echo "cursor: exit $rc_c: $c"
-  if [ "$rc_c" != 0 ] && echo "$c" | grep -q 'do not publish an image'; then
+  if [ "$rc_c" != 0 ] && echo "$c" | gq 'do not publish an image'; then
     res check Profiles "cursor refuses by name" pass "$(echo "$c" | head -n 1)"
   else
     res check Profiles "cursor refuses by name" fail "exit $rc_c: $(echo "$c" | one_line 200)"
@@ -544,7 +550,7 @@ check_shell_removed() {
   out="$(printf '%s' "$out" | tr -d '\r\b' | sed 's/^\^D//')"
   echo "brig shell ubuntu: exit $rc: $out"
   ls="$(tmo 30 brig ls -q < /dev/null | grep -v '^(none' || true)"
-  if [ "$rc" = 2 ] && echo "$out" | grep -q 'was removed' && [ -z "$ls" ]; then
+  if [ "$rc" = 2 ] && echo "$out" | gq 'was removed' && [ -z "$ls" ]; then
     res check CLI "brig shell exits 2 and starts nothing (#341)" pass "exit 2: $(echo "$out" | one_line 120)"
   else
     res check CLI "brig shell exits 2 and starts nothing (#341)" fail "exit $rc: $(echo "$out" | one_line 200); brig ls: [$ls]"
@@ -601,7 +607,7 @@ check_postures() {
   echo "$err"
   p="$(gsh claude-code@poff "$PROBE")" || true
   w="$(echo "$err" | grep -A2 'started with the offline posture' || true)"
-  if [ "$rc" = 0 ] && echo "$w" | grep -q 'brig restarts it' && [ "$(probe_field "$p" MARKER)" = NONE ] && [ "$(probe_field "$p" EGRESS_HTTP)" = 200 ]; then
+  if [ "$rc" = 0 ] && echo "$w" | gq 'brig restarts it' && [ "$(probe_field "$p" MARKER)" = NONE ] && [ "$(probe_field "$p" EGRESS_HTTP)" = 200 ]; then
     res check Network "--network shared restarts it, with the warning (#342)" pass "$(echo "$w" | one_line 240). New guest (no marker), HTTP 200"
   else
     res check Network "--network shared restarts it, with the warning (#342)" fail "exit $rc; warning: [$(echo "$w" | one_line 160)]; guest: $(echo "$p" | one_line 120)"
@@ -611,7 +617,7 @@ check_postures() {
   local vz vz_rc=0
   vz="$(tmo 120 env BRIG_HYPERVISOR=vz brig run -d ubuntu@vz --network isolated < /dev/null 2>&1)" || vz_rc=$?
   echo "vz: exit $vz_rc: $vz"
-  if [ "$vz_rc" != 0 ] && echo "$vz" | grep -q 'hvi backend' && [ -z "$(hull_rows)" ]; then
+  if [ "$vz_rc" != 0 ] && echo "$vz" | gq 'hvi backend' && [ -z "$(hull_rows)" ]; then
     res check Network "vz refuses --network isolated by name" pass "exit $vz_rc: $(echo "$vz" | one_line 160)"
   else
     res check Network "vz refuses --network isolated by name" fail "exit $vz_rc: $(echo "$vz" | one_line 200)"
@@ -697,7 +703,7 @@ check_symlink() {
     rc=0
     out="$(tmo 300 brig run ubuntu@victim "$target" -d < /dev/null 2>&1)" || rc=$?
     echo "brig run ubuntu@victim $target: exit $rc: $out"
-    if [ "$rc" != 0 ] && echo "$out" | grep -q 'refusing to use'; then
+    if [ "$rc" != 0 ] && echo "$out" | gq 'refusing to use'; then
       refused=$((refused + 1))
     fi
     tmo 60 brig rm ubuntu@victim < /dev/null > /dev/null 2>&1 || true
@@ -742,7 +748,7 @@ check_brigd_lock() {
   rc=0
   out="$(tmo 30 "$BIN/brigd" --socket "$d/sock" < /dev/null 2>&1)" || rc=$?
   echo "symlink at the lock path: exit $rc: $out"
-  if [ "$rc" != 0 ] && echo "$out" | grep -qiE 'symlink|planted'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq -iE 'symlink|planted'; then
     refused=$((refused + 1))
   fi
   rm -f "$d/sock.lock" "$d/sock"
@@ -751,7 +757,7 @@ check_brigd_lock() {
   rc=0
   out="$(tmo 30 "$BIN/brigd" --socket "$d/sock" < /dev/null 2>&1)" || rc=$?
   echo "hard link at the lock path: exit $rc: $out"
-  if [ "$rc" != 0 ] && echo "$out" | grep -qi 'hard link'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq -i 'hard link'; then
     refused=$((refused + 1))
   fi
   rm -f "$d/sock.lock" "$d/sock"
@@ -985,7 +991,7 @@ check_creds() {
   sneaky="$(env_field "$out" E2E_SNEAKY)"
   denied="$(env_field "$out" ANTHROPIC_API_KEY)"
   if [ "$rc" = 0 ] && [ "$fwd" = "$E2E_FWD" ] && [ "$sneaky" = UNSET ] && [ "$denied" = UNSET ] &&
-     echo "$err" | grep -q 'not forwarding ANTHROPIC_API_KEY'; then
+     echo "$err" | gq 'not forwarding ANTHROPIC_API_KEY'; then
     res check Credentials "Only the variables brig is told to forward reach the guest (#236)" pass \
       "E2E_FWD, named in BRIG_FORWARD_ENV, arrived. E2E_SNEAKY, set and never named, did not. ANTHROPIC_API_KEY, named but on the claude-code denylist, did not, and brig said so"
   else
@@ -1006,7 +1012,7 @@ check_agent_rm() {
   run 300 brig rm e2e-rm || true
   out2="$(tmo 120 brig agent rm e2e-rm < /dev/null 2>&1)" || rc2=$?
   echo "agent rm after brig rm: exit $rc2: $out2"
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'still has sandboxes' && echo "$out" | grep -q 'brig rm e2e-rm' &&
+  if [ "$rc" != 0 ] && echo "$out" | gq 'still has sandboxes' && echo "$out" | gq 'brig rm e2e-rm' &&
      [ "$kept" = yes ] && [ "$rc2" = 0 ] && [ ! -e "$f" ]; then
     res check CLI "agent rm refuses while a sandbox of the profile exists (#367)" pass \
       "exit $rc with brig-e2e-rm up, the file kept and brig rm e2e-rm named; after brig rm, agent rm removed $f"
@@ -1040,9 +1046,9 @@ check_files_mode() {
   grep -n 'mode:' "$f"
   out="$(tmo 300 brig run -d e2e-mode < /dev/null 2>&1)" || rc=$?
   echo "brig run e2e-mode with mode 0640: exit $rc: $out"
-  if echo "$ls" | grep -qw e2e-mode && ! echo "$ls" | grep -q unusable &&
-     [ "$rc" != 0 ] && echo "$out" | grep -q 'mode must be a quoted string' && echo "$out" | grep -qF "$(basename "$f")" &&
-     ! tmo 60 brig ls -q < /dev/null 2> /dev/null | grep -q '^e2e-mode'; then
+  if echo "$ls" | gq -w e2e-mode && ! echo "$ls" | gq unusable &&
+     [ "$rc" != 0 ] && echo "$out" | gq 'mode must be a quoted string' && echo "$out" | gq -F "$(basename "$f")" &&
+     ! tmo 60 brig ls -q < /dev/null 2> /dev/null | gq '^e2e-mode'; then
     res check Profile "An unquoted files: mode is refused, and a quoted one parses (#453)" pass \
       "\"0640\" listed; 0640: exit $rc, no sandbox: $(echo "$out" | grep 'quoted' | one_line 200)"
   else
@@ -1057,8 +1063,8 @@ check_files_mode() {
   echo "brig run ubuntu@mode with an override that has mode 0640: exit $rc2: $out2"
   ok="$(gsh ubuntu@mode 'echo mode-ok')" || true
   said="$(echo "$out2" | grep -E 'unusable|quoted' | one_line 240 || true)"
-  if [ "$rc2" = 0 ] && echo "$out2" | grep -q 'mode must be a quoted string' && echo "$out2" | grep -qF "$(basename "$o")" &&
-     echo "$ok" | grep -qx mode-ok; then
+  if [ "$rc2" = 0 ] && echo "$out2" | gq 'mode must be a quoted string' && echo "$out2" | gq -F "$(basename "$o")" &&
+     echo "$ok" | gq -x mode-ok; then
     res check Profile "An override with an unquoted mode is ignored, and the built-in runs (#453)" pass \
       "exit 0, the built-in ubuntu answered: $said"
   else
@@ -1077,7 +1083,7 @@ check_policy_refusals() {
   run 60 brig policy attach e2e-deny claude-code -n pvz
   vz="$(tmo 120 env BRIG_HYPERVISOR=vz brig run -d claude-code@pvz --mem 2048 < /dev/null 2>&1)" || vz_rc=$?
   echo "vz: exit $vz_rc: $vz"
-  if [ "$vz_rc" != 0 ] && echo "$vz" | grep -q 'hull on vz cannot enforce the egress policy' && [ -z "$(hull_rows)" ]; then
+  if [ "$vz_rc" != 0 ] && echo "$vz" | gq 'hull on vz cannot enforce the egress policy' && [ -z "$(hull_rows)" ]; then
     res check Policy "A policy on vz is refused before boot, naming the backend (#237)" pass "exit $vz_rc: $(echo "$vz" | one_line 200)"
   else
     res check Policy "A policy on vz is refused before boot, naming the backend (#237)" fail "exit $vz_rc; hull ps: [$(hull_rows | one_line 120)]; $(echo "$vz" | one_line 300)"
@@ -1105,7 +1111,7 @@ EOS
   run 60 brig policy attach e2e-deny claude-code -n pprobe
   out="$(tmo 900 env BRIG_RUNTIME_BIN="$bp/hull" brig run -d claude-code@pprobe --mem 2048 < /dev/null 2>&1)" || rc=$?
   echo "failing probe: exit $rc: $out"
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'whether hull on hvi enforces the egress policy is unknown' && [ -z "$(hull_rows)" ]; then
+  if [ "$rc" != 0 ] && echo "$out" | gq 'whether hull on hvi enforces the egress policy is unknown' && [ -z "$(hull_rows)" ]; then
     res check Policy "A policy boot is refused when the gateway probe fails (#171)" pass "exit $rc, no instance: $(echo "$out" | grep 'is unknown' | one_line 240 || true)"
   else
     res check Policy "A policy boot is refused when the gateway probe fails (#171)" fail "exit $rc; hull ps: [$(hull_rows | one_line 120)]; $(echo "$out" | one_line 300)"
@@ -1127,7 +1133,7 @@ check_posture_info() {
   echo "with the policy: $before"
   echo "after detach: $after"
   run 300 brig rm claude-code@pinfo || true
-  if echo "$before" | grep -q isolated && echo "$after" | grep -qF "$want"; then
+  if echo "$before" | gq isolated && echo "$after" | gq -F "$want"; then
     res check Network "brig info names the posture a running sandbox has (#368)" pass \
       "isolated by a policy, then the policy detached: $(echo "$after" | one_line 160)"
   else
@@ -1177,7 +1183,7 @@ check_shared_gateway() {
   gsh ubuntu@gw2 "$SRV" > /dev/null || true
   t="$(first_answer "$port" 60)"
   now="$(gw_pids)"
-  if [ "$rc" = 0 ] && gone "$old" && [ -n "$t" ] && echo "$now" | grep -q -- '--api'; then
+  if [ "$rc" = 0 ] && gone "$old" && [ -n "$t" ] && echo "$now" | gq -- '--api'; then
     res check Network "A boot replaces the gateway an older brig left (#366)" pass \
       "pid $old, started without --api, was stopped; the new gateway has --api, and 127.0.0.1:$port answered after $t s"
   else
@@ -1201,7 +1207,7 @@ guest_fetch() {
   t0="$(now)"
   while :; do
     out="$(gsh "$ref" "$(fetch_txt "$ip")")" || true
-    if echo "$out" | grep -q hello-from-guest ||
+    if echo "$out" | gq hello-from-guest ||
        ! awk -v t="$(dt "$t0" "$(now)")" -v m="$s" 'BEGIN { exit !(t < m) }'; then
       echo "$out"
       return 0
@@ -1216,7 +1222,7 @@ check_reach() {
     rc=0
     out="$(tmo 120 env BRIG_HYPERVISOR=$hv brig run -d "ubuntu@iso-$hv" --network isolated < /dev/null 2>&1)" || rc=$?
     echo "$hv: exit $rc: $out"
-    if [ "$rc" != 0 ] && echo "$out" | grep -q 'separate hosts' && [ -z "$(hull_rows)" ]; then
+    if [ "$rc" != 0 ] && echo "$out" | gq 'separate hosts' && [ -z "$(hull_rows)" ]; then
       refused=$((refused + 1))
     fi
     ev+="$hv: exit $rc; "
@@ -1237,10 +1243,10 @@ check_reach() {
   got="$(guest_fetch ubuntu@rb "$ip_a" 30)"
   run 300 brig rm ubuntu@ra || true
   run 300 brig rm ubuntu@rb || true
-  if echo "$got" | grep -q hello-from-guest; then
+  if echo "$got" | gq hello-from-guest; then
     res check Network "Shared sandboxes on hvi reach each other, as docs/security.md says (#364)" pass \
       "ubuntu@rb fetched http://$ip_a:8000/, which only ubuntu@ra serves"
-  elif ! echo "$ctl" | grep -q hello-from-guest; then
+  elif ! echo "$ctl" | gq hello-from-guest; then
     res check Network "Shared sandboxes on hvi reach each other, as docs/security.md says (#364)" fail \
       "the listener in ubuntu@ra did not answer from inside it, so nothing was measured: $(echo "$ctl" | one_line 160)"
   else
@@ -1279,7 +1285,7 @@ check_cosign_hang() {
   t1="$(now)"
   echo "brig run claude-code@cos, shipped policy: exit $rc after $(dt "$t0" "$t1") s: $out"
   echo "the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 200)]"
-  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | grep -q 'verified'; then
+  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | gq 'verified'; then
     res check Verify "$G_SHIP" pass "exit 0 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require: $(echo "$out" | grep verified | one_line 120); docker-credential-e2ehang never ran"
   else
     res check Verify "$G_SHIP" fail "exit $rc after $(dt "$t0" "$t1") s; the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 120)]; $(echo "$out" | one_line 300)"
@@ -1297,7 +1303,7 @@ check_cosign_hang() {
   sleep 2
   left="$(pgrep -fl 'docker-credential-e2ehang' || true)"
   ls="$(tmo 30 brig ls -q < /dev/null 2> /dev/null | grep -v '^(none' || true)"
-  if [ "$rc" = 5 ] && echo "$out" | grep -q 'It waits on docker-credential-e2ehang' && [ -e "$d/called" ] && [ -z "$left" ] && [ -z "$ls" ]; then
+  if [ "$rc" = 5 ] && echo "$out" | gq 'It waits on docker-credential-e2ehang' && [ -e "$d/called" ] && [ -z "$left" ] && [ -z "$ls" ]; then
     res check Verify "$G_HANG" pass \
       "exit 5 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require, naming docker-credential-e2ehang; no helper process and no sandbox left"
   else
@@ -1329,7 +1335,7 @@ check_boot_fetch_dockercfg() {
   t1="$(now)"
   echo "brig run ubuntu@fetch with an empty HULL_BOOT_ASSETS: exit $rc after $(dt "$t0" "$t1") s: $out"
   echo "the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 200)]"
-  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | grep -q 'kernel and initrd downloaded'; then
+  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | gq 'kernel and initrd downloaded'; then
     res check Verify "$G" pass "exit 0 after $(dt "$t0" "$t1") s: the bundle was fetched into an empty directory, and docker-credential-e2ehang never ran"
   else
     res check Verify "$G" fail "exit $rc after $(dt "$t0" "$t1") s; the helper was asked: $([ -e "$d/called" ] && echo yes || echo no). hull assets pull runs with brig's DOCKER_CONFIG and no deadline: $(echo "$out" | tail -n 3 | one_line 240)"
@@ -1401,7 +1407,7 @@ check_boot_digests() {
   ref0="$(field ref < "$a/provenance.json" 2> /dev/null || true)"
   if ! $pinned; then
     res check Verify "${BOOT_DIGEST_CHECKS[0]}" skip "brig at $head fetches the boot bundle by its tag"
-  elif [ "$r0" = 0 ] && echo "$o0" | grep -q 'image and boot assets verified' && [ "${ref0#*@sha256:}" != "$ref0" ]; then
+  elif [ "$r0" = 0 ] && echo "$o0" | gq 'image and boot assets verified' && [ "${ref0#*@sha256:}" != "$ref0" ]; then
     res check Verify "${BOOT_DIGEST_CHECKS[0]}" pass \
       "an empty directory under require: exit 0, image and boot assets verified; hull's record names $ref0"
   else
@@ -1416,7 +1422,7 @@ check_boot_digests() {
     before="$(shasum -a 256 "$a/Image" | cut -c1-64)"
     o1="$(boot_try warn ubuntu@bd HULL_BOOT_ASSETS="$a")" || w1=$?
     after="$(shasum -a 256 "$a/Image" | cut -c1-64)"
-    if [ "$w1" = 5 ] && echo "$o1" | grep -q 'are not the bundle that verified' && [ "$before" = "$after" ]; then
+    if [ "$w1" = 5 ] && echo "$o1" | gq 'are not the bundle that verified' && [ "$before" = "$after" ]; then
       res check Verify "${BOOT_DIGEST_CHECKS[1]}" pass \
         "one byte appended to Image: exit 5 under warn, and the file is still the changed one. $(echo "$o1" | grep refusing | one_line 200)"
     else
@@ -1428,7 +1434,7 @@ check_boot_digests() {
   local r2=0 o2
   cp -R "$a" "$n"
   o2="$(boot_try require claude-code@bd BRIG_BOOT_ASSETS="$n")" || r2=$?
-  if [ "$r2" = 5 ] && echo "$o2" | grep -q 'BRIG_BOOT_ASSETS names' && echo "$o2" | grep -q 'BRIG_VERIFY=require'; then
+  if [ "$r2" = 5 ] && echo "$o2" | gq 'BRIG_BOOT_ASSETS names' && echo "$o2" | gq 'BRIG_VERIFY=require'; then
     res check Verify "${BOOT_DIGEST_CHECKS[2]}" pass "a named copy with the changed Image: exit 5 under require, before hull"
   else
     res check Verify "${BOOT_DIGEST_CHECKS[2]}" fail "exit $r2; $(echo "$o2" | one_line 300)"
@@ -1449,7 +1455,7 @@ check_boot_digests() {
   if [ -n "$old" ] && [ "$old" = "$new" ] && [ "$w3" = 0 ]; then
     res check Verify "${BOOT_DIGEST_CHECKS[3]}" skip "the moving tag still names $OLD_BUNDLE ($old)"
   elif [ "$w3" = 0 ] && [ -n "$old" ] && [ "$new" != "$old" ] && [ "${ref3#*@sha256:}" != "$ref3" ] &&
-       echo "$o3" | grep -q 'boot assets verified'; then
+       echo "$o3" | gq 'boot assets verified'; then
     res check Verify "${BOOT_DIGEST_CHECKS[3]}" pass \
       "$OLD_BUNDLE (${old:0:19}) in the directory: warn boots, boot assets verified, and hull's record now names $ref3"
   else
@@ -1488,7 +1494,7 @@ broker_store_up() {
     fi
     /usr/bin/security set-keychain-settings "$KEYCHAIN" >&2 || true
   fi
-  if ! /usr/bin/security default-keychain -d user 2> /dev/null | grep -q -F "\"$SCRATCH/"; then
+  if ! /usr/bin/security default-keychain -d user 2> /dev/null | gq -F "\"$SCRATCH/"; then
     echo "the default keychain is not the scratch HOME's, so no secret is written: $(/usr/bin/security default-keychain -d user 2>&1 | one_line 160)"
     return 1
   fi
@@ -1550,7 +1556,7 @@ EOS
   run 60 brig policy attach e2e-route claude-code -n nodiv
   out="$(tmo 300 env BRIG_RUNTIME_BIN="$bp/hull" brig run -d claude-code@nodiv --mem 2048 < /dev/null 2>&1)" || rc=$?
   echo "a hull without --divert: exit $rc: $out"
-  if [ "$rc" = 7 ] && echo "$out" | grep -q 'has no --divert' && echo "$out" | grep -q 'Upgrade hull' &&
+  if [ "$rc" = 7 ] && echo "$out" | gq 'has no --divert' && echo "$out" | gq 'Upgrade hull' &&
      [ -z "$(hull_rows)" ] && [ -z "$(broker_pids)" ]; then
     res check Broker "$G" pass "exit 7, no instance and no brig-broker: $(echo "$out" | grep 'no --divert' | one_line 240)"
   else

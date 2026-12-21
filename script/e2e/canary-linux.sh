@@ -51,7 +51,7 @@ EXEC_N=100
 HOST="${E2E_HOST:-linux}"
 RUNTIME_OVERRIDE="${BRIG_RUNTIME_VERSION:-}"
 if [ -n "$RUNTIME_OVERRIDE" ] &&
-   ! printf '%s\n' "$RUNTIME_OVERRIDE" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'; then
+   ! printf '%s\n' "$RUNTIME_OVERRIDE" | gq -E '^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'; then
   echo "canary-linux: BRIG_RUNTIME_VERSION must look like v0.1.0 or v0.1.0-rc10, not $RUNTIME_OVERRIDE" >&2
   exit 2
 fi
@@ -98,6 +98,12 @@ run() {
   echo "[exit $rc]"
   return "$rc"
 }
+
+# gq ARGS...: grep ARGS with no output, for a test. Not grep -q: under
+# pipefail, a grep -q that exits at its first match can leave the writer of
+# the pipe on SIGPIPE, and the pipeline then fails although the line was
+# there. On an Ubuntu 24.04 VM, `echo "$x" | grep -q` failed 48 times in 20000.
+gq() { grep "$@" > /dev/null; }
 
 # unpty: what a terminal shows of the pty output on stdin, line by line: the
 # text after the last carriage return, with no control sequence. With TERM
@@ -431,7 +437,7 @@ check_doctor_linux() {
     res check Install "$G_ROWS" fail "exit $rc; not ok or absent:$missing; ok: $okrows"
   fi
   row="$(echo "$out" | awk '$2 == "rootfs"' | head -n 1)"
-  if echo "$row" | grep -q '^ *ok *rootfs *overlay root available'; then
+  if echo "$row" | gq '^ *ok *rootfs *overlay root available'; then
     res check Install "$G_ROOTFS" pass "$(echo "$row" | one_line 160)"
   else
     res check Install "$G_ROOTFS" fail "rootfs row: [$(echo "$row" | one_line 160)]"
@@ -447,7 +453,7 @@ check_doctor_qemu() {
   qemu="$(BRIG_HYPERVISOR=qemu run 120 brig doctor 2>&1 || true)"
   drow="$(echo "$def" | awk '$2 == "devices"' | head -n 1)"
   qrow="$(echo "$qemu" | awk '$2 == "devices"' | head -n 1)"
-  if [ -z "$drow" ] && echo "$qrow" | grep -q '^ *ok *devices .*/dev/vhost-vsock'; then
+  if [ -z "$drow" ] && echo "$qrow" | gq '^ *ok *devices .*/dev/vhost-vsock'; then
     res check Install "$G" pass "default: no devices row; BRIG_HYPERVISOR=qemu: $(echo "$qrow" | one_line 160)"
   else
     res check Install "$G" fail "default devices row: [$(echo "$drow" | one_line 160)]; qemu: [$(echo "$qrow" | one_line 160)]"
@@ -465,7 +471,7 @@ check_pin_latest() {
   pin="$(sed -n 's/^RUNTIME_VERSION=//p' "$REPO/install.sh")"
   latest="$(GH_TOKEN="${E2E_GH_TOKEN:-}" timeout 60 gh release view -R NOFireAI/brig-standalone-linux --json tagName -q .tagName 2>&1 || true)"
   echo "install.sh pins $pin; Latest is $latest"
-  if [ -z "$pin" ] || ! printf '%s\n' "$latest" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'; then
+  if [ -z "$pin" ] || ! printf '%s\n' "$latest" | gq -E '^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'; then
     res check Install "$G" fail "pin [$pin], newest release [$(echo "$latest" | one_line 120)]"
   elif [ "$pin" = "$latest" ]; then
     res check Install "$G" pass "$pin is the pin and the newest release"
@@ -499,7 +505,7 @@ gate_home() {
 
   local where="removed from the store first"
   [ "$had" = yes ] || where="not in the store"
-  if [ "$rc" = 0 ] && [ "$pulled" -gt 0 ] && image_present "$ref" && echo "$out" | grep -q '^HOME='; then
+  if [ "$rc" = 0 ] && [ "$pulled" -gt 0 ] && image_present "$ref" && echo "$out" | gq '^HOME='; then
     res gate home pass "ubuntu:latest $where, then pulled by brig run (${size:-size not printed}) with DOCKER_CONFIG unset. Booted in $(dt "$t0" "$t1") s and answered."
   else
     local why
@@ -566,10 +572,10 @@ gate_claude() {
     fs="$(echo "$so" | grep -v "^ok-$i\$" | tail -n 1 || true)"
     echo "$fs" >> "$OUT/claude-fs.txt"
     echo "boot $i: run exit $rc_run in $(dt "$t0" "$t1") s, sh exit $rc_sh, rm exit $rc_rm, /brig/claude on [$fs]"
-    if printf '%s\n%s\n' "$ro" "$so" | grep -E "$REFUSAL" | grep -q 'claude'; then
+    if printf '%s\n%s\n' "$ro" "$so" | grep -E "$REFUSAL" | gq 'claude'; then
       refusals=$((refusals + 1))
       printf '%s\n%s\n' "$ro" "$so" | grep -E "$REFUSAL" | sed 's/^/  refusal: /'
-    elif [ "$rc_run" != 0 ] || [ "$rc_sh" != 0 ] || ! echo "$so" | grep -q "^ok-$i\$"; then
+    elif [ "$rc_run" != 0 ] || [ "$rc_sh" != 0 ] || ! echo "$so" | gq "^ok-$i\$"; then
       failures=$((failures + 1))
       echo "  run said: $(echo "$ro" | one_line 300)"
       echo "  sh said: $(echo "$so" | one_line 300)"
@@ -650,9 +656,9 @@ gate_nosudo() {
   local problems=""
   [ "$rc" != 0 ] || problems+="the installer exited 0; "
   case "$rc" in 124 | 137) problems+="the installer timed out after 600 s; " ;; esac
-  echo "$out" | grep -q 'is not set up for a rootless brig' || problems+="no 'not set up' error; "
+  echo "$out" | gq 'is not set up for a rootless brig' || problems+="no 'not set up' error; "
   [ "$lines" -gt 2 ] || problems+="no block of commands for root; "
-  ! echo "$out" | grep -q -i -E 'password for|\[sudo\]' || problems+="a sudo prompt appeared; "
+  ! echo "$out" | gq -i -E 'password for|\[sudo\]' || problems+="a sudo prompt appeared; "
   ! grep -q -E 'bundle\.tar\.gz|brig-standalone-.*\.tar\.gz' "$OUT/nosudo-watch.txt" || problems+="the bundle tarball was downloaded; "
   ! sudo test -e "/home/$u/.local/share/brig" || problems+="/home/$u/.local/share/brig exists; "
 
@@ -748,7 +754,7 @@ check_bundle_record() {
   other="$(release_sig "$g" '^https://github\.com/brig-sh/brig/')" || true
   echo "release identity $id: $good"
   echo "brig's release identity: $other"
-  if [ "$good" = "Verified OK" ] && echo "$other" | grep -q 'none of the expected identities matched'; then
+  if [ "$good" = "Verified OK" ] && echo "$other" | gq 'none of the expected identities matched'; then
     res check Install "The release's signature on that record verifies" pass \
       "cosign verify-blob: Verified OK against install.sh's RUNTIME_SIG_IDENTITY; brig's own release identity is refused"
   else
@@ -803,7 +809,7 @@ check_profiles() {
       ubuntu | claude-code) ;;
       *) rk rmi -f "$img" > /dev/null || true ;;
     esac
-    if [ "$rc_run" = 0 ] && [ "$rc_sh" = 0 ] && echo "$out" | grep -q "/$bin\$"; then
+    if [ "$rc_run" = 0 ] && [ "$rc_sh" = 0 ] && echo "$out" | gq "/$bin\$"; then
       res check Profiles "$p boots" pass "brig run -d in $(dt "$t0" "$t1") s; guest: $(echo "$out" | one_line 200)"
     else
       res check Profiles "$p boots" fail "run exit $rc_run, sh exit $rc_sh; guest: $(echo "$out" | one_line 200)"
@@ -815,8 +821,8 @@ check_profiles() {
   c="$(timeout 120 brig run -d cursor 2>&1)" || rc_c=$?
   echo "claude-desktop: exit $rc_d: $d"
   echo "cursor: exit $rc_c: $c"
-  if [ "$rc_d" != 0 ] && echo "$d" | grep -q 'graphical window' &&
-     [ "$rc_c" != 0 ] && echo "$c" | grep -q 'do not publish an image'; then
+  if [ "$rc_d" != 0 ] && echo "$d" | gq 'graphical window' &&
+     [ "$rc_c" != 0 ] && echo "$c" | gq 'do not publish an image'; then
     res check Profiles "claude-desktop and cursor refuse by name" pass \
       "claude-desktop: $(echo "$d" | head -n 1 | cut -c1-120)... cursor: $(echo "$c" | head -n 1)"
   else
@@ -859,7 +865,7 @@ check_rm_home() {
 check_failed_boot() {
   local rc=0 home="$HOME/.brig/homes/brig-ubuntu-ghost"
   run 600 brig run -d ubuntu@ghost --image docker.io/library/brig-e2e-no-such-image:nope || rc=$?
-  if [ "$rc" != 0 ] && [ ! -e "$home" ] && ! timeout 30 brig ls -q | grep -q 'ubuntu@ghost'; then
+  if [ "$rc" != 0 ] && [ ! -e "$home" ] && ! timeout 30 brig ls -q | gq 'ubuntu@ghost'; then
     res check Homes "A failed first boot leaves no guest home (#344)" pass "brig run exit $rc on an image that does not exist; no $home, and brig ls lists nothing"
   else
     res check Homes "A failed first boot leaves no guest home (#344)" fail "brig run exit $rc; $(ls -ld "$home" 2>&1)"
@@ -907,7 +913,7 @@ check_postures() {
   run 900 brig run -d ubuntu@post --network offline
   m1="$(gsh ubuntu@post "$MARK")" || true
   e1="$(gsh ubuntu@post "$EGRESS")" || true
-  if echo "$e1" | grep -q TCP_FAIL && echo "$e1" | grep -q DNS_FAIL; then
+  if echo "$e1" | gq TCP_FAIL && echo "$e1" | gq DNS_FAIL; then
     res check Network "An offline sandbox has no egress (#342)" pass "from the guest: $(echo "$e1" | one_line 60)"
   else
     res check Network "An offline sandbox has no egress (#342)" fail "from the guest: $(echo "$e1" | one_line 200)"
@@ -916,7 +922,7 @@ check_postures() {
   m2="$(gsh ubuntu@post "$READ_MARK")" || true
   e2="$(gsh ubuntu@post "$EGRESS")" || true
   info="$(timeout 60 brig info ubuntu@post 2> /dev/null | grep -E '^NETWORK' || true)"
-  if [ -n "$m1" ] && [ "$m2" = "$m1" ] && echo "$e2" | grep -q TCP_FAIL && echo "$info" | grep -q offline; then
+  if [ -n "$m1" ] && [ "$m2" = "$m1" ] && echo "$e2" | gq TCP_FAIL && echo "$info" | gq offline; then
     res check Network "A flagless brig sh keeps the posture (#342)" pass "same guest (marker kept), still no egress; brig info: $(echo "$info" | one_line 80)"
   else
     res check Network "A flagless brig sh keeps the posture (#342)" fail "marker [$m1] -> [$m2]; egress: $(echo "$e2" | one_line 60); $info"
@@ -928,7 +934,7 @@ check_postures() {
   e3="$(gsh ubuntu@post "$EGRESS")" || true
   local warned
   warned="$(echo "$err" | grep -A2 'started with the offline posture' || true)"
-  if [ "$rc" = 0 ] && echo "$warned" | grep -q 'brig restarts it' && [ "$m3" = NONE ] && echo "$e3" | grep -q TCP_OK; then
+  if [ "$rc" = 0 ] && echo "$warned" | gq 'brig restarts it' && [ "$m3" = NONE ] && echo "$e3" | gq TCP_OK; then
     res check Network "--network shared restarts it, with the warning (#342)" pass "$(echo "$warned" | one_line 240). New guest (no marker), egress: $(echo "$e3" | one_line 60)"
   else
     res check Network "--network shared restarts it, with the warning (#342)" fail "exit $rc; warning: [$(echo "$warned" | one_line 160)]; marker [$m3]; egress: $(echo "$e3" | one_line 60)"
@@ -942,7 +948,7 @@ check_shell_removed() {
   out="${out//$'\r'/}"
   echo "brig shell ubuntu: exit $rc: $out"
   ls="$(timeout 30 brig ls -q | grep -v '^(none' || true)"
-  if [ "$rc" = 2 ] && echo "$out" | grep -q 'was removed' && [ -z "$ls" ]; then
+  if [ "$rc" = 2 ] && echo "$out" | gq 'was removed' && [ -z "$ls" ]; then
     res check CLI "brig shell exits 2 and starts nothing (#341)" pass "exit 2: $(echo "$out" | one_line 120)"
   else
     res check CLI "brig shell exits 2 and starts nothing (#341)" fail "exit $rc: $(echo "$out" | one_line 200); brig ls: [$ls]"
@@ -979,7 +985,7 @@ check_symlink() {
     rc=0
     out="$(timeout --kill-after=10 300 brig run ubuntu@victim "$target" -d 2>&1)" || rc=$?
     echo "brig run ubuntu@victim $target: exit $rc: $out"
-    if [ "$rc" != 0 ] && echo "$out" | grep -q 'refusing to use'; then
+    if [ "$rc" != 0 ] && echo "$out" | gq 'refusing to use'; then
       refused=$((refused + 1))
     fi
     timeout 60 brig rm ubuntu@victim > /dev/null 2>&1 || true
@@ -1046,7 +1052,7 @@ check_hostmount_symlink() {
 
   out="$(timeout --kill-after=10 300 brig run -d "$ref" 2>&1)" || rc=$?
   echo "brig run $ref after the swap: exit $rc: $out"
-  if [ "$rc" != 0 ] && echo "$out" | grep -qiE 'refusing to (mount|use)|symlink'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq -iE 'refusing to (mount|use)|symlink'; then
     refused=yes
   fi
 
@@ -1085,7 +1091,7 @@ check_brigd_lock() {
   rc=0
   out="$(timeout --kill-after=5 30 "$brigd" --socket "$d/sock" 2>&1)" || rc=$?
   echo "symlink at the lock path: exit $rc: $out"
-  if [ "$rc" != 0 ] && echo "$out" | grep -qiE 'symlink|planted'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq -iE 'symlink|planted'; then
     refused=$((refused + 1))
   fi
   rm -f "$d/sock.lock" "$d/sock"
@@ -1094,7 +1100,7 @@ check_brigd_lock() {
   rc=0
   out="$(timeout --kill-after=5 30 "$brigd" --socket "$d/sock" 2>&1)" || rc=$?
   echo "hard link at the lock path: exit $rc: $out"
-  if [ "$rc" != 0 ] && echo "$out" | grep -qi 'hard link'; then
+  if [ "$rc" != 0 ] && echo "$out" | gq -i 'hard link'; then
     refused=$((refused + 1))
   fi
   rm -f "$d/sock.lock" "$d/sock"
@@ -1381,7 +1387,7 @@ check_creds() {
   sneaky="$(env_field "$out" E2E_SNEAKY)"
   denied="$(env_field "$out" ANTHROPIC_API_KEY)"
   if [ "$rc" = 0 ] && [ "$fwd" = "$E2E_FWD" ] && [ "$sneaky" = UNSET ] && [ "$denied" = UNSET ] &&
-     echo "$err" | grep -q 'not forwarding ANTHROPIC_API_KEY'; then
+     echo "$err" | gq 'not forwarding ANTHROPIC_API_KEY'; then
     res check Credentials "Only the variables brig is told to forward reach the guest (#236)" pass \
       "E2E_FWD, named in BRIG_FORWARD_ENV, arrived. E2E_SNEAKY, set and never named, did not. ANTHROPIC_API_KEY, named but on the claude-code denylist, did not, and brig said so"
   else
@@ -1402,7 +1408,7 @@ check_agent_rm() {
   run 300 brig rm e2e-rm || true
   out2="$(timeout 120 brig agent rm e2e-rm 2>&1 < /dev/null)" || rc2=$?
   echo "agent rm after brig rm: exit $rc2: $out2"
-  if [ "$rc" != 0 ] && echo "$out" | grep -q 'still has sandboxes' && echo "$out" | grep -q 'brig rm e2e-rm' &&
+  if [ "$rc" != 0 ] && echo "$out" | gq 'still has sandboxes' && echo "$out" | gq 'brig rm e2e-rm' &&
      [ "$kept" = yes ] && [ "$rc2" = 0 ] && [ ! -e "$f" ]; then
     res check CLI "agent rm refuses while a sandbox of the profile exists (#367)" pass \
       "exit $rc with brig-e2e-rm up, the file kept and brig rm e2e-rm named; after brig rm, agent rm removed $f"
@@ -1491,9 +1497,9 @@ check_files_mode() {
   grep -n 'mode:' "$f"
   out="$(timeout 300 brig run -d e2e-mode < /dev/null 2>&1)" || rc=$?
   echo "brig run e2e-mode with mode 0640: exit $rc: $out"
-  if echo "$ls" | grep -qw e2e-mode && ! echo "$ls" | grep -q unusable &&
-     [ "$rc" != 0 ] && echo "$out" | grep -q 'mode must be a quoted string' && echo "$out" | grep -qF "$(basename "$f")" &&
-     ! timeout 60 brig ls -q < /dev/null 2> /dev/null | grep -q '^e2e-mode'; then
+  if echo "$ls" | gq -w e2e-mode && ! echo "$ls" | gq unusable &&
+     [ "$rc" != 0 ] && echo "$out" | gq 'mode must be a quoted string' && echo "$out" | gq -F "$(basename "$f")" &&
+     ! timeout 60 brig ls -q < /dev/null 2> /dev/null | gq '^e2e-mode'; then
     res check Profile "An unquoted files: mode is refused, and a quoted one parses (#453)" pass \
       "\"0640\" listed; 0640: exit $rc, no sandbox: $(echo "$out" | grep 'quoted' | one_line 200)"
   else
@@ -1508,8 +1514,8 @@ check_files_mode() {
   echo "brig run ubuntu@mode with an override that has mode 0640: exit $rc2: $out2"
   ok="$(gsh ubuntu@mode 'echo mode-ok')" || true
   said="$(echo "$out2" | grep -E 'unusable|quoted' | one_line 240 || true)"
-  if [ "$rc2" = 0 ] && echo "$out2" | grep -q 'mode must be a quoted string' && echo "$out2" | grep -qF "$(basename "$o")" &&
-     echo "$ok" | grep -qx mode-ok; then
+  if [ "$rc2" = 0 ] && echo "$out2" | gq 'mode must be a quoted string' && echo "$out2" | gq -F "$(basename "$o")" &&
+     echo "$ok" | gq -x mode-ok; then
     res check Profile "An override with an unquoted mode is ignored, and the built-in runs (#453)" pass \
       "exit 0, the built-in ubuntu answered: $said"
   else
@@ -1540,7 +1546,7 @@ check_policy_enforced() {
   if [ "$(eg TCP_9.9.9.9 "$free")" = OPEN ] && [ "$(eg DNS_example.net "$free")" != NONE ] &&
      [ "$(eg TCP_example.com "$deny")" = OPEN ] && [ "$(eg DNS_example.net "$deny")" = NONE ] &&
      [ "$(eg TCP_9.9.9.9 "$deny")" = CLOSED ] &&
-     { [ "$E2E_RT" = hull ] || echo "$tables" | grep -qx 'brig_egress_claude-code-egd'; }; then
+     { [ "$E2E_RT" = hull ] || echo "$tables" | gq -x 'brig_egress_claude-code-egd'; }; then
     res check Policy "$E2E_RT enforces default: deny, and the allowed name still reaches (#266)" pass \
       "under the policy: $(echo "$deny" | one_line 160). With no policy: $(echo "$free" | one_line 160). $([ "$E2E_RT" = hull ] && echo "Gateway: $(eg_gateways egd | one_line 160)" || echo "Table brig_egress_claude-code-egd")"
   else
@@ -1601,7 +1607,7 @@ check_policy_enforced() {
   # resolver.
   p="$(gsh claude-code@egd "$READ_MARK; $EG_PROBE")" || true
   pid2="$(cat "$HOME/.brig/egress/brig-claude-code-egd.pid" 2> /dev/null || true)"
-  if [ -n "$m1" ] && echo "$p" | grep -qx NONE && [ -n "$pid2" ] && [ "$pid2" != "$pid1" ] &&
+  if [ -n "$m1" ] && echo "$p" | gq -x NONE && [ -n "$pid2" ] && [ "$pid2" != "$pid1" ] &&
      kill -0 "$pid2" 2> /dev/null && [ "$(eg TCP_example.com "$p")" = OPEN ] && [ "$(eg TCP_9.9.9.9 "$p")" = CLOSED ]; then
     res check Policy "brig sh boots a sandbox whose resolver died again, under a new one (#266)" pass \
       "new guest (no marker), resolver $pid1 -> $pid2: $(echo "$p" | one_line 160)"
@@ -1615,7 +1621,7 @@ check_policy_enforced() {
   tables="$(eg_tables)"
   recs="$(eg_records brig-claude-code-egd)"
   if [ "$(eg TCP_9.9.9.9 "$p")" = OPEN ] && [ "$(eg DNS_example.net "$p")" != NONE ] &&
-     ! echo "$tables" | grep -qx 'brig_egress_claude-code-egd' && [ -z "$recs" ]; then
+     ! echo "$tables" | gq -x 'brig_egress_claude-code-egd' && [ -z "$recs" ]; then
     res check Policy "Detaching the policy boots the sandbox without a table or resolver (#266)" pass \
       "$(echo "$p" | one_line 160)"
   else
@@ -1688,7 +1694,7 @@ check_cosign_hang() {
   t1="$(now)"
   echo "brig run claude-code@cos, shipped policy: exit $rc after $(dt "$t0" "$t1") s: $out"
   echo "the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 200)]"
-  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | grep -q 'verified'; then
+  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | gq 'verified'; then
     res check Verify "$G_SHIP" pass "exit 0 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require: $(echo "$out" | grep verified | one_line 120); docker-credential-e2ehang never ran"
   else
     res check Verify "$G_SHIP" fail "exit $rc after $(dt "$t0" "$t1") s; the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 120)]; $(echo "$out" | one_line 300)"
@@ -1706,7 +1712,7 @@ check_cosign_hang() {
   sleep 2
   left="$(pgrep -a -f 'docker-credential-e2ehang' || true)"
   ls="$(timeout --kill-after=10 30 brig ls -q < /dev/null 2> /dev/null | grep -v '^(none' || true)"
-  if [ "$rc" = 5 ] && echo "$out" | grep -q 'It waits on docker-credential-e2ehang' && [ -e "$d/called" ] && [ -z "$left" ] && [ -z "$ls" ]; then
+  if [ "$rc" = 5 ] && echo "$out" | gq 'It waits on docker-credential-e2ehang' && [ -e "$d/called" ] && [ -z "$left" ] && [ -z "$ls" ]; then
     res check Verify "$G_HANG" pass \
       "exit 5 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require, naming docker-credential-e2ehang; no helper process and no sandbox left"
   else
@@ -1768,8 +1774,8 @@ check_record_refusals() {
   local w0=0 r0=0 o_w0 o_r0
   o_w0="$(boot_try warn ubuntu@rec)" || w0=$?
   o_r0="$(boot_try require claude-code@rec)" || r0=$?
-  if [ "$w0" = 0 ] && echo "$o_w0" | grep -q 'boot assets verified' &&
-     [ "$r0" = 0 ] && echo "$o_r0" | grep -q 'image and boot assets verified'; then
+  if [ "$w0" = 0 ] && echo "$o_w0" | gq 'boot assets verified' &&
+     [ "$r0" = 0 ] && echo "$o_r0" | gq 'image and boot assets verified'; then
     res check Verify "${RECORD_CHECKS[0]}" pass \
       "warn: exit 0, $(echo "$o_w0" | grep 'verified' | one_line 80). require, claude-code: exit 0, $(echo "$o_r0" | grep 'verified' | one_line 80)"
   else
@@ -1787,9 +1793,9 @@ check_record_refusals() {
   put_back
   o_w9="$(boot_try warn ubuntu@rec)" || w9=$?
   if [ "$w1" = 5 ] && [ "$r1" = 5 ] && [ "$u1" = 5 ] && [ "$w9" = 0 ] &&
-     echo "$o_w1" | grep -q "are not the ones the Linux runtime bundle's" &&
-     echo "$o_u1" | grep -q "are not the ones the Linux runtime bundle's" &&
-     echo "$o_w9" | grep -q 'boot assets verified'; then
+     echo "$o_w1" | gq "are not the ones the Linux runtime bundle's" &&
+     echo "$o_u1" | gq "are not the ones the Linux runtime bundle's" &&
+     echo "$o_w9" | gq 'boot assets verified'; then
     res check Verify "${RECORD_CHECKS[1]}" pass \
       "one byte appended to $k: exit 5 under warn and require. SHA256SUMS changed: exit 5 under warn. The files put back boot again. $(echo "$o_w1" | grep refusing | one_line 200)"
   else
@@ -1804,8 +1810,8 @@ check_record_refusals() {
   rm -f "$keep/sig.aside"
   put_back
   if [ "$w2" = 0 ] && [ "$r2" = 5 ] &&
-     echo "$o_w2" | grep -q "cannot check the Linux runtime bundle's kernel and initrd" &&
-     ! echo "$o_w2" | grep -q 'boot assets verified'; then
+     echo "$o_w2" | gq "cannot check the Linux runtime bundle's kernel and initrd" &&
+     ! echo "$o_w2" | gq 'boot assets verified'; then
     res check Verify "${RECORD_CHECKS[2]}" pass \
       "checksums.txt.sig moved away: warn boots and says $(echo "$o_w2" | grep 'cannot check' | one_line 120); require exits 5"
   else
@@ -1836,8 +1842,8 @@ while True:
   t1="$(now)"
   kill "$hang" 2> /dev/null || true
   wait "$hang" 2> /dev/null || true
-  if [ "$w3" = 0 ] && echo "$o_w3" | grep -q 'cosign did not answer within' &&
-     echo "$o_w3" | grep -q "cannot check the Linux runtime bundle's kernel and initrd"; then
+  if [ "$w3" = 0 ] && echo "$o_w3" | gq 'cosign did not answer within' &&
+     echo "$o_w3" | gq "cannot check the Linux runtime bundle's kernel and initrd"; then
     res check Verify "${RECORD_CHECKS[3]}" pass \
       "Sigstore behind a proxy that never answers: warn boots after $(dt "$t0" "$t1") s, $(echo "$o_w3" | grep 'did not answer' | one_line 200)"
   else
@@ -1859,7 +1865,7 @@ check_docker_fallback() {
   ctl="$(timeout 60 brig ls 2>&1 < /dev/null || true)"
   echo "docker alone: $out"
   echo "launcher: $ctl"
-  if echo "$out" | grep -q 'nerdctl is not on PATH, so brig is driving docker' && ! echo "$ctl" | grep -q 'driving docker'; then
+  if echo "$out" | gq 'nerdctl is not on PATH, so brig is driving docker' && ! echo "$ctl" | gq 'driving docker'; then
     res check Runtime "brig says when it falls back to docker (#30)" pass \
       "with $dk alone on PATH: $(echo "$out" | grep 'driving docker' | one_line 200). Through the launcher, with nerdctl: no note"
   else
@@ -1996,7 +2002,7 @@ EOF
     echo "brig run -d claude-code@nostore: exit $rc: $out"
     ls="$(timeout 60 brig ls -q < /dev/null 2> /dev/null | grep nostore || true)"
     rm_route_state
-    if [ "$rc" = 6 ] && echo "$out" | grep -q 'the store is not available' && [ -z "$ls" ] && [ -z "$(broker_pids)" ]; then
+    if [ "$rc" = 6 ] && echo "$out" | gq 'the store is not available' && [ -z "$ls" ] && [ -z "$(broker_pids)" ]; then
       res check Broker "$G" pass "exit 6, no sandbox and no brig-broker: $(echo "$out" | grep 'not available' | one_line 240)"
     else
       res check Broker "$G" fail "exit $rc; brig ls: [$ls]; brig-broker: [$(broker_pids | paste -s -d, -)]; $(echo "$out" | one_line 300)"
