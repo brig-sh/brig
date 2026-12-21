@@ -335,6 +335,14 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.logf("did not run managed command %s: the managed lease no longer allows it", id)
 		return
 	}
+	// The agent was told to stop while the command waited its turn. It only
+	// lets a command already started finish: this one has not, and the
+	// deployment delivers it again to the next agent. One that expired
+	// meanwhile runs nothing, and is answered so below.
+	if queued && !expired && ctx.Err() != nil {
+		m.logf("did not run managed command %s: the agent is stopping", id)
+		return
+	}
 	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	var res managedResult
 	switch {
