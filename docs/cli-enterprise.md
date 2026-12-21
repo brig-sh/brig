@@ -901,7 +901,8 @@ It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
 While that lease is held, it polls the Control Room for commands and
-announces on each poll that it can load a sandbox policy. It takes create,
+announces on each poll that it can load a sandbox policy. It takes exec in a
+sandbox, described below. It takes create,
 stop and remove of a sandbox, which it confirms only when the runtime reads the
 sandbox back as running, stopped or gone, and kill and credential revoke, which
 the lease's `contain` grant permits with no consent asked, as no person owns
@@ -918,7 +919,8 @@ of any sandbox, until its sandbox is up and its plugins are installed, which can
 take minutes. One whose `not_after` passes meanwhile is answered `expired` and
 does nothing. A kill or credential revoke is not held in that order: it
 waits only for a command of its own sandbox that has already started, not for
-one still waiting its turn. A kill or credential revoke ends a create of its
+one still waiting its turn, nor for an exec that runs. A kill or credential
+revoke ends a create of its
 sandbox, one still waiting its turn included, which then fails and boots
 nothing. A second create of a sandbox whose create is in progress or waiting is
 answered failed, and starts nothing. When a kill or revoke ends a create in
@@ -937,13 +939,12 @@ minute before the create began is for an earlier sandbox of the name, and does
 not end it. A create the agent has not seen before began when it was issued,
 not when it reached the host, so a kill issued just after it ends it even when
 both arrive late. Kills and credential revokes run one at a time among
-themselves. The agent holds at most eight commands at once, not counting kills
-and credential revokes, which have a limit of eight of their own. A command
+themselves. The agent holds at most eight commands at once, not counting execs,
+or kills and credential revokes, which have a limit of eight of their own. A command
 past its limit is taken on a later poll. The agent notes every create a poll
 brings before it starts any command of that poll, so a kill or revoke that
 comes with the create, or while the create is past the limit, ends it too. A
-create ended while past the limit is recorded as failed at once. Exec is
-answered as not supported yet, and nothing is run for it. A command that does
+create ended while past the limit is recorded as failed at once. A command that does
 not verify against the pinned key is answered as failed and not run. A command
 the agent has not seen before is answered as failed and not run when it reaches
 the host at or after its `not_after`, or when its `not_after` passes while it
@@ -960,7 +961,8 @@ journal rather than run twice. The journal keeps a command for a day after its
 `not_after`. It keeps a create for 30 days when it has no answer for it yet, or
 answered it only after its `not_after`, so one delivered again late is still
 looked at as follows, or gets the same answer again. A command the agent was
-killed during is run again only while it is still valid. For a create, the
+killed during is run again only while it is still valid, and an exec never
+is. For a create, the
 agent first looks at the sandbox. It confirms the create when this
 create booted the sandbox and
 its record says that the start had finished, with the secrets delivered and the
@@ -1079,13 +1081,45 @@ session. The agent's record then stays, and the command gets the same answer
 until `brig rm` of that session drops it. An exec is never let through this
 way.
 
-On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. A
-sandbox that has moved to another deployment loses the routes and the egress of
-a relaxation then, as said in
+An exec names a sandbox, a timeout, and an argument list or a script, which
+runs under `sh`. It runs on hull alone: on nerdctl the agent answers that exec
+is not supported there. The agent runs it only while it is valid, in a sandbox
+that this agent created as the same `profile@name` and that reads back as
+running. An exec with an argument list can also set environment variables. The
+signed command holds a name and a keyed digest for each, and the Control Room
+hands the values out once, beside it. Every name must have a value that matches
+its digest, and no other value may come with them. An exec that fails a check
+is answered failed with the reason, and nothing is run. The agent never writes
+the values to disk and never puts them on a command line, so an exec that sets
+`HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered failed: Brig can
+pass those to the runtime only on its command line.
+
+Each exec runs under a supervisor, a process of its own that the agent starts.
+The agent goes on taking commands meanwhile, for the same sandbox too. A stop
+or a remove of the sandbox first ends its running execs. When the command ends,
+the agent answers with its exit code: `124` when the timeout ended it, `143`
+when a stop or a remove did. The answer holds the last 32 KiB of the output,
+with stdout and stderr merged in the order they were written, and says when
+something was cut. A value of 4 bytes or more that the command prints as it is
+reads `[masked]` there. The output is not streamed to the Control Room while
+the command runs yet.
+
+An exec survives a restart of the agent. The supervisor runs on, and the next
+agent waits for it and answers. It never runs an exec a second time: one that
+the last agent accepted and did not start is answered failed. Under systemd
+this needs `KillMode=process` in the unit, as by default systemd ends every
+process of the unit when it stops the agent. The supervisor keeps the masked
+output, at most 16 MiB of it, under `exec/` beside the journal. The agent
+deletes it with the journal's lines, a day after the command's `not_after` or
+its end, whichever is later.
+
+On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes and their execs
+running. A sandbox that has moved to another deployment loses the routes and
+the egress of a relaxation then, as said in
 [The routes and tools of a relaxation](#the-routes-and-tools-of-a-relaxation).
-The agent lets a command it has started finish first, and leaves a stop or remove still
-waiting its turn unanswered, for the next agent to take. A kill or credential
-revoke it has already taken still runs. It
+The agent lets a command it has started finish first, and leaves a stop or
+remove still waiting its turn unanswered, for the next agent to take. A kill or
+credential revoke it has already taken still runs. It
 exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
 the host or turned its key off, contained it, or no longer leases it as a
 managed host. On the lease route a revoked host and a turned-off key get the

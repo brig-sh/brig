@@ -487,11 +487,11 @@ const PollWait = 25
 // nothing about it. A statement that delivers Env must name each variable
 // with a keyed digest of its value, and an agent must use no value until
 // every name the statement lists has a value whose digest matches, and Env
-// holds no other name. No statement this agent verifies names any yet. When
-// reached through exported fields, its type keeps the values out of every fmt
-// verb and slog's text output, and a JSON encoder, slog's JSON handler
-// included, gets an error instead of the values. omitempty keeps a Command
-// with no values encodable, as test servers do.
+// holds no other name. Only a managed host's exec names any. When reached
+// through exported fields, its type keeps the values out of every fmt verb and
+// slog's text output, and a JSON encoder, slog's JSON handler included, gets an
+// error instead of the values. omitempty keeps a Command with no values
+// encodable, as test servers do.
 type Command struct {
 	ID        string `json:"id"`
 	Statement string `json:"statement"`
