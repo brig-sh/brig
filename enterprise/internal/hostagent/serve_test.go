@@ -760,3 +760,30 @@ func TestServeExitsCleanlyOnSIGTERM(t *testing.T) {
 		t.Errorf("the log does not say why it stopped:\n%s", s.out)
 	}
 }
+
+// A lease issued before the one held, as when a create's request is answered
+// before a renewal's but arrives after it, does not replace it: the narrower
+// lease issued later stays, on disk too, and the gate stays closed.
+func TestManagedLeaserKeepsTheLaterIssuedLease(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, func(string, ...any) {})
+	deps := hostlease.Deps{HTTP: s.srv.Client(), Now: s.clock.now}
+	wide, err := hostlease.FetchManagedLease(context.Background(), deps, s.rec)
+	if err != nil || !grantsAll(wide) {
+		t.Fatalf("the first lease: %v, grants all %v", err, grantsAll(wide))
+	}
+	s.clock.add(time.Minute)
+	s.mr.grant(hostlease.CapabilityReport, hostlease.CapabilityContain)
+	if _, err := ml.fetchNow(context.Background(), s.clock.now(), s.rec); err == nil {
+		t.Fatal("a lease without manage was taken as one that opens the gate")
+	}
+	ml.mu.Lock()
+	held := ml.keep(s.clock.now(), s.deployment, wide)
+	ml.mu.Unlock()
+	if grantsAll(held) || ml.usable(s.clock.now()) {
+		t.Error("the earlier, wider lease replaced the later, narrower one")
+	}
+	if l, err := s.leases.VerifiedManaged(s.rec, s.clock.now()); err != nil || l.Grants(hostlease.CapabilityManage) {
+		t.Errorf("the lease on disk grants %v (%v), want the narrower one", l.Capabilities, err)
+	}
+}
