@@ -1,0 +1,87 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"errors"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+)
+
+// sent is how many requests reached the reporting routes.
+func (s *serveEnv) sent() int {
+	paths, _, _ := s.mr.room.snapshot()
+	return len(paths)
+}
+
+// A renewal that drops a capability closes the gate at once, though the wider
+// lease before it has half its lifetime left, and takes its place on disk. It
+// is renewed at its own half life, and one that grants all opens the gate.
+func TestServeKeepsANarrowerLeaseAndClosesTheGate(t *testing.T) {
+	s := newServeEnv(t)
+	a, _ := s.start(t)
+	if !waitFor(t, func() bool { return s.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", s.out)
+	}
+	s.mr.grant(hostlease.CapabilityReport)
+	s.clock.add(31 * time.Minute)
+	if !waitFor(t, func() bool { return s.logged("the gate is closed: the managed lease does not grant") }) {
+		t.Fatalf("the narrower lease did not close the gate:\n%s", s.out)
+	}
+	l, err := s.leases.VerifiedManaged(s.rec, s.clock.now())
+	if err != nil || l.Grants(hostlease.CapabilityContain) || !l.Grants(hostlease.CapabilityReport) {
+		t.Errorf("the kept lease is not the narrower one: %v (%v)", l.Capabilities, err)
+	}
+	sent := s.sent()
+	s.clock.add(28 * time.Minute)
+	time.Sleep(50 * time.Millisecond)
+	if n := s.sent(); n != sent {
+		t.Errorf("%d requests were sent under a lease that does not open the gate", n-sent)
+	}
+	if n := s.mr.requests(); n != 2 {
+		t.Errorf("%d lease requests before the narrower lease's half life, want 2", n)
+	}
+	s.mr.grant()
+	s.clock.add(3 * time.Minute)
+	if !waitFor(t, func() bool { return s.count("the gate is open") == 2 }) {
+		t.Fatalf("a lease that grants all did not open the gate again:\n%s", s.out)
+	}
+	if !a.running() {
+		t.Errorf("the agent ended: %v", a.err)
+	}
+}
+
+// After contained or key_off no managed lease is left on disk, so an agent
+// started later asks before it reports, and reports nothing while refused.
+func TestServeForgetsTheLeaseWhenContainedOrKeyOff(t *testing.T) {
+	for _, reason := range []string{"contained", "key_off"} {
+		t.Run(reason, func(t *testing.T) {
+			s := newServeEnv(t)
+			a, _ := s.start(t)
+			if !waitFor(t, func() bool { return s.logged("renewed the managed lease") }) {
+				t.Fatalf("no lease was taken:\n%s", s.out)
+			}
+			s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"`+reason+`"}}`)
+			s.clock.add(31 * time.Minute)
+			if err := ended(t, a); !errors.Is(err, ErrNoRestart) {
+				t.Fatalf("err = %v, want one no restart fixes", err)
+			}
+			if _, err := s.leases.VerifiedManaged(s.rec, s.clock.now()); !errors.Is(err, hostlease.ErrNoLease) {
+				t.Errorf("the managed lease was kept: %v", err)
+			}
+			// The kept lease had 29 minutes left when the host rebooted.
+			sent, asked := s.sent(), s.mr.requests()
+			a, _ = s.start(t)
+			if err := ended(t, a); !errors.Is(err, ErrNoRestart) {
+				t.Fatalf("after a restart: err = %v", err)
+			}
+			if s.mr.requests() != asked+1 || s.sent() != sent {
+				t.Errorf("after a restart: %d lease requests and %d reports, want 1 and 0", s.mr.requests()-asked, s.sent()-sent)
+			}
+		})
+	}
+}

@@ -25,9 +25,10 @@ import (
 
 // managedRoom is a deployment that leases a managed host at the agent lease
 // route and takes the reporting routes through a fakeRoom. The lease it
-// signs runs for lifetime from the clock's now; with status set it answers
-// status and body instead, and with hang set it answers nothing until the
-// agent gives up on the request.
+// signs runs for lifetime from the clock's now and grants caps, or report,
+// contain and manage with none set; with status set it answers status and
+// body instead, and with hang set it answers nothing until the agent gives up
+// on the request.
 type managedRoom struct {
 	t        *testing.T
 	e        *env
@@ -39,6 +40,7 @@ type managedRoom struct {
 	status int
 	body   string
 	hang   bool
+	caps   []string
 	asked  []time.Time
 }
 
@@ -69,7 +71,7 @@ func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, m.body)
 		return
 	}
-	stmt := managedStatement(m.t, m.e, now, now.Add(m.lifetime))
+	stmt := managedStatement(m.t, m.e, now, now.Add(m.lifetime), m.caps...)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"statement": base64.StdEncoding.EncodeToString(stmt),
 		"signature": base64.StdEncoding.EncodeToString(m.e.signer.Sign(stmt)),
@@ -83,6 +85,12 @@ func (m *managedRoom) answer(status int, body string) {
 	m.status, m.body = status, body
 }
 
+func (m *managedRoom) grant(caps ...string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.caps = caps
+}
+
 func (m *managedRoom) requests() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -90,14 +98,17 @@ func (m *managedRoom) requests() int {
 }
 
 // managedStatement is a managed lease for e's host that grants report,
-// contain and manage from issued to expires.
-func managedStatement(t *testing.T, e *env, issued, expires time.Time) []byte {
+// contain and manage, or caps when given, from issued to expires.
+func managedStatement(t *testing.T, e *env, issued, expires time.Time, caps ...string) []byte {
 	t.Helper()
+	if len(caps) == 0 {
+		caps = []string{"report", "contain", "manage"}
+	}
 	b, err := json.Marshal(map[string]any{
 		"type": hostlease.ManagedLeaseType, "account": "a", "connector": e.rec.ConnectorID,
 		"host": e.rec.Host, "machine_id": e.rec.MachineID,
 		"issued_at": issued.Format(time.RFC3339), "expires_at": expires.Format(time.RFC3339),
-		"capabilities": []string{"report", "contain", "manage"}, "policy": nil, "policies": []any{},
+		"capabilities": caps, "policy": nil, "policies": []any{},
 	})
 	if err != nil {
 		t.Fatal(err)
