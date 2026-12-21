@@ -1041,3 +1041,45 @@ func TestManagedCreateChecksTheGateAtTheBoot(t *testing.T) {
 		t.Error("a record was written for a sandbox that was not started")
 	}
 }
+
+// A started sandbox whose boot brig could not record is not confirmed, though
+// its run journal line was written: with no boot record to match the line,
+// the agent would refuse a kill of it as unknown_sandbox. It is removed with
+// its record, and the boot records are left as they were.
+func TestManagedCreateWithNoBootRecordIsNotConfirmed(t *testing.T) {
+	for name, held := range map[string]string{
+		"does not parse":        "not boot records",
+		"holds an earlier boot": `{"` + managedSandbox + `":{"bootedAt":"2020-01-02T03:04:05Z"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			// The agent reads the real file. The fake start leaves it alone, as
+			// a boot whose record could not be written does.
+			c.cfg.boots = nil
+			t.Setenv("BRIG_STATE_DIR", c.stateDir)
+			boots := filepath.Join(c.stateDir, "boots.json")
+			if err := os.WriteFile(boots, []byte(held), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "could not be bound to this deployment") {
+				t.Errorf("result %s, want failed for the boot record", c.results()[0].raw)
+			}
+			if _, started := c.counts(); started != 1 {
+				t.Errorf("%d starts, want one", started)
+			}
+			if got := c.ops(); !slices.Equal(got, []string{"remove " + managedSandbox}) {
+				t.Errorf("ops = %q, want one remove", got)
+			}
+			if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+				t.Errorf("the record is still there (%v)", err)
+			}
+			if b, _ := os.ReadFile(boots); string(b) != held {
+				t.Errorf("boots.json was changed: %s", b)
+			}
+		})
+	}
+}
