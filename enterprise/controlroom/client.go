@@ -532,14 +532,64 @@ func (c *Client) PollCommandsWith(ctx context.Context, capabilities []string) ([
 	if len(capabilities) > MaxCapabilities {
 		return nil, ErrTooManyCapabilities
 	}
-	var out struct {
-		Commands []Command `json:"commands"`
-	}
+	var out pollAnswer
 	err := c.postJSON(ctx, "/agent/commands/poll", "", struct {
 		WaitS        int      `json:"wait_s"`
 		Capabilities []string `json:"capabilities,omitempty"`
 	}{PollWait, capabilities}, &out)
-	return out.Commands, err
+	return out.commands, err
+}
+
+// ErrPollMalformed is a poll answer that is not an object with at most one
+// commands key.
+var ErrPollMalformed = errors.New("controlroom: the poll answer is malformed")
+
+// pollAnswer is the body of a poll answer.
+type pollAnswer struct {
+	commands []Command
+}
+
+// UnmarshalJSON refuses an answer that repeats the commands key, in any case.
+// encoding/json matches keys without regard to case and decodes a repeated
+// array over the elements of the first, so a command in the second would keep
+// the env of the command it replaced. The keys are read one by one because a
+// map would hide an exact repeat. No error of its own names a value.
+func (a *pollAnswer) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return fmt.Errorf("%w: not an object", ErrPollMalformed)
+	}
+	var raw json.RawMessage
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return ErrPollMalformed
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return ErrPollMalformed
+		}
+		if name, _ := tok.(string); !strings.EqualFold(name, "commands") {
+			continue
+		}
+		if raw != nil {
+			return fmt.Errorf("%w: the commands key appears more than once", ErrPollMalformed)
+		}
+		raw = value
+	}
+	if raw == nil {
+		return nil
+	}
+	var commands []Command
+	if err := json.Unmarshal(raw, &commands); err != nil {
+		return err
+	}
+	a.commands = commands
+	return nil
 }
 
 // ErrCommandID is a command id that cannot name a command in a path.

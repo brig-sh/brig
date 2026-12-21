@@ -204,3 +204,51 @@ func TestPollDecodesTheEnvOfEveryCommand(t *testing.T) {
 		}
 	}
 }
+
+// A repeated commands key would decode the second array over the first, and
+// give c2 the env of c1. The answer is refused, an exact repeat included.
+func TestPollRefusesASecondCommandsKey(t *testing.T) {
+	const first = `{"commands":[{"id":"c1","env":{"A":"` + secretValue + `"}}],`
+	for _, second := range []string{
+		`"COMMANDS":[{"id":"c2"}]}`,
+		`"commands":[{"id":"c2"}]}`,
+		`"other":1,"Commands":[]}`,
+		`"COMMANDS":null}`,
+	} {
+		c, _ := pollServer(t, first+second)
+		cmds, err := c.PollCommands(context.Background())
+		if !errors.Is(err, ErrPollMalformed) || !strings.Contains(err.Error(), "more than once") {
+			t.Errorf("%s: err = %v", second, err)
+			continue
+		}
+		if len(cmds) != 0 {
+			t.Errorf("%s: %d commands came with the error", second, len(cmds))
+		}
+		if strings.Contains(err.Error(), secretValue) {
+			t.Errorf("%s: the error names the value: %v", second, err)
+		}
+	}
+}
+
+// The refusal does not reach an answer with one commands key or none.
+func TestPollTakesAtMostOneCommandsKey(t *testing.T) {
+	for answer, want := range map[string]int{
+		`{"other":{"commands":[]},"commands":[{"id":"c1"}]}`: 1,
+		`{"COMMANDS":[{"id":"c1"},{"id":"c2"}]}`:             2,
+		`{"commands":[]}`:                                    0,
+		`{"commands":null}`:                                  0,
+		`{}`:                                                 0,
+		`null`:                                               0,
+		``:                                                   0,
+	} {
+		c, _ := pollServer(t, answer)
+		cmds, err := c.PollCommands(context.Background())
+		if err != nil || len(cmds) != want {
+			t.Errorf("%s: commands = %d, want %d, err = %v", answer, len(cmds), want, err)
+		}
+	}
+	c, _ := pollServer(t, `[]`)
+	if _, err := c.PollCommands(context.Background()); !errors.Is(err, ErrPollMalformed) {
+		t.Errorf("an array answer: err = %v", err)
+	}
+}
