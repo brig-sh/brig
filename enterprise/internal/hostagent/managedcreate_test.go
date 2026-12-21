@@ -8,10 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -455,6 +458,91 @@ func TestManagedCreateRefusesATakenName(t *testing.T) {
 	}
 	if got := c.ops(); len(got) != 0 {
 		t.Errorf("ops ran: %q", got)
+	}
+}
+
+// A create whose new lease is refused host_revoked ends the agent with an
+// error no restart fixes at once, not at the held lease's half-life: the
+// clock does not move, so only the refusal can make the agent ask again.
+func TestManagedCreateRefusedLeaseEndsTheAgent(t *testing.T) {
+	c := newCreateEnv(t)
+	done, _ := c.start(t)
+	if !waitFor(t, func() bool { return c.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", c.out)
+	}
+	c.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"admin"}}`)
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	err := ended(t, done)
+	if !errors.Is(err, ErrNoRestart) || !errors.Is(err, hostlease.ErrRevoked) {
+		t.Fatalf("err = %v, want a revocation no restart fixes\n%s", err, c.out)
+	}
+	if n := c.mr.requests(); n != 3 {
+		t.Errorf("%d lease requests, want the first, the create's and the step's", n)
+	}
+	if loads, started := c.counts(); loads != 0 || started != 0 {
+		t.Errorf("%d loads and %d starts, want none", loads, started)
+	}
+	if rec, lerr := c.store.Load(c.deployment); lerr != nil || !rec.Revoked {
+		t.Errorf("revoked = %v (%v), want the record marked revoked", rec.Revoked, lerr)
+	}
+}
+
+// A start that fails, or a read-back after it that is not running, is
+// answered failed, and what the start left is removed and its record
+// deleted, so a later create of the name is not refused as already there.
+// When that remove does not confirm, the detail says so and what the
+// runtime lists, and the record stays for a remove to find.
+func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		state    string // what the start leaves listed; "" is nothing
+		startErr error
+		stuck    bool // the cleanup's remove does not confirm
+		want     string
+	}{
+		{name: "start fails", state: "created", startErr: errors.New("boom"), want: "did not start: boom; what it left was removed"},
+		{name: "start fails, nothing left", startErr: errors.New("boom"), want: "did not start: boom; what it left was removed"},
+		{name: "reads back stopped", state: "stopped", want: "reads back as stopped; what it left was removed"},
+		{name: "reads back absent", want: "reads back as absent; what it left was removed"},
+		{name: "cleanup fails", state: "exited", startErr: errors.New("boom"), stuck: true, want: "could not be removed, and the runtime lists it as exited: still there"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			c.alter = func(l *loadedSandbox) {
+				l.start = func() error {
+					c.cmu.Lock()
+					c.started++
+					c.cmu.Unlock()
+					c.rt.set(l.Sandbox, tc.state)
+					return tc.startErr
+				}
+			}
+			if tc.stuck {
+				c.cfg.contain.remove = func(sandbox string) readBack {
+					c.mu.Lock()
+					c.ran = append(c.ran, "remove "+sandbox)
+					c.mu.Unlock()
+					return readBack{State: "exited", Detail: "still there"}
+				}
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			r := c.results()[0]
+			got := managedPayload(t, r)
+			if got.Confirmed || got.Result.Failure != "" || !strings.Contains(got.Detail, tc.want) {
+				t.Errorf("result %s, want failed with a detail that says %q", r.raw, tc.want)
+			}
+			if n := strings.Count(strings.Join(c.ops(), "\n"), "remove "+managedSandbox); n != 1 {
+				t.Errorf("ops = %q, want one remove", c.ops())
+			}
+			_, kept, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox)
+			if kept != tc.stuck {
+				t.Errorf("record kept %v, want %v", kept, tc.stuck)
+			}
+		})
 	}
 }
 
