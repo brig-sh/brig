@@ -179,6 +179,8 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.rec.Managed, s.rec.Contain = true, hostlease.ContainAccepted
 	s.save(t)
 	s.mr.e, s.mr.room = s.env, s.env.room(t)
+	// A managed host announces what it can load on every poll.
+	s.mr.room.pollWant = managedPollBody
 	s.cfg = s.config(s.srv, func() map[string]bool { return map[string]bool{} })
 	s.cfg.Now = s.clock.now
 	s.cfg.LeaseDeps = hostlease.Deps{HTTP: s.srv.Client()}
@@ -188,6 +190,9 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.cfg.rootless = func() bool { return false }
 	return s
 }
+
+// managedPollBody is the body of every poll a managed host sends.
+const managedPollBody = `{"wait_s":25,"capabilities":["sandbox_policy"]}`
 
 // agentRun is one agent running: done is closed when it ended, and err is
 // then what it returned.
@@ -514,37 +519,52 @@ func TestServeBacksOffWhenTheLeaseAfterARefusedHeartbeatFails(t *testing.T) {
 	}
 }
 
-// A managed host takes no commands in this change: even with a laptop lease
-// left on disk that grants contain, and contain accepted on the record, the
-// agent never polls the command route.
+// A managed host polls for commands only while its gate is open. With no
+// managed lease the gate is closed, and a laptop lease left on disk that
+// grants contain, with contain accepted on the record, does not open it: no
+// poll is sent. Once a lease opens the gate the agent polls, and once the
+// lease expires with no renewal the polling stops again.
 func TestServeTakesNoCommands(t *testing.T) {
 	s := newServeEnv(t)
 	s.grantLease(t, []string{hostlease.CapabilityReport, hostlease.CapabilityContain})
-	s.cfg.Heartbeat = 30 * time.Second
-	done, cancel := s.start(t)
-	if !waitFor(t, func() bool { return s.logged("the gate is open") }) {
-		t.Fatalf("the gate did not open:\n%s", s.out)
+	s.cfg.contain.sleep = func(ctx context.Context, _ time.Duration) bool { return sleepCtx(ctx, time.Millisecond) }
+	polls := func() int {
+		s.mr.room.mu.Lock()
+		defer s.mr.room.mu.Unlock()
+		return s.mr.room.polls
 	}
-	// A commander polls once the first report is sent; let a heartbeat and
-	// many ticks go by.
-	before := s.heartbeats()
-	s.clock.add(31 * time.Second)
-	if !waitFor(t, func() bool { return s.heartbeats() > before }) {
-		t.Fatalf("no heartbeat:\n%s", s.out)
+	s.mr.answer(http.StatusConflict, `{"error":{"code":"host_not_leasable"}}`)
+	done, cancel := s.start(t)
+	if !waitFor(t, func() bool { return s.logged("the gate is closed") }) {
+		t.Fatalf("the gate did not stay closed:\n%s", s.out)
 	}
 	time.Sleep(100 * time.Millisecond)
+	if n := polls(); n != 0 {
+		t.Fatalf("the managed agent polled for commands %d times with the gate closed", n)
+	}
+
+	s.mr.answer(0, "")
+	s.clock.add(renewRetryMax)
+	if !waitFor(t, func() bool { return polls() > 0 }) {
+		t.Fatalf("no poll once the gate opened:\n%s", s.out)
+	}
+
+	s.mr.answer(http.StatusBadGateway, "")
+	s.clock.add(61 * time.Minute)
+	if !waitFor(t, func() bool { return s.logged("not polling for commands while the managed lease") }) {
+		t.Fatalf("the command loop did not see the gate close:\n%s", s.out)
+	}
+	before := polls()
+	time.Sleep(100 * time.Millisecond)
+	if n := polls(); n != before {
+		t.Errorf("the managed agent polled %d times after its gate closed", n-before)
+	}
 	cancel()
 	if err := ended(t, done); err != nil {
 		t.Fatal(err)
 	}
-	s.mr.room.mu.Lock()
-	polls := s.mr.room.polls
-	s.mr.room.mu.Unlock()
-	if polls != 0 {
-		t.Errorf("the managed agent polled for commands %d times", polls)
-	}
 	if s.logged("taking containment commands") {
-		t.Errorf("the managed agent started the command loop:\n%s", s.out)
+		t.Errorf("the managed agent started the laptop's command loop:\n%s", s.out)
 	}
 }
 

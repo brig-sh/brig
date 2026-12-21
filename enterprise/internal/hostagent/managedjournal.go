@@ -1,0 +1,155 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+)
+
+// The states of a managed command in its journal.
+const (
+	// managedAccepted is written, and synced, before the agent acts. A line
+	// in this state with no done line after it is a command the agent died
+	// while acting on.
+	managedAccepted = "accepted"
+	// managedDone holds the whole result the agent posted.
+	managedDone = "done"
+)
+
+// managedKeep is how long a journal line is kept past the command's
+// not_after. The Control Room sends the same statement again until it has an
+// answer, after not_after too, and the line is what answers it unchanged.
+const managedKeep = 24 * time.Hour
+
+// managedEntry is one line of a managed host's command journal. It never
+// holds a command's env: the values are secrets, and nothing of them is
+// written anywhere.
+type managedEntry struct {
+	Time     time.Time      `json:"time"`
+	ID       string         `json:"id"`
+	State    string         `json:"state"`
+	Kind     string         `json:"kind"`
+	Sandbox  string         `json:"sandbox"`
+	Nonce    string         `json:"nonce"`
+	NotAfter time.Time      `json:"not_after"`
+	Result   *managedResult `json:"result,omitempty"`
+}
+
+// managedJournal is the replay guard of a managed host's commands. The
+// Control Room keeps no nonce for them and CheckManaged keeps none either:
+// the journal is what stops a command from running twice. It lives at
+// <state>/host/managed-<connector>/commands.jsonl, 0600 in a 0700 directory,
+// and is read and written under the same rules as every host file, so a
+// link planted at its path is refused.
+type managedJournal struct {
+	dir string
+
+	// mu orders appends against the scan and the prune; the agent handles
+	// commands from more than one goroutine.
+	mu sync.Mutex
+}
+
+func newManagedJournal(stateDir, connector string) *managedJournal {
+	return &managedJournal{dir: filepath.Join(stateDir, hostlease.HostDirName, "managed-"+connector)}
+}
+
+// pathSafeID reports whether a connector id can name a directory: letters,
+// digits, dashes, underscores and dots, not starting with a dot. The id
+// comes from the enrollment, and a managed command's connector must be a
+// UUID, so this only refuses a record that could not take one anyway.
+func pathSafeID(s string) bool {
+	if s == "" || s[0] == '.' || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// append writes e as one line and syncs it to disk before it returns: an
+// accepted line that was not on disk when the agent acted would let a
+// restart act again.
+func (j *managedJournal) append(e managedEntry) error {
+	line, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := hoststmt.EnsureDir(j.dir); err != nil {
+		return err
+	}
+	f, err := hoststmt.OpenAppend(j.dir, CommandsJournalName)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// find returns the last line for id. ok is false when the journal holds none.
+// A journal that cannot be read is an error, not an absence: taken as
+// absent, a command the agent already acted on would be acted on again.
+func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	_, err = hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+		var line managedEntry
+		if json.Unmarshal(b, &line) == nil && line.ID == id {
+			e, ok = line, true
+		}
+		return true
+	})
+	return e, ok, err
+}
+
+// prune drops each line kept past its command's not_after plus managedKeep,
+// by rewriting the journal atomically. The agent calls it when it starts.
+func (j *managedJournal) prune(now time.Time) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var kept bytes.Buffer
+	dropped := 0
+	_, err := hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+		var line managedEntry
+		// A line that does not parse names no command, so no guard is lost
+		// with it.
+		if json.Unmarshal(b, &line) != nil || !now.Before(line.NotAfter.Add(managedKeep)) {
+			dropped++
+			return true
+		}
+		kept.Write(b)
+		kept.WriteByte('\n')
+		return true
+	})
+	if err != nil || dropped == 0 {
+		return err
+	}
+	return hoststmt.WriteFile(j.dir, CommandsJournalName, kept.Bytes())
+}
+
+func (j *managedJournal) path() string { return filepath.Join(j.dir, CommandsJournalName) }
+
+// errJournal is a journal that could not be read or written: the command is
+// not acted on, since nothing would stop it from being acted on twice.
+var errJournal = errors.New("the command journal could not be read or written, so the command was not acted on")

@@ -60,10 +60,7 @@ func detectRuntime() (sandboxRuntime, error) { return brigruntime.Detect() }
 func (k killer) kill(sandbox string) readBack {
 	rt := k.rt
 	if rt == nil {
-		if k.rtErr == nil || errors.Is(k.rtErr, brigruntime.ErrNoRuntime) {
-			return readBack{State: stateUnknown, Detail: "no runtime was found on this host, so the sandbox's state cannot be read back"}
-		}
-		return readBack{State: stateUnknown, Detail: "the runtime could not be used: " + cleanReason(k.rtErr)}
+		return noRuntime(k.rtErr)
 	}
 	revoke := k.revokeRoutes
 	if revoke == nil {
@@ -73,8 +70,13 @@ func (k killer) kill(sandbox string) readBack {
 	// stopped sandbox's routes go when brig next cleans up. The read-back is
 	// what decides.
 	_ = revoke(sandbox)
-	stopErr := rt.Stop(sandbox)
+	return readBackStopped(rt, sandbox, rt.Stop(sandbox))
+}
 
+// readBackStopped reads back a sandbox an op meant to stop, stopErr being
+// what the stop said. It confirms only a sandbox the runtime lists as
+// stopped, or does not list, and does not report running.
+func readBackStopped(rt sandboxRuntime, sandbox string, stopErr error) readBack {
 	list, err := rt.List()
 	if err != nil {
 		return readBack{State: stateUnknown, Detail: "the sandbox list could not be read back: " + cleanReason(err)}

@@ -1,0 +1,84 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"errors"
+
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+// sandboxOps runs a managed host's stop and remove the way brig stop and
+// brig rm do for a sandbox name: through wrap.Config's Stop and Remove, so
+// the session tokens are withdrawn, the boot is marked ended and, for a
+// remove, what brig keeps for the sandbox on the host goes with it. Each
+// then reads the runtime back, and only the read-back confirms.
+type sandboxOps struct {
+	// rt is the runtime the agent found when it started, and rtErr why it
+	// found none.
+	rt    sandboxRuntime
+	rtErr error
+	logf  func(string, ...any)
+}
+
+// config is the wrap.Config brig stop and brig rm would build for sandbox,
+// with only what those two read: the name and the runtime. Its warnings go
+// to the agent log. ok is false, with the read-back to answer, when there is
+// no runtime to drive.
+func (o sandboxOps) config(sandbox string) (cfg *wrap.Config, rb readBack, ok bool) {
+	if o.rt == nil {
+		return nil, noRuntime(o.rtErr), false
+	}
+	full, isFull := o.rt.(brigruntime.Runtime)
+	if !isFull {
+		return nil, readBack{State: stateUnknown, Detail: "the runtime found on this host cannot be driven to stop or remove a sandbox"}, false
+	}
+	return &wrap.Config{VMName: sandbox, Runtime: full, Err: logWriter(o.logf), NoTerminal: true}, readBack{}, true
+}
+
+// stop stops the sandbox. One already stopped, or not there, confirms: that
+// is the end state a stop asks for.
+func (o sandboxOps) stop(sandbox string) readBack {
+	cfg, rb, ok := o.config(sandbox)
+	if !ok {
+		return rb
+	}
+	return readBackStopped(o.rt, sandbox, cfg.Stop())
+}
+
+// remove removes the sandbox, and confirms only when the runtime no longer
+// lists it. One that was not there confirms, as brig rm forgets it.
+func (o sandboxOps) remove(sandbox string) readBack {
+	cfg, rb, ok := o.config(sandbox)
+	if !ok {
+		return rb
+	}
+	rmErr := cfg.Remove()
+	if cfg.HomeErr != nil {
+		o.logf("the guest home of %s could not be deleted: %s", sandbox, cleanReason(cfg.HomeErr))
+	}
+	list, err := o.rt.List()
+	if err != nil {
+		return readBack{State: stateUnknown, Detail: "the sandbox list could not be read back: " + cleanReason(err)}
+	}
+	for _, in := range list {
+		if in.Name == sandbox {
+			detail := "the sandbox is still there after the remove"
+			if rmErr != nil {
+				detail += ": " + cleanReason(rmErr)
+			}
+			return readBack{State: runtimeState(in.State), Detail: detail}
+		}
+	}
+	return readBack{State: stateAbsent, Confirmed: true}
+}
+
+// noRuntime is the read-back of an op with no runtime to act through.
+func noRuntime(rtErr error) readBack {
+	if rtErr == nil || errors.Is(rtErr, brigruntime.ErrNoRuntime) {
+		return readBack{State: stateUnknown, Detail: "no runtime was found on this host, so the sandbox's state cannot be read back"}
+	}
+	return readBack{State: stateUnknown, Detail: "the runtime could not be used: " + cleanReason(rtErr)}
+}
