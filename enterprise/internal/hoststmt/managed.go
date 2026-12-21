@@ -104,9 +104,11 @@ type ManagedExecArgs struct {
 
 // ManagedEnvVar is one environment value an exec names. The statement never
 // carries the value itself, only its digest: the HMAC-SHA-256 of the value's
-// bytes keyed by EnvSalt, so a signed statement that is logged or kept does
-// not reveal a secret, and a guess at a value cannot be checked without the
-// salt the same statement holds.
+// bytes keyed by EnvSalt. The salt is in the same statement, so whoever holds
+// the statement can test guesses at a value offline: the digest hides only a
+// value too random to guess, such as a token, and not one like a region name.
+// The salt stops precomputed tables and stops one value being matched across
+// statements. Keep a statement with env as private as the values.
 type ManagedEnvVar struct {
 	Name   string
 	Digest string // 64 lower-case hex characters
