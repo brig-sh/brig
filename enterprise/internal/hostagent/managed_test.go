@@ -999,3 +999,44 @@ func TestManagedJournalIsPrunedWhileRunning(t *testing.T) {
 		t.Fatalf("started = %v, pruned = %v\n%s", started, pruned, m.out)
 	}
 }
+
+// A remove that waits behind a slow stop when the agent is told to stop is
+// neither run nor answered, and nothing is journaled for it: the next agent
+// gets it again. The stop, already started, finishes.
+func TestManagedQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	m.release = make(chan struct{})
+	m.deliver(m.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-1"))
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool { return len(m.ops()) == 1 })
+	if ok {
+		m.deliver(m.managedNamed(cid("queued"), hoststmt.ManagedRemove, "build-2"))
+		// Many polls' time for the remove to reach its turn.
+		settled := m.polls() + 50
+		ok = waitFor(t, func() bool { return m.polls() >= settled })
+	}
+	cancel()
+	close(m.release)
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the remove was not queued:\n%s", m.out)
+	}
+	if got := m.ops(); len(got) != 1 {
+		t.Errorf("ops = %q, want only the stop", got)
+	}
+	if !m.logged("did not run managed command " + cid("queued") + ": the agent is stopping") {
+		t.Errorf("the remove did not reach its turn:\n%s", m.out)
+	}
+	for _, r := range m.results() {
+		if r.id == cid("queued") {
+			t.Errorf("the remove was answered %s", r.raw)
+		}
+	}
+	for _, l := range managedJournalLines(t, m.stateDir) {
+		if l.ID == cid("queued") {
+			t.Errorf("the remove was journaled: %+v", l)
+		}
+	}
+}
