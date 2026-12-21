@@ -780,8 +780,10 @@ exec are answered as not supported yet, and nothing is run for them. A
 command that does not verify against the pinned key is answered as failed and
 not run. A command the agent has not seen before is answered as failed and
 not run when it reaches the host at or after its `not_after`, or when its
-`not_after` passes while it waits its turn. Before it acts,
-the agent records the command in a journal under its state directory, and a
+`not_after` passes while it waits its turn. If the lease stops allowing
+commands while a stop or remove waits its turn, the agent neither runs nor
+answers it, and the Control Room delivers it again once a lease allows it.
+Before it acts, the agent records the command in a journal under its state directory, and a
 command delivered again is answered from that journal rather than run twice.
 A stop or remove the agent was killed during is run again only while it is
 still valid.
