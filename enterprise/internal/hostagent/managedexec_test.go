@@ -466,3 +466,27 @@ func TestManagedExecAnswersTheEndOfALongOutput(t *testing.T) {
 		t.Errorf("truncated %v, %d bytes from %.8q", got.Truncated, len(got.Stdout), got.Stdout)
 	}
 }
+
+// A new exec that finds the managed gate closed when its turn comes runs
+// nothing and starts no supervisor. Unlike a stop or a remove it is answered,
+// as its values were handed out once and a redelivery would not carry them.
+func TestManagedExecChecksTheGate(t *testing.T) {
+	started := false
+	m := &managedCommander{
+		now:       func() time.Time { return testNow },
+		permitted: func() bool { return false },
+		supervisor: func(string, string) ([]string, error) {
+			started = true
+			return nil, nil
+		},
+	}
+	cmd := hoststmt.ManagedCommand{Kind: hoststmt.ManagedExec, Sandbox: managedSandbox,
+		NotAfter: testNow.Add(time.Minute), Exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 30, Argv: []string{"true"}}}
+	_, err := m.checkExec(cmd, nil, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "no longer allows") {
+		t.Errorf("err = %v, want the closed gate", err)
+	}
+	if started {
+		t.Error("the exec went past the closed gate")
+	}
+}
