@@ -506,6 +506,14 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 				logf("the host record could not be read from brig's secret store (%s); going on with the record this agent holds",
 					cleanReason(np.unread))
 			}
+			if managed && np.rec.HostKey != p.rec.HostKey {
+				// brig host enroll ran again. The client and the chain signer
+				// hold the key and the identity the agent started with, and
+				// only a fresh agent builds them anew: this one would renew
+				// the lease with the new key and report with the old one.
+				logf("%s; exiting", errReenrolled)
+				return errReenrolled
+			}
 			p = np
 			rs.rec.Store(&np.rec)
 		}
@@ -519,6 +527,23 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		if managed {
 			if err := ml.step(ctx, now, p.rec); err != nil {
 				if errors.Is(err, hostlease.ErrRevoked) {
+					again, unread := c.reenrolled(p.rec)
+					if again {
+						// The refusal is of the key this agent holds, not of
+						// the one stored now: marking the record would clear
+						// a key whose one-time token is already spent.
+						logf("%s; exiting", errReenrolled)
+						return errReenrolled
+					}
+					if unread != nil {
+						// Whether the stored key is the refused one is not
+						// known, so nothing is marked. A fresh agent asks
+						// again with the key that is stored.
+						logf("the deployment revoked the host key this agent holds; the host record could not be read from brig's secret store (%s), so it is not marked revoked",
+							cleanReason(unread))
+						c.releaseAndSend(ctx, rs, rx)
+						return fmt.Errorf("the deployment revoked the host key, and the host record could not be read: %w", unread)
+					}
 					c.markRevoked(p.rec.Deployment, logf)
 				}
 				c.releaseAndSend(ctx, rs, rx)
@@ -676,13 +701,19 @@ func (c Config) beat(ctx context.Context, r *controlroom.Reporter) (refused bool
 	return false, ""
 }
 
+// errReenrolled ends brig host serve when the stored record holds another host
+// key than the agent's. It does not match ErrNoRestart: the agent systemd
+// starts next serves the new record.
+var errReenrolled = errors.New("the host was enrolled again since this agent started")
+
 // reenrolled reports whether the host record now holds another host key than
-// rec, the record this agent started with: brig login enrolled the host again.
+// rec, the record this agent started with: brig login, or brig host enroll for
+// a managed host, enrolled the host again.
 // A store that failed to answer is returned as unread: then it is not known.
 // A record that is gone or damaged was not enrolled again.
 func (c Config) reenrolled(rec hostlease.HostRecord) (again bool, unread error) {
 	now, err := hostlease.LoadRecord(context.Background(), c.OpenStore, c.Deployment)
-	if hostlease.StoreFailed(err) {
+	if unanswered(err, c.serve) {
 		return false, err
 	}
 	return err == nil && now.HostKey != rec.HostKey, nil
