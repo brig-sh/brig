@@ -90,3 +90,45 @@ func TestServeForgetsTheLeaseWhenContainedOrKeyOff(t *testing.T) {
 		})
 	}
 }
+
+// A revocation leaves no managed lease on disk either. The lease would still
+// verify for a host restored and enrolled again under the same connector, so
+// the next agent asks, and reports nothing until it is answered.
+func TestServeForgetsTheLeaseWhenRevoked(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"key refused", http.StatusUnauthorized, `{"success":false,"errors":"Invalid API key"}`},
+		{"host revoked", http.StatusForbidden, `{"error":{"code":"host_revoked"}}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newServeEnv(t)
+			a, _ := s.start(t)
+			if !waitFor(t, func() bool { return s.logged("renewed the managed lease") }) {
+				t.Fatalf("no lease was taken:\n%s", s.out)
+			}
+			s.mr.answer(c.status, c.body)
+			s.clock.add(31 * time.Minute)
+			if err := ended(t, a); !errors.Is(err, hostlease.ErrRevoked) {
+				t.Fatalf("err = %v, want a revocation", err)
+			}
+			if _, err := s.leases.VerifiedManaged(s.rec, s.clock.now()); !errors.Is(err, hostlease.ErrNoLease) {
+				t.Errorf("the managed lease was kept: %v", err)
+			}
+			// The host is enrolled again while the revoked lease would have
+			// 29 minutes left, and the deployment cannot sign a new one yet.
+			s.save(t)
+			s.mr.answer(http.StatusServiceUnavailable, `{"error":{"code":"signing_unavailable"}}`)
+			sent, asked := s.sent(), s.mr.requests()
+			s.start(t)
+			if !waitFor(t, func() bool { return s.logged("the gate is closed") }) {
+				t.Errorf("the next agent did not start with its gate closed:\n%s", s.out)
+			}
+			if s.mr.requests() != asked+1 || s.sent() != sent {
+				t.Errorf("the next agent made %d lease requests and %d reports, want 1 and 0", s.mr.requests()-asked, s.sent()-sent)
+			}
+		})
+	}
+}
