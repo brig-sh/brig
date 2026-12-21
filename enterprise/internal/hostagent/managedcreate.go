@@ -410,6 +410,11 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if !m.gateOpen() {
 		return notLoaded("the managed lease held now has expired or does not grant report, contain and manage")
 	}
+	// not_after was judged when the create took its turn. A lease request and
+	// a load since then can outlast it, and nothing may boot past it.
+	if cmd.Expired(m.now()) {
+		return fail("expired")
+	}
 	rec := sandboxRecord{
 		V: 1, Command: cmd.Command, Sandbox: cmd.Sandbox, SandboxRef: cmd.SandboxRef,
 		Policy: a.Policy.Ref, PolicyRevision: a.Policy.Revision, PolicyDigest: a.Policy.Digest,
