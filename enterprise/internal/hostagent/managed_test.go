@@ -227,6 +227,62 @@ func TestManagedPollRefusalAsksForALease(t *testing.T) {
 	}
 }
 
+// pollScript is a managedClient that answers each poll with the next error of
+// errs, nil for an accepted one, and ends the loop after the last.
+type pollScript struct {
+	errs []error
+	end  context.CancelFunc
+}
+
+func (p *pollScript) PollCommandsWith(context.Context, []string) ([]controlroom.Command, error) {
+	err := p.errs[0]
+	if p.errs = p.errs[1:]; len(p.errs) == 0 {
+		p.end()
+	}
+	return nil, err
+}
+
+func (p *pollScript) PostCommandResult(context.Context, string, any) error { return nil }
+
+// Only the first of the polls refused in a row for want of a grant asks for a
+// lease, since asking clears the lease back-off. Another failure between them
+// does not end the row; an accepted poll does.
+func TestManagedPollsRefusedInARowAskForOneLease(t *testing.T) {
+	refused := &controlroom.StatusError{Status: http.StatusForbidden, Code: "contain_not_granted"}
+	down := &controlroom.StatusError{Status: http.StatusServiceUnavailable}
+	for _, c := range []struct {
+		name  string
+		polls []error
+		want  int
+	}{
+		{"three refused", []error{refused, refused, refused, nil}, 1},
+		{"another failure between", []error{refused, down, refused, nil}, 1},
+		{"accepted between", []error{refused, refused, nil, refused, refused, nil}, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ready := make(chan struct{})
+			close(ready)
+			asked := 0
+			m := &managedCommander{
+				client:    &pollScript{errs: c.polls, end: cancel},
+				journal:   newManagedJournal(t.TempDir(), managedConnector),
+				now:       func() time.Time { return testNow },
+				logf:      t.Logf,
+				permitted: func() bool { return true },
+				ready:     ready,
+				askLease:  func() { asked++ },
+				sleep:     func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil },
+			}
+			m.run(ctx)
+			if asked != c.want {
+				t.Errorf("asked for a lease %d times, want %d", asked, c.want)
+			}
+		})
+	}
+}
+
 // A verified stop acts once and is answered with a signed managed result;
 // the journal holds accepted, then done with the whole result.
 func TestManagedStopAndRemoveActOnceAndAnswer(t *testing.T) {

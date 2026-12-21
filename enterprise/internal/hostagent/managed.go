@@ -33,7 +33,8 @@ var managedCapabilities = []string{controlroom.CapabilitySandboxPolicy}
 // grantRefusals are the poll refusals that mean the lease the deployment
 // holds for this host lacks a grant. On a managed host they are no reason to
 // stop: the agent asks for a lease at once, which carries what the
-// deployment grants now, and polls again on the back-off.
+// deployment grants now, and polls again on the back-off. Only the first in a
+// row asks. See run.
 var grantRefusals = map[string]bool{"manage_not_granted": true, "contain_not_granted": true}
 
 // maxManagedInFlight and maxHostInFlight bound the commands taken at once,
@@ -134,6 +135,9 @@ func (m *managedCommander) run(ctx context.Context) {
 	var pruned time.Time
 	backoff := time.Duration(0)
 	closed := false
+	// grantRefused is whether a poll was refused for want of a grant since one
+	// was last accepted.
+	grantRefused := false
 	for ctx.Err() == nil {
 		// Pruned at start and then hourly, so a long-lived agent's journal,
 		// which find reads whole, stays at about a day of commands.
@@ -168,7 +172,11 @@ func (m *managedCommander) run(ctx context.Context) {
 				backoff = min(2*backoff, pollRetryMax)
 			}
 			var se *controlroom.StatusError
-			if errors.As(err, &se) && se.Status == http.StatusForbidden && grantRefusals[se.Code] {
+			// Only the first refusal in a row asks for a lease: asking clears
+			// the lease back-off, so a deployment that goes on refusing polls
+			// would otherwise be asked after each one.
+			if errors.As(err, &se) && se.Status == http.StatusForbidden && grantRefusals[se.Code] && !grantRefused {
+				grantRefused = true
 				m.logf("the deployment refused the command poll (%s); asking it for a lease, polling again in %s", se.Code, backoff)
 				m.askLease()
 			} else {
@@ -179,7 +187,7 @@ func (m *managedCommander) run(ctx context.Context) {
 			}
 			continue
 		}
-		backoff = 0
+		backoff, grantRefused = 0, false
 		for _, cmd := range cmds {
 			m.dispatch(ctx, cmd)
 		}
