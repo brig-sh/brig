@@ -150,6 +150,16 @@ func (c *createEnv) load(req createRequest) (*loadedSandbox, error) {
 	return l, nil
 }
 
+// boot reports a boot of sandbox to the last create loaded, and records it as
+// brig does.
+func (c *createEnv) boot(sandbox string) {
+	c.cmu.Lock()
+	at, booted := c.clock.now(), c.loads[len(c.loads)-1].Booted
+	c.boots[sandbox] = bootInfo{BootedAt: at}
+	c.cmu.Unlock()
+	booted(wrap.BootedRun{Sandbox: sandbox, Ref: "ubuntu@build-1", Boot: wrap.BootRecord{BootedAt: at}})
+}
+
 func (c *createEnv) counts() (loads, started int) {
 	c.cmu.Lock()
 	defer c.cmu.Unlock()
@@ -389,8 +399,8 @@ func TestManagedCreateWritesTheSandboxRecord(t *testing.T) {
 			}
 			err := start()
 			// The runtime lists the sandbox now, and the start is not over.
-			if r, ok, rerr := recs.read(managedSandbox); !ok || rerr != nil || r.Started {
-				t.Errorf("the record during the start is %+v (%v), want it not marked started", r, rerr)
+			if r, ok, rerr := recs.read(managedSandbox); !ok || rerr != nil || r.Started || !r.BootedAt.Equal(c.clock.now()) {
+				t.Errorf("the record during the start is %+v (%v), want the boot time and it not marked started", r, rerr)
 			}
 			return err
 		}
@@ -684,7 +694,7 @@ func TestManagedCreateCutOffByAStopIsNotDone(t *testing.T) {
 }
 
 // A start that fails, or a read-back after it that fails or is not running, is
-// answered failed, and what the start left is removed and its record
+// answered failed, and what the start booted is removed and its record
 // deleted, so a later create of the name is not refused as already there.
 // When that remove does not confirm, the detail says so and what the
 // runtime lists, and the record stays for a remove to find.
@@ -695,10 +705,12 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 		startErr error
 		listErr  error // what the read-back after the start fails with
 		stuck    bool  // the cleanup's remove does not confirm
+		noBoot   bool  // the start fails before it boots anything
 		want     string
 	}{
-		{name: "start fails", state: "created", startErr: errors.New("boom"), want: "did not start: boom; what it left was removed"},
+		{name: "start fails", state: "running", startErr: errors.New("boom"), want: "did not start: boom; what it left was removed"},
 		{name: "start fails, nothing left", startErr: errors.New("boom"), want: "did not start: boom; what it left was removed"},
+		{name: "start fails before the boot", startErr: errors.New("boom"), noBoot: true, want: "did not start: boom; it left no sandbox, and its record deleted"},
 		{name: "reads back stopped", state: "stopped", want: "reads back as stopped; what it left was removed"},
 		{name: "reads back absent", want: "reads back as absent; what it left was removed"},
 		{name: "list fails", state: "running", listErr: errors.New("no list"), want: "could not be read back: no list; what it left was removed"},
@@ -714,6 +726,9 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 					c.started++
 					c.cmu.Unlock()
 					c.rt.set(l.Sandbox, tc.state)
+					if !tc.noBoot {
+						c.boot(l.Sandbox)
+					}
 					return tc.startErr
 				}
 			}
@@ -742,8 +757,12 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 			if got.Confirmed || got.Result.Failure != "" || !strings.Contains(got.Detail, tc.want) {
 				t.Errorf("result %s, want failed with a detail that says %q", r.raw, tc.want)
 			}
-			if n := strings.Count(strings.Join(c.ops(), "\n"), "remove "+managedSandbox); n != 1 {
-				t.Errorf("ops = %q, want one remove", c.ops())
+			want := 1
+			if tc.noBoot {
+				want = 0
+			}
+			if n := strings.Count(strings.Join(c.ops(), "\n"), "remove "+managedSandbox); n != want {
+				t.Errorf("ops = %q, want %d removes", c.ops(), want)
 			}
 			_, kept, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox)
 			if kept != tc.stuck {
@@ -775,14 +794,15 @@ func TestManagedExpiredCreateNeverBoots(t *testing.T) {
 // sandbox running under a record of this command marked started confirms,
 // with no second start; one this command's record names but not running, or
 // running with no mark, is removed and the create runs again while it is
-// valid, or is answered failed after; and one recorded for another command
-// is never removed.
+// valid, or is answered failed after; and one recorded for another command,
+// or whose boot is not the one this command recorded, is never removed.
 func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		state     string // what the runtime lists; "" is nothing
 		recordFor string // the command the record names; "" is no record
 		started   bool   // the record is marked started
+		boot      string // "other" is a boot of another run, "none" one the record does not hold
 		advance   time.Duration
 		confirmed bool
 		removed   bool
@@ -796,6 +816,11 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 		{name: "nothing there", recordFor: "c1", confirmed: true, starts: 1},
 		{name: "recorded for another command", state: "running", recordFor: "c0", started: true},
 		{name: "not recorded", state: "running"},
+		{name: "running, booted by another run", state: "running", recordFor: "c1", boot: "other"},
+		{name: "running and marked started, booted by another run", state: "running", recordFor: "c1", started: true, boot: "other"},
+		{name: "stopped, booted by another run", state: "exited", recordFor: "c1", started: true, boot: "other"},
+		{name: "running, no boot recorded", state: "running", recordFor: "c1", boot: "none"},
+		{name: "nothing there, no boot recorded", recordFor: "c1", boot: "none", confirmed: true, starts: 1},
 		{name: "stopped and recorded, expired", state: "exited", recordFor: "c1", advance: time.Hour, removed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -811,10 +836,21 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 			if tc.state != "" {
 				c.rt.set(managedSandbox, tc.state)
 			}
+			// What the runtime lists booted a minute ago, by brig's records.
+			at := now.Add(-time.Minute)
+			if tc.state != "" {
+				c.boots[managedSandbox] = bootInfo{BootedAt: at}
+			}
+			switch tc.boot {
+			case "other":
+				at = at.Add(-time.Second)
+			case "none":
+				at = time.Time{}
+			}
 			if tc.recordFor != "" {
 				if err := newSandboxRecords(c.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid(tc.recordFor),
 					Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1", Policy: "policy:web", PolicyRevision: 1,
-					PolicyDigest: specDigest(webSpec), Started: tc.started}); err != nil {
+					PolicyDigest: specDigest(webSpec), BootedAt: at, Started: tc.started}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -828,6 +864,14 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 			}
 			if tc.confirmed && (got.Result.Policy != "policy:web" || got.Result.PolicyRevision != 1 || got.Result.PolicyDigest != specDigest(webSpec)) {
 				t.Errorf("a confirmed create does not name its policy: %s", r.raw)
+			}
+			if tc.boot != "" && tc.state != "" {
+				if !strings.Contains(got.Detail, notBooted) {
+					t.Errorf("result %s, want a detail that says the sandbox was left", r.raw)
+				}
+				if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+					t.Errorf("the record still claims a sandbox the create did not boot (%v)", err)
+				}
 			}
 			if removed := slices.Contains(c.ops(), "remove "+managedSandbox); removed != tc.removed {
 				t.Errorf("ops = %q, removed %v, want %v", c.ops(), removed, tc.removed)
@@ -1056,8 +1100,10 @@ func TestManagedCreateChecksTheGateAtTheBoot(t *testing.T) {
 
 // A started sandbox whose boot brig could not record is not confirmed, though
 // its run journal line was written: with no boot record to match the line,
-// the agent would refuse a kill of it as unknown_sandbox. It is removed with
-// its record, and the boot records are left as they were.
+// the agent would refuse a kill of it as unknown_sandbox. Nothing in brig's
+// records shows that the create booted what is under the name, so it is left
+// as it is, only the create's record goes, and the detail says so. The boot
+// records are left as they were.
 func TestManagedCreateWithNoBootRecordIsNotConfirmed(t *testing.T) {
 	for name, held := range map[string]string{
 		"does not parse":        "not boot records",
@@ -1077,14 +1123,14 @@ func TestManagedCreateWithNoBootRecordIsNotConfirmed(t *testing.T) {
 			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
 			c.deliver(cmd)
 			c.runUntil(t, func() bool { return len(c.results()) == 1 })
-			if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "could not be bound to this deployment") {
+			if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "could not be bound to this deployment") || !strings.Contains(got.Detail, notBooted) {
 				t.Errorf("result %s, want failed for the boot record", c.results()[0].raw)
 			}
 			if _, started := c.counts(); started != 1 {
 				t.Errorf("%d starts, want one", started)
 			}
-			if got := c.ops(); !slices.Equal(got, []string{"remove " + managedSandbox}) {
-				t.Errorf("ops = %q, want one remove", got)
+			if got := c.ops(); len(got) != 0 {
+				t.Errorf("ops = %q, want none", got)
 			}
 			if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
 				t.Errorf("the record is still there (%v)", err)
@@ -1212,5 +1258,44 @@ func TestManagedCreateExpiredDuringTheLoadDoesNotBoot(t *testing.T) {
 	}
 	if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
 		t.Error("a record was written for a sandbox that was not started")
+	}
+}
+
+// A sandbox another run booted under the name, after the create read the list
+// and before its start, is not the create's: whether the start then fails, or
+// finds that sandbox up and reuses it, the sandbox is not removed. The create
+// is answered failed, says so, and deletes its own record alone.
+func TestManagedCreateLeavesAnotherRunsSandbox(t *testing.T) {
+	for name, startErr := range map[string]error{
+		"start fails":              errors.New("the name is taken"),
+		"start reuses the sandbox": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			other := bootInfo{BootedAt: testBoot}
+			c.alter = func(l *loadedSandbox) {
+				c.rt.set(l.Sandbox, "running")
+				c.cmu.Lock()
+				c.boots[l.Sandbox] = other
+				c.cmu.Unlock()
+				l.start = func() error { return startErr }
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, notBooted) {
+				t.Errorf("result %s, want failed with a detail that says the sandbox was left", c.results()[0].raw)
+			}
+			if got := c.ops(); len(got) != 0 {
+				t.Errorf("ops = %q, want none", got)
+			}
+			if up, _ := c.rt.Running(managedSandbox); !up {
+				t.Error("the other run's sandbox is gone")
+			}
+			if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+				t.Errorf("the create's record still claims the other run's sandbox (%v)", err)
+			}
+		})
 	}
 }
