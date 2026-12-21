@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,7 +38,7 @@ func TestCommandPollIsPlainAndAResultIsSealed(t *testing.T) {
 	c.UseBatcher(b)
 
 	cmds, err := c.PollCommands(context.Background())
-	if err != nil || len(cmds) != 1 || cmds[0] != (Command{ID: "c1", Statement: "c3Q=", Signature: "c2c="}) {
+	if err != nil || len(cmds) != 1 || !reflect.DeepEqual(cmds[0], Command{ID: "c1", Statement: "c3Q=", Signature: "c2c="}) {
 		t.Fatalf("commands = %+v, err = %v", cmds, err)
 	}
 	if err := c.PostCommandResult(context.Background(), "c1", map[string]any{"confirmed": true}); err != nil {
