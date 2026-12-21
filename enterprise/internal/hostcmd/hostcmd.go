@@ -571,7 +571,7 @@ func statusCmd(out io.Writer, args []string) error {
 	row(label, teams)
 	switch {
 	case rec.Managed:
-		row("Kind", "managed, enrolled with a one-time token; nothing serves it yet")
+		row("Kind", "managed, enrolled with a one-time token; brig host serve serves it")
 		row("Environment", orNone(clean(rec.Environment)))
 	case rec.ReportOnly && rec.Contain == hostlease.ContainAccepted:
 		// The agent takes a containment command only after the person

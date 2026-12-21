@@ -36,14 +36,27 @@ type LeaseStatus struct {
 
 // StatusOf reads the stored lease of rec's deployment from ls and verifies it
 // with the key the record pinned, at now and against the floors, exactly as a
-// run does when the server is out of reach. It reads no network. A nil ls holds
-// no lease.
+// run does when the server is out of reach. For a managed host it is the kept
+// managed lease, verified as brig host serve does at its start; Scope stays ""
+// there, as such a lease carries a policy per sandbox and none of the host.
+// It reads no network. A nil ls holds no lease.
 func StatusOf(rec HostRecord, ls *LeaseStore, now time.Time) LeaseStatus {
 	if rec.Revoked {
 		return LeaseStatus{State: StatusRevoked}
 	}
 	if ls == nil {
 		return LeaseStatus{State: StatusNone}
+	}
+	if rec.Managed {
+		l, err := ls.VerifiedManaged(rec, now)
+		if err != nil {
+			return LeaseStatus{State: StatusNone}
+		}
+		st := LeaseStatus{State: StatusCurrent, ExpiresAt: l.ExpiresAt}
+		if l.Expired(now) {
+			st.State = StatusExpired
+		}
+		return st
 	}
 	l, err := ls.Verified(rec, now)
 	if err != nil {
