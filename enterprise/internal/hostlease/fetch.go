@@ -230,7 +230,10 @@ func errorCode(raw []byte) string {
 }
 
 // invalidKeyMessage is the errors field of the Control Room's 401 for a host
-// key it does not accept, as after the host was revoked or its key turned off.
+// key it does not accept. The lease route answers a revoked host and a key
+// turned off alike with it, so the two cannot be told apart there. Both are
+// taken as a revocation: a managed host's key cannot be turned back on, and
+// either way the host comes back by enrolling again with a new token.
 const invalidKeyMessage = "Invalid API key"
 
 // refusesKey reports whether raw, the body of a 401, is the Control Room's own
@@ -276,8 +279,9 @@ var (
 // refuses one of any size.
 //
 // The refusals are told apart: a 401 with the Control Room's own body for a
-// key it does not accept, revoked or turned off, is ErrRevoked, on which the
-// caller clears the host key, so any other 401 is not; a 403 host_revoked is
+// key it does not accept, the same for a revoked host and a key turned off, is
+// ErrRevoked, on which the caller marks the record revoked and clears the host
+// key, so any other 401 is not; a 403 host_revoked is
 // ErrRevoked, ErrContained or ErrKeyOff by its reason; a 403 forbidden is
 // ErrNotManagedHost; a 409 host_not_leasable is ErrNotLeasable. A lease that
 // does not verify is the error of VerifyManagedLease, which matches
