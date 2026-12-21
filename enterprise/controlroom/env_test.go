@@ -1,0 +1,165 @@
+package controlroom
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+// pollServer answers every poll with answer and keeps each request body.
+func pollServer(t *testing.T, answer string) (*Client, *[][]byte) {
+	t.Helper()
+	var bodies [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, data)
+		_, _ = io.WriteString(w, answer)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := NewClient(srv.URL, "k3y", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, &bodies
+}
+
+// The laptop agent's poll body is unchanged: no capabilities key at all, so
+// the deployment's record is what it always was for it.
+func TestPollWithoutCapabilitiesSendsOnlyTheWait(t *testing.T) {
+	c, bodies := pollServer(t, `{"commands":[]}`)
+	if _, err := c.PollCommands(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PollCommandsWith(context.Background(), []string{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range *bodies {
+		if string(b) != `{"wait_s":25}` {
+			t.Errorf("poll %d body = %s", i, b)
+		}
+	}
+}
+
+func TestPollAnnouncesCapabilities(t *testing.T) {
+	c, bodies := pollServer(t, `{"commands":[]}`)
+	if _, err := c.PollCommandsWith(context.Background(), []string{CapabilitySandboxPolicy}); err != nil {
+		t.Fatal(err)
+	}
+	if got := string((*bodies)[0]); got != `{"wait_s":25,"capabilities":["sandbox_policy"]}` {
+		t.Errorf("body = %s", got)
+	}
+}
+
+// More capabilities than the deployment takes are refused before any request.
+func TestPollWithTooManyCapabilitiesSendsNothing(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "k3y", nil)
+	caps := make([]string, MaxCapabilities+1)
+	for i := range caps {
+		caps[i] = fmt.Sprintf("cap%d", i)
+	}
+	if _, err := c.PollCommandsWith(context.Background(), caps); !errors.Is(err, ErrTooManyCapabilities) {
+		t.Errorf("err = %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("%d requests", hits.Load())
+	}
+}
+
+const secretValue = "s3cr3t-v4lue-never-shown"
+
+func TestPollDecodesACommandsEnv(t *testing.T) {
+	c, _ := pollServer(t, `{"commands":[{"id":"c1","statement":"c3Q=","signature":"c2c=","env":{"API_KEY":"`+secretValue+`","OTHER":""}},{"id":"c2","statement":"c3Q=","signature":"c2c="},{"id":"c3","statement":"c3Q=","signature":"c2c=","env":null}]}`)
+	cmds, err := c.PollCommands(context.Background())
+	if err != nil || len(cmds) != 3 {
+		t.Fatalf("commands = %d, err = %v", len(cmds), err)
+	}
+	env := cmds[0].Env
+	if len(env) != 2 || env["API_KEY"] != secretValue || env["OTHER"] != "" {
+		t.Errorf("env names = %v", env.Names())
+	}
+	if cmds[1].Env != nil || cmds[2].Env != nil {
+		t.Errorf("an absent or null env decoded to %d and %d names", len(cmds[1].Env), len(cmds[2].Env))
+	}
+}
+
+// Every way the standard library prints, logs or encodes the map or a Command
+// holding it keeps the value out.
+func TestEnvValuesNeverShowAValue(t *testing.T) {
+	env := EnvValues{"API_KEY": secretValue}
+	cmd := Command{ID: "c1", Env: env}
+	var outs []string
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d", "%10v", "%T"} {
+		outs = append(outs, fmt.Sprintf(verb, env), fmt.Sprintf(verb, cmd), fmt.Sprintf(verb, &cmd), fmt.Sprintf(verb, []Command{cmd}))
+	}
+	outs = append(outs, env.String(), env.GoString(), fmt.Sprint(env), fmt.Sprintln(cmd))
+	if !strings.Contains(fmt.Sprintf("%v", env), "API_KEY") {
+		t.Errorf("%%v = %v, want the name shown", env)
+	}
+
+	var buf bytes.Buffer
+	for _, h := range []slog.Handler{slog.NewTextHandler(&buf, nil), slog.NewJSONHandler(&buf, nil)} {
+		l := slog.New(h)
+		l.Info("poll", "env", env, "cmd", cmd)
+		l.Info("poll", slog.Any("env", env))
+	}
+	outs = append(outs, buf.String())
+
+	for _, out := range outs {
+		if strings.Contains(out, secretValue) {
+			t.Errorf("a value leaked: %s", out)
+		}
+	}
+
+	for name, enc := range map[string]func() ([]byte, error){
+		"json env":     func() ([]byte, error) { return json.Marshal(env) },
+		"json command": func() ([]byte, error) { return json.Marshal(cmd) },
+		"json map key": func() ([]byte, error) { return json.Marshal(map[string]any{"e": env}) },
+		"text":         env.MarshalText,
+		"xml":          func() ([]byte, error) { return xml.Marshal(cmd) },
+	} {
+		data, err := enc()
+		if err == nil || bytes.Contains(data, []byte(secretValue)) {
+			t.Errorf("%s: encoded %q, err = %v", name, data, err)
+		}
+	}
+	// A Command with no values still encodes, as fake deployments do.
+	if _, err := json.Marshal(Command{ID: "c1"}); err != nil {
+		t.Errorf("a Command with no env: %v", err)
+	}
+}
+
+func TestMalformedEnvIsRefused(t *testing.T) {
+	for _, env := range []string{
+		`"API_KEY"`,
+		`["API_KEY"]`,
+		`1`,
+		`{"API_KEY":1}`,
+		`{"API_KEY":null}`,
+		`{"API_KEY":{"v":"x"}}`,
+		`{"API_KEY":["` + secretValue + `"]}`,
+		`{"API_KEY":"` + secretValue + `","API_KEY":"other"}`,
+	} {
+		var cmd Command
+		err := json.Unmarshal([]byte(`{"id":"c1","env":`+env+`}`), &cmd)
+		if !errors.Is(err, ErrEnvMalformed) {
+			t.Errorf("%s: err = %v", env, err)
+			continue
+		}
+		if strings.Contains(err.Error(), secretValue) {
+			t.Errorf("%s: the error names the value: %v", env, err)
+		}
+	}
+}
