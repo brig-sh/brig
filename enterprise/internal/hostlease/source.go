@@ -398,19 +398,21 @@ func (r *Runner) RecordBoot(run wrap.BootedRun) {
 	r.record(run.Sandbox, run.Ref, run.Boot.Image.Digest, run.Boot.BootedAt)
 }
 
-// RecordManagedBoot is RecordBoot for a sandbox a managed host's agent booted
-// for a create. The agent makes no run decision: what the sandbox runs under
-// is p, the entry the create named, in the managed lease l. That is handed to
-// RecordBoot as a decision, so the line is the one brig run writes and the
-// agent reads it back the same way. A managed lease carries no relaxation, so
-// none is swapped in. A write error is one line on out.
-func RecordManagedBoot(stateDir string, now func() time.Time, out io.Writer, deployment string, l ManagedLease, p ManagedPolicy, run wrap.BootedRun) {
-	r := &Runner{StateDir: func() (string, error) { return stateDir, nil }, Now: now, Out: out}
-	r.remember(Decision{Outcome: Current, Deployment: deployment, Lease: &Lease{
-		ExpiresAt: l.ExpiresAt,
-		Policy:    &LeasePolicy{Scope: p.Scope, Revision: p.Revision, Empty: p.Empty},
-	}})
-	r.RecordBoot(run)
+// RecordManagedBoot appends the run journal line of a sandbox a managed
+// host's agent booted for a create. The line is the one brig run writes, so
+// the agent reads it back the same way. The agent makes no run decision: the
+// sandbox runs under p, the entry the create named, in the managed lease l.
+// A managed lease carries no relaxation, so none is looked up. Unlike
+// RecordBoot it returns the write error: without the line the agent would
+// not know the sandbox as this deployment's and would refuse a kill of it.
+func RecordManagedBoot(stateDir string, now time.Time, deployment string, l ManagedLease, p ManagedPolicy, run wrap.BootedRun) error {
+	e := NewJournalEntry(now, run.Sandbox, run.Ref, run.Boot.Image.Digest, Decision{
+		Outcome: Current, Deployment: deployment, Lease: &Lease{
+			ExpiresAt: l.ExpiresAt,
+			Policy:    &LeasePolicy{Scope: p.Scope, Revision: p.Revision, Empty: p.Empty},
+		}})
+	e.BootedAt = FormatBootedAt(run.Boot.BootedAt)
+	return AppendJournal(stateDir, e)
 }
 
 // RecordRun appends a line for a run about to attach to its sandbox. The line
