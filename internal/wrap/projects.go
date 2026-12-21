@@ -75,6 +75,11 @@ type ProjectSession struct {
 	// recorded `brig sh --target` names as its run did. An entry an older
 	// build wrote has none.
 	Profile string `json:"profile,omitempty"`
+	// ProjectDir is the target's projectDir: a directory below Root, or none.
+	// The verbs that read no Brigfile learn the project here, so they start
+	// where the run started the agent. Empty is Root itself, which is all an
+	// entry an older build wrote can mean.
+	ProjectDir string `json:"projectDir,omitempty"`
 }
 
 // projectIndexFile is the file as written.

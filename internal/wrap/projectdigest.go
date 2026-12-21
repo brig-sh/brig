@@ -144,6 +144,9 @@ func (c *Config) ProjectSession() (ProjectSession, bool) {
 		Brigfile:     c.target.Brigfile,
 		GuestHome:    c.Profile.GuestHome,
 		Profile:      c.Profile.Name,
+		// Named here: the verbs that rebuild the session read no
+		// Brigfile.
+		ProjectDir: c.target.ProjectDir,
 	}, true
 }
 

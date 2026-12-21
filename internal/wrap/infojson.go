@@ -39,7 +39,10 @@ func (c *Config) InfoData(set creds.Set) InfoDocument {
 		Git:         c.infoGit(),
 		ArgvExposed: runtime.ArgvExposed(set.Vars),
 	}
-	if c.Project != "" {
+	switch {
+	case c.ProjectOnGuest:
+		d.Project = &InfoProject{Guest: c.GuestProject}
+	case c.Project != "":
 		d.Project = &InfoProject{Host: c.Project, Guest: c.GuestProject}
 	}
 	if c.projectRefused != nil {

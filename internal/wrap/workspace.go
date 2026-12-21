@@ -410,6 +410,12 @@ func TrustKey(cwd, workspace, guestHome string) string {
 // path whether or not it is a git repository. Routed through TrustKey anyway,
 // so one function decides what a trust key is.
 func (c *Config) trustKey() string {
+	// The agent starts in /work, which brig made empty for it. What the
+	// agent later clones there is its own doing; profiles.md says to clone
+	// below /work so a clone's agent settings are not loaded at start.
+	if c.ProjectOnGuest {
+		return guestProjectRoot
+	}
 	if c.Project != "" {
 		return TrustKey(c.Project, c.Project, c.GuestProject)
 	}

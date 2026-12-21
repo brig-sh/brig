@@ -259,6 +259,12 @@ type Config struct {
 	// name or the slug. See mountProject and sessionEntry.
 	Project      string
 	GuestProject string
+	// ProjectOnGuest is set when a Brigfile target keeps its project in the
+	// sandbox (projectDir: none). Project stays empty, so nothing below shares,
+	// records or watches a host directory, and GuestProject and GuestCwd are
+	// /work, a directory in the sandbox's root filesystem that the boot
+	// creates. See ensureGuestProject.
+	ProjectOnGuest bool
 
 	// ProjectReal is the project with every link resolved. It is what the
 	// PROJECT row prints. Project is what the runtime is handed, and
@@ -427,8 +433,12 @@ type Options struct {
 	// project keeps it for the rest of its life, since every later flagless
 	// verb inherits it.
 	NoProject bool
-	Mem       int
-	CPUs      int
+	// ProjectOnGuest mounts no host directory as the project and starts the
+	// agent in /work, a directory in the sandbox that starts empty. A Brigfile
+	// target with projectDir: none sets it, and names no Project with it.
+	ProjectOnGuest bool
+	Mem            int
+	CPUs           int
 	// Skills opts in to projecting the host's own agent config (skills,
 	// plugins) read-only into the guest. Off unless asked for: it is the
 	// user's real config, and handing it to a sandbox should be a decision.
@@ -1182,6 +1192,14 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// empty Project, because empty is what an invocation that said nothing
 	// looks like and those two have to stay apart.
 	switch {
+	case o.ProjectOnGuest:
+		// The Brigfile, not the line, says the project is in the sandbox. A
+		// remembered project is not read, so a session that mounted one
+		// recreates without its share (projectShareStale's c.Project == ""
+		// branch).
+		c.ProjectOnGuest = true
+		c.GuestProject = guestProjectRoot
+		c.GuestCwd = guestProjectRoot
 	case o.NoProject:
 		// Nothing to mount, and nothing remembered is consulted. The sandbox
 		// recreates without the share, which is projectShareStale's
@@ -1373,7 +1391,7 @@ func envOverride(bindings []profile.EnvBinding, names []string) ([]profile.EnvBi
 func withoutProjectVar(bindings []profile.EnvBinding, routes []v1alpha1.Route) (
 	[]profile.EnvBinding, []v1alpha1.Route, []string) {
 	var warnings []string
-	const why = "brig sets it to where the project is mounted in the guest"
+	const why = "brig sets it to the project's path in the guest"
 	kept := make([]profile.EnvBinding, 0, len(bindings))
 	for _, b := range bindings {
 		if b.Name == projectVar {
@@ -1507,6 +1525,10 @@ func path(base, rel string) string {
 // to remember. A constant rather than a profile field because it is a fact
 // about brig's mount layout, not about any one agent.
 const guestProjectRoot = "/work"
+
+// projectDirNone is the projectDir of a Brigfile target that mounts no
+// project, as the session index records it.
+const projectDirNone = "none"
 
 // GuestProject is where the host directory dir is mounted in the guest:
 // /work/<basename>.

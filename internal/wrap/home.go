@@ -251,24 +251,30 @@ func (c *Config) ephemeralNotice() {
 	}
 	// A target has no ref, and its profile's name is the repository's word:
 	// `brig rm <that name>` would remove your own session of that profile.
-	// Its project is always the Brigfile's directory, and its home is
-	// always brig's own, so there is no other way to keep work to offer.
+	// Its project is set by its Brigfile, or is /work for projectDir: none,
+	// and its home is always brig's own, so there is no other way
+	// to keep work to offer.
 	if c.target != nil {
 		rows := notice.New("the guest home of "+c.subject()+" is temporary").
-			Note("`%s` deletes it and every file in it", c.target.RmCommand).
-			Note("only %s is shared with it", c.Project)
+			Note("`%s` deletes it and every file in it", c.target.RmCommand)
+		if c.ProjectOnGuest {
+			rows.Note("%s is in the sandbox and goes when the sandbox stops", c.GuestProject)
+		} else {
+			rows.Note("only %s is shared with it", c.Project)
+		}
 		c.warnf("%s", rows)
 		return
 	}
 	ref := sessionKey(c.Profile.Name, c.Slug)
 	rows := notice.New("the guest home of "+ref+" is temporary").
 		Note("`brig rm %s` deletes it and every file in it", ref)
-	if c.Project != "" {
+	switch {
+	case c.Project != "":
 		// The project is on the host and outlives the sandbox. What goes is
 		// everything the agent kept outside it.
 		rows.Note("only %s is shared with it", c.Project).
 			Do("to keep the guest home", "brig run "+ref+" "+c.Project+" --home <dir>")
-	} else {
+	default:
 		rows.Do("to keep your work, share a project", "brig run "+ref+" <dir>").
 			Do("to keep the guest home", "brig run "+ref+" --home <dir>")
 	}
