@@ -655,6 +655,10 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// hull reports a pull, which nests in this phase. nerdctl does not, so its
 	// pull shows as the boot.
 	end := c.phase("starting sandbox " + c.VMName)
+	noted := c.noteBootImage(time.Now())
+	if noted != nil {
+		c.progressf("could not record the image this run boots: %v", noted)
+	}
 	err = c.Runtime.Run(spec)
 	end()
 	if err != nil {
@@ -695,6 +699,14 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	if !c.waitReady() {
 		c.warnGuestLog()
 		return fmt.Errorf("sandbox did not become ready; check '%s'", c.logHint())
+	}
+	// Housekeeping, so it never fails the run. Skipped when this boot is not in
+	// the record: the version it replaced would still read as the newest one,
+	// and the one before that could be what is booting now.
+	if noted == nil {
+		if err := c.removeOldImages(time.Now()); err != nil {
+			c.progressf("could not remove old versions of %s: %v", c.Image, err)
+		}
 	}
 	if c.Profile.IsGUI() {
 		focusWindow()

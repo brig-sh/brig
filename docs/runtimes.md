@@ -211,6 +211,8 @@ hull exec [-t] [--cwd <dir>] [-u <user>] [--env <NAME>|<NAME>=<value>]... <name>
 hull logs [--follow] [--tail <n>] <name>
 hull stop <name>
 hull rm <name>
+hull images --json                      # which old versions are still in the store?
+hull rmi <digest>...                    # remove them (hullimages.go)
 hull version --json                     # what can this hull do? Asked first.
                                         # A hull whose answer holds capabilities.gateway
                                         # gets none of the next three. One whose answer
@@ -631,6 +633,28 @@ not by the tag:
 - With no verified digest and `BRIG_BOOT_ASSETS_REF` unset, Brig drops any
   `HULL_BOOT_ASSETS_REF` from the environment that it gives hull.
 
+### Old image versions
+
+On macOS, Brig removes the old versions of an image after a newer version
+boots. It does this in the background once the sandbox answers.
+
+Brig removes a version only when all of these are true:
+
+- Brig booted it earlier under the same image name, such as
+  `ghcr.io/brig-sh/claude-code-stock:root`. `images.json` in the state
+  directory holds that list.
+- No sandbox refers to it, running or stopped.
+- Its last boot was more than an hour ago.
+- It is not the latest version that Brig booted under another name.
+
+To keep a version, set `BRIG_IMAGE` to its digest and boot it once.
+
+The list starts with the first boot of a Brig that keeps it. To clear images
+from before that, run `hull prune --all`. It removes every image that no
+sandbox uses, including images that you pulled yourself.
+
+To return the freed space to the Mac, run `hull store compact`.
+
 ## Limitations of hull on Linux
 
 Two limits come from hull and urunc, not from Brig. Until they are fixed
@@ -684,6 +708,7 @@ The rest of what Brig asks of a runtime is in optional interfaces in
   that went stale, and networks left behind.
 - `Publisher`: ports opened on a running sandbox.
 - `BootResolver`: the boot assets, fetched before the boot.
+- `ImageRemover`: old versions of an image, removed after a boot.
 - `FeedLimiter` and `FallbackReporter`: a size limit on stdin, and a
   stand-in binary such as docker.
 
