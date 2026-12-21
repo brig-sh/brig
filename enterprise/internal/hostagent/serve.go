@@ -157,18 +157,33 @@ func (m *managedLeaser) current() (hostlease.ManagedLease, bool) {
 	return m.kept, m.have
 }
 
+// keep makes l the lease held, in memory and on disk, whatever it grants: one
+// that grants less closes the gate, as the older lease no longer says what
+// the deployment allows. The caller holds m.mu.
+func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.ManagedLease) {
+	m.kept, m.have, m.backoff, m.nextTry, m.failing = l, true, 0, time.Time{}, ""
+	// A request succeeded, so one an askNow wanted is done.
+	m.now = false
+	if err := m.leases.AcceptManaged(deployment, l); err != nil {
+		m.logf("could not keep the managed lease: %v", err)
+	}
+	m.note(now)
+}
+
 // fetchNow asks the deployment for a lease at once, whatever the back-off,
-// keeps it when it grants what the gate needs and is unexpired, and returns
-// it. A create calls it once when the lease held does not carry the policy
-// it names: the deployment may have granted it since. A refusal that must
-// end the agent is not acted on here, but it makes the next step ask at
-// once, so the main loop meets it and ends as it does for a renewal.
-// Without that, the agent would go on acting under the lease it holds
-// until half its lifetime. It is safe to call from any goroutine.
+// keeps any that is unexpired, as step does, and returns it when it grants
+// what the gate needs. One that grants less is kept, which closes the gate,
+// and is an error to the caller. A create calls fetchNow once when the lease
+// held does not let it boot under the policy it names: the deployment may
+// have granted that since. A refusal that must end the agent is not acted on
+// here, but it makes the next step ask at once, so the main loop meets it and
+// ends as it does for a renewal. Without that, the agent would go on acting
+// under the lease it holds until half its lifetime. It is safe to call from
+// any goroutine.
 func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlease.HostRecord) (hostlease.ManagedLease, error) {
 	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
-	if err == nil && (!grantsAll(l) || l.Expired(now)) {
-		err = errors.New("the lease does not grant report, contain and manage, or has already expired")
+	if err == nil && l.Expired(now) {
+		err = errors.New("the lease has already expired")
 	}
 	if err != nil {
 		if errors.Is(err, hostlease.ErrRevoked) || errors.Is(err, hostlease.ErrContained) ||
@@ -178,12 +193,12 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 		return hostlease.ManagedLease{}, err
 	}
 	m.mu.Lock()
-	m.kept, m.have = l, true
+	m.keep(now, rec.Deployment, l)
 	m.mu.Unlock()
-	if err := m.leases.AcceptManaged(rec.Deployment, l); err != nil {
-		m.logf("could not keep the managed lease: %v", err)
-	}
 	m.logf("took a new managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
+	if !grantsAll(l) {
+		return hostlease.ManagedLease{}, errors.New("the new lease does not grant report, contain and manage")
+	}
 	return l, nil
 }
 
@@ -232,12 +247,7 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	}
 	switch {
 	case err == nil:
-		m.kept, m.have, m.backoff, m.nextTry, m.failing = l, true, 0, time.Time{}, ""
-		m.now = false
-		if err := m.leases.AcceptManaged(rec.Deployment, l); err != nil {
-			m.logf("could not keep the managed lease: %v", err)
-		}
-		m.note(now)
+		m.keep(now, rec.Deployment, l)
 		m.logf("renewed the managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
 		return nil
 	case errors.Is(err, hostlease.ErrRevoked):
