@@ -470,6 +470,72 @@ func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 	}
 }
 
+// Two removes of different sandboxes delivered in one poll do not overlap:
+// each rewrites files both share, and one's change could be lost.
+func TestManagedRemovesOfDifferentSandboxesDoNotOverlap(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	var active, overlaps atomic.Int32
+	m.cfg.contain.remove = func(string) readBack {
+		if active.Add(1) > 1 {
+			overlaps.Add(1)
+		}
+		// Long enough for the other remove, started by the same poll, to
+		// come in were nothing holding it back.
+		time.Sleep(200 * time.Millisecond)
+		active.Add(-1)
+		return readBack{State: stateAbsent, Confirmed: true}
+	}
+	now := m.clock.now()
+	var both []controlroom.Command
+	for _, name := range []string{"build-1", "build-2"} {
+		stmt := managedStmtNamed(cid(name), hoststmt.ManagedRemove, name, now, now.Add(10*time.Minute))
+		both = append(both, delivered(cid(name), stmt, m.signer.Sign(stmt)))
+	}
+	m.mr.room.mu.Lock()
+	m.mr.room.commands = append(m.mr.room.commands, both)
+	m.mr.room.mu.Unlock()
+	m.runUntil(t, func() bool { return len(m.results()) == 2 })
+	if n := overlaps.Load(); n != 0 {
+		t.Errorf("%d removes ran while another did", n)
+	}
+	for _, r := range m.results() {
+		if !r.payload.Confirmed {
+			t.Errorf("%s answered %s, want confirmed", r.id, r.raw)
+		}
+	}
+}
+
+// A kill of another sandbox does not wait for a stop that still runs.
+func TestManagedKillDoesNotWaitForASlowStop(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	sandboxes := map[string]bool{"brig-a": true}
+	m.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return sandboxes }), nil }, "hull")
+	m.cfg.boots = func() map[string]bootInfo { return map[string]bootInfo{"brig-a": {BootedAt: testBoot}} }
+	journal(t, m.stateDir, "brig-a", m.deployment)
+	m.cfg.contain.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+	m.release = make(chan struct{})
+	stop, _ := m.managedCommand(cid("c-stop"), hoststmt.ManagedStop)
+	kill := statement(t, map[string]any{"connector": managedConnector})
+	m.deliver(stop)
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool { return len(m.ops()) == 1 })
+	if ok {
+		m.deliver(delivered("k1", kill, m.signer.Sign(kill)))
+		ok = waitFor(t, func() bool {
+			rs := m.results()
+			return len(rs) == 1 && rs[0].id == "k1" && rs[0].payload.Confirmed
+		})
+	}
+	close(m.release)
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("results = %+v, want the kill confirmed while the stop ran", m.results())
+	}
+}
+
 // On a managed host a kill is a laptop's statement, answered with a laptop's
 // payload, and permitted by the managed lease alone: no person's consent is
 // on the record, and none is asked.
