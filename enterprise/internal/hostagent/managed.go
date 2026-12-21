@@ -17,6 +17,14 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 )
 
+// reasonWrongCommand answers a verified statement delivered under an id
+// other than the command id it signs.
+const reasonWrongCommand = "wrong_command"
+
+// journalPruneEvery is how often a running agent prunes its managed command
+// journal of lines past their keep time.
+const journalPruneEvery = time.Hour
+
 // managedCapabilities is what a managed host announces on every poll. The
 // deployment replaces its record of them with each poll, so the list is sent
 // each time, not once.
@@ -104,12 +112,18 @@ func (m *managedCommander) run(ctx context.Context) {
 		return
 	case <-m.ready:
 	}
-	if err := m.journal.prune(m.now()); err != nil {
-		m.logf("could not prune the managed command journal: %s", cleanReason(err))
-	}
+	var pruned time.Time
 	backoff := time.Duration(0)
 	closed := false
 	for ctx.Err() == nil {
+		// Pruned at start and then hourly, so a long-lived agent's journal,
+		// which find reads whole, stays at about a day of commands.
+		if now := m.now(); pruned.IsZero() || now.Sub(pruned) >= journalPruneEvery {
+			pruned = now
+			if err := m.journal.prune(now); err != nil {
+				m.logf("could not prune the managed command journal: %s", cleanReason(err))
+			}
+		}
 		if !m.permitted() {
 			if !closed {
 				closed = true
@@ -239,6 +253,15 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			reason = re.Reason
 		}
 		m.refuse(ctx, id, peekManaged(stmt), reason)
+		return
+	}
+	// The journal is keyed on the id the command was delivered under, and
+	// the signature does not cover that id. The statement signs its own
+	// command id, which the deployment delivers it under, so the two must
+	// match: otherwise one signed stop or remove could run again under a
+	// fresh id while it is still valid.
+	if cmd.Command != id {
+		m.refuse(ctx, id, managedClaim{Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}, reasonWrongCommand)
 		return
 	}
 	unlock := m.locks.lock(cmd.Sandbox)
