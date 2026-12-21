@@ -322,9 +322,15 @@ func TestMCPGrantsGoWithTheMCPRegistration(t *testing.T) {
 				t.Fatalf("a call with the grant: %d %q %v", got, body, err)
 			}
 			// The same servers again are what every exec registers.
-			rig.addGrantedMCP(t)
+			c = rig.addGrantedMCP(t)
 			if got := rig.grantsOf(t, "brig-a"); len(got) != 1 {
 				t.Fatalf("the same registration again left %+v, want the grant kept", got)
+			}
+			// The status alone does not show that the grant still serves:
+			// a grant that took the number of the registration sent again
+			// would be listed and refused on every call.
+			if got, body, err := rpc(c, "/brig-a/mcp/nofire", rig.mcpToken(t), rpcCallSearch); err != nil || got != http.StatusOK {
+				t.Fatalf("a call with the grant after the same registration again: %d %q %v", got, body, err)
 			}
 
 			drop(t, rig)
@@ -339,8 +345,8 @@ func TestMCPGrantsGoWithTheMCPRegistration(t *testing.T) {
 				got != http.StatusForbidden {
 				t.Errorf("a call of the registration that followed: %d %q %v, want 403", got, body, err)
 			}
-			if n := len(rig.up.requests()); n != 1 {
-				t.Errorf("the upstream saw %d calls, want the one before the drop", n)
+			if n := len(rig.up.requests()); n != 2 {
+				t.Errorf("the upstream saw %d calls, want the two before the drop", n)
 			}
 		})
 	}
