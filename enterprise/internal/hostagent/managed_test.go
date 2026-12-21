@@ -626,6 +626,50 @@ func TestManagedKillIsTakenWhileStopsFillTheirSlots(t *testing.T) {
 		func() bool { return m.answered("k1") })
 }
 
+// A remove whose not_after passes while it waits for another sandbox's stop
+// is not run, whether it is new or was accepted before a restart.
+func TestManagedExpiredWhileQueuedIsNotRun(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		accepted bool
+		detail   string
+	}{
+		{"new", false, "expired"},
+		{"accepted before", true, "the agent stopped while it acted on the command, and the command is now past its not_after"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			now := m.clock.now()
+			notAfter := now.Add(time.Minute)
+			stmt := managedStmtNamed(cid("late"), hoststmt.ManagedRemove, "build-2", now, notAfter)
+			if c.accepted {
+				if err := newManagedJournal(m.stateDir, managedConnector).append(managedEntry{Time: now, ID: cid("late"),
+					State: managedAccepted, Kind: hoststmt.ManagedRemove, Sandbox: "brig-ubuntu-build-2",
+					Nonce: nonceOf(t, stmt), NotAfter: notAfter}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.whileStopHangs(t, []controlroom.Command{delivered(cid("late"), stmt, m.signer.Sign(stmt))},
+				func() { m.clock.add(2 * time.Minute) },
+				func() bool { return true })
+			// The agent ends only once the queued remove is answered too.
+			if got := m.ops(); len(got) != 1 {
+				t.Errorf("ops = %q, want only the stop ahead of the remove", got)
+			}
+			lines := managedJournalLines(t, m.stateDir)
+			var last managedEntry
+			for _, l := range lines {
+				if l.ID == cid("late") {
+					last = l
+				}
+			}
+			if last.State != managedDone || last.Result == nil || last.Result.Confirmed || last.Result.Detail != c.detail {
+				t.Errorf("journal = %+v, want the remove done, not confirmed, with %q", lines, c.detail)
+			}
+		})
+	}
+}
+
 // A stop answered before and delivered again gets its stored answer while a
 // stop of another sandbox hangs: it runs nothing, so it waits for no turn.
 func TestManagedStoredAnswerDoesNotWaitForAHungStop(t *testing.T) {

@@ -314,6 +314,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	}
 	unlock := m.locks.lock(cmd.Sandbox)
 	defer unlock()
+	// Judged again now that both locks are held: the wait for them can
+	// outlast not_after, and nothing may run past it.
+	expired = expired || cmd.Expired(m.now())
 	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	var res managedResult
 	switch {
