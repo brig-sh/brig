@@ -597,6 +597,77 @@ func TestManagedCreateRefusedLeaseEndsTheAgent(t *testing.T) {
 	}
 }
 
+// A create the agent's own stop made fail, in the request for a lease or in
+// the start, is not journaled as done and not answered: the next agent runs
+// it again when it is delivered again, and confirms it.
+func TestManagedCreateCutOffByAStopIsNotDone(t *testing.T) {
+	for _, during := range []string{"fetch", "start"} {
+		t.Run(during, func(t *testing.T) {
+			c := newCreateEnv(t)
+			if during == "start" {
+				c.leaseWith(policyEntry("web", 1, webSpec))
+			}
+			starting, stopped := make(chan struct{}), make(chan struct{})
+			c.alter = func(l *loadedSandbox) {
+				l.start = func() error {
+					close(starting)
+					<-stopped
+					return errors.New("signal: terminated")
+				}
+			}
+			done, cancel := c.start(t)
+			if !waitFor(t, func() bool { return c.logged("the gate is open") }) {
+				t.Fatalf("the gate did not open:\n%s", c.out)
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			if during == "fetch" {
+				c.mr.mu.Lock()
+				c.mr.hang = true
+				c.mr.mu.Unlock()
+			}
+			c.deliver(cmd)
+			if !waitFor(t, func() bool {
+				if during == "fetch" {
+					return c.mr.requests() == 2
+				}
+				select {
+				case <-starting:
+					return true
+				default:
+					return false
+				}
+			}) {
+				t.Fatalf("the create did not get to its %s:\n%s", during, c.out)
+			}
+			cancel()
+			close(stopped)
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 1 || lines[0].State != managedAccepted {
+				t.Fatalf("journal = %+v, want the accepted line alone", lines)
+			}
+			if got := c.results(); len(got) != 0 {
+				t.Fatalf("a create cut off by the stop was answered: %+v", got)
+			}
+
+			c.mr.mu.Lock()
+			c.mr.hang = false
+			c.mr.mu.Unlock()
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			c.alter = nil
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if got := managedPayload(t, c.results()[0]); !got.Confirmed {
+				t.Errorf("after the restart the create was answered %s, want confirmed", c.results()[0].raw)
+			}
+			if _, started := c.counts(); started != 1 {
+				t.Errorf("%d starts after the restart, want one", started)
+			}
+		})
+	}
+}
+
 // A start that fails, or a read-back after it that is not running, is
 // answered failed, and what the start left is removed and its record
 // deleted, so a later create of the name is not refused as already there.
