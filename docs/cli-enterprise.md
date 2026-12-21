@@ -359,9 +359,11 @@ brig: the MCP server nofire does not stay in this sandbox: the credential broker
 The MCP token of the agent that is already running stops working, and the
 sandbox has no `nofire` server until a call reaches the lease's deployment.
 A `brig-broker` that was started by an earlier Brig does not know how a
-lease's server is marked, and refuses to register it. The broker exits when
-its last sandbox is removed, so run `brig stop` on your running sandboxes
-once after an upgrade.
+lease's server is marked, and refuses to register it. A `brig run` or a
+`brig sh` that reached the lease's deployment then stops with an error that
+says so. In an outage the call goes on without the server. The broker exits
+when its last sandbox is removed, so run `brig stop` on your running
+sandboxes once after an upgrade.
 
 Your own `nofire` server stays out of the run in these cases too, so the run
 does not fall back to a wider tool list. A local policy of yours that names
