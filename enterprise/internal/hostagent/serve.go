@@ -159,15 +159,25 @@ func (m *managedLeaser) current() (hostlease.ManagedLease, bool) {
 
 // keep makes l the lease held, in memory and on disk, whatever it grants: one
 // that grants less closes the gate, as the older lease no longer says what
-// the deployment allows. The caller holds m.mu.
-func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.ManagedLease) {
-	m.kept, m.have, m.backoff, m.nextTry, m.failing = l, true, 0, time.Time{}, ""
+// the deployment allows. It returns the lease held afterwards. A renewal and
+// a create's request can be out at once, and the answer issued later is the
+// deployment's current word: an answer issued earlier that arrives last is
+// not kept, and the lease held stays. Of two issued in the same second, the
+// one that grants less is kept. The caller holds m.mu.
+func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.ManagedLease) hostlease.ManagedLease {
 	// A request succeeded, so one an askNow wanted is done.
-	m.now = false
+	m.now, m.backoff, m.nextTry, m.failing = false, 0, time.Time{}, ""
+	if m.have && (l.IssuedAt.Before(m.kept.IssuedAt) ||
+		l.IssuedAt.Equal(m.kept.IssuedAt) && grantsAll(l) && !grantsAll(m.kept)) {
+		m.note(now)
+		return m.kept
+	}
+	m.kept, m.have = l, true
 	if err := m.leases.AcceptManaged(deployment, l); err != nil {
 		m.logf("could not keep the managed lease: %v", err)
 	}
 	m.note(now)
+	return l
 }
 
 // fetchNow asks the deployment for a lease at once, whatever the back-off,
@@ -193,13 +203,13 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 		return hostlease.ManagedLease{}, err
 	}
 	m.mu.Lock()
-	m.keep(now, rec.Deployment, l)
+	held := m.keep(now, rec.Deployment, l)
 	m.mu.Unlock()
 	m.logf("took a new managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
-	if !grantsAll(l) {
-		return hostlease.ManagedLease{}, errors.New("the new lease does not grant report, contain and manage")
+	if !grantsAll(held) || held.Expired(now) {
+		return hostlease.ManagedLease{}, errors.New("the lease held does not grant report, contain and manage")
 	}
-	return l, nil
+	return held, nil
 }
 
 // askNow makes the next step ask for a lease, as after the first refused
@@ -247,8 +257,8 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	}
 	switch {
 	case err == nil:
-		m.keep(now, rec.Deployment, l)
-		m.logf("renewed the managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
+		held := m.keep(now, rec.Deployment, l)
+		m.logf("renewed the managed lease until %s", held.ExpiresAt.UTC().Format(time.RFC3339))
 		return nil
 	case errors.Is(err, hostlease.ErrRevoked):
 		// The kept lease names the connector and the machine, not the
