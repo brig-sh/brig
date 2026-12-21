@@ -292,6 +292,9 @@ func hostCmd(out io.Writer, args []string) error {
 		// Hidden: a run starts the reporting agent, a person has no reason to.
 		// It is not in the usage or the completion, and it never fails.
 		return hostagent.Run(out, args[1:])
+	case hostagent.ExecSupervisorCommand:
+		// Hidden too: the agent of a managed host starts one for each exec.
+		return hostagent.SuperviseExec(args[1:])
 	}
 	return fmt.Errorf("brig host has no %q command; it has status, env, verify, introspection, enroll, serve and leave", clean(args[0]))
 }
