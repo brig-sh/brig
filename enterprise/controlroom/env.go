@@ -1,0 +1,142 @@
+package controlroom
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sort"
+	"strings"
+)
+
+// EnvValues is a run's variables as a command delivers them: name to value.
+// The values are secrets. Every way the standard library prints, logs or
+// encodes a value is overridden here, so a value leaves this map only when
+// code indexes it by name. Printing shows the names, which are not secret and
+// tell an operator what was delivered; encoding is refused, so the values are
+// never written to disk or sent on by accident.
+type EnvValues map[string]string
+
+// redacted stands in for each value wherever the map is printed.
+const redacted = "[redacted]"
+
+// ErrEnvEncode is an attempt to encode EnvValues. There is no safe encoding:
+// any that keeps the values writes the secrets out.
+var ErrEnvEncode = errors.New("controlroom: env values are secret and are not encoded")
+
+// ErrEnvMalformed is an env that is not an object of unique names to strings.
+var ErrEnvMalformed = errors.New("controlroom: the command env is malformed")
+
+// Names returns the variable names, sorted.
+func (e EnvValues) Names() []string {
+	names := make([]string, 0, len(e))
+	for k := range e {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// String prints the names with each value redacted, in the shape fmt gives a
+// map, so a log line still reads naturally.
+func (e EnvValues) String() string {
+	if e == nil {
+		return "map[]"
+	}
+	var b strings.Builder
+	b.WriteString("map[")
+	for i, k := range e.Names() {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(k)
+		b.WriteByte(':')
+		b.WriteString(redacted)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+// GoString is the %#v form, values redacted.
+func (e EnvValues) GoString() string {
+	if e == nil {
+		return "controlroom.EnvValues(nil)"
+	}
+	var b strings.Builder
+	b.WriteString("controlroom.EnvValues{")
+	for i, k := range e.Names() {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%q:%q", k, redacted)
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// Format handles every verb, so none falls through to fmt's map printing,
+// which would print the values: %#v gives GoString, %q quotes String, and
+// every other verb gives String.
+func (e EnvValues) Format(f fmt.State, verb rune) {
+	switch {
+	case verb == 'v' && f.Flag('#'):
+		_, _ = io.WriteString(f, e.GoString())
+	case verb == 'q':
+		_, _ = fmt.Fprintf(f, "%q", e.String())
+	default:
+		_, _ = io.WriteString(f, e.String())
+	}
+}
+
+// LogValue keeps the values out of slog, which would otherwise print the map.
+func (e EnvValues) LogValue() slog.Value { return slog.StringValue(e.String()) }
+
+// MarshalJSON refuses: see ErrEnvEncode.
+func (e EnvValues) MarshalJSON() ([]byte, error) { return nil, ErrEnvEncode }
+
+// MarshalText refuses: see ErrEnvEncode. Without it a text encoder could
+// still reach the values through the map.
+func (e EnvValues) MarshalText() ([]byte, error) { return nil, ErrEnvEncode }
+
+// UnmarshalJSON reads the wire form, an object of name to string value. null
+// leaves the map nil. A duplicate name is refused rather than letting the last
+// one win, as encoding/json would: two values for one name mean the answer is
+// not what the deployment meant to send. No error names a value.
+func (e *EnvValues) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*e = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return fmt.Errorf("%w: not an object", ErrEnvMalformed)
+	}
+	out := EnvValues{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return ErrEnvMalformed
+		}
+		name, _ := tok.(string)
+		if _, dup := out[name]; dup {
+			return fmt.Errorf("%w: %q is named twice", ErrEnvMalformed, name)
+		}
+		tok, err = dec.Token()
+		if err != nil {
+			return ErrEnvMalformed
+		}
+		value, ok := tok.(string)
+		if !ok {
+			return fmt.Errorf("%w: %q is not a string", ErrEnvMalformed, name)
+		}
+		out[name] = value
+	}
+	if _, err := dec.Token(); err != nil {
+		return ErrEnvMalformed
+	}
+	*e = out
+	return nil
+}
