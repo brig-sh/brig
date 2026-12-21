@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,7 +25,9 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // webSpec is the spec of the policy the create tests lease: egress alone,
@@ -94,11 +97,18 @@ type createEnv struct {
 	started int
 	// alter, when set, changes what the fake load resolved.
 	alter func(*loadedSandbox)
+	// boots are the boot records of what the fake load started.
+	boots map[string]bootInfo
 }
 
 func newCreateEnv(t *testing.T) *createEnv {
 	t.Helper()
-	c := &createEnv{managedCmdEnv: newManagedCmdEnv(t), rt: &fakeSandboxes{m: map[string]string{}}}
+	c := &createEnv{managedCmdEnv: newManagedCmdEnv(t), rt: &fakeSandboxes{m: map[string]string{}}, boots: map[string]bootInfo{}}
+	c.cfg.boots = func() map[string]bootInfo {
+		c.cmu.Lock()
+		defer c.cmu.Unlock()
+		return maps.Clone(c.boots)
+	}
 	c.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return c.rt, nil }, "hull")
 	c.cfg.contain.load = c.load
 	// A remove takes the sandbox out of the list, as the runtime would.
@@ -125,8 +135,12 @@ func (c *createEnv) load(req createRequest) (*loadedSandbox, error) {
 		start: func() error {
 			c.cmu.Lock()
 			c.started++
+			at := c.clock.now()
+			c.boots[name] = bootInfo{BootedAt: at}
 			c.cmu.Unlock()
 			c.rt.set(name, "running")
+			// As a boot does: the hook is told once the runtime has it.
+			req.Booted(wrap.BootedRun{Sandbox: name, Ref: req.Profile + "@" + req.Name, Boot: wrap.BootRecord{BootedAt: at}})
 			return nil
 		},
 	}
@@ -231,6 +245,92 @@ func TestManagedCreateBootsUnderItsLeasedPolicy(t *testing.T) {
 	lines := managedJournalLines(t, c.stateDir)
 	if len(lines) != 2 || lines[0].State != managedAccepted || lines[1].State != managedDone {
 		t.Errorf("journal = %+v, want accepted then done", lines)
+	}
+}
+
+// A created sandbox is this deployment's in the agent's view, bound by a run
+// journal line that names the boot and the policy it runs under, so a kill
+// and a credential revoke for it run rather than be refused unknown_sandbox.
+func TestManagedCreatedSandboxIsThisDeployments(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 3, webSpec))
+	op := func(name string) readBack {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.ran = append(c.ran, name)
+		return readBack{State: stateStopped, Confirmed: true}
+	}
+	c.cfg.contain.kill = func(sandbox string) readBack { return op("kill " + sandbox) }
+	c.cfg.contain.revoke = func(sandbox, _ string) readBack { return op("revoke " + sandbox) }
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 3, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+
+	view := newSandboxView(c.stateDir, c.deployment, c.rt, c.cfg.boots)
+	if at, ok := view.Live(managedSandbox); !ok || !at.Equal(c.clock.now()) {
+		t.Fatalf("Live = %v, %v, want the boot the create made", at, ok)
+	}
+	if got := view.RunningScopes()[managedSandbox]; got != "policy:web" {
+		t.Errorf("the journaled scope is %q, want policy:web", got)
+	}
+	if got := snapshotOf(t, view); got.Sandbox != managedSandbox || got.Ref != "ubuntu@build-1" {
+		t.Errorf("snapshot holds %+v", got)
+	}
+
+	for i, o := range []string{hoststmt.OpRevokeCredentials, hoststmt.OpKill} {
+		stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": o})
+		c.deliver(delivered("k"+fmt.Sprint(i), stmt, c.signer.Sign(stmt)))
+	}
+	c.runUntil(t, func() bool { return len(c.results()) == 3 })
+	for _, r := range c.results()[1:] {
+		if !r.payload.Confirmed || r.payload.Result.Refused != "" {
+			t.Errorf("%s answered %s, want confirmed", r.id, r.raw)
+		}
+	}
+	if got := c.ops(); !slices.Contains(got, "kill "+managedSandbox) || !slices.Contains(got, "revoke "+managedSandbox) {
+		t.Errorf("ops = %q, want the kill and the revoke", got)
+	}
+}
+
+// bootRuntime is a runtime that boots nothing and says each step worked.
+type bootRuntime struct{ brigruntime.Runtime }
+
+func (*bootRuntime) Kind() string                          { return "hull" }
+func (*bootRuntime) Bin() string                           { return "hull" }
+func (*bootRuntime) Running(string) (bool, error)          { return false, nil }
+func (*bootRuntime) Remove(string) error                   { return nil }
+func (*bootRuntime) PinsDigest() bool                      { return false }
+func (*bootRuntime) Probe(brigruntime.ExecSpec) bool       { return true }
+func (*bootRuntime) List() ([]brigruntime.Instance, error) { return nil, nil }
+func (*bootRuntime) Run(brigruntime.RunSpec) error         { return nil }
+
+// The real load passes the boot on: a start through wrap tells the create of
+// the sandbox, its ref and its boot record.
+func TestManagedLoadTellsOfTheBoot(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BRIG_PROFILE_DIR", dir)
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	t.Setenv("BRIG_WORKSPACE", t.TempDir())
+	t.Setenv("BRIG_VERIFY", "off")
+	body := "name: faker\nimage: img\nguestHome: /home/faker\nbinary: agent\nmem: 1024\ncpus: 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "faker.yaml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := profile.Load(profile.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	var told []wrap.BootedRun
+	l, err := sandboxOps{rt: &bootRuntime{}, logf: t.Logf}.load(createRequest{Profile: "faker", Name: "build-1",
+		CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, Booted: func(b wrap.BootedRun) { told = append(told, b) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Whether the guest answers is not what this is about.
+	if err := l.start(); err != nil {
+		t.Logf("start: %v", err)
+	}
+	if len(told) != 1 || told[0].Sandbox != l.Sandbox || told[0].Ref != "faker@build-1" || told[0].Boot.BootedAt.IsZero() {
+		t.Errorf("told of %+v, want the one boot of %s", told, l.Sandbox)
 	}
 }
 
