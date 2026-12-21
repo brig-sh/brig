@@ -423,6 +423,9 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		load:    c.contain.load,
 		list:    c.contain.list,
 		records: newSandboxRecords(stateDir, p.rec.ConnectorID),
+		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) {
+			hostlease.RecordManagedBoot(stateDir, c.Now, logWriter(logf), c.Deployment, l, e, b)
+		},
 	}
 }
 
