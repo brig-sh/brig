@@ -487,15 +487,21 @@ const PollWait = 25
 // nothing about it. A statement that delivers Env must name each variable
 // with a keyed digest of its value, and an agent must use no value until
 // every name the statement lists has a value whose digest matches, and Env
-// holds no other name. No statement this agent verifies names any yet. Its type keeps the values out of every fmt verb and slog's text
-// output, so a Command can be printed without leaking them. A JSON encoder,
-// slog's JSON handler included, gets an error instead of the values.
-// omitempty keeps a Command with no values encodable, as test servers do.
+// holds no other name. No statement this agent verifies names any yet. Its
+// type keeps the values out of every fmt verb and slog's text output, so a
+// Command can be printed without leaking them. A JSON encoder, slog's JSON
+// handler included, gets an error instead of the values. omitempty keeps a
+// Command with no values encodable, as test servers do.
 type Command struct {
-	ID        string    `json:"id"`
-	Statement string    `json:"statement"`
-	Signature string    `json:"signature"`
-	Env       EnvValues `json:"env,omitempty"`
+	ID        string `json:"id"`
+	Statement string `json:"statement"`
+	Signature string `json:"signature"`
+	// Env is redacted only when it is reached through exported fields. fmt and
+	// slog's text handler print a value reached through an unexported struct
+	// field without calling its methods, so they print the secrets. Code must
+	// not keep a Command or EnvValues in an unexported field and then log or
+	// print the holder.
+	Env EnvValues `json:"env,omitempty"`
 }
 
 // CapabilitySandboxPolicy is the capability a managed host agent announces:
