@@ -750,7 +750,11 @@ record is missing, damaged, revoked or one that `brig login` made, or a stop
 marker stands. A unit with `RestartPreventExitStatus=78` then stays stopped.
 A Control Room that cannot lease the host yet, because it has no environment
 or its team has no live team policy, is no exit: the agent keeps asking. Any
-other failure exits `1`, for systemd to restart it.
+other failure exits `1`, for systemd to restart it. That includes a keyring
+that cannot be opened when the agent starts, as when systemd starts it before
+the session bus is up, and a TPM that fails or does not answer in time. A
+keyring that stops answering while the agent runs does not end it: the agent
+goes on with the record it holds and reads the keyring again a minute later.
 
 ### `brig host leave`
 

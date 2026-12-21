@@ -73,6 +73,9 @@ type Config struct {
 	// read through it.
 	boots func() map[string]bootInfo
 
+	// tpm opens a host key kept in a TPM; the default is this machine's.
+	tpm hostlease.TPM
+
 	// serve says the agent is brig host serve, which serves a managed host's
 	// record under systemd: run returns why it ended, for the exit status,
 	// where brig host report ends quietly. out, when set, gets each log line
@@ -207,6 +210,9 @@ func (c Config) resolved() Config {
 	}
 	if c.Token == nil {
 		c.Token = leaseToken
+	}
+	if c.tpm == nil {
+		c.tpm = hostlease.SystemTPM()
 	}
 	if c.runtime == nil {
 		c.runtime = detectRuntime
@@ -396,6 +402,7 @@ func (c Config) gate(stateDir string) gate {
 		MachineID:  c.MachineID,
 		Getenv:     c.Getenv,
 		Now:        c.Now,
+		TPM:        c.tpm,
 		Serve:      c.serve,
 	}
 }
