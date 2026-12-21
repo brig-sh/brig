@@ -1315,14 +1315,15 @@ check_cosign_hang() {
   rm -rf "$d"
 }
 
-# check_boot_fetch_dockercfg: the first boot on a Mac fetches the boot
-# bundle with hull assets pull, from ghcr.io/brig-sh/boot-assets, which is
-# public. A credsStore whose helper never answers must not hold that fetch:
-# Linux fetches with an empty Docker config since be23d79a, and cosign does
-# under the shipped policy since eeabf0c4. An empty HULL_BOOT_ASSETS makes
-# the fetch happen here, whatever earlier blocks left in the store.
+# check_boot_fetch_dockercfg: the first boot of a brig-sh image on a Mac has
+# hull download two packages brig publishes, both public: the boot bundle
+# (hull assets pull) and the image (inside hull run). A credsStore whose helper
+# never answers must hold neither (#855); Linux pulls the bundle with an empty
+# Docker config since be23d79a. An empty HULL_BOOT_ASSETS and a fresh store
+# name make both downloads happen here. claude-code, because an image brig
+# does not publish, such as ubuntu's, keeps the host's Docker config.
 check_boot_fetch_dockercfg() {
-  local G="A first boot's fetch of the published boot bundle does not ask the host's credential helper (be23d79a)"
+  local G="A first boot of a brig-sh image downloads the bundle and the image without asking the host's credential helper (#855)"
   local d="$SCRATCH/.e2e/dockercfg-fetch" a out rc=0 t0 t1
   rm -rf "$d"
   mkdir -p "$d/bin"
@@ -1330,22 +1331,24 @@ check_boot_fetch_dockercfg() {
   printf '{"credsStore": "e2ehang"}\n' > "$d/config.json"
   printf '#!/bin/sh\necho "$$ $*" >> "%s/called"\nexec sleep 600\n' "$d" > "$d/bin/docker-credential-e2ehang"
   chmod +x "$d/bin/docker-credential-e2ehang"
+  # The image too: hull pulls it in hull run only when its store lacks it.
+  tmo 120 hull rmi ghcr.io/brig-sh/claude-code-stock:root < /dev/null > /dev/null 2>&1 || true
   t0="$(now)"
-  out="$(PATH="$d/bin:$PATH" DOCKER_CONFIG="$d" HULL_BOOT_ASSETS="$a" tmo 300 brig run -d ubuntu@fetch --mem 1024 < /dev/null 2>&1)" || rc=$?
+  out="$(PATH="$d/bin:$PATH" DOCKER_CONFIG="$d" HULL_BOOT_ASSETS="$a" tmo 600 brig run -d claude-code@fetch --mem 2048 < /dev/null 2>&1)" || rc=$?
   t1="$(now)"
-  echo "brig run ubuntu@fetch with an empty HULL_BOOT_ASSETS: exit $rc after $(dt "$t0" "$t1") s: $out"
+  echo "brig run claude-code@fetch with an empty HULL_BOOT_ASSETS: exit $rc after $(dt "$t0" "$t1") s: $out"
   echo "the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 200)]"
   if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | gq 'kernel and initrd downloaded'; then
-    res check Verify "$G" pass "exit 0 after $(dt "$t0" "$t1") s: the bundle was fetched into an empty directory, and docker-credential-e2ehang never ran"
+    res check Verify "$G" pass "exit 0 after $(dt "$t0" "$t1") s: the bundle and the image were downloaded, and docker-credential-e2ehang never ran"
   else
-    res check Verify "$G" fail "exit $rc after $(dt "$t0" "$t1") s; the helper was asked: $([ -e "$d/called" ] && echo yes || echo no). hull assets pull runs with brig's DOCKER_CONFIG and no deadline: $(echo "$out" | tail -n 3 | one_line 240)"
+    res check Verify "$G" fail "exit $rc after $(dt "$t0" "$t1") s; the helper was asked: $([ -e "$d/called" ] && echo yes || echo no): $(echo "$out" | tail -n 3 | one_line 240)"
   fi
   pkill -f 'docker-credential-e2ehang' 2> /dev/null || true
-  tmo 120 brig rm ubuntu@fetch < /dev/null > /dev/null 2>&1 || true
+  tmo 120 brig rm claude-code@fetch < /dev/null > /dev/null 2>&1 || true
   # A run ended by the bound leaves the guest home it made before the fetch,
   # and no sandbox for brig rm to name. The next run of that ref deletes it;
   # this one goes now, so later blocks start clean.
-  rm -rf "$HOME/.brig/homes/brig-ubuntu-fetch"
+  rm -rf "$HOME/.brig/homes/brig-claude-code-fetch"
   rm -rf "$d" "$a"
 }
 
