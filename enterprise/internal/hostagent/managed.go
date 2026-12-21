@@ -68,7 +68,8 @@ type managedRecord struct {
 // managedCommander takes a managed host's commands. It polls while the
 // managed gate is open and hands each command to a goroutine of its own, so
 // a slow stop does not hold up the poll or a kill of another sandbox. Two
-// commands for one sandbox run one after the other.
+// commands for one sandbox run one after the other, and so do any two stops
+// or removes.
 //
 // A brig.host-command/v0 statement, a kill or a credential revoke, goes to
 // host, the commander a laptop uses, with its journal and its nonce store.
@@ -97,6 +98,12 @@ type managedCommander struct {
 	// hostMu runs one host command at a time: host's nonce store reads and
 	// rewrites one file for each check, and two at once could lose a nonce.
 	hostMu sync.Mutex
+	// actMu runs one stop or remove at a time, whatever its sandbox: each
+	// reads and rewrites whole files that every sandbox shares, such as the
+	// session index, and two at once could lose one's change. A host command
+	// does not take it, so a kill of another sandbox does not wait for a
+	// slow stop.
+	actMu sync.Mutex
 
 	mu       sync.Mutex
 	inFlight map[string]bool
@@ -317,8 +324,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	m.post(ctx, id, res)
 }
 
-// act runs a stop or a remove and words its result.
+// act runs a stop or a remove, one at a time, and words its result.
 func (m *managedCommander) act(cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+	m.actMu.Lock()
+	defer m.actMu.Unlock()
 	var rb readBack
 	if cmd.Kind == hoststmt.ManagedStop {
 		rb = m.stop(cmd.Sandbox)
