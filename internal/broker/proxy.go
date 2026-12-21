@@ -204,7 +204,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refuseToken(rec, rt)
 			return
 		}
-		c, err := verify(sb.key, token, p.sandbox, p.route, h.now())
+		now := h.now()
+		c, err := verify(sb.key, token, p.sandbox, p.route, now)
+		// An expired token is still one the broker minted for the route, so
+		// its holder is told that the route ended: a new token would not help.
+		// Any other token that fails learns nothing about the route.
+		if ended := rt.ended(now); ended != nil && errors.Is(err, errTokenExpired) {
+			refuseEnded(rec, a, ended)
+			return
+		}
 		if err != nil {
 			a.check = err.Error()
 			refuseToken(rec, rt)
@@ -215,6 +223,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sb.remember(token, c.Route, exp)
 	}
 	a.workload = workloadID(wl)
+	if ended := rt.ended(h.now()); ended != nil {
+		refuseEnded(rec, a, ended)
+		return
+	}
 
 	// A token anywhere but its carrier is refused before anything else reads
 	// the request. The body is held for the scan, and goes upstream from the
@@ -246,6 +258,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// as on arrival, and the scan runs at the same instant, so a token that
 	// passes here is still among the live ones the scan looks for.
 	now := h.now()
+	// The hold can outlast the route as well.
+	if ended := rt.ended(now); ended != nil {
+		refuseEnded(rec, a, ended)
+		return
+	}
 	if !passthrough && !now.Before(exp) {
 		a.check = errTokenExpired.Error()
 		refuseToken(rec, rt)

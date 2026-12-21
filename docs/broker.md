@@ -149,10 +149,11 @@ error of that step, and the upstream is never dialed.
 4. Verify the token: the signature with the sandbox key, the sandbox claim
    against the path, or the arrival when the path names no sandbox, the
    route claim against the route, and the expiry.
-   Any failure is a 401.
-5. Read the body, up to 8 MiB, and check the expiry again: the body can
-   take longer to arrive than the token had left. An expired token is a
-   401. Then refuse a session token anywhere but its carrier. This is a
+   Any failure is a 401. Then refuse a route that has ended with a 403, on
+   a passthrough route as well. See [The end of a route](#the-end-of-a-route).
+5. Read the body, up to 8 MiB, and check the expiry and the end of the
+   route again: the body can take longer to arrive than the token or the
+   route had left. An expired token is a 401, and an ended route a 403. Then refuse a session token anywhere but its carrier. This is a
    403. See [Placeholder detection](#placeholder-detection). A passthrough
    route has no carrier, so a session token of any route of the sandbox is
    refused wherever it is.
@@ -523,6 +524,7 @@ changes:
 | 400 | The request asks for a protocol upgrade, or is a `CONNECT` | `upgrade` |
 | 404 | The path is not `/<sandbox-id>/r/<route>/…` or a gcloud download or upload path without the prefix, names a sandbox or route the broker does not serve, or names a sandbox other than the one whose divert socket the request arrived on, or arrived on the address listener from an IP that sandbox did not register, or from an IP no sandbox registered. A gcloud path without the prefix on the loopback port, or whose sandbox has no route with `services`. On a passthrough route, a request on the loopback port. On a route that vends, any `<rest>` but `/`. On the link-local address, a route that does not vend | `path`, `arrival`, `sandbox`, `route`, `route.cleartext` |
 | 401 | No token, a malformed token, a bad signature, a token of another sandbox or route, or an expired token | `token`, `signature`, `token.sandbox`, `token.route`, `expired` |
+| 403 | The route has ended: its `notAfter` has passed, or it was ended early. The body says that the route's relaxation ended, and when. See [The end of a route](#the-end-of-a-route) | `route.ended` |
 | 400 | The request body could not be read | `body` |
 | 400 | On a route with `request.body`, a `POST /v1/messages` body that is not JSON, or is over 8 MiB. `check=body` is shared with the read failures above, and the `reason` attr, `json` or `size`, tells them apart | `body` |
 | 408 | The part of the body the broker holds did not arrive within `BodyTimeout` | `body` |
@@ -1038,6 +1040,70 @@ A grant is placed only for a sandbox that is registered, so the order is:
 run the sandbox, then place the grant. Until then the target answers 403
 with `check=grant.missing`.
 
+### The end of a route
+
+A deployment can relax a lease for a limited time, so that routes apply
+that would not otherwise. The registration gives each such route a
+`notAfter`, an RFC 3339 time. The broker ends the route then by itself,
+with no `brig` running. From that instant on it refuses the route's
+requests, and refuses to mint a session token for it. A route with no
+`notAfter` has no end.
+
+`POST /sandboxes/<id>/routes/end` ends named routes of a registered sandbox
+now, with or without a `notAfter`. A route ended this way stays ended when
+the clock of the host is set back.
+
+Either way, only that route ends. The sandbox stays registered with its key,
+so its other routes and their tokens keep working. A request to the ended
+route gets a 403 with `check=route.ended` that says why:
+
+```
+brig broker: route npm: the route's relaxation ended at 2026-01-02T03:04:05Z
+```
+
+Only a request with a token the broker minted for the route gets that
+answer, and an expired one counts. Any other token gets the 401 it always
+got. A passthrough route has no token, and answers every request that
+arrives where the sandbox does.
+
+The broker records each end in `routeends.json` before it answers, flushed
+to disk as `revoked.json` is, and the next broker reads it at start. A
+registration that it cannot record is a 500, and registers nothing new. An
+end that it cannot record is a 500, and the route is refused only until the
+sandbox registers again. A broker that cannot read the file does not start.
+
+The record is of the sandbox, the policy and the route name. A registration
+is held to it as follows:
+
+- With the same `notAfter`, or with none, the route keeps its record. A
+  route that ended stays ended, before its `notAfter` as well.
+- With another `notAfter`, the route has a new relaxation, and the new time
+  replaces the record.
+- A route of the same name from another policy is another route, and the
+  record does not hold it.
+
+A changed `notAfter` alone is not a new registration, so the tokens of a
+running agent stay valid. A route that has ended is not checked at
+registration, so its lapsed login does not refuse the routes beside it. The
+answer then names no region or identity for a route that vends.
+
+`DELETE /sandboxes/<id>` drops the records with the sandbox, so `brig stop`
+and a fresh boot start without them. A revocation keeps them.
+
+These limits apply:
+
+- A request that passed the checks before the end runs to its end, a
+  streaming answer included.
+- Keys that a route that vends handed out before the end work until they
+  expire. See [Routes that vend](#routes-that-vend).
+- The broker ends only a route that it serves at `brig.internal`, in mode
+  `endpoint` or `host`. It refuses a `notAfter` on any other route, and a
+  call to end one, with 400.
+
+Each route that the call ends writes an audit line, `msg=end-route`, with
+the `sandbox`, the `route`, and the `by` and `reason` of the record. It
+carries `already=true` for a route that had ended before.
+
 ### The port
 
 The broker picks a free loopback port at first start and writes it to
@@ -1076,6 +1142,7 @@ file is created `0600`.
 | `broker.pid` | The pid of the running broker and its start time |
 | `broker.lock` | Held by the running broker. A second one exits |
 | `revoked.json` | The revoked sandboxes, with when, by whom and why. See [Revocation](#revocation) |
+| `routeends.json` | When the routes that end do so, or did. See [The end of a route](#the-end-of-a-route) |
 | `port` | The loopback port, written by the broker at first start and bound at every start after. See [The port](#the-port). A broker started with `--listen` neither reads nor writes it |
 | `start.lock` | Held by `brig` while it starts the broker |
 | `audit.log`, `audit.log.1` | The [audit line](#audit-line) of every request and of every diverted connection. Rotated at 64 MiB, one previous file kept |
@@ -1091,14 +1158,15 @@ underscores. 255 bytes is the longest name of a directory.
 
 | Request | Body | Answer |
 | --- | --- | --- |
-| `POST /sandboxes` | `{id, profile, routes: [{policy, route}], brigInternal, address, uid}` | `{divertSocket, ca, regions, vends}`. A revoked sandbox is refused with 403 and `X-Brig-Refusal: revoked`, before any route is checked. So is a request whose `X-Brig-Secret-Store` header, the caller's three secret store settings as a query string, selects another store than the broker's: with 409 and `X-Brig-Refusal: store`. A header that does not parse is a 400, and a request without it is not checked. The broker expands each route again, so a credential lifecycle comes only from a preset. `regions` and `vends` name, for each route that vends, the region of its AWS profile and the identity it hands out. A check of such a route that fails is a 424. See [Routes that vend](#routes-that-vend). So is a mint that fails for a `gcp` route whose secret is a gcloud pointer. See [Minted tokens](#minted-tokens). The same registration again changes nothing, so the tokens of a running agent stay valid. Other routes under the same id are a new registration with a new key. `brigInternal` is the address the guest resolves `brig.internal` to. The answer then names the divert socket and the CA certificate. See [Transports](#transports). `address` is the sandbox's own IP, for a broker started with `--listen`. The answer then carries the CA certificate and no divert socket. `uid` is the UID of the pod with that address. A second sandbox with the same address is refused with 409, unless both registrations carry a `uid` and the two differ. Then the second one replaces the first. See [Running the broker on a node](#running-the-broker-on-a-node) |
+| `POST /sandboxes` | `{id, profile, routes: [{policy, route, notAfter}], brigInternal, address, uid}` | `{divertSocket, ca, regions, vends}`. `notAfter` is optional, and is when the broker ends the route. A zero time, or one on a route the broker cannot end, is a 400. A broker older than `notAfter` refuses a registration that carries it with a 400. See [The end of a route](#the-end-of-a-route). A revoked sandbox is refused with 403 and `X-Brig-Refusal: revoked`, before any route is checked. So is a request whose `X-Brig-Secret-Store` header, the caller's three secret store settings as a query string, selects another store than the broker's: with 409 and `X-Brig-Refusal: store`. A header that does not parse is a 400, and a request without it is not checked. The broker expands each route again, so a credential lifecycle comes only from a preset. `regions` and `vends` name, for each route that vends, the region of its AWS profile and the identity it hands out. A check of such a route that fails is a 424. See [Routes that vend](#routes-that-vend). So is a mint that fails for a `gcp` route whose secret is a gcloud pointer. See [Minted tokens](#minted-tokens). The same registration again changes nothing, so the tokens of a running agent stay valid. Other routes under the same id are a new registration with a new key. `brigInternal` is the address the guest resolves `brig.internal` to. The answer then names the divert socket and the CA certificate. See [Transports](#transports). `address` is the sandbox's own IP, for a broker started with `--listen`. The answer then carries the CA certificate and no divert socket. `uid` is the UID of the pod with that address. A second sandbox with the same address is refused with 409, unless both registrations carry a `uid` and the two differ. Then the second one replaces the first. See [Running the broker on a node](#running-the-broker-on-a-node) |
 | `DELETE /sandboxes/<id>` | | `{removed, remaining}`. The divert socket of the sandbox is closed and removed, unless a guest service holds it. Either way, the route requests and route connections in flight on it end |
 | `DELETE /services/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from every guest service. Its service tokens fail from the next request on. The divert socket is closed when its routes do not hold it. Either way, the service requests in flight on it end. `remaining` counts the sandboxes registered for routes or for a service |
 | `DELETE /services/<kind>/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from the guest service of `kind` and keeps its other services. Its requests in flight end, though the routes keep the socket. A kind the broker does not serve, or a sandbox not registered for it, is a 404 that says which. Brig takes only those two as nothing to revoke |
 | `POST /sandboxes/<id>/revoke` | `{by, reason, scope}`. `by` and `reason` are each at most 256 bytes on one line, and optional. `scope` is empty, for a revocation that lasts until a reinstatement, or `boot`. Any other `scope` is a 400 | `{removed, remaining, already, revocation: {id, at, by, reason, scope}}`. Removes the sandbox as `DELETE` does, drops it from every guest service, and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A request with no `scope`, of a sandbox revoked for one boot, replaces that record with a lasting one, and `already` is absent. A request with `scope` `boot`, of a sandbox revoked for one boot, replaces that record with one of its own time, `by` and `reason`, and `already` is true. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
+| `POST /sandboxes/<id>/routes/end` | `{routes, by, reason}`. `routes` names at least one route. `by` and `reason` are as in a revoke | `{ended: [{id, policy, route, notAfter, endedAt, by, reason}], already}`. Ends the named routes now and keeps the others. `already` names those that had ended before: each keeps its record, and the `by` and `reason` of this request are not recorded for it. A sandbox that is not registered, or a route it does not have, is a 404 that says which, and then no route is ended. A broker older than the call answers 404 as well. A record that could not be written is a 500. See [The end of a route](#the-end-of-a-route) |
 | `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
 | `DELETE /revocations/<id>/boot?before=<time>` | | `{reinstated}`. Lifts the revocation only when its `scope` is `boot` and it was recorded at or before `before`, an RFC 3339 time, and is false otherwise. A lasting revocation stays. A missing or malformed `before` is a 400 and lifts nothing. See [A revocation for one boot](#a-revocation-for-one-boot) |
-| `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours |
+| `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours. A route that has ended is a 403 with `X-Brig-Refusal: route-ended` |
 | `POST /mcp/sandboxes` | `{id, profile, servers: [{policy, server, source, supplied}], brigInternal}` | `{divertSocket, ca}`. Registers the MCP servers of a sandbox, apart from its routes. The broker expands each server again, so a preset's `url` and `inject` come from the preset, and a server that names a different `url` or `inject` beside a preset is a 400. `source`, `{url, args}`, is a credential the build supplies: the broker runs `brig mcp-credential <args...> <url>`, the `brig` beside its own executable, and sends the token it prints to `url` alone. A `source` on a server with no preset, with a `url` a policy could not name, or with no `brig` the broker may run is a 400. A sandbox with no server, a name used twice, or no `brigInternal` is a 400. A first registration of a preset server with neither a credential nor a `source` is a 400. A broker started with `--listen` or `--secret-dir` refuses a `source` with a 400. The same registration again changes nothing, so the token of a running agent stays valid. A `source` is not part of what makes it the same: the same servers with another `source` replace the stored one, and with none keep it, as brigd registers them. `supplied`, `{deployment}`, marks a server as one of a policy the build supplies, such as a host lease, whose credential signs in at `deployment`. A `source` registered with it is stored as that policy's own. A server with `supplied` and no `source` keeps the stored source only when it was stored under the same `supplied`. Over a source stored with none, or under another deployment, it is a 409 with `X-Brig-Refusal: mcp-source`, and the registration held stays as it is: Brig then removes it, and the server is not served. A broker older than `supplied` refuses a registration that carries it with a 400. Other servers under the same id, or another address, are a 409: Brig then removes the registration, which revokes the old token, and registers again. The address must be the one the sandbox's routes use. A revoked sandbox is a 403 with `X-Brig-Refusal: revoked`. `X-Brig-Secret-Store` is checked as for `POST /sandboxes` |
 | `PUT /sandboxes/<id>/grants/<route>` | `{grantId, value, expiresAt}`, each required, and no other field. `expiresAt` is an RFC 3339 time | `{grantId, state, expiresAt}`, with `state` `active`. Places the credential of a route whose policy sets `credential.grant: required`, in place of the grant that was live for it. The answer never holds the value. See [Grants](#grants) for the refusals |
 | `PUT /mcp/sandboxes/<id>/grants/<server>` | The same | The same, for an MCP server of the sandbox |

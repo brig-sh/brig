@@ -1,0 +1,384 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/injector"
+	"github.com/brig-sh/brig/internal/secret"
+)
+
+const relaxationEnded = "the route's relaxation ended at "
+
+// endsRig is a broker on a clock the test moves.
+type endsRig struct {
+	*running
+	u     *upstream
+	clock *atomic.Pointer[time.Time]
+}
+
+var endsStart = time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
+
+func newEndsRig(t *testing.T) *endsRig {
+	t.Helper()
+	r := &endsRig{u: newUpstream(t), clock: &atomic.Pointer[time.Time]{}}
+	r.at(endsStart)
+	r.serve(t, shortDir(t))
+	return r
+}
+
+func (r *endsRig) at(now time.Time) { r.clock.Store(&now) }
+
+func (r *endsRig) serve(t *testing.T, dir string) {
+	t.Helper()
+	r.running = startBrokerWith(t, serverConfig{dir: dir, logTo: io.Discard,
+		now: func() time.Time { return *r.clock.Load() }}, r.u)
+}
+
+// restart stops the broker and serves a new one on the same directory.
+func (r *endsRig) restart(t *testing.T) {
+	t.Helper()
+	r.cancel()
+	<-r.done
+	r.done <- nil
+	r.serve(t, r.dir)
+}
+
+// add registers brig-a with the claude route, ending at notAfter unless it
+// is nil, and the github route, which stands for the person's own.
+func (r *endsRig) add(t *testing.T, notAfter *time.Time) {
+	t.Helper()
+	if err := r.client.AddSandbox(relaxed(notAfter)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func relaxed(notAfter *time.Time) injector.Sandbox {
+	rt := claudeRoute()
+	rt.NotAfter = notAfter
+	return injector.Sandbox{ID: "brig-a", Profile: "claude-code", Routes: []injector.Route{rt, githubRoute()}}
+}
+
+// wantEnded fails the test unless the anthropic route of brig-a mints
+// nothing, says why, and refuses token when there is one.
+func (r *endsRig) wantEnded(t *testing.T, token string) {
+	t.Helper()
+	_, err := r.client.Mint(injector.MintRequest{Sandbox: "brig-a", Route: "anthropic"})
+	var refused *injector.RefusedError
+	if !errors.As(err, &refused) || refused.Status != http.StatusForbidden || refused.Kind != injector.RefusalRouteEnded ||
+		!strings.Contains(refused.Message, relaxationEnded) {
+		t.Errorf("a mint for an ended route = %v, want a 403 route-ended refusal", err)
+	}
+	if token == "" {
+		return
+	}
+	n := len(r.u.requests())
+	if code := r.send(t, "brig-a", "anthropic", token, "/v1/messages"); code != http.StatusForbidden {
+		t.Errorf("a request to an ended route got %d, want 403", code)
+	}
+	if len(r.u.requests()) != n {
+		t.Error("a request to an ended route reached the upstream")
+	}
+}
+
+func (r *endsRig) wantServed(t *testing.T, route, token string) {
+	t.Helper()
+	if code := r.send(t, "brig-a", route, token, "/v1/messages"); code != http.StatusOK {
+		t.Errorf("a request to route %s got %d, want 200", route, code)
+	}
+}
+
+// wantRefusal fails the test unless err is a refusal with status that says
+// want.
+func wantRefusal(t *testing.T, err error, status int, want string) {
+	t.Helper()
+	var refused *injector.RefusedError
+	if !errors.As(err, &refused) || refused.Status != status || !strings.Contains(refused.Message, want) {
+		t.Errorf("answer %v, want %d and %q", err, status, want)
+	}
+}
+
+// A route registered with a deadline takes requests and mints until one
+// second before it, and neither at it. The person's own route goes on.
+func TestARegisteredDeadlineEndsTheRoute(t *testing.T) {
+	r := newEndsRig(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	token, own := r.mint(t, "brig-a", "anthropic"), r.mint(t, "brig-a", "github")
+	r.at(deadline.Add(-time.Second))
+	r.wantServed(t, "anthropic", token)
+	r.mint(t, "brig-a", "anthropic")
+	r.at(deadline)
+	r.wantEnded(t, token)
+	r.wantServed(t, "github", own)
+	r.mint(t, "brig-a", "github")
+}
+
+// The deadline is on disk, so the next broker holds the route to it even when
+// the registration that brings the route back does not carry it.
+func TestADeadlineOutlivesTheBroker(t *testing.T) {
+	r := newEndsRig(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	info, err := os.Lstat(filepath.Join(r.dir, injector.RouteEndsName))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("%s: %v, %v, want mode 0600", injector.RouteEndsName, info, err)
+	}
+	r.restart(t)
+	r.add(t, nil)
+	r.at(deadline.Add(-time.Second))
+	token := r.mint(t, "brig-a", "anthropic")
+	r.wantServed(t, "anthropic", token)
+	r.at(deadline)
+	r.wantEnded(t, token)
+	// A broker that starts after the deadline refuses it from the start.
+	r.restart(t)
+	r.add(t, nil)
+	r.wantEnded(t, "")
+	r.wantServed(t, "github", r.mint(t, "brig-a", "github"))
+}
+
+// Ending one route leaves the tokens of the others valid. A registration
+// that still carries the ended deadline, from a run that read it earlier,
+// does not bring the route back, on this broker or the next.
+func TestEndingOneRouteLeavesTheOthers(t *testing.T) {
+	r := newEndsRig(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	token, own := r.mint(t, "brig-a", "anthropic"), r.mint(t, "brig-a", "github")
+	r.wantServed(t, "anthropic", token)
+	got, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"},
+		By: "ops@example.com", Reason: "done early"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Ended) != 1 || len(got.Already) != 0 || got.Ended[0].Route != "anthropic" ||
+		got.Ended[0].EndedAt == nil || !got.Ended[0].EndedAt.Equal(endsStart) || got.Ended[0].By != "ops@example.com" {
+		t.Errorf("end = %+v", got)
+	}
+	r.wantEnded(t, token)
+	r.wantServed(t, "github", own)
+	audit, err := os.ReadFile(filepath.Join(r.dir, injector.AuditName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "msg=end-route sandbox=brig-a route=anthropic by=ops@example.com"; !strings.Contains(string(audit), want) {
+		t.Errorf("the audit log has no %q:\n%s", want, audit)
+	}
+
+	r.add(t, &deadline)
+	r.wantEnded(t, token)
+	r.wantServed(t, "github", own)
+	again, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic", "anthropic"}, By: "x"})
+	if err != nil || !slices.Equal(again.Already, []string{"anthropic"}) || len(again.Ended) != 1 ||
+		again.Ended[0].By != "ops@example.com" {
+		t.Errorf("a second end = %+v, %v, want the first record", again, err)
+	}
+	r.restart(t)
+	r.add(t, &deadline)
+	r.wantEnded(t, "")
+	r.wantServed(t, "github", r.mint(t, "brig-a", "github"))
+
+	// Another deadline is another relaxation.
+	later := deadline.Add(time.Hour)
+	r.add(t, &later)
+	r.wantServed(t, "anthropic", r.mint(t, "brig-a", "anthropic"))
+}
+
+// A call that cannot end every route it names ends none.
+func TestEndRoutesIsStrict(t *testing.T) {
+	r := newEndsRig(t)
+	r.add(t, nil)
+	token := r.mint(t, "brig-a", "anthropic")
+	for _, c := range []struct {
+		id     string
+		req    injector.EndRoutesRequest
+		status int
+		want   string
+	}{
+		{"brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic", "nope"}}, http.StatusNotFound, `no route "nope"`},
+		{"brig-b", injector.EndRoutesRequest{Routes: []string{"anthropic"}}, http.StatusNotFound, "not registered"},
+		{"brig-a", injector.EndRoutesRequest{}, http.StatusBadRequest, "names no route"},
+		{"brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"}, By: "a\nb"}, http.StatusBadRequest, "one line"},
+	} {
+		_, err := r.client.EndRoutes(c.id, c.req)
+		wantRefusal(t, err, c.status, c.want)
+	}
+	r.wantServed(t, "anthropic", token)
+	if _, err := os.Lstat(filepath.Join(r.dir, injector.RouteEndsName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a broker with no route to end wrote %s: %v", injector.RouteEndsName, err)
+	}
+}
+
+// A changed deadline is not a new registration: a running agent keeps its
+// token, and the new deadline holds.
+func TestAChangedDeadlineKeepsTheTokens(t *testing.T) {
+	r := newEndsRig(t)
+	r.add(t, nil)
+	token, own := r.mint(t, "brig-a", "anthropic"), r.mint(t, "brig-a", "github")
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	r.wantServed(t, "anthropic", token)
+	r.at(deadline)
+	r.wantEnded(t, token)
+	r.wantServed(t, "github", own)
+}
+
+// The person's own route of the same name, from another policy, is not held
+// to the deadline of the relaxed one.
+func TestADeadlineIsNotTheOneOfAnotherPolicysRoute(t *testing.T) {
+	r := newEndsRig(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	r.at(deadline)
+	sb := relaxed(nil)
+	sb.Routes[0].Policy = "my-own"
+	if err := r.client.AddSandbox(sb); err != nil {
+		t.Fatal(err)
+	}
+	r.wantServed(t, "anthropic", r.mint(t, "brig-a", "anthropic"))
+}
+
+// Removing the sandbox drops its records, as at the end of its boot. A
+// revocation does not, and neither does lifting it.
+func TestRouteEndsGoWithTheSandboxAndNotWithARevocation(t *testing.T) {
+	r := newEndsRig(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	r.at(deadline)
+	if _, err := r.client.Revoke("brig-a", injector.RevokeRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.client.Reinstate("brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	r.add(t, nil)
+	r.wantEnded(t, "")
+	// The next broker has no registration of it, and drops the records too.
+	r.restart(t)
+	if _, err := r.client.RemoveSandbox("brig-a"); err != nil {
+		t.Fatal(err)
+	}
+	r.restart(t)
+	r.add(t, nil)
+	r.wantServed(t, "anthropic", r.mint(t, "brig-a", "anthropic"))
+}
+
+// block puts a directory where routeends.json goes, so that writing it
+// fails, as on a full disk.
+func (r *endsRig) block(t *testing.T) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(r.dir, injector.RouteEndsName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A registration whose deadline cannot be recorded is refused: the next
+// broker would serve the route for good.
+func TestADeadlineThatCannotBeRecordedRefusesTheRegistration(t *testing.T) {
+	r := newEndsRig(t)
+	r.block(t)
+	deadline := endsStart.Add(time.Hour)
+	wantRefusal(t, r.client.AddSandbox(relaxed(&deadline)), http.StatusInternalServerError, "could not be recorded")
+	st, err := r.client.Status()
+	if err != nil || len(st.Sandboxes) != 0 {
+		t.Errorf("status = %+v, %v, want nothing registered", st, err)
+	}
+	// Registered already, the sandbox keeps the end it had: none.
+	r.add(t, nil)
+	wantRefusal(t, r.client.AddSandbox(relaxed(&deadline)), http.StatusInternalServerError, "could not be recorded")
+	r.wantServed(t, "anthropic", r.mint(t, "brig-a", "anthropic"))
+}
+
+// An end that cannot be recorded is not answered as done, and the route is
+// refused all the same.
+func TestAnEndThatCannotBeRecordedStillRefusesTheRoute(t *testing.T) {
+	r := newEndsRig(t)
+	r.add(t, nil)
+	token := r.mint(t, "brig-a", "anthropic")
+	r.block(t)
+	_, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"}})
+	wantRefusal(t, err, http.StatusInternalServerError, "only until it registers again")
+	r.wantEnded(t, token)
+}
+
+// A file the broker cannot read is not read as no ends.
+func TestABrokerWithAnUnreadableRouteEndsFileDoesNotStart(t *testing.T) {
+	for name, body := range map[string]string{
+		"not json":   "not json",
+		"invalid id": `[{"id":"a b","policy":"p","route":"r","notAfter":"2026-01-02T03:04:05Z"}]`,
+		"no time":    `[{"id":"brig-a","policy":"p","route":"r"}]`,
+		"no route":   `[{"id":"brig-a","policy":"p","notAfter":"2026-01-02T03:04:05Z"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := shortDir(t)
+			if err := os.WriteFile(filepath.Join(dir, injector.RouteEndsName), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			srv, err := newServer(serverConfig{dir: dir, renewerFor: noRenewer(t), logTo: io.Discard,
+				openStore: func() (secret.Store, error) { return newMemStore(), nil }})
+			if err == nil {
+				srv.close()
+				t.Fatal("a broker started on a route ends file it could not read")
+			}
+		})
+	}
+}
+
+// A deadline the broker could not keep is refused, not dropped: the zero
+// time, which reads as none, and one on a route that a divert handler serves
+// past the route handler.
+func TestADeadlineTheBrokerCannotKeepIsRefused(t *testing.T) {
+	r := newEndsRig(t)
+	wantRefusal(t, r.client.AddSandbox(relaxed(&time.Time{})), http.StatusBadRequest, "zero time")
+
+	relayMode(t)
+	deadline := endsStart.Add(time.Hour)
+	sb := relaxed(&deadline)
+	sb.Routes[0].Route.Mode = "relay"
+	sb.Modes = map[v1alpha1.RouteMode]json.RawMessage{"relay": json.RawMessage(`{}`)}
+	wantRefusal(t, r.client.AddSandbox(sb), http.StatusBadRequest, "ends only a route it serves")
+	sb.Routes[0].NotAfter = nil
+	if err := r.client.AddSandbox(sb); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"github", "anthropic"}})
+	wantRefusal(t, err, http.StatusBadRequest, "ends only a route it serves")
+	r.wantServed(t, "github", r.mint(t, "brig-a", "github"))
+}
+
+// A route that has ended is not checked at registration, so a login that
+// lapsed since does not refuse the routes beside it.
+func TestAnEndedRouteIsNotCheckedAtRegistration(t *testing.T) {
+	r, f := startGCPBroker(t, serverConfig{}, nil)
+	if err := r.store.Create("gcp", []byte(gcpPointer)); err != nil {
+		t.Fatal(err)
+	}
+	f.lapse(t)
+	sb := gcpSandbox("brig-a")
+	sb.Routes = append(sb.Routes, githubRoute())
+	if _, err := r.client.Add(sb); err == nil {
+		t.Fatal("a lapsed login did not refuse a live gcp route")
+	}
+	past := time.Now().Add(-time.Hour)
+	sb.Routes[0].NotAfter = &past
+	if _, err := r.client.Add(sb); err != nil {
+		t.Fatalf("a lapsed login of an ended route refused the registration: %v", err)
+	}
+	r.mint(t, "brig-a", "github")
+	if _, err := r.client.Mint(injector.MintRequest{Sandbox: "brig-a", Route: "gcp"}); err == nil ||
+		!strings.Contains(fmt.Sprint(err), relaxationEnded) {
+		t.Errorf("a mint for the ended route = %v", err)
+	}
+}

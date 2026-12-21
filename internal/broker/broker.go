@@ -179,6 +179,11 @@ type Route struct {
 	Policy string
 	// Route is the expanded route.
 	Route v1alpha1.Route
+	// End is when the route ends, or the zero value for a route with no end.
+	// It is not part of what the route is: the same route with another end
+	// is not a new registration, so it is left out of the JSON form that a
+	// host process compares registrations by.
+	End RouteEnd `json:"-"`
 }
 
 // Handler is the broker, an http.Handler for the paths of every sandbox it
@@ -263,6 +268,10 @@ type route struct {
 	services map[string]*url.URL
 	// serviceNames are the keys of services, sorted, for a refusal to list.
 	serviceNames []string
+
+	// end is when the route ends. SetRouteEnd replaces it while requests are
+	// served.
+	end atomic.Pointer[RouteEnd]
 
 	// cur is the transport of a route with inject.tls, built on first use for
 	// this sandbox alone and replaced when the CA bundle or the certificate
@@ -424,8 +433,12 @@ func (h *Handler) AddSandbox(s Sandbox) error {
 				return fmt.Errorf("sandbox %s: route %s: upstream %q is not an https:// origin", s.ID, name, r.Route.Upstream)
 			}
 		}
-		sb.routes[name] = &route{policy: r.Policy, spec: *r.Route.DeepCopy(), upstream: u,
+		rt := &route{policy: r.Policy, spec: *r.Route.DeepCopy(), upstream: u,
 			services: services, serviceNames: names}
+		// Set before the sandbox is served, so no request of a route that
+		// has ended gets in between.
+		rt.end.Store(&r.End)
+		sb.routes[name] = rt
 	}
 	if err := checkDivertedRoutes(sb.routes); err != nil {
 		return fmt.Errorf("sandbox %s: %w", s.ID, err)
