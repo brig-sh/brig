@@ -901,7 +901,8 @@ at the sandbox. It confirms one that is running only when its record says that
 the start had finished, with the secrets delivered and the plugin installs over.
 It removes what any other start left, and then runs the create again. A create
 that fails while the agent is stopping is not answered, and is run again in the
-same way.
+same way. A create that has not started its sandbox when the agent begins to
+stop does not start it.
 
 A create names a sandbox and the policy it runs under: a scope, a revision and
 a digest. The agent starts the sandbox only under that policy, as its lease
@@ -949,7 +950,9 @@ also exits `78` when the record is missing, damaged, revoked or one that
 When the deployment revoked or contained the host, turned its key off, or no
 longer leases it as a managed host, Brig also deletes the managed lease it
 kept, so an agent started later, as by a reboot or after the host is enrolled
-again, asks for a new one before it reports anything.
+again, asks for a new one before it reports anything. The agent drops the lease
+it holds in memory at the same moment and takes no other, so a create still
+waiting its turn or being prepared then starts nothing.
 A Control Room that cannot lease the host yet, because it has no environment
 or its team has no live team policy, is no exit: the agent keeps asking. Any
 other failure exits `1`, for systemd to restart it. That includes a keyring
