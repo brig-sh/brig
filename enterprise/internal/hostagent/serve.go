@@ -110,6 +110,11 @@ type managedLeaser struct {
 	kept    hostlease.ManagedLease
 	backoff time.Duration
 	nextTry time.Time
+	// ended is set once step met a refusal that ends the agent. No lease is
+	// held or taken after it: the commands in flight are waited for, and one
+	// of them must not find the gate open, nor open it again with an answer
+	// the deployment gave before the refusal.
+	ended bool
 	// now is set from asked: the next step asks whatever the lease's age. It
 	// stands until a request succeeds, so one that fails is asked again on the
 	// back-off rather than at the lease's half life.
@@ -162,8 +167,12 @@ func (m *managedLeaser) current() (hostlease.ManagedLease, bool) {
 // a create's request can be out at once, and the answer issued later is the
 // deployment's current word: an answer issued earlier that arrives last is
 // not kept, and the lease held stays. Of two issued in the same second, the
-// one that grants less is kept. The caller holds m.mu.
+// one that grants less is kept. Once a refusal ended the agent, no lease is
+// kept, and the one returned is empty. The caller holds m.mu.
 func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.ManagedLease) hostlease.ManagedLease {
+	if m.ended {
+		return hostlease.ManagedLease{}
+	}
 	// A request succeeded, so one an askNow wanted is done.
 	m.now, m.backoff, m.nextTry, m.failing = false, 0, time.Time{}, ""
 	if m.have && (l.IssuedAt.Before(m.kept.IssuedAt) ||
@@ -177,6 +186,14 @@ func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.Manag
 	}
 	m.note(now)
 	return l
+}
+
+// endsAgent reports whether a refused lease request must end the agent: the
+// deployment revoked or contained the host, turned its key off, or no longer
+// leases it as a managed host.
+func endsAgent(err error) bool {
+	return errors.Is(err, hostlease.ErrRevoked) || errors.Is(err, hostlease.ErrContained) ||
+		errors.Is(err, hostlease.ErrKeyOff) || errors.Is(err, hostlease.ErrNotManagedHost)
 }
 
 // fetchNow asks the deployment for a lease at once, whatever the back-off,
@@ -195,15 +212,17 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 		err = errors.New("the lease has already expired")
 	}
 	if err != nil {
-		if errors.Is(err, hostlease.ErrRevoked) || errors.Is(err, hostlease.ErrContained) ||
-			errors.Is(err, hostlease.ErrKeyOff) || errors.Is(err, hostlease.ErrNotManagedHost) {
+		if endsAgent(err) {
 			m.askNow()
 		}
 		return hostlease.ManagedLease{}, err
 	}
 	m.mu.Lock()
-	held := m.keep(now, rec.Deployment, l)
+	held, ended := m.keep(now, rec.Deployment, l), m.ended
 	m.mu.Unlock()
+	if ended {
+		return hostlease.ManagedLease{}, errors.New("the deployment has since refused this host, so the lease was not kept")
+	}
 	m.logf("took a new managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
 	if !grantsAll(held) || held.Expired(now) {
 		return hostlease.ManagedLease{}, errors.New("the lease held does not grant report, contain and manage")
@@ -253,6 +272,12 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		// The agent is stopping, and that ended the request: it says nothing
 		// of the gate, and a line that says the gate closed would mislead.
 		return nil
+	}
+	if endsAgent(err) {
+		// The agent ends, but first it waits for the commands in flight. A
+		// create among them must not boot under the lease from before the
+		// refusal: no agent would be left to take a kill for its sandbox.
+		m.kept, m.have, m.ended = hostlease.ManagedLease{}, false, true
 	}
 	switch {
 	case err == nil:

@@ -787,3 +787,55 @@ func TestManagedLeaserKeepsTheLaterIssuedLease(t *testing.T) {
 		t.Errorf("the lease on disk grants %v (%v), want the narrower one", l.Capabilities, err)
 	}
 }
+
+// Each refusal that ends the agent closes the gate in memory at once, and a
+// lease the deployment signed before it that arrives after it is not taken,
+// in memory or on disk.
+func TestManagedLeaserHoldsNoLeaseAfterARefusal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		want error
+	}{
+		"revoked":     {`{"error":{"code":"host_revoked"}}`, hostlease.ErrRevoked},
+		"contained":   {`{"error":{"code":"host_revoked","reason":"contained"}}`, hostlease.ErrContained},
+		"key off":     {`{"error":{"code":"host_revoked","reason":"key_off"}}`, hostlease.ErrKeyOff},
+		"not managed": {`{"error":{"code":"forbidden"}}`, hostlease.ErrNotManagedHost},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newServeEnv(t)
+			ml := s.cfg.resolved().managedLeaser(s.leases, func(string, ...any) {})
+			ctx := context.Background()
+			if err := ml.step(ctx, s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+				t.Fatalf("the first step: %v, want an open gate", err)
+			}
+			s.clock.add(time.Minute)
+			late, err := hostlease.FetchManagedLease(ctx, ml.deps, s.rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.mr.answer(http.StatusForbidden, tc.body)
+			ml.askNow()
+			if err := ml.step(ctx, s.clock.now(), s.rec); !errors.Is(err, tc.want) {
+				t.Fatalf("step = %v, want %v", err, tc.want)
+			}
+			if _, have := ml.current(); have || ml.usable(s.clock.now()) {
+				t.Error("the lease from before the refusal is still held")
+			}
+			ml.mu.Lock()
+			held := ml.keep(s.clock.now(), s.deployment, late)
+			ml.mu.Unlock()
+			if _, have := ml.current(); have || grantsAll(held) || ml.usable(s.clock.now()) {
+				t.Error("a lease that arrived after the refusal opened the gate")
+			}
+			// A request the deployment answers with a lease is refused the
+			// same way.
+			s.mr.answer(0, "")
+			if _, err := ml.fetchNow(ctx, s.clock.now(), s.rec); err == nil {
+				t.Error("fetchNow returned a lease after the refusal")
+			}
+			if _, err := s.leases.VerifiedManaged(s.rec, s.clock.now()); !errors.Is(err, hostlease.ErrNoLease) {
+				t.Errorf("a managed lease is on disk after the refusal: %v", err)
+			}
+		})
+	}
+}
