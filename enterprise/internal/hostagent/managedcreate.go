@@ -1,0 +1,447 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	"github.com/brig-sh/brig/internal/policy"
+	"github.com/brig-sh/brig/internal/profile"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
+)
+
+// failurePolicyNotLoaded is the failure of a create the host would not boot
+// because the policy it names is not one its lease carries for it, or is
+// one a managed sandbox may not run under.
+const failurePolicyNotLoaded = "policy_not_loaded"
+
+// linkLocalDeny is the rule every managed sandbox's egress carries, added by
+// the agent after whatever the policy says: the gateway the sandbox gets
+// refuses the link-local range whatever the policy allows.
+const linkLocalDeny = "169.254.0.0/16"
+
+// linkLocal is the range of linkLocalDeny, and the same range as an IPv6
+// address holds it, which an allow rule could name instead. A rule that
+// overlaps either is refused before boot.
+var linkLocal = []netip.Prefix{
+	netip.MustParsePrefix(linkLocalDeny),
+	netip.MustParsePrefix("::ffff:169.254.0.0/112"),
+}
+
+// createRequest is what the agent asks the loader for: the sandbox of a
+// create, under the one policy the agent built from its lease.
+type createRequest struct {
+	Profile  string
+	Name     string
+	CPUs     int64
+	MemMB    int64
+	Policies *wrap.PolicySet
+}
+
+// loadedSandbox is a sandbox the loader resolved and has not started. The
+// agent checks what it resolved before it calls start.
+type loadedSandbox struct {
+	// Sandbox is the runtime name the load resolved.
+	Sandbox string
+	// Network is the posture the load resolved, as the runtime names it.
+	Network string
+	// Egress is the rule set the sandbox would boot under.
+	Egress policy.Egress
+	// start builds the sandbox's env and starts it with its agent, and does
+	// not attach to it.
+	start func() error
+}
+
+// filtered reports whether the sandbox's gateway filters its egress.
+func (l *loadedSandbox) filtered() bool {
+	return brigruntime.Egress{Default: string(l.Egress.Default)}.Filtered()
+}
+
+// load resolves a managed sandbox the way brigd resolves one: the profile by
+// name, then wrap.Load with no terminal, no project and the caller's policy
+// set in place of any policy directory. It uses the runtime the agent found
+// when it started, which the agent held to the runtimes a managed host
+// supports, rather than detect one again from the profile: a profile that
+// names a runtime binary of its own is refused.
+func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
+	if o.rt == nil {
+		return nil, errors.New(noRuntime(o.rtErr).Detail)
+	}
+	full, ok := o.rt.(brigruntime.Runtime)
+	if !ok {
+		return nil, errors.New("the runtime found on this host cannot be driven to start a sandbox")
+	}
+	t, ok := profile.Lookup(req.Profile)
+	if !ok {
+		return nil, fmt.Errorf("this host has no profile named %q", req.Profile)
+	}
+	if t.RuntimeBin != "" {
+		return nil, fmt.Errorf("the profile %s names a runtime binary of its own, and a managed host starts sandboxes only with the runtime the agent was started with", req.Profile)
+	}
+	cfg, err := wrap.Load(t, wrap.Options{
+		Name:      req.Name,
+		NoProject: true,
+		Mem:       int(req.MemMB),
+		CPUs:      int(req.CPUs),
+		Policies:  req.Policies,
+		Booted: func(b wrap.BootedRun) {
+			o.logf("the runtime started sandbox %s", b.Sandbox)
+		},
+	}, full)
+	if err != nil {
+		return nil, err
+	}
+	w := logWriter(o.logf)
+	cfg.Out, cfg.Err, cfg.Progress = w, w, w
+	// Nobody is there to answer a question: the run takes the path it has
+	// for that, as brigd's does.
+	cfg.NoTerminal = true
+	return &loadedSandbox{
+		Sandbox: cfg.VMName,
+		Network: cfg.Network.RuntimeNet(),
+		Egress:  cfg.Egress,
+		start: func() error {
+			// What brig run --detach does: the env, then the sandbox up with
+			// its agent, and nothing attached.
+			set, err := cfg.BuildEnv()
+			if err != nil {
+				return err
+			}
+			return cfg.EnsureAgent(set)
+		},
+	}, nil
+}
+
+// sandboxRecord is what the agent keeps of a sandbox it created, at
+// <state>/host/managed-<connector>/sandboxes/<sandbox>.json. It holds the
+// signed lease that carried the policy, as it was signed, so a later use of
+// the policy verifies this copy again rather than trust a file.
+type sandboxRecord struct {
+	V              int    `json:"v"`
+	Command        string `json:"command"`
+	Sandbox        string `json:"sandbox"`
+	SandboxRef     string `json:"sandbox_ref"`
+	Policy         string `json:"policy"`
+	PolicyRevision int64  `json:"policy_revision"`
+	PolicyDigest   string `json:"policy_digest"`
+	LeaseStatement []byte `json:"lease_statement"`
+	LeaseSignature []byte `json:"lease_signature"`
+	LeaseKeyID     string `json:"lease_key_id"`
+}
+
+// maxSandboxRecord bounds a record read. A lease is a few kilobytes even with
+// every policy it may carry.
+const maxSandboxRecord = 4 << 20
+
+// sandboxRecords are the records of the sandboxes a managed host created,
+// read and written under the rules of every host file: through an os.Root,
+// 0600 in a 0700 directory, and a link planted at a record's path refused.
+type sandboxRecords struct {
+	dir string
+}
+
+func newSandboxRecords(stateDir, connector string) sandboxRecords {
+	return sandboxRecords{dir: filepath.Join(stateDir, hostlease.HostDirName, "managed-"+connector, "sandboxes")}
+}
+
+// read returns the record of sandbox. ok is false when there is none. A
+// record that cannot be read is an error: taken as absent, it would let a
+// stop or a remove act on a sandbox created as another one.
+func (s sandboxRecords) read(sandbox string) (r sandboxRecord, ok bool, err error) {
+	b, err := hoststmt.ReadFile(s.dir, sandbox+".json", maxSandboxRecord)
+	if errors.Is(err, fs.ErrNotExist) {
+		return sandboxRecord{}, false, nil
+	}
+	if err != nil {
+		return sandboxRecord{}, false, err
+	}
+	if err := json.Unmarshal(b, &r); err != nil || r.V != 1 || r.Sandbox != sandbox {
+		return sandboxRecord{}, false, errors.New("the sandbox record does not parse")
+	}
+	return r, true, nil
+}
+
+// write writes the record of r.Sandbox atomically.
+func (s sandboxRecords) write(r sandboxRecord) error {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return hoststmt.WriteFile(s.dir, r.Sandbox+".json", b)
+}
+
+// remove deletes the record of sandbox. One that is not there is fine. A
+// link planted at its path is removed, not followed.
+func (s sandboxRecords) remove(sandbox string) error {
+	root, err := os.OpenRoot(s.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(sandbox + ".json"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// managedPolicySet checks that a lease's policy entry is one a managed
+// sandbox may run under, and builds the one document it boots with. The
+// entry's spec may hold egress alone, its egress must filter, and no allow
+// rule may reach the link-local range. The document handed to wrap.Load
+// carries linkLocalDeny after the entry's own deny rules. The entry shares
+// memory with the lease, whose signed bytes are kept as they are, so what is
+// changed is a copy.
+func managedPolicySet(e hostlease.ManagedPolicy) (*wrap.PolicySet, error) {
+	var spec map[string]json.RawMessage
+	if err := json.Unmarshal(e.Spec, &spec); err != nil {
+		return nil, errors.New("the policy's spec does not parse")
+	}
+	for k := range spec {
+		if k != "egress" {
+			return nil, fmt.Errorf("the policy's spec holds %q, and a managed sandbox runs under egress rules alone", k)
+		}
+	}
+	doc := e.Document
+	eg := doc.Spec.Egress
+	if eg == nil || (eg.Default != v1alpha1.EgressAllow && eg.Default != v1alpha1.EgressDeny) {
+		return nil, errors.New("the policy's egress names no default, and a managed sandbox's egress must be filtered")
+	}
+	if len(doc.Spec.Routes) != 0 || len(doc.Spec.MCP) != 0 || len(e.Unenforced) != 0 {
+		return nil, errors.New("the policy holds more than egress rules, and a managed sandbox runs under egress rules alone")
+	}
+	for _, r := range eg.Allow {
+		if reachesLinkLocal(r) {
+			what := r.CIDR
+			if what == "" {
+				what = r.Host
+			}
+			return nil, fmt.Errorf("the policy allows %s, which reaches %s, and a managed sandbox may not reach that range", what, linkLocalDeny)
+		}
+	}
+	out := *eg
+	out.Allow = slices.Clone(eg.Allow)
+	out.Deny = append(slices.Clone(eg.Deny), v1alpha1.Rule{CIDR: linkLocalDeny})
+	doc.Spec.Egress = &out
+	origin := "lease:" + e.Scope + "@" + fmt.Sprint(e.Revision)
+	return &wrap.PolicySet{Docs: []policy.Policy{doc}, Origins: []string{origin}}, nil
+}
+
+// reachesLinkLocal reports whether an allow rule names a range, or an
+// address written as a host, that overlaps the link-local range. A CIDR that
+// does not parse is taken as one that does: it is not a rule to boot under.
+// An allow-all CIDR overlaps it, so it is refused too.
+func reachesLinkLocal(r v1alpha1.Rule) bool {
+	var p netip.Prefix
+	switch {
+	case r.CIDR != "":
+		var err error
+		if p, err = netip.ParsePrefix(r.CIDR); err != nil {
+			return true
+		}
+	case r.Host != "":
+		a, err := netip.ParseAddr(r.Host)
+		if err != nil {
+			return false
+		}
+		p = netip.PrefixFrom(a, a.BitLen())
+	default:
+		return false
+	}
+	for _, l := range linkLocal {
+		if p.Overlaps(l) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasLinkLocalDeny reports whether egress refuses the link-local range.
+func hasLinkLocalDeny(e policy.Egress) bool {
+	return slices.ContainsFunc(e.Deny, func(r v1alpha1.Rule) bool { return r.CIDR == linkLocalDeny })
+}
+
+// leasedPolicy finds the entry a create names in the lease held, and when
+// that lease does not carry it, in one new lease. It never takes another
+// policy, or another revision of this one, in its place.
+func (m *managedCommander) leasedPolicy(ctx context.Context, p hoststmt.ManagedPolicy) (hostlease.ManagedLease, hostlease.ManagedPolicy, error) {
+	named := fmt.Sprintf("%s revision %d with digest %s", p.Ref, p.Revision, p.Digest)
+	if l, ok := m.lease(); ok && !l.Expired(m.now()) {
+		e, err := l.SandboxPolicy(p.Ref, p.Revision, p.Digest)
+		switch {
+		case err == nil:
+			return l, e, nil
+		case errors.Is(err, hostlease.ErrPolicyUnreadable):
+			return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease carries %s, and this brig cannot load it", named)
+		}
+	}
+	l, err := m.newLease(ctx)
+	if err != nil {
+		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not carry %s, and a new lease could not be had: %s", named, cleanReason(err))
+	}
+	e, err := l.SandboxPolicy(p.Ref, p.Revision, p.Digest)
+	switch {
+	case errors.Is(err, hostlease.ErrPolicyUnreadable):
+		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease carries %s, and this brig cannot load it", named)
+	case err != nil:
+		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("neither the lease held nor a new one carries %s", named)
+	}
+	return l, e, nil
+}
+
+// sandboxState reads the runtime's list for sandbox: whether it is there,
+// and its state as a read-back names it.
+func (m *managedCommander) sandboxState(sandbox string) (present bool, state string, err error) {
+	list, err := m.list()
+	if err != nil {
+		return false, stateUnknown, err
+	}
+	for _, in := range list {
+		if in.Name == sandbox {
+			return true, runtimeState(in.State), nil
+		}
+	}
+	return false, stateAbsent, nil
+}
+
+// create boots the sandbox a create names, under the policy its lease
+// carries for it, and answers confirmed only once the runtime lists it
+// running. Everything is checked before the boot; a check that fails boots
+// nothing.
+func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+	fail := func(format string, a ...any) managedResult {
+		return managedResult{Detail: fmt.Sprintf(format, a...), Result: record}
+	}
+	notLoaded := func(detail string) managedResult {
+		r := record
+		r.Failure = failurePolicyNotLoaded
+		return managedResult{Detail: detail + "; nothing was started", Result: r}
+	}
+	a := cmd.Create
+	if a.Policy == nil {
+		return notLoaded("the create names no policy, and a managed host starts no sandbox without one")
+	}
+	lease, entry, err := m.leasedPolicy(ctx, *a.Policy)
+	if err != nil {
+		return notLoaded(err.Error())
+	}
+	set, err := managedPolicySet(entry)
+	if err != nil {
+		return notLoaded(err.Error())
+	}
+	// A sandbox already under this name is never taken over or replaced,
+	// whether this agent created it or not: one it did not create is
+	// someone else's, and one it did runs under the policy of its own
+	// create, which a later create does not change.
+	switch present, _, err := m.sandboxState(cmd.Sandbox); {
+	case err != nil:
+		return fail("the sandbox list could not be read, so nothing was started: %s", cleanReason(err))
+	case present:
+		if _, ok, _ := m.records.read(cmd.Sandbox); !ok {
+			return fail("a sandbox named %s that this agent did not create is already on this host; it is not taken over or replaced, and nothing was started", cmd.Sandbox)
+		}
+		return fail("a sandbox named %s is already on this host; it is not replaced, and nothing was started", cmd.Sandbox)
+	}
+	loaded, err := m.load(createRequest{Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set})
+	if err != nil {
+		return fail("the sandbox could not be prepared, so nothing was started: %s", cleanReason(err))
+	}
+	switch {
+	case loaded.Sandbox != cmd.Sandbox:
+		// The two must agree, or the record, the lock and the read-back
+		// would be of one sandbox while another booted.
+		return fail("the sandbox would start as %s, not %s as the command names it; nothing was started", loaded.Sandbox, cmd.Sandbox)
+	case !loaded.filtered():
+		return fail("the sandbox would start with its egress unfiltered; nothing was started")
+	case loaded.Network != wrap.NetIsolated.RuntimeNet():
+		return fail("the sandbox would start on the %s network, not a network of its own; nothing was started", loaded.Network)
+	case !hasLinkLocalDeny(loaded.Egress):
+		return fail("the sandbox would start without its egress refusing %s; nothing was started", linkLocalDeny)
+	}
+	rec := sandboxRecord{
+		V: 1, Command: cmd.Command, Sandbox: cmd.Sandbox, SandboxRef: cmd.SandboxRef,
+		Policy: a.Policy.Ref, PolicyRevision: a.Policy.Revision, PolicyDigest: a.Policy.Digest,
+		LeaseStatement: lease.Statement, LeaseSignature: lease.Signature, LeaseKeyID: lease.KeyID,
+	}
+	if err := m.records.write(rec); err != nil {
+		return fail("the sandbox record could not be written, so nothing was started: %s", cleanReason(err))
+	}
+	if err := loaded.start(); err != nil {
+		return fail("the sandbox did not start: %s", cleanReason(err))
+	}
+	switch present, state, err := m.sandboxState(cmd.Sandbox); {
+	case err != nil:
+		return fail("the sandbox was started, and the sandbox list could not be read back: %s", cleanReason(err))
+	case !present || state != stateRunning:
+		return fail("the sandbox was started, and reads back as %s", state)
+	}
+	r := record
+	r.Policy, r.PolicyRevision, r.PolicyDigest = a.Policy.Ref, a.Policy.Revision, a.Policy.Digest
+	return managedResult{Confirmed: true, Detail: "the sandbox is running under " + a.Policy.Ref + " revision " + fmt.Sprint(a.Policy.Revision), Result: r}
+}
+
+// reconcileCreate answers a create the agent died while acting on. A
+// sandbox running under a record of this command is the create done. Else
+// what is under the name is removed, but only when the record names this
+// command, since anything else is not this create's to remove; then the
+// create runs again while it is valid.
+func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+	rec, ours, err := m.records.read(cmd.Sandbox)
+	if err != nil {
+		return managedResult{Detail: "the sandbox record could not be read, so the create was not run again: " + cleanReason(err), Result: record}
+	}
+	ours = ours && rec.Command == cmd.Command
+	present, state, err := m.sandboxState(cmd.Sandbox)
+	if err != nil {
+		return managedResult{Detail: "the sandbox list could not be read, so the create was not run again: " + cleanReason(err), Result: record}
+	}
+	if ours && present && state == stateRunning {
+		r := record
+		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest
+		return managedResult{Confirmed: true, Detail: "the sandbox is running under " + rec.Policy + " revision " + fmt.Sprint(rec.PolicyRevision), Result: r}
+	}
+	if ours {
+		if present {
+			if rb := m.remove(cmd.Sandbox); !rb.Confirmed {
+				return managedResult{Detail: "the agent stopped while it created the sandbox, and what it left could not be removed: " + rb.Detail, Result: record}
+			}
+		}
+		if err := m.records.remove(cmd.Sandbox); err != nil {
+			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
+		}
+	}
+	if cmd.Expired(m.now()) {
+		return managedResult{Detail: "the agent stopped while it acted on the command, and the command is now past its not_after", Result: record}
+	}
+	return m.create(ctx, cmd, record)
+}
+
+// refMismatch is why a stop or a remove must not act on its sandbox, or ""
+// when it may. A sandbox with no record may be from before the agent kept
+// records, so it is acted on as before. One whose record names another
+// sandbox_ref is another sandbox under the same runtime name.
+func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
+	rec, ok, err := m.records.read(cmd.Sandbox)
+	switch {
+	case err != nil:
+		return "the sandbox record could not be read, so nothing was done: " + cleanReason(err)
+	case ok && rec.SandboxRef != cmd.SandboxRef:
+		return fmt.Sprintf("the sandbox %s was created as %s, not %s; nothing was done", cmd.Sandbox, rec.SandboxRef, cmd.SandboxRef)
+	}
+	return ""
+}
