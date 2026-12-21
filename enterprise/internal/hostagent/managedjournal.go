@@ -82,6 +82,10 @@ func pathSafeID(s string) bool {
 // append writes e as one line and syncs it to disk before it returns: an
 // accepted line that was not on disk when the agent acted would let a
 // restart act again.
+//
+// A journal cut short in its last line, as by a full disk or a power loss,
+// gets a newline first. Written onto the fragment, e would not parse and
+// would be lost, and a lost done line lets the command run again.
 func (j *managedJournal) append(e managedEntry) error {
 	line, err := json.Marshal(e)
 	if err != nil {
@@ -96,6 +100,14 @@ func (j *managedJournal) append(e managedEntry) error {
 	if err != nil {
 		return err
 	}
+	cut, err := j.endsMidLine()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	if cut {
+		line = append([]byte{'\n'}, line...)
+	}
 	if _, err := f.Write(append(line, '\n')); err != nil {
 		f.Close()
 		return err
@@ -105,6 +117,25 @@ func (j *managedJournal) append(e managedEntry) error {
 		return err
 	}
 	return f.Close()
+}
+
+// endsMidLine reports whether the journal is not empty and its last byte is
+// not a newline. The caller holds mu and has made sure the journal exists.
+func (j *managedJournal) endsMidLine() (bool, error) {
+	f, err := hoststmt.OpenRead(j.dir, CommandsJournalName)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return false, err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], fi.Size()-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
 }
 
 // find returns the last line for id. ok is false when the journal holds none.
