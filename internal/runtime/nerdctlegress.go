@@ -73,6 +73,11 @@ type containerNetns struct {
 // the effective uid, and so does this.
 var rootless = func() bool { return os.Geteuid() != 0 }
 
+// Rootless reports whether nerdctl runs rootless here, decided as brig's own
+// nerdctl adapter decides it. The managed host agent reads it: Kind names
+// nerdctl either way, and the agent serves rootful nerdctl alone.
+func Rootless() bool { return rootless() }
+
 // findContainerNetns returns the namespace of this host's nerdctl bridges.
 func findContainerNetns() (containerNetns, error) {
 	if !rootless() {
