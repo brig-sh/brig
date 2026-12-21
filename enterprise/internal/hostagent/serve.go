@@ -90,7 +90,9 @@ func (c Config) managedLeaser(leases *hostlease.LeaseStore, logf func(string, ..
 // or not a sandbox is live: a managed host is a server that is meant to be
 // ready, and its lease is its permission to run anything. A failed request is
 // asked again on the renewal back-off. The gate is open while it holds an
-// unexpired lease that grants report, contain and manage.
+// unexpired lease that grants report, contain and manage. A newer lease that
+// grants less replaces the one held and closes the gate: the deployment took
+// a capability away, and the older lease no longer says what it allows.
 type managedLeaser struct {
 	leases *hostlease.LeaseStore
 	deps   hostlease.Deps
@@ -118,13 +120,18 @@ func grantsAll(l hostlease.ManagedLease) bool {
 
 // usable reports whether the gate is open at now.
 func (m *managedLeaser) usable(now time.Time) bool {
+	return m.held(now) && grantsAll(m.kept)
+}
+
+// held reports whether an unexpired lease is held, whatever it grants.
+func (m *managedLeaser) held(now time.Time) bool {
 	return m.have && !m.kept.Expired(now)
 }
 
 // askNow makes the next step ask for a lease, as after a refused heartbeat.
 func (m *managedLeaser) askNow() { m.now, m.nextTry = true, time.Time{} }
 
-// step asks for a lease when none usable is held, or half the held one's
+// step asks for a lease when no unexpired one is held, or half the held one's
 // lifetime has passed, unless the back-off says to wait. It returns an error
 // only when the agent must stop: one that matches hostlease.ErrRevoked when
 // the deployment revoked the host, which the caller marks on the record.
@@ -132,12 +139,14 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	if !m.loaded {
 		// A lease kept by an earlier agent serves a restart while it is
 		// unexpired, so a restart during an outage does not close the gate.
+		// One that does not open the gate is not worth waiting on: a restart
+		// asks at once.
 		m.loaded = true
 		if l, err := m.leases.VerifiedManaged(rec, now); err == nil && grantsAll(l) {
 			m.kept, m.have = l, true
 		}
 	}
-	due := !m.usable(now) || m.now
+	due := !m.held(now) || m.now
 	if !due {
 		half := m.kept.IssuedAt.Add(m.kept.ExpiresAt.Sub(m.kept.IssuedAt) / 2)
 		due = !now.Before(half)
@@ -148,8 +157,8 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	}
 	m.now = false
 	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
-	if err == nil && (!grantsAll(l) || l.Expired(now)) {
-		err = errors.New("the lease does not grant report, contain and manage, or has already expired")
+	if err == nil && l.Expired(now) {
+		err = errors.New("the lease has already expired")
 	}
 	if err != nil && ctx.Err() != nil {
 		// The agent is stopping, and that ended the request: it says nothing
@@ -170,7 +179,12 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	case errors.Is(err, hostlease.ErrContained), errors.Is(err, hostlease.ErrKeyOff):
 		// An administrator can release a contained host or turn its key back
 		// on, so the record is not marked revoked; a restart that asks again
-		// before then would be refused the same way.
+		// before then would be refused the same way. The kept lease goes, so
+		// that the restart does ask, and does not report under a lease from
+		// before the refusal.
+		if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
+			m.logf("could not delete the kept managed lease: %v", ferr)
+		}
 		m.logf("the deployment refused this host: %s; exiting", cleanReason(err))
 		return noRestart{fmt.Errorf("the deployment refused this host: %w", err)}
 	case errors.Is(err, hostlease.ErrNotManagedHost):
@@ -192,6 +206,10 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 
 // note logs the state of the gate when it changed since the last line.
 func (m *managedLeaser) note(now time.Time) {
+	closed := "no unexpired managed lease"
+	if m.held(now) {
+		closed = "the managed lease does not grant report, contain and manage"
+	}
 	var state string
 	switch {
 	case m.usable(now) && m.failing == "":
@@ -200,10 +218,10 @@ func (m *managedLeaser) note(now time.Time) {
 		state = fmt.Sprintf("the managed lease could not be renewed: %s; it holds until %s, and the agent asks again on a back-off of up to %s",
 			m.failing, m.kept.ExpiresAt.UTC().Format(time.RFC3339), renewRetryMax)
 	case m.failing != "":
-		state = fmt.Sprintf("the gate is closed: no unexpired managed lease, and asking for one failed: %s; nothing new runs, and the agent asks again on a back-off of up to %s",
-			m.failing, renewRetryMax)
+		state = fmt.Sprintf("the gate is closed: %s, and asking for one failed: %s; nothing new runs, and the agent asks again on a back-off of up to %s",
+			closed, m.failing, renewRetryMax)
 	default:
-		state = "the gate is closed: no unexpired managed lease; nothing new runs"
+		state = "the gate is closed: " + closed + "; nothing new runs"
 	}
 	if state != m.logged {
 		m.logged = state
