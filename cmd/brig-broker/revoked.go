@@ -17,8 +17,9 @@ import (
 	"github.com/brig-sh/brig/internal/injector"
 )
 
-// maxRevokeText bounds the by and reason of a revocation. They are written
-// to the audit log and to revoked.json, and named in every refusal.
+// maxRevokeText bounds the by and reason of a revocation, and of the end of a
+// route. They are written to the audit log and to revoked.json or
+// routeends.json, and a refusal of a revoked sandbox names them.
 const maxRevokeText = 256
 
 // loadRevoked reads the revocations recorded in dir. A missing file is none.
@@ -100,13 +101,13 @@ func revokedRefusal(r injector.Revocation) string {
 	return msg + fmt.Sprintf(", and stays revoked until `brig broker reinstate %s`", r.ID)
 }
 
-// cleanText is free text of a revoke request, on one line and bounded.
+// cleanText is the by or the reason of a request, on one line and bounded.
 func cleanText(s string) (string, error) {
 	if len(s) > maxRevokeText {
-		return "", fmt.Errorf("a revoke's by and reason are at most %d bytes", maxRevokeText)
+		return "", fmt.Errorf("by and reason are at most %d bytes", maxRevokeText)
 	}
 	if strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
-		return "", errors.New("a revoke's by and reason are one line of text")
+		return "", errors.New("by and reason are one line of text")
 	}
 	return s, nil
 }
