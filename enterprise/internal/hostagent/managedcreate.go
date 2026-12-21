@@ -147,6 +147,11 @@ type sandboxRecord struct {
 	LeaseStatement []byte `json:"lease_statement"`
 	LeaseSignature []byte `json:"lease_signature"`
 	LeaseKeyID     string `json:"lease_key_id"`
+	// BootedAt is when the create booted the sandbox, as brig's boot record
+	// holds it, written as soon as the runtime made the boot. The rest of the
+	// record is from before the start and does not say whose boot is under the
+	// name, so only a record with this time lets a create remove a sandbox.
+	BootedAt time.Time `json:"booted_at,omitzero"`
 	// Started is set once the start has returned, with the guest answering,
 	// its secrets delivered and its plugin installs over. The runtime lists
 	// the sandbox as running before any of that, so only a record with this
@@ -370,18 +375,29 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		}
 		return fail("a sandbox named %s is already on this host; it is not replaced, and nothing was started", cmd.Sandbox)
 	}
+	rec := sandboxRecord{
+		V: 1, Command: cmd.Command, Sandbox: cmd.Sandbox, SandboxRef: cmd.SandboxRef,
+		Policy: a.Policy.Ref, PolicyRevision: a.Policy.Revision, PolicyDigest: a.Policy.Digest,
+		LeaseStatement: lease.Statement, LeaseSignature: lease.Signature, LeaseKeyID: lease.KeyID,
+	}
 	// The run journal binds the sandbox to this deployment, by the boot that
 	// brig's boot record holds for it too. Without its line, or without a boot
 	// record that matches it, the agent would leave the sandbox out of its
 	// reports and refuse a kill or a credential revoke for it as unknown, so a
 	// sandbox that lacks either is a failed start. The hook runs inside start,
 	// before it returns.
-	var reported bool
-	var bootedAt time.Time
 	var journalErr error
 	loaded, err := m.load(createRequest{Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
 		Booted: func(b wrap.BootedRun) {
-			reported, bootedAt, journalErr = true, b.Boot.BootedAt, m.recordBoot(lease, entry, b)
+			// First, so that an agent that dies after this finds that the
+			// sandbox is this create's to remove. A write that fails is only
+			// logged: rec keeps the time for this agent, and the create is
+			// not confirmed until rec is written again below.
+			rec.BootedAt = b.Boot.BootedAt
+			if err := m.records.write(rec); err != nil {
+				m.logf("could not record the boot of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
+			}
+			journalErr = m.recordBoot(lease, entry, b)
 		}})
 	if err != nil {
 		return fail("the sandbox could not be prepared, so nothing was started: %s", cleanReason(err))
@@ -415,71 +431,94 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if cmd.Expired(m.now()) {
 		return fail("expired")
 	}
-	rec := sandboxRecord{
-		V: 1, Command: cmd.Command, Sandbox: cmd.Sandbox, SandboxRef: cmd.SandboxRef,
-		Policy: a.Policy.Ref, PolicyRevision: a.Policy.Revision, PolicyDigest: a.Policy.Digest,
-		LeaseStatement: lease.Statement, LeaseSignature: lease.Signature, LeaseKeyID: lease.KeyID,
-	}
 	if err := m.records.write(rec); err != nil {
 		return fail("the sandbox record could not be written, so nothing was started: %s", cleanReason(err))
 	}
 	if err := loaded.start(); err != nil {
-		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox did not start: "+cleanReason(err)))
+		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox did not start: "+cleanReason(err)))
 	}
 	if journalErr != nil {
-		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox started, and the run journal could not bind it to this deployment, so it could not be killed: "+cleanReason(journalErr)))
+		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox started, and the run journal could not bind it to this deployment, so it could not be killed: "+cleanReason(journalErr)))
 	}
 	switch present, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
-		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox was started, and the sandbox list could not be read back: "+cleanReason(err)))
+		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox was started, and the sandbox list could not be read back: "+cleanReason(err)))
 	case !present || state != stateRunning:
-		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox was started, and reads back as "+state))
-	case !reported:
-		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox runs, and the runtime did not report its boot, so the run journal does not bind it to this deployment"))
+		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox was started, and reads back as "+state))
+	case rec.BootedAt.IsZero():
+		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox runs, and the runtime did not report its boot, so the run journal does not bind it to this deployment"))
 	}
 	// brig only warns when it cannot write the boot record, and still tells
 	// the hook of the boot, so the record is read back from the file.
-	if at := m.boot(cmd.Sandbox).BootedAt; at.IsZero() || !at.Equal(bootedAt) {
-		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox started, and could not be bound to this deployment, so it could not be killed: brig's boot records do not hold its boot"))
+	if !m.bootedBy(rec) {
+		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox started, and could not be bound to this deployment, so it could not be killed: brig's boot records do not hold its boot"))
 	}
 	// Marked last: a create is confirmed only with the mark on disk, here and
 	// in reconcileCreate alike, and an agent that dies before the mark runs
 	// the create again.
 	rec.Started = true
 	if err := m.records.write(rec); err != nil {
-		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox started, and its record could not be marked so: "+cleanReason(err)))
+		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox started, and its record could not be marked so: "+cleanReason(err)))
 	}
 	r := record
 	r.Policy, r.PolicyRevision, r.PolicyDigest = a.Policy.Ref, a.Policy.Revision, a.Policy.Digest
 	return managedResult{Confirmed: true, Detail: "the sandbox is running under " + a.Policy.Ref + " revision " + fmt.Sprint(a.Policy.Revision), Result: r}
 }
 
-// cleanUpFailedStart removes what a start that failed left under sandbox,
-// and its record, and returns why, with what was cleaned up. The record
-// names this create's command, so what is under the name is this create's.
-// Left in place, the record would refuse a later create of the name as
-// already on this host until a remove from the Control Room, while a crash
-// at the same point is cleaned by reconcileCreate. When the remove does not
-// confirm, the record is kept: what the runtime still lists is this
-// create's, and a remove from the Control Room must find it so.
-func (m *managedCommander) cleanUpFailedStart(sandbox, why string) string {
-	if rb := m.remove(sandbox); !rb.Confirmed {
-		return fmt.Sprintf("%s; what it left could not be removed, and the runtime lists it as %s: %s", why, rb.State, rb.Detail)
+// notBooted is the detail of a create that left alone what it found under
+// its name.
+const notBooted = "a sandbox of the name that this create did not boot, by brig's boot records, was left as it is"
+
+// bootedBy reports whether the sandbox under rec's name is the one rec's
+// create booted: brig's boot record for the name holds the boot time in rec.
+// Another run of the name can boot between the create's look at the list and
+// its own start, and a remove would take that run's sandbox and its guest
+// home, which cannot be undone.
+func (m *managedCommander) bootedBy(rec sandboxRecord) bool {
+	return !rec.BootedAt.IsZero() && m.boot(rec.Sandbox).BootedAt.Equal(rec.BootedAt)
+}
+
+// cleanUpFailedStart removes what a start that failed left under rec's name,
+// when bootedBy shows that this create booted it, and rec's record. It
+// returns why, with what was cleaned up. Left in place, the record would
+// refuse a later create of the name as already on this host until a remove
+// from the Control Room, while a crash at the same point is cleaned by
+// reconcileCreate. When the remove does not confirm, the record is kept: what
+// the runtime still lists is this create's, and a remove from the Control
+// Room must find it so. A sandbox this create cannot be shown to have booted
+// is left as it is with its home, and only the record goes, since it would
+// claim that sandbox for this create.
+func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) string {
+	did := "what it left was removed"
+	if m.bootedBy(rec) {
+		if rb := m.remove(rec.Sandbox); !rb.Confirmed {
+			return fmt.Sprintf("%s; what it left could not be removed, and the runtime lists it as %s: %s", why, rb.State, rb.Detail)
+		}
+	} else {
+		switch present, _, err := m.sandboxState(rec.Sandbox); {
+		case err != nil:
+			did = "whether a sandbox is under the name could not be read, and none was removed"
+		case present:
+			did = notBooted
+		default:
+			did = "it left no sandbox"
+		}
 	}
-	if err := m.records.remove(sandbox); err != nil {
-		return fmt.Sprintf("%s; what it left was removed, and its record could not be deleted: %s", why, cleanReason(err))
+	if err := m.records.remove(rec.Sandbox); err != nil {
+		return fmt.Sprintf("%s; %s, and its record could not be deleted: %s", why, did, cleanReason(err))
 	}
-	return why + "; what it left was removed, and its record deleted"
+	return why + "; " + did + ", and its record deleted"
 }
 
 // reconcileCreate answers a create the agent died while acting on. A
-// sandbox running under a record of this command that is marked started is
-// the create done. One running with no mark is a start the agent died in the
+// sandbox running under a record of this command that is marked started, in
+// the boot the record holds, is the create done. One running with no mark is a start the agent died in the
 // middle of: its guest may never have got its secrets, so it is a failed
 // start, whatever the runtime says. Short of a create done, what is under
-// the name is removed, but only when the record names this command, since
-// anything else is not this create's to remove; then the create runs again
-// while it is valid.
+// the name is removed, but only when the record names this command and
+// bootedBy shows that its create booted it, since anything else is not this
+// create's to remove; then the create runs again while it is valid. A sandbox
+// it did not boot is left as it is, and the create is answered failed.
 func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
 	rec, ours, err := m.records.read(cmd.Sandbox)
 	if err != nil {
@@ -490,19 +529,23 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	if err != nil {
 		return managedResult{Detail: "the sandbox list could not be read, so the create was not run again: " + cleanReason(err), Result: record}
 	}
-	if ours && rec.Started && present && state == stateRunning {
+	booted := ours && m.bootedBy(rec)
+	if booted && rec.Started && present && state == stateRunning {
 		r := record
 		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest
 		return managedResult{Confirmed: true, Detail: "the sandbox is running under " + rec.Policy + " revision " + fmt.Sprint(rec.PolicyRevision), Result: r}
 	}
 	if ours {
-		if present {
+		if present && booted {
 			if rb := m.remove(cmd.Sandbox); !rb.Confirmed {
 				return managedResult{Detail: "the agent stopped while it created the sandbox, and what it left could not be removed: " + rb.Detail, Result: record}
 			}
 		}
 		if err := m.records.remove(cmd.Sandbox); err != nil {
 			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
+		}
+		if present && !booted {
+			return managedResult{Detail: "the agent stopped while it created the sandbox; " + notBooted, Result: record}
 		}
 	}
 	if cmd.Expired(m.now()) {
