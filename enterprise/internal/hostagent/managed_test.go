@@ -113,10 +113,16 @@ func managedStmtFor(id, kind string, issued, notAfter time.Time) []byte {
 
 // managedStmtNamed is managedStmtFor for the sandbox ubuntu@name.
 func managedStmtNamed(id, kind, name string, issued, notAfter time.Time) []byte {
+	return managedStmtArgs(id, kind, name, managedArgs[kind], issued, notAfter)
+}
+
+// managedStmtArgs is managedStmtNamed with args as given, NAME in them
+// replaced by name.
+func managedStmtArgs(id, kind, name, args string, issued, notAfter time.Time) []byte {
 	stmt := fmt.Sprintf(`{"args":%s,"command":"%s","connector":"%s",`+
 		`"invocation":"7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7","issued_at":"%s","kind":"%s","nonce":"%032d",`+
 		`"not_after":"%s","sandbox":"brig-ubuntu-NAME","sandbox_ref":"ubuntu@NAME","type":"brig.managed-host-command/v0"}`,
-		managedArgs[kind], id, managedConnector, issued.UTC().Format(time.RFC3339), kind, managedNonces.Add(1),
+		args, id, managedConnector, issued.UTC().Format(time.RFC3339), kind, managedNonces.Add(1),
 		notAfter.UTC().Format(time.RFC3339))
 	return []byte(strings.ReplaceAll(stmt, "NAME", name))
 }
@@ -383,22 +389,35 @@ func TestManagedUnverifiedIsAnsweredFailedAndNotRun(t *testing.T) {
 	}
 }
 
-// A create and an exec are answered as not supported and never acted on.
+// An exec is answered as not supported, and a create that names no policy
+// as policy_not_loaded. Neither is acted on.
 func TestManagedCreateAndExecAreNotSupportedYet(t *testing.T) {
 	m := newManagedCmdEnv(t)
+	var loads atomic.Int32
+	m.cfg.contain.load = func(createRequest) (*loadedSandbox, error) {
+		loads.Add(1)
+		return nil, fmt.Errorf("not booted in a test")
+	}
 	create, cs := m.managedCommand(cid("c-create"), hoststmt.ManagedCreate)
 	exec, es := m.managedCommand(cid("c-exec"), hoststmt.ManagedExec)
 	m.deliver(create, exec)
 	m.runUntil(t, func() bool { return len(m.results()) == 2 })
-	if got := m.ops(); len(got) != 0 {
-		t.Errorf("ops ran: %q", got)
+	if got := m.ops(); len(got) != 0 || loads.Load() != 0 {
+		t.Errorf("ops ran: %q, %d loads", got, loads.Load())
 	}
-	nonce := map[string]string{cid("c-create"): nonceOf(t, cs), cid("c-exec"): nonceOf(t, es)}
 	for _, r := range m.results() {
-		kind := map[string]string{cid("c-create"): hoststmt.ManagedCreate, cid("c-exec"): hoststmt.ManagedExec}[r.id]
-		checkManagedPayload(t, r, false, kind, nonce[r.id])
-		if want := "this agent does not run " + kind + " yet"; r.payload.Detail != want {
-			t.Errorf("%s detail = %q, want %q", r.id, r.payload.Detail, want)
+		switch r.id {
+		case cid("c-exec"):
+			checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, es))
+			if want := "this agent does not run exec yet"; r.payload.Detail != want {
+				t.Errorf("exec detail = %q, want %q", r.payload.Detail, want)
+			}
+		case cid("c-create"):
+			got := managedPayload(t, r)
+			if got.Confirmed || got.Result.Failure != failurePolicyNotLoaded || got.Result.Op != hoststmt.ManagedCreate ||
+				got.Result.Nonce != nonceOf(t, cs) || got.Result.Policy != "" {
+				t.Errorf("create answered %s, want failed with policy_not_loaded", r.raw)
+			}
 		}
 	}
 }
@@ -443,19 +462,20 @@ func TestManagedEnvIsNeverWritten(t *testing.T) {
 }
 
 // A slow stop does not hold up the poll: a command for another sandbox
-// delivered meanwhile is answered while the stop still runs.
+// delivered meanwhile is answered while the stop still runs. An exec is
+// answered without acting, so it does not wait for the stop either.
 func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	m.release = make(chan struct{})
 	stop, _ := m.managedCommand(cid("c-stop"), hoststmt.ManagedStop)
 	now := m.clock.now()
-	other := managedStmtNamed(cid("c-create"), hoststmt.ManagedCreate, "build-2", now, now.Add(10*time.Minute))
-	create := delivered(cid("c-create"), other, m.signer.Sign(other))
-	m.deliver(stop, create)
+	other := managedStmtNamed(cid("c-exec"), hoststmt.ManagedExec, "build-2", now, now.Add(10*time.Minute))
+	exec := delivered(cid("c-exec"), other, m.signer.Sign(other))
+	m.deliver(stop, exec)
 	done, cancel := m.start(t)
 	ok := waitFor(t, func() bool {
 		rs := m.results()
-		return len(rs) == 1 && rs[0].id == cid("c-create")
+		return len(rs) == 1 && rs[0].id == cid("c-exec")
 	})
 	close(m.release)
 	if ok {
@@ -466,7 +486,7 @@ func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !ok {
-		t.Fatalf("results = %+v, want the create answered while the stop ran, then the stop", m.results())
+		t.Fatalf("results = %+v, want the exec answered while the stop ran, then the stop", m.results())
 	}
 }
 
