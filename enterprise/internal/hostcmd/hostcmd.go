@@ -174,15 +174,16 @@ run uses its record, and brig host status shows it marked managed.
 brig host serve runs the agent of a host brig host enroll enrolled, in the
 foreground, for systemd to run. It asks the deployment for a managed lease with
 the host key, renews it at half its lifetime, sends a heartbeat every 30
-seconds and reports the host's sandboxes; it never exits for being idle. While
-it holds no unexpired lease it runs nothing new and asks again, on a back-off
-of 30 seconds that doubles up to 10 minutes. It takes the lock brig host report
-takes, so a second agent for the deployment exits 1. On SIGTERM or SIGINT it
-exits 0 and leaves the sandboxes running. It exits 78 when a restart cannot
-help: the deployment revoked the host (it then marks the record revoked),
-refused it, or no longer leases it as a managed host, or the record is missing,
-damaged or brig login's, which brig host report serves, or a stop marker
-stands. It exits 1 on any other failure, for systemd to restart it.
+seconds and reports the host's sandboxes; it never exits for being idle. Its
+snapshot lists no sandboxes yet: they show up once runs on the host use the
+managed record. While it holds no unexpired lease it runs nothing new and asks
+again, on a back-off of 30 seconds that doubles up to 10 minutes. It takes the
+lock brig host report takes, so a second agent for the deployment exits 1. On
+SIGTERM or SIGINT it exits 0 and leaves the sandboxes running. It exits 78 when
+a restart cannot help: the deployment revoked the host (it then marks the
+record revoked), refused it, or no longer leases it as a managed host, or the
+record is missing, damaged or brig login's, which brig host report serves, or a
+stop marker stands. It exits 1 on any other failure, for systemd to restart it.
 
 brig host leave deletes a managed host's record, after it stops the reporting
 agent and deletes the stored leases. It sends nothing to the deployment, which
