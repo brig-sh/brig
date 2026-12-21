@@ -779,7 +779,8 @@ supported yet, and nothing is run for it. A command that does not verify
 against the pinned key is answered as failed and not run. A command the agent
 has not seen before is answered as failed and not run when it reaches the host
 at or after its `not_after`, or when its `not_after` passes while it waits its
-turn. Before it acts, the agent records the command in a journal under its
+turn. A create is also answered as failed, and starts nothing, when its
+`not_after` passes while the agent prepares the sandbox. Before it acts, the agent records the command in a journal under its
 state directory, and a command delivered again is answered from that journal
 rather than run twice. A command the agent was killed during is run again only
 while it is still valid. For a create, the agent first looks
