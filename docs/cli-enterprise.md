@@ -752,13 +752,15 @@ announces on each poll that it can load a sandbox policy. It takes stop and
 remove of a sandbox, which it confirms only when the runtime reads the
 sandbox back as stopped or gone, and kill and credential revoke, which the
 lease's `contain` grant permits with no consent asked, as no person owns the
-machine. Create and exec are answered as not supported yet, and nothing is
-run for them. A command that does not verify against the pinned key, or that
-reaches the host at or after its `not_after`, is answered as failed and not
-run. Each command is answered once. Before it acts, the agent records the
-command in a journal under its state directory, and a command delivered again
-is answered from that journal rather than run twice. A stop or remove the
-agent was killed during is run again only while it is still valid.
+machine. A stop or remove of a sandbox that Brig records on another runtime
+is not confirmed, and nothing is stopped or removed. Create and exec are
+answered as not supported yet, and nothing is run for them. A command that
+does not verify against the pinned key, or that reaches the host at or after
+its `not_after`, is answered as failed and not run. Each command is answered
+once. Before it acts, the agent records the command in a journal under its
+state directory, and a command delivered again is answered from that journal
+rather than run twice. A stop or remove the agent was killed during is run
+again only while it is still valid.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked

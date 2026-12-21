@@ -45,6 +45,9 @@ func (o sandboxOps) stop(sandbox string) readBack {
 	if !ok {
 		return rb
 	}
+	if rb, refused := otherRuntime(cfg); refused {
+		return rb
+	}
 	return readBackStopped(o.rt, sandbox, cfg.Stop())
 }
 
@@ -53,6 +56,9 @@ func (o sandboxOps) stop(sandbox string) readBack {
 func (o sandboxOps) remove(sandbox string) readBack {
 	cfg, rb, ok := o.config(sandbox)
 	if !ok {
+		return rb
+	}
+	if rb, refused := otherRuntime(cfg); refused {
 		return rb
 	}
 	rmErr := cfg.Remove()
@@ -73,6 +79,18 @@ func (o sandboxOps) remove(sandbox string) readBack {
 		}
 	}
 	return readBack{State: stateAbsent, Confirmed: true}
+}
+
+// otherRuntime is the read-back of a sandbox the session index records on a
+// runtime other than the agent's. It is asked before a stop or a remove, as
+// brig rm asks it: the agent's runtime does not list such a sandbox, so a
+// read-back would take it as gone and confirm an op that did nothing while
+// the sandbox still runs. refused is false when the agent may act.
+func otherRuntime(cfg *wrap.Config) (rb readBack, refused bool) {
+	if err := cfg.RuntimeRefusal(); err != nil {
+		return readBack{State: stateUnknown, Detail: cleanReason(err)}, true
+	}
+	return readBack{}, false
 }
 
 // noRuntime is the read-back of an op with no runtime to act through.
