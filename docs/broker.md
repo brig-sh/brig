@@ -153,7 +153,8 @@ error of that step, and the upstream is never dialed.
    a passthrough route as well. See [The end of a route](#the-end-of-a-route).
 5. Read the body, up to 8 MiB, and check the expiry and the end of the
    route again: the body can take longer to arrive than the token or the
-   route had left. An expired token is a 401, and an ended route a 403. Then refuse a session token anywhere but its carrier. This is a
+   route had left. An expired token is a 401, and an ended route a 403.
+   Then refuse a session token anywhere but its carrier. This is a
    403. See [Placeholder detection](#placeholder-detection). A passthrough
    route has no carrier, so a session token of any route of the sandbox is
    refused wherever it is.
