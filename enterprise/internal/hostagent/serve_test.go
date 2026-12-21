@@ -42,6 +42,9 @@ type managedRoom struct {
 	hang   bool
 	caps   []string
 	asked  []time.Time
+	// policies, when set, is the policies of the lease answering the nth
+	// request, counted from 1; otherwise a lease carries none.
+	policies func(n int) []any
 }
 
 func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +74,11 @@ func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, m.body)
 		return
 	}
-	stmt := managedStatement(m.t, m.e, now, now.Add(m.lifetime), m.caps...)
+	policies := []any{}
+	if m.policies != nil {
+		policies = m.policies(len(m.asked))
+	}
+	stmt := managedStatementWith(m.t, m.e, now, now.Add(m.lifetime), policies, m.caps...)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"statement": base64.StdEncoding.EncodeToString(stmt),
 		"signature": base64.StdEncoding.EncodeToString(m.e.signer.Sign(stmt)),
@@ -101,6 +108,12 @@ func (m *managedRoom) requests() int {
 // contain and manage, or caps when given, from issued to expires.
 func managedStatement(t *testing.T, e *env, issued, expires time.Time, caps ...string) []byte {
 	t.Helper()
+	return managedStatementWith(t, e, issued, expires, []any{}, caps...)
+}
+
+// managedStatementWith is managedStatement carrying policies.
+func managedStatementWith(t *testing.T, e *env, issued, expires time.Time, policies []any, caps ...string) []byte {
+	t.Helper()
 	if len(caps) == 0 {
 		caps = []string{"report", "contain", "manage"}
 	}
@@ -108,7 +121,7 @@ func managedStatement(t *testing.T, e *env, issued, expires time.Time, caps ...s
 		"type": hostlease.ManagedLeaseType, "account": "a", "connector": e.rec.ConnectorID,
 		"host": e.rec.Host, "machine_id": e.rec.MachineID,
 		"issued_at": issued.Format(time.RFC3339), "expires_at": expires.Format(time.RFC3339),
-		"capabilities": caps, "policy": nil, "policies": []any{},
+		"capabilities": caps, "policy": nil, "policies": policies,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +192,7 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.rec.Managed, s.rec.Contain = true, hostlease.ContainAccepted
 	s.save(t)
 	s.mr.e, s.mr.room = s.env, s.env.room(t)
-	// A managed host announces the same capabilities, none yet, on every poll.
+	// A managed host announces what it can load on every poll.
 	s.mr.room.pollWant = managedPollBody
 	s.cfg = s.config(s.srv, func() map[string]bool { return map[string]bool{} })
 	s.cfg.Now = s.clock.now
@@ -191,9 +204,8 @@ func newServeEnv(t *testing.T) *serveEnv {
 	return s
 }
 
-// managedPollBody is the body of every poll a managed host sends: it
-// announces no capability, as the agent runs no create yet.
-const managedPollBody = `{"wait_s":25}`
+// managedPollBody is the body of every poll a managed host sends.
+const managedPollBody = `{"wait_s":25,"capabilities":["sandbox_policy"]}`
 
 // agentRun is one agent running: done is closed when it ended, and err is
 // then what it returned.
