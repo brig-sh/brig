@@ -178,6 +178,13 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		m.logf("renewed the managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
 		return nil
 	case errors.Is(err, hostlease.ErrRevoked):
+		// The kept lease names the connector and the machine, not the
+		// enrollment, so it would still verify once the host is restored and
+		// enrolled again, or after a restart if the record could not be
+		// marked. It goes, so that the next agent asks before it reports.
+		if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
+			m.logf("could not delete the kept managed lease: %v", ferr)
+		}
 		return noRestart{fmt.Errorf("the deployment revoked this host: %w", err)}
 	case errors.Is(err, hostlease.ErrContained), errors.Is(err, hostlease.ErrKeyOff):
 		// An administrator can release a contained host or turn its key back
