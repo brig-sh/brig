@@ -1,0 +1,380 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+)
+
+// managedCapabilities is what a managed host announces on every poll. The
+// deployment replaces its record of them with each poll, so the list is sent
+// each time, not once.
+var managedCapabilities = []string{controlroom.CapabilitySandboxPolicy}
+
+// grantRefusals are the poll refusals that mean the lease the deployment
+// holds for this host lacks a grant. On a managed host they are no reason to
+// stop: the agent asks for a lease at once, which carries what the
+// deployment grants now, and polls again on the back-off.
+var grantRefusals = map[string]bool{"manage_not_granted": true, "contain_not_granted": true}
+
+// maxManagedInFlight bounds the commands acted on at once. A command
+// delivered while the bound is reached is left for a later poll, which
+// delivers it again.
+const maxManagedInFlight = 8
+
+// managedClient is the part of the controlroom client the managed command
+// loop uses.
+type managedClient interface {
+	PollCommandsWith(ctx context.Context, capabilities []string) ([]controlroom.Command, error)
+	PostCommandResult(ctx context.Context, id string, result any) error
+}
+
+// managedResult is the payload of a managed command's result. It has no
+// refused key: the deployment refuses one on a managed command, and a
+// command the host would not run is answered confirmed false with its reason
+// in the detail.
+type managedResult struct {
+	Confirmed bool          `json:"confirmed"`
+	Detail    string        `json:"detail"`
+	Result    managedRecord `json:"result"`
+}
+
+// managedRecord names the command a result answers.
+type managedRecord struct {
+	Op      string `json:"op"`
+	Sandbox string `json:"sandbox"`
+	Nonce   string `json:"nonce"`
+}
+
+// managedCommander takes a managed host's commands. It polls while the
+// managed gate is open and hands each command to a goroutine of its own, so
+// a slow stop does not hold up the poll or a kill of another sandbox. Two
+// commands for one sandbox run one after the other.
+//
+// A brig.host-command/v0 statement, a kill or a credential revoke, goes to
+// host, the commander a laptop uses, with its journal and its nonce store.
+// A brig.managed-host-command/v0 statement is verified with CheckManaged and
+// guarded by journal.
+type managedCommander struct {
+	client  managedClient
+	host    *commander
+	journal *managedJournal
+	pub     *compsig.PublicKey
+	expect  hoststmt.ManagedExpect
+	now     func() time.Time
+	logf    func(string, ...any)
+	// permitted reports whether the managed gate is open. It is asked before
+	// each poll; while it is closed the loop waits and polls nothing.
+	permitted func() bool
+	// ready is closed once the first report went out.
+	ready <-chan struct{}
+	// askLease makes the managed leaser ask for a lease at its next step.
+	askLease func()
+	stop     func(sandbox string) readBack
+	remove   func(sandbox string) readBack
+	sleep    func(ctx context.Context, d time.Duration) bool
+
+	locks keyedLocks
+	// hostMu runs one host command at a time: host's nonce store reads and
+	// rewrites one file for each check, and two at once could lose a nonce.
+	hostMu sync.Mutex
+
+	mu       sync.Mutex
+	inFlight map[string]bool
+	wg       sync.WaitGroup
+}
+
+// run polls until ctx ends. It returns only once every command it started
+// is done, so no journal line or result is cut off half written.
+func (m *managedCommander) run(ctx context.Context) {
+	defer m.wg.Wait()
+	select {
+	case <-ctx.Done():
+		return
+	case <-m.ready:
+	}
+	if err := m.journal.prune(m.now()); err != nil {
+		m.logf("could not prune the managed command journal: %s", cleanReason(err))
+	}
+	backoff := time.Duration(0)
+	closed := false
+	for ctx.Err() == nil {
+		if !m.permitted() {
+			if !closed {
+				closed = true
+				m.logf("not polling for commands while the managed lease does not allow it")
+			}
+			if !m.sleep(ctx, pollGap) {
+				return
+			}
+			continue
+		}
+		if closed {
+			closed = false
+			m.logf("polling for commands again: the managed lease allows it")
+		}
+		cmds, err := m.client.PollCommandsWith(ctx, managedCapabilities)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if backoff == 0 {
+				backoff = pollRetryMin
+			} else {
+				backoff = min(2*backoff, pollRetryMax)
+			}
+			var se *controlroom.StatusError
+			if errors.As(err, &se) && se.Status == http.StatusForbidden && grantRefusals[se.Code] {
+				m.logf("the deployment refused the command poll (%s); asking it for a lease, polling again in %s", se.Code, backoff)
+				m.askLease()
+			} else {
+				m.logf("the command poll failed: %s; polling again in %s", cleanReason(err), backoff)
+			}
+			if !m.sleep(ctx, backoff) {
+				return
+			}
+			continue
+		}
+		backoff = 0
+		for _, cmd := range cmds {
+			m.dispatch(ctx, cmd)
+		}
+		if !m.sleep(ctx, pollGap) {
+			return
+		}
+	}
+}
+
+// dispatch starts one delivered command in its own goroutine, unless it is
+// already in flight or the bound is reached.
+func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command) {
+	// A run's values come only with an exec, which this agent does not run
+	// yet. They are secrets, so they are dropped here, before anything could
+	// log or journal them.
+	raw.Env = nil
+	if !controlroom.ValidCommandID(raw.ID) {
+		// No result can be addressed to it, so the deployment would never
+		// hear what a command run under this id did.
+		m.logf("dropped a delivered command whose id is not valid")
+		return
+	}
+	m.mu.Lock()
+	if m.inFlight == nil {
+		m.inFlight = map[string]bool{}
+	}
+	// The deployment delivers a command on each poll until it is answered,
+	// so one still being acted on comes again meanwhile.
+	if m.inFlight[raw.ID] || len(m.inFlight) >= maxManagedInFlight {
+		m.mu.Unlock()
+		return
+	}
+	m.inFlight[raw.ID] = true
+	m.mu.Unlock()
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		defer func() {
+			m.mu.Lock()
+			delete(m.inFlight, raw.ID)
+			m.mu.Unlock()
+		}()
+		m.handle(ctx, raw)
+	}()
+}
+
+// handle decodes one command and sends it by its type.
+func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) {
+	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
+	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
+	if err1 != nil || err2 != nil || len(stmt) == 0 || len(sig) == 0 {
+		m.refuse(ctx, raw.ID, managedClaim{}, reasonMalformed)
+		return
+	}
+	var typed struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(stmt, &typed)
+	switch typed.Type {
+	case hoststmt.CommandType:
+		// The lock is keyed by what the statement claims, before it is
+		// verified; it only orders work, and host verifies before it acts.
+		unlock := m.locks.lock(peekClaim(stmt).Sandbox)
+		defer unlock()
+		m.hostMu.Lock()
+		defer m.hostMu.Unlock()
+		m.host.handle(ctx, raw)
+	case hoststmt.ManagedCommandType:
+		m.handleManaged(ctx, raw.ID, stmt, sig)
+	default:
+		m.refuse(ctx, raw.ID, peekManaged(stmt), hoststmt.ErrManagedWrongType.Reason)
+	}
+}
+
+// handleManaged verifies a managed command, looks it up in the journal, and
+// answers it: from the journal when it was answered before, and otherwise
+// by acting on it or saying why not.
+//
+// A command that fails verification is answered with its refusal code and is
+// not journaled. Its id is the deployment's, and a forged statement under a
+// real command's id must not leave a line that would answer the real one.
+// The same bytes delivered again fail the same way.
+func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, sig []byte) {
+	now := m.now()
+	cmd, err := hoststmt.CheckManaged(stmt, sig, m.pub, m.expect, now)
+	if err != nil {
+		reason := reasonMalformed
+		var re *hoststmt.RefusalError
+		if errors.As(err, &re) {
+			reason = re.Reason
+		}
+		m.refuse(ctx, id, peekManaged(stmt), reason)
+		return
+	}
+	unlock := m.locks.lock(cmd.Sandbox)
+	defer unlock()
+	record := managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}
+	prev, seen, err := m.journal.find(id)
+	if err != nil {
+		m.logf("could not read the managed command journal: %s", cleanReason(err))
+		m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
+		return
+	}
+	if seen && prev.State == managedDone && prev.Result != nil {
+		// Answered before; the answer was lost. It is posted again as it
+		// was, and nothing is acted on.
+		m.post(ctx, id, *prev.Result)
+		return
+	}
+	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
+	var res managedResult
+	switch acts := cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove; {
+	case seen && (!acts || cmd.Expired(now)):
+		// Accepted, and the agent died before it was done. Only a stop or
+		// a remove is ever accepted.
+		res = managedResult{Detail: "the agent stopped while it acted on the command, and the command is now past its not_after", Result: record}
+	case seen:
+		// A stop or a remove is idempotent on the runtime, so acting again
+		// on one the agent died during is safe, while it is still valid.
+		res = m.act(cmd, record)
+	case cmd.Expired(now):
+		// Only a command the journal does not know is judged by its
+		// not_after: one it knows is answered as above, however late.
+		res = managedResult{Detail: "expired", Result: record}
+	case !acts:
+		res = managedResult{Detail: "this agent does not run " + cmd.Kind + " yet", Result: record}
+	default:
+		entry.Time, entry.State = now.UTC(), managedAccepted
+		if err := m.journal.append(entry); err != nil {
+			m.logf("could not write the managed command journal: %s", cleanReason(err))
+			m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
+			return
+		}
+		res = m.act(cmd, record)
+	}
+	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
+	if err := m.journal.append(entry); err != nil {
+		m.logf("could not write the managed command journal: %s", cleanReason(err))
+	}
+	outcome := "failed"
+	if res.Confirmed {
+		outcome = "confirmed"
+	}
+	m.logf("managed command %s: %s %s, %s: %s", id, cmd.Kind, cmd.Sandbox, outcome, res.Detail)
+	m.post(ctx, id, res)
+}
+
+// act runs a stop or a remove and words its result.
+func (m *managedCommander) act(cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+	var rb readBack
+	if cmd.Kind == hoststmt.ManagedStop {
+		rb = m.stop(cmd.Sandbox)
+	} else {
+		rb = m.remove(cmd.Sandbox)
+	}
+	detail := rb.Detail
+	if detail == "" {
+		// The deployment refuses a result with no detail.
+		detail = "the " + cmd.Kind + " ran; the sandbox reads back as " + rb.State
+	}
+	return managedResult{Confirmed: rb.Confirmed, Detail: detail, Result: record}
+}
+
+// refuse answers a command that failed before it could be verified, with
+// what its statement claims and the fixed reason.
+func (m *managedCommander) refuse(ctx context.Context, id string, c managedClaim, reason string) {
+	m.logf("refused managed command %s: %s", id, reason)
+	m.post(ctx, id, managedResult{Detail: reason, Result: managedRecord{Op: c.Kind, Sandbox: c.Sandbox, Nonce: c.Nonce}})
+}
+
+// post sends a result on the signed result route. One that fails is not kept
+// to send again: the deployment delivers the command until it has an answer,
+// and the journal answers the redelivery.
+func (m *managedCommander) post(ctx context.Context, id string, res managedResult) {
+	err := m.client.PostCommandResult(ctx, id, res)
+	if err == nil || errors.Is(err, controlroom.ErrCommandID) {
+		return
+	}
+	m.logf("could not send the result of command %s: %s", id, cleanReason(err))
+}
+
+// managedClaim is what a managed statement says about itself, read before it
+// is verified, so a refusal names what was refused. Nothing read here is
+// acted on.
+type managedClaim struct {
+	Kind    string `json:"kind"`
+	Sandbox string `json:"sandbox"`
+	Nonce   string `json:"nonce"`
+}
+
+func peekManaged(stmt []byte) managedClaim {
+	var c managedClaim
+	_ = json.Unmarshal(stmt, &c)
+	return c
+}
+
+// keyedLocks is one mutex for each key in use, dropped once no one holds or
+// waits for it.
+type keyedLocks struct {
+	mu sync.Mutex
+	m  map[string]*keyedLock
+}
+
+type keyedLock struct {
+	sync.Mutex
+	users int
+}
+
+// lock takes the mutex of key and returns its release.
+func (k *keyedLocks) lock(key string) func() {
+	k.mu.Lock()
+	if k.m == nil {
+		k.m = map[string]*keyedLock{}
+	}
+	l := k.m[key]
+	if l == nil {
+		l = &keyedLock{}
+		k.m[key] = l
+	}
+	l.users++
+	k.mu.Unlock()
+	l.Lock()
+	return func() {
+		l.Unlock()
+		k.mu.Lock()
+		if l.users--; l.users == 0 {
+			delete(k.m, key)
+		}
+		k.mu.Unlock()
+	}
+}
