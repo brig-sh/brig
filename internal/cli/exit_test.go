@@ -73,6 +73,11 @@ func TestExitCodeThroughWrapping(t *testing.T) {
 		// The boot path hands a refusal up as "could not start the sandbox: %w".
 		{"wrapped capability", fmt.Errorf("could not start the sandbox: %w", capabilityRefusal(runtime.CannotEnforce)), 7},
 		{"wrapped approval", fmt.Errorf("context: %w", &wrap.ApprovalRequiredError{Err: errors.New("no")}), 8},
+		// A build's command picks its own status, even over a class the error
+		// it carries is of.
+		{"wrapped status", fmt.Errorf("context: %w", &StatusError{Code: 78, Err: notFoundf("no record")}), 78},
+		// A status of 0 or less is no status: an error still fails.
+		{"zero status", &StatusError{Err: errors.New("no")}, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -178,7 +178,7 @@ func TestGateWithProductionDefaultsDoesNotPanic(t *testing.T) {
 }
 
 // The agent does not start for a managed host's record, says why in its log,
-// and sends nothing: nothing serves a managed host yet.
+// and sends nothing: brig host serve serves it.
 func TestTheAgentDoesNotStartForAManagedHost(t *testing.T) {
 	e, room, srv := startAgentRoom(t)
 	defer srv.Close()

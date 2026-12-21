@@ -5,7 +5,9 @@ package hostlease
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -225,4 +227,109 @@ func errorCode(raw []byte) string {
 		return o.Code
 	}
 	return ""
+}
+
+// ManagedLeasePath is the route that leases a managed host, relative to the
+// deployment. The host key names the host, so the path names nothing.
+const ManagedLeasePath = "/api/v2/control-room/agent/lease"
+
+// The agent routes check a CSRF double submit before the key: the same random
+// value in a cookie and a header. The host key goes in its own header, as on
+// every other /agent/ route.
+const (
+	agentKeyHeader  = "X-API-Key"
+	agentCSRFCookie = "CSRF-TOKEN"
+	agentCSRFHeader = "X-CSRFToken"
+)
+
+// Answers of the managed lease route that are not an outage. None carries the
+// host key or the body of the answer.
+var (
+	// ErrNotManagedHost is a 403 forbidden: the key is not one of a managed
+	// host enrolled with a token, as when its environment was deleted and the
+	// host became unmanaged. No retry changes it.
+	ErrNotManagedHost = errors.New("the Control Room does not lease this host as a managed host")
+	// ErrNotLeasable is a 409 host_not_leasable: the host has no environment,
+	// or its team has no live team policy. An administrator can fix it, so it
+	// is worth asking again later.
+	ErrNotLeasable = errors.New("the Control Room cannot lease this host now: it has no environment or its team has no live team policy")
+)
+
+// FetchManagedLease asks the deployment of rec, a managed host's record, for
+// a managed lease, authenticated with the host key, and returns it verified
+// with VerifyManagedLease at deps.Now. The request has no body: the route
+// refuses one of any size.
+//
+// The refusals are told apart: a 401, the key revoked or turned off, is
+// ErrRevoked; a 403 host_revoked is ErrRevoked, ErrContained or ErrKeyOff by
+// its reason; a 403 forbidden is ErrNotManagedHost; a 409 host_not_leasable
+// is ErrNotLeasable. A lease that does not verify is the error of
+// VerifyManagedLease, which matches ErrLeaseInvalid. Everything else is an
+// ErrUnreachable: a transport error, a timeout of deps.LeaseTimeout, a 429, a
+// 5xx such as 503 signing_unavailable, an unexpected status, or an answer that
+// is not a lease. No error holds the host key or the body of an answer.
+func FetchManagedLease(ctx context.Context, deps Deps, rec HostRecord) (ManagedLease, error) {
+	deps = deps.withDefaults()
+	if rec.Deployment == "" || rec.HostKey == "" {
+		return ManagedLease{}, unreachable("the host record names no deployment or holds no host key")
+	}
+	ctx, cancel := context.WithTimeout(ctx, deps.LeaseTimeout)
+	defer cancel()
+	target := strings.TrimSuffix(rec.Deployment, "/") + ManagedLeasePath
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, http.NoBody)
+	if err != nil {
+		return ManagedLease{}, unreachable("the lease address is not valid")
+	}
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ManagedLease{}, unreachable("no random value for the CSRF check")
+	}
+	csrf := hex.EncodeToString(b[:])
+	req.AddCookie(&http.Cookie{Name: agentCSRFCookie, Value: csrf})
+	req.Header.Set(agentCSRFHeader, csrf)
+	req.Header.Set(agentKeyHeader, rec.HostKey)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "brig/"+deps.Version)
+	resp, err := deps.HTTP.Do(req)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ManagedLease{}, unreachable("no answer from %s within %s", rec.Deployment, deps.LeaseTimeout)
+		}
+		return ManagedLease{}, unreachable("cannot reach %s: %s", rec.Deployment, redact(cleanTransport(err), rec.HostKey))
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLeaseBody+1))
+	if err != nil {
+		return ManagedLease{}, unreachable("cannot read the answer of %s", rec.Deployment)
+	}
+	if len(raw) > maxLeaseBody {
+		return ManagedLease{}, unreachable("the answer of %s is larger than %d KiB", rec.Deployment, maxLeaseBody>>10)
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		l, err := decodeLease(rec.Deployment, raw)
+		if err != nil {
+			return ManagedLease{}, err
+		}
+		return VerifyManagedLease(rec, l.Statement, l.Signature, l.KeyID, deps.Now())
+	case http.StatusUnauthorized:
+		return ManagedLease{}, fmt.Errorf("%w: %s does not accept the host key (HTTP 401)", ErrRevoked, rec.Deployment)
+	case http.StatusForbidden:
+		switch errorCode(raw) {
+		case "host_revoked":
+			return ManagedLease{}, revokedOrContained(raw)
+		case "forbidden":
+			return ManagedLease{}, ErrNotManagedHost
+		}
+	case http.StatusConflict:
+		if errorCode(raw) == "host_not_leasable" {
+			return ManagedLease{}, ErrNotLeasable
+		}
+	case http.StatusServiceUnavailable:
+		if errorCode(raw) == "signing_unavailable" {
+			return ManagedLease{}, unreachable("%s cannot sign a lease now (signing_unavailable)", rec.Deployment)
+		}
+	}
+	return ManagedLease{}, unreachable("%s answered with HTTP %d", rec.Deployment, resp.StatusCode)
 }
