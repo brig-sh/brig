@@ -89,6 +89,9 @@ type Config struct {
 type containSeams struct {
 	kill   func(sandbox string) readBack
 	revoke func(sandbox, issuedBy string) readBack
+	// stop and remove are a managed host's stop and remove.
+	stop   func(sandbox string) readBack
+	remove func(sandbox string) readBack
 	boot   func(sandbox string) bootInfo
 	sleep  func(ctx context.Context, d time.Duration) bool
 }
@@ -312,6 +315,12 @@ func (c Config) run(ctx context.Context) error {
 	if c.contain.kill == nil {
 		c.contain.kill = killer{rt: rt, rtErr: rtErr}.kill
 	}
+	if c.contain.stop == nil {
+		c.contain.stop = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.stop
+	}
+	if c.contain.remove == nil {
+		c.contain.remove = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.remove
+	}
 
 	rs, filter, err := c.build(stateDir, gatewayDir, files, p, view, logf)
 	if err != nil {
@@ -327,12 +336,14 @@ func (c Config) run(ctx context.Context) error {
 	if p.rec.Managed {
 		ml = c.managedLeaser(g.Leases, logf)
 	}
-	// A managed host takes no commands in this change. Its commands come in
-	// a later one, and the commander is written for a laptop: it decides
-	// whether to act from the laptop lease and the person's answer, neither
-	// of which a managed host has, so it does not poll at all.
+	// A managed host's command loop polls only while its gate is open, and
+	// waits while it is closed: the managed leaser may open it again.
 	if ml != nil {
-		close(commandsDone)
+		if mc := c.managedCommander(stateDir, p, rs, g.Leases, ml, logf); mc != nil {
+			go func() { defer close(commandsDone); mc.run(cctx) }()
+		} else {
+			close(commandsDone)
+		}
 	} else if cmd := c.commander(stateDir, p, rs, g.Leases, logf); cmd != nil {
 		go func() { defer close(commandsDone); cmd.run(cctx) }()
 	} else {
@@ -362,6 +373,40 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 	if !permitted() {
 		return nil
 	}
+	cmd := c.newCommander(stateDir, p, rs, permitted, logf)
+	logf("taking containment commands from %s", c.Deployment)
+	return cmd
+}
+
+// managedCommander builds a managed host's command loop, or returns nil when
+// the record's connector id cannot name the directory of its journal.
+func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, ml *managedLeaser, logf func(string, ...any)) *managedCommander {
+	if !pathSafeID(p.rec.ConnectorID) {
+		logf("not taking commands: the connector id of the host record cannot name a journal directory")
+		return nil
+	}
+	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, c.Now()) }
+	logf("taking managed host commands from %s whenever the managed lease allows", c.Deployment)
+	return &managedCommander{
+		client:    rs.r.Client,
+		host:      c.newCommander(stateDir, p, rs, permitted, logf),
+		journal:   newManagedJournal(stateDir, p.rec.ConnectorID),
+		pub:       p.pub,
+		expect:    hoststmt.ManagedExpect{Connector: p.rec.ConnectorID},
+		now:       c.Now,
+		logf:      logf,
+		permitted: permitted,
+		ready:     rs.scanned,
+		askLease:  ml.askNow,
+		stop:      c.contain.stop,
+		remove:    c.contain.remove,
+		sleep:     c.contain.sleep,
+	}
+}
+
+// newCommander builds the commander of brig.host-command/v0 statements, for a
+// laptop's command loop or for a managed host's to hand them to.
+func (c Config) newCommander(stateDir string, p pass, rs *reporterState, permitted func() bool, logf func(string, ...any)) *commander {
 	nonces := hoststmt.NewFileNonceStore(filepath.Join(stateDir, hostlease.HostDirName), c.Deployment)
 	// The store forgets a nonce by the same clock Check judges expiry by: on two
 	// clocks a nonce could be dropped while its command still verifies, and the
@@ -385,7 +430,6 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 		revoke:     c.contain.revoke,
 		sleep:      c.contain.sleep,
 	}
-	logf("taking containment commands from %s", c.Deployment)
 	return cmd
 }
 

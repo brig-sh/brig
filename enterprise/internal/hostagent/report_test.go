@@ -50,6 +50,14 @@ type fakeRoom struct {
 	pollStatus int
 	pollBody   string
 	polls      int
+	// pollWant is the poll body the agent must send, the laptop's when
+	// empty; pollBodies is each poll body as it came.
+	pollWant   string
+	pollBodies []string
+	// rawAnswers, when any is left, answers the next poll with the body as
+	// written, ahead of commands: a command env cannot be encoded through
+	// controlroom.Command, by design.
+	rawAnswers []string
 	// results are the result payloads by command id, in arrival order, and
 	// chain is every verified statement in arrival order, to check that a
 	// result continues the batch chain.
@@ -67,6 +75,8 @@ type fakeRoom struct {
 type roomResult struct {
 	id      string
 	payload commandResult
+	// raw is the payload as it came.
+	raw string
 }
 
 func (f *fakeRoom) handler() http.Handler {
@@ -111,7 +121,7 @@ func (f *fakeRoom) handler() http.Handler {
 			if err := json.Unmarshal(payload, &res); err != nil {
 				f.t.Errorf("a result payload does not parse: %v", err)
 			}
-			f.results = append(f.results, roomResult{id: id, payload: res})
+			f.results = append(f.results, roomResult{id: id, payload: res, raw: string(payload)})
 			if f.resultStatus != 0 {
 				w.WriteHeader(f.resultStatus)
 				_, _ = w.Write([]byte(`{"error":{"code":"invalid_request","message":"rejected"}}`))
@@ -164,12 +174,23 @@ func (f *fakeRoom) poll(w http.ResponseWriter, r *http.Request) {
 		// A poll the agent gave up on part way through, as a batch can be.
 		return
 	}
-	if string(body) != `{"wait_s":25}` {
-		f.t.Errorf("the poll body = %s", body)
+	want := f.pollWant
+	if want == "" {
+		want = `{"wait_s":25}`
+	}
+	f.pollBodies = append(f.pollBodies, string(body))
+	if string(body) != want {
+		f.t.Errorf("the poll body = %s, want %s", body, want)
 	}
 	if f.pollStatus != 0 {
 		w.WriteHeader(f.pollStatus)
 		_, _ = w.Write([]byte(f.pollBody))
+		return
+	}
+	if len(f.rawAnswers) > 0 {
+		var next string
+		next, f.rawAnswers = f.rawAnswers[0], f.rawAnswers[1:]
+		_, _ = w.Write([]byte(next))
 		return
 	}
 	var next []controlroom.Command

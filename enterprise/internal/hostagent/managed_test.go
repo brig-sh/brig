@@ -1,0 +1,597 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+)
+
+// managedConnector is a managed host's connector id: a managed command
+// names its connector as a UUID.
+const managedConnector = "8a6f4c1e-2d3b-4f5a-9c7e-1b2d3e4f5a6b"
+
+// managedCmdEnv is a managed host served by brig host serve, with its stop
+// and remove replaced by recorders and the poll gap cut to a millisecond.
+type managedCmdEnv struct {
+	*serveEnv
+
+	mu      sync.Mutex
+	ran     []string // each op that ran, as "op sandbox"
+	back    readBack // what a stop or a remove reads back
+	release chan struct{}
+}
+
+func newManagedCmdEnv(t *testing.T) *managedCmdEnv {
+	t.Helper()
+	s := newServeEnv(t)
+	s.rec.ConnectorID = managedConnector
+	s.save(t)
+	s.mr.room.expect.Connector = managedConnector
+	m := &managedCmdEnv{serveEnv: s, back: readBack{State: stateAbsent, Confirmed: true}}
+	op := func(name string) func(string) readBack {
+		return func(sandbox string) readBack {
+			m.mu.Lock()
+			m.ran = append(m.ran, name+" "+sandbox)
+			release, back := m.release, m.back
+			m.mu.Unlock()
+			if release != nil {
+				<-release
+			}
+			return back
+		}
+	}
+	s.cfg.contain.stop, s.cfg.contain.remove = op("stop"), op("remove")
+	s.cfg.contain.sleep = func(ctx context.Context, _ time.Duration) bool { return sleepCtx(ctx, time.Millisecond) }
+	return m
+}
+
+func (m *managedCmdEnv) ops() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.ran...)
+}
+
+func (m *managedCmdEnv) results() []roomResult {
+	m.mr.room.mu.Lock()
+	defer m.mr.room.mu.Unlock()
+	return append([]roomResult(nil), m.mr.room.results...)
+}
+
+func (m *managedCmdEnv) polls() int {
+	m.mr.room.mu.Lock()
+	defer m.mr.room.mu.Unlock()
+	return m.mr.room.polls
+}
+
+// deliver queues each command as the answer to one poll.
+func (m *managedCmdEnv) deliver(cmds ...controlroom.Command) {
+	m.mr.room.mu.Lock()
+	defer m.mr.room.mu.Unlock()
+	for _, c := range cmds {
+		m.mr.room.commands = append(m.mr.room.commands, []controlroom.Command{c})
+	}
+}
+
+var managedNonces atomic.Int64
+
+// managedArgs are the args of each kind for the sandbox ubuntu@NAME.
+var managedArgs = map[string]string{
+	hoststmt.ManagedStop:   `{"ref":"ubuntu@NAME"}`,
+	hoststmt.ManagedRemove: `{"ref":"ubuntu@NAME"}`,
+	hoststmt.ManagedCreate: `{"cpus":1,"mem_mb":512,"name":"NAME","profile":"ubuntu"}`,
+	hoststmt.ManagedExec:   `{"argv_b64":["dW5hbWU="],"timeout_s":30}`,
+}
+
+// managedSandbox is the runtime name of ubuntu@build-1, the sandbox the
+// tests' commands are for.
+const managedSandbox = "brig-ubuntu-build-1"
+
+// managedStmtFor is a managed command of kind for ubuntu@build-1, issued at
+// issued and valid until notAfter, spelled as the Control Room signs it,
+// with a fresh nonce.
+func managedStmtFor(kind string, issued, notAfter time.Time) []byte {
+	return managedStmtNamed(kind, "build-1", issued, notAfter)
+}
+
+// managedStmtNamed is managedStmtFor for the sandbox ubuntu@name.
+func managedStmtNamed(kind, name string, issued, notAfter time.Time) []byte {
+	stmt := fmt.Sprintf(`{"args":%s,"command":"1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f","connector":"%s",`+
+		`"invocation":"7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7","issued_at":"%s","kind":"%s","nonce":"%032d",`+
+		`"not_after":"%s","sandbox":"brig-ubuntu-NAME","sandbox_ref":"ubuntu@NAME","type":"brig.managed-host-command/v0"}`,
+		managedArgs[kind], managedConnector, issued.UTC().Format(time.RFC3339), kind, managedNonces.Add(1),
+		notAfter.UTC().Format(time.RFC3339))
+	return []byte(strings.ReplaceAll(stmt, "NAME", name))
+}
+
+// managedCommand is a managed command signed by the deployment's key, valid
+// for ten minutes from the clock's now.
+func (m *managedCmdEnv) managedCommand(id, kind string) (controlroom.Command, []byte) {
+	now := m.clock.now()
+	stmt := managedStmtFor(kind, now, now.Add(10*time.Minute))
+	return delivered(id, stmt, m.signer.Sign(stmt)), stmt
+}
+
+// nonceOf is the nonce a managed statement carries.
+func nonceOf(t *testing.T, stmt []byte) string {
+	t.Helper()
+	var c managedClaim
+	if err := json.Unmarshal(stmt, &c); err != nil {
+		t.Fatal(err)
+	}
+	return c.Nonce
+}
+
+// checkManagedPayload checks that a result is shaped as a managed result:
+// op, sandbox and nonce set as given, a detail, and no refused key.
+func checkManagedPayload(t *testing.T, r roomResult, confirmed bool, op, nonce string) {
+	t.Helper()
+	var p map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(r.raw), &p); err != nil {
+		t.Fatalf("the result does not parse: %v", err)
+	}
+	var inner map[string]json.RawMessage
+	if err := json.Unmarshal(p["result"], &inner); err != nil {
+		t.Fatalf("the result has no result object: %s", r.raw)
+	}
+	if _, ok := inner["refused"]; ok {
+		t.Errorf("a managed result carries refused: %s", r.raw)
+	}
+	for _, k := range []string{"exit_code", "stdout", "stderr", "truncated", "merged_output", "policy", "policy_revision", "policy_digest", "failure"} {
+		if _, ok := inner[k]; ok {
+			t.Errorf("a managed result carries %s: %s", k, r.raw)
+		}
+	}
+	got := r.payload
+	if got.Confirmed != confirmed || got.Detail == "" || got.Result.Op != op || got.Result.Sandbox != managedSandbox || got.Result.Nonce != nonce {
+		t.Errorf("result %s, want confirmed %v, op %s, sandbox %s, nonce %s and a detail", r.raw, confirmed, op, managedSandbox, nonce)
+	}
+}
+
+// managedJournalLines reads the managed command journal.
+func managedJournalLines(t *testing.T, stateDir string) []managedEntry {
+	t.Helper()
+	var out []managedEntry
+	_, err := hostlease.ScanLines(newManagedJournal(stateDir, managedConnector).path(), 0, func(b []byte) bool {
+		var e managedEntry
+		if err := json.Unmarshal(b, &e); err != nil {
+			t.Errorf("a journal line does not parse: %v", err)
+		}
+		out = append(out, e)
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// runUntil runs the agent until cond holds, then stops it.
+func (m *managedCmdEnv) runUntil(t *testing.T, cond func() bool) {
+	t.Helper()
+	done, cancel := m.start(t)
+	ok := waitFor(t, cond)
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the agent did not get there: %d polls, %d results, ops %q\n%s", m.polls(), len(m.results()), m.ops(), m.out)
+	}
+}
+
+// Every poll a managed host sends announces sandbox_policy.
+func TestManagedPollAnnouncesCapabilitiesEveryTime(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	m.runUntil(t, func() bool { return m.polls() >= 3 })
+	m.mr.room.mu.Lock()
+	defer m.mr.room.mu.Unlock()
+	for i, b := range m.mr.room.pollBodies {
+		if b != managedPollBody {
+			t.Errorf("poll %d sent %s", i, b)
+		}
+	}
+}
+
+// A poll refused manage_not_granted or contain_not_granted asks for a lease
+// at once, without waiting for the half-life, and polling goes on.
+func TestManagedPollRefusalAsksForALease(t *testing.T) {
+	for _, code := range []string{"manage_not_granted", "contain_not_granted"} {
+		t.Run(code, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			m.mr.room.pollStatus, m.mr.room.pollBody = http.StatusForbidden, `{"error":{"code":"`+code+`"}}`
+			// The leaser steps once a tick; the clock stays inside the lease's
+			// first half, so only the refusal makes it ask.
+			m.runUntil(t, func() bool { return m.mr.requests() >= 2 && m.polls() >= 2 })
+			if !m.logged("refused the command poll (" + code + "); asking it for a lease") {
+				t.Errorf("the refusal was not logged:\n%s", m.out)
+			}
+		})
+	}
+}
+
+// A verified stop acts once and is answered with a signed managed result;
+// the journal holds accepted, then done with the whole result.
+func TestManagedStopAndRemoveActOnceAndAnswer(t *testing.T) {
+	for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove} {
+		t.Run(kind, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			cmd, stmt := m.managedCommand("c1", kind)
+			m.deliver(cmd)
+			m.runUntil(t, func() bool { return len(m.results()) == 1 })
+			if got := m.ops(); len(got) != 1 || got[0] != kind+" "+managedSandbox {
+				t.Errorf("ops = %q, want one %s", got, kind)
+			}
+			r := m.results()[0]
+			if r.id != "c1" {
+				t.Errorf("the result went to %q", r.id)
+			}
+			checkManagedPayload(t, r, true, kind, nonceOf(t, stmt))
+			lines := managedJournalLines(t, m.stateDir)
+			if len(lines) != 2 || lines[0].State != managedAccepted || lines[1].State != managedDone || lines[1].Result == nil {
+				t.Fatalf("journal = %+v, want accepted then done", lines)
+			}
+			if b, _ := json.Marshal(*lines[1].Result); string(b) != r.raw {
+				t.Errorf("the journal holds %s, the deployment got %s", b, r.raw)
+			}
+		})
+	}
+}
+
+// A stop whose read-back does not show the sandbox stopped is answered
+// confirmed false with the read-back's reason.
+func TestManagedStopNotReadBackIsNotConfirmed(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	m.back = readBack{State: stateRunning, Detail: "the sandbox is still running after the stop"}
+	cmd, stmt := m.managedCommand("c1", hoststmt.ManagedStop)
+	m.deliver(cmd)
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	r := m.results()[0]
+	checkManagedPayload(t, r, false, hoststmt.ManagedStop, nonceOf(t, stmt))
+	if r.payload.Detail != "the sandbox is still running after the stop" {
+		t.Errorf("detail = %q", r.payload.Detail)
+	}
+}
+
+// A command answered before and delivered again, here after its not_after
+// and after a restart, is answered with the stored result and not acted on.
+func TestManagedRedeliveryAfterDoneIsAnsweredFromTheJournal(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	cmd, _ := m.managedCommand("c1", hoststmt.ManagedStop)
+	m.deliver(cmd)
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	first := m.results()[0]
+
+	m.clock.add(time.Hour)
+	m.deliver(cmd)
+	m.runUntil(t, func() bool { return len(m.results()) == 2 })
+	if got := m.ops(); len(got) != 1 {
+		t.Errorf("ops = %q, want the one stop", got)
+	}
+	if again := m.results()[1]; again.raw != first.raw {
+		t.Errorf("the redelivery was answered %s, first %s", again.raw, first.raw)
+	}
+	if lines := managedJournalLines(t, m.stateDir); len(lines) != 2 {
+		t.Errorf("%d journal lines, want 2", len(lines))
+	}
+}
+
+// A command accepted but never done, as when the agent died while it acted,
+// is acted on again while it is valid, and answered failed after not_after.
+func TestManagedAcceptedWithoutDone(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		advance time.Duration
+		acts    bool
+	}{
+		{"before not_after", time.Minute, true},
+		{"after not_after", time.Hour, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			cmd, stmt := m.managedCommand("c1", hoststmt.ManagedRemove)
+			now := m.clock.now()
+			j := newManagedJournal(m.stateDir, managedConnector)
+			if err := j.append(managedEntry{Time: now, ID: "c1", State: managedAccepted, Kind: hoststmt.ManagedRemove,
+				Sandbox: managedSandbox, Nonce: nonceOf(t, stmt), NotAfter: now.Add(10 * time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
+			m.clock.add(c.advance)
+			m.deliver(cmd)
+			m.runUntil(t, func() bool { return len(m.results()) == 1 })
+			if got := m.ops(); (len(got) == 1) != c.acts {
+				t.Errorf("ops = %q, acted = %v, want %v", got, len(got) == 1, c.acts)
+			}
+			checkManagedPayload(t, m.results()[0], c.acts, hoststmt.ManagedRemove, nonceOf(t, stmt))
+			lines := managedJournalLines(t, m.stateDir)
+			if n := len(lines); n != 2 || lines[n-1].State != managedDone {
+				t.Errorf("journal = %+v, want the accepted line and a done line", lines)
+			}
+		})
+	}
+}
+
+// A command the journal does not know, delivered at or after its not_after,
+// is answered expired and not acted on.
+func TestManagedExpiredNeverSeenIsNotRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	now := m.clock.now()
+	stmt := managedStmtFor(hoststmt.ManagedStop, now.Add(-20*time.Minute), now.Add(-10*time.Minute))
+	m.deliver(delivered("c1", stmt, m.signer.Sign(stmt)))
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	if got := m.ops(); len(got) != 0 {
+		t.Errorf("an expired command ran: %q", got)
+	}
+	r := m.results()[0]
+	checkManagedPayload(t, r, false, hoststmt.ManagedStop, nonceOf(t, stmt))
+	if r.payload.Detail != "expired" {
+		t.Errorf("detail = %q, want expired", r.payload.Detail)
+	}
+}
+
+// A statement whose signature does not verify, or that is for another
+// connector, is answered with its refusal code, never run and not journaled.
+func TestManagedUnverifiedIsAnsweredFailedAndNotRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	now := m.clock.now()
+	good := managedStmtFor(hoststmt.ManagedStop, now, now.Add(10*time.Minute))
+	other := managedStmtFor(hoststmt.ManagedRemove, now, now.Add(10*time.Minute))
+	// Signed, then one byte of the statement changed.
+	forged := []byte(strings.Replace(string(good), "ubuntu@build-1\",\"type", "ubuntu@build-1\" ,\"type", 1))
+	wrongConn := []byte(strings.ReplaceAll(string(other), managedConnector, "11111111-2222-4333-8444-555555555555"))
+	m.deliver(
+		delivered("bad-sig", forged, m.signer.Sign(good)),
+		delivered("wrong-conn", wrongConn, m.signer.Sign(wrongConn)),
+	)
+	m.runUntil(t, func() bool { return len(m.results()) == 2 })
+	if got := m.ops(); len(got) != 0 {
+		t.Errorf("an unverified command ran: %q", got)
+	}
+	want := map[string]string{"bad-sig": "bad_signature", "wrong-conn": "wrong_connector"}
+	for _, r := range m.results() {
+		if r.payload.Confirmed || r.payload.Detail != want[r.id] {
+			t.Errorf("%s answered %s, want confirmed false with %s", r.id, r.raw, want[r.id])
+		}
+		if strings.Contains(r.raw, `"refused"`) {
+			t.Errorf("%s carries refused: %s", r.id, r.raw)
+		}
+	}
+	if r := m.results()[0]; r.payload.Result.Op != hoststmt.ManagedStop || r.payload.Result.Nonce != nonceOf(t, good) {
+		t.Errorf("the refusal does not name what the statement claimed: %s", r.raw)
+	}
+	if _, err := os.Stat(newManagedJournal(m.stateDir, managedConnector).path()); err == nil {
+		if lines := managedJournalLines(t, m.stateDir); len(lines) != 0 {
+			t.Errorf("an unverified command was journaled: %+v", lines)
+		}
+	}
+}
+
+// A create and an exec are answered as not supported and never acted on.
+func TestManagedCreateAndExecAreNotSupportedYet(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	create, cs := m.managedCommand("c-create", hoststmt.ManagedCreate)
+	exec, es := m.managedCommand("c-exec", hoststmt.ManagedExec)
+	m.deliver(create, exec)
+	m.runUntil(t, func() bool { return len(m.results()) == 2 })
+	if got := m.ops(); len(got) != 0 {
+		t.Errorf("ops ran: %q", got)
+	}
+	nonce := map[string]string{"c-create": nonceOf(t, cs), "c-exec": nonceOf(t, es)}
+	for _, r := range m.results() {
+		kind := strings.TrimPrefix(r.id, "c-")
+		checkManagedPayload(t, r, false, kind, nonce[r.id])
+		if want := "this agent does not run " + kind + " yet"; r.payload.Detail != want {
+			t.Errorf("%s detail = %q, want %q", r.id, r.payload.Detail, want)
+		}
+	}
+}
+
+// A run's values delivered with an exec are never written: not to the
+// journal, not to the log, not to any file under the state directory.
+func TestManagedEnvIsNeverWritten(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	const secret = "s3cr3t-value-that-must-not-leak"
+	cmd, _ := m.managedCommand("c-exec", hoststmt.ManagedExec)
+	body := fmt.Sprintf(`{"commands":[{"id":%q,"statement":%q,"signature":%q,"env":{"API_TOKEN":%q}}]}`,
+		cmd.ID, cmd.Statement, cmd.Signature, secret)
+	m.mr.room.mu.Lock()
+	m.mr.room.rawAnswers = append(m.mr.room.rawAnswers, body)
+	m.mr.room.mu.Unlock()
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	if strings.Contains(m.out.String(), secret) {
+		t.Errorf("the value reached the log")
+	}
+	if strings.Contains(m.results()[0].raw, secret) {
+		t.Errorf("the value reached the result")
+	}
+	err := filepath.WalkDir(m.stateDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(b), secret) || strings.Contains(string(b), base64.StdEncoding.EncodeToString([]byte(secret))) {
+			t.Errorf("the value was written to %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := managedJournalLines(t, m.stateDir); len(lines) != 1 || lines[0].State != managedDone {
+		t.Errorf("journal = %+v, want one done line", lines)
+	}
+}
+
+// A slow stop does not hold up the poll: a command for another sandbox
+// delivered meanwhile is answered while the stop still runs.
+func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	m.release = make(chan struct{})
+	stop, _ := m.managedCommand("c-stop", hoststmt.ManagedStop)
+	now := m.clock.now()
+	other := managedStmtNamed(hoststmt.ManagedCreate, "build-2", now, now.Add(10*time.Minute))
+	create := delivered("c-create", other, m.signer.Sign(other))
+	m.deliver(stop, create)
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool {
+		rs := m.results()
+		return len(rs) == 1 && rs[0].id == "c-create"
+	})
+	close(m.release)
+	if ok {
+		ok = waitFor(t, func() bool { return len(m.results()) == 2 })
+	}
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("results = %+v, want the create answered while the stop ran, then the stop", m.results())
+	}
+}
+
+// On a managed host a kill is a laptop's statement, answered with a laptop's
+// payload, and permitted by the managed lease alone: no person's consent is
+// on the record, and none is asked.
+func TestManagedKillActsUnderTheManagedLeaseWithoutConsent(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	m.rec.Contain = ""
+	m.save(t)
+	sandboxes := map[string]bool{"brig-a": true}
+	m.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return sandboxes }), nil }, "hull")
+	m.cfg.boots = func() map[string]bootInfo { return map[string]bootInfo{"brig-a": {BootedAt: testBoot}} }
+	journal(t, m.stateDir, "brig-a", m.deployment)
+	var kills []string
+	var mu sync.Mutex
+	m.cfg.contain.kill = func(sandbox string) readBack {
+		mu.Lock()
+		defer mu.Unlock()
+		kills = append(kills, sandbox)
+		return readBack{State: stateStopped, Confirmed: true}
+	}
+	stmt := statement(t, map[string]any{"connector": managedConnector})
+	m.deliver(delivered("k1", stmt, m.signer.Sign(stmt)))
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	mu.Lock()
+	defer mu.Unlock()
+	if len(kills) != 1 || kills[0] != "brig-a" {
+		t.Errorf("kills = %q, want brig-a once", kills)
+	}
+	r := m.results()[0].payload
+	if !r.Confirmed || r.Result.Op != hoststmt.OpKill || r.Result.VerifiedBy != "agent" || r.Result.Refused != "" {
+		t.Errorf("result %+v, want a confirmed laptop result", r)
+	}
+	if strings.Contains(m.out.String(), "consent") {
+		t.Errorf("the agent spoke of consent:\n%s", m.out)
+	}
+}
+
+// The managed rule of containPermitted: the managed lease alone decides, not
+// the record's consent, and it must grant report, contain and manage.
+func TestContainPermittedOnAManagedHost(t *testing.T) {
+	s := newServeEnv(t)
+	rec := s.rec
+	rec.Contain = hostlease.ContainDeclined
+	if containPermitted(rec, s.leases, testNow) {
+		t.Error("permitted with no managed lease")
+	}
+	stmt := managedStatement(t, s.env, testNow.Add(-time.Minute), testNow.Add(time.Hour))
+	l, err := hostlease.VerifyManagedLease(rec, stmt, s.signer.Sign(stmt), rec.SigningKeyID, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.leases.AcceptManaged(rec.Deployment, l); err != nil {
+		t.Fatal(err)
+	}
+	if !containPermitted(rec, s.leases, testNow) {
+		t.Error("not permitted under a managed lease that grants contain, with consent declined")
+	}
+	if containPermitted(rec, s.leases, testNow.Add(2*time.Hour)) {
+		t.Error("permitted under an expired managed lease")
+	}
+}
+
+// Lines past their not_after by more than a day are pruned when the loop
+// starts; the rest stay.
+func TestManagedJournalPrunesOldLines(t *testing.T) {
+	dir := t.TempDir()
+	j := newManagedJournal(dir, managedConnector)
+	for i, na := range []time.Time{testNow.Add(-25 * time.Hour), testNow.Add(-23 * time.Hour), testNow.Add(time.Hour)} {
+		if err := j.append(managedEntry{ID: fmt.Sprint("c", i), State: managedDone, NotAfter: na}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.prune(testNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := j.find("c0"); ok {
+		t.Error("a line past not_after plus a day was kept")
+	}
+	for _, id := range []string{"c1", "c2"} {
+		if _, ok, _ := j.find(id); !ok {
+			t.Errorf("%s was pruned", id)
+		}
+	}
+	fi, err := os.Stat(j.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("journal mode = %v, want 0600", fi.Mode().Perm())
+	}
+	di, err := os.Stat(j.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if di.Mode().Perm() != 0o700 {
+		t.Errorf("journal directory mode = %v, want 0700", di.Mode().Perm())
+	}
+}
+
+// A planted link at the journal is refused, not written through, and the
+// command it would guard is not acted on.
+func TestManagedPlantedJournalLinkIsRefusedAndNothingRuns(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	j := newManagedJournal(m.stateDir, managedConnector)
+	if err := os.MkdirAll(j.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, j.path()); err != nil {
+		t.Fatal(err)
+	}
+	cmd, _ := m.managedCommand("c1", hoststmt.ManagedStop)
+	m.deliver(cmd)
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	if got := m.ops(); len(got) != 0 {
+		t.Errorf("a command ran with no journal to guard it: %q", got)
+	}
+	if r := m.results()[0].payload; r.Confirmed {
+		t.Errorf("result %+v, want confirmed false", r)
+	}
+	if b, _ := os.ReadFile(outside); len(b) != 0 {
+		t.Errorf("the journal was written through the link: %q", b)
+	}
+}

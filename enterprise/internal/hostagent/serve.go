@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -101,8 +102,11 @@ type managedLeaser struct {
 	kept    hostlease.ManagedLease
 	backoff time.Duration
 	nextTry time.Time
-	// now is set by askNow: the next step asks whatever the lease's age.
+	// now is set from asked: the next step asks whatever the lease's age.
 	now bool
+	// asked is set by askNow, which the command loop calls from its own
+	// goroutine when a poll is refused for want of a grant; step reads it.
+	asked atomic.Bool
 	// failing is why the last request failed, or "" once one succeeded, and
 	// logged is the state last written to the log. A server that is down for
 	// an hour is one line, not one each retry.
@@ -121,14 +125,18 @@ func (m *managedLeaser) usable(now time.Time) bool {
 	return m.have && !m.kept.Expired(now)
 }
 
-// askNow makes the next step ask for a lease, as after a refused heartbeat.
-func (m *managedLeaser) askNow() { m.now, m.nextTry = true, time.Time{} }
+// askNow makes the next step ask for a lease, as after a refused heartbeat
+// or a refused command poll. It is safe to call from any goroutine.
+func (m *managedLeaser) askNow() { m.asked.Store(true) }
 
 // step asks for a lease when none usable is held, or half the held one's
 // lifetime has passed, unless the back-off says to wait. It returns an error
 // only when the agent must stop: one that matches hostlease.ErrRevoked when
 // the deployment revoked the host, which the caller marks on the record.
 func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.HostRecord) error {
+	if m.asked.Swap(false) {
+		m.now, m.nextTry = true, time.Time{}
+	}
 	if !m.loaded {
 		// A lease kept by an earlier agent serves a restart while it is
 		// unexpired, so a restart during an outage does not close the gate.
