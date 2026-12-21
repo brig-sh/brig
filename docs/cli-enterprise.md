@@ -758,7 +758,10 @@ host at or after its `not_after`, is answered as failed and not run. Each
 command is answered once. Before it acts, the agent records the command in a
 journal under its state directory, and a command delivered again is answered
 from that journal rather than run twice. A command the agent was killed during
-is run again only while it is still valid.
+is run again only while it is still valid. For a create, the agent first looks
+at the sandbox. It confirms one that is running only when its record says that
+the start had finished, with the secrets delivered and the plugin installs over.
+It removes what any other start left, and then runs the create again.
 
 A create names a sandbox and the policy it runs under: a scope, a revision and
 a digest. The agent starts the sandbox only under that policy, as its lease
