@@ -480,22 +480,54 @@ const PollWait = 25
 // Command is one command as the poll delivers it: an id and a statement and
 // signature, each standard base64, as sent. Nothing in it is trusted until the
 // agent has verified the signature.
+//
+// Env is the run's variables, present only in the one answer that hands them
+// over; a later poll of the same command carries none. Its type keeps the
+// values out of every print, log and encoding, so a Command can be logged
+// whole without leaking them. omitempty keeps a Command with no values
+// encodable, as test servers do; one that holds values refuses to encode.
 type Command struct {
-	ID        string `json:"id"`
-	Statement string `json:"statement"`
-	Signature string `json:"signature"`
+	ID        string    `json:"id"`
+	Statement string    `json:"statement"`
+	Signature string    `json:"signature"`
+	Env       EnvValues `json:"env,omitempty"`
 }
+
+// CapabilitySandboxPolicy is the capability a managed host agent announces:
+// it can load a sandbox policy.
+const CapabilitySandboxPolicy = "sandbox_policy"
+
+// MaxCapabilities is the most capabilities the deployment takes on a poll.
+const MaxCapabilities = 16
+
+// ErrTooManyCapabilities is a poll that would announce more than
+// MaxCapabilities. It is refused before any request, as the deployment would
+// refuse it anyway and the agent would poll in a loop for nothing.
+var ErrTooManyCapabilities = errors.New("controlroom: too many capabilities to announce")
 
 // PollCommands asks the deployment for the commands it holds for this host,
 // waiting up to PollWait seconds for one. It is plain JSON, authenticated as the
-// other agent routes are; the commands themselves are signed.
+// other agent routes are; the commands themselves are signed. It announces no
+// capabilities, so the body stays exactly what the laptop agent always sent.
 func (c *Client) PollCommands(ctx context.Context) ([]Command, error) {
+	return c.PollCommandsWith(ctx, nil)
+}
+
+// PollCommandsWith is PollCommands that also announces what this agent can
+// load. The deployment replaces its record of a host's capabilities on every
+// poll, so an agent must announce the same list each time; one that announces
+// none clears the record. An empty list sends no capabilities key at all.
+func (c *Client) PollCommandsWith(ctx context.Context, capabilities []string) ([]Command, error) {
+	if len(capabilities) > MaxCapabilities {
+		return nil, ErrTooManyCapabilities
+	}
 	var out struct {
 		Commands []Command `json:"commands"`
 	}
 	err := c.postJSON(ctx, "/agent/commands/poll", "", struct {
-		WaitS int `json:"wait_s"`
-	}{PollWait}, &out)
+		WaitS        int      `json:"wait_s"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}{PollWait, capabilities}, &out)
 	return out.Commands, err
 }
 
