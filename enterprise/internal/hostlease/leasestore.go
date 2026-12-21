@@ -34,6 +34,8 @@ const maxStateFile = 4 << 20
 //
 //	<state dir>/host/lease-<id>.json   the last accepted lease
 //	<state dir>/host/floor-<id>.json   the head_seq floors, and issued_at
+//	<state dir>/host/managed-lease-<id>.json
+//	                                   a managed host's last managed lease
 //
 // where <id> is the first 16 hex digits of the SHA-256 of the deployment URL.
 // The floor file is {"v":1,"deployment","floors":{scope:head_seq},
@@ -204,6 +206,35 @@ func (s *LeaseStore) Accept(deployment string, l Lease) error {
 	return s.write(s.path("floor", deployment), storedFloors{V: 1, Deployment: deployment, Floors: floors, IssuedAt: issued})
 }
 
+// AcceptManaged keeps l, a managed lease that VerifyManagedLease accepted, as
+// the last managed lease of the deployment, so an agent that restarts can go
+// on under it while it is unexpired. It is a file of its own: a managed lease
+// has no head_seq floor, and the laptop's lease file is read by brig host
+// status and by runs as a laptop lease.
+func (s *LeaseStore) AcceptManaged(deployment string, l ManagedLease) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.write(s.path("managed-lease", deployment), storedLease{V: 1, Deployment: deployment,
+		Statement: l.Statement, Signature: l.Signature, KeyID: l.KeyID})
+}
+
+// VerifiedManaged returns the kept managed lease of rec's deployment, verified
+// against rec at now with VerifyManagedLease, or ErrNoLease when none is
+// kept. Expiry is the caller's question, as for Verified: a planted or edited
+// file does not verify, and an expired lease does.
+func (s *LeaseStore) VerifiedManaged(rec HostRecord, now time.Time) (ManagedLease, error) {
+	blob := readFile(s.path("managed-lease", rec.Deployment))
+	var f storedLease
+	if blob == nil || json.Unmarshal(blob, &f) != nil || f.V != 1 || f.Deployment != rec.Deployment ||
+		len(f.Statement) == 0 || len(f.Signature) == 0 || f.KeyID == "" {
+		return ManagedLease{}, ErrNoLease
+	}
+	return VerifyManagedLease(rec, f.Statement, f.Signature, f.KeyID, now)
+}
+
 // lock takes an exclusive flock on the host directory itself, so no lock file
 // is left behind, and returns the release. The lock covers one read and one
 // small write.
@@ -231,10 +262,11 @@ func ensureDir(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
-// Forget deletes the lease and the floors of the deployment.
+// Forget deletes the lease, the floors and the managed lease of the
+// deployment.
 func (s *LeaseStore) Forget(deployment string) error {
 	var errs []error
-	for _, p := range []string{s.path("lease", deployment), s.path("floor", deployment)} {
+	for _, p := range []string{s.path("lease", deployment), s.path("floor", deployment), s.path("managed-lease", deployment)} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}

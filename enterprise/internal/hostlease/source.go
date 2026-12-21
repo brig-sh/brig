@@ -255,7 +255,7 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 		return Input{}, false
 	}
 	if found && rec.Managed {
-		// Nothing serves a managed host yet, and its record holds no policy
+		// No run serves a managed host yet, and its record holds no policy
 		// for a run: a run started by hand goes exactly as on a host with no
 		// record, and asks no server.
 		return Input{}, false

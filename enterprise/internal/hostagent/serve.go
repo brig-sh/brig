@@ -1,0 +1,207 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+)
+
+// ErrNoRestart matches an end of brig host serve that a restart cannot fix:
+// the host was revoked or is no managed host any more, its record is missing,
+// damaged or a laptop's, or a stop marker stands. The command exits 78,
+// EX_CONFIG, for it, so that systemd's RestartPreventExitStatus=78 stops
+// restarting it. Any other error exits 1, and systemd restarts the agent.
+var ErrNoRestart = errors.New("a restart cannot fix this")
+
+// noRestart is an error that matches ErrNoRestart and the error it wraps.
+type noRestart struct{ err error }
+
+func (e noRestart) Error() string { return e.err.Error() }
+func (e noRestart) Unwrap() error { return e.err }
+func (e noRestart) Is(target error) bool {
+	return target == ErrNoRestart
+}
+
+// gateError is the error of a gate that did not open.
+func gateError(reason string, transient bool) error {
+	err := errors.New(reason)
+	if transient {
+		return err
+	}
+	return noRestart{err}
+}
+
+// stopMarkerError is the error of an agent that saw the stop marker. A marker
+// written only to restart the agent asks for the restart; any other stands
+// until the host enrolls again, so a restart would only find it again.
+func stopMarkerError(reason string) error {
+	if hostlease.RestartOnly(reason) {
+		return errors.New("a restart was asked for")
+	}
+	return noRestart{errors.New("a stop marker stands for this deployment: " + nofireauth.CleanLine(reason))}
+}
+
+// Serve is brig host serve <deployment>: the agent of a managed host, run in
+// the foreground under systemd. It takes the lock brig host report takes, so
+// the two never run together for one deployment. It runs until SIGTERM or
+// SIGINT, when it returns nil and leaves every sandbox running, or until it
+// cannot go on, when its error says why.
+func Serve(out io.Writer, deployment string) error {
+	return Config{Deployment: deployment}.serveUntilSignal(out)
+}
+
+func (c Config) serveUntilSignal(out io.Writer) error {
+	c.serve, c.out = true, out
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	return c.run(ctx)
+}
+
+// teeLog writes each line to the agent log and to out, the journal under
+// systemd, cleaned as the log's lines are.
+func teeLog(logf func(string, ...any), out io.Writer) func(string, ...any) {
+	return func(format string, a ...any) {
+		logf(format, a...)
+		fmt.Fprintln(out, nofireauth.CleanMessage(fmt.Sprintf(format, a...)))
+	}
+}
+
+// managedLeaser builds the managed lease keeper from the config.
+func (c Config) managedLeaser(leases *hostlease.LeaseStore, logf func(string, ...any)) *managedLeaser {
+	deps := c.LeaseDeps
+	if deps.Now == nil {
+		deps.Now = c.Now
+	}
+	return &managedLeaser{leases: leases, deps: deps, logf: logf}
+}
+
+// managedLeaser keeps a managed host's lease fresh with the host key, which
+// needs no person signed in. It renews at half the lease's lifetime whether
+// or not a sandbox is live: a managed host is a server that is meant to be
+// ready, and its lease is its permission to run anything. A failed request is
+// asked again on the renewal back-off. The gate is open while it holds an
+// unexpired lease that grants report, contain and manage.
+type managedLeaser struct {
+	leases *hostlease.LeaseStore
+	deps   hostlease.Deps
+	logf   func(string, ...any)
+
+	loaded  bool
+	have    bool
+	kept    hostlease.ManagedLease
+	backoff time.Duration
+	nextTry time.Time
+	// now is set by askNow: the next step asks whatever the lease's age.
+	now bool
+	// failing is why the last request failed, or "" once one succeeded, and
+	// logged is the state last written to the log. A server that is down for
+	// an hour is one line, not one each retry.
+	failing string
+	logged  string
+}
+
+// grantsAll reports whether l grants everything a managed host's gate needs.
+func grantsAll(l hostlease.ManagedLease) bool {
+	return l.Grants(hostlease.CapabilityReport) && l.Grants(hostlease.CapabilityContain) &&
+		l.Grants(hostlease.CapabilityManage)
+}
+
+// usable reports whether the gate is open at now.
+func (m *managedLeaser) usable(now time.Time) bool {
+	return m.have && !m.kept.Expired(now)
+}
+
+// askNow makes the next step ask for a lease, as after a refused heartbeat.
+func (m *managedLeaser) askNow() { m.now, m.nextTry = true, time.Time{} }
+
+// step asks for a lease when none usable is held, or half the held one's
+// lifetime has passed, unless the back-off says to wait. It returns an error
+// only when the agent must stop: one that matches hostlease.ErrRevoked when
+// the deployment revoked the host, which the caller marks on the record.
+func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.HostRecord) error {
+	if !m.loaded {
+		// A lease kept by an earlier agent serves a restart while it is
+		// unexpired, so a restart during an outage does not close the gate.
+		m.loaded = true
+		if l, err := m.leases.VerifiedManaged(rec, now); err == nil && grantsAll(l) {
+			m.kept, m.have = l, true
+		}
+	}
+	due := !m.usable(now) || m.now
+	if !due {
+		half := m.kept.IssuedAt.Add(m.kept.ExpiresAt.Sub(m.kept.IssuedAt) / 2)
+		due = !now.Before(half)
+	}
+	if !due || now.Before(m.nextTry) {
+		m.note(now)
+		return nil
+	}
+	m.now = false
+	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
+	if err == nil && (!grantsAll(l) || l.Expired(now)) {
+		err = errors.New("the lease does not grant report, contain and manage, or has already expired")
+	}
+	switch {
+	case err == nil:
+		m.kept, m.have, m.backoff, m.nextTry, m.failing = l, true, 0, time.Time{}, ""
+		if err := m.leases.AcceptManaged(rec.Deployment, l); err != nil {
+			m.logf("could not keep the managed lease: %v", err)
+		}
+		m.note(now)
+		m.logf("renewed the managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
+		return nil
+	case errors.Is(err, hostlease.ErrRevoked):
+		return noRestart{fmt.Errorf("the deployment revoked this host: %w", err)}
+	case errors.Is(err, hostlease.ErrContained), errors.Is(err, hostlease.ErrKeyOff):
+		// An administrator can release a contained host or turn its key back
+		// on, so the record is not marked revoked; a restart that asks again
+		// before then would be refused the same way.
+		m.logf("the deployment refused this host: %s; exiting", cleanReason(err))
+		return noRestart{fmt.Errorf("the deployment refused this host: %w", err)}
+	case errors.Is(err, hostlease.ErrNotManagedHost):
+		m.logf("%s; exiting", cleanReason(err))
+		return noRestart{err}
+	}
+	// Anything else, host_not_leasable included, an administrator or time
+	// can fix; the agent keeps asking.
+	if m.backoff == 0 {
+		m.backoff = renewRetryMin
+	} else {
+		m.backoff = min(2*m.backoff, renewRetryMax)
+	}
+	m.nextTry = now.Add(m.backoff)
+	m.failing = cleanReason(err)
+	m.note(now)
+	return nil
+}
+
+// note logs the state of the gate when it changed since the last line.
+func (m *managedLeaser) note(now time.Time) {
+	var state string
+	switch {
+	case m.usable(now) && m.failing == "":
+		state = "the gate is open: the managed lease grants report, contain and manage"
+	case m.usable(now):
+		state = fmt.Sprintf("the managed lease could not be renewed: %s; it holds until %s, and the agent asks again on a back-off of up to %s",
+			m.failing, m.kept.ExpiresAt.UTC().Format(time.RFC3339), renewRetryMax)
+	case m.failing != "":
+		state = fmt.Sprintf("the gate is closed: no unexpired managed lease, and asking for one failed: %s; nothing new runs, and the agent asks again on a back-off of up to %s",
+			m.failing, renewRetryMax)
+	default:
+		state = "the gate is closed: no unexpired managed lease; nothing new runs"
+	}
+	if state != m.logged {
+		m.logged = state
+		m.logf("%s", state)
+	}
+}

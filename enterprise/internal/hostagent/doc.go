@@ -39,6 +39,16 @@
 // the kept lease expires, when the gate stops the agent and it puts the base
 // back, or until the relaxation's not_after, whichever comes first.
 //
+// The same agent is brig host serve <deployment> for a managed host, a
+// server brig host enroll enrolled with a token, run in the foreground by
+// systemd. HostRecord.Managed selects its rules: it keeps a managed lease
+// fresh with the host key, renewing at half its lifetime whether or not a
+// sandbox is live, on the same back-off; while it holds no unexpired lease
+// that grants report, contain and manage, its gate is closed and it reports
+// nothing but keeps asking. It sends a heartbeat every 30 s, never exits for
+// being idle, and takes no commands yet. It returns why it ended, and an end
+// that no restart can fix matches ErrNoRestart, for exit status 78.
+//
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
 //
