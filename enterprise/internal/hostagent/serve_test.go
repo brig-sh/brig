@@ -320,8 +320,8 @@ func TestServeRenewsAtHalfLife(t *testing.T) {
 	_ = ended(t, done)
 }
 
-// A 401 that refuses the key or a host_revoked marks the record revoked and ends the agent for
-// good; a 403 forbidden ends it for good and marks nothing.
+// A 401 that refuses the key or a host_revoked marks the record revoked and
+// ends the agent for good; a 403 forbidden ends it for good and marks nothing.
 func TestServeStopsForGoodOnARefusal(t *testing.T) {
 	for _, c := range []struct {
 		name    string
