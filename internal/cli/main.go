@@ -2525,6 +2525,8 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 	for _, ps := range wrap.ProjectSessions() {
 		projects[ps.Sandbox] = ps
 	}
+	// One read of the session index for the whole listing, not one for each row.
+	recorded := wrap.RefsBySandbox()
 	for _, inst := range list {
 		if !strings.HasPrefix(inst.Name, sandboxPrefix) {
 			continue
@@ -2539,7 +2541,7 @@ func sandboxRows(list []runtime.Instance, rt runtime.Runtime) []sandboxRow {
 			continue
 		}
 		rows = append(rows, sandboxRow{
-			ref:       refOf(inst.Name),
+			ref:       refFrom(inst.Name, recorded[inst.Name]),
 			name:      inst.Name,
 			state:     inst.State,
 			workspace: workspaceOf(inst.Name, rt),
@@ -2729,6 +2731,7 @@ func sandboxListData(rows []sandboxRow, rt runtime.Runtime) sandboxListJSON {
 		out.Runtime = sandboxRuntimeJSON{Kind: rt.Kind(), Bin: rt.Bin(), Available: true}
 	}
 	boots := wrap.BootRecords()
+	recordedRefs := wrap.RefsBySandbox()
 	for _, r := range rows {
 		s := sandboxJSON{Sandbox: r.name, State: r.state, Workspace: r.workspace, RecordedRuntime: r.runtime}
 		if b, ok := boots[r.name]; ok {
@@ -2752,7 +2755,7 @@ func sandboxListData(rows []sandboxRow, rt runtime.Runtime) sandboxListJSON {
 		// What the index recorded, not what a verb would take: see the field.
 		// Checked as a ref all the same, so a key written by hand or by a fault
 		// is not printed under a name that says it is one.
-		if recorded := wrap.RefOfSandbox(r.name); recorded != "" {
+		if recorded := recordedRefs[r.name]; recorded != "" {
 			if _, err := session.ParseRef(recorded); err == nil {
 				s.RecordedRef = recorded
 			}
@@ -2900,13 +2903,20 @@ func printRefs(w io.Writer, rows []sandboxRow) {
 // so neither is printed, and the check is what makes that structural instead of
 // something to remember.
 func refOf(vmName string) string {
+	return refFrom(vmName, wrap.RefOfSandbox(vmName))
+}
+
+// refFrom is refOf for a caller that has already read what the session index
+// records for the sandbox, which is "" when it records nothing. The listing
+// reads the index once and asks here for each row.
+func refFrom(vmName, recorded string) string {
 	// The sandbox of a Brigfile target carries no ref. Its key in the session
 	// index is not one, and no profile name starts with the dash after the
 	// prefix, so the name decomposes into none either.
 	if wrap.IsProjectSandbox(vmName) {
 		return ""
 	}
-	ref := wrap.RefOfSandbox(vmName)
+	ref := recorded
 	if ref == "" {
 		agent, slug, ok := splitSandboxName(vmName)
 		if !ok {

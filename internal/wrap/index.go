@@ -362,13 +362,17 @@ func rememberedNetwork(ref, vmName string) (Network, bool, error) {
 // carries one session, so the first entry naming it is the only one -- two
 // refs pointing at one sandbox takes a BRIG_NAME that overrides the sandbox
 // name of both, and a listing could not tell those apart whatever it did here.
+//
+// When two entries do name one sandbox, the one whose key sorts first answers,
+// which is the entry RefOfSandbox answers from, so the two agree on every read.
 func WorkspaceOfSandbox(vmName string) string {
-	for _, entry := range readSessionIndex() {
-		if entry.Sandbox == vmName {
-			return entry.Home
+	home, key, found := "", "", false
+	for k, entry := range readSessionIndex() {
+		if entry.Sandbox == vmName && (!found || k < key) {
+			home, key, found = entry.Home, k, true
 		}
 	}
-	return ""
+	return home
 }
 
 // HomesOfSandbox is the guest home of every session the index records under
@@ -399,16 +403,37 @@ func HomesOfSandbox(vmName string) []string {
 //
 // The key of a session of a Brigfile target is not a ref, and a caller that
 // printed it would hand the reader a word no verb takes, so it is "".
+//
+// One rule with RefsBySandbox, which holds it: see there for what answers when
+// two entries name one sandbox.
 func RefOfSandbox(vmName string) string {
+	return RefsBySandbox()[vmName]
+}
+
+// RefsBySandbox is RefOfSandbox for every sandbox the index records, from one
+// read of the index. `brig ls` asks about each sandbox it lists, and one read
+// for each made the listing read the file once for every row.
+//
+// A sandbox with no entry is absent from the map, and so is a sandbox that the
+// key of a Brigfile target names, whatever else names it: that key is not a
+// ref, and it sorts before every ref. When two refs name one sandbox the first
+// in sort order is kept, so that every lookup gives the same answer.
+func RefsBySandbox() map[string]string {
+	refs := map[string]string{}
+	project := map[string]bool{}
 	for ref, entry := range readSessionIndex() {
-		if entry.Sandbox == vmName {
-			if strings.HasPrefix(ref, projectKeyPrefix) {
-				return ""
-			}
-			return ref
+		if strings.HasPrefix(ref, projectKeyPrefix) {
+			project[entry.Sandbox] = true
+			continue
+		}
+		if kept, ok := refs[entry.Sandbox]; !ok || ref < kept {
+			refs[entry.Sandbox] = ref
 		}
 	}
-	return ""
+	for sandbox := range project {
+		delete(refs, sandbox)
+	}
+	return refs
 }
 
 // ForgetSandbox drops the entry of the session carrying a removed sandbox, so
