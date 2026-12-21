@@ -556,6 +556,7 @@ brig host env [URL]
 brig host introspection status|enable|disable [URL]
 brig host enroll URL --token-file PATH [--trust-env]
                  [--require-tpm | --software-key]
+brig host serve URL
 brig host leave [URL] [--unreadable]
 ```
 
@@ -712,9 +713,38 @@ seconds, as when it waits on an unlock prompt that nobody sees, Brig refuses,
 says so, and sends nothing, so the token is not spent. If only the delete of
 that item fails, Brig goes on.
 
-Nothing serves a managed host yet. No run, reporting agent or command uses its
-record: `brig run` on such a host goes as on a host with no record, and no
-reporting agent starts for it.
+No run uses a managed host's record yet: `brig run` on such a host goes as on
+a host with no record, and no run starts a reporting agent for it.
+[`brig host serve`](#brig-host-serve) runs its agent.
+
+### `brig host serve`
+
+```bash
+brig host serve URL
+```
+
+`brig host serve` runs the agent of a host that `brig host enroll` enrolled
+with a token, in the foreground, for systemd to run. It never detaches. With
+the host key it asks the Control Room for a managed lease, which it verifies
+with the pinned signing key and keeps, and it renews the lease at half its
+lifetime. It sends a heartbeat every 30 seconds and reports the host's
+sandboxes. Unlike the agent a run starts, it never exits for being idle.
+
+While it holds no unexpired lease that grants `report`, `contain` and
+`manage`, it reports nothing and runs nothing new, and it asks again after 30
+seconds, doubling up to 10 minutes. It logs each change of that state once.
+It takes the lock of the agent a run starts, so a second agent for the
+deployment exits `1`. It does not run commands from the Control Room yet.
+
+On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
+exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
+the host, which Brig then marks on the record; contained it or turned its key
+off; or no longer leases it as a managed host. It also exits `78` when the
+record is missing, damaged, revoked or one that `brig login` made, or a stop
+marker stands. A unit with `RestartPreventExitStatus=78` then stays stopped.
+A Control Room that cannot lease the host yet, because it has no environment
+or its team has no live team policy, is no exit: the agent keeps asking. Any
+other failure exits `1`, for systemd to restart it.
 
 ### `brig host leave`
 

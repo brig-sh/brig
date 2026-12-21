@@ -72,6 +72,13 @@ type Config struct {
 	// bootRecords. The view and the command loop's check before an op both
 	// read through it.
 	boots func() map[string]bootInfo
+
+	// serve says the agent is brig host serve, which serves a managed host's
+	// record under systemd: run returns why it ended, for the exit status,
+	// where brig host report ends quietly. out, when set, gets each log line
+	// too, for the journal.
+	serve bool
+	out   io.Writer
 }
 
 // containSeams are the parts of the command loop the tests replace.
@@ -243,33 +250,42 @@ func gatewayDir(getenv func(string) string) (string, error) {
 
 // run is the agent: it takes the lock, opens the log, checks the gate, and
 // reports until a gate fails, a refusal stands, or nothing is left to do.
-func (c Config) run(ctx context.Context) {
+// brig host report's agent always returns nil; brig host serve's returns why
+// it ended, nil for a signal, and an error that matches ErrNoRestart for an
+// end that a restart cannot fix.
+func (c Config) run(ctx context.Context) error {
 	c = c.resolved()
 	stateDir, err := c.StateDir()
 	if err != nil {
-		return
+		return c.end(fmt.Errorf("brig's state directory: %w", err))
 	}
 	gatewayDir, err := c.GatewayDir()
 	if err != nil {
-		return
+		return c.end(fmt.Errorf("the gateway directory: %w", err))
 	}
 	unlock, ok, err := hostlease.TryLock(stateDir, c.Deployment)
 	if err != nil || !ok {
 		// Another agent holds the lock, or the lock could not be taken: either
 		// way this one does nothing. A run started it only as a safety net.
-		return
+		if err == nil {
+			err = fmt.Errorf("another agent, brig host report or brig host serve, already runs for %s", c.Deployment)
+		}
+		return c.end(err)
 	}
 	defer unlock()
 
 	files := hostlease.ReportFilesFor(stateDir, c.Deployment)
 	logf, closeLog := openLog(files.Log)
 	defer closeLog()
+	if c.out != nil {
+		logf = teeLog(logf, c.out)
+	}
 
 	g := c.gate(stateDir)
-	p, ok, reason := g.check()
+	p, ok, reason, transient := g.examine(nil)
 	if !ok {
 		logf("not reporting: %s", reason)
-		return
+		return c.end(gateError(reason, transient))
 	}
 
 	rt, rtErr := c.runtime()
@@ -285,14 +301,23 @@ func (c Config) run(ctx context.Context) {
 	rs, filter, err := c.build(stateDir, gatewayDir, files, p, view, logf)
 	if err != nil {
 		logf("could not start reporting: %v", err)
-		return
+		return c.end(fmt.Errorf("could not start reporting: %w", err))
 	}
 	rs.r.Load()
 	logf("reporting this host's sandboxes to %s", c.Deployment)
 
 	cctx, stopCommands := context.WithCancel(ctx)
 	commandsDone := make(chan struct{})
-	if cmd := c.commander(stateDir, p, rs, g.Leases, logf); cmd != nil {
+	var ml *managedLeaser
+	if p.rec.Managed {
+		ml = c.managedLeaser(g.Leases, logf)
+	}
+	// A managed host takes no commands yet: the command loop would act on
+	// the contain commands its managed lease grants, and what a managed host
+	// runs on a command is decided where those commands are added.
+	if ml != nil {
+		close(commandsDone)
+	} else if cmd := c.commander(stateDir, p, rs, g.Leases, logf); cmd != nil {
 		go func() { defer close(commandsDone); cmd.run(cctx) }()
 	} else {
 		close(commandsDone)
@@ -301,7 +326,16 @@ func (c Config) run(ctx context.Context) {
 	// its journal line and result are not cut off half written.
 	defer func() { stopCommands(); <-commandsDone }()
 	rx := &relaxer{leases: g.Leases, rt: rt, journal: files.Relaxations, logf: logf, journaled: view.RunningRelaxations}
-	c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(stateDir, g.Leases, logf), rx, logf)
+	return c.end(c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(stateDir, g.Leases, logf), ml, rx, logf))
+}
+
+// end is what run returns: err for brig host serve, nil for brig host report,
+// which never fails the run that started it.
+func (c Config) end(err error) error {
+	if !c.serve {
+		return nil
+	}
+	return err
 }
 
 // commander builds the command loop, or returns nil when this host takes no
@@ -361,6 +395,7 @@ func (c Config) gate(stateDir string) gate {
 		MachineID:  c.MachineID,
 		Getenv:     c.Getenv,
 		Now:        c.Now,
+		Serve:      c.serve,
 	}
 }
 
@@ -428,8 +463,15 @@ type reporterState struct {
 // for idleStop. When it ends because the host is logged out, failed its gate,
 // or was refused or revoked, it first takes the relaxations it put in force off
 // the sandboxes, as no agent is left to end them early.
-func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, rx *relaxer, logf func(string, ...any)) {
+//
+// ml is nil for a laptop. For a managed host it keeps the managed lease, in
+// place of rn, and the managed rules apply: the agent never ends for being
+// idle, it sends a heartbeat whether or not a sandbox is live, and while it
+// holds no unexpired managed lease it reports nothing and asks for one on the
+// back-off. Its error says why it ended; a laptop's is ignored.
+func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *reporterState, filter *deploymentFilter, rn *renewer, ml *managedLeaser, rx *relaxer, logf func(string, ...any)) error {
 	hb, ge, idle := c.Heartbeat, c.GateEvery, c.IdleStop
+	managed := ml != nil
 	t := time.NewTicker(c.ReportInterval)
 	defer t.Stop()
 	start := c.Now()
@@ -441,15 +483,16 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		if reason, stopped := hostlease.ReadStopMarker(stateDir, c.Deployment); stopped {
 			logf("a stop marker was written; exiting")
 			c.releaseOnStop(ctx, reason, rs, rx)
-			return
+			return stopMarkerError(reason)
 		}
 		if now.Sub(lastGate) >= ge {
 			lastGate = now
-			np, ok, reason := g.recheck(p.rec)
+			held := p.rec
+			np, ok, reason, transient := g.examine(&held)
 			if !ok {
 				logf("stopping: %s", reason)
 				c.releaseAndSend(ctx, rs, rx)
-				return
+				return gateError(reason, transient)
 			}
 			if np.unread != nil {
 				logf("the host record could not be read from brig's secret store (%s); going on with the record this agent holds",
@@ -464,25 +507,45 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		rs.view.refresh()
 		filter.refresh(rs.view.Mine())
 		live := len(rs.view.Running()) > 0
-		if rn.step(ctx, now, p.rec, live) {
+		open := true
+		if managed {
+			if err := ml.step(ctx, now, p.rec); err != nil {
+				if errors.Is(err, hostlease.ErrRevoked) {
+					c.markRevoked(p.rec.Deployment, logf)
+				}
+				c.releaseAndSend(ctx, rs, rx)
+				return err
+			}
+			open = ml.usable(now)
+		} else if rn.step(ctx, now, p.rec, live) {
 			c.markRevoked(p.rec.Deployment, logf)
 			c.releaseAndSend(ctx, rs, rx)
-			return
+			return nil
 		}
-		// After the renewal, so a relaxation the fresh lease gained or lost
-		// is applied in the same tick, and before the report, so its lines
-		// go in it.
-		rx.step(now, p.rec, rs.view.RunningScopes())
-		before := rs.r.Stats().Sent
-		rs.r.Tick(ctx, now)
-		rs.scannedOnce.Do(func() { close(rs.scanned) })
-		after := rs.r.Stats().Sent
+		// A managed host with no unexpired managed lease reports nothing,
+		// as a laptop's agent with no lease does not start.
+		var before, after int
+		if open {
+			// After the renewal, so a relaxation the fresh lease gained or
+			// lost is applied in the same tick, and before the report, so its
+			// lines go in it.
+			rx.step(now, p.rec, rs.view.RunningScopes())
+			before = rs.r.Stats().Sent
+			rs.r.Tick(ctx, now)
+			rs.scannedOnce.Do(func() { close(rs.scanned) })
+			after = rs.r.Stats().Sent
+		}
 		if live || after > before {
 			lastActive = now
 		}
-		if live && now.Sub(lastHeartbeat) >= hb {
+		if open && (live || managed) && now.Sub(lastHeartbeat) >= hb {
 			lastHeartbeat = now
-			if refused, reason := c.beat(ctx, rs.r); refused {
+			if refused, reason := c.beat(ctx, rs.r); refused && managed {
+				// The managed lease route says why, and whether it is for good:
+				// it is asked at once rather than at the next half-life.
+				logf("the deployment refused a heartbeat: %s; asking it for a lease", reason)
+				ml.askNow()
+			} else if refused {
 				again, unread := c.reenrolled(p.rec)
 				if again {
 					// brig login enrolled the host again and the deployment
@@ -490,7 +553,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 					// started with, not of the host. It exits without the stop
 					// marker, so the next run starts an agent with the new key.
 					logf("the host was enrolled again since this agent started; exiting")
-					return
+					return nil
 				}
 				if unread != nil {
 					// Whether the host was enrolled again is not known, so
@@ -500,26 +563,34 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 					logf("the deployment refused this host: %s; the host record could not be read from brig's secret store (%s), so the agent exits without the stop marker",
 						reason, cleanReason(unread))
 					c.releaseAndSend(ctx, rs, rx)
-					return
+					return nil
 				}
 				c.markStopped(stateDir, reason, logf)
 				c.releaseAndSend(ctx, rs, rx)
-				return
+				return nil
 			}
 		}
 		// A revert still asked again inside its bound keeps the agent: it is
-		// the only one that knows to put that sandbox's base back.
-		if !live && now.Sub(lastActive) >= idle && !rx.pending(now) {
+		// the only one that knows to put that sandbox's base back. A managed
+		// host's agent runs under systemd and never ends for being idle.
+		if !managed && !live && now.Sub(lastActive) >= idle && !rx.pending(now) {
 			logf("no sandbox live and nothing unsent for %s; exiting", idle)
-			return
+			return nil
 		}
 		if !c.waitTick(ctx, t, stateDir) {
+			if managed && ctx.Err() != nil {
+				// systemd stops the agent with SIGTERM. The sandboxes are the
+				// host's, not the agent's: they are left running as they are.
+				logf("asked to stop; exiting and leaving the sandboxes running")
+				return nil
+			}
 			logf("a stop marker was written; exiting")
 			if ctx.Err() == nil {
 				reason, _ := hostlease.ReadStopMarker(stateDir, c.Deployment)
 				c.releaseOnStop(ctx, reason, rs, rx)
+				return stopMarkerError(reason)
 			}
-			return
+			return nil
 		}
 	}
 }

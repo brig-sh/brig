@@ -118,7 +118,7 @@ func TestEnrollKeepsAManagedRecordAndSaysWhatItMeans(t *testing.T) {
 		got.HostKey != secretKey || got.SigningKeyID != e.key.KeyID() || got.Trust != nil {
 		t.Fatalf("record = %+v, %v", got, err)
 	}
-	for _, w := range []string{"web-1", "managed host", "c-7", "sre", "prod", e.key.KeyID() + " (pinned)", "user-readable", "may now stop sandboxes", "Nothing serves a managed host yet"} {
+	for _, w := range []string{"web-1", "managed host", "c-7", "sre", "prod", e.key.KeyID() + " (pinned)", "user-readable", "may now stop sandboxes", "brig host serve " + e.url + " runs this host's agent"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("output lacks %q:\n%s", w, out)
 		}

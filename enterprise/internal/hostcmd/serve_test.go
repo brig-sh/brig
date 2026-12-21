@@ -1,0 +1,76 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostcmd
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/brig-sh/brig/enterprise/internal/hostagent"
+	"github.com/brig-sh/brig/internal/cli"
+)
+
+// stubServe replaces the agent with one that returns err, and records the
+// deployment it was given.
+func stubServe(t *testing.T, err error) *string {
+	t.Helper()
+	got := new(string)
+	old := serve
+	serve = func(_ io.Writer, deployment string) error {
+		*got = deployment
+		return err
+	}
+	t.Cleanup(func() { serve = old })
+	return got
+}
+
+// brig host serve exits 78 for an end the agent says no restart can fix, so
+// systemd stops restarting it, 1 for any other failure, so systemd restarts
+// it, and 0 when a signal stopped it.
+func TestServeExitStatus(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"signal", nil, 0},
+		{"no restart", fmt.Errorf("revoked: %w", hostagent.ErrNoRestart), 78},
+		{"transient", errors.New("the store did not answer"), 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := stubServe(t, c.err)
+			err := hostCmd(io.Discard, []string{"serve", "https://Example.NOFire.ai/"})
+			if code := cli.ExitCode(err); code != c.want {
+				t.Fatalf("exit %d (%v), want %d", code, err, c.want)
+			}
+			if *got != "https://example.nofire.ai" {
+				t.Errorf("the agent was given %q", *got)
+			}
+			if err != nil && !strings.HasPrefix(err.Error(), "brig host serve stopped: ") {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+}
+
+// serve takes exactly one deployment URL; without one nothing starts.
+func TestServeNeedsAURL(t *testing.T) {
+	got := stubServe(t, nil)
+	for _, args := range [][]string{{"serve"}, {"serve", "https://a.example", "https://b.example"}} {
+		if err := hostCmd(io.Discard, args); cli.ExitCode(err) != 2 {
+			t.Errorf("%v: err = %v, want a usage error", args, err)
+		}
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"serve", "--help"}); err != nil || !strings.Contains(out.String(), "brig host serve URL") {
+		t.Errorf("serve --help: %v", err)
+	}
+	if *got != "" {
+		t.Errorf("the agent started for %q", *got)
+	}
+}
