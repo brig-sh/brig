@@ -12,11 +12,10 @@ import (
 )
 
 // EnvValues is a run's variables as a command delivers them: name to value.
-// The values are secrets. Every way the standard library prints, logs or
-// encodes a value is overridden here, so a value leaves this map only when
-// code indexes it by name. Printing shows the names, which are not secret and
-// tell an operator what was delivered; encoding is refused, so the values are
-// never written to disk or sent on by accident.
+// The values are secrets. When the map is reached through exported fields, fmt
+// and log/slog print it with the values redacted, and encoding/json and
+// encoding/xml refuse to encode it. Printing shows the names, which are not
+// secret and tell an operator what was delivered.
 //
 // The redaction holds only when the value is reached through exported fields.
 // fmt and slog's text handler print a value reached through an unexported
