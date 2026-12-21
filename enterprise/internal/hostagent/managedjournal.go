@@ -7,10 +7,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io/fs"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/execsup"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 )
@@ -49,7 +54,8 @@ type managedEntry struct {
 // the journal is what stops a command from running twice. It lives at
 // <state>/host/managed-<connector>/commands.jsonl, 0600 in a 0700 directory,
 // and is read and written under the same rules as every host file, so a
-// link planted at its path is refused.
+// link planted at its path is refused. Beside it, exec/<command id>/ holds
+// what the supervisor of each exec records.
 type managedJournal struct {
 	dir string
 
@@ -154,21 +160,60 @@ func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 	return e, ok, err
 }
 
-// prune drops each line kept past its command's not_after plus managedKeep,
-// by rewriting the journal atomically. The agent calls it when the command
-// loop starts and then hourly.
+// execDirName is the directory beside the journal that holds the directory of
+// each exec, named by its command id.
+const execDirName = "exec"
+
+// execDir is the directory the supervisor of the exec id keeps its state in.
+func (j *managedJournal) execDir(id string) string { return filepath.Join(j.dir, execDirName, id) }
+
+// openExecs returns the ids of the execs of sandbox that were accepted and
+// are not done. It reads the journal and not the agent's memory, so it finds
+// one an earlier agent started, before the deployment delivers it again.
+func (j *managedJournal) openExecs(sandbox string) ([]string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	open := map[string]bool{}
+	_, err := hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+		var line managedEntry
+		if json.Unmarshal(b, &line) != nil || line.Kind != hoststmt.ManagedExec || line.Sandbox != sandbox || !pathSafeID(line.ID) {
+			return true
+		}
+		if line.State == managedAccepted {
+			open[line.ID] = true
+		} else {
+			delete(open, line.ID)
+		}
+		return true
+	})
+	return slices.Sorted(maps.Keys(open)), err
+}
+
+// prune drops each line past its keep time, by rewriting the journal
+// atomically, and with the last line of an exec its directory. The agent calls
+// it when the command loop starts and then hourly.
 func (j *managedJournal) prune(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	var kept bytes.Buffer
 	dropped := 0
+	// The execs with a line dropped, each true while no line of it is kept.
+	execs := map[string]bool{}
 	_, err := hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
 		var line managedEntry
 		// A line that does not parse names no command, so no guard is lost
 		// with it.
-		if json.Unmarshal(b, &line) != nil || !now.Before(line.NotAfter.Add(managedKeep)) {
+		parsed := json.Unmarshal(b, &line) == nil
+		isExec := parsed && line.Kind == hoststmt.ManagedExec && pathSafeID(line.ID)
+		if !parsed || j.pastKeep(line, isExec, now) {
 			dropped++
+			if _, seen := execs[line.ID]; isExec && !seen {
+				execs[line.ID] = true
+			}
 			return true
+		}
+		if isExec {
+			execs[line.ID] = false
 		}
 		kept.Write(b)
 		kept.WriteByte('\n')
@@ -177,7 +222,58 @@ func (j *managedJournal) prune(now time.Time) error {
 	if err != nil || dropped == 0 {
 		return err
 	}
+	// Before the lines: a directory left with no line would never be found
+	// again, while a line left with no directory is dropped by the next prune.
+	if err := j.removeExecDirs(execs); err != nil {
+		return err
+	}
 	return hoststmt.WriteFile(j.dir, CommandsJournalName, kept.Bytes())
+}
+
+// pastKeep reports whether line is past its keep time: managedKeep after its
+// command's not_after.
+//
+// An exec can run far longer than that. Its line is what stops a redelivery
+// from being taken as a new command, so it stays while the supervisor runs,
+// and managedKeep past the exec's end: otherwise the answer of a long exec
+// would be dropped as soon as it was written, and one that was lost on its
+// way could not be sent again.
+func (j *managedJournal) pastKeep(line managedEntry, isExec bool, now time.Time) bool {
+	end := line.NotAfter
+	if isExec {
+		st, err := execsup.Inspect(j.execDir(line.ID))
+		if st.Status == execsup.Running || (err != nil && !errors.Is(err, fs.ErrNotExist)) {
+			// A directory that cannot be read may be a running one's.
+			return false
+		}
+		last := st.Outcome.EndedAt
+		if line.State == managedDone {
+			last = line.Time
+		}
+		if last.After(end) {
+			end = last
+		}
+	}
+	return !now.Before(end.Add(managedKeep))
+}
+
+// removeExecDirs deletes the directory of each exec in execs that is true. It
+// goes through a root, so a link planted on the way is not followed out of
+// the journal's directory.
+func (j *managedJournal) removeExecDirs(execs map[string]bool) error {
+	root, err := os.OpenRoot(j.dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for id, gone := range execs {
+		if gone {
+			if err := root.RemoveAll(filepath.Join(execDirName, id)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (j *managedJournal) path() string { return filepath.Join(j.dir, CommandsJournalName) }
