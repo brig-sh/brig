@@ -529,15 +529,17 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		open := true
 		if managed {
 			if err := ml.step(ctx, now, p.rec); err != nil {
+				again, unread := c.reenrolled(p.rec)
+				if again {
+					// The refusal, whatever it says, is of the key this agent
+					// holds, not of the one stored now. Marking the record
+					// would clear a key whose one-time token is already
+					// spent, and an end that no restart fixes would leave
+					// the new record with no agent.
+					logf("%s; exiting", errReenrolled)
+					return errReenrolled
+				}
 				if errors.Is(err, hostlease.ErrRevoked) {
-					again, unread := c.reenrolled(p.rec)
-					if again {
-						// The refusal is of the key this agent holds, not of
-						// the one stored now: marking the record would clear
-						// a key whose one-time token is already spent.
-						logf("%s; exiting", errReenrolled)
-						return errReenrolled
-					}
 					if unread != nil {
 						// Whether the stored key is the refused one is not
 						// known, so nothing is marked. A fresh agent asks
