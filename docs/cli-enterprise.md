@@ -739,6 +739,10 @@ sandboxes. Unlike the agent a run starts, it never exits for being idle.
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
 seconds, doubling up to 10 minutes. It logs each change of that state once.
+A new lease that verifies but grants less replaces the one it holds, so the
+agent stops reporting at once. It asks again at half that lease's lifetime, or
+when it is restarted, and a lease that grants all three starts it reporting
+again.
 It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`. It does not run commands from the Control Room yet.
 
@@ -748,6 +752,9 @@ the host, which Brig then marks on the record; contained it or turned its key
 off; or no longer leases it as a managed host. It also exits `78` when the
 record is missing, damaged, revoked or one that `brig login` made, or a stop
 marker stands. A unit with `RestartPreventExitStatus=78` then stays stopped.
+When the deployment contained the host or turned its key off, Brig also
+deletes the managed lease it kept, so an agent started later, as by a reboot,
+asks for a new one before it reports anything.
 A Control Room that cannot lease the host yet, because it has no environment
 or its team has no live team policy, is no exit: the agent keeps asking. Any
 other failure exits `1`, for systemd to restart it. That includes a keyring
