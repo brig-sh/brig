@@ -764,29 +764,49 @@ It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
 While that lease is held, it polls the Control Room for commands and
-announces on each poll that it can load a sandbox policy. It takes stop and
-remove of a sandbox, which it confirms only when the runtime reads the
-sandbox back as stopped or gone, and kill and credential revoke, which the
-lease's `contain` grant permits with no consent asked, as no person owns the
-machine. A stop or remove of a sandbox that Brig records on another runtime,
+announces on each poll that it can load a sandbox policy. It takes create,
+stop and remove of a sandbox, which it confirms only when the runtime reads the
+sandbox back as running, stopped or gone, and kill and credential revoke, which
+the lease's `contain` grant permits with no consent asked, as no person owns
+the machine. A stop or remove of a sandbox that Brig records on another runtime,
 or in another containerd namespace or address than the agent's, is not
-confirmed, and nothing is stopped or removed. Stops and removes run
-one at a time. A kill or credential revoke is not held in that order: it
-waits only for a stop or remove of its own sandbox that has already started,
-not for one still waiting its turn. The agent holds at most eight commands at
-once, not counting kills and credential revokes, which have a limit of eight
-of their own. A command past its limit is taken on a later poll. Create and
-exec are answered as not supported yet, and nothing is run for them. A
-command that does not verify against the pinned key is answered as failed and
-not run. A command the agent has not seen before is answered as failed and
-not run when it reaches the host at or after its `not_after`, or when its
-`not_after` passes while it waits its turn. If the lease stops allowing
-commands while a stop or remove waits its turn, the agent neither runs nor
-answers it, and the Control Room delivers it again once a lease allows it.
-Before it acts, the agent records the command in a journal under its state directory, and a
-command delivered again is answered from that journal rather than run twice.
-A stop or remove the agent was killed during is run again only while it is
-still valid.
+confirmed, and nothing is stopped or removed. Creates, stops and removes
+run one at a time. A kill or credential revoke is not held in that order: it
+waits only for a command of its own sandbox that has already started, not for
+one still waiting its turn. The agent holds at most eight commands at once, not
+counting kills and credential revokes, which have a limit of eight of their
+own. A command past its limit is taken on a later poll. Exec is answered as not
+supported yet, and nothing is run for it. A command that does not verify
+against the pinned key is answered as failed and not run. A command the agent
+has not seen before is answered as failed and not run when it reaches the host
+at or after its `not_after`, or when its `not_after` passes while it waits its
+turn. If the lease stops allowing commands while one waits its turn, the
+agent neither runs nor answers it, and the Control Room delivers it again
+once a lease allows it. Before it acts, the agent records the command in a journal under its
+state directory, and a command delivered again is answered from that journal
+rather than run twice. A command the agent was killed during is run again only
+while it is still valid.
+
+A create names a sandbox and the policy it runs under: a scope, a revision and
+a digest. The agent starts the sandbox only under that policy, as its lease
+carries it. It looks for the entry with that scope and revision in the lease it
+holds, and the digest must be the entry's. When the lease does not carry it,
+the agent asks for one new lease and looks again. When neither carries it, it
+starts nothing and answers failed with `policy_not_loaded`. It never takes
+another policy, or another revision, in its place, and a create that names no
+policy is answered the same way. It answers `policy_not_loaded` too for a
+policy that holds anything but egress rules, whose egress has no `default`, or
+whose `allow` list names a range that overlaps `169.254.0.0/16`. An allow-all
+range such as `0.0.0.0/0` overlaps it, so it is refused on a managed host. The
+egress of every managed sandbox also refuses `169.254.0.0/16`, whatever the
+policy says: the agent adds that deny rule to the policy the sandbox starts
+under, and the lease it keeps is left as it was signed. The sandbox starts on
+a network of its own, detached. The agent keeps a record of each sandbox it
+created, with the signed lease that carried its policy, beside the journal. A
+name already taken by a sandbox is refused: the agent does not take over or
+replace a sandbox it did not create. A stop or remove that names a sandbox the
+agent created as another `profile@name` is answered failed, and nothing is
+done.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 lets a command it has started finish first, and leaves one still waiting its
