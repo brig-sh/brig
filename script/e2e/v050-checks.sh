@@ -98,7 +98,8 @@ check_project_git() {
   g="$(gsh e2e-proj@proj 'echo P=$BRIG_PROJECT; test -d "$BRIG_PROJECT" && echo DIR=yes; cat "$BRIG_PROJECT/README"')" || true
   v="$(printf '%s\n' "$g" | sed -n 's/^P=//p' | head -n 1)"
   if [ "$rc" = 0 ] && [ "$v" = "/work/$base" ] && echo "$g" | grep -qx 'DIR=yes' && echo "$g" | grep -qx hello &&
-     echo "$out" | grep -q 'BRIG_PROJECT' && echo "$out" | grep -q 'where the project is mounted'; then
+     echo "$out" | grep -q 'ignoring BRIG_PROJECT from the profile' &&
+     echo "$out" | grep -Eq 'where the project is mounted|brig sets it to the project.s path in the guest'; then
     res check Guest "$G_VAR" pass "BRIG_PROJECT=$v, README read; the profile's own BRIG_PROJECT was dropped: $(echo "$out" | grep 'BRIG_PROJECT' | head -n 1 | one_line 160)"
   else
     res check Guest "$G_VAR" fail "exit $rc; guest: [$(echo "$g" | one_line 160)]; run said: $(echo "$out" | one_line 240)"

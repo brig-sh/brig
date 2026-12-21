@@ -99,6 +99,12 @@ run() {
   return "$rc"
 }
 
+# unpty: what a terminal shows of the pty output on stdin, line by line: the
+# text after the last carriage return, with no control sequence. With TERM
+# set, brig draws its progress on the pty as \r\033[K<frame>, and the clear
+# that ends it lands in front of the guest's first line.
+unpty() { perl -pe 's/\r+$//; s/.*\r//; s/\e\[[0-9;?]*[A-Za-z]//g'; }
+
 # gsh REF TEXT: runs the script TEXT in the guest with `brig sh REF -c` and
 # prints what came back, without CRs. brig sh needs a console on stdin and
 # stdout, so it runs on a pty from script(1). A copy goes to stderr, which is
@@ -110,7 +116,7 @@ gsh() {
   chmod +x "$f"
   out="$(timeout --kill-after=10 "${GSH_TIMEOUT:-300}" script -q -e -c "$f" /dev/null < /dev/null)" || rc=$?
   rm -f "$f"
-  out="${out//$'\r'/}"
+  out="$(printf '%s' "$out" | unpty)"
   # GSH_QUIET=1 keeps an answer that holds a session token out of the log.
   if [ "${GSH_QUIET:-0}" = 1 ]; then
     printf '$ brig sh %s -c <%d bytes>\n<%d bytes withheld>\n[exit %s]\n' "$ref" "${#text}" "${#out}" "$rc" >&2
@@ -412,7 +418,9 @@ check_doctor_linux() {
   out="$(run 120 brig doctor 2>&1)" || rc=$?
   okrows="$(echo "$out" | awk '$1 == "ok" { print $2 }' | paste -s -d, -)"
   # hull has no cni row: brig puts its sandboxes on a hull gateway.
-  local rows="brig host virtual runtime subids userns uidmap devices cni boot rootfs verify profiles"
+  # devices is asked for on qemu only (27a38a12), and the shipped profiles boot
+  # on hvi; check_doctor_qemu reads it.
+  local rows="brig host virtual runtime subids userns uidmap cni boot rootfs verify profiles"
   [ "$E2E_RT" != hull ] || rows="${rows/ cni / }"
   for row in $rows; do
     echo "$out" | awk -v r="$row" '$1 == "ok" && $2 == r { found = 1 } END { exit !found }' || missing="$missing $row"
@@ -427,6 +435,22 @@ check_doctor_linux() {
     res check Install "$G_ROOTFS" pass "$(echo "$row" | one_line 160)"
   else
     res check Install "$G_ROOTFS" fail "rootfs row: [$(echo "$row" | one_line 160)]"
+  fi
+}
+
+# check_doctor_qemu: doctor asks for /dev/vhost-vsock only when the monitor is
+# qemu, which needs it; on hvi, the default, the row is gone.
+check_doctor_qemu() {
+  local G="brig doctor asks for /dev/vhost-vsock on qemu only (27a38a12)"
+  local def qemu drow qrow
+  def="$(run 120 brig doctor 2>&1 || true)"
+  qemu="$(BRIG_HYPERVISOR=qemu run 120 brig doctor 2>&1 || true)"
+  drow="$(echo "$def" | awk '$2 == "devices"' | head -n 1)"
+  qrow="$(echo "$qemu" | awk '$2 == "devices"' | head -n 1)"
+  if [ -z "$drow" ] && echo "$qrow" | grep -q '^ *ok *devices .*/dev/vhost-vsock'; then
+    res check Install "$G" pass "default: no devices row; BRIG_HYPERVISOR=qemu: $(echo "$qrow" | one_line 160)"
+  else
+    res check Install "$G" fail "default devices row: [$(echo "$drow" | one_line 160)]; qemu: [$(echo "$qrow" | one_line 160)]"
   fi
 }
 
@@ -1641,32 +1665,56 @@ policy_enforced_hull() {
 
 # check_cosign_hang points DOCKER_CONFIG at a credsStore helper that never
 # answers, the shape Docker Desktop leaves when it is installed and not
-# running. cosign asks that helper for registry credentials and hangs.
-# claude-code, because brig verifies only the images brig-sh signs.
+# running. claude-code, because brig verifies only the images brig-sh signs.
+#
+# Under the shipped policy cosign gets an empty Docker config, so the helper
+# is never asked and the image verifies (eeabf0c4). A replaced policy keeps
+# the host's config, so there cosign asks the helper and hangs, and brig must
+# name the helper and kill it with cosign (#365). The agent's own
+# BRIG_CLAUDE_CODE_VERIFY_REGISTRY replaces the policy for claude-code alone,
+# the way docs/troubleshooting.md says to check a private package.
 check_cosign_hang() {
+  local G_SHIP="A credsStore in the host's Docker config is not asked to verify a brig-sh image (eeabf0c4)"
+  local G_HANG="A hung credential helper is named, and killed with cosign, under a replaced policy (#365)"
   local d="$OUT/e2e-dockercfg" out rc=0 t0 t1 left ls
   rm -rf "$d"
   mkdir -p "$d/bin"
   printf '{"credsStore": "e2ehang"}\n' > "$d/config.json"
-  printf '#!/bin/sh\nexec sleep 600\n' > "$d/bin/docker-credential-e2ehang"
+  printf '#!/bin/sh\necho "$$ $*" >> "%s/called"\nexec sleep 600\n' "$d" > "$d/bin/docker-credential-e2ehang"
   chmod +x "$d/bin/docker-credential-e2ehang"
+
   t0="$(now)"
-  out="$(PATH="$d/bin:$PATH" DOCKER_CONFIG="$d" BRIG_VERIFY=require \
-    timeout --kill-after=10 300 brig run -d claude-code@cos 2>&1 < /dev/null)" || rc=$?
+  out="$(PATH="$d/bin:$PATH" DOCKER_CONFIG="$d" BRIG_VERIFY=require timeout --kill-after=10 300 brig run -d claude-code@cos < /dev/null 2>&1)" || rc=$?
   t1="$(now)"
-  echo "brig run claude-code@cos: exit $rc after $(dt "$t0" "$t1") s: $out"
-  sleep 2
-  left="$(pgrep -a -f 'docker-credential-e2ehang' || true)"
-  ls="$(timeout 30 brig ls -q 2> /dev/null | grep -v '^(none' || true)"
-  if [ "$rc" = 5 ] && echo "$out" | grep -q 'It waits on docker-credential-e2ehang' && [ -z "$left" ] && [ -z "$ls" ]; then
-    res check Verify "A hung credential helper is named, and killed with cosign (#365)" pass \
-      "exit 5 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require, naming docker-credential-e2ehang; no helper process and no sandbox left"
+  echo "brig run claude-code@cos, shipped policy: exit $rc after $(dt "$t0" "$t1") s: $out"
+  echo "the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 200)]"
+  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | grep -q 'verified'; then
+    res check Verify "$G_SHIP" pass "exit 0 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require: $(echo "$out" | grep verified | one_line 120); docker-credential-e2ehang never ran"
   else
-    res check Verify "A hung credential helper is named, and killed with cosign (#365)" fail \
-      "exit $rc after $(dt "$t0" "$t1") s; helpers left: [$(echo "$left" | one_line 120)]; brig ls: [$ls]; $(echo "$out" | one_line 300)"
+    res check Verify "$G_SHIP" fail "exit $rc after $(dt "$t0" "$t1") s; the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 120)]; $(echo "$out" | one_line 300)"
   fi
   pkill -f 'docker-credential-e2ehang' 2> /dev/null || true
-  timeout 60 brig rm claude-code@cos > /dev/null 2>&1 || true
+  timeout --kill-after=10 120 brig rm claude-code@cos < /dev/null > /dev/null 2>&1 || true
+  rm -f "$d/called"
+
+  rc=0
+  t0="$(now)"
+  out="$(PATH="$d/bin:$PATH" DOCKER_CONFIG="$d" BRIG_VERIFY=require BRIG_CLAUDE_CODE_VERIFY_REGISTRY=ghcr.io/brig-sh/claude-code-stock \
+    timeout --kill-after=10 300 brig run -d claude-code@cos < /dev/null 2>&1)" || rc=$?
+  t1="$(now)"
+  echo "brig run claude-code@cos, replaced policy: exit $rc after $(dt "$t0" "$t1") s: $out"
+  sleep 2
+  left="$(pgrep -a -f 'docker-credential-e2ehang' || true)"
+  ls="$(timeout --kill-after=10 30 brig ls -q < /dev/null 2> /dev/null | grep -v '^(none' || true)"
+  if [ "$rc" = 5 ] && echo "$out" | grep -q 'It waits on docker-credential-e2ehang' && [ -e "$d/called" ] && [ -z "$left" ] && [ -z "$ls" ]; then
+    res check Verify "$G_HANG" pass \
+      "exit 5 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require, naming docker-credential-e2ehang; no helper process and no sandbox left"
+  else
+    res check Verify "$G_HANG" fail \
+      "exit $rc after $(dt "$t0" "$t1") s; helper asked: $([ -e "$d/called" ] && echo yes || echo no); helpers left: [$(echo "$left" | one_line 120)]; brig ls: [$ls]; $(echo "$out" | one_line 300)"
+  fi
+  pkill -f 'docker-credential-e2ehang' 2> /dev/null || true
+  timeout --kill-after=10 60 brig rm claude-code@cos < /dev/null > /dev/null 2>&1 || true
   rm -rf "$d"
 }
 
@@ -1828,6 +1876,8 @@ check_docker_fallback() {
 . "$HERE/v050-checks.sh"
 # shellcheck source=script/e2e/v070-checks.sh
 . "$HERE/v070-checks.sh"
+# shellcheck source=script/e2e/v080-checks.sh
+. "$HERE/v080-checks.sh"
 
 # claude-code boots at the profile's own size here.
 BROKER_RUN_ARGS=()
@@ -1974,6 +2024,7 @@ if [ -f "$OUT/setup.ok" ]; then
   say "brig drives $E2E_RT here"
   block version check_version
   block doctor-linux check_doctor_linux
+  block doctor-qemu check_doctor_qemu
   block pin check_pin_latest
   block home gate_home
   block exec gate_exec
@@ -2005,6 +2056,13 @@ if [ -f "$OUT/setup.ok" ]; then
   block client-certs check_client_certs
   block v070-cli check_v070_cli
   block mcp check_mcp
+  block v080-cli check_v080_cli
+  block projectdir check_v080_projectdir
+  block hull-min check_v080_hull_min
+  block ulimits check_v080_ulimits
+  block plugins check_v080_plugins
+  block targets check_v080_targets
+  block v080-routes check_v080_routes
   block cosign check_cosign_hang
   block record check_record_refusals
   block fallback check_docker_fallback

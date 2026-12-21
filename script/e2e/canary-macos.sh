@@ -114,6 +114,12 @@ run() {
   return "$rc"
 }
 
+# unpty: what a terminal shows of the pty output on stdin, line by line: the
+# text after the last carriage return, with no control sequence. With TERM
+# set, brig draws its progress on the pty as \r\033[K<frame>, and the clear
+# that ends it lands in front of the guest's first line.
+unpty() { perl -pe 's/\r+$//; s/.*\r//; s/\e\[[0-9;?]*[A-Za-z]//g'; }
+
 # gsh REF TEXT: runs the script TEXT in the guest with `brig sh REF -c`, on a
 # pty from script(1), and prints what the guest said. script(1) echoes ^D and
 # two backspaces ahead of the output, and the pty adds CRs, so both go. brig's
@@ -121,7 +127,7 @@ run() {
 gsh() {
   local ref=$1 text=$2 out rc=0
   out="$(tmo "${GSH_TIMEOUT:-300}" script -q /dev/null brig sh "$ref" -c "$text" < /dev/null)" || rc=$?
-  out="$(printf '%s' "$out" | tr -d '\r\b' | sed 's/^\^D//')"
+  out="$(printf '%s' "$out" | tr -d '\b' | unpty | sed 's/^\^D//')"
   # GSH_QUIET=1 keeps an answer that holds a session token out of the log.
   if [ "${GSH_QUIET:-0}" = 1 ]; then
     printf '$ brig sh %s -c <%d bytes>\n<%d bytes withheld>\n[exit %s]\n' "$ref" "${#text}" "${#out}" "$rc" >&2
@@ -1245,36 +1251,96 @@ check_reach() {
 
 # check_cosign_hang points DOCKER_CONFIG at a credsStore helper that never
 # answers, the shape Docker Desktop leaves when it is installed and not
-# running. cosign asks that helper for registry credentials and hangs.
-# claude-code, because brig verifies only the images brig-sh signs.
+# running. claude-code, because brig verifies only the images brig-sh signs.
+#
+# Under the shipped policy cosign gets an empty Docker config, so the helper
+# is never asked and the image verifies (eeabf0c4). A replaced policy keeps
+# the host's config, so there cosign asks the helper and hangs, and brig must
+# name the helper and kill it with cosign (#365). The agent's own
+# BRIG_CLAUDE_CODE_VERIFY_REGISTRY replaces the policy for claude-code alone,
+# the way docs/troubleshooting.md says to check a private package.
 check_cosign_hang() {
+  local G_SHIP="A credsStore in the host's Docker config is not asked to verify a brig-sh image (eeabf0c4)"
+  local G_HANG="A hung credential helper is named, and killed with cosign, under a replaced policy (#365)"
   local d="$SCRATCH/.e2e/dockercfg" out rc=0 t0 t1 left ls
   if ! command -v cosign > /dev/null; then
-    res check Verify "A hung credential helper is named, and killed with cosign (#365)" skip "no cosign on this Mac, so brig verifies nothing here"
+    res check Verify "$G_SHIP" skip "no cosign on this Mac, so brig verifies nothing here"
+    res check Verify "$G_HANG" skip "no cosign on this Mac, so brig verifies nothing here"
     return 0
   fi
   rm -rf "$d"
   mkdir -p "$d/bin"
   printf '{"credsStore": "e2ehang"}\n' > "$d/config.json"
-  printf '#!/bin/sh\nexec sleep 600\n' > "$d/bin/docker-credential-e2ehang"
+  printf '#!/bin/sh\necho "$$ $*" >> "%s/called"\nexec sleep 600\n' "$d" > "$d/bin/docker-credential-e2ehang"
   chmod +x "$d/bin/docker-credential-e2ehang"
+
   t0="$(now)"
   out="$(PATH="$d/bin:$PATH" DOCKER_CONFIG="$d" BRIG_VERIFY=require tmo 300 brig run -d claude-code@cos --mem 2048 < /dev/null 2>&1)" || rc=$?
   t1="$(now)"
-  echo "brig run claude-code@cos: exit $rc after $(dt "$t0" "$t1") s: $out"
+  echo "brig run claude-code@cos, shipped policy: exit $rc after $(dt "$t0" "$t1") s: $out"
+  echo "the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 200)]"
+  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | grep -q 'verified'; then
+    res check Verify "$G_SHIP" pass "exit 0 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require: $(echo "$out" | grep verified | one_line 120); docker-credential-e2ehang never ran"
+  else
+    res check Verify "$G_SHIP" fail "exit $rc after $(dt "$t0" "$t1") s; the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 120)]; $(echo "$out" | one_line 300)"
+  fi
+  pkill -f 'docker-credential-e2ehang' 2> /dev/null || true
+  tmo 120 brig rm claude-code@cos < /dev/null > /dev/null 2>&1 || true
+  rm -f "$d/called"
+
+  rc=0
+  t0="$(now)"
+  out="$(PATH="$d/bin:$PATH" DOCKER_CONFIG="$d" BRIG_VERIFY=require BRIG_CLAUDE_CODE_VERIFY_REGISTRY=ghcr.io/brig-sh/claude-code-stock \
+    tmo 300 brig run -d claude-code@cos --mem 2048 < /dev/null 2>&1)" || rc=$?
+  t1="$(now)"
+  echo "brig run claude-code@cos, replaced policy: exit $rc after $(dt "$t0" "$t1") s: $out"
   sleep 2
   left="$(pgrep -fl 'docker-credential-e2ehang' || true)"
   ls="$(tmo 30 brig ls -q < /dev/null 2> /dev/null | grep -v '^(none' || true)"
-  if [ "$rc" = 5 ] && echo "$out" | grep -q 'It waits on docker-credential-e2ehang' && [ -z "$left" ] && [ -z "$ls" ]; then
-    res check Verify "A hung credential helper is named, and killed with cosign (#365)" pass \
+  if [ "$rc" = 5 ] && echo "$out" | grep -q 'It waits on docker-credential-e2ehang' && [ -e "$d/called" ] && [ -z "$left" ] && [ -z "$ls" ]; then
+    res check Verify "$G_HANG" pass \
       "exit 5 after $(dt "$t0" "$t1") s under BRIG_VERIFY=require, naming docker-credential-e2ehang; no helper process and no sandbox left"
   else
-    res check Verify "A hung credential helper is named, and killed with cosign (#365)" fail \
-      "exit $rc after $(dt "$t0" "$t1") s; helpers left: [$(echo "$left" | one_line 120)]; brig ls: [$ls]; $(echo "$out" | one_line 300)"
+    res check Verify "$G_HANG" fail \
+      "exit $rc after $(dt "$t0" "$t1") s; helper asked: $([ -e "$d/called" ] && echo yes || echo no); helpers left: [$(echo "$left" | one_line 120)]; brig ls: [$ls]; $(echo "$out" | one_line 300)"
   fi
   pkill -f 'docker-credential-e2ehang' 2> /dev/null || true
   tmo 60 brig rm claude-code@cos < /dev/null > /dev/null 2>&1 || true
   rm -rf "$d"
+}
+
+# check_boot_fetch_dockercfg: the first boot on a Mac fetches the boot
+# bundle with hull assets pull, from ghcr.io/brig-sh/boot-assets, which is
+# public. A credsStore whose helper never answers must not hold that fetch:
+# Linux fetches with an empty Docker config since be23d79a, and cosign does
+# under the shipped policy since eeabf0c4. An empty HULL_BOOT_ASSETS makes
+# the fetch happen here, whatever earlier blocks left in the store.
+check_boot_fetch_dockercfg() {
+  local G="A first boot's fetch of the published boot bundle does not ask the host's credential helper (be23d79a)"
+  local d="$SCRATCH/.e2e/dockercfg-fetch" a out rc=0 t0 t1
+  rm -rf "$d"
+  mkdir -p "$d/bin"
+  a="$(mktemp -d "$SCRATCH/.e2e/assets.XXXXXX")"
+  printf '{"credsStore": "e2ehang"}\n' > "$d/config.json"
+  printf '#!/bin/sh\necho "$$ $*" >> "%s/called"\nexec sleep 600\n' "$d" > "$d/bin/docker-credential-e2ehang"
+  chmod +x "$d/bin/docker-credential-e2ehang"
+  t0="$(now)"
+  out="$(PATH="$d/bin:$PATH" DOCKER_CONFIG="$d" HULL_BOOT_ASSETS="$a" tmo 300 brig run -d ubuntu@fetch --mem 1024 < /dev/null 2>&1)" || rc=$?
+  t1="$(now)"
+  echo "brig run ubuntu@fetch with an empty HULL_BOOT_ASSETS: exit $rc after $(dt "$t0" "$t1") s: $out"
+  echo "the helper was asked: [$(cat "$d/called" 2> /dev/null | one_line 200)]"
+  if [ "$rc" = 0 ] && [ ! -e "$d/called" ] && echo "$out" | grep -q 'kernel and initrd downloaded'; then
+    res check Verify "$G" pass "exit 0 after $(dt "$t0" "$t1") s: the bundle was fetched into an empty directory, and docker-credential-e2ehang never ran"
+  else
+    res check Verify "$G" fail "exit $rc after $(dt "$t0" "$t1") s; the helper was asked: $([ -e "$d/called" ] && echo yes || echo no). hull assets pull runs with brig's DOCKER_CONFIG and no deadline: $(echo "$out" | tail -n 3 | one_line 240)"
+  fi
+  pkill -f 'docker-credential-e2ehang' 2> /dev/null || true
+  tmo 120 brig rm ubuntu@fetch < /dev/null > /dev/null 2>&1 || true
+  # A run ended by the bound leaves the guest home it made before the fetch,
+  # and no sandbox for brig rm to name. The next run of that ref deletes it;
+  # this one goes now, so later blocks start clean.
+  rm -rf "$HOME/.brig/homes/brig-ubuntu-fetch"
+  rm -rf "$d" "$a"
 }
 
 # boot_try MODE REF [ENV...]: one brig run -d REF under BRIG_VERIFY=MODE, with
@@ -1400,6 +1466,8 @@ check_boot_digests() {
 . "$HERE/v050-checks.sh"
 # shellcheck source=script/e2e/v070-checks.sh
 . "$HERE/v070-checks.sh"
+# shellcheck source=script/e2e/v080-checks.sh
+. "$HERE/v080-checks.sh"
 
 BROKER_RUN_ARGS=(--mem 2048)
 KEYCHAIN="$SCRATCH/Library/Keychains/login.keychain-db"
@@ -1536,9 +1604,17 @@ if [ -f "$OUT/setup.ok" ]; then
   block client-certs check_client_certs
   block v070-cli check_v070_cli
   block mcp check_mcp
+  block v080-cli check_v080_cli
+  block projectdir check_v080_projectdir
+  block hull-min check_v080_hull_min
+  block ulimits check_v080_ulimits
+  block plugins check_v080_plugins
+  block targets check_v080_targets
+  block v080-routes check_v080_routes
   block gateway check_shared_gateway
   block reach check_reach
   block cosign check_cosign_hang
+  block boot-fetch check_boot_fetch_dockercfg
   block boot-digests check_boot_digests
 else
   say "setup failed, so no gate ran"
