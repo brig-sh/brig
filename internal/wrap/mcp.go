@@ -585,6 +585,11 @@ func (c *Config) mcpSandbox(servers []policy.MCPEntry) (injector.MCPSandbox, err
 	return reg, nil
 }
 
+// olderBrokerSupplied is how a broker older than MCPServer.Supplied refuses a
+// registration that carries it: it decodes the control body strictly, and
+// these are the words of encoding/json for a field it does not know.
+const olderBrokerSupplied = `unknown field "supplied"`
+
 // takeMCP takes the broker's answer to a registration of this sandbox's MCP
 // servers: it checks the answer, mints the MCP token of this exec and
 // records what the guest is handed.
@@ -594,6 +599,15 @@ func (c *Config) takeMCP(b routeServer, added injector.AddResponse, err error) e
 	// routes. The broker's words say who revoked it and how to reinstate it.
 	if errors.As(err, &ref) && ref.Kind == injector.RefusalRevoked {
 		return fmt.Errorf("the credential broker refuses the MCP servers of %s: %s", c.VMName, ref.Message)
+	}
+	// A broker that an earlier brig started reads the mark of a supplied
+	// server as an unknown field and answers 400. Nothing restarts it, since
+	// a live broker is reused, so the error says how: the broker exits when
+	// its last sandbox stops.
+	if errors.As(err, &ref) && ref.Status == http.StatusBadRequest && strings.Contains(ref.Message, olderBrokerSupplied) {
+		return fmt.Errorf("could not register the MCP servers of %s: the credential broker that is running was "+
+			"started by an earlier brig and does not know the MCP server of a lease; stop the broker with "+
+			"`brig stop` on every sandbox and run again", c.VMName)
 	}
 	if err != nil {
 		return fmt.Errorf("could not register the MCP servers of %s with the credential broker: %w", c.VMName, err)

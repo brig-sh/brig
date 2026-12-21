@@ -2,6 +2,7 @@ package wrap
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1181,5 +1182,38 @@ func TestASuppliedPresetIsNamedAsTakenFromAServerOfAnotherName(t *testing.T) {
 	}
 	if servers, _ := registeredMCP(t, c); len(servers) != 0 {
 		t.Errorf("registered %+v, want no server", servers)
+	}
+}
+
+// A brig-broker left running by an earlier brig decodes the control body
+// strictly and does not know the mark of a supplied server. Its 400 must say
+// how to get a broker that does, since a live broker is always reused.
+func TestAnOlderBrokersRefusalOfASuppliedServerSaysToStopIt(t *testing.T) {
+	// What a broker with no such field answers, made with the decoder it
+	// uses, so the words matched here are the ones encoding/json writes.
+	var older struct {
+		Servers []struct {
+			Server struct{} `json:"server"`
+		} `json:"servers"`
+	}
+	dec := json.NewDecoder(strings.NewReader(`{"servers":[{"server":{},"supplied":{"deployment":"https://a.example"}}]}`))
+	dec.DisallowUnknownFields()
+	decodeErr := dec.Decode(&older)
+	if decodeErr == nil {
+		t.Fatal("the strict decoder took a field it does not know: the fixture is wrong")
+	}
+	c := &Config{VMName: "brig-claude-code"}
+	err := c.takeMCP(nil, injector.AddResponse{}, &injector.RefusedError{Status: http.StatusBadRequest,
+		Message: "malformed request: " + decodeErr.Error()})
+	if err == nil || !strings.Contains(err.Error(), "started by an earlier brig") ||
+		!strings.Contains(err.Error(), "`brig stop`") {
+		t.Errorf("the refusal of an older broker: %v, want it to name the earlier brig and `brig stop`", err)
+	}
+	// Another malformed request is not the older broker's and keeps the
+	// broker's own words.
+	err = c.takeMCP(nil, injector.AddResponse{}, &injector.RefusedError{Status: http.StatusBadRequest,
+		Message: "sandbox brig-claude-code: mcp nofire: a name used twice"})
+	if err == nil || strings.Contains(err.Error(), "earlier brig") || !strings.Contains(err.Error(), "a name used twice") {
+		t.Errorf("another 400: %v, want the broker's own words and no hint", err)
 	}
 }
