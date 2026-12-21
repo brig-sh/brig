@@ -13,8 +13,8 @@ import (
 
 // EnvValues is a run's variables as a command delivers them: name to value.
 // The values are secrets. When the map is reached through exported fields, fmt
-// and log/slog print it with the values redacted, and encoding/json and
-// encoding/xml refuse to encode it. Printing shows the names, which are not
+// and log/slog print it with the values redacted, and encoding/json,
+// encoding/xml and encoding/gob refuse to encode it. Printing shows the names, which are not
 // secret and tell an operator what was delivered.
 //
 // The redaction holds only when the value is reached through exported fields.
@@ -104,6 +104,10 @@ func (e EnvValues) MarshalJSON() ([]byte, error) { return nil, ErrEnvEncode }
 // MarshalText refuses: see ErrEnvEncode. Without it a text encoder could
 // still reach the values through the map.
 func (e EnvValues) MarshalText() ([]byte, error) { return nil, ErrEnvEncode }
+
+// GobEncode refuses: see ErrEnvEncode. encoding/gob does not use the JSON or
+// text methods, and would otherwise write every value in clear.
+func (e EnvValues) GobEncode() ([]byte, error) { return nil, ErrEnvEncode }
 
 // UnmarshalJSON reads the wire form, an object of name to string value. null
 // leaves the map nil. A duplicate name is refused rather than letting the last

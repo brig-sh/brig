@@ -3,6 +3,7 @@ package controlroom
 import (
 	"bytes"
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -250,5 +251,22 @@ func TestPollTakesAtMostOneCommandsKey(t *testing.T) {
 	c, _ := pollServer(t, `[]`)
 	if _, err := c.PollCommands(context.Background()); !errors.Is(err, ErrPollMalformed) {
 		t.Errorf("an array answer: err = %v", err)
+	}
+}
+
+// encoding/gob uses none of the JSON or text methods, so EnvValues refuses it
+// on its own: a gob of the map, or of a Command that holds it, would carry
+// every value in clear.
+func TestEnvValuesRefuseGob(t *testing.T) {
+	env := EnvValues{"TOKEN": secretValue}
+	for name, v := range map[string]any{"map": env, "command": Command{ID: "c1", Env: env}} {
+		var buf bytes.Buffer
+		err := gob.NewEncoder(&buf).Encode(v)
+		if !errors.Is(err, ErrEnvEncode) {
+			t.Errorf("%s: err = %v, want ErrEnvEncode", name, err)
+		}
+		if strings.Contains(buf.String(), secretValue) {
+			t.Errorf("%s: the gob holds the value", name)
+		}
 	}
 }
