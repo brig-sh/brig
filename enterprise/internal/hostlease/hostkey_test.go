@@ -179,8 +179,14 @@ func TestSoftwareRecordIsByteForByte(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// A laptop enrollment fills teams from team when the server sends no
+		// list; a managed one keeps only the list the server sends.
+		teams := `"teams":["sre"],`
+		if managed {
+			teams = ""
+		}
 		want := `{"deployment":%q,"connector_id":"c1","host":"web-1","machine_id":"MACHINE-1","team":"sre",` +
-			`"report_only":false,"host_key":"hk-SECRET-host-key","signing_key_id":%q,"signing_public_key":%q,` +
+			teams + `"report_only":false,"host_key":"hk-SECRET-host-key","signing_key_id":%q,"signing_public_key":%q,` +
 			`"signing_algorithm":"mldsa87-ecdsa-p384","reporting_key_id":%q,"reporting_key":%q,` +
 			`"reporting_custody":"user-readable","enrolled_at":"1970-01-01T00:16:40Z"`
 		if managed {
