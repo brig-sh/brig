@@ -61,6 +61,9 @@ const (
 	// RevokedName holds the sandboxes whose broker access is revoked. It
 	// outlives the broker, so a revocation holds until it is reinstated.
 	RevokedName = "revoked.json"
+	// RouteEndsName holds when the routes that end do so, or did. It outlives
+	// the broker, so a registration with the next one gets no route back.
+	RouteEndsName = "routeends.json"
 )
 
 // TokenTTL is the lifetime of a session token minted for one exec.
@@ -119,6 +122,13 @@ type Route struct {
 	// Route is the route as policy.Routes expanded it. The broker expands
 	// it again, so a lifecycle comes only from a preset.
 	Route v1alpha1.Route `json:"route"`
+	// NotAfter is when the route ends, or nil for a route with no deadline.
+	// From then on the broker refuses its requests and mints no token for
+	// it, whether or not a brig is running. The broker records it, and a
+	// later registration of the route that carries none is held to it until
+	// the sandbox is removed. A broker older than the field refuses the
+	// registration with 400, and never serves the route without its end.
+	NotAfter *time.Time `json:"notAfter,omitempty"`
 }
 
 // Sandbox is a sandbox and its routes, the body of add-sandbox.
@@ -281,6 +291,40 @@ type RevokeResponse struct {
 	// Revocation is what the broker holds for the sandbox. A sandbox revoked
 	// before keeps its first record.
 	Revocation Revocation `json:"revocation"`
+}
+
+// EndRoutesRequest is the body of end-routes. By and Reason are free text
+// for the record and the audit log, as in RevokeRequest.
+type EndRoutesRequest struct {
+	// Routes are the names of the routes to end, at least one.
+	Routes []string `json:"routes"`
+	By     string   `json:"by,omitempty"`
+	Reason string   `json:"reason,omitempty"`
+}
+
+// RouteEnd is when one route of a sandbox ends, as the broker records it.
+type RouteEnd struct {
+	// ID is the sandbox.
+	ID string `json:"id"`
+	// Policy is the policy that declares the route. A route of the same name
+	// from another policy is another route, and the record is not its.
+	Policy string `json:"policy"`
+	Route  string `json:"route"`
+	// NotAfter is the deadline the route was registered with, or nil.
+	NotAfter *time.Time `json:"notAfter,omitempty"`
+	// EndedAt is when end-routes ended the route, or nil.
+	EndedAt *time.Time `json:"endedAt,omitempty"`
+	By      string     `json:"by,omitempty"`
+	Reason  string     `json:"reason,omitempty"`
+}
+
+// EndRoutesResponse is the answer to end-routes.
+type EndRoutesResponse struct {
+	// Ended is the record of each named route, in the order of the request.
+	Ended []RouteEnd `json:"ended"`
+	// Already names the routes that had ended before. Each keeps its record,
+	// and the By and Reason of this request are not recorded for it.
+	Already []string `json:"already,omitempty"`
 }
 
 // ReinstateResponse is the answer to reinstate-sandbox.

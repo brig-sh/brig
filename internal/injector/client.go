@@ -143,6 +143,8 @@ func (c Client) callHeader(timeout time.Duration, method, path string, header ht
 			ref.Kind = RefusalStore
 		case RefusalMCPSource:
 			ref.Kind = RefusalMCPSource
+		case RefusalRouteEnded:
+			ref.Kind = RefusalRouteEnded
 		}
 		return ref
 	}
@@ -159,8 +161,9 @@ type RefusedError struct {
 	Message string
 	// Kind is "credential" for a refusal the user fixes by fixing a
 	// credential on the host, such as an expired AWS login, "revoked" for a
-	// sandbox whose broker access is revoked, and "mcp-source" for an MCP
-	// registration that may not keep the credential source the broker holds.
+	// sandbox whose broker access is revoked, "mcp-source" for an MCP
+	// registration that may not keep the credential source the broker holds,
+	// and "route-ended" for a mint for a route that has ended.
 	Kind string
 }
 
@@ -187,6 +190,10 @@ const RefusalStore = "store"
 // holds for that server was registered for a server of the person's or for
 // another deployment. See MCPServer.Supplied.
 const RefusalMCPSource = "mcp-source"
+
+// RefusalRouteEnded is the RefusalHeader value of a mint refused because the
+// route reached its NotAfter or was ended by EndRoutes.
+const RefusalRouteEnded = "route-ended"
 
 func (e *RefusedError) Error() string { return "the credential broker refused: " + e.Message }
 
@@ -252,6 +259,15 @@ func (c Client) RemoveSandbox(id string) (RemoveResponse, error) {
 func (c Client) Revoke(id string, r RevokeRequest) (RevokeResponse, error) {
 	var out RevokeResponse
 	err := c.call(http.MethodPost, "/sandboxes/"+id+"/revoke", r, &out)
+	return out, err
+}
+
+// EndRoutes ends the named routes of the registered sandbox id now. Its other
+// routes and their tokens keep working. A route that is not registered is an
+// error, and then none is ended. A broker without the call answers 404.
+func (c Client) EndRoutes(id string, r EndRoutesRequest) (EndRoutesResponse, error) {
+	var out EndRoutesResponse
+	err := c.call(http.MethodPost, "/sandboxes/"+id+"/routes/end", r, &out)
 	return out, err
 }
 
