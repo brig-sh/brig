@@ -214,6 +214,17 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 	}
 	if err != nil {
 		if endsAgent(err) {
+			// A create met the refusal before the main loop did. The gate
+			// closes now, in memory and on disk, as step closes it: a create
+			// queued behind this one must not boot under the lease from
+			// before the refusal. The main loop then meets the refusal and
+			// ends the agent.
+			m.mu.Lock()
+			m.kept, m.have, m.ended = hostlease.ManagedLease{}, false, true
+			m.mu.Unlock()
+			if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
+				m.logf("could not delete the kept managed lease: %v", ferr)
+			}
 			m.askNow()
 		}
 		return hostlease.ManagedLease{}, err
