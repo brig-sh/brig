@@ -97,6 +97,12 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 	if cmd.Expired(m.now()) {
 		return nil, errors.New("expired")
 	}
+	// The gate may have closed while the command waited for its sandbox. A
+	// stop or a remove is left unanswered then, to be delivered again, but an
+	// exec's values are handed out once, so it is answered here.
+	if !m.permitted() {
+		return nil, errors.New("the managed lease no longer allows commands, so nothing was run")
+	}
 	// Whose sandbox it is comes before whether this runtime can run an exec:
 	// a sandbox this agent did not create is refused as that, on any runtime.
 	if why, _ := m.refMismatch(cmd); why != "" {
