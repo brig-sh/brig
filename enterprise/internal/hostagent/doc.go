@@ -46,9 +46,10 @@
 // sandbox is live, on the same back-off; while it holds no unexpired lease
 // that grants report, contain and manage, its gate is closed and it reports
 // nothing but keeps asking. A fresh lease that grants less replaces the one it
-// holds, closes the gate and is renewed at half its lifetime too. It sends a heartbeat every 30 s, never exits for
-// being idle, and takes no commands yet. It returns why it ended, and an end
-// that no restart can fix matches ErrNoRestart, for exit status 78.
+// holds, closes the gate and is renewed at half its lifetime too. It sends a
+// heartbeat every 30 s, never exits for being idle, and takes no commands yet.
+// It returns why it ended, and an end that no restart can fix matches
+// ErrNoRestart, for exit status 78.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
