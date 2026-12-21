@@ -1202,3 +1202,23 @@ func TestManagedCreateDoesNotBootWhileTheAgentStops(t *testing.T) {
 		t.Error("a record was written for a sandbox that was not started")
 	}
 }
+
+// A create whose not_after passes while its sandbox is loaded is answered
+// expired and boots nothing, though the lease still opens the gate.
+func TestManagedCreateExpiredDuringTheLoadDoesNotBoot(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	c.alter = func(*loadedSandbox) { c.clock.add(10 * time.Minute) }
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); got.Confirmed || got.Detail != "expired" || got.Result.Failure != "" {
+		t.Errorf("result %s, want failed with the detail expired", c.results()[0].raw)
+	}
+	if loads, started := c.counts(); loads != 1 || started != 0 {
+		t.Errorf("%d loads and %d starts, want one load and no start", loads, started)
+	}
+	if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+		t.Error("a record was written for a sandbox that was not started")
+	}
+}
