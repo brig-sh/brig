@@ -92,7 +92,9 @@ type managedCommander struct {
 	now     func() time.Time
 	logf    func(string, ...any)
 	// permitted reports whether the managed gate is open. It is asked before
-	// each poll; while it is closed the loop waits and polls nothing.
+	// each poll; while it is closed the loop waits and polls nothing. It is
+	// asked again, from the command's goroutine, once a stop or remove holds
+	// its locks.
 	permitted func() bool
 	// ready is closed once the first report went out.
 	ready <-chan struct{}
@@ -313,8 +315,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	}
 	acts := cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove
 	expired := cmd.Expired(now)
+	queued := acts && !expired
 	releaseAct := func() {}
-	if acts && !expired {
+	if queued {
 		// Before the sandbox's lock: see actMu.
 		m.actMu.Lock()
 		releaseAct = sync.OnceFunc(m.actMu.Unlock)
@@ -325,6 +328,13 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// Judged again now that both locks are held: the wait for them can
 	// outlast not_after, and nothing may run past it.
 	expired = expired || cmd.Expired(m.now())
+	// So can the managed gate: the lease may have expired, or a new one may
+	// grant less. Nothing is journaled or answered then, so the deployment
+	// delivers the command again once the gate opens.
+	if queued && !m.permitted() {
+		m.logf("did not run managed command %s: the managed lease no longer allows it", id)
+		return
+	}
 	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	var res managedResult
 	switch {

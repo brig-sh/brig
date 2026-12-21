@@ -726,6 +726,54 @@ func TestManagedExpiredWhileQueuedIsNotRun(t *testing.T) {
 	}
 }
 
+// A remove that waits behind a slow stop while the lease is taken away is
+// neither run nor answered, and nothing is journaled for it: the deployment
+// delivers it again once the gate opens. The stop, already started, is
+// answered.
+func TestManagedQueuedWhenTheGateClosesIsNotRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	m.release = make(chan struct{})
+	m.deliver(m.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-1"))
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool { return len(m.ops()) == 1 })
+	if ok {
+		m.deliver(m.managedNamed(cid("queued"), hoststmt.ManagedRemove, "build-2"))
+		// Many polls' time for the remove to reach its locks.
+		settled := m.polls() + 50
+		ok = waitFor(t, func() bool { return m.polls() >= settled })
+	}
+	if err := m.leases.ForgetManaged(m.deployment); err != nil {
+		t.Error(err)
+	}
+	close(m.release)
+	if ok {
+		ok = waitFor(t, func() bool {
+			return m.answered(cid("slow")) &&
+				(len(m.ops()) > 1 || m.logged("did not run managed command "+cid("queued")))
+		})
+	}
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the remove did not get its turn: results = %+v\n%s", m.results(), m.out)
+	}
+	if got := m.ops(); len(got) != 1 {
+		t.Errorf("ops = %q, want only the stop", got)
+	}
+	for _, r := range m.results() {
+		if r.id == cid("queued") {
+			t.Errorf("the remove was answered %s", r.raw)
+		}
+	}
+	for _, l := range managedJournalLines(t, m.stateDir) {
+		if l.ID == cid("queued") {
+			t.Errorf("the remove was journaled: %+v", l)
+		}
+	}
+}
+
 // A stop answered before and delivered again gets its stored answer while a
 // stop of another sandbox hangs: it runs nothing, so it waits for no turn.
 func TestManagedStoredAnswerDoesNotWaitForAHungStop(t *testing.T) {
