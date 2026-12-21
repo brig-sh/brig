@@ -22,7 +22,8 @@ The guest can reach:
 - its guest home, read-write
 - the project you name on the run line, read-write at `/work/<name>`. For a
   [Brigfile target](#brigfile-targets), the project is the directory that
-  holds the Brigfile
+  holds the Brigfile, or the target's `projectDir` inside it. A target with
+  `projectDir: none` has no host project
 - the credentials you deliver to it
 - the internet, on either `isolated` or `shared` (see
   [Network egress](#network-egress) and [Host services](#host-services))
@@ -1215,8 +1216,11 @@ when an approval you gave covers the run.
 
 A target can ask for:
 
-- its project: the directory that holds the Brigfile, mounted read-write at
-  `/work/<name>`
+- its project: the directory that holds the Brigfile, or a directory inside
+  it that its `projectDir` names, mounted read-write at `/work/<name>`. A
+  `projectDir` cannot leave that directory, through `..` or through a
+  symlink. A target with `projectDir: none` mounts no host directory as its
+  project.
 - a profile Brig ships, or a profile the repository wrote, with its image,
   its size and the credential bindings it names
 - policies: egress rules, and routes that send requests to an upstream the

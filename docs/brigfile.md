@@ -65,6 +65,7 @@ A target has these fields:
 | `policies` | no | Policy aliases, each at most once |
 | `overrides` | no | `cpus`, `mem` (in MB) or `image`, in place of the profile's value, and `plugins`, added to the profile's |
 | `args` | no | The arguments the agent gets. Arguments after `--` on the run line replace them |
+| `projectDir` | no | The directory the target mounts as its project, below the directory that holds the Brigfile, or `none`. See [The project of a target](#the-project-of-a-target) |
 
 An alias or a target name uses lowercase letters, digits, `.`, `-` and `_`,
 and starts with a letter or a digit.
@@ -228,8 +229,9 @@ brig run
 ```
 
 `brig run --target <name>` starts the sandbox of the target and runs its
-agent. The project is the directory that holds the Brigfile. Brig mounts it
-read-write at `/work/<name>`, and the agent starts there.
+agent. The project is the directory that holds the Brigfile, or the target's
+[`projectDir`](#the-project-of-a-target). Brig mounts it read-write at
+`/work/<name>`, and the agent starts there.
 
 - The agent gets the target's `args`.
 - Arguments after `--` replace the target's `args`, all of them.
@@ -247,6 +249,61 @@ of Brig's flags is a usage error. The line takes `--session`, `-f`,
 and `--no-project`.
 
 Before the run boots anything, it asks for your approval.
+
+## The project of a target
+
+The Brigfile decides what a target mounts as its project, with `projectDir`:
+
+```yaml
+targets:
+  dev:
+    profile: claude          # the directory that holds the Brigfile
+  web:
+    profile: claude
+    projectDir: web/app      # <Brigfile directory>/web/app at /work/app
+  scratch:
+    profile: claude
+    projectDir: none         # no project; the agent starts in an empty /work
+```
+
+- Without `projectDir`, or with `projectDir: .`, the project is the
+  directory that holds the Brigfile.
+- A path is relative to the directory that holds the Brigfile, not to the
+  directory you run from. It is the same with `-f` and from a
+  subdirectory.
+- The path stays inside the directory that holds the Brigfile. Brig refuses
+  an absolute path, a `..` component and a path that starts with `~`. It
+  takes one spelling of each path: no `./` and no trailing `/`.
+- Brig refuses a path with a symlink anywhere on it, and mounts nothing. The
+  error names the link and where it leads. Name the real directory, inside
+  the one that holds the Brigfile.
+- `none` is a word, not a path: Brig cannot mount a directory named `none`
+  as the project. Rename the directory, or mount its parent.
+
+With `projectDir: none` Brig mounts no host directory as the project. The
+agent starts in `/work`, a directory in the sandbox's root filesystem that
+starts empty, and `BRIG_PROJECT` is `/work`. Use it when the agent fetches
+what it works on itself, and no directory of yours should change.
+
+- `/work` lasts while the sandbox runs. A stop, a host reboot,
+  `--recreate`, `brig rm`, and any change that recreates the sandbox delete
+  it and what the agent put there.
+- The sandbox's root filesystem is still on your disk, in the runtime's own
+  storage, until Brig removes the sandbox.
+- Brig trusts `/work` for the agent, as it trusts a mounted project.
+  Claude Code can treat a directory below a trusted one as trusted, so it
+  can load the agent settings of a repository under `/work` without
+  asking. Check a repository's `.claude` directory before you start an
+  agent inside it.
+- `/work` starts empty in Brig's images. An image that ships files in
+  `/work` keeps them there.
+- The guest home is still a host directory, shared read-write. Code that
+  the agent runs can write there, and what it writes is still there in the
+  next session. Remove the session with `brig rm` before you reuse the
+  target for unrelated work.
+
+A change to `projectDir` changes what the guest reaches, so Brig asks for
+approval again and recreates the sandbox.
 
 ## The approval
 

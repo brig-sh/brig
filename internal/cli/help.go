@@ -223,7 +223,8 @@ run brig would refuse opens the plan with a REFUSED row while plan still
 exits 0.
 
 With --target it plans a target of this repository's Brigfile instead. The
-project is the directory that holds the Brigfile. The plan says where each
+project is the directory that holds the Brigfile, the target's projectDir
+below it, or /work in the sandbox for projectDir: none. The plan says where each
 value comes from, where each policy comes from, and the upstream and the
 secrets of every route, and the arguments the agent gets. brig run --target
 shows these rows before it asks you to approve a run.
