@@ -407,3 +407,28 @@ func TestABootAssetsMirrorIsCheckedWithTheHostDockerConfig(t *testing.T) {
 		})
 	}
 }
+
+// A runtime pulls with no credentials only a package brig publishes, under a
+// shipped policy. A replaced policy, and an image brig does not publish, keep
+// the host's Docker config, where a private image's login is.
+func TestAnonymousPullsOnlyBrigsOwnPackages(t *testing.T) {
+	ours := "ghcr.io/brig-sh/claude-code-stock:root"
+	if !DefaultPolicy().Anonymous(ours) {
+		t.Errorf("the shipped policy pulls %s with credentials", ours)
+	}
+	for _, other := range []string{"docker.io/library/ubuntu:latest", "registry.example.com/team/agent:1",
+		"ghcr.io/brig-sh-fork/agent:1"} {
+		if DefaultPolicy().Anonymous(other) {
+			t.Errorf("the shipped policy pulls %s, which brig does not publish, without credentials", other)
+		}
+	}
+	if !DefaultPolicy().Anonymous("GHCR.io:443/brig-sh/codex-stock:root") {
+		t.Error("another spelling of a brig-sh package is pulled with credentials")
+	}
+	if replacedIdentity().Anonymous(ours) {
+		t.Errorf("a replaced policy pulls %s without credentials", ours)
+	}
+	if !BootAssetsPolicy().Anonymous("ghcr.io/brig-sh/boot-assets:0.2.7-darwin-arm64") {
+		t.Error("the boot assets policy pulls the published bundle with credentials")
+	}
+}

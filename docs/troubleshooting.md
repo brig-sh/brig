@@ -506,7 +506,9 @@ running. If the message names no helper, see
 [Cannot reach the registry](#cannot-reach-the-registry).
 
 Brig's own images and boot assets are public, and cosign checks them with an
-empty Docker config. It reads your Docker `config.json` in two cases:
+empty Docker config. hull downloads them with an empty one too, so a helper
+that does not answer cannot hold a first boot on macOS. Both read your Docker
+`config.json` in two cases:
 
 - `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or `BRIG_VERIFY_ISSUER` is
   set, or the `BRIG_<AGENT>_` form of one.
