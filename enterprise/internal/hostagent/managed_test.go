@@ -514,8 +514,9 @@ func TestManagedUnverifiedIsAnsweredFailedAndNotRun(t *testing.T) {
 	}
 }
 
-// An exec is answered as not supported, and a create that names no policy
-// as policy_not_loaded. Neither is acted on.
+// An exec on a runtime the agent cannot run one on is answered as not
+// supported, and a create that names no policy as policy_not_loaded. Neither
+// is acted on.
 func TestManagedCreateAndExecAreNotSupportedYet(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	var loads atomic.Int32
@@ -523,6 +524,7 @@ func TestManagedCreateAndExecAreNotSupportedYet(t *testing.T) {
 		loads.Add(1)
 		return nil, fmt.Errorf("not booted in a test")
 	}
+	m.cfg.contain.supervisor = sandboxOps{rt: namedRuntime{kind: "nerdctl", bin: "/opt/nerdctl"}}.supervisorArgv
 	create, cs := m.managedCommand(cid("c-create"), hoststmt.ManagedCreate)
 	exec, es := m.managedCommand(cid("c-exec"), hoststmt.ManagedExec)
 	m.deliver(create, exec)
@@ -534,7 +536,7 @@ func TestManagedCreateAndExecAreNotSupportedYet(t *testing.T) {
 		switch r.id {
 		case cid("c-exec"):
 			checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, es))
-			if want := "this agent does not run exec yet"; r.payload.Detail != want {
+			if want := "exec is not supported on nerdctl"; r.payload.Detail != want {
 				t.Errorf("exec detail = %q, want %q", r.payload.Detail, want)
 			}
 		case cid("c-create"):
@@ -587,8 +589,8 @@ func TestManagedEnvIsNeverWritten(t *testing.T) {
 }
 
 // A slow stop does not hold up the poll: a command for another sandbox
-// delivered meanwhile is answered while the stop still runs. An exec is
-// answered without acting, so it does not wait for the stop either.
+// delivered meanwhile is answered while the stop still runs. The exec is for
+// a sandbox this agent did not create, so it is answered without running.
 func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	m.release = make(chan struct{})
