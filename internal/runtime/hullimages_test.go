@@ -66,6 +66,9 @@ func TestRemoveImagesReportsAListItCannotRead(t *testing.T) {
 // hull on Linux keeps its images in containerd, beside other tools' images.
 func TestRemoveImagesDoesNothingOnLinux(t *testing.T) {
 	h := &hull{bin: "/does/not/exist", linux: true}
+	if h.RemovesImages() {
+		t.Error("hull on Linux says it removes images, so brig would keep a list for it")
+	}
 	if gone, err := h.RemoveImages([]string{"ghcr.io/x/agent@sha256:aaa"}); err != nil || len(gone) != 0 {
 		t.Errorf("gone = %v, err = %v, want nothing done", gone, err)
 	}

@@ -16,6 +16,9 @@ import (
 // old images some other way does not implement it, and brig leaves its images
 // alone.
 type ImageRemover interface {
+	// RemovesImages reports whether this runtime removes images at all, so
+	// brig keeps no list for one that does not.
+	RemovesImages() bool
 	// RemoveImages starts removing the images recorded under exactly these
 	// references, as BootRef spells them, and does not wait for it to finish.
 	// It returns the references the store no longer lists. An image that any
@@ -30,6 +33,10 @@ func BootRef(image, digest string) string { return withDigest(image, digest) }
 // imageListTimeout bounds the listing, which a boot waits for.
 const imageListTimeout = 5 * time.Second
 
+// RemovesImages is false for hull on Linux, which keeps its images in
+// containerd, beside those of other tools.
+func (h *hull) RemovesImages() bool { return !h.linux }
+
 // RemoveImages implements ImageRemover for hull on macOS.
 //
 // `hull prune` does not do this. It drops an image once a newer pull has the
@@ -42,11 +49,8 @@ const imageListTimeout = 5 * time.Second
 // Without --force, so hull refuses an image any instance refers to. In the
 // background, because removing one unpacked image takes seconds and the person
 // is waiting for an agent.
-//
-// hull on Linux keeps its images in containerd, which other tools share, so
-// brig removes none there.
 func (h *hull) RemoveImages(refs []string) ([]string, error) {
-	if h.linux || len(refs) == 0 {
+	if !h.RemovesImages() || len(refs) == 0 {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), imageListTimeout)

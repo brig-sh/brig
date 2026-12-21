@@ -68,13 +68,21 @@ func updateBootedImages(change func(all map[string][]bootedImage) bool) error {
 	return writeIndex(bootedImagesName, all)
 }
 
+// imageRemover is the runtime when it removes images, and nil otherwise.
+func (c *Config) imageRemover() runtime.ImageRemover {
+	if r, ok := c.Runtime.(runtime.ImageRemover); ok && r.RemovesImages() {
+		return r
+	}
+	return nil
+}
+
 // noteBootImage records the image this run is about to boot, newest last.
 // Before the boot, so another run that looks for old images sees it in use.
 //
 // An image named by digest is recorded under its own name. It is then the
 // newest of that name for good, which is what keeps an image the user pinned.
 func (c *Config) noteBootImage(now time.Time) error {
-	if _, ok := c.Runtime.(runtime.ImageRemover); !ok {
+	if c.imageRemover() == nil {
 		return nil
 	}
 	ref := c.Image
@@ -92,6 +100,13 @@ func (c *Config) noteBootImage(now time.Time) error {
 	})
 }
 
+// version is ref without its tag. A pin written as repo:tag@digest boots under
+// that spelling, and it is the same version as repo@digest.
+func version(ref string) string {
+	name, digest, _ := strings.Cut(ref, "@")
+	return runtime.BootRef(name, digest)
+}
+
 // oldImages is every version of image that a newer one replaced and that no
 // other name still uses.
 func oldImages(all map[string][]bootedImage, image string, now time.Time) []string {
@@ -99,13 +114,13 @@ func oldImages(all map[string][]bootedImage, image string, now time.Time) []stri
 	for _, versions := range all {
 		for i, b := range versions {
 			if i == len(versions)-1 || now.Sub(b.UsedAt) < oldImageGrace {
-				keep[b.BootRef] = true
+				keep[version(b.BootRef)] = true
 			}
 		}
 	}
 	var old []string
 	for _, b := range all[image] {
-		if !keep[b.BootRef] {
+		if !keep[version(b.BootRef)] {
 			old = append(old, b.BootRef)
 		}
 	}
@@ -120,8 +135,8 @@ func oldImages(all map[string][]bootedImage, image string, now time.Time) []stri
 // runtime refused, because a stopped sandbox refers to the image, is tried
 // again at a later boot.
 func (c *Config) removeOldImages(now time.Time) error {
-	remover, ok := c.Runtime.(runtime.ImageRemover)
-	if !ok {
+	remover := c.imageRemover()
+	if remover == nil {
 		return nil
 	}
 	var removeErr error
@@ -130,7 +145,7 @@ func (c *Config) removeOldImages(now time.Time) error {
 		if len(old) == 0 {
 			return false
 		}
-		c.progressf("removing old versions of %s that no sandbox uses", c.Image)
+		c.progressf("looking for old versions of %s to remove", c.Image)
 		var gone []string
 		gone, removeErr = remover.RemoveImages(old)
 		if len(gone) == 0 {

@@ -26,7 +26,11 @@ type removerRuntime struct {
 	asked []string
 	held  []string
 	err   error
+	// keepsAll is a runtime that removes no images, as hull on Linux.
+	keepsAll bool
 }
+
+func (r *removerRuntime) RemovesImages() bool { return !r.keepsAll }
 
 func (r *removerRuntime) RemoveImages(refs []string) ([]string, error) {
 	r.asked = append(r.asked, refs...)
@@ -106,6 +110,14 @@ func TestABootLeavesEveryOtherImage(t *testing.T) {
 		{"an old version the user pinned by digest", func(t *testing.T, c *Config) {
 			noteAt(t, c, agentTag, "sha256:old", 72*time.Hour)
 			noteAt(t, c, agentRef+"old", "", 48*time.Hour)
+		}},
+		{"an old version pinned by tag and digest, with no check", func(t *testing.T, c *Config) {
+			noteAt(t, c, agentTag, "sha256:old", 72*time.Hour)
+			noteAt(t, c, agentTag+"@sha256:old", "", 48*time.Hour)
+		}},
+		{"an old version pinned by tag and digest, and checked", func(t *testing.T, c *Config) {
+			noteAt(t, c, agentTag, "sha256:old", 72*time.Hour)
+			noteAt(t, c, agentTag+"@sha256:old", "sha256:old", 48*time.Hour)
 		}},
 		{"an old version another tag still names", func(t *testing.T, c *Config) {
 			noteAt(t, c, agentTag, "sha256:old", 72*time.Hour)
@@ -190,6 +202,17 @@ func TestABootThatDoesNotComeUpRemovesNothing(t *testing.T) {
 	}
 	if len(rt.asked) != 0 {
 		t.Errorf("removed %v after a failed boot", rt.asked)
+	}
+}
+
+func TestARuntimeThatRemovesNoImagesGetsNoList(t *testing.T) {
+	rt := &removerRuntime{keepsAll: true}
+	c := removerConfig(t, rt, agentTag, "sha256:new")
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := bootRefs(agentTag); len(got) != 0 || len(rt.asked) != 0 {
+		t.Errorf("recorded %v and asked for %v, want neither", got, rt.asked)
 	}
 }
 
