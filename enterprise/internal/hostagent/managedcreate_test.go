@@ -668,7 +668,7 @@ func TestManagedCreateCutOffByAStopIsNotDone(t *testing.T) {
 	}
 }
 
-// A start that fails, or a read-back after it that is not running, is
+// A start that fails, or a read-back after it that fails or is not running, is
 // answered failed, and what the start left is removed and its record
 // deleted, so a later create of the name is not refused as already there.
 // When that remove does not confirm, the detail says so and what the
@@ -678,13 +678,16 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 		name     string
 		state    string // what the start leaves listed; "" is nothing
 		startErr error
-		stuck    bool // the cleanup's remove does not confirm
+		listErr  error // what the read-back after the start fails with
+		stuck    bool  // the cleanup's remove does not confirm
 		want     string
 	}{
 		{name: "start fails", state: "created", startErr: errors.New("boom"), want: "did not start: boom; what it left was removed"},
 		{name: "start fails, nothing left", startErr: errors.New("boom"), want: "did not start: boom; what it left was removed"},
 		{name: "reads back stopped", state: "stopped", want: "reads back as stopped; what it left was removed"},
 		{name: "reads back absent", want: "reads back as absent; what it left was removed"},
+		{name: "list fails", state: "running", listErr: errors.New("no list"), want: "could not be read back: no list; what it left was removed"},
+		{name: "list fails, cleanup fails", state: "running", listErr: errors.New("no list"), stuck: true, want: "could not be read back: no list; what it left could not be removed"},
 		{name: "cleanup fails", state: "exited", startErr: errors.New("boom"), stuck: true, want: "could not be removed, and the runtime lists it as exited: still there"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -697,6 +700,15 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 					c.cmu.Unlock()
 					c.rt.set(l.Sandbox, tc.state)
 					return tc.startErr
+				}
+			}
+			if tc.listErr != nil {
+				// The list answers before the start and fails after it.
+				c.cfg.contain.list = func() ([]brigruntime.Instance, error) {
+					if _, started := c.counts(); started > 0 {
+						return nil, tc.listErr
+					}
+					return c.rt.List()
 				}
 			}
 			if tc.stuck {
