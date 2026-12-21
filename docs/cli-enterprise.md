@@ -763,9 +763,10 @@ the host, which Brig then marks on the record; contained it or turned its key
 off; or no longer leases it as a managed host. It also exits `78` when the
 record is missing, damaged, revoked or one that `brig login` made, or a stop
 marker stands. A unit with `RestartPreventExitStatus=78` then stays stopped.
-When the deployment contained the host, turned its key off, or no longer
-leases it as a managed host, Brig also deletes the managed lease it kept, so an agent started later, as by a reboot,
-asks for a new one before it reports anything.
+When the deployment revoked or contained the host, turned its key off, or no
+longer leases it as a managed host, Brig also deletes the managed lease it
+kept, so an agent started later, as by a reboot or after the host is enrolled
+again, asks for a new one before it reports anything.
 A Control Room that cannot lease the host yet, because it has no environment
 or its team has no live team policy, is no exit: the agent keeps asking. Any
 other failure exits `1`, for systemd to restart it. That includes a keyring
