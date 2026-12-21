@@ -816,9 +816,12 @@ also writes the `runs.jsonl` line that `brig run` writes for a boot, so the
 sandbox is in its reports, and a kill or a credential revoke reaches it. A
 create whose line cannot be written, or whose boot is not in Brig's own boot
 records (`boots.json`) after the start, is answered failed, and the sandbox is
-removed. A name already taken by a sandbox is refused: the agent does not take over or
-replace a sandbox it did not create. A stop or remove that names a sandbox the
-agent created as another `profile@name` is answered failed, and nothing is
+removed. So is one whose start failed, or whose sandbox the runtime does not
+list as running after it, a list that cannot be read included. When that remove
+is not confirmed, the answer says so and the agent keeps its record. A name
+already taken by a sandbox is refused: the agent does not take over or replace a
+sandbox it did not create. A stop or remove that names a sandbox the agent
+created as another `profile@name` is answered failed, and nothing is
 done.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
