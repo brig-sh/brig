@@ -740,6 +740,9 @@ the host key it asks the Control Room for a managed lease, which it verifies
 with the pinned signing key and keeps, and it renews the lease at half its
 lifetime. It sends a heartbeat every 30 seconds and reports the host's
 sandboxes. Unlike the agent a run starts, it never exits for being idle.
+The snapshot lists no sandboxes yet: the agent reports only those a run
+started under the host record, and no run uses a managed host's record yet.
+Sandboxes show up once runs on the host use the managed record.
 
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
