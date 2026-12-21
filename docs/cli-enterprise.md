@@ -730,6 +730,11 @@ with the pinned signing key and keeps, and it renews the lease at half its
 lifetime. It sends a heartbeat every 30 seconds and reports the host's
 sandboxes. Unlike the agent a run starts, it never exits for being idle.
 
+It serves the runtimes whose sandbox networking it is built against: hull,
+and nerdctl run as root, so on nerdctl the agent must run as root. On rootless
+nerdctl, on docker (a fallback to docker included), on any other runtime, or
+with none, it says which runtime it found and exits `78`.
+
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
 seconds, doubling up to 10 minutes. It logs each change of that state once.
