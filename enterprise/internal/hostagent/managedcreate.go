@@ -368,11 +368,14 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		}
 		return fail("a sandbox named %s is already on this host; it is not replaced, and nothing was started", cmd.Sandbox)
 	}
+	// The run journal binds the sandbox to this deployment. Without its line
+	// the agent would leave the sandbox out of its reports and refuse a kill
+	// or a credential revoke for it as unknown, so a sandbox with no line is a
+	// failed start. The hook runs inside start, before it returns.
+	var reported bool
+	var journalErr error
 	loaded, err := m.load(createRequest{Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
-		// The run journal binds the sandbox to this deployment. Without its
-		// line the agent would leave the sandbox out of its reports and
-		// refuse a kill or a credential revoke for it as unknown.
-		Booted: func(b wrap.BootedRun) { m.recordBoot(lease, entry, b) }})
+		Booted: func(b wrap.BootedRun) { reported, journalErr = true, m.recordBoot(lease, entry, b) }})
 	if err != nil {
 		return fail("the sandbox could not be prepared, so nothing was started: %s", cleanReason(err))
 	}
@@ -399,17 +402,23 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if err := loaded.start(); err != nil {
 		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox did not start: "+cleanReason(err)))
 	}
-	// Marked before the read-back: a create is confirmed only with the mark
-	// on disk, here and in reconcileCreate alike.
-	rec.Started = true
-	if err := m.records.write(rec); err != nil {
-		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox started, and its record could not be marked so: "+cleanReason(err)))
+	if journalErr != nil {
+		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox started, and the run journal could not bind it to this deployment, so it could not be killed: "+cleanReason(journalErr)))
 	}
 	switch present, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
 		return fail("the sandbox was started, and the sandbox list could not be read back: %s", cleanReason(err))
 	case !present || state != stateRunning:
 		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox was started, and reads back as "+state))
+	case !reported:
+		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox runs, and the runtime did not report its boot, so the run journal does not bind it to this deployment"))
+	}
+	// Marked last: a create is confirmed only with the mark on disk, here and
+	// in reconcileCreate alike, and an agent that dies before the mark runs
+	// the create again.
+	rec.Started = true
+	if err := m.records.write(rec); err != nil {
+		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox started, and its record could not be marked so: "+cleanReason(err)))
 	}
 	r := record
 	r.Policy, r.PolicyRevision, r.PolicyDigest = a.Policy.Ref, a.Policy.Revision, a.Policy.Digest
