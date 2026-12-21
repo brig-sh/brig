@@ -288,11 +288,12 @@ func hasLinkLocalDeny(e policy.Egress) bool {
 }
 
 // leasedPolicy finds the entry a create names in the lease held, and when
-// that lease does not carry it, in one new lease. It never takes another
-// policy, or another revision of this one, in its place.
+// that lease does not carry it, or does not open the gate, in one new lease.
+// It never takes another policy, or another revision of this one, in its
+// place.
 func (m *managedCommander) leasedPolicy(ctx context.Context, p hoststmt.ManagedPolicy) (hostlease.ManagedLease, hostlease.ManagedPolicy, error) {
 	named := fmt.Sprintf("%s revision %d with digest %s", p.Ref, p.Revision, p.Digest)
-	if l, ok := m.lease(); ok && !l.Expired(m.now()) {
+	if l, ok := m.lease(); ok && !l.Expired(m.now()) && grantsAll(l) {
 		e, err := l.SandboxPolicy(p.Ref, p.Revision, p.Digest)
 		switch {
 		case err == nil:
@@ -303,7 +304,7 @@ func (m *managedCommander) leasedPolicy(ctx context.Context, p hoststmt.ManagedP
 	}
 	l, err := m.newLease(ctx)
 	if err != nil {
-		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not carry %s, and a new lease could not be had: %s", named, cleanReason(err))
+		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not allow a create under %s, and a new lease could not be had: %s", named, cleanReason(err))
 	}
 	e, err := l.SandboxPolicy(p.Ref, p.Revision, p.Digest)
 	switch {
@@ -390,6 +391,12 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return fail("the sandbox would start on the %s network, not a network of its own; nothing was started", loaded.Network)
 	case !hasLinkLocalDeny(loaded.Egress):
 		return fail("the sandbox would start without its egress refusing %s; nothing was started", linkLocalDeny)
+	}
+	// The lease was read before the load, and the main loop may have taken one
+	// since that grants less. A create that waited its turn or loaded slowly
+	// must not boot after the deployment took its permission away.
+	if !m.gateOpen() {
+		return notLoaded("the managed lease held now has expired or does not grant report, contain and manage")
 	}
 	rec := sandboxRecord{
 		V: 1, Command: cmd.Command, Sandbox: cmd.Sandbox, SandboxRef: cmd.SandboxRef,

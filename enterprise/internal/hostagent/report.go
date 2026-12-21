@@ -426,9 +426,10 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		newLease: func(ctx context.Context) (hostlease.ManagedLease, error) {
 			return ml.fetchNow(ctx, c.Now(), *rs.rec.Load())
 		},
-		load:    c.contain.load,
-		list:    c.contain.list,
-		records: newSandboxRecords(stateDir, p.rec.ConnectorID),
+		gateOpen: func() bool { return ml.usable(c.Now()) },
+		load:     c.contain.load,
+		list:     c.contain.list,
+		records:  newSandboxRecords(stateDir, p.rec.ConnectorID),
 		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) error {
 			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)
 		},

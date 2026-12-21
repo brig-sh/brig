@@ -943,3 +943,87 @@ func TestManagedCreateNotJournaledIsNotConfirmed(t *testing.T) {
 		t.Errorf("the record is still there (%v)", err)
 	}
 }
+
+// A create whose fetch returns a lease without manage is answered
+// policy_not_loaded, and that lease takes the place of the wider one, in
+// memory and on disk. A create queued behind it, whose policy the wider lease
+// carried, is answered the same and boots nothing.
+func TestManagedCreateKeepsANarrowerLeaseAndBootsNothing(t *testing.T) {
+	c := newCreateEnv(t)
+	fetching, release := make(chan struct{}), make(chan struct{})
+	c.mr.mu.Lock()
+	c.mr.policies = func(n int) []any {
+		if n == 2 {
+			// The room holds its lock here, so the grant changes with this
+			// answer and not before it.
+			c.mr.caps = []string{hostlease.CapabilityReport, hostlease.CapabilityContain}
+			close(fetching)
+			<-release
+		}
+		return []any{policyEntry("old", 1, webSpec)}
+	}
+	c.mr.mu.Unlock()
+	first, _ := c.createCommand(cid("c1"), "policy:web", 3, specDigest(webSpec))
+	now := c.clock.now()
+	stmt := managedStmtArgs(cid("c2"), hoststmt.ManagedCreate, "build-2",
+		createArgs("policy:old", 1, specDigest(webSpec)), now, now.Add(10*time.Minute))
+	c.deliver(first)
+	queued := make(chan bool, 1)
+	go func() {
+		defer close(release)
+		select {
+		case <-fetching:
+		case <-time.After(10 * time.Second):
+			queued <- false
+			return
+		}
+		c.deliver(delivered(cid("c2"), stmt, c.signer.Sign(stmt)))
+		// Accepted is journaled just before the wait for the create in
+		// progress.
+		queued <- waitFor(t, func() bool {
+			_, seen, err := newManagedJournal(c.stateDir, managedConnector).find(cid("c2"))
+			return err == nil && seen
+		})
+	}()
+	c.runUntil(t, func() bool { return len(c.results()) == 2 })
+	if !<-queued {
+		t.Fatalf("the second create was not queued behind the first:\n%s", c.out)
+	}
+	for _, r := range c.results() {
+		c.checkNotLoaded(t, r)
+	}
+	if !c.logged("the gate is closed: the managed lease does not grant") {
+		t.Errorf("the narrower lease did not close the gate:\n%s", c.out)
+	}
+	l, err := c.leases.VerifiedManaged(c.rec, c.clock.now())
+	if err != nil || l.Grants(hostlease.CapabilityManage) || !l.Grants(hostlease.CapabilityReport) {
+		t.Errorf("the lease on disk is not the narrower one: %v (%v)", l.Capabilities, err)
+	}
+}
+
+// The gate is checked again after the load, just before the boot: a renewal
+// that takes manage away meanwhile leaves the create policy_not_loaded, with
+// nothing started and no record written.
+func TestManagedCreateChecksTheGateAtTheBoot(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	c.alter = func(*loadedSandbox) {
+		c.mr.grant(hostlease.CapabilityReport, hostlease.CapabilityContain)
+		c.clock.add(31 * time.Minute)
+		if !waitFor(t, func() bool { return c.logged("the gate is closed: the managed lease does not grant") }) {
+			t.Errorf("the renewal did not close the gate:\n%s", c.out)
+		}
+	}
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); got.Confirmed || got.Result.Failure != failurePolicyNotLoaded {
+		t.Errorf("result %s, want failed with policy_not_loaded", c.results()[0].raw)
+	}
+	if loads, started := c.counts(); loads != 1 || started != 0 {
+		t.Errorf("%d loads and %d starts, want one load and no start", loads, started)
+	}
+	if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+		t.Error("a record was written for a sandbox that was not started")
+	}
+}

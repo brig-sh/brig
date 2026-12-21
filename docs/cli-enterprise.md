@@ -753,9 +753,10 @@ While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
 seconds, doubling up to 10 minutes. It logs each change of that state once.
 A new lease that verifies but grants less replaces the one it holds, so the
-agent stops reporting at once. It asks again at half that lease's lifetime, or
-when it is restarted, and a lease that grants all three starts it reporting
-again.
+agent stops reporting at once. That holds for a lease it asked for because of a
+create too. It asks again at half that lease's lifetime, when it is restarted,
+or for a create it had already taken, and a lease that grants all three starts
+it reporting again.
 It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
@@ -784,9 +785,12 @@ same way.
 A create names a sandbox and the policy it runs under: a scope, a revision and
 a digest. The agent starts the sandbox only under that policy, as its lease
 carries it. It looks for the entry with that scope and revision in the lease it
-holds, and the digest must be the entry's. When the lease does not carry it,
-the agent asks for one new lease and looks again. When neither carries it, it
-starts nothing and answers failed with `policy_not_loaded`. It never takes
+holds, and the digest must be the entry's. When the lease does not carry it, or
+no longer grants `report`, `contain` and `manage`, the agent asks for one new
+lease and looks again. When neither carries it, or the new lease does not grant
+all three, it starts nothing and answers failed with `policy_not_loaded`. Just
+before the start it checks again that the lease it holds is unexpired and grants
+all three, and answers the same way when it does not. It never takes
 another policy, or another revision, in its place, and a create that names no
 policy is answered the same way. It answers `policy_not_loaded` too for a
 policy that holds anything but egress rules, whose egress has no `default`, or
