@@ -467,12 +467,19 @@ that vends is refused when the profile or `BRIG_FORWARD_ENV` also hands the
 guest `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
 `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_CONFIG_FILE`,
 `AWS_SHARED_CREDENTIALS_FILE`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
-`AWS_ROLE_ARN`, or an `AWS_CONTAINER_*` variable. It is also refused when
+`AWS_ROLE_ARN`, or an `AWS_CONTAINER_*` variable. A profile or
+`BRIG_FORWARD_ENV` that sets `HOME` to anything but the guest home is
+refused too, since `HOME` moves `~/.aws` away from the guest home that Brig
+checks. It is also refused when
 `~/.aws` would be in the guest: a guest home that already holds
 `.aws/credentials` or `.aws/config` (for example `--home ~`), or a profile
 volume, `files:` binding, onboarding file or host config seed at `.aws`, a
 host config seed into the guest home itself, or a seed copied from your own
-`~/.aws` or a directory that holds it. Brig compares `.aws` as a macOS file
+`~/.aws` or a directory that holds it. Brig checks the guest home when a
+sandbox boots on it, or when a run recreates one, and not when a run or
+`brig sh` attaches to a sandbox that is running: a `.aws/credentials` that
+`aws configure` wrote in that guest is an identity the guest made, not one
+the host handed it. Brig compares `.aws` as a macOS file
 system can: with the case folded, and with a letter that is not ASCII taken
 for the ASCII letters it could fold into. The CLI's own cache in
 `~/.aws/cli`, which the
@@ -668,7 +675,10 @@ Brig compares `.config/gcloud` and `.config` as a macOS file system can:
 with the case folded, and with a letter that is not ASCII taken for the
 ASCII letters it could fold into.
 The rest of `.config/gcloud`, which gcloud in the guest writes itself, is
-allowed.
+allowed. Brig checks the guest home when a sandbox boots on it, or when a
+run recreates one, and not when a run or `brig sh` attaches to a
+sandbox that is running: a login that `gcloud auth login` made in that guest
+is an identity the guest made, not one the host handed it.
 
 These checks cover what the host hands the guest. A guest that gets another
 identity in some other way, such as `gcloud auth login` in the guest, still

@@ -273,7 +273,10 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			}
 		}()
 	}
-	if err := c.PrepareWorkspace(); err != nil {
+	// A home that holds a cloud identity is refused here only when no sandbox
+	// is up on it, so a refused boot writes nothing. One that is up may only
+	// be attached to; see prepareWorkspace, and bootRefusal below.
+	if err := c.prepareWorkspace(func() (bool, error) { return c.Runtime.Running(c.VMName) }); err != nil {
 		return err
 	}
 	// Before the sandbox exists, not only before delivery: a container runtime
@@ -446,6 +449,15 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// This run boots the sandbox, so a relaxation decided for the boot that
 	// was up at Load is decided again, before anything reads the routes.
 	c.relaxForBoot()
+	// Every path from here boots, a first boot or the recreate of a running
+	// sandbox, and the new guest's SDK reads the home before the route,
+	// whoever wrote the identity there. prepareWorkspace let a home with one
+	// through for a sandbox that was up, and that sandbox may have stopped
+	// since. Refused before a running sandbox is stopped, so the sessions
+	// using it keep it.
+	if err := c.bootRefusal(); err != nil {
+		return err
+	}
 	// The boot this run replaces, read before its guest is removed. Another
 	// run of the name can boot and record its own boot before endOldBoot
 	// drops this one, and that record must stay. See endOldBoot.

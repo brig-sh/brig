@@ -264,23 +264,30 @@ var awsShadowVars = []string{
 
 // awsShadowRefusal refuses a run with a route that vends when the guest
 // would also get a variable from awsShadowVars, from the profile or
-// BRIG_FORWARD_ENV.
+// BRIG_FORWARD_ENV. It refuses HOME too, unless it is the guest home itself:
+// HOME moves ~/.aws, and the checks of the profile and of the workspace look
+// only at the guest home's, so an identity under another HOME would win over
+// the route unchecked.
 func (c *Config) awsShadowRefusal() error {
 	if !c.vends() {
 		return nil
 	}
 	var shadow []string
-	for _, name := range bindingNames(c.Env) {
-		if slices.Contains(awsShadowVars, name) && !slices.Contains(shadow, name) {
-			shadow = append(shadow, name)
+	for _, b := range c.Env {
+		if (slices.Contains(awsShadowVars, b.Name) || c.movesHome(b)) && !slices.Contains(shadow, b.Name) {
+			shadow = append(shadow, b.Name)
 		}
 	}
 	if len(shadow) == 0 {
 		return nil
 	}
-	return fmt.Errorf("policy %s declares a route that vends AWS keys, and %s also hands the guest %s, "+
+	msg := fmt.Sprintf("policy %s declares a route that vends AWS keys, and %s also hands the guest %s, "+
 		"which the AWS SDKs read before the route; remove it from the profile and BRIG_FORWARD_ENV, "+
 		"or detach the policy", c.vendList(), c.subject(), strings.Join(shadow, ", "))
+	if slices.Contains(shadow, "HOME") {
+		msg += "; HOME must be the guest home, " + c.Profile.GuestHome
+	}
+	return errors.New(msg)
 }
 
 // vends reports whether this run has a route that vends.

@@ -184,7 +184,26 @@ func Marker(dir string) (string, error) {
 // however long it has been running, so the whole of it goes through one
 // [workspaceRoot] rather than through paths joined onto c.Workspace. See
 // rootio.go for what that buys.
+//
+// It refuses a guest home that holds a cloud identity, as a boot does. See
+// prepareWorkspace for the run that attaches to a sandbox already up.
 func (c *Config) PrepareWorkspace() error {
+	return c.prepareWorkspace(nil)
+}
+
+// prepareWorkspace is PrepareWorkspace, except that a guest home that holds
+// a cloud identity is let through when up says a sandbox is running on it.
+// The checks are about what a new guest's SDK reads at boot, and an identity
+// in the home of a guest that is running is one that guest wrote itself, with
+// `aws configure` or `gcloud auth login`, not one the host handed it.
+// Refusing it here refused every later sh and exec on the sandbox. A recreate
+// of that sandbox is a boot, and EnsureRunning refuses it there.
+//
+// up is asked only for a home the checks refuse, so a run on any other home
+// asks the runtime nothing before the place it always has. A runtime that
+// cannot say is taken as nothing running: the run would refuse to boot over
+// it anyway.
+func (c *Config) prepareWorkspace(up func() (bool, error)) error {
 	if strings.ContainsAny(c.Workspace, " \t") {
 		return fmt.Errorf("workspace path must not contain spaces: %s", c.Workspace)
 	}
@@ -195,11 +214,13 @@ func (c *Config) PrepareWorkspace() error {
 	defer func() { _ = r.Close() }()
 
 	// Before anything is seeded, so a refused run writes nothing.
-	if err := c.awsWorkspaceRefusal(r); err != nil {
-		return err
-	}
-	if err := c.gcpWorkspaceRefusal(r); err != nil {
-		return err
+	if err := c.workspaceRefusal(r); err != nil {
+		if up == nil {
+			return err
+		}
+		if running, askErr := up(); askErr != nil || !running {
+			return err
+		}
 	}
 	if err := c.seedHostConfig(r); err != nil {
 		return err
@@ -219,6 +240,29 @@ func (c *Config) PrepareWorkspace() error {
 		return err
 	}
 	return r.writeIfChanged(markerFile, marker+"\n", 0o644)
+}
+
+// workspaceRefusal refuses a boot whose guest home holds an AWS or gcloud
+// identity file that a route of this run would lose to. See
+// awsWorkspaceRefusal and gcpWorkspaceRefusal.
+func (c *Config) workspaceRefusal(r *workspaceRoot) error {
+	if err := c.awsWorkspaceRefusal(r); err != nil {
+		return err
+	}
+	return c.gcpWorkspaceRefusal(r)
+}
+
+// bootRefusal is workspaceRefusal through a root of its own, for the moment
+// EnsureRunning knows it boots. prepareWorkspace let a home with an identity
+// through for a sandbox that was up, which the run may recreate, or which may
+// have stopped by the time the run decides to boot.
+func (c *Config) bootRefusal() error {
+	r, err := c.openWorkspace()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	return c.workspaceRefusal(r)
 }
 
 // seedOnboarding makes a fresh workspace usable without an interactive login,
