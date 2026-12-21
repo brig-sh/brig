@@ -536,6 +536,112 @@ func TestManagedKillDoesNotWaitForASlowStop(t *testing.T) {
 	}
 }
 
+// managedNamed is a managed command of kind for ubuntu@name, valid for ten
+// minutes from the clock's now.
+func (m *managedCmdEnv) managedNamed(id, kind, name string) controlroom.Command {
+	now := m.clock.now()
+	stmt := managedStmtNamed(id, kind, name, now, now.Add(10*time.Minute))
+	return delivered(id, stmt, m.signer.Sign(stmt))
+}
+
+// killOf makes sandbox one a kill can act on, and returns a kill of it.
+func (m *managedCmdEnv) killOf(t *testing.T, id, sandbox string) controlroom.Command {
+	t.Helper()
+	sandboxes := map[string]bool{sandbox: true}
+	m.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return sandboxes }), nil }, "hull")
+	m.cfg.boots = func() map[string]bootInfo { return map[string]bootInfo{sandbox: {BootedAt: testBoot}} }
+	journal(t, m.stateDir, sandbox, m.deployment)
+	m.cfg.contain.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+	stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": sandbox})
+	return delivered(id, stmt, m.signer.Sign(stmt))
+}
+
+// whileStopHangs runs the agent with a stop of ubuntu@build-1 that hangs,
+// delivers queued behind it, calls then once those have had many polls' time
+// to reach their locks, and waits for cond. The stop hangs until cond held or
+// the wait for it ran out.
+func (m *managedCmdEnv) whileStopHangs(t *testing.T, queued []controlroom.Command, then func(), cond func() bool) {
+	t.Helper()
+	m.release = make(chan struct{})
+	m.deliver(m.managedNamed(cid("hung"), hoststmt.ManagedStop, "build-1"))
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool { return len(m.ops()) == 1 })
+	if ok {
+		m.deliver(queued...)
+		settled := m.polls() + len(queued) + 50
+		ok = waitFor(t, func() bool { return m.polls() >= settled })
+	}
+	if ok {
+		then()
+		ok = waitFor(t, cond)
+	}
+	ops := m.ops()
+	close(m.release)
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("not answered while a stop hung: results = %+v\n%s", m.results(), m.out)
+	}
+	if len(ops) != 1 {
+		t.Errorf("ops = %q while the stop hung, want only that stop", ops)
+	}
+}
+
+// answered reports whether id has a confirmed result.
+func (m *managedCmdEnv) answered(id string) bool {
+	for _, r := range m.results() {
+		if r.id == id && r.payload.Confirmed {
+			return true
+		}
+	}
+	return false
+}
+
+// A stop that waits for another sandbox's hung stop does not hold up a kill
+// of its own sandbox: nothing acts on that sandbox yet.
+func TestManagedKillDoesNotWaitForAQueuedStopOfItsSandbox(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	kill := m.killOf(t, "k1", "brig-ubuntu-build-2")
+	m.whileStopHangs(t,
+		[]controlroom.Command{m.managedNamed(cid("queued"), hoststmt.ManagedStop, "build-2")},
+		func() { m.deliver(kill) },
+		func() bool { return m.answered("k1") })
+}
+
+// Stops queued behind a hung one fill the managed commands' slots, and a
+// kill delivered then is still taken.
+func TestManagedKillIsTakenWhileStopsFillTheirSlots(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	kill := m.killOf(t, "k1", "brig-a")
+	var stops []controlroom.Command
+	for i := range maxManagedInFlight {
+		name := fmt.Sprint("queued-", i)
+		stops = append(stops, m.managedNamed(cid(name), hoststmt.ManagedStop, name))
+	}
+	// Delivered once: a kill dropped at the bound would never be answered.
+	m.whileStopHangs(t, stops,
+		func() { m.deliver(kill) },
+		func() bool { return m.answered("k1") })
+}
+
+// A stop answered before and delivered again gets its stored answer while a
+// stop of another sandbox hangs: it runs nothing, so it waits for no turn.
+func TestManagedStoredAnswerDoesNotWaitForAHungStop(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	again := m.managedNamed(cid("again"), hoststmt.ManagedStop, "build-2")
+	if err := newManagedJournal(m.stateDir, managedConnector).append(managedEntry{
+		ID: cid("again"), State: managedDone, NotAfter: m.clock.now().Add(10 * time.Minute),
+		Result: &managedResult{Confirmed: true, Detail: "stored"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m.whileStopHangs(t, nil,
+		func() { m.deliver(again) },
+		func() bool { return m.answered(cid("again")) })
+}
+
 // On a managed host a kill is a laptop's statement, answered with a laptop's
 // payload, and permitted by the managed lease alone: no person's consent is
 // on the record, and none is asked.
