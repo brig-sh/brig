@@ -374,8 +374,9 @@ func TestManagedCreateAppendsTheLinkLocalDeny(t *testing.T) {
 	}
 }
 
-// The record is written 0600 in a 0700 directory before the boot, and holds
-// the signed lease that carried the entry, which verifies again from it.
+// The record is written 0600 in a 0700 directory before the boot, is marked
+// started only once the start has returned, and holds the signed lease that
+// carried the entry, which verifies again from it.
 func TestManagedCreateWritesTheSandboxRecord(t *testing.T) {
 	c := newCreateEnv(t)
 	c.leaseWith(policyEntry("web", 3, webSpec))
@@ -386,7 +387,12 @@ func TestManagedCreateWritesTheSandboxRecord(t *testing.T) {
 			if _, ok, err := recs.read(managedSandbox); !ok || err != nil {
 				t.Errorf("no record before the boot: %v", err)
 			}
-			return start()
+			err := start()
+			// The runtime lists the sandbox now, and the start is not over.
+			if r, ok, rerr := recs.read(managedSandbox); !ok || rerr != nil || r.Started {
+				t.Errorf("the record during the start is %+v (%v), want it not marked started", r, rerr)
+			}
+			return err
 		}
 	}
 	cmd, _ := c.createCommand(cid("c1"), "policy:web", 3, specDigest(webSpec))
@@ -406,6 +412,9 @@ func TestManagedCreateWritesTheSandboxRecord(t *testing.T) {
 	rec, ok, err := recs.read(managedSandbox)
 	if !ok || err != nil {
 		t.Fatalf("record not read: %v", err)
+	}
+	if !rec.Started {
+		t.Error("the record of a started sandbox is not marked started")
 	}
 	if rec.Command != cid("c1") || rec.Sandbox != managedSandbox || rec.SandboxRef != "ubuntu@build-1" ||
 		rec.Policy != "policy:web" || rec.PolicyRevision != 3 || rec.PolicyDigest != specDigest(webSpec) {
@@ -665,24 +674,29 @@ func TestManagedExpiredCreateNeverBoots(t *testing.T) {
 }
 
 // A create accepted and never done is reconciled from the runtime: a
-// sandbox running under a record of this command confirms; one this
-// command's record names but not running is removed and the create runs
-// again while it is valid, or is answered failed after; and one recorded
-// for another command is never removed.
+// sandbox running under a record of this command marked started confirms,
+// with no second start; one this command's record names but not running, or
+// running with no mark, is removed and the create runs again while it is
+// valid, or is answered failed after; and one recorded for another command
+// is never removed.
 func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		state     string // what the runtime lists; "" is nothing
 		recordFor string // the command the record names; "" is no record
+		started   bool   // the record is marked started
 		advance   time.Duration
 		confirmed bool
 		removed   bool
 		starts    int
 	}{
-		{name: "running and recorded", state: "running", recordFor: "c1", confirmed: true},
+		{name: "running and marked started", state: "running", recordFor: "c1", started: true, confirmed: true},
+		{name: "running, not marked", state: "running", recordFor: "c1", confirmed: true, removed: true, starts: 1},
+		{name: "running, not marked, expired", state: "running", recordFor: "c1", advance: time.Hour, removed: true},
+		{name: "stopped and marked started", state: "exited", recordFor: "c1", started: true, confirmed: true, removed: true, starts: 1},
 		{name: "stopped and recorded", state: "exited", recordFor: "c1", confirmed: true, removed: true, starts: 1},
 		{name: "nothing there", recordFor: "c1", confirmed: true, starts: 1},
-		{name: "recorded for another command", state: "running", recordFor: "c0"},
+		{name: "recorded for another command", state: "running", recordFor: "c0", started: true},
 		{name: "not recorded", state: "running"},
 		{name: "stopped and recorded, expired", state: "exited", recordFor: "c1", advance: time.Hour, removed: true},
 	} {
@@ -702,7 +716,7 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 			if tc.recordFor != "" {
 				if err := newSandboxRecords(c.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid(tc.recordFor),
 					Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1", Policy: "policy:web", PolicyRevision: 1,
-					PolicyDigest: specDigest(webSpec)}); err != nil {
+					PolicyDigest: specDigest(webSpec), Started: tc.started}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -728,6 +742,43 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 				t.Errorf("journal = %+v, want the accepted line and a done line", lines)
 			}
 		})
+	}
+}
+
+// A started sandbox whose record cannot be marked so is not confirmed: a
+// restart would take it for a failed start. It is removed with its record.
+func TestManagedCreateNotMarkedStartedIsNotConfirmed(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	path := filepath.Join(newSandboxRecords(c.stateDir, managedConnector).dir, managedSandbox+".json")
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.alter = func(l *loadedSandbox) {
+		start := l.start
+		l.start = func() error {
+			// A link planted at the record's path is what the write refuses.
+			if err := errors.Join(os.Remove(path), os.Symlink(outside, path)); err != nil {
+				t.Error(err)
+			}
+			return start()
+		}
+	}
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "could not be marked") {
+		t.Errorf("result %s, want failed for the mark", c.results()[0].raw)
+	}
+	if got := c.ops(); !slices.Equal(got, []string{"remove " + managedSandbox}) {
+		t.Errorf("ops = %q, want one remove", got)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the record's path still holds something (%v)", err)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "kept" {
+		t.Errorf("the file outside holds %q", b)
 	}
 }
 
