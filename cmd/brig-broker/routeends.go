@@ -99,6 +99,15 @@ func checkNotAfter(rt injector.Route, expanded v1alpha1.Route, now time.Time) er
 	return nil
 }
 
+// hasRouteEnd reports whether the route k of sandbox id has an end on record
+// that has not expired.
+func (s *server) hasRouteEnd(id string, k routeKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.routeEnds[id][k]
+	return ok && !expired(r, s.clock())
+}
+
 // errCannotEnd refuses to end a route in a mode that a divert handler
 // serves. Its connections never reach the route handler, which is what
 // refuses a route that ended.

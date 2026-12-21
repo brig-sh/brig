@@ -605,6 +605,13 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
 			return
 		}
+		// A route with an end on record that has moved to a mode a divert
+		// handler serves would be served past that end: refused.
+		if !expanded.Mode.AtBrigInternal() && s.hasRouteEnd(req.ID, routeKey{rt.Policy, expanded.Name}) {
+			http.Error(w, fmt.Sprintf("sandbox %s: %v, and it has an end on record", req.ID, errCannotEnd(expanded)),
+				http.StatusBadRequest)
+			return
+		}
 		sb.Routes = append(sb.Routes, broker.Route{Policy: rt.Policy, Route: expanded})
 	}
 	if err := s.refuseHostRoutes(r.Context(), sb); err != nil {

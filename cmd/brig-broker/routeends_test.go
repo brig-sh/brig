@@ -497,6 +497,24 @@ func TestADeadlineTheBrokerCannotKeepIsRefused(t *testing.T) {
 	r.wantServed(t, "github", r.mint(t, "brig-a", "github"))
 }
 
+// A route with an end on record that moves to a mode a divert handler serves
+// is refused, with or without a deadline: the divert handler would serve it
+// past its end.
+func TestARouteWithAnEndCannotMoveToADivertMode(t *testing.T) {
+	r := newEndsRig(t)
+	relayMode(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	if _, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"}}); err != nil {
+		t.Fatal(err)
+	}
+	sb := relaxed(nil)
+	sb.Routes[0].Route.Mode = "relay"
+	sb.Modes = map[v1alpha1.RouteMode]json.RawMessage{"relay": json.RawMessage(`{}`)}
+	wantRefusal(t, r.client.AddSandbox(sb), http.StatusBadRequest, "has an end on record")
+	r.wantEnded(t, "")
+}
+
 // A route that has ended is not checked at registration, so a login that
 // lapsed since does not refuse the routes beside it.
 func TestAnEndedRouteIsNotCheckedAtRegistration(t *testing.T) {
