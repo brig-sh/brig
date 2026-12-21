@@ -17,6 +17,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // reasonWrongCommand answers a verified statement delivered under an id
@@ -124,6 +125,9 @@ type managedCommander struct {
 	list func() ([]brigruntime.Instance, error)
 	// records are the records of the sandboxes this agent created.
 	records sandboxRecords
+	// recordBoot writes the run journal line of a boot a create made, under
+	// the entry of the lease the create named.
+	recordBoot func(hostlease.ManagedLease, hostlease.ManagedPolicy, wrap.BootedRun)
 
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and

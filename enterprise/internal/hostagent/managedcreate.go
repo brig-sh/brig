@@ -49,6 +49,9 @@ type createRequest struct {
 	CPUs     int64
 	MemMB    int64
 	Policies *wrap.PolicySet
+	// Booted is told of the boot as soon as the runtime made it, before the
+	// guest answers.
+	Booted func(wrap.BootedRun)
 }
 
 // loadedSandbox is a sandbox the loader resolved and has not started. The
@@ -99,6 +102,9 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 		Policies:  req.Policies,
 		Booted: func(b wrap.BootedRun) {
 			o.logf("the runtime started sandbox %s", b.Sandbox)
+			if req.Booted != nil {
+				req.Booted(b)
+			}
 		},
 	}, full)
 	if err != nil {
@@ -357,7 +363,11 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		}
 		return fail("a sandbox named %s is already on this host; it is not replaced, and nothing was started", cmd.Sandbox)
 	}
-	loaded, err := m.load(createRequest{Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set})
+	loaded, err := m.load(createRequest{Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
+		// The run journal binds the sandbox to this deployment. Without its
+		// line the agent would leave the sandbox out of its reports and
+		// refuse a kill or a credential revoke for it as unknown.
+		Booted: func(b wrap.BootedRun) { m.recordBoot(lease, entry, b) }})
 	if err != nil {
 		return fail("the sandbox could not be prepared, so nothing was started: %s", cleanReason(err))
 	}
