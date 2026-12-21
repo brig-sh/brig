@@ -1,0 +1,609 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	"github.com/brig-sh/brig/internal/policy"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
+)
+
+// webSpec is the spec of the policy the create tests lease: egress alone,
+// filtered, reaching one host.
+const webSpec = `{"egress":{"allow":[{"host":"example.com"}],"default":"deny"}}`
+
+// specDigest is the digest a lease entry carries for spec.
+func specDigest(spec string) string {
+	sum := sha256.Sum256([]byte(spec))
+	return hex.EncodeToString(sum[:])
+}
+
+// policyEntry is one entry of a managed lease's policies: policy:<slug> at
+// revision rev with spec as its document's spec.
+func policyEntry(slug string, rev int64, spec string) map[string]any {
+	return map[string]any{
+		"scope": "policy:" + slug, "revision": rev, "digest": specDigest(spec), "head_seq": 0,
+		"document": map[string]any{
+			"apiVersion": v1alpha1.APIVersion, "kind": v1alpha1.Kind,
+			"metadata": map[string]any{"name": slug}, "spec": json.RawMessage(spec),
+		},
+	}
+}
+
+// fakeSandboxes is a runtime whose list the test and the fake load write.
+type fakeSandboxes struct {
+	mu sync.Mutex
+	m  map[string]string // name to state
+}
+
+func (f *fakeSandboxes) set(name, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if state == "" {
+		delete(f.m, name)
+		return
+	}
+	f.m[name] = state
+}
+
+func (f *fakeSandboxes) List() ([]brigruntime.Instance, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []brigruntime.Instance
+	for name, state := range f.m {
+		out = append(out, brigruntime.Instance{Name: name, State: state})
+	}
+	return out, nil
+}
+
+func (f *fakeSandboxes) Stop(string) error { return nil }
+func (f *fakeSandboxes) Running(name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.m[name] == "running", nil
+}
+
+// createEnv is a managed host whose runtime is a fakeSandboxes and whose
+// load records what it is asked and starts nothing but an entry in the
+// fake list. No VM boots.
+type createEnv struct {
+	*managedCmdEnv
+	rt *fakeSandboxes
+
+	cmu     sync.Mutex
+	loads   []createRequest
+	started int
+	// alter, when set, changes what the fake load resolved.
+	alter func(*loadedSandbox)
+}
+
+func newCreateEnv(t *testing.T) *createEnv {
+	t.Helper()
+	c := &createEnv{managedCmdEnv: newManagedCmdEnv(t), rt: &fakeSandboxes{m: map[string]string{}}}
+	c.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return c.rt, nil }, "hull")
+	c.cfg.contain.load = c.load
+	// A remove takes the sandbox out of the list, as the runtime would.
+	c.cfg.contain.remove = func(sandbox string) readBack {
+		c.mu.Lock()
+		c.ran = append(c.ran, "remove "+sandbox)
+		c.mu.Unlock()
+		c.rt.set(sandbox, "")
+		return readBack{State: stateAbsent, Confirmed: true}
+	}
+	return c
+}
+
+func (c *createEnv) load(req createRequest) (*loadedSandbox, error) {
+	c.cmu.Lock()
+	c.loads = append(c.loads, req)
+	alter := c.alter
+	c.cmu.Unlock()
+	name := "brig-" + req.Profile + "-" + req.Name
+	l := &loadedSandbox{
+		Sandbox: name,
+		Network: "isolated",
+		Egress:  policy.Merge(req.Policies.Docs),
+		start: func() error {
+			c.cmu.Lock()
+			c.started++
+			c.cmu.Unlock()
+			c.rt.set(name, "running")
+			return nil
+		},
+	}
+	if alter != nil {
+		alter(l)
+	}
+	return l, nil
+}
+
+func (c *createEnv) counts() (loads, started int) {
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	return len(c.loads), c.started
+}
+
+// leaseWith makes every lease the room signs carry entries.
+func (c *createEnv) leaseWith(entries ...any) {
+	c.mr.mu.Lock()
+	defer c.mr.mu.Unlock()
+	c.mr.policies = func(int) []any { return entries }
+}
+
+// createArgs are the args of a create of ubuntu@NAME naming the policy
+// triple given.
+func createArgs(ref string, rev int64, digest string) string {
+	return fmt.Sprintf(`{"cpus":1,"mem_mb":512,"name":"NAME","policy":"%s","policy_digest":"%s","policy_revision":%d,"profile":"ubuntu"}`,
+		ref, digest, rev)
+}
+
+// createCommand is a create of ubuntu@build-1 naming the triple, signed by
+// the deployment and valid for ten minutes from the clock's now.
+func (c *createEnv) createCommand(id, ref string, rev int64, digest string) (controlroom.Command, []byte) {
+	now := c.clock.now()
+	stmt := managedStmtArgs(id, hoststmt.ManagedCreate, "build-1", createArgs(ref, rev, digest), now, now.Add(10*time.Minute))
+	return delivered(id, stmt, c.signer.Sign(stmt)), stmt
+}
+
+// managedPayload decodes a result as the managed shape it is sent in.
+func managedPayload(t *testing.T, r roomResult) managedResult {
+	t.Helper()
+	var p managedResult
+	if err := json.Unmarshal([]byte(r.raw), &p); err != nil {
+		t.Fatalf("the result does not parse: %v", err)
+	}
+	if bytes.Contains([]byte(r.raw), []byte(`"refused"`)) {
+		t.Errorf("a managed result carries refused: %s", r.raw)
+	}
+	return p
+}
+
+// checkNotLoaded checks that a create was answered policy_not_loaded and
+// that nothing was loaded, started or recorded for it.
+func (c *createEnv) checkNotLoaded(t *testing.T, r roomResult) {
+	t.Helper()
+	got := managedPayload(t, r)
+	if got.Confirmed || got.Result.Failure != failurePolicyNotLoaded || got.Detail == "" || got.Result.Policy != "" {
+		t.Errorf("result %s, want failed with policy_not_loaded", r.raw)
+	}
+	if loads, started := c.counts(); loads != 0 || started != 0 {
+		t.Errorf("%d loads and %d starts, want none", loads, started)
+	}
+	if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+		t.Error("a sandbox record was written for a create that started nothing")
+	}
+}
+
+// A create whose policy the lease carries, with the digest it names, boots
+// once and confirms with the triple exactly as the statement named it. The
+// lease is not asked for again.
+func TestManagedCreateBootsUnderItsLeasedPolicy(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 3, webSpec))
+	cmd, stmt := c.createCommand(cid("c1"), "policy:web", 3, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if loads, started := c.counts(); loads != 1 || started != 1 {
+		t.Fatalf("%d loads and %d starts, want one of each\n%s", loads, started, c.out)
+	}
+	r := c.results()[0]
+	got := managedPayload(t, r)
+	want := managedRecord{Op: hoststmt.ManagedCreate, Sandbox: managedSandbox, Nonce: nonceOf(t, stmt),
+		Policy: "policy:web", PolicyRevision: 3, PolicyDigest: specDigest(webSpec)}
+	if !got.Confirmed || got.Detail == "" || got.Result != want {
+		t.Errorf("result %s, want confirmed with %+v", r.raw, want)
+	}
+	var inner map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(r.raw), &struct {
+		Result *map[string]json.RawMessage `json:"result"`
+	}{&inner})
+	if _, ok := inner["failure"]; ok {
+		t.Errorf("a confirmed create carries failure: %s", r.raw)
+	}
+	if n := c.mr.requests(); n != 1 {
+		t.Errorf("%d lease requests, want the agent's first alone", n)
+	}
+	c.cmu.Lock()
+	req := c.loads[0]
+	c.cmu.Unlock()
+	if req.Profile != "ubuntu" || req.Name != "build-1" || req.CPUs != 1 || req.MemMB != 512 || len(req.Policies.Docs) != 1 {
+		t.Errorf("load asked for %+v", req)
+	}
+	lines := managedJournalLines(t, c.stateDir)
+	if len(lines) != 2 || lines[0].State != managedAccepted || lines[1].State != managedDone {
+		t.Errorf("journal = %+v, want accepted then done", lines)
+	}
+}
+
+// The sandbox boots under the entry's egress with the link-local deny after
+// it. The deny is added to what is loaded, not to the lease: the lease kept
+// on disk is the bytes the deployment signed, and its entry is as signed.
+func TestManagedCreateAppendsTheLinkLocalDeny(t *testing.T) {
+	c := newCreateEnv(t)
+	spec := `{"egress":{"default":"deny","deny":[{"host":"bad.example.com"}]}}`
+	c.leaseWith(policyEntry("web", 1, spec))
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(spec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	c.cmu.Lock()
+	if len(c.loads) != 1 {
+		c.cmu.Unlock()
+		t.Fatalf("%d loads, want one", len(c.loads))
+	}
+	eg := c.loads[0].Policies.Docs[0].Spec.Egress
+	c.cmu.Unlock()
+	wantDeny := []v1alpha1.Rule{{Host: "bad.example.com"}, {CIDR: "169.254.0.0/16"}}
+	if eg == nil || eg.Default != v1alpha1.EgressDeny || !slices.Equal(eg.Deny, wantDeny) {
+		t.Errorf("loaded egress %+v, want the entry's deny then %v", eg, wantDeny)
+	}
+	kept, err := c.leases.VerifiedManaged(c.rec, c.clock.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := kept.SandboxPolicy("policy:web", 1, specDigest(spec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(e.Spec) != spec || len(e.Document.Spec.Egress.Deny) != 1 {
+		t.Errorf("the kept lease's entry changed: spec %s, deny %+v", e.Spec, e.Document.Spec.Egress.Deny)
+	}
+	if bytes.Contains(kept.Statement, []byte("169.254")) {
+		t.Errorf("the kept lease statement holds the agent's deny: %s", kept.Statement)
+	}
+	if _, err := hostlease.VerifyManagedLease(c.rec, kept.Statement, kept.Signature, kept.KeyID, c.clock.now()); err != nil {
+		t.Errorf("the kept lease no longer verifies: %v", err)
+	}
+}
+
+// The record is written 0600 in a 0700 directory before the boot, and holds
+// the signed lease that carried the entry, which verifies again from it.
+func TestManagedCreateWritesTheSandboxRecord(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 3, webSpec))
+	recs := newSandboxRecords(c.stateDir, managedConnector)
+	c.alter = func(l *loadedSandbox) {
+		start := l.start
+		l.start = func() error {
+			if _, ok, err := recs.read(managedSandbox); !ok || err != nil {
+				t.Errorf("no record before the boot: %v", err)
+			}
+			return start()
+		}
+	}
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 3, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	path := filepath.Join(recs.dir, managedSandbox+".json")
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 || !fi.Mode().IsRegular() {
+		t.Errorf("record mode %v, want a regular file 0600", fi.Mode())
+	}
+	if di, err := os.Stat(recs.dir); err != nil || di.Mode().Perm() != 0o700 {
+		t.Errorf("record directory mode %v (%v), want 0700", di.Mode(), err)
+	}
+	rec, ok, err := recs.read(managedSandbox)
+	if !ok || err != nil {
+		t.Fatalf("record not read: %v", err)
+	}
+	if rec.Command != cid("c1") || rec.Sandbox != managedSandbox || rec.SandboxRef != "ubuntu@build-1" ||
+		rec.Policy != "policy:web" || rec.PolicyRevision != 3 || rec.PolicyDigest != specDigest(webSpec) {
+		t.Errorf("record %+v", rec)
+	}
+	l, err := hostlease.VerifyManagedLease(c.rec, rec.LeaseStatement, rec.LeaseSignature, rec.LeaseKeyID, c.clock.now())
+	if err != nil {
+		t.Fatalf("the recorded lease does not verify: %v", err)
+	}
+	if _, err := l.SandboxPolicy("policy:web", 3, specDigest(webSpec)); err != nil {
+		t.Errorf("the recorded lease does not carry the entry: %v", err)
+	}
+	kept, _ := c.leases.VerifiedManaged(c.rec, c.clock.now())
+	if !bytes.Equal(kept.Statement, rec.LeaseStatement) {
+		t.Error("the recorded lease is not the one kept")
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(recs.dir)); len(entries) == 0 {
+		t.Error("the managed directory is empty")
+	}
+}
+
+// A policy missing from the lease held is looked for in one new lease, and
+// the create boots when that lease carries it.
+func TestManagedCreateTakesOneNewLeaseForAMissingPolicy(t *testing.T) {
+	c := newCreateEnv(t)
+	c.mr.mu.Lock()
+	c.mr.policies = func(n int) []any {
+		if n < 2 {
+			return []any{}
+		}
+		return []any{policyEntry("web", 3, webSpec)}
+	}
+	c.mr.mu.Unlock()
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 3, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); !got.Confirmed {
+		t.Errorf("result %s, want confirmed", c.results()[0].raw)
+	}
+	if n := c.mr.requests(); n != 2 {
+		t.Errorf("%d lease requests, want the first and one more", n)
+	}
+	if _, started := c.counts(); started != 1 {
+		t.Errorf("%d starts, want one", started)
+	}
+}
+
+// A policy neither the lease held nor one new lease carries is
+// policy_not_loaded, after one lease request only, and nothing boots. No
+// other policy of the lease is taken in its place.
+func TestManagedCreateStillMissingIsPolicyNotLoaded(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("other", 1, webSpec), policyEntry("web", 2, webSpec))
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 3, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	c.checkNotLoaded(t, c.results()[0])
+	if n := c.mr.requests(); n != 2 {
+		t.Errorf("%d lease requests, want the first and one more", n)
+	}
+}
+
+// A policy a managed sandbox may not run under is policy_not_loaded and
+// boots nothing: a digest other than the entry's, a spec with more than
+// egress, egress that does not filter, and an allow rule that reaches the
+// link-local range, an allow-all CIDR included.
+func TestManagedCreateRefusesAPolicyItMayNotRunUnder(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		spec   string
+		digest string // the digest the create names; "" is the entry's
+	}{
+		{name: "digest mismatch", spec: webSpec, digest: specDigest(`{"egress":{"default":"allow"}}`)},
+		{name: "non-egress key", spec: `{"egress":{"default":"deny"},"future":{"x":1}}`},
+		{name: "empty spec", spec: `{}`},
+		{name: "egress without default", spec: `{"egress":{"allow":[{"host":"example.com"}]}}`},
+		{name: "allows a link-local address", spec: `{"egress":{"allow":[{"cidr":"169.254.169.254/32"}],"default":"deny"}}`},
+		{name: "allows a wider range", spec: `{"egress":{"allow":[{"cidr":"169.0.0.0/8"}],"default":"deny"}}`},
+		{name: "allows everything", spec: `{"egress":{"allow":[{"cidr":"0.0.0.0/0"}],"default":"deny"}}`},
+		{name: "allows every IPv6 address", spec: `{"egress":{"allow":[{"cidr":"::/0"}],"default":"deny"}}`},
+		{name: "allows a link-local host", spec: `{"egress":{"allow":[{"host":"169.254.169.254"}],"default":"deny"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, tc.spec))
+			digest := tc.digest
+			if digest == "" {
+				digest = specDigest(tc.spec)
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, digest)
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			c.checkNotLoaded(t, c.results()[0])
+		})
+	}
+}
+
+// What wrap.Load resolved is checked before the boot: a name other than the
+// statement's, an unfiltered egress, a network that is not the sandbox's
+// own, or an egress without the link-local deny fails, and nothing starts.
+// These are not policy failures, so no failure key is sent.
+func TestManagedCreateChecksTheLoadedSandbox(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alter func(*loadedSandbox)
+	}{
+		{"name mismatch", func(l *loadedSandbox) { l.Sandbox = "brig-ubuntu-build-2" }},
+		{"unfiltered", func(l *loadedSandbox) { l.Egress = policy.Egress{} }},
+		{"shared network", func(l *loadedSandbox) { l.Network = "shared" }},
+		{"offline network", func(l *loadedSandbox) { l.Network = "none" }},
+		{"no link-local deny", func(l *loadedSandbox) { l.Egress.Deny = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			c.alter = tc.alter
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			r := c.results()[0]
+			got := managedPayload(t, r)
+			if got.Confirmed || got.Result.Failure != "" || got.Detail == "" {
+				t.Errorf("result %s, want failed with a detail and no failure key", r.raw)
+			}
+			if _, started := c.counts(); started != 0 {
+				t.Errorf("%d starts, want none", started)
+			}
+			if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+				t.Error("a record was written for a sandbox that failed its checks")
+			}
+		})
+	}
+}
+
+// A sandbox already on the runtime under the name, which this agent did not
+// create, is not taken over or replaced: the create fails and boots nothing.
+func TestManagedCreateRefusesATakenName(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	c.rt.set(managedSandbox, "exited")
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	r := c.results()[0]
+	if got := managedPayload(t, r); got.Confirmed || got.Result.Failure != "" {
+		t.Errorf("result %s, want failed with no failure key", r.raw)
+	}
+	if loads, started := c.counts(); loads != 0 || started != 0 {
+		t.Errorf("%d loads and %d starts, want none", loads, started)
+	}
+	if got := c.ops(); len(got) != 0 {
+		t.Errorf("ops ran: %q", got)
+	}
+}
+
+// A create the journal does not know, delivered at or after its not_after,
+// is answered expired and never boots.
+func TestManagedExpiredCreateNeverBoots(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	now := c.clock.now()
+	stmt := managedStmtArgs(cid("c1"), hoststmt.ManagedCreate, "build-1", createArgs("policy:web", 1, specDigest(webSpec)),
+		now.Add(-20*time.Minute), now.Add(-10*time.Minute))
+	c.deliver(delivered(cid("c1"), stmt, c.signer.Sign(stmt)))
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); got.Confirmed || got.Detail != "expired" {
+		t.Errorf("result %s, want expired", c.results()[0].raw)
+	}
+	if loads, started := c.counts(); loads != 0 || started != 0 {
+		t.Errorf("%d loads and %d starts, want none", loads, started)
+	}
+}
+
+// A create accepted and never done is reconciled from the runtime: a
+// sandbox running under a record of this command confirms; one this
+// command's record names but not running is removed and the create runs
+// again while it is valid, or is answered failed after; and one recorded
+// for another command is never removed.
+func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		state     string // what the runtime lists; "" is nothing
+		recordFor string // the command the record names; "" is no record
+		advance   time.Duration
+		confirmed bool
+		removed   bool
+		starts    int
+	}{
+		{name: "running and recorded", state: "running", recordFor: "c1", confirmed: true},
+		{name: "stopped and recorded", state: "exited", recordFor: "c1", confirmed: true, removed: true, starts: 1},
+		{name: "nothing there", recordFor: "c1", confirmed: true, starts: 1},
+		{name: "recorded for another command", state: "running", recordFor: "c0"},
+		{name: "not recorded", state: "running"},
+		{name: "stopped and recorded, expired", state: "exited", recordFor: "c1", advance: time.Hour, removed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			cmd, stmt := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			now := c.clock.now()
+			j := newManagedJournal(c.stateDir, managedConnector)
+			if err := j.append(managedEntry{Time: now, ID: cid("c1"), State: managedAccepted, Kind: hoststmt.ManagedCreate,
+				Sandbox: managedSandbox, Nonce: nonceOf(t, stmt), NotAfter: now.Add(10 * time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.state != "" {
+				c.rt.set(managedSandbox, tc.state)
+			}
+			if tc.recordFor != "" {
+				if err := newSandboxRecords(c.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid(tc.recordFor),
+					Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1", Policy: "policy:web", PolicyRevision: 1,
+					PolicyDigest: specDigest(webSpec)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.clock.add(tc.advance)
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			r := c.results()[0]
+			got := managedPayload(t, r)
+			if got.Confirmed != tc.confirmed {
+				t.Errorf("result %s, want confirmed %v", r.raw, tc.confirmed)
+			}
+			if tc.confirmed && (got.Result.Policy != "policy:web" || got.Result.PolicyRevision != 1 || got.Result.PolicyDigest != specDigest(webSpec)) {
+				t.Errorf("a confirmed create does not name its policy: %s", r.raw)
+			}
+			if removed := slices.Contains(c.ops(), "remove "+managedSandbox); removed != tc.removed {
+				t.Errorf("ops = %q, removed %v, want %v", c.ops(), removed, tc.removed)
+			}
+			if _, started := c.counts(); started != tc.starts {
+				t.Errorf("%d starts, want %d", started, tc.starts)
+			}
+			lines := managedJournalLines(t, c.stateDir)
+			if n := len(lines); n != 2 || lines[n-1].State != managedDone {
+				t.Errorf("journal = %+v, want the accepted line and a done line", lines)
+			}
+		})
+	}
+}
+
+// A stop or a remove whose sandbox_ref is not the one the sandbox was
+// created as is answered failed and not acted on; the record stays. One
+// whose ref matches acts, and a confirmed remove deletes the record.
+func TestManagedStopAndRemoveCheckTheSandboxRef(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	recs := newSandboxRecords(m.stateDir, managedConnector)
+	if err := recs.write(sandboxRecord{V: 1, Command: cid("c0"), Sandbox: managedSandbox, SandboxRef: "ubuntu-build@1"}); err != nil {
+		t.Fatal(err)
+	}
+	stop, _ := m.managedCommand(cid("s1"), hoststmt.ManagedStop)
+	remove, _ := m.managedCommand(cid("r1"), hoststmt.ManagedRemove)
+	m.deliver(stop, remove)
+	m.runUntil(t, func() bool { return len(m.results()) == 2 })
+	if got := m.ops(); len(got) != 0 {
+		t.Errorf("ops ran on a sandbox created as another ref: %q", got)
+	}
+	for _, r := range m.results() {
+		if got := managedPayload(t, r); got.Confirmed || got.Result.Failure != "" {
+			t.Errorf("result %s, want failed", r.raw)
+		}
+	}
+	if _, ok, _ := recs.read(managedSandbox); !ok {
+		t.Error("the record was deleted by a refused command")
+	}
+
+	m2 := newManagedCmdEnv(t)
+	recs2 := newSandboxRecords(m2.stateDir, managedConnector)
+	if err := recs2.write(sandboxRecord{V: 1, Command: cid("c0"), Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1"}); err != nil {
+		t.Fatal(err)
+	}
+	remove2, _ := m2.managedCommand(cid("r2"), hoststmt.ManagedRemove)
+	m2.deliver(remove2)
+	m2.runUntil(t, func() bool { return len(m2.results()) == 1 })
+	if got := m2.ops(); len(got) != 1 || got[0] != "remove "+managedSandbox {
+		t.Errorf("ops = %q, want the remove", got)
+	}
+	if got := managedPayload(t, m2.results()[0]); !got.Confirmed {
+		t.Errorf("result %s, want confirmed", m2.results()[0].raw)
+	}
+	if _, ok, err := recs2.read(managedSandbox); ok || err != nil {
+		t.Errorf("the record is still there after a confirmed remove (%v)", err)
+	}
+}
+
+// managedPolicySet appends the deny to a copy: the entry it was given, which
+// shares memory with the lease, is unchanged.
+func TestManagedPolicySetLeavesTheEntryAlone(t *testing.T) {
+	deny := make([]v1alpha1.Rule, 1, 4)
+	deny[0] = v1alpha1.Rule{Host: "a.example.com"}
+	e := hostlease.ManagedPolicy{
+		Scope: "policy:web", Revision: 1, Spec: json.RawMessage(`{"egress":{"default":"deny"}}`),
+		Document: policy.Policy{Spec: v1alpha1.PolicySpec{Egress: &v1alpha1.Egress{Default: v1alpha1.EgressDeny, Deny: deny}}},
+	}
+	set, err := managedPolicySet(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := set.Docs[0].Spec.Egress.Deny; len(got) != 2 || got[1].CIDR != linkLocalDeny {
+		t.Errorf("deny = %+v", got)
+	}
+	if len(e.Document.Spec.Egress.Deny) != 1 || deny[:2][1] != (v1alpha1.Rule{}) {
+		t.Errorf("the entry's deny list was written: %+v", deny[:2])
+	}
+}
