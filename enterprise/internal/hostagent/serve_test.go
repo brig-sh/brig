@@ -26,7 +26,8 @@ import (
 // managedRoom is a deployment that leases a managed host at the agent lease
 // route and takes the reporting routes through a fakeRoom. The lease it
 // signs runs for lifetime from the clock's now; with status set it answers
-// status and body instead.
+// status and body instead, and with hang set it answers nothing until the
+// agent gives up on the request.
 type managedRoom struct {
 	t        *testing.T
 	e        *env
@@ -37,6 +38,7 @@ type managedRoom struct {
 	mu     sync.Mutex
 	status int
 	body   string
+	hang   bool
 	asked  []time.Time
 }
 
@@ -55,6 +57,12 @@ func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if got := r.Header.Get("X-API-Key"); got != testHostKey {
 		m.t.Errorf("the lease request carried %q, not the host key", got)
+	}
+	if m.hang {
+		m.mu.Unlock()
+		<-r.Context().Done()
+		m.mu.Lock()
+		return
 	}
 	if m.status != 0 {
 		w.WriteHeader(m.status)
@@ -333,6 +341,136 @@ func TestServeStopsForGoodOnARefusal(t *testing.T) {
 				t.Errorf("%d heartbeats were sent with no lease", n)
 			}
 		})
+	}
+}
+
+// A host_revoked whose reason is contained or key_off ends the agent with an
+// error no restart fixes, which brig host serve exits 78 for, but leaves the
+// record unmarked: an administrator can release the host or turn its key back
+// on, and the agent systemd is then asked to start must find its record.
+func TestServeStopsButKeepsTheRecordWhenContainedOrKeyOff(t *testing.T) {
+	for _, c := range []struct {
+		reason string
+		want   error
+	}{
+		{"contained", hostlease.ErrContained},
+		{"key_off", hostlease.ErrKeyOff},
+	} {
+		t.Run(c.reason, func(t *testing.T) {
+			s := newServeEnv(t)
+			s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"`+c.reason+`"}}`)
+			done, _ := s.start(t)
+			err := ended(t, done)
+			if !errors.Is(err, ErrNoRestart) || !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, want %v that no restart fixes\n%s", err, c.want, s.out)
+			}
+			if errors.Is(err, hostlease.ErrRevoked) {
+				t.Errorf("err = %v reads as a revocation", err)
+			}
+			rec, lerr := s.store.Load(s.deployment)
+			if lerr != nil {
+				t.Fatalf("the record is gone: %v", lerr)
+			}
+			if rec.Revoked || !rec.RevokedAt.IsZero() {
+				t.Errorf("the record was marked revoked: %+v", rec)
+			}
+			if rec.HostKey != testHostKey {
+				t.Error("the record lost its host key")
+			}
+			if s.logged("revoked this host's enrollment") {
+				t.Errorf("the log says the host was revoked:\n%s", s.out)
+			}
+			if n := s.heartbeats(); n != 0 {
+				t.Errorf("%d heartbeats were sent with no lease", n)
+			}
+		})
+	}
+}
+
+// A refused heartbeat makes the next step ask the lease route at once, though
+// the held lease is far from half its lifetime: the route says whether the
+// refusal is for good.
+func TestServeAsksForALeaseAtOnceOnARefusedHeartbeat(t *testing.T) {
+	s := newServeEnv(t)
+	s.cfg.Heartbeat = 30 * time.Second
+	done, cancel := s.start(t)
+	if !waitFor(t, func() bool { return s.mr.requests() == 1 && s.logged("the gate is open") }) {
+		t.Fatalf("no lease was taken at start:\n%s", s.out)
+	}
+	s.mr.room.mu.Lock()
+	s.mr.room.status, s.mr.room.body = http.StatusForbidden, `{"error":{"code":"forbidden"}}`
+	s.mr.room.mu.Unlock()
+	// A minute into an hour's lease: no renewal is due for half an hour.
+	s.clock.add(31 * time.Second)
+	if !waitFor(t, func() bool { return s.logged("the deployment refused a heartbeat") }) {
+		t.Fatalf("the heartbeat was not refused:\n%s", s.out)
+	}
+	if !waitFor(t, func() bool { return s.mr.requests() == 2 }) {
+		t.Fatalf("lease requests = %d after a refused heartbeat, want 2\n%s", s.mr.requests(), s.out)
+	}
+	if !done.running() {
+		t.Fatalf("the agent ended: %v\n%s", done.err, s.out)
+	}
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A managed host takes no commands in this change: even with a laptop lease
+// left on disk that grants contain, and contain accepted on the record, the
+// agent never polls the command route.
+func TestServeTakesNoCommands(t *testing.T) {
+	s := newServeEnv(t)
+	s.grantLease(t, []string{hostlease.CapabilityReport, hostlease.CapabilityContain})
+	s.cfg.Heartbeat = 30 * time.Second
+	done, cancel := s.start(t)
+	if !waitFor(t, func() bool { return s.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", s.out)
+	}
+	// A commander polls once the first report is sent; let a heartbeat and
+	// many ticks go by.
+	before := s.heartbeats()
+	s.clock.add(31 * time.Second)
+	if !waitFor(t, func() bool { return s.heartbeats() > before }) {
+		t.Fatalf("no heartbeat:\n%s", s.out)
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	s.mr.room.mu.Lock()
+	polls := s.mr.room.polls
+	s.mr.room.mu.Unlock()
+	if polls != 0 {
+		t.Errorf("the managed agent polled for commands %d times", polls)
+	}
+	if s.logged("taking containment commands") {
+		t.Errorf("the managed agent started the command loop:\n%s", s.out)
+	}
+}
+
+// A signal that ends a lease request in flight ends the agent cleanly, and
+// logs no gate state for the request it cut off.
+func TestServeLogsNoGateStateForARequestItsStopEnded(t *testing.T) {
+	s := newServeEnv(t)
+	s.mr.mu.Lock()
+	s.mr.hang = true
+	s.mr.mu.Unlock()
+	done, cancel := s.start(t)
+	if !waitFor(t, func() bool { return s.mr.requests() == 1 }) {
+		t.Fatal("no lease was asked for")
+	}
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatalf("err = %v, want nil on a signal", err)
+	}
+	if s.logged("the gate is closed") || s.logged("context canceled") {
+		t.Errorf("the stop was logged as a gate state:\n%s", s.out)
+	}
+	if !s.logged("leaving the sandboxes running") {
+		t.Errorf("the log does not say why it stopped:\n%s", s.out)
 	}
 }
 

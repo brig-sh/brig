@@ -312,9 +312,10 @@ func (c Config) run(ctx context.Context) error {
 	if p.rec.Managed {
 		ml = c.managedLeaser(g.Leases, logf)
 	}
-	// A managed host takes no commands yet: the command loop would act on
-	// the contain commands its managed lease grants, and what a managed host
-	// runs on a command is decided where those commands are added.
+	// A managed host takes no commands in this change. Its commands come in
+	// a later one, and the commander is written for a laptop: it decides
+	// whether to act from the laptop lease and the person's answer, neither
+	// of which a managed host has, so it does not poll at all.
 	if ml != nil {
 		close(commandsDone)
 	} else if cmd := c.commander(stateDir, p, rs, g.Leases, logf); cmd != nil {
