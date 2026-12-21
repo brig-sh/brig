@@ -376,7 +376,16 @@ func bootRecords() map[string]bootInfo {
 // containPermitted reports whether the agent may take commands: the person
 // accepted at login and the kept lease, verified now, grants contain. A
 // declined or unasked consent wins over any lease.
+//
+// A managed host is the exception. No person owns the machine, so none is
+// asked: the managed lease the agent keeps is the permission, and commands
+// are taken only while it is unexpired and grants report, contain and
+// manage, which is when the managed gate is open.
 func containPermitted(rec hostlease.HostRecord, leases *hostlease.LeaseStore, now time.Time) bool {
+	if rec.Managed {
+		l, err := leases.VerifiedManaged(rec, now)
+		return err == nil && !l.Expired(now) && grantsAll(l)
+	}
 	if rec.Contain != hostlease.ContainAccepted {
 		return false
 	}
