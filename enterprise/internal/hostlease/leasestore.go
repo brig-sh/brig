@@ -235,6 +235,15 @@ func (s *LeaseStore) VerifiedManaged(rec HostRecord, now time.Time) (ManagedLeas
 	return VerifyManagedLease(rec, f.Statement, f.Signature, f.KeyID, now)
 }
 
+// ForgetManaged deletes the kept managed lease of the deployment and leaves
+// its other files. A file that is not there is fine.
+func (s *LeaseStore) ForgetManaged(deployment string) error {
+	if err := os.Remove(s.path("managed-lease", deployment)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // lock takes an exclusive flock on the host directory itself, so no lock file
 // is left behind, and returns the release. The lock covers one read and one
 // small write.
