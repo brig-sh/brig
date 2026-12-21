@@ -76,7 +76,10 @@ func TestFetchManagedLeaseMapsRefusals(t *testing.T) {
 		body   string
 		want   error
 	}{
-		{"revoked key", http.StatusUnauthorized, `{"error":{"code":"unauthorized"}}`, ErrRevoked},
+		{"revoked key", http.StatusUnauthorized, `{"success":false,"errors":"Invalid API key"}`, ErrRevoked},
+		{"401 with no body", http.StatusUnauthorized, ``, ErrUnreachable},
+		{"401 with an HTML body", http.StatusUnauthorized, `<html>Invalid API key</html>`, ErrUnreachable},
+		{"401 with another message", http.StatusUnauthorized, `{"success":false,"errors":"Session expired"}`, ErrUnreachable},
 		{"host revoked", http.StatusForbidden, `{"error":{"code":"host_revoked"}}`, ErrRevoked},
 		{"host revoked with a reason", http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"admin"}}`, ErrRevoked},
 		{"contained", http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`, ErrContained},
@@ -97,6 +100,9 @@ func TestFetchManagedLeaseMapsRefusals(t *testing.T) {
 			_, err := FetchManagedLease(context.Background(), managedDeps(srv), rec)
 			if !errors.Is(err, c.want) {
 				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+			if c.status == http.StatusUnauthorized && !strings.Contains(err.Error(), "HTTP 401") {
+				t.Errorf("err = %v, want it to name HTTP 401", err)
 			}
 			for _, other := range []error{ErrRevoked, ErrNotManagedHost, ErrNotLeasable, ErrUnreachable} {
 				if other != c.want && errors.Is(err, other) {
