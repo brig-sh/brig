@@ -854,8 +854,11 @@ that points the route at another upstream, drops the grants of the sandbox
 when the broker takes it. Until they are dropped the broker refuses them to
 the requests of the new registration, so the new upstream does not receive a
 value that was placed for the earlier one. A registration that the broker
-refuses changes nothing: the registration before it keeps serving, with its
-grants.
+refuses as not valid changes nothing: the registration before it keeps
+serving, with its grants. A registration of routes that the broker takes
+and then cannot open a socket for is answered with an error: the broker
+removes the routes of the sandbox, and the grants of those routes go with
+them.
 
 **What a grant is bound to.** A grant is bound to the registration of the
 sandbox under its name, and to one route or one MCP server of it. The broker

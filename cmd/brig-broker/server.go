@@ -722,11 +722,11 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.handler.AddSandbox(sb); err != nil {
-		// A refused registration changes nothing: the one before it keeps
-		// serving, and keeps its grants. Dropping them before this call
-		// revoked the grants of a sandbox whose routes did not change, its
-		// requests were refused with grant.missing, and whoever placed the
-		// grants was not told.
+		// A registration the Handler refuses changes nothing: the one before
+		// it keeps serving, and keeps its grants. Dropping them before this
+		// call revoked the grants of a sandbox whose routes did not change,
+		// its requests were refused with grant.missing, and whoever placed
+		// the grants was not told.
 		refused()
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -775,6 +775,10 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
+			// The Handler took this registration and the route grants of the
+			// one before it are already dropped, so nothing is left to keep:
+			// the routes go, and whoever registers them again places new
+			// grants. A grant of an MCP server goes with its own registration.
 			s.handler.RemoveSandbox(req.ID)
 			delete(s.sandboxes, req.ID)
 			delete(s.grantRoutes, req.ID)

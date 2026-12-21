@@ -1016,7 +1016,9 @@ every `brig sh` and exec into a running sandbox registers it again with the
 same routes, and would otherwise drop the grant each time. A registration
 of other routes that the broker refuses, such as one that names a route
 twice, changes nothing either: the registration before it keeps serving,
-and its grants stay. The broker knows a sandbox by its name and knows no
+and its grants stay. A registration that the broker takes and then cannot
+open a socket for is answered 500: the broker removes the routes of the
+sandbox, and the grants of those routes go with them. The broker knows a sandbox by its name and knows no
 boot of it. See [Granted credentials](security.md#granted-credentials) for
 what follows from that.
 
