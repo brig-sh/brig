@@ -24,6 +24,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -72,6 +73,11 @@ type Config struct {
 	// bootRecords. The view and the command loop's check before an op both
 	// read through it.
 	boots func() map[string]bootInfo
+	// nft runs nft for a managed host's guard; the default runs the host's.
+	nft nftRunner
+	// rootless reports whether nerdctl runs rootless here; the default is
+	// the runtime package's own answer.
+	rootless func() bool
 
 	// serve says the agent is brig host serve, which serves a managed host's
 	// record under systemd: run returns why it ended, for the exit status,
@@ -214,6 +220,12 @@ func (c Config) resolved() Config {
 	if c.boots == nil {
 		c.boots = bootRecords
 	}
+	if c.nft == nil {
+		c.nft = runNFT
+	}
+	if c.rootless == nil {
+		c.rootless = brigruntime.Rootless
+	}
 	if c.contain.boot == nil {
 		boots := c.boots
 		c.contain.boot = func(sandbox string) bootInfo { return boots()[sandbox] }
@@ -289,6 +301,21 @@ func (c Config) run(ctx context.Context) error {
 	}
 
 	rt, rtErr := c.runtime()
+	if p.rec.Managed {
+		// A managed host runs other people's sandboxes. Before the gate can
+		// open, the agent holds it to the runtimes it is built against and
+		// puts the host-wide guard in place, which holds whatever a sandbox's
+		// own egress policy says.
+		if err := managedRuntimeError(rt, rtErr, c.rootless); err != nil {
+			logf("not serving: %v", err)
+			return c.end(err)
+		}
+		if err := installGuard(ctx, c.nft); err != nil {
+			logf("not serving: %v", err)
+			return c.end(err)
+		}
+		logf("the nftables table %s %s drops guest traffic to %s/%d", guardFamily, guardTable, guardNet, guardLen)
+	}
 	if rtErr != nil {
 		rt = nil
 		logf("no runtime to list or stop sandboxes with: %s", cleanReason(rtErr))
@@ -501,6 +528,16 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			}
 			p = np
 			rs.rec.Store(&np.rec)
+			if managed {
+				// The guard is checked with the gate. One gone or changed is
+				// not put back here: the agent exits, and the restart systemd
+				// makes installs it again. It is left in place on any stop,
+				// as the sandboxes it guards keep running.
+				if err := checkGuard(ctx, c.nft); err != nil && ctx.Err() == nil {
+					logf("stopping: %v", err)
+					return err
+				}
+			}
 		}
 		// One read of the journal and the boot records and one listing of the
 		// runtime a tick; the filter, the liveness, the report and the snapshot

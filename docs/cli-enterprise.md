@@ -730,6 +730,22 @@ with the pinned signing key and keeps, and it renews the lease at half its
 lifetime. It sends a heartbeat every 30 seconds and reports the host's
 sandboxes. Unlike the agent a run starts, it never exits for being idle.
 
+It serves the runtimes whose sandbox networking it is built against: hull,
+and nerdctl run as root. On rootless nerdctl, on docker (a fallback to docker
+included), on any other runtime, or with none, it says which runtime it found
+and exits `78`.
+
+Before the gate opens, it installs a host-wide nftables table,
+`inet brig_managed_guard`. Its one chain is on the `forward` hook, and its one
+rule drops guest traffic to `169.254.0.0/16`, whatever a sandbox's own egress
+policy says, as defense in depth. The host's own requests do not pass the
+`forward` hook and are not touched. A restart replaces the table in one
+transaction, and a stop leaves it in place, as the sandboxes keep running. At
+each gate check, once a minute, the agent checks that the table and its rule
+are still as it installed them; if not, it exits `1`, and the restart installs
+the table again. The agent needs `CAP_NET_ADMIN` and the `nft` binary: if it
+cannot install the table it says what failed and exits `1`.
+
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
 seconds, doubling up to 10 minutes. It logs each change of that state once.
