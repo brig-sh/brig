@@ -122,7 +122,7 @@ type managedCommander struct {
 	records sandboxRecords
 	// recordBoot writes the run journal line of a boot a create made, under
 	// the entry of the lease the create named.
-	recordBoot func(hostlease.ManagedLease, hostlease.ManagedPolicy, wrap.BootedRun)
+	recordBoot func(hostlease.ManagedLease, hostlease.ManagedPolicy, wrap.BootedRun) error
 
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and
