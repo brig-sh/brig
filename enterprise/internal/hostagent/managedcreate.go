@@ -146,6 +146,11 @@ type sandboxRecord struct {
 	LeaseStatement []byte `json:"lease_statement"`
 	LeaseSignature []byte `json:"lease_signature"`
 	LeaseKeyID     string `json:"lease_key_id"`
+	// Started is set once the start has returned, with the guest answering,
+	// its secrets delivered and its plugin installs over. The runtime lists
+	// the sandbox as running before any of that, so only a record with this
+	// mark lets a create be confirmed.
+	Started bool `json:"started,omitempty"`
 }
 
 // maxSandboxRecord bounds a record read. A lease is a few kilobytes even with
@@ -394,6 +399,12 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if err := loaded.start(); err != nil {
 		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox did not start: "+cleanReason(err)))
 	}
+	// Marked before the read-back: a create is confirmed only with the mark
+	// on disk, here and in reconcileCreate alike.
+	rec.Started = true
+	if err := m.records.write(rec); err != nil {
+		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox started, and its record could not be marked so: "+cleanReason(err)))
+	}
 	switch present, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
 		return fail("the sandbox was started, and the sandbox list could not be read back: %s", cleanReason(err))
@@ -424,10 +435,13 @@ func (m *managedCommander) cleanUpFailedStart(sandbox, why string) string {
 }
 
 // reconcileCreate answers a create the agent died while acting on. A
-// sandbox running under a record of this command is the create done. Else
-// what is under the name is removed, but only when the record names this
-// command, since anything else is not this create's to remove; then the
-// create runs again while it is valid.
+// sandbox running under a record of this command that is marked started is
+// the create done. One running with no mark is a start the agent died in the
+// middle of: its guest may never have got its secrets, so it is a failed
+// start, whatever the runtime says. Short of a create done, what is under
+// the name is removed, but only when the record names this command, since
+// anything else is not this create's to remove; then the create runs again
+// while it is valid.
 func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
 	rec, ours, err := m.records.read(cmd.Sandbox)
 	if err != nil {
@@ -438,7 +452,7 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	if err != nil {
 		return managedResult{Detail: "the sandbox list could not be read, so the create was not run again: " + cleanReason(err), Result: record}
 	}
-	if ours && present && state == stateRunning {
+	if ours && rec.Started && present && state == stateRunning {
 		r := record
 		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest
 		return managedResult{Confirmed: true, Detail: "the sandbox is running under " + rec.Policy + " revision " + fmt.Sprint(rec.PolicyRevision), Result: r}
