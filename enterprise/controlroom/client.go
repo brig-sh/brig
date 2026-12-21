@@ -482,10 +482,15 @@ const PollWait = 25
 // agent has verified the signature.
 //
 // Env is the run's variables, present only in the one answer that hands them
-// over; a later poll of the same command carries none. Its type keeps the
-// values out of every print, log and encoding, so a Command can be logged
-// whole without leaking them. omitempty keeps a Command with no values
-// encodable, as test servers do; one that holds values refuses to encode.
+// over; a later poll of the same command carries none. Env is not under the
+// signature: it travels beside the statement, so a valid signature says
+// nothing about it. The signed statement names each variable with a keyed
+// digest of its value, and an agent must use no value until every name the
+// statement lists has a value whose digest matches, and Env holds no other
+// name. Its type keeps the values out of every fmt verb and slog's text
+// output, so a Command can be printed without leaking them. A JSON encoder,
+// slog's JSON handler included, gets an error instead of the values.
+// omitempty keeps a Command with no values encodable, as test servers do.
 type Command struct {
 	ID        string    `json:"id"`
 	Statement string    `json:"statement"`
