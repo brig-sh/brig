@@ -570,7 +570,7 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	return m.create(ctx, cmd, record)
 }
 
-// refMismatch is why a stop or a remove must not act on its sandbox, or ""
+// refMismatch is why a stop, a remove or an exec must not act on its sandbox, or ""
 // when it may. A sandbox with no record may be from before the agent kept
 // records, so it is acted on as before. One whose record names another
 // sandbox_ref is another sandbox under the same runtime name.
