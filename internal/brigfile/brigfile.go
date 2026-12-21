@@ -92,7 +92,21 @@ type Target struct {
 	Overrides *Overrides `json:"overrides,omitempty"`
 	// Args are the arguments the guest command gets when the run gives none.
 	Args []string `json:"args,omitempty"`
+	// ProjectDir is the directory the target mounts as its project, relative
+	// to the directory that holds the Brigfile. Empty and "." mount that
+	// directory itself; none mounts no project, and the agent starts in an
+	// empty /work in the sandbox. It never leaves the Brigfile's directory:
+	// Parse refuses a path that climbs out, and the run refuses one that goes
+	// through a link.
+	ProjectDir string `json:"projectDir,omitempty"`
 }
+
+// ProjectDirNone is the projectDir that mounts no project.
+const ProjectDirNone = "none"
+
+// MountsNoProject reports whether the target mounts no host directory as its
+// project.
+func (t Target) MountsNoProject() bool { return t.ProjectDir == ProjectDirNone }
 
 // Overrides is what a target may change about its profile. A single value is a
 // pointer so that a value written as 0 or "" is refused, not read as unset.
@@ -296,6 +310,13 @@ func (p Project) validateTarget(name string, t Target) error {
 			return fmt.Errorf("%s.policies: %q is listed twice", where, alias)
 		}
 		seen[alias] = true
+	}
+	switch t.ProjectDir {
+	case "", ".", ProjectDirNone:
+	default:
+		if err := checkRef(t.ProjectDir); err != nil {
+			return fmt.Errorf("%s.projectDir: %w", where, err)
+		}
 	}
 	if o := t.Overrides; o != nil {
 		if o.CPUs != nil && *o.CPUs <= 0 {

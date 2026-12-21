@@ -88,7 +88,14 @@ type ResolvedTarget struct {
 	Overrides Overrides
 	// Args are the target's default guest arguments.
 	Args []string
+	// ProjectDir is the target's projectDir as written: empty, ".", a path
+	// below the Brigfile's directory, or none.
+	ProjectDir string
 }
+
+// MountsNoProject reports whether the target mounts no host directory as its
+// project.
+func (t ResolvedTarget) MountsNoProject() bool { return t.ProjectDir == ProjectDirNone }
 
 // resolve parses every profile and policy the Brigfile names, and checks what
 // needs a parsed document to check.
@@ -457,10 +464,11 @@ func (l *Loaded) Target(name string) (ResolvedTarget, error) {
 	// caller that wrote into it would change what the next Target parses.
 	p.Doc = bytes.Clone(p.Doc)
 	out := ResolvedTarget{
-		Name:      name,
-		Profile:   p,
-		Overrides: t.Overrides.clone(),
-		Args:      slices.Clone(t.Args),
+		Name:       name,
+		Profile:    p,
+		Overrides:  t.Overrides.clone(),
+		Args:       slices.Clone(t.Args),
+		ProjectDir: t.ProjectDir,
 	}
 	seen := map[string]bool{}
 	for _, alias := range append(slices.Clone(t.Policies), p.Policies...) {
