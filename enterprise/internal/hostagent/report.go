@@ -484,6 +484,9 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 	defer t.Stop()
 	start := c.Now()
 	lastActive, lastHeartbeat, lastGate := start, start, start
+	// beatRefused is whether the last heartbeat the deployment answered for
+	// good was refused. One it could not take, as in an outage, leaves it.
+	beatRefused := false
 	for {
 		now := c.Now()
 		// The stop marker is checked every tick, not only with the full gate, so
@@ -573,11 +576,21 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		}
 		if open && (live || managed) && now.Sub(lastHeartbeat) >= hb {
 			lastHeartbeat = now
-			if refused, reason := c.beat(ctx, rs.r); refused && managed {
+			accepted, refused, reason := c.beat(ctx, rs.r)
+			if accepted {
+				beatRefused = false
+			}
+			if refused && managed {
 				// The managed lease route says why, and whether it is for good:
-				// it is asked at once rather than at the next half-life.
-				logf("the deployment refused a heartbeat: %s; asking it for a lease", reason)
-				ml.askNow()
+				// it is asked at once rather than at the next half-life. Only
+				// the first refusal in a row does so: a deployment that goes on
+				// refusing would otherwise be asked for a lease, and the log
+				// given a line, at each heartbeat whatever the back-off.
+				if !beatRefused {
+					beatRefused = true
+					logf("the deployment refused a heartbeat: %s; asking it for a lease", reason)
+					ml.askNow()
+				}
 			} else if refused {
 				again, unread := c.reenrolled(p.rec)
 				if again {
@@ -690,15 +703,16 @@ func (c Config) waitTick(ctx context.Context, t *time.Ticker, stateDir string) b
 
 // beat sends a signed empty events batch. A deployment that refuses the key or
 // the signature, or says reporting is not granted, answers 401 or 403; the
-// agent treats that as a refusal and stops. Any other error is transient and
+// laptop's agent treats that as a refusal and stops, and a managed host's asks
+// for a lease. Any other error is transient, neither accepted nor refused, and
 // the next heartbeat tries again.
-func (c Config) beat(ctx context.Context, r *controlroom.Reporter) (refused bool, reason string) {
+func (c Config) beat(ctx context.Context, r *controlroom.Reporter) (accepted, refused bool, reason string) {
 	_, err := r.Client.IngestEvents(ctx, nil)
 	var se *controlroom.StatusError
 	if errors.As(err, &se) && (se.Status == http.StatusUnauthorized || se.Status == http.StatusForbidden) {
-		return true, se.Error()
+		return false, true, se.Error()
 	}
-	return false, ""
+	return err == nil, false, ""
 }
 
 // errReenrolled ends brig host serve when the stored record holds another host
