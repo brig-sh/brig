@@ -402,6 +402,15 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// Released before the result is posted, so the next stop or remove does
 	// not wait for the deployment to answer.
 	releaseAct()
+	if cmd.Kind == hoststmt.ManagedCreate && !res.Confirmed && ctx.Err() != nil {
+		// The agent is stopping, and that may be all that failed the create:
+		// it ends the request for a lease, and the signal may reach the
+		// runtime's processes too. Journaled as done, the failure would
+		// answer the command for good. The command stays accepted, so the
+		// next agent reconciles it when it is delivered again.
+		m.logf("managed command %s: %s %s, left unfinished because the agent is stopping: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
+		return
+	}
 	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
 	if err := m.journal.append(entry); err != nil {
 		m.logf("could not write the managed command journal: %s", cleanReason(err))
