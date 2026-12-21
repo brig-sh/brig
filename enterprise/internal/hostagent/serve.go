@@ -158,14 +158,20 @@ func (m *managedLeaser) current() (hostlease.ManagedLease, bool) {
 // keeps it when it grants what the gate needs and is unexpired, and returns
 // it. A create calls it once when the lease held does not carry the policy
 // it names: the deployment may have granted it since. A refusal that must
-// end the agent is not acted on here; the next step asks again and meets
-// it. It is safe to call from any goroutine.
+// end the agent is not acted on here, but it makes the next step ask at
+// once, so the main loop meets it and ends as it does for a renewal.
+// Without that, the agent would go on acting under the lease it holds
+// until half its lifetime. It is safe to call from any goroutine.
 func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlease.HostRecord) (hostlease.ManagedLease, error) {
 	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
 	if err == nil && (!grantsAll(l) || l.Expired(now)) {
 		err = errors.New("the lease does not grant report, contain and manage, or has already expired")
 	}
 	if err != nil {
+		if errors.Is(err, hostlease.ErrRevoked) || errors.Is(err, hostlease.ErrContained) ||
+			errors.Is(err, hostlease.ErrKeyOff) || errors.Is(err, hostlease.ErrNotManagedHost) {
+			m.askNow()
+		}
 		return hostlease.ManagedLease{}, err
 	}
 	m.mu.Lock()

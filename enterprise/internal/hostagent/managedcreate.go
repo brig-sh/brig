@@ -382,17 +382,35 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return fail("the sandbox record could not be written, so nothing was started: %s", cleanReason(err))
 	}
 	if err := loaded.start(); err != nil {
-		return fail("the sandbox did not start: %s", cleanReason(err))
+		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox did not start: "+cleanReason(err)))
 	}
 	switch present, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
 		return fail("the sandbox was started, and the sandbox list could not be read back: %s", cleanReason(err))
 	case !present || state != stateRunning:
-		return fail("the sandbox was started, and reads back as %s", state)
+		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox was started, and reads back as "+state))
 	}
 	r := record
 	r.Policy, r.PolicyRevision, r.PolicyDigest = a.Policy.Ref, a.Policy.Revision, a.Policy.Digest
 	return managedResult{Confirmed: true, Detail: "the sandbox is running under " + a.Policy.Ref + " revision " + fmt.Sprint(a.Policy.Revision), Result: r}
+}
+
+// cleanUpFailedStart removes what a start that failed left under sandbox,
+// and its record, and returns why, with what was cleaned up. The record
+// names this create's command, so what is under the name is this create's.
+// Left in place, the record would refuse a later create of the name as
+// already on this host until a remove from the Control Room, while a crash
+// at the same point is cleaned by reconcileCreate. When the remove does not
+// confirm, the record is kept: what the runtime still lists is this
+// create's, and a remove from the Control Room must find it so.
+func (m *managedCommander) cleanUpFailedStart(sandbox, why string) string {
+	if rb := m.remove(sandbox); !rb.Confirmed {
+		return fmt.Sprintf("%s; what it left could not be removed, and the runtime lists it as %s: %s", why, rb.State, rb.Detail)
+	}
+	if err := m.records.remove(sandbox); err != nil {
+		return fmt.Sprintf("%s; what it left was removed, and its record could not be deleted: %s", why, cleanReason(err))
+	}
+	return why + "; what it left was removed, and its record deleted"
 }
 
 // reconcileCreate answers a create the agent died while acting on. A
