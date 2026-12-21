@@ -314,8 +314,11 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	switch acts := cmd.Kind != hoststmt.ManagedExec; {
 	case seen && cmd.Kind == hoststmt.ManagedCreate:
 		// Accepted, and the agent died before it was done. The runtime
-		// says how far the create got.
+		// says how far the create got. It may remove and start again, so
+		// it runs one at a time with the other creates, stops and removes.
+		m.actMu.Lock()
 		res = m.reconcileCreate(ctx, cmd, record)
+		m.actMu.Unlock()
 	case seen && (!acts || cmd.Expired(now)):
 		// Accepted, and the agent died before it was done. An exec is
 		// never accepted.
