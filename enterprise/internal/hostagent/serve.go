@@ -188,6 +188,12 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		m.logf("the deployment refused this host: %s; exiting", cleanReason(err))
 		return noRestart{fmt.Errorf("the deployment refused this host: %w", err)}
 	case errors.Is(err, hostlease.ErrNotManagedHost):
+		// The kept lease goes for the same reason as above: a host the
+		// deployment no longer leases must not report under an old lease
+		// after a reboot.
+		if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
+			m.logf("could not delete the kept managed lease: %v", ferr)
+		}
 		m.logf("%s; exiting", cleanReason(err))
 		return noRestart{err}
 	}
