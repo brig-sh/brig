@@ -88,7 +88,12 @@ func (c *Config) Plan() PlanDocument {
 	if refusal != nil {
 		d.Refused = &PlanRefusal{Reason: refusal.Error()}
 	}
-	if c.Project != "" {
+	switch {
+	case c.ProjectOnGuest:
+		// No host directory, so no host path. The agent writes /work as it
+		// would a mounted project.
+		d.Project = &PlanMount{Guest: c.GuestProject, Mode: "read-write"}
+	case c.Project != "":
 		d.Project = &PlanMount{Host: c.ProjectReal, Guest: c.GuestProject, Mode: "read-write"}
 	}
 	if c.projectRefused != nil {
@@ -732,7 +737,10 @@ func (c *Config) planRows(d PlanDocument) []envelopeRow {
 		envelopeRow{"ISOLATION", d.Isolation},
 		envelopeRow{"HOME", fmt.Sprintf("%s (%s, mounted at %s)", d.Home.Host, d.Home.Mode, d.Home.Guest)},
 	)
-	if d.Project != nil {
+	switch {
+	case d.Project != nil && d.Project.Host == "":
+		rows = append(rows, envelopeRow{"PROJECT", guestProjectLine(d.Project.Guest)})
+	case d.Project != nil:
 		rows = append(rows, envelopeRow{"PROJECT",
 			fmt.Sprintf("%s (%s, mounted at %s)", d.Project.Host, d.Project.Mode, d.Project.Guest)})
 	}

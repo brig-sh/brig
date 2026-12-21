@@ -60,6 +60,11 @@ func (c *Config) deliverSecretFiles() error {
 	if err := c.deliverMCPConfig(); err != nil {
 		return err
 	}
+	// The project of a projectDir: none run, before the early return below:
+	// a profile with no files or volumes needs it as much as one with them.
+	if err := c.ensureGuestProject(); err != nil {
+		return err
+	}
 	// And the session token of a gcp route, in the file gcloud reads it
 	// from. It is the token the guest already has in its environment.
 	if err := c.deliverGCPToken(); err != nil {

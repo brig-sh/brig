@@ -1123,6 +1123,11 @@ func (c *Config) projectShareStale() string {
 	switch {
 	case was == c.Project:
 		return ""
+	case c.ProjectOnGuest:
+		// Not "names none": the Brigfile chose no directory, and the reader
+		// should not look for one they forgot.
+		return fmt.Sprintf("the running sandbox has %s mounted as its project, and the target "+
+			"now has projectDir: none", was)
 	case c.Project == "":
 		return fmt.Sprintf("the running sandbox has %s mounted as its project and this "+
 			"run names none", was)
@@ -1427,7 +1432,8 @@ const projectVar = "BRIG_PROJECT"
 // the same name, as the spec of guest.env says. The MCP variables follow
 // them, so the MCP token is the one brig minted whatever else names it.
 //
-// BRIG_PROJECT is where the project is mounted, set only when one is. A
+// BRIG_PROJECT is where the project is mounted, set only when one is, or
+// /work for a target with projectDir: none, whose project is in the sandbox. A
 // process the sandbox did not start through brig -- an SSH session, whose
 // sshd starts in HOME with an empty environment -- has no other way to find
 // it. brig owns the name: a value the set carries is dropped, so the variable

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/brig-sh/brig/internal/policy"
@@ -188,9 +189,13 @@ type Origins struct {
 type Target struct {
 	Name string
 	// Session is the session's name, or "" for the target's default session.
-	Session       string
-	Brigfile      string
-	Root          string
+	Session  string
+	Brigfile string
+	Root     string
+	// ProjectDir is the target's projectDir below Root, "" for Root itself,
+	// or none. The session index records it for the verbs that read no
+	// Brigfile.
+	ProjectDir    string
 	ProfileAlias  string
 	ProfileSource string
 	// BuiltIn says the profile is one brig ships, by the Brigfile's builtin:
@@ -217,8 +222,8 @@ type Target struct {
 // Brigfile is gone or has lost the target.
 //
 // A command run in the sandbox through it starts in the project, where a run
-// of a target mounts it, and gets BRIG_PROJECT and the HOME the entry
-// recorded. It is handed no credential: the profile that names them is in
+// of a target mounts it, or in /work for a target with projectDir: none, and
+// gets BRIG_PROJECT and the HOME the entry recorded. It is handed no credential: the profile that names them is in
 // the Brigfile, which nothing here reads. What the sandbox's own environment
 // holds from its boot is the run's, and the runtime decides whether a command
 // sees it. An entry an older build wrote has no guest home, and HOME is then
@@ -231,24 +236,37 @@ func ProjectConfig(ps ProjectSession, rt runtime.Runtime, v Verbosity) *Config {
 	if err != nil {
 		home = ps.Home
 	}
-	return &Config{
+	project := ps.Root
+	if ps.ProjectDir != "" && ps.ProjectDir != projectDirNone {
+		project = filepath.Join(ps.Root, ps.ProjectDir)
+	}
+	c := &Config{
 		Runtime:       rt,
 		Slug:          ps.Session,
 		VMName:        ps.Sandbox,
 		Workspace:     home,
 		EphemeralHome: true,
-		Project:       ps.Root,
-		ProjectReal:   ps.Root,
-		GuestProject:  GuestProject(ps.Root),
-		GuestCwd:      GuestProject(ps.Root),
+		Project:       project,
+		ProjectReal:   project,
+		GuestProject:  GuestProject(project),
+		GuestCwd:      GuestProject(project),
 		Profile:       profile.Profile{Name: ps.Profile, GuestHome: ps.GuestHome},
 		identity:      &id,
-		target:        &Target{Name: ps.Target, Session: ps.Session, Root: ps.Root, Brigfile: ps.Brigfile},
-		Out:           os.Stdout,
-		Err:           os.Stderr,
-		Progress:      os.Stderr,
-		Verbosity:     v,
+		target: &Target{Name: ps.Target, Session: ps.Session, Root: ps.Root, Brigfile: ps.Brigfile,
+			ProjectDir: ps.ProjectDir},
+		Out:       os.Stdout,
+		Err:       os.Stderr,
+		Progress:  os.Stderr,
+		Verbosity: v,
 	}
+	// A target with projectDir: none mounted no host directory, so none is
+	// named, and a command starts in /work, where its run started the agent.
+	if ps.ProjectDir == projectDirNone {
+		c.Project, c.ProjectReal = "", ""
+		c.ProjectOnGuest = true
+		c.GuestProject, c.GuestCwd = guestProjectRoot, guestProjectRoot
+	}
+	return c
 }
 
 // sessionRef is the key this session's entry in the session index is filed

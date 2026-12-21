@@ -168,6 +168,10 @@ func (g *guestFake) fstypeOf(target string) string {
 // makes a file-shaped mount target.
 func (g *guestFake) shell(argv []string) error {
 	script, args := argv[2], argv[4:]
+	if script == guestProjectScript {
+		g.files[args[0]] = &guestFile{owner: args[1], mode: "755"}
+		return nil
+	}
 	if strings.Contains(script, "dirname") {
 		g.files[args[0]] = &guestFile{owner: "root", mode: "600"}
 		return nil
