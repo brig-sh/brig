@@ -932,3 +932,29 @@ func TestManagedPolicySetLeavesTheEntryAlone(t *testing.T) {
 		t.Errorf("the entry's deny list was written: %+v", deny[:2])
 	}
 }
+
+// A started sandbox whose run journal line cannot be written is not
+// confirmed: the agent would not know it as this deployment's, and would
+// refuse a kill or a credential revoke of it. It is removed with its record.
+func TestManagedCreateNotJournaledIsNotConfirmed(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	// A directory where the journal file goes is what the append refuses.
+	journal := filepath.Join(c.stateDir, hostlease.HostDirName, hostlease.JournalName)
+	if err := os.MkdirAll(journal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "run journal could not bind it") {
+		t.Errorf("result %s, want failed for the journal", c.results()[0].raw)
+	}
+	if got := c.ops(); !slices.Equal(got, []string{"remove " + managedSandbox}) {
+		t.Errorf("ops = %q, want one remove", got)
+	}
+	path := filepath.Join(newSandboxRecords(c.stateDir, managedConnector).dir, managedSandbox+".json")
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the record is still there (%v)", err)
+	}
+}
