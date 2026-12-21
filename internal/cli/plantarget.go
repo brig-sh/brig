@@ -59,7 +59,7 @@ func checkTargetLine(verb string, args []string) error {
 	}
 	if verb == "plan" {
 		return usagef("unexpected argument %q; `brig plan --target` plans a target of the Brigfile, "+
-			"whose directory is the project, so it takes no profile and no project. "+
+			"which decides the project, so it takes no profile and no project. "+
 			"Drop --target to plan a profile", words[0])
 	}
 	return usagef("unexpected argument %q; `brig %s --target` %s a session of a target of the "+
@@ -122,7 +122,7 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 			"brig's own, named after the project and the target")
 	case opts.load.NoProject:
 		return nil, usagef("--no-project and --target ask for different things: a target's project is " +
-			"the directory that holds its Brigfile")
+			"set by its Brigfile. To mount none, set projectDir: none on the target")
 	}
 	if l == nil {
 		var err error
@@ -175,6 +175,7 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 		Args:          rt.Args,
 		Brigfile:      l.Path,
 		Root:          l.Root,
+		ProjectDir:    projectDirKey(rt.ProjectDir),
 		ProfileAlias:  rt.Profile.Alias,
 		ProfileSource: rt.Profile.Source.String(),
 		BuiltIn:       builtIn,
@@ -215,7 +216,15 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 	sayFallback(runner)
 	o := opts.load
 	o.Name = ""
-	o.Project = l.Root
+	// The Brigfile decides the project: the directory that holds it, a
+	// directory below that, or none, which mounts nothing and starts the
+	// agent in /work in the sandbox.
+	if rt.MountsNoProject() {
+		o.Project = ""
+		o.ProjectOnGuest = true
+	} else if o.Project, err = targetProject(l.Root, rt.Name, rt.ProjectDir); err != nil {
+		return nil, err
+	}
 	o.Identity = &id
 	o.Policies = &set
 	o.Target = target

@@ -310,6 +310,8 @@ the guest has none.
 | "A change to the Brigfile or to a file it names while Brig asks does not reach the boot." | Brigfile targets | `go:TestRunTargetBootsTheApprovedSnapshot` |
 | "It reads a value from the store only after you approve." | Brigfile targets | `go:TestRunTargetReadsNoSecretBeforeTheApproval` |
 | "A project that holds the state directory, or lies inside it, is refused before Brig asks." | Brigfile targets | `go:TestRunTargetRefusesTheStateDirectoryInTheProject` `go:TestTheApprovalStore` |
+| "A `projectDir` cannot leave that directory, through `..` or through a symlink." | Brigfile targets | `go:TestParseRefusesAProjectDirThatLeavesTheBrigfile` `go:TestPlanTargetRefusesAProjectDirThroughALink` `smoke:a projectDir through a link is refused` |
+| "A target with `projectDir: none` mounts no host directory as its project." | Brigfile targets | `go:TestPlanTargetWithAGuestProjectMountsNoDirectory` `go:TestLoadGuestProjectSharesNothingButTheHome` `smoke:a projectDir: none run shares nothing at /work` |
 | "brigd, and every other path that boots a sandbox, refuses one." | Brigfile targets | `go:TestEnsureRunningRefusesATargetThatWasNotAdmitted` `go:TestBrigdStartsNoSessionOfABrigfileTarget` |
 | "An approval of `dev` does not approve `review`, another session of `dev`, or `dev` in another checkout of the same repository." | brigfile.md: Where approvals are kept | `go:TestRunTargetApprovalIsForOneSession` |
 | "It holds no secret value." (the approval) | brigfile.md: What an approval covers | `go:TestRunTargetShowsNoSecretValue` `go:TestTheApprovalSubjectHoldsNoValue` |

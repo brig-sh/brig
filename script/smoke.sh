@@ -703,6 +703,58 @@ grep -q -- '--cwd /work/otherproject' "$STUB_LOG" \
   || bad "the recreated sandbox starts in the new project -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
 "$WORK/brig" rm --all -y > /dev/null 2>&1
 
+echo "== target projectDir =="
+# A target's projectDir mounts a directory below the Brigfile's, or none. A
+# path through a link is refused, and nothing outside is touched. With none
+# the target shares no host directory as its project: the agent starts in
+# /work, which brig creates in the sandbox.
+pd="$WORK/bf-projectdir"
+mkdir -p "$pd/web/app" "$WORK/pd-outside"
+echo keep > "$WORK/pd-outside/keep"
+ln -s "$WORK/pd-outside" "$pd/lnk"
+cat > "$pd/Brigfile" <<'BF'
+apiVersion: brig.sh/v1alpha1
+profiles:
+  tool: {inline: {name: in-sandbox, binary: sh, image: smoke/image:latest, guestHome: /root, mem: 256, cpus: 1}}
+targets:
+  web: {profile: tool, projectDir: web/app}
+  none: {profile: tool, projectDir: none}
+  link: {profile: tool, projectDir: lnk}
+BF
+out="$("$WORK/brig" plan --target web -f "$pd/Brigfile" 2>&1)"; rc=$?
+case "$rc:$out" in
+  "0:"*"PROJECT"*"/bf-projectdir/web/app"*"/work/app"*) ok "a target mounts its projectDir" ;;
+  *) bad "a target mounts its projectDir -- got $rc: $out" ;;
+esac
+out="$("$WORK/brig" plan --target link -f "$pd/Brigfile" 2>&1)"; rc=$?
+case "$rc:$out" in
+  "1:"*"projectDir lnk"*"is a symlink to"*"pd-outside"*) ok "a projectDir through a link is refused" ;;
+  *) bad "a projectDir through a link is refused -- got $rc: $out" ;;
+esac
+[ "$(cat "$WORK/pd-outside/keep")" = keep ] && [ -L "$pd/lnk" ] \
+  && ok "the refused link and the directory it leads to are untouched" \
+  || bad "the refused projectDir link or its target changed"
+: > "$STUB_LOG"
+out="$("$WORK/brig" run --target none -f "$pd/Brigfile" -d < /dev/null 2>&1)"
+digest="$(printf '%s\n' "$out" | sed -n 's/.*--approve \(sha256:[0-9a-f]*\).*/\1/p' | head -n 1)"
+[ -n "$digest" ] || bad "run --target none with no terminal printed no digest to approve: $out"
+"$WORK/brig" --verbose run --target none -f "$pd/Brigfile" -d --approve "$digest" < /dev/null > "$WORK/guestproj.out" 2>&1
+rc=$?
+[ "$rc" = 0 ] && ok "a projectDir: none run exits 0" \
+  || bad "a projectDir: none run exits 0 -- got $rc: $(cat "$WORK/guestproj.out")"
+grep '^argv: run ' "$STUB_LOG" | grep -q -- ':/work' \
+  && bad "a projectDir: none run shared a directory at /work -- got: $(grep '^argv: run' "$STUB_LOG")" \
+  || ok "a projectDir: none run shares nothing at /work"
+# The script is several lines, and its last carries the arguments: the path
+# and the guest user.
+grep -qF 'chown -h -- "$2" "$1" sh /work root' "$STUB_LOG" \
+  && ok "a projectDir: none run creates /work in the sandbox" \
+  || bad "a projectDir: none run creates /work -- got: $(grep '^argv: exec' "$STUB_LOG")"
+grep -q "^PROJECT .*/work (in the sandbox's root filesystem, no host directory; deleted when the sandbox stops)" "$WORK/guestproj.out" \
+  && ok "the envelope names /work in the sandbox" \
+  || bad "the envelope names /work in the sandbox -- got: $(cat "$WORK/guestproj.out")"
+"$WORK/brig" rm --all -y > /dev/null 2>&1
+
 echo "== the home flag =="
 # --home is what sets the guest home. v0.5.0 removed -w and --workspace: after
 # the ref they are the agent's, and before it they are refused naming --home,

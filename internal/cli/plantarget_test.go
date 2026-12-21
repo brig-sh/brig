@@ -28,7 +28,9 @@ type targetPlanDoc struct {
 			Host string `json:"host"`
 		} `json:"home"`
 		Project *struct {
-			Host string `json:"host"`
+			Host  string `json:"host"`
+			Guest string `json:"guest"`
+			Mode  string `json:"mode"`
 		} `json:"project"`
 		Image struct {
 			Ref string `json:"ref"`
@@ -720,6 +722,121 @@ func TestPlanTargetShowsTheArgsAndEachConflictingRoute(t *testing.T) {
 		"route api to https://two.example with your secret tok, from brigfile two (file:.brig/two.yaml)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the plan of a route conflict does not show %q:\n%s", want, out)
+		}
+	}
+}
+
+// A target with projectDir: none shares no host directory as its project,
+// not even the directory that holds its Brigfile. The agent starts in /work
+// instead.
+func TestPlanTargetWithAGuestProjectMountsNoDirectory(t *testing.T) {
+	root, _ := targetHost(t, map[string]string{
+		brigfile.FileName: "apiVersion: brig.sh/v1alpha1\nprofiles:\n  mine: {file: .brig/claude.yaml}\n" +
+			"targets:\n  fetch: {profile: mine, projectDir: none}\n",
+		".brig/claude.yaml": repoClaudeProfile,
+	})
+
+	d := planTargetJSON(t, "--target", "fetch").Data
+	if d.Project == nil || d.Project.Host != "" || d.Project.Guest != "/work" {
+		t.Errorf("project = %+v, want /work with no host", d.Project)
+	}
+	// The plan prints the resolved path, /private/var on macOS, so both
+	// spellings of the root are checked, and any mount under /work/.
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := planTargetText(t, "--target", "fetch")
+	if strings.Contains(out, "mounted at /work/") || strings.Contains(out, real+" (") || strings.Contains(out, root+" (") {
+		t.Errorf("the plan mounts the Brigfile's directory:\n%s", out)
+	}
+}
+
+// projectTargetHost is a Brigfile whose target sub mounts projectDir dir.
+func projectTargetHost(t *testing.T, dir string) string {
+	t.Helper()
+	line := "  sub: {profile: mine}\n"
+	if dir != "" {
+		line = "  sub: {profile: mine, projectDir: " + dir + "}\n"
+	}
+	root, _ := targetHost(t, map[string]string{
+		brigfile.FileName: "apiVersion: brig.sh/v1alpha1\nprofiles:\n  mine: {file: .brig/claude.yaml}\n" +
+			"targets:\n" + line,
+		".brig/claude.yaml": repoClaudeProfile,
+		"web/app/README":    "x\n",
+	})
+	return root
+}
+
+// A target's projectDir is the directory it mounts, below the Brigfile's.
+func TestPlanTargetMountsItsProjectDir(t *testing.T) {
+	root := projectTargetHost(t, "web/app")
+	d := planTargetJSON(t, "--target", "sub").Data
+	if d.Project == nil || d.Project.Host != filepath.Join(root, "web", "app") || d.Project.Guest != "/work/app" {
+		t.Errorf("project = %+v, want %s at /work/app", d.Project, filepath.Join(root, "web", "app"))
+	}
+}
+
+// projectDir: . is the Brigfile's directory, as a target without one mounts,
+// and the plan, its approval included, is the same.
+func TestPlanTargetWithProjectDirDotMountsItsRoot(t *testing.T) {
+	root := projectTargetHost(t, "")
+	without := planTargetText(t, "--target", "sub")
+	d := planTargetJSON(t, "--target", "sub").Data
+	if d.Project == nil || d.Project.Host != root {
+		t.Fatalf("project = %+v, want %s", d.Project, root)
+	}
+	b, err := os.ReadFile(filepath.Join(root, brigfile.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dot := strings.Replace(string(b), "{profile: mine}", "{profile: mine, projectDir: .}", 1)
+	if err := os.WriteFile(filepath.Join(root, brigfile.FileName), []byte(dot), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if with := planTargetText(t, "--target", "sub"); with != without {
+		t.Errorf("projectDir: . changed the plan:\n%s\nwant:\n%s", with, without)
+	}
+}
+
+// A projectDir with a link on the way is refused, and the error names the
+// target, the field, the link and where it leads. Nothing outside is touched.
+func TestPlanTargetRefusesAProjectDirThroughALink(t *testing.T) {
+	root := projectTargetHost(t, "web/app")
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "web")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "web")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := captureStdout(t, func() error { return run([]string{"plan", "--target", "sub"}) })
+	if err == nil {
+		t.Fatal("a projectDir through a link was accepted")
+	}
+	for _, want := range []string{"target sub", "projectDir web/app", filepath.Join(root, "web"), outside} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+	if fi, lerr := os.Lstat(filepath.Join(root, "web")); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link was changed: %v", lerr)
+	}
+	if b, rerr := os.ReadFile(filepath.Join(outside, "keep")); rerr != nil || string(b) != "x" {
+		t.Errorf("the directory outside was changed: %v", rerr)
+	}
+}
+
+// A projectDir that is missing, or is a file, is refused by name.
+func TestPlanTargetRefusesAProjectDirThatIsNoDirectory(t *testing.T) {
+	for dir, want := range map[string]string{"gone": "does not exist", "web/app/README": "is not a directory"} {
+		projectTargetHost(t, dir)
+		_, err := captureStdout(t, func() error { return run([]string{"plan", "--target", "sub"}) })
+		if err == nil || !strings.Contains(err.Error(), "projectDir "+dir) || !strings.Contains(err.Error(), want) {
+			t.Errorf("projectDir %s: error %v, want it to say %q", dir, err, want)
 		}
 	}
 }

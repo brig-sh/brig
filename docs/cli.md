@@ -132,8 +132,9 @@ brig run
 brig run --target <name> [--session <name>] [-f <path>] [flags] [-- args...]
 ```
 
-- The project is the directory that holds the [Brigfile](brigfile.md). The
-  line takes no ref and no project.
+- The project is the directory that holds the [Brigfile](brigfile.md), the
+  target's [`projectDir`](brigfile.md#the-project-of-a-target) below it, or `/work` in the
+  sandbox for `projectDir: none`. The line takes no ref and no project.
 - The arguments after `--` replace the target's `args`. With no `--`, the
   agent gets the target's `args`.
 - A word before `--` that is not one of Brig's flags is a usage error.
@@ -214,7 +215,8 @@ brig sh --target dev [--session <name>] [-f <path>] [-- command...]
 With `--target`, `sh` runs in a session of a target of the repository's
 [Brigfile](brigfile.md#reach-a-running-session). The command goes after
 `--`. It does not read the Brigfile, and it starts nothing: a session that
-is not running exits `3`. The command starts in the project. Brig hands it
+is not running exits `3`. The command starts in the project, or in `/work`
+for a target with `projectDir: none`. Brig hands it
 `BRIG_PROJECT` and `HOME` and no credential, and it sees the environment the
 sandbox was booted with.
 
@@ -643,7 +645,7 @@ Each entry of `mcp` has:
 | --- | --- |
 | `name` | the target |
 | `brigfile` | the Brigfile |
-| `root` | the project root, which is also the project |
+| `root` | the directory that holds the Brigfile, which is also the project unless the target has a `projectDir` |
 | `profile` | `alias` and `source`, such as `builtin:claude-code` |
 | `origins` | where `image`, `mem`, `cpus` and `network` come from: `flag`, `env BRIG_<KEY>`, `target <name>`, or `profile <alias> (<source>)`. `networkAsked` is the posture before a policy changed it, omitted when no policy did |
 | `imagePinned` | `true` when the image is named by digest |
@@ -652,7 +654,8 @@ Each entry of `mcp` has:
 | `args` | the arguments the agent gets |
 
 A mount has `host`, `guest` and `mode`. `mode` is `read-write` for the home
-and the project, and `copy` for a skills directory. Each credential has these
+and the project, and `copy` for a skills directory. The project of a
+target with `projectDir: none` has no `host`: `/work` is in the sandbox. Each credential has these
 fields:
 
 | Field | Values |

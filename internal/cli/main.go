@@ -1462,8 +1462,8 @@ func namesTarget(args []string) bool {
 func targetWordf(verb, word string) error {
 	switch verb {
 	case "run":
-		return usagef("unexpected argument %q; `brig run --target` runs a target of the Brigfile, whose "+
-			"directory is the project, so it takes no profile and no project. The agent's arguments go "+
+		return usagef("unexpected argument %q; `brig run --target` runs a target of the Brigfile, which "+
+			"decides the project, so it takes no profile and no project. The agent's arguments go "+
 			"after --, or drop --target to run a profile", word)
 	case "info":
 		return usagef("unexpected argument %q; `brig info --target` reports a session of a target of the "+
