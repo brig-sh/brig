@@ -74,3 +74,17 @@ func TestServeNeedsAURL(t *testing.T) {
 		t.Errorf("the agent started for %q", *got)
 	}
 }
+
+// The exec supervisor is reachable as a subcommand and shown nowhere: not in
+// the usage, the synopsis, the completion or the unknown-command error.
+func TestExecSupervisorIsHidden(t *testing.T) {
+	name := hostagent.ExecSupervisorCommand
+	if err := hostCmd(io.Discard, []string{name}); err == nil || !strings.Contains(err.Error(), "exec supervisor takes") {
+		t.Errorf("brig host %s was not dispatched: %v", name, err)
+	}
+	shown := hostUsage + Commands()[0].Synopsis + strings.Join(completeHost(nil, ""), " ") +
+		hostCmd(io.Discard, []string{"nothing"}).Error()
+	if strings.Contains(shown, name) {
+		t.Errorf("brig host %s is shown", name)
+	}
+}

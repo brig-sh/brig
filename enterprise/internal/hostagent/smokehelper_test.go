@@ -36,8 +36,15 @@ import (
 // the nonces are written under the state directory as the agent writes them.
 const agentHelperEnv = "BRIG_TEST_AGENT_HELPER"
 
-// TestMain hands the process to agentHelper before any test runs.
+// TestMain hands the process to agentHelper before any test runs, or to the
+// exec supervisor when it was started as one.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == ExecSupervisorCommand {
+		if err := SuperviseExec(os.Args[2:]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if os.Getenv(agentHelperEnv) == "1" {
 		os.Exit(agentHelper(os.Stdout, os.Args[1:]))
 	}
