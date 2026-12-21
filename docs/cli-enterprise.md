@@ -899,9 +899,12 @@ acts, the agent records the command in a journal under its
 state directory, and a command delivered again is answered from that journal
 rather than run twice. A command the agent was killed during is run again only
 while it is still valid. For a create, the agent first looks
-at the sandbox. It confirms one that is running only when its record says that
-the start had finished, with the secrets delivered and the plugin installs over.
-It removes what any other start left, and then runs the create again. A create
+at the sandbox. It confirms one that is running only when this create booted it
+and its record says that the start had finished, with the secrets delivered and
+the plugin installs over.
+It removes a sandbox that any other start of this create booted, and then runs
+the create again. A sandbox under the name that this create did not boot is left
+as it is, and the create is answered failed. A create
 that fails while the agent is stopping is not answered, and is run again in the
 same way. A create that has not started its sandbox when the agent begins to
 stop does not start it.
@@ -928,10 +931,17 @@ created, with the signed lease that carried its policy, beside the journal. It
 also writes the `runs.jsonl` line that `brig run` writes for a boot, so the
 sandbox is in its reports, and a kill or a credential revoke reaches it. A
 create whose line cannot be written, or whose boot is not in Brig's own boot
-records (`boots.json`) after the start, is answered failed, and the sandbox is
-removed. So is one whose start failed, or whose sandbox the runtime does not
-list as running after it, a list that cannot be read included. When that remove
-is not confirmed, the answer says so and the agent keeps its record. A name
+records (`boots.json`) after the start, is answered failed. So is one whose
+start failed, or whose sandbox the runtime does not list as running after it, a
+list that cannot be read included. The agent then removes the sandbox, but only
+when `boots.json` shows that this create booted it: the agent writes the time of
+the boot in its own record as soon as the runtime made it, and the two must
+match. When that remove is not confirmed, the answer says so and the agent keeps
+its record. When the two do not match, as when a `brig run` took the name
+meanwhile or the boot could not be written to `boots.json`, the agent leaves the
+sandbox and its guest home as they are, deletes only its own record, and says so
+in the answer. That sandbox may still be running, and a kill from the Control
+Room does not reach it. A name
 already taken by a sandbox is refused: the agent does not take over or replace a
 sandbox it did not create. A stop or remove that names a sandbox the agent
 created as another `profile@name` is answered failed, and nothing is
