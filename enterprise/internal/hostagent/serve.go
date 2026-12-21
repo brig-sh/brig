@@ -135,8 +135,8 @@ func (m *managedLeaser) held(now time.Time) bool {
 }
 
 // askNow makes the next step ask for a lease, as after the first refused
-// heartbeat in a row or a refused command poll. It is safe to call from any
-// goroutine.
+// heartbeat in a row or the first command poll in a row refused for want of a
+// grant. It is safe to call from any goroutine.
 func (m *managedLeaser) askNow() { m.asked.Store(true) }
 
 // step asks for a lease when no unexpired one is held, or half the held one's
