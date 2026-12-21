@@ -1095,3 +1095,102 @@ func TestManagedCreateWithNoBootRecordIsNotConfirmed(t *testing.T) {
 		})
 	}
 }
+
+// A create queued behind another while the lease renewal is refused does not
+// boot: the agent waits for the commands in flight before it ends, and a
+// sandbox started then would have no agent to take a kill for it.
+func TestManagedCreateQueuedDuringARefusalDoesNotBoot(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	starting, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	c.alter = func(l *loadedSandbox) {
+		start := l.start
+		l.start = func() error {
+			once.Do(func() { close(starting) })
+			<-release
+			return start()
+		}
+	}
+	free := sync.OnceFunc(func() { close(release) })
+	defer free()
+	done, _ := c.start(t)
+	first, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(first)
+	select {
+	case <-starting:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the first create did not start:\n%s", c.out)
+	}
+	now := c.clock.now()
+	stmt := managedStmtArgs(cid("c2"), hoststmt.ManagedCreate, "build-2",
+		createArgs("policy:web", 1, specDigest(webSpec)), now, now.Add(10*time.Minute))
+	polled := c.polls()
+	c.deliver(delivered(cid("c2"), stmt, c.signer.Sign(stmt)))
+	// The second create waits with nothing journaled, so a few polls after its
+	// delivery are what shows that the agent has it.
+	if !waitFor(t, func() bool { return c.polls() >= polled+3 }) {
+		t.Fatalf("the second create was not taken:\n%s", c.out)
+	}
+	// The refused poll makes the agent ask for a lease now, with the clock
+	// still, so the second create is not refused for its not_after.
+	c.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	c.mr.room.mu.Lock()
+	c.mr.room.pollStatus, c.mr.room.pollBody = http.StatusForbidden, `{"error":{"code":"manage_not_granted"}}`
+	c.mr.room.mu.Unlock()
+	if !waitFor(t, func() bool { return c.logged("the deployment refused this host") }) {
+		t.Fatalf("the renewal was not refused:\n%s", c.out)
+	}
+	free()
+	if err := ended(t, done); !errors.Is(err, hostlease.ErrContained) {
+		t.Fatalf("err = %v, want contained\n%s", err, c.out)
+	}
+	if _, started := c.counts(); started != 1 {
+		t.Errorf("%d starts, want the first create's alone\n%s", started, c.out)
+	}
+	if present, _ := c.rt.Running("brig-ubuntu-build-2"); present {
+		t.Error("the queued create booted after the deployment contained the host")
+	}
+}
+
+// A create whose load is still going when the agent is asked to stop boots
+// nothing, though the lease held would let it, and is left unanswered for the
+// next agent.
+func TestManagedCreateDoesNotBootWhileTheAgentStops(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	loading, release := make(chan struct{}), make(chan struct{})
+	c.alter = func(*loadedSandbox) {
+		close(loading)
+		<-release
+	}
+	free := sync.OnceFunc(func() { close(release) })
+	defer free()
+	done, cancel := c.start(t)
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	select {
+	case <-loading:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the create did not load:\n%s", c.out)
+	}
+	// The commands' context comes from the one this ends, so it has ended when
+	// the load goes on.
+	cancel()
+	free()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if _, started := c.counts(); started != 0 {
+		t.Errorf("%d starts, want none", started)
+	}
+	if got := c.results(); len(got) != 0 {
+		t.Errorf("a create cut off by the stop was answered: %+v", got)
+	}
+	if lines := managedJournalLines(t, c.stateDir); len(lines) != 1 || lines[0].State != managedAccepted {
+		t.Errorf("journal = %+v, want the accepted line alone", lines)
+	}
+	if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+		t.Error("a record was written for a sandbox that was not started")
+	}
+}
