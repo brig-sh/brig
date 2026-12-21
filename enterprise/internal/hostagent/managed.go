@@ -14,7 +14,9 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
 )
 
 // reasonWrongCommand answers a verified statement delivered under an id
@@ -65,18 +67,24 @@ type managedResult struct {
 	Result    managedRecord `json:"result"`
 }
 
-// managedRecord names the command a result answers.
+// managedRecord names the command a result answers. A confirmed create
+// also names the policy the sandbox runs under, as the statement named it,
+// and a create refused for its policy carries failurePolicyNotLoaded.
 type managedRecord struct {
-	Op      string `json:"op"`
-	Sandbox string `json:"sandbox"`
-	Nonce   string `json:"nonce"`
+	Op             string `json:"op"`
+	Sandbox        string `json:"sandbox"`
+	Nonce          string `json:"nonce"`
+	Policy         string `json:"policy,omitempty"`
+	PolicyRevision int64  `json:"policy_revision,omitempty"`
+	PolicyDigest   string `json:"policy_digest,omitempty"`
+	Failure        string `json:"failure,omitempty"`
 }
 
 // managedCommander takes a managed host's commands. It polls while the
 // managed gate is open and hands each command to a goroutine of its own, so
 // a slow stop does not hold up the poll or a kill of another sandbox. Two
-// commands for one sandbox run one after the other, and so do any two stops
-// or removes. A stop or remove that waits for another holds nothing a kill
+// commands for one sandbox run one after the other, and so do any two
+// creates, stops or removes. One that waits for another holds nothing a kill
 // needs, so a kill waits only for one of its own sandbox that has started,
 // and for any other kill or credential revoke, as those run one at a time
 // among themselves.
@@ -106,17 +114,28 @@ type managedCommander struct {
 	remove   func(sandbox string) readBack
 	sleep    func(ctx context.Context, d time.Duration) bool
 
+	// lease returns the managed lease held now, and newLease asks the
+	// deployment for one at once; a create looks for its policy in them.
+	lease    func() (hostlease.ManagedLease, bool)
+	newLease func(ctx context.Context) (hostlease.ManagedLease, error)
+	// load resolves the sandbox of a create without starting it, and list
+	// reads the runtime's sandboxes.
+	load func(createRequest) (*loadedSandbox, error)
+	list func() ([]brigruntime.Instance, error)
+	// records are the records of the sandboxes this agent created.
+	records sandboxRecords
+
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and
 	// rewrites one file for each check, and two at once could lose a nonce.
 	hostMu sync.Mutex
-	// actMu runs one stop or remove at a time, whatever its sandbox: each
-	// reads and rewrites whole files that every sandbox shares, such as the
-	// session index, and two at once could lose one's change. It is taken
-	// before the sandbox's lock, never after, so a stop or remove that waits
-	// here does not hold up a kill of its own sandbox. A host command does
-	// not take it, so a kill does not wait for a slow stop of another
-	// sandbox.
+	// actMu runs one create, stop or remove at a time, whatever its
+	// sandbox: each reads and rewrites whole files that every sandbox
+	// shares, such as the session index, and two at once could lose one's
+	// change. It is taken before the sandbox's lock, never after, so one that
+	// waits here does not hold up a kill of its own sandbox. A host command
+	// does not take it, so a kill does not wait for a slow stop or a slow
+	// boot of another sandbox.
 	actMu sync.Mutex
 
 	// mu guards the commands in flight, by id, and the count of each class.
@@ -315,10 +334,12 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.post(ctx, id, *prev.Result)
 		return
 	}
-	acts := cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove
+	acts := cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove || cmd.Kind == hoststmt.ManagedCreate
 	expired := cmd.Expired(now)
-	queued := acts && !expired
+	queued := acts && (!expired || (seen && cmd.Kind == hoststmt.ManagedCreate))
 	releaseAct := func() {}
+	// A create the agent died during is reconciled even past its not_after:
+	// what it left may be removed.
 	if queued {
 		// Before the sandbox's lock: see actMu.
 		m.actMu.Lock()
@@ -348,14 +369,18 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	var res managedResult
 	switch {
+	case seen && cmd.Kind == hoststmt.ManagedCreate:
+		// Accepted, and the agent died before it was done. The runtime
+		// says how far the create got.
+		res = m.reconcileCreate(ctx, cmd, record)
 	case seen && (!acts || expired):
-		// Accepted, and the agent died before it was done. Only a stop or
-		// a remove is ever accepted.
+		// Accepted, and the agent died before it was done. An exec is
+		// never accepted.
 		res = managedResult{Detail: "the agent stopped while it acted on the command, and the command is now past its not_after", Result: record}
 	case seen:
 		// A stop or a remove is idempotent on the runtime, so acting again
 		// on one the agent died during is safe, while it is still valid.
-		res = m.act(cmd, record)
+		res = m.act(ctx, cmd, record)
 	case expired:
 		// Only a command the journal does not know is judged by its
 		// not_after: one it knows is answered as above, however late.
@@ -370,7 +395,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
 			return
 		}
-		res = m.act(cmd, record)
+		res = m.act(ctx, cmd, record)
 	}
 	// Released before the result is posted, so the next stop or remove does
 	// not wait for the deployment to answer.
@@ -387,14 +412,27 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	m.post(ctx, id, res)
 }
 
-// act runs a stop or a remove and words its result. The caller holds actMu
-// and the sandbox's lock.
-func (m *managedCommander) act(cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+// act runs a create, a stop or a remove and words its result. The caller
+// holds actMu and the sandbox's lock.
+func (m *managedCommander) act(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+	if cmd.Kind == hoststmt.ManagedCreate {
+		return m.create(ctx, cmd, record)
+	}
+	if why := m.refMismatch(cmd); why != "" {
+		return managedResult{Detail: why, Result: record}
+	}
 	var rb readBack
 	if cmd.Kind == hoststmt.ManagedStop {
 		rb = m.stop(cmd.Sandbox)
 	} else {
 		rb = m.remove(cmd.Sandbox)
+		// The record goes with the sandbox, so a later create of the name
+		// starts clean. One left behind names a sandbox that is gone.
+		if rb.Confirmed {
+			if err := m.records.remove(cmd.Sandbox); err != nil {
+				m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
+			}
+		}
 	}
 	detail := rb.Detail
 	if detail == "" {
