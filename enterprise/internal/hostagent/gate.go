@@ -12,7 +12,6 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/login"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
-	"github.com/brig-sh/brig/enterprise/internal/tpmkey"
 )
 
 // gate is everything the agent checks before any request and again every
@@ -30,6 +29,8 @@ type gate struct {
 	Getenv func(string) string
 	// Now is the clock.
 	Now func() time.Time
+	// TPM opens a managed host's key when its record keeps it in one.
+	TPM hostlease.TPM
 	// Serve says the gate is brig host serve's, which serves a managed host's
 	// record and no other. Its lease is the managed lease the agent itself
 	// keeps fresh, so the gate checks the record alone.
@@ -71,6 +72,15 @@ func (g gate) checkHolding(held *hostlease.HostRecord) (p pass, ok bool, reason 
 	return p, ok, reason
 }
 
+// unanswered reports whether err, from reading the host record, leaves open
+// whether the record is there. For brig host serve that includes a keyring
+// that could not be opened: systemd can start the agent before the session bus
+// or the keyring is up, and the managed record is kept nowhere else. A run on
+// a laptop with no keychain has no record, so its agent takes that as final.
+func unanswered(err error, serve bool) bool {
+	return hostlease.StoreFailed(err) || (serve && errors.Is(err, hostlease.ErrNoKeychain))
+}
+
 // examine is checkHolding that also says whether a failure is transient: a
 // store that did not answer, a machine id or a TPM that could not be read,
 // or a stop marker written only to restart the agent. Under systemd, brig
@@ -86,10 +96,10 @@ func (g gate) examine(held *hostlease.HostRecord) (p pass, ok bool, reason strin
 	var unread error
 	switch {
 	case err == nil:
-	case held != nil && hostlease.StoreFailed(err):
+	case held != nil && unanswered(err, g.Serve):
 		rec, unread = *held, err
 	default:
-		return pass{}, false, "the host record could not be read or this host is not enrolled: " + cleanReason(err), hostlease.StoreFailed(err)
+		return pass{}, false, "the host record could not be read or this host is not enrolled: " + cleanReason(err), unanswered(err, g.Serve)
 	}
 	switch {
 	case rec.Deployment != g.Deployment:
@@ -106,9 +116,9 @@ func (g gate) examine(held *hostlease.HostRecord) (p pass, ok bool, reason strin
 	case rec.ReportingKeyID == "" || rec.ReportingKey == "":
 		return pass{}, false, "the host record holds no signing key", false
 	}
-	signer, err := rec.Signer(hostlease.SystemTPM())
-	if err != nil && rec.Managed && errors.Is(err, tpmkey.ErrUnavailable) {
-		// A TPM device that is missing or cannot be opened may be back the
+	signer, err := rec.Signer(g.TPM)
+	if rec.Managed && errors.Is(err, hostlease.ErrTPMOpen) {
+		// A TPM that is missing, busy, slow or failing may open the key the
 		// next time; one that no longer holds the key, or a key that does not
 		// parse, never will.
 		return pass{}, false, "the host's signing key could not be opened: " + cleanReason(err), true

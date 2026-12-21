@@ -83,6 +83,19 @@ func (k systemKey) Signer(mldsaSeed []byte) (HostSigner, error) {
 	return s, nil
 }
 
+// ErrTPMOpen matches a TPM that failed to open the record's key and did not say
+// the key is gone: it timed out, was busy, is off or out of reach. The key may
+// be there the next time. A record whose key does not parse does not match it.
+var ErrTPMOpen = errors.New("the TPM could not open the host's signing key")
+
+// tpmOpenError is a failure to open a TPM key. It matches ErrTPMOpen, and
+// keeps the message and the identity of the error it wraps.
+type tpmOpenError struct{ err error }
+
+func (e tpmOpenError) Error() string        { return e.err.Error() }
+func (e tpmOpenError) Unwrap() error        { return e.err }
+func (e tpmOpenError) Is(target error) bool { return target == ErrTPMOpen }
+
 // tpmKeyPrefix starts the record form of a key whose ECDSA half is in a TPM:
 // the prefix, the unpadded base64url ML-DSA-87 seed, a dot, and the
 // tpmkey.Ref string. It is not standard base64, so a Brig that predates it
@@ -131,7 +144,8 @@ func (r HostRecord) KeyInTPM() bool {
 // signature, is ErrKeyGone, and so is one on a system with no TPM support. On
 // Linux, a TPM device that is missing or cannot be opened is
 // tpmkey.ErrUnavailable instead: the TPM may only be off or out of reach, and
-// the key comes back with it.
+// the key comes back with it. Every failure to open the key other than
+// ErrKeyGone matches ErrTPMOpen.
 func (r HostRecord) Signer(t TPM) (HostSigner, error) {
 	if r.ReportingKey == "" {
 		return nil, errors.New("the host record holds no signing key")
@@ -151,8 +165,11 @@ func (r HostRecord) Signer(t TPM) (HostSigner, error) {
 		return nil, ErrKeyGone
 	}
 	k, err := t.Open(ref)
+	if err = tpmError(err); errors.Is(err, ErrKeyGone) {
+		return nil, err
+	}
 	if err != nil {
-		return nil, tpmError(err)
+		return nil, tpmOpenError{err}
 	}
 	s, err := k.Signer(seed)
 	if err != nil {
