@@ -776,8 +776,9 @@ goes on with the record it holds and reads the keyring again a minute later.
 
 If `brig host enroll` enrolls the host again while the agent runs, the agent
 exits `1` within a minute, so that systemd starts one that uses the new host
-key. A refusal of the old key does not mark the new record revoked. If the
-keyring cannot be read when the deployment refuses the key, Brig marks nothing
+key. That holds too when the deployment refuses the old key first, whatever
+the reason, and the refusal does not mark the new record revoked. If the
+keyring cannot be read when the deployment revokes the key, Brig marks nothing
 and exits `1`.
 
 An HTTP 401 counts as a revocation only when it is the Control Room's own

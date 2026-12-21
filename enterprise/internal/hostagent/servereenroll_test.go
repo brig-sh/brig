@@ -49,6 +49,60 @@ func TestServeKeepsARecordEnrolledAgainWhenTheOldKeyIsRefused(t *testing.T) {
 	}
 }
 
+// The same holds for the refusals that mark nothing: an agent that ended for
+// good on one of them would leave the new record with no agent.
+func TestServeRestartsForARecordEnrolledAgainOnAnyRefusal(t *testing.T) {
+	for reason, body := range map[string]string{
+		"contained":   `{"error":{"code":"host_revoked","reason":"contained"}}`,
+		"key_off":     `{"error":{"code":"host_revoked","reason":"key_off"}}`,
+		"not managed": `{"error":{"code":"forbidden"}}`,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			s := newServeEnv(t)
+			a, _ := s.start(t)
+			if !waitFor(t, func() bool { return s.logged("the gate is open") }) {
+				t.Fatalf("the gate did not open:\n%s", s.out)
+			}
+			s.rec.HostKey = newHostKey
+			s.save(t)
+			s.refuseTheKey()
+			s.mr.answer(http.StatusForbidden, body)
+			// A heartbeat is due, and the gate check is not.
+			s.clock.add(31 * time.Second)
+			if err := ended(t, a); !errors.Is(err, errReenrolled) || errors.Is(err, ErrNoRestart) {
+				t.Errorf("err = %v, want one a restart fixes\n%s", err, s.out)
+			}
+			rec, lerr := s.store.Load(s.deployment)
+			if lerr != nil || rec.Revoked || rec.HostKey != newHostKey {
+				t.Errorf("the new record was touched: revoked = %v (%v)", rec.Revoked, lerr)
+			}
+		})
+	}
+}
+
+// With the keyring unreadable at a refusal that marks nothing, nothing says
+// that the host was enrolled again, so the refusal stands.
+func TestServeStopsForGoodWhenContainedAndTheRecordCannotBeRead(t *testing.T) {
+	s := newServeEnv(t)
+	open := s.cfg.OpenStore
+	var opened atomic.Int32
+	// Only the read that follows the refusal fails.
+	s.cfg.OpenStore = func(ctx context.Context) (hostlease.Store, error) {
+		if opened.Add(1) == 2 {
+			return nil, fmt.Errorf("%w: no D-Bus session bus", hostlease.ErrNoKeychain)
+		}
+		return open(ctx)
+	}
+	s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	a, _ := s.start(t)
+	if err := ended(t, a); !errors.Is(err, ErrNoRestart) || !errors.Is(err, hostlease.ErrContained) {
+		t.Errorf("err = %v, want contained, which no restart fixes\n%s", err, s.out)
+	}
+	if n := opened.Load(); n != 2 {
+		t.Errorf("the record was read %d times, want 2", n)
+	}
+}
+
 // With the keyring unreadable at the refusal, the agent cannot tell whether
 // the host was enrolled again, so it marks nothing and a fresh agent asks.
 func TestServeMarksNothingWhenTheRecordCannotBeReadAtARefusal(t *testing.T) {
