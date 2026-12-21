@@ -791,7 +791,9 @@ egress of every managed sandbox also refuses `169.254.0.0/16`, whatever the
 policy says: the agent adds that deny rule to the policy the sandbox starts
 under, and the lease it keeps is left as it was signed. The sandbox starts on
 a network of its own, detached. The agent keeps a record of each sandbox it
-created, with the signed lease that carried its policy, beside the journal. A
+created, with the signed lease that carried its policy, beside the journal. It
+also writes the `runs.jsonl` line that `brig run` writes for a boot, so the
+sandbox is in its reports, and a kill or a credential revoke reaches it. A
 name already taken by a sandbox is refused: the agent does not take over or
 replace a sandbox it did not create. A stop or remove that names a sandbox the
 agent created as another `profile@name` is answered failed, and nothing is
