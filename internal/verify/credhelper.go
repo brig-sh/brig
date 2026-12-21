@@ -38,8 +38,8 @@ func (p Policy) timeoutDetail(ref string) string {
 // The boot assets policy names a repository and not a prefix that ends in a
 // slash, so boot-assets-mirror passes its prefix test too. Its signature is
 // still checked, but it is not a package brig publishes. The pull reads it with
-// the host's credentials, and a check without them would refuse a private
-// mirror that the pull could read.
+// the host's credentials, so the check uses them too. The digest read after the
+// check is still anonymous, so a private mirror fails there.
 func (p Policy) anonymous(ref string) bool {
 	return !p.Replaced() && (strings.HasSuffix(p.Registry, "/") || InRepo(ref, p.Registry))
 }
