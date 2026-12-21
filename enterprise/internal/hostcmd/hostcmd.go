@@ -5,7 +5,8 @@
 // this host holds for a NOFire AI deployment: brig host status, which never
 // prints the host key, brig host env, which prints it only to a pipe or a
 // file, brig host enroll, which enrolls a managed host with a one-time
-// token, and brig host leave, which deletes a managed host's record.
+// token, brig host serve, which runs a managed host's agent, and brig host
+// leave, which deletes a managed host's record.
 package hostcmd
 
 import (
@@ -65,6 +66,8 @@ func Commands() []cli.Command {
   brig host enroll URL --token-file PATH [--trust-env]
       [--require-tpm | --software-key]           enroll a server as a managed
                                                  host with a one-time token
+  brig host serve URL                            run a managed host's agent in
+                                                 the foreground, for systemd
   brig host leave [URL] [--unreadable]           delete a managed host's record
                                                  from this host
 `,
@@ -85,6 +88,7 @@ usage:
   brig host introspection disable [URL]
   brig host enroll URL --token-file PATH [--trust-env]
                    [--require-tpm | --software-key]
+  brig host serve URL
   brig host leave [URL] [--unreadable]
 
 brig login enrolls this host with a deployment and keeps a host record in your
@@ -164,9 +168,21 @@ keyring (gnome-keyring or KWallet) on the D-Bus session bus, which a headless
 server often lacks. BRIG_SECRET_STORE can choose another store. Without one it
 refuses, says what is missing, and sends nothing.
 It does not replace a record brig login made, and brig login does not replace
-one it made. brig host leave deletes it. Nothing serves a managed host yet: no
-run, reporting agent or command uses its record, and brig host status shows it
-marked managed.
+one it made. brig host leave deletes it. brig host serve runs its agent; no
+run uses its record, and brig host status shows it marked managed.
+
+brig host serve runs the agent of a host brig host enroll enrolled, in the
+foreground, for systemd to run. It asks the deployment for a managed lease with
+the host key, renews it at half its lifetime, sends a heartbeat every 30
+seconds and reports the host's sandboxes; it never exits for being idle. While
+it holds no unexpired lease it runs nothing new and asks again, on a back-off
+of 30 seconds that doubles up to 10 minutes. It takes the lock brig host report
+takes, so a second agent for the deployment exits 1. On SIGTERM or SIGINT it
+exits 0 and leaves the sandboxes running. It exits 78 when a restart cannot
+help: the deployment revoked the host (it then marks the record revoked),
+refused it, or no longer leases it as a managed host, or the record is missing,
+damaged or brig login's, which brig host report serves, or a stop marker
+stands. It exits 1 on any other failure, for systemd to restart it.
 
 brig host leave deletes a managed host's record, after it stops the reporting
 agent and deletes the stored leases. It sends nothing to the deployment, which
@@ -223,7 +239,7 @@ func tpmKeyState(rec hostlease.HostRecord) (gone bool, unchecked string) {
 func completeHost(rest []string, cur string) []string {
 	switch {
 	case len(rest) == 0 && !strings.HasPrefix(cur, "-"):
-		return []string{"status", "env", "verify", "introspection", "enroll", "leave"}
+		return []string{"status", "env", "verify", "introspection", "enroll", "serve", "leave"}
 	case len(rest) == 1 && rest[0] == "introspection" && !strings.HasPrefix(cur, "-"):
 		return []string{"status", "enable", "disable"}
 	case len(rest) == 1 && rest[0] == "status" && strings.HasPrefix(cur, "-"):
@@ -245,7 +261,7 @@ func hostCmd(out io.Writer, args []string) error {
 		return errTokenOnCommandLine()
 	}
 	if len(args) == 0 {
-		return errors.New("usage: brig host status|env|verify|introspection|leave [URL], or brig host enroll URL --token-file PATH; brig host --help says more")
+		return errors.New("usage: brig host status|env|verify|introspection|leave [URL], brig host enroll URL --token-file PATH, or brig host serve URL; brig host --help says more")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -261,6 +277,8 @@ func hostCmd(out io.Writer, args []string) error {
 		return introspectionCmd(out, args[1:])
 	case "enroll":
 		return enrollCmd(out, args[1:])
+	case "serve":
+		return serveCmd(out, args[1:])
 	case "leave":
 		return leaveCmd(out, args[1:])
 	case "report":
@@ -268,7 +286,7 @@ func hostCmd(out io.Writer, args []string) error {
 		// It is not in the usage or the completion, and it never fails.
 		return hostagent.Run(out, args[1:])
 	}
-	return fmt.Errorf("brig host has no %q command; it has status, env, verify, introspection, enroll and leave", clean(args[0]))
+	return fmt.Errorf("brig host has no %q command; it has status, env, verify, introspection, enroll, serve and leave", clean(args[0]))
 }
 
 // clean makes a word safe to put in a message: control characters go.
@@ -329,12 +347,12 @@ func load(arg string) (d nofireauth.Deployment, rec hostlease.HostRecord, found 
 }
 
 // laptopOnly refuses a managed host's record for a verb that serves a
-// laptop's. Nothing serves a managed host yet, so no verb but status reads one.
+// laptop's. Only status and serve read a managed host's record.
 func laptopOnly(d nofireauth.Deployment, rec hostlease.HostRecord, verb string) error {
 	if !rec.Managed {
 		return nil
 	}
-	return fmt.Errorf("the host record for %s is a managed host's, and nothing serves a managed host yet, so brig %s does not use it. brig host status %s shows it", d, verb, d)
+	return fmt.Errorf("the host record for %s is a managed host's, so brig %s does not use it. brig host status %s shows it", d, verb, d)
 }
 
 // LeaseFields are the parts of status that come from a lease.

@@ -12,6 +12,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/login"
 	"github.com/brig-sh/brig/enterprise/internal/nofireauth"
+	"github.com/brig-sh/brig/enterprise/internal/tpmkey"
 )
 
 // gate is everything the agent checks before any request and again every
@@ -29,6 +30,10 @@ type gate struct {
 	Getenv func(string) string
 	// Now is the clock.
 	Now func() time.Time
+	// Serve says the gate is brig host serve's, which serves a managed host's
+	// record and no other. Its lease is the managed lease the agent itself
+	// keeps fresh, so the gate checks the record alone.
+	Serve bool
 }
 
 // pass is what a gate that opened returns: the record, which holds the host
@@ -62,10 +67,20 @@ func (g gate) recheck(held hostlease.HostRecord) (p pass, ok bool, reason string
 }
 
 func (g gate) checkHolding(held *hostlease.HostRecord) (p pass, ok bool, reason string) {
+	p, ok, reason, _ = g.examine(held)
+	return p, ok, reason
+}
+
+// examine is checkHolding that also says whether a failure is transient: a
+// store that did not answer, a machine id or a TPM that could not be read,
+// or a stop marker written only to restart the agent. Under systemd, brig
+// host serve exits so that it is restarted on such a failure, and so that it
+// is not on any other.
+func (g gate) examine(held *hostlease.HostRecord) (p pass, ok bool, reason string, transient bool) {
 	leases, now, readID, getenv := g.Leases, g.Now, g.MachineID, g.Getenv
 	// A stop marker from an earlier refusal stands until brig login removes it.
-	if _, stopped := hostlease.ReadStopMarker(g.StateDir, g.Deployment); stopped {
-		return pass{}, false, "a stop marker stands for this deployment"
+	if why, stopped := hostlease.ReadStopMarker(g.StateDir, g.Deployment); stopped {
+		return pass{}, false, "a stop marker stands for this deployment", hostlease.RestartOnly(why)
 	}
 	rec, err := hostlease.LoadRecord(context.Background(), g.OpenStore, g.Deployment)
 	var unread error
@@ -74,61 +89,77 @@ func (g gate) checkHolding(held *hostlease.HostRecord) (p pass, ok bool, reason 
 	case held != nil && hostlease.StoreFailed(err):
 		rec, unread = *held, err
 	default:
-		return pass{}, false, "the host record could not be read or this host is not enrolled: " + cleanReason(err)
+		return pass{}, false, "the host record could not be read or this host is not enrolled: " + cleanReason(err), hostlease.StoreFailed(err)
 	}
 	switch {
 	case rec.Deployment != g.Deployment:
-		return pass{}, false, "the host record is for another deployment"
-	case rec.Managed:
-		// brig host enroll made it; this agent serves a laptop's record, and
-		// nothing serves a managed host yet.
-		return pass{}, false, "the host record is a managed host's, and nothing serves a managed host yet"
+		return pass{}, false, "the host record is for another deployment", false
+	case rec.Managed && !g.Serve:
+		// brig host enroll made it; this agent serves a laptop's record.
+		return pass{}, false, "the host record is a managed host's, which brig host serve serves", false
+	case !rec.Managed && g.Serve:
+		return pass{}, false, "the host record is not a managed host's: brig login made it, and brig host report, the laptop agent a run starts, serves it", false
 	case rec.Revoked:
-		return pass{}, false, "the host enrollment is revoked"
+		return pass{}, false, "the host enrollment is revoked", false
 	case rec.HostKey == "":
-		return pass{}, false, "the host record holds no host key"
+		return pass{}, false, "the host record holds no host key", false
 	case rec.ReportingKeyID == "" || rec.ReportingKey == "":
-		return pass{}, false, "the host record holds no signing key"
+		return pass{}, false, "the host record holds no signing key", false
 	}
 	signer, err := rec.Signer(hostlease.SystemTPM())
+	if err != nil && rec.Managed && errors.Is(err, tpmkey.ErrUnavailable) {
+		// A TPM device that is missing or cannot be opened may be back the
+		// next time; one that no longer holds the key, or a key that does not
+		// parse, never will.
+		return pass{}, false, "the host's signing key could not be opened: " + cleanReason(err), true
+	}
 	if err != nil || signer.KeyID() != rec.ReportingKeyID {
-		return pass{}, false, "the host record's signing key does not parse"
+		return pass{}, false, "the host record's signing key does not parse", false
 	}
 
 	gotID, err := readID()
 	if err != nil {
-		return pass{}, false, "this machine's id could not be read"
+		return pass{}, false, "this machine's id could not be read", true
 	}
 	if err := hostlease.CheckMachine(rec.MachineID, gotID); err != nil {
-		return pass{}, false, "the host record was made on another machine"
+		return pass{}, false, "the host record was made on another machine", false
 	}
 
-	l, err := leases.Verified(rec, now())
-	if errors.Is(err, hostlease.ErrNoLease) {
-		return pass{}, false, "no lease is held for this deployment"
-	}
-	if err != nil {
-		return pass{}, false, "the kept lease does not verify"
-	}
-	// Verified leaves expiry to the caller. Past it the agent stops, as a run
-	// would refuse to start: the next run fetches a fresh lease and starts an
-	// agent that sends what was written meanwhile, from the offsets kept.
-	if l.Expired(now()) {
-		return pass{}, false, "the kept lease has expired"
-	}
-	if !l.Grants(hostlease.CapabilityReport) {
-		return pass{}, false, "the lease does not grant the report capability"
+	// brig host serve keeps its managed lease fresh itself, and runs on with
+	// none, so its gate is the record's alone.
+	if !g.Serve {
+		l, err := leases.Verified(rec, now())
+		if errors.Is(err, hostlease.ErrNoLease) {
+			return pass{}, false, "no lease is held for this deployment", false
+		}
+		if err != nil {
+			return pass{}, false, "the kept lease does not verify", false
+		}
+		// Verified leaves expiry to the caller. Past it the agent stops, as a run
+		// would refuse to start: the next run fetches a fresh lease and starts an
+		// agent that sends what was written meanwhile, from the offsets kept.
+		if l.Expired(now()) {
+			return pass{}, false, "the kept lease has expired", false
+		}
+		if !l.Grants(hostlease.CapabilityReport) {
+			return pass{}, false, "the lease does not grant the report capability", false
+		}
 	}
 
 	if v := login.UnacceptedTrust(rec.Trust, getenv); v != "" {
-		return pass{}, false, "the trust store " + v + " in the environment was not the one accepted at login"
+		at := "login"
+		if g.Serve {
+			at = "enrollment"
+		}
+		return pass{}, false, "the trust store " + v + " in the environment was not the one accepted at " + at, false
 	}
-	// The kept lease verified with this key, so it parses.
+	// The kept lease verified with this key, so it parses; a managed host's
+	// key was checked when it enrolled.
 	pub, err := compsig.ParsePublicKey(rec.SigningPublicKey)
 	if err != nil {
-		return pass{}, false, "the record's pinned signing key does not parse"
+		return pass{}, false, "the record's pinned signing key does not parse", false
 	}
-	return pass{rec: rec, signer: signer, pub: pub, unread: unread}, true, "all gate checks passed"
+	return pass{rec: rec, signer: signer, pub: pub, unread: unread}, true, "all gate checks passed", false
 }
 
 // cleanReason is an error as one short line of printable text, for a detail
