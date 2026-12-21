@@ -420,7 +420,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	}
 	switch present, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
-		return fail("the sandbox was started, and the sandbox list could not be read back: %s", cleanReason(err))
+		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox was started, and the sandbox list could not be read back: "+cleanReason(err)))
 	case !present || state != stateRunning:
 		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox was started, and reads back as "+state))
 	case !reported:
