@@ -101,8 +101,8 @@ type serverConfig struct {
 	// Google's tokeninfo; tests point it at a local server.
 	tokenInfoURL string
 	// now is the clock of the session tokens and the route deadlines, of the
-	// vended credentials and of the cache of minted tokens. nil is time.Now. A minted token's expiry comes from the host's
-	// clock, not from now.
+	// vended credentials and of the cache of minted tokens. nil is time.Now.
+	// A minted token's expiry comes from the host's clock, not from now.
 	now func() time.Time
 	// loopbackAddresses lets a test register a sandbox with a loopback
 	// address, because a test can dial from no other. run never sets it. See
@@ -235,7 +235,7 @@ func newServer(cfg serverConfig) (_ *server, err error) {
 	if s.revoked, err = loadRevoked(cfg.dir); err != nil {
 		return nil, err
 	}
-	if s.routeEnds, err = loadRouteEnds(cfg.dir); err != nil {
+	if s.routeEnds, err = loadRouteEnds(cfg.dir, s.clock()); err != nil {
 		return nil, err
 	}
 	hostKey, err := loadOrCreateHostKey(filepath.Join(cfg.dir, injector.HostKeyName))
@@ -578,7 +578,7 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
 			return
 		}
-		if err := checkNotAfter(rt, expanded); err != nil {
+		if err := checkNotAfter(rt, expanded, s.clock()); err != nil {
 			http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, err), http.StatusBadRequest)
 			return
 		}
@@ -784,7 +784,6 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 		s.logger.Printf("sandbox %s: the address %s is now pod %s, so sandbox %s of pod %s is removed",
 			req.ID, addr, uid, stale, s.uids[stale])
 		s.forget(stale)
-		s.dropRouteEnds(stale)
 	}
 	s.sandboxes[req.ID] = string(key)
 	s.setAddress(req.ID, addr, uid)
@@ -1037,10 +1036,8 @@ func (s *server) removeSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	// The records of when its routes end stay. See routeends.go.
 	removed, remaining := s.forget(id)
-	// A revoke keeps them. It is not the end of the boot, and the guest can
-	// register again once the revocation is lifted.
-	s.dropRouteEnds(id)
 	s.mu.Unlock()
 	reply(w, injector.RemoveResponse{Removed: removed, Remaining: remaining})
 }

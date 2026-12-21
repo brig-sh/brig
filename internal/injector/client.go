@@ -263,8 +263,9 @@ func (c Client) Revoke(id string, r RevokeRequest) (RevokeResponse, error) {
 }
 
 // EndRoutes ends the named routes of the registered sandbox id now. Its other
-// routes and their tokens keep working. A route that is not registered is an
-// error, and then none is ended. A broker without the call answers 404.
+// routes and their tokens keep working. A route that is not registered, or
+// that has no NotAfter, is an error, and then none is ended. A broker without
+// the call answers 404.
 func (c Client) EndRoutes(id string, r EndRoutesRequest) (EndRoutesResponse, error) {
 	var out EndRoutesResponse
 	err := c.call(http.MethodPost, "/sandboxes/"+id+"/routes/end", r, &out)

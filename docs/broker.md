@@ -921,11 +921,14 @@ that would not otherwise. The registration gives each such route a
 `notAfter`, an RFC 3339 time. The broker ends the route then by itself,
 with no `brig` running. From that instant on it refuses the route's
 requests, and refuses to mint a session token for it. A route with no
-`notAfter` has no end.
+`notAfter` has no end. A `notAfter` more than 8 hours ahead is refused with
+400.
 
 `POST /sandboxes/<id>/routes/end` ends named routes of a registered sandbox
-now, with or without a `notAfter`. A route ended this way stays ended when
-the clock of the host is set back.
+now, ahead of their `notAfter`. A route ended this way stays ended when the
+clock of the host is set back. The call refuses a route with no `notAfter`
+with 400, because nothing would say when its record can go. To end such a
+route, [revoke the sandbox](#revocation).
 
 Either way, only that route ends. The sandbox stays registered with its key,
 so its other routes and their tokens keep working. A request to the ended
@@ -961,8 +964,19 @@ running agent stay valid. A route that has ended is not checked at
 registration, so its lapsed login does not refuse the routes beside it. The
 answer then names no region or identity for a route that vends.
 
-`DELETE /sandboxes/<id>` drops the records with the sandbox, so `brig stop`
-and a fresh boot start without them. A revocation keeps them.
+`DELETE /sandboxes/<id>` keeps the records, and so does a revocation. Brig
+sends that `DELETE` before every boot, so a record dropped there would bring
+back a route that was ended early. `brig stop` and a fresh boot do not clear
+them either, whether or not a broker is running.
+
+The broker keeps each record until 8 hours after its `notAfter`. It drops the
+expired ones when it starts and each time it writes the file, and holds no
+registration to one. The 8 hours keep a route ended when a late registration
+carries no `notAfter`, or when the clock is set back by less than that. A
+record left behind can therefore refuse a registration of its route with no
+`notAfter` until then, at most 16 hours after the `notAfter` was registered.
+After that, such a registration serves the route with no end. A registration
+with another `notAfter` does not wait for it.
 
 These limits apply:
 
@@ -1032,12 +1046,12 @@ underscores. 255 bytes is the longest name of a directory.
 
 | Request | Body | Answer |
 | --- | --- | --- |
-| `POST /sandboxes` | `{id, profile, routes: [{policy, route, notAfter}], brigInternal, address, uid}` | `{divertSocket, ca, regions, vends}`. `notAfter` is optional, and is when the broker ends the route. A zero time, or one on a route the broker cannot end, is a 400. A broker older than `notAfter` refuses a registration that carries it with a 400. See [The end of a route](#the-end-of-a-route). A revoked sandbox is refused with 403 and `X-Brig-Refusal: revoked`, before any route is checked. So is a request whose `X-Brig-Secret-Store` header, the caller's three secret store settings as a query string, selects another store than the broker's: with 409 and `X-Brig-Refusal: store`. A header that does not parse is a 400, and a request without it is not checked. The broker expands each route again, so a credential lifecycle comes only from a preset. `regions` and `vends` name, for each route that vends, the region of its AWS profile and the identity it hands out. A check of such a route that fails is a 424. See [Routes that vend](#routes-that-vend). So is a mint that fails for a `gcp` route whose secret is a gcloud pointer. See [Minted tokens](#minted-tokens). The same registration again changes nothing, so the tokens of a running agent stay valid. Other routes under the same id are a new registration with a new key. `brigInternal` is the address the guest resolves `brig.internal` to. The answer then names the divert socket and the CA certificate. See [Transports](#transports). `address` is the sandbox's own IP, for a broker started with `--listen`. The answer then carries the CA certificate and no divert socket. `uid` is the UID of the pod with that address. A second sandbox with the same address is refused with 409, unless both registrations carry a `uid` and the two differ. Then the second one replaces the first. See [Running the broker on a node](#running-the-broker-on-a-node) |
+| `POST /sandboxes` | `{id, profile, routes: [{policy, route, notAfter}], brigInternal, address, uid}` | `{divertSocket, ca, regions, vends}`. `notAfter` is optional, and is when the broker ends the route. A zero time, one more than 8 hours ahead, or one on a route the broker cannot end, is a 400. A broker older than `notAfter` refuses a registration that carries it with a 400. See [The end of a route](#the-end-of-a-route). A revoked sandbox is refused with 403 and `X-Brig-Refusal: revoked`, before any route is checked. So is a request whose `X-Brig-Secret-Store` header, the caller's three secret store settings as a query string, selects another store than the broker's: with 409 and `X-Brig-Refusal: store`. A header that does not parse is a 400, and a request without it is not checked. The broker expands each route again, so a credential lifecycle comes only from a preset. `regions` and `vends` name, for each route that vends, the region of its AWS profile and the identity it hands out. A check of such a route that fails is a 424. See [Routes that vend](#routes-that-vend). So is a mint that fails for a `gcp` route whose secret is a gcloud pointer. See [Minted tokens](#minted-tokens). The same registration again changes nothing, so the tokens of a running agent stay valid. Other routes under the same id are a new registration with a new key. `brigInternal` is the address the guest resolves `brig.internal` to. The answer then names the divert socket and the CA certificate. See [Transports](#transports). `address` is the sandbox's own IP, for a broker started with `--listen`. The answer then carries the CA certificate and no divert socket. `uid` is the UID of the pod with that address. A second sandbox with the same address is refused with 409, unless both registrations carry a `uid` and the two differ. Then the second one replaces the first. See [Running the broker on a node](#running-the-broker-on-a-node) |
 | `DELETE /sandboxes/<id>` | | `{removed, remaining}`. The divert socket of the sandbox is closed and removed, unless a guest service holds it. Either way, the route requests and route connections in flight on it end |
 | `DELETE /services/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from every guest service. Its service tokens fail from the next request on. The divert socket is closed when its routes do not hold it. Either way, the service requests in flight on it end. `remaining` counts the sandboxes registered for routes or for a service |
 | `DELETE /services/<kind>/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from the guest service of `kind` and keeps its other services. Its requests in flight end, though the routes keep the socket. A kind the broker does not serve, or a sandbox not registered for it, is a 404 that says which. Brig takes only those two as nothing to revoke |
 | `POST /sandboxes/<id>/revoke` | `{by, reason, scope}`. `by` and `reason` are each at most 256 bytes on one line, and optional. `scope` is empty, for a revocation that lasts until a reinstatement, or `boot`. Any other `scope` is a 400 | `{removed, remaining, already, revocation: {id, at, by, reason, scope}}`. Removes the sandbox as `DELETE` does, drops it from every guest service, and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A request with no `scope`, of a sandbox revoked for one boot, replaces that record with a lasting one, and `already` is absent. A request with `scope` `boot`, of a sandbox revoked for one boot, replaces that record with one of its own time, `by` and `reason`, and `already` is true. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
-| `POST /sandboxes/<id>/routes/end` | `{routes, by, reason}`. `routes` names at least one route. `by` and `reason` are as in a revoke | `{ended: [{id, policy, route, notAfter, endedAt, by, reason}], already}`. Ends the named routes now and keeps the others. `already` names those that had ended before: each keeps its record, and the `by` and `reason` of this request are not recorded for it. A sandbox that is not registered, or a route it does not have, is a 404 that says which, and then no route is ended. A broker older than the call answers 404 as well. A record that could not be written is a 500. See [The end of a route](#the-end-of-a-route) |
+| `POST /sandboxes/<id>/routes/end` | `{routes, by, reason}`. `routes` names at least one route. `by` and `reason` are as in a revoke | `{ended: [{id, policy, route, notAfter, endedAt, by, reason}], already}`. Ends the named routes now and keeps the others. `already` names those that had ended before: each keeps its record, and the `by` and `reason` of this request are not recorded for it. A sandbox that is not registered, or a route it does not have, is a 404 that says which, and then no route is ended. A route with no `notAfter` is a 400, and then no route is ended either. A broker older than the call answers 404 as well. A record that could not be written is a 500. See [The end of a route](#the-end-of-a-route) |
 | `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
 | `DELETE /revocations/<id>/boot?before=<time>` | | `{reinstated}`. Lifts the revocation only when its `scope` is `boot` and it was recorded at or before `before`, an RFC 3339 time, and is false otherwise. A lasting revocation stays. A missing or malformed `before` is a 400 and lifts nothing. See [A revocation for one boot](#a-revocation-for-one-boot) |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours. A route that has ended is a 403 with `X-Brig-Refusal: route-ended` |

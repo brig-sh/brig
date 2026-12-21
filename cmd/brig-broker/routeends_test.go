@@ -250,8 +250,9 @@ func TestADeadlineIsNotTheOneOfAnotherPolicysRoute(t *testing.T) {
 	r.wantServed(t, "anthropic", r.mint(t, "brig-a", "anthropic"))
 }
 
-// Removing the sandbox drops its records, as at the end of its boot. A
-// revocation does not, and neither does lifting it.
+// A revocation keeps the records, and so does lifting it. Removing the
+// sandbox keeps them as well: brig removes it before every boot, so the
+// records go with the time and not with the sandbox.
 func TestRouteEndsGoWithTheSandboxAndNotWithARevocation(t *testing.T) {
 	r := newEndsRig(t)
 	deadline := endsStart.Add(time.Hour)
@@ -265,21 +266,157 @@ func TestRouteEndsGoWithTheSandboxAndNotWithARevocation(t *testing.T) {
 	}
 	r.add(t, nil)
 	r.wantEnded(t, "")
-	// The next broker has no registration of it, and drops the records too.
+	// Nor does the next broker drop them, which has no registration of it.
 	r.restart(t)
 	if _, err := r.client.RemoveSandbox("brig-a"); err != nil {
 		t.Fatal(err)
 	}
 	r.restart(t)
 	r.add(t, nil)
+	r.wantEnded(t, "")
+	r.wantServed(t, "github", r.mint(t, "brig-a", "github"))
+}
+
+func (r *endsRig) end(t *testing.T) {
+	t.Helper()
+	if _, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (r *endsRig) remove(t *testing.T) {
+	t.Helper()
+	if _, err := r.client.RemoveSandbox("brig-a"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A route ended early does not come back with a boot, which removes the
+// sandbox and registers it again: not with the same deadline, not with none,
+// not on the next broker, and not when the clock is set back.
+func TestARouteEndedEarlyStaysEndedAcrossARemoval(t *testing.T) {
+	deadline := endsStart.Add(time.Hour)
+	for name, notAfter := range map[string]*time.Time{"the same deadline": &deadline, "no deadline": nil} {
+		t.Run(name, func(t *testing.T) {
+			r := newEndsRig(t)
+			r.add(t, &deadline)
+			r.end(t)
+			r.remove(t)
+			r.add(t, notAfter)
+			r.wantEnded(t, "")
+			r.wantServed(t, "github", r.mint(t, "brig-a", "github"))
+
+			r.remove(t)
+			r.restart(t)
+			r.at(endsStart.Add(-time.Hour))
+			r.add(t, notAfter)
+			r.wantEnded(t, "")
+
+			// Also once the deadline has passed, for as long as the record is kept.
+			r.remove(t)
+			r.at(deadline.Add(routeEndKept - time.Second))
+			r.restart(t)
+			r.add(t, notAfter)
+			r.wantEnded(t, "")
+		})
+	}
+}
+
+// A record goes once it is past its deadline by routeEndKept, when a broker
+// loads it, and a leftover one then holds no registration.
+func TestAnExpiredRouteEndIsPrunedOnLoad(t *testing.T) {
+	r := newEndsRig(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	r.end(t)
+	path := filepath.Join(r.dir, injector.RouteEndsName)
+	for _, c := range []struct {
+		now  time.Time
+		want int
+	}{{deadline.Add(routeEndKept - time.Second), 1}, {deadline.Add(routeEndKept), 0}} {
+		if got, err := loadRouteEnds(r.dir, c.now); err != nil || len(got) != c.want {
+			t.Errorf("at %s, %s holds %v, %v, want %d sandboxes", c.now, path, got, err, c.want)
+		}
+	}
+	r.at(deadline.Add(routeEndKept))
+	r.restart(t)
+	r.add(t, nil)
 	r.wantServed(t, "anthropic", r.mint(t, "brig-a", "anthropic"))
+}
+
+// A write drops the expired records of every sandbox and keeps the others. A
+// route registered with the expired deadline is still refused, and a call to
+// end it says that it had ended.
+func TestAnExpiredRouteEndIsPrunedOnWrite(t *testing.T) {
+	r := newEndsRig(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	token := r.mint(t, "brig-a", "anthropic")
+	r.at(deadline.Add(routeEndKept))
+	later := deadline.Add(routeEndKept + time.Hour)
+	other := relaxed(&later)
+	other.ID = "brig-b"
+	if err := r.client.AddSandbox(other); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		blob, err := os.ReadFile(filepath.Join(r.dir, injector.RouteEndsName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var list []injector.RouteEnd
+		if err := json.Unmarshal(blob, &list); err != nil || len(list) != 1 || list[0].ID != "brig-b" {
+			t.Errorf("the records are %+v, %v, want the one of brig-b", list, err)
+		}
+	}
+	check()
+	r.wantEnded(t, token)
+	got, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"}})
+	if err != nil || !slices.Equal(got.Already, []string{"anthropic"}) || !got.Ended[0].NotAfter.Equal(deadline) {
+		t.Errorf("end = %+v, %v, want it already ended at its deadline", got, err)
+	}
+	r.remove(t)
+	r.add(t, &deadline)
+	r.wantEnded(t, "")
+	check()
+}
+
+// A deadline may be 8 hours ahead and no more, so that no record is kept for
+// longer than the documentation says.
+func TestADeadlineTooFarAheadIsRefused(t *testing.T) {
+	r := newEndsRig(t)
+	far := endsStart.Add(8*time.Hour + time.Second)
+	wantRefusal(t, r.client.AddSandbox(relaxed(&far)), http.StatusBadRequest, "more than 8h0m0s ahead")
+	if st, err := r.client.Status(); err != nil || len(st.Sandboxes) != 0 {
+		t.Errorf("status = %+v, %v, want nothing registered", st, err)
+	}
+	last := endsStart.Add(8 * time.Hour)
+	r.add(t, &last)
+	r.wantServed(t, "anthropic", r.mint(t, "brig-a", "anthropic"))
+}
+
+// A route with no deadline is not ended, nor is one named beside it: its
+// record would have no time to go at.
+func TestARouteWithNoDeadlineIsNotEnded(t *testing.T) {
+	r := newEndsRig(t)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
+	_, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic", "github"}})
+	wantRefusal(t, err, http.StatusBadRequest, "route github has no notAfter")
+	r.wantServed(t, "anthropic", r.mint(t, "brig-a", "anthropic"))
+	r.wantServed(t, "github", r.mint(t, "brig-a", "github"))
 }
 
 // block puts a directory where routeends.json goes, so that writing it
 // fails, as on a full disk.
 func (r *endsRig) block(t *testing.T) {
 	t.Helper()
-	if err := os.Mkdir(filepath.Join(r.dir, injector.RouteEndsName), 0o700); err != nil {
+	path := filepath.Join(r.dir, injector.RouteEndsName)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -305,7 +442,8 @@ func TestADeadlineThatCannotBeRecordedRefusesTheRegistration(t *testing.T) {
 // refused all the same.
 func TestAnEndThatCannotBeRecordedStillRefusesTheRoute(t *testing.T) {
 	r := newEndsRig(t)
-	r.add(t, nil)
+	deadline := endsStart.Add(time.Hour)
+	r.add(t, &deadline)
 	token := r.mint(t, "brig-a", "anthropic")
 	r.block(t)
 	_, err := r.client.EndRoutes("brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"}})
@@ -319,6 +457,7 @@ func TestABrokerWithAnUnreadableRouteEndsFileDoesNotStart(t *testing.T) {
 		"not json":   "not json",
 		"invalid id": `[{"id":"a b","policy":"p","route":"r","notAfter":"2026-01-02T03:04:05Z"}]`,
 		"no time":    `[{"id":"brig-a","policy":"p","route":"r"}]`,
+		"no expiry":  `[{"id":"brig-a","policy":"p","route":"r","endedAt":"2026-01-02T03:04:05Z"}]`,
 		"no route":   `[{"id":"brig-a","policy":"p","notAfter":"2026-01-02T03:04:05Z"}]`,
 	} {
 		t.Run(name, func(t *testing.T) {

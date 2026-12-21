@@ -125,9 +125,11 @@ type Route struct {
 	// NotAfter is when the route ends, or nil for a route with no deadline.
 	// From then on the broker refuses its requests and mints no token for
 	// it, whether or not a brig is running. The broker records it, and a
-	// later registration of the route that carries none is held to it until
-	// the sandbox is removed. A broker older than the field refuses the
-	// registration with 400, and never serves the route without its end.
+	// later registration of the route that carries none is held to it, also
+	// after the sandbox was removed, until 8 hours past NotAfter. One more
+	// than 8 hours ahead is refused with 400. A broker older than the field
+	// refuses the registration with 400, and never serves the route without
+	// its end.
 	NotAfter *time.Time `json:"notAfter,omitempty"`
 }
 
@@ -310,7 +312,8 @@ type RouteEnd struct {
 	// from another policy is another route, and the record is not its.
 	Policy string `json:"policy"`
 	Route  string `json:"route"`
-	// NotAfter is the deadline the route was registered with, or nil.
+	// NotAfter is the deadline the route was registered with. Every record
+	// has one: the broker drops the record 8 hours after it.
 	NotAfter *time.Time `json:"notAfter,omitempty"`
 	// EndedAt is when end-routes ended the route, or nil.
 	EndedAt *time.Time `json:"endedAt,omitempty"`
