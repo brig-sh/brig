@@ -5,8 +5,12 @@ package hoststmt
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -91,6 +95,54 @@ type ManagedExecArgs struct {
 	TimeoutSeconds int64
 	Argv           []string
 	Script         []byte
+	// Env and EnvSalt are set together, and only for an Argv exec that hands
+	// the command environment values; both are nil otherwise. Env is in
+	// statement order, which is sorted by name. EnvSalt is decoded.
+	Env     []ManagedEnvVar
+	EnvSalt []byte
+}
+
+// ManagedEnvVar is one environment value an exec names. The statement never
+// carries the value itself, only its digest: the HMAC-SHA-256 of the value's
+// bytes keyed by EnvSalt, so a signed statement that is logged or kept does
+// not reveal a secret, and a guess at a value cannot be checked without the
+// salt the same statement holds.
+type ManagedEnvVar struct {
+	Name   string
+	Digest string // 64 lower-case hex characters
+}
+
+// CheckEnv reports whether values are exactly the environment the exec
+// signed: the same names, none missing and none extra, and each value's
+// HMAC-SHA-256 under EnvSalt equal to the signed digest. An exec with no Env
+// accepts only no values. An error may name a variable but never holds a
+// value, so it is safe to log.
+func (a ManagedExecArgs) CheckEnv(values map[string]string) error {
+	for _, v := range a.Env {
+		value, ok := values[v.Name]
+		if !ok {
+			return fmt.Errorf("the environment variable %q the exec signed is missing", v.Name)
+		}
+		want, err := hex.DecodeString(v.Digest)
+		mac := hmac.New(sha256.New, a.EnvSalt)
+		mac.Write([]byte(value))
+		if err != nil || !hmac.Equal(mac.Sum(nil), want) {
+			return fmt.Errorf("the environment variable %q does not match the value the exec signed", v.Name)
+		}
+	}
+	if len(values) == len(a.Env) {
+		return nil
+	}
+	// Every signed name is present, so some name is extra. The first in
+	// sorted order is named, so the error is the same on every call.
+	var extra []string
+	for name := range values {
+		if !slices.ContainsFunc(a.Env, func(v ManagedEnvVar) bool { return v.Name == name }) {
+			extra = append(extra, name)
+		}
+	}
+	slices.Sort(extra)
+	return fmt.Errorf("the environment variable %q is not one the exec signed", extra[0])
 }
 
 // Expired reports whether now is at or after not_after. CheckManaged does not
@@ -108,10 +160,23 @@ var (
 		"cpus": true, "mem_mb": true, "name": true, "profile": true,
 		"policy": true, "policy_digest": true, "policy_revision": true,
 	}
-	// An exec that carries environment digests is a later addition with a key
-	// set of its own; today those keys are unknown here and so refused.
-	execKeys = map[string]bool{"timeout_s": true, "argv_b64": true, "script_b64": true}
-	refKeys  = map[string]bool{"ref": true}
+	// An exec signs timeout_s and one of argv_b64 and script_b64. An argv_b64
+	// exec that hands the command environment values also signs env and
+	// env_salt, both or neither; a script_b64 exec never does.
+	execKeys = map[string]bool{
+		"timeout_s": true, "argv_b64": true, "script_b64": true,
+		"env": true, "env_salt": true,
+	}
+	envEntryKeys = map[string]bool{"digest": true, "name": true}
+	refKeys      = map[string]bool{"ref": true}
+)
+
+// The bounds of an exec's env. The salt is a fixed 16 bytes, the length the
+// Control Room makes it, so a short salt cannot weaken the digests.
+const (
+	maxManagedEnv   = 32
+	managedSaltSize = 16
+	maxEnvNameLen   = 128
 )
 
 // CheckManaged verifies a managed host command the Control Room signed with the
@@ -121,7 +186,8 @@ var (
 //	bad_signature   the signature over the bytes as received
 //	wrong_type      the type is a managed host command
 //	malformed       one canonical, strict object, every field present and
-//	                shaped, and the args the exact key set of the kind
+//	                shaped, and the args the exact key set of the kind; an
+//	                exec's env and env_salt come together, on argv_b64 only
 //	wrong_connector the connector is this host's
 //	not_yet_valid   issued_at is no later than now plus CommandSkew
 //	bad_lifetime    not_after is after issued_at
@@ -266,14 +332,31 @@ func parseCreateArgs(raw json.RawMessage) (*ManagedCreateArgs, bool) {
 	return nil, false
 }
 
-// parseExecArgs reads timeout_s and exactly one of argv_b64 and script_b64.
+// parseExecArgs reads timeout_s, exactly one of argv_b64 and script_b64,
+// and for an argv_b64 exec env and env_salt when both are there.
 func parseExecArgs(raw json.RawMessage) (*ManagedExecArgs, bool) {
 	m, err := strictObject(raw, execKeys)
 	timeout, ok := positiveInt(m["timeout_s"])
-	if err != nil || !ok || len(m) != 2 {
+	_, hasEnv := m["env"]
+	_, hasSalt := m["env_salt"]
+	want := 2
+	if hasEnv {
+		want = 4
+	}
+	if err != nil || !ok || hasEnv != hasSalt || len(m) != want {
 		return nil, false
 	}
 	a := &ManagedExecArgs{TimeoutSeconds: timeout}
+	if hasEnv {
+		// A script reads its environment in ways the host cannot see, and
+		// the Control Room never signs env for one.
+		if _, has := m["argv_b64"]; !has {
+			return nil, false
+		}
+		if a.Env, a.EnvSalt, ok = parseExecEnv(m["env"], m["env_salt"]); !ok {
+			return nil, false
+		}
+	}
 	if argv, has := m["argv_b64"]; has {
 		var elems []json.RawMessage
 		if !bytes.HasPrefix(argv, []byte("[")) || json.Unmarshal(argv, &elems) != nil || len(elems) == 0 {
@@ -301,6 +384,55 @@ func parseExecArgs(raw json.RawMessage) (*ManagedExecArgs, bool) {
 	}
 	a.Script = script
 	return a, true
+}
+
+// parseExecEnv reads env, 1 to maxManagedEnv entries of exactly digest and
+// name, sorted by name with none repeated, and env_salt, managedSaltSize
+// bytes in padded standard base64.
+func parseExecEnv(rawEnv, rawSalt json.RawMessage) ([]ManagedEnvVar, []byte, bool) {
+	s, ok := jsonString(rawSalt)
+	salt, err := base64.StdEncoding.Strict().DecodeString(s)
+	if !ok || err != nil || len(salt) != managedSaltSize {
+		return nil, nil, false
+	}
+	var elems []json.RawMessage
+	if !bytes.HasPrefix(rawEnv, []byte("[")) || json.Unmarshal(rawEnv, &elems) != nil ||
+		len(elems) == 0 || len(elems) > maxManagedEnv {
+		return nil, nil, false
+	}
+	env := make([]ManagedEnvVar, 0, len(elems))
+	for _, e := range elems {
+		m, err := strictObject(e, envEntryKeys)
+		name, ok1 := jsonString(m["name"])
+		digest, ok2 := jsonString(m["digest"])
+		if err != nil || len(m) != len(envEntryKeys) || !ok1 || !ok2 ||
+			!validEnvName(name) || len(digest) != 64 || !isHex(digest) {
+			return nil, nil, false
+		}
+		// Strictly ascending: one order to sign, and no name given twice
+		// with two digests the host would have to choose between.
+		if len(env) > 0 && name <= env[len(env)-1].Name {
+			return nil, nil, false
+		}
+		env = append(env, ManagedEnvVar{Name: name, Digest: digest})
+	}
+	return env, salt, true
+}
+
+// validEnvName reports whether s is a portable environment variable name: a
+// letter or underscore, then letters, digits and underscores, maxEnvNameLen
+// characters at most.
+func validEnvName(s string) bool {
+	if s == "" || len(s) > maxEnvNameLen || (s[0] >= '0' && s[0] <= '9') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 // validRefArgs reports whether the args of a stop or a remove are ref alone,

@@ -4,7 +4,11 @@
 package hoststmt_test
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -24,9 +28,19 @@ const (
 	argvArgs       = `{"argv_b64":["dW5hbWU=","LWE="],"timeout_s":30}`
 	scriptArgs     = `{"script_b64":"ZWNobyBoaQpleGl0IDMK","timeout_s":60}`
 	refArgs        = `{"ref":"ubuntu@build-1"}`
+	envArgs        = `{"argv_b64":["ZGVwbG95","LS1ub3c="],"env":[{"digest":"` + envDigestToken + `","name":"API_TOKEN"},{"digest":"` + envDigestRegion + `","name":"REGION"}],"env_salt":"` + envSalt + `","timeout_s":600}`
 	managedConn    = "8a6f4c1e-2d3b-4f5a-9c7e-1b2d3e4f5a6b"
 	policyDigestCI = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	// The env vector's salt is the bytes 0x00 to 0x0f, and its digests are
+	// of the values envValues holds.
+	envSalt         = "AAECAwQFBgcICQoLDA0ODw=="
+	envDigestToken  = "730cfbc9c624ccd02cd1963cfbce9b7f82b7b18f4f26aef9b47e0e08d13caea5"
+	envDigestRegion = "d1af042aea9268ad929cb20935cab3811ddca040f0f61fb20d8a3cbc1a7d495f"
 )
+
+// envValues are the values the env vector's digests are of. Neither is a
+// real secret.
+var envValues = map[string]string{"API_TOKEN": "not-a-real-token", "REGION": "eu-west-1"}
 
 var (
 	managedIssued = time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
@@ -61,6 +75,9 @@ func TestCheckManagedVectors(t *testing.T) {
 			Policy: &hoststmt.ManagedPolicy{Ref: "policy:ci", Digest: policyDigestCI, Revision: 3}}},
 		{kind: "exec", args: argvArgs, exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 30, Argv: []string{"uname", "-a"}}},
 		{kind: "exec", args: scriptArgs, exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 60, Script: []byte("echo hi\nexit 3\n")}},
+		{kind: "exec", args: envArgs, exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 600, Argv: []string{"deploy", "--now"},
+			Env:     []hoststmt.ManagedEnvVar{{Name: "API_TOKEN", Digest: envDigestToken}, {Name: "REGION", Digest: envDigestRegion}},
+			EnvSalt: []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}}},
 		{kind: "stop", args: refArgs},
 		{kind: "remove", args: refArgs},
 	}
@@ -132,6 +149,19 @@ func TestCheckManagedRefusals(t *testing.T) {
 	createWith := func(args string) string { return managedStmt("create", args) }
 	execWith := func(args string) string { return managedStmt("exec", args) }
 	const base = `"cpus":2,"mem_mb":4096,"name":"build-1"`
+	// envWith is the env vector with its entries and salt replaced.
+	envWith := func(entries, salt string) string {
+		return execWith(`{"argv_b64":["ZGVwbG95","LS1ub3c="],"env":` + entries + `,"env_salt":"` + salt + `","timeout_s":600}`)
+	}
+	entry := func(name string) string { return `{"digest":"` + envDigestRegion + `","name":"` + name + `"}` }
+	entries := func(n int) string {
+		var e []string
+		for i := range n {
+			e = append(e, entry(fmt.Sprintf("V%02d", i)))
+		}
+		return "[" + strings.Join(e, ",") + "]"
+	}
+	const tokenEntry = `{"digest":"` + envDigestToken + `","name":"API_TOKEN"}`
 	const pol, dig, rev = `"policy":"policy:ci",`, `"policy_digest":"` + policyDigestCI + `",`, `"policy_revision":3,`
 	malformed := hoststmt.ErrManagedMalformed
 
@@ -223,7 +253,38 @@ func TestCheckManagedRefusals(t *testing.T) {
 		{"argv URL alphabet", execWith(`{"argv_b64":["-_-_"],"timeout_s":30}`), malformed},
 		{"script not strict", execWith(`{"script_b64":"aGl=","timeout_s":30}`), malformed},
 		{"script empty", execWith(`{"script_b64":"","timeout_s":30}`), malformed},
+		// env and env_salt are the two env keys; any other is unknown.
 		{"exec with env digests", execWith(`{"argv_b64":["dW5hbWU="],"env_digests":[],"timeout_s":30}`), malformed},
+		{"env vector", execWith(envArgs), nil},
+		{"env of 32", envWith(entries(32), envSalt), nil},
+		{"env name of 128", envWith("["+entry("_"+strings.Repeat("a", 127))+"]", envSalt), nil},
+		{"env without env_salt", execWith(`{"argv_b64":["ZGVwbG95"],"env":[` + tokenEntry + `],"timeout_s":600}`), malformed},
+		{"env_salt without env", execWith(`{"argv_b64":["ZGVwbG95"],"env_salt":"` + envSalt + `","timeout_s":600}`), malformed},
+		{"env_salt unpadded", envWith("["+tokenEntry+"]", "AAECAwQFBgcICQoLDA0ODw"), malformed},
+		{"env_salt of 15", envWith("["+tokenEntry+"]", "AAECAwQFBgcICQoLDA0O"), malformed},
+		{"env_salt of 17", envWith("["+tokenEntry+"]", "AAECAwQFBgcICQoLDA0ODxA="), malformed},
+		{"env_salt URL alphabet", envWith("["+tokenEntry+"]", "AAECAwQFBgcICQoLDA0O-w=="), malformed},
+		{"env_salt as number", in(execWith(envArgs), `"`+envSalt+`"`, `16`), malformed},
+		{"env entry with extra key", envWith(`[{"digest":"`+envDigestToken+`","name":"API_TOKEN","value":"x"}]`, envSalt), malformed},
+		{"env entry without digest", envWith(`[{"name":"API_TOKEN"}]`, envSalt), malformed},
+		{"env entry without name", envWith(`[{"digest":"`+envDigestToken+`"}]`, envSalt), malformed},
+		{"env entry not an object", envWith(`["API_TOKEN"]`, envSalt), malformed},
+		{"env not an array", envWith(tokenEntry, envSalt), malformed},
+		{"env null", envWith(`null`, envSalt), malformed},
+		{"env name as number", envWith(`[{"digest":"`+envDigestToken+`","name":7}]`, envSalt), malformed},
+		{"env names out of order", envWith("["+entry("REGION")+","+tokenEntry+"]", envSalt), malformed},
+		{"env name twice", envWith("["+entry("REGION")+","+entry("REGION")+"]", envSalt), malformed},
+		{"env of 0", envWith(`[]`, envSalt), malformed},
+		{"env of 33", envWith(entries(33), envSalt), malformed},
+		{"env digest upper-case", in(execWith(envArgs), envDigestToken, strings.ToUpper(envDigestToken)), malformed},
+		{"env digest of 63", in(execWith(envArgs), envDigestToken, envDigestToken[:63]), malformed},
+		{"env digest of 65", in(execWith(envArgs), envDigestToken, envDigestToken+"0"), malformed},
+		{"env name starts with a digit", envWith("["+entry("1X")+"]", envSalt), malformed},
+		{"env name with a dash", envWith("["+entry("API-TOKEN")+"]", envSalt), malformed},
+		{"env name empty", envWith("["+entry("")+"]", envSalt), malformed},
+		{"env name of 129", envWith("["+entry("_"+strings.Repeat("a", 128))+"]", envSalt), malformed},
+		{"script with env", execWith(`{"env":[` + tokenEntry + `],"env_salt":"` + envSalt + `","script_b64":"ZWNobyBoaQpleGl0IDMK","timeout_s":60}`), malformed},
+		{"env with neither argv nor script", execWith(`{"env":[` + tokenEntry + `],"env_salt":"` + envSalt + `","timeout_s":60}`), malformed},
 		{"create args on stop", managedStmt("stop", createArgs), malformed},
 		{"ref differs", in(stop, `{"ref":"ubuntu@build-1"}`, `{"ref":"ubuntu@build-2"}`), malformed},
 		{"ref with extra key", in(stop, `{"ref":"ubuntu@build-1"}`, `{"force":true,"ref":"ubuntu@build-1"}`), malformed},
@@ -298,5 +359,80 @@ func TestManagedAndHostCommandsDoNotCross(t *testing.T) {
 	managed := []byte(managedStmt("stop", refArgs))
 	if _, err := hoststmt.Check(managed, k.Sign(managed), pub, cmdExpect, managedNow, hoststmt.NewMemoryNonceStore()); !errors.Is(err, hoststmt.ErrCmdWrongType) {
 		t.Errorf("managed command as host command: err = %v", err)
+	}
+}
+
+// The env vector, as the Control Room's own tests sign it, verifies, and its
+// digests are the HMAC-SHA-256 of the values under the salt it carries.
+func TestCheckManagedEnvVector(t *testing.T) {
+	k, pub := managedKey(t)
+	st := []byte(managedStmt("exec", envArgs))
+	cmd, err := hoststmt.CheckManaged(st, k.Sign(st), pub, managedExpect, managedNow)
+	if err != nil {
+		t.Fatalf("CheckManaged: %v", err)
+	}
+	salt := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	if !reflect.DeepEqual(cmd.Exec.EnvSalt, salt) {
+		t.Errorf("EnvSalt = %x, want %x", cmd.Exec.EnvSalt, salt)
+	}
+	if len(cmd.Exec.Env) != 2 {
+		t.Fatalf("Env = %+v, want two entries", cmd.Exec.Env)
+	}
+	for _, v := range cmd.Exec.Env {
+		mac := hmac.New(sha256.New, salt)
+		mac.Write([]byte(envValues[v.Name]))
+		if got := hex.EncodeToString(mac.Sum(nil)); got != v.Digest {
+			t.Errorf("%s: HMAC of its value is %s, the vector signs %s", v.Name, got, v.Digest)
+		}
+	}
+	if err := cmd.Exec.CheckEnv(envValues); err != nil {
+		t.Errorf("CheckEnv with the signed values: %v", err)
+	}
+}
+
+// CheckEnv accepts only the exact signed environment, and an error names a
+// variable but never holds a value, since the caller may log it.
+func TestManagedExecCheckEnv(t *testing.T) {
+	k, pub := managedKey(t)
+	exec := func(args string) hoststmt.ManagedExecArgs {
+		st := []byte(managedStmt("exec", args))
+		cmd, err := hoststmt.CheckManaged(st, k.Sign(st), pub, managedExpect, managedNow)
+		if err != nil {
+			t.Fatalf("CheckManaged: %v", err)
+		}
+		return *cmd.Exec
+	}
+	withEnv, noEnv := exec(envArgs), exec(argvArgs)
+	const wrong = "a-wrong-value"
+	for _, c := range []struct {
+		name   string
+		exec   hoststmt.ManagedExecArgs
+		values map[string]string
+		ok     bool
+	}{
+		{"signed values", withEnv, envValues, true},
+		{"no env, nil values", noEnv, nil, true},
+		{"no env, empty values", noEnv, map[string]string{}, true},
+		{"wrong value", withEnv, map[string]string{"API_TOKEN": wrong, "REGION": "eu-west-1"}, false},
+		{"values swapped", withEnv, map[string]string{"API_TOKEN": "eu-west-1", "REGION": "not-a-real-token"}, false},
+		{"empty value", withEnv, map[string]string{"API_TOKEN": "", "REGION": "eu-west-1"}, false},
+		{"missing name", withEnv, map[string]string{"API_TOKEN": "not-a-real-token"}, false},
+		{"nil values", withEnv, nil, false},
+		{"extra name", withEnv, map[string]string{"API_TOKEN": "not-a-real-token", "REGION": "eu-west-1", "EXTRA": wrong}, false},
+		{"values to an exec with no env", noEnv, map[string]string{"REGION": "eu-west-1"}, false},
+	} {
+		err := c.exec.CheckEnv(c.values)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: err = %v, want ok %v", c.name, err, c.ok)
+			continue
+		}
+		if err == nil {
+			continue
+		}
+		for _, v := range c.values {
+			if v != "" && strings.Contains(err.Error(), v) {
+				t.Errorf("%s: error %q holds the value %q", c.name, err, v)
+			}
+		}
 	}
 }
