@@ -784,6 +784,41 @@ func TestManagedJournalPrunesOldLines(t *testing.T) {
 	}
 }
 
+// An entry appended after a line that was cut short is on a line of its own,
+// so find sees it, and the lines before the cut one are untouched.
+func TestManagedJournalAppendsAfterACutLine(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	accepted := managedEntry{ID: cid("c1"), State: managedAccepted, NotAfter: testNow}
+	if err := j.append(accepted); err != nil {
+		t.Fatal(err)
+	}
+	whole, err := os.ReadFile(j.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fragment = `{"time":"2026-01-01T00:00:00Z","id":"`
+	if err := os.WriteFile(j.path(), append(whole, fragment...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := accepted
+	done.State, done.Result = managedDone, &managedResult{Confirmed: true, Detail: "stopped"}
+	if err := j.append(done); err != nil {
+		t.Fatal(err)
+	}
+	e, ok, err := j.find(cid("c1"))
+	if err != nil || !ok || e.State != managedDone || e.Result == nil || *e.Result != *done.Result {
+		t.Errorf("find = %+v, %v, %v, want the done entry", e, ok, err)
+	}
+	line, err := json.Marshal(done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := string(whole) + fragment + "\n" + string(line) + "\n"
+	if got, _ := os.ReadFile(j.path()); string(got) != want {
+		t.Errorf("journal = %q, want %q", got, want)
+	}
+}
+
 // A planted link at the journal is refused, not written through, and the
 // command it would guard is not acted on.
 func TestManagedPlantedJournalLinkIsRefusedAndNothingRuns(t *testing.T) {
