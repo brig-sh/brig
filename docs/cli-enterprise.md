@@ -584,6 +584,11 @@ is `current`, `expired`, `none` or `revoked`. A lease that is missing, or does
 not verify, is `none`, and its other fields are `none` too. A lease with no
 policy has `none` for the policy fields.
 
+For a managed host, the lease is the managed lease that
+[`brig host serve`](#brig-host-serve) keeps, verified the same way. Its policy
+fields are `none`: a managed lease carries a policy for each sandbox, not one
+for the host.
+
 For a managed host, `brig host status` also says where the host's own key is,
 `TPM` or `software`, and its custody, and `--json` has `key_location` set to
 `tpm` or `software`. For a key in the TPM it opens the TPM to check that the
