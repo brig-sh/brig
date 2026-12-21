@@ -357,8 +357,8 @@ func TestServeStopsForGoodOnARefusal(t *testing.T) {
 
 // A host_revoked whose reason is contained or key_off ends the agent with an
 // error no restart fixes, which brig host serve exits 78 for, but leaves the
-// record unmarked: an administrator can release the host or turn its key back
-// on, and the agent systemd is then asked to start must find its record.
+// record unmarked: neither says that the host is revoked, an administrator can
+// release a contained one, and the agent started then must find its record.
 func TestServeStopsButKeepsTheRecordWhenContainedOrKeyOff(t *testing.T) {
 	for _, c := range []struct {
 		reason string

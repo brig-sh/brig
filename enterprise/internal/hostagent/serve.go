@@ -187,9 +187,10 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		}
 		return noRestart{fmt.Errorf("the deployment revoked this host: %w", err)}
 	case errors.Is(err, hostlease.ErrContained), errors.Is(err, hostlease.ErrKeyOff):
-		// An administrator can release a contained host or turn its key back
-		// on, so the record is not marked revoked; a restart that asks again
-		// before then would be refused the same way. The kept lease goes, so
+		// An administrator can release a contained host, and a 403 with the
+		// reason key_off says that the host is not revoked, so the record is
+		// not marked; a restart that asks again before anything changed
+		// would be refused the same way. The kept lease goes, so
 		// that the restart does ask, and does not report under a lease from
 		// before the refusal.
 		if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
