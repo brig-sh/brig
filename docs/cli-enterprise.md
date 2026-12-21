@@ -747,6 +747,9 @@ Sandboxes show up once runs on the host use the managed record.
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
 seconds, doubling up to 10 minutes. It logs each change of that state once.
+If the deployment refuses a heartbeat, the agent logs that and asks for a lease
+at once. While the heartbeats after it are refused too, it does neither again:
+it asks on the usual schedule and back-off.
 A new lease that verifies but grants less replaces the one it holds, so the
 agent stops reporting at once. It asks again at half that lease's lifetime, or
 when it is restarted, and a lease that grants all three starts it reporting

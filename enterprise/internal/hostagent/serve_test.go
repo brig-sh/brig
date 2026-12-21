@@ -428,6 +428,89 @@ func TestServeAsksForALeaseAtOnceOnARefusedHeartbeat(t *testing.T) {
 	}
 }
 
+// refuseBeats makes the reporting routes answer status, or accept again with 0.
+func (s *serveEnv) refuseBeats(status int) {
+	s.mr.room.mu.Lock()
+	defer s.mr.room.mu.Unlock()
+	s.mr.room.status, s.mr.room.body = status, `{"error":{"code":"forbidden"}}`
+}
+
+// nextBeat moves the clock past one heartbeat and waits until it was sent and
+// the agent has gone on to later ticks, which take any lease request it led to.
+func (s *serveEnv) nextBeat(t *testing.T) {
+	t.Helper()
+	before := s.heartbeats()
+	s.clock.add(31 * time.Second)
+	if !waitFor(t, func() bool { return s.heartbeats() > before }) {
+		t.Fatalf("no heartbeat was sent:\n%s", s.out)
+	}
+	time.Sleep(100 * time.Millisecond)
+}
+
+// Heartbeats that go on being refused lead to one immediate lease request and
+// one log line, not one of each per beat, and an outage between them does not
+// start the row again. A refusal after an accepted heartbeat does.
+func TestServeAsksOnceForARowOfRefusedHeartbeats(t *testing.T) {
+	s := newServeEnv(t)
+	s.cfg.Heartbeat = 30 * time.Second
+	a, _ := s.start(t)
+	if !waitFor(t, func() bool { return s.mr.requests() == 1 && s.logged("the gate is open") }) {
+		t.Fatalf("no lease was taken at start:\n%s", s.out)
+	}
+	check := func(when string, requests, lines int) {
+		t.Helper()
+		if n := s.mr.requests(); n != requests {
+			t.Errorf("%s: %d lease requests, want %d\n%s", when, n, requests, s.out)
+		}
+		if n := s.count("the deployment refused a heartbeat"); n != lines {
+			t.Errorf("%s: the refusal was logged %d times, want %d\n%s", when, n, lines, s.out)
+		}
+	}
+	s.refuseBeats(http.StatusUnauthorized)
+	for range 3 {
+		s.nextBeat(t)
+	}
+	check("after three refusals", 2, 1)
+	s.refuseBeats(http.StatusBadGateway)
+	s.nextBeat(t)
+	s.refuseBeats(http.StatusUnauthorized)
+	s.nextBeat(t)
+	check("after an outage between refusals", 2, 1)
+	s.refuseBeats(0)
+	s.nextBeat(t)
+	s.refuseBeats(http.StatusUnauthorized)
+	s.nextBeat(t)
+	check("after an accepted heartbeat", 3, 2)
+	if !a.running() {
+		t.Errorf("the agent ended: %v", a.err)
+	}
+}
+
+// While heartbeats go on being refused and the lease route fails, the request
+// the first refusal led to is asked again on the back-off: neither at each
+// heartbeat nor only at the held lease's half life.
+func TestServeBacksOffWhenTheLeaseAfterARefusedHeartbeatFails(t *testing.T) {
+	s := newServeEnv(t)
+	s.cfg.Heartbeat = 30 * time.Second
+	a, _ := s.start(t)
+	if !waitFor(t, func() bool { return s.mr.requests() == 1 && s.logged("the gate is open") }) {
+		t.Fatalf("no lease was taken at start:\n%s", s.out)
+	}
+	s.refuseBeats(http.StatusUnauthorized)
+	s.mr.answer(http.StatusServiceUnavailable, `{"error":{"code":"signing_unavailable"}}`)
+	// One beat every 31 s. The back-off is 30 s, then 1, 2 and 4 min, so the
+	// requests follow beats 1, 2, 4 and 8.
+	for beat, want := range []int{2, 3, 3, 4, 4, 4, 4, 5} {
+		s.nextBeat(t)
+		if n := s.mr.requests(); n != want {
+			t.Fatalf("%d lease requests after refused beat %d, want %d\n%s", n, beat+1, want, s.out)
+		}
+	}
+	if !a.running() {
+		t.Errorf("the agent ended: %v", a.err)
+	}
+}
+
 // A managed host takes no commands in this change: even with a laptop lease
 // left on disk that grants contain, and contain accepted on the record, the
 // agent never polls the command route.
