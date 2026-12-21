@@ -14,7 +14,9 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/compsig"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+	brigruntime "github.com/brig-sh/brig/internal/runtime"
 )
 
 // reasonWrongCommand answers a verified statement delivered under an id
@@ -58,11 +60,17 @@ type managedResult struct {
 	Result    managedRecord `json:"result"`
 }
 
-// managedRecord names the command a result answers.
+// managedRecord names the command a result answers. A confirmed create
+// also names the policy the sandbox runs under, as the statement named it,
+// and a create refused for its policy carries failurePolicyNotLoaded.
 type managedRecord struct {
-	Op      string `json:"op"`
-	Sandbox string `json:"sandbox"`
-	Nonce   string `json:"nonce"`
+	Op             string `json:"op"`
+	Sandbox        string `json:"sandbox"`
+	Nonce          string `json:"nonce"`
+	Policy         string `json:"policy,omitempty"`
+	PolicyRevision int64  `json:"policy_revision,omitempty"`
+	PolicyDigest   string `json:"policy_digest,omitempty"`
+	Failure        string `json:"failure,omitempty"`
 }
 
 // managedCommander takes a managed host's commands. It polls while the
@@ -92,6 +100,17 @@ type managedCommander struct {
 	stop     func(sandbox string) readBack
 	remove   func(sandbox string) readBack
 	sleep    func(ctx context.Context, d time.Duration) bool
+
+	// lease returns the managed lease held now, and newLease asks the
+	// deployment for one at once; a create looks for its policy in them.
+	lease    func() (hostlease.ManagedLease, bool)
+	newLease func(ctx context.Context) (hostlease.ManagedLease, error)
+	// load resolves the sandbox of a create without starting it, and list
+	// reads the runtime's sandboxes.
+	load func(createRequest) (*loadedSandbox, error)
+	list func() ([]brigruntime.Instance, error)
+	// records are the records of the sandboxes this agent created.
+	records sandboxRecords
 
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and
@@ -281,15 +300,19 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	}
 	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	var res managedResult
-	switch acts := cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove; {
+	switch acts := cmd.Kind != hoststmt.ManagedExec; {
+	case seen && cmd.Kind == hoststmt.ManagedCreate:
+		// Accepted, and the agent died before it was done. The runtime
+		// says how far the create got.
+		res = m.reconcileCreate(ctx, cmd, record)
 	case seen && (!acts || cmd.Expired(now)):
-		// Accepted, and the agent died before it was done. Only a stop or
-		// a remove is ever accepted.
+		// Accepted, and the agent died before it was done. An exec is
+		// never accepted.
 		res = managedResult{Detail: "the agent stopped while it acted on the command, and the command is now past its not_after", Result: record}
 	case seen:
 		// A stop or a remove is idempotent on the runtime, so acting again
 		// on one the agent died during is safe, while it is still valid.
-		res = m.act(cmd, record)
+		res = m.act(ctx, cmd, record)
 	case cmd.Expired(now):
 		// Only a command the journal does not know is judged by its
 		// not_after: one it knows is answered as above, however late.
@@ -303,7 +326,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
 			return
 		}
-		res = m.act(cmd, record)
+		res = m.act(ctx, cmd, record)
 	}
 	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
 	if err := m.journal.append(entry); err != nil {
@@ -317,13 +340,26 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	m.post(ctx, id, res)
 }
 
-// act runs a stop or a remove and words its result.
-func (m *managedCommander) act(cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+// act runs a create, a stop or a remove and words its result.
+func (m *managedCommander) act(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+	if cmd.Kind == hoststmt.ManagedCreate {
+		return m.create(ctx, cmd, record)
+	}
+	if why := m.refMismatch(cmd); why != "" {
+		return managedResult{Detail: why, Result: record}
+	}
 	var rb readBack
 	if cmd.Kind == hoststmt.ManagedStop {
 		rb = m.stop(cmd.Sandbox)
 	} else {
 		rb = m.remove(cmd.Sandbox)
+		// The record goes with the sandbox, so a later create of the name
+		// starts clean. One left behind names a sandbox that is gone.
+		if rb.Confirmed {
+			if err := m.records.remove(cmd.Sandbox); err != nil {
+				m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
+			}
+		}
 	}
 	detail := rb.Detail
 	if detail == "" {

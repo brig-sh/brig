@@ -742,17 +742,38 @@ It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
 While that lease is held, it polls the Control Room for commands and
-announces on each poll that it can load a sandbox policy. It takes stop and
-remove of a sandbox, which it confirms only when the runtime reads the
-sandbox back as stopped or gone, and kill and credential revoke, which the
-lease's `contain` grant permits with no consent asked, as no person owns the
-machine. Create and exec are answered as not supported yet, and nothing is
-run for them. A command that does not verify against the pinned key, or that
-reaches the host at or after its `not_after`, is answered as failed and not
-run. Each command is answered once. Before it acts, the agent records the
-command in a journal under its state directory, and a command delivered again
-is answered from that journal rather than run twice. A stop or remove the
-agent was killed during is run again only while it is still valid.
+announces on each poll that it can load a sandbox policy. It takes create,
+stop and remove of a sandbox, which it confirms only when the runtime reads the
+sandbox back as running, stopped or gone, and kill and credential revoke, which
+the lease's `contain` grant permits with no consent asked, as no person owns
+the machine. Exec is answered as not supported yet, and nothing is run for it.
+A command that does not verify against the pinned key, or that reaches the
+host at or after its `not_after`, is answered as failed and not run. Each
+command is answered once. Before it acts, the agent records the command in a
+journal under its state directory, and a command delivered again is answered
+from that journal rather than run twice. A command the agent was killed during
+is run again only while it is still valid.
+
+A create names a sandbox and the policy it runs under: a scope, a revision and
+a digest. The agent starts the sandbox only under that policy, as its lease
+carries it. It looks for the entry with that scope and revision in the lease it
+holds, and the digest must be the entry's. When the lease does not carry it,
+the agent asks for one new lease and looks again. When neither carries it, it
+starts nothing and answers failed with `policy_not_loaded`. It never takes
+another policy, or another revision, in its place, and a create that names no
+policy is answered the same way. It answers `policy_not_loaded` too for a
+policy that holds anything but egress rules, whose egress has no `default`, or
+whose `allow` list names a range that overlaps `169.254.0.0/16`. An allow-all
+range such as `0.0.0.0/0` overlaps it, so it is refused on a managed host. The
+egress of every managed sandbox also refuses `169.254.0.0/16`, whatever the
+policy says: the agent adds that deny rule to the policy the sandbox starts
+under, and the lease it keeps is left as it was signed. The sandbox starts on
+a network of its own, detached. The agent keeps a record of each sandbox it
+created, with the signed lease that carried its policy, beside the journal. A
+name already taken by a sandbox is refused: the agent does not take over or
+replace a sandbox it did not create. A stop or remove that names a sandbox the
+agent created as another `profile@name` is answered failed, and nothing is
+done.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked

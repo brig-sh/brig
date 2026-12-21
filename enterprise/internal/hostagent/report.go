@@ -92,8 +92,12 @@ type containSeams struct {
 	// stop and remove are a managed host's stop and remove.
 	stop   func(sandbox string) readBack
 	remove func(sandbox string) readBack
-	boot   func(sandbox string) bootInfo
-	sleep  func(ctx context.Context, d time.Duration) bool
+	// load and list are a managed host's create: the sandbox resolved and
+	// not started, and the runtime's list it is checked against.
+	load  func(createRequest) (*loadedSandbox, error)
+	list  func() ([]brigruntime.Instance, error)
+	boot  func(sandbox string) bootInfo
+	sleep func(ctx context.Context, d time.Duration) bool
 }
 
 // Run is brig host report <deployment URL>, the hidden agent command. It never
@@ -321,6 +325,17 @@ func (c Config) run(ctx context.Context) error {
 	if c.contain.remove == nil {
 		c.contain.remove = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.remove
 	}
+	if c.contain.load == nil {
+		c.contain.load = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.load
+	}
+	if c.contain.list == nil {
+		c.contain.list = func() ([]brigruntime.Instance, error) {
+			if rt == nil {
+				return nil, errors.New(noRuntime(rtErr).Detail)
+			}
+			return rt.List()
+		}
+	}
 
 	rs, filter, err := c.build(stateDir, gatewayDir, files, p, view, logf)
 	if err != nil {
@@ -401,6 +416,13 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		stop:      c.contain.stop,
 		remove:    c.contain.remove,
 		sleep:     c.contain.sleep,
+		lease:     ml.current,
+		newLease: func(ctx context.Context) (hostlease.ManagedLease, error) {
+			return ml.fetchNow(ctx, c.Now(), *rs.rec.Load())
+		},
+		load:    c.contain.load,
+		list:    c.contain.list,
+		records: newSandboxRecords(stateDir, p.rec.ConnectorID),
 	}
 }
 

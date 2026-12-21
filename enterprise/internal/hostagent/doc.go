@@ -46,12 +46,15 @@
 // sandbox is live, on the same back-off; while it holds no unexpired lease
 // that grants report, contain and manage, its gate is closed and it reports
 // nothing but keeps asking. It sends a heartbeat every 30 s and never exits
-// for being idle. While its gate is open it polls for commands: a stop or a
-// remove of a sandbox, journaled under <state>/host/managed-<connector>/ so
-// each is acted on once, and a kill or a credential revoke, which its lease's
-// contain grant permits with no person's consent. A create or an exec is
-// answered as not supported yet. It returns why it ended, and an end that no
-// restart can fix matches ErrNoRestart, for exit status 78.
+// for being idle. While its gate is open it polls for commands: a create, a
+// stop or a remove of a sandbox, journaled under
+// <state>/host/managed-<connector>/ so each is acted on once, and a kill or a
+// credential revoke, which its lease's contain grant permits with no person's
+// consent. A create boots only under the policy its lease carries for it,
+// checked by digest, and leaves a record of the sandbox in sandboxes/ beside
+// the journal. An exec is answered as not supported yet. It returns why it
+// ended, and an end that no restart can fix matches ErrNoRestart, for exit
+// status 78.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
