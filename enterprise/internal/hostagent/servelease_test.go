@@ -55,17 +55,22 @@ func TestServeKeepsANarrowerLeaseAndClosesTheGate(t *testing.T) {
 	}
 }
 
-// After contained or key_off no managed lease is left on disk, so an agent
-// started later asks before it reports, and reports nothing while refused.
+// After contained, key_off or no longer a managed host, no managed lease is
+// left on disk, so an agent started later asks before it reports, and
+// reports nothing while refused.
 func TestServeForgetsTheLeaseWhenContainedOrKeyOff(t *testing.T) {
-	for _, reason := range []string{"contained", "key_off"} {
+	for reason, body := range map[string]string{
+		"contained":   `{"error":{"code":"host_revoked","reason":"contained"}}`,
+		"key_off":     `{"error":{"code":"host_revoked","reason":"key_off"}}`,
+		"not managed": `{"error":{"code":"forbidden"}}`,
+	} {
 		t.Run(reason, func(t *testing.T) {
 			s := newServeEnv(t)
 			a, _ := s.start(t)
 			if !waitFor(t, func() bool { return s.logged("renewed the managed lease") }) {
 				t.Fatalf("no lease was taken:\n%s", s.out)
 			}
-			s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"`+reason+`"}}`)
+			s.mr.answer(http.StatusForbidden, body)
 			s.clock.add(31 * time.Minute)
 			if err := ended(t, a); !errors.Is(err, ErrNoRestart) {
 				t.Fatalf("err = %v, want one no restart fixes", err)
