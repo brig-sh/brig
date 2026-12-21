@@ -275,15 +275,17 @@ var (
 // with VerifyManagedLease at deps.Now. The request has no body: the route
 // refuses one of any size.
 //
-// The refusals are told apart: a 401 with the Control Room's own body for a key
-// it does not accept, revoked or turned off, is ErrRevoked, on which the caller
-// clears the host key, so any other 401 is not; a 403 host_revoked is ErrRevoked, ErrContained or ErrKeyOff by
-// its reason; a 403 forbidden is ErrNotManagedHost; a 409 host_not_leasable
-// is ErrNotLeasable. A lease that does not verify is the error of
-// VerifyManagedLease, which matches ErrLeaseInvalid. Everything else is an
-// ErrUnreachable: a transport error, a timeout of deps.LeaseTimeout, a 401 from
-// something in front of the deployment, a 429, a 5xx such as 503 signing_unavailable, an unexpected status, or an answer that
-// is not a lease. No error holds the host key or the body of an answer.
+// The refusals are told apart: a 401 with the Control Room's own body for a
+// key it does not accept, revoked or turned off, is ErrRevoked, on which the
+// caller clears the host key, so any other 401 is not; a 403 host_revoked is
+// ErrRevoked, ErrContained or ErrKeyOff by its reason; a 403 forbidden is
+// ErrNotManagedHost; a 409 host_not_leasable is ErrNotLeasable. A lease that
+// does not verify is the error of VerifyManagedLease, which matches
+// ErrLeaseInvalid. Everything else is an ErrUnreachable: a transport error, a
+// timeout of deps.LeaseTimeout, a 401 from something in front of the
+// deployment, a 429, a 5xx such as 503 signing_unavailable, an unexpected
+// status, or an answer that is not a lease. No error holds the host key or the
+// body of an answer.
 func FetchManagedLease(ctx context.Context, deps Deps, rec HostRecord) (ManagedLease, error) {
 	deps = deps.withDefaults()
 	if rec.Deployment == "" || rec.HostKey == "" {
