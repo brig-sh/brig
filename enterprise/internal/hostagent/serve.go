@@ -103,7 +103,9 @@ type managedLeaser struct {
 	kept    hostlease.ManagedLease
 	backoff time.Duration
 	nextTry time.Time
-	// now is set by askNow: the next step asks whatever the lease's age.
+	// now is set by askNow: the next step asks whatever the lease's age. It
+	// stands until a request succeeds, so one that fails is asked again on the
+	// back-off rather than at the lease's half life.
 	now bool
 	// failing is why the last request failed, or "" once one succeeded, and
 	// logged is the state last written to the log. A server that is down for
@@ -128,7 +130,8 @@ func (m *managedLeaser) held(now time.Time) bool {
 	return m.have && !m.kept.Expired(now)
 }
 
-// askNow makes the next step ask for a lease, as after a refused heartbeat.
+// askNow makes the next step ask for a lease, as after the first refused
+// heartbeat in a row.
 func (m *managedLeaser) askNow() { m.now, m.nextTry = true, time.Time{} }
 
 // step asks for a lease when no unexpired one is held, or half the held one's
@@ -155,7 +158,6 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		m.note(now)
 		return nil
 	}
-	m.now = false
 	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
 	if err == nil && l.Expired(now) {
 		err = errors.New("the lease has already expired")
@@ -168,6 +170,7 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	switch {
 	case err == nil:
 		m.kept, m.have, m.backoff, m.nextTry, m.failing = l, true, 0, time.Time{}, ""
+		m.now = false
 		if err := m.leases.AcceptManaged(rec.Deployment, l); err != nil {
 			m.logf("could not keep the managed lease: %v", err)
 		}
