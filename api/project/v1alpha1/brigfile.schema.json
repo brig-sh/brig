@@ -101,6 +101,10 @@
           "description": "The arguments the guest command gets when the run gives none.",
           "type": "array",
           "items": { "type": "string" }
+        },
+        "projectDir": {
+          "description": "The directory the target mounts as its project, relative to the directory that holds the Brigfile and inside it. . is that directory, the default; none mounts no project.",
+          "type": "string"
         }
       }
     },

@@ -324,3 +324,40 @@ func TestParseAcceptsASmallAlias(t *testing.T) {
 		t.Errorf("targets.review.policies = %v", got)
 	}
 }
+
+// projectDir names the Brigfile's own directory, a directory below it, or
+// none.
+func TestParseAcceptsAProjectDirInsideTheBrigfile(t *testing.T) {
+	for _, dir := range []string{".", "sub", "sub/dir", "none"} {
+		doc := strings.Replace(minimal, "profile: claude", "profile: claude\n    projectDir: "+dir, 1)
+		p, err := Parse([]byte(doc))
+		if err != nil {
+			t.Errorf("projectDir %s: %v", dir, err)
+			continue
+		}
+		if got := p.Targets["dev"].ProjectDir; got != dir {
+			t.Errorf("projectDir %s parsed as %q", dir, got)
+		}
+		if got := p.Targets["dev"].MountsNoProject(); got != (dir == "none") {
+			t.Errorf("projectDir %s: MountsNoProject is %v", dir, got)
+		}
+	}
+}
+
+// A Brigfile cannot name a directory outside its own, so a projectDir that
+// climbs out, or is absolute, is refused before anything is read.
+func TestParseRefusesAProjectDirThatLeavesTheBrigfile(t *testing.T) {
+	for _, dir := range []string{
+		"/etc", "..", "../sibling", "a/../../b", "a/../b", "./sub", "sub/", "~/code", `'a\b'`,
+	} {
+		doc := strings.Replace(minimal, "profile: claude", "profile: claude\n    projectDir: "+dir, 1)
+		_, err := Parse([]byte(doc))
+		if err == nil {
+			t.Errorf("projectDir %s was accepted", dir)
+			continue
+		}
+		if !strings.Contains(err.Error(), "targets.dev.projectDir") {
+			t.Errorf("projectDir %s: error %q does not name the field", dir, err)
+		}
+	}
+}
