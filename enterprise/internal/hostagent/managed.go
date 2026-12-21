@@ -41,7 +41,9 @@ var grantRefusals = map[string]bool{"manage_not_granted": true, "contain_not_gra
 
 // maxManagedInFlight bounds the commands acted on at once. A command
 // delivered while the bound is reached is left for a later poll, which
-// delivers it again.
+// delivers it again. An exec does not count: it can run for hours, and eight
+// of them would keep out every stop and kill. Nor is one left for a later
+// poll, which would deliver it without its values.
 const maxManagedInFlight = 8
 
 // managedClient is the part of the controlroom client the managed command
@@ -63,7 +65,8 @@ type managedResult struct {
 
 // managedRecord names the command a result answers. A confirmed create
 // also names the policy the sandbox runs under, as the statement named it,
-// and a create refused for its policy carries failurePolicyNotLoaded.
+// and a create refused for its policy carries failurePolicyNotLoaded. An
+// exec that ran carries its ExecOutput.
 type managedRecord struct {
 	Op             string `json:"op"`
 	Sandbox        string `json:"sandbox"`
@@ -72,13 +75,14 @@ type managedRecord struct {
 	PolicyRevision int64  `json:"policy_revision,omitempty"`
 	PolicyDigest   string `json:"policy_digest,omitempty"`
 	Failure        string `json:"failure,omitempty"`
+	*ExecOutput
 }
 
 // managedCommander takes a managed host's commands. It polls while the
 // managed gate is open and hands each command to a goroutine of its own, so
 // a slow stop does not hold up the poll or a kill of another sandbox. Two
 // commands for one sandbox run one after the other, and so do any two
-// creates, stops or removes.
+// creates, stops or removes. An exec holds up neither once it has started.
 //
 // A brig.host-command/v0 statement, a kill or a credential revoke, goes to
 // host, the commander a laptop uses, with its journal and its nonce store.
@@ -116,6 +120,9 @@ type managedCommander struct {
 	// recordBoot writes the run journal line of a boot a create made, under
 	// the entry of the lease the create named.
 	recordBoot func(hostlease.ManagedLease, hostlease.ManagedPolicy, wrap.BootedRun) error
+	// supervisor is the command line of the supervisor of an exec, given its
+	// directory and its sandbox, or why this host runs none.
+	supervisor func(dir, sandbox string) ([]string, error)
 
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and
@@ -128,13 +135,17 @@ type managedCommander struct {
 	// does not wait for a slow stop or a slow boot.
 	actMu sync.Mutex
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// inFlight are the ids of the commands acted on, and slots how many of
+	// them count toward maxManagedInFlight.
 	inFlight map[string]bool
+	slots    int
 	wg       sync.WaitGroup
 }
 
 // run polls until ctx ends. It returns only once every command it started
-// is done, so no journal line or result is cut off half written.
+// is done, so no journal line or result is cut off half written. An exec that
+// still runs is not waited for: its supervisor goes on without the agent.
 func (m *managedCommander) run(ctx context.Context) {
 	defer m.wg.Wait()
 	select {
@@ -203,10 +214,13 @@ func (m *managedCommander) run(ctx context.Context) {
 // dispatch starts one delivered command in its own goroutine, unless it is
 // already in flight or the bound is reached.
 func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command) {
-	// A run's values come only with an exec, which this agent does not run
-	// yet. They are secrets, so they are dropped here, before anything could
-	// log or journal them.
-	raw.Env = nil
+	// A run's values come only with an exec. They are secrets, so on any
+	// other command they are dropped here, before anything could log or
+	// journal them.
+	isExec := claimsExec(raw)
+	if !isExec {
+		raw.Env = nil
+	}
 	if !controlroom.ValidCommandID(raw.ID) {
 		// No result can be addressed to it, so the deployment would never
 		// hear what a command run under this id did.
@@ -219,11 +233,14 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 	}
 	// The deployment delivers a command on each poll until it is answered,
 	// so one still being acted on comes again meanwhile.
-	if m.inFlight[raw.ID] || len(m.inFlight) >= maxManagedInFlight {
+	if m.inFlight[raw.ID] || (!isExec && m.slots >= maxManagedInFlight) {
 		m.mu.Unlock()
 		return
 	}
 	m.inFlight[raw.ID] = true
+	if !isExec {
+		m.slots++
+	}
 	m.mu.Unlock()
 	m.wg.Add(1)
 	go func() {
@@ -231,6 +248,9 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 		defer func() {
 			m.mu.Lock()
 			delete(m.inFlight, raw.ID)
+			if !isExec {
+				m.slots--
+			}
 			m.mu.Unlock()
 		}()
 		m.handle(ctx, raw)
@@ -259,7 +279,7 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 		defer m.hostMu.Unlock()
 		m.host.handle(ctx, raw)
 	case hoststmt.ManagedCommandType:
-		m.handleManaged(ctx, raw.ID, stmt, sig)
+		m.handleManaged(ctx, raw.ID, stmt, sig, raw.Env)
 	default:
 		m.refuse(ctx, raw.ID, peekManaged(stmt), hoststmt.ErrManagedWrongType.Reason)
 	}
@@ -273,7 +293,9 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 // not journaled. Its id is the deployment's, and a forged statement under a
 // real command's id must not leave a line that would answer the real one.
 // The same bytes delivered again fail the same way.
-func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, sig []byte) {
+//
+// values are an exec's environment values, as the poll delivered them.
+func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, sig []byte, values controlroom.EnvValues) {
 	now := m.now()
 	cmd, err := hoststmt.CheckManaged(stmt, sig, m.pub, m.expect, now)
 	if err != nil {
@@ -294,7 +316,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.refuse(ctx, id, managedClaim{Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}, reasonWrongCommand)
 		return
 	}
-	unlock := m.locks.lock(cmd.Sandbox)
+	// Once, as an exec releases it before it waits for its command.
+	unlock := sync.OnceFunc(m.locks.lock(cmd.Sandbox))
 	defer unlock()
 	record := managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}
 	prev, seen, err := m.journal.find(id)
@@ -311,7 +334,15 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	}
 	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	var res managedResult
-	switch acts := cmd.Kind != hoststmt.ManagedExec; {
+	switch {
+	case cmd.Kind == hoststmt.ManagedExec:
+		// Before the cases below judge its not_after: one accepted runs to its
+		// own timeout, however late its answer.
+		var answered bool
+		if res, answered = m.exec(ctx, cmd, seen, values, entry, record, unlock); !answered {
+			m.logf("managed command %s: exec in %s, left for the next agent because this one is stopping", id, cmd.Sandbox)
+			return
+		}
 	case seen && cmd.Kind == hoststmt.ManagedCreate:
 		// Accepted, and the agent died before it was done. The runtime
 		// says how far the create got. It may remove and start again, so
@@ -319,9 +350,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.actMu.Lock()
 		res = m.reconcileCreate(ctx, cmd, record)
 		m.actMu.Unlock()
-	case seen && (!acts || cmd.Expired(now)):
-		// Accepted, and the agent died before it was done. An exec is
-		// never accepted.
+	case seen && cmd.Expired(now):
+		// Accepted, and the agent died before it was done.
 		res = managedResult{Detail: "the agent stopped while it acted on the command, and the command is now past its not_after", Result: record}
 	case seen:
 		// A stop or a remove is idempotent on the runtime, so acting again
@@ -331,8 +361,6 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		// Only a command the journal does not know is judged by its
 		// not_after: one it knows is answered as above, however late.
 		res = managedResult{Detail: "expired", Result: record}
-	case !acts:
-		res = managedResult{Detail: "this agent does not run " + cmd.Kind + " yet", Result: record}
 	default:
 		entry.Time, entry.State = now.UTC(), managedAccepted
 		if err := m.journal.append(entry); err != nil {
@@ -373,6 +401,7 @@ func (m *managedCommander) act(ctx context.Context, cmd hoststmt.ManagedCommand,
 	if why := m.refMismatch(cmd); why != "" {
 		return managedResult{Detail: why, Result: record}
 	}
+	m.stopExecs(cmd.Sandbox)
 	var rb readBack
 	if cmd.Kind == hoststmt.ManagedStop {
 		rb = m.stop(cmd.Sandbox)

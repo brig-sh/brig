@@ -760,21 +760,21 @@ It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
 While that lease is held, it polls the Control Room for commands and
-announces on each poll that it can load a sandbox policy. It takes create,
-stop and remove of a sandbox, which it confirms only when the runtime reads the
-sandbox back as running, stopped or gone, and kill and credential revoke, which
-the lease's `contain` grant permits with no consent asked, as no person owns
-the machine. A stop or remove of a sandbox that Brig records on another runtime
+announces on each poll that it can load a sandbox policy. It takes exec in a
+sandbox, described below. It takes create, stop and remove of a sandbox, which
+it confirms only when the runtime reads the sandbox back as running, stopped or
+gone. It also takes kill and credential revoke, which the lease's `contain`
+grant permits with no consent asked, as no person owns the machine. A stop or remove of a sandbox that Brig records on another runtime
 is not confirmed, and nothing is stopped or removed. Creates, stops and removes
 run one at a time. A kill or credential revoke is not held in that order; it
-waits for a command of its own sandbox that came first. Exec is answered as not
-supported yet, and nothing is run for it. A command that does not verify
-against the pinned key is answered as failed and not run. A command the agent
+waits for a command of its own sandbox that came first, but not for an exec
+that runs. A command that does not verify against the pinned key is answered as
+failed and not run. A command the agent
 has not seen before is answered as failed and not run when it reaches the host
 at or after its `not_after`. Before it acts, the agent records the command in
 a journal under its state directory, and a command delivered again is answered
 from that journal rather than run twice. A command the agent was killed during
-is run again only while it is still valid. For a create, the agent first looks
+is run again only while it is still valid, and an exec never is. For a create, the agent first looks
 at the sandbox. It confirms one that is running only when its record says that
 the start had finished, with the secrets delivered and the plugin installs over.
 It removes what any other start left, and then runs the create again. A create
@@ -805,8 +805,40 @@ replace a sandbox it did not create. A stop or remove that names a sandbox the
 agent created as another `profile@name` is answered failed, and nothing is
 done.
 
-On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
-exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
+An exec names a sandbox, a timeout, and an argument list or a script, which
+runs under `sh`. It runs on hull alone: on nerdctl the agent answers that exec
+is not supported there. The agent runs it only while it is valid, in a sandbox
+that this agent created as the same `profile@name` and that reads back as
+running. An exec with an argument list can also set environment variables. The
+signed command holds a name and a keyed digest for each, and the Control Room
+hands the values out once, beside it. Every name must have a value that matches
+its digest, and no other value may come with them. An exec that fails a check
+is answered failed with the reason, and nothing is run. The agent never writes
+the values to disk and never puts them on a command line, so an exec that sets
+`HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered failed: Brig can
+pass those to the runtime only on its command line.
+
+Each exec runs under a supervisor, a process of its own that the agent starts.
+The agent goes on taking commands meanwhile, for the same sandbox too. A stop
+or a remove of the sandbox first ends its running execs. When the command ends,
+the agent answers with its exit code: `124` when the timeout ended it, `143`
+when a stop or a remove did. The answer holds the last 32 KiB of the output,
+with stdout and stderr merged in the order they were written, and says when
+something was cut. A value of 4 bytes or more that the command prints as it is
+reads `[masked]` there. The output is not streamed to the Control Room while
+the command runs yet.
+
+An exec survives a restart of the agent. The supervisor runs on, and the next
+agent waits for it and answers. It never runs an exec a second time: one that
+the last agent accepted and did not start is answered failed. Under systemd
+this needs `KillMode=process` in the unit, as by default systemd ends every
+process of the unit when it stops the agent. The supervisor keeps the masked
+output, at most 16 MiB of it, under `exec/` beside the journal. The agent
+deletes it with the journal's lines, a day after the command's `not_after` or
+its end, whichever is later.
+
+On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes and their execs
+running. It exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
 the host, which Brig then marks on the record; contained it or turned its key
 off; or no longer leases it as a managed host. It also exits `78` when the
 record is missing, damaged, revoked or one that `brig login` made, or a stop

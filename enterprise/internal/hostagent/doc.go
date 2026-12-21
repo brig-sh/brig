@@ -53,9 +53,22 @@
 // or a credential revoke, which its lease's contain grant permits with no
 // person's consent. A create boots only under the policy its lease carries for
 // it, checked by digest, and leaves a record of the sandbox in sandboxes/
-// beside the journal. An exec is answered as not supported yet. It returns why
-// it ended, and an end that no restart can fix matches ErrNoRestart, for exit
-// status 78.
+// beside the journal. It returns why it ended, and an end that no restart can
+// fix matches ErrNoRestart, for exit status 78.
+//
+// An exec runs on hull, in a sandbox the agent created, under a supervisor of
+// its own (internal/execsup), started as the hidden brig host
+// exec-supervisor. Its directory is exec/<command id>/ beside the journal.
+// The supervisor outlives the agent, so an exec survives a restart: the next
+// agent takes it up from the journal and the directory, and never runs it
+// again. While it runs it holds none of the locks and slots the other
+// commands need, and a stop or a remove of the sandbox ends it first. It is
+// answered with its exit code and the last 32 KiB of its output, stdout and
+// stderr merged. The output is not streamed while the command runs yet. An
+// environment value is checked against the digest the exec signed, goes to the
+// supervisor on its pipe and to hull in its environment, and the agent never
+// writes it to disk, a log or an answer. Where the command prints a value of 4
+// bytes or more as it is, the supervisor masks it.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:

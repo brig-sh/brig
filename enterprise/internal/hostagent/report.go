@@ -97,10 +97,13 @@ type containSeams struct {
 	remove func(sandbox string) readBack
 	// load and list are a managed host's create: the sandbox resolved and
 	// not started, and the runtime's list it is checked against.
-	load  func(createRequest) (*loadedSandbox, error)
-	list  func() ([]brigruntime.Instance, error)
-	boot  func(sandbox string) bootInfo
-	sleep func(ctx context.Context, d time.Duration) bool
+	load func(createRequest) (*loadedSandbox, error)
+	list func() ([]brigruntime.Instance, error)
+	// supervisor is the command line of the supervisor of a managed host's
+	// exec.
+	supervisor func(dir, sandbox string) ([]string, error)
+	boot       func(sandbox string) bootInfo
+	sleep      func(ctx context.Context, d time.Duration) bool
 }
 
 // Run is brig host report <deployment URL>, the hidden agent command. It never
@@ -334,6 +337,9 @@ func (c Config) run(ctx context.Context) error {
 	if c.contain.load == nil {
 		c.contain.load = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.load
 	}
+	if c.contain.supervisor == nil {
+		c.contain.supervisor = sandboxOps{rt: rt, rtErr: rtErr}.supervisorArgv
+	}
 	if c.contain.list == nil {
 		c.contain.list = func() ([]brigruntime.Instance, error) {
 			if rt == nil {
@@ -426,9 +432,10 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		newLease: func(ctx context.Context) (hostlease.ManagedLease, error) {
 			return ml.fetchNow(ctx, c.Now(), *rs.rec.Load())
 		},
-		load:    c.contain.load,
-		list:    c.contain.list,
-		records: newSandboxRecords(stateDir, p.rec.ConnectorID),
+		load:       c.contain.load,
+		list:       c.contain.list,
+		records:    newSandboxRecords(stateDir, p.rec.ConnectorID),
+		supervisor: c.contain.supervisor,
 		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) error {
 			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)
 		},

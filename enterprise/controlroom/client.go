@@ -487,8 +487,8 @@ const PollWait = 25
 // nothing about it. A statement that delivers Env must name each variable
 // with a keyed digest of its value, and an agent must use no value until
 // every name the statement lists has a value whose digest matches, and Env
-// holds no other name. No statement this agent verifies names any yet. Its type keeps the values out of every fmt verb and slog's text
-// output, so a Command can be printed without leaking them. A JSON encoder,
+// holds no other name. Only a managed host's exec names any. Its type keeps
+// the values out of every fmt verb and slog's text output, so a Command can be printed without leaking them. A JSON encoder,
 // slog's JSON handler included, gets an error instead of the values.
 // omitempty keeps a Command with no values encodable, as test servers do.
 type Command struct {
