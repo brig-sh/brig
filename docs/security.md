@@ -1873,6 +1873,17 @@ Room, the deployment still accepts the host key that the record held. It
 refuses a record that `brig login` made, and deletes one that it cannot read
 only with `--unreadable`.
 
+On a managed host the Control Room can run a command in a sandbox that the
+agent created, and can give it environment values. The agent hands a value to
+the command only when it matches a keyed digest in the signed command. The
+value goes to the command's supervisor on a pipe, and to the runtime in its
+environment, never on a command line, whatever `BRIG_ENV_ARGV` says. The agent
+writes no value to its journal, its log or its answer. The supervisor replaces
+a value of 4 bytes or more in the command's output with `[masked]`. A shorter
+value, or one that the command prints encoded, is not caught, so it reaches the
+output kept on the host and the answer. A process that runs as the same user on
+the host can read the values while the command runs.
+
 A proxy from `HTTPS_PROXY` or `HTTP_PROXY` gets a notice and no question:
 `brig login` and `brig logout` print `Using the proxy <URL> (from <variable>)`,
 without the proxy's credentials. TLS runs end to end through the proxy, so

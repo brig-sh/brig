@@ -1,0 +1,468 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package hostagent
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/execsup"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
+)
+
+// execEnv is a managed host with ubuntu@build-1 created and running, whose
+// execs run under a real supervisor on a fakeHull.
+type execEnv struct {
+	*createEnv
+	hull fakeHull
+}
+
+func newExecEnv(t *testing.T) *execEnv {
+	t.Helper()
+	x := &execEnv{createEnv: newCreateEnv(t), hull: newFakeHull(t)}
+	x.cfg.contain.supervisor = func(dir, sandbox string) ([]string, error) { return x.hull.argv(t, dir, sandbox), nil }
+	x.rt.set(managedSandbox, stateRunning)
+	x.record(t, "ubuntu@build-1", true)
+	return x
+}
+
+// record writes the record of the sandbox as created as ref.
+func (x *execEnv) record(t *testing.T, ref string, started bool) {
+	t.Helper()
+	if err := newSandboxRecords(x.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("c0"),
+		Sandbox: managedSandbox, SandboxRef: ref, Started: started}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (x *execEnv) dir(id string) string {
+	return newManagedJournal(x.stateDir, managedConnector).execDir(id)
+}
+
+// execArgsOf are the args of an exec of argv that signs env.
+func execArgsOf(timeout int, env map[string]string, argv ...string) string {
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	var words, vars []string
+	for _, a := range argv {
+		words = append(words, `"`+b64(a)+`"`)
+	}
+	const salt = "0123456789abcdef"
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		mac := hmac.New(sha256.New, []byte(salt))
+		mac.Write([]byte(env[name]))
+		vars = append(vars, fmt.Sprintf(`{"digest":"%s","name":"%s"}`, hex.EncodeToString(mac.Sum(nil)), name))
+	}
+	signed := ""
+	if len(vars) > 0 {
+		signed = fmt.Sprintf(`"env":[%s],"env_salt":"%s",`, strings.Join(vars, ","), b64(salt))
+	}
+	return fmt.Sprintf(`{"argv_b64":[%s],%s"timeout_s":%d}`, strings.Join(words, ","), signed, timeout)
+}
+
+// execCommand is an exec with args for ubuntu@build-1, valid for ten minutes.
+func (x *execEnv) execCommand(id, args string) (controlroom.Command, []byte) {
+	now := x.clock.now()
+	stmt := managedStmtArgs(id, hoststmt.ManagedExec, "build-1", args, now, now.Add(10*time.Minute))
+	return delivered(id, stmt, x.signer.Sign(stmt)), stmt
+}
+
+// deliverWith queues cmd as one poll answer that hands out values with it. An
+// EnvValues does not encode, so the answer is written out.
+func (x *execEnv) deliverWith(t *testing.T, cmd controlroom.Command, values map[string]string) {
+	t.Helper()
+	env, err := json.Marshal(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.mr.room.mu.Lock()
+	defer x.mr.room.mu.Unlock()
+	x.mr.room.rawAnswers = append(x.mr.room.rawAnswers, fmt.Sprintf(`{"commands":[{"id":%q,"statement":%q,"signature":%q,"env":%s}]}`,
+		cmd.ID, cmd.Statement, cmd.Signature, env))
+}
+
+// answer returns the result of command id, once it is there.
+func (x *execEnv) answer(id string) (roomResult, bool) {
+	for _, r := range x.results() {
+		if r.id == id {
+			return r, true
+		}
+	}
+	return roomResult{}, false
+}
+
+func (x *execEnv) answered(id string) func() bool {
+	return func() bool { _, ok := x.answer(id); return ok }
+}
+
+// ranAs checks that r answers an exec that ran, with every field of its
+// output there, and returns them.
+func ranAs(t *testing.T, r roomResult, stmt []byte) ExecOutput {
+	t.Helper()
+	var p struct {
+		Result map[string]json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(r.raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"exit_code", "stdout", "stderr", "truncated", "merged_output"} {
+		if _, ok := p.Result[k]; !ok {
+			t.Errorf("the result has no %s: %s", k, r.raw)
+		}
+	}
+	got := managedPayload(t, r)
+	if !got.Confirmed || got.Detail == "" || got.Result.Op != hoststmt.ManagedExec || got.Result.Sandbox != managedSandbox ||
+		got.Result.Nonce != nonceOf(t, stmt) || got.Result.ExecOutput == nil {
+		t.Fatalf("result %s, want a confirmed exec", r.raw)
+	}
+	if !got.Result.MergedOutput || got.Result.Stderr != "" {
+		t.Errorf("result %s, want merged output and no stderr", r.raw)
+	}
+	return *got.Result.ExecOutput
+}
+
+// An argv exec with env runs once and is answered with its exit code and
+// output. Its value reaches the command and appears nowhere else: not in the
+// journal or any other file of the agent, the log, the result or hull's
+// command line.
+func TestManagedExecRunsAndIsAnswered(t *testing.T) {
+	x := newExecEnv(t)
+	const secret = "s3cr3t-value-that-must-not-leak"
+	env := map[string]string{"API_TOKEN": secret, "REGION": "eu"}
+	cmd, stmt := x.execCommand(cid("e1"), execArgsOf(30, env, "sh", "-c", `echo "${#API_TOKEN} $API_TOKEN $REGION"; echo err >&2; exit 7`))
+	x.deliverWith(t, cmd, env)
+	zero, zstmt := x.execCommand(cid("e2"), execArgsOf(30, nil, "true"))
+	x.deliver(zero)
+	x.runUntil(t, func() bool { return len(x.results()) == 2 })
+
+	r, _ := x.answer(cid("e1"))
+	want := ExecOutput{ExitCode: 7, Stdout: "31 [masked] eu\nerr\n", MergedOutput: true}
+	if got := ranAs(t, r, stmt); got != want {
+		t.Errorf("answered %+v, want %+v", got, want)
+	}
+	if r, _ := x.answer(cid("e2")); ranAs(t, r, zstmt).ExitCode != 0 {
+		t.Errorf("true was answered %s", r.raw)
+	}
+	var states []string
+	for _, l := range managedJournalLines(t, x.stateDir) {
+		if l.ID == cid("e1") {
+			states = append(states, l.State)
+		}
+	}
+	if !slices.Equal(states, []string{managedAccepted, managedDone}) {
+		t.Errorf("journal states %q, want accepted then done", states)
+	}
+	if fi, err := os.Stat(x.dir(cid("e1"))); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("the exec directory: %v, %v, want mode 0700", fi, err)
+	}
+
+	places := map[string]string{"the log": x.out.String(), "the result": r.raw, "hull's command line": strings.Join(x.hull.execs(t), "\n")}
+	if err := filepath.WalkDir(x.stateDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		places[path] = string(b)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for place, text := range places {
+		if strings.Contains(text, secret) || strings.Contains(text, base64.StdEncoding.EncodeToString([]byte(secret))) {
+			t.Errorf("the value is in %s", place)
+		}
+	}
+}
+
+// Each check that fails answers the exec confirmed false, names no value,
+// and runs nothing.
+func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {
+	const secret, wrong = "s3cr3t-value", "wr0ng-value"
+	signed := map[string]string{"API_TOKEN": secret}
+	for _, c := range []struct {
+		name   string
+		signs  map[string]string
+		values map[string]string
+		alter  func(t *testing.T, x *execEnv)
+		detail string
+	}{
+		{name: "a wrong digest", signs: signed, values: map[string]string{"API_TOKEN": wrong}, detail: `"API_TOKEN" does not match`},
+		{name: "a missing value", signs: signed, values: map[string]string{}, detail: `"API_TOKEN" the exec signed is missing`},
+		{name: "an extra value", signs: signed, values: map[string]string{"API_TOKEN": secret, "MORE": wrong}, detail: `"MORE" is not one`},
+		{name: "a value for an exec that signs none", values: map[string]string{"MORE": wrong}, detail: `"MORE" is not one`},
+		{name: "a name that would go in argv", signs: map[string]string{"HOME": secret}, values: map[string]string{"HOME": secret}, detail: `"HOME" cannot be passed`},
+		{name: "expired", alter: func(_ *testing.T, x *execEnv) { x.clock.add(11 * time.Minute) }, detail: "expired"},
+		{name: "a sandbox this agent did not create", alter: func(t *testing.T, x *execEnv) {
+			if err := newSandboxRecords(x.stateDir, managedConnector).remove(managedSandbox); err != nil {
+				t.Fatal(err)
+			}
+		}, detail: "did not create"},
+		{name: "another sandbox_ref", alter: func(t *testing.T, x *execEnv) { x.record(t, "ubuntu-build@1", true) }, detail: "was created as ubuntu-build@1"},
+		{name: "a create cut off", alter: func(t *testing.T, x *execEnv) { x.record(t, "ubuntu@build-1", false) }, detail: "did not finish"},
+		{name: "a stopped sandbox", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, stateStopped) }, detail: "reads back as stopped"},
+		{name: "a sandbox that is gone", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, "") }, detail: "reads back as absent"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			x := newExecEnv(t)
+			cmd, stmt := x.execCommand(cid("e1"), execArgsOf(30, c.signs, "true"))
+			if c.alter != nil {
+				c.alter(t, x)
+			}
+			if c.values != nil {
+				x.deliverWith(t, cmd, c.values)
+			} else {
+				x.deliver(cmd)
+			}
+			x.runUntil(t, func() bool { return len(x.results()) == 1 })
+			r := x.results()[0]
+			checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, stmt))
+			if !strings.Contains(r.payload.Detail, c.detail) {
+				t.Errorf("detail = %q, want %q in it", r.payload.Detail, c.detail)
+			}
+			if got := x.hull.execs(t); len(got) != 0 {
+				t.Errorf("hull ran %q", got)
+			}
+			if _, err := os.Stat(x.dir(cid("e1"))); err == nil {
+				t.Error("a supervisor was started")
+			}
+			for _, v := range []string{secret, wrong} {
+				if strings.Contains(r.raw+x.out.String(), v) {
+					t.Errorf("a value was printed: %s\n%s", r.raw, x.out)
+				}
+			}
+		})
+	}
+}
+
+// While more execs run than the agent takes other commands at once, a kill of
+// their sandbox is answered, and so is a stop, which ends them. Each is then
+// answered as stopped.
+func TestManagedKillAndStopAreTakenWhileExecsRun(t *testing.T) {
+	x := newExecEnv(t)
+	x.boots[managedSandbox] = bootInfo{BootedAt: testBoot}
+	journal(t, x.stateDir, managedSandbox, x.deployment)
+	x.cfg.contain.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+	// By the time the sandbox is stopped, its execs were told to end.
+	x.cfg.contain.stop = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+	const n = maxManagedInFlight + 1
+	stmts := map[string][]byte{}
+	for i := range n {
+		id := cid(fmt.Sprint("e", i))
+		cmd, stmt := x.execCommand(id, execArgsOf(600, nil, "sleep", "60"))
+		stmts[id] = stmt
+		x.deliver(cmd)
+		t.Cleanup(func() { _ = execsup.Stop(x.dir(id)) })
+	}
+	done, cancel := x.start(t)
+	if !waitFor(t, func() bool { return len(x.hull.execs(t)) == n }) {
+		t.Fatalf("%d execs run, want %d\n%s", len(x.hull.execs(t)), n, x.out)
+	}
+	kill := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": hoststmt.OpKill})
+	x.deliver(delivered("k1", kill, x.signer.Sign(kill)))
+	if !waitFor(t, x.answered("k1")) || len(x.results()) != 1 {
+		t.Fatalf("the kill was not answered while the execs ran: %+v\n%s", x.results(), x.out)
+	}
+	stop, _ := x.managedCommand(cid("s1"), hoststmt.ManagedStop)
+	x.deliver(stop)
+	ok := waitFor(t, func() bool { return len(x.results()) == n+2 })
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("%d results, want the stop's and every exec's\n%s", len(x.results()), x.out)
+	}
+	for _, id := range []string{"k1", cid("s1")} {
+		if r, _ := x.answer(id); !r.payload.Confirmed {
+			t.Errorf("%s was answered %s", id, r.raw)
+		}
+	}
+	for id, stmt := range stmts {
+		r, _ := x.answer(id)
+		if got := ranAs(t, r, stmt); got.ExitCode != 143 {
+			t.Errorf("a stopped exec was answered %+v, want exit code 143", got)
+		}
+	}
+}
+
+// A remove ends an exec an earlier agent started, before the deployment
+// delivers that exec again.
+func TestManagedRemoveStopsTheExecOfAnEarlierAgent(t *testing.T) {
+	x := newExecEnv(t)
+	cmd, _ := x.execCommand(cid("e1"), execArgsOf(600, nil, "sleep", "60"))
+	t.Cleanup(func() { _ = execsup.Stop(x.dir(cid("e1"))) })
+	x.deliver(cmd)
+	x.runUntil(t, func() bool { return len(x.hull.execs(t)) == 1 })
+	if st, err := execsup.Inspect(x.dir(cid("e1"))); st.Status != execsup.Running {
+		t.Fatalf("after the agent stopped the exec is %+v, %v, want running", st, err)
+	}
+	rm, _ := x.managedCommand(cid("r1"), hoststmt.ManagedRemove)
+	x.deliver(rm)
+	x.runUntil(t, x.answered(cid("r1")))
+	var st execsup.State
+	if !waitFor(t, func() bool { st, _ = execsup.Inspect(x.dir(cid("e1"))); return st.Status != execsup.Running }) || !st.Outcome.Killed {
+		t.Errorf("after the remove the exec is %+v, want it stopped", st)
+	}
+}
+
+// An agent that stops while an exec runs leaves it running, unanswered and
+// not done. The next agent does not run it again: it waits, past the
+// command's not_after too, and answers once it ends.
+func TestManagedExecSurvivesAnAgentRestart(t *testing.T) {
+	x := newExecEnv(t)
+	release := filepath.Join(t.TempDir(), "release")
+	env := map[string]string{"API_TOKEN": "s3cr3t-value"}
+	cmd, stmt := x.execCommand(cid("e1"), execArgsOf(600, env, "sh", "-c",
+		`i=0; until [ -e '`+release+`' ] || [ $i -ge 400 ]; do sleep 0.05; i=$((i+1)); done; echo "over $API_TOKEN"; exit 5`))
+	x.deliverWith(t, cmd, env)
+	x.runUntil(t, func() bool { return len(x.hull.execs(t)) == 1 })
+	if rs := x.results(); len(rs) != 0 {
+		t.Fatalf("the exec was answered while it ran: %+v", rs)
+	}
+	if l := managedJournalLines(t, x.stateDir); len(l) != 1 || l[0].State != managedAccepted {
+		t.Fatalf("journal = %+v, want the accepted line alone", l)
+	}
+
+	x.clock.add(20 * time.Minute)
+	x.deliver(cmd) // with no values: they were handed out once
+	done, cancel := x.start(t)
+	before := x.polls()
+	if !waitFor(t, func() bool { return x.polls() > before+20 }) || len(x.results()) != 0 {
+		t.Fatalf("results %+v before the exec ended", x.results())
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok := waitFor(t, x.answered(cid("e1")))
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the exec was not answered\n%s", x.out)
+	}
+	r, _ := x.answer(cid("e1"))
+	if got := ranAs(t, r, stmt); got.ExitCode != 5 || got.Stdout != "over [masked]\n" {
+		t.Errorf("answered %+v", got)
+	}
+	if got := x.hull.execs(t); len(got) != 1 {
+		t.Errorf("the exec ran %d times: %q", len(got), got)
+	}
+}
+
+// An accepted exec whose directory is missing or empty never started, and its
+// values are gone: it is answered confirmed false and not run.
+func TestManagedAcceptedExecThatNeverStartedIsNotRun(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		dir  bool
+	}{{"no directory", false}, {"an empty directory", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			x := newExecEnv(t)
+			cmd, stmt := x.execCommand(cid("e1"), execArgsOf(30, nil, "true"))
+			now := x.clock.now()
+			if err := newManagedJournal(x.stateDir, managedConnector).append(execLine("e1", managedAccepted, now, now.Add(10*time.Minute))); err != nil {
+				t.Fatal(err)
+			}
+			if c.dir {
+				if err := os.MkdirAll(x.dir(cid("e1")), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			x.deliver(cmd)
+			x.runUntil(t, func() bool { return len(x.results()) == 1 })
+			checkManagedPayload(t, x.results()[0], false, hoststmt.ManagedExec, nonceOf(t, stmt))
+			if d := x.results()[0].payload.Detail; !strings.Contains(d, "does not run it again") {
+				t.Errorf("detail = %q", d)
+			}
+			if got := x.hull.execs(t); len(got) != 0 {
+				t.Errorf("hull ran %q", got)
+			}
+		})
+	}
+}
+
+// An exec whose supervisor died, or whose command could not be started, is
+// answered confirmed false with the reason.
+func TestManagedExecWithNoOutcomeIsNotConfirmed(t *testing.T) {
+	t.Run("lost", func(t *testing.T) {
+		x := newExecEnv(t)
+		cmd, stmt := x.execCommand(cid("e1"), execArgsOf(600, nil, "sleep", "3"))
+		x.deliver(cmd)
+		done, cancel := x.start(t)
+		if !waitFor(t, func() bool { return len(x.hull.execs(t)) == 1 }) {
+			t.Fatal("the exec did not start")
+		}
+		st, err := execsup.Inspect(x.dir(cid("e1")))
+		if err != nil || st.Status != execsup.Running {
+			t.Fatalf("the exec is %+v, %v", st, err)
+		}
+		if err := syscall.Kill(st.PID, syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+		if !waitFor(t, x.answered(cid("e1"))) {
+			t.Fatalf("not answered\n%s", x.out)
+		}
+		cancel()
+		if err := ended(t, done); err != nil {
+			t.Fatal(err)
+		}
+		r := x.results()[0]
+		checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, stmt))
+		if !strings.Contains(r.payload.Detail, "without recording an outcome") {
+			t.Errorf("detail = %q", r.payload.Detail)
+		}
+	})
+	t.Run("not started", func(t *testing.T) {
+		x := newExecEnv(t)
+		x.hull.bin += "-gone"
+		cmd, stmt := x.execCommand(cid("e1"), execArgsOf(600, nil, "true"))
+		x.deliver(cmd)
+		x.runUntil(t, func() bool { return len(x.results()) == 1 })
+		r := x.results()[0]
+		checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, stmt))
+		if !strings.Contains(r.payload.Detail, "could not be started") {
+			t.Errorf("detail = %q", r.payload.Detail)
+		}
+	})
+}
+
+// The timeout the statement signs ends the command, answered 124.
+func TestManagedExecTimesOut(t *testing.T) {
+	x := newExecEnv(t)
+	cmd, stmt := x.execCommand(cid("e1"), execArgsOf(1, nil, "sleep", "60"))
+	x.deliver(cmd)
+	x.runUntil(t, func() bool { return len(x.results()) == 1 })
+	if got := ranAs(t, x.results()[0], stmt); got.ExitCode != 124 {
+		t.Errorf("answered %+v, want exit code 124", got)
+	}
+}
+
+// Of a long output the answer holds the end, cut at a character, and says so.
+func TestManagedExecAnswersTheEndOfALongOutput(t *testing.T) {
+	x := newExecEnv(t)
+	// 40002 bytes: the last 32 KiB begin in the middle of a two-byte é.
+	cmd, stmt := x.execCommand(cid("e1"), execArgsOf(30, nil, "sh", "-c", `printf a; yes é | tr -d '\n' | head -c 40000; printf b`))
+	x.deliver(cmd)
+	x.runUntil(t, func() bool { return len(x.results()) == 1 })
+	got := ranAs(t, x.results()[0], stmt)
+	if !got.Truncated || len(got.Stdout) != maxExecOutput-1 || !strings.HasPrefix(got.Stdout, "é") ||
+		!strings.HasSuffix(got.Stdout, "éb") || !utf8.ValidString(got.Stdout) || strings.ContainsRune(got.Stdout, utf8.RuneError) {
+		t.Errorf("truncated %v, %d bytes from %.8q", got.Truncated, len(got.Stdout), got.Stdout)
+	}
+}
