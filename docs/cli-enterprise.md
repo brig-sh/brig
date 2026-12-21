@@ -791,7 +791,9 @@ rather than run twice. A command the agent was killed during is run again only
 while it is still valid. For a create, the agent first looks
 at the sandbox. It confirms one that is running only when its record says that
 the start had finished, with the secrets delivered and the plugin installs over.
-It removes what any other start left, and then runs the create again.
+It removes what any other start left, and then runs the create again. A create
+that fails while the agent is stopping is not answered, and is run again in the
+same way.
 
 A create names a sandbox and the policy it runs under: a scope, a revision and
 a digest. The agent starts the sandbox only under that policy, as its lease
