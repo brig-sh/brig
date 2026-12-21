@@ -110,7 +110,15 @@ func (e EnvValues) MarshalText() ([]byte, error) { return nil, ErrEnvEncode }
 // leaves the map nil. A duplicate name is refused rather than letting the last
 // one win, as encoding/json would: two values for one name mean the answer is
 // not what the deployment meant to send. No error names a value.
+//
+// A receiver that already holds values is refused for the same reason.
+// encoding/json matches keys without regard to case and calls this once for
+// each match, so "env" and "ENV" in one command would otherwise leave only the
+// second object. A caller must therefore decode into a fresh value.
 func (e *EnvValues) UnmarshalJSON(data []byte) error {
+	if *e != nil {
+		return fmt.Errorf("%w: the env object appears more than once", ErrEnvMalformed)
+	}
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		*e = nil
 		return nil
