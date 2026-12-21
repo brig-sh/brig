@@ -151,6 +151,11 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	if err == nil && (!grantsAll(l) || l.Expired(now)) {
 		err = errors.New("the lease does not grant report, contain and manage, or has already expired")
 	}
+	if err != nil && ctx.Err() != nil {
+		// The agent is stopping, and that ended the request: it says nothing
+		// of the gate, and a line that says the gate closed would mislead.
+		return nil
+	}
 	switch {
 	case err == nil:
 		m.kept, m.have, m.backoff, m.nextTry, m.failing = l, true, 0, time.Time{}, ""
