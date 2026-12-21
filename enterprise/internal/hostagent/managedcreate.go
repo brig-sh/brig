@@ -398,6 +398,12 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	case !hasLinkLocalDeny(loaded.Egress):
 		return fail("the sandbox would start without its egress refusing %s; nothing was started", linkLocalDeny)
 	}
+	// The agent is stopping, on a signal or on a refusal that ends it, and only
+	// waits for this command. A sandbox booted now would run with no agent to
+	// take a kill for it. handleManaged leaves the command unanswered.
+	if ctx.Err() != nil {
+		return fail("the agent is stopping; nothing was started")
+	}
 	// The lease was read before the load, and the main loop may have taken one
 	// since that grants less. A create that waited its turn or loaded slowly
 	// must not boot after the deployment took its permission away.
