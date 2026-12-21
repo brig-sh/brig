@@ -433,6 +433,7 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) error {
 			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)
 		},
+		boot: c.contain.boot,
 	}
 }
 

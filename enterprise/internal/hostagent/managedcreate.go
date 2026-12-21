@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
@@ -369,14 +370,19 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		}
 		return fail("a sandbox named %s is already on this host; it is not replaced, and nothing was started", cmd.Sandbox)
 	}
-	// The run journal binds the sandbox to this deployment. Without its line
-	// the agent would leave the sandbox out of its reports and refuse a kill
-	// or a credential revoke for it as unknown, so a sandbox with no line is a
-	// failed start. The hook runs inside start, before it returns.
+	// The run journal binds the sandbox to this deployment, by the boot that
+	// brig's boot record holds for it too. Without its line, or without a boot
+	// record that matches it, the agent would leave the sandbox out of its
+	// reports and refuse a kill or a credential revoke for it as unknown, so a
+	// sandbox that lacks either is a failed start. The hook runs inside start,
+	// before it returns.
 	var reported bool
+	var bootedAt time.Time
 	var journalErr error
 	loaded, err := m.load(createRequest{Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
-		Booted: func(b wrap.BootedRun) { reported, journalErr = true, m.recordBoot(lease, entry, b) }})
+		Booted: func(b wrap.BootedRun) {
+			reported, bootedAt, journalErr = true, b.Boot.BootedAt, m.recordBoot(lease, entry, b)
+		}})
 	if err != nil {
 		return fail("the sandbox could not be prepared, so nothing was started: %s", cleanReason(err))
 	}
@@ -419,6 +425,11 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox was started, and reads back as "+state))
 	case !reported:
 		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox runs, and the runtime did not report its boot, so the run journal does not bind it to this deployment"))
+	}
+	// brig only warns when it cannot write the boot record, and still tells
+	// the hook of the boot, so the record is read back from the file.
+	if at := m.boot(cmd.Sandbox).BootedAt; at.IsZero() || !at.Equal(bootedAt) {
+		return fail("%s", m.cleanUpFailedStart(cmd.Sandbox, "the sandbox started, and could not be bound to this deployment, so it could not be killed: brig's boot records do not hold its boot"))
 	}
 	// Marked last: a create is confirmed only with the mark on disk, here and
 	// in reconcileCreate alike, and an agent that dies before the mark runs
