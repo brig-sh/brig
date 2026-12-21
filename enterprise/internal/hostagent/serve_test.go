@@ -183,6 +183,9 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.cfg.Now = s.clock.now
 	s.cfg.LeaseDeps = hostlease.Deps{HTTP: s.srv.Client()}
 	s.cfg.serve, s.cfg.out = true, s.out
+	// A runtime the managed agent serves.
+	s.cfg.runtime = ofKind(s.cfg.runtime, "hull")
+	s.cfg.rootless = func() bool { return false }
 	return s
 }
 
@@ -617,6 +620,7 @@ func TestServeExitsCleanlyOnSIGTERM(t *testing.T) {
 	live := func() map[string]bool { return map[string]bool{"brig-a": true} }
 	cfg := s.config(s.srv, live)
 	cfg.Now, cfg.LeaseDeps = s.cfg.Now, s.cfg.LeaseDeps
+	cfg.runtime, cfg.rootless = ofKind(cfg.runtime, "hull"), s.cfg.rootless
 	var killed bool
 	var mu sync.Mutex
 	cfg.contain.kill = func(string) readBack { mu.Lock(); killed = true; mu.Unlock(); return readBack{} }
