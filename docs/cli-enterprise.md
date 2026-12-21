@@ -759,10 +759,13 @@ deployment exits `1`. It does not run commands from the Control Room yet.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
-the host, which Brig then marks on the record; contained it or turned its key
-off; or no longer leases it as a managed host. It also exits `78` when the
-record is missing, damaged, revoked or one that `brig login` made, or a stop
-marker stands. A unit with `RestartPreventExitStatus=78` then stays stopped.
+the host or turned its key off, contained it, or no longer leases it as a
+managed host. On the lease route a revoked host and a turned-off key get the
+same HTTP 401, and Brig marks the record revoked for both. A `host_revoked`
+answer with the reason `contained` or `key_off` does not mark the record. It
+also exits `78` when the record is missing, damaged, revoked or one that
+`brig login` made, or a stop marker stands. A unit with
+`RestartPreventExitStatus=78` then stays stopped.
 When the deployment revoked or contained the host, turned its key off, or no
 longer leases it as a managed host, Brig also deletes the managed lease it
 kept, so an agent started later, as by a reboot or after the host is enrolled
@@ -783,8 +786,13 @@ keyring cannot be read when the deployment revokes the key, Brig marks nothing
 and exits `1`.
 
 An HTTP 401 counts as a revocation only when it is the Control Room's own
-answer for a host key it does not accept. Any other 401, such as one from a
-proxy in front of it, is an outage: Brig keeps the host key and asks again.
+answer for a host key it does not accept. The lease route gives that answer
+both for a revoked host and for a key that was turned off, and does not say
+which. For both, Brig marks the record revoked and clears the host key. A
+managed host's key cannot be turned back on: to bring the host back, enroll it
+again with `brig host enroll` and a new token. Any other 401, such as one from
+a proxy in front of the Control Room, is an outage: Brig keeps the host key and
+asks again.
 
 ### `brig host leave`
 
