@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -97,6 +98,11 @@ type managedLeaser struct {
 	deps   hostlease.Deps
 	logf   func(string, ...any)
 
+	// mu guards what step reads and writes: a create asks for the held
+	// lease, and for a new one, from the command loop's goroutines. step
+	// holds it across its request, so a create waits for one in flight
+	// rather than read a lease that is being replaced.
+	mu      sync.Mutex
 	loaded  bool
 	have    bool
 	kept    hostlease.ManagedLease
@@ -122,7 +128,45 @@ func grantsAll(l hostlease.ManagedLease) bool {
 
 // usable reports whether the gate is open at now.
 func (m *managedLeaser) usable(now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.usableLocked(now)
+}
+
+func (m *managedLeaser) usableLocked(now time.Time) bool {
 	return m.have && !m.kept.Expired(now)
+}
+
+// current returns the lease held now, and false when none is held. It is
+// safe to call from any goroutine.
+func (m *managedLeaser) current() (hostlease.ManagedLease, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.kept, m.have
+}
+
+// fetchNow asks the deployment for a lease at once, whatever the back-off,
+// keeps it when it grants what the gate needs and is unexpired, and returns
+// it. A create calls it once when the lease held does not carry the policy
+// it names: the deployment may have granted it since. A refusal that must
+// end the agent is not acted on here; the next step asks again and meets
+// it. It is safe to call from any goroutine.
+func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlease.HostRecord) (hostlease.ManagedLease, error) {
+	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
+	if err == nil && (!grantsAll(l) || l.Expired(now)) {
+		err = errors.New("the lease does not grant report, contain and manage, or has already expired")
+	}
+	if err != nil {
+		return hostlease.ManagedLease{}, err
+	}
+	m.mu.Lock()
+	m.kept, m.have = l, true
+	m.mu.Unlock()
+	if err := m.leases.AcceptManaged(rec.Deployment, l); err != nil {
+		m.logf("could not keep the managed lease: %v", err)
+	}
+	m.logf("took a new managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
+	return l, nil
 }
 
 // askNow makes the next step ask for a lease, as after a refused heartbeat
@@ -134,6 +178,8 @@ func (m *managedLeaser) askNow() { m.asked.Store(true) }
 // only when the agent must stop: one that matches hostlease.ErrRevoked when
 // the deployment revoked the host, which the caller marks on the record.
 func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.HostRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.asked.Swap(false) {
 		m.now, m.nextTry = true, time.Time{}
 	}
@@ -145,7 +191,7 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 			m.kept, m.have = l, true
 		}
 	}
-	due := !m.usable(now) || m.now
+	due := !m.usableLocked(now) || m.now
 	if !due {
 		half := m.kept.IssuedAt.Add(m.kept.ExpiresAt.Sub(m.kept.IssuedAt) / 2)
 		due = !now.Before(half)
@@ -202,9 +248,9 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 func (m *managedLeaser) note(now time.Time) {
 	var state string
 	switch {
-	case m.usable(now) && m.failing == "":
+	case m.usableLocked(now) && m.failing == "":
 		state = "the gate is open: the managed lease grants report, contain and manage"
-	case m.usable(now):
+	case m.usableLocked(now):
 		state = fmt.Sprintf("the managed lease could not be renewed: %s; it holds until %s, and the agent asks again on a back-off of up to %s",
 			m.failing, m.kept.ExpiresAt.UTC().Format(time.RFC3339), renewRetryMax)
 	case m.failing != "":

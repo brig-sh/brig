@@ -40,6 +40,9 @@ type managedRoom struct {
 	body   string
 	hang   bool
 	asked  []time.Time
+	// policies, when set, is the policies of the lease answering the nth
+	// request, counted from 1; otherwise a lease carries none.
+	policies func(n int) []any
 }
 
 func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,7 +72,11 @@ func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, m.body)
 		return
 	}
-	stmt := managedStatement(m.t, m.e, now, now.Add(m.lifetime))
+	policies := []any{}
+	if m.policies != nil {
+		policies = m.policies(len(m.asked))
+	}
+	stmt := managedStatementWith(m.t, m.e, now, now.Add(m.lifetime), policies)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"statement": base64.StdEncoding.EncodeToString(stmt),
 		"signature": base64.StdEncoding.EncodeToString(m.e.signer.Sign(stmt)),
@@ -93,11 +100,17 @@ func (m *managedRoom) requests() int {
 // contain and manage from issued to expires.
 func managedStatement(t *testing.T, e *env, issued, expires time.Time) []byte {
 	t.Helper()
+	return managedStatementWith(t, e, issued, expires, []any{})
+}
+
+// managedStatementWith is managedStatement carrying policies.
+func managedStatementWith(t *testing.T, e *env, issued, expires time.Time, policies []any) []byte {
+	t.Helper()
 	b, err := json.Marshal(map[string]any{
 		"type": hostlease.ManagedLeaseType, "account": "a", "connector": e.rec.ConnectorID,
 		"host": e.rec.Host, "machine_id": e.rec.MachineID,
 		"issued_at": issued.Format(time.RFC3339), "expires_at": expires.Format(time.RFC3339),
-		"capabilities": []string{"report", "contain", "manage"}, "policy": nil, "policies": []any{},
+		"capabilities": []string{"report", "contain", "manage"}, "policy": nil, "policies": policies,
 	})
 	if err != nil {
 		t.Fatal(err)
