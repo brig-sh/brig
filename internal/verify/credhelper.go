@@ -44,6 +44,20 @@ func (p Policy) anonymous(ref string) bool {
 	return !p.Replaced() && (strings.HasSuffix(p.Registry, "/") || InRepo(ref, p.Registry))
 }
 
+// Anonymous reports whether a runtime pulls ref with no credentials under p: a
+// package brig publishes, under a policy brig ships. It is anonymous held to
+// the refs p covers. cosign never checks an image outside p's registry, but a
+// runtime pulls one, and a private image elsewhere needs the host's login.
+func (p Policy) Anonymous(ref string) bool {
+	if p.Replaced() {
+		return false
+	}
+	if strings.HasSuffix(p.Registry, "/") {
+		return strings.HasPrefix(normalizeRef(ref), p.Registry)
+	}
+	return InRepo(ref, p.Registry)
+}
+
 // cosignEnv is the environment cosign checks ref with under p, and a function
 // that removes what it made. nil keeps brig's own.
 //

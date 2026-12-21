@@ -22,6 +22,7 @@ import (
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/telemetry"
+	"github.com/brig-sh/brig/internal/verify"
 )
 
 // hull drives the microVM runtime of that name. On macOS it boots the guest on
@@ -454,7 +455,18 @@ func (h *hull) fetchAssets(dir string, fetch BootFetch, notice, progress io.Writ
 	if ref != "" {
 		pins = append(pins, "HULL_BOOT_ASSETS_REF="+ref)
 	}
-	cmd.Env = mergeEnv(telemetryEnv(false), pins)
+	// The published bundle is public, so hull pulls it with an empty Docker
+	// config, as oras does on Linux (#855). A mirror keeps the host's.
+	fetched := ref
+	if fetched == "" {
+		fetched = bootAssetsRef()
+	}
+	anon, cleanup, err := anonymousDockerConfig(publishedBootAssets(fetched))
+	if err != nil {
+		return fmt.Errorf("%s assets pull: %w", h.bin, err)
+	}
+	defer cleanup()
+	cmd.Env = mergeEnv(telemetryEnv(false), pins, anon)
 	if ref == "" {
 		cmd.Env = withoutEnv(cmd.Env, "HULL_BOOT_ASSETS_REF")
 	}
@@ -466,6 +478,16 @@ func (h *hull) fetchAssets(dir string, fetch BootFetch, notice, progress io.Writ
 	}
 	end(true)
 	return nil
+}
+
+// anonymousDockerConfig is the environment that points a registry client at
+// an empty Docker config when anonymous is true, and a function that removes
+// it. See verify.EmptyDockerConfig. With anonymous false it adds nothing.
+func anonymousDockerConfig(anonymous bool) ([]string, func(), error) {
+	if !anonymous {
+		return nil, func() {}, nil
+	}
+	return verify.EmptyDockerConfig()
 }
 
 // assetFetcher binds the boot-asset download to one run's writers, so a fetch
@@ -789,7 +811,16 @@ func (h *hull) joinGateway(name, net string, policy Egress) (sock, cidr string, 
 // same way.
 func (h *hull) boot(spec RunSpec, args, envVals []string) error {
 	cmd := exec.Command(h.bin, args...)
-	cmd.Env = mergeEnv(h.countedEnv(spec.Counted), envVals)
+	// hull pulls a missing image inside `hull run`, and its registry client
+	// reads the Docker config first. A helper that never answers, as Docker
+	// Desktop's does when the app is not running, held the boot with no
+	// deadline (#855).
+	anon, cleanup, err := anonymousDockerConfig(spec.AnonymousPull)
+	if err != nil {
+		return fmt.Errorf("%s run: %w", h.bin, err)
+	}
+	defer cleanup()
+	cmd.Env = mergeEnv(h.countedEnv(spec.Counted), envVals, anon)
 	cmd.Stdout = nil // the instance id is not interesting; failures explain themselves
 	// Held rather than passed through. What hull says on its way up is a pull
 	// progress bar and a boot message, which is noise on a boot that works and
@@ -805,7 +836,7 @@ func (h *hull) boot(spec RunSpec, args, envVals []string) error {
 		pull = &pullWatch{notice: spec.Notice, ref: spec.Image}
 		cmd.Stderr = io.MultiWriter(said, pull)
 	}
-	err := cmd.Run()
+	err = cmd.Run()
 	pull.finish(err == nil)
 	if err != nil {
 		return said.explain(fmt.Errorf("%s run: %w", h.bin, err))

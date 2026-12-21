@@ -104,6 +104,7 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
    "Image": "img",
    "Digest": "",
    "Pull": "missing",
+   "AnonymousPull": false,
    "Net": "isolated",
    "Mem": 1024,
    "CPUs": 1,

@@ -603,7 +603,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		Image:  c.Image,
 		Digest: c.BootDigest,
 		Pull:   c.Pull,
-		Net:    check.Net,
+		// The pull reads the host's Docker config when the check does, so a
+		// credential helper that hangs cannot hold the boot of a package brig
+		// publishes (#855).
+		AnonymousPull: c.VerifyPolicy.Anonymous(c.Image),
+		Net:           check.Net,
 		// What this sandbox may reach. Read once here and fixed for the life
 		// of the boot: the rules go on the gateway's command line, and a
 		// running gateway cannot be told a new one. Editing a policy changes

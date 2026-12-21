@@ -89,15 +89,20 @@ type RunSpec struct {
 	// boots Image@Digest instead of the tag, so the bytes that boot are the ones
 	// that verified; one that is not ignores it and boots the tag. See
 	// PinsDigest, and the note on the nerdctl and hull adapters.
-	Digest   string
-	Pull     string // missing (default) | always | never
-	Net      string // none | shared | isolated
-	Mem      int    // MB
-	CPUs     int
-	Shares   []Share
-	Env      []Var
-	GUI      bool
-	GUITitle string
+	Digest string
+	Pull   string // missing (default) | always | never
+	// AnonymousPull pulls Image with an empty Docker config, so no credential
+	// helper the host's config names is asked for it. wrap sets it for a
+	// package brig publishes, under a policy brig ships (see
+	// verify.Policy.Anonymous). hull honors it; nerdctl ignores it.
+	AnonymousPull bool
+	Net           string // none | shared | isolated
+	Mem           int    // MB
+	CPUs          int
+	Shares        []Share
+	Env           []Var
+	GUI           bool
+	GUITitle      string
 	// Hypervisor is the macOS backend to boot on: vz, hvi or qemu. Empty
 	// means the runtime's own default. Already resolved by the caller, which
 	// is where a setting beats a profile; see wrap.
