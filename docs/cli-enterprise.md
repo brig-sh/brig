@@ -774,7 +774,8 @@ of their own. A command past its limit is taken on a later poll. Create and
 exec are answered as not supported yet, and nothing is run for them. A
 command that does not verify against the pinned key is answered as failed and
 not run. A command the agent has not seen before is answered as failed and
-not run when it reaches the host at or after its `not_after`. Before it acts,
+not run when it reaches the host at or after its `not_after`, or when its
+`not_after` passes while it waits its turn. Before it acts,
 the agent records the command in a journal under its state directory, and a
 command delivered again is answered from that journal rather than run twice.
 A stop or remove the agent was killed during is run again only while it is
