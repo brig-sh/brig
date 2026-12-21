@@ -17,6 +17,12 @@ import (
 // code indexes it by name. Printing shows the names, which are not secret and
 // tell an operator what was delivered; encoding is refused, so the values are
 // never written to disk or sent on by accident.
+//
+// The redaction holds only when the value is reached through exported fields.
+// fmt and slog's text handler print a value reached through an unexported
+// struct field without calling its methods, so they print the secrets. Code
+// must not keep a Command or EnvValues in an unexported field and then log or
+// print the holder.
 type EnvValues map[string]string
 
 // redacted stands in for each value wherever the map is printed.
