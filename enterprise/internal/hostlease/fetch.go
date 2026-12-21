@@ -229,6 +229,21 @@ func errorCode(raw []byte) string {
 	return ""
 }
 
+// invalidKeyMessage is the errors field of the Control Room's 401 for a host
+// key it does not accept, as after the host was revoked or its key turned off.
+const invalidKeyMessage = "Invalid API key"
+
+// refusesKey reports whether raw, the body of a 401, is the Control Room's own
+// refusal of the host key: {"success":false,"errors":"Invalid API key"}. A
+// proxy or an auth gateway in front of the deployment can answer 401 too, and
+// says nothing of the key.
+func refusesKey(raw []byte) bool {
+	var e struct {
+		Errors string `json:"errors"`
+	}
+	return json.Unmarshal(raw, &e) == nil && e.Errors == invalidKeyMessage
+}
+
 // ManagedLeasePath is the route that leases a managed host, relative to the
 // deployment. The host key names the host, so the path names nothing.
 const ManagedLeasePath = "/api/v2/control-room/agent/lease"
@@ -260,13 +275,14 @@ var (
 // with VerifyManagedLease at deps.Now. The request has no body: the route
 // refuses one of any size.
 //
-// The refusals are told apart: a 401, the key revoked or turned off, is
-// ErrRevoked; a 403 host_revoked is ErrRevoked, ErrContained or ErrKeyOff by
+// The refusals are told apart: a 401 with the Control Room's own body for a key
+// it does not accept, revoked or turned off, is ErrRevoked, on which the caller
+// clears the host key, so any other 401 is not; a 403 host_revoked is ErrRevoked, ErrContained or ErrKeyOff by
 // its reason; a 403 forbidden is ErrNotManagedHost; a 409 host_not_leasable
 // is ErrNotLeasable. A lease that does not verify is the error of
 // VerifyManagedLease, which matches ErrLeaseInvalid. Everything else is an
-// ErrUnreachable: a transport error, a timeout of deps.LeaseTimeout, a 429, a
-// 5xx such as 503 signing_unavailable, an unexpected status, or an answer that
+// ErrUnreachable: a transport error, a timeout of deps.LeaseTimeout, a 401 from
+// something in front of the deployment, a 429, a 5xx such as 503 signing_unavailable, an unexpected status, or an answer that
 // is not a lease. No error holds the host key or the body of an answer.
 func FetchManagedLease(ctx context.Context, deps Deps, rec HostRecord) (ManagedLease, error) {
 	deps = deps.withDefaults()
@@ -314,7 +330,9 @@ func FetchManagedLease(ctx context.Context, deps Deps, rec HostRecord) (ManagedL
 		}
 		return VerifyManagedLease(rec, l.Statement, l.Signature, l.KeyID, deps.Now())
 	case http.StatusUnauthorized:
-		return ManagedLease{}, fmt.Errorf("%w: %s does not accept the host key (HTTP 401)", ErrRevoked, rec.Deployment)
+		if refusesKey(raw) {
+			return ManagedLease{}, fmt.Errorf("%w: %s does not accept the host key (HTTP 401)", ErrRevoked, rec.Deployment)
+		}
 	case http.StatusForbidden:
 		switch errorCode(raw) {
 		case "host_revoked":

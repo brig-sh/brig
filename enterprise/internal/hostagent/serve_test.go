@@ -320,7 +320,7 @@ func TestServeRenewsAtHalfLife(t *testing.T) {
 	_ = ended(t, done)
 }
 
-// A 401 or a host_revoked marks the record revoked and ends the agent for
+// A 401 that refuses the key or a host_revoked marks the record revoked and ends the agent for
 // good; a 403 forbidden ends it for good and marks nothing.
 func TestServeStopsForGoodOnARefusal(t *testing.T) {
 	for _, c := range []struct {
@@ -329,7 +329,7 @@ func TestServeStopsForGoodOnARefusal(t *testing.T) {
 		body    string
 		revoked bool
 	}{
-		{"key revoked", http.StatusUnauthorized, `{"error":{"code":"unauthorized"}}`, true},
+		{"key revoked", http.StatusUnauthorized, `{"success":false,"errors":"Invalid API key"}`, true},
 		{"host revoked", http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"admin"}}`, true},
 		{"not managed", http.StatusForbidden, `{"error":{"code":"forbidden"}}`, false},
 	} {

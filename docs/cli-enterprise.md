@@ -769,6 +769,10 @@ key. A refusal of the old key does not mark the new record revoked. If the
 keyring cannot be read when the deployment refuses the key, Brig marks nothing
 and exits `1`.
 
+An HTTP 401 counts as a revocation only when it is the Control Room's own
+answer for a host key it does not accept. Any other 401, such as one from a
+proxy in front of it, is an outage: Brig keeps the host key and asks again.
+
 ### `brig host leave`
 
 ```bash
