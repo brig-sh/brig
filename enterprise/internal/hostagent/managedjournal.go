@@ -124,7 +124,8 @@ func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 }
 
 // prune drops each line kept past its command's not_after plus managedKeep,
-// by rewriting the journal atomically. The agent calls it when it starts.
+// by rewriting the journal atomically. The agent calls it when the command
+// loop starts and then hourly.
 func (j *managedJournal) prune(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
