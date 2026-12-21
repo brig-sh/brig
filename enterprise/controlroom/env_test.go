@@ -163,3 +163,44 @@ func TestMalformedEnvIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// encoding/json matches keys without regard to case, so one command can carry
+// two env objects. Neither is used: the second would replace the first.
+func TestASecondEnvObjectIsRefused(t *testing.T) {
+	for _, second := range []string{
+		`"ENV":{"B":"` + secretValue + `"}`,
+		`"env":{"B":"` + secretValue + `"}`,
+		`"ENV":{}`,
+		`"ENV":null`,
+	} {
+		var cmd Command
+		err := json.Unmarshal([]byte(`{"id":"c1","env":{"A":"`+secretValue+`"},`+second+`}`), &cmd)
+		if !errors.Is(err, ErrEnvMalformed) || !strings.Contains(err.Error(), "more than once") {
+			t.Errorf("%s: err = %v", second, err)
+			continue
+		}
+		if strings.Contains(err.Error(), secretValue) {
+			t.Errorf("%s: the error names the value: %v", second, err)
+		}
+	}
+
+	var cmd Command
+	if err := json.Unmarshal([]byte(`{"id":"c1","env":{"A":"x"}}`), &cmd); err != nil || len(cmd.Env) != 1 || cmd.Env["A"] != "x" {
+		t.Errorf("one env object: names = %v, err = %v", cmd.Env.Names(), err)
+	}
+}
+
+// Each command of a poll answer, and each poll, decodes into a fresh Command,
+// so the refusal of a second env object does not reach a normal answer.
+func TestPollDecodesTheEnvOfEveryCommand(t *testing.T) {
+	c, _ := pollServer(t, `{"commands":[{"id":"c1","env":{"A":"1"}},{"id":"c2","env":{"A":"2","B":"3"}}]}`)
+	for poll := range 2 {
+		cmds, err := c.PollCommands(context.Background())
+		if err != nil || len(cmds) != 2 {
+			t.Fatalf("poll %d: commands = %d, err = %v", poll, len(cmds), err)
+		}
+		if a, b := cmds[0].Env, cmds[1].Env; len(a) != 1 || a["A"] != "1" || len(b) != 2 || b["A"] != "2" || b["B"] != "3" {
+			t.Errorf("poll %d: env names = %v and %v", poll, a.Names(), b.Names())
+		}
+	}
+}
