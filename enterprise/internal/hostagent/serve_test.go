@@ -839,3 +839,27 @@ func TestManagedLeaserHoldsNoLeaseAfterARefusal(t *testing.T) {
 		})
 	}
 }
+
+// A refusal that ends the agent, met by a create's own lease request, closes
+// the gate at once, in memory and on disk, so a create queued behind it does
+// not boot before the main loop meets the refusal too.
+func TestManagedLeaserFetchRefusalClosesTheGate(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, func(string, ...any) {})
+	if _, err := ml.fetchNow(context.Background(), s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+		t.Fatalf("no lease opened the gate: %v", err)
+	}
+	s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	if _, err := ml.fetchNow(context.Background(), s.clock.now(), s.rec); !errors.Is(err, hostlease.ErrContained) {
+		t.Fatalf("err = %v, want the containment", err)
+	}
+	if ml.usable(s.clock.now()) {
+		t.Error("the gate is still open after the refusal")
+	}
+	if _, have := ml.current(); have {
+		t.Error("the lease from before the refusal is still held")
+	}
+	if _, err := s.leases.VerifiedManaged(s.rec, s.clock.now()); !errors.Is(err, hostlease.ErrNoLease) {
+		t.Errorf("the lease is still on disk: %v", err)
+	}
+}
