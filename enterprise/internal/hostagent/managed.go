@@ -117,6 +117,9 @@ type managedCommander struct {
 	// deployment for one at once; a create looks for its policy in them.
 	lease    func() (hostlease.ManagedLease, bool)
 	newLease func(ctx context.Context) (hostlease.ManagedLease, error)
+	// gateOpen reports whether the lease held now is unexpired and grants
+	// report, contain and manage. A create asks it just before it boots.
+	gateOpen func() bool
 	// load resolves the sandbox of a create without starting it, and list
 	// reads the runtime's sandboxes.
 	load func(createRequest) (*loadedSandbox, error)
