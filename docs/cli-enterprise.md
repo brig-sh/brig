@@ -772,12 +772,13 @@ is not confirmed, and nothing is stopped or removed. Stops and removes run
 one at a time. A kill or credential revoke is not held in that order; it
 waits for a stop or remove of its own sandbox that came first. Create and
 exec are answered as not supported yet, and nothing is run for them. A
-command that does not verify against the pinned key, or that reaches the host
-at or after its `not_after`, is answered as failed and not run. Each command
-is answered once. Before it acts, the agent records the command in a journal
-under its state directory, and a command delivered again is answered from
-that journal rather than run twice. A stop or remove the agent was killed
-during is run again only while it is still valid.
+command that does not verify against the pinned key is answered as failed and
+not run. A command the agent has not seen before is answered as failed and
+not run when it reaches the host at or after its `not_after`. Before it acts,
+the agent records the command in a journal under its state directory, and a
+command delivered again is answered from that journal rather than run twice.
+A stop or remove the agent was killed during is run again only while it is
+still valid.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
