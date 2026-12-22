@@ -615,8 +615,14 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) string {
 	did := "what it left was removed"
 	if m.mayRemove(rec) {
-		if rb := m.remove(rec.Sandbox); !rb.Confirmed {
+		rb := m.remove(rec.Sandbox)
+		if !rb.Confirmed {
 			return fmt.Sprintf("%s; what it left could not be removed, and the runtime lists it as %s: %s", why, rb.State, rb.Detail)
+		}
+		if rb.Detail != "" {
+			// A remove that confirms says here what it left, such as a guest
+			// home it could not delete; "removed" alone would hide that.
+			did = rb.Detail
 		}
 	} else {
 		switch present, _, err := m.sandboxState(rec.Sandbox); {
@@ -665,11 +671,16 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest
 		return managedResult{Confirmed: true, Detail: "the sandbox is running under " + rec.Policy + " revision " + fmt.Sprint(rec.PolicyRevision), Result: r}
 	}
+	// left is what a remove that confirmed still left, such as a guest home
+	// it could not delete, or "".
+	left := ""
 	if ours {
 		if present && removable {
-			if rb := m.remove(cmd.Sandbox); !rb.Confirmed {
+			rb := m.remove(cmd.Sandbox)
+			if !rb.Confirmed {
 				return managedResult{Detail: "the agent stopped while it created the sandbox, and what it left could not be removed: " + rb.Detail, Result: record}
 			}
+			left = rb.Detail
 		}
 		if err := m.records.remove(cmd.Sandbox); err != nil {
 			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
@@ -679,7 +690,11 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 		}
 	}
 	if cmd.Expired(m.now()) {
-		return managedResult{Detail: "the create was not finished before its not_after, so nothing more was done", Result: record}
+		detail := "the create was not finished before its not_after, so nothing more was done"
+		if left != "" {
+			detail += "; " + left
+		}
+		return managedResult{Detail: detail, Result: record}
 	}
 	return m.create(ctx, cmd, record)
 }

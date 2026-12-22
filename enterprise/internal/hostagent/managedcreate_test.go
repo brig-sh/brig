@@ -942,6 +942,7 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 		startErr error
 		listErr  error // what the read-back after the start fails with
 		stuck    bool  // the cleanup's remove does not confirm
+		homeLeft bool  // the cleanup's remove confirms, but leaves the home
 		noBoot   bool  // the start fails before it boots anything
 		want     string
 	}{
@@ -953,6 +954,7 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 		{name: "list fails", state: "running", listErr: errors.New("no list"), want: "could not be read back: no list; what it left was removed"},
 		{name: "list fails, cleanup fails", state: "running", listErr: errors.New("no list"), stuck: true, want: "could not be read back: no list; what it left could not be removed"},
 		{name: "cleanup fails", state: "exited", startErr: errors.New("boom"), stuck: true, want: "could not be removed, and the runtime lists it as exited: still there"},
+		{name: "cleanup leaves the home", state: "running", startErr: errors.New("boom"), homeLeft: true, want: "did not start: boom; the sandbox was removed, but its guest home could not be deleted, and its record deleted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -984,6 +986,15 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 					c.ran = append(c.ran, "remove "+sandbox)
 					c.mu.Unlock()
 					return readBack{State: "exited", Detail: "still there"}
+				}
+			}
+			if tc.homeLeft {
+				c.cfg.contain.remove = func(sandbox string) readBack {
+					c.mu.Lock()
+					c.ran = append(c.ran, "remove "+sandbox)
+					c.mu.Unlock()
+					c.rt.set(sandbox, "")
+					return readBack{State: stateAbsent, Confirmed: true, Detail: "the sandbox was removed, but its guest home could not be deleted"}
 				}
 			}
 			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
