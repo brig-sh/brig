@@ -914,16 +914,17 @@ acts, the agent records the command in a journal under its
 state directory, and a command delivered again is answered from that journal
 rather than run twice. A command the agent was killed during is run again only
 while it is still valid. For a create, the agent first looks
-at the sandbox. It confirms one that is running only when this create booted it
-and its record says that the start had finished, with the secrets delivered and
-the plugin installs over.
+at the sandbox. It confirms the create when this create booted the sandbox and
+its record says that the start had finished, with the secrets delivered and the
+plugin installs over. That holds when the sandbox has stopped since: the answer
+says its state, and nothing is removed or booted again.
 It removes a sandbox that any other start of this create booted, and then runs
 the create again. A kill or credential revoke of a sandbox also ends a create of
 it that an agent died during: the next agent removes what that create booted,
 does not boot it again, and answers the create failed. That holds whether the
 kill or revoke ran before the create was delivered again or arrives while the
-create runs again. A credential revoke stops no sandbox, so one that still runs
-with its start finished is confirmed as above. A sandbox under the name that
+create runs again. A create whose start had finished is confirmed as above, a
+sandbox that a kill has stopped since included. A sandbox under the name that
 this create did not boot is left as it is, and the create is answered failed.
 A create
 that fails while the agent is stopping is not answered, and is run again in the
