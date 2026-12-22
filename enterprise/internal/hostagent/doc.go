@@ -39,23 +39,23 @@
 // the kept lease expires, when the gate stops the agent and it puts the base
 // back, or until the relaxation's not_after, whichever comes first.
 //
-// The same agent is brig host serve <deployment> for a managed host, a
-// server brig host enroll enrolled with a token, run in the foreground by
-// systemd. HostRecord.Managed selects its rules: it keeps a managed lease
-// fresh with the host key, renewing at half its lifetime whether or not a
-// sandbox is live, on the same back-off; while it holds no unexpired lease
-// that grants report, contain and manage, its gate is closed and it reports
-// nothing but keeps asking. A fresh lease that grants less replaces the one it
-// holds, closes the gate and is renewed at half its lifetime too. It sends a
+// The same agent is brig host serve <deployment> for a managed host, a server
+// brig host enroll enrolled with a token, run in the foreground by systemd.
+// HostRecord.Managed selects its rules: it keeps a managed lease fresh with
+// the host key, renewing at half its lifetime whether or not a sandbox is
+// live, on the same back-off; while it holds no unexpired lease that grants
+// report, contain and manage, its gate is closed and it reports nothing but
+// keeps asking. A fresh lease that grants less replaces the one it holds,
+// closes the gate and is renewed at half its lifetime too. It sends a
 // heartbeat every 30 s and never exits for being idle. While its gate is open
 // it polls for commands: a create, a stop or a remove of a sandbox, journaled
 // under <state>/host/managed-<connector>/ so each is acted on once, and a kill
 // or a credential revoke, which its lease's contain grant permits with no
 // person's consent. A create boots only under the policy its lease carries for
 // it, checked by digest, and leaves a record of the sandbox in sandboxes/
-// beside the journal. A kill or a credential revoke for its sandbox ends it. An exec is answered as not supported yet. It returns why
-// it ended, and an end that no restart can fix matches ErrNoRestart, for exit
-// status 78.
+// beside the journal. A kill or a credential revoke for its sandbox ends it.
+// An exec is answered as not supported yet. It returns why it ended, and an
+// end that no restart can fix matches ErrNoRestart, for exit status 78.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:

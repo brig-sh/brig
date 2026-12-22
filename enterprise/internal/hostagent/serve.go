@@ -230,14 +230,14 @@ var errLeaseGrantsLess = errors.New("the lease held does not grant report, conta
 // fetchNow asks the deployment for a lease at once, whatever the back-off,
 // keeps any that is unexpired, as step does, and returns it when it grants
 // what the gate needs. One that grants less is kept, which closes the gate,
-// and is errLeaseGrantsLess to the caller. A create calls fetchNow once when the lease
-// held does not let it boot under the policy it names: the deployment may
-// have granted that since. A refusal that must end the agent closes the gate
-// here, in memory and on disk, and marks the leaser ended, so no create boots
-// under the lease from before it. It also makes the next step ask at once, so
-// the main loop meets the refusal and ends the agent; if that request is
-// granted instead, step ends the agent for a fresh one. It is safe to call
-// from any goroutine.
+// and is errLeaseGrantsLess to the caller. A create calls fetchNow once when
+// the lease held does not let it boot under the policy it names: the
+// deployment may have granted that since. A refusal that must end the agent
+// closes the gate here, in memory and on disk, and marks the leaser ended, so
+// no create boots under the lease from before it. It also makes the next step
+// ask at once, so the main loop meets the refusal and ends the agent; if that
+// request is granted instead, step ends the agent for a fresh one. It is safe
+// to call from any goroutine.
 func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlease.HostRecord) (hostlease.ManagedLease, error) {
 	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
 	if err == nil && l.Expired(now) {
