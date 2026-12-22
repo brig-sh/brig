@@ -224,7 +224,8 @@ func (m *managedCmdEnv) runUntil(t *testing.T, cond func() bool) {
 	}
 }
 
-// Every poll a managed host sends announces sandbox_policy.
+// Every poll a managed host sends announces the same capabilities: none, and
+// not sandbox_policy, while the agent answers each create as not supported.
 func TestManagedPollAnnouncesCapabilitiesEveryTime(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	m.runUntil(t, func() bool { return m.polls() >= 3 })

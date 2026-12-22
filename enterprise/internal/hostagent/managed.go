@@ -27,8 +27,10 @@ const journalPruneEvery = time.Hour
 
 // managedCapabilities is what a managed host announces on every poll. The
 // deployment replaces its record of them with each poll, so the list is sent
-// each time, not once.
-var managedCapabilities = []string{controlroom.CapabilitySandboxPolicy}
+// each time, not once. It is empty while the agent runs no create: a
+// deployment that sends creates to the hosts that announce sandbox_policy
+// would get a failed answer for each.
+var managedCapabilities []string
 
 // grantRefusals are the poll refusals that mean the lease the deployment
 // holds for this host lacks a grant. On a managed host they are no reason to
