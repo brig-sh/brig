@@ -77,7 +77,9 @@ type managedRecord struct {
 // a slow stop does not hold up the poll or a kill of another sandbox. Two
 // commands for one sandbox run one after the other, and so do any two stops
 // or removes. A stop or remove that waits for another holds nothing a kill
-// needs, so a kill waits only for one of its own sandbox that has started.
+// needs, so a kill waits only for one of its own sandbox that has started,
+// and for any other kill or credential revoke, as those run one at a time
+// among themselves.
 //
 // A brig.host-command/v0 statement, a kill or a credential revoke, goes to
 // host, the commander a laptop uses, with its journal and its nonce store.
