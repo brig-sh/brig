@@ -859,6 +859,8 @@ runtime, or with none, it says which runtime it found and exits `78`.
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
 seconds, doubling up to 10 minutes. It logs each change of that state once.
+A renewal the Control Room is slow to answer holds up no kill, poll or create:
+until its answer comes, the agent goes by the lease it holds.
 If the deployment refuses a heartbeat, the agent logs that and asks for a lease
 at once. While the heartbeats after it are refused too, it does neither again:
 it asks on the usual schedule and back-off. It asks at once in the same way for
