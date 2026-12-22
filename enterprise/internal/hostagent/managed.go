@@ -169,6 +169,7 @@ type managedCommander struct {
 	// the creates in progress, by sandbox.
 	mu              sync.Mutex
 	creating        map[string]*runningCreate
+	hostRefused     bool // set by endCreates: no create runs after it
 	inFlight        map[string]bool
 	managedInFlight int
 	hostInFlight    int
@@ -179,9 +180,14 @@ type managedCommander struct {
 // its sandbox ended.
 var errCreateEnded = errors.New("a kill or a credential revoke for the sandbox ended the create")
 
+// errHostRefused is why every create ended once the deployment refused the
+// host in a way that ends the agent, such as a containment.
+var errHostRefused = errors.New("the deployment refused this host, which ended the create")
+
 // runningCreate is a create in progress. ctx ends only when a kill or a
-// credential revoke for its sandbox does it, with errCreateEnded as its cause:
-// an agent that is stopping lets a create that has started finish.
+// credential revoke for its sandbox does it, with errCreateEnded as its cause,
+// or a refusal of the host does, with errHostRefused: an agent that is
+// stopping for any other reason lets a create that has started finish.
 type runningCreate struct {
 	ctx context.Context
 	end context.CancelCauseFunc
@@ -190,8 +196,8 @@ type runningCreate struct {
 	began time.Time
 }
 
-// ended is errCreateEnded once a kill or a credential revoke ended the create.
-// It is nil for no create.
+// ended is errCreateEnded once a kill or a credential revoke ended the create,
+// and errHostRefused once a refusal of the host did. It is nil for no create.
 func (r *runningCreate) ended() error {
 	if r == nil {
 		return nil
@@ -217,7 +223,8 @@ func (m *managedCommander) firstBegan(cmd hoststmt.ManagedCommand, accepted time
 // beginCreate notes a create of sandbox, begun at began, as in progress. The
 // caller holds actMu, so there is one at a time, and does not hold the
 // sandbox's lock yet: a kill that then finds no create here has no create to
-// wait for.
+// wait for. Once the deployment refused the host, the create it notes has
+// already ended.
 func (m *managedCommander) beginCreate(sandbox string, began time.Time) *runningCreate {
 	r := &runningCreate{began: began}
 	r.ctx, r.end = context.WithCancelCause(context.Background())
@@ -227,7 +234,23 @@ func (m *managedCommander) beginCreate(sandbox string, began time.Time) *running
 		m.creating = map[string]*runningCreate{}
 	}
 	m.creating[sandbox] = r
+	if m.hostRefused {
+		r.end(errHostRefused)
+	}
 	return r
+}
+
+// endCreates ends every create in progress, and every later one as it begins:
+// the deployment refused the host. The managed leaser calls it, from a
+// create's own goroutine too, so it takes mu alone and waits for nothing.
+func (m *managedCommander) endCreates() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hostRefused = true
+	for sandbox, r := range m.creating {
+		m.logf("the deployment refused this host, which ends the create of %s in progress", sandbox)
+		r.end(errHostRefused)
+	}
 }
 
 // createDone forgets the create of sandbox. The caller still holds actMu, so
@@ -568,7 +591,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		// runtime's processes too. Journaled as done, the failure would
 		// answer the command for good. The command stays accepted, so the
 		// next agent reconciles it when it is delivered again. A create that a
-		// kill ended is done: the next agent must not boot it again.
+		// kill or a refusal of the host ended is done: the next agent must not
+		// boot it again.
 		m.logf("managed command %s: %s %s, left unfinished because the agent is stopping: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
 		return
 	}
