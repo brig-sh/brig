@@ -1795,6 +1795,43 @@ func TestManagedKillEndsACreateOfItsSandbox(t *testing.T) {
 	}
 }
 
+// A create that reaches the agent long after it was issued, as after a gap in
+// the polls, began when it was issued: a kill first issued just after it ends
+// it, and one first issued long before it does not.
+func TestManagedKillAfterAPollGapEndsTheCreate(t *testing.T) {
+	c := newCreateEnv(t)
+	issued := c.clock.now()
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.clock.add(hoststmt.CommandSkew + 4*time.Minute)
+	now := c.clock.now()
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		ends bool
+	}{
+		{"just after the create", issued.Add(5 * time.Second), true},
+		{"long before the create", issued.Add(-hoststmt.CommandSkew - time.Second), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := c.polledCommander(t)
+			m.registerCreates([]controlroom.Command{create})
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox,
+				"command_issued_at": tc.at.Format(time.RFC3339), "issued_at": now.Format(time.RFC3339),
+				"expires_at": now.Add(2 * time.Minute).Format(time.RFC3339)})
+			if ended := m.endCreate(managedSandbox, delivered("k1", stmt, c.signer.Sign(stmt))) != nil; ended != tc.ends {
+				t.Errorf("the kill ended the create: %v, want %v", ended, tc.ends)
+			}
+		})
+	}
+
+	// The deployment's clock can be ahead of the host's.
+	m := c.polledCommander(t)
+	ahead := hoststmt.ManagedCommand{IssuedAt: now.Add(30 * time.Second)}
+	if at := m.beganAt(ahead, managedEntry{}, false); !at.Equal(now) {
+		t.Errorf("a create issued ahead of the clock began at %s, want now", at)
+	}
+}
+
 // A kill is answered from the create it ended only when it did end one and
 // nothing is under the name. A sandbox that is still there, or a create that
 // finished first, leaves the answer the kill has without the create, and so
