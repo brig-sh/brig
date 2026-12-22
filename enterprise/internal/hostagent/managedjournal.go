@@ -145,7 +145,7 @@ func (j *managedJournal) append(es ...managedEntry) error {
 	if err != nil {
 		return err
 	}
-	cut, err := j.endsMidLine()
+	cut, err := hostlease.EndsMidLine(j.path())
 	if err != nil {
 		f.Close()
 		return err
@@ -162,25 +162,6 @@ func (j *managedJournal) append(es ...managedEntry) error {
 		return err
 	}
 	return f.Close()
-}
-
-// endsMidLine reports whether the journal is not empty and its last byte is
-// not a newline. The caller holds mu and has made sure the journal exists.
-func (j *managedJournal) endsMidLine() (bool, error) {
-	f, err := hoststmt.OpenRead(j.dir, CommandsJournalName)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || fi.Size() == 0 {
-		return false, err
-	}
-	var last [1]byte
-	if _, err := f.ReadAt(last[:], fi.Size()-1); err != nil {
-		return false, err
-	}
-	return last[0] != '\n', nil
 }
 
 // find returns the last line for id. ok is false when the journal holds none.
