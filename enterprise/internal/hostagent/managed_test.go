@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1418,6 +1419,42 @@ func TestManagedQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
 	for _, l := range managedJournalLines(t, m.stateDir) {
 		if l.ID == cid("queued") {
 			t.Errorf("the remove was journaled: %+v", l)
+		}
+	}
+}
+
+// A create accepted with no done line outlives the day the other lines are
+// kept, so that a late redelivery still finds it, and goes after 30 days. Its
+// done line, or another kind of command, does not get that long.
+func TestManagedJournalKeepsAnUnansweredCreate(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	for _, e := range []managedEntry{
+		{ID: "open", Kind: hoststmt.ManagedCreate, State: managedAccepted},
+		{ID: "answered", Kind: hoststmt.ManagedCreate, State: managedAccepted},
+		{ID: "answered", Kind: hoststmt.ManagedCreate, State: managedDone},
+		{ID: "stop", Kind: hoststmt.ManagedStop, State: managedAccepted},
+	} {
+		e.NotAfter = testNow
+		if err := j.append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		kept []string
+	}{
+		{23 * time.Hour, []string{"open", "answered", "stop"}},
+		{24 * time.Hour, []string{"open"}},
+		{30*24*time.Hour - time.Second, []string{"open"}},
+		{30 * 24 * time.Hour, nil},
+	} {
+		if err := j.prune(testNow.Add(step.at)); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"open", "answered", "stop"} {
+			if _, ok, err := j.find(id); err != nil || ok != slices.Contains(step.kept, id) {
+				t.Errorf("%s after not_after: %s kept %v (%v), want kept %q", step.at, id, ok, err, step.kept)
+			}
 		}
 	}
 }
