@@ -2959,6 +2959,80 @@ func TestManagedKillEndsAQueuedCreate(t *testing.T) {
 	}
 }
 
+// A kill or a credential revoke that ends a create waiting its turn journals it
+// as accepted and done before it is answered, so an agent that dies then
+// leaves a create that the next one answers from the journal. The create adds
+// no line of its own at its turn, which would undo that.
+func TestManagedKilledQueuedCreateIsJournaledBeforeTheKillIsAnswered(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			c.created(t, "build-2")
+			release := make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			c.mu.Lock()
+			c.release = release
+			c.mu.Unlock()
+			done, cancel := c.start(t)
+			defer free()
+			c.deliver(c.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-2"))
+			if !waitFor(t, func() bool { return len(c.ops()) == 1 }) {
+				t.Fatalf("the stop did not start:\n%s", c.out)
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			polled := c.polls()
+			c.deliver(cmd)
+			// The create waits with nothing logged, so many polls after its
+			// delivery are what shows that the agent has it.
+			if !waitFor(t, func() bool { return c.polls() >= polled+50 }) {
+				t.Fatal("the create was not taken")
+			}
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+			c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+			if !waitFor(t, func() bool { return c.hasResult("k1") }) {
+				t.Fatalf("the %s was not answered:\n%s", op, c.out)
+			}
+			if r := c.results()[0]; r.id != "k1" || !r.payload.Confirmed {
+				t.Errorf("the first answer is %s, want the %s confirmed", r.raw, op)
+			}
+			check := func(when string) {
+				t.Helper()
+				var lines []managedEntry
+				for _, e := range managedJournalLines(t, c.stateDir) {
+					if e.ID == cid("c1") {
+						lines = append(lines, e)
+					}
+				}
+				if len(lines) != 2 || lines[0].State != managedAccepted || lines[1].State != managedDone || lines[1].Result == nil ||
+					lines[1].Result.Confirmed || !strings.Contains(lines[1].Result.Detail, errCreateEnded.Error()) {
+					t.Errorf("%s the journal holds %+v, want the create accepted, then done, failed for the %s", when, lines, op)
+				}
+			}
+			// What an agent that died here would leave.
+			check("once the command is answered")
+			free()
+			if !waitFor(t, func() bool { return c.hasResult(cid("c1")) && c.hasResult(cid("slow")) }) {
+				t.Fatalf("the create was not answered:\n%s", c.out)
+			}
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			check("after the create's turn")
+			answers := len(c.results())
+			c.runDelivering(t, func() bool { return len(c.results()) > answers }, cmd)
+			r := c.results()[answers]
+			if got := managedPayload(t, r); r.id != cid("c1") || got.Confirmed || !strings.Contains(got.Detail, errCreateEnded.Error()) {
+				t.Errorf("the create delivered again was answered %s, want failed for the %s", r.raw, op)
+			}
+			if loads, started := c.counts(); loads != 0 || started != 0 {
+				t.Errorf("%d loads and %d starts, want none", loads, started)
+			}
+		})
+	}
+}
+
 // A kill and a create of its sandbox in one poll answer: the create is ended
 // whichever comes first, is answered failed for good, and boots nothing.
 func TestManagedKillInTheSamePollEndsTheCreate(t *testing.T) {
