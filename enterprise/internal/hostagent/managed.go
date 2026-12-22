@@ -287,13 +287,21 @@ func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[st
 	m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen)
 }
 
-// beganAt is when a create began: now for a fresh one, and firstBegan for one
-// the journal holds as accepted, in prev.
+// beganAt is when a create began: firstBegan for one the journal holds as
+// accepted, in prev, and for a fresh one the earlier of now and when the
+// deployment issued it. After a gap in the polls longer than CommandSkew, a
+// kill issued just after the create would otherwise be judged to be for an
+// earlier sandbox of the name, and would not end the create. The earlier time
+// lets no kill of an earlier sandbox end a create that would have worked: with
+// such a sandbox there, taken refuses the create.
 func (m *managedCommander) beganAt(cmd hoststmt.ManagedCommand, prev managedEntry, seen bool) time.Time {
 	if seen {
 		return m.firstBegan(cmd, prev.Time)
 	}
-	return m.now()
+	if now := m.now(); now.Before(cmd.IssuedAt) {
+		return now
+	}
+	return cmd.IssuedAt
 }
 
 // beginCreate notes a create, begun at began, as in progress. The caller has

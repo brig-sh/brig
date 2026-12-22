@@ -802,8 +802,11 @@ is one that ended a create still waiting its turn. When a sandbox is still
 there, the kill or revoke runs on it as it does on any other. Neither can cut short an image pull or boot
 that the runtime has begun, so there it takes effect once the runtime returns.
 Only a kill or revoke that verifies, and that the agent has not answered
-before, ends a create. Kills and credential revokes run one at a time
-among themselves. The agent holds at most eight commands at once, not
+before, ends a create. One first issued more than a minute before the create
+began is for an earlier sandbox of the name, and does not end it. A create the
+agent has not seen before began when it was issued, not when it reached the
+host, so a kill issued just after it ends it even when both arrive late. Kills
+and credential revokes run one at a time among themselves. The agent holds at most eight commands at once, not
 counting kills and credential revokes, which have a limit of eight of their
 own. A command past its limit is taken on a later poll. The agent notes every
 create a poll brings before it starts any command of that poll, so a kill or
