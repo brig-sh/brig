@@ -143,6 +143,9 @@ type managedCommander struct {
 	load      func(createRequest) (*loadedSandbox, error)
 	list      func() ([]brigruntime.Instance, error)
 	elsewhere func(sandbox string) string
+	// exists asks the runtime whether one sandbox is there, running or
+	// stopped, or is nil when the runtime cannot say. See taken.
+	exists func(sandbox string) (bool, error)
 	// records are the records of the sandboxes this agent created.
 	records sandboxRecords
 	// recordBoot writes the run journal line of a boot a create made, under

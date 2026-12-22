@@ -980,7 +980,9 @@ remove from the Control Room is refused as below. When `boots.json` holds anothe
 agent leaves the sandbox and its guest home as they are, deletes only its own
 record, and says so in the answer. A name
 already taken by a sandbox is refused: the agent does not take over or replace a
-sandbox it did not create. It looks before it prepares the sandbox and again
+sandbox it did not create. A stopped sandbox takes its name too, also one that
+the runtime's list leaves out, and when the runtime cannot say whether there is
+one, nothing is started. The agent looks before it prepares the sandbox and again
 just before the start. A name that Brig records on another runtime, or in
 another containerd namespace or address than the agent's, is refused in the same
 way, at both looks, and nothing is started. A stop, remove or exec of a sandbox that the agent
