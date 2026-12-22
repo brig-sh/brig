@@ -917,6 +917,12 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 			}
 		}
 		if present && !removable && m.mayRemove(rec) {
+			if m.othersSession(cmd.Sandbox) {
+				// The stop or remove notShown points to is refused while a
+				// person's session is remembered for the name.
+				return managedResult{Detail: "the agent stopped while it created the sandbox; a sandbox of the name was left as it is, " +
+					"and a session of the name is remembered on this host that is not the Control Room's", Result: record}
+			}
 			return managedResult{Detail: "the agent stopped while it created the sandbox; " + notShown, Result: record}
 		}
 		if err := m.records.remove(cmd.Sandbox); err != nil {

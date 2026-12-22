@@ -1593,6 +1593,27 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 	}
 }
 
+// The same reconcile, with a person's session remembered for the name, leaves
+// the sandbox as it is but does not promise that a stop or a remove reaches it:
+// those are refused while that session is remembered.
+func TestManagedReconcileNamesAPersonsSessionInsteadOfAPromise(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	create := c.diedDuring(t)
+	delete(c.boots, managedSandbox)
+	plantSession(t, c.stateDir, "ubuntu@build-1", managedSandbox, t.TempDir(), true)
+	c.deliver(create)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	got := managedPayload(t, c.results()[0])
+	if got.Confirmed || strings.Contains(got.Detail, "still reaches it") ||
+		!strings.Contains(got.Detail, "is remembered on this host that is not the Control Room's") {
+		t.Errorf("the create was answered %s, want failed naming the person's session, with no promise", c.results()[0].raw)
+	}
+	if got := c.ops(); len(got) != 0 {
+		t.Errorf("ops = %q, want none", got)
+	}
+}
+
 // A sandbox that a create booted before its agent died stays in the Control
 // Room's reach when brig's boot records hold no boot for it: the create
 // delivered again leaves it and keeps the record, so a stop or a remove after
