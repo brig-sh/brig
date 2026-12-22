@@ -201,6 +201,9 @@ func (m *managedCommander) awaitExec(ctx context.Context, dir string, record man
 			return fail(st.Outcome.Failure)
 		case st.Status == execsup.Finished:
 			return m.execResult(st.Outcome, dir, record), true
+		case st.Status == execsup.Lost && !st.Began:
+			// As when a stop reaches the supervisor while it starts.
+			return fail("the supervisor ended before it started the command, so nothing was run")
 		case st.Status == execsup.Lost:
 			return fail("the supervisor of the command ended without recording an outcome")
 		default:
