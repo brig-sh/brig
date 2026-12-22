@@ -56,7 +56,10 @@ func (o sandboxOps) stop(sandbox string) readBack {
 }
 
 // remove removes the sandbox, and confirms only when the runtime no longer
-// lists it. One that was not there confirms, as brig rm forgets it.
+// lists it. One that was not there confirms, as brig rm forgets it. After a
+// remove that failed, a runtime that can say whether one sandbox exists is
+// asked that too: hull's list can leave stopped sandboxes out, and one still
+// there would read as gone.
 func (o sandboxOps) remove(sandbox string) readBack {
 	cfg, rb, ok := o.config(sandbox)
 	if !ok {
@@ -80,6 +83,14 @@ func (o sandboxOps) remove(sandbox string) readBack {
 				detail += ": " + cleanReason(rmErr)
 			}
 			return readBack{State: runtimeState(in.State), Detail: detail}
+		}
+	}
+	if ex, ok := o.rt.(brigruntime.Exister); ok && rmErr != nil {
+		switch exists, err := ex.Exists(sandbox); {
+		case err != nil:
+			return readBack{State: stateUnknown, Detail: "the remove failed, and whether the sandbox is gone could not be read back: " + cleanReason(rmErr)}
+		case exists:
+			return readBack{State: stateUnknown, Detail: "the sandbox is still there after the remove: " + cleanReason(rmErr)}
 		}
 	}
 	return readBack{State: stateAbsent, Confirmed: true}

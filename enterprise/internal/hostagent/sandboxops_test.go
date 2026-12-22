@@ -230,3 +230,50 @@ func TestAManagedStopOrRemoveDoesNotEndTheBoot(t *testing.T) {
 		}
 	}
 }
+
+// existsRuntime is an opsRuntime that can also say whether one sandbox
+// exists, as hull can.
+type existsRuntime struct {
+	opsRuntime
+	exists    bool
+	existsErr error
+}
+
+func (r *existsRuntime) Exists(string) (bool, error) { return r.exists, r.existsErr }
+
+// hull's list can leave a stopped sandbox out. After a remove that failed, a
+// sandbox missing from the list confirms only when the runtime says that it
+// does not exist; else the answer carries the remove's error, cleaned.
+func TestAFailedRemoveIsConfirmedOnlyWhenTheSandboxDoesNotExist(t *testing.T) {
+	refusal := errors.New("could not detach it\x1b[31m\nmore")
+	for _, c := range []struct {
+		name      string
+		refusal   error
+		exists    bool
+		existsErr error
+		confirmed bool
+		detail    string
+	}{
+		{"still there", refusal, true, nil, false, "still there after the remove: could not detach it"},
+		{"cannot say", refusal, false, errors.New("no answer"), false, "could not be read back: could not detach it"},
+		{"never there", refusal, false, nil, true, ""},
+		{"remove worked", nil, false, errors.New("no answer"), true, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("BRIG_STATE_DIR", t.TempDir())
+			t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+			rt := &existsRuntime{opsRuntime: opsRuntime{kind: "hull", refusal: c.refusal}, exists: c.exists, existsErr: c.existsErr}
+			rb := sandboxOps{rt: rt, logf: t.Logf}.remove(managedSandbox)
+			state := stateUnknown
+			if c.confirmed {
+				state = stateAbsent
+			}
+			if rb.Confirmed != c.confirmed || rb.State != state || !strings.Contains(rb.Detail, c.detail) {
+				t.Errorf("read-back %+v, want confirmed %v, %s, with %q", rb, c.confirmed, state, c.detail)
+			}
+			if strings.ContainsAny(rb.Detail, "\x1b\n") {
+				t.Errorf("the detail %q carries control characters", rb.Detail)
+			}
+		})
+	}
+}
