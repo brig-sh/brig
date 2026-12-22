@@ -35,6 +35,9 @@ type routeServer interface {
 	// when nothing is left. A broker that does not hold it is nothing to
 	// remove. It starts nothing.
 	ForgetService(kind, id string) error
+	// EndRoutes ends routes of a sandbox that have a deadline now. It starts
+	// nothing.
+	EndRoutes(id string, r injector.EndRoutesRequest) error
 	// ReinstateBoot lifts a revocation of a sandbox that is scoped to a
 	// boot and recorded at or before before, the time the old boot ended,
 	// and leaves a lasting one. It reports whether it lifted
@@ -105,6 +108,14 @@ func (b *brokerProcess) ForgetService(kind, id string) error {
 		return err
 	}
 	return injector.ForgetService(dir, kind, id)
+}
+
+func (b *brokerProcess) EndRoutes(id string, r injector.EndRoutesRequest) error {
+	dir, err := injector.Dir()
+	if err != nil {
+		return err
+	}
+	return injector.EndRoutes(dir, id, r)
 }
 
 func (b *brokerProcess) ReinstateBoot(id string, before time.Time) (bool, error) {
@@ -349,7 +360,8 @@ func (c *Config) serveRoutes(set creds.Set) error {
 	b := c.routeBroker()
 	s := injector.Sandbox{ID: c.VMName, Profile: c.brokerProfile()}
 	for _, r := range c.routes {
-		s.Routes = append(s.Routes, injector.Route{Policy: c.routePolicy[r.Name], Route: r})
+		s.Routes = append(s.Routes, injector.Route{Policy: c.routePolicy[r.Name], Route: r,
+			NotAfter: c.relaxation.deadline(r.Name)})
 	}
 	// The guest's brig.internal is its own gateway's address, which the
 	// runtime diverts to the broker. The broker serves brig.internal on
@@ -426,6 +438,11 @@ func (c *Config) serveRoutes(set creds.Set) error {
 	// token, and the guest no variable for it.
 	var live []v1alpha1.Route
 	for _, r := range c.routes {
+		// Load said so. The broker may not have been told of the end yet, so
+		// it is not asked for a token that would still work.
+		if c.relaxation.ended(r.Name) {
+			continue
+		}
 		token, err := b.Mint(injector.MintRequest{
 			Sandbox:    c.VMName,
 			Session:    c.RawName,
