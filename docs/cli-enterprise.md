@@ -825,14 +825,14 @@ create whose line cannot be written, or whose boot is not in Brig's own boot
 records (`boots.json`) after the start, is answered failed. So is one whose
 start failed, or whose sandbox the runtime does not list as running after it, a
 list that cannot be read included. The agent then removes the sandbox, but only
-when `boots.json` shows that this create booted it: the agent writes the time of
-the boot in its own record as soon as the runtime made it, and the two must
-match. When that remove is not confirmed, the answer says so and the agent keeps
-its record. When the two do not match, as when a `brig run` took the name
-meanwhile or the boot could not be written to `boots.json`, the agent leaves the
-sandbox and its guest home as they are, deletes only its own record, and says so
-in the answer. That sandbox may still be running, and a kill from the Control
-Room does not reach it. A name
+when it can show that this create booted it: the agent writes the time of the
+boot in its own record as soon as the runtime made it, and `boots.json` must
+hold that time or, when Brig could not write or read it, no time for the name.
+When that remove is not confirmed, the answer says so and the agent keeps its
+record. When `boots.json` holds another boot time for the name, as when a
+`brig run` took the name meanwhile, or the runtime never reported a boot, the
+agent leaves the sandbox and its guest home as they are, deletes only its own
+record, and says so in the answer. A name
 already taken by a sandbox is refused: the agent does not take over or replace a
 sandbox it did not create. A stop or remove that names a sandbox the agent
 created as another `profile@name` is answered failed, and nothing is
