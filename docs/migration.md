@@ -241,7 +241,8 @@ each line ended in CRLF, and stderr arrived on stdout.
 | `brig sh claude cat f > out` | no |
 | `brig sh claude ls \| less` | no |
 | `echo data \| brig sh claude wc -c` | no |
-| `brig sh claude`, with no command | yes |
+| `brig sh claude`, with no command, typed at a terminal | yes |
+| `brig sh claude < script.sh`, with no command | no |
 
 Without a guest terminal, stdout and stderr stay separate, the bytes arrive
 unchanged, and the command sees the end of its stdin when Brig's stdin
@@ -254,8 +255,7 @@ so does `--json` on each.
 `--tty` asks for a guest terminal whatever Brig is attached to. `--no-tty`
 runs the command without one. Both stand between the verb and the ref.
 
-`--tty` through a pipe, and `brig sh <ref>` with no command and no terminal,
-depend on the runtime:
+`--tty` through a pipe depends on the runtime:
 
 | Runtime | A guest terminal asked for without a terminal on Brig's side |
 | --- | --- |
