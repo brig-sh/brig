@@ -389,6 +389,15 @@ func HomesOfSandbox(vmName string) []string {
 	return homes
 }
 
+// SandboxOfRef is the sandbox the index records for the session of ref, and
+// whether it records one. The host agent asks it before it creates a sandbox:
+// the index holds one entry for a ref, so recording the new session would
+// replace that of a run which BRIG_NAME gave another sandbox name.
+func SandboxOfRef(ref string) (vmName string, ok bool) {
+	entry, ok := readSessionIndex()[ref]
+	return entry.Sandbox, ok
+}
+
 // RefOfSandbox is the ref of whichever session is carrying this sandbox, or ""
 // when none is.
 //
