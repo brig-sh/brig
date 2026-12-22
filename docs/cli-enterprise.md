@@ -1023,7 +1023,9 @@ or kills and credential revokes, which have a limit of eight of their own. A com
 past its limit is taken on a later poll. The agent notes every create a poll
 brings before it starts any command of that poll, so a kill or revoke that
 comes with the create, or while the create is past the limit, ends it too. A
-create ended while past the limit is recorded as failed at once. A command that does
+create ended while past the limit, or while it waits its turn, is recorded as
+failed before the kill or revoke is answered. It starts nothing when it is
+delivered again, also when the agent was killed in between. A command that does
 not verify against the pinned key is answered as failed and not run. A command
 the agent has not seen before is answered as failed and not run when it reaches
 the host at or after its `not_after`, or when its `not_after` passes while it
