@@ -1534,3 +1534,61 @@ func TestManagedHostCommandQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
 		}
 	}
 }
+
+// lostPost is an answerLog whose first post is lost.
+type lostPost struct {
+	answerLog
+	lost int
+}
+
+func (l *lostPost) PostCommandResult(ctx context.Context, id string, result any) error {
+	if l.lost == 0 {
+		l.lost++
+		return errors.New("connection reset")
+	}
+	return l.answerLog.PostCommandResult(ctx, id, result)
+}
+
+// A command whose done line could not be written and whose post was lost is
+// answered with its true result when it is delivered again, before its
+// not_after or past it, and is not run again.
+func TestManagedResultThatWasNotJournaledAnswersTheRedelivery(t *testing.T) {
+	for name, later := range map[string]time.Duration{"still valid": time.Minute, "past not_after": time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			client := &lostPost{}
+			mc := m.bareCommander(t, client)
+			path := mc.journal.path()
+			ran := 0
+			// The accepted line is written by the time the stop runs. A
+			// directory put in the journal's place then fails the done line,
+			// for root too.
+			mc.stop = func(string) readBack {
+				ran++
+				if err := errors.Join(os.Rename(path, path+".aside"), os.Mkdir(path, 0o700)); err != nil {
+					t.Error(err)
+				}
+				return readBack{State: stateStopped, Confirmed: true, Detail: "stopped"}
+			}
+			cmd := m.managedNamed(cid("c1"), hoststmt.ManagedStop, "build-1")
+			mc.handle(t.Context(), cmd)
+			if ran != 1 || client.lost != 1 || len(client.ids) != 0 {
+				t.Fatalf("ran %d times, lost %d posts, answered %q; want one stop and its post lost", ran, client.lost, client.ids)
+			}
+			if err := errors.Join(os.Remove(path), os.Rename(path+".aside", path)); err != nil {
+				t.Fatal(err)
+			}
+			if lines := managedJournalLines(t, m.stateDir); len(lines) != 1 || lines[0].State != managedAccepted {
+				t.Fatalf("journal = %+v, want the accepted line alone", lines)
+			}
+			m.clock.add(later)
+			mc.handle(t.Context(), cmd)
+			if ran != 1 {
+				t.Errorf("the stop ran %d times, want once", ran)
+			}
+			if rs := client.results; len(rs) != 1 || !rs[0].Confirmed || rs[0].Detail != "stopped" || rs[0].Result.Nonce == "" {
+				t.Errorf("the redelivery was answered %+v, want the first result", rs)
+			}
+		})
+	}
+}

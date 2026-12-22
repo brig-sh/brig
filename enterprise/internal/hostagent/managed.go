@@ -121,12 +121,18 @@ type managedCommander struct {
 	// sandbox.
 	actMu sync.Mutex
 
-	// mu guards the commands in flight, by id, and the count of each class.
+	// mu guards the commands in flight, by id, the count of each class, and
+	// unjournaled.
 	mu              sync.Mutex
 	inFlight        map[string]bool
 	managedInFlight int
 	hostInFlight    int
-	wg              sync.WaitGroup
+	// unjournaled is the result of each command whose done line could not be
+	// written, by id, for this agent's life. The journal holds at most its
+	// accepted line, and a redelivery answered from that would run the command
+	// again, or answer that it failed once past its not_after.
+	unjournaled map[string]managedResult
+	wg          sync.WaitGroup
 }
 
 // run polls until ctx ends. It returns only once every command it started
@@ -324,6 +330,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		return
 	}
 	record := managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}
+	if res, ok := m.unjournaledResult(id); ok {
+		m.post(ctx, id, res)
+		return
+	}
 	// Read before any lock: an id is in flight only once, so no other command
 	// writes its line meanwhile, and an answer the journal holds does not
 	// wait for another sandbox's stop.
@@ -410,6 +420,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
 	if err := m.journal.append(entry); err != nil {
 		m.logf("could not write the managed command journal: %s", cleanReason(err))
+		m.keepUnjournaled(id, res)
 	}
 	unlock()
 	outcome := "failed"
@@ -418,6 +429,24 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	}
 	m.logf("managed command %s: %s %s, %s: %s", id, cmd.Kind, cmd.Sandbox, outcome, res.Detail)
 	m.post(ctx, id, res)
+}
+
+// keepUnjournaled keeps the result of a command whose done line could not be
+// written, to answer a redelivery with.
+func (m *managedCommander) keepUnjournaled(id string, res managedResult) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.unjournaled == nil {
+		m.unjournaled = map[string]managedResult{}
+	}
+	m.unjournaled[id] = res
+}
+
+func (m *managedCommander) unjournaledResult(id string) (managedResult, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res, ok := m.unjournaled[id]
+	return res, ok
 }
 
 // act runs a stop or a remove and words its result. The caller holds actMu
@@ -446,7 +475,8 @@ func (m *managedCommander) refuse(ctx context.Context, id string, c managedClaim
 
 // post sends a result on the signed result route. One that fails is not kept
 // to send again: the deployment delivers the command until it has an answer,
-// and the journal answers the redelivery.
+// and the journal answers the redelivery, or unjournaled when the journal
+// could not take the result.
 func (m *managedCommander) post(ctx context.Context, id string, res managedResult) {
 	err := m.client.PostCommandResult(ctx, id, res)
 	if err == nil || errors.Is(err, controlroom.ErrCommandID) {
