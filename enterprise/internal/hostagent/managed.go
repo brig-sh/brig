@@ -486,8 +486,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	var res managedResult
 	switch {
 	case seen && cmd.Kind == hoststmt.ManagedCreate:
-		// Accepted, and the agent died before it was done. The runtime
-		// says how far the create got.
+		// Accepted, and never done: the agent died first, or the request for
+		// its lease had no answer. The runtime says how far the create got.
 		res = m.reconcileCreate(ctx, cmd, record)
 	case seen && (!acts || expired):
 		// Accepted, and the agent died before it was done. An exec is
