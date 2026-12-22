@@ -660,7 +660,12 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 // since anything else is not this create's to remove; then the create runs
 // again while it is valid. A sandbox it did not boot is left as it is, and
 // the create is answered failed.
-func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
+//
+// The create does not run again once a kill or a credential revoke of the
+// sandbox was run since the boot its record holds or, with no boot there,
+// since accepted, when the create was journaled as accepted. With no create in
+// progress such a command ends none, and booting again would undo it.
+func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, accepted time.Time) managedResult {
 	rec, ours, err := m.records.read(cmd.Sandbox)
 	if err != nil {
 		return managedResult{Detail: "the sandbox record could not be read, so the create was not run again: " + cleanReason(err), Result: record}
@@ -706,6 +711,21 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 			detail += "; " + left
 		}
 		return managedResult{Detail: detail, Result: record}
+	}
+	since := accepted
+	if ours && !rec.BootedAt.IsZero() {
+		since = rec.BootedAt
+	}
+	contained, err := containedSince(m.host.stateDir, m.host.deployment, cmd.Sandbox, since)
+	if err != nil || contained {
+		detail := "a kill or a credential revoke of the sandbox came after the create began, so it was not booted again"
+		if err != nil {
+			detail = "the host command journal could not be read for a kill of the sandbox, so it was not booted again: " + cleanReason(err)
+		}
+		if left != "" {
+			detail += "; " + left
+		}
+		return managedResult{Detail: detail, Result: record, contained: contained}
 	}
 	return m.create(ctx, cmd, record)
 }
