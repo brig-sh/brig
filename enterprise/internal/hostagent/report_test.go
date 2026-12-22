@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -187,6 +188,11 @@ func (f *fakeRoom) poll(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(f.pollBody))
 		return
 	}
+	// A poll whose agent was stopped takes nothing: a command handed to it
+	// would reach no one, and the test would wait for its answer for good.
+	if pollerGone(r) {
+		return
+	}
 	if len(f.rawAnswers) > 0 {
 		var next string
 		next, f.rawAnswers = f.rawAnswers[0], f.rawAnswers[1:]
@@ -194,10 +200,104 @@ func (f *fakeRoom) poll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var next []controlroom.Command
-	if len(f.commands) > 0 {
-		next, f.commands = f.commands[0], f.commands[1:]
+	if queued := f.commands; len(queued) > 0 {
+		next, f.commands = queued[0], queued[1:]
+		if pollerGone(r) {
+			f.commands = queued
+			return
+		}
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"commands": append([]controlroom.Command{}, next...)})
+}
+
+// clientContexts holds the context each request in flight was sent under, by
+// the number clientRequestHeader carries, for the test server to read. A
+// request no longer in it has returned to the agent.
+var (
+	clientContexts sync.Map
+	clientRequests atomic.Int64
+)
+
+const clientRequestHeader = "X-Test-Request"
+
+// contextTransport records the context of each request it sends, so that the
+// test server, in the same process, can tell a request whose agent was
+// stopped. The server's own context cannot tell it in time: it ends only once
+// the server has read the closed connection, which can be after the handler
+// has answered.
+type contextTransport struct{ next http.RoundTripper }
+
+func (c contextTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	id := strconv.FormatInt(clientRequests.Add(1), 10)
+	clientContexts.Store(id, r.Context())
+	defer clientContexts.Delete(id)
+	r = r.Clone(r.Context())
+	r.Header.Set(clientRequestHeader, id)
+	return c.next.RoundTrip(r)
+}
+
+// pollerGone reports whether the agent that sent r no longer waits for its
+// answer. An agent's run returns only after its requests have, so once a test
+// has waited for the run, no poll of that agent takes a command.
+func pollerGone(r *http.Request) bool {
+	if id := r.Header.Get(clientRequestHeader); id != "" {
+		ctx, waiting := clientContexts.Load(id)
+		if !waiting || ctx.(context.Context).Err() != nil {
+			return true
+		}
+	}
+	return r.Context().Err() != nil
+}
+
+// endsAfter is a context that is done from the call to Err after the first
+// alive of them.
+type endsAfter struct {
+	context.Context
+	alive int
+}
+
+func (e *endsAfter) Err() error {
+	if e.alive--; e.alive < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A poll whose agent is gone takes no command, whether the agent went before
+// the command was popped or just after: the command stays first in the queue,
+// and the next poll gets it.
+func TestFakeRoomKeepsACommandForAPollThatIsGone(t *testing.T) {
+	poll := func(f *fakeRoom, ctx context.Context, header string) string {
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, controlroom.Base+"/agent/commands/poll", strings.NewReader(`{"wait_s":25}`))
+		r.Header.Set("Content-Type", "application/json")
+		if header != "" {
+			r.Header.Set(clientRequestHeader, header)
+		}
+		w := httptest.NewRecorder()
+		f.handler().ServeHTTP(w, r)
+		return w.Body.String()
+	}
+	for _, c := range []struct {
+		name   string
+		ctx    context.Context
+		header string
+	}{
+		{"gone before the pop", &endsAfter{context.Background(), 0}, ""},
+		{"gone after the pop", &endsAfter{context.Background(), 1}, ""},
+		{"returned to the agent", context.Background(), "returned"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeRoom{t: t, commands: [][]controlroom.Command{{{ID: "first"}}, {{ID: "second"}}}}
+			if got := poll(f, c.ctx, c.header); got != "" {
+				t.Errorf("a poll that is gone was answered %s", got)
+			}
+			for _, want := range []string{"first", "second"} {
+				if got := poll(f, context.Background(), ""); !strings.Contains(got, `"id":"`+want+`"`) {
+					t.Errorf("the next poll was answered %s, want %s", got, want)
+				}
+			}
+		})
+	}
 }
 
 // commandResultID returns the command id of a result route.
@@ -244,6 +344,8 @@ func startAgentRoom(t *testing.T) (*env, *fakeRoom, *httptest.Server) {
 // config builds a Config for e that posts to srv, with a live sandbox and the
 // cadence shortened.
 func (e *env) config(srv *httptest.Server, brig func() map[string]bool) Config {
+	client := *srv.Client()
+	client.Transport = contextTransport{client.Transport}
 	return Config{
 		Deployment: e.deployment,
 		StateDir:   func() (string, error) { return e.stateDir, nil },
@@ -252,7 +354,7 @@ func (e *env) config(srv *httptest.Server, brig func() map[string]bool) Config {
 		MachineID:  func() (string, error) { return testMachine, nil },
 		Getenv:     func(string) string { return "" },
 		Now:        func() time.Time { return testNow },
-		HTTPClient: srv.Client(),
+		HTTPClient: &client,
 		runtime:    func() (sandboxRuntime, error) { return brigRuntime(brig), nil },
 		// Every sandbox brig lists booted at testBoot, the boot journal writes.
 		boots: func() map[string]bootInfo {
