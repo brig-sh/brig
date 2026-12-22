@@ -58,13 +58,30 @@ func TestServeExitStatus(t *testing.T) {
 	}
 }
 
-// serve takes exactly one deployment URL; without one nothing starts.
+// serve takes exactly one deployment URL; without one nothing starts. The unit
+// holds the command line, so a mistake in it exits 78, which systemd does not
+// restart, and not the 2 or 1 of the other verbs.
 func TestServeNeedsAURL(t *testing.T) {
 	got := stubServe(t, nil)
-	for _, args := range [][]string{{"serve"}, {"serve", "https://a.example", "https://b.example"}} {
-		if err := hostCmd(io.Discard, args); cli.ExitCode(err) != 2 {
-			t.Errorf("%v: err = %v, want a usage error", args, err)
-		}
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"no URL", []string{"serve"}, "usage: brig host serve URL"},
+		{"an extra argument", []string{"serve", "https://a.example", "https://b.example"}, "brig host serve takes at most one deployment URL"},
+		{"a URL that does not parse", []string{"serve", "https://user@a.example"}, "has a user name or password"},
+		{"an unknown flag", []string{"serve", "--bogus", "https://a.example"}, "brig host serve: flag provided but not defined"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := hostCmd(io.Discard, c.args)
+			if code := cli.ExitCode(err); code != 78 {
+				t.Errorf("exit %d (%v), want 78", code, err)
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want one with %q", err, c.want)
+			}
+		})
 	}
 	var out bytes.Buffer
 	if err := hostCmd(&out, []string{"serve", "--help"}); err != nil || !strings.Contains(out.String(), "brig host serve URL") {

@@ -189,8 +189,9 @@ SIGTERM or SIGINT it exits 0 and leaves the sandboxes running. It exits 78 when
 a restart cannot help: the deployment revoked the host (it then marks the
 record revoked), refused it, or no longer leases it as a managed host, or the
 record is missing, damaged or brig login's, which brig host report serves, a
-stop marker stands, or the runtime is not hull or nerdctl run as root. It exits
-1 on any other failure, for systemd to restart it.
+stop marker stands, the runtime is not hull or nerdctl run as root, or the
+command line has no URL, more than one, a URL that is not valid or an unknown
+flag. It exits 1 on any other failure, for systemd to restart it.
 
 brig host leave deletes a managed host's record, after it stops the reporting
 agent and deletes the stored leases. It sends nothing to the deployment, which
@@ -306,7 +307,9 @@ func clean(s string) string { return nofireauth.CleanLine(s) }
 // parse reads the one optional deployment argument and the flags flags
 // declares on the set, which may come before or after the URL, as with brig
 // login. Every subcommand reads its arguments here, so a bad flag or a second
-// URL is the same usage error, exit 2, whichever subcommand it went to.
+// URL is the same usage error, exit 2, whichever subcommand it went to, except
+// serve, which exits 78: systemd runs it, and a restart would read the same
+// command line again.
 func parse(name string, args []string, flags func(*flag.FlagSet)) (arg string, help bool, err error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
