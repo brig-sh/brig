@@ -801,34 +801,34 @@ removes what the create booted, and answers the create failed. The kill or
 revoke is then confirmed when the runtime has nothing under the name, and its
 answer says that it ended the create and what the create's cleanup removed. So
 is one that ended a create still waiting its turn. When a sandbox is still
-there, the kill or revoke runs on it as it does on any other. Neither can cut short an image pull or boot
-that the runtime has begun, so there it takes effect once the runtime returns.
-Only a kill or revoke that verifies, and that the agent has not answered
-before, ends a create. One first issued more than a minute before the create
-began is for an earlier sandbox of the name, and does not end it. A create the
-agent has not seen before began when it was issued, not when it reached the
-host, so a kill issued just after it ends it even when both arrive late. Kills
-and credential revokes run one at a time among themselves. The agent holds at most eight commands at once, not
-counting kills and credential revokes, which have a limit of eight of their
-own. A command past its limit is taken on a later poll. The agent notes every
-create a poll brings before it starts any command of that poll, so a kill or
-revoke that comes with the create, or while the create is past the limit, ends
-it too. A create ended while past the limit is recorded as failed at once. Exec is answered as not
-supported yet, and nothing is run for it. A command that does not verify
-against the pinned key is answered as failed and not run. A command the agent
-has not seen before is answered as failed and not run when it reaches the host
-at or after its `not_after`, or when its `not_after` passes while it waits its
-turn. A create is also answered as failed, and starts nothing, when its
-`not_after` passes while the agent prepares the sandbox. If the lease stops
+there, the kill or revoke runs on it as it does on any other. Neither can cut
+short an image pull or boot that the runtime has begun, so there it takes
+effect once the runtime returns. Only a kill or revoke that verifies, and that
+the agent has not answered before, ends a create. One first issued more than a
+minute before the create began is for an earlier sandbox of the name, and does
+not end it. A create the agent has not seen before began when it was issued,
+not when it reached the host, so a kill issued just after it ends it even when
+both arrive late. Kills and credential revokes run one at a time among
+themselves. The agent holds at most eight commands at once, not counting kills
+and credential revokes, which have a limit of eight of their own. A command
+past its limit is taken on a later poll. The agent notes every create a poll
+brings before it starts any command of that poll, so a kill or revoke that
+comes with the create, or while the create is past the limit, ends it too. A
+create ended while past the limit is recorded as failed at once. Exec is
+answered as not supported yet, and nothing is run for it. A command that does
+not verify against the pinned key is answered as failed and not run. A command
+the agent has not seen before is answered as failed and not run when it reaches
+the host at or after its `not_after`, or when its `not_after` passes while it
+waits its turn. A create is also answered as failed, and starts nothing, when
+its `not_after` passes while the agent prepares the sandbox. If the lease stops
 allowing commands while one waits its turn, the agent neither runs nor answers
-it, and the Control Room delivers it again once a lease allows it. A create that
-a kill or credential revoke ended while it waited is recorded as failed even
-then, so when it is delivered again it is answered so, and starts nothing. If an
-agent was killed during that create before, what it booted is left for a stop or
-remove. Before it
-acts, the agent records the command in a journal under its
-state directory, and a command delivered again is answered from that journal
-rather than run twice. The journal keeps a command for a day after its
+it, and the Control Room delivers it again once a lease allows it. A create
+that a kill or credential revoke ended while it waited is recorded as failed
+even then, so when it is delivered again it is answered so, and starts nothing.
+If an agent was killed during that create before, what it booted is left for a
+stop or remove. Before it acts, the agent records the command in a journal
+under its state directory, and a command delivered again is answered from that
+journal rather than run twice. The journal keeps a command for a day after its
 `not_after`. It keeps a create for 30 days when it has no answer for it yet, or
 answered it only after its `not_after`, so one delivered again late is still
 looked at as follows, or gets the same answer again. A command the agent was
@@ -875,23 +875,23 @@ error, the agent starts nothing and does not answer: the command stays accepted
 in the journal, and the create runs again when the Control Room delivers it
 again, while it is still valid. After a request that failed, or a renewal that
 was not kept, creates and renewals share one back-off of 30 seconds, doubling up
-to 10 minutes. A create that needs a new lease within it is left unanswered in the same way, and no
-request is made for it. It never takes another policy, or another revision, in
-its place, and a create that names no policy is answered `policy_not_loaded`,
-as is one for a policy that holds anything but egress rules, whose egress has
-no `default`, or whose `allow` list names a range that overlaps
-`169.254.0.0/16`. An allow-all range such as `0.0.0.0/0` overlaps it, so it is
-refused on a managed host. The egress of every managed sandbox also refuses
-`169.254.0.0/16`, whatever the policy says: the agent adds that deny rule to
-the policy the sandbox starts under, and the lease it keeps is left as it was
-signed. The sandbox starts on a network of its own, detached. The create must
-name the profile itself: an alias of one, such as `claude` for `claude-code`,
-is answered failed with the name to use, and nothing is started. The agent
-keeps a record of each sandbox it created, with the signed lease that carried
-its policy, beside the journal. It also writes the `runs.jsonl` line that `brig
-run` writes for a boot, so the sandbox is in its reports, and a kill or a
-credential revoke reaches it. A create whose line cannot be written, or whose
-boot is not in Brig's own boot records (`boots.json`) after the start, is
+to 10 minutes. A create that needs a new lease within it is left unanswered in
+the same way, and no request is made for it. It never takes another policy, or
+another revision, in its place, and a create that names no policy is answered
+`policy_not_loaded`, as is one for a policy that holds anything but egress
+rules, whose egress has no `default`, or whose `allow` list names a range that
+overlaps `169.254.0.0/16`. An allow-all range such as `0.0.0.0/0` overlaps it,
+so it is refused on a managed host. The egress of every managed sandbox also
+refuses `169.254.0.0/16`, whatever the policy says: the agent adds that deny
+rule to the policy the sandbox starts under, and the lease it keeps is left as
+it was signed. The sandbox starts on a network of its own, detached. The create
+must name the profile itself: an alias of one, such as `claude` for
+`claude-code`, is answered failed with the name to use, and nothing is started.
+The agent keeps a record of each sandbox it created, with the signed lease that
+carried its policy, beside the journal. It also writes the `runs.jsonl` line
+that `brig run` writes for a boot, so the sandbox is in its reports, and a kill
+or a credential revoke reaches it. A create whose line cannot be written, or
+whose boot is not in Brig's own boot records (`boots.json`) after the start, is
 answered failed. So is one whose start failed, or whose sandbox the runtime
 does not list as running after it, a list that cannot be read included. The
 agent then removes the sandbox, but only when it can show that this create
