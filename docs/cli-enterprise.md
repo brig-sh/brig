@@ -479,8 +479,10 @@ and leaves the request filed.
 those of the policies that the target declares in the Brigfile of the current
 directory. `--target` names the target. Without it, Brig takes the Brigfile's
 `defaultTarget`. Brig prints each route it asks for and sends its row, as the
-run plan describes it, with the sha256 digest of that row. It refuses the
-request, and sends nothing, when:
+run plan describes it, with the sha256 digest of that row. The row also has
+`routeDigest`, a sha256 digest of the whole route with its preset applied,
+which the run plan does not print. Brig refuses the request, and sends
+nothing, when:
 
 - a route vends cloud keys, as the `aws` preset does. The guest would hold
   keys with an expiry of their own, which can outlive the relaxation
@@ -543,8 +545,9 @@ To get them, stop the sandbox with `brig stop` and run it again.
 A Brigfile route applies when the digest of its row is in the relaxation. It
 must also pass the [rules for a repository's
 routes](brigfile.md#what-a-repository-policy-may-not-set), as in a run with no
-lease. If you edit a route after the approval, so that its row changes, only
-that route is dropped, and the line that starts with `Not applied` names it.
+lease. The row carries a digest of the whole route, so any edit that changes
+the route after the approval drops it, and that route only. The line that
+starts with `Not applied` names it.
 The run prints which routes and tools it got and the `not_after`. A target
 whose approval did not cover the route or the tool is asked again.
 

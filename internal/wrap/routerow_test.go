@@ -10,16 +10,19 @@ import (
 // both sides are held to them, and neither is generated here.
 const (
 	vectorRow = `{"gitInsteadOf":["https://github.com/"],"guestEnv":[],"mode":"endpoint","name":"github",` +
-		`"policy":"repo","preset":"github","secrets":["gh-token"],"services":[],` +
+		`"policy":"repo","preset":"github",` +
+		`"routeDigest":"` + vectorRoute + `","secrets":["gh-token"],"services":[],` +
 		`"upstream":"https://api.github.com","vends":false}`
-	vectorDigest = "sha256:3cbe6677fc6c93374b983b240f5c056256d665bea11b594c7a9d239b41f60bb1"
+	vectorDigest = "sha256:b869f083b4cf3862555201a088fa3c20761a894ec71bec3330030a0e7c0dda51"
+	// vectorRoute stands for the digest of a route, which the row only carries.
+	vectorRoute = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 )
 
 func TestTheRouteRowMatchesTheSharedVector(t *testing.T) {
 	// Nil lists on purpose: a list is present in the row even when empty.
 	row := PlanRoute{Name: "github", Policy: "repo", Preset: "github", Mode: "endpoint",
 		Upstream: "https://api.github.com", Secrets: []string{"gh-token"},
-		GitInsteadOf: []string{"https://github.com/"}}.Row()
+		GitInsteadOf: []string{"https://github.com/"}}.Row(vectorRoute)
 	if got := string(row.Canonical()); got != vectorRow {
 		t.Errorf("canonical = %s\nwant        %s", got, vectorRow)
 	}
@@ -28,11 +31,11 @@ func TestTheRouteRowMatchesTheSharedVector(t *testing.T) {
 	}
 }
 
-// An empty row still has its ten keys, and <, > and & stay as they are.
+// An empty row still has its eleven keys, and <, > and & stay as they are.
 func TestTheRouteRowKeepsEmptyKeysAndHTML(t *testing.T) {
 	want := `{"gitInsteadOf":[],"guestEnv":["B","A"],"mode":"","name":"<a&b>","policy":"","preset":"",` +
-		`"secrets":[],"services":[],"upstream":"","vends":true}`
-	row := PlanRoute{Name: "<a&b>", GuestEnv: []string{"B", "A"}, Vends: true}.Row()
+		`"routeDigest":"","secrets":[],"services":[],"upstream":"","vends":true}`
+	row := PlanRoute{Name: "<a&b>", GuestEnv: []string{"B", "A"}, Vends: true}.Row("")
 	if got := string(row.Canonical()); got != want {
 		t.Errorf("canonical = %s\nwant        %s", got, want)
 	}

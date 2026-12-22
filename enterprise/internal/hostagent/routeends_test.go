@@ -18,12 +18,12 @@ import (
 )
 
 const (
-	routeDigestA = "sha256:3cbe6677fc6c93374b983b240f5c056256d665bea11b594c7a9d239b41f60bb1"
+	routeDigestA = "sha256:b869f083b4cf3862555201a088fa3c20761a894ec71bec3330030a0e7c0dda51"
 	routeDigestB = "sha256:c02ae8f11b46727596b6dbd3cb4398186ccdd32fe35308af57a92e40b0285952"
 	// The digests of the two lists were computed with sha256sum over
 	// {"routes":[...]}, not by the code under test.
-	bothRoutes     = "sha256:5773c96f35c3c90e5a112d79845bd016cfafe8e0e8315e9e325848842508a30e"
-	onlyRouteA     = "sha256:dbfb86830082cb03fab22b74942af47c8e97e84080447d14fe84201b4d7d4f93"
+	bothRoutes     = "sha256:f72c978e84177e37196b5da22cece96fbec3e39e1ce2a9527f15796da9a1e05a"
+	onlyRouteA     = "sha256:37c25bf5c83a2a37f48169008192b700c514dab37771f532ca8c1510ca35d8c0"
 	relaxedMinutes = 30
 )
 

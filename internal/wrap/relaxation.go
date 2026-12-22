@@ -155,9 +155,11 @@ func (d *runRelaxation) takes(r v1alpha1.Route, origin string) bool {
 	return true
 }
 
-// rowOf is the row of r, expanded, as the plan of a run has it.
+// rowOf is the row of r, expanded, as the plan of a run has it, with the
+// digest of r. The request for an approval and the run that applies it both
+// build the row here, so they agree on it.
 func rowOf(r v1alpha1.Route, origin string) RouteRow {
-	return planRoutesOf([]v1alpha1.Route{r}, func(string) string { return origin })[0].Row()
+	return planRoutesOf([]v1alpha1.Route{r}, func(string) string { return origin })[0].Row(routeDigest(r))
 }
 
 // ended reports whether the route name was let apply at the boot and is no

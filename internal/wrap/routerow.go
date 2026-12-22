@@ -18,9 +18,10 @@ import (
 // A PlanRoute says one thing that has no key here: Granted. Such a row reads
 // like a route with no credential, so RowRefusal takes no granted route.
 //
-// The row is not the whole route. It does not hold how the credential is
-// sent (inject), the request rules, or the values of guest.env, so an edit
-// to one of those keeps the digest. docs/security.md says so.
+// The other keys are not the whole route: how the credential is sent (inject),
+// the request rules and the values of guest.env are in RouteDigest alone.
+// Without it, an edit to one of those would keep the approval of the route as
+// it was before.
 type RouteRow struct {
 	GitInsteadOf []string `json:"gitInsteadOf"`
 	GuestEnv     []string `json:"guestEnv"`
@@ -28,14 +29,19 @@ type RouteRow struct {
 	Name         string   `json:"name"`
 	Policy       string   `json:"policy"`
 	Preset       string   `json:"preset"`
-	Secrets      []string `json:"secrets"`
-	Services     []string `json:"services"`
-	Upstream     string   `json:"upstream"`
-	Vends        bool     `json:"vends"`
+	// RouteDigest is the digest of the whole route. See routeDigest. Only
+	// Brig computes it, and a deployment takes it as it is.
+	RouteDigest string   `json:"routeDigest"`
+	Secrets     []string `json:"secrets"`
+	Services    []string `json:"services"`
+	Upstream    string   `json:"upstream"`
+	Vends       bool     `json:"vends"`
 }
 
-// Row is r as a RouteRow. A list keeps the order the plan has it in.
-func (r PlanRoute) Row() RouteRow {
+// Row is r as a RouteRow, with the digest of the route r is of, which r does
+// not hold: it is an argument so that no row is built without one. A list
+// keeps the order the plan has it in.
+func (r PlanRoute) Row(routeDigest string) RouteRow {
 	list := func(in []string) []string { return append([]string{}, in...) }
 	return RouteRow{
 		GitInsteadOf: list(r.GitInsteadOf),
@@ -44,6 +50,7 @@ func (r PlanRoute) Row() RouteRow {
 		Name:         r.Name,
 		Policy:       r.Policy,
 		Preset:       r.Preset,
+		RouteDigest:  routeDigest,
 		Secrets:      list(r.Secrets),
 		Services:     list(r.Services),
 		Upstream:     r.Upstream,
@@ -53,20 +60,31 @@ func (r PlanRoute) Row() RouteRow {
 
 // Canonical is the canonical JSON of r: sorted keys, no whitespace, and <, >
 // and & as they are.
-func (r RouteRow) Canonical() []byte {
+func (r RouteRow) Canonical() []byte { return canonicalJSON(r) }
+
+// Digest is "sha256:" and the hex SHA-256 of the canonical JSON of r.
+func (r RouteRow) Digest() string { return canonicalSHA256(r) }
+
+// routeDigest is the digest of the whole of r, a route as its preset filled it
+// in. A route names its secrets and holds no value of one, and nothing in it
+// is read from the host or the store, so all of it is hashed.
+func routeDigest(r v1alpha1.Route) string { return canonicalSHA256(r) }
+
+// canonicalJSON is v as encoding/json writes it, with <, > and & as they are
+// and no newline at the end.
+func canonicalJSON(v any) []byte {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(r); err != nil {
-		// Every field is a string, a bool or a list of strings.
+	if err := enc.Encode(v); err != nil {
+		// Rows and routes are structs of plain values, which always encode.
 		panic(err)
 	}
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 }
 
-// Digest is "sha256:" and the hex SHA-256 of the canonical JSON of r.
-func (r RouteRow) Digest() string {
-	sum := sha256.Sum256(r.Canonical())
+func canonicalSHA256(v any) string {
+	sum := sha256.Sum256(canonicalJSON(v))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -14,13 +15,15 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
-// The digests of the routes forge, aws and extra of the fixtures below, declared by
-// fromBrigfile. Computed with sha256sum over the row written out by hand, and
-// not by the code under test.
+// The digests of the routes forge, aws, extra and rules of the fixtures below,
+// declared by fromBrigfile. Computed with SHA-256 over the row written out by
+// hand, whose routeDigest is that of the expanded route written out by hand,
+// and not by the code under test.
 const (
-	forgeDigest = "sha256:b32162043e11452b5eccf8bc651746f603b579cf67030030cf17748299e102c8"
-	awsDigest   = "sha256:2f4f7600467f0c24fb935f18736b5f74bfbba748cc55122392db35f44518a400"
-	extraDigest = "sha256:8f0503c71e0ecb8e816ba22634b432ca2956e413676da4fff36ff0796d2cd3d8"
+	forgeDigest = "sha256:e06f53311c083948534f223d2f5eb4e3de9c1f335524b55e63e7e9b88b9ae95d"
+	awsDigest   = "sha256:7db1ea422911b347bb479d4fd666000bb392864c6987dbeb8700b274e52d86dc"
+	extraDigest = "sha256:717b9127a528b0f95bbe0b2e5d0d3cc31f6b4ca3b8099d2cf5049ea1c4053211"
+	rulesDigest = "sha256:e5ec42f1ca926bce6160f2de6d62147309803f86f9d0d953840b294b401a3a40"
 )
 
 const relaxedID = "7e1a0000-0000-4000-8000-000000000041"
@@ -134,6 +137,64 @@ func TestAnEditDropsOnlyTheEditedRoute(t *testing.T) {
 			}
 			if tc.old != "" && !strings.Contains(out, "the route forge of repo, from "+fromBrigfile) {
 				t.Errorf("Load printed %q, want the edited route named as not applied", out)
+			}
+		})
+	}
+}
+
+// An edit to a part of the route that no other key of the row holds drops the
+// route too: how the credential is sent, a request rule, the value of a guest
+// variable. The rest of the row is checked to be unchanged, so the digest of
+// the whole route is what drops it.
+func TestAnEditOutsideTheRowsOtherKeysDropsTheRoute(t *testing.T) {
+	const doc = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: repo}
+spec:
+  routes:
+    - name: rules
+      upstream: https://rules.example.com
+      credential: {secretRef: {name: other-mcp}}
+      inject: {headers: {set: [{name: Authorization, value: "Bearer {value}"}]}}
+      guest: {env: {RULES_URL: "{route.url}"}}
+      request: {allow: {methods: [GET], paths: ["/a&b/*"]}}
+`
+	rowOfDoc := func(t *testing.T, doc string) RouteRow {
+		t.Helper()
+		rows, err := BoundedRoutes(*ownSet(t, doc, fromBrigfile))
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("BoundedRoutes = %+v, %v", rows, err)
+		}
+		return rows[0]
+	}
+	for name, tc := range map[string]struct {
+		old, new string
+		want     []string
+	}{
+		"no edit":         {"", "", []string{"rules"}},
+		"inject":          {"Bearer {value}", "token {value}", nil},
+		"request rule":    {"methods: [GET]", "methods: [GET, DELETE]", nil},
+		"guest.env value": {"{route.url}", "{session.token}", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			edited := doc
+			if tc.old != "" {
+				if edited = strings.Replace(doc, tc.old, tc.new, 1); edited == doc {
+					t.Fatal("the edit changed nothing")
+				}
+			}
+			was, now := rowOfDoc(t, doc), rowOfDoc(t, edited)
+			was.RouteDigest, now.RouteDigest = "", ""
+			if !reflect.DeepEqual(was, now) {
+				t.Fatalf("the edit changed the row beside its routeDigest: %+v, was %+v", now, was)
+			}
+			c, _, out := targetLeaseRun(t, ownSet(t, edited, fromBrigfile),
+				leaseSource(relaxedSet(false, []string{rulesDigest}, nil)), nil, nil)
+			if got := appliedRoutes(c); !slices.Equal(got, tc.want) {
+				t.Errorf("routes = %v, want %v", got, tc.want)
+			}
+			if dropped := strings.Contains(out, "the route rules of repo, from "+fromBrigfile); dropped != (tc.want == nil) {
+				t.Errorf("Load printed %q, want the route named as not applied only after an edit", out)
 			}
 		})
 	}
