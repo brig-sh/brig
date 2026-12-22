@@ -634,15 +634,17 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) str
 	return why + "; " + did + ", and its record deleted"
 }
 
-// reconcileCreate answers a create the agent died while acting on. A
-// sandbox running under a record of this command that is marked started, in
-// the boot the record holds, is the create done. One running with no mark is a start the agent died in the
-// middle of: its guest may never have got its secrets, so it is a failed
-// start, whatever the runtime says. Short of a create done, what is under
-// the name is removed, but only when the record names this command and
-// bootedBy shows that its create booted it, since anything else is not this
-// create's to remove; then the create runs again while it is valid. A sandbox
-// it did not boot is left as it is, and the create is answered failed.
+// reconcileCreate answers a create that was accepted and never finished: the
+// agent stopped while it acted on it, or the request for its lease had no
+// answer. A sandbox running under a record of this command that is marked
+// started, in the boot the record holds, is the create done. One running with
+// no mark is a start the agent died in the middle of: its guest may never
+// have got its secrets, so it is a failed start, whatever the runtime says.
+// Short of a create done, what is under the name is removed, but only when
+// the record names this command and bootedBy shows that its create booted it,
+// since anything else is not this create's to remove; then the create runs
+// again while it is valid. A sandbox it did not boot is left as it is, and
+// the create is answered failed.
 func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
 	rec, ours, err := m.records.read(cmd.Sandbox)
 	if err != nil {
@@ -677,7 +679,7 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 		}
 	}
 	if cmd.Expired(m.now()) {
-		return managedResult{Detail: "the agent stopped while it acted on the command, and the command is now past its not_after", Result: record}
+		return managedResult{Detail: "the create was not finished before its not_after, so nothing more was done", Result: record}
 	}
 	return m.create(ctx, cmd, record)
 }
