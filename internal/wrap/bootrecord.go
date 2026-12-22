@@ -56,6 +56,12 @@ type BootRecord struct {
 	// be booted with, and nil when there was none. A host agent ends its
 	// routes by it, and a later run goes by it for a sandbox that is up.
 	Relaxation *BootRelaxation `json:"relaxation,omitempty"`
+	// HomeChecks are the cloud identity checks the guest home passed before
+	// this boot: "aws" for a route that vends, "gcp" for a gcp route. A later
+	// run attaches past an identity in that home only when the check it would
+	// make was among them, since only then did the identity appear after the
+	// boot. See attachableHome.
+	HomeChecks []string `json:"homeChecks,omitempty"`
 }
 
 // BootImage is the guest image as it was checked and booted.
@@ -135,6 +141,7 @@ func (c *Config) bootRecord(now time.Time) BootRecord {
 		},
 		Policies:   policyDigests(c.policyDocs),
 		Relaxation: c.bootRelaxation(),
+		HomeChecks: c.homeChecks(),
 	}
 	if res := c.imageCheck; res != nil {
 		rec.Image.Verification.Outcome = outcomeWords[res.Outcome]
