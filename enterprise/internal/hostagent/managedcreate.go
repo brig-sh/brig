@@ -687,7 +687,9 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 		if present && removable {
 			rb := m.remove(cmd.Sandbox)
 			if !rb.Confirmed {
-				return managedResult{Detail: "the agent stopped while it created the sandbox, and what it left could not be removed: " + rb.Detail, Result: record}
+				// Journaled as done even if the agent stops now: see
+				// managedResult.leftBehind.
+				return managedResult{Detail: "the agent stopped while it created the sandbox, and what it left could not be removed: " + rb.Detail, Result: record, leftBehind: true}
 			}
 			left = rb.Detail
 		}

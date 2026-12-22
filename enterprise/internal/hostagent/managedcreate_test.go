@@ -900,6 +900,63 @@ func TestManagedCreateCutOffByAStopWithAStuckCleanupIsDone(t *testing.T) {
 	}
 }
 
+// The same holds for the next agent's reconcile of a create an agent died
+// during: when its remove of what the create booted fails as the agent stops,
+// the create is journaled as done and its record stays.
+func TestManagedCreateReconciledDuringAStopWithAStuckRemoveIsDone(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	cmd, stmt := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	now := c.clock.now()
+	if err := newManagedJournal(c.stateDir, managedConnector).append(managedEntry{Time: now, ID: cid("c1"), State: managedAccepted,
+		Kind: hoststmt.ManagedCreate, Sandbox: managedSandbox, Nonce: nonceOf(t, stmt), NotAfter: now.Add(10 * time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	// Running, booted by this create a minute ago, and not marked started.
+	c.rt.set(managedSandbox, "running")
+	at := now.Add(-time.Minute)
+	c.boots[managedSandbox] = bootInfo{BootedAt: at}
+	if err := newSandboxRecords(c.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("c1"),
+		Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1", Policy: "policy:web", PolicyRevision: 1,
+		PolicyDigest: specDigest(webSpec), BootedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	removing, stopped := make(chan struct{}), make(chan struct{})
+	c.cfg.contain.remove = func(string) readBack {
+		close(removing)
+		<-stopped
+		return readBack{State: "running", Detail: "still there"}
+	}
+	done, cancel := c.start(t)
+	if !waitFor(t, func() bool { return c.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", c.out)
+	}
+	c.deliver(cmd)
+	if !waitFor(t, func() bool {
+		select {
+		case <-removing:
+			return true
+		default:
+			return false
+		}
+	}) {
+		t.Fatalf("the reconcile did not get to its remove:\n%s", c.out)
+	}
+	cancel()
+	close(stopped)
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	lines := managedJournalLines(t, c.stateDir)
+	if n := len(lines); n != 2 || lines[n-1].State != managedDone || lines[n-1].Result == nil ||
+		!strings.Contains(lines[n-1].Result.Detail, "could not be removed") {
+		t.Fatalf("journal = %+v, want the create done, saying what it left could not be removed", lines)
+	}
+	if _, kept, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); !kept {
+		t.Error("the record of the sandbox left behind was deleted")
+	}
+}
+
 // A create the agent's own stop made fail, in the request for a lease or in
 // the start, is not journaled as done and not answered: the next agent runs
 // it again when it is delivered again, and confirms it.
