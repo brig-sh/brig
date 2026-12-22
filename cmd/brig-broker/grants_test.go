@@ -1600,3 +1600,37 @@ func TestRevokingAGrantCutsARouteCallTheGuestStoppedReading(t *testing.T) {
 		})
 	}
 }
+
+// A connection the address listener accepts refuses every write that follows
+// a failed one. The revoke over that listener was held on few runs only
+// without it, so the test above alone would let the wrapper go unnoticed.
+func TestAnAcceptedConnectionRefusesWritesAfterAFailedOne(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	guest, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guest.Close()
+	c, err := registeredListener{Listener: ln, registered: func(string) bool { return true }}.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if err := c.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("cut")); err == nil {
+		t.Fatal("a write past its deadline did not fail")
+	}
+	if err := c.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("alert")); !errors.Is(err, errGuestCut) {
+		t.Errorf("a write after a failed one = %v, want it refused at once", err)
+	}
+}
