@@ -92,7 +92,7 @@ func (c Config) managedLeaser(leases *hostlease.LeaseStore, logf func(string, ..
 // needs no person signed in. It renews at half the lease's lifetime whether
 // or not a sandbox is live: a managed host is a server that is meant to be
 // ready, and its lease is its permission to run anything. A failed request is
-// asked again on the renewal back-off. The gate is open while it holds an
+// asked again on the renewal back-off, which a create's request shares. The gate is open while it holds an
 // unexpired lease that grants report, contain and manage. A newer lease that
 // grants less replaces the one held and closes the gate: the deployment took
 // a capability away, and the older lease no longer says what it allows.
@@ -250,8 +250,11 @@ func endsAgent(err error) bool {
 // other error of fetchNow is a request that got none a create can use.
 var errLeaseGrantsLess = errors.New("the lease held does not grant report, contain and manage")
 
-// fetchNow asks the deployment for a lease at once, whatever the back-off,
-// keeps any that is unexpired, as step does, and returns it when it grants
+// fetchNow asks the deployment for a lease at once, whatever the age of the one
+// held, unless the back-off after a request that failed says to wait: an
+// unanswered create is delivered again every few seconds, and a lease route
+// that fails must not get a request for each. It then fails at once, and a
+// request of its own that fails sets the back-off too. It keeps any that is unexpired, as step does, and returns it when it grants
 // what the gate needs. One that grants less is kept, which closes the gate,
 // and is errLeaseGrantsLess to the caller. A create calls fetchNow once when
 // the lease held does not let it boot under the policy it names: the
@@ -262,6 +265,12 @@ var errLeaseGrantsLess = errors.New("the lease held does not grant report, conta
 // request is granted instead, step ends the agent for a fresh one. It is safe
 // to call from any goroutine.
 func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlease.HostRecord) (hostlease.ManagedLease, error) {
+	m.mu.Lock()
+	wait, next := now.Before(m.nextTry), m.nextTry
+	m.mu.Unlock()
+	if wait {
+		return hostlease.ManagedLease{}, fmt.Errorf("the last lease request failed, and the agent does not ask again before %s", next.UTC().Format(time.RFC3339))
+	}
 	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
 	if err == nil && l.Expired(now) {
 		err = errors.New("the lease has already expired")
@@ -276,6 +285,11 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 				m.logf("could not delete the kept managed lease: %v", ferr)
 			}
 			m.askNow()
+		} else if ctx.Err() == nil {
+			// One that a kill or the agent's stop cut off did not fail.
+			m.mu.Lock()
+			m.backOff(now)
+			m.mu.Unlock()
 		}
 		return hostlease.ManagedLease{}, err
 	}
@@ -290,6 +304,22 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 		return hostlease.ManagedLease{}, errLeaseGrantsLess
 	}
 	return held, nil
+}
+
+// backOff sets when a lease may be asked for again after a request at now
+// failed: renewRetryMin later, and twice as long after each failure in a row,
+// never more than renewRetryMax. A second request that was out when the first
+// one failed is the same failure and does not double it. The caller holds m.mu.
+func (m *managedLeaser) backOff(now time.Time) {
+	if now.Before(m.nextTry) {
+		return
+	}
+	if m.backoff == 0 {
+		m.backoff = renewRetryMin
+	} else {
+		m.backoff = min(2*m.backoff, renewRetryMax)
+	}
+	m.nextTry = now.Add(m.backoff)
 }
 
 // askNow makes the next step ask for a lease, as after the first refused
@@ -399,12 +429,7 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	}
 	// Anything else, host_not_leasable included, an administrator or time
 	// can fix; the agent keeps asking.
-	if m.backoff == 0 {
-		m.backoff = renewRetryMin
-	} else {
-		m.backoff = min(2*m.backoff, renewRetryMax)
-	}
-	m.nextTry = now.Add(m.backoff)
+	m.backOff(now)
 	m.failing = cleanReason(err)
 	m.note(now)
 	return nil
