@@ -185,15 +185,18 @@ func (m *managedLeaser) current() (hostlease.ManagedLease, bool) {
 // a create's request can be out at once, and the answer issued later is the
 // deployment's current word: an answer issued earlier that arrives last is
 // not kept, and the lease held stays. Of two issued in the same second, the
-// one that grants less is kept. Once a refusal ended the agent, no lease is
-// kept, and the one returned is empty. The caller holds m.mu.
+// one that grants less is kept. A held lease that has expired allows nothing,
+// so any unexpired lease replaces it: after the deployment's clock stepped
+// back, every lease it signs is issued earlier, and an order that still held
+// would drop each one until a restart. Once a refusal ended the agent, no
+// lease is kept, and the one returned is empty. The caller holds m.mu.
 func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.ManagedLease) hostlease.ManagedLease {
 	if m.ended {
 		return hostlease.ManagedLease{}
 	}
 	// A request succeeded, so one an askNow wanted is done.
 	m.now, m.backoff, m.nextTry, m.failing = false, 0, time.Time{}, ""
-	if m.have && (l.IssuedAt.Before(m.kept.IssuedAt) ||
+	if m.held(now) && (l.IssuedAt.Before(m.kept.IssuedAt) ||
 		l.IssuedAt.Equal(m.kept.IssuedAt) && grantsAll(l) && !grantsAll(m.kept)) {
 		m.note(now)
 		return m.kept
