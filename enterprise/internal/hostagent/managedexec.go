@@ -99,7 +99,9 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 	}
 	// The gate may have closed while the command waited for its sandbox. A
 	// stop or a remove is left unanswered then, to be delivered again, but an
-	// exec's values are handed out once, so it is answered here.
+	// exec's values are handed out once, so it is answered here. permitted
+	// asks the lease the agent holds in memory, the one that opens and
+	// closes the gate for reports too.
 	if !m.permitted() {
 		return nil, errors.New("the managed lease no longer allows commands, so nothing was run")
 	}
