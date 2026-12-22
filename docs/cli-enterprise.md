@@ -913,7 +913,15 @@ the runtime's list leaves out, and when the runtime cannot say whether there is
 one, nothing is started. The agent looks before it prepares the sandbox and
 again just before the start. A name that Brig records on another runtime, or in
 another containerd namespace or address than the agent's, is refused in the same
-way, at both looks, and nothing is started. A stop, remove or exec of a sandbox
+way, at both looks, and nothing is started. So is a name that Brig remembers a
+session for, unless the agent created that session: the answer says that the
+session is not the Control Room's, and neither the directory a person gave with
+`--workspace` nor the guest home of their run is mounted. `brig rm` of that
+session frees the name. The guest home of a created sandbox is a directory the
+agent makes for it, empty and with mode `0700`, beside its record. Do not keep
+your own files there. A remove from the Control Room deletes it with the
+sandbox, and a create of the same name starts on a new one. A `brig rm` on the
+host leaves it, as it leaves any guest home Brig did not choose itself. A stop, remove or exec of a sandbox
 that the agent holds no such record for is answered failed, says that this host
 did not create the sandbox, and does nothing: a sandbox someone runs on the
 host with

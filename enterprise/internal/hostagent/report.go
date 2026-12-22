@@ -335,7 +335,7 @@ func (c Config) run(ctx context.Context) error {
 		c.contain.stop = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.stop
 	}
 	if c.contain.remove == nil {
-		c.contain.remove = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.remove
+		c.contain.remove = sandboxOps{rt: rt, rtErr: rtErr, logf: logf, homes: newSandboxHomes(stateDir, p.rec.ConnectorID)}.remove
 	}
 	if c.contain.load == nil {
 		c.contain.load = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.load
@@ -443,6 +443,7 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		elsewhere: c.contain.elsewhere,
 		exists:    c.contain.exists,
 		records:   newSandboxRecords(stateDir, p.rec.ConnectorID),
+		homes:     newSandboxHomes(stateDir, p.rec.ConnectorID),
 		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) error {
 			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)
 		},

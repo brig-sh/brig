@@ -75,6 +75,13 @@ func removeHome(home string) (bool, error) {
 		return false, fmt.Errorf("the guest home %s is not under the homes "+
 			"directory, so brig left it in place", home)
 	}
+	return RemoveHomeIn(dir, name)
+}
+
+// RemoveHomeIn deletes the guest home name, a direct child of dir, as
+// removeHome does. It is for the host agent, which keeps the homes of the
+// sandboxes it creates in a directory of its own.
+func RemoveHomeIn(dir, name string) (bool, error) {
 	root, err := os.OpenRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -96,7 +103,7 @@ func removeHome(home string) (bool, error) {
 		return nil
 	})
 	if err := root.RemoveAll(name); err != nil {
-		return false, fmt.Errorf("could not delete the guest home %s: %w", home, err)
+		return false, fmt.Errorf("could not delete the guest home %s: %w", filepath.Join(dir, name), err)
 	}
 	return true, nil
 }

@@ -148,6 +148,8 @@ type managedCommander struct {
 	exists func(sandbox string) (bool, error)
 	// records are the records of the sandboxes this agent created.
 	records sandboxRecords
+	// homes are the guest homes of those sandboxes.
+	homes sandboxHomes
 	// recordBoot writes the run journal line of a boot a create made, under
 	// the entry of the lease the create named.
 	recordBoot func(hostlease.ManagedLease, hostlease.ManagedPolicy, wrap.BootedRun) error
