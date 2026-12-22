@@ -234,7 +234,10 @@ func (m *managedCommander) execResult(o execsup.Outcome, dir string, record mana
 		// guest until the sandbox stops.
 		detail = "the command reached its timeout and was told to end; a process it started may still run in the sandbox until the sandbox stops"
 	case o.Killed:
-		detail = "the command was stopped"
+		// As at the timeout, only the client on the host is known to have
+		// ended; the stop or remove that ended it also ends the guest, unless
+		// it failed.
+		detail = "the command was told to end for a stop or remove of its sandbox"
 	}
 	out, cut, err := execTail(dir)
 	if err != nil {
