@@ -478,8 +478,24 @@ func (m *managedCommander) bootedBy(rec sandboxRecord) bool {
 	return !rec.BootedAt.IsZero() && m.boot(rec.Sandbox).BootedAt.Equal(rec.BootedAt)
 }
 
+// mayRemove reports whether a create may remove the sandbox under rec's
+// name: rec holds a boot time, which only the boot hook of this create
+// writes, and brig's boot record for the name holds that time or none. brig
+// only warns when it cannot write its boot records, and reads a file it
+// cannot parse as empty, so no boot time there does not show that another
+// run booted the name; another boot time does. Removal is judged this way,
+// while a create is confirmed only by bootedBy, as a kill needs the boot
+// record to match.
+func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
+	if rec.BootedAt.IsZero() {
+		return false
+	}
+	at := m.boot(rec.Sandbox).BootedAt
+	return at.IsZero() || at.Equal(rec.BootedAt)
+}
+
 // cleanUpFailedStart removes what a start that failed left under rec's name,
-// when bootedBy shows that this create booted it, and rec's record. It
+// when mayRemove shows that this create booted it, and rec's record. It
 // returns why, with what was cleaned up. Left in place, the record would
 // refuse a later create of the name as already on this host until a remove
 // from the Control Room, while a crash at the same point is cleaned by
@@ -490,7 +506,7 @@ func (m *managedCommander) bootedBy(rec sandboxRecord) bool {
 // claim that sandbox for this create.
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) string {
 	did := "what it left was removed"
-	if m.bootedBy(rec) {
+	if m.mayRemove(rec) {
 		if rb := m.remove(rec.Sandbox); !rb.Confirmed {
 			return fmt.Sprintf("%s; what it left could not be removed, and the runtime lists it as %s: %s", why, rb.State, rb.Detail)
 		}
@@ -516,7 +532,7 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) str
 // middle of: its guest may never have got its secrets, so it is a failed
 // start, whatever the runtime says. Short of a create done, what is under
 // the name is removed, but only when the record names this command and
-// bootedBy shows that its create booted it, since anything else is not this
+// mayRemove shows that its create booted it, since anything else is not this
 // create's to remove; then the create runs again while it is valid. A sandbox
 // it did not boot is left as it is, and the create is answered failed.
 func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
@@ -529,14 +545,14 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	if err != nil {
 		return managedResult{Detail: "the sandbox list could not be read, so the create was not run again: " + cleanReason(err), Result: record}
 	}
-	booted := ours && m.bootedBy(rec)
+	booted, removable := ours && m.bootedBy(rec), ours && m.mayRemove(rec)
 	if booted && rec.Started && present && state == stateRunning {
 		r := record
 		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest
 		return managedResult{Confirmed: true, Detail: "the sandbox is running under " + rec.Policy + " revision " + fmt.Sprint(rec.PolicyRevision), Result: r}
 	}
 	if ours {
-		if present && booted {
+		if present && removable {
 			if rb := m.remove(cmd.Sandbox); !rb.Confirmed {
 				return managedResult{Detail: "the agent stopped while it created the sandbox, and what it left could not be removed: " + rb.Detail, Result: record}
 			}
@@ -544,7 +560,7 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 		if err := m.records.remove(cmd.Sandbox); err != nil {
 			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
 		}
-		if present && !booted {
+		if present && !removable {
 			return managedResult{Detail: "the agent stopped while it created the sandbox; " + notBooted, Result: record}
 		}
 	}
