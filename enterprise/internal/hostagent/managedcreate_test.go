@@ -1113,10 +1113,16 @@ func TestManagedCreateChecksTheGateAtTheBoot(t *testing.T) {
 // as it is, only the create's record goes, and the detail says so. The boot
 // records are left as they were.
 func TestManagedCreateWithNoBootRecordIsNotConfirmed(t *testing.T) {
-	for name, held := range map[string]string{
-		"does not parse":        "not boot records",
-		"holds an earlier boot": `{"` + managedSandbox + `":{"bootedAt":"2020-01-02T03:04:05Z"}}`,
+	for name, tc := range map[string]struct {
+		held string
+		// removed: with no boot time for the name, the boot this create's
+		// hook saw is the evidence; another boot time is another run's.
+		removed bool
+	}{
+		"does not parse":        {held: "not boot records", removed: true},
+		"holds an earlier boot": {held: `{"` + managedSandbox + `":{"bootedAt":"2020-01-02T03:04:05Z"}}`},
 	} {
+		held := tc.held
 		t.Run(name, func(t *testing.T) {
 			c := newCreateEnv(t)
 			c.leaseWith(policyEntry("web", 1, webSpec))
@@ -1131,14 +1137,18 @@ func TestManagedCreateWithNoBootRecordIsNotConfirmed(t *testing.T) {
 			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
 			c.deliver(cmd)
 			c.runUntil(t, func() bool { return len(c.results()) == 1 })
-			if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "could not be bound to this deployment") || !strings.Contains(got.Detail, notBooted) {
-				t.Errorf("result %s, want failed for the boot record", c.results()[0].raw)
+			want, wantOps := notBooted, []string(nil)
+			if tc.removed {
+				want, wantOps = "what it left was removed", []string{"remove " + managedSandbox}
+			}
+			if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "could not be bound to this deployment") || !strings.Contains(got.Detail, want) {
+				t.Errorf("result %s, want failed for the boot record, saying %q", c.results()[0].raw, want)
 			}
 			if _, started := c.counts(); started != 1 {
 				t.Errorf("%d starts, want one", started)
 			}
-			if got := c.ops(); len(got) != 0 {
-				t.Errorf("ops = %q, want none", got)
+			if got := c.ops(); !slices.Equal(got, wantOps) {
+				t.Errorf("ops = %q, want %q", got, wantOps)
 			}
 			if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
 				t.Errorf("the record is still there (%v)", err)
