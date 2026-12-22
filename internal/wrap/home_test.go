@@ -137,10 +137,11 @@ func TestRemoveKeepsANamedHome(t *testing.T) {
 	}
 }
 
-// failingRuntime refuses to remove the sandbox.
+// failingRuntime refuses to remove the sandbox and says it is still there.
 type failingRuntime struct{ removingRuntime }
 
-func (r *failingRuntime) Remove(string) error { return errors.New("busy") }
+func (r *failingRuntime) Remove(string) error         { return errors.New("busy") }
+func (r *failingRuntime) Exists(string) (bool, error) { return true, nil }
 
 // A sandbox the runtime could not remove may still have the home mounted.
 func TestRemoveKeepsTheHomeWhenTheSandboxStays(t *testing.T) {
