@@ -909,8 +909,10 @@ create, it removes the sandbox only when
 `boots.json` holds that time.
 When that remove is not confirmed, the answer says so and the agent keeps its
 record. A later stop or remove from the Control Room still reaches the sandbox,
-also when `boots.json` holds no time for the name. When `boots.json` holds
-another boot time for the name, as when a
+also when `boots.json` holds no time for the name. A kill or credential revoke
+reaches it then too while it runs, unless its `runs.jsonl` line could not be
+written or a run for another deployment took the name since. When `boots.json`
+holds another boot time for the name, as when a
 `brig run` took the name meanwhile, or the runtime never reported a boot, the
 agent leaves the sandbox and its guest home as they are, deletes only its own
 record, and says so in the answer. A name

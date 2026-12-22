@@ -3337,6 +3337,71 @@ func TestManagedStopAndRemoveReachWhatAFailedCleanupLeft(t *testing.T) {
 	}
 }
 
+// A kill and a credential revoke reach such a sandbox too, by the agent's own
+// record of the create, though brig's boot records hold no boot for the name.
+// They are refused, and nothing is run, once those hold another boot, once the
+// run journal says that a run for another deployment took the name, or when
+// the sandbox does not run or the record is gone.
+func TestManagedKillReachesWhatAFailedCleanupLeft(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		for _, tc := range []struct {
+			name  string
+			alter func(*testing.T, *createEnv)
+			runs  bool
+		}{
+			{name: "no boot time", runs: true},
+			{name: "another boot", alter: func(_ *testing.T, c *createEnv) {
+				c.boots[managedSandbox] = bootInfo{BootedAt: c.clock.now().Add(time.Second)}
+			}},
+			{name: "another deployment", alter: func(t *testing.T, c *createEnv) {
+				journalBoot(t, c.stateDir, managedSandbox, "https://other.example.com", hostlease.FormatBootedAt(c.clock.now()))
+			}},
+			{name: "stopped", alter: func(_ *testing.T, c *createEnv) { c.rt.set(managedSandbox, stateStopped) }},
+			{name: "no record", alter: func(t *testing.T, c *createEnv) {
+				if err := newSandboxRecords(c.stateDir, managedConnector).remove(managedSandbox); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		} {
+			t.Run(tc.name+"/"+op, func(t *testing.T) {
+				c := newCreateEnv(t)
+				// What the failed cleanup leaves: the record, the line in the run
+				// journal and the sandbox, and no boot record.
+				c.diedDuring(t)
+				delete(c.boots, managedSandbox)
+				if tc.alter != nil {
+					tc.alter(t, c)
+				}
+				ran := make(chan string, 1)
+				c.cfg.contain.kill = func(sandbox string) readBack {
+					ran <- hoststmt.OpKill + " " + sandbox
+					return readBack{State: stateStopped, Confirmed: true}
+				}
+				c.cfg.contain.revoke = func(sandbox, _ string) readBack {
+					ran <- hoststmt.OpRevokeCredentials + " " + sandbox
+					return readBack{State: stateRevoked, Confirmed: true}
+				}
+				stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+				c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+				c.runUntil(t, func() bool { return len(c.results()) == 1 })
+				r := c.results()[0]
+				if !tc.runs {
+					if r.payload.Result.Refused != reasonUnknownSandbox || len(ran) != 0 {
+						t.Errorf("answered %s with %d ops run, want it refused as of an unknown sandbox", r.raw, len(ran))
+					}
+					return
+				}
+				if !r.payload.Confirmed || len(ran) != 1 {
+					t.Fatalf("answered %s with %d ops run, want it run and confirmed", r.raw, len(ran))
+				}
+				if got := <-ran; got != op+" "+managedSandbox {
+					t.Errorf("ran %q", got)
+				}
+			})
+		}
+	}
+}
+
 // An exec of another boot whose sandbox is gone at the first look is refused
 // as another boot: the exception a stop or remove gets for a gone sandbox is
 // never an exec's, since one started under the name before it runs would be

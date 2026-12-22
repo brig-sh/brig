@@ -449,6 +449,7 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		},
 		boot: c.contain.boot,
 	}
+	mc.host.created = mc.runsUnrecorded
 	ml.onRefused = mc.endCreates
 	return mc
 }

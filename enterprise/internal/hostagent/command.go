@@ -104,10 +104,15 @@ type commander struct {
 	boot func(sandbox string) bootInfo
 	// bound reads the run journal afresh, just before an op runs, and
 	// reports the boot it binds the sandbox to for this deployment now.
-	bound  func(sandbox string) (time.Time, bool)
-	kill   func(sandbox string) readBack
-	revoke func(sandbox, issuedBy string) readBack
-	sleep  func(ctx context.Context, d time.Duration) bool
+	bound func(sandbox string) (time.Time, bool)
+	// created is asked for a sandbox that live does not hold, on a managed host
+	// alone and nil elsewhere: the boot of a running sandbox that the agent's own
+	// record of a create holds, while brig's boot records hold none. It then
+	// takes the place of the boot record, before the op too. See runsUnrecorded.
+	created func(sandbox string) (time.Time, bool)
+	kill    func(sandbox string) readBack
+	revoke  func(sandbox, issuedBy string) readBack
+	sleep   func(ctx context.Context, d time.Duration) bool
 }
 
 // run polls until ctx ends, commands are no longer permitted, or the
@@ -297,6 +302,18 @@ func (c *commander) verifyAndRun(raw controlroom.Command) CommandEntry {
 	}
 	verified := claim{Op: cmd.Op, Sandbox: cmd.Sandbox, IssuedBy: cmd.IssuedBy, BootID: cmd.BootID, Nonce: cmd.Nonce}
 	owned, ok := c.live(cmd.Sandbox)
+	recorded := func() bool {
+		b := c.boot(cmd.Sandbox)
+		return !b.BootedAt.IsZero() && b.BootedAt.Equal(owned)
+	}
+	if !ok && c.created != nil {
+		if owned, ok = c.created(cmd.Sandbox); ok {
+			recorded = func() bool {
+				at, ok := c.created(cmd.Sandbox)
+				return ok && at.Equal(owned)
+			}
+		}
+	}
 	if !ok {
 		return refuse(reasonUnknownSandbox, "this host reports no such sandbox for this deployment", verified)
 	}
@@ -310,7 +327,7 @@ func (c *commander) verifyAndRun(raw controlroom.Command) CommandEntry {
 	// So the boot record and the run journal are both read again just before
 	// the op, and the op runs only on the boot the decision was made on, while
 	// the journal still binds it to this deployment.
-	if b := c.boot(cmd.Sandbox); b.BootedAt.IsZero() || !b.BootedAt.Equal(owned) {
+	if !recorded() {
 		return refuse(reasonUnknownSandbox, "the sandbox booted again, or its boot record went, after the command was checked", verified)
 	}
 	if at, ok := c.bound(cmd.Sandbox); !ok || !at.Equal(owned) {
