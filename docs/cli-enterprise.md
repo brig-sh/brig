@@ -1037,7 +1037,8 @@ booted it: the agent writes the time of the boot in its own record as soon as
 the runtime made it, and `boots.json` must hold that time or, when Brig could
 not write or read it, no time for the name. After the agent was killed during a
 create, it removes the sandbox only when
-`boots.json` holds that time.
+`boots.json` holds that time. When `boots.json` holds no time for the name, it
+leaves the sandbox, keeps its own record, and answers the create failed.
 When that remove is not confirmed, the answer says so and the agent keeps its
 record. A later stop or remove from the Control Room still reaches the sandbox,
 also when `boots.json` holds no time for the name. A kill or credential revoke
