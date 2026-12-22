@@ -506,6 +506,7 @@ func TestManagedCreateRefusesAPolicyItMayNotRunUnder(t *testing.T) {
 		{name: "allows everything", spec: `{"egress":{"allow":[{"cidr":"0.0.0.0/0"}],"default":"deny"}}`},
 		{name: "allows every IPv6 address", spec: `{"egress":{"allow":[{"cidr":"::/0"}],"default":"deny"}}`},
 		{name: "allows a link-local host", spec: `{"egress":{"allow":[{"host":"169.254.169.254"}],"default":"deny"}}`},
+		{name: "allows link-local with a zero-led length", spec: `{"egress":{"allow":[{"cidr":"169.254.0.0/016"}],"default":"deny"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -519,6 +520,32 @@ func TestManagedCreateRefusesAPolicyItMayNotRunUnder(t *testing.T) {
 			c.runUntil(t, func() bool { return len(c.results()) == 1 })
 			c.checkNotLoaded(t, c.results()[0])
 		})
+	}
+}
+
+// A prefix length written with leading zeros is the policy's own way of
+// writing that length: 10.0.0.0/08 is 10.0.0.0/8, which does not reach the
+// link-local range, so the create boots under it. The sandbox's policy holds
+// the length as 8, as the runtime's egress resolver reads lengths strictly.
+func TestManagedCreateReadsAZeroLedPrefixLength(t *testing.T) {
+	const spec = `{"egress":{"allow":[{"cidr":"10.0.0.0/08"}],"default":"deny","deny":[{"cidr":"192.168.0.0/016"}]}}`
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, spec))
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(spec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); !got.Confirmed {
+		t.Errorf("result %s, want confirmed", c.results()[0].raw)
+	}
+	c.cmu.Lock()
+	loads := c.loads
+	c.cmu.Unlock()
+	if len(loads) != 1 {
+		t.Fatalf("%d loads, want one", len(loads))
+	}
+	eg := loads[0].Policies.Docs[0].Spec.Egress
+	if len(eg.Allow) != 1 || eg.Allow[0].CIDR != "10.0.0.0/8" || len(eg.Deny) < 1 || eg.Deny[0].CIDR != "192.168.0.0/16" {
+		t.Errorf("the sandbox's egress allows %+v and denies %+v, want the lengths written as 8 and 16", eg.Allow, eg.Deny)
 	}
 }
 

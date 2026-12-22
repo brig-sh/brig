@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
@@ -243,7 +244,11 @@ func managedPolicySet(e hostlease.ManagedPolicy) (*wrap.PolicySet, error) {
 		return nil, errors.New("the policy holds more than egress rules, and a managed sandbox runs under egress rules alone")
 	}
 	for _, r := range eg.Allow {
-		if reachesLinkLocal(r) {
+		reaches, err := reachesLinkLocal(r)
+		if err != nil {
+			return nil, fmt.Errorf("the policy allows %s, which the agent cannot read as a range to check against %s, so the sandbox was not booted under it", r.CIDR, linkLocalDeny)
+		}
+		if reaches {
 			what := r.CIDR
 			if what == "" {
 				what = r.Host
@@ -252,8 +257,11 @@ func managedPolicySet(e hostlease.ManagedPolicy) (*wrap.PolicySet, error) {
 		}
 	}
 	out := *eg
-	out.Allow = slices.Clone(eg.Allow)
-	out.Deny = append(slices.Clone(eg.Deny), v1alpha1.Rule{CIDR: linkLocalDeny})
+	// Each CIDR goes to the runtime as the check above read it: the egress
+	// resolver parses it strictly, and would refuse a zero-led prefix length
+	// the policy accepts.
+	out.Allow = normalizedCIDRs(eg.Allow)
+	out.Deny = append(normalizedCIDRs(eg.Deny), v1alpha1.Rule{CIDR: linkLocalDeny})
 	doc.Spec.Egress = &out
 	origin := "lease:" + e.Scope + "@" + fmt.Sprint(e.Revision)
 	return &wrap.PolicySet{Docs: []policy.Policy{doc}, Origins: []string{origin}}, nil
@@ -261,31 +269,61 @@ func managedPolicySet(e hostlease.ManagedPolicy) (*wrap.PolicySet, error) {
 
 // reachesLinkLocal reports whether an allow rule names a range, or an
 // address written as a host, that overlaps the link-local range. A CIDR that
-// does not parse is taken as one that does: it is not a rule to boot under.
-// An allow-all CIDR overlaps it, so it is refused too.
-func reachesLinkLocal(r v1alpha1.Rule) bool {
+// does not parse is an error, and the caller refuses it: it is not a rule to
+// boot under. An allow-all CIDR overlaps the range, so it is refused too.
+func reachesLinkLocal(r v1alpha1.Rule) (bool, error) {
 	var p netip.Prefix
 	switch {
 	case r.CIDR != "":
 		var err error
-		if p, err = netip.ParsePrefix(r.CIDR); err != nil {
-			return true
+		if p, err = ruleCIDR(r.CIDR); err != nil {
+			return false, err
 		}
 	case r.Host != "":
 		a, err := netip.ParseAddr(r.Host)
 		if err != nil {
-			return false
+			return false, nil
 		}
 		p = netip.PrefixFrom(a, a.BitLen())
 	default:
-		return false
+		return false, nil
 	}
 	for _, l := range linkLocal {
 		if p.Overlaps(l) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+// normalizedCIDRs is a copy of rules whose CIDRs are written as ruleCIDR
+// reads them. A CIDR it cannot read is left as it is.
+func normalizedCIDRs(rules []v1alpha1.Rule) []v1alpha1.Rule {
+	out := slices.Clone(rules)
+	for i, r := range out {
+		if r.CIDR == "" {
+			continue
+		}
+		if p, err := ruleCIDR(r.CIDR); err == nil {
+			out[i].CIDR = p.String()
+		}
+	}
+	return out
+}
+
+// ruleCIDR parses a rule's CIDR as the policy's own validation reads it: a
+// prefix length written with leading zeros, such as 10.0.0.0/08, is that
+// length, which netip.ParsePrefix alone refuses.
+func ruleCIDR(s string) (netip.Prefix, error) {
+	if addr, bits, ok := strings.Cut(s, "/"); ok {
+		if t := strings.TrimLeft(bits, "0"); t != bits {
+			if t == "" {
+				t = "0"
+			}
+			s = addr + "/" + t
+		}
+	}
+	return netip.ParsePrefix(s)
 }
 
 // hasLinkLocalDeny reports whether egress refuses the link-local range.
