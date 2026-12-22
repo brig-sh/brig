@@ -17,12 +17,14 @@ import (
 )
 
 // forgeRow is the row of the route forge of routesBrigfile, written out by
-// hand, and forgeRowDigest its digest, computed with sha256sum.
+// hand, and forgeRowDigest its digest. That and the routeDigest in the row, of
+// the expanded route written out by hand, were computed apart from this code.
 const (
 	forgeRow = `{"gitInsteadOf":["https://git.example.com/"],"guestEnv":[],"mode":"endpoint","name":"forge",` +
-		`"policy":"brigfile repo (file:.brig/repo.yaml)","preset":"","secrets":["forge-token"],"services":[],` +
+		`"policy":"brigfile repo (file:.brig/repo.yaml)","preset":"",` +
+		`"routeDigest":"sha256:c85a360a3f04a5eac3ef7ecb3724b8b71c8a7dc5663631ed5921b0ed378e9ec4","secrets":["forge-token"],"services":[],` +
 		`"upstream":"https://git.example.com","vends":false}`
-	forgeRowDigest = "sha256:b32162043e11452b5eccf8bc651746f603b579cf67030030cf17748299e102c8"
+	forgeRowDigest = "sha256:e06f53311c083948534f223d2f5eb4e3de9c1f335524b55e63e7e9b88b9ae95d"
 )
 
 const routesBrigfile = `apiVersion: brig.sh/v1alpha1

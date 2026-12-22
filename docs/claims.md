@@ -132,7 +132,7 @@ the guest has none.
 | "Under a lease with no egress, they apply as in a run with no lease." | The host lease | `go:TestSuppliedSetKeepsARouteItDoesNotBound` `go:TestASuppliedSetTakesNoRouteItDoesNotBound` `go:TestASuppliedSetTakesNoServerItDoesNotBound` |
 | "A lease that names `nofire` still takes the place of a Brigfile's `nofire` server, as it does of yours." | The host lease | `go:TestASuppliedPresetTakesABrigfilesServerOfThatPreset` |
 | "A digest lets a route apply that the Brigfile of the run already declares, when the row of that route in the run plan has the digest." | The host lease | `go:TestARelaxationAppliesTheApprovedRoute` `go:TestTheRouteRowMatchesTheSharedVector` |
-| "The row names the route, its upstream, its secrets, the policy it is from, its preset, its git rewrites and its guest variables, so an edit to one of them drops the route." | The host lease | `go:TestAnEditDropsOnlyTheEditedRoute` `go:TestTheRouteRowMatchesTheSharedVector` |
+| "It also carries a digest of the whole route, so any edit that changes the route drops it." | The host lease | `go:TestAnEditDropsOnlyTheEditedRoute` `go:TestAnEditOutsideTheRowsOtherKeysDropsTheRoute` `go:TestTheRouteRowMatchesTheSharedVector` |
 | "A route that vends cloud keys never applies through a relaxation, even when its digest is listed." | The host lease | `go:TestAVendingRouteNeverApplies` `go:TestRelaxRefusesRoutesBeforeFiling` |
 | "An early end reaches a running sandbox through the reporting agent." | The host lease | `go:TestTheAgentEndsRoutesTheRelaxationNoLongerHolds` `go:TestTheAgentEndsTheRoutesWhenItIsStopped` |
 | "Brig never adds a route or a tool to a sandbox that was started before the approval." | The host lease | `go:TestARelaxationIsNotAppliedToARunningSandbox` |
