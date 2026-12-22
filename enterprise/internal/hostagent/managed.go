@@ -344,7 +344,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		releaseAct = sync.OnceFunc(m.actMu.Unlock)
 		defer releaseAct()
 	}
-	unlock := m.locks.lock(cmd.Sandbox)
+	unlock := sync.OnceFunc(m.locks.lock(cmd.Sandbox))
 	defer unlock()
 	// Judged again now that both locks are held: the wait for them can
 	// outlast not_after, and nothing may run past it.
@@ -388,18 +388,23 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		if err := m.journal.append(entry); err != nil {
 			m.logf("could not write the managed command journal: %s", cleanReason(err))
 			releaseAct()
+			unlock()
 			m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
 			return
 		}
 		res = m.act(cmd, record)
 	}
-	// Released before the result is posted, so the next stop or remove does
-	// not wait for the deployment to answer.
+	// Both locks are released before the result is posted, so that no other
+	// command waits for the deployment to answer. The next stop or remove of
+	// this sandbox waits for the sandbox's lock while it holds actMu, so that
+	// lock held through the post would hold up those of every sandbox. It is
+	// held until the done line is written, after the act it records.
 	releaseAct()
 	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
 	if err := m.journal.append(entry); err != nil {
 		m.logf("could not write the managed command journal: %s", cleanReason(err))
 	}
+	unlock()
 	outcome := "failed"
 	if res.Confirmed {
 		outcome = "confirmed"
