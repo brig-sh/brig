@@ -102,15 +102,19 @@ type managedLeaser struct {
 	logf   func(string, ...any)
 
 	// mu guards what step reads and writes: a create asks for the held
-	// lease, and for a new one, from the command loop's goroutines. step
-	// holds it across its request, so a create waits for one in flight
-	// rather than read a lease that is being replaced.
+	// lease, and for a new one, from the command loop's goroutines. No
+	// request is made under it: a kill, the poll loop and a create ask
+	// whether the gate is open, and would each wait behind a slow one. An
+	// answer is applied whole under it, so none reads a lease half replaced.
 	mu      sync.Mutex
 	loaded  bool
 	have    bool
 	kept    hostlease.ManagedLease
 	backoff time.Duration
 	nextTry time.Time
+	// answers counts the leases keep was given, so that step can tell that a
+	// create's request was answered while its own was out.
+	answers int
 	// ended is set once step or fetchNow met a refusal that ends the agent,
 	// and step ends the agent if a lease is granted after it. No lease is
 	// held or taken after it: the commands in flight are waited for, and one
@@ -196,6 +200,7 @@ func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.Manag
 	}
 	// A request succeeded, so one an askNow wanted is done.
 	m.now, m.backoff, m.nextTry, m.failing = false, 0, time.Time{}, ""
+	m.answers++
 	if m.held(now) && (l.IssuedAt.Before(m.kept.IssuedAt) ||
 		l.IssuedAt.Equal(m.kept.IssuedAt) && grantsAll(l) && !grantsAll(m.kept)) {
 		m.note(now)
@@ -278,11 +283,10 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 // grant. It is safe to call from any goroutine.
 func (m *managedLeaser) askNow() { m.asked.Store(true) }
 
-// step asks for a lease when no unexpired one is held, or half the held one's
-// lifetime has passed, unless the back-off says to wait. It returns an error
-// only when the agent must stop: one that matches hostlease.ErrRevoked when
-// the deployment revoked the host, which the caller marks on the record.
-func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.HostRecord) error {
+// due reports whether step must ask for a lease now, and how many leases keep
+// had been given by then. It takes up what askNow asked for, and the lease an
+// earlier agent kept.
+func (m *managedLeaser) due(now time.Time, rec hostlease.HostRecord) (due bool, answers int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.asked.Swap(false) {
@@ -298,19 +302,34 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 			m.hold(l)
 		}
 	}
-	due := !m.held(now) || m.now
+	due = !m.held(now) || m.now
 	if !due {
 		half := m.kept.IssuedAt.Add(m.kept.ExpiresAt.Sub(m.kept.IssuedAt) / 2)
 		due = !now.Before(half)
 	}
 	if !due || now.Before(m.nextTry) {
 		m.note(now)
+		return false, m.answers
+	}
+	return true, m.answers
+}
+
+// step asks for a lease when no unexpired one is held, or half the held one's
+// lifetime has passed, unless the back-off says to wait. It returns an error
+// only when the agent must stop: one that matches hostlease.ErrRevoked when
+// the deployment revoked the host, which the caller marks on the record. The
+// main loop alone calls it, so there is one renewal at a time.
+func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.HostRecord) error {
+	due, answers := m.due(now, rec)
+	if !due {
 		return nil
 	}
 	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
 	if err == nil && l.Expired(now) {
 		err = errors.New("the lease has already expired")
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err != nil && ctx.Err() != nil {
 		// The agent is stopping, and that ended the request: it says nothing
 		// of the gate, and a line that says the gate closed would mislead.
@@ -359,6 +378,13 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		m.drop(rec.Deployment)
 		m.logf("%s; exiting", cleanReason(err))
 		return noRestart{err}
+	}
+	if m.answers != answers {
+		// A create's request was answered with a lease while this one failed.
+		// The failure says nothing of the lease held now, and a back-off or a
+		// log line for it would stand until that lease's half-life.
+		m.note(now)
+		return nil
 	}
 	// Anything else, host_not_leasable included, an administrator or time
 	// can fix; the agent keeps asking.
