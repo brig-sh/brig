@@ -327,6 +327,56 @@ func TestTheEndOfAGrantCutsAStream(t *testing.T) {
 	wantAudit(t, r.lastAudit(), "check=grant.ended", "grant=g-1", "status=200")
 }
 
+// endedByTheCut is a body that sends one event, and ends as a complete one
+// does once ctx is done.
+type endedByTheCut struct {
+	ctx   context.Context
+	event io.Reader
+}
+
+func (b *endedByTheCut) Read(p []byte) (int, error) {
+	if n, _ := b.event.Read(p); n > 0 {
+		return n, nil
+	}
+	<-b.ctx.Done()
+	return 0, io.EOF
+}
+
+func (b *endedByTheCut) Close() error { return nil }
+
+// An upstream that sees the broker go can still get the last chunk of its
+// answer back before the connection is closed, so the broker reads a clean
+// end that only the cut caused. The guest is not told that the stream is
+// complete, and the line names the cut.
+func TestAStreamTheUpstreamEndsBecauseItsGrantDidIsCut(t *testing.T) {
+	up := newUpstream(t, nil)
+	grants := newFakeGrants()
+	r := newRig(t, up, []Route{grantedRoute(t, "inventory", up.URL)}, withGrants(grants))
+	grants.place("brig-a", "inventory", "g-1", fakeGranted).transport = roundTripFunc(
+		func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, ContentLength: -1,
+				Header: http.Header{"Content-Type": {"text/event-stream"}}, Request: req,
+				Body: &endedByTheCut{ctx: req.Context(), event: strings.NewReader("data: one\n\n")}}, nil
+		})
+
+	req, err := http.NewRequest("GET", r.srv.URL+"/brig-a/r/inventory/v2/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+r.mint("brig-a", "inventory"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	grants.end("brig-a", "inventory")
+	if body, err := io.ReadAll(resp.Body); err == nil {
+		t.Errorf("the stream ended cleanly after %q, and the guest cannot tell it was cut", body)
+	}
+	r.lines++
+	wantAudit(t, r.lastAudit(), "check=grant.ended", "grant=g-1", "status=200")
+}
+
 // otherGranted is the value of a second grant, placed for a registration
 // that follows the first.
 const otherGranted = "fake-second-granted-value-for-the-broker-tests"

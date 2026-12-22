@@ -2,6 +2,7 @@ package broker
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -25,7 +26,7 @@ const redacted = "[redacted]"
 // The match needs a plain body. The transport undoes the gzip it asked for
 // and drops Content-Encoding. A body still encoded is refused with
 // errEncoded, which the guest gets as a 502.
-func (u *upstreamTrip) redactResponse(resp *http.Response) error {
+func (u *upstreamTrip) redactResponse(ctx context.Context, resp *http.Response) error {
 	if encoded(resp) {
 		return errEncoded
 	}
@@ -39,8 +40,32 @@ func (u *upstreamTrip) redactResponse(resp *http.Response) error {
 	// The length changes with each replacement.
 	resp.Header.Del("Content-Length")
 	resp.ContentLength = -1
+	resp.Body = &cutBody{ReadCloser: resp.Body, ctx: ctx}
 	resp.Body = newRedactor(resp, secrets)
 	return nil
+}
+
+// cutBody is the body of an upstream answer to a request that ctx can end. It
+// ends cleanly only while ctx is live.
+//
+// Ending the request closes its upstream connection, and closing a TLS
+// connection sends close_notify before it closes the socket. An upstream that
+// ends its answer when it sees the client go can get the last chunk back in
+// between, to a read that is still waiting. That read reports io.EOF, as for
+// an answer that is complete, and the guest would take the part it has for
+// the whole. After ctx is done the two cannot be told apart, so the answer
+// counts as cut.
+type cutBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b *cutBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF && b.ctx.Err() != nil {
+		err = b.ctx.Err()
+	}
+	return n, err
 }
 
 // errEncoded is a response body in a content coding the broker cannot read.
