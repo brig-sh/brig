@@ -103,7 +103,7 @@ type createEnv struct {
 
 func newCreateEnv(t *testing.T) *createEnv {
 	t.Helper()
-	c := &createEnv{managedCmdEnv: newManagedCmdEnv(t), rt: &fakeSandboxes{m: map[string]string{}}, boots: map[string]bootInfo{}}
+	c := &createEnv{managedCmdEnv: newEmptyManagedCmdEnv(t), rt: &fakeSandboxes{m: map[string]string{}}, boots: map[string]bootInfo{}}
 	c.cfg.boots = func() map[string]bootInfo {
 		c.cmu.Lock()
 		defer c.cmu.Unlock()
@@ -1161,6 +1161,58 @@ func TestManagedStopAndRemoveCheckTheSandboxRef(t *testing.T) {
 	}
 	if _, ok, err := recs2.read(managedSandbox); ok || err != nil {
 		t.Errorf("the record is still there after a confirmed remove (%v)", err)
+	}
+}
+
+// A stop, a remove or an exec of a sandbox the agent holds no create record
+// for is answered failed, says that this host did not create it, and is not
+// acted on: the sandbox may be a person's own run.
+func TestManagedCommandsForASandboxNotCreatedHereDoNothing(t *testing.T) {
+	for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove, hoststmt.ManagedExec} {
+		t.Run(kind, func(t *testing.T) {
+			m := newEmptyManagedCmdEnv(t)
+			cmd, stmt := m.managedCommand(cid("c1"), kind)
+			m.deliver(cmd)
+			m.runUntil(t, func() bool { return len(m.results()) == 1 })
+			if got := m.ops(); len(got) != 0 {
+				t.Errorf("ops ran on a sandbox this host did not create: %q", got)
+			}
+			r := m.results()[0]
+			checkManagedPayload(t, r, false, kind, nonceOf(t, stmt))
+			if !strings.Contains(r.payload.Detail, "this host did not create the sandbox "+managedSandbox) {
+				t.Errorf("detail = %q, want that this host did not create it", r.payload.Detail)
+			}
+		})
+	}
+}
+
+// The record of a removed sandbox goes only once the remove is journaled as
+// done. When that line is lost, as when the agent dies before it, the remove
+// delivered again still finds the sandbox its own, and is confirmed.
+func TestManagedRemoveKeepsTheRecordUntilItIsJournaled(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	path := newManagedJournal(m.stateDir, managedConnector).path()
+	remove := m.cfg.contain.remove
+	m.cfg.contain.remove = func(sandbox string) readBack {
+		// A directory at the journal's path is what the done line fails on.
+		if err := errors.Join(os.Rename(path, path+".kept"), os.Mkdir(path, 0o700)); err != nil {
+			t.Error(err)
+		}
+		return remove(sandbox)
+	}
+	cmd, _ := m.managedCommand(cid("c1"), hoststmt.ManagedRemove)
+	m.deliver(cmd)
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	if err := errors.Join(os.Remove(path), os.Rename(path+".kept", path)); err != nil {
+		t.Fatal(err)
+	}
+	m.cfg.contain.remove = remove
+	m.runDelivering(t, func() bool { return len(m.results()) == 2 }, cmd)
+	if r := m.results()[1]; !r.payload.Confirmed {
+		t.Errorf("the remove delivered again was answered %s, want confirmed", r.raw)
+	}
+	if _, ok, err := newSandboxRecords(m.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+		t.Errorf("the record is still there after the remove was journaled (%v)", err)
 	}
 }
 
