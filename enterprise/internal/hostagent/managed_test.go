@@ -1629,3 +1629,61 @@ func TestManagedHungPostHoldsUpNoOtherCommand(t *testing.T) {
 		}
 	}
 }
+
+// Kills and credential revokes that wait their turn when the agent is told to
+// stop are neither run nor answered, and nothing is journaled for them: the
+// next agent gets them again. The kill already started finishes.
+func TestManagedHostCommandQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	first := m.killOf(t, "running", managedSandbox)
+	started, release := make(chan struct{}, 3), make(chan struct{})
+	var ran atomic.Int32
+	op := func(state string) readBack {
+		ran.Add(1)
+		started <- struct{}{}
+		<-release
+		return readBack{State: state, Confirmed: true}
+	}
+	m.cfg.contain.kill = func(string) readBack { return op(stateStopped) }
+	m.cfg.contain.revoke = func(string, string) readBack { return op(stateRevoked) }
+	m.deliver(first)
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool { return len(started) == 1 })
+	queued := []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials}
+	if ok {
+		for _, name := range queued {
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": name})
+			m.deliver(delivered(name, stmt, m.signer.Sign(stmt)))
+		}
+		// Many polls' time for both to reach their locks.
+		settled := m.polls() + 50
+		ok = waitFor(t, func() bool { return m.polls() >= settled })
+	}
+	cancel()
+	close(release)
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the commands were not queued:\n%s", m.out)
+	}
+	if n := ran.Load(); n != 1 {
+		t.Errorf("%d commands ran, want only the one started", n)
+	}
+	if e, ok := findCommand(m.stateDir, m.deployment, "running"); !ok || e.Outcome != OutcomeConfirmed {
+		t.Errorf("the kill that had started was journaled %+v, want it confirmed", e)
+	}
+	for _, id := range queued {
+		if !m.logged("did not run host command " + id + ": the agent is stopping") {
+			t.Errorf("%s did not reach its turn:\n%s", id, m.out)
+		}
+		if e, ok := findCommand(m.stateDir, m.deployment, id); ok {
+			t.Errorf("%s was journaled: %+v", id, e)
+		}
+		for _, r := range m.results() {
+			if r.id == id {
+				t.Errorf("%s was answered %s", id, r.raw)
+			}
+		}
+	}
+}
