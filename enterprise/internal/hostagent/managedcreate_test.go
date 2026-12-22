@@ -22,6 +22,7 @@ import (
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	"github.com/brig-sh/brig/internal/policy"
@@ -2367,12 +2368,12 @@ func TestManagedRefusalMetByARequestEndsEveryCreate(t *testing.T) {
 		}
 		mc.endCreates()
 	}
-	before := mc.beginCreate(managedSandbox, s.clock.now())
+	before := mc.beginCreate(hoststmt.ManagedCommand{Sandbox: managedSandbox}, s.clock.now(), false)
 	s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
 	if _, err := ml.fetchNow(t.Context(), s.clock.now(), s.rec); !errors.Is(err, hostlease.ErrContained) {
 		t.Fatalf("err = %v, want the containment", err)
 	}
-	after := mc.beginCreate("brig-ubuntu-build-2", s.clock.now())
+	after := mc.beginCreate(hoststmt.ManagedCommand{Sandbox: "brig-ubuntu-build-2"}, s.clock.now(), false)
 	for name, r := range map[string]*runningCreate{"in progress": before, "begun later": after} {
 		if !errors.Is(r.ended(), errHostRefused) {
 			t.Errorf("the create %s ended with %v, want the refusal", name, r.ended())
@@ -2537,6 +2538,153 @@ func TestManagedKillEndsAQueuedCreate(t *testing.T) {
 				t.Errorf("%d starts, want none", started)
 			}
 		})
+	}
+}
+
+// A kill and a create of its sandbox in one poll answer: the create is ended
+// whichever comes first, is answered failed for good, and boots nothing.
+func TestManagedKillInTheSamePollEndsTheCreate(t *testing.T) {
+	for _, killFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("kill first %v", killFirst), func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			batch := []controlroom.Command{cmd, c.kill(t, "k1")}
+			if killFirst {
+				slices.Reverse(batch)
+			}
+			// The create gets no further than its lease until the kill came.
+			c.cfg.contain.elsewhere = func(string) string {
+				waitFor(t, func() bool { return c.logged("ends the create of " + managedSandbox) })
+				return ""
+			}
+			c.deliverAtOnce(batch...)
+			c.runUntil(t, func() bool { return c.hasResult(cid("c1")) && c.hasResult("k1") })
+			e, _, err := newManagedJournal(c.stateDir, managedConnector).find(cid("c1"))
+			if err != nil || e.State != managedDone || e.Result == nil || e.Result.Confirmed ||
+				!strings.Contains(e.Result.Detail, errCreateEnded.Error()) {
+				t.Errorf("journal holds %+v (%v), want the create done, failed for the kill", e, err)
+			}
+			if _, started := c.counts(); started != 0 {
+				t.Errorf("%d starts, want none", started)
+			}
+		})
+	}
+}
+
+// deliverAtOnce queues cmds as the answer to one poll.
+func (c *createEnv) deliverAtOnce(cmds ...controlroom.Command) {
+	c.mr.room.mu.Lock()
+	defer c.mr.room.mu.Unlock()
+	c.mr.room.commands = append(c.mr.room.commands, cmds)
+}
+
+// polledCommander is the commander of a managed host with no loop running, so
+// that a test calls its steps in the order it is about.
+func (c *createEnv) polledCommander(t *testing.T) *managedCommander {
+	t.Helper()
+	pub, err := compsig.ParsePublicKey(c.signer.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logf := func(string, ...any) {}
+	return &managedCommander{
+		host: &commander{stateDir: c.stateDir, deployment: c.deployment, pub: pub, now: c.clock.now, logf: logf,
+			expect: hoststmt.CommandExpect{Connector: managedConnector, MachineID: testMachine},
+			nonces: hoststmt.NewFileNonceStore(filepath.Join(c.stateDir, hostlease.HostDirName), c.deployment)},
+		journal: newManagedJournal(c.stateDir, managedConnector), records: newSandboxRecords(c.stateDir, managedConnector),
+		pub: pub, expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: c.clock.now, logf: logf,
+	}
+}
+
+// Every create of a poll is noted before a command of it is dispatched, and
+// keeps its one entry when it is polled again, ended if a kill ended it. One
+// that is forged, expired or answered before is not noted. One that is held
+// back and no longer delivered gives way to another create of the sandbox.
+func TestManagedPollRegistersItsCreates(t *testing.T) {
+	c := newCreateEnv(t)
+	m := c.polledCommander(t)
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	second, _ := c.createCommand(cid("c2"), "policy:web", 1, specDigest(webSpec))
+	forged := create
+	forged.Signature = second.Signature
+	m.registerCreates([]controlroom.Command{forged})
+	if r := m.createOf(managedSandbox); r != nil {
+		t.Fatal("a forged create was noted")
+	}
+	m.registerCreates([]controlroom.Command{create, second})
+	r := m.createOf(managedSandbox)
+	if r == nil || r.cmd.Command != cid("c1") {
+		t.Fatalf("noted %+v, want the first create", r)
+	}
+	if m.endCreate(managedSandbox, c.kill(t, "k1")) != r || !errors.Is(r.ended(), errCreateEnded) {
+		t.Fatal("the kill did not end the create")
+	}
+	m.registerCreates([]controlroom.Command{create})
+	if m.createOf(managedSandbox) != r || r.ended() == nil {
+		t.Error("the create polled again was noted twice")
+	}
+	m.registerCreates([]controlroom.Command{second})
+	if r := m.createOf(managedSandbox); r == nil || r.cmd.Command != cid("c2") || r.ended() != nil {
+		t.Errorf("noted %+v, want the create still delivered", r)
+	}
+
+	m = c.polledCommander(t)
+	c.clock.add(11 * time.Minute)
+	m.registerCreates([]controlroom.Command{create})
+	if m.createOf(managedSandbox) != nil {
+		t.Error("an expired create was noted")
+	}
+	fresh, _ := c.createCommand(cid("c3"), "policy:web", 1, specDigest(webSpec))
+	if err := m.journal.append(managedEntry{ID: cid("c3"), State: managedDone, Kind: hoststmt.ManagedCreate,
+		Sandbox: managedSandbox, Result: &managedResult{Detail: "done"}}); err != nil {
+		t.Fatal(err)
+	}
+	m.registerCreates([]controlroom.Command{fresh})
+	if m.createOf(managedSandbox) != nil {
+		t.Error("a create answered before was noted")
+	}
+}
+
+// A kill ends a create that the in-flight bound holds back. The create is
+// journaled as done then, so the next agent does not boot it either, and it is
+// answered failed when it is delivered again.
+func TestManagedKillEndsACreateHeldBackByTheBound(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	c.created(t, "build-2")
+	release := make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	c.mu.Lock()
+	c.release = release
+	c.mu.Unlock()
+	done, cancel := c.start(t)
+	defer free()
+	var stops []controlroom.Command
+	for i := range maxManagedInFlight {
+		stops = append(stops, c.managedNamed(cid(fmt.Sprint("slow-", i)), hoststmt.ManagedStop, "build-2"))
+	}
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliverAtOnce(append(stops, cmd)...)
+	if !waitFor(t, func() bool { return len(c.ops()) == 1 }) {
+		t.Fatalf("no stop started:\n%s", c.out)
+	}
+	c.deliver(c.kill(t, "k1"))
+	if !waitFor(t, func() bool { return c.hasResult("k1") }) {
+		t.Fatalf("the kill was not answered:\n%s", c.out)
+	}
+	e, _, err := newManagedJournal(c.stateDir, managedConnector).find(cid("c1"))
+	if err != nil || e.State != managedDone || e.Result == nil || !strings.Contains(e.Result.Detail, errCreateEnded.Error()) {
+		t.Errorf("journal holds %+v (%v), want the create done, failed for the kill", e, err)
+	}
+	free()
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	c.runDelivering(t, func() bool { return c.hasResult(cid("c1")) }, cmd)
+	if _, started := c.counts(); started != 0 {
+		t.Errorf("%d starts, want none", started)
 	}
 }
 

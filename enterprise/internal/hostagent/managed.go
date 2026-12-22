@@ -195,9 +195,14 @@ var errHostRefused = errors.New("the deployment refused this host, which ended t
 type runningCreate struct {
 	ctx context.Context
 	end context.CancelCauseFunc
+	// cmd is the create's statement, verified.
+	cmd hoststmt.ManagedCommand
 	// began is when the create first began, which for one an earlier agent
 	// accepted is before this agent took it up: see firstBegan.
 	began time.Time
+	// accepted is whether the journal held the create as accepted before it
+	// was noted, so that what it booted then may still be there.
+	accepted bool
 }
 
 // ended is errCreateEnded once a kill or a credential revoke ended the create,
@@ -224,26 +229,91 @@ func (m *managedCommander) firstBegan(cmd hoststmt.ManagedCommand, accepted time
 	return accepted
 }
 
-// beginCreate notes a create of sandbox, begun at began, as in progress. The
-// caller has not waited for actMu yet: a kill that comes while the create
-// waits there must find it, or it would be refused as of an unknown sandbox
-// and the create would then boot. It returns nil when a create of the sandbox
-// is noted already, which stays: a kill must end that one, and a sandbox has
-// one entry. Once the deployment refused the host, the create it notes has
+// registerCreates notes each create of a poll's answer as in progress, in the
+// poll loop, before any command of that answer is handed to its goroutine. A
+// kill or a credential revoke in the same answer, or in a later one, then
+// finds the create whichever goroutine runs first, and also when the create is
+// held back by the in-flight bound. One that found none would be refused as of
+// an unknown sandbox, and the create would then boot.
+func (m *managedCommander) registerCreates(cmds []controlroom.Command) {
+	polled := map[string]bool{}
+	for _, raw := range cmds {
+		polled[raw.ID] = true
+	}
+	for _, raw := range cmds {
+		m.registerCreate(raw, polled)
+	}
+}
+
+// registerCreate notes raw as in progress when it is a create that handle
+// would run. Any other command it leaves to handle, which says why it does not
+// run. polled holds the ids of the poll's answer. A create of the sandbox that
+// was noted and held back, and that the deployment no longer delivers, was
+// withdrawn, and gives up its place.
+func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[string]bool) {
+	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
+	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
+	if err1 != nil || err2 != nil || peekType(stmt) != hoststmt.ManagedCommandType {
+		return
+	}
+	// Only the poll loop puts a command in flight, so one that is not in flight
+	// here is not until dispatch.
+	m.mu.Lock()
+	busy := m.inFlight[raw.ID]
+	m.mu.Unlock()
+	if busy {
+		return
+	}
+	now := m.now()
+	cmd, err := hoststmt.CheckManaged(stmt, sig, m.pub, m.expect, now)
+	if err != nil || cmd.Kind != hoststmt.ManagedCreate || cmd.Command != raw.ID {
+		return
+	}
+	prev, seen, err := m.journal.find(raw.ID)
+	if err != nil || (seen && prev.State == managedDone) || (!seen && cmd.Expired(now)) {
+		return
+	}
+	m.mu.Lock()
+	if r := m.creating[cmd.Sandbox]; r != nil && !m.inFlight[r.cmd.Command] && !polled[r.cmd.Command] {
+		r.end(nil)
+		delete(m.creating, cmd.Sandbox)
+	}
+	m.mu.Unlock()
+	m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen)
+}
+
+// beganAt is when a create began: now for a fresh one, and firstBegan for one
+// the journal holds as accepted, in prev.
+func (m *managedCommander) beganAt(cmd hoststmt.ManagedCommand, prev managedEntry, seen bool) time.Time {
+	if seen {
+		return m.firstBegan(cmd, prev.Time)
+	}
+	return m.now()
+}
+
+// beginCreate notes a create, begun at began, as in progress. The caller has
+// not waited for actMu yet: a kill that comes while the create waits there
+// must find it, or it would be refused as of an unknown sandbox and the create
+// would then boot. A create that registerCreates noted already keeps its one
+// entry, ended if a kill ended it since. It returns nil when another create of
+// the sandbox is noted, which stays: a kill must end that one, and a sandbox
+// has one entry. Once the deployment refused the host, the create it notes has
 // already ended.
-func (m *managedCommander) beginCreate(sandbox string, began time.Time) *runningCreate {
-	r := &runningCreate{began: began}
-	r.ctx, r.end = context.WithCancelCause(context.Background())
+func (m *managedCommander) beginCreate(cmd hoststmt.ManagedCommand, began time.Time, accepted bool) *runningCreate {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.creating[sandbox] != nil {
-		r.end(nil)
+	if r := m.creating[cmd.Sandbox]; r != nil {
+		if r.cmd.Command == cmd.Command {
+			return r
+		}
 		return nil
 	}
+	r := &runningCreate{cmd: cmd, began: began, accepted: accepted}
+	r.ctx, r.end = context.WithCancelCause(context.Background())
 	if m.creating == nil {
 		m.creating = map[string]*runningCreate{}
 	}
-	m.creating[sandbox] = r
+	m.creating[cmd.Sandbox] = r
 	if m.hostRefused {
 		r.end(errHostRefused)
 	}
@@ -263,14 +333,16 @@ func (m *managedCommander) endCreates() {
 	}
 }
 
-// createDone forgets the create of sandbox. The caller is the one beginCreate
-// returned it to.
-func (m *managedCommander) createDone(sandbox string) {
+// createDone forgets the create that the command id is, if it is noted still.
+// The caller is that command's goroutine.
+func (m *managedCommander) createDone(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if r := m.creating[sandbox]; r != nil {
-		r.end(nil)
-		delete(m.creating, sandbox)
+	for sandbox, r := range m.creating {
+		if r.cmd.Command == id {
+			r.end(nil)
+			delete(m.creating, sandbox)
+		}
 	}
 }
 
@@ -281,20 +353,54 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 	return m.creating[sandbox]
 }
 
+// endHeldBack journals r as done, failed, when a kill or a credential revoke
+// ended it while the in-flight bound held it back. No goroutine runs it, so
+// nothing else would before it is delivered again, and an agent started
+// meanwhile would boot it. One accepted before is left to reconcileCreate, as
+// what it booted then may be there. The caller holds the sandbox's lock.
+func (m *managedCommander) endHeldBack(r *runningCreate) {
+	if r == nil || r.accepted || !errors.Is(r.ended(), errCreateEnded) {
+		return
+	}
+	held := func() bool { return m.creating[r.cmd.Sandbox] == r && !m.inFlight[r.cmd.Command] }
+	m.mu.Lock()
+	waits := held()
+	m.mu.Unlock()
+	if !waits {
+		return
+	}
+	cmd := r.cmd
+	res := managedResult{Detail: errCreateEnded.Error() + "; nothing was started",
+		Result: managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}}
+	if err := m.journal.append(managedEntry{Time: m.now().UTC(), ID: cmd.Command, State: managedDone, Kind: cmd.Kind,
+		Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter, Result: &res}); err != nil {
+		m.logf("could not write the managed command journal: %s", cleanReason(err))
+		return
+	}
+	// Forgotten only once journaled, and only while no goroutine has it: one
+	// that read the journal before the line must still find the create ended.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if held() {
+		delete(m.creating, cmd.Sandbox)
+	}
+}
+
 // endCreate ends the create, in progress or still waiting its turn, of the
 // sandbox that raw, a kill or a credential revoke, names. The runtime lists
 // that sandbox from its boot on, while the create can still wait minutes for
 // its guest and its plugin installs, holding the sandbox's lock. A kill that
 // waited for all of that took effect only after the guest held its secrets.
 // The create fails, removes what it booted, and gives up the lock. raw is
-// verified first.
-func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) {
+// verified first. It returns the create, or nil when raw ends none.
+func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) *runningCreate {
 	r := m.createOf(sandbox)
 	if r == nil || !m.host.mayAct(raw, r.began) {
-		return
+		return nil
 	}
 	m.logf("command %s ends the create of %s in progress", raw.ID, sandbox)
 	r.end(errCreateEnded)
+	return r
 }
 
 // run polls until ctx ends. It returns only once every command it started
@@ -362,6 +468,7 @@ func (m *managedCommander) run(ctx context.Context) {
 			continue
 		}
 		backoff, grantRefused = 0, false
+		m.registerCreates(cmds)
 		for _, cmd := range cmds {
 			m.dispatch(ctx, cmd)
 		}
@@ -407,6 +514,9 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 	go func() {
 		defer m.wg.Done()
 		defer func() {
+			// A create noted in the poll loop that was answered before its turn,
+			// as one that expired since, is forgotten here.
+			m.createDone(raw.ID)
 			m.mu.Lock()
 			delete(m.inFlight, raw.ID)
 			*count--
@@ -443,9 +553,10 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	// The lock is keyed by what the statement claims, before it is verified;
 	// it only orders work, and host verifies before it acts.
 	sandbox := peekClaim(stmt).Sandbox
-	m.endCreate(sandbox, raw)
+	ended := m.endCreate(sandbox, raw)
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
+	m.endHeldBack(ended)
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
 	// Judged again now that both locks are held, as for a managed command: see
@@ -511,11 +622,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// what it left may be removed.
 	if queued {
 		if cmd.Kind == hoststmt.ManagedCreate {
-			began := m.now()
-			if seen {
-				began = m.firstBegan(cmd, prev.Time)
-			}
-			if creating = m.beginCreate(cmd.Sandbox, began); creating == nil {
+			if creating = m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen); creating == nil {
 				m.refuseSecondCreate(ctx, cmd, record, seen)
 				return
 			}
@@ -524,7 +631,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.actMu.Lock()
 		releaseAct = sync.OnceFunc(func() {
 			if creating != nil {
-				m.createDone(cmd.Sandbox)
+				m.createDone(cmd.Command)
 			}
 			m.actMu.Unlock()
 		})
