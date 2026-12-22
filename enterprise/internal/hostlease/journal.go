@@ -129,8 +129,9 @@ var ErrJournalCut = errors.New("the journal is shorter than the offset to scan f
 // journal has no lines. A last line with no newline yet is still being written
 // and is left for a later scan. A read that fails partway is an error, with
 // the offset reached: taken as the end, the lines after it would read as never
-// written. The journal is opened under the rules AppendLine writes it by, so a symlink or
-// a FIFO planted at the path is refused rather than read or waited on.
+// written. The journal is opened under the rules AppendLine writes it by, so
+// a symlink or a FIFO planted at the path is refused rather than read or
+// waited on.
 func ScanLines(path string, from int64, fn func(line []byte) bool) (int64, error) {
 	dir, name := filepath.Split(path)
 	f, err := hoststmt.OpenRead(dir, name)
