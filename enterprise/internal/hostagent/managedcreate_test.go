@@ -3436,6 +3436,39 @@ func TestManagedRemoveOfAGoneSandboxIsConfirmed(t *testing.T) {
 	}
 }
 
+// A remove let through because its sandbox is gone leaves alone a session
+// brig remembers for the name on a home that is not the agent's: a person's
+// run, whose sandbox went with the runtime's own tool. Removing would make
+// brig forget it, and the person's next run would lose its guest home.
+func TestManagedRemoveOfAGoneSandboxLeavesAPersonsSession(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	t.Setenv("BRIG_STATE_DIR", m.stateDir)
+	m.booted(managedSandbox, time.Time{})
+	m.cfg.contain.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+	work, index := plantSession(t, m.stateDir, "ubuntu@build-1", managedSandbox, t.TempDir(), true)
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, stmt := m.managedCommand(cid("c1"), hoststmt.ManagedRemove)
+	m.deliver(cmd)
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	r := m.results()[0]
+	checkManagedPayload(t, r, false, hoststmt.ManagedRemove, nonceOf(t, stmt))
+	if !strings.Contains(r.payload.Detail, "is remembered on this host and is not the Control Room's") {
+		t.Errorf("detail = %q, want that a person's session is remembered", r.payload.Detail)
+	}
+	if got := m.ops(); len(got) != 0 {
+		t.Errorf("ops ran: %q", got)
+	}
+	if after, err := os.ReadFile(index); err != nil || string(after) != string(before) {
+		t.Errorf("the session index changed: %s (%v)", after, err)
+	}
+	if _, err := os.Stat(work); err != nil {
+		t.Errorf("the person's file is gone: %v", err)
+	}
+}
+
 // A stop or a remove of a sandbox that is gone looks again just before it
 // acts. A sandbox that came under the name since is someone else's: it is not
 // stopped or removed, what brig keeps for it stays, and the command is not
@@ -3457,7 +3490,10 @@ func TestManagedOpOfAGoneSandboxLooksAgainBeforeItActs(t *testing.T) {
 				t.Setenv("BRIG_STATE_DIR", m.stateDir)
 				t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
 				index := filepath.Join(m.stateDir, "sessions.json")
-				before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox + `","runtime":"hull"}}`)
+				// The session of the agent's own sandbox, on the home it keeps
+				// for the name.
+				own := newSandboxHomes(m.stateDir, managedConnector).path(managedSandbox)
+				before := []byte(`{"ubuntu@build-1":{"home":"` + own + `","sandbox":"` + managedSandbox + `","runtime":"hull"}}`)
 				if err := os.WriteFile(index, before, 0o600); err != nil {
 					t.Fatal(err)
 				}

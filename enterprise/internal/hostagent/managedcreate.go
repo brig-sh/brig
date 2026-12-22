@@ -978,6 +978,14 @@ func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) (why string,
 		// would be someone else's.
 		if cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove {
 			if present, err := m.onHost(cmd.Sandbox); err == nil && !present {
+				// Nothing under the name, but a session brig remembers for it
+				// may be a person's, whose sandbox was removed with the
+				// runtime's own tool. A remove would make brig forget it. A
+				// session on the home the agent keeps for the name is its own.
+				own := m.homes.path(cmd.Sandbox)
+				if slices.ContainsFunc(wrap.HomesOfSandbox(cmd.Sandbox), func(h string) bool { return h != own }) {
+					return fmt.Sprintf("a session of the name %s is remembered on this host and is not the Control Room's; nothing was done", cmd.Sandbox), false
+				}
 				return "", true
 			}
 			// The cleanup of a failed start may have tried to remove this
