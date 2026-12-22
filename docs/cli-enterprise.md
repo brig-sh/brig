@@ -652,7 +652,8 @@ as `brig login` keeps the ones you accept.
 The enrollment sends what `brig login` sends, with a new signing key of the
 host's own, and keeps the record only when the deployment answers `201`. A
 managed host's enrollment accepts containment: once it is enrolled, the Control
-Room may stop sandboxes on this host and revoke their credentials. On success
+Room may stop sandboxes on this host and revoke their credentials, and create a
+sandbox on it, which boots under the deployment's sandbox policy. On success
 Brig prints the host name, the connector id, the team, the environment, the
 pinned signing key id, and where the host's own key is and its custody, never
 the token or a key.

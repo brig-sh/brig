@@ -209,7 +209,7 @@ func enrollCmd(out io.Writer, args []string) error {
 		fmt.Fprintf(out, "The host's signing key is in software, in the host record, because Brig cannot use a TPM here (%s). A copy of the record can sign as this host.%s\n",
 			clean(rec.NoTPM.Error()), tpmAccess(rec.NoTPM, " then run brig host enroll again with a new token"))
 	}
-	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host and revoke their credentials.\nbrig host serve %s runs this host's agent; no run or command uses this record yet.\n", d)
+	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host and revoke their credentials, and create a sandbox on it, which boots under the deployment's sandbox policy.\nbrig host serve %s runs this host's agent; no run or command uses this record yet.\n", d)
 	return nil
 }
 
