@@ -1112,10 +1112,11 @@ func TestManagedCreateChecksTheGateAtTheBoot(t *testing.T) {
 
 // A started sandbox whose boot brig could not record is not confirmed, though
 // its run journal line was written: with no boot record to match the line,
-// the agent would refuse a kill of it as unknown_sandbox. Nothing in brig's
-// records shows that the create booted what is under the name, so it is left
-// as it is, only the create's record goes, and the detail says so. The boot
-// records are left as they were.
+// the agent would refuse a kill of it as unknown_sandbox. With no boot time
+// in brig's records, the boot the create's hook saw is the evidence, so the
+// sandbox is removed. With another boot time there, it is another run's: it
+// is left as it is, only the create's record goes, and the detail says so.
+// Either way the boot records are left as they were.
 func TestManagedCreateWithNoBootRecordIsNotConfirmed(t *testing.T) {
 	for name, tc := range map[string]struct {
 		held string
