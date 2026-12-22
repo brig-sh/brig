@@ -105,30 +105,21 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 	if !m.permitted() {
 		return nil, errors.New("the managed lease no longer allows commands, so nothing was run")
 	}
+	// What a create that was cut off left gets that reason first: it has no
+	// boot time, and refMismatch would refuse it as another boot.
+	if rec, ok, err := m.records.read(cmd.Sandbox); err == nil && ok && rec.SandboxRef == cmd.SandboxRef && !rec.Started {
+		return nil, fmt.Errorf("the create of %s did not finish, so nothing was run", cmd.Sandbox)
+	}
 	// Whose sandbox it is comes before whether this runtime can run an exec:
-	// a sandbox this agent did not create is refused as that, on any runtime.
+	// a sandbox this agent did not create, or another boot under the name, is
+	// refused as that, on any runtime. One someone removed and ran again with
+	// brig run is theirs, with their files and credentials.
 	if why, _ := m.refMismatch(cmd); why != "" {
 		return nil, errors.New(why)
 	}
 	argv, err := m.supervisor(dir, cmd.Sandbox)
 	if err != nil {
 		return nil, err
-	}
-	switch rec, ok, err := m.records.read(cmd.Sandbox); {
-	case err != nil:
-		return nil, fmt.Errorf("the sandbox record could not be read, so nothing was run: %w", err)
-	case !ok:
-		return nil, fmt.Errorf("this agent did not create a sandbox named %s, so nothing was run", cmd.Sandbox)
-	case !rec.Started:
-		// What a create that was cut off left. The runtime may list it as
-		// running, and reconcileCreate removes it.
-		return nil, fmt.Errorf("the create of %s did not finish, so nothing was run", cmd.Sandbox)
-	case !m.bootedBy(rec):
-		// The name is the record's, but the sandbox under it may not be: one
-		// someone removed and ran again with brig run is theirs, with their
-		// files and credentials, and a restart is a boot the create did not
-		// make.
-		return nil, fmt.Errorf("the sandbox under %s is not the boot this agent created, by brig's boot records, so nothing was run", cmd.Sandbox)
 	}
 	switch _, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
