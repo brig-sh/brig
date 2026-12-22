@@ -287,11 +287,14 @@ func TestManagedCreatedSandboxIsThisDeployments(t *testing.T) {
 		t.Errorf("snapshot holds %+v", got)
 	}
 
+	var cmds []controlroom.Command
 	for i, o := range []string{hoststmt.OpRevokeCredentials, hoststmt.OpKill} {
 		stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": o})
-		c.deliver(delivered("k"+fmt.Sprint(i), stmt, c.signer.Sign(stmt)))
+		cmds = append(cmds, delivered("k"+fmt.Sprint(i), stmt, c.signer.Sign(stmt)))
 	}
-	c.runUntil(t, func() bool { return len(c.results()) == 3 })
+	// Queued once the second agent polls: the first agent's last poll can
+	// still be open, and would take a command queued before that.
+	c.runDelivering(t, func() bool { return len(c.results()) == 3 }, cmds...)
 	for _, r := range c.results()[1:] {
 		if !r.payload.Confirmed || r.payload.Result.Refused != "" {
 			t.Errorf("%s answered %s, want confirmed", r.id, r.raw)
