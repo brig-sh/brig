@@ -1424,8 +1424,8 @@ func TestManagedQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
 }
 
 // A create accepted with no done line outlives the day the other lines are
-// kept, so that a late redelivery still finds it, and goes after 30 days. Its
-// done line, or another kind of command, does not get that long.
+// kept, so that a late redelivery still finds it, and goes after 30 days. One
+// done in time, or another kind of command, does not get that long.
 func TestManagedJournalKeepsAnUnansweredCreate(t *testing.T) {
 	j := newManagedJournal(t.TempDir(), managedConnector)
 	for _, e := range []managedEntry{
@@ -1454,6 +1454,66 @@ func TestManagedJournalKeepsAnUnansweredCreate(t *testing.T) {
 		for _, id := range []string{"open", "answered", "stop"} {
 			if _, ok, err := j.find(id); err != nil || ok != slices.Contains(step.kept, id) {
 				t.Errorf("%s after not_after: %s kept %v (%v), want kept %q", step.at, id, ok, err, step.kept)
+			}
+		}
+	}
+}
+
+// A create done only after its not_after keeps both its lines for 30 days,
+// however soon after it that was: pruned after a day, a create confirmed late
+// whose answer was lost would be answered expired. A stop or a remove done
+// late, or a create done at its not_after, is kept for a day as before.
+func TestManagedJournalKeepsACreateDoneLate(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	day := 24 * time.Hour
+	for _, c := range []struct {
+		id, kind string
+		done     time.Duration // from not_after
+	}{
+		{"hour", hoststmt.ManagedCreate, time.Hour},
+		{"days", hoststmt.ManagedCreate, 3 * day},
+		{"in-time", hoststmt.ManagedCreate, 0},
+		{"remove", hoststmt.ManagedRemove, 3 * day},
+	} {
+		for _, e := range []managedEntry{
+			{State: managedAccepted, Time: testNow.Add(-time.Minute)},
+			{State: managedDone, Time: testNow.Add(c.done), Result: &managedResult{Confirmed: true}},
+		} {
+			e.ID, e.Kind, e.NotAfter = c.id, c.kind, testNow
+			if err := j.append(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		kept []string
+	}{
+		{3 * day, []string{"hour", "days"}},
+		{30*day - time.Second, []string{"hour", "days"}},
+		{30 * day, nil},
+	} {
+		if err := j.prune(testNow.Add(step.at)); err != nil {
+			t.Fatal(err)
+		}
+		lines := map[string]int{}
+		if _, err := hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+			var e managedEntry
+			if err := json.Unmarshal(b, &e); err != nil {
+				t.Errorf("a journal line does not parse: %v", err)
+			}
+			lines[e.ID]++
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"hour", "days", "in-time", "remove"} {
+			want := 0
+			if slices.Contains(step.kept, id) {
+				want = 2
+			}
+			if lines[id] != want {
+				t.Errorf("%s after not_after: %d lines of %s, want %d", step.at, lines[id], id, want)
 			}
 		}
 	}
