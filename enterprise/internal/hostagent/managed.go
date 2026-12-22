@@ -79,8 +79,8 @@ type managedResult struct {
 	// take the sandbox for another run's and drop the record that says which
 	// create booted it.
 	leftBehind bool
-	// contained marks a create that was not run again because a kill or a
-	// credential revoke of its sandbox was run since it began. It too is
+	// contained marks a create that was not run again because a kill, a
+	// credential revoke or a remove of its sandbox came since it began. It too is
 	// journaled as done even while the agent stops: it is answered for good.
 	contained bool
 }
