@@ -188,6 +188,11 @@ func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.Manag
 	return l
 }
 
+// errGrantedAfterRefusal ends brig host serve when the deployment granted a
+// lease after a refusal that closed this agent's gate for good. It does not
+// match ErrNoRestart: the agent systemd starts next takes the lease.
+var errGrantedAfterRefusal = errors.New("the deployment granted a lease after it refused this host")
+
 // endsAgent reports whether a refused lease request must end the agent: the
 // deployment revoked or contained the host, turned its key off, or no longer
 // leases it as a managed host.
@@ -291,6 +296,14 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		m.kept, m.have, m.ended = hostlease.ManagedLease{}, false, true
 	}
 	switch {
+	case err == nil && m.ended:
+		// A create's request met a refusal that ends the agent, and this one
+		// was granted: an administrator released the host, or turned its key
+		// back on, before the main loop asked. This agent takes no lease after
+		// such a refusal, so it ends for one that starts afresh, rather than
+		// run on with its gate closed for good.
+		m.logf("%s; exiting", errGrantedAfterRefusal)
+		return errGrantedAfterRefusal
 	case err == nil:
 		held := m.keep(now, rec.Deployment, l)
 		m.logf("renewed the managed lease until %s", held.ExpiresAt.UTC().Format(time.RFC3339))
