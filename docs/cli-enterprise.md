@@ -917,8 +917,10 @@ It removes a sandbox that any other start of this create booted, and then runs
 the create again. A sandbox under the name that this create did not boot is left
 as it is, and the create is answered failed. A create
 that fails while the agent is stopping is not answered, and is run again in the
-same way. A create that has not started its sandbox when the agent begins to
-stop does not start it.
+same way, unless what it booted could not be removed: that create is answered
+failed, and its record stays for a remove from the Control Room to find. A
+create that has not started its sandbox when the agent begins to stop does not
+start it.
 
 A create names a sandbox and the policy it runs under: a scope, a revision and
 a digest. The agent starts the sandbox only under that policy, as its lease
