@@ -863,3 +863,24 @@ func TestManagedLeaserFetchRefusalClosesTheGate(t *testing.T) {
 		t.Errorf("the lease is still on disk: %v", err)
 	}
 }
+
+// A refusal met by a create's request, then a lease granted to the main loop,
+// as when an administrator released the host in between, ends the agent with
+// a status systemd restarts, rather than leave it running with its gate closed
+// for good.
+func TestManagedLeaserGrantedAfterARefusalRestarts(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, func(string, ...any) {})
+	s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	if _, err := ml.fetchNow(context.Background(), s.clock.now(), s.rec); !errors.Is(err, hostlease.ErrContained) {
+		t.Fatalf("err = %v, want the containment", err)
+	}
+	s.mr.answer(0, "")
+	err := ml.step(context.Background(), s.clock.now(), s.rec)
+	if !errors.Is(err, errGrantedAfterRefusal) || errors.Is(err, ErrNoRestart) {
+		t.Errorf("step = %v, want an end that a restart fixes", err)
+	}
+	if ml.usable(s.clock.now()) {
+		t.Error("the gate opened after the refusal")
+	}
+}
