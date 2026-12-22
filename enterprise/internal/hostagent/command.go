@@ -87,6 +87,7 @@ type bootInfo struct {
 type commander struct {
 	client     commandClient
 	stateDir   string
+	scan       lineScan // reads the command journal
 	deployment string
 	pub        *compsig.PublicKey
 	expect     hoststmt.CommandExpect
@@ -174,6 +175,10 @@ func (c *commander) run(ctx context.Context) {
 // checking it again would refuse its first nonce as replayed after a restart.
 // Any other command is verified, run when it passes, and journaled and
 // answered either way.
+//
+// When the journal cannot be read, whether the command was handled is not
+// known. It is then neither run nor answered, and the deployment delivers it
+// again.
 func (c *commander) handle(ctx context.Context, raw controlroom.Command) {
 	c.handleAmended(ctx, raw, func(e CommandEntry) CommandEntry { return e })
 }
@@ -181,7 +186,12 @@ func (c *commander) handle(ctx context.Context, raw controlroom.Command) {
 // handleAmended is handle with the line of a command it decides passed through
 // amend before it is journaled and answered.
 func (c *commander) handleAmended(ctx context.Context, raw controlroom.Command, amend func(CommandEntry) CommandEntry) {
-	if prev, ok := findCommand(c.stateDir, c.deployment, raw.ID); ok && !decideAgain(prev, raw) {
+	prev, seen, err := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
+	if err != nil {
+		c.logUnread(raw.ID, err)
+		return
+	}
+	if seen && !decideAgain(prev, raw) {
 		c.post(ctx, raw.ID, resultOf(prev))
 		return
 	}
@@ -195,6 +205,12 @@ func (c *commander) handleAmended(ctx context.Context, raw controlroom.Command, 
 		c.logf("ran command %s: %s %s, %s", raw.ID, entry.Op, entry.Sandbox, entry.Outcome)
 	}
 	c.post(ctx, raw.ID, resultOf(entry))
+}
+
+// logUnread says that command id was left alone because the command journal
+// could not be read.
+func (c *commander) logUnread(id string, err error) {
+	c.logf("did not run command %s: could not read the command journal: %s", id, cleanReason(err))
 }
 
 // decideAgain reports whether a command refused before is decided again when it
@@ -229,18 +245,23 @@ func (readOnlyNonces) Remember(string, time.Time) error { return nil }
 // before, is no replay, and was not first issued for an earlier sandbox of the
 // name. It spends no nonce and writes nothing, as handle decides the command
 // again. A create is ended only on a command that passes, as one ended on a
-// command that is then refused would have been stopped by nobody.
-func (c *commander) mayAct(raw controlroom.Command, began time.Time) bool {
-	if prev, ok := findCommand(c.stateDir, c.deployment, raw.ID); ok && !decideAgain(prev, raw) {
-		return false
+// command that is then refused would have been stopped by nobody. A journal
+// that cannot be read is an error, as for handle.
+func (c *commander) mayAct(raw controlroom.Command, began time.Time) (bool, error) {
+	prev, seen, err := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
+	if err != nil {
+		return false, err
+	}
+	if seen && !decideAgain(prev, raw) {
+		return false, nil
 	}
 	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
 	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
 	if err1 != nil || err2 != nil {
-		return false
+		return false, nil
 	}
 	cmd, err := hoststmt.Check(stmt, sig, c.pub, c.expect, c.now(), readOnlyNonces{c.nonces})
-	return err == nil && !wrongBoot(cmd, bootInfo{BootedAt: began})
+	return err == nil && !wrongBoot(cmd, bootInfo{BootedAt: began}), nil
 }
 
 // resultOf is the result a journal line records. The first answer to a
