@@ -4,19 +4,30 @@
 package hostagent
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
 )
 
-// kindRuntime is a sandboxRuntime that names its kind.
+// kindRuntime is a sandboxRuntime that names its kind, and its binary: bin
+// when set, else the wrapped runtime's own, else one named for the kind.
 type kindRuntime struct {
 	sandboxRuntime
 	kind string
+	bin  string
 }
 
 func (k kindRuntime) Kind() string { return k.kind }
+
+func (k kindRuntime) Bin() string {
+	if k.bin != "" {
+		return k.bin
+	}
+	if b, ok := k.sandboxRuntime.(interface{ Bin() string }); ok {
+		return b.Bin()
+	}
+	return "/usr/local/bin/" + k.kind
+}
 
 // ofKind wraps a runtime seam so that the runtime it finds names kind.
 func ofKind(rt func() (sandboxRuntime, error), kind string) func() (sandboxRuntime, error) {
@@ -25,7 +36,7 @@ func ofKind(rt func() (sandboxRuntime, error), kind string) func() (sandboxRunti
 		if err != nil {
 			return nil, err
 		}
-		return kindRuntime{r, kind}, nil
+		return kindRuntime{r, kind, ""}, nil
 	}
 }
 
@@ -35,6 +46,7 @@ func ofKind(rt func() (sandboxRuntime, error), kind string) func() (sandboxRunti
 func TestServeRefusesARuntimeOutsideTheList(t *testing.T) {
 	for _, c := range []struct {
 		kind     string
+		bin      string
 		rootless bool
 		none     bool
 		ok       bool
@@ -46,10 +58,15 @@ func TestServeRefusesARuntimeOutsideTheList(t *testing.T) {
 		{kind: "nerdctl", rootless: true, says: "rootless nerdctl"},
 		{kind: "docker", says: "docker"},
 		{kind: "podman", says: "podman"},
+		// What the nerdctl adapter reports for a binary not named docker.
+		{kind: "nerdctl", bin: "/usr/bin/podman", says: `a binary named "podman"`},
 		{kind: "", says: "names no kind"},
 		{none: true, says: "no runtime was found"},
 	} {
 		name := c.kind
+		if c.bin != "" {
+			name += " as " + c.bin
+		}
 		if c.rootless {
 			name += " rootless"
 		}
@@ -66,9 +83,10 @@ func TestServeRefusesARuntimeOutsideTheList(t *testing.T) {
 			case c.kind == "":
 				s.cfg.runtime = func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return nil }), nil }
 			default:
-				s.cfg.runtime = ofKind(func() (sandboxRuntime, error) {
-					return brigRuntime(func() map[string]bool { return nil }), nil
-				}, c.kind)
+				kind, bin := c.kind, c.bin
+				s.cfg.runtime = func() (sandboxRuntime, error) {
+					return kindRuntime{brigRuntime(func() map[string]bool { return nil }), kind, bin}, nil
+				}
 			}
 			if c.ok {
 				done, cancel := s.start(t)
@@ -81,7 +99,10 @@ func TestServeRefusesARuntimeOutsideTheList(t *testing.T) {
 				}
 				return
 			}
-			err := s.cfg.run(context.Background())
+			// Through start and ended, so a runtime wrongly accepted fails
+			// the test within ended's bound instead of hanging it.
+			done, _ := s.start(t)
+			err := ended(t, done)
 			if !errors.Is(err, ErrNoRestart) {
 				t.Fatalf("err = %v, want one a restart cannot fix", err)
 			}
