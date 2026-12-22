@@ -475,8 +475,10 @@ func lastCommand(deployment string, enrolledAt time.Time) *CommandFields {
 	if err != nil {
 		return nil
 	}
-	e, ok := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment, enrolledAt)
-	if !ok {
+	// Status shows no last command when the journal cannot be read, rather
+	// than one that a line past the failure may have followed.
+	e, ok, err := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment, enrolledAt)
+	if err != nil || !ok {
 		return nil
 	}
 	return &CommandFields{
