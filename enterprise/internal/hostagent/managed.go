@@ -143,15 +143,15 @@ type managedCommander struct {
 	// hostMu runs one host command at a time: host's nonce store reads and
 	// rewrites one file for each check, and two at once could lose a nonce.
 	hostMu sync.Mutex
-	// actMu runs one create, stop or remove at a time, whatever its
-	// sandbox: each reads and rewrites whole files that every sandbox
-	// shares, such as the session index, and two at once could lose one's
-	// change. A create holds it through its start too, since the start writes
-	// the session index once the runtime has booted the sandbox, before the
-	// wait for the guest. It is taken before the sandbox's lock, never after, so one that
-	// waits here does not hold up a kill of its own sandbox. A host command
-	// does not take it, so a kill does not wait for a slow stop or a slow
-	// boot of another sandbox.
+	// actMu runs one create, stop or remove at a time, whatever its sandbox:
+	// each reads and rewrites whole files that every sandbox shares, such as
+	// the session index, and two at once could lose one's change. A create
+	// holds it through its start too, since the start writes the session index
+	// once the runtime has booted the sandbox, before the wait for the guest.
+	// It is taken before the sandbox's lock, never after, so one that waits
+	// here does not hold up a kill of its own sandbox. A host command does not
+	// take it, so a kill does not wait for a slow stop or a slow boot of
+	// another sandbox.
 	actMu sync.Mutex
 
 	// mu guards the commands in flight, by id, the count of each class, and
