@@ -1002,6 +1002,38 @@ func TestManagedUnqueuedWhenTheGateIsClosedIsNotAnswered(t *testing.T) {
 	}
 }
 
+// An exec that finds the gate closed once it has its turn is answered failed,
+// not left for a redelivery as a stop or a remove is: its values are handed
+// out once, so a later delivery could not run it.
+func TestManagedExecWhenTheGateIsClosedIsAnswered(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	now := m.clock.now()
+	stmt := managedStmtArgs(cid("exec"), hoststmt.ManagedExec, "build-1", execArgsOf(30, nil, "true"), now, now.Add(10*time.Minute))
+	pub, err := compsig.ParsePublicKey(m.signer.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &answerLog{}
+	mc := &managedCommander{
+		client: client, journal: newManagedJournal(m.stateDir, managedConnector), pub: pub,
+		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
+		permitted: func() bool { return false },
+	}
+	mc.handle(t.Context(), delivered(cid("exec"), stmt, m.signer.Sign(stmt)))
+	if !slices.Equal(client.ids, []string{cid("exec")}) {
+		t.Fatalf("answered %q, want the exec", client.ids)
+	}
+	lines := managedJournalLines(t, m.stateDir)
+	if len(lines) == 0 {
+		t.Fatal("the exec was not journaled")
+	}
+	last := lines[len(lines)-1]
+	if last.State != managedDone || last.Result == nil || last.Result.Confirmed ||
+		!strings.Contains(last.Result.Detail, "no longer allows") {
+		t.Errorf("journaled %+v, want a failed answer naming the closed gate", last)
+	}
+}
+
 // answerLog is a managedClient that keeps the id of each result posted.
 type answerLog struct{ ids []string }
 
