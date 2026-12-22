@@ -963,11 +963,11 @@ under its state directory, and a command delivered again is answered from that
 journal rather than run twice. The journal keeps a command for a day after its
 `not_after`. It keeps a create for 30 days when it has no answer for it yet, or
 answered it only after its `not_after`, so one delivered again late is still
-looked at as follows, or gets the same answer again. It keeps a confirmed
-remove for 30 days too, so a create delivered again does not undo it. A command
-the agent was killed during is run again only while it is still valid, and an
-exec never is. For a create, the
-agent first looks at the sandbox. It confirms the create when this
+looked at as follows, or gets the same answer again. It keeps a confirmed remove
+for 30 days too, so a create delivered again does not undo it. A command the
+agent was killed during is run again only while it is still valid, and an exec
+never is. For a create, the agent first looks at the sandbox. It confirms the
+create when this
 create booted the sandbox and
 its record says that the start had finished, with the secrets delivered and the
 plugin installs over. That holds when the sandbox has stopped since: the answer
@@ -1062,8 +1062,8 @@ session is not the Control Room's, and neither the directory a person gave with
 `--workspace` nor the guest home of their run is mounted. A create is refused
 too while Brig remembers a session of its `profile@name` under another sandbox
 name, as after a run with `BRIG_NAME`: starting it would replace what Brig
-remembers of that run. `brig rm` of that session, with the same `BRIG_NAME` if it
-had one, frees the name. The guest home of a created sandbox is a directory the
+remembers of that run. `brig rm` of that session, with the same `BRIG_NAME` if
+it had one, frees the name. The guest home of a created sandbox is a directory the
 agent makes for it, empty and with mode `0700`, beside its record. Do not keep
 your own files there. A remove from the Control Room deletes it with the
 sandbox, and a create of the same name starts on a new one. A `brig rm` on the
@@ -1086,9 +1086,9 @@ under the name by then, or it cannot tell, it does nothing and answers failed.
 In both cases, whether the sandbox is there or gone, it also does nothing and
 answers failed while Brig remembers a session for the name on a home that is not
 the agent's, as after a person's own run whose sandbox went with the runtime's
-own tool: a remove would make Brig forget that session. The agent's record then stays, and the command gets the same answer
-until `brig rm` of that session drops it. An exec is never let through this
-way.
+own tool: a remove would make Brig forget that session. The agent's record
+then stays, and the command gets the same answer until `brig rm` of that
+session drops it. An exec is never let through this way.
 
 An exec names a sandbox, a timeout, and an argument list or a script, which
 runs under `sh`. It runs on hull alone: on nerdctl the agent answers that exec
