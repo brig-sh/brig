@@ -802,7 +802,10 @@ Only a kill or revoke that verifies, and that the agent has not answered
 before, ends a create. Kills and credential revokes run one at a time
 among themselves. The agent holds at most eight commands at once, not
 counting kills and credential revokes, which have a limit of eight of their
-own. A command past its limit is taken on a later poll. Exec is answered as not
+own. A command past its limit is taken on a later poll. The agent notes every
+create a poll brings before it starts any command of that poll, so a kill or
+revoke that comes with the create, or while the create is past the limit, ends
+it too. A create ended while past the limit is recorded as failed at once. Exec is answered as not
 supported yet, and nothing is run for it. A command that does not verify
 against the pinned key is answered as failed and not run. A command the agent
 has not seen before is answered as failed and not run when it reaches the host
