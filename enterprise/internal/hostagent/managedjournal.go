@@ -171,9 +171,9 @@ func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 
 // prune drops each line kept past its command's not_after plus managedKeep, or
 // plus unansweredKeep for a create accepted and never done, or done only after
-// its not_after, by rewriting the journal atomically. The agent calls it when the command loop starts and then
-// hourly. A journal it could not read to its end is left as it is: rewritten,
-// it would lose the lines after the failure.
+// its not_after, by rewriting the journal atomically. The agent calls it when
+// the command loop starts and then hourly. A journal it could not read to its
+// end is left as it is: rewritten, it would lose the lines after the failure.
 func (j *managedJournal) prune(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
