@@ -701,7 +701,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		})
 		defer releaseAct()
 	}
-	unlock := m.locks.lock(cmd.Sandbox)
+	unlock := sync.OnceFunc(m.locks.lock(cmd.Sandbox))
 	defer unlock()
 	if creating != nil {
 		creating.turned = true
@@ -774,6 +774,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		if err := m.journal.append(entry); err != nil {
 			m.logf("could not write the managed command journal: %s", cleanReason(err))
 			releaseAct()
+			unlock()
 			m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
 			return
 		}
@@ -785,8 +786,12 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	if errors.Is(ended, errCreateEnded) && !res.Confirmed {
 		creating.answer = res.Detail
 	}
-	// Released before the result is posted, so the next stop or remove does
-	// not wait for the deployment to answer.
+	// Both locks are released before the result is posted, so that no other
+	// command waits for the deployment to answer. The next create, stop or
+	// remove of this sandbox waits for the sandbox's lock while it holds actMu,
+	// so that lock held through the post would hold up those of every sandbox.
+	// It is held until the done line is written and the record of a removed
+	// sandbox is gone: a create of the name writes a new one.
 	releaseAct()
 	if res.unanswered && !killed && ctx.Err() == nil {
 		// Journaled as done, one lease request that failed, or a lease that
@@ -820,6 +825,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
 		}
 	}
+	unlock()
 	outcome := "failed"
 	if res.Confirmed {
 		outcome = "confirmed"
