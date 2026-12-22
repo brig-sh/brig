@@ -812,9 +812,9 @@ holds, and the digest must be the entry's. When the lease does not carry it, or
 no longer grants `report`, `contain` and `manage`, the agent asks for one new
 lease and looks again. When neither carries it, or the new lease does not grant
 all three, it starts nothing and answers failed with `policy_not_loaded`. Just
-before the start it checks again that the lease it holds is unexpired and grants
-all three, and answers the same way when it does not. It never takes
-another policy, or another revision, in its place, and a create that names no
+before the start it checks again that the lease it holds is unexpired, grants
+all three and still carries that entry with that digest, and answers the same
+way when it does not. It never takes another policy, or another revision, in its place, and a create that names no
 policy is answered the same way. It answers `policy_not_loaded` too for a
 policy that holds anything but egress rules, whose egress has no `default`, or
 whose `allow` list names a range that overlaps `169.254.0.0/16`. An allow-all
@@ -841,7 +841,10 @@ record. When `boots.json` holds another boot time for the name, as when a
 agent leaves the sandbox and its guest home as they are, deletes only its own
 record, and says so in the answer. A name
 already taken by a sandbox is refused: the agent does not take over or replace a
-sandbox it did not create. A stop or remove that names a sandbox the agent
+sandbox it did not create. It looks before it prepares the sandbox and again
+just before the start. A name that Brig records on another runtime, or in
+another containerd namespace or address than the agent's, is refused in the same
+way, and nothing is started. A stop or remove that names a sandbox the agent
 created as another `profile@name` is answered failed, and nothing is
 done.
 
