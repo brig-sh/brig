@@ -158,6 +158,46 @@ func TestRemoveKeepsTheHomeWhenTheSandboxStays(t *testing.T) {
 	}
 }
 
+// goneRuntime refuses to remove the sandbox and says that it is not there.
+type goneRuntime struct{ failingRuntime }
+
+func (r *goneRuntime) Exists(string) (bool, error) { return false, nil }
+
+// A sandbox the runtime could not remove goes on forwarding its ports, so
+// their record stays for brig ls. It goes with a sandbox that is gone.
+func TestRemoveKeepsThePublicationsWhenTheSandboxStays(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rt   runtime.Runtime
+		want int
+	}{
+		{"the sandbox stays", &failingRuntime{}, 1},
+		{"the sandbox is gone", &goneRuntime{}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateHome(t)
+			c := mustLoad(t, Options{})
+			bootHome(t, c)
+			port := runtime.Publication{HostPort: 8080, GuestPort: 80}
+			if _, err := runtime.RecordPublications(c.VMName, []runtime.Publication{port}); err != nil {
+				t.Fatal(err)
+			}
+
+			c.Runtime = tc.rt
+			if err := c.Remove(); err == nil {
+				t.Fatal("a failed removal was reported as success")
+			}
+			got, err := runtime.Publications(c.VMName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != tc.want {
+				t.Errorf("publications after the remove = %+v, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // The guest owns everything inside its home, including symlinks. Deleting the
 // home removes a link and leaves its host target alone.
 func TestDropEphemeralHomeDoesNotFollowGuestSymlinks(t *testing.T) {
