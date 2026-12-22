@@ -17,7 +17,8 @@ import (
 // readBack is what a containment op found after it acted: the state it read
 // back from Brig's own records, whether that state shows the op took, and a
 // line for the deployment saying why when it does not. A confirmed op needs no
-// line: the agent words one from the state for every result that has none.
+// line, unless it left something behind: the agent words one from the state
+// for every result that has none.
 type readBack struct {
 	State     string
 	Confirmed bool

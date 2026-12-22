@@ -277,3 +277,25 @@ func TestAFailedRemoveIsConfirmedOnlyWhenTheSandboxDoesNotExist(t *testing.T) {
 		})
 	}
 }
+
+// A remove whose guest home could not be deleted is confirmed, since the
+// sandbox is gone, and its detail says that the home is still on the host.
+// The home here is one brig refuses to delete, as it is outside brig's homes
+// directory: a permission error would not stop a test run as root.
+func TestAConfirmedRemoveSaysThatTheGuestHomeIsLeft(t *testing.T) {
+	state, home := t.TempDir(), t.TempDir()
+	t.Setenv("BRIG_STATE_DIR", state)
+	t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+	index := []byte(`{"ubuntu@build-1":{"home":"` + home + `","sandbox":"` + managedSandbox + `","ephemeral":true,"runtime":"hull"}}`)
+	if err := os.WriteFile(filepath.Join(state, "sessions.json"), index, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rb := sandboxOps{rt: &opsRuntime{kind: "hull"}, logf: t.Logf}.remove(managedSandbox)
+	want := "the sandbox was removed, but its guest home could not be deleted and stays on the host until the next run of that session"
+	if !rb.Confirmed || rb.State != stateAbsent || rb.Detail != want {
+		t.Errorf("read-back %+v, want confirmed, absent, with %q", rb, want)
+	}
+	if _, err := os.Stat(home); err != nil {
+		t.Errorf("the home this case is about is gone: %v", err)
+	}
+}
