@@ -550,8 +550,12 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	}
 	// The load takes seconds, and a run can take the name meanwhile. The start
 	// would then reuse that sandbox, and give it this create's secrets, or
-	// replace it. Read last, to leave as little time as can be before the
-	// start, and before the record, which would claim that sandbox.
+	// replace it, or on a name the index now records in another place boot a
+	// second guest on its home. Read last, to leave as little time as can be
+	// before the start, and before the record, which would claim that sandbox.
+	if why := m.elsewhere(cmd.Sandbox); why != "" {
+		return fail("%s", why)
+	}
 	if why := m.taken(cmd.Sandbox); why != "" {
 		return fail("%s", why)
 	}
