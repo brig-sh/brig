@@ -101,8 +101,11 @@ type containSeams struct {
 	load      func(createRequest) (*loadedSandbox, error)
 	list      func() ([]brigruntime.Instance, error)
 	elsewhere func(sandbox string) string
-	boot      func(sandbox string) bootInfo
-	sleep     func(ctx context.Context, d time.Duration) bool
+	// exists is the runtime's word on one sandbox, stopped ones included, and
+	// nil for a runtime that has none.
+	exists func(sandbox string) (bool, error)
+	boot   func(sandbox string) bootInfo
+	sleep  func(ctx context.Context, d time.Duration) bool
 }
 
 // Run is brig host report <deployment URL>, the hidden agent command. It never
@@ -339,6 +342,9 @@ func (c Config) run(ctx context.Context) error {
 	if c.contain.elsewhere == nil {
 		c.contain.elsewhere = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.recordedElsewhere
 	}
+	if ex, ok := rt.(brigruntime.Exister); ok && c.contain.exists == nil {
+		c.contain.exists = ex.Exists
+	}
 	if c.contain.list == nil {
 		c.contain.list = func() ([]brigruntime.Instance, error) {
 			if rt == nil {
@@ -434,6 +440,7 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		load:      c.contain.load,
 		list:      c.contain.list,
 		elsewhere: c.contain.elsewhere,
+		exists:    c.contain.exists,
 		records:   newSandboxRecords(stateDir, p.rec.ConnectorID),
 		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) error {
 			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)

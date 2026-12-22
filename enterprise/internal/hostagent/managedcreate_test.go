@@ -2618,3 +2618,58 @@ func TestManagedCommandsForANewerBootDoNothing(t *testing.T) {
 		}
 	}
 }
+
+// partialList is a runtime whose list leaves a stopped sandbox out, as hull's
+// does when hull ps -a fails, and that still says whether it exists.
+type partialList struct {
+	*fakeSandboxes
+	exists func(string) (bool, error)
+}
+
+func (partialList) Kind() string                       { return "hull" }
+func (p partialList) Exists(name string) (bool, error) { return p.exists(name) }
+
+// A stopped sandbox under the name that the runtime's list leaves out is
+// taken all the same, when it was there before the create and when it came
+// during the load. When the runtime cannot say, nothing is booted either.
+func TestManagedCreateRefusesATakenNameTheListLeavesOut(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		exists bool
+		err    error
+		during bool // it holds only once the sandbox is loaded
+		want   string
+	}{
+		{name: "stopped sandbox", exists: true, want: "is already on this host"},
+		{name: "stopped sandbox, during the load", exists: true, during: true, want: "is already on this host"},
+		{name: "not readable", err: errors.New("hull inspect: exit status 1"), want: "could not be read, so nothing was started: hull inspect"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			wantLoads := 0
+			if tc.during {
+				wantLoads = 1
+			}
+			rt := partialList{c.rt, func(string) (bool, error) {
+				if loads, _ := c.counts(); loads < wantLoads {
+					return false, nil
+				}
+				return tc.exists, tc.err
+			}}
+			c.cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, tc.want) {
+				t.Errorf("result %s, want failed saying %q", c.results()[0].raw, tc.want)
+			}
+			if loads, started := c.counts(); loads != wantLoads || started != 0 {
+				t.Errorf("%d loads and %d starts, want %d and none", loads, started, wantLoads)
+			}
+			if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+				t.Error("a record claims the stopped sandbox")
+			}
+		})
+	}
+}
