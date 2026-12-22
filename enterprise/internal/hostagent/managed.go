@@ -422,15 +422,20 @@ func (m *managedCommander) endHeldBack(r *runningCreate) {
 // Credentials passed in the boot environment are part of the boot, so a guest
 // that has booted holds them until the create's cleanup removes it.
 // The create fails, removes what it booted, and gives up the lock. raw is
-// verified first. It returns the create, or nil when raw ends none.
-func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) *runningCreate {
+// verified first. It returns the create, or nil when raw ends none. An error
+// is a command journal that could not be read, so whether raw ends the create
+// is not known.
+func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) (*runningCreate, error) {
 	r := m.createOf(sandbox)
-	if r == nil || !m.host.mayAct(raw, r.began) {
-		return nil
+	if r == nil {
+		return nil, nil
+	}
+	if ends, err := m.host.mayAct(raw, r.began); err != nil || !ends {
+		return nil, err
 	}
 	m.logf("command %s ends the create of %s in progress", raw.ID, sandbox)
 	r.end(errCreateEnded)
-	return r
+	return r, nil
 }
 
 // run polls until ctx ends. It returns only once every command it started
@@ -587,7 +592,14 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	// The lock is keyed by what the statement claims, before it is verified;
 	// it only orders work, and host verifies before it acts.
 	sandbox := peekClaim(stmt).Sandbox
-	ended := m.endCreate(sandbox, raw)
+	ended, err := m.endCreate(sandbox, raw)
+	if err != nil {
+		// Left here, before host reads the journal again: should that read
+		// work, the command would be refused as of an unknown sandbox while the
+		// create it did not end waits its turn, and the create would then boot.
+		m.host.logUnread(raw.ID, err)
+		return
+	}
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
 	m.endHeldBack(ended)
