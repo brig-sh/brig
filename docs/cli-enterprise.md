@@ -746,8 +746,9 @@ Sandboxes show up once runs on the host use the managed record.
 
 It serves the runtimes whose sandbox networking it is built against: hull,
 and nerdctl run as root, so on nerdctl the agent must run as root. On rootless
-nerdctl, on docker (a fallback to docker included), on any other runtime, or
-with none, it says which runtime it found and exits `78`.
+nerdctl, on docker (a fallback to docker included), on a runtime binary not
+named `nerdctl` that Brig drives as nerdctl, such as podman, on any other
+runtime, or with none, it says which runtime it found and exits `78`.
 
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
