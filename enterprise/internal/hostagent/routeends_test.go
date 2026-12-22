@@ -8,12 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -288,5 +292,126 @@ func TestTheBootRecordCarriesTheRelaxation(t *testing.T) {
 	}
 	if r := rec.Relaxation; r == nil || r.ID != relaxID || !r.NotAfter.Equal(routesNotAfter) || len(r.Routes) != 1 || r.Routes[0].Name != "forge" || r.Routes[0].Digest != routeDigestA {
 		t.Errorf("relaxation = %+v", rec.Relaxation)
+	}
+}
+
+// The end of one route says nothing of another: while one still fails, an end
+// is owed, though the other went through after it.
+func TestOneRoutesEndDoesNotHideAnothersFailure(t *testing.T) {
+	r := newRouteEnv(t)
+	down := map[string]bool{"forge": true}
+	r.re.end = func(_, route string) error {
+		r.asked = append(r.asked, route)
+		if down[route] {
+			return errors.New("the broker did not answer")
+		}
+		return nil
+	}
+	r.keepRelaxed(t, testNow, nil)
+	// forge is asked first and tracker second, so the success comes last.
+	r.re.step(testNow, r.rec)
+	if fmt.Sprint(r.asked) != "[forge tracker]" || !r.re.pending(testNow) {
+		t.Fatalf("asked = %v, pending = %v, want the end of forge still owed", r.asked, r.re.pending(testNow))
+	}
+	r.re.step(at(1), r.rec)
+	if len(r.logs) != 2 {
+		t.Errorf("logs = %q, want the failure logged once", r.logs)
+	}
+	down["forge"] = false
+	r.re.step(at(2), r.rec)
+	if fmt.Sprint(r.asked) != "[forge tracker forge forge]" || r.re.pending(at(2)) {
+		t.Errorf("asked = %v, pending = %v", r.asked, r.re.pending(at(2)))
+	}
+}
+
+// A route the broker does not have is not asked for again and holds off no
+// idle exit. A sandbox the broker does not know is asked for again: it may
+// register again, and its routes with it.
+func TestARouteTheBrokerDoesNotHaveIsNotAskedAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		kind  string
+		asked int
+	}{
+		"no such route":   {injector.RefusalNoRoute, 2},
+		"no such sandbox": {"", 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRouteEnv(t)
+			r.err = fmt.Errorf("ending: %w", &injector.RefusedError{Status: http.StatusNotFound, Kind: tc.kind, Message: "not there"})
+			r.keepRelaxed(t, testNow, nil)
+			r.re.step(testNow, r.rec)
+			r.re.step(at(1), r.rec)
+			if again := tc.asked == 4; len(r.asked) != tc.asked || r.re.pending(at(1)) != again {
+				t.Errorf("asked = %v, pending = %v, want %d asked", r.asked, r.re.pending(at(1)), tc.asked)
+			}
+			if slices.ContainsFunc(r.logs, func(l string) bool { return strings.Contains(l, "ended the route") }) {
+				t.Errorf("logs = %q, which say a route was ended", r.logs)
+			}
+		})
+	}
+}
+
+// A gate that fails for a passing reason ends the agent and not the routes,
+// which would not come back. One that fails because the relaxation is lost,
+// here with the lease, ends them.
+func TestAPassingGateFailureKeepsTheRoutes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail func(t *testing.T, e *env, unread *atomic.Bool)
+		want string
+	}{
+		"the machine id cannot be read": {func(_ *testing.T, _ *env, unread *atomic.Bool) { unread.Store(true) }, "[]"},
+		"the lease is gone": {func(t *testing.T, e *env, _ *atomic.Bool) {
+			if err := e.leases.Forget(e.deployment); err != nil {
+				t.Error(err)
+			}
+		}, "[brig-a/forge brig-a/tracker]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _, srv := startAgentRoom(t)
+			defer srv.Close()
+			journal(t, e.stateDir, "brig-a", e.deployment)
+			e.keepRelaxed(t, testNow, bothBlock())
+			rt := &swappingBrig{brigRuntime: func() map[string]bool { return map[string]bool{"brig-a": true} }}
+			cfg := e.config(srv, rt.brigRuntime)
+			cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+			cfg.GateEvery = 5 * time.Millisecond
+			relax := bootedRoutes()
+			cfg.boots = func() map[string]bootInfo {
+				return map[string]bootInfo{"brig-a": {BootedAt: testBoot, Relaxation: &relax}}
+			}
+			var unread atomic.Bool
+			cfg.MachineID = func() (string, error) {
+				if unread.Load() {
+					return "", errors.New("busy")
+				}
+				return testMachine, nil
+			}
+			var mu sync.Mutex
+			asked := []string{}
+			cfg.endRoute = func(sandbox, route string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				asked = append(asked, sandbox+"/"+route)
+				return nil
+			}
+			start := time.Now()
+			cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+			done := make(chan struct{})
+			go func() { cfg.run(context.Background()); close(done) }()
+			if !waitFor(t, func() bool { s, _ := rt.seen(); return len(s) > 0 }) {
+				t.Fatal("the agent never took a step")
+			}
+			tc.fail(t, e, &unread)
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatal("the agent did not stop after its gate failed")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if fmt.Sprint(asked) != tc.want {
+				t.Errorf("asked = %v, want %s", asked, tc.want)
+			}
+		})
 	}
 }

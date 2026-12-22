@@ -4,19 +4,24 @@
 package hostagent
 
 import (
+	"errors"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // relaxedBoot is one boot of a sandbox that a relaxation let have routes of
 // its Brigfile, from its boot record.
 type relaxedBoot struct {
-	at     time.Time
-	relax  wrap.BootRelaxation
-	ended  map[string]bool
-	failed string
+	at    time.Time
+	relax wrap.BootRelaxation
+	ended map[string]bool
+	// failed is why the last end of a route failed, by route, for the ones
+	// that are still to be ended. Kept for the boot as a whole, the end of
+	// one route hid that another was still served.
+	failed map[string]string
 }
 
 // routeEnder ends the routes a relaxation let a sandbox start with when the
@@ -51,7 +56,7 @@ func (e *routeEnder) take(now time.Time) map[string]relaxedBoot {
 	mine := e.booted()
 	for name, b := range mine {
 		if k := e.known[name]; k == nil || !k.at.Equal(b.at) {
-			b.ended = map[string]bool{}
+			b.ended, b.failed = map[string]bool{}, map[string]string{}
 			e.known[name] = &b
 		}
 	}
@@ -97,15 +102,26 @@ func (e *routeEnder) step(now time.Time, rec hostlease.HostRecord) {
 	}
 }
 
-// settle records the answer to an end.
+// settle records the answer to an end. A broker that says it has no such route
+// serves none, and asking again changes nothing: the route counts as ended, or
+// it would be asked each step and hold off the idle exit until not_after. Any
+// other error is asked again, a sandbox the broker does not know among them:
+// it registers again with its next run, its routes with it.
 func (e *routeEnder) settle(name string, k *relaxedBoot, route string, err error) {
-	if err == nil {
-		k.ended[route], k.failed = true, ""
+	var ref *injector.RefusedError
+	noRoute := errors.As(err, &ref) && ref.Kind == injector.RefusalNoRoute
+	if err == nil || noRoute {
+		k.ended[route] = true
+		delete(k.failed, route)
+		if noRoute {
+			e.logf("the credential broker serves no route %s of %s, so there is none to end", route, name)
+			return
+		}
 		e.logf("ended the route %s of %s: its relaxation is over", route, name)
 		return
 	}
-	if reason := cleanReason(err); k.failed != reason {
-		k.failed = reason
+	if reason := cleanReason(err); k.failed[route] != reason {
+		k.failed[route] = reason
 		e.logf("could not end the route %s of %s: %s; trying again, and the credential broker ends it at %s",
 			route, name, reason, k.relax.NotAfter.UTC().Format(time.RFC3339))
 	}
@@ -118,7 +134,7 @@ func (e *routeEnder) pending(now time.Time) bool {
 		return false
 	}
 	for _, k := range e.known {
-		if k.failed != "" && now.Before(k.relax.NotAfter) {
+		if len(k.failed) > 0 && now.Before(k.relax.NotAfter) {
 			return true
 		}
 	}

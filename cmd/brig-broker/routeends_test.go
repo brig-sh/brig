@@ -206,14 +206,20 @@ func TestEndRoutesIsStrict(t *testing.T) {
 		req    injector.EndRoutesRequest
 		status int
 		want   string
+		kind   string
 	}{
-		{"brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic", "nope"}}, http.StatusNotFound, `no route "nope"`},
-		{"brig-b", injector.EndRoutesRequest{Routes: []string{"anthropic"}}, http.StatusNotFound, "not registered"},
-		{"brig-a", injector.EndRoutesRequest{}, http.StatusBadRequest, "names no route"},
-		{"brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"}, By: "a\nb"}, http.StatusBadRequest, "one line"},
+		{"brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic", "nope"}}, http.StatusNotFound, `no route "nope"`, injector.RefusalNoRoute},
+		{"brig-b", injector.EndRoutesRequest{Routes: []string{"anthropic"}}, http.StatusNotFound, "not registered", ""},
+		{"brig-a", injector.EndRoutesRequest{}, http.StatusBadRequest, "names no route", ""},
+		{"brig-a", injector.EndRoutesRequest{Routes: []string{"anthropic"}, By: "a\nb"}, http.StatusBadRequest, "one line", ""},
 	} {
 		_, err := r.client.EndRoutes(c.id, c.req)
 		wantRefusal(t, err, c.status, c.want)
+		// Only the missing route is a refusal that asking again cannot change.
+		var ref *injector.RefusedError
+		if !errors.As(err, &ref) || ref.Kind != c.kind {
+			t.Errorf("EndRoutes = %v, want a refusal of kind %q", err, c.kind)
+		}
 	}
 	r.wantServed(t, "anthropic", token)
 	if _, err := os.Lstat(filepath.Join(r.dir, injector.RouteEndsName)); !errors.Is(err, os.ErrNotExist) {

@@ -570,6 +570,15 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			np, ok, reason, transient := g.examine(&held)
 			if !ok {
 				logf("stopping: %s", reason)
+				if transient {
+					// Nothing says the relaxation is over, and an ended route
+					// does not come back: the broker holds the end against a
+					// registration with the same not_after. The next agent
+					// ends the routes its lease no longer holds, and the
+					// broker ends them at not_after. The egress is put back
+					// all the same, since that agent can swap it in again.
+					rx.routes = nil
+				}
 				c.releaseAndSend(ctx, rs, rx)
 				return gateError(reason, transient)
 			}
