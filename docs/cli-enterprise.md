@@ -836,9 +836,10 @@ all three, it starts nothing and answers failed with `policy_not_loaded`. The
 same answer, with the reason, goes to a create whose request the Control Room
 refuses because it cannot lease the host now (`host_not_leasable`), or answers
 with a lease that does not verify. Just
-before the start it checks again that the lease it holds is unexpired, grants
-all three and still carries that entry with that digest, and answers the same
-way when it does not. When the request brings no lease, because it timed out,
+before the start it checks again that the lease it holds still carries that
+entry with that digest, and answers the same way when it does not. When that
+lease has expired by then, or no longer grants all three, the agent starts
+nothing and does not answer, as below. When the request brings no lease, because it timed out,
 the Control Room was out of reach or it answered another error, the agent starts
 nothing and does not answer: the command stays accepted in the journal, and the
 create runs again when the Control Room delivers it again, while it is still
