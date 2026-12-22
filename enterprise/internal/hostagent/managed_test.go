@@ -1461,8 +1461,8 @@ func TestManagedJournalKeepsAnUnansweredCreate(t *testing.T) {
 
 // A create done only after its not_after keeps both its lines for 30 days,
 // however soon after it that was: pruned after a day, a create confirmed late
-// whose answer was lost would be answered expired. A stop or a remove done
-// late, or a create done at its not_after, is kept for a day as before.
+// whose answer was lost would be answered expired. A stop done late, or a
+// create done at its not_after, is kept for a day as before.
 func TestManagedJournalKeepsACreateDoneLate(t *testing.T) {
 	j := newManagedJournal(t.TempDir(), managedConnector)
 	day := 24 * time.Hour
@@ -1473,7 +1473,7 @@ func TestManagedJournalKeepsACreateDoneLate(t *testing.T) {
 		{"hour", hoststmt.ManagedCreate, time.Hour},
 		{"days", hoststmt.ManagedCreate, 3 * day},
 		{"in-time", hoststmt.ManagedCreate, 0},
-		{"remove", hoststmt.ManagedRemove, 3 * day},
+		{"stop", hoststmt.ManagedStop, 3 * day},
 	} {
 		for _, e := range []managedEntry{
 			{State: managedAccepted, Time: testNow.Add(-time.Minute)},
@@ -1507,7 +1507,7 @@ func TestManagedJournalKeepsACreateDoneLate(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		for _, id := range []string{"hour", "days", "in-time", "remove"} {
+		for _, id := range []string{"hour", "days", "in-time", "stop"} {
 			want := 0
 			if slices.Contains(step.kept, id) {
 				want = 2
@@ -1515,6 +1515,35 @@ func TestManagedJournalKeepsACreateDoneLate(t *testing.T) {
 			if lines[id] != want {
 				t.Errorf("%s after not_after: %d lines of %s, want %d", step.at, lines[id], id, want)
 			}
+		}
+	}
+}
+
+// The done line of a confirmed remove is kept for 30 days past its not_after,
+// however early it was done, so that a create delivered again within them still
+// finds it. A remove that was not confirmed goes after a day.
+func TestManagedJournalKeepsAConfirmedRemove(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	day := 24 * time.Hour
+	since := testNow.Add(-time.Hour)
+	for _, confirmed := range []bool{true, false} {
+		if err := j.append(managedEntry{Time: since, ID: fmt.Sprint(confirmed), State: managedDone, Kind: hoststmt.ManagedRemove,
+			Sandbox: fmt.Sprint("brig-ubuntu-", confirmed), NotAfter: testNow, Result: &managedResult{Confirmed: confirmed}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		kept bool
+	}{{day, true}, {30*day - time.Second, true}, {30 * day, false}} {
+		if err := j.prune(testNow.Add(step.at)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := j.removedSince("brig-ubuntu-true", since); err != nil || got != step.kept {
+			t.Errorf("%s after not_after: the confirmed remove is found %v (%v), want %v", step.at, got, err, step.kept)
+		}
+		if _, ok, err := j.find("false"); err != nil || ok {
+			t.Errorf("%s after not_after: the remove that was not confirmed is kept %v (%v)", step.at, ok, err)
 		}
 	}
 }

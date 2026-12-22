@@ -40,6 +40,10 @@ const managedKeep = 24 * time.Hour
 // answer may have been lost, and by managedKeep the next prune could drop them
 // at once: a create confirmed late would then be answered expired when it is
 // delivered again, while its sandbox runs.
+//
+// The done line of a confirmed remove is kept as long too: it is what keeps
+// such a create, delivered again and still valid, from booting the sandbox
+// after the Control Room was told that it is gone. See removedSince.
 const unansweredKeep = 30 * 24 * time.Hour
 
 // managedEntry is one line of a managed host's command journal. It never
@@ -54,6 +58,12 @@ type managedEntry struct {
 	Nonce    string         `json:"nonce"`
 	NotAfter time.Time      `json:"not_after"`
 	Result   *managedResult `json:"result,omitempty"`
+}
+
+// confirmedRemove reports whether e is the done line of a remove that was
+// confirmed.
+func (e managedEntry) confirmedRemove() bool {
+	return e.Kind == hoststmt.ManagedRemove && e.State == managedDone && e.Result != nil && e.Result.Confirmed
 }
 
 // managedJournal is the replay guard of a managed host's commands. The
@@ -179,8 +189,7 @@ func (j *managedJournal) removedSince(sandbox string, since time.Time) (bool, er
 	found := false
 	_, err := j.scan(j.path(), 0, func(b []byte) bool {
 		var line managedEntry
-		found = json.Unmarshal(b, &line) == nil && line.Kind == hoststmt.ManagedRemove && line.Sandbox == sandbox &&
-			line.State == managedDone && line.Result != nil && line.Result.Confirmed && !line.Time.Before(since)
+		found = json.Unmarshal(b, &line) == nil && line.Sandbox == sandbox && line.confirmedRemove() && !line.Time.Before(since)
 		return !found
 	})
 	return found, err
@@ -188,7 +197,7 @@ func (j *managedJournal) removedSince(sandbox string, since time.Time) (bool, er
 
 // prune drops each line kept past its command's not_after plus managedKeep, or
 // plus unansweredKeep for a create accepted and never done, or done only after
-// its not_after, by rewriting the journal atomically. The agent calls it when
+// its not_after, and for a confirmed remove, by rewriting the journal atomically. The agent calls it when
 // the command loop starts and then hourly. A journal it could not read to its
 // end is left as it is: rewritten, it would lose the lines after the failure.
 func (j *managedJournal) prune(now time.Time) error {
@@ -238,6 +247,9 @@ func (j *managedJournal) prune(now time.Time) error {
 // which costs a line and changes no answer.
 func keepFor(line managedEntry, doneAt time.Time, done bool) time.Duration {
 	if line.Kind == hoststmt.ManagedCreate && (!done || doneAt.After(line.NotAfter)) {
+		return unansweredKeep
+	}
+	if line.confirmedRemove() {
 		return unansweredKeep
 	}
 	return managedKeep

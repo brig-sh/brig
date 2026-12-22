@@ -452,7 +452,8 @@ func (m *managedCommander) run(ctx context.Context) {
 	grantRefused := false
 	for ctx.Err() == nil {
 		// Pruned at start and then hourly, so a long-lived agent's journal,
-		// which find reads whole, stays at about a day of commands.
+		// which find reads whole, stays at about a day of commands and what
+		// unansweredKeep keeps for longer.
 		if now := m.now(); pruned.IsZero() || now.Sub(pruned) >= journalPruneEvery {
 			pruned = now
 			if err := m.journal.prune(now); err != nil {
