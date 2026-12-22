@@ -2454,3 +2454,124 @@ func TestManagedCreateRefusedALeaseIsPolicyNotLoaded(t *testing.T) {
 		})
 	}
 }
+
+// hasResult reports whether id was answered, confirmed or not.
+func (c *createEnv) hasResult(id string) bool {
+	return slices.ContainsFunc(c.results(), func(r roomResult) bool { return r.id == id })
+}
+
+// kill is a kill of ubuntu@build-1 under id.
+func (c *createEnv) kill(t *testing.T, id string) controlroom.Command {
+	t.Helper()
+	stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": hoststmt.OpKill})
+	return delivered(id, stmt, c.signer.Sign(stmt))
+}
+
+// A kill sent while a create of its sandbox waits its turn behind a slow stop
+// of another sandbox ends the create: when its turn comes it fails and boots
+// nothing. That holds too when the agent is told to stop meanwhile, so the next
+// agent does not boot it either.
+func TestManagedKillEndsAQueuedCreate(t *testing.T) {
+	for _, stopping := range []bool{false, true} {
+		t.Run(fmt.Sprintf("agent stopping %v", stopping), func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			c.created(t, "build-2")
+			release := make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			c.mu.Lock()
+			c.release = release
+			c.mu.Unlock()
+			done, cancel := c.start(t)
+			defer free()
+			c.deliver(c.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-2"))
+			if !waitFor(t, func() bool { return len(c.ops()) == 1 }) {
+				t.Fatalf("the stop did not start:\n%s", c.out)
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			polled := c.polls()
+			c.deliver(cmd)
+			// The create waits with nothing logged, so many polls after its
+			// delivery are what shows that the agent has it.
+			if !waitFor(t, func() bool { return c.polls() >= polled+50 }) {
+				t.Fatal("the create was not taken")
+			}
+			c.deliver(c.kill(t, "k1"))
+			if !waitFor(t, func() bool { return c.logged("ends the create of "+managedSandbox) && c.hasResult("k1") }) {
+				t.Fatalf("the kill did not end the queued create:\n%s", c.out)
+			}
+			if stopping {
+				cancel()
+			}
+			free()
+			if !stopping && !waitFor(t, func() bool { return c.hasResult(cid("c1")) }) {
+				t.Fatalf("the create was not answered:\n%s", c.out)
+			}
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			e, ok, err := newManagedJournal(c.stateDir, managedConnector).find(cid("c1"))
+			if err != nil || !ok || e.State != managedDone || e.Result == nil || e.Result.Confirmed ||
+				!strings.Contains(e.Result.Detail, errCreateEnded.Error()) {
+				t.Errorf("journal holds %+v (%v), want the create done, failed for the kill", e, err)
+			}
+			if _, started := c.counts(); started != 0 {
+				t.Errorf("%d starts, want none", started)
+			}
+		})
+	}
+}
+
+// A second create of a sandbox does not take the place of the first in
+// progress: it is answered failed at once and for good, and a kill still ends
+// the first. One accepted by an earlier agent is left for its next delivery,
+// as what it booted then may be running.
+func TestManagedSecondCreateOfASandboxIsRefused(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	waiting, free := c.startAndWait(t)
+	seen, stmt := c.createCommand(cid("c3"), "policy:web", 1, specDigest(webSpec))
+	now := c.clock.now()
+	if err := newManagedJournal(c.stateDir, managedConnector).append(managedEntry{Time: now, ID: cid("c3"), State: managedAccepted,
+		Kind: hoststmt.ManagedCreate, Sandbox: managedSandbox, Nonce: nonceOf(t, stmt), NotAfter: now.Add(10 * time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	done, cancel := c.start(t)
+	defer free()
+	first, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(first)
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the create did not start:\n%s", c.out)
+	}
+	second, _ := c.createCommand(cid("c2"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(second, seen)
+	if !waitFor(t, func() bool {
+		return c.hasResult(cid("c2")) && c.logged("did not run managed command "+cid("c3")+": another create of "+managedSandbox)
+	}) {
+		t.Fatalf("the later creates were not turned away:\n%s", c.out)
+	}
+	c.deliver(c.kill(t, "k1"))
+	ok := waitFor(t, func() bool { return c.hasResult(cid("c1")) && c.hasResult("k1") })
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the kill did not end the first create:\n%s", c.out)
+	}
+	for id, want := range map[string]string{cid("c1"): errCreateEnded.Error(), cid("c2"): "another create of the sandbox"} {
+		e, _, err := newManagedJournal(c.stateDir, managedConnector).find(id)
+		if err != nil || e.State != managedDone || e.Result == nil || e.Result.Confirmed || !strings.Contains(e.Result.Detail, want) {
+			t.Errorf("journal holds %+v for %s (%v), want it failed saying %q", e, id, err, want)
+		}
+	}
+	if e, _, _ := newManagedJournal(c.stateDir, managedConnector).find(cid("c3")); e.State != managedAccepted {
+		t.Errorf("the create accepted before was journaled %+v, want it left accepted", e)
+	}
+	if loads, _ := c.counts(); loads != 1 {
+		t.Errorf("%d loads, want the first create's alone", loads)
+	}
+}
