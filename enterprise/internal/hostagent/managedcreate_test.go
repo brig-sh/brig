@@ -1944,3 +1944,269 @@ func TestManagedCreateLeavesAnotherRunsSandbox(t *testing.T) {
 		})
 	}
 }
+
+// diedDuring leaves what an agent that died during a create of ubuntu@build-1
+// leaves, the create accepted and its sandbox booted now and running, and
+// returns the create to deliver again.
+func (c *createEnv) diedDuring(t *testing.T) controlroom.Command {
+	t.Helper()
+	cmd, stmt := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	now := c.clock.now()
+	if err := newManagedJournal(c.stateDir, managedConnector).append(managedEntry{Time: now, ID: cid("c1"), State: managedAccepted,
+		Kind: hoststmt.ManagedCreate, Sandbox: managedSandbox, Nonce: nonceOf(t, stmt), NotAfter: now.Add(10 * time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := newSandboxRecords(c.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("c1"),
+		Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1", Policy: "policy:web", PolicyRevision: 1,
+		PolicyDigest: specDigest(webSpec), BootedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	c.boots[managedSandbox] = bootInfo{BootedAt: now}
+	journalBoot(t, c.stateDir, managedSandbox, c.deployment, hostlease.FormatBootedAt(now))
+	c.rt.set(managedSandbox, "running")
+	return cmd
+}
+
+// containedDetail is what a create says that was not run again for a kill.
+const containedDetail = "a kill or a credential revoke of the sandbox came after the create began, so it was not booted again"
+
+// checkNotBootedAgain checks that the create c1 was journaled as done, failed
+// with containedDetail, and that nothing was started or left behind.
+func (c *createEnv) checkNotBootedAgain(t *testing.T) {
+	t.Helper()
+	lines := managedJournalLines(t, c.stateDir)
+	if n := len(lines); n != 2 || lines[n-1].State != managedDone || lines[n-1].Result == nil ||
+		lines[n-1].Result.Confirmed || !strings.Contains(lines[n-1].Result.Detail, containedDetail) {
+		t.Errorf("journal = %+v, want the create done, failed for the kill", lines)
+	}
+	if _, started := c.counts(); started != 0 {
+		t.Errorf("%d starts, want none", started)
+	}
+	if up, _ := c.rt.Running(managedSandbox); up {
+		t.Error("the sandbox runs")
+	}
+	if got := c.ops(); !slices.Equal(got, []string{"remove " + managedSandbox}) {
+		t.Errorf("ops = %q, want one remove", got)
+	}
+	if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+		t.Errorf("the record is still there (%v)", err)
+	}
+}
+
+// A kill or a credential revoke that the next agent runs before a create an
+// agent died during is delivered again ends that create: what it booted is
+// removed and it does not boot again, though it is still valid.
+func TestManagedKillBeforeARedeliveredCreateIsNotUndone(t *testing.T) {
+	for _, tc := range []struct {
+		name, op string
+		back     readBack
+		state    string // what the runtime lists after the op
+	}{
+		{"kill", hoststmt.OpKill, readBack{State: stateStopped, Confirmed: true}, stateStopped},
+		{"kill not confirmed", hoststmt.OpKill, readBack{State: stateRunning, Detail: "still running"}, stateRunning},
+		{"credential revoke", hoststmt.OpRevokeCredentials, readBack{State: stateRevoked, Confirmed: true}, stateRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			create := c.diedDuring(t)
+			act := func(sandbox string) readBack {
+				c.rt.set(sandbox, tc.state)
+				return tc.back
+			}
+			c.cfg.contain.kill = act
+			c.cfg.contain.revoke = func(sandbox, _ string) readBack { return act(sandbox) }
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": tc.op})
+			c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if r := c.results()[0]; r.id != "k1" || r.payload.Confirmed != tc.back.Confirmed || r.payload.Result.Refused != "" {
+				t.Fatalf("the %s was answered %s, want it run", tc.op, r.raw)
+			}
+			c.runDelivering(t, func() bool { return len(c.results()) == 2 }, create)
+			if got := managedPayload(t, c.results()[1]); got.Confirmed || !strings.Contains(got.Detail, containedDetail) {
+				t.Errorf("the create was answered %s, want failed for the %s", c.results()[1].raw, tc.op)
+			}
+			c.checkNotBootedAgain(t)
+		})
+	}
+}
+
+// Only a kill or a credential revoke of the sandbox that was run since the
+// create began keeps the create from running again. With no boot in the
+// record, the create began when it was accepted. A journal that cannot be read
+// does not show that no kill was run, so nothing boots then either.
+func TestManagedRedeliveredCreateLooksForAKillSinceItBegan(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		alter    func(*CommandEntry)
+		noRecord bool
+		planted  bool // the journal is a link
+		boots    bool
+	}{
+		{name: "run at the boot"},
+		{name: "run since it was accepted, no record", noRecord: true},
+		{name: "run before the boot", alter: func(e *CommandEntry) { e.Time = e.Time.Add(-time.Second) }, boots: true},
+		{name: "run before it was accepted, no record", alter: func(e *CommandEntry) { e.Time = e.Time.Add(-time.Second) }, noRecord: true, boots: true},
+		{name: "refused", alter: func(e *CommandEntry) { e.Outcome, e.Reason = OutcomeRefused, reasonWrongBoot }, boots: true},
+		{name: "of another sandbox", alter: func(e *CommandEntry) { e.Sandbox = "brig-ubuntu-build-2" }, boots: true},
+		{name: "for another deployment", alter: func(e *CommandEntry) { e.Deployment = "https://other.example.com" }, boots: true},
+		{name: "journal not readable", planted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			create := c.diedDuring(t)
+			c.rt.set(managedSandbox, stateStopped)
+			if tc.noRecord {
+				c.rt.set(managedSandbox, "")
+				if err := newSandboxRecords(c.stateDir, managedConnector).remove(managedSandbox); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e := CommandEntry{Time: c.clock.now(), Deployment: c.deployment, ID: "k1", Op: hoststmt.OpKill,
+				Sandbox: managedSandbox, Outcome: OutcomeConfirmed, State: stateStopped, Detail: "stopped"}
+			if tc.alter != nil {
+				tc.alter(&e)
+			}
+			if tc.planted {
+				if err := os.Symlink(filepath.Join(t.TempDir(), "outside"), commandsJournal(c.stateDir)); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := appendCommand(c.stateDir, e); err != nil {
+				t.Fatal(err)
+			}
+			c.clock.add(time.Minute)
+			c.deliver(create)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if got := managedPayload(t, c.results()[0]); got.Confirmed != tc.boots || (!tc.boots && !strings.Contains(got.Detail, "not booted again")) {
+				t.Errorf("result %s, want confirmed %v", c.results()[0].raw, tc.boots)
+			}
+			if _, started := c.counts(); (started == 1) != tc.boots {
+				t.Errorf("%d starts, want a start: %v", started, tc.boots)
+			}
+		})
+	}
+}
+
+// A create that a kill keeps from running again is journaled as done even when
+// the agent is told to stop meanwhile.
+func TestManagedCreateNotRunAgainForAKillIsDoneDuringAStop(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	create := c.diedDuring(t)
+	c.rt.set(managedSandbox, stateStopped)
+	if err := appendCommand(c.stateDir, CommandEntry{Time: c.clock.now(), Deployment: c.deployment, ID: "k1", Op: hoststmt.OpKill,
+		Sandbox: managedSandbox, Outcome: OutcomeConfirmed, State: stateStopped, Detail: "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	removing, stopped := make(chan struct{}), make(chan struct{})
+	remove := c.cfg.contain.remove
+	c.cfg.contain.remove = func(sandbox string) readBack {
+		close(removing)
+		<-stopped
+		return remove(sandbox)
+	}
+	done, cancel := c.start(t)
+	c.deliver(create)
+	select {
+	case <-removing:
+	case <-time.After(10 * time.Second):
+		close(stopped)
+		t.Fatalf("the reconcile did not get to its remove:\n%s", c.out)
+	}
+	cancel()
+	close(stopped)
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	c.checkNotBootedAgain(t)
+}
+
+// A kill that arrives while the next agent runs a create again is judged
+// against when the create first began, not against when this agent took it up:
+// one first issued since then ends the create, however long before this agent
+// it was, and one of an earlier sandbox of the name does not.
+func TestManagedKillEndsACreateRunAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		issued time.Duration // when the kill was first issued, from the boot
+		record string        // "early" holds a boot before the accepted line, "none" is no record
+		ends   bool
+	}{
+		{name: "issued after the boot", issued: 2 * time.Minute, ends: true},
+		{name: "issued after it was accepted, no record", issued: 2 * time.Minute, record: "none", ends: true},
+		{name: "issued after a boot earlier than the accepted line", issued: -4 * time.Minute, record: "early", ends: true},
+		{name: "issued long before it began", issued: -4 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			booted := c.clock.now()
+			create := c.diedDuring(t)
+			records := newSandboxRecords(c.stateDir, managedConnector)
+			switch tc.record {
+			case "none":
+				c.rt.set(managedSandbox, "")
+				if err := records.remove(managedSandbox); err != nil {
+					t.Fatal(err)
+				}
+			case "early":
+				rec, _, err := records.read(managedSandbox)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec.BootedAt = booted.Add(-5 * time.Minute)
+				c.boots[managedSandbox] = bootInfo{BootedAt: rec.BootedAt}
+				if err := records.write(rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waiting, free := c.startAndWait(t)
+			c.clock.add(5 * time.Minute)
+			now := c.clock.now()
+			done, cancel := c.start(t)
+			defer free()
+			c.deliver(create)
+			select {
+			case <-waiting:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the create did not start again:\n%s", c.out)
+			}
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox,
+				"command_issued_at": booted.Add(tc.issued).Format(time.RFC3339), "issued_at": now.Format(time.RFC3339),
+				"expires_at": now.Add(2 * time.Minute).Format(time.RFC3339)})
+			polled := c.polls()
+			c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+			ok := true
+			if !tc.ends {
+				// The kill waits for the create with nothing logged, so many
+				// polls after its delivery show that the agent has it.
+				ok = waitFor(t, func() bool { return c.polls() >= polled+50 })
+				free()
+			}
+			ok = ok && waitFor(t, func() bool { return len(c.results()) == 2 })
+			cancel()
+			free()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("not both were answered: %+v\n%s", c.results(), c.out)
+			}
+			r := c.results()[0]
+			got := managedPayload(t, r)
+			if r.id != cid("c1") || got.Confirmed == tc.ends || (tc.ends && !strings.Contains(got.Detail, errCreateEnded.Error())) {
+				t.Errorf("first answer %s for %s, want the create, ended %v", r.raw, r.id, tc.ends)
+			}
+			if up, _ := c.rt.Running(managedSandbox); up == tc.ends {
+				t.Errorf("the sandbox runs: %v, want %v", up, !tc.ends)
+			}
+			if _, kept, err := records.read(managedSandbox); kept == tc.ends || err != nil {
+				t.Errorf("the record is there: %v (%v), want %v", kept, err, !tc.ends)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 2 || lines[1].State != managedDone {
+				t.Errorf("journal = %+v, want the create accepted and done", lines)
+			}
+		})
+	}
+}
