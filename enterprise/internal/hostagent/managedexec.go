@@ -135,8 +135,37 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 		if brigruntime.ReadsForItself(v.Name) {
 			return nil, fmt.Errorf("the environment variable %q cannot be passed without its value on a command line, so nothing was run", v.Name)
 		}
+		if changesHostProcess(v.Name) {
+			return nil, fmt.Errorf("the environment variable %q would also change how the runtime runs on the host, so nothing was run", v.Name)
+		}
 	}
 	return argv, nil
+}
+
+// changesHostProcess reports whether a variable of this name changes how a
+// host process loads or behaves. A value reaches the guest through hull's own
+// environment on the host, so such a name would act on hull too: an
+// LD_PRELOAD could load a library the guest wrote into a host process. The
+// names the runtime reads for itself, such as HOME, are not repeated here:
+// see ReadsForItself.
+func changesHostProcess(name string) bool {
+	switch name {
+	case "GLIBC_TUNABLES",
+		"GODEBUG", "GOTRACEBACK", "GOGC", "GOMEMLIMIT", "GOMAXPROCS",
+		"SSL_CERT_FILE", "SSL_CERT_DIR":
+		return true
+	}
+	// Programs read the proxy settings in either case.
+	switch strings.ToUpper(name) {
+	case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY":
+		return true
+	}
+	for _, prefix := range []string{"LD_", "DYLD_", "HULL_", "BRIG_", "MALLOC_"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // execJob is the job of an exec whose values passed CheckEnv.

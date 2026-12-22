@@ -1884,6 +1884,15 @@ value, or one that the command prints encoded, is not caught, so it reaches the
 output kept on the host and the answer. A process that runs as the same user on
 the host can read the values while the command runs.
 
+Those values reach the guest through hull's environment on the host, so a name
+that changes how a host process loads or behaves would act on hull too. The
+agent refuses an exec that signs one, and runs nothing: a name that starts with
+`LD_`, `DYLD_`, `HULL_`, `BRIG_`, `MALLOC_` or `XDG_`, a setting of the Go
+runtime or of glibc such as `GODEBUG` or `GLIBC_TUNABLES`, a proxy setting such
+as `HTTPS_PROXY` in any letter case, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `HOME`,
+`PATH` and `TMPDIR`. Any other name that a host tool reads is still applied to
+hull.
+
 A proxy from `HTTPS_PROXY` or `HTTP_PROXY` gets a notice and no question:
 `brig login` and `brig logout` print `Using the proxy <URL> (from <variable>)`,
 without the proxy's credentials. TLS runs end to end through the proxy, so

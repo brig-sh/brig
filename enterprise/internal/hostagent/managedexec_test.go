@@ -206,6 +206,7 @@ func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {
 		{name: "an extra value", signs: signed, values: map[string]string{"API_TOKEN": secret, "MORE": wrong}, detail: `"MORE" is not one`},
 		{name: "a value for an exec that signs none", values: map[string]string{"MORE": wrong}, detail: `"MORE" is not one`},
 		{name: "a name that would go in argv", signs: map[string]string{"HOME": secret}, values: map[string]string{"HOME": secret}, detail: `"HOME" cannot be passed`},
+		{name: "a name that changes a host process", signs: map[string]string{"LD_PRELOAD": secret}, values: map[string]string{"LD_PRELOAD": secret}, detail: `"LD_PRELOAD" would also change`},
 		{name: "expired", alter: func(_ *testing.T, x *execEnv) { x.clock.add(11 * time.Minute) }, detail: "expired"},
 		{name: "a sandbox this agent did not create", alter: func(t *testing.T, x *execEnv) {
 			if err := newSandboxRecords(x.stateDir, managedConnector).remove(managedSandbox); err != nil {
@@ -246,6 +247,56 @@ func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A value is set in hull's own environment on the host, so an exec that signs
+// a name a host process reads is answered failed and starts nothing. The
+// answer names the variable and holds no value. A name that only looks like
+// one of those passes.
+func TestManagedExecRefusesNamesThatChangeAHostProcess(t *testing.T) {
+	const secret = "s3cr3t-value"
+	env := newExecEnv(t)
+	m := &managedCommander{
+		now:       func() time.Time { return testNow },
+		permitted: func() bool { return true },
+		supervisor: func(string, string) ([]string, error) {
+			return []string{"supervisor"}, nil
+		},
+		records: newSandboxRecords(env.stateDir, managedConnector),
+		list:    env.rt.List,
+	}
+	check := func(name string) error {
+		const salt = "0123456789abcdef"
+		mac := hmac.New(sha256.New, []byte(salt))
+		mac.Write([]byte(secret))
+		cmd := hoststmt.ManagedCommand{Kind: hoststmt.ManagedExec, Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1",
+			NotAfter: testNow.Add(time.Minute), Exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 30, Argv: []string{"true"},
+				EnvSalt: []byte(salt), Env: []hoststmt.ManagedEnvVar{{Name: name, Digest: hex.EncodeToString(mac.Sum(nil))}}}}
+		_, err := m.checkExec(cmd, controlroom.EnvValues{name: secret}, t.TempDir())
+		return err
+	}
+	for _, name := range []string{
+		"LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "HULL_BOOT_ASSETS", "HULL_REGISTRY_TOKEN",
+		"BRIG_ENV_ARGV", "MALLOC_CONF", "MALLOC_ARENA_MAX", "GLIBC_TUNABLES",
+		"GODEBUG", "GOTRACEBACK", "GOGC", "GOMEMLIMIT", "GOMAXPROCS",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+		"http_proxy", "https_proxy", "no_proxy", "all_proxy", "Https_Proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR",
+		"HOME", "PATH", "TMPDIR", "XDG_RUNTIME_DIR",
+	} {
+		err := check(name)
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", name)) || !strings.Contains(err.Error(), "nothing was run") {
+			t.Errorf("%s: err = %v, want a refusal that names it", name, err)
+		}
+		if err != nil && strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: the refusal holds the value: %v", name, err)
+		}
+	}
+	for _, name := range []string{"API_TOKEN", "LD", "OLD_PATH", "MY_HTTP_PROXY", "GOFLAGS", "HULLABALOO", "BRIGADE"} {
+		if err := check(name); err != nil {
+			t.Errorf("%s was refused: %v", name, err)
+		}
 	}
 }
 
