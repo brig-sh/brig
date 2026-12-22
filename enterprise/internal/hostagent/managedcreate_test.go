@@ -2540,6 +2540,84 @@ func TestManagedKillEndsAQueuedCreate(t *testing.T) {
 	}
 }
 
+// A create that a kill ended while it waited its turn is journaled as done,
+// failed for the kill, also when the lease no longer allows commands at its
+// turn. Delivered again once a lease does, and still valid, it is answered from
+// the journal and boots nothing. That holds for one an earlier agent accepted
+// too: what that agent booted is left, with the record that lets a remove
+// reach it.
+func TestManagedKilledCreateIsDoneWhenTheGateClosed(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accepted before %v", accepted), func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			c.mr.lifetime = 10 * time.Minute
+			c.created(t, "build-2")
+			var cmd controlroom.Command
+			if accepted {
+				cmd = c.diedDuring(t)
+			} else {
+				cmd, _ = c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			}
+			release := make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			c.mu.Lock()
+			c.release = release
+			c.mu.Unlock()
+			done, cancel := c.start(t)
+			defer free()
+			c.deliver(c.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-2"))
+			if !waitFor(t, func() bool { return len(c.ops()) == 1 }) {
+				t.Fatalf("the stop did not start:\n%s", c.out)
+			}
+			polled := c.polls()
+			c.deliver(cmd)
+			// The create waits with nothing logged, so many polls after its
+			// delivery are what shows that the agent has it.
+			if !waitFor(t, func() bool { return c.polls() >= polled+50 }) {
+				t.Fatal("the create was not taken")
+			}
+			c.deliver(c.kill(t, "k1"))
+			if !waitFor(t, func() bool { return c.logged("ends the create of "+managedSandbox) && c.hasResult("k1") }) {
+				t.Fatalf("the kill did not end the queued create:\n%s", c.out)
+			}
+			ok := c.dropManage(t)
+			free()
+			ok = ok && waitFor(t, func() bool {
+				return c.logged("did not run managed command "+cid("c1")+": the managed lease no longer allows it") && c.hasResult(cid("slow"))
+			})
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("the create did not find the gate closed at its turn:\n%s", c.out)
+			}
+			if c.hasResult(cid("c1")) {
+				t.Error("the create was answered while the lease allows no command")
+			}
+			e, _, err := newManagedJournal(c.stateDir, managedConnector).find(cid("c1"))
+			if err != nil || e.State != managedDone || e.Result == nil || e.Result.Confirmed ||
+				!strings.Contains(e.Result.Detail, errCreateEnded.Error()) {
+				t.Errorf("journal holds %+v (%v), want the create done, failed for the kill", e, err)
+			}
+
+			c.mr.grant(hostlease.CapabilityReport, hostlease.CapabilityContain, hostlease.CapabilityManage)
+			c.runDelivering(t, func() bool { return c.hasResult(cid("c1")) }, cmd)
+			r := c.results()[len(c.results())-1]
+			if got := managedPayload(t, r); r.id != cid("c1") || got.Confirmed || !strings.Contains(got.Detail, errCreateEnded.Error()) {
+				t.Errorf("the create delivered again was answered %s, want failed for the kill", r.raw)
+			}
+			if _, started := c.counts(); started != 0 {
+				t.Errorf("%d starts, want none", started)
+			}
+			if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok != accepted || err != nil {
+				t.Errorf("the record is there: %v (%v), want %v", ok, err, accepted)
+			}
+		})
+	}
+}
+
 // A second create of a sandbox does not take the place of the first in
 // progress: it is answered failed at once and for good, and a kill still ends
 // the first. One accepted by an earlier agent is left for its next delivery,

@@ -535,13 +535,29 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// Judged again now that both locks are held: the wait for them can
 	// outlast not_after, and nothing may run past it.
 	expired = expired || cmd.Expired(m.now())
+	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	// So can the managed gate: the lease may have expired, or a new one may
-	// grant less. Nothing is journaled or answered then, so the deployment
-	// delivers the command again once the gate opens. This is asked for every
-	// kind, one that acts on nothing included: all of what follows journals
-	// the command and answers it.
+	// grant less. Nothing is answered then, so the deployment delivers the
+	// command again once the gate opens. This is asked for every kind, one that
+	// acts on nothing included: all of what follows journals the command and
+	// answers it. Only a create that was ended while it waited is journaled: a
+	// redelivery that the journal does not know looks for no kill, and would
+	// boot what the kill was for.
 	if !m.permitted() {
 		m.logf("did not run managed command %s: the managed lease no longer allows it", id)
+		if ended := creating.ended(); ended != nil {
+			detail := ended.Error() + "; nothing was started"
+			if seen {
+				// An agent that died during it may have booted a sandbox, and
+				// with the gate closed this one may not remove it. Its record
+				// stays, so a stop or a remove still reaches it.
+				detail = ended.Error() + "; it was not run again, and what an earlier start of it left, if anything, was left as it is"
+			}
+			entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &managedResult{Detail: detail, Result: record}
+			if err := m.journal.append(entry); err != nil {
+				m.logf("could not write the managed command journal: %s", cleanReason(err))
+			}
+		}
 		return
 	}
 	// The agent was told to stop while the command waited its turn. It only
@@ -553,7 +569,6 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.logf("did not run managed command %s: the agent is stopping", id)
 		return
 	}
-	entry := managedEntry{ID: id, Kind: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	var res managedResult
 	switch {
 	case seen && cmd.Kind == hoststmt.ManagedCreate:
