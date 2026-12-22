@@ -2673,3 +2673,34 @@ func TestManagedCreateRefusesATakenNameTheListLeavesOut(t *testing.T) {
 		})
 	}
 }
+
+// A create whose profile is an alias is refused by the load up front, with the
+// profile to use named, and nothing is booted. The profile itself loads.
+func TestManagedLoadRefusesAProfileAlias(t *testing.T) {
+	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	t.Setenv("BRIG_WORKSPACE", t.TempDir())
+	t.Setenv("BRIG_VERIFY", "off")
+	if err := profile.Load(profile.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	canonical, ok := profile.Alias("claude")
+	if !ok {
+		t.Fatal("claude is no alias")
+	}
+	booted := false
+	load := func(name string) (*loadedSandbox, error) {
+		return sandboxOps{rt: &bootRuntime{}, logf: t.Logf}.load(createRequest{Profile: name, Name: "build-1",
+			CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, Booted: func(wrap.BootedRun) { booted = true }})
+	}
+	l, err := load("claude")
+	if err == nil || !strings.Contains(err.Error(), `"claude" is an alias of the profile `+canonical) || !strings.Contains(err.Error(), "use "+canonical) {
+		t.Errorf("load of the alias = %+v, %v, want it refused naming %s", l, err, canonical)
+	}
+	if l, err := load(canonical); err != nil || l.Sandbox != "brig-"+canonical+"-build-1" {
+		t.Errorf("load of the profile = %+v, %v", l, err)
+	}
+	if booted {
+		t.Error("a load booted a sandbox")
+	}
+}
