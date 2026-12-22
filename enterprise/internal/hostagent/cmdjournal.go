@@ -10,6 +10,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 )
 
 // CommandsJournalName is the command journal under the host directory: one
@@ -92,6 +93,24 @@ func findCommand(stateDir, deployment, id string) (e CommandEntry, ok bool) {
 		return true
 	})
 	return e, ok
+}
+
+// containedSince reports whether the command journal under stateDir holds a
+// kill or a credential revoke of sandbox for deployment that was run at or
+// after since, whether or not its read-back confirmed it. A refused one was
+// not run, and what its line names is only what its statement claimed. A
+// journal that cannot be read is an error, not an absence: taken as absent, a
+// sandbox that was killed would be booted again.
+func containedSince(stateDir, deployment, sandbox string, since time.Time) (bool, error) {
+	found := false
+	_, err := hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
+		var line CommandEntry
+		found = json.Unmarshal(b, &line) == nil && line.Deployment == deployment && line.Sandbox == sandbox &&
+			(line.Op == hoststmt.OpKill || line.Op == hoststmt.OpRevokeCredentials) &&
+			(line.Outcome == OutcomeConfirmed || line.Outcome == OutcomeUnconfirmed) && !line.Time.Before(since)
+		return !found
+	})
+	return found, err
 }
 
 // commandSource sends each refused line of the command journal that is for

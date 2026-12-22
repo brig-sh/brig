@@ -78,6 +78,10 @@ type managedResult struct {
 	// take the sandbox for another run's and drop the record that lets a
 	// remove from the Control Room reach it.
 	leftBehind bool
+	// contained marks a create that was not run again because a kill or a
+	// credential revoke of its sandbox was run since it began. It too is
+	// journaled as done even while the agent stops: it is answered for good.
+	contained bool
 }
 
 // managedRecord names the command a result answers. A confirmed create
@@ -179,8 +183,10 @@ var errCreateEnded = errors.New("a kill or a credential revoke for the sandbox e
 // credential revoke for its sandbox does it, with errCreateEnded as its cause:
 // an agent that is stopping lets a create that has started finish.
 type runningCreate struct {
-	ctx   context.Context
-	end   context.CancelCauseFunc
+	ctx context.Context
+	end context.CancelCauseFunc
+	// began is when the create first began, which for one an earlier agent
+	// accepted is before this agent took it up: see firstBegan.
 	began time.Time
 }
 
@@ -193,11 +199,27 @@ func (r *runningCreate) ended() error {
 	return context.Cause(r.ctx)
 }
 
-// beginCreate notes a create of sandbox as in progress. The caller holds
-// actMu, so there is one at a time, and does not hold the sandbox's lock yet:
-// a kill that then finds no create here has no create to wait for.
-func (m *managedCommander) beginCreate(sandbox string) *runningCreate {
-	r := &runningCreate{began: m.now()}
+// firstBegan is when a create accepted before, at accepted, first began: the
+// earlier of that time and the boot its record holds. A kill is judged against
+// it. Judged against the clock of the agent that runs the create again, a kill
+// of what the create booted before would be taken for one of an earlier
+// sandbox of the name, and would not end the create. A record that cannot be
+// read leaves the accepted time; reconcileCreate then answers the create
+// failed.
+func (m *managedCommander) firstBegan(cmd hoststmt.ManagedCommand, accepted time.Time) time.Time {
+	rec, ok, err := m.records.read(cmd.Sandbox)
+	if err == nil && ok && rec.Command == cmd.Command && !rec.BootedAt.IsZero() && rec.BootedAt.Before(accepted) {
+		return rec.BootedAt
+	}
+	return accepted
+}
+
+// beginCreate notes a create of sandbox, begun at began, as in progress. The
+// caller holds actMu, so there is one at a time, and does not hold the
+// sandbox's lock yet: a kill that then finds no create here has no create to
+// wait for.
+func (m *managedCommander) beginCreate(sandbox string, began time.Time) *runningCreate {
+	r := &runningCreate{began: began}
 	r.ctx, r.end = context.WithCancelCause(context.Background())
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -457,7 +479,11 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		// Before the sandbox's lock: see actMu.
 		m.actMu.Lock()
 		if cmd.Kind == hoststmt.ManagedCreate {
-			creating = m.beginCreate(cmd.Sandbox)
+			began := m.now()
+			if seen {
+				began = m.firstBegan(cmd, prev.Time)
+			}
+			creating = m.beginCreate(cmd.Sandbox, began)
 		}
 		releaseAct = sync.OnceFunc(func() {
 			if creating != nil {
@@ -495,7 +521,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	case seen && cmd.Kind == hoststmt.ManagedCreate:
 		// Accepted, and never done: the agent died first, or the request for
 		// its lease had no answer. The runtime says how far the create got.
-		res = m.reconcileCreate(ctx, cmd, record)
+		res = m.reconcileCreate(ctx, cmd, record, prev.Time)
 	case seen && (!acts || expired):
 		// Accepted, and the agent died before it was done. An exec is
 		// never accepted.
@@ -525,7 +551,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		res = m.act(ctx, cmd, record)
 	}
 	// Read before the create is forgotten, which ends its context too.
-	killed := creating.ended() != nil
+	killed := creating.ended() != nil || res.contained
 	// Released before the result is posted, so the next stop or remove does
 	// not wait for the deployment to answer.
 	releaseAct()
