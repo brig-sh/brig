@@ -3467,6 +3467,51 @@ func TestManagedKillEndsACreateWhoseJournalCouldNotBeRead(t *testing.T) {
 	}
 }
 
+// A create that a kill ended while it waited, with the gate closed by its
+// turn, is answered so when it is delivered again also when its done line could
+// not be written: the redelivery looks for no kill, and would boot it.
+func TestManagedEndedCreateThatWasNotJournaledIsNotBooted(t *testing.T) {
+	c := newCreateEnv(t)
+	m := c.polledCommander(t)
+	client := &answerLog{}
+	open := false
+	m.client, m.permitted = client, func() bool { return open }
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	if err := m.journal.append(managedEntry{ID: cid("c0"), State: managedDone}); err != nil {
+		t.Fatal(err)
+	}
+	m.registerCreates([]controlroom.Command{create})
+	if m.endCreate(managedSandbox, c.kill(t, "k1")) == nil {
+		t.Fatal("the kill ended no create")
+	}
+	reads, path := m.journal.scan, m.journal.path()
+	restore := blockJournalWrites(t, m.journal)
+	m.journal.scan = func(_ string, from int64, fn func([]byte) bool) (int64, error) {
+		return reads(path+".aside", from, fn)
+	}
+	m.dispatch(t.Context(), create)
+	m.wg.Wait()
+	restore()
+	m.journal.scan = reads
+	if len(client.ids) != 0 {
+		t.Fatalf("answered %+v with the gate closed", client.results)
+	}
+	open = true
+	m.lease = func() (hostlease.ManagedLease, bool) {
+		t.Error("the create was run again")
+		return hostlease.ManagedLease{}, false
+	}
+	m.newLease = func(context.Context) (hostlease.ManagedLease, error) {
+		return hostlease.ManagedLease{}, errors.New("no lease")
+	}
+	m.registerCreates([]controlroom.Command{create})
+	m.dispatch(t.Context(), create)
+	m.wg.Wait()
+	if rs := client.results; len(rs) != 1 || rs[0].Confirmed || !strings.Contains(rs[0].Detail, errCreateEnded.Error()) {
+		t.Errorf("answered %+v, want failed for the kill", rs)
+	}
+}
+
 // A kill ends a create that the in-flight bound holds back. The create is
 // journaled as done then, so the next agent does not boot it either, and it is
 // answered failed when it is delivered again.
