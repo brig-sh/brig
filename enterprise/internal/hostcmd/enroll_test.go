@@ -457,6 +457,81 @@ func TestEnrollAfterLogoutClearsTheStopMarker(t *testing.T) {
 	}
 }
 
+// keepManagedLease keeps a managed lease for the deployment, as brig host serve
+// under an earlier enrollment does, and returns the lease store.
+func keepManagedLease(t *testing.T, deployment string) *hostlease.LeaseStore {
+	t.Helper()
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := hostlease.ManagedLease{Signed: hostlease.Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k"}}
+	if err := ls.AcceptManaged(deployment, l); err != nil {
+		t.Fatal(err)
+	}
+	return ls
+}
+
+// managedLeaseFiles is the kept managed leases in ls, of any deployment.
+func managedLeaseFiles(t *testing.T, ls *hostlease.LeaseStore) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(ls.Dir(), "managed-lease-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// A managed lease names the connector and the machine, not the enrollment, so
+// one kept before a new enrollment would still open the gate of brig host
+// serve. The enrollment deletes it, and leaves another deployment's.
+func TestEnrollForgetsTheKeptManagedLease(t *testing.T) {
+	e := newEnroll(t, nil)
+	keepManagedLease(t, "https://other.example")
+	ls := keepManagedLease(t, e.url)
+	if n := len(managedLeaseFiles(t, ls)); n != 2 {
+		t.Fatalf("%d managed leases are kept before the enrollment, want 2", n)
+	}
+	if out, err := e.run(e.url, "--token-file", e.tokenFile); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	left := managedLeaseFiles(t, ls)
+	if len(left) != 1 {
+		t.Fatalf("managed leases after the enrollment: %v, want the other deployment's alone", left)
+	}
+	if b, err := os.ReadFile(left[0]); err != nil || !strings.Contains(string(b), "https://other.example") {
+		t.Errorf("the lease left is not the other deployment's: %s (%v)", b, err)
+	}
+}
+
+// A kept managed lease that cannot be deleted is one line, and the enrollment,
+// whose token is spent, still stands.
+func TestEnrollSaysWhenItCannotForgetTheManagedLease(t *testing.T) {
+	e := newEnroll(t, nil)
+	ls := keepManagedLease(t, e.url)
+	files := managedLeaseFiles(t, ls)
+	if len(files) != 1 {
+		t.Fatalf("managed leases = %v", files)
+	}
+	// A directory that is not empty cannot be removed as a file.
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(files[0], "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if n := strings.Count(out, "Could not delete the kept managed lease for "+e.url+": "); n != 1 {
+		t.Errorf("%d lines say that the lease could not be deleted, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "is enrolled with "+e.url) {
+		t.Errorf("out = %q", out)
+	}
+}
+
 // unwritableStore reads as the store it wraps and cannot be written.
 type unwritableStore struct{ hostlease.Store }
 

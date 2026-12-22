@@ -188,11 +188,16 @@ func enrollCmd(out io.Writer, args []string) error {
 	// A fresh enrollment clears what an earlier one left, as brig login does:
 	// the stop marker that brig logout or a refusal wrote would show the new
 	// host as stopped, and the announced state would hide the reporting notice.
-	// Both are non-secret files beside the leases.
+	// The kept managed lease goes too: it names the connector and the machine,
+	// not the enrollment, so it would still verify, and brig host serve would
+	// report under it before it asked for one of the new enrollment.
 	if ls, err := openLeases(); err == nil {
 		dir := filepath.Dir(ls.Dir())
 		if err := hostlease.RemoveStopMarker(dir, d.String()); err != nil {
 			fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s\n", d, clean(err.Error()))
+		}
+		if err := ls.ForgetManaged(d.String()); err != nil {
+			fmt.Fprintf(out, "Could not delete the kept managed lease for %s: %s\n", d, clean(err.Error()))
 		}
 		_ = hostlease.RemoveAnnounced(dir, d.String())
 	}
