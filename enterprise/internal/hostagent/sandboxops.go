@@ -49,7 +49,7 @@ func (o sandboxOps) stop(sandbox string) readBack {
 	if !ok {
 		return rb
 	}
-	if rb, refused := elsewhere(cfg); refused {
+	if rb, refused := elsewhere(cfg, "stopped or removed"); refused {
 		return rb
 	}
 	return readBackStopped(o.rt, sandbox, cfg.Stop())
@@ -65,7 +65,7 @@ func (o sandboxOps) remove(sandbox string) readBack {
 	if !ok {
 		return rb
 	}
-	if rb, refused := elsewhere(cfg); refused {
+	if rb, refused := elsewhere(cfg, "stopped or removed"); refused {
 		return rb
 	}
 	rmErr := cfg.Remove()
@@ -109,20 +109,35 @@ func (o sandboxOps) remove(sandbox string) readBack {
 	return rb
 }
 
+// recordedElsewhere is why a create must not boot a sandbox of this name, or
+// "" when it may: the session index records the name on another runtime, or
+// in another containerd namespace or address. The agent's list does not show
+// that sandbox, and a boot would start a second guest on its home. With no
+// runtime to drive it says nothing, as the load refuses that itself.
+func (o sandboxOps) recordedElsewhere(sandbox string) string {
+	cfg, _, ok := o.config(sandbox)
+	if !ok {
+		return ""
+	}
+	rb, _ := elsewhere(cfg, "started")
+	return rb.Detail
+}
+
 // elsewhere is the read-back of a sandbox the session index records on a
 // runtime other than the agent's, or on the same kind in another containerd
 // namespace or address. It is asked before a stop or a remove, the first as
 // brig rm asks it and the second as brig ls does before it prunes: the
 // agent's runtime does not list such a sandbox, so a read-back would take it
-// as gone and confirm an op that did nothing while the sandbox still runs.
-// refused is false when the agent may act.
-func elsewhere(cfg *wrap.Config) (rb readBack, refused bool) {
+// as gone and confirm an op that did nothing while the sandbox still runs. A
+// create asks it too: see recordedElsewhere. undone is what the detail says
+// was not done. refused is false when the agent may act.
+func elsewhere(cfg *wrap.Config, undone string) (rb readBack, refused bool) {
 	if err := cfg.RuntimeRefusal(); err != nil {
 		return readBack{State: stateUnknown, Detail: cleanReason(err)}, true
 	}
 	kind := cfg.Runtime.Kind()
 	if slices.Contains(wrap.SandboxesOfOtherPlaces(kind, brigruntime.ContainerdPlace(kind)), cfg.VMName) {
-		return readBack{State: stateUnknown, Detail: "the sandbox is recorded in another containerd namespace or address; nothing was stopped or removed"}, true
+		return readBack{State: stateUnknown, Detail: "the sandbox is recorded in another containerd namespace or address; nothing was " + undone}, true
 	}
 	return readBack{}, false
 }
