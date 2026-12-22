@@ -211,7 +211,7 @@ func enrollCmd(out io.Writer, args []string) error {
 	}
 	// Everything the Control Room may do to this host is named here: this is
 	// what the operator reads to know what the enrollment allows.
-	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host, remove them, which deletes each sandbox and the guest home Brig made for it, and revoke their credentials. It may also create a sandbox on it, which boots under the deployment's sandbox policy. Such a sandbox gets the credentials its profile names, from the secret store of the user the agent runs as and from the environment of its service. The Control Room picks the profile, so it chooses which of those credentials reach a sandbox it creates.\nbrig host serve %s runs this host's agent.\n", d)
+	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host, remove them, which deletes each sandbox and the guest home Brig made for it, and revoke their credentials. It may also create a sandbox on it, which boots under the deployment's sandbox policy. It may run a command in a sandbox it created, with the environment values the command carries. A sandbox it creates gets the credentials its profile names, from the secret store of the user the agent runs as and from the environment of its service. The Control Room picks the profile, so it chooses which of those credentials reach a sandbox it creates.\nbrig host serve %s runs this host's agent.\n", d)
 	return nil
 }
 
