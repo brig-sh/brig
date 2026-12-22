@@ -23,6 +23,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/recordings"
 	"github.com/brig-sh/brig/internal/buildinfo"
 	"github.com/brig-sh/brig/internal/cli"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // The seams of brig policy relax the tests replace.
@@ -34,6 +35,8 @@ var (
 	}
 	// relaxDeps is what the relaxation requests need from the host.
 	relaxDeps = func() hostlease.Deps { return hostlease.Deps{Version: buildinfo.Read().Version} }
+	// targetRoutes reads the routes --routes asks for.
+	targetRoutes = cli.TargetRoutes
 	// relaxPoll is how often brig policy relax asks for the decision.
 	relaxPoll = 5 * time.Second
 	// interrupted is the context that ends when the person presses Ctrl-C.
@@ -68,7 +71,7 @@ func PolicyCommands() []cli.Command {
 }
 
 // policyRelaxHint is what brig policy's help says Brig Enterprise adds.
-const policyRelaxHint = "\nBrig Enterprise adds:\n  brig policy relax ...    ask the deployment to relax this host's egress; brig policy relax --help\n"
+const policyRelaxHint = "\nBrig Enterprise adds:\n  brig policy relax ...    ask the deployment to relax this host's policy; brig policy relax --help\n"
 
 // completePolicy is the core's completion of brig policy, with relax among
 // the subcommands, and relax's own words after it.
@@ -91,7 +94,7 @@ func completePolicy(rest []string, cur string) []string {
 			return nil
 		}
 		if strings.HasPrefix(cur, "-") {
-			return []string{"--allow-cidr", "--allow-host", "--lift", "--reason", "--ttl"}
+			return []string{"--allow-cidr", "--allow-host", "--allow-tool", "--lift", "--reason", "--routes", "--target", "--ttl"}
 		}
 		if lastWord(rest) == "--lift" {
 			return []string{"all"}
@@ -130,25 +133,31 @@ func shortDuration(d time.Duration) string {
 	return s
 }
 
-const relaxUsage = `brig policy relax -- ask the deployment to relax this host's egress for a while
+const relaxUsage = `brig policy relax -- ask the deployment to relax this host's policy for a while
 
 usage:
-  brig policy relax (--lift all | --allow-host HOST ... | --allow-cidr CIDR ...)
+  brig policy relax [--lift all | --allow-host HOST ... | --allow-cidr CIDR ...]
+                    [--routes [--target T]] [--allow-tool NAME ...]
                     [--ttl 1h] --reason TEXT [URL]
   brig policy relax status [ID] [URL]
   brig policy relax end [ID] [URL]
 
 brig policy relax files a request with the deployment this host is enrolled
 with: --lift all lifts the egress rules of its policy, and each --allow-host
-or --allow-cidr allows one more destination. Give --lift all or at least one
---allow flag, not both. --ttl is how long the relaxation lasts once approved,
+or --allow-cidr allows one more destination. Give --lift all or these two, not
+both. --routes asks for the routes that the target's policies in the Brigfile
+here declare, which the lease's egress leaves out of a run: --target names the
+target, else it is the defaultTarget. Each --allow-tool adds one tool to the
+lease's nofire MCP server. At least one of these flags is required. --ttl is how long the relaxation lasts once approved,
 from 1m to 8h, 1h when omitted. --reason is required, at most 500 bytes.
 
 It prints the relaxation id and the policy invocation id, then waits for the
 decision, asking every 5 seconds, and prints it. Ctrl-C stops the waiting and
 leaves the request filed. Once approved, the reporting agent puts the
 relaxation in force on the running sandboxes and new runs get it, until it
-ends; when it ends the sandboxes go back to the base policy. That needs a
+ends; when it ends the sandboxes go back to the base policy. Routes and tools
+reach only a sandbox that starts after the approval: brig stop it and run it
+again. A route edited since the request does not apply. The end needs a
 fresh lease on this host: with an expired sign-in or the deployment out of
 reach, an early end does not reach the host, and the relaxation stays until
 the kept lease expires or until its not_after, whichever comes first.
@@ -195,6 +204,9 @@ type relaxArgs struct {
 	cidrs      []string
 	ttl        time.Duration
 	reason     string
+	routes     bool
+	target     string
+	tools      []string
 	deployment string
 	help       bool
 }
@@ -210,6 +222,15 @@ func parseRelax(args []string) (relaxArgs, error) {
 	fs.Func("allow-cidr", "", func(v string) error { a.cidrs = append(a.cidrs, v); return nil })
 	fs.DurationVar(&a.ttl, "ttl", relaxDefaultTTL, "")
 	fs.StringVar(&a.reason, "reason", "", "")
+	fs.BoolVar(&a.routes, "routes", false, "")
+	targetGiven := false
+	fs.Func("target", "", func(v string) error { a.target, targetGiven = v, true; return nil })
+	fs.Func("allow-tool", "", func(v string) error {
+		if !slices.Contains(a.tools, v) {
+			a.tools = append(a.tools, v)
+		}
+		return nil
+	})
 	rest, help, err := parseWords(fs, args)
 	if err != nil || help {
 		a.help = help
@@ -227,8 +248,19 @@ func parseRelax(args []string) (relaxArgs, error) {
 		return a, cli.Usagef("brig policy relax: --lift takes only all")
 	case a.lift != "" && allows > 0:
 		return a, cli.Usagef("brig policy relax: give --lift all or --allow-host and --allow-cidr, not both")
-	case a.lift == "" && allows == 0:
-		return a, cli.Usagef("brig policy relax: give --lift all, or at least one --allow-host or --allow-cidr")
+	case targetGiven && !a.routes:
+		return a, cli.Usagef("brig policy relax: --target goes with --routes")
+	case targetGiven && a.target == "":
+		return a, cli.Usagef("brig policy relax: --target needs a target name")
+	case a.lift == "" && allows == 0 && !a.routes && len(a.tools) == 0:
+		return a, cli.Usagef("brig policy relax: give --lift all, or at least one --allow-host, --allow-cidr, --routes or --allow-tool")
+	case len(a.tools) > hostlease.RelaxMaxTools:
+		return a, cli.Usagef("brig policy relax: %d tools, more than the %d one request may ask for", len(a.tools), hostlease.RelaxMaxTools)
+	}
+	for _, name := range a.tools {
+		if !hostlease.ValidToolName(name) {
+			return a, cli.Usagef("brig policy relax: %q is not a tool name: 1 to 128 of A-Z, a-z, 0-9, _, . and -, and no *", clean(name))
+		}
 	}
 	for _, h := range a.hosts {
 		if h == "" || strings.IndexFunc(h, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
@@ -271,8 +303,9 @@ func parseWords(fs *flag.FlagSet, args []string) (rest []string, help bool, err 
 	}
 }
 
-// request is the body brig policy relax sends for a.
-func (a relaxArgs) request() hostlease.RelaxRequest {
+// request is the body brig policy relax sends for a, with rows for --routes
+// and version as the build that sends it.
+func (a relaxArgs) request(rows []wrap.RouteRow, version string) hostlease.RelaxRequest {
 	req := hostlease.RelaxRequest{Lift: a.lift, TTLSeconds: int(a.ttl / time.Second), Reason: a.reason}
 	for _, h := range a.hosts {
 		req.EgressAllow = append(req.EgressAllow, hostlease.RelaxRule{Host: h})
@@ -280,7 +313,57 @@ func (a relaxArgs) request() hostlease.RelaxRequest {
 	for _, c := range a.cidrs {
 		req.EgressAllow = append(req.EgressAllow, hostlease.RelaxRule{CIDR: c})
 	}
+	for _, r := range rows {
+		req.Routes = append(req.Routes, hostlease.RelaxRoute{Row: r, Digest: r.Digest()})
+	}
+	req.AllowTools = a.tools
+	if len(req.Routes)+len(req.AllowTools) > 0 {
+		req.BrigVersion = version
+	}
 	return req
+}
+
+// rows are the routes a asks for, or nil without --routes. A Brigfile with
+// none to ask for, or with one no relaxation can hold, is refused here,
+// before anything is sent.
+func (a relaxArgs) rows() ([]wrap.RouteRow, error) {
+	if !a.routes {
+		return nil, nil
+	}
+	rows, err := targetRoutes(a.target)
+	switch {
+	case err != nil:
+		return nil, err
+	case len(rows) == 0:
+		return nil, errors.New("the policies of this target's Brigfile declare no route, so --routes has nothing to ask for")
+	case len(rows) > hostlease.RelaxMaxRoutes:
+		return nil, fmt.Errorf("the target has %d routes, more than the %d one request may ask for", len(rows), hostlease.RelaxMaxRoutes)
+	}
+	return rows, nil
+}
+
+// boundsRoutes reports whether the policy of the kept lease leaves the routes
+// of a Brigfile out of a run. With no kept lease that verifies nothing is
+// known, and the request is left to the deployment.
+func (h relaxHost) boundsRoutes() bool {
+	if h.leases == nil {
+		return true
+	}
+	l, err := h.leases.Verified(h.rec, now())
+	if err != nil {
+		return true
+	}
+	return l.Policy != nil && !l.Policy.Empty && l.Policy.Document.Spec.Egress != nil
+}
+
+// printAsked prints the routes and tools of a request or a relaxation.
+func printAsked(out io.Writer, routes []hostlease.RelaxRoute, tools []string) {
+	for _, r := range routes {
+		fmt.Fprintf(out, "%-12s %s to %s (%s)\n", "Route:", clean(r.Row.Name), clean(r.Row.Upstream), clean(r.Digest))
+	}
+	for _, name := range tools {
+		fmt.Fprintf(out, "%-12s %s\n", "Tool:", clean(name))
+	}
 }
 
 // relaxHost is what every brig policy relax subcommand needs: the record, a
@@ -329,13 +412,23 @@ func relaxFileCmd(out io.Writer, args []string) error {
 		_, err := io.WriteString(out, relaxUsage)
 		return err
 	}
+	rows, err := a.rows()
+	if err != nil {
+		return err
+	}
 	h, err := openRelaxHost(a.deployment)
 	if err != nil {
 		return err
 	}
+	if a.routes && !h.boundsRoutes() {
+		return errors.New("the policy of this host's lease sets no egress, so it leaves no route of a Brigfile out and --routes has nothing to ask for")
+	}
 	ctx, stop := interrupted()
 	defer stop()
-	filed, err := hostlease.FileRelaxation(ctx, relaxDeps(), h.rec, h.token, a.request())
+	deps := relaxDeps()
+	req := a.request(rows, deps.Version)
+	printAsked(out, req.Routes, req.AllowTools)
+	filed, err := hostlease.FileRelaxation(ctx, deps, h.rec, h.token, req)
 	if err != nil {
 		return relaxFailed(h.d, err)
 	}
@@ -517,6 +610,7 @@ func relaxStatusCmd(out io.Writer, args []string) error {
 	for _, a := range r.EgressAllow {
 		fmt.Fprintf(out, "%-12s %s\n", "Allow:", clean(a.Host+a.CIDR))
 	}
+	printAsked(out, r.Routes, r.AllowTools)
 	if r.Reason != "" {
 		fmt.Fprintf(out, "%-12s %s\n", "Reason:", clean(r.Reason))
 	}
