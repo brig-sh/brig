@@ -886,3 +886,87 @@ func TestManagedLeaserGrantedAfterARefusalRestarts(t *testing.T) {
 		t.Error("the gate opened after the refusal")
 	}
 }
+
+// hangingRenewal is a leaser that holds an open lease and whose renewal is
+// out, unanswered. It returns the channel the renewal's step answers on.
+func (s *serveEnv) hangingRenewal(t *testing.T) (ml *managedLeaser, stepped chan error, cancel context.CancelFunc) {
+	t.Helper()
+	s.cfg.LeaseDeps.LeaseTimeout = time.Minute
+	ml = s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+		t.Fatalf("no lease opened the gate: %v", err)
+	}
+	s.mr.mu.Lock()
+	s.mr.hang = true
+	s.mr.mu.Unlock()
+	s.clock.add(31 * time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	stepped = make(chan error, 1)
+	go func() { stepped <- ml.step(ctx, s.clock.now(), s.rec) }()
+	if !waitFor(t, func() bool { return s.mr.requests() == 2 }) {
+		t.Fatal("the renewal was not asked for")
+	}
+	return ml, stepped, cancel
+}
+
+// The gate and the lease held can be read while a renewal request hangs: a
+// kill, the poll loop and a create's lease read do not wait behind it.
+func TestManagedLeaserAnswersWhileARenewalHangs(t *testing.T) {
+	s := newServeEnv(t)
+	ml, stepped, cancel := s.hangingRenewal(t)
+	read := make(chan bool, 1)
+	go func() {
+		_, have := ml.current()
+		read <- have && ml.usable(s.clock.now())
+	}()
+	select {
+	case open := <-read:
+		if !open {
+			t.Error("the gate reads closed while the lease held is unexpired")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the gate could not be read while the renewal was out")
+	}
+	cancel()
+	if err := <-stepped; err != nil {
+		t.Errorf("step = %v", err)
+	}
+}
+
+// A renewal that fails after a create's request brought a lease meanwhile
+// leaves no back-off and no failure behind: the lease held is the new one.
+func TestManagedLeaserRenewalFailedBesideANewLease(t *testing.T) {
+	s := newServeEnv(t)
+	fetched := make(chan struct{})
+	// The renewal is answered 502, and only once the create has its lease.
+	s.cfg.LeaseDeps.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		<-fetched
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: http.NoBody, Request: r}, nil
+	})}
+	ml := s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	stepped := make(chan error, 1)
+	go func() { stepped <- ml.step(t.Context(), s.clock.now(), s.rec) }()
+	if !waitFor(t, func() bool { ml.mu.Lock(); defer ml.mu.Unlock(); return ml.loaded }) {
+		t.Fatal("the step did not begin")
+	}
+	l, err := hostlease.FetchManagedLease(t.Context(), hostlease.Deps{HTTP: s.srv.Client(), Now: s.clock.now}, s.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ml.mu.Lock()
+	ml.keep(s.clock.now(), s.deployment, l)
+	ml.mu.Unlock()
+	close(fetched)
+	if err := <-stepped; err != nil {
+		t.Fatal(err)
+	}
+	if ml.failing != "" || !ml.nextTry.IsZero() || !ml.usable(s.clock.now()) {
+		t.Errorf("failing %q, next try %v, want the new lease held with neither", ml.failing, ml.nextTry)
+	}
+}
+
+// roundTrip is a transport that is a function.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
