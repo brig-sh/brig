@@ -824,7 +824,7 @@ this create did not boot is left as it is, and the create is answered failed.
 A create
 that fails while the agent is stopping is not answered, and is run again in the
 same way, unless what it booted could not be removed: that create is answered
-failed, and its record stays for a remove from the Control Room to find. A
+failed, and its record stays. A
 create that has not started its sandbox when the agent begins to stop does not
 start it.
 
@@ -869,7 +869,9 @@ hold that time or, when Brig could not write or read it, no time for the name.
 After the agent was killed during a create, it removes the sandbox only when
 `boots.json` holds that time.
 When that remove is not confirmed, the answer says so and the agent keeps its
-record. When `boots.json` holds another boot time for the name, as when a
+record. Remove such a sandbox on the host with `brig rm`: Brig forgets a boot
+when it removes the sandbox, even when the remove fails, so a later stop or
+remove from the Control Room is refused as below. When `boots.json` holds another boot time for the name, as when a
 `brig run` took the name meanwhile, or the runtime never reported a boot, the
 agent leaves the sandbox and its guest home as they are, deletes only its own
 record, and says so in the answer. A name
@@ -882,7 +884,11 @@ holds no such record for is answered failed, says that this host did not create
 the sandbox, and does nothing: a sandbox someone runs on the host with
 `brig run` is not the Control Room's to stop or remove. One that names a sandbox
 the agent created as another `profile@name` is answered failed too, and nothing
-is done.
+is done. So is one whose sandbox is not the boot the agent created: `boots.json`
+must hold the time of the boot that is in the agent's record. The record outlives
+a `brig rm`, and the name may since be that of a sandbox someone ran on the host.
+A remove whose answer was lost because the agent was killed is refused in this
+way when it is delivered again, as the sandbox and its boot record are gone.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 lets a command it has started finish first, and leaves a stop or remove still

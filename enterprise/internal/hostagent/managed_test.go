@@ -12,6 +12,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -51,14 +52,30 @@ func newManagedCmdEnv(t *testing.T) *managedCmdEnv {
 	return m
 }
 
-// created writes the record a create of ubuntu@name leaves, for each name.
+// created writes the record a create of ubuntu@name leaves, for each name, and
+// has brig's boot records hold the boot it names, testBoot.
 func (m *managedCmdEnv) created(t *testing.T, names ...string) {
 	t.Helper()
 	for _, name := range names {
 		if err := newSandboxRecords(m.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("created " + name),
-			Sandbox: "brig-ubuntu-" + name, SandboxRef: "ubuntu@" + name, Started: true}); err != nil {
+			Sandbox: "brig-ubuntu-" + name, SandboxRef: "ubuntu@" + name, BootedAt: testBoot, Started: true}); err != nil {
 			t.Fatal(err)
 		}
+		m.booted("brig-ubuntu-"+name, testBoot)
+	}
+}
+
+// booted has brig's boot records hold a boot of sandbox at at, beside those
+// they hold already. It is called before the agent starts.
+func (m *managedCmdEnv) booted(sandbox string, at time.Time) {
+	before := m.cfg.boots
+	m.cfg.boots = func() map[string]bootInfo {
+		all := map[string]bootInfo{}
+		if before != nil {
+			maps.Copy(all, before())
+		}
+		all[sandbox] = bootInfo{BootedAt: at}
+		return all
 	}
 }
 
@@ -637,7 +654,7 @@ func TestManagedKillDoesNotWaitForASlowStop(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	sandboxes := map[string]bool{"brig-a": true}
 	m.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return sandboxes }), nil }, "hull")
-	m.cfg.boots = func() map[string]bootInfo { return map[string]bootInfo{"brig-a": {BootedAt: testBoot}} }
+	m.booted("brig-a", testBoot)
 	journal(t, m.stateDir, "brig-a", m.deployment)
 	m.cfg.contain.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
 	m.release = make(chan struct{})
@@ -722,7 +739,7 @@ func (m *managedCmdEnv) killOf(t *testing.T, id, sandbox string) controlroom.Com
 	t.Helper()
 	sandboxes := map[string]bool{sandbox: true}
 	m.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return sandboxes }), nil }, "hull")
-	m.cfg.boots = func() map[string]bootInfo { return map[string]bootInfo{sandbox: {BootedAt: testBoot}} }
+	m.booted(sandbox, testBoot)
 	journal(t, m.stateDir, sandbox, m.deployment)
 	m.cfg.contain.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
 	stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": sandbox})
