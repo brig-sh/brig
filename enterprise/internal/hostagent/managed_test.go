@@ -979,16 +979,9 @@ func TestManagedUnqueuedWhenTheGateIsClosedIsNotAnswered(t *testing.T) {
 	now := m.clock.now()
 	expired := managedStmtFor(cid("expired"), hoststmt.ManagedStop, now.Add(-20*time.Minute), now.Add(-10*time.Minute))
 	create, _ := m.managedCommand(cid("create"), hoststmt.ManagedCreate)
-	pub, err := compsig.ParsePublicKey(m.signer.Public)
-	if err != nil {
-		t.Fatal(err)
-	}
 	client := &answerLog{}
-	mc := &managedCommander{
-		client: client, journal: newManagedJournal(m.stateDir, managedConnector), pub: pub,
-		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
-		permitted: func() bool { return false },
-	}
+	mc := m.bareCommander(t, client)
+	mc.permitted = func() bool { return false }
 	for _, cmd := range []controlroom.Command{create, delivered(cid("expired"), expired, m.signer.Sign(expired))} {
 		mc.handle(t.Context(), cmd)
 	}
@@ -1000,15 +993,80 @@ func TestManagedUnqueuedWhenTheGateIsClosedIsNotAnswered(t *testing.T) {
 	}
 }
 
-// answerLog is a managedClient that keeps the id of each result posted.
-type answerLog struct{ ids []string }
+// bareCommander is a managedCommander with no poll loop, for a test that
+// hands it commands itself. Its gate is open, it has no stop or remove, and
+// the sandboxes that created made are its own.
+func (m *managedCmdEnv) bareCommander(t *testing.T, client managedClient) *managedCommander {
+	t.Helper()
+	pub, err := compsig.ParsePublicKey(m.signer.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &managedCommander{
+		client: client, journal: newManagedJournal(m.stateDir, managedConnector), pub: pub,
+		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
+		permitted: func() bool { return true },
+		records:   newSandboxRecords(m.stateDir, managedConnector),
+		boot:      m.cfg.contain.boot,
+	}
+}
+
+// A stop or a remove whose done line cannot be read is neither run nor
+// answered, and nothing is journaled for it: an answer that it was not acted
+// on would be false and would end its delivery. Delivered again once the
+// journal reads, it gets the stored result.
+func TestManagedJournalReadErrorIsNotAnswered(t *testing.T) {
+	for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove} {
+		t.Run(kind, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			client := &answerLog{}
+			mc := m.bareCommander(t, client)
+			ran := 0
+			op := func(string, func() string) readBack {
+				ran++
+				return readBack{State: stateAbsent, Confirmed: true}
+			}
+			mc.stop, mc.remove = op, op
+			cmd := m.managedNamed(cid("c1"), kind, "build-1")
+			stored := managedResult{Confirmed: true, Detail: "stored"}
+			if err := mc.journal.append(managedEntry{ID: cid("c1"), State: managedDone,
+				NotAfter: m.clock.now().Add(10 * time.Minute), Result: &stored}); err != nil {
+				t.Fatal(err)
+			}
+			reads := mc.journal.scan
+			failsPartway(mc.journal, 0)
+			mc.handle(t.Context(), cmd)
+			if ran != 0 || len(client.ids) != 0 {
+				t.Errorf("ran %d times and answered %+v with the journal unreadable, want neither", ran, client.results)
+			}
+			if lines := managedJournalLines(t, m.stateDir); len(lines) != 1 {
+				t.Errorf("journal = %+v, want the done line alone", lines)
+			}
+			mc.journal.scan = reads
+			mc.handle(t.Context(), cmd)
+			if ran != 0 || len(client.results) != 1 || client.results[0] != stored {
+				t.Errorf("ran %d times and answered %+v, want the stored result alone", ran, client.results)
+			}
+		})
+	}
+}
+
+// answerLog is a managedClient that keeps the id of each result posted, and
+// each managed result.
+type answerLog struct {
+	ids     []string
+	results []managedResult
+}
 
 func (a *answerLog) PollCommandsWith(context.Context, []string) ([]controlroom.Command, error) {
 	return nil, nil
 }
 
-func (a *answerLog) PostCommandResult(_ context.Context, id string, _ any) error {
+func (a *answerLog) PostCommandResult(_ context.Context, id string, result any) error {
 	a.ids = append(a.ids, id)
+	if r, ok := result.(managedResult); ok {
+		a.results = append(a.results, r)
+	}
 	return nil
 }
 
@@ -1307,7 +1365,7 @@ func TestManagedJournalAppendsAfterACutLine(t *testing.T) {
 }
 
 // A planted link at the journal is refused, not written through, and the
-// command it would guard is not acted on.
+// command it would guard is neither acted on nor answered.
 func TestManagedPlantedJournalLinkIsRefusedAndNothingRuns(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	j := newManagedJournal(m.stateDir, managedConnector)
@@ -1323,12 +1381,14 @@ func TestManagedPlantedJournalLinkIsRefusedAndNothingRuns(t *testing.T) {
 	}
 	cmd, _ := m.managedCommand(cid("c1"), hoststmt.ManagedStop)
 	m.deliver(cmd)
-	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	m.runUntil(t, func() bool {
+		return len(m.results()) > 0 || m.logged("did not run managed command "+cid("c1")+": could not read the managed command journal")
+	})
 	if got := m.ops(); len(got) != 0 {
 		t.Errorf("a command ran with no journal to guard it: %q", got)
 	}
-	if r := m.results()[0].payload; r.Confirmed {
-		t.Errorf("result %+v, want confirmed false", r)
+	if rs := m.results(); len(rs) != 0 {
+		t.Errorf("results = %+v, want none", rs)
 	}
 	if b, _ := os.ReadFile(outside); len(b) != 0 {
 		t.Errorf("the journal was written through the link: %q", b)

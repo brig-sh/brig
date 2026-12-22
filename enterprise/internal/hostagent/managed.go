@@ -203,7 +203,8 @@ type runningCreate struct {
 	// accepted is before this agent took it up: see firstBegan.
 	began time.Time
 	// accepted is whether the journal held the create as accepted before it
-	// was noted, so that what it booted then may still be there.
+	// was noted, or could not be read, so that what it booted then may still
+	// be there.
 	accepted bool
 	// turned is set once the create holds its sandbox's lock, and answer is
 	// then the detail it was answered with when a kill or a credential revoke
@@ -277,7 +278,7 @@ func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[st
 		return
 	}
 	prev, seen, err := m.journal.find(raw.ID)
-	if err != nil || (seen && prev.State == managedDone) || (!seen && cmd.Expired(now)) {
+	if err == nil && ((seen && prev.State == managedDone) || (!seen && cmd.Expired(now))) {
 		return
 	}
 	m.mu.Lock()
@@ -286,7 +287,10 @@ func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[st
 		delete(m.creating, cmd.Sandbox)
 	}
 	m.mu.Unlock()
-	m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen)
+	// One whose journal cannot be read is noted too, as it is left for its next
+	// delivery: a kill that found none would be refused, and the create would
+	// boot then. It may have been accepted before, so it is noted as if it was.
+	m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen || err != nil)
 }
 
 // beganAt is when a create began: firstBegan for one the journal holds as
@@ -531,24 +535,28 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		held := false
 		defer func() {
 			// A create noted in the poll loop that was answered before its turn,
 			// as one that expired since, is forgotten here.
-			m.createDone(raw.ID)
+			if !held {
+				m.createDone(raw.ID)
+			}
 			m.mu.Lock()
 			delete(m.inFlight, raw.ID)
 			*count--
 			m.mu.Unlock()
 		}()
-		m.handle(ctx, raw)
+		held = m.handle(ctx, raw)
 	}()
 }
 
 // handle sends one command by the type its statement claims. A host command
 // goes to host whatever its signature looks like, so that one with none is
 // journaled and answered as a laptop's is. Only a statement that is no host
-// command gets the managed answer to one that is malformed.
-func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) {
+// command gets the managed answer to one that is malformed. held is as for
+// handleManaged.
+func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) (held bool) {
 	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
 	if err1 == nil && peekType(stmt) == hoststmt.CommandType {
 		m.handleHost(ctx, raw, stmt)
@@ -563,7 +571,7 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 		m.refuse(ctx, raw.ID, peekManaged(stmt), hoststmt.ErrManagedWrongType.Reason)
 		return
 	}
-	m.handleManaged(ctx, raw.ID, stmt, sig)
+	return m.handleManaged(ctx, raw.ID, stmt, sig)
 }
 
 // handleHost hands a kill or a credential revoke to host once it is its turn.
@@ -626,7 +634,11 @@ func (m *managedCommander) answerEnded(r *runningCreate, e CommandEntry) Command
 // not journaled. Its id is the deployment's, and a forged statement under a
 // real command's id must not leave a line that would answer the real one.
 // The same bytes delivered again fail the same way.
-func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, sig []byte) {
+//
+// held is whether the command was left for its next delivery because the
+// journal could not be read. A create then stays noted, as one that the
+// in-flight bound holds back does, so that a kill meanwhile still ends it.
+func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, sig []byte) (held bool) {
 	now := m.now()
 	cmd, err := hoststmt.CheckManaged(stmt, sig, m.pub, m.expect, now)
 	if err != nil {
@@ -653,9 +665,11 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// wait for another sandbox's stop.
 	prev, seen, err := m.journal.find(id)
 	if err != nil {
-		m.logf("could not read the managed command journal: %s", cleanReason(err))
-		m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
-		return
+		// Whether the command was done is not known, and a result would say
+		// that it was not and end its delivery. It is left unanswered, so the
+		// deployment delivers it again.
+		m.logf("did not run managed command %s: could not read the managed command journal: %s", id, cleanReason(err))
+		return true
 	}
 	if seen && prev.State == managedDone && prev.Result != nil {
 		// Answered before; the answer was lost. It is posted again as it
@@ -812,6 +826,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	}
 	m.logf("managed command %s: %s %s, %s: %s", id, cmd.Kind, cmd.Sandbox, outcome, res.Detail)
 	m.post(ctx, id, res)
+	return false
 }
 
 // refuseSecondCreate answers a create of a sandbox that another create is in
