@@ -518,6 +518,13 @@ func (m *managedCommander) remembered(sandbox string) string {
 		"its guest home is not taken over, and nothing was started", sandbox)
 }
 
+// othersSession reports whether brig remembers a session for sandbox on a home
+// that is not the one the agent keeps for the name: a person's.
+func (m *managedCommander) othersSession(sandbox string) bool {
+	own := m.homes.path(sandbox)
+	return slices.ContainsFunc(wrap.HomesOfSandbox(sandbox), func(h string) bool { return h != own })
+}
+
 // forgetGone drops the session and the guest home of a sandbox this agent
 // created that is no longer on this host. It is asked while the agent's record
 // is there, since a session with no record is taken for someone else's, and
@@ -965,7 +972,8 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 // since, under the same ref, and a remove would delete their sandbox and its
 // guest home. No boot time in brig's records does not show whose sandbox it
 // is, so an exec is refused then too, while a stop or a remove goes on where
-// mayRemove would let the create's own cleanup remove.
+// mayRemove would let the create's own cleanup remove, unless brig remembers a
+// person's session for the name: see othersSession.
 //
 // gone is whether a stop or a remove may act only because nothing is under
 // the name. The caller asks stillGone again just before it acts.
@@ -987,22 +995,21 @@ func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) (why string,
 		// again before it runs, and one started under the name in between
 		// would be someone else's.
 		if cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove {
-			if present, err := m.onHost(cmd.Sandbox); err == nil && !present {
-				// Nothing under the name, but a session brig remembers for it
-				// may be a person's, whose sandbox was removed with the
-				// runtime's own tool. A remove would make brig forget it. A
-				// session on the home the agent keeps for the name is its own.
-				own := m.homes.path(cmd.Sandbox)
-				if slices.ContainsFunc(wrap.HomesOfSandbox(cmd.Sandbox), func(h string) bool { return h != own }) {
+			present, err := m.onHost(cmd.Sandbox)
+			gone := err == nil && !present
+			// The cleanup of a failed start may have tried to remove this
+			// sandbox on the same evidence as mayRemove and failed. Refused
+			// here, it would be out of the Control Room's reach, with its
+			// name taken.
+			if gone || m.mayRemove(rec) {
+				// No boot shows whose the name is, but a session brig
+				// remembers for it may be a person's, whose sandbox runs, or
+				// was removed with the runtime's own tool. A remove would
+				// make brig forget it.
+				if m.othersSession(cmd.Sandbox) {
 					return fmt.Sprintf("a session of the name %s is remembered on this host and is not the Control Room's; nothing was done", cmd.Sandbox), false
 				}
-				return "", true
-			}
-			// The cleanup of a failed start may have tried to remove this
-			// sandbox on the same evidence and failed. Refused here, it would
-			// be out of the Control Room's reach, with its name taken.
-			if m.mayRemove(rec) {
-				return "", false
+				return "", gone
 			}
 		}
 		return fmt.Sprintf("the sandbox under the name %s is not the boot this agent created, by brig's boot records; nothing was done", cmd.Sandbox), false
