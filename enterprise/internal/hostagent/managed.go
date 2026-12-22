@@ -76,8 +76,8 @@ type managedResult struct {
 	// booted. It is journaled as done even while the agent stops, so a
 	// redelivery is answered from the journal: left accepted, the
 	// next agent would find brig's boot record gone with the failed remove,
-	// take the sandbox for another run's and drop the record that lets a
-	// remove from the Control Room reach it.
+	// take the sandbox for another run's and drop the record that says which
+	// create booted it.
 	leftBehind bool
 	// contained marks a create that was not run again because a kill or a
 	// credential revoke of its sandbox was run since it began. It too is
