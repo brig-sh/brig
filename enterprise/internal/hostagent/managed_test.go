@@ -183,6 +183,29 @@ func managedJournalLines(t *testing.T, stateDir string) []managedEntry {
 	return out
 }
 
+// runDelivering runs a fresh agent and queues cmds only once it polls, then
+// runs it until cond holds and stops it. The last poll of an agent stopped
+// before can still be open at the test server, which hands a queued command
+// to the first poll it answers, so a command queued before the new agent
+// polls can go to the stopped one and never be answered.
+func (m *managedCmdEnv) runDelivering(t *testing.T, cond func() bool, cmds ...controlroom.Command) {
+	t.Helper()
+	polled := m.polls()
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool { return m.polls() >= polled+2 })
+	if ok {
+		m.deliver(cmds...)
+		ok = waitFor(t, cond)
+	}
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the agent did not get there: %d polls, %d results, ops %q\n%s", m.polls(), len(m.results()), m.ops(), m.out)
+	}
+}
+
 // runUntil runs the agent until cond holds, then stops it.
 func (m *managedCmdEnv) runUntil(t *testing.T, cond func() bool) {
 	t.Helper()
@@ -336,8 +359,7 @@ func TestManagedRedeliveryAfterDoneIsAnsweredFromTheJournal(t *testing.T) {
 	first := m.results()[0]
 
 	m.clock.add(time.Hour)
-	m.deliver(cmd)
-	m.runUntil(t, func() bool { return len(m.results()) == 2 })
+	m.runDelivering(t, func() bool { return len(m.results()) == 2 }, cmd)
 	if got := m.ops(); len(got) != 1 {
 		t.Errorf("ops = %q, want the one stop", got)
 	}
@@ -967,8 +989,7 @@ func TestManagedStatementUnderAnotherIDIsRefused(t *testing.T) {
 	m.deliver(first)
 	m.runUntil(t, func() bool { return len(m.results()) == 1 })
 	again := delivered(cid("c2"), stmt, m.signer.Sign(stmt))
-	m.deliver(again)
-	m.runUntil(t, func() bool { return len(m.results()) == 2 })
+	m.runDelivering(t, func() bool { return len(m.results()) == 2 }, again)
 	if got := m.ops(); len(got) != 1 {
 		t.Errorf("ops = %q, want the one stop", got)
 	}
