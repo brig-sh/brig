@@ -410,7 +410,11 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 			// back-off would only hold up the next create that needs another.
 			m.backOff(now)
 		}
-		m.logf("renewed the managed lease until %s", held.ExpiresAt.UTC().Format(time.RFC3339))
+		if bytes.Equal(held.Statement, l.Statement) {
+			m.logf("renewed the managed lease until %s", held.ExpiresAt.UTC().Format(time.RFC3339))
+		} else {
+			m.logf("kept the managed lease until %s: the one granted was issued before it", held.ExpiresAt.UTC().Format(time.RFC3339))
+		}
 		return nil
 	case errors.Is(err, hostlease.ErrRevoked):
 		// The kept lease names the connector and the machine, not the
