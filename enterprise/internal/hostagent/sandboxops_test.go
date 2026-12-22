@@ -306,6 +306,53 @@ func TestAConfirmedRemoveSaysThatTheGuestHomeIsLeft(t *testing.T) {
 	}
 }
 
+// A managed remove deletes the guest home the agent kept for the sandbox,
+// which brig itself never does, once the sandbox is gone: also when the
+// runtime's remove failed because it was gone already. A home of a sandbox
+// that is still there stays, and so does what a link in the home names.
+func TestAManagedRemoveDeletesTheAgentsGuestHome(t *testing.T) {
+	refusal := errors.New("busy")
+	for _, c := range []struct {
+		name    string
+		refusal error
+		exists  bool
+		detail  string
+	}{
+		{name: "removed"},
+		{name: "gone already", refusal: refusal, detail: "its guest home was deleted, but the runtime's remove failed: busy"},
+		{name: "still there", refusal: refusal, exists: true, detail: "still there after the remove"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			state := t.TempDir()
+			t.Setenv("BRIG_STATE_DIR", state)
+			t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+			homes := newSandboxHomes(state, managedConnector)
+			outside := t.TempDir()
+			for _, name := range []string{managedSandbox, "brig-ubuntu-build-2"} {
+				if err := homes.fresh(name); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(homes.path(name), "link")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rt := &existsRuntime{opsRuntime: opsRuntime{kind: "hull", refusal: c.refusal}, exists: c.exists}
+			rb := sandboxOps{rt: rt, logf: t.Logf, homes: homes}.remove(managedSandbox, nil)
+			if rb.Confirmed == c.exists || !strings.Contains(rb.Detail, c.detail) || (c.detail == "" && rb.Detail != "") {
+				t.Errorf("read-back %+v, want confirmed %v with %q", rb, !c.exists, c.detail)
+			}
+			if _, err := os.Lstat(homes.path(managedSandbox)); (err == nil) != c.exists {
+				t.Errorf("the guest home: %v, want it there %v", err, c.exists)
+			}
+			for _, kept := range []string{outside, homes.path("brig-ubuntu-build-2")} {
+				if _, err := os.Stat(kept); err != nil {
+					t.Errorf("the remove took %s: %v", kept, err)
+				}
+			}
+		})
+	}
+}
+
 // A managed remove that failed and left the sandbox running leaves it this
 // deployment's, so a kill of it after that is run, not refused as
 // unknown_sandbox.

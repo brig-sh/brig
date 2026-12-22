@@ -505,7 +505,7 @@ var osPathAllowlist = []osPathAllow{
 	{"slugclaim.go", "migrateSlugClaims", "os.Remove", "old", "an index file in brig's state directory"},
 	{"projects.go", "resolvedPath", "filepath.EvalSymlinks", "dir",
 		"a project root or brig's state directory, compared and never opened"},
-	{"home.go", "removeHome", "os.OpenRoot", "dir",
+	{"home.go", "RemoveHomeIn", "os.OpenRoot", "dir",
 		"the homes directory, the parent of every guest home and out of every guest's reach"},
 
 	// The host's own files, which live outside the workspace by design. Every
