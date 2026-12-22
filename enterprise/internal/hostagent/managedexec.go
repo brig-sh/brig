@@ -99,8 +99,11 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 	}
 	// The gate may have closed while the command waited for its sandbox. A
 	// stop or a remove is left unanswered then, to be delivered again, but an
-	// exec's values are handed out once, so it is answered here.
-	if !m.permitted() {
+	// exec's values are handed out once, so it is answered here. Both the
+	// lease on disk and the one held in memory are asked, as a create asks
+	// the second: a refusal or a narrower lease that could not be written to
+	// disk closes only the gate in memory.
+	if !m.permitted() || !m.gateOpen() {
 		return nil, errors.New("the managed lease no longer allows commands, so nothing was run")
 	}
 	argv, err := m.supervisor(dir, cmd.Sandbox)

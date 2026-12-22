@@ -260,6 +260,7 @@ func TestManagedExecRefusesNamesThatChangeAHostProcess(t *testing.T) {
 	m := &managedCommander{
 		now:       func() time.Time { return testNow },
 		permitted: func() bool { return true },
+		gateOpen:  func() bool { return true },
 		supervisor: func(string, string) ([]string, error) {
 			return []string{"supervisor"}, nil
 		},
@@ -674,22 +675,32 @@ func TestExecTailReplacesInvalidBytesBeforeItCuts(t *testing.T) {
 // nothing and starts no supervisor. Unlike a stop or a remove it is answered,
 // as its values were handed out once and a redelivery would not carry them.
 func TestManagedExecChecksTheGate(t *testing.T) {
-	started := false
-	m := &managedCommander{
-		now:       func() time.Time { return testNow },
-		permitted: func() bool { return false },
-		supervisor: func(string, string) ([]string, error) {
-			started = true
-			return nil, nil
-		},
-	}
-	cmd := hoststmt.ManagedCommand{Kind: hoststmt.ManagedExec, Sandbox: managedSandbox,
-		NotAfter: testNow.Add(time.Minute), Exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 30, Argv: []string{"true"}}}
-	_, err := m.checkExec(cmd, nil, t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "no longer allows") {
-		t.Errorf("err = %v, want the closed gate", err)
-	}
-	if started {
-		t.Error("the exec went past the closed gate")
+	// The lease on disk and the one held in memory can disagree when a write
+	// to the state directory fails; either one closed is enough.
+	for name, open := range map[string][2]bool{
+		"closed on disk":   {false, true},
+		"closed in memory": {true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			started := false
+			m := &managedCommander{
+				now:       func() time.Time { return testNow },
+				permitted: func() bool { return open[0] },
+				gateOpen:  func() bool { return open[1] },
+				supervisor: func(string, string) ([]string, error) {
+					started = true
+					return nil, nil
+				},
+			}
+			cmd := hoststmt.ManagedCommand{Kind: hoststmt.ManagedExec, Sandbox: managedSandbox,
+				NotAfter: testNow.Add(time.Minute), Exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 30, Argv: []string{"true"}}}
+			_, err := m.checkExec(cmd, nil, t.TempDir())
+			if err == nil || !strings.Contains(err.Error(), "no longer allows") {
+				t.Errorf("err = %v, want the closed gate", err)
+			}
+			if started {
+				t.Error("the exec went past the closed gate")
+			}
+		})
 	}
 }
