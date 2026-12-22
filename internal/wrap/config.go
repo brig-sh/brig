@@ -360,6 +360,9 @@ type Config struct {
 	// relaxation is what applies to this run beside the supplied set for a
 	// while, or nil. See relaxation.go.
 	relaxation *runRelaxation
+	// bootAtLoad is the sandbox's boot record as Load read it, or the zero
+	// record. See lateRelaxationRefusal.
+	bootAtLoad BootRecord
 	// refusedProject is the remembered project projectRefused is about. See
 	// KeptProject.
 	refusedProject string
@@ -871,8 +874,13 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	var over *overlay
 	// relax is what the set's relaxation, if any, lets apply to this run.
 	var relax *runRelaxation
+	bootAtLoad := BootRecords()[vmName]
 	if supplied != nil {
-		relax = decideRelaxation(rt, vmName, supplied.Relaxation)
+		// The one restart that is known here: EnsureRunning restarts a
+		// sandbox that is up whenever the posture changed.
+		restarts := (&Config{netRecovery: netRecovery, netExplicit: netExplicit, recordedNet: recordedNet,
+			askedNetwork: network}).postureChanged()
+		relax = decideRelaxation(rt, vmName, supplied.Relaxation, bootAtLoad.Relaxation, restarts)
 		supplied = relax.withTools(supplied)
 		// A policy the caller resolved is the repository's unless its origin
 		// says it was read from the person's policy directory. Without a
@@ -1182,6 +1190,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		mcpSupplied:    ofSet,
 		mcpDeployment:  mcpDeployment,
 		relaxation:     relax,
+		bootAtLoad:     bootAtLoad,
 		Verify:         verifyMode,
 		VerifyPolicy:   verifyPolicy(env),
 		RuntimePolicy:  runtimePolicy(env),
