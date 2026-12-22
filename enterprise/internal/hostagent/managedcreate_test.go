@@ -2164,7 +2164,7 @@ func TestManagedKillEndsACreateOfItsSandbox(t *testing.T) {
 				!strings.Contains(got.Detail, "what it left was removed") {
 				t.Errorf("the %s was answered %s, want confirmed with the create it ended and what was removed", op, kill.raw)
 			}
-			if e, ok := findCommand(c.stateDir, c.deployment, "k1"); !ok || e.Outcome != OutcomeConfirmed || e.Reason != "" || e.Detail != got.Detail {
+			if e, ok := commandOf(t, c.stateDir, c.deployment, "k1"); !ok || e.Outcome != OutcomeConfirmed || e.Reason != "" || e.Detail != got.Detail {
 				t.Errorf("the command journal holds %+v, want the %s as it was answered", e, op)
 			}
 			if up, _ := c.rt.Running(managedSandbox); up {
@@ -2203,8 +2203,8 @@ func TestManagedKillAfterAPollGapEndsTheCreate(t *testing.T) {
 			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox,
 				"command_issued_at": tc.at.Format(time.RFC3339), "issued_at": now.Format(time.RFC3339),
 				"expires_at": now.Add(2 * time.Minute).Format(time.RFC3339)})
-			if ended := m.endCreate(managedSandbox, delivered("k1", stmt, c.signer.Sign(stmt))) != nil; ended != tc.ends {
-				t.Errorf("the kill ended the create: %v, want %v", ended, tc.ends)
+			if r, err := m.endCreate(managedSandbox, delivered("k1", stmt, c.signer.Sign(stmt))); err != nil || (r != nil) != tc.ends {
+				t.Errorf("the kill ended the create: %v (%v), want %v", r != nil, err, tc.ends)
 			}
 		})
 	}
@@ -2234,9 +2234,9 @@ func TestManagedLateKillEndsACreateLeftAccepted(t *testing.T) {
 
 	m := c.polledCommander(t)
 	m.registerCreates([]controlroom.Command{create})
-	r := m.endCreate(managedSandbox, kill)
-	if r == nil {
-		t.Fatal("the kill did not end the create")
+	r, err := m.endCreate(managedSandbox, kill)
+	if err != nil || r == nil {
+		t.Fatalf("the kill did not end the create (%v)", err)
 	}
 	if err := m.endUnjournaled(r); err != nil {
 		t.Fatal(err)
@@ -2262,8 +2262,8 @@ func TestManagedLateKillEndsACreateLeftAccepted(t *testing.T) {
 	if next.createOf(managedSandbox) == nil {
 		t.Fatal("the create was not noted")
 	}
-	if next.endCreate(managedSandbox, kill) == nil {
-		t.Error("the kill delivered to the next agent did not end the create")
+	if r, err := next.endCreate(managedSandbox, kill); err != nil || r == nil {
+		t.Errorf("the kill delivered to the next agent did not end the create (%v)", err)
 	}
 }
 
@@ -3363,7 +3363,7 @@ func (c *createEnv) polledCommander(t *testing.T) *managedCommander {
 	}
 	logf := func(string, ...any) {}
 	return &managedCommander{
-		host: &commander{stateDir: c.stateDir, deployment: c.deployment, pub: pub, now: c.clock.now, logf: logf,
+		host: &commander{stateDir: c.stateDir, scan: hostlease.ScanLines, deployment: c.deployment, pub: pub, now: c.clock.now, logf: logf,
 			expect: hoststmt.CommandExpect{Connector: managedConnector, MachineID: testMachine},
 			nonces: hoststmt.NewFileNonceStore(filepath.Join(c.stateDir, hostlease.HostDirName), c.deployment)},
 		journal: newManagedJournal(c.stateDir, managedConnector), records: newSandboxRecords(c.stateDir, managedConnector),
@@ -3391,7 +3391,7 @@ func TestManagedPollRegistersItsCreates(t *testing.T) {
 	if r == nil || r.cmd.Command != cid("c1") {
 		t.Fatalf("noted %+v, want the first create", r)
 	}
-	if m.endCreate(managedSandbox, c.kill(t, "k1")) != r || !errors.Is(r.ended(), errCreateEnded) {
+	if got, err := m.endCreate(managedSandbox, c.kill(t, "k1")); err != nil || got != r || !errors.Is(r.ended(), errCreateEnded) {
 		t.Fatal("the kill did not end the create")
 	}
 	m.registerCreates([]controlroom.Command{create})
@@ -3451,8 +3451,8 @@ func TestManagedKillEndsACreateWhoseJournalCouldNotBeRead(t *testing.T) {
 			if len(client.ids) != 0 {
 				t.Fatalf("answered %+v with the journal unreadable", client.results)
 			}
-			if r := m.endCreate(managedSandbox, c.kill(t, "k1")); r == nil {
-				t.Fatal("the kill found no create to end")
+			if r, err := m.endCreate(managedSandbox, c.kill(t, "k1")); err != nil || r == nil {
+				t.Fatalf("the kill found no create to end (%v)", err)
 			}
 			m.journal.scan = reads
 			m.registerCreates([]controlroom.Command{create})
@@ -3481,8 +3481,8 @@ func TestManagedEndedCreateThatWasNotJournaledIsNotBooted(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.registerCreates([]controlroom.Command{create})
-	if m.endCreate(managedSandbox, c.kill(t, "k1")) == nil {
-		t.Fatal("the kill ended no create")
+	if r, err := m.endCreate(managedSandbox, c.kill(t, "k1")); err != nil || r == nil {
+		t.Fatalf("the kill ended no create (%v)", err)
 	}
 	reads, path := m.journal.scan, m.journal.path()
 	restore := blockJournalWrites(t, m.journal)
@@ -3509,6 +3509,40 @@ func TestManagedEndedCreateThatWasNotJournaledIsNotBooted(t *testing.T) {
 	m.wg.Wait()
 	if rs := client.results; len(rs) != 1 || rs[0].Confirmed || !strings.Contains(rs[0].Detail, errCreateEnded.Error()) {
 		t.Errorf("answered %+v, want failed for the kill", rs)
+	}
+}
+
+// A kill whose journal cannot be read when it looks for a create to end is not
+// decided at all, though a later read would work: refused as of an unknown
+// sandbox, it would leave the create it did not end to boot.
+func TestManagedKillThatCannotReadItsJournalIsLeftBeforeItIsDecided(t *testing.T) {
+	c := newCreateEnv(t)
+	m := c.polledCommander(t)
+	client := &resultLog{}
+	m.host.client, m.permitted = client, func() bool { return true }
+	m.host.live = func(string) (time.Time, bool) { return time.Time{}, false }
+	m.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	m.registerCreates([]controlroom.Command{create})
+	reads := 0
+	m.host.scan = func(path string, from int64, fn func([]byte) bool) (int64, error) {
+		if reads++; reads == 1 {
+			return from, errors.New("input/output error")
+		}
+		return hostlease.ScanLines(path, from, fn)
+	}
+	kill := c.kill(t, "k1")
+	m.handle(t.Context(), kill)
+	if _, ok := commandOf(t, c.stateDir, c.deployment, "k1"); ok || len(client.results) != 0 {
+		t.Fatalf("the kill was journaled %v and answered %+v, want neither", ok, client.results)
+	}
+	r := m.createOf(managedSandbox)
+	if r == nil || r.ended() != nil {
+		t.Fatalf("the create in progress is %+v, want it going on", r)
+	}
+	m.handle(t.Context(), kill)
+	if !errors.Is(r.ended(), errCreateEnded) {
+		t.Error("the kill delivered again did not end the create")
 	}
 }
 

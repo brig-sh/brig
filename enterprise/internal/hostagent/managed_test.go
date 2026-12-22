@@ -714,7 +714,7 @@ func TestManagedHostCommandWithABadSignatureIsRefusedByTheHostPath(t *testing.T)
 			if r.payload.Confirmed || r.payload.Result.Refused != reason {
 				t.Errorf("%s was answered %s, want refused %s", r.id, r.raw, reason)
 			}
-			if e, ok := findCommand(m.stateDir, m.deployment, r.id); !ok || e.Outcome != OutcomeRefused || e.Reason != reason {
+			if e, ok := commandOf(t, m.stateDir, m.deployment, r.id); !ok || e.Outcome != OutcomeRefused || e.Reason != reason {
 				t.Errorf("%s was journaled %+v, want refused %s", r.id, e, reason)
 			}
 			continue
@@ -969,7 +969,7 @@ func TestManagedHostCommandQueuedWhenTheGateClosesIsNotRun(t *testing.T) {
 					t.Errorf("the %s was answered %s", op, r.raw)
 				}
 			}
-			if e, ok := findCommand(m.stateDir, m.deployment, "k1"); ok {
+			if e, ok := commandOf(t, m.stateDir, m.deployment, "k1"); ok {
 				t.Errorf("the %s was journaled: %+v", op, e)
 			}
 		})
@@ -1325,16 +1325,23 @@ func TestManagedJournalPrunesOldLines(t *testing.T) {
 
 // failsPartway makes j's reads fail once the first keep bytes were read.
 func failsPartway(j *managedJournal, keep int64) error {
+	var broken error
+	j.scan, broken = partialScan(keep)
+	return broken
+}
+
+// partialScan is a lineScan whose read fails once the first keep bytes were
+// read, and the error it fails with.
+func partialScan(keep int64) (lineScan, error) {
 	broken := errors.New("input/output error")
-	j.scan = func(path string, from int64, fn func([]byte) bool) (int64, error) {
+	return func(path string, from int64, fn func([]byte) bool) (int64, error) {
 		f, err := os.Open(path)
 		if err != nil {
 			return from, err
 		}
 		defer f.Close()
 		return hostlease.ScanReader(io.MultiReader(io.LimitReader(f, keep), iotest.ErrReader(broken)), from, fn)
-	}
-	return broken
+	}, broken
 }
 
 // A read that fails before the line of a done command is an error, not "not
@@ -1827,14 +1834,14 @@ func TestManagedHostCommandQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
 	if n := ran.Load(); n != 1 {
 		t.Errorf("%d commands ran, want only the one started", n)
 	}
-	if e, ok := findCommand(m.stateDir, m.deployment, "running"); !ok || e.Outcome != OutcomeConfirmed {
+	if e, ok := commandOf(t, m.stateDir, m.deployment, "running"); !ok || e.Outcome != OutcomeConfirmed {
 		t.Errorf("the kill that had started was journaled %+v, want it confirmed", e)
 	}
 	for _, id := range queued {
 		if !m.logged("did not run host command " + id + ": the agent is stopping") {
 			t.Errorf("%s did not reach its turn:\n%s", id, m.out)
 		}
-		if e, ok := findCommand(m.stateDir, m.deployment, id); ok {
+		if e, ok := commandOf(t, m.stateDir, m.deployment, id); ok {
 			t.Errorf("%s was journaled: %+v", id, e)
 		}
 		for _, r := range m.results() {
