@@ -110,12 +110,44 @@ func AppendJournal(stateDir string, e JournalEntry) error {
 // it, under the rules hoststmt keeps for every host file: no symlink is
 // written through and nothing but a regular file is opened, since the host
 // directory is the user's and a link or a FIFO can be planted in it.
+//
+// A journal cut short in its last line, as by a full disk or a power loss,
+// gets a newline first. Written onto the fragment, line would not parse and
+// would be lost. A journal whose end cannot be read takes the line as it is: a
+// line that may join a fragment is worth more than none.
 func AppendLine(path string, line []byte) error {
 	dir, name := filepath.Split(path)
 	if err := ensureDir(dir); err != nil {
 		return err
 	}
-	return hoststmt.AppendFile(dir, name, append(line[:len(line):len(line)], '\n'))
+	data := make([]byte, 0, len(line)+2)
+	if cut, err := EndsMidLine(path); err == nil && cut {
+		data = append(data, '\n')
+	}
+	return hoststmt.AppendFile(dir, name, append(append(data, line...), '\n'))
+}
+
+// EndsMidLine reports whether the journal at path is not empty and its last
+// byte is not a newline. A missing journal is an empty one.
+func EndsMidLine(path string) (bool, error) {
+	dir, name := filepath.Split(path)
+	f, err := hoststmt.OpenRead(dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return false, err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], fi.Size()-1); err != nil {
+		return false, err
+	}
+	return last[0] != '\n', nil
 }
 
 // ErrJournalCut is ScanLines finding the journal shorter than the offset it

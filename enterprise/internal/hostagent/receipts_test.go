@@ -360,8 +360,8 @@ func TestReceiptJournalCapDropsOldest(t *testing.T) {
 	}
 }
 
-// An append reads nothing: the journal is read once, and after that each line
-// is one write. It once read and parsed the whole journal for every batch, so
+// An append reads no line: the journal is read once, and after that each line
+// is one write, with at most a look at the journal's last byte before it. It once read and parsed the whole journal for every batch, so
 // a journal the agent cannot read, but can still append to, now takes the
 // line where it once failed.
 func TestAReceiptAppendDoesNotReadTheJournal(t *testing.T) {
