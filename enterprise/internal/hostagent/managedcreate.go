@@ -664,12 +664,11 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 // refuse a later create of the name as already on this host until a remove
 // from the Control Room, while a crash at the same point is cleaned by
 // reconcileCreate. When the remove does not confirm, the record is kept: what
-// the runtime still lists is this create's, and brig's remove keeps the boot
-// record of a sandbox it failed to remove, so a later stop or remove from the
-// Control Room still reaches it: see refMismatch. A sandbox this create cannot
-// be shown to
-// have booted is left as it is with its home, and only the record goes, since
-// it would claim that sandbox for this create.
+// the runtime still lists is this create's, and a later stop or remove from the
+// Control Room still reaches it, whether brig's boot records hold its boot or
+// hold none: see refMismatch. A sandbox this create cannot be shown to have
+// booted is left as it is with its home, and only the record goes, since it
+// would claim that sandbox for this create.
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (detail string, leftBehind bool) {
 	did := "what it left was removed"
 	if m.mayRemove(rec) {
@@ -795,7 +794,8 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 // must also be the boot the record holds: a person can have run the name
 // since, under the same ref, and a remove would delete their sandbox and its
 // guest home. No boot time in brig's records does not show whose sandbox it
-// is, so that is refused too.
+// is, so an exec is refused then too, while a stop or a remove goes on where
+// mayRemove would let the create's own cleanup remove.
 func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
 	rec, ok, err := m.records.read(cmd.Sandbox)
 	switch {
@@ -815,6 +815,12 @@ func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
 		// would be someone else's.
 		if cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove {
 			if present, err := m.onHost(cmd.Sandbox); err == nil && !present {
+				return ""
+			}
+			// The cleanup of a failed start may have tried to remove this
+			// sandbox on the same evidence and failed. Refused here, it would
+			// be out of the Control Room's reach, with its name taken.
+			if m.mayRemove(rec) {
 				return ""
 			}
 		}
