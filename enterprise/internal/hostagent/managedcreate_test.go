@@ -844,6 +844,62 @@ func TestManagedCreateExpiredAfterALeaseThatCouldNotBeHad(t *testing.T) {
 	}
 }
 
+// A create whose start the agent's stop made fail, and whose cleanup could not
+// remove the sandbox it booted, is journaled as done all the same, so a
+// redelivery is answered from the journal, and its record stays: left for the next agent, the failed remove has
+// taken brig's boot record with it, and the next agent would take the sandbox
+// for another run's and drop the record a remove needs.
+func TestManagedCreateCutOffByAStopWithAStuckCleanupIsDone(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	starting, stopped := make(chan struct{}), make(chan struct{})
+	c.alter = func(l *loadedSandbox) {
+		l.start = func() error {
+			c.rt.set(l.Sandbox, "running")
+			c.boot(l.Sandbox)
+			close(starting)
+			<-stopped
+			return errors.New("signal: terminated")
+		}
+	}
+	c.cfg.contain.remove = func(sandbox string) readBack {
+		return readBack{State: "running", Detail: "still there"}
+	}
+	done, cancel := c.start(t)
+	if !waitFor(t, func() bool { return c.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", c.out)
+	}
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	if !waitFor(t, func() bool {
+		select {
+		case <-starting:
+			return true
+		default:
+			return false
+		}
+	}) {
+		t.Fatalf("the create did not get to its start:\n%s", c.out)
+	}
+	cancel()
+	close(stopped)
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	lines := managedJournalLines(t, c.stateDir)
+	if len(lines) != 2 || lines[1].State != managedDone {
+		t.Fatalf("journal = %+v, want the create done", lines)
+	}
+	// The post may not get out as the agent stops; a redelivery is answered
+	// from this line.
+	if r := lines[1].Result; r == nil || r.Confirmed || !strings.Contains(r.Detail, "could not be removed") {
+		t.Errorf("journaled %+v, want failed, saying what it left could not be removed", r)
+	}
+	if _, kept, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); !kept {
+		t.Error("the record of the sandbox left behind was deleted")
+	}
+}
+
 // A create the agent's own stop made fail, in the request for a lease or in
 // the start, is not journaled as done and not answered: the next agent runs
 // it again when it is delivered again, and confirms it.
@@ -1055,6 +1111,8 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 		confirmed bool
 		removed   bool
 		starts    int
+		homeLeft  bool   // the remove confirms, and says the guest home is left
+		detail    string // what the answer must say, if anything
 	}{
 		{name: "running and marked started", state: "running", recordFor: "c1", started: true, confirmed: true},
 		{name: "running, not marked", state: "running", recordFor: "c1", confirmed: true, removed: true, starts: 1},
@@ -1074,6 +1132,8 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 		// the one there now may be another run's.
 		{name: "running, brig holds no boot time", state: "running", recordFor: "c1", boot: "unrecorded"},
 		{name: "stopped and recorded, expired", state: "exited", recordFor: "c1", advance: time.Hour, removed: true},
+		{name: "running, not marked, expired, home left", state: "running", recordFor: "c1", advance: time.Hour, removed: true,
+			homeLeft: true, detail: "not finished before its not_after, so nothing more was done; its guest home could not be deleted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -1106,6 +1166,15 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.homeLeft {
+				c.cfg.contain.remove = func(sandbox string) readBack {
+					c.mu.Lock()
+					c.ran = append(c.ran, "remove "+sandbox)
+					c.mu.Unlock()
+					c.rt.set(sandbox, "")
+					return readBack{State: stateAbsent, Confirmed: true, Detail: "its guest home could not be deleted"}
+				}
+			}
 			c.clock.add(tc.advance)
 			c.deliver(cmd)
 			c.runUntil(t, func() bool { return len(c.results()) == 1 })
@@ -1113,6 +1182,9 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 			got := managedPayload(t, r)
 			if got.Confirmed != tc.confirmed {
 				t.Errorf("result %s, want confirmed %v", r.raw, tc.confirmed)
+			}
+			if !strings.Contains(got.Detail, tc.detail) {
+				t.Errorf("result %s, want a detail that says %q", r.raw, tc.detail)
 			}
 			if tc.confirmed && (got.Result.Policy != "policy:web" || got.Result.PolicyRevision != 1 || got.Result.PolicyDigest != specDigest(webSpec)) {
 				t.Errorf("a confirmed create does not name its policy: %s", r.raw)

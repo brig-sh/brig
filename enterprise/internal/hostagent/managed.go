@@ -71,6 +71,13 @@ type managedResult struct {
 	// deployment, and says nothing of the create itself. It is neither
 	// journaled as done nor posted, so the next delivery runs it again.
 	unanswered bool
+	// leftBehind marks a create whose cleanup could not remove what it
+	// booted. It is journaled as done even while the agent stops, so a
+	// redelivery is answered from the journal: left accepted, the
+	// next agent would find brig's boot record gone with the failed remove,
+	// take the sandbox for another run's and drop the record that lets a
+	// remove from the Control Room reach it.
+	leftBehind bool
 }
 
 // managedRecord names the command a result answers. A confirmed create
@@ -529,7 +536,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.logf("managed command %s: %s %s, left unfinished until it is delivered again: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
 		return
 	}
-	if cmd.Kind == hoststmt.ManagedCreate && !res.Confirmed && !killed && ctx.Err() != nil {
+	if cmd.Kind == hoststmt.ManagedCreate && !res.Confirmed && !killed && !res.leftBehind && ctx.Err() != nil {
 		// The agent is stopping, and that may be all that failed the create:
 		// it ends the request for a lease, and the signal may reach the
 		// runtime's processes too. Journaled as done, the failure would
