@@ -2626,6 +2626,22 @@ func TestManagedCommandsForANewerBootDoNothing(t *testing.T) {
 	}
 }
 
+// An exec of another boot whose sandbox is gone at the first look is refused
+// as another boot: the exception a stop or remove gets for a gone sandbox is
+// never an exec's, since one started under the name before it runs would be
+// someone else's.
+func TestManagedExecOfAGoneSandboxIsNotLetThrough(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	m.booted(managedSandbox, time.Time{})
+	m.cfg.contain.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+	cmd, _ := m.managedCommand(cid("c1"), hoststmt.ManagedExec)
+	m.deliver(cmd)
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	if r := m.results()[0]; r.payload.Confirmed || !strings.Contains(r.payload.Detail, "is not the boot this agent created") {
+		t.Errorf("result %s, want the exec refused as another boot", r.raw)
+	}
+}
+
 // A remove delivered again after the sandbox went, as when the agent died
 // between the runtime's remove and the done line, has no boot to compare: the
 // remove took brig's boot record. Nothing is under the name, so it is
