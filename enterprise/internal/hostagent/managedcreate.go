@@ -429,6 +429,15 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	fail := func(format string, a ...any) managedResult {
 		return managedResult{Detail: fmt.Sprintf(format, a...), Result: record}
 	}
+	// failStart answers a start that failed, after its cleanup. A cleanup
+	// that could not remove what the create booted is marked: see
+	// managedResult.leftBehind.
+	failStart := func(rec sandboxRecord, why string) managedResult {
+		detail, left := m.cleanUpFailedStart(rec, why)
+		r := fail("%s", detail)
+		r.leftBehind = left
+		return r
+	}
 	notLoaded := func(detail string) managedResult {
 		r := record
 		r.Failure = failurePolicyNotLoaded
@@ -543,30 +552,30 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		err = ended
 	}
 	if err != nil {
-		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox did not start: "+cleanReason(err)))
+		return failStart(rec, "the sandbox did not start: "+cleanReason(err))
 	}
 	if journalErr != nil {
-		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox started, and the run journal could not bind it to this deployment, so it could not be killed: "+cleanReason(journalErr)))
+		return failStart(rec, "the sandbox started, and the run journal could not bind it to this deployment, so it could not be killed: "+cleanReason(journalErr))
 	}
 	switch present, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
-		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox was started, and the sandbox list could not be read back: "+cleanReason(err)))
+		return failStart(rec, "the sandbox was started, and the sandbox list could not be read back: "+cleanReason(err))
 	case !present || state != stateRunning:
-		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox was started, and reads back as "+state))
+		return failStart(rec, "the sandbox was started, and reads back as "+state)
 	case rec.BootedAt.IsZero():
-		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox runs, and the runtime did not report its boot, so the run journal does not bind it to this deployment"))
+		return failStart(rec, "the sandbox runs, and the runtime did not report its boot, so the run journal does not bind it to this deployment")
 	}
 	// brig only warns when it cannot write the boot record, and still tells
 	// the hook of the boot, so the record is read back from the file.
 	if !m.bootedBy(rec) {
-		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox started, and could not be bound to this deployment, so it could not be killed: brig's boot records do not hold its boot"))
+		return failStart(rec, "the sandbox started, and could not be bound to this deployment, so it could not be killed: brig's boot records do not hold its boot")
 	}
 	// Marked last: a create is confirmed only with the mark on disk, here and
 	// in reconcileCreate alike, and an agent that dies before the mark runs
 	// the create again.
 	rec.Started = true
 	if err := m.records.write(rec); err != nil {
-		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox started, and its record could not be marked so: "+cleanReason(err)))
+		return failStart(rec, "the sandbox started, and its record could not be marked so: "+cleanReason(err))
 	}
 	r := record
 	r.Policy, r.PolicyRevision, r.PolicyDigest = a.Policy.Ref, a.Policy.Revision, a.Policy.Digest
@@ -612,12 +621,12 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 // Room must find it so. A sandbox this create cannot be shown to have booted
 // is left as it is with its home, and only the record goes, since it would
 // claim that sandbox for this create.
-func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) string {
+func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (detail string, leftBehind bool) {
 	did := "what it left was removed"
 	if m.mayRemove(rec) {
 		rb := m.remove(rec.Sandbox)
 		if !rb.Confirmed {
-			return fmt.Sprintf("%s; what it left could not be removed, and the runtime lists it as %s: %s", why, rb.State, rb.Detail)
+			return fmt.Sprintf("%s; what it left could not be removed, and the runtime lists it as %s: %s", why, rb.State, rb.Detail), true
 		}
 		if rb.Detail != "" {
 			// A remove that confirms says here what it left, such as a guest
@@ -635,9 +644,9 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) str
 		}
 	}
 	if err := m.records.remove(rec.Sandbox); err != nil {
-		return fmt.Sprintf("%s; %s, and its record could not be deleted: %s", why, did, cleanReason(err))
+		return fmt.Sprintf("%s; %s, and its record could not be deleted: %s", why, did, cleanReason(err)), false
 	}
-	return why + "; " + did + ", and its record deleted"
+	return why + "; " + did + ", and its record deleted", false
 }
 
 // reconcileCreate answers a create that was accepted and never finished: the
