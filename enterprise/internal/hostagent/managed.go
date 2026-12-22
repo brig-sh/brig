@@ -128,8 +128,8 @@ type managedCommander struct {
 	ready <-chan struct{}
 	// askLease makes the managed leaser ask for a lease at its next step.
 	askLease func()
-	stop     func(sandbox string) readBack
-	remove   func(sandbox string) readBack
+	stop     func(sandbox string, last func() string) readBack
+	remove   func(sandbox string, last func() string) readBack
 	sleep    func(ctx context.Context, d time.Duration) bool
 
 	// lease returns the managed lease held now, and newLease asks the
@@ -574,7 +574,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		// not_after: one it knows is answered as above, however late.
 		res = managedResult{Detail: "expired", Result: record}
 	case !acts:
-		detail := m.refMismatch(cmd)
+		detail, _ := m.refMismatch(cmd)
 		if detail == "" {
 			detail = "this agent does not run " + cmd.Kind + " yet"
 		}
@@ -662,14 +662,19 @@ func (m *managedCommander) act(ctx context.Context, cmd hoststmt.ManagedCommand,
 	if cmd.Kind == hoststmt.ManagedCreate {
 		return m.create(ctx, cmd, record)
 	}
-	if why := m.refMismatch(cmd); why != "" {
+	why, gone := m.refMismatch(cmd)
+	if why != "" {
 		return managedResult{Detail: why, Result: record}
+	}
+	var last func() string
+	if gone {
+		last = func() string { return m.stillGone(cmd.Sandbox) }
 	}
 	var rb readBack
 	if cmd.Kind == hoststmt.ManagedStop {
-		rb = m.stop(cmd.Sandbox)
+		rb = m.stop(cmd.Sandbox, last)
 	} else {
-		rb = m.remove(cmd.Sandbox)
+		rb = m.remove(cmd.Sandbox, last)
 	}
 	detail := rb.Detail
 	if detail == "" {

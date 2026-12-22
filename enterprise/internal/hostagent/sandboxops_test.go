@@ -84,7 +84,7 @@ func TestSandboxOpsDoNotConfirmASandboxStillListed(t *testing.T) {
 			if c.op == "remove" {
 				act = o.remove
 			}
-			rb := act(managedSandbox)
+			rb := act(managedSandbox, nil)
 			if rb.Confirmed || rb.State != c.state || !strings.Contains(rb.Detail, c.detail) {
 				t.Errorf("read-back %+v, want unconfirmed, %s, with %q", rb, c.state, c.detail)
 			}
@@ -116,7 +116,7 @@ func TestSandboxOpsRefuseASandboxOfAnotherRuntime(t *testing.T) {
 			if op == "remove" {
 				act = o.remove
 			}
-			rb := act(managedSandbox)
+			rb := act(managedSandbox, nil)
 			if rb.Confirmed || !strings.Contains(rb.Detail, "runs on nerdctl, not hull") {
 				t.Errorf("read-back %+v, want unconfirmed with the refusal", rb)
 			}
@@ -166,7 +166,7 @@ func TestSandboxOpsRefuseASandboxOfAnotherPlace(t *testing.T) {
 				if op == "remove" {
 					act = o.remove
 				}
-				rb := act(managedSandbox)
+				rb := act(managedSandbox, nil)
 				if c.acts {
 					if !rb.Confirmed || len(rt.acted) == 0 {
 						t.Errorf("read-back %+v after %q, want the %s run and confirmed", rb, rt.acted, op)
@@ -219,7 +219,7 @@ func TestAManagedStopOrRemoveDoesNotEndTheBoot(t *testing.T) {
 				if op == "remove" {
 					act = o.remove
 				}
-				if rb := act(managedSandbox); !rb.Confirmed || !slices.Contains(rt.acted, op+" "+managedSandbox) {
+				if rb := act(managedSandbox, nil); !rb.Confirmed || !slices.Contains(rt.acted, op+" "+managedSandbox) {
 					t.Fatalf("read-back %+v after %q, want the %s run and confirmed", rb, rt.acted, op)
 				}
 				after, err := os.ReadFile(ended)
@@ -269,7 +269,7 @@ func TestAFailedRemoveIsConfirmedOnlyWhenTheSandboxDoesNotExist(t *testing.T) {
 			t.Setenv("BRIG_STATE_DIR", t.TempDir())
 			t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
 			rt := &existsRuntime{opsRuntime: opsRuntime{kind: "hull", refusal: c.refusal}, exists: c.exists, existsErr: c.existsErr}
-			rb := sandboxOps{rt: rt, logf: t.Logf}.remove(managedSandbox)
+			rb := sandboxOps{rt: rt, logf: t.Logf}.remove(managedSandbox, nil)
 			state := stateUnknown
 			if c.confirmed {
 				state = stateAbsent
@@ -296,7 +296,7 @@ func TestAConfirmedRemoveSaysThatTheGuestHomeIsLeft(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "sessions.json"), index, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rb := sandboxOps{rt: &opsRuntime{kind: "hull"}, logf: t.Logf}.remove(managedSandbox)
+	rb := sandboxOps{rt: &opsRuntime{kind: "hull"}, logf: t.Logf}.remove(managedSandbox, nil)
 	want := "the sandbox was removed, but its guest home could not be deleted and stays on the host until the next run of that session"
 	if !rb.Confirmed || rb.State != stateAbsent || rb.Detail != want {
 		t.Errorf("read-back %+v, want confirmed, absent, with %q", rb, want)
