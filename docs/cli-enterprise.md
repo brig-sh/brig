@@ -943,7 +943,9 @@ way when it does not. When the request brings no lease, because it timed out,
 the Control Room was out of reach or it answered an error, the agent starts
 nothing and does not answer: the command stays accepted in the journal, and the
 create runs again when the Control Room delivers it again, while it is still
-valid. It never takes another policy, or another revision, in its place, and a
+valid. After a request that failed, creates and renewals share one back-off of
+30 seconds, doubling up to 10 minutes. A create that needs a new lease within it
+is left unanswered in the same way, and no request is made for it. It never takes another policy, or another revision, in its place, and a
 create that names no policy is answered `policy_not_loaded`, as is one for a
 policy that holds anything but egress rules, whose egress has no `default`, or
 whose `allow` list names a range that overlaps `169.254.0.0/16`. An allow-all
