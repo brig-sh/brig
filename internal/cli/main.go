@@ -3364,6 +3364,7 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 		wrap.CheckSandboxGit(inst.Name, verbosity)
 	}
 	removed, homesGone := 0, 0
+	var stays []string
 	for _, inst := range mine {
 		// First, as brig stop does, so a sandbox that will not stop holds no
 		// token that still works.
@@ -3386,11 +3387,17 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 				homesGone++
 			}
 		}
-		wrap.ForgetSandbox(inst.Name)
-		wrap.ForgetSlugClaim(inst.Name)
-		runtime.ForgetPublications(inst.Name)
-		runtime.ForgetBootedNet(inst.Name)
-		wrap.ForgetBoot(inst.Name)
+		// A sandbox that is still there keeps its records, as in
+		// wrap.Config.Remove: they still describe it.
+		if err != nil && wrap.SandboxStays(rt, inst.Name) {
+			stays = append(stays, inst.Name)
+		} else {
+			wrap.ForgetSandbox(inst.Name)
+			wrap.ForgetSlugClaim(inst.Name)
+			runtime.ForgetPublications(inst.Name)
+			runtime.ForgetBootedNet(inst.Name)
+			wrap.ForgetBoot(inst.Name)
+		}
 		if err != nil {
 			warnf("could not remove %s: %v", inst.Name, err)
 			continue
@@ -3445,6 +3452,9 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	// A sandbox of another runtime or another containerd place was not in the
 	// list, and was not removed. Its gateway, its ports and its records stay.
 	live = append(live, sandboxesElsewhere(rt.Kind())...)
+	// Nor is one whose removal failed always in the list: hull's can leave a
+	// stopped sandbox out.
+	live = append(live, stays...)
 	if p, ok := rt.(runtime.NetworkPruner); ok {
 		p.PruneNetworks(live)
 	}
