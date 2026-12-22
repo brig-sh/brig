@@ -76,6 +76,20 @@ func TestNerdctlOutputHonoursCtx(t *testing.T) {
 	assertOutputBounded(t, n)
 }
 
+// A run told to end while its guest boots must not wait for the probe.
+func TestNerdctlProbeHonoursCtx(t *testing.T) {
+	n := &nerdctl{bin: scriptBin(t, "nerdctl", "exec sleep 30")}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if n.Probe(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"/bin/true"}}) {
+		t.Error("a probe cut off by its context said the guest answered")
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("Probe took %s with a 200ms context", took)
+	}
+}
+
 func assertOutputBounded(t *testing.T, rt interface {
 	Output(ExecSpec) (string, error)
 }) {
