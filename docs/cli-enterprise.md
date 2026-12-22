@@ -557,12 +557,18 @@ relaxation ends early or changes, the reporting agent ends the routes that the
 kept lease no longer holds, on the same tick that puts the egress back. It ends
 them too when it exits for one of the reasons above. Your own routes and the
 sandbox go on. A run that joins the sandbox later goes on without the ended
-route.
+route. A route ended this way stays ended for the rest of the relaxation, also
+after `brig stop` and a new run, and needs a new approval, with another
+`not_after`, to apply again.
 
 A run gets no routes and no tools from a relaxation when the lease does not
 grant the `report` capability, when a stop marker stands for the reporting
 agent, or when `not_after` is more than 8 hours away, the longest the broker
 holds a route. Brig prints one line that says why.
+
+A run that cannot serve the lease's `nofire` server gets no tools from the
+relaxation. A sandbox started by such a run does not gain them when the server
+can be served again: stop it with `brig stop` and run it again.
 
 The tool list of a running sandbox does not change by itself. After the
 relaxation ends, the agent keeps the added tools until the next `brig` call
