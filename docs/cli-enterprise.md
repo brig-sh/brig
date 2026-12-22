@@ -918,8 +918,12 @@ lease and looks again. When neither carries it, or the new lease does not grant
 all three, it starts nothing and answers failed with `policy_not_loaded`. Just
 before the start it checks again that the lease it holds is unexpired, grants
 all three and still carries that entry with that digest, and answers the same
-way when it does not. It never takes another policy, or another revision, in its place, and a create that names no
-policy is answered the same way. It answers `policy_not_loaded` too for a
+way when it does not. When the request brings no lease, because it timed out,
+the Control Room was out of reach or it answered an error, the agent starts
+nothing and does not answer: the command stays accepted in the journal, and the
+create runs again when the Control Room delivers it again, while it is still
+valid. It never takes another policy, or another revision, in its place, and a
+create that names no policy is answered `policy_not_loaded`, as is one for a
 policy that holds anything but egress rules, whose egress has no `default`, or
 whose `allow` list names a range that overlaps `169.254.0.0/16`. An allow-all
 range such as `0.0.0.0/0` overlaps it, so it is refused on a managed host. The

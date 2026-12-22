@@ -222,10 +222,15 @@ func endsAgent(err error) bool {
 		errors.Is(err, hostlease.ErrKeyOff) || errors.Is(err, hostlease.ErrNotManagedHost)
 }
 
+// errLeaseGrantsLess is fetchNow's error for a lease it was given that does
+// not grant what the gate needs. That is the deployment's answer, while any
+// other error of fetchNow is a request that got none a create can use.
+var errLeaseGrantsLess = errors.New("the lease held does not grant report, contain and manage")
+
 // fetchNow asks the deployment for a lease at once, whatever the back-off,
 // keeps any that is unexpired, as step does, and returns it when it grants
 // what the gate needs. One that grants less is kept, which closes the gate,
-// and is an error to the caller. A create calls fetchNow once when the lease
+// and is errLeaseGrantsLess to the caller. A create calls fetchNow once when the lease
 // held does not let it boot under the policy it names: the deployment may
 // have granted that since. A refusal that must end the agent closes the gate
 // here, in memory and on disk, and marks the leaser ended, so no create boots
@@ -263,7 +268,7 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 	}
 	m.logf("took a new managed lease until %s", l.ExpiresAt.UTC().Format(time.RFC3339))
 	if !grantsAll(held) || held.Expired(now) {
-		return hostlease.ManagedLease{}, errors.New("the lease held does not grant report, contain and manage")
+		return hostlease.ManagedLease{}, errLeaseGrantsLess
 	}
 	return held, nil
 }
