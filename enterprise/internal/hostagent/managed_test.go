@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io/fs"
@@ -748,12 +749,23 @@ func TestManagedExpiredWhileQueuedIsNotRun(t *testing.T) {
 	}
 }
 
+// dropManage moves the clock just past the lease's half life, when the
+// renewal grants report and contain but not manage, and waits until that
+// closed the gate. mr.lifetime, set before the agent starts, says how far.
+func (m *managedCmdEnv) dropManage(t *testing.T) bool {
+	t.Helper()
+	m.mr.grant(hostlease.CapabilityReport, hostlease.CapabilityContain)
+	m.clock.add(m.mr.lifetime/2 + time.Second)
+	return waitFor(t, func() bool { return m.logged("the gate is closed: the managed lease does not grant") })
+}
+
 // A remove that waits behind a slow stop while the lease is taken away is
 // neither run nor answered, and nothing is journaled for it: the deployment
 // delivers it again once the gate opens. The stop, already started, is
 // answered.
 func TestManagedQueuedWhenTheGateClosesIsNotRun(t *testing.T) {
 	m := newManagedCmdEnv(t)
+	m.mr.lifetime = 10 * time.Minute
 	m.release = make(chan struct{})
 	m.deliver(m.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-1"))
 	done, cancel := m.start(t)
@@ -764,9 +776,7 @@ func TestManagedQueuedWhenTheGateClosesIsNotRun(t *testing.T) {
 		settled := m.polls() + 50
 		ok = waitFor(t, func() bool { return m.polls() >= settled })
 	}
-	if err := m.leases.ForgetManaged(m.deployment); err != nil {
-		t.Error(err)
-	}
+	ok = ok && m.dropManage(t)
 	close(m.release)
 	if ok {
 		ok = waitFor(t, func() bool {
@@ -854,7 +864,8 @@ func TestContainPermittedOnAManagedHost(t *testing.T) {
 	s := newServeEnv(t)
 	rec := s.rec
 	rec.Contain = hostlease.ContainDeclined
-	if containPermitted(rec, s.leases, testNow) {
+	ml := s.cfg.managedLeaser(s.leases, t.Logf)
+	if containPermitted(rec, s.leases, ml, testNow) {
 		t.Error("permitted with no managed lease")
 	}
 	keep := func(caps ...string) {
@@ -864,27 +875,111 @@ func TestContainPermittedOnAManagedHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.leases.AcceptManaged(rec.Deployment, l); err != nil {
-			t.Fatal(err)
-		}
+		ml.hold(l)
 	}
 	keep()
-	if !containPermitted(rec, s.leases, testNow) {
+	if !containPermitted(rec, s.leases, ml, testNow) {
 		t.Error("not permitted under a managed lease that grants contain, with consent declined")
 	}
-	if containPermitted(rec, s.leases, testNow.Add(2*time.Hour)) {
+	if containPermitted(rec, s.leases, ml, testNow.Add(2*time.Hour)) {
 		t.Error("permitted under an expired managed lease")
 	}
-	// A newer lease that grants less is kept, so each of these is a state a
+	// A newer lease that grants less is held, so each of these is a state a
 	// managed host is in for as long as the lease runs.
 	for _, caps := range [][]string{
 		{hostlease.CapabilityReport},
 		{hostlease.CapabilityReport, hostlease.CapabilityContain},
 	} {
 		keep(caps...)
-		if containPermitted(rec, s.leases, testNow) {
+		if containPermitted(rec, s.leases, ml, testNow) {
 			t.Errorf("permitted under a managed lease that grants only %q", caps)
 		}
+	}
+}
+
+// A renewal that drops manage closes the command gate too when the narrower
+// lease cannot be written: the wider one still on disk opens nothing, and a
+// command delivered then stays with the deployment.
+func TestManagedLeaseThatCannotBeWrittenStillClosesTheCommandGate(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	done, cancel := m.start(t)
+	if !waitFor(t, func() bool { return m.logged("renewed the managed lease") && m.polls() >= 1 }) {
+		t.Fatalf("the agent did not poll:\n%s", m.out)
+	}
+	restore := blockManagedLeaseWrites(t, m.leases)
+	if !m.dropManage(t) {
+		t.Fatalf("the narrower lease did not close the gate:\n%s", m.out)
+	}
+	if !m.logged("could not keep the managed lease") {
+		t.Fatalf("the narrower lease was written:\n%s", m.out)
+	}
+	restore()
+	if l, err := m.leases.VerifiedManaged(m.rec, m.clock.now()); err != nil || l.Expired(m.clock.now()) || !grantsAll(l) {
+		t.Fatalf("the lease on disk = %q (%v), want the wider one, unexpired", l.Capabilities, err)
+	}
+	if !waitFor(t, func() bool { return m.logged("not polling for commands while the managed lease does not allow it") }) {
+		t.Errorf("the command loop did not see the gate closed:\n%s", m.out)
+	}
+	m.settledSent(t)
+	m.deliver(m.managedNamed(cid("c1"), hoststmt.ManagedStop, "build-1"))
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if got, rs := m.ops(), m.results(); len(got) != 0 || len(rs) != 0 {
+		t.Errorf("ops = %q and results = %+v with the gate closed, want none", got, rs)
+	}
+}
+
+// blockManagedLeaseWrites makes each write of a managed lease fail, whoever
+// runs the test, until the returned function is called: a rename onto a
+// directory that is not empty fails for root too. The lease kept so far is
+// put aside meanwhile, and put back then.
+func blockManagedLeaseWrites(t *testing.T, leases *hostlease.LeaseStore) (restore func()) {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(leases.Dir(), "managed-lease-*.json"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("managed leases on disk = %q (%v), want one", paths, err)
+	}
+	path, aside := paths[0], paths[0]+".aside"
+	if err := errors.Join(os.Rename(path, aside), os.MkdirAll(filepath.Join(path, "full"), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := errors.Join(os.RemoveAll(path), os.Rename(aside, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A refusal that ends the agent closes the gate at once for the commands
+// still queued, not only for the next agent.
+func TestManagedRefusalClosesTheCommandGate(t *testing.T) {
+	for name, a := range map[string]struct {
+		status int
+		body   string
+	}{
+		"revoked":     {http.StatusUnauthorized, `{"success":false,"errors":"Invalid API key"}`},
+		"contained":   {http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`},
+		"not managed": {http.StatusForbidden, `{"error":{"code":"forbidden"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newServeEnv(t)
+			ml := s.cfg.managedLeaser(s.leases, t.Logf)
+			if err := ml.step(t.Context(), testNow, s.rec); err != nil || !ml.usable(testNow) {
+				t.Fatalf("no lease was taken: %v", err)
+			}
+			s.mr.answer(a.status, a.body)
+			ml.askNow()
+			if err := ml.step(t.Context(), testNow, s.rec); err == nil {
+				t.Fatal("the refusal did not end the agent")
+			}
+			if ml.usable(testNow) {
+				t.Error("the gate is open after the refusal")
+			}
+		})
 	}
 }
 

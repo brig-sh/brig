@@ -378,13 +378,14 @@ func bootRecords() map[string]bootInfo {
 // declined or unasked consent wins over any lease.
 //
 // A managed host is the exception. No person owns the machine, so none is
-// asked: the managed lease the agent keeps is the permission, and commands
-// are taken only while it is unexpired and grants report, contain and
-// manage, which is when the managed gate is open.
-func containPermitted(rec hostlease.HostRecord, leases *hostlease.LeaseStore, now time.Time) bool {
+// asked: the managed lease is the permission, and commands are taken only
+// while the managed gate is open. ml, which is nil on a laptop, holds that
+// lease and is asked, not the lease on disk: when a new lease cannot be
+// written, the disk still holds the one before it, which may grant more or
+// expire sooner than the one that opens and closes the gate for reports.
+func containPermitted(rec hostlease.HostRecord, leases *hostlease.LeaseStore, ml *managedLeaser, now time.Time) bool {
 	if rec.Managed {
-		l, err := leases.VerifiedManaged(rec, now)
-		return err == nil && !l.Expired(now) && grantsAll(l)
+		return ml != nil && ml.usable(now)
 	}
 	if rec.Contain != hostlease.ContainAccepted {
 		return false

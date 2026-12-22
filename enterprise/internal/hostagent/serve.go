@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -100,7 +101,10 @@ type managedLeaser struct {
 	deps   hostlease.Deps
 	logf   func(string, ...any)
 
-	loaded  bool
+	loaded bool
+	// mu guards have and kept: only step's goroutine writes them, through hold
+	// and drop, and the command loop reads them through usable.
+	mu      sync.Mutex
 	have    bool
 	kept    hostlease.ManagedLease
 	backoff time.Duration
@@ -125,14 +129,38 @@ func grantsAll(l hostlease.ManagedLease) bool {
 		l.Grants(hostlease.CapabilityManage)
 }
 
-// usable reports whether the gate is open at now.
+// usable reports whether the gate is open at now, for reports and commands
+// alike. It is safe to call from any goroutine.
 func (m *managedLeaser) usable(now time.Time) bool {
-	return m.held(now) && grantsAll(m.kept)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.have && !m.kept.Expired(now) && grantsAll(m.kept)
 }
 
 // held reports whether an unexpired lease is held, whatever it grants.
 func (m *managedLeaser) held(now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.have && !m.kept.Expired(now)
+}
+
+// hold replaces the lease held with l.
+func (m *managedLeaser) hold(l hostlease.ManagedLease) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.kept, m.have = l, true
+}
+
+// drop closes the gate and deletes the kept lease, after a refusal that ends
+// the agent: a command still queued then must not run under a lease from
+// before the refusal, and neither must the next agent.
+func (m *managedLeaser) drop(deployment string) {
+	m.mu.Lock()
+	m.have = false
+	m.mu.Unlock()
+	if err := m.leases.ForgetManaged(deployment); err != nil {
+		m.logf("could not delete the kept managed lease: %v", err)
+	}
 }
 
 // askNow makes the next step ask for a lease, as after the first refused
@@ -155,7 +183,7 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		// asks at once.
 		m.loaded = true
 		if l, err := m.leases.VerifiedManaged(rec, now); err == nil && grantsAll(l) {
-			m.kept, m.have = l, true
+			m.hold(l)
 		}
 	}
 	due := !m.held(now) || m.now
@@ -178,7 +206,8 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	}
 	switch {
 	case err == nil:
-		m.kept, m.have, m.backoff, m.nextTry, m.failing = l, true, 0, time.Time{}, ""
+		m.hold(l)
+		m.backoff, m.nextTry, m.failing = 0, time.Time{}, ""
 		m.now = false
 		if err := m.leases.AcceptManaged(rec.Deployment, l); err != nil {
 			m.logf("could not keep the managed lease: %v", err)
@@ -191,9 +220,7 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		// enrollment, so it would still verify once the host is restored and
 		// enrolled again, or after a restart if the record could not be
 		// marked. It goes, so that the next agent asks before it reports.
-		if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
-			m.logf("could not delete the kept managed lease: %v", ferr)
-		}
+		m.drop(rec.Deployment)
 		return noRestart{fmt.Errorf("the deployment revoked this host: %w", err)}
 	case errors.Is(err, hostlease.ErrContained), errors.Is(err, hostlease.ErrKeyOff):
 		// An administrator can release a contained host, and a 403 with the
@@ -202,18 +229,14 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		// would be refused the same way. The kept lease goes, so
 		// that the restart does ask, and does not report under a lease from
 		// before the refusal.
-		if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
-			m.logf("could not delete the kept managed lease: %v", ferr)
-		}
+		m.drop(rec.Deployment)
 		m.logf("the deployment refused this host: %s; exiting", cleanReason(err))
 		return noRestart{fmt.Errorf("the deployment refused this host: %w", err)}
 	case errors.Is(err, hostlease.ErrNotManagedHost):
 		// The kept lease goes for the same reason as above: a host the
 		// deployment no longer leases must not report under an old lease
 		// after a reboot.
-		if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
-			m.logf("could not delete the kept managed lease: %v", ferr)
-		}
+		m.drop(rec.Deployment)
 		m.logf("%s; exiting", cleanReason(err))
 		return noRestart{err}
 	}
