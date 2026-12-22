@@ -1399,6 +1399,155 @@ func TestManagedCreateWithNoBootRecordIsNotConfirmed(t *testing.T) {
 	}
 }
 
+// startAndWait makes a create's start boot its sandbox and then wait, as for
+// the guest or a plugin install, until its context ends or free is called. It
+// returns a channel closed once the start waits.
+func (c *createEnv) startAndWait(t *testing.T) (waiting chan struct{}, free func()) {
+	waiting = make(chan struct{})
+	release := make(chan struct{})
+	free = sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free)
+	c.alter = func(l *loadedSandbox) {
+		start := l.start
+		c.cmu.Lock()
+		ctx := c.loads[len(c.loads)-1].Ctx
+		c.cmu.Unlock()
+		l.start = func() error {
+			if err := start(); err != nil {
+				return err
+			}
+			close(waiting)
+			select {
+			case <-ctx.Done():
+				return errors.New("the start was cut off")
+			case <-release:
+				return nil
+			}
+		}
+	}
+	return waiting, free
+}
+
+// A kill or a credential revoke for a sandbox whose create waits in its start
+// ends the create: the create is answered failed for good, what it booted is
+// removed with its record, and the kill is answered too. Neither waits for the
+// start, which would go on until the test ends.
+func TestManagedKillEndsACreateOfItsSandbox(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			waiting, free := c.startAndWait(t)
+			// Before the agent's own cleanup, which waits for the create.
+			done, cancel := c.start(t)
+			defer free()
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			select {
+			case <-waiting:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the create did not start:\n%s", c.out)
+			}
+			if up, _ := c.rt.Running(managedSandbox); !up {
+				t.Fatal("the sandbox is not listed while its start waits")
+			}
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+			c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+			if !waitFor(t, func() bool { return len(c.results()) == 2 }) {
+				t.Fatalf("the create and the %s were not answered: %+v\n%s", op, c.results(), c.out)
+			}
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			create, kill := c.results()[0], c.results()[1]
+			if create.id != cid("c1") || kill.id != "k1" {
+				t.Fatalf("answered %s then %s, want the create and then the %s", create.id, kill.id, op)
+			}
+			if got := managedPayload(t, create); got.Confirmed || got.Result.Failure != "" ||
+				!strings.Contains(got.Detail, errCreateEnded.Error()) || !strings.Contains(got.Detail, "what it left was removed") {
+				t.Errorf("the create was answered %s, want failed because it was ended, and cleaned up", create.raw)
+			}
+			if up, _ := c.rt.Running(managedSandbox); up {
+				t.Error("the sandbox still runs")
+			}
+			if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+				t.Errorf("the record is still there (%v)", err)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 2 || lines[1].State != managedDone {
+				t.Errorf("journal = %+v, want the create accepted and done", lines)
+			}
+		})
+	}
+}
+
+// Only a kill this host has yet to act on ends a create. One that is forged,
+// for another host, answered before, replayed, or first issued before the
+// create, for an earlier sandbox of the name, leaves it to finish.
+func TestManagedKillThatIsNotToRunDoesNotEndACreate(t *testing.T) {
+	for _, name := range []string{"forged", "another host", "answered before", "replayed", "issued long before"} {
+		t.Run(name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			waiting, free := c.startAndWait(t)
+			over := map[string]any{"connector": managedConnector, "sandbox": managedSandbox}
+			switch name {
+			case "another host":
+				over["machine_id"] = "MACHINE-2"
+			case "issued long before":
+				over["command_issued_at"] = testNow.Add(-10 * time.Minute).Format(time.RFC3339)
+			}
+			stmt := statement(t, over)
+			sig := c.signer.Sign(stmt)
+			switch name {
+			case "forged":
+				sig = c.signer.Sign([]byte("another statement"))
+			case "answered before":
+				if err := appendCommand(c.stateDir, CommandEntry{Time: testNow, Deployment: c.deployment, ID: "k1",
+					Op: hoststmt.OpKill, Sandbox: managedSandbox, Outcome: OutcomeConfirmed, State: stateStopped, Detail: "stopped"}); err != nil {
+					t.Fatal(err)
+				}
+			case "replayed":
+				var st struct{ Nonce string }
+				if err := json.Unmarshal(stmt, &st); err != nil {
+					t.Fatal(err)
+				}
+				nonces := hoststmt.NewFileNonceStore(filepath.Join(c.stateDir, hostlease.HostDirName), c.deployment)
+				nonces.Clock = c.clock.now
+				if err := nonces.Remember(st.Nonce, testNow.Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done, cancel := c.start(t)
+			defer free()
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			select {
+			case <-waiting:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the create did not start:\n%s", c.out)
+			}
+			polled := c.polls()
+			c.deliver(delivered("k1", stmt, sig))
+			// The kill waits for the create with nothing logged, so many polls
+			// after its delivery are what shows that the agent has it.
+			ok := waitFor(t, func() bool { return c.polls() >= polled+50 })
+			free()
+			ok = ok && waitFor(t, func() bool { return len(c.results()) == 2 })
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("not both were answered: %+v\n%s", c.results(), c.out)
+			}
+			if r := c.results()[0]; r.id != cid("c1") || !managedPayload(t, r).Confirmed {
+				t.Errorf("first answer %s for %s, want the create confirmed", r.raw, r.id)
+			}
+		})
+	}
+}
+
 // A create queued behind another while the lease renewal is refused does not
 // boot: the agent waits for the commands in flight before it ends, and a
 // sandbox started then would have no agent to take a kill for it.

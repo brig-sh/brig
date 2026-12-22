@@ -46,6 +46,8 @@ var linkLocal = []netip.Prefix{
 // createRequest is what the agent asks the loader for: the sandbox of a
 // create, under the one policy the agent built from its lease.
 type createRequest struct {
+	// Ctx ends the start when a kill or a credential revoke ends the create.
+	Ctx      context.Context
 	Profile  string
 	Name     string
 	CPUs     int64
@@ -102,6 +104,7 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 		Mem:       int(req.MemMB),
 		CPUs:      int(req.CPUs),
 		Policies:  req.Policies,
+		Ctx:       req.Ctx,
 		Booted: func(b wrap.BootedRun) {
 			o.logf("the runtime started sandbox %s", b.Sandbox)
 			if req.Booted != nil {
@@ -419,7 +422,9 @@ func (m *managedCommander) taken(sandbox string) string {
 // create boots the sandbox a create names, under the policy its lease
 // carries for it, and answers confirmed only once the runtime lists it
 // running. Everything is checked before the boot; a check that fails boots
-// nothing.
+// nothing. A kill or a credential revoke for its sandbox ends it at any point
+// before the start is over, and it fails: see endCreate. The caller has noted
+// it as in progress.
 func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
 	fail := func(format string, a ...any) managedResult {
 		return managedResult{Detail: fmt.Sprintf(format, a...), Result: record}
@@ -433,7 +438,15 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if a.Policy == nil {
 		return notLoaded("the create names no policy, and a managed host starts no sandbox without one")
 	}
-	lease, entry, err := m.leasedPolicy(ctx, *a.Policy)
+	running := m.createOf(cmd.Sandbox)
+	// The lease request ends with the agent or with the create.
+	fetch, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(running.ctx, cancel)()
+	lease, entry, err := m.leasedPolicy(fetch, *a.Policy)
+	if err := running.ended(); err != nil {
+		return fail("%s; nothing was started", err)
+	}
 	if errors.Is(err, errNoLeaseAnswer) {
 		r := fail("%s; nothing was started", err)
 		r.unanswered = true
@@ -466,7 +479,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	// sandbox that lacks either is a failed start. The hook runs inside start,
 	// before it returns.
 	var journalErr error
-	loaded, err := m.load(createRequest{Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
+	loaded, err := m.load(createRequest{Ctx: running.ctx, Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
 		Booted: func(b wrap.BootedRun) {
 			// First, so that an agent that dies after this finds that the
 			// sandbox is this create's to remove. A write that fails is only
@@ -499,6 +512,9 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if ctx.Err() != nil {
 		return fail("the agent is stopping; nothing was started")
 	}
+	if err := running.ended(); err != nil {
+		return fail("%s; nothing was started", err)
+	}
 	// The lease was read before the load, and the main loop may have taken one
 	// since that grants less, or no longer carries the policy. A create that
 	// waited its turn or loaded slowly must not boot after the deployment took
@@ -521,7 +537,12 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if err := m.records.write(rec); err != nil {
 		return fail("the sandbox record could not be written, so nothing was started: %s", cleanReason(err))
 	}
-	if err := loaded.start(); err != nil {
+	err = loaded.start()
+	if ended := running.ended(); ended != nil {
+		// A start that finished just as the kill came is ended all the same.
+		err = ended
+	}
+	if err != nil {
 		return fail("%s", m.cleanUpFailedStart(rec, "the sandbox did not start: "+cleanReason(err)))
 	}
 	if journalErr != nil {

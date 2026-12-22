@@ -93,7 +93,7 @@ type managedRecord struct {
 // creates, stops or removes. One that waits for another holds nothing a kill
 // needs, so a kill waits only for one of its own sandbox that has started,
 // and for any other kill or credential revoke, as those run one at a time
-// among themselves.
+// among themselves. A create of its own sandbox it ends first: see endCreate.
 //
 // A brig.host-command/v0 statement, a kill or a credential revoke, goes to
 // host, the commander a laptop uses, with its journal and its nonce store.
@@ -152,12 +152,84 @@ type managedCommander struct {
 	// boot of another sandbox.
 	actMu sync.Mutex
 
-	// mu guards the commands in flight, by id, and the count of each class.
+	// mu guards the commands in flight, by id, the count of each class, and
+	// the creates in progress, by sandbox.
 	mu              sync.Mutex
+	creating        map[string]*runningCreate
 	inFlight        map[string]bool
 	managedInFlight int
 	hostInFlight    int
 	wg              sync.WaitGroup
+}
+
+// errCreateEnded is why a create ended that a kill or a credential revoke for
+// its sandbox ended.
+var errCreateEnded = errors.New("a kill or a credential revoke for the sandbox ended the create")
+
+// runningCreate is a create in progress. ctx ends only when a kill or a
+// credential revoke for its sandbox does it, with errCreateEnded as its cause:
+// an agent that is stopping lets a create that has started finish.
+type runningCreate struct {
+	ctx   context.Context
+	end   context.CancelCauseFunc
+	began time.Time
+}
+
+// ended is errCreateEnded once a kill or a credential revoke ended the create.
+// It is nil for no create.
+func (r *runningCreate) ended() error {
+	if r == nil {
+		return nil
+	}
+	return context.Cause(r.ctx)
+}
+
+// beginCreate notes a create of sandbox as in progress. The caller holds
+// actMu, so there is one at a time, and does not hold the sandbox's lock yet:
+// a kill that then finds no create here has no create to wait for.
+func (m *managedCommander) beginCreate(sandbox string) *runningCreate {
+	r := &runningCreate{began: m.now()}
+	r.ctx, r.end = context.WithCancelCause(context.Background())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.creating == nil {
+		m.creating = map[string]*runningCreate{}
+	}
+	m.creating[sandbox] = r
+	return r
+}
+
+// createDone forgets the create of sandbox. The caller still holds actMu, so
+// what it forgets is its own.
+func (m *managedCommander) createDone(sandbox string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r := m.creating[sandbox]; r != nil {
+		r.end(nil)
+		delete(m.creating, sandbox)
+	}
+}
+
+// createOf is the create of sandbox in progress, or nil.
+func (m *managedCommander) createOf(sandbox string) *runningCreate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.creating[sandbox]
+}
+
+// endCreate ends the create in progress of the sandbox that raw, a kill or a
+// credential revoke, names. The runtime lists that sandbox from its boot on,
+// while the create can still wait minutes for its guest and its plugin
+// installs, holding the sandbox's lock. A kill that waited for all of that took
+// effect only after the guest held its secrets. The create fails, removes what
+// it booted, and gives up the lock. raw is verified first.
+func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) {
+	r := m.createOf(sandbox)
+	if r == nil || !m.host.mayAct(raw, r.began) {
+		return
+	}
+	m.logf("command %s ends the create of %s in progress", raw.ID, sandbox)
+	r.end(errCreateEnded)
 }
 
 // run polls until ctx ends. It returns only once every command it started
@@ -305,7 +377,9 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Command, stmt []byte) {
 	// The lock is keyed by what the statement claims, before it is verified;
 	// it only orders work, and host verifies before it acts.
-	unlock := m.locks.lock(peekClaim(stmt).Sandbox)
+	sandbox := peekClaim(stmt).Sandbox
+	m.endCreate(sandbox, raw)
+	unlock := m.locks.lock(sandbox)
 	defer unlock()
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
@@ -367,12 +441,21 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	expired := cmd.Expired(now)
 	queued := acts && (!expired || (seen && cmd.Kind == hoststmt.ManagedCreate))
 	releaseAct := func() {}
+	var creating *runningCreate
 	// A create the agent died during is reconciled even past its not_after:
 	// what it left may be removed.
 	if queued {
 		// Before the sandbox's lock: see actMu.
 		m.actMu.Lock()
-		releaseAct = sync.OnceFunc(m.actMu.Unlock)
+		if cmd.Kind == hoststmt.ManagedCreate {
+			creating = m.beginCreate(cmd.Sandbox)
+		}
+		releaseAct = sync.OnceFunc(func() {
+			if creating != nil {
+				m.createDone(cmd.Sandbox)
+			}
+			m.actMu.Unlock()
+		})
 		defer releaseAct()
 	}
 	unlock := m.locks.lock(cmd.Sandbox)
@@ -428,6 +511,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		}
 		res = m.act(ctx, cmd, record)
 	}
+	// Read before the create is forgotten, which ends its context too.
+	killed := creating.ended() != nil
 	// Released before the result is posted, so the next stop or remove does
 	// not wait for the deployment to answer.
 	releaseAct()
@@ -438,12 +523,13 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.logf("managed command %s: %s %s, left unfinished until it is delivered again: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
 		return
 	}
-	if cmd.Kind == hoststmt.ManagedCreate && !res.Confirmed && ctx.Err() != nil {
+	if cmd.Kind == hoststmt.ManagedCreate && !res.Confirmed && !killed && ctx.Err() != nil {
 		// The agent is stopping, and that may be all that failed the create:
 		// it ends the request for a lease, and the signal may reach the
 		// runtime's processes too. Journaled as done, the failure would
 		// answer the command for good. The command stays accepted, so the
-		// next agent reconciles it when it is delivered again.
+		// next agent reconciles it when it is delivered again. A create that a
+		// kill ended is done: the next agent must not boot it again.
 		m.logf("managed command %s: %s %s, left unfinished because the agent is stopping: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
 		return
 	}
