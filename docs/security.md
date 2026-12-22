@@ -1916,6 +1916,11 @@ Brig takes two things from the policy in a lease:
   preset that Brig ships later is not a lease's to name until a release adds
   it to that list.
 
+A lease can also carry a relaxation, which the organization approved for a
+while. It can hold egress, digests of Brigfile routes, and tools for the
+lease's `nofire` server. See [Relaxing the
+egress](cli-enterprise.md#relaxing-the-egress-brig-policy-relax).
+
 What this does to the two promises:
 
 - No host directory is added to the guest.
@@ -1941,7 +1946,8 @@ What this does to the two promises:
   does not decide whether it does.
 - A policy that a Brigfile declares is the repository's, not yours. Under a
   lease that carries egress, the routes of a Brigfile's policy do not apply,
-  and neither do its MCP servers. A Brigfile can declare an MCP server only
+  and neither do its MCP servers, except a route that an active relaxation
+  approved. A Brigfile can declare an MCP server only
   through a preset, and the broker reaches the server of a preset from the
   host, with your login or your secret, as it reaches the upstream of a
   route. So a preset server of a Brigfile is left out with the rest. The
@@ -1952,6 +1958,19 @@ What this does to the two promises:
   route or an MCP server that you want under a lease goes in a policy of your
   own on the host: for a target that runs a profile Brig ships, attach the
   policy to that profile with `brig policy attach`.
+- A relaxation carries no route, only digests. A digest lets a route apply
+  that the Brigfile of the run already declares, when the row of that route in
+  the run plan has the digest. The row names the route, its upstream, its
+  secrets, the policy it is from, its preset, its git rewrites and its guest
+  variables, so an edit to one of them drops the route. The rules for a
+  repository's routes still hold for it. The secret is one that the Brigfile
+  names, from your store, and it stays on the host with the broker. A route
+  that vends cloud keys never applies through a relaxation, even when its
+  digest is listed.
+- The broker ends an approved route at the relaxation's `not_after`, with no
+  Brig process alive. An early end reaches a running sandbox through the
+  reporting agent. Brig never adds a route or a tool to a sandbox that was
+  started before the approval.
 - A passthrough route of yours does not apply when the egress of the lease
   lets the guest reach the route's host past the broker. Brig names the route
   and the host, and the run starts. With no lease, Brig refuses that run and
@@ -1986,6 +2005,21 @@ What it does not do:
   is enrolled with another, even when both hand out the same policy. The
   approval does not cover the address that the deployment publishes for the
   server, which Brig learns only when the deployment answers.
+- **The digest of a route does not cover the whole route.** The row does not
+  hold how the credential is sent (`inject`), the `request` rules, or the
+  values of `guest.env`. An edit to one of those keeps the digest, so the
+  organization's approval still holds for the edited route. A `request` rule
+  that the approver relied on can be gone. What covers those is your own
+  approval of the target: it covers the bytes of the Brigfile and its policy
+  files, so Brig asks you again after any edit.
+- **The tools of a relaxation can outlast it.** The broker holds no end for a
+  tool. A running agent keeps the added tools past `not_after`, until the next
+  `brig` call into the sandbox registers the lease's own list, or the sandbox
+  stops.
+- **An early end needs a fresh lease on the host.** While the host cannot get
+  one, an approved route applies until the kept lease expires and the
+  reporting agent ends it, or until `not_after`, whichever comes first. If
+  the agent is killed, `not_after` is what ends the route.
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.

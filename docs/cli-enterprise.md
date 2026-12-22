@@ -165,9 +165,9 @@ Brig takes two keys from the policy in a lease, and drops the rest:
 | `routes`, and any other key | Drops it, and names it as not enforced. |
 
 An organization can give the agent your NOFire AI identity for the tools it
-lists. That is the one thing a lease adds to a run. It cannot add a route,
-bind a secret of your host or name an upstream, so every other credential the
-guest gets is still one you named for it. The presets a lease may name are a
+lists. That is the one thing the policy in a lease adds to a run. It cannot
+add a route, bind a secret of your host or name an upstream, so every other
+credential the guest gets is still one you named for it. The presets a lease may name are a
 list in Brig, and `nofire` is the only one on it.
 
 An `mcp` entry is taken only in this form, with no other key:
@@ -200,6 +200,19 @@ whose `mcp` entries were all dropped, binds nothing. It is like a lease with
 no policy, and leaves your local policies alone. A lease policy with only an
 `mcp` entry that Brig takes is a policy: its server applies.
 
+Beside the policy, a lease can carry a `relaxation`, which holds for a while
+and always has an `egress`. Brig takes two optional keys from it:
+
+| In the lease's `relaxation` | What Brig does |
+| --- | --- |
+| `routes`: sha256 digests of Brigfile routes | A route that the Brigfile of a run declares, and whose row of the run plan has one of these digests, applies until the relaxation's `not_after`. The lease carries no route: a digest that matches none in the Brigfile does nothing. |
+| `mcp_tools`: tool names, none with a `*` | Adds the tools to the lease's `nofire` server for the runs that start a sandbox while the relaxation is active. It adds no server to a lease that has none. |
+
+A digest of the block, `extras_digest`, covers the two lists. A list that does
+not match it, an entry of another form, or a relaxation with no `egress`
+refuses the whole lease. [Relaxing the
+egress](#relaxing-the-egress-brig-policy-relax) says how to ask for one.
+
 ### Your local policies under a lease
 
 The lease owns the egress of the run when it carries one, and each MCP preset
@@ -214,7 +227,7 @@ and the egress of a lease bounds what it asks the broker to reach.
 | Routes of a policy of yours on the host | Applied as in a run with no lease. The broker holds their secrets on the host. |
 | A passthrough route of a policy of yours on the host | Not applied when the egress of the lease reaches the route's host: under `default: allow`, or under an allow rule that covers the host. Brig names the route and the host, and the run starts. Applied otherwise. |
 | Other MCP servers of a policy of yours on the host | Applied as in a run with no lease, each with its own credential on the host. That includes a server that names a `url` on a host the lease's egress denies. |
-| Routes of a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
+| Routes of a policy that a Brigfile declares | Not applied when the lease carries `egress`, except a route that the lease's active relaxation lists. Applied when it carries none. |
 | MCP servers of a policy that a Brigfile declares | Not applied when the lease carries `egress`. A Brigfile declares a server through a preset, such as `preset: nofire`, and a preset server is left out like any other. Applied when the lease carries none, except a `nofire` server when the lease names that preset. |
 
 A policy is yours when Brig read it from your policy directory: one that the
@@ -446,20 +459,41 @@ logout` deletes the lease and the floors of its deployment. It keeps
 ### Relaxing the egress: `brig policy relax`
 
 ```bash
-brig policy relax (--lift all | --allow-host HOST ... | --allow-cidr CIDR ...) [--ttl 1h] --reason TEXT [URL]
+brig policy relax [--lift all | --allow-host HOST ... | --allow-cidr CIDR ...]
+                  [--routes [--target T]] [--allow-tool NAME ...]
+                  [--ttl 1h] --reason TEXT [URL]
 brig policy relax status [ID] [URL]
 brig policy relax end [ID] [URL]
 ```
 
 `brig policy relax` asks the deployment this host is enrolled with to relax
-the egress of the lease policy for a while. `--lift all` lifts the egress
-rules; each `--allow-host` or `--allow-cidr` allows one more destination.
+the lease policy for a while. Give at least one flag of egress, `--routes` or
+`--allow-tool`. `--lift all` lifts the egress rules; each `--allow-host` or
+`--allow-cidr` allows one more destination.
 `--ttl` is from 1m to 8h, 1h when omitted. `--reason` is required, at most 500
 bytes. The command prints the relaxation id and the policy invocation id, then
 asks for the decision every 5 seconds and prints it. Ctrl-C stops the waiting
 and leaves the request filed.
 
-`brig policy relax status` shows a relaxation, and `brig policy relax end`
+`--routes` asks for the routes that the lease's egress leaves out of a run:
+those of the policies that the target declares in the Brigfile of the current
+directory. `--target` names the target. Without it, Brig takes the Brigfile's
+`defaultTarget`. Brig prints each route it asks for and sends its row, as the
+run plan describes it, with the sha256 digest of that row. It refuses the
+request, and sends nothing, when:
+
+- a route vends cloud keys, as the `aws` preset does. The guest would hold
+  keys with an expiry of their own, which can outlive the relaxation
+- a route has a [granted credential](security.md#granted-credentials), is a
+  passthrough route, or is of a [mode](broker.md) that the broker cannot end
+- the target has no route, or more than 16
+- the policy in the kept lease sets no egress, so no route is left out
+
+`--allow-tool` adds one tool to the lease's `nofire` server. A name is 1 to 128
+of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, so there is no wildcard. Repeat the
+flag for more, up to 16.
+
+`brig policy relax status` shows a relaxation, with its routes and tools, and `brig policy relax end`
 ends one early. With no ID, both take the request this host filed last, until
 it ends or a lease carries it, else the relaxation in the kept lease.
 
@@ -499,6 +533,37 @@ An early end reaches the host only through a fresh lease. While none can be
 fetched, as with an expired sign-in or the deployment out of reach, the
 relaxation stays until the kept lease expires, when the agent stops and puts
 the base back, or until the relaxation's `not_after`, whichever comes first.
+
+#### The routes and tools of a relaxation
+
+Brig decides them once, when a run starts its sandbox. A sandbox that was
+running before the approval gets neither, and the run that joins it says so.
+To get them, stop the sandbox with `brig stop` and run it again.
+
+A Brigfile route applies when the digest of its row is in the relaxation. It
+must also pass the [rules for a repository's
+routes](brigfile.md#what-a-repository-policy-may-not-set), as in a run with no
+lease. If you edit a route after the approval, so that its row changes, only
+that route is dropped, and the line that starts with `Not applied` names it.
+The run prints which routes and tools it got and the `not_after`. A target
+whose approval did not cover the route or the tool is asked again.
+
+The broker holds the `not_after` of each route and refuses its requests from
+then on. See [The end of a route](broker.md#the-end-of-a-route). When the
+relaxation ends early or changes, the reporting agent ends the routes that the
+kept lease no longer holds, on the same tick that puts the egress back. It ends
+them too when it exits for one of the reasons above. Your own routes and the
+sandbox go on. A run that joins the sandbox later goes on without the ended
+route.
+
+A run gets no routes and no tools from a relaxation when the lease does not
+grant the `report` capability, when a stop marker stands for the reporting
+agent, or when `not_after` is more than 8 hours away, the longest the broker
+holds a route. Brig prints one line that says why.
+
+The tool list of a running sandbox does not change by itself. After the
+relaxation ends, the agent keeps the added tools until the next `brig` call
+into the sandbox, which registers the lease's own list.
 
 ### What the lease does not do
 
