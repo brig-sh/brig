@@ -12,17 +12,18 @@ import (
 	"time"
 )
 
-// extrasBlock is a relaxation block with routes and tools as the deployment
-// signs it, byte for byte. Both digests in it are the deployment's: the test
-// computes neither.
-const extrasBlock = `{"digest":"sha256:2aa192d79c85ad2e34966365887fdc3039c4b12a53d5b15bdbf6df71cc155e17","egress":{"allow":[{"host":"api.anthropic.com"},{"host":"pypi.org"}],"default":"deny"},"extras_digest":"sha256:45106dc7b5b570e6bcd372c2afb730894b1b16262197ad784c6cb7a51d3e2386","id":"7e1a0000-0000-4000-8000-000000000041","mcp_tools":["nofire_list_services","nofire_search_docs"],"not_after":"2026-11-29T12:30:00Z","routes":["sha256:3cbe6677fc6c93374b983b240f5c056256d665bea11b594c7a9d239b41f60bb1","sha256:c02ae8f11b46727596b6dbd3cb4398186ccdd32fe35308af57a92e40b0285952"]}`
+// extrasBlock is a relaxation block with routes and tools in the form the
+// deployment signs, byte for byte. The digest of its egress is the
+// deployment's, and extras_digest was computed apart from this code, with
+// SHA-256 over the canonical JSON of the two lists: the test computes neither.
+const extrasBlock = `{"digest":"sha256:2aa192d79c85ad2e34966365887fdc3039c4b12a53d5b15bdbf6df71cc155e17","egress":{"allow":[{"host":"api.anthropic.com"},{"host":"pypi.org"}],"default":"deny"},"extras_digest":"sha256:e5a53dc4b482d46a0b1e9c59de3b4d8e6e7e978f8f846f872764438b8c29e36b","id":"7e1a0000-0000-4000-8000-000000000041","mcp_tools":["nofire_list_services","nofire_search_docs"],"not_after":"2026-11-29T12:30:00Z","routes":["sha256:b869f083b4cf3862555201a088fa3c20761a894ec71bec3330030a0e7c0dda51","sha256:c02ae8f11b46727596b6dbd3cb4398186ccdd32fe35308af57a92e40b0285952"]}`
 
 const (
-	extrasRouteA = "sha256:3cbe6677fc6c93374b983b240f5c056256d665bea11b594c7a9d239b41f60bb1"
+	extrasRouteA = "sha256:b869f083b4cf3862555201a088fa3c20761a894ec71bec3330030a0e7c0dda51"
 	extrasRouteB = "sha256:c02ae8f11b46727596b6dbd3cb4398186ccdd32fe35308af57a92e40b0285952"
 	extrasTools  = `"mcp_tools":["nofire_list_services","nofire_search_docs"]`
 	extrasRoutes = `"routes":["` + extrasRouteA + `","` + extrasRouteB + `"]`
-	extrasDigest = `"extras_digest":"sha256:45106dc7b5b570e6bcd372c2afb730894b1b16262197ad784c6cb7a51d3e2386",`
+	extrasDigest = `"extras_digest":"sha256:e5a53dc4b482d46a0b1e9c59de3b4d8e6e7e978f8f846f872764438b8c29e36b",`
 )
 
 // verifyBlock signs a lease whose relaxation block is block and verifies it

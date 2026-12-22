@@ -1962,11 +1962,11 @@ What this does to the two promises:
   that the Brigfile of the run already declares, when the row of that route in
   the run plan has the digest. The row names the route, its upstream, its
   secrets, the policy it is from, its preset, its git rewrites and its guest
-  variables, so an edit to one of them drops the route. The rules for a
-  repository's routes still hold for it. The secret is one that the Brigfile
-  names, from your store, and it stays on the host with the broker. A route
-  that vends cloud keys never applies through a relaxation, even when its
-  digest is listed.
+  variables. It also carries a digest of the whole route, so any edit that
+  changes the route drops it. The rules for a repository's routes still hold
+  for it. The secret is one that the Brigfile names, from your store, and it
+  stays on the host with the broker. A route that vends cloud keys never
+  applies through a relaxation, even when its digest is listed.
 - The broker ends an approved route at the relaxation's `not_after`, with no
   Brig process alive. An early end reaches a running sandbox through the
   reporting agent. Brig never adds a route or a tool to a sandbox that was
@@ -2005,13 +2005,13 @@ What it does not do:
   is enrolled with another, even when both hand out the same policy. The
   approval does not cover the address that the deployment publishes for the
   server, which Brig learns only when the deployment answers.
-- **The digest of a route does not cover the whole route.** The row does not
-  hold how the credential is sent (`inject`), the `request` rules, or the
-  values of `guest.env`. An edit to one of those keeps the digest, so the
-  organization's approval still holds for the edited route. A `request` rule
-  that the approver relied on can be gone. What covers those is your own
-  approval of the target: it covers the bytes of the Brigfile and its policy
-  files, so Brig asks you again after any edit.
+- **The approval of a route does not carry over to an edited route.** The row
+  also carries a digest of the whole route, with its preset applied. That
+  covers how the credential is sent (`inject`), the `request` rules and the
+  values of `guest.env`, so an edit to one of those drops the route as an edit
+  to its upstream does. A Brig version that changes the preset of the route
+  drops it too. The row shows the approver a digest of those parts, not their
+  text.
 - **The tools of a relaxation can outlast it.** The broker holds no end for a
   tool. A running agent keeps the added tools past `not_after`, until the next
   `brig` call into the sandbox registers the lease's own list, or the sandbox
