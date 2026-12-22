@@ -96,6 +96,14 @@ func (x *execEnv) deliverWith(t *testing.T, cmd controlroom.Command, values map[
 		cmd.ID, cmd.Statement, cmd.Signature, env))
 }
 
+// redeliver queues cmd for the agent started after one that stopped. The
+// stopped agent's last poll can still be open at the test server, which hands
+// a queued command to the first poll it answers, and that agent no longer
+// reads the answer. An agent has one poll open at a time, so of two copies at
+// least one reaches the new agent. The deployment also delivers a command
+// until it is answered, and the agent acts on it once.
+func (x *execEnv) redeliver(cmd controlroom.Command) { x.deliver(cmd, cmd) }
+
 // answer returns the result of command id, once it is there.
 func (x *execEnv) answer(id string) (roomResult, bool) {
 	for _, r := range x.results() {
@@ -380,7 +388,7 @@ func TestManagedRemoveStopsTheExecOfAnEarlierAgent(t *testing.T) {
 		t.Fatalf("after the agent stopped the exec is %+v, %v, want running", st, err)
 	}
 	rm, _ := x.managedCommand(cid("r1"), hoststmt.ManagedRemove)
-	x.deliver(rm)
+	x.redeliver(rm)
 	x.runUntil(t, x.answered(cid("r1")))
 	var st execsup.State
 	if !waitFor(t, func() bool { st, _ = execsup.Inspect(x.dir(cid("e1"))); return st.Status != execsup.Running }) || !st.Outcome.Killed {
@@ -407,7 +415,7 @@ func TestManagedExecSurvivesAnAgentRestart(t *testing.T) {
 	}
 
 	x.clock.add(20 * time.Minute)
-	x.deliver(cmd) // with no values: they were handed out once
+	x.redeliver(cmd) // with no values: they were handed out once
 	done, cancel := x.start(t)
 	before := x.polls()
 	if !waitFor(t, func() bool { return x.polls() > before+20 }) || len(x.results()) != 0 {
