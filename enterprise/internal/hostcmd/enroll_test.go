@@ -118,10 +118,14 @@ func TestEnrollKeepsAManagedRecordAndSaysWhatItMeans(t *testing.T) {
 		got.HostKey != secretKey || got.SigningKeyID != e.key.KeyID() || got.Trust != nil {
 		t.Fatalf("record = %+v, %v", got, err)
 	}
-	for _, w := range []string{"web-1", "managed host", "c-7", "sre", "prod", e.key.KeyID() + " (pinned)", "user-readable", "may now stop sandboxes", "brig host serve " + e.url + " runs this host's agent"} {
+	for _, w := range []string{"web-1", "managed host", "c-7", "sre", "prod", e.key.KeyID() + " (pinned)", "user-readable", "may now stop sandboxes",
+		"remove them, which deletes each sandbox and the guest home", "revoke their credentials", "brig host serve " + e.url + " runs this host's agent.\n"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("output lacks %q:\n%s", w, out)
 		}
+	}
+	if strings.Contains(out, "uses this record yet") {
+		t.Errorf("output says that no command uses the record:\n%s", out)
 	}
 	noSecret(t, "output", out, got)
 	stored, _ := json.Marshal(got)
