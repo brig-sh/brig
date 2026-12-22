@@ -178,15 +178,20 @@ type managedCommander struct {
 	// another sandbox.
 	actMu sync.Mutex
 
-	// mu guards the commands in flight, by id, the count of each class, and
-	// the creates in progress, by sandbox.
+	// mu guards the commands in flight, by id, the count of each class, the
+	// creates in progress, by sandbox, and unjournaled.
 	mu              sync.Mutex
 	creating        map[string]*runningCreate
 	hostRefused     bool // set by endCreates: no create runs after it
 	inFlight        map[string]bool
 	managedInFlight int
 	hostInFlight    int
-	wg              sync.WaitGroup
+	// unjournaled is the result of each command whose done line could not be
+	// written, by id, for this agent's life. The journal holds at most its
+	// accepted line, and a redelivery answered from that would run the command
+	// again, or answer that it failed once past its not_after.
+	unjournaled map[string]managedResult
+	wg          sync.WaitGroup
 }
 
 // errCreateEnded is why a create ended that a kill or a credential revoke for
@@ -286,6 +291,9 @@ func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[st
 	now := m.now()
 	cmd, err := hoststmt.CheckManaged(stmt, sig, m.pub, m.expect, now)
 	if err != nil || cmd.Kind != hoststmt.ManagedCreate || cmd.Command != raw.ID {
+		return
+	}
+	if _, ok := m.unjournaledResult(raw.ID); ok {
 		return
 	}
 	prev, seen, err := m.journal.find(raw.ID)
@@ -712,6 +720,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		return
 	}
 	record := managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}
+	if res, ok := m.unjournaledResult(id); ok {
+		m.post(ctx, id, res)
+		return
+	}
 	// Read before any lock: an id is in flight only once, so no other command
 	// writes its line meanwhile, and an answer the journal holds does not
 	// wait for another sandbox's stop.
@@ -785,9 +797,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			}
 			creating.answer = detail
 			entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &managedResult{Detail: detail, Result: record}
-			if err := m.journal.append(entry); err != nil {
-				m.logf("could not write the managed command journal: %s", cleanReason(err))
-			}
+			m.journalDone(entry)
 		}
 		return
 	}
@@ -879,9 +889,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		return
 	}
 	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
-	if err := m.journal.append(entry); err != nil {
-		m.logf("could not write the managed command journal: %s", cleanReason(err))
-	} else if cmd.Kind == hoststmt.ManagedRemove && res.Confirmed {
+	if m.journalDone(entry) && cmd.Kind == hoststmt.ManagedRemove && res.Confirmed {
 		// The record goes with the sandbox, so a later create of the name
 		// starts clean. It goes only once the remove is journaled as done: an
 		// agent that died between the two would find no record when the remove
@@ -916,11 +924,33 @@ func (m *managedCommander) refuseSecondCreate(ctx context.Context, cmd hoststmt.
 	res := managedResult{Detail: "another create of the sandbox " + cmd.Sandbox + " is in progress; nothing was started", Result: record}
 	entry := managedEntry{Time: m.now().UTC(), ID: cmd.Command, State: managedDone, Kind: cmd.Kind, Sandbox: cmd.Sandbox,
 		Nonce: cmd.Nonce, NotAfter: cmd.NotAfter, Result: &res}
-	if err := m.journal.append(entry); err != nil {
-		m.logf("could not write the managed command journal: %s", cleanReason(err))
-	}
+	m.journalDone(entry)
 	m.logf("managed command %s: %s %s, failed: %s", cmd.Command, cmd.Kind, cmd.Sandbox, res.Detail)
 	m.post(ctx, cmd.Command, res)
+}
+
+// journalDone writes the done line of a command, and reports whether it could.
+// The result of one it could not write is kept to answer a redelivery with.
+func (m *managedCommander) journalDone(e managedEntry) bool {
+	err := m.journal.append(e)
+	if err == nil {
+		return true
+	}
+	m.logf("could not write the managed command journal: %s", cleanReason(err))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.unjournaled == nil {
+		m.unjournaled = map[string]managedResult{}
+	}
+	m.unjournaled[e.ID] = *e.Result
+	return false
+}
+
+func (m *managedCommander) unjournaledResult(id string) (managedResult, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res, ok := m.unjournaled[id]
+	return res, ok
 }
 
 // act runs a create, a stop or a remove and words its result. The caller
@@ -961,7 +991,8 @@ func (m *managedCommander) refuse(ctx context.Context, id string, c managedClaim
 
 // post sends a result on the signed result route. One that fails is not kept
 // to send again: the deployment delivers the command until it has an answer,
-// and the journal answers the redelivery.
+// and the journal answers the redelivery, or unjournaled when the journal
+// could not take the result.
 func (m *managedCommander) post(ctx context.Context, id string, res managedResult) {
 	err := m.client.PostCommandResult(ctx, id, res)
 	if err == nil || errors.Is(err, controlroom.ErrCommandID) {
