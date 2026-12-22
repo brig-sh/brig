@@ -121,6 +121,9 @@ type managedLeaser struct {
 	// of them must not find the gate open, nor open it again with an answer
 	// the deployment gave before the refusal.
 	ended bool
+	// onRefused, when set, is called once a refusal that ends the agent has
+	// closed the gate, with mu free. It is set before the leaser is used.
+	onRefused func()
 	// now is set from asked: the next step asks whatever the lease's age. It
 	// stands until a request succeeds, so one that fails is asked again on the
 	// back-off rather than at the lease's half life.
@@ -163,6 +166,21 @@ func (m *managedLeaser) held(now time.Time) bool {
 // hold replaces the lease held with l. The caller holds m.mu.
 func (m *managedLeaser) hold(l hostlease.ManagedLease) {
 	m.kept, m.have = l, true
+}
+
+// refused closes the gate for good after a refusal that ends the agent, and
+// tells onRefused. The agent waits for the commands in flight before it ends,
+// and a create among them must not boot, nor hand its guest secrets, under the
+// lease from before the refusal: no agent would be left to take a kill for its
+// sandbox. The gate alone does not stop one that has begun its start. The
+// caller does not hold m.mu.
+func (m *managedLeaser) refused() {
+	m.mu.Lock()
+	m.kept, m.have, m.ended = hostlease.ManagedLease{}, false, true
+	m.mu.Unlock()
+	if m.onRefused != nil {
+		m.onRefused()
+	}
 }
 
 // drop closes the gate and deletes the kept lease, after a refusal that ends
@@ -251,13 +269,9 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 	if err != nil {
 		if endsAgent(err) {
 			// A create met the refusal before the main loop did. The gate
-			// closes now, in memory and on disk, as step closes it: a create
-			// queued behind this one must not boot under the lease from
-			// before the refusal. The main loop then meets the refusal and
-			// ends the agent.
-			m.mu.Lock()
-			m.kept, m.have, m.ended = hostlease.ManagedLease{}, false, true
-			m.mu.Unlock()
+			// closes now, in memory and on disk, as step closes it. The main
+			// loop then meets the refusal and ends the agent.
+			m.refused()
 			if ferr := m.leases.ForgetManaged(rec.Deployment); ferr != nil {
 				m.logf("could not delete the kept managed lease: %v", ferr)
 			}
@@ -328,19 +342,16 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 	if err == nil && l.Expired(now) {
 		err = errors.New("the lease has already expired")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if err != nil && ctx.Err() != nil {
 		// The agent is stopping, and that ended the request: it says nothing
 		// of the gate, and a line that says the gate closed would mislead.
 		return nil
 	}
 	if endsAgent(err) {
-		// The agent ends, but first it waits for the commands in flight. A
-		// create among them must not boot under the lease from before the
-		// refusal: no agent would be left to take a kill for its sandbox.
-		m.kept, m.have, m.ended = hostlease.ManagedLease{}, false, true
+		m.refused()
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	switch {
 	case err == nil && m.ended:
 		// A create's request met a refusal that ends the agent, and this one
