@@ -849,7 +849,9 @@ kill or revoke ran before the create was delivered again or arrives while the
 create runs again. It holds too for a kill or revoke that found no sandbox and
 was refused as `unknown_sandbox` once the create was accepted, as while the
 create waits unanswered for its next delivery, however long ago it was first
-issued. A create whose start had finished is confirmed as above, a
+issued. A remove that was confirmed since the create was accepted ends it the
+same way, so a sandbox that was removed does not run again. A create whose start
+had finished is confirmed as above, a
 sandbox that a kill has stopped since included. A sandbox under the name that
 this create did not boot is left as it is, and the create is answered failed.
 A create

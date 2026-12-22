@@ -2544,6 +2544,70 @@ func TestManagedRedeliveredCreateLooksForAKillSinceItBegan(t *testing.T) {
 	}
 }
 
+// A remove that the next agent confirms before a create an agent died during is
+// delivered again is not undone by it: the sandbox does not boot again, though
+// the create is still valid.
+func TestManagedRemoveBeforeARedeliveredCreateIsNotUndone(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	create := c.diedDuring(t)
+	c.clock.add(time.Second)
+	remove, _ := c.managedCommand(cid("r1"), hoststmt.ManagedRemove)
+	c.deliver(remove)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if r := c.results()[0]; r.id != cid("r1") || !managedPayload(t, r).Confirmed {
+		t.Fatalf("the remove was answered %s, want confirmed", r.raw)
+	}
+	c.runDelivering(t, func() bool { return len(c.results()) == 2 }, create)
+	if got := managedPayload(t, c.results()[1]); got.Confirmed || !strings.Contains(got.Detail, "a remove of the sandbox was confirmed after") {
+		t.Errorf("the create was answered %s, want failed for the remove", c.results()[1].raw)
+	}
+	if _, started := c.counts(); started != 0 {
+		t.Errorf("%d starts, want none", started)
+	}
+	if e, _, err := newManagedJournal(c.stateDir, managedConnector).find(cid("c1")); err != nil || e.State != managedDone {
+		t.Errorf("the create is journaled as %+v (%v), want done", e, err)
+	}
+}
+
+// Only a remove of the sandbox that was confirmed since the create was accepted
+// keeps it from running again.
+func TestManagedJournalFindsAConfirmedRemoveSince(t *testing.T) {
+	since := testNow
+	for _, tc := range []struct {
+		name  string
+		alter func(*managedEntry)
+		want  bool
+	}{
+		{name: "confirmed at the time", want: true},
+		{name: "before", alter: func(e *managedEntry) { e.Time = since.Add(-time.Second) }},
+		{name: "not confirmed", alter: func(e *managedEntry) { e.Result.Confirmed = false }},
+		{name: "not done", alter: func(e *managedEntry) { e.State, e.Result = managedAccepted, nil }},
+		{name: "a stop", alter: func(e *managedEntry) { e.Kind = hoststmt.ManagedStop }},
+		{name: "of another sandbox", alter: func(e *managedEntry) { e.Sandbox = "brig-ubuntu-build-2" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newManagedJournal(t.TempDir(), managedConnector)
+			e := managedEntry{Time: since, ID: cid("r1"), State: managedDone, Kind: hoststmt.ManagedRemove,
+				Sandbox: managedSandbox, Result: &managedResult{Confirmed: true, Detail: "removed"}}
+			if tc.alter != nil {
+				tc.alter(&e)
+			}
+			if err := j.append(e); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := j.removedSince(managedSandbox, since); got != tc.want || err != nil {
+				t.Errorf("removedSince = %v, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	j.scan = func(string, int64, func([]byte) bool) (int64, error) { return 0, errors.New("no read") }
+	if _, err := j.removedSince(managedSandbox, since); err == nil {
+		t.Error("a journal that cannot be read was taken as holding no remove")
+	}
+}
+
 // A create that a kill keeps from running again is journaled as done even when
 // the agent is told to stop meanwhile.
 func TestManagedCreateNotRunAgainForAKillIsDoneDuringAStop(t *testing.T) {

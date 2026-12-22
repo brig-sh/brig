@@ -169,6 +169,23 @@ func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 	return e, ok, err
 }
 
+// removedSince reports whether the journal holds a remove of sandbox that was
+// confirmed at or after since. A journal that cannot be read is an error, as
+// for find: taken as holding none, a sandbox that was removed would be booted
+// again.
+func (j *managedJournal) removedSince(sandbox string, since time.Time) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	found := false
+	_, err := j.scan(j.path(), 0, func(b []byte) bool {
+		var line managedEntry
+		found = json.Unmarshal(b, &line) == nil && line.Kind == hoststmt.ManagedRemove && line.Sandbox == sandbox &&
+			line.State == managedDone && line.Result != nil && line.Result.Confirmed && !line.Time.Before(since)
+		return !found
+	})
+	return found, err
+}
+
 // prune drops each line kept past its command's not_after plus managedKeep, or
 // plus unansweredKeep for a create accepted and never done, or done only after
 // its not_after, by rewriting the journal atomically. The agent calls it when
