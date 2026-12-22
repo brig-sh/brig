@@ -1040,7 +1040,9 @@ stop or remove. Before it acts, the agent records the command in a journal
 under its state directory, and a command delivered again is answered from that
 journal rather than run twice. If the journal cannot be read, the agent neither
 runs a managed command nor answers it, and the Control Room delivers it again. A
-kill or credential revoke meanwhile still ends a create left that way.
+kill or credential revoke meanwhile still ends a create left that way. If the
+result of a managed command cannot be written to the journal, the agent keeps
+the result in memory while it runs, and answers a new delivery with that.
 The journal keeps a command for a day after its
 `not_after`. It keeps a create for 30 days when it has no answer for it yet, or
 answered it only after its `not_after`, so one delivered again late is still
