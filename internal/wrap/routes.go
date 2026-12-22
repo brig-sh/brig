@@ -385,11 +385,11 @@ func (c *Config) serveRoutes(set creds.Set) error {
 	end := c.phase("registering " + c.VMName + " with the credential broker")
 	_, added, err := b.Register(s)
 	end()
+	var ref *injector.RefusedError
 	if err != nil {
 		// A credential the broker could not vend is the user's to fix on
 		// the host, so it exits as a credential failure and keeps the
 		// broker's words, which carry the fix.
-		var ref *injector.RefusedError
 		if errors.As(err, &ref) && ref.Kind == injector.RefusalCredential {
 			return creds.NewBrokerCredentialError(c.VMName, ref.Message)
 		}
@@ -422,6 +422,9 @@ func (c *Config) serveRoutes(set creds.Set) error {
 		c.brigCA = ca
 	}
 	tokens := map[string]string{}
+	// live are the routes the guest is pointed at. One that has ended gets no
+	// token, and the guest no variable for it.
+	var live []v1alpha1.Route
 	for _, r := range c.routes {
 		token, err := b.Mint(injector.MintRequest{
 			Sandbox:    c.VMName,
@@ -429,19 +432,26 @@ func (c *Config) serveRoutes(set creds.Set) error {
 			Route:      r.Name,
 			TTLSeconds: int64(injector.TokenTTL / time.Second),
 		})
+		// The end of one route is not a reason to refuse the run: the other
+		// routes are the person's own, and need their tokens.
+		if errors.As(err, &ref) && ref.Kind == injector.RefusalRouteEnded {
+			c.warnf("route %s has ended, so this run goes on without it", r.Name)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("could not mint a session token for route %s: %w", r.Name, err)
 		}
 		tokens[r.Name] = token
+		live = append(live, r)
 	}
 	ep := injector.HostEndpoint{Transport: injector.TransportBrigInternal}
-	vars, err := ep.GuestEnv(c.VMName, c.routes, tokens, added.Regions, set.Vars)
+	vars, err := ep.GuestEnv(c.VMName, live, tokens, added.Regions, set.Vars)
 	if err != nil {
 		return err
 	}
 	c.routeVars = vars
 	c.gcpToken = ""
-	if name, ok := injector.GCloudRoute(c.routes); ok {
+	if name, ok := injector.GCloudRoute(live); ok {
 		c.gcpToken = tokens[name]
 	}
 	return nil
