@@ -857,19 +857,34 @@ func TestContainPermittedOnAManagedHost(t *testing.T) {
 	if containPermitted(rec, s.leases, testNow) {
 		t.Error("permitted with no managed lease")
 	}
-	stmt := managedStatement(t, s.env, testNow.Add(-time.Minute), testNow.Add(time.Hour))
-	l, err := hostlease.VerifyManagedLease(rec, stmt, s.signer.Sign(stmt), rec.SigningKeyID, testNow)
-	if err != nil {
-		t.Fatal(err)
+	keep := func(caps ...string) {
+		t.Helper()
+		stmt := managedStatement(t, s.env, testNow.Add(-time.Minute), testNow.Add(time.Hour), caps...)
+		l, err := hostlease.VerifyManagedLease(rec, stmt, s.signer.Sign(stmt), rec.SigningKeyID, testNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.leases.AcceptManaged(rec.Deployment, l); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := s.leases.AcceptManaged(rec.Deployment, l); err != nil {
-		t.Fatal(err)
-	}
+	keep()
 	if !containPermitted(rec, s.leases, testNow) {
 		t.Error("not permitted under a managed lease that grants contain, with consent declined")
 	}
 	if containPermitted(rec, s.leases, testNow.Add(2*time.Hour)) {
 		t.Error("permitted under an expired managed lease")
+	}
+	// A newer lease that grants less is kept, so each of these is a state a
+	// managed host is in for as long as the lease runs.
+	for _, caps := range [][]string{
+		{hostlease.CapabilityReport},
+		{hostlease.CapabilityReport, hostlease.CapabilityContain},
+	} {
+		keep(caps...)
+		if containPermitted(rec, s.leases, testNow) {
+			t.Errorf("permitted under a managed lease that grants only %q", caps)
+		}
 	}
 }
 
