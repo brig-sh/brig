@@ -744,6 +744,11 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 // its name.
 const notBooted = "a sandbox of the name that this create did not boot, by brig's boot records, was left as it is"
 
+// notShown is the detail of a create run after a crash that left alone what it
+// found under its name, and kept its record.
+const notShown = "a sandbox of the name was left as it is, since brig's boot records hold no boot for it; " +
+	"a stop or a remove still reaches it"
+
 // bootedBy reports whether the sandbox under rec's name is the one rec's
 // create booted: brig's boot record for the name holds the boot time in rec.
 // Another run of the name can boot between the create's look at the list and
@@ -846,7 +851,9 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 // the record names this command and bootedBy shows that its create booted it,
 // since anything else is not this create's to remove; then the create runs
 // again while it is valid. A sandbox it did not boot is left as it is, and
-// the create is answered failed.
+// the create is answered failed. So is one that brig's boot records hold no
+// boot for, while the record holds one: it may be this create's, so the record
+// is kept, and a later stop or remove reaches the sandbox. See mayRemove.
 //
 // The create does not run again once a kill or a credential revoke of the
 // sandbox was run since the boot its record holds or, with no boot there,
@@ -899,6 +906,9 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 			if err := m.forgetGone(cmd.Sandbox); err != nil {
 				m.logf("could not delete what sandbox %s left: %s", cmd.Sandbox, cleanReason(err))
 			}
+		}
+		if present && !removable && m.mayRemove(rec) {
+			return managedResult{Detail: "the agent stopped while it created the sandbox; " + notShown, Result: record}
 		}
 		if err := m.records.remove(cmd.Sandbox); err != nil {
 			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
