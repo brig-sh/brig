@@ -93,7 +93,13 @@ func (o sandboxOps) remove(sandbox string) readBack {
 			return readBack{State: stateUnknown, Detail: "the sandbox is still there after the remove: " + cleanReason(rmErr)}
 		}
 	}
-	return readBack{State: stateAbsent, Confirmed: true}
+	rb = readBack{State: stateAbsent, Confirmed: true}
+	if cfg.HomeErr != nil {
+		// Still confirmed, since the sandbox is gone, but an operator who reads
+		// only that would take the files of the guest as gone too.
+		rb.Detail = "the sandbox was removed, but its guest home could not be deleted and stays on the host until the next run of that session"
+	}
+	return rb
 }
 
 // elsewhere is the read-back of a sandbox the session index records on a
