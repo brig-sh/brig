@@ -30,11 +30,11 @@ const (
 // answer, after not_after too, and the line is what answers it unchanged.
 const managedKeep = 24 * time.Hour
 
-// unansweredKeep is how long the accepted line of a create with no done line is
-// kept past its not_after. The agent died during it or had no lease for it, and
-// what it booted may still be there. The line is what sends a late redelivery
-// to reconcileCreate: with it gone, the create is a new one that has expired,
-// and its sandbox and record would stay.
+// unansweredKeep is how long the accepted line of a create with no done line
+// is kept past its not_after. The agent died during it or had no lease for it,
+// and what it booted may still be there. The line is what sends a late
+// redelivery to reconcileCreate: with it gone, the create is a new one that
+// has expired, and its sandbox and record would stay.
 const unansweredKeep = 30 * 24 * time.Hour
 
 // managedEntry is one line of a managed host's command journal. It never
@@ -165,9 +165,10 @@ func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 }
 
 // prune drops each line kept past its command's not_after plus managedKeep, or
-// plus unansweredKeep for a create accepted and never done, by rewriting the journal atomically. The agent calls it when the command
-// loop starts and then hourly. A journal it could not read to its end is left
-// as it is: rewritten, it would lose the lines after the failure.
+// plus unansweredKeep for a create accepted and never done, by rewriting the
+// journal atomically. The agent calls it when the command loop starts and then
+// hourly. A journal it could not read to its end is left as it is: rewritten,
+// it would lose the lines after the failure.
 func (j *managedJournal) prune(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()

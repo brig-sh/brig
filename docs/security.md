@@ -1871,9 +1871,9 @@ The Control Room of the deployment can create a sandbox on a managed host. This
 moves the second promise. The sandbox gets the credentials that its profile
 names, as on any run, read from the secret store of the user that
 `brig host serve` runs as and from the environment of its service. But the
-Control Room picks the profile, so it chooses which of those credentials reach a
-guest it creates, and nobody on the host is asked. Keep in that store and in that
-environment only what every sandbox of the deployment may have.
+Control Room picks the profile, so it chooses which of those credentials reach
+a guest it creates, and nobody on the host is asked. Keep in that store and in
+that environment only what every sandbox of the deployment may have.
 
 `brig host leave` stops the reporting agent, deletes a managed host's stored
 leases and its record, and sends nothing to the deployment. It prints
