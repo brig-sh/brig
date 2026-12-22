@@ -1987,10 +1987,7 @@ func TestManagedKillEndsACreateOfItsSandbox(t *testing.T) {
 			if err := ended(t, done); err != nil {
 				t.Fatal(err)
 			}
-			create, kill := c.results()[0], c.results()[1]
-			if create.id != cid("c1") || kill.id != "k1" {
-				t.Fatalf("answered %s then %s, want the create and then the %s", create.id, kill.id, op)
-			}
+			create, kill := c.resultFor(t, cid("c1")), c.resultFor(t, "k1")
 			if got := managedPayload(t, create); got.Confirmed || got.Result.Failure != "" ||
 				!strings.Contains(got.Detail, errCreateEnded.Error()) || !strings.Contains(got.Detail, "what it left was removed") {
 				t.Errorf("the create was answered %s, want failed because it was ended, and cleaned up", create.raw)
@@ -2197,8 +2194,8 @@ func TestManagedKillThatIsNotToRunDoesNotEndACreate(t *testing.T) {
 			if !ok {
 				t.Fatalf("not both were answered: %+v\n%s", c.results(), c.out)
 			}
-			if r := c.results()[0]; r.id != cid("c1") || !managedPayload(t, r).Confirmed {
-				t.Errorf("first answer %s for %s, want the create confirmed", r.raw, r.id)
+			if r := c.resultFor(t, cid("c1")); !managedPayload(t, r).Confirmed {
+				t.Errorf("the create was answered %s, want it confirmed", r.raw)
 			}
 		})
 	}
@@ -2714,10 +2711,10 @@ func TestManagedKillEndsACreateRunAgain(t *testing.T) {
 			if !ok {
 				t.Fatalf("not both were answered: %+v\n%s", c.results(), c.out)
 			}
-			r := c.results()[0]
+			r := c.resultFor(t, cid("c1"))
 			got := managedPayload(t, r)
-			if r.id != cid("c1") || got.Confirmed == tc.ends || (tc.ends && !strings.Contains(got.Detail, errCreateEnded.Error())) {
-				t.Errorf("first answer %s for %s, want the create, ended %v", r.raw, r.id, tc.ends)
+			if got.Confirmed == tc.ends || (tc.ends && !strings.Contains(got.Detail, errCreateEnded.Error())) {
+				t.Errorf("the create was answered %s, want it ended %v", r.raw, tc.ends)
 			}
 			if up, _ := c.rt.Running(managedSandbox); up == tc.ends {
 				t.Errorf("the sandbox runs: %v, want %v", up, !tc.ends)
@@ -2895,6 +2892,18 @@ func TestManagedCreateRefusedALeaseIsPolicyNotLoaded(t *testing.T) {
 // hasResult reports whether id was answered, confirmed or not.
 func (c *createEnv) hasResult(id string) bool {
 	return slices.ContainsFunc(c.results(), func(r roomResult) bool { return r.id == id })
+}
+
+// resultFor is the first answer to id. A create gives up its sandbox before
+// its result is posted, so a kill that waited for it can be answered first.
+func (c *createEnv) resultFor(t *testing.T, id string) roomResult {
+	t.Helper()
+	rs := c.results()
+	i := slices.IndexFunc(rs, func(r roomResult) bool { return r.id == id })
+	if i < 0 {
+		t.Fatalf("%s was not answered: %+v", id, rs)
+	}
+	return rs[i]
 }
 
 // kill is a kill of ubuntu@build-1 under id.
