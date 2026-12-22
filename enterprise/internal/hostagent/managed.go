@@ -203,6 +203,11 @@ type runningCreate struct {
 	// accepted is whether the journal held the create as accepted before it
 	// was noted, so that what it booted then may still be there.
 	accepted bool
+	// turned is set once the create holds its sandbox's lock, and answer is
+	// then the detail it was answered with when a kill or a credential revoke
+	// ended it, or "" when none did. Both are guarded by that lock.
+	turned bool
+	answer string
 }
 
 // ended is errCreateEnded once a kill or a credential revoke ended the create,
@@ -565,7 +570,39 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 		m.logf("did not run host command %s: the managed lease no longer allows it", raw.ID)
 		return
 	}
-	m.host.handle(ctx, raw)
+	m.host.handleAmended(ctx, raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) })
+}
+
+// answerEnded is the journal line of a kill or a credential revoke that ended
+// the create r, given e, the line the host commander would write. The create's
+// cleanup has removed the sandbox by then, so a command that did what it was
+// for would be refused as of an unknown sandbox, or of another boot when the
+// last view still holds the one removed. One can expire too while it waits
+// for a boot the runtime does not cut short, and one that did run after the
+// cleanup, as a revoke at the broker, had no sandbox to act on. It is
+// confirmed instead, with what it ended, but only when nothing is under the
+// name. Otherwise e stands: a sandbox that is still there was not contained,
+// and a refusal for one the view does not hold yet is decided again: see
+// decideAgain. The caller holds the sandbox's lock.
+func (m *managedCommander) answerEnded(r *runningCreate, e CommandEntry) CommandEntry {
+	if r == nil || !errors.Is(r.ended(), errCreateEnded) || (r.turned && r.answer == "") {
+		return e
+	}
+	switch {
+	case e.Outcome != OutcomeRefused && r.turned:
+	case e.Reason == reasonUnknownSandbox, e.Reason == reasonWrongBoot, e.Reason == hoststmt.ErrCmdExpired.Reason:
+	default:
+		return e
+	}
+	if present, err := m.onHost(e.Sandbox); err != nil || present {
+		return e
+	}
+	e.Outcome, e.Reason, e.State = OutcomeConfirmed, "", stateAbsent
+	e.Detail = "the command ended the create of the sandbox in progress, which was waiting its turn and starts nothing"
+	if r.turned {
+		e.Detail = "the command ended the create of the sandbox in progress, which was answered: " + r.answer
+	}
+	return e
 }
 
 // handleManaged verifies a managed command, looks it up in the journal, and
@@ -639,6 +676,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	}
 	unlock := m.locks.lock(cmd.Sandbox)
 	defer unlock()
+	if creating != nil {
+		creating.turned = true
+	}
 	// Judged again now that both locks are held: the wait for them can
 	// outlast not_after, and nothing may run past it.
 	expired = expired || cmd.Expired(m.now())
@@ -660,6 +700,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 				// stays, so a stop or a remove still reaches it.
 				detail = ended.Error() + "; it was not run again, and what an earlier start of it left, if anything, was left as it is"
 			}
+			creating.answer = detail
 			entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &managedResult{Detail: detail, Result: record}
 			if err := m.journal.append(entry); err != nil {
 				m.logf("could not write the managed command journal: %s", cleanReason(err))
@@ -712,7 +753,11 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		res = m.act(ctx, cmd, record)
 	}
 	// Read before the create is forgotten, which ends its context too.
-	killed := creating.ended() != nil || res.contained
+	ended := creating.ended()
+	killed := ended != nil || res.contained
+	if errors.Is(ended, errCreateEnded) && !res.Confirmed {
+		creating.answer = res.Detail
+	}
 	// Released before the result is posted, so the next stop or remove does
 	// not wait for the deployment to answer.
 	releaseAct()
