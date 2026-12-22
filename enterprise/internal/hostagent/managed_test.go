@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
@@ -1112,6 +1114,51 @@ func TestManagedJournalPrunesOldLines(t *testing.T) {
 	}
 	if di.Mode().Perm() != 0o700 {
 		t.Errorf("journal directory mode = %v, want 0700", di.Mode().Perm())
+	}
+}
+
+// failsPartway makes j's reads fail once the first keep bytes were read.
+func failsPartway(j *managedJournal, keep int64) error {
+	broken := errors.New("input/output error")
+	j.scan = func(path string, from int64, fn func([]byte) bool) (int64, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return from, err
+		}
+		defer f.Close()
+		return hostlease.ScanReader(io.MultiReader(io.LimitReader(f, keep), iotest.ErrReader(broken)), from, fn)
+	}
+	return broken
+}
+
+// A read that fails before the line of a done command is an error, not "not
+// seen", so the command is not run again; and the prune that meets it leaves
+// the journal as it is, though a line before the failure was due to go.
+func TestManagedJournalReadErrorIsNotAnAbsence(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	if err := j.append(managedEntry{ID: cid("old"), State: managedDone, NotAfter: testNow.Add(-25 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(j.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.append(managedEntry{ID: cid("c1"), State: managedDone, NotAfter: testNow.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(j.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := failsPartway(j, fi.Size())
+	if _, ok, err := j.find(cid("c1")); ok || !errors.Is(err, broken) {
+		t.Errorf("find = %v, %v, want the read error", ok, err)
+	}
+	if err := j.prune(testNow); !errors.Is(err, broken) {
+		t.Errorf("prune = %v, want the read error", err)
+	}
+	if after, _ := os.ReadFile(j.path()); string(after) != string(before) {
+		t.Errorf("the prune rewrote the journal to %q, was %q", after, before)
 	}
 }
 

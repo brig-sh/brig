@@ -125,9 +125,11 @@ var ErrJournalCut = errors.New("the journal is shorter than the offset to scan f
 
 // ScanLines calls fn with each complete line of the JSONL journal at path from
 // offset from on, until fn returns false, and returns the offset after the
-// last line it passed to fn. The line is fn's only for the call. A missing journal has no lines. A last line with
-// no newline yet is still being written and is left for a later scan. The
-// journal is opened under the rules AppendLine writes it by, so a symlink or
+// last line it passed to fn. The line is fn's only for the call. A missing
+// journal has no lines. A last line with no newline yet is still being written
+// and is left for a later scan. A read that fails partway is an error, with
+// the offset reached: taken as the end, the lines after it would read as never
+// written. The journal is opened under the rules AppendLine writes it by, so a symlink or
 // a FIFO planted at the path is refused rather than read or waited on.
 func ScanLines(path string, from int64, fn func(line []byte) bool) (int64, error) {
 	dir, name := filepath.Split(path)
@@ -149,7 +151,12 @@ func ScanLines(path string, from int64, fn func(line []byte) bool) (int64, error
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return from, err
 	}
-	r := bufio.NewReaderSize(f, 64<<10)
+	return ScanReader(f, from, fn)
+}
+
+// ScanReader is ScanLines over a journal already open, with src at offset from.
+func ScanReader(src io.Reader, from int64, fn func(line []byte) bool) (int64, error) {
+	r := bufio.NewReaderSize(src, 64<<10)
 	var line []byte
 	var n int64
 	for {
@@ -161,8 +168,11 @@ func ScanLines(path string, from int64, fn func(line []byte) bool) (int64, error
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		if err != nil {
+		if errors.Is(err, io.EOF) {
 			return from, nil
+		}
+		if err != nil {
+			return from, err
 		}
 		from += n
 		// A line longer than the bound is no line this build writes, and it is
