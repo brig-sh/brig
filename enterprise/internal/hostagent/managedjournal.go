@@ -52,6 +52,9 @@ type managedEntry struct {
 // link planted at its path is refused.
 type managedJournal struct {
 	dir string
+	// scan reads the journal's lines: hostlease.ScanLines, but for a test of a
+	// read that fails.
+	scan func(path string, from int64, fn func(line []byte) bool) (int64, error)
 
 	// mu orders appends against the scan and the prune; the agent handles
 	// commands from more than one goroutine.
@@ -59,7 +62,7 @@ type managedJournal struct {
 }
 
 func newManagedJournal(stateDir, connector string) *managedJournal {
-	return &managedJournal{dir: filepath.Join(stateDir, hostlease.HostDirName, "managed-"+connector)}
+	return &managedJournal{dir: filepath.Join(stateDir, hostlease.HostDirName, "managed-"+connector), scan: hostlease.ScanLines}
 }
 
 // pathSafeID reports whether a connector id can name a directory: letters,
@@ -139,12 +142,12 @@ func (j *managedJournal) endsMidLine() (bool, error) {
 }
 
 // find returns the last line for id. ok is false when the journal holds none.
-// A journal that cannot be read is an error, not an absence: taken as
-// absent, a command the agent already acted on would be acted on again.
+// A journal that cannot be read, or only in part, is an error, not an absence:
+// taken as absent, a command the agent already acted on would be acted on again.
 func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	_, err = hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+	_, err = j.scan(j.path(), 0, func(b []byte) bool {
 		var line managedEntry
 		if json.Unmarshal(b, &line) == nil && line.ID == id {
 			e, ok = line, true
@@ -156,13 +159,14 @@ func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 
 // prune drops each line kept past its command's not_after plus managedKeep,
 // by rewriting the journal atomically. The agent calls it when the command
-// loop starts and then hourly.
+// loop starts and then hourly. A journal it could not read to its end is left
+// as it is: rewritten, it would lose the lines after the failure.
 func (j *managedJournal) prune(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	var kept bytes.Buffer
 	dropped := 0
-	_, err := hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+	_, err := j.scan(j.path(), 0, func(b []byte) bool {
 		var line managedEntry
 		// A line that does not parse names no command, so no guard is lost
 		// with it.
