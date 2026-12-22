@@ -1254,10 +1254,10 @@ func (c *Config) Stop() error {
 // sandbox that is still there may still be using it.
 //
 // A removal that failed and left the sandbox there keeps the index entry, the
-// slug claim, the network record and the boot record. They still describe that
-// sandbox, and a host agent takes a sandbox as its own only by its boot record:
-// with the record gone, a kill of a sandbox that still runs was refused as
-// unknown.
+// slug claim, the published ports, the network record and the boot record. They
+// still describe that sandbox, and a host agent takes a sandbox as its own only
+// by its boot record: with the record gone, a kill of a sandbox that still runs
+// was refused as unknown.
 // The network record stays with the entry because an entry without one makes
 // the next flagless run ask the runtime, which may not be able to say.
 // They are kept, too, when the runtime cannot say whether the sandbox is
@@ -1289,12 +1289,11 @@ func (c *Config) Remove() error {
 		// without it, another name of the same slug could take the sandbox
 		// and the home the session still holds.
 		ForgetSlugClaim(c.VMName)
-	}
-	// And what it published. A publication survives a stop and a recreate,
-	// because it belongs to the sandbox rather than to one run of it; this is
-	// the one place the sandbox itself goes away.
-	runtime.ForgetPublications(c.VMName)
-	if !stays {
+		// And what it published. A publication survives a stop and a
+		// recreate, because it belongs to the sandbox rather than to one run
+		// of it; this is the one place the sandbox itself goes away. One that
+		// stays goes on forwarding its ports, and brig ls must show them.
+		runtime.ForgetPublications(c.VMName)
 		runtime.ForgetBootedNet(c.VMName)
 		ForgetBoot(c.VMName)
 	}
