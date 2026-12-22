@@ -442,21 +442,18 @@ func TestManagedLoadMountsOnlyTheAgentsHome(t *testing.T) {
 // and whether it is there before the create or appears during the load. It
 // starts nothing, says why, and leaves the session and the directory alone. A
 // record this agent kept of an earlier boot of the name does not make the
-// session its own, nor does the agent's own home when a later boot, of a
-// person's run, mounted it.
+// session its own.
 func TestManagedCreateRefusesARememberedSession(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		ephemeral bool
 		during    bool
 		record    bool
-		later     bool // on the agent's home, booted since the record's boot
 	}{
 		{name: "a --workspace directory"},
 		{name: "a guest home brig made", ephemeral: true},
 		{name: "during the load", during: true},
 		{name: "beside a record of the agent's", record: true},
-		{name: "a later run on the agent's home", record: true, later: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -469,10 +466,6 @@ func TestManagedCreateRefusesARememberedSession(t *testing.T) {
 				home = filepath.Join(c.stateDir, "homes", managedSandbox)
 			}
 			agents := newSandboxHomes(c.stateDir, managedConnector).path(managedSandbox)
-			if tc.later {
-				home = agents
-				c.booted(managedSandbox, testBoot.Add(time.Minute))
-			}
 			var work, index string
 			plant := func() {
 				work, index = plantSession(t, c.stateDir, "ubuntu@build-1", managedSandbox, home, tc.ephemeral)
@@ -499,7 +492,7 @@ func TestManagedCreateRefusesARememberedSession(t *testing.T) {
 			if b, err := os.ReadFile(index); err != nil || !bytes.Contains(b, []byte(managedSandbox)) {
 				t.Errorf("the session was dropped: %s (%v)", b, err)
 			}
-			if _, err := os.Lstat(agents); !tc.later && !errors.Is(err, fs.ErrNotExist) {
+			if _, err := os.Lstat(agents); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("a refused create made a guest home (%v)", err)
 			}
 		})
@@ -553,6 +546,50 @@ func TestManagedCreateBootsOnAFreshHome(t *testing.T) {
 	defer c.cmu.Unlock()
 	if len(c.loads) != 1 || c.loads[0].Home != homes.path(managedSandbox) {
 		t.Errorf("loads = %+v, want one on the agent's home", c.loads)
+	}
+}
+
+// A session on the home the agent keeps for the name does not refuse a create
+// of it, whatever brig's boot records hold: brig rm --all can prune the boot
+// and leave the entry. Nor does it need the agent's record, or that no run
+// booted the name since. The create starts on a home of its own, empty.
+func TestManagedCreateTakesASessionOnTheAgentsHome(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		record bool
+		boot   time.Time // what brig's boot records hold; zero is none
+	}{
+		{name: "the boot record pruned", record: true},
+		{name: "the boot record and the agent's record gone"},
+		{name: "a later boot", record: true, boot: testBoot.Add(time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			if tc.record {
+				if err := newSandboxRecords(c.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("earlier"),
+					Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1", BootedAt: testBoot, Started: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.boot.IsZero() {
+				c.boots[managedSandbox] = bootInfo{BootedAt: tc.boot}
+			}
+			work, _ := plantSession(t, c.stateDir, "ubuntu@build-1", managedSandbox,
+				newSandboxHomes(c.stateDir, managedConnector).path(managedSandbox), false)
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if r := c.results()[0]; !managedPayload(t, r).Confirmed {
+				t.Errorf("result %s, want confirmed", r.raw)
+			}
+			if _, started := c.counts(); started != 1 {
+				t.Errorf("%d starts, want one", started)
+			}
+			if _, err := os.Lstat(work); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the home still holds what an earlier sandbox left (%v)", err)
+			}
+		})
 	}
 }
 

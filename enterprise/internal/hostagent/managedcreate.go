@@ -497,21 +497,16 @@ func (m *managedCommander) taken(sandbox string) string {
 }
 
 // remembered is why a create must not start sandbox for a session that brig's
-// index records under the name, or "" when there is none or it is one this
-// agent made. A session outlives its sandbox: brig rm drops it, and the
-// runtime's own tool does not. It names the directory a person gave with
-// --workspace, or the guest home of their run, and a create that resumed it
-// would hand that to the Control Room's sandbox. A session is this agent's when
-// the agent's record holds the boot that brig's boot records hold for the name,
-// and the session mounts the home the agent keeps for it. See forgetGone.
+// index records under the name, or "" when there is none or it is this agent's.
+// A session outlives its sandbox: brig rm drops it, and the runtime's own tool
+// does not. It names the directory a person gave with --workspace, or the guest
+// home of their run, and a create that resumed it would hand that to the
+// Control Room's sandbox. A session on the home the agent keeps for the name is
+// this agent's, whatever brig's boot records and the agent's own hold: either
+// can go while the session stays, and every create of the name would then be
+// refused. See forgetGone.
 func (m *managedCommander) remembered(sandbox string) string {
-	homes := wrap.HomesOfSandbox(sandbox)
-	if len(homes) == 0 {
-		return ""
-	}
-	own := func(home string) bool { return home == m.homes.path(sandbox) }
-	if rec, ok, err := m.records.read(sandbox); err == nil && ok && m.bootedBy(rec) &&
-		!slices.ContainsFunc(homes, func(h string) bool { return !own(h) }) {
+	if !m.othersSession(sandbox) {
 		return ""
 	}
 	return fmt.Sprintf("a session of the name %s is remembered on this host and is not the Control Room's; "+
@@ -526,10 +521,9 @@ func (m *managedCommander) othersSession(sandbox string) bool {
 }
 
 // forgetGone drops the session and the guest home of a sandbox this agent
-// created that is no longer on this host. It is asked while the agent's record
-// is there, since a session with no record is taken for someone else's, and
-// every later create of the name would be refused. A session that is someone
-// else's is left as it is. The caller has seen that the sandbox is gone.
+// created that is no longer on this host. While brig remembers a session of
+// someone else's for the name, it leaves all of that as it is. The caller has
+// seen that the sandbox is gone.
 func (m *managedCommander) forgetGone(sandbox string) error {
 	if m.remembered(sandbox) != "" {
 		return nil
