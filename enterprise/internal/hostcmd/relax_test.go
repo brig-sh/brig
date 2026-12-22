@@ -37,6 +37,16 @@ func TestRelaxArguments(t *testing.T) {
 		{[]string{"--allow-host", "pypi.org", "--allow-cidr", "10.0.0.0/8", "--allow-host", "x.org", "--ttl", "30m", "--reason", "r"}, true,
 			`{"egress_allow":[{"host":"pypi.org"},{"host":"x.org"},{"cidr":"10.0.0.0/8"}],"ttl_s":1800,"reason":"r"}`},
 		{[]string{"https://my.nofire.ai", "--lift", "all", "--reason", "r"}, true, `{"lift":"all","ttl_s":3600,"reason":"r"}`},
+		{[]string{"--allow-tool", "nofire_b", "--allow-tool", "nofire.a-1", "--allow-tool", "nofire_b", "--reason", "r"}, true,
+			`{"ttl_s":3600,"reason":"r","allow_tools":["nofire_b","nofire.a-1"],"brig_version":"v1.2.3"}`},
+		{[]string{"--allow-tool", "*", "--reason", "r"}, false, ""},
+		{[]string{"--allow-tool", "nofire_*", "--reason", "r"}, false, ""},
+		{[]string{"--allow-tool", "", "--reason", "r"}, false, ""},
+		{[]string{"--allow-tool", strings.Repeat("a", 129), "--reason", "r"}, false, ""},
+		{append(manyTools(17), "--reason", "r"), false, ""},
+		{[]string{"--lift", "all", "--target", "dev", "--reason", "r"}, false, ""},
+		{[]string{"--routes", "--target", "", "--reason", "r"}, false, ""},
+		{[]string{"--routes"}, false, ""},
 		{[]string{"--reason", "r"}, false, ""},
 		{[]string{"--lift", "all", "--allow-host", "pypi.org", "--reason", "r"}, false, ""},
 		{[]string{"--lift", "some", "--reason", "r"}, false, ""},
@@ -64,7 +74,7 @@ func TestRelaxArguments(t *testing.T) {
 			t.Errorf("%q: %v", tc.args, err)
 			continue
 		}
-		b, _ := json.Marshal(a.request())
+		b, _ := json.Marshal(a.request(nil, "v1.2.3"))
 		if string(b) != tc.body {
 			t.Errorf("%q: body = %s, want %s", tc.args, b, tc.body)
 		}
@@ -87,12 +97,20 @@ type relaxServer struct {
 	// getStatus, when set, is the HTTP status of each read in turn, with its
 	// error body; a 0, or a read past its end, answers as usual.
 	getStatus []int
+	// extra is a JSON object whose keys go into every record, or "".
+	extra string
 }
 
 func (s *relaxServer) record(state string) map[string]any {
-	return map[string]any{"id": testRelaxID, "connector_id": "c-42", "invocation_id": "inv-9", "state": state,
+	rec := map[string]any{"id": testRelaxID, "connector_id": "c-42", "invocation_id": "inv-9", "state": state,
 		"lift": "all", "ttl_s": 3600, "reason": "deploy", "decided_as": "policy", "not_after": "2026-11-29T13:00:00Z",
 		"can_end": true}
+	if s.extra != "" {
+		if err := json.Unmarshal([]byte(s.extra), &rec); err != nil {
+			s.t.Error(err)
+		}
+	}
+	return rec
 }
 
 func (s *relaxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
