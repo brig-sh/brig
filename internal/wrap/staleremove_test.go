@@ -3,6 +3,7 @@ package wrap
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -577,6 +578,47 @@ func TestBrigStopOrRmThenARunLiftsTheBootRevocation(t *testing.T) {
 				t.Errorf("the run after brig %s left the revocation in place", name)
 			}
 		})
+	}
+}
+
+// A stop or a remove made for the deployment's host agent leaves no end mark,
+// so the next run boots the home the contained guest could write to with the
+// revocation still in place. The same stop and remove without KeepBoot, as
+// brig stop and brig rm make them, still write the mark.
+func TestAStopOrRemoveThatKeepsTheBootKeepsItsRevocation(t *testing.T) {
+	for name, end := range map[string]func(c *Config) error{
+		"stop":   (*Config).Stop,
+		"remove": (*Config).Remove,
+		"stop of one already down": func(c *Config) error {
+			rt := c.Runtime
+			defer func() { c.Runtime = rt }()
+			c.Runtime = &stubRuntime{stopErr: errors.New("no such instance")}
+			return c.Stop()
+		},
+	} {
+		for _, keep := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/keep=%v", name, keep), func(t *testing.T) {
+				c := keptConfig(t, &keptRuntime{})
+				oldBoot(t, c.VMName)
+				broker := revokedForBoot(c.VMName)
+				c.broker = broker
+				c.KeepBoot = keep
+				if err := end(c); err != nil {
+					t.Fatal(err)
+				}
+				if mark, ok := endedBoot(c.VMName); ok == keep {
+					t.Errorf("the end mark is %+v, %v; want one only without KeepBoot", mark, ok)
+				}
+				// The next brig run is a person's, and never sets it.
+				c.KeepBoot = false
+				if err := c.EnsureRunning(creds.Set{}); err != nil {
+					t.Fatal(err)
+				}
+				if _, held := broker.bootRevoked[c.VMName]; held != keep {
+					t.Errorf("after the next run the revocation is held: %v, want %v", held, keep)
+				}
+			})
+		}
 	}
 }
 
