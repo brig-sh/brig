@@ -405,7 +405,10 @@ func (m *managedCommander) endHeldBack(r *runningCreate) {
 // sandbox that raw, a kill or a credential revoke, names. The runtime lists
 // that sandbox from its boot on, while the create can still wait minutes for
 // its guest and its plugin installs, holding the sandbox's lock. A kill that
-// waited for all of that took effect only after the guest held its secrets.
+// waited for all of that took effect only after the guest held its secret files.
+// Ended, the create delivers no more secret files and installs no more plugins.
+// Credentials passed in the boot environment are part of the boot, so a guest
+// that has booted holds them until the create's cleanup removes it.
 // The create fails, removes what it booted, and gives up the lock. raw is
 // verified first. It returns the create, or nil when raw ends none.
 func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) *runningCreate {
