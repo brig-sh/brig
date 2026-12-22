@@ -1085,8 +1085,10 @@ way.
 An exec names a sandbox, a timeout, and an argument list or a script, which
 runs under `sh`. It runs on hull alone: on nerdctl the agent answers that exec
 is not supported there. The agent runs it only while it is valid, in a sandbox
-that this agent created as the same `profile@name` and that reads back as
-running. An exec with an argument list can also set environment variables. The
+that this agent created as the same `profile@name`, that reads back as running,
+and that is still the boot the create made, by Brig's boot records. A sandbox
+someone removed and ran again under the name, or one that booted again, gets no
+exec. An exec with an argument list can also set environment variables. The
 signed command holds a name and a keyed digest for each, and the Control Room
 hands the values out once, beside it. Every name must have a value that matches
 its digest, and no other value may come with them. An exec that fails a check

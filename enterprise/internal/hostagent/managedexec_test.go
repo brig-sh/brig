@@ -45,8 +45,12 @@ func newExecEnv(t *testing.T) *execEnv {
 // record writes the record of the sandbox as created as ref.
 func (x *execEnv) record(t *testing.T, ref string, started bool) {
 	t.Helper()
+	// Booted by this create, by brig's records too, at the boot the kill
+	// tests sign for.
+	at := testBoot
+	x.boots[managedSandbox] = bootInfo{BootedAt: at}
 	if err := newSandboxRecords(x.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("c0"),
-		Sandbox: managedSandbox, SandboxRef: ref, Started: started}); err != nil {
+		Sandbox: managedSandbox, SandboxRef: ref, Started: started, BootedAt: at}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -223,6 +227,10 @@ func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {
 		}, detail: "did not create"},
 		{name: "another sandbox_ref", alter: func(t *testing.T, x *execEnv) { x.record(t, "ubuntu-build@1", true) }, detail: "was created as ubuntu-build@1"},
 		{name: "a create cut off", alter: func(t *testing.T, x *execEnv) { x.record(t, "ubuntu@build-1", false) }, detail: "did not finish"},
+		// Removed and run again under the name with brig run: someone else's.
+		{name: "another boot under the name", alter: func(_ *testing.T, x *execEnv) {
+			x.boots[managedSandbox] = bootInfo{BootedAt: testBoot.Add(time.Hour)}
+		}, detail: "not the boot this agent created"},
 		{name: "a stopped sandbox", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, stateStopped) }, detail: "reads back as stopped"},
 		{name: "a sandbox that is gone", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, "") }, detail: "reads back as absent"},
 	} {
@@ -273,6 +281,7 @@ func TestManagedExecRefusesNamesThatChangeAHostProcess(t *testing.T) {
 		},
 		records: newSandboxRecords(env.stateDir, managedConnector),
 		list:    env.rt.List,
+		boot:    func(string) bootInfo { return env.boots[managedSandbox] },
 	}
 	check := func(name string) error {
 		const salt = "0123456789abcdef"
