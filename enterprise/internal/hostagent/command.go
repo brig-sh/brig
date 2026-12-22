@@ -85,6 +85,7 @@ type bootInfo struct {
 type commander struct {
 	client     commandClient
 	stateDir   string
+	scan       lineScan // reads the command journal
 	deployment string
 	pub        *compsig.PublicKey
 	expect     hoststmt.CommandExpect
@@ -167,8 +168,17 @@ func (c *commander) run(ctx context.Context) {
 // checking it again would refuse its first nonce as replayed after a restart.
 // Any other command is verified, run when it passes, and journaled and
 // answered either way.
+//
+// When the journal cannot be read, whether the command was handled is not
+// known. It is then neither run nor answered, and the deployment delivers it
+// again.
 func (c *commander) handle(ctx context.Context, raw controlroom.Command) {
-	if prev, ok := findCommand(c.stateDir, c.deployment, raw.ID); ok && !decideAgain(prev, raw) {
+	prev, seen, err := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
+	if err != nil {
+		c.logf("did not run command %s: could not read the command journal: %s", raw.ID, cleanReason(err))
+		return
+	}
+	if seen && !decideAgain(prev, raw) {
 		c.post(ctx, raw.ID, resultOf(prev))
 		return
 	}

@@ -51,10 +51,8 @@ type managedEntry struct {
 // and is read and written under the same rules as every host file, so a
 // link planted at its path is refused.
 type managedJournal struct {
-	dir string
-	// scan reads the journal's lines: hostlease.ScanLines, but for a test of a
-	// read that fails.
-	scan func(path string, from int64, fn func(line []byte) bool) (int64, error)
+	dir  string
+	scan lineScan
 
 	// mu orders appends against the scan and the prune; the agent handles
 	// commands from more than one goroutine.
