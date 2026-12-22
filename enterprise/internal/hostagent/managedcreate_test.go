@@ -1428,7 +1428,8 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 		{name: "nothing there, no boot recorded", recordFor: "c1", boot: "none", confirmed: true, starts: 1},
 		// After a crash the record's boot time shows only that this create
 		// booted a sandbox of the name once: with no time in brig's records,
-		// the one there now may be another run's.
+		// the one there now may be another run's. It may be this create's too,
+		// so the record stays.
 		{name: "running, brig holds no boot time", state: "running", recordFor: "c1", boot: "unrecorded"},
 		{name: "stopped and recorded, expired", state: "exited", recordFor: "c1", advance: time.Hour, removed: true},
 		{name: "running, not marked, expired, home left", state: "running", recordFor: "c1", advance: time.Hour, removed: true,
@@ -1489,11 +1490,15 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 				t.Errorf("a confirmed create does not name its policy: %s", r.raw)
 			}
 			if tc.boot != "" && tc.state != "" {
-				if !strings.Contains(got.Detail, notBooted) {
+				want, kept := notBooted, tc.boot == "unrecorded"
+				if kept {
+					want = notShown
+				}
+				if !strings.Contains(got.Detail, want) {
 					t.Errorf("result %s, want a detail that says the sandbox was left", r.raw)
 				}
-				if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
-					t.Errorf("the record still claims a sandbox the create did not boot (%v)", err)
+				if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok != kept || err != nil {
+					t.Errorf("the record is there: %v (%v), want %v", ok, err, kept)
 				}
 			}
 			if removed := slices.Contains(c.ops(), "remove "+managedSandbox); removed != tc.removed {
@@ -1505,6 +1510,41 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 			lines := managedJournalLines(t, c.stateDir)
 			if n := len(lines); n != 2 || lines[n-1].State != managedDone {
 				t.Errorf("journal = %+v, want the accepted line and a done line", lines)
+			}
+		})
+	}
+}
+
+// A sandbox that a create booted before its agent died stays in the Control
+// Room's reach when brig's boot records hold no boot for it: the create
+// delivered again leaves it and keeps the record, so a stop or a remove after
+// that acts on it.
+func TestManagedReconcileKeepsTheRecordOfAnUnrecordedBoot(t *testing.T) {
+	for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove} {
+		t.Run(kind, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			create := c.diedDuring(t)
+			delete(c.boots, managedSandbox)
+			c.deliver(create)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, notShown) {
+				t.Errorf("the create was answered %s, want failed with the sandbox left", c.results()[0].raw)
+			}
+			if got := c.ops(); len(got) != 0 {
+				t.Errorf("ops = %q, want none for the create", got)
+			}
+			cmd, _ := c.managedCommand(cid("c2"), kind)
+			c.runDelivering(t, func() bool { return len(c.results()) == 2 }, cmd)
+			if r := c.results()[1]; !r.payload.Confirmed {
+				t.Errorf("the %s was answered %s, want confirmed", kind, r.raw)
+			}
+			if got, want := c.ops(), []string{kind + " " + managedSandbox}; !slices.Equal(got, want) {
+				t.Errorf("ops = %q, want %q", got, want)
+			}
+			_, kept, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox)
+			if want := kind == hoststmt.ManagedStop; err != nil || kept != want {
+				t.Errorf("record kept %v (%v), want %v", kept, err, want)
 			}
 		})
 	}
