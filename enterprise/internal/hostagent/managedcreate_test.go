@@ -610,6 +610,97 @@ func TestManagedCreateRefusesATakenName(t *testing.T) {
 	}
 }
 
+// A name a run takes while the create loads is refused as one that was there
+// before: nothing is started, so the run's sandbox is neither replaced nor
+// given the create's secrets, and no record claims it.
+func TestManagedCreateRefusesANameTakenDuringTheLoad(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	c.alter = func(l *loadedSandbox) { c.rt.set(l.Sandbox, "running") }
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	r := c.results()[0]
+	if got := managedPayload(t, r); got.Confirmed || got.Result.Failure != "" ||
+		!strings.Contains(got.Detail, "that this agent did not create is already on this host") {
+		t.Errorf("result %s, want failed because the name is taken", r.raw)
+	}
+	if loads, started := c.counts(); loads != 1 || started != 0 {
+		t.Errorf("%d loads and %d starts, want one load and no start", loads, started)
+	}
+	if up, _ := c.rt.Running(managedSandbox); !up || len(c.ops()) != 0 {
+		t.Errorf("the run's sandbox is up %v after %q, want it left alone", up, c.ops())
+	}
+	if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+		t.Error("a record claims the run's sandbox")
+	}
+}
+
+// placedRuntime is a whole runtime of kind nerdctl whose list is a
+// fakeSandboxes, so the agent asks the session index about its places.
+type placedRuntime struct {
+	brigruntime.Runtime
+	sb *fakeSandboxes
+}
+
+func (placedRuntime) Kind() string                            { return "nerdctl" }
+func (placedRuntime) Bin() string                             { return "/usr/local/bin/nerdctl" }
+func (placedRuntime) Stop(string) error                       { return nil }
+func (r placedRuntime) List() ([]brigruntime.Instance, error) { return r.sb.List() }
+func (r placedRuntime) Running(name string) (bool, error)     { return r.sb.Running(name) }
+
+// A name the session index records in another containerd namespace or address
+// is not in the runtime's list, and its sandbox may run there. The create is
+// refused before the load, says where the name is, and boots nothing. One
+// recorded in the agent's own place boots.
+func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name, place string
+		boots       bool
+	}{
+		{"another namespace", "brig", false},
+		{"another address", "default at /run/other/containerd.sock", false},
+		{"the agent's place", "default", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			state := t.TempDir()
+			t.Setenv("BRIG_STATE_DIR", state)
+			t.Setenv("CONTAINERD_NAMESPACE", "")
+			t.Setenv("CONTAINERD_ADDRESS", "")
+			index := filepath.Join(state, "sessions.json")
+			before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
+				`","runtime":"nerdctl","place":"` + tc.place + `"}}`)
+			if err := os.WriteFile(index, before, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c.cfg.runtime = func() (sandboxRuntime, error) { return placedRuntime{sb: c.rt}, nil }
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			r := c.results()[0]
+			got := managedPayload(t, r)
+			loads, started := c.counts()
+			if tc.boots {
+				if !got.Confirmed || started != 1 {
+					t.Errorf("result %s after %d starts, want it booted and confirmed", r.raw, started)
+				}
+				return
+			}
+			if got.Confirmed || !strings.Contains(got.Detail, "recorded in another containerd namespace or address; nothing was started") {
+				t.Errorf("result %s, want failed because the name is in another place", r.raw)
+			}
+			if loads != 0 || started != 0 {
+				t.Errorf("%d loads and %d starts, want none", loads, started)
+			}
+			if after, err := os.ReadFile(index); err != nil || !bytes.Equal(after, before) {
+				t.Errorf("the session index was rewritten: %s (%v)", after, err)
+			}
+		})
+	}
+}
+
 // A create whose new lease is refused host_revoked ends the agent with an
 // error no restart fixes at once, not at the held lease's half-life: the
 // clock does not move, so only the refusal can make the agent ask again.
@@ -1140,6 +1231,48 @@ func TestManagedCreateChecksTheGateAtTheBoot(t *testing.T) {
 	}
 }
 
+// The policy is checked again with the gate: a renewal during the load that
+// still grants everything, and no longer carries the entry or carries another
+// digest at its revision, leaves the create policy_not_loaded, with nothing
+// started and no record written.
+func TestManagedCreateChecksThePolicyAtTheBoot(t *testing.T) {
+	const otherSpec = `{"egress":{"default":"deny"}}`
+	for name, renewed := range map[string][]any{
+		"entry dropped":  {},
+		"digest changed": {policyEntry("web", 1, otherSpec)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			c.alter = func(*loadedSandbox) {
+				c.leaseWith(renewed...)
+				c.clock.add(31 * time.Minute)
+				if !waitFor(t, func() bool { return c.count("renewed the managed lease") == 2 }) {
+					t.Errorf("the lease was not renewed:\n%s", c.out)
+				}
+			}
+			now := c.clock.now()
+			stmt := managedStmtArgs(cid("c1"), hoststmt.ManagedCreate, "build-1",
+				createArgs("policy:web", 1, specDigest(webSpec)), now, now.Add(time.Hour))
+			c.deliver(delivered(cid("c1"), stmt, c.signer.Sign(stmt)))
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if got := managedPayload(t, c.results()[0]); got.Confirmed || got.Result.Failure != failurePolicyNotLoaded ||
+				!strings.Contains(got.Detail, "does not carry policy:web revision 1") {
+				t.Errorf("result %s, want failed with policy_not_loaded for the entry", c.results()[0].raw)
+			}
+			if c.logged("the gate is closed") {
+				t.Errorf("the gate closed, so the entry was not what failed the create:\n%s", c.out)
+			}
+			if loads, started := c.counts(); loads != 1 || started != 0 {
+				t.Errorf("%d loads and %d starts, want one load and no start", loads, started)
+			}
+			if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+				t.Error("a record was written for a sandbox that was not started")
+			}
+		})
+	}
+}
+
 // A started sandbox whose boot brig could not record is not confirmed, though
 // its run journal line was written: with no boot record to match the line,
 // the agent would refuse a kill of it as unknown_sandbox. With no boot time
@@ -1314,8 +1447,8 @@ func TestManagedCreateExpiredDuringTheLoadDoesNotBoot(t *testing.T) {
 	}
 }
 
-// A sandbox another run booted under the name, after the create read the list
-// and before its start, is not the create's: whether the start then fails, or
+// A sandbox another run booted under the name, after the create last read the
+// list and before its boot, is not the create's: whether the start then fails, or
 // finds that sandbox up and reuses it, the sandbox is not removed. The create
 // is answered failed, says so, and deletes its own record alone.
 func TestManagedCreateLeavesAnotherRunsSandbox(t *testing.T) {
@@ -1328,11 +1461,13 @@ func TestManagedCreateLeavesAnotherRunsSandbox(t *testing.T) {
 			c.leaseWith(policyEntry("web", 1, webSpec))
 			other := bootInfo{BootedAt: testBoot}
 			c.alter = func(l *loadedSandbox) {
-				c.rt.set(l.Sandbox, "running")
-				c.cmu.Lock()
-				c.boots[l.Sandbox] = other
-				c.cmu.Unlock()
-				l.start = func() error { return startErr }
+				l.start = func() error {
+					c.rt.set(l.Sandbox, "running")
+					c.cmu.Lock()
+					c.boots[l.Sandbox] = other
+					c.cmu.Unlock()
+					return startErr
+				}
 			}
 			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
 			c.deliver(cmd)

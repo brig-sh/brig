@@ -375,6 +375,38 @@ func (m *managedCommander) sandboxState(sandbox string) (present bool, state str
 	return false, stateAbsent, nil
 }
 
+// stillLeased is why a create must not boot under p any more, or "" when the
+// lease held now is unexpired, grants what the gate needs and carries p with
+// its digest. The lease is read once, so all of that is of one lease.
+func (m *managedCommander) stillLeased(p hoststmt.ManagedPolicy) string {
+	l, ok := m.lease()
+	if !ok || l.Expired(m.now()) || !grantsAll(l) {
+		return "the managed lease held now has expired or does not grant report, contain and manage"
+	}
+	if _, err := l.SandboxPolicy(p.Ref, p.Revision, p.Digest); err != nil {
+		return fmt.Sprintf("the managed lease held now does not carry %s revision %d with digest %s", p.Ref, p.Revision, p.Digest)
+	}
+	return ""
+}
+
+// taken is why a create must not start sandbox, or "" when the runtime lists
+// nothing under the name. A sandbox already under it is never taken over or
+// replaced, whether this agent created it or not: one it did not create is
+// someone else's, and one it did runs under the policy of its own create,
+// which a later create does not change.
+func (m *managedCommander) taken(sandbox string) string {
+	switch present, _, err := m.sandboxState(sandbox); {
+	case err != nil:
+		return "the sandbox list could not be read, so nothing was started: " + cleanReason(err)
+	case present:
+		if _, ok, _ := m.records.read(sandbox); !ok {
+			return fmt.Sprintf("a sandbox named %s that this agent did not create is already on this host; it is not taken over or replaced, and nothing was started", sandbox)
+		}
+		return fmt.Sprintf("a sandbox named %s is already on this host; it is not replaced, and nothing was started", sandbox)
+	}
+	return ""
+}
+
 // create boots the sandbox a create names, under the policy its lease
 // carries for it, and answers confirmed only once the runtime lists it
 // running. Everything is checked before the boot; a check that fails boots
@@ -400,18 +432,13 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if err != nil {
 		return notLoaded(err.Error())
 	}
-	// A sandbox already under this name is never taken over or replaced,
-	// whether this agent created it or not: one it did not create is
-	// someone else's, and one it did runs under the policy of its own
-	// create, which a later create does not change.
-	switch present, _, err := m.sandboxState(cmd.Sandbox); {
-	case err != nil:
-		return fail("the sandbox list could not be read, so nothing was started: %s", cleanReason(err))
-	case present:
-		if _, ok, _ := m.records.read(cmd.Sandbox); !ok {
-			return fail("a sandbox named %s that this agent did not create is already on this host; it is not taken over or replaced, and nothing was started", cmd.Sandbox)
-		}
-		return fail("a sandbox named %s is already on this host; it is not replaced, and nothing was started", cmd.Sandbox)
+	// The runtime lists only the sandboxes of its own place, so the index is
+	// asked for one of this name in another before the list is.
+	if why := m.elsewhere(cmd.Sandbox); why != "" {
+		return fail("%s", why)
+	}
+	if why := m.taken(cmd.Sandbox); why != "" {
+		return fail("%s", why)
 	}
 	rec := sandboxRecord{
 		V: 1, Command: cmd.Command, Sandbox: cmd.Sandbox, SandboxRef: cmd.SandboxRef,
@@ -459,15 +486,23 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return fail("the agent is stopping; nothing was started")
 	}
 	// The lease was read before the load, and the main loop may have taken one
-	// since that grants less. A create that waited its turn or loaded slowly
-	// must not boot after the deployment took its permission away.
-	if !m.gateOpen() {
-		return notLoaded("the managed lease held now has expired or does not grant report, contain and manage")
+	// since that grants less, or no longer carries the policy. A create that
+	// waited its turn or loaded slowly must not boot after the deployment took
+	// its permission or its policy away.
+	if why := m.stillLeased(*a.Policy); why != "" {
+		return notLoaded(why)
 	}
 	// not_after was judged when the create took its turn. A lease request and
 	// a load since then can outlast it, and nothing may boot past it.
 	if cmd.Expired(m.now()) {
 		return fail("expired")
+	}
+	// The load takes seconds, and a run can take the name meanwhile. The start
+	// would then reuse that sandbox, and give it this create's secrets, or
+	// replace it. Read last, to leave as little time as can be before the
+	// start, and before the record, which would claim that sandbox.
+	if why := m.taken(cmd.Sandbox); why != "" {
+		return fail("%s", why)
 	}
 	if err := m.records.write(rec); err != nil {
 		return fail("the sandbox record could not be written, so nothing was started: %s", cleanReason(err))
