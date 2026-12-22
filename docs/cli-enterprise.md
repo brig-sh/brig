@@ -814,8 +814,9 @@ it, and the Control Room delivers it again once a lease allows it. Before it
 acts, the agent records the command in a journal under its
 state directory, and a command delivered again is answered from that journal
 rather than run twice. The journal keeps a command for a day after its
-`not_after`, and a create it has no answer for yet for 30 days, so one delivered
-again late is still looked at as follows. A command the agent was killed during
+`not_after`. It keeps a create for 30 days when it has no answer for it yet, or
+answered it only after its `not_after`, so one delivered again late is still
+looked at as follows, or gets the same answer again. A command the agent was killed during
 is run again only while it is still valid. For a create, the agent first looks
 at the sandbox. It confirms the create when this create booted the sandbox and
 its record says that the start had finished, with the secrets delivered and the

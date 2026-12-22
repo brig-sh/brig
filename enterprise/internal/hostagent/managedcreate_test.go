@@ -2918,3 +2918,30 @@ func TestManagedCreateDeliveredDaysLateIsReconciled(t *testing.T) {
 		t.Errorf("the record is still there (%v)", err)
 	}
 }
+
+// A create whose start had finished when the agent died, delivered again days
+// after its not_after, is confirmed, and the answer is still in the journal
+// after the next agent pruned it: were the answer lost, the create would
+// otherwise be answered expired while its sandbox runs.
+func TestManagedCreateConfirmedDaysLateIsAnsweredTheSameAgain(t *testing.T) {
+	c := newCreateEnv(t)
+	cmd := c.diedDuring(t)
+	records := newSandboxRecords(c.stateDir, managedConnector)
+	rec, _, err := records.read(managedSandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Started = true
+	if err := records.write(rec); err != nil {
+		t.Fatal(err)
+	}
+	c.clock.add(3 * 24 * time.Hour)
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	c.clock.add(time.Hour)
+	c.runDelivering(t, func() bool { return len(c.results()) == 2 }, cmd)
+	first, again := c.results()[0], c.results()[1]
+	if !first.payload.Confirmed || again.raw != first.raw {
+		t.Errorf("answered %s, then %s, want confirmed twice with the same answer", first.raw, again.raw)
+	}
+}
