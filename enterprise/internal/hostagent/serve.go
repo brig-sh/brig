@@ -315,9 +315,9 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 
 // backOff sets when a lease may be asked for again after a request at now
 // failed, or brought step a lease that was not kept: renewRetryMin later, and
-// twice as long after each such request in a row, never more than renewRetryMax. A second request that was out when the first
-// one failed is the same failure and does not double it. The caller holds
-// m.mu.
+// twice as long after each such request in a row, never more than
+// renewRetryMax. A second request that was out when the first one failed is
+// the same failure and does not double it. The caller holds m.mu.
 func (m *managedLeaser) backOff(now time.Time) {
 	if now.Before(m.nextTry) {
 		return
