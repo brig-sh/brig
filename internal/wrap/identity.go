@@ -99,6 +99,9 @@ type PolicySet struct {
 	// approved under one deployment is asked again under another. It is
 	// known offline, so it does not change with an outage.
 	Deployment string
+	// Relaxation is what may apply beside a supplied set for a while, or nil.
+	// A set a caller resolved leaves it nil. See relaxation.go.
+	Relaxation *Relaxation
 }
 
 // The origins of a policy a caller read from your policy directory for a
@@ -156,7 +159,9 @@ type PolicyRun struct {
 // upstreams from the host, past the set's egress, on the word of a
 // repository. A set may hold egress and preset MCP servers with no
 // credential, and nothing else: one with a route, or with a server that
-// names an upstream or a secret, stops the run. See supplied.go.
+// names an upstream or a secret, stops the run. See supplied.go. A set's
+// Relaxation lets routes the Brigfile declares apply all the same, by digest
+// and until a deadline. See relaxation.go.
 //
 // Returning nil with no error leaves the local policies as they are, and so
 // does an empty, non-nil set, which owns nothing. Returning an error stops

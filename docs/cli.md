@@ -451,6 +451,7 @@ nowhere else. A sandbox that an older release booted has no `boot` object.
 | `image.verification.trust` | the trust policy of the check: `registry`, `identity`, `issuer`, and `replaced` when `BRIG_VERIFY_REGISTRY`, `BRIG_VERIFY_IDENTITY` or `BRIG_VERIFY_ISSUER` replaced the one Brig ships. Omitted under `off` |
 | `bootAssets` | for a profile that boots a kernel bundle: `verified`, and the bundle `digest` whose signature verified |
 | `policies` | each policy bound at boot, in merge order, with its `name` and the sha256 `digest` of the document as Brig parsed it. A policy edited since applies at the next boot, so its digest here can differ from the file now |
+| `relaxation` | what a relaxation of a host lease let the sandbox start with: its `id`, its `notAfter`, the `name` and `digest` of each Brigfile route in `routes`, and the nofire `tools`. Omitted when there was none. See [Relaxing the egress](cli-enterprise.md#relaxing-the-egress-brig-policy-relax) |
 
 The record is a file in Brig's state directory. It reports what Brig did, and
 anything that runs as you can rewrite it.

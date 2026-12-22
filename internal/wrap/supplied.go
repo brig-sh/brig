@@ -31,7 +31,8 @@ import (
 // neither do its MCP servers, any of them. A Brigfile can declare a server
 // only through a preset, and the broker reaches the preset's upstream from
 // the host as it reaches a route's. The secret each names stays on the host
-// all the same.
+// all the same. A relaxation beside the set can let a route of the Brigfile
+// apply for a while, named by its digest (see relaxation.go).
 //
 // One route of the person's does not stay. A passthrough route forwards a
 // credential the guest holds, and the run refuses it when the egress lets
@@ -69,7 +70,7 @@ func checkSupplied(set *PolicySet) error {
 			}
 		}
 	}
-	return nil
+	return checkRelaxation(set.Relaxation)
 }
 
 // overlay is a supplied set laid over the run's own policies.
@@ -102,8 +103,9 @@ type overlay struct {
 // lay lays set over the run's own policies. own are those policies as
 // resolved, and ownOrigins where each came from, or nil. repo reports whether
 // the policy at an index of own is one a Brigfile declares, and is nil when
-// none is.
-func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *PolicySet) overlay {
+// none is. relax lets routes of a Brigfile's policy apply under the set's
+// egress, and is nil when nothing does.
+func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *PolicySet, relax *runRelaxation) overlay {
 	egress := false
 	presets, names := map[v1alpha1.MCPPreset]bool{}, map[string]bool{}
 	for _, p := range set.Docs {
@@ -166,6 +168,10 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 				// As the run would have bound it: a preset can name the
 				// secret. A route that does not expand is shown as written.
 				if e, err := policy.ExpandRoute(r); err == nil {
+					if relax.takes(e, from) {
+						q.Spec.Routes = append(q.Spec.Routes, r)
+						continue
+					}
 					r = e
 				}
 				gone = append(gone, r)

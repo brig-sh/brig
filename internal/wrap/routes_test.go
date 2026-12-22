@@ -41,6 +41,8 @@ type fakeBroker struct {
 	registerErr error
 	// mintErr is what Mint answers for a route, by name.
 	mintErr map[string]error
+	// routesEnded are the routes EndRoutes was asked to end, in order.
+	routesEnded []string
 	// regions and vends are what Register reports of the vending routes.
 	regions map[string]string
 	vends   map[string]injector.VendInfo
@@ -124,6 +126,11 @@ func (f *fakeBroker) ForgetService(kind, id string) error {
 		f.mcpForgotten = append(f.mcpForgotten, id)
 		delete(f.mcp, id)
 	}
+	return nil
+}
+
+func (f *fakeBroker) EndRoutes(id string, r injector.EndRoutesRequest) error {
+	f.routesEnded = append(f.routesEnded, r.Routes...)
 	return nil
 }
 

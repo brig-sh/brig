@@ -375,6 +375,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 				Note("the directory was renamed or replaced, or the workspace changed").
 				Note("brig restarts it, and %s", disconnects))
 		default:
+			if err := c.lateRelaxationRefusal(); err != nil {
+				return err
+			}
 			// The broker has to know the sandbox before its agent sends a
 			// request, and the tokens of this exec are minted here. With no
 			// route left, a policy was detached from the running sandbox,

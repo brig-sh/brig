@@ -357,6 +357,9 @@ type Config struct {
 	// mcpDeployment is the deployment the servers of the supplied set sign
 	// in at, as the set names it, or "". See PolicySet.Deployment.
 	mcpDeployment string
+	// relaxation is what applies to this run beside the supplied set for a
+	// while, or nil. See relaxation.go.
+	relaxation *runRelaxation
 	// refusedProject is the remembered project projectRefused is about. See
 	// KeptProject.
 	refusedProject string
@@ -866,7 +869,11 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// over is the supplied set over the run's own policies. The steps below
 	// may still take an MCP server of the set out of the run.
 	var over *overlay
+	// relax is what the set's relaxation, if any, lets apply to this run.
+	var relax *runRelaxation
 	if supplied != nil {
+		relax = decideRelaxation(rt, vmName, supplied.Relaxation)
+		supplied = relax.withTools(supplied)
 		// A policy the caller resolved is the repository's unless its origin
 		// says it was read from the person's policy directory. Without a
 		// caller's set every policy was read from that directory here, and is
@@ -875,7 +882,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		if set != nil {
 			repo = func(i int) bool { return i >= len(policyOrigins) || !hostOrigin(policyOrigins[i]) }
 		}
-		l := lay(bound, policyOrigins, repo, supplied)
+		l := lay(bound, policyOrigins, repo, supplied, relax)
 		over = &l
 		if o.Verbosity >= Normal && over.note != "" {
 			Stderr.Say(over.note)
@@ -897,9 +904,17 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 			}
 			if why != "" {
 				over.dropMCP(func(string) bool { return true })
+				if relax != nil {
+					relax.tools = nil
+				}
 				if o.Verbosity >= Normal {
 					Stderr.Say(suppliedMCPNote(names, over.label) + " not applied: " + why)
 				}
+			}
+		}
+		if o.Verbosity >= Normal {
+			for _, note := range relax.notes(vmName) {
+				Stderr.Say(note)
 			}
 		}
 		bound, policyOrigins = over.docs, over.origins
@@ -1163,6 +1178,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		mcpWhy:         mcpWhy,
 		mcpSupplied:    ofSet,
 		mcpDeployment:  mcpDeployment,
+		relaxation:     relax,
 		Verify:         verifyMode,
 		VerifyPolicy:   verifyPolicy(env),
 		RuntimePolicy:  runtimePolicy(env),
