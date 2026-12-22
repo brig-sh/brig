@@ -832,7 +832,9 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 // since accepted, when the create was journaled as accepted. With no create in
 // progress such a command ends none, and booting again would undo it. One that
 // was refused since accepted, for want of a sandbox, counts too: see
-// containedSince.
+// containedSince. Nor does it run again once a remove of the sandbox was
+// confirmed since accepted: the sandbox would come back after the Control Room
+// was told that it is gone.
 func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, accepted time.Time) managedResult {
 	rec, ours, err := m.records.read(cmd.Sandbox)
 	if err != nil {
@@ -908,6 +910,17 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 			detail += "; " + left
 		}
 		return managedResult{Detail: detail, Result: record, contained: contained}
+	}
+	removed, err := m.journal.removedSince(cmd.Sandbox, accepted)
+	if err != nil || removed {
+		detail := "a remove of the sandbox was confirmed after the create was accepted, so it was not booted again"
+		if err != nil {
+			detail = "the command journal could not be read for a remove of the sandbox, so it was not booted again: " + cleanReason(err)
+		}
+		if left != "" {
+			detail += "; " + left
+		}
+		return managedResult{Detail: detail, Result: record, contained: removed}
 	}
 	return m.create(ctx, cmd, record)
 }
