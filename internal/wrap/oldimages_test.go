@@ -2,6 +2,7 @@ package wrap
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -211,6 +212,38 @@ func TestABootThatDoesNotComeUpRemovesNothing(t *testing.T) {
 		t.Errorf("removed %v after a failed boot", rt.asked)
 	}
 }
+
+// Fetching the kernel can take minutes. Another run must see this image in use
+// for all of that time, or it can remove the version this one resolved.
+func TestABootIsRecordedBeforeTheKernelIsFetched(t *testing.T) {
+	rr := &resolvingRemover{}
+	c := resolvingConfig(t, verify.Warn, &rr.resolvingRuntime)
+	c.Runtime = rr
+	rr.err = errors.New("stop at the fetch")
+	rr.onResolve = func() { rr.atFetch = bootRefs(c.Image) }
+	if err := c.EnsureRunning(creds.Set{}); err == nil {
+		t.Fatal("the run went past the fetch, so this case is not the one it is about")
+	}
+	if want := []string{runtime.BootRef(c.Image, testDigest)}; !slices.Equal(rr.atFetch, want) {
+		t.Errorf("recorded %v when the kernel was fetched, want %v", rr.atFetch, want)
+	}
+}
+
+// resolvingRemover removes images and resolves boot assets, as hull does.
+type resolvingRemover struct {
+	resolvingRuntime
+	onResolve func()
+	atFetch   []string
+}
+
+func (r *resolvingRemover) ResolveBootAssets(fetch runtime.BootFetch, notice, progress io.Writer) (runtime.BootAssets, error) {
+	r.onResolve()
+	return r.resolvingRuntime.ResolveBootAssets(fetch, notice, progress)
+}
+
+func (*resolvingRemover) RemovesImages() bool { return true }
+
+func (*resolvingRemover) RemoveImages(_, _ []string) ([]string, error) { return nil, nil }
 
 func TestARuntimeThatRemovesNoImagesGetsNoList(t *testing.T) {
 	rt := &removerRuntime{keepsAll: true}

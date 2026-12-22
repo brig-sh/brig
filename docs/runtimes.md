@@ -637,7 +637,7 @@ not by the tag:
 
 On macOS, Brig removes the old versions of an image after a newer version
 boots. It does this in the background once the sandbox answers. It needs hull
-0.3.1 or later.
+0.3.1 or later, or a build of hull that reports no release.
 
 Brig removes a version only when all of these are true:
 
