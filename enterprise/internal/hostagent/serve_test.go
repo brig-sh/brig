@@ -179,7 +179,7 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.rec.Managed, s.rec.Contain = true, hostlease.ContainAccepted
 	s.save(t)
 	s.mr.e, s.mr.room = s.env, s.env.room(t)
-	// A managed host announces what it can load on every poll.
+	// A managed host announces the same capabilities, none yet, on every poll.
 	s.mr.room.pollWant = managedPollBody
 	s.cfg = s.config(s.srv, func() map[string]bool { return map[string]bool{} })
 	s.cfg.Now = s.clock.now
@@ -191,8 +191,9 @@ func newServeEnv(t *testing.T) *serveEnv {
 	return s
 }
 
-// managedPollBody is the body of every poll a managed host sends.
-const managedPollBody = `{"wait_s":25,"capabilities":["sandbox_policy"]}`
+// managedPollBody is the body of every poll a managed host sends: it
+// announces no capability, as the agent runs no create yet.
+const managedPollBody = `{"wait_s":25}`
 
 // agentRun is one agent running: done is closed when it ended, and err is
 // then what it returned.

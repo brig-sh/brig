@@ -764,9 +764,8 @@ again.
 It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
-While that lease is held, it polls the Control Room for commands and
-announces on each poll that it can load a sandbox policy. It takes stop and
-remove of a sandbox, which it confirms only when the runtime reads the
+While that lease is held, it polls the Control Room for commands. It takes
+stop and remove of a sandbox, which it confirms only when the runtime reads the
 sandbox back as stopped or gone, and kill and credential revoke, which the
 lease's `contain` grant permits with no consent asked, as no person owns the
 machine. A stop or remove of a sandbox that Brig records on another runtime,
