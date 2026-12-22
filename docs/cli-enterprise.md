@@ -785,9 +785,9 @@ has not seen before is answered as failed and not run when it reaches the host
 at or after its `not_after`, or when its `not_after` passes while it waits its
 turn. A create is also answered as failed, and starts nothing, when its
 `not_after` passes while the agent prepares the sandbox. If the lease stops
-allowing commands while one waits its turn, the agent neither runs nor answers
-it, and the Control Room delivers it again once a lease allows it. Before it
-acts, the agent records the command in a journal under its
+allowing commands while one other than an exec waits its turn, the agent neither
+runs nor answers it, and the Control Room delivers it again once a lease allows
+it. Before it acts, the agent records the command in a journal under its
 state directory, and a command delivered again is answered from that journal
 rather than run twice. A command the agent was killed during is run again only
 while it is still valid, and an exec never is. For a create, the agent first looks
@@ -849,9 +849,11 @@ running. An exec with an argument list can also set environment variables. The
 signed command holds a name and a keyed digest for each, and the Control Room
 hands the values out once, beside it. Every name must have a value that matches
 its digest, and no other value may come with them. An exec that fails a check
-is answered failed with the reason, and nothing is run. The agent never writes
-the values to disk and never puts them on a command line, so an exec that sets
-`HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered failed: Brig can
+is answered failed with the reason, and nothing is run. That holds too when the
+lease stops allowing commands while the exec waits its turn: its values are
+handed out once, and a later delivery would not carry them. The agent never
+writes the values to disk and never puts them on a command line, so an exec that
+sets `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered failed: Brig can
 pass those to the runtime only on its command line.
 An exec that sets a name that changes how a host process runs is answered
 failed too, because a value reaches the guest through hull's environment on
@@ -859,6 +861,9 @@ the host. Those names are the ones that start with `LD_`, `DYLD_`, `HULL_`,
 `BRIG_` or `MALLOC_`, and `GLIBC_TUNABLES`, `GODEBUG`, `GOTRACEBACK`, `GOGC`,
 `GOMEMLIMIT`, `GOMAXPROCS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and
 `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` in any letter case.
+An exec sees only the variables it signs and what the runtime itself provides.
+Brig sets no working directory for it, no `HOME`, and none of the profile,
+broker or MCP variables that `brig exec` sets. <!-- retired-ok -->
 
 Each exec runs under a supervisor, a process of its own that the agent starts.
 The agent goes on taking commands meanwhile, for the same sandbox too. A stop
