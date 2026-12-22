@@ -375,7 +375,7 @@ func (c Config) end(err error) error {
 // commands: the person declined or was never asked, or the kept lease does not
 // grant contain. Nothing is sent to the command routes then, not even a poll.
 func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, logf func(string, ...any)) *commander {
-	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, c.Now()) }
+	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, nil, c.Now()) }
 	if !permitted() {
 		return nil
 	}
@@ -391,7 +391,7 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		logf("not taking commands: the connector id of the host record cannot name a journal directory")
 		return nil
 	}
-	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, c.Now()) }
+	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, ml, c.Now()) }
 	logf("taking managed host commands from %s whenever the managed lease allows", c.Deployment)
 	return &managedCommander{
 		client:    rs.r.Client,
