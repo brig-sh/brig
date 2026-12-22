@@ -418,11 +418,12 @@ func (m *managedCommander) stillLeased(p hoststmt.ManagedPolicy) (why string, cl
 
 // taken is why a create must not start sandbox, or "" when the runtime has
 // nothing under the name. A runtime that can say whether one sandbox exists is
-// asked that too: hull's list can leave stopped sandboxes out, and a start would
-// bring one of the name up with this create's secrets and policy. A sandbox already under it is never taken over or
-// replaced, whether this agent created it or not: one it did not create is
-// someone else's, and one it did runs under the policy of its own create,
-// which a later create does not change.
+// asked that too: hull's list can leave stopped sandboxes out, and a start
+// would bring one of the name up with this create's secrets and policy. A
+// sandbox already under it is never taken over or replaced, whether this agent
+// created it or not: one it did not create is someone else's, and one it did
+// runs under the policy of its own create, which a later create does not
+// change.
 func (m *managedCommander) taken(sandbox string) string {
 	present, _, err := m.sandboxState(sandbox)
 	if err != nil {
@@ -656,9 +657,9 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 // reconcileCreate. When the remove does not confirm, the record is kept: what
 // the runtime still lists is this create's. A later stop or remove from the
 // Control Room is refused all the same, as brig's remove forgets the boot even
-// when it fails: see refMismatch. A sandbox this create cannot be shown to have booted
-// is left as it is with its home, and only the record goes, since it would
-// claim that sandbox for this create.
+// when it fails: see refMismatch. A sandbox this create cannot be shown to
+// have booted is left as it is with its home, and only the record goes, since
+// it would claim that sandbox for this create.
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (detail string, leftBehind bool) {
 	did := "what it left was removed"
 	if m.mayRemove(rec) {
@@ -775,10 +776,10 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 // no record is someone else's, such as a person's own run on this host. One
 // whose record names another sandbox_ref is another sandbox under the same
 // runtime name. The record outlives a brig rm, so the sandbox under the name
-// must also be the boot the record holds: a person can have run the name since,
-// under the same ref, and a remove would delete their sandbox and its guest
-// home. No boot time in brig's records does not show whose sandbox it is, so
-// that is refused too.
+// must also be the boot the record holds: a person can have run the name
+// since, under the same ref, and a remove would delete their sandbox and its
+// guest home. No boot time in brig's records does not show whose sandbox it
+// is, so that is refused too.
 func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
 	rec, ok, err := m.records.read(cmd.Sandbox)
 	switch {
