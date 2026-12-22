@@ -476,10 +476,12 @@ checks. It is also refused when
 volume, `files:` binding, onboarding file or host config seed at `.aws`, a
 host config seed into the guest home itself, or a seed copied from your own
 `~/.aws` or a directory that holds it. Brig checks the guest home when a
-sandbox boots on it, or when a run recreates one, and not when a run or
-`brig sh` attaches to a sandbox that is running: a `.aws/credentials` that
-`aws configure` wrote in that guest is an identity the guest made, not one
-the host handed it. Brig compares `.aws` as a macOS file
+sandbox boots on it, or when a run recreates one. A run or `brig sh` that
+attaches to a running sandbox is let past an identity in its home only when
+the sandbox booted on that same home with this check in force: the identity
+appeared after the check passed, as a `.aws/credentials` that
+`aws configure` wrote in the guest does. Any other attach is refused as a
+boot is, before Brig writes to the home. Brig compares `.aws` as a macOS file
 system can: with the case folded, and with a letter that is not ASCII taken
 for the ASCII letters it could fold into. The CLI's own cache in
 `~/.aws/cli`, which the
@@ -676,9 +678,12 @@ with the case folded, and with a letter that is not ASCII taken for the
 ASCII letters it could fold into.
 The rest of `.config/gcloud`, which gcloud in the guest writes itself, is
 allowed. Brig checks the guest home when a sandbox boots on it, or when a
-run recreates one, and not when a run or `brig sh` attaches to a
-sandbox that is running: a login that `gcloud auth login` made in that guest
-is an identity the guest made, not one the host handed it.
+run recreates one. A run or `brig sh` that attaches to a running sandbox is
+let past an identity in its home only when the sandbox booted on that same
+home with this check in force: the identity appeared after the check
+passed, as a login that `gcloud auth login` made in the guest does. Any
+other attach, such as one to a sandbox that booted before a gcp route was
+attached, is refused as a boot is, before Brig writes to the home.
 
 These checks cover what the host hands the guest. A guest that gets another
 identity in some other way, such as `gcloud auth login` in the guest, still

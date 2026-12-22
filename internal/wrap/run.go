@@ -273,10 +273,10 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			}
 		}()
 	}
-	// A home that holds a cloud identity is refused here only when no sandbox
-	// is up on it, so a refused boot writes nothing. One that is up may only
-	// be attached to; see prepareWorkspace, and bootRefusal below.
-	if err := c.prepareWorkspace(func() (bool, error) { return c.Runtime.Running(c.VMName) }); err != nil {
+	// A home that holds a cloud identity is refused here, before anything is
+	// written to it, unless the run may attach to the sandbox up on it. See
+	// attachableHome, and bootRefusal below for the run that boots after all.
+	if err := c.prepareWorkspace(c.attachableHome); err != nil {
 		return err
 	}
 	// Before the sandbox exists, not only before delivery: a container runtime
