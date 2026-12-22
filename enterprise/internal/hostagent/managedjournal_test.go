@@ -19,8 +19,9 @@ func execLine(name, state string, at, notAfter time.Time) managedEntry {
 	return managedEntry{Time: at, ID: cid(name), State: state, Kind: hoststmt.ManagedExec, Sandbox: managedSandbox, NotAfter: notAfter}
 }
 
-// An exec's directory goes with its last line. While its supervisor runs both
-// stay, however old the command, and they stay a day past its end.
+// An exec's directory goes with its lines. While its supervisor runs both
+// stay, however old the command. They stay a day past its answer, and with no
+// answer 30 days past the time it was accepted, whenever it ended.
 func TestManagedPruneKeepsAnExecThatRuns(t *testing.T) {
 	h := newFakeHull(t)
 	j := newManagedJournal(t.TempDir(), managedConnector)
@@ -74,14 +75,21 @@ func TestManagedPruneKeepsAnExecThatRuns(t *testing.T) {
 	if !waitFor(t, func() bool { st, _ := execsup.Inspect(runs); return st.Status == execsup.Finished }) {
 		t.Fatal("the command did not end")
 	}
-	if err := j.prune(time.Now().Add(managedKeep - time.Hour)); err != nil {
-		t.Fatal(err)
+	for _, c := range []struct {
+		when string
+		at   time.Time
+		want map[string]bool
+	}{
+		{"within a day of the answer", now.Add(managedKeep - time.Hour), map[string]bool{"runs": true, "answered": true}},
+		{"past a day from the answer", now.Add(managedKeep + time.Hour), map[string]bool{"runs": true, "answered": false}},
+		{"within 30 days of the accept", long.Add(managedOpenKeep - time.Hour), map[string]bool{"runs": true}},
+		{"past 30 days from the accept", long.Add(managedOpenKeep + time.Hour), map[string]bool{"runs": false}},
+	} {
+		if err := j.prune(c.at); err != nil {
+			t.Fatal(err)
+		}
+		check(c.when, c.want)
 	}
-	check("within a day of its end", map[string]bool{"runs": true})
-	if err := j.prune(time.Now().Add(managedKeep + time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	check("past a day from its end", map[string]bool{"runs": false, "answered": false})
 }
 
 // openExecs finds the accepted execs of one sandbox that are not done.
