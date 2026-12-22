@@ -87,10 +87,8 @@ func (e managedEntry) confirmedRemove() bool {
 // link planted at its path is refused. Beside it, exec/<command id>/ holds
 // what the supervisor of each exec records.
 type managedJournal struct {
-	dir string
-	// scan reads the journal's lines: hostlease.ScanLines, but for a test of a
-	// read that fails.
-	scan func(path string, from int64, fn func(line []byte) bool) (int64, error)
+	dir  string
+	scan lineScan
 
 	// mu orders appends against the scan and the prune; the agent handles
 	// commands from more than one goroutine.

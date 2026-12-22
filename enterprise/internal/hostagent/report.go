@@ -486,6 +486,7 @@ func (c Config) newCommander(stateDir string, p pass, rs *reporterState, permitt
 	cmd := &commander{
 		client:     rs.r.Client,
 		stateDir:   stateDir,
+		scan:       hostlease.ScanLines,
 		deployment: c.Deployment,
 		pub:        p.pub,
 		expect:     hoststmt.CommandExpect{Connector: p.rec.ConnectorID, MachineID: p.rec.MachineID},

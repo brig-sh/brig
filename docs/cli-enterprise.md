@@ -1038,9 +1038,11 @@ even then, so when it is delivered again it is answered so, and starts nothing.
 If an agent was killed during that create before, what it booted is left for a
 stop or remove. Before it acts, the agent records the command in a journal
 under its state directory, and a command delivered again is answered from that
-journal rather than run twice. If the journal cannot be read, the agent neither
-runs a managed command nor answers it, and the Control Room delivers it again. A
-kill or credential revoke meanwhile still ends a create left that way. If the
+journal rather than run twice. The agent keeps kills and credential
+revokes in a journal of their own. If the journal of a command cannot be read,
+the agent neither runs the command nor answers it, a kill and a credential
+revoke included, and the Control Room delivers it again. A kill or credential
+revoke meanwhile still ends a create left that way. If the
 result of a managed command cannot be written to the journal, the agent keeps
 the result in memory while it runs, and answers a new delivery with that.
 The journal keeps a command for a day after its
