@@ -2705,3 +2705,22 @@ func TestManagedLoadRefusesAProfileAlias(t *testing.T) {
 		t.Error("a load booted a sandbox")
 	}
 }
+
+// A create an agent died during, delivered again days after its not_after, is
+// still reconciled: what it booted is removed with its record.
+func TestManagedCreateDeliveredDaysLateIsReconciled(t *testing.T) {
+	c := newCreateEnv(t)
+	cmd := c.diedDuring(t)
+	c.clock.add(3 * 24 * time.Hour)
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "not finished before its not_after") {
+		t.Errorf("result %s, want it reconciled as not finished", c.results()[0].raw)
+	}
+	if got := c.ops(); !slices.Equal(got, []string{"remove " + managedSandbox}) {
+		t.Errorf("ops = %q, want one remove", got)
+	}
+	if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+		t.Errorf("the record is still there (%v)", err)
+	}
+}
