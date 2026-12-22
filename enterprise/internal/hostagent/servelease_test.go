@@ -105,6 +105,42 @@ func TestServeKeepsANarrowerLeaseAndClosesTheGate(t *testing.T) {
 	}
 }
 
+// A lease issued before the held one opens the gate once the held one has
+// expired. After the deployment's clock stepped back, every lease it signs is
+// issued earlier than the one held, and dropping them all kept the gate closed
+// until a restart.
+func TestServeTakesAnEarlierIssuedLeaseOnceTheHeldOneExpired(t *testing.T) {
+	s := newServeEnv(t)
+	a, _ := s.start(t)
+	if !waitFor(t, func() bool { return s.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", s.out)
+	}
+	held, err := s.leases.VerifiedManaged(s.rec, s.clock.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The held lease has no time left when the clocks have moved: the host's
+	// by 61 minutes, and the deployment's to half an hour before it signed it.
+	s.mr.mu.Lock()
+	s.mr.behind, s.mr.lifetime = 91*time.Minute, 3*time.Hour
+	s.mr.mu.Unlock()
+	s.clock.add(61 * time.Minute)
+	if !waitFor(t, func() bool { return s.count("renewed the managed lease") == 2 }) {
+		t.Fatalf("no lease was granted after the held one expired:\n%s", s.out)
+	}
+	l, err := s.leases.VerifiedManaged(s.rec, s.clock.now())
+	if err != nil || !l.IssuedAt.Before(held.IssuedAt) || l.Expired(s.clock.now()) {
+		t.Errorf("the lease kept was issued at %s and expires at %s (%v), want the new one, issued before %s",
+			l.IssuedAt, l.ExpiresAt, err, held.IssuedAt)
+	}
+	if s.logged("the gate is closed") {
+		t.Errorf("the granted lease did not open the gate:\n%s", s.out)
+	}
+	if !a.running() {
+		t.Errorf("the agent ended: %v", a.err)
+	}
+}
+
 // After contained, key_off or no longer a managed host, no managed lease is
 // left on disk, so an agent started later asks before it reports, and
 // reports nothing while refused.
