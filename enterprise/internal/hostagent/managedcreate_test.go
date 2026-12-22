@@ -2595,11 +2595,15 @@ func TestManagedSecondCreateOfASandboxIsRefused(t *testing.T) {
 
 // A record outlives a brig rm. A stop, a remove or an exec for the ref a
 // create recorded is answered failed and not acted on when the sandbox under
-// the name is a newer boot, as of a person's own brig run, or one brig holds
-// no boot time for. The record stays.
+// the name is a newer boot, as of a person's own brig run. So is an exec when
+// brig holds no boot time for the name. The record stays.
 func TestManagedCommandsForANewerBootDoNothing(t *testing.T) {
 	for name, at := range map[string]time.Time{"newer boot": testBoot.Add(time.Minute), "no boot time": {}} {
 		for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove, hoststmt.ManagedExec} {
+			if at.IsZero() && kind != hoststmt.ManagedExec {
+				// See TestManagedStopAndRemoveReachWhatAFailedCleanupLeft.
+				continue
+			}
 			t.Run(name+"/"+kind, func(t *testing.T) {
 				m := newManagedCmdEnv(t)
 				m.booted(managedSandbox, at)
@@ -2620,6 +2624,69 @@ func TestManagedCommandsForANewerBootDoNothing(t *testing.T) {
 				}
 				if _, ok, err := newSandboxRecords(m.stateDir, managedConnector).read(managedSandbox); !ok || err != nil {
 					t.Errorf("the record is gone after a refused command (%v)", err)
+				}
+			})
+		}
+	}
+}
+
+// A create whose boot brig could not record fails, and its cleanup's remove
+// may fail too. The sandbox is still this create's, so a stop or a remove from
+// the Control Room reaches it. Once brig's boot records hold another time for
+// the name, neither does.
+func TestManagedStopAndRemoveReachWhatAFailedCleanupLeft(t *testing.T) {
+	for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove} {
+		for name, other := range map[string]bool{"no boot time": false, "another boot": true} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				c := newCreateEnv(t)
+				c.leaseWith(policyEntry("web", 1, webSpec))
+				c.alter = func(l *loadedSandbox) {
+					start := l.start
+					l.start = func() error {
+						err := start()
+						c.cmu.Lock()
+						delete(c.boots, l.Sandbox)
+						c.cmu.Unlock()
+						return err
+					}
+				}
+				remove := c.cfg.contain.remove
+				c.cfg.contain.remove = func(sandbox string) readBack {
+					if len(c.ops()) == 0 {
+						c.mu.Lock()
+						c.ran = append(c.ran, "failed remove "+sandbox)
+						c.mu.Unlock()
+						return readBack{State: stateRunning, Detail: "still there"}
+					}
+					return remove(sandbox)
+				}
+				create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+				c.deliver(create)
+				c.runUntil(t, func() bool { return len(c.results()) == 1 })
+				if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "could not be removed") {
+					t.Fatalf("the create was answered %s, want failed with its cleanup failed", c.results()[0].raw)
+				}
+				if other {
+					c.cmu.Lock()
+					c.boots[managedSandbox] = bootInfo{BootedAt: c.clock.now().Add(time.Minute)}
+					c.cmu.Unlock()
+				}
+				cmd, _ := c.managedCommand(cid("c2"), kind)
+				c.runDelivering(t, func() bool { return len(c.results()) == 2 }, cmd)
+				r := c.results()[1]
+				want := []string{"failed remove " + managedSandbox}
+				if !other {
+					want = append(want, kind+" "+managedSandbox)
+				}
+				if got := c.ops(); !slices.Equal(got, want) {
+					t.Errorf("ops = %q, want %q", got, want)
+				}
+				if r.payload.Confirmed == other || other && !strings.Contains(r.payload.Detail, "is not the boot this agent created") {
+					t.Errorf("the %s was answered %s, want confirmed %v", kind, r.raw, !other)
+				}
+				_, kept, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox)
+				if gone := kind == hoststmt.ManagedRemove && !other; err != nil || kept == gone {
+					t.Errorf("record kept %v (%v), want %v", kept, err, !gone)
 				}
 			})
 		}
