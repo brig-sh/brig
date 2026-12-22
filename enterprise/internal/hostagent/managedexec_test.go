@@ -416,6 +416,69 @@ func TestManagedExecSurvivesAnAgentRestart(t *testing.T) {
 	}
 }
 
+// An exec accepted two days ago and never answered, its supervisor gone, is
+// still known to an agent that starts now, though its not_after passed more
+// than a day ago. It is answered from its directory and neither run again nor
+// answered as expired.
+func TestManagedUnansweredExecOutlivesItsNotAfter(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		argv   []string
+		lost   bool
+		detail string
+	}{
+		{"lost", []string{"sleep", "3"}, true, "without recording an outcome"},
+		{"finished", []string{"sh", "-c", "echo over; exit 5"}, false, "exit code 5"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			x := newExecEnv(t)
+			accepted := x.clock.now().Add(-48 * time.Hour)
+			stmt := managedStmtArgs(cid("e1"), hoststmt.ManagedExec, "build-1", execArgsOf(3*24*3600, nil, c.argv...),
+				accepted, accepted.Add(10*time.Minute))
+			if err := newManagedJournal(x.stateDir, managedConnector).append(execLine("e1", managedAccepted, accepted, accepted.Add(10*time.Minute))); err != nil {
+				t.Fatal(err)
+			}
+			dir := x.dir(cid("e1"))
+			if err := execsup.Start(dir, execsup.Job{Argv: c.argv}, x.hull.argv(t, dir, managedSandbox)); err != nil {
+				t.Fatal(err)
+			}
+			if !waitFor(t, func() bool { return len(x.hull.execs(t)) == 1 }) {
+				t.Fatal("the command did not start")
+			}
+			if c.lost {
+				st, err := execsup.Inspect(dir)
+				if err != nil || st.Status != execsup.Running {
+					t.Fatalf("the exec is %+v, %v", st, err)
+				}
+				if err := syscall.Kill(st.PID, syscall.SIGKILL); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !waitFor(t, func() bool { st, err := execsup.Inspect(dir); return err == nil && st.Status != execsup.Running }) {
+				t.Fatal("the supervisor did not end")
+			}
+
+			x.deliver(delivered(cid("e1"), stmt, x.signer.Sign(stmt)))
+			x.runUntil(t, x.answered(cid("e1")))
+			r, _ := x.answer(cid("e1"))
+			if !strings.Contains(r.payload.Detail, c.detail) {
+				t.Errorf("detail = %q, want %q in it", r.payload.Detail, c.detail)
+			}
+			if c.lost {
+				checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, stmt))
+			} else if got := ranAs(t, r, stmt); got.ExitCode != 5 || got.Stdout != "over\n" {
+				t.Errorf("answered %+v", got)
+			}
+			if got := x.hull.execs(t); len(got) != 1 {
+				t.Errorf("the exec ran %d times: %q", len(got), got)
+			}
+			if _, err := os.Stat(dir); err != nil {
+				t.Errorf("the directory was pruned: %v", err)
+			}
+		})
+	}
+}
+
 // An accepted exec whose directory is missing or empty never started, and its
 // values are gone: it is answered confirmed false and not run.
 func TestManagedAcceptedExecThatNeverStartedIsNotRun(t *testing.T) {
