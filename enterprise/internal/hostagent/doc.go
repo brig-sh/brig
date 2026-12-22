@@ -39,6 +39,11 @@
 // the kept lease expires, when the gate stops the agent and it puts the base
 // back, or until the relaxation's not_after, whichever comes first.
 //
+// A relaxation may also let a run start with routes of its Brigfile. The agent
+// adds none to a running sandbox. It ends the ones a sandbox started with, at
+// the credential broker, on the same step that puts the egress back; the
+// broker holds their not_after.
+//
 // The same agent is brig host serve <deployment> for a managed host, a
 // server brig host enroll enrolled with a token, run in the foreground by
 // systemd. HostRecord.Managed selects its rules: it keeps a managed lease
