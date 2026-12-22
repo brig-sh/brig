@@ -581,6 +581,62 @@ func TestManagedExecAnswersTheEndOfALongOutput(t *testing.T) {
 	}
 }
 
+// Output that is not UTF-8 is replaced byte by byte, as encoding/json does,
+// before it is cut: the answer never outgrows the cap, and it is the end of
+// the whole output replaced so, however the cuts fall.
+func TestExecTailReplacesInvalidBytesBeforeItCuts(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		out  string
+	}{
+		{"short", "a\xff\xfeb"},
+		{"alternating under the cap once replaced", strings.Repeat("\xffa", maxExecOutput/4)},
+		{"alternating over the cap once replaced", strings.Repeat("\xffa", maxExecOutput/4+1)},
+		{"alternating over the cap as it is", strings.Repeat("\xffa", maxExecOutput)},
+		{"a run of invalid bytes", strings.Repeat("\xff", maxExecOutput+5)},
+		{"exactly the cap", strings.Repeat("a", maxExecOutput)},
+		{"one byte over the cap", strings.Repeat("a", maxExecOutput+1)},
+		{"four-byte characters", strings.Repeat("\U0001F600", maxExecOutput/2) + "a"},
+		{"a character cut short at the end", strings.Repeat("a", maxExecOutput) + "\xf0\x9f\x98"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "out.log"), []byte(c.out), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// What encoding/json makes of the whole output.
+			blob, err := json.Marshal(c.out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want string
+			if err := json.Unmarshal(blob, &want); err != nil {
+				t.Fatal(err)
+			}
+			wantCut := len(want) > maxExecOutput
+			if wantCut {
+				want = want[len(want)-maxExecOutput:]
+				for !utf8.RuneStart(want[0]) {
+					want = want[1:]
+				}
+			}
+			got, cut, err := execTail(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want || cut != wantCut {
+				t.Errorf("%d bytes from %.12q, cut %v; want %d from %.12q, cut %v", len(got), got, cut, len(want), want, wantCut)
+			}
+			if len(got) > maxExecOutput {
+				t.Errorf("%d bytes, over the cap of %d", len(got), maxExecOutput)
+			}
+		})
+	}
+}
+
 // A new exec that finds the managed gate closed when its turn comes runs
 // nothing and starts no supervisor. Unlike a stop or a remove it is answered,
 // as its values were handed out once and a redelivery would not carry them.
