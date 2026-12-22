@@ -18,7 +18,8 @@ import (
 
 // ErrNoRestart matches an end of brig host serve that a restart cannot fix:
 // the host was revoked or is no managed host any more, its record is missing,
-// damaged or a laptop's, or a stop marker stands. The command exits 78,
+// damaged or a laptop's, a stop marker stands, or the runtime is not one a
+// managed host serves. The command exits 78,
 // EX_CONFIG, for it, so that systemd's RestartPreventExitStatus=78 stops
 // restarting it. Any other error exits 1, and systemd restarts the agent.
 var ErrNoRestart = errors.New("a restart cannot fix this")
