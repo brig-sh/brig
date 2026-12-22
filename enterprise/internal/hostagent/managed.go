@@ -116,16 +116,16 @@ type managedCommander struct {
 	sleep    func(ctx context.Context, d time.Duration) bool
 
 	// lease returns the managed lease held now, and newLease asks the
-	// deployment for one at once; a create looks for its policy in them.
+	// deployment for one at once; a create looks for its policy in them, and
+	// in the lease held once more just before it boots.
 	lease    func() (hostlease.ManagedLease, bool)
 	newLease func(ctx context.Context) (hostlease.ManagedLease, error)
-	// gateOpen reports whether the lease held now is unexpired and grants
-	// report, contain and manage. A create asks it just before it boots.
-	gateOpen func() bool
 	// load resolves the sandbox of a create without starting it, and list
-	// reads the runtime's sandboxes.
-	load func(createRequest) (*loadedSandbox, error)
-	list func() ([]brigruntime.Instance, error)
+	// reads the runtime's sandboxes. elsewhere is why the session index says
+	// a name is a sandbox the runtime's list does not show, or "".
+	load      func(createRequest) (*loadedSandbox, error)
+	list      func() ([]brigruntime.Instance, error)
+	elsewhere func(sandbox string) string
 	// records are the records of the sandboxes this agent created.
 	records sandboxRecords
 	// recordBoot writes the run journal line of a boot a create made, under
