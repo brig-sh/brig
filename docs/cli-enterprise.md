@@ -1133,7 +1133,8 @@ one, nothing is started. The agent looks before it prepares the sandbox and
 again just before the start. A name that Brig records on another runtime, or in
 another containerd namespace or address than the agent's, is refused in the same
 way, at both looks, and nothing is started. So is a name that Brig remembers a
-session for, unless the agent created that session: the answer says that the
+session for, unless that session is on the guest home the agent keeps for the
+name, whether or not `boots.json` still holds its boot. The answer says that the
 session is not the Control Room's, and neither the directory a person gave with
 `--workspace` nor the guest home of their run is mounted. `brig rm` of that
 session frees the name. The guest home of a created sandbox is a directory the
