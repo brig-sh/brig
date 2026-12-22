@@ -331,10 +331,16 @@ func hasLinkLocalDeny(e policy.Egress) bool {
 	return slices.ContainsFunc(e.Deny, func(r v1alpha1.Rule) bool { return r.CIDR == linkLocalDeny })
 }
 
+// errNoLeaseAnswer is a create's lease request that brought no lease: it timed
+// out, the deployment was out of reach or answered an error, or what it sent
+// does not verify.
+var errNoLeaseAnswer = errors.New("a new lease could not be had")
+
 // leasedPolicy finds the entry a create names in the lease held, and when
 // that lease does not carry it, or does not open the gate, in one new lease.
 // It never takes another policy, or another revision of this one, in its
-// place.
+// place. An error that matches errNoLeaseAnswer is a request the deployment
+// did not answer with a lease, which says nothing of the policy.
 func (m *managedCommander) leasedPolicy(ctx context.Context, p hoststmt.ManagedPolicy) (hostlease.ManagedLease, hostlease.ManagedPolicy, error) {
 	named := fmt.Sprintf("%s revision %d with digest %s", p.Ref, p.Revision, p.Digest)
 	if l, ok := m.lease(); ok && !l.Expired(m.now()) && grantsAll(l) {
@@ -347,8 +353,11 @@ func (m *managedCommander) leasedPolicy(ctx context.Context, p hoststmt.ManagedP
 		}
 	}
 	l, err := m.newLease(ctx)
-	if err != nil {
-		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not allow a create under %s, and a new lease could not be had: %s", named, cleanReason(err))
+	switch {
+	case errors.Is(err, errLeaseGrantsLess):
+		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not allow a create under %s, nor does a new one: %w", named, err)
+	case err != nil:
+		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not allow a create under %s, and %w: %s", named, errNoLeaseAnswer, cleanReason(err))
 	}
 	e, err := l.SandboxPolicy(p.Ref, p.Revision, p.Digest)
 	switch {
@@ -425,6 +434,11 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return notLoaded("the create names no policy, and a managed host starts no sandbox without one")
 	}
 	lease, entry, err := m.leasedPolicy(ctx, *a.Policy)
+	if errors.Is(err, errNoLeaseAnswer) {
+		r := fail("%s; nothing was started", err)
+		r.unanswered = true
+		return r
+	}
 	if err != nil {
 		return notLoaded(err.Error())
 	}

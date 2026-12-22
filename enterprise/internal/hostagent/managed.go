@@ -66,6 +66,11 @@ type managedResult struct {
 	Confirmed bool          `json:"confirmed"`
 	Detail    string        `json:"detail"`
 	Result    managedRecord `json:"result"`
+
+	// unanswered marks a create that failed for want of an answer from the
+	// deployment, and says nothing of the create itself. It is neither
+	// journaled as done nor posted, so the next delivery runs it again.
+	unanswered bool
 }
 
 // managedRecord names the command a result answers. A confirmed create
@@ -409,6 +414,13 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// Released before the result is posted, so the next stop or remove does
 	// not wait for the deployment to answer.
 	releaseAct()
+	if res.unanswered && ctx.Err() == nil {
+		// Journaled as done, one lease request that failed would answer the
+		// command for good. It stays accepted, and is reconciled when the
+		// deployment delivers it again, which it does until it has an answer.
+		m.logf("managed command %s: %s %s, left unfinished until it is delivered again: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
+		return
+	}
 	if cmd.Kind == hoststmt.ManagedCreate && !res.Confirmed && ctx.Err() != nil {
 		// The agent is stopping, and that may be all that failed the create:
 		// it ends the request for a lease, and the signal may reach the
