@@ -52,6 +52,9 @@ type relaxer struct {
 	// journaled reads the relaxation each running sandbox's run journaled
 	// (see sandboxView.RunningRelaxations), or is nil for none.
 	journaled func() map[string]journaledRelaxation
+	// routes ends the relaxed routes of the sandboxes, at the same steps and
+	// on the same exits, or is nil.
+	routes *routeEnder
 
 	// applied is the relaxation in force on each sandbox, as this agent put
 	// it there.

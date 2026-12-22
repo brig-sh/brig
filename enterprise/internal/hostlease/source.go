@@ -94,6 +94,9 @@ type Runner struct {
 	// default is the one brig ls drives. It is asked only when the lease of
 	// the run carries a relaxation in force.
 	Runtime func() (any, error)
+	// EndRoute ends a route a relaxation let a sandbox start with; the default
+	// asks the credential broker of this host.
+	EndRoute func(sandbox, route string) error
 	// Now is the clock; the default is time.Now.
 	Now func() time.Time
 	// Out is where lines go; the default is os.Stderr.
@@ -228,7 +231,8 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 	// set, the approval of a target given under this enrollment would admit
 	// the same lease from the next one. It comes from the record, so an
 	// outage does not change it.
-	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}, Deployment: d.Deployment}, nil
+	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}, Deployment: d.Deployment,
+		Relaxation: r.runRelaxation(d, say)}, nil
 }
 
 // gather reads what Decide needs. It reports false when the host is not
@@ -395,7 +399,7 @@ func (r *Runner) RecordBoot(run wrap.BootedRun) {
 	}
 	r.booted[run.Sandbox] = true
 	r.mu.Unlock()
-	r.record(run.Sandbox, run.Ref, run.Boot.Image.Digest, run.Boot.BootedAt)
+	r.record(run.Sandbox, run.Ref, run.Boot.Image.Digest, run.Boot.BootedAt, run.Boot.Relaxation)
 }
 
 // RecordRun appends a line for a run about to attach to its sandbox. The line
@@ -412,7 +416,7 @@ func (r *Runner) RecordRun(run RunInfo) {
 	if booted {
 		return
 	}
-	r.record(run.Sandbox, run.Ref, r.bootDigest(run.Sandbox), time.Time{})
+	r.record(run.Sandbox, run.Ref, r.bootDigest(run.Sandbox), time.Time{}, nil)
 }
 
 // record appends the line of a run when the last decision let the run start,
@@ -421,8 +425,10 @@ func (r *Runner) RecordRun(run RunInfo) {
 // deployment, so the sandbox is no longer attributed to a deployment an
 // earlier run of the same name was for: a reporting agent attributes a sandbox
 // by the latest line that names it, and then only for the boot that line's
-// booted_at binds. It never fails the run: a write error is printed once.
-func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
+// booted_at binds. relaxed is what a relaxation let the boot have, or nil; its
+// routes are live when this is called. It never fails the run: a write error
+// is printed once.
+func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time, relaxed *wrap.BootRelaxation) {
 	d := r.Decision()
 	if d == nil || d.Outcome == Refused {
 		return
@@ -449,6 +455,9 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 			rel, rt = r.relaxation(dir, sandbox, *d)
 			if rel != nil {
 				e.RelaxationID = rel.ID
+			} else if relaxed != nil && len(relaxed.Routes) > 0 {
+				// The sandbox has its routes though its egress is the base.
+				e.RelaxationID = relaxed.ID
 			}
 		}
 		err = AppendJournal(dir, e)
@@ -466,6 +475,9 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 				r.recheck(rt, sandbox, *d, rel)
 			}
 		}
+	}
+	if relaxed != nil && len(relaxed.Routes) > 0 {
+		r.settleRoutes(sandbox, *d, *relaxed, err == nil)
 	}
 	if err != nil {
 		r.journalErr.Do(func() {

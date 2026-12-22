@@ -76,6 +76,9 @@ type Config struct {
 	// rootless reports whether nerdctl runs rootless here; the default is
 	// the runtime package's own answer.
 	rootless func() bool
+	// endRoute ends a relaxed route of a sandbox; the default asks the
+	// credential broker of this host.
+	endRoute func(sandbox, route string) error
 
 	// tpm opens a host key kept in a TPM; the default is this machine's.
 	tpm hostlease.TPM
@@ -230,6 +233,11 @@ func (c Config) resolved() Config {
 	if c.rootless == nil {
 		c.rootless = brigruntime.Rootless
 	}
+	if c.endRoute == nil {
+		c.endRoute = func(sandbox, route string) error {
+			return hostlease.EndRelaxedRoute(sandbox, route, "brig host report")
+		}
+	}
 	if c.contain.boot == nil {
 		boots := c.boots
 		c.contain.boot = func(sandbox string) bootInfo { return boots()[sandbox] }
@@ -358,7 +366,8 @@ func (c Config) run(ctx context.Context) error {
 	// The loop decides when the agent ends; a command in flight is let finish so
 	// its journal line and result are not cut off half written.
 	defer func() { stopCommands(); <-commandsDone }()
-	rx := &relaxer{leases: g.Leases, rt: rt, journal: files.Relaxations, logf: logf, journaled: view.RunningRelaxations}
+	rx := &relaxer{leases: g.Leases, rt: rt, journal: files.Relaxations, logf: logf, journaled: view.RunningRelaxations,
+		routes: &routeEnder{leases: g.Leases, booted: view.RelaxedBoots, up: view.Up, end: c.endRoute, logf: logf}}
 	return c.end(c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(stateDir, g.Leases, logf), ml, rx, logf))
 }
 
@@ -627,6 +636,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			// lost is applied in the same tick, and before the report, so its
 			// lines go in it.
 			rx.step(now, p.rec, rs.view.RunningScopes())
+			rx.routes.step(now, p.rec)
 			before = rs.r.Stats().Sent
 			rs.r.Tick(ctx, now)
 			rs.scannedOnce.Do(func() { close(rs.scanned) })
@@ -680,7 +690,7 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		// A revert still asked again inside its bound keeps the agent: it is
 		// the only one that knows to put that sandbox's base back. A managed
 		// host's agent runs under systemd and never ends for being idle.
-		if !managed && !live && now.Sub(lastActive) >= idle && !rx.pending(now) {
+		if !managed && !live && now.Sub(lastActive) >= idle && !rx.pending(now) && !rx.routes.pending(now) {
 			logf("no sandbox live and nothing unsent for %s; exiting", idle)
 			return nil
 		}
@@ -709,14 +719,22 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 // A variable so the tests can shorten it.
 var finalSendBudget = 2 * time.Second
 
-// releaseAndSend takes the relaxations this agent put in force off the sandboxes,
-// then sends the reverted lines it wrote. The loop's only send is the report
-// of each tick, and an agent that exits sends nothing more: after brig logout
-// the host record is gone, so no later agent would send them either, and the
-// deployment would show the sandboxes relaxed until not_after. The send is
-// best effort; what it could not send stays in the journal for the next agent.
+// releaseAndSend takes the relaxations this agent put in force off the
+// sandboxes and ends the routes a relaxation let them start with, then sends
+// the reverted lines it wrote. The loop's only send is the report of each
+// tick, and an agent that exits sends nothing more: after brig logout the host
+// record is gone, so no later agent would send them either, and the deployment
+// would show the sandboxes relaxed until not_after. The send is best effort;
+// what it could not send stays in the journal for the next agent.
 func (c Config) releaseAndSend(ctx context.Context, rs *reporterState, rx *relaxer) {
-	if rx.release(c.Now()) == 0 {
+	now := c.Now()
+	// Beside the reverts, under the one budget.
+	budget := time.NewTimer(releaseBudget)
+	defer budget.Stop()
+	wait := rx.routes.release(now)
+	reverted := rx.release(now)
+	wait(budget.C)
+	if reverted == 0 {
 		return
 	}
 	sctx, cancel := context.WithTimeout(ctx, finalSendBudget)
