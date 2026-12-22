@@ -1334,7 +1334,7 @@ func TestManagedStopAndRemoveCheckTheSandboxRef(t *testing.T) {
 
 	m2 := newManagedCmdEnv(t)
 	recs2 := newSandboxRecords(m2.stateDir, managedConnector)
-	if err := recs2.write(sandboxRecord{V: 1, Command: cid("c0"), Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1"}); err != nil {
+	if err := recs2.write(sandboxRecord{V: 1, Command: cid("c0"), Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1", BootedAt: testBoot}); err != nil {
 		t.Fatal(err)
 	}
 	remove2, _ := m2.managedCommand(cid("r2"), hoststmt.ManagedRemove)
@@ -2573,5 +2573,34 @@ func TestManagedSecondCreateOfASandboxIsRefused(t *testing.T) {
 	}
 	if loads, _ := c.counts(); loads != 1 {
 		t.Errorf("%d loads, want the first create's alone", loads)
+	}
+}
+
+// A record outlives a brig rm. A stop, a remove or an exec for the ref a create
+// recorded is answered failed and not acted on when the sandbox under the name
+// is a newer boot, as of a person's own brig run, or one brig holds no boot
+// time for. The record stays.
+func TestManagedCommandsForANewerBootDoNothing(t *testing.T) {
+	for name, at := range map[string]time.Time{"newer boot": testBoot.Add(time.Minute), "no boot time": {}} {
+		for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove, hoststmt.ManagedExec} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				m := newManagedCmdEnv(t)
+				m.booted(managedSandbox, at)
+				cmd, stmt := m.managedCommand(cid("c1"), kind)
+				m.deliver(cmd)
+				m.runUntil(t, func() bool { return len(m.results()) == 1 })
+				if got := m.ops(); len(got) != 0 {
+					t.Errorf("ops ran on a sandbox of another boot: %q", got)
+				}
+				r := m.results()[0]
+				checkManagedPayload(t, r, false, kind, nonceOf(t, stmt))
+				if !strings.Contains(r.payload.Detail, "is not the boot this agent created") {
+					t.Errorf("detail = %q, want that it is not the boot the agent created", r.payload.Detail)
+				}
+				if _, ok, err := newSandboxRecords(m.stateDir, managedConnector).read(managedSandbox); !ok || err != nil {
+					t.Errorf("the record is gone after a refused command (%v)", err)
+				}
+			})
+		}
 	}
 }

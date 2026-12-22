@@ -635,8 +635,9 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 // refuse a later create of the name as already on this host until a remove
 // from the Control Room, while a crash at the same point is cleaned by
 // reconcileCreate. When the remove does not confirm, the record is kept: what
-// the runtime still lists is this create's, and a remove from the Control
-// Room must find it so. A sandbox this create cannot be shown to have booted
+// the runtime still lists is this create's. A later stop or remove from the
+// Control Room is refused all the same, as brig's remove forgets the boot even
+// when it fails: see refMismatch. A sandbox this create cannot be shown to have booted
 // is left as it is with its home, and only the record goes, since it would
 // claim that sandbox for this create.
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (detail string, leftBehind bool) {
@@ -752,7 +753,11 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 // or "" when it may. The agent records every sandbox it creates, so one with
 // no record is someone else's, such as a person's own run on this host. One
 // whose record names another sandbox_ref is another sandbox under the same
-// runtime name.
+// runtime name. The record outlives a brig rm, so the sandbox under the name
+// must also be the boot the record holds: a person can have run the name since,
+// under the same ref, and a remove would delete their sandbox and its guest
+// home. No boot time in brig's records does not show whose sandbox it is, so
+// that is refused too.
 func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
 	rec, ok, err := m.records.read(cmd.Sandbox)
 	switch {
@@ -762,6 +767,8 @@ func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
 		return fmt.Sprintf("this host did not create the sandbox %s for the deployment; nothing was done", cmd.Sandbox)
 	case rec.SandboxRef != cmd.SandboxRef:
 		return fmt.Sprintf("the sandbox %s was created as %s, not %s; nothing was done", cmd.Sandbox, rec.SandboxRef, cmd.SandboxRef)
+	case !m.bootedBy(rec):
+		return fmt.Sprintf("the sandbox under the name %s is not the boot this agent created, by brig's boot records; nothing was done", cmd.Sandbox)
 	}
 	return ""
 }
