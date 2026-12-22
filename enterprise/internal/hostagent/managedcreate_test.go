@@ -2246,3 +2246,71 @@ func TestManagedKillEndsACreateRunAgain(t *testing.T) {
 		})
 	}
 }
+
+// A refusal of the host that arrives while a create waits in its start, after
+// the boot and before its secrets, ends the create: the start's context ends,
+// what it booted is removed with its record, and the create is not confirmed.
+func TestManagedRefusalOfTheHostEndsACreateInItsStart(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	waiting, free := c.startAndWait(t)
+	done, _ := c.start(t)
+	defer free()
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the create did not start:\n%s", c.out)
+	}
+	c.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	c.mr.room.mu.Lock()
+	c.mr.room.pollStatus, c.mr.room.pollBody = http.StatusForbidden, `{"error":{"code":"manage_not_granted"}}`
+	c.mr.room.mu.Unlock()
+	// The start is never let go, so only the refusal can end the agent.
+	if err := ended(t, done); !errors.Is(err, hostlease.ErrContained) {
+		t.Fatalf("err = %v, want contained\n%s", err, c.out)
+	}
+	lines := managedJournalLines(t, c.stateDir)
+	if n := len(lines); n != 2 || lines[n-1].State != managedDone || lines[n-1].Result == nil ||
+		lines[n-1].Result.Confirmed || !strings.Contains(lines[n-1].Result.Detail, errHostRefused.Error()) {
+		t.Errorf("journal = %+v, want the create done, failed for the refusal", lines)
+	}
+	for _, r := range c.results() {
+		if managedPayload(t, r).Confirmed {
+			t.Errorf("the create was confirmed on a contained host: %s", r.raw)
+		}
+	}
+	if up, _ := c.rt.Running(managedSandbox); up {
+		t.Error("the sandbox still runs")
+	}
+	if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+		t.Errorf("the record is still there (%v)", err)
+	}
+}
+
+// A refusal met by a create's own lease request tells the commander too, with
+// the leaser's lock free, and a create that begins after it has already ended.
+func TestManagedRefusalMetByARequestEndsEveryCreate(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	mc := &managedCommander{logf: t.Logf}
+	ml.onRefused = func() {
+		// Takes the leaser's lock, so a call made with it held would hang.
+		if ml.usable(s.clock.now()) {
+			t.Error("the gate is open while the creates are ended")
+		}
+		mc.endCreates()
+	}
+	before := mc.beginCreate(managedSandbox, s.clock.now())
+	s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	if _, err := ml.fetchNow(t.Context(), s.clock.now(), s.rec); !errors.Is(err, hostlease.ErrContained) {
+		t.Fatalf("err = %v, want the containment", err)
+	}
+	after := mc.beginCreate("brig-ubuntu-build-2", s.clock.now())
+	for name, r := range map[string]*runningCreate{"in progress": before, "begun later": after} {
+		if !errors.Is(r.ended(), errHostRefused) {
+			t.Errorf("the create %s ended with %v, want the refusal", name, r.ended())
+		}
+	}
+}

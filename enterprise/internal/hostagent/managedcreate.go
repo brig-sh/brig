@@ -46,7 +46,8 @@ var linkLocal = []netip.Prefix{
 // createRequest is what the agent asks the loader for: the sandbox of a
 // create, under the one policy the agent built from its lease.
 type createRequest struct {
-	// Ctx ends the start when a kill or a credential revoke ends the create.
+	// Ctx ends the start when a kill, a credential revoke or a refusal of the
+	// host ends the create.
 	Ctx      context.Context
 	Profile  string
 	Name     string
@@ -422,9 +423,9 @@ func (m *managedCommander) taken(sandbox string) string {
 // create boots the sandbox a create names, under the policy its lease
 // carries for it, and answers confirmed only once the runtime lists it
 // running. Everything is checked before the boot; a check that fails boots
-// nothing. A kill or a credential revoke for its sandbox ends it at any point
-// before the start is over, and it fails: see endCreate. The caller has noted
-// it as in progress.
+// nothing. A kill or a credential revoke for its sandbox, or a refusal of the
+// host, ends it at any point before the start is over, and it fails: see
+// endCreate and endCreates. The caller has noted it as in progress.
 func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
 	fail := func(format string, a ...any) managedResult {
 		return managedResult{Detail: fmt.Sprintf(format, a...), Result: record}
