@@ -146,7 +146,9 @@ type managedCommander struct {
 	// actMu runs one create, stop or remove at a time, whatever its
 	// sandbox: each reads and rewrites whole files that every sandbox
 	// shares, such as the session index, and two at once could lose one's
-	// change. It is taken before the sandbox's lock, never after, so one that
+	// change. A create holds it through its start too, since the start writes
+	// the session index once the runtime has booted the sandbox, before the
+	// wait for the guest. It is taken before the sandbox's lock, never after, so one that
 	// waits here does not hold up a kill of its own sandbox. A host command
 	// does not take it, so a kill does not wait for a slow stop or a slow
 	// boot of another sandbox.
