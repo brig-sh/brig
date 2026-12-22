@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1202,10 +1203,15 @@ func (c *Config) Stop() error {
 // instead of inheriting one chosen for a sandbox that no longer exists.
 //
 // The home is deleted only when the runtime removed the sandbox, because a
-// sandbox that is still there may still be using it. The index is pruned
-// either way, which is how hull releases the gateway address it hands out: the
-// entry describes a sandbox the user has asked to be rid of, and a removal
-// that failed is reported on its own.
+// sandbox that is still there may still be using it.
+//
+// A removal that failed and left the sandbox there keeps the index entry, the
+// network record and the boot record. They still describe that sandbox, and a
+// host agent takes a sandbox as its own only by its boot record: with the
+// record gone, a kill of a sandbox that still runs was refused as unknown.
+// The network record stays with the entry because an entry without one makes
+// the next flagless run ask the runtime, which may not be able to say.
+// Nothing is kept when the runtime does not say that the sandbox is there.
 //
 // A home that could not be deleted is reported in HomeErr, not as the error:
 // the sandbox is gone, and the next run of the session deletes what is left
@@ -1222,18 +1228,23 @@ func (c *Config) Remove() error {
 	if err == nil {
 		c.RemovedHome, c.HomeErr = DropEphemeralHome(c.VMName)
 	}
+	stays := err != nil && sandboxStays(c.Runtime, c.VMName)
 	// The index entries that name this sandbox: the workspace record and the
 	// slug claim. Both are idempotent. Removal clears them, and so does rm of
 	// a sandbox the runtime reports missing, which removes nothing but
 	// forgets the session it left behind.
-	ForgetSandbox(c.VMName)
+	if !stays {
+		ForgetSandbox(c.VMName)
+	}
 	ForgetSlugClaim(c.VMName)
 	// And what it published. A publication survives a stop and a recreate,
 	// because it belongs to the sandbox rather than to one run of it; this is
 	// the one place the sandbox itself goes away.
 	runtime.ForgetPublications(c.VMName)
-	runtime.ForgetBootedNet(c.VMName)
-	ForgetBoot(c.VMName)
+	if !stays {
+		runtime.ForgetBootedNet(c.VMName)
+		ForgetBoot(c.VMName)
+	}
 	// After the record goes, and only when the sandbox went: a person asked
 	// for this removal, so it ends the boot. See EndedBoot.
 	if err == nil {
@@ -1247,6 +1258,17 @@ func (c *Config) Remove() error {
 		_, _ = Revoke(c.VMName)
 	}
 	return err
+}
+
+// sandboxStays reports whether the runtime says that a sandbox it failed to
+// remove is still there: it says that the sandbox exists, or it lists it. The
+// list alone is not enough, since hull's can leave a stopped sandbox out.
+func sandboxStays(rt runtime.Runtime, vmName string) bool {
+	if held, err := sandboxExists(rt, vmName); err == nil && held {
+		return true
+	}
+	list, err := rt.List()
+	return err == nil && slices.ContainsFunc(list, func(in runtime.Instance) bool { return in.Name == vmName })
 }
 
 // oldGuestGone answers the removal that clears the name before a boot, and

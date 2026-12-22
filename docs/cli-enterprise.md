@@ -775,7 +775,9 @@ runtime, or in another containerd namespace or address than the agent's, is
 not confirmed, and nothing is stopped or removed. A managed stop or remove,
 like a kill, does not end the boot of the sandbox, so a credential revoke for
 that boot stays in force when the sandbox is run again. See
-[A revocation for one boot](broker.md#a-revocation-for-one-boot). Stops and
+[A revocation for one boot](broker.md#a-revocation-for-one-boot). A remove that
+fails and leaves the sandbox there keeps Brig's record of its boot, so the
+agent still takes a kill or a credential revoke of it. Stops and
 removes run one at a time. A kill or credential revoke is not held in that
 order: it waits only for a stop or remove of its own sandbox that has already
 started, not for one still waiting its turn. Kills and credential revokes run one at a
