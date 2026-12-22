@@ -1167,10 +1167,10 @@ func TestManagedExpiredCreateNeverBoots(t *testing.T) {
 	}
 }
 
-// A create accepted and never done is reconciled from the runtime: a
-// sandbox running under a record of this command marked started confirms,
-// with no second start; one this command's record names but not running, or
-// running with no mark, is removed and the create runs again while it is
+// A create accepted and never done is reconciled from its record and the
+// runtime: a sandbox under a record of this command marked started confirms,
+// running or stopped, with no remove and no second start, and the answer says
+// its state; one this command's record names with no mark is removed and the create runs again while it is
 // valid, or is answered failed after; and one recorded for another command,
 // or whose boot is not the one this command recorded, is never removed.
 func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
@@ -1187,10 +1187,11 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 		homeLeft  bool   // the remove confirms, and says the guest home is left
 		detail    string // what the answer must say, if anything
 	}{
-		{name: "running and marked started", state: "running", recordFor: "c1", started: true, confirmed: true},
+		{name: "running and marked started", state: "running", recordFor: "c1", started: true, confirmed: true, detail: "reads back as running"},
 		{name: "running, not marked", state: "running", recordFor: "c1", confirmed: true, removed: true, starts: 1},
 		{name: "running, not marked, expired", state: "running", recordFor: "c1", advance: time.Hour, removed: true},
-		{name: "stopped and marked started", state: "exited", recordFor: "c1", started: true, confirmed: true, removed: true, starts: 1},
+		{name: "stopped and marked started", state: "exited", recordFor: "c1", started: true, confirmed: true, detail: "reads back as stopped"},
+		{name: "stopped and marked started, expired", state: "exited", recordFor: "c1", started: true, advance: time.Hour, confirmed: true, detail: "reads back as stopped"},
 		{name: "stopped and recorded", state: "exited", recordFor: "c1", confirmed: true, removed: true, starts: 1},
 		{name: "nothing there", recordFor: "c1", confirmed: true, starts: 1},
 		{name: "recorded for another command", state: "running", recordFor: "c0", started: true},
