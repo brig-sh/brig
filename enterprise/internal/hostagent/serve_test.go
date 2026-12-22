@@ -37,6 +37,7 @@ type managedRoom struct {
 	lifetime time.Duration
 
 	mu     sync.Mutex
+	behind time.Duration // how far the deployment's clock is behind the host's
 	status int
 	body   string
 	hang   bool
@@ -78,7 +79,8 @@ func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if m.policies != nil {
 		policies = m.policies(len(m.asked))
 	}
-	stmt := managedStatementWith(m.t, m.e, now, now.Add(m.lifetime), policies, m.caps...)
+	issued := now.Add(-m.behind)
+	stmt := managedStatementWith(m.t, m.e, issued, issued.Add(m.lifetime), policies, m.caps...)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"statement": base64.StdEncoding.EncodeToString(stmt),
 		"signature": base64.StdEncoding.EncodeToString(m.e.signer.Sign(stmt)),
