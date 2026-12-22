@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // The relaxation routes of the deployment, relative to it. They take the same
@@ -65,33 +67,56 @@ type RelaxRule struct {
 	CIDR string `json:"cidr,omitempty"`
 }
 
-// RelaxRequest is the body of a relaxation request. Exactly one of Lift and
-// EgressAllow is set; brig policy relax checks that before it sends.
+// RelaxMaxRoutes and RelaxMaxTools are the most routes and tools one request
+// may ask for, the bounds the deployment holds a request to.
+const (
+	RelaxMaxRoutes = 16
+	RelaxMaxTools  = 16
+)
+
+// RelaxRoute is one Brigfile route a relaxation request asks for: its row, for
+// the person who decides to read, and the digest of that row, which is what a
+// lease then carries.
+type RelaxRoute struct {
+	Row    wrap.RouteRow `json:"row"`
+	Digest string        `json:"digest"`
+}
+
+// RelaxRequest is the body of a relaxation request. At most one of Lift and
+// EgressAllow is set, and at least one of them, Routes and AllowTools; brig
+// policy relax checks that before it sends. BrigVersion goes only with Routes
+// or AllowTools: a deployment refuses a key it does not know, so a request of
+// egress alone stays one that every deployment takes.
 type RelaxRequest struct {
-	Lift        string      `json:"lift,omitempty"`
-	EgressAllow []RelaxRule `json:"egress_allow,omitempty"`
-	TTLSeconds  int         `json:"ttl_s,omitempty"`
-	Reason      string      `json:"reason"`
+	Lift        string       `json:"lift,omitempty"`
+	EgressAllow []RelaxRule  `json:"egress_allow,omitempty"`
+	TTLSeconds  int          `json:"ttl_s,omitempty"`
+	Reason      string       `json:"reason"`
+	Routes      []RelaxRoute `json:"routes,omitempty"`
+	AllowTools  []string     `json:"allow_tools,omitempty"`
+	BrigVersion string       `json:"brig_version,omitempty"`
 }
 
 // RelaxationRecord is a relaxation as the deployment reports it. Its text is
 // the server's, and is cleaned before it is printed.
 type RelaxationRecord struct {
-	ID           string      `json:"id"`
-	ConnectorID  string      `json:"connector_id"`
-	InvocationID string      `json:"invocation_id"`
-	State        string      `json:"state"`
-	Lift         string      `json:"lift"`
-	EgressAllow  []RelaxRule `json:"egress_allow"`
-	TTLSeconds   int         `json:"ttl_s"`
-	Reason       string      `json:"reason"`
-	DecidedAs    string      `json:"decided_as"`
-	DecidedAt    string      `json:"decided_at"`
-	NotAfter     string      `json:"not_after"`
-	EndedAt      string      `json:"ended_at"`
-	EndReason    string      `json:"end_reason"`
-	CreatedAt    string      `json:"created_at"`
-	CanEnd       bool        `json:"can_end"`
+	ID           string       `json:"id"`
+	ConnectorID  string       `json:"connector_id"`
+	InvocationID string       `json:"invocation_id"`
+	State        string       `json:"state"`
+	Lift         string       `json:"lift"`
+	EgressAllow  []RelaxRule  `json:"egress_allow"`
+	Routes       []RelaxRoute `json:"routes"`
+	AllowTools   []string     `json:"allow_tools"`
+	TTLSeconds   int          `json:"ttl_s"`
+	Reason       string       `json:"reason"`
+	DecidedAs    string       `json:"decided_as"`
+	DecidedAt    string       `json:"decided_at"`
+	NotAfter     string       `json:"not_after"`
+	EndedAt      string       `json:"ended_at"`
+	EndReason    string       `json:"end_reason"`
+	CreatedAt    string       `json:"created_at"`
+	CanEnd       bool         `json:"can_end"`
 }
 
 // Invocation is the policy invocation the deployment ran on a request.
