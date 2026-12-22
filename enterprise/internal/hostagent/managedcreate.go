@@ -830,7 +830,9 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 // The create does not run again once a kill or a credential revoke of the
 // sandbox was run since the boot its record holds or, with no boot there,
 // since accepted, when the create was journaled as accepted. With no create in
-// progress such a command ends none, and booting again would undo it.
+// progress such a command ends none, and booting again would undo it. One that
+// was refused since accepted, for want of a sandbox, counts too: see
+// containedSince.
 func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, accepted time.Time) managedResult {
 	rec, ours, err := m.records.read(cmd.Sandbox)
 	if err != nil {
@@ -896,7 +898,7 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	if ours && !rec.BootedAt.IsZero() {
 		since = rec.BootedAt
 	}
-	contained, err := containedSince(m.host.stateDir, m.host.deployment, cmd.Sandbox, since)
+	contained, err := containedSince(m.host.stateDir, m.host.deployment, cmd.Sandbox, since, accepted)
 	if err != nil || contained {
 		detail := "a kill or a credential revoke of the sandbox came after the create began, so it was not booted again"
 		if err != nil {

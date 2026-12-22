@@ -846,7 +846,10 @@ the create again. A kill or credential revoke of a sandbox also ends a create of
 it that an agent died during: the next agent removes what that create booted,
 does not boot it again, and answers the create failed. That holds whether the
 kill or revoke ran before the create was delivered again or arrives while the
-create runs again. A create whose start had finished is confirmed as above, a
+create runs again. It holds too for a kill or revoke that found no sandbox and
+was refused as `unknown_sandbox` once the create was accepted, as while the
+create waits unanswered for its next delivery, however long ago it was first
+issued. A create whose start had finished is confirmed as above, a
 sandbox that a kill has stopped since included. A sandbox under the name that
 this create did not boot is left as it is, and the create is answered failed.
 A create

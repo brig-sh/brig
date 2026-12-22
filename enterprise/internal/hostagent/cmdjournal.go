@@ -98,16 +98,31 @@ func findCommand(stateDir, deployment, id string) (e CommandEntry, ok bool) {
 // containedSince reports whether the command journal under stateDir holds a
 // kill or a credential revoke of sandbox for deployment that was run at or
 // after since, whether or not its read-back confirmed it. A refused one was
-// not run, and what its line names is only what its statement claimed. A
-// journal that cannot be read is an error, not an absence: taken as absent, a
+// not run, and what its line names is only what its statement claimed.
+//
+// One refused as of an unknown sandbox at or after accepted, when the create it
+// is asked for was journaled as accepted, counts too. Its statement verified,
+// and it found no sandbox because the create was left unanswered and waited for
+// its next delivery, with nothing in progress for the kill to end. The line
+// does not say when the command was first issued, so a late one for an earlier
+// sandbox of the name counts as well: the create then fails, and can be asked
+// for again, where a kill that is passed over cannot be made good.
+//
+// A journal that cannot be read is an error, not an absence: taken as absent, a
 // sandbox that was killed would be booted again.
-func containedSince(stateDir, deployment, sandbox string, since time.Time) (bool, error) {
+func containedSince(stateDir, deployment, sandbox string, since, accepted time.Time) (bool, error) {
 	found := false
 	_, err := hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
 		var line CommandEntry
-		found = json.Unmarshal(b, &line) == nil && line.Deployment == deployment && line.Sandbox == sandbox &&
-			(line.Op == hoststmt.OpKill || line.Op == hoststmt.OpRevokeCredentials) &&
-			(line.Outcome == OutcomeConfirmed || line.Outcome == OutcomeUnconfirmed) && !line.Time.Before(since)
+		if json.Unmarshal(b, &line) != nil || line.Deployment != deployment || line.Sandbox != sandbox ||
+			(line.Op != hoststmt.OpKill && line.Op != hoststmt.OpRevokeCredentials) {
+			return true
+		}
+		if line.Outcome == OutcomeRefused {
+			found = line.Reason == reasonUnknownSandbox && !line.Time.Before(accepted)
+		} else {
+			found = !line.Time.Before(since)
+		}
 		return !found
 	})
 	return found, err
