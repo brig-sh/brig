@@ -123,6 +123,12 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 		// What a create that was cut off left. The runtime may list it as
 		// running, and reconcileCreate removes it.
 		return nil, fmt.Errorf("the create of %s did not finish, so nothing was run", cmd.Sandbox)
+	case !m.bootedBy(rec):
+		// The name is the record's, but the sandbox under it may not be: one
+		// someone removed and ran again with brig run is theirs, with their
+		// files and credentials, and a restart is a boot the create did not
+		// make.
+		return nil, fmt.Errorf("the sandbox under %s is not the boot this agent created, by brig's boot records, so nothing was run", cmd.Sandbox)
 	}
 	switch _, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
