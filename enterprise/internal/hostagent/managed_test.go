@@ -618,6 +618,52 @@ func TestManagedKillDoesNotWaitForASlowStop(t *testing.T) {
 	}
 }
 
+// A kill whose signature is missing or is not base64 is refused as a laptop
+// refuses it: with its reason in the host command journal and a laptop's
+// result. No command_refused event follows, on a laptop either: the refusal
+// comes before the statement is read, so its line names no sandbox to file an
+// event under. A managed statement like that, and one that is not base64, get
+// the managed answer and are not journaled.
+func TestManagedHostCommandWithABadSignatureIsRefusedByTheHostPath(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	unsigned := m.killOf(t, "no-signature", "brig-a")
+	unsigned.Signature = ""
+	stmt := statement(t, map[string]any{"connector": managedConnector})
+	notBase64 := delivered("bad-signature", stmt, nil)
+	notBase64.Signature = "%"
+	var kills atomic.Int32
+	m.cfg.contain.kill = func(string) readBack { kills.Add(1); return readBack{State: stateStopped, Confirmed: true} }
+	stop := m.managedNamed(cid("stop"), hoststmt.ManagedStop, "build-1")
+	stop.Signature = ""
+	m.deliver(unsigned, notBase64, stop, controlroom.Command{ID: cid("garbage"), Statement: "%", Signature: "%"})
+	m.runUntil(t, func() bool { return len(m.results()) == 4 })
+
+	if n := kills.Load(); n != 0 || len(m.ops()) != 0 {
+		t.Errorf("%d kills and ops %q ran", n, m.ops())
+	}
+	host := map[string]string{"no-signature": reasonUnsigned, "bad-signature": reasonMalformed}
+	for _, r := range m.results() {
+		if reason, ok := host[r.id]; ok {
+			if r.payload.Confirmed || r.payload.Result.Refused != reason {
+				t.Errorf("%s was answered %s, want refused %s", r.id, r.raw, reason)
+			}
+			if e, ok := findCommand(m.stateDir, m.deployment, r.id); !ok || e.Outcome != OutcomeRefused || e.Reason != reason {
+				t.Errorf("%s was journaled %+v, want refused %s", r.id, e, reason)
+			}
+			continue
+		}
+		if r.payload.Confirmed || r.payload.Detail != reasonMalformed || strings.Contains(r.raw, `"refused"`) {
+			t.Errorf("%s was answered %s, want the managed %s", r.id, r.raw, reasonMalformed)
+		}
+	}
+	if _, entries := journalLines(t, m.stateDir); len(entries) != 2 {
+		t.Errorf("the host command journal = %+v, want the two kills", entries)
+	}
+	if lines := managedJournalLines(t, m.stateDir); len(lines) != 0 {
+		t.Errorf("the managed journal = %+v, want nothing", lines)
+	}
+}
+
 // managedNamed is a managed command of kind for ubuntu@name, valid for ten
 // minutes from the clock's now.
 func (m *managedCmdEnv) managedNamed(id, kind, name string) controlroom.Command {
