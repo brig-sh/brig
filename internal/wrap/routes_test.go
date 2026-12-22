@@ -39,6 +39,8 @@ type fakeBroker struct {
 	calls []string
 	// registerErr is what Register answers, or nil.
 	registerErr error
+	// mintErr is what Mint answers for a route, by name.
+	mintErr map[string]error
 	// regions and vends are what Register reports of the vending routes.
 	regions map[string]string
 	vends   map[string]injector.VendInfo
@@ -97,6 +99,9 @@ func (f *fakeBroker) Register(s injector.Sandbox) (int, injector.AddResponse, er
 
 func (f *fakeBroker) Mint(r injector.MintRequest) (string, error) {
 	f.minted = append(f.minted, r)
+	if err := f.mintErr[r.Route]; err != nil {
+		return "", err
+	}
 	return "session-token-" + r.Sandbox + "-" + r.Route, nil
 }
 
@@ -889,5 +894,40 @@ func TestRoutedByNamesACertificateRoute(t *testing.T) {
 	}
 	if got := c.routedBy([]string{"only-ca"}); got != "pol (route rootonly)" {
 		t.Errorf("ca: %q", got)
+	}
+}
+
+// A route that has ended, by its deadline or ahead of it, does not refuse the
+// run. The guest gets no variable and no token for it, and the person's own
+// route beside it gets both. Any other refusal of a mint still stops the run.
+func TestServeRoutesSkipsARouteThatHasEnded(t *testing.T) {
+	route := func(name string) v1alpha1.Route {
+		return v1alpha1.Route{Name: name, Upstream: "https://" + name + ".example",
+			Credential: &v1alpha1.CredentialRef{SecretRef: v1alpha1.SecretRef{Name: name}},
+			Guest:      &v1alpha1.Guest{Env: map[string]string{strings.ToUpper(name) + "_TOKEN": "{session.token}"}}}
+	}
+	ended := &injector.RefusedError{Status: http.StatusForbidden, Kind: injector.RefusalRouteEnded, Message: "ended"}
+	broker := &fakeBroker{mintErr: map[string]error{"forge": ended}}
+	shortStateDir(t)
+	var out bytes.Buffer
+	c := &Config{VMName: "brig-claude", Runtime: &mcpRuntime{livenessRuntime: &livenessRuntime{}}, broker: broker,
+		Err: &out, routes: []v1alpha1.Route{route("forge"), route("mine")}, routePolicy: map[string]string{}}
+	if err := c.serveRoutes(creds.Set{}); err != nil {
+		t.Fatalf("serveRoutes = %v, want the run to go on without the ended route", err)
+	}
+	env := envOf(c.routeVars)
+	if _, ok := env["FORGE_TOKEN"]; ok {
+		t.Error("the guest is pointed at the route that ended")
+	}
+	if got := env["MINE_TOKEN"].Value; got != "session-token-brig-claude-mine" {
+		t.Errorf("the person's own route got token %q", got)
+	}
+	if !strings.Contains(out.String(), "route forge has ended") {
+		t.Errorf("printed %q, want a line that names the route", out.String())
+	}
+
+	broker.mintErr["forge"] = &injector.RefusedError{Status: http.StatusForbidden, Message: "no"}
+	if err := c.serveRoutes(creds.Set{}); err == nil {
+		t.Error("another refusal of a mint did not stop the run")
 	}
 }
