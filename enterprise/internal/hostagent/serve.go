@@ -92,10 +92,11 @@ func (c Config) managedLeaser(leases *hostlease.LeaseStore, logf func(string, ..
 // needs no person signed in. It renews at half the lease's lifetime whether
 // or not a sandbox is live: a managed host is a server that is meant to be
 // ready, and its lease is its permission to run anything. A failed request is
-// asked again on the renewal back-off, which a create's request shares. The gate is open while it holds an
-// unexpired lease that grants report, contain and manage. A newer lease that
-// grants less replaces the one held and closes the gate: the deployment took
-// a capability away, and the older lease no longer says what it allows.
+// asked again on the renewal back-off, which a create's request shares. The
+// gate is open while it holds an unexpired lease that grants report, contain
+// and manage. A newer lease that grants less replaces the one held and closes
+// the gate: the deployment took a capability away, and the older lease no
+// longer says what it allows.
 type managedLeaser struct {
 	leases *hostlease.LeaseStore
 	deps   hostlease.Deps
@@ -250,20 +251,21 @@ func endsAgent(err error) bool {
 // other error of fetchNow is a request that got none a create can use.
 var errLeaseGrantsLess = errors.New("the lease held does not grant report, contain and manage")
 
-// fetchNow asks the deployment for a lease at once, whatever the age of the one
-// held, unless the back-off after a request that failed says to wait: an
+// fetchNow asks the deployment for a lease at once, whatever the age of the
+// one held, unless the back-off after a request that failed says to wait: an
 // unanswered create is delivered again every few seconds, and a lease route
 // that fails must not get a request for each. It then fails at once, and a
-// request of its own that fails sets the back-off too. It keeps any that is unexpired, as step does, and returns it when it grants
-// what the gate needs. One that grants less is kept, which closes the gate,
-// and is errLeaseGrantsLess to the caller. A create calls fetchNow once when
-// the lease held does not let it boot under the policy it names: the
-// deployment may have granted that since. A refusal that must end the agent
-// closes the gate here, in memory and on disk, and marks the leaser ended, so
-// no create boots under the lease from before it. It also makes the next step
-// ask at once, so the main loop meets the refusal and ends the agent; if that
-// request is granted instead, step ends the agent for a fresh one. It is safe
-// to call from any goroutine.
+// request of its own that fails sets the back-off too. It keeps any that is
+// unexpired, as step does, and returns it when it grants what the gate needs.
+// One that grants less is kept, which closes the gate, and is
+// errLeaseGrantsLess to the caller. A create calls fetchNow once when the
+// lease held does not let it boot under the policy it names: the deployment
+// may have granted that since. A refusal that must end the agent closes the
+// gate here, in memory and on disk, and marks the leaser ended, so no create
+// boots under the lease from before it. It also makes the next step ask at
+// once, so the main loop meets the refusal and ends the agent; if that request
+// is granted instead, step ends the agent for a fresh one. It is safe to call
+// from any goroutine.
 func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlease.HostRecord) (hostlease.ManagedLease, error) {
 	m.mu.Lock()
 	wait, next := now.Before(m.nextTry), m.nextTry
@@ -309,7 +311,8 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 // backOff sets when a lease may be asked for again after a request at now
 // failed: renewRetryMin later, and twice as long after each failure in a row,
 // never more than renewRetryMax. A second request that was out when the first
-// one failed is the same failure and does not double it. The caller holds m.mu.
+// one failed is the same failure and does not double it. The caller holds
+// m.mu.
 func (m *managedLeaser) backOff(now time.Time) {
 	if now.Before(m.nextTry) {
 		return

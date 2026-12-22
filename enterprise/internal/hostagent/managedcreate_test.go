@@ -651,9 +651,9 @@ func (r placedRuntime) Running(name string) (bool, error)     { return r.sb.Runn
 
 // A name the session index records in another containerd namespace or address
 // is not in the runtime's list, and its sandbox may run there. The create is
-// refused before the load, says where the name is, and boots nothing. So is one
-// whose name is recorded there only during the load, just before the start. One
-// recorded in the agent's own place boots.
+// refused before the load, says where the name is, and boots nothing. So is
+// one whose name is recorded there only during the load, just before the
+// start. One recorded in the agent's own place boots.
 func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
 	for _, tc := range []struct {
 		name, place string
@@ -1170,9 +1170,10 @@ func TestManagedExpiredCreateNeverBoots(t *testing.T) {
 // A create accepted and never done is reconciled from its record and the
 // runtime: a sandbox under a record of this command marked started confirms,
 // running or stopped, with no remove and no second start, and the answer says
-// its state; one this command's record names with no mark is removed and the create runs again while it is
-// valid, or is answered failed after; and one recorded for another command,
-// or whose boot is not the one this command recorded, is never removed.
+// its state; one this command's record names with no mark is removed and the
+// create runs again while it is valid, or is answered failed after; and one
+// recorded for another command, or whose boot is not the one this command
+// recorded, is never removed.
 func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -2431,7 +2432,8 @@ func TestManagedCreatesShareTheGapAfterAFailedLeaseRequest(t *testing.T) {
 // A definite refusal of a create's lease request, a host that cannot be leased
 // or a lease that does not verify, is an answer: the create fails with
 // policy_not_loaded and the reason, once, and is not left to be delivered
-// again. TestManagedCreateWaitsForALeaseThatCouldNotBeHad holds the other side.
+// again. TestManagedCreateWaitsForALeaseThatCouldNotBeHad holds the other
+// side.
 func TestManagedCreateRefusedALeaseIsPolicyNotLoaded(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want string
@@ -2484,8 +2486,8 @@ func (c *createEnv) kill(t *testing.T, id string) controlroom.Command {
 
 // A kill sent while a create of its sandbox waits its turn behind a slow stop
 // of another sandbox ends the create: when its turn comes it fails and boots
-// nothing. That holds too when the agent is told to stop meanwhile, so the next
-// agent does not boot it either.
+// nothing. That holds too when the agent is told to stop meanwhile, so the
+// next agent does not boot it either.
 func TestManagedKillEndsAQueuedCreate(t *testing.T) {
 	for _, stopping := range []bool{false, true} {
 		t.Run(fmt.Sprintf("agent stopping %v", stopping), func(t *testing.T) {
@@ -2591,10 +2593,10 @@ func TestManagedSecondCreateOfASandboxIsRefused(t *testing.T) {
 	}
 }
 
-// A record outlives a brig rm. A stop, a remove or an exec for the ref a create
-// recorded is answered failed and not acted on when the sandbox under the name
-// is a newer boot, as of a person's own brig run, or one brig holds no boot
-// time for. The record stays.
+// A record outlives a brig rm. A stop, a remove or an exec for the ref a
+// create recorded is answered failed and not acted on when the sandbox under
+// the name is a newer boot, as of a person's own brig run, or one brig holds
+// no boot time for. The record stays.
 func TestManagedCommandsForANewerBootDoNothing(t *testing.T) {
 	for name, at := range map[string]time.Time{"newer boot": testBoot.Add(time.Minute), "no boot time": {}} {
 		for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove, hoststmt.ManagedExec} {
