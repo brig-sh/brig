@@ -542,6 +542,17 @@ Brig decides them once, when a run starts its sandbox. A sandbox that was
 running before the approval gets neither, and the run that joins it says so.
 To get them, stop the sandbox with `brig stop` and run it again.
 
+A run that has to restart a running sandbox decides them again, by the
+relaxation that is active then. A route that the relaxation no longer lists is
+not registered. When the restart is for a change of `--network`, the run gets
+what a first run would. For any other restart, such as a sandbox that does not
+answer, the run of a profile gets the added tools. The run of a target gets
+only what it was approved with, and Brig says how to be asked for the rest.
+
+If another run starts the sandbox again while this one waits, for example at a
+prompt, and the two do not have the same routes and tools of a relaxation, Brig
+refuses this run and registers nothing. Run the command again.
+
 A Brigfile route applies when the digest of its row is in the relaxation. It
 must also pass the [rules for a repository's
 routes](brigfile.md#what-a-repository-policy-may-not-set), as in a run with no
@@ -551,15 +562,33 @@ starts with `Not applied` names it.
 The run prints which routes and tools it got and the `not_after`. A target
 whose approval did not cover the route or the tool is asked again.
 
+A target is asked again after the relaxation ends, too. A run that joins the
+sandbox then declares the lease's own tools, and a run that starts one declares
+neither the routes nor the tools, so the approval digest is another one. At a
+terminal, Brig shows the plan and asks once. Under `--json`, or with no
+terminal, the run is refused until you pass the new digest with `--approve`. A
+relaxation that added only routes does not change the digest of a run that joins
+the sandbox.
+
 The broker holds the `not_after` of each route and refuses its requests from
 then on. See [The end of a route](broker.md#the-end-of-a-route). When the
 relaxation ends early or changes, the reporting agent ends the routes that the
 kept lease no longer holds, on the same tick that puts the egress back. It ends
-them too when it exits for one of the reasons above. Your own routes and the
+them too when it exits for one of the reasons above, except for a failed gate
+check that can pass the next time, such as a machine id that could not be read.
+The agent then exits and leaves the routes, because an ended route does not come
+back. The next run starts an agent, which ends the routes that the kept lease no
+longer holds. Until then, only `not_after` ends them. Your own routes and the
 sandbox go on. A run that joins the sandbox later goes on without the ended
-route. A route ended this way stays ended for the rest of the relaxation, also
-after `brig stop` and a new run, and needs a new approval, with another
-`not_after`, to apply again.
+route.
+
+A route ended this way stays ended after `brig stop` and a new run. It needs a
+new approval, with another `not_after`, to apply again. The broker keeps the
+record of the end for 8 hours past `not_after`. Until then, the record also
+holds for a run that registers the same route of the same policy with no
+deadline, as after `brig logout` or under a lease with no `egress`. The broker
+refuses the route with `route.ended`, and the run goes on without it. A route
+that reached its `not_after` is refused in the same way.
 
 A run gets no routes and no tools from a relaxation when the lease does not
 grant the `report` capability, when a stop marker stands for the reporting
@@ -567,8 +596,9 @@ agent, or when `not_after` is more than 8 hours away, the longest the broker
 holds a route. Brig prints one line that says why.
 
 A run that cannot serve the lease's `nofire` server gets no tools from the
-relaxation. A sandbox started by such a run does not gain them when the server
-can be served again: stop it with `brig stop` and run it again.
+relaxation. The sandbox was started with the tools declared, and the approval of
+a target covers them. So the next run into it that can serve the server gets
+the tools, if the relaxation still holds, and a target is not asked again.
 
 The tool list of a running sandbox does not change by itself. After the
 relaxation ends, the agent keeps the added tools until the next `brig` call

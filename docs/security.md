@@ -2019,7 +2019,9 @@ What it does not do:
 - **An early end needs a fresh lease on the host.** While the host cannot get
   one, an approved route applies until the kept lease expires and the
   reporting agent ends it, or until `not_after`, whichever comes first. If
-  the agent is killed, `not_after` is what ends the route.
+  the agent is killed, `not_after` is what ends the route. The same holds when
+  the agent exits because it could not read the machine id, until the next run
+  starts an agent.
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.
