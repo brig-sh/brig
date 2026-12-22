@@ -53,7 +53,7 @@
 // or a credential revoke, which its lease's contain grant permits with no
 // person's consent. A create boots only under the policy its lease carries for
 // it, checked by digest, and leaves a record of the sandbox in sandboxes/
-// beside the journal. An exec is answered as not supported yet. It returns why
+// beside the journal. A kill or a credential revoke for its sandbox ends it. An exec is answered as not supported yet. It returns why
 // it ended, and an end that no restart can fix matches ErrNoRestart, for exit
 // status 78.
 //
