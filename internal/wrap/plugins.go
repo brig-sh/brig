@@ -196,7 +196,7 @@ func (c *Config) EnsureAgent(set creds.Set) error {
 		return err
 	}
 	c.installPlugins(set)
-	return nil
+	return c.ended()
 }
 
 // installPlugins installs the run's plugins in the guest, each once for each
@@ -214,6 +214,9 @@ func (c *Config) EnsureAgent(set creds.Set) error {
 func (c *Config) installPlugins(set creds.Set) {
 	deadline := time.Now().Add(pluginInstallsTimeout)
 	for _, pl := range c.Profile.Plugins {
+		if c.ended() != nil {
+			return
+		}
 		name, from := pl.Name, pl.Source()
 		left := time.Until(deadline)
 		if left <= 0 {
@@ -229,6 +232,7 @@ func (c *Config) installPlugins(set creds.Set) {
 		// for its own command.
 		spec.User = ""
 		spec.Timeout = limit + pluginExecGrace
+		spec.Ctx = c.ctx
 		out, err := c.Runtime.Output(spec)
 		end()
 		if err != nil {

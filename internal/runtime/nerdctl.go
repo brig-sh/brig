@@ -736,7 +736,13 @@ func (n *nerdctl) Probe(spec ExecSpec) bool {
 	if err != nil {
 		return false
 	}
-	cmd := exec.Command(n.bin, args...)
+	// A probe of a guest that still boots waits for its agent, and a run told
+	// to end must not wait with it.
+	ctx := spec.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, n.bin, args...)
 	cmd.Env = mergeEnv(telemetryEnv(false), envVals)
 	return cmd.Run() == nil
 }
