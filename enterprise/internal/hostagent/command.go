@@ -205,6 +205,31 @@ func decideAgain(prev CommandEntry, raw controlroom.Command) bool {
 	return false
 }
 
+// readOnlyNonces is a nonce store that records nothing, for a check of a
+// command that is decided for good later.
+type readOnlyNonces struct{ hoststmt.NonceStore }
+
+func (readOnlyNonces) Remember(string, time.Time) error { return nil }
+
+// mayAct reports whether raw is a command this host has yet to act on, for a
+// sandbox that began to be made at began: it verifies, was not answered
+// before, is no replay, and was not first issued for an earlier sandbox of the
+// name. It spends no nonce and writes nothing, as handle decides the command
+// again. A create is ended only on a command that passes, as one ended on a
+// command that is then refused would have been stopped by nobody.
+func (c *commander) mayAct(raw controlroom.Command, began time.Time) bool {
+	if prev, ok := findCommand(c.stateDir, c.deployment, raw.ID); ok && !decideAgain(prev, raw) {
+		return false
+	}
+	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
+	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	cmd, err := hoststmt.Check(stmt, sig, c.pub, c.expect, c.now(), readOnlyNonces{c.nonces})
+	return err == nil && !wrongBoot(cmd, bootInfo{BootedAt: began})
+}
+
 // resultOf is the result a journal line records. The first answer to a
 // command and every later one are built here from the same line, so a
 // redelivery is answered with exactly what was posted first.

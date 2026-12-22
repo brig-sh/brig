@@ -775,7 +775,13 @@ or in another containerd namespace or address than the agent's, is not
 confirmed, and nothing is stopped or removed. Creates, stops and removes
 run one at a time. A kill or credential revoke is not held in that order: it
 waits only for a command of its own sandbox that has already started, not for
-one still waiting its turn. Kills and credential revokes run one at a time
+one still waiting its turn. A kill or credential revoke ends a create in
+progress for its sandbox: after it the agent starts no delivery of secrets and
+no plugin install, removes what the create booted, and answers the create
+failed. The kill or revoke then runs on what is left. Neither can cut short an image
+pull or boot that the runtime has begun, so there it takes effect once the
+runtime returns. Only a kill or revoke that verifies, and that the agent has not
+answered before, ends a create. Kills and credential revokes run one at a time
 among themselves. The agent holds at most eight commands at once, not
 counting kills and credential revokes, which have a limit of eight of their
 own. A command past its limit is taken on a later poll. Exec is answered as not
