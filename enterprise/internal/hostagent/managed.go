@@ -75,9 +75,8 @@ type managedResult struct {
 	// leftBehind marks a create whose cleanup could not remove what it
 	// booted. It is journaled as done even while the agent stops, so a
 	// redelivery is answered from the journal: left accepted, the
-	// next agent would find brig's boot record gone with the failed remove,
-	// take the sandbox for another run's and drop the record that says which
-	// create booted it.
+	// next agent could find brig's boot record gone with the failed remove, and
+	// would then answer without saying why the create failed.
 	leftBehind bool
 	// contained marks a create that was not run again because a kill, a
 	// credential revoke or a remove of its sandbox came since it began. It too is
