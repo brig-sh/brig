@@ -83,7 +83,8 @@ func (l *loadedSandbox) filtered() bool {
 // set in place of any policy directory. It uses the runtime the agent found
 // when it started, which the agent held to the runtimes a managed host
 // supports, rather than detect one again from the profile: a profile that
-// names a runtime binary of its own is refused.
+// names a runtime binary of its own is refused, and so is an alias of a
+// profile.
 func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 	if o.rt == nil {
 		return nil, errors.New(noRuntime(o.rtErr).Detail)
@@ -95,6 +96,12 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 	t, ok := profile.Lookup(req.Profile)
 	if !ok {
 		return nil, fmt.Errorf("this host has no profile named %q", req.Profile)
+	}
+	if t.Name != req.Profile {
+		// The sandbox is named after the profile, not after the alias, so it
+		// would not be the one the command names. Said here, the reason is the
+		// alias and not a name that does not match.
+		return nil, fmt.Errorf("%q is an alias of the profile %s, and a create names the profile itself: use %s", req.Profile, t.Name, t.Name)
 	}
 	if t.RuntimeBin != "" {
 		return nil, fmt.Errorf("the profile %s names a runtime binary of its own, and a managed host starts sandboxes only with the runtime the agent was started with", req.Profile)
