@@ -1085,6 +1085,12 @@ is answered failed with the reason, and nothing is run. The agent never writes
 the values to disk and never puts them on a command line, so an exec that sets
 `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered failed: Brig can
 pass those to the runtime only on its command line.
+An exec that sets a name that changes how a host process runs is answered
+failed too, because a value reaches the guest through hull's environment on
+the host. Those names are the ones that start with `LD_`, `DYLD_`, `HULL_`,
+`BRIG_` or `MALLOC_`, and `GLIBC_TUNABLES`, `GODEBUG`, `GOTRACEBACK`, `GOGC`,
+`GOMEMLIMIT`, `GOMAXPROCS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and
+`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` in any letter case.
 
 Each exec runs under a supervisor, a process of its own that the agent starts.
 The agent goes on taking commands meanwhile, for the same sandbox too. A stop
