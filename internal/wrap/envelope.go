@@ -61,6 +61,10 @@ func (c *Config) envelope(set creds.Set) []envelopeRow {
 		// install and not of every run, and this is the row that tells the two
 		// apart for the person in front of it.
 		envelopeRow{"ISOLATION", c.isolationLine()},
+		// Under the isolation, because it is the rest of the same answer: that
+		// row says what stands between the guest and the host, this one says
+		// what the guest may use up on the host side of it.
+		envelopeRow{"BUDGETS", c.budgetsLine()},
 		// The workspace is mounted as the guest's home, read-write. The
 		// annotation is here rather than implied so a later read-only mount has
 		// a place to say so in the row it already has, instead of needing a new
@@ -162,6 +166,33 @@ func (c *Config) isolationLine() string {
 			" (no runtime, so brig cannot tell what a sandbox here would stand on)"
 	}
 	return c.Runtime.Isolation(c.backendSpec(c.hypervisor())).Line()
+}
+
+// budgets is which resource budgets the sandbox this run would boot has
+// enforced, asked of the runtime for the backend this run resolved to, the
+// one isolationLine names. Never nil, so `brig info --json` carries an empty
+// list rather than null, and a script reads "none" the same way every time.
+//
+// No runtime is no budget. That is the answer brig can stand behind: the
+// alternative is to name what a working install would enforce, which is the
+// claim this row exists not to make on evidence it does not have.
+func (c *Config) budgets() []runtime.Budget {
+	if c.Runtime == nil {
+		return []runtime.Budget{}
+	}
+	bs := c.Runtime.Budgets(c.backendSpec(c.hypervisor()))
+	if bs == nil {
+		return []runtime.Budget{}
+	}
+	return bs
+}
+
+// budgetsLine is the BUDGETS row: budgets, in words when there are none.
+func (c *Config) budgetsLine() string {
+	if c.Runtime == nil {
+		return "none (no runtime, so brig cannot tell)"
+	}
+	return runtime.BudgetsLine(c.budgets(), c.Runtime.Kind())
 }
 
 // verifyLine is the VERIFY row: whether the guest image and the kernel it boots

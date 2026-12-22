@@ -949,3 +949,9 @@ func TestGuestFileReplaceScriptRefusesADirectoryAtTheTarget(t *testing.T) {
 		})
 	}
 }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (r *hullRecorder) Budgets(runtime.RunSpec) []runtime.Budget { return nil }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (r *nerdctlRecorder) Budgets(runtime.RunSpec) []runtime.Budget { return nil }

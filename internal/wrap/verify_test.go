@@ -764,3 +764,6 @@ func TestATimedOutBootAssetsResolveFollowsTheUnresolvedRule(t *testing.T) {
 		t.Errorf("require: %v", err)
 	}
 }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (v verifyRuntime) Budgets(runtime.RunSpec) []runtime.Budget { return nil }

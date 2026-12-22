@@ -205,6 +205,32 @@ func (h *hull) Isolation(spec RunSpec) Isolation {
 	return Isolation{Boundary: BoundaryVM, Detail: fmt.Sprintf("hull, %s backend, rootfs %s", hv, rootfs)}
 }
 
+// Budgets asks the hull on this machine which budgets it enforces, from the
+// capabilities.budgets section of its `version --json`. A hull with no such
+// section, or whose report brig could not read, enforces none. The same
+// binary answers on every backend, so spec is not read yet.
+func (h *hull) Budgets(RunSpec) []Budget {
+	r, ok := budgetReportOf(h.bin)
+	if !ok {
+		return nil
+	}
+	var bs []Budget
+	for _, b := range []struct {
+		on     bool
+		budget Budget
+	}{
+		{r.Tasks, BudgetTasks},
+		{r.Disk, BudgetDisk},
+		{r.StdoutBytes, BudgetStdout},
+		{r.WallTime, BudgetWallTime},
+	} {
+		if b.on {
+			bs = append(bs, b.budget)
+		}
+	}
+	return bs
+}
+
 // linuxHullIsolation is the ISOLATION row of hull on Linux. See Isolation.
 func linuxHullIsolation(spec RunSpec) Isolation {
 	if !spec.GenericBoot {

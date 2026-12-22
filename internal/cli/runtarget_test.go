@@ -879,3 +879,6 @@ func TestATargetsChangedPluginAsksAgainAndInstalls(t *testing.T) {
 		t.Errorf("installed %q, want %q", rt.installs, want)
 	}
 }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (r *targetRuntime) Budgets(runtime.RunSpec) []runtime.Budget { return nil }

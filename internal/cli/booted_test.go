@@ -151,3 +151,6 @@ func TestTheBootedHookIsToldOnceWhenAnUnhealthyGuestIsRestarted(t *testing.T) {
 		t.Errorf("the hook was told %+v for one restart, want one call", told)
 	}
 }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (r *reportingRuntime) Budgets(runtime.RunSpec) []runtime.Budget { return nil }

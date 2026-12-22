@@ -516,6 +516,23 @@ type Runtime interface {
 	// that silently reported nothing would be read as a sandbox with no
 	// boundary worth naming.
 	Isolation(spec RunSpec) Isolation
+	// Budgets reports which of Budgets a sandbox this runtime boots for spec
+	// would have enforced: none, some or all of them, in the order Budgets
+	// lists them. spec is the same partial spec Isolation takes, because the
+	// answer belongs to a runtime and a backend together, as a Capability
+	// record's does.
+	//
+	// Nil is the answer whenever nothing confirms a budget. A probe that
+	// failed, could not run or printed something brig cannot read confirms
+	// nothing, and so reports no budget. Reporting support from a failed
+	// probe is the mistake gatewayEnforcesOn once made: a row that names a
+	// bound nothing enforces is read as protection someone then relies on.
+	//
+	// On the interface, as Isolation is, so that every runtime answers. An
+	// optional interface would read a runtime that never implemented it as
+	// one with no budget, which is the right answer today and a silent wrong
+	// one the day a runtime enforces a budget brig forgot to ask it about.
+	Budgets(spec RunSpec) []Budget
 	// Running reports whether a sandbox of this name is up, and returns an
 	// error when it could not find out at all.
 	//
