@@ -225,11 +225,11 @@ func (m *managedCommander) firstBegan(cmd hoststmt.ManagedCommand, accepted time
 }
 
 // beginCreate notes a create of sandbox, begun at began, as in progress. The
-// caller has not waited for actMu yet: a kill that comes while the create waits
-// there must find it, or it would be refused as of an unknown sandbox and the
-// create would then boot. It returns nil when a create of the sandbox is noted
-// already, which stays: a kill must end that one, and a sandbox has one entry.
-// Once the deployment refused the host, the create it notes has
+// caller has not waited for actMu yet: a kill that comes while the create
+// waits there must find it, or it would be refused as of an unknown sandbox
+// and the create would then boot. It returns nil when a create of the sandbox
+// is noted already, which stays: a kill must end that one, and a sandbox has
+// one entry. Once the deployment refused the host, the create it notes has
 // already ended.
 func (m *managedCommander) beginCreate(sandbox string, began time.Time) *runningCreate {
 	r := &runningCreate{began: began}
@@ -281,12 +281,13 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 	return m.creating[sandbox]
 }
 
-// endCreate ends the create, in progress or still waiting its turn, of the sandbox that raw, a kill or a
-// credential revoke, names. The runtime lists that sandbox from its boot on,
-// while the create can still wait minutes for its guest and its plugin
-// installs, holding the sandbox's lock. A kill that waited for all of that took
-// effect only after the guest held its secrets. The create fails, removes what
-// it booted, and gives up the lock. raw is verified first.
+// endCreate ends the create, in progress or still waiting its turn, of the
+// sandbox that raw, a kill or a credential revoke, names. The runtime lists
+// that sandbox from its boot on, while the create can still wait minutes for
+// its guest and its plugin installs, holding the sandbox's lock. A kill that
+// waited for all of that took effect only after the guest held its secrets.
+// The create fails, removes what it booted, and gives up the lock. raw is
+// verified first.
 func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) {
 	r := m.createOf(sandbox)
 	if r == nil || !m.host.mayAct(raw, r.began) {
@@ -546,8 +547,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// The agent was told to stop while the command waited its turn. It only
 	// lets a command already started finish: this one has not, and the
 	// deployment delivers it again to the next agent. One that expired
-	// meanwhile runs nothing, and is answered so below, and so is a create that
-	// a kill ended meanwhile: the next agent must not boot it.
+	// meanwhile runs nothing, and is answered so below, and so is a create
+	// that a kill ended meanwhile: the next agent must not boot it.
 	if queued && !expired && ctx.Err() != nil && creating.ended() == nil {
 		m.logf("did not run managed command %s: the agent is stopping", id)
 		return
@@ -557,7 +558,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	switch {
 	case seen && cmd.Kind == hoststmt.ManagedCreate:
 		// Accepted, and never done: the agent died first, the request for its
-		// lease had no answer, or the gate closed before its boot. The runtime says how far the create got.
+		// lease had no answer, or the gate closed before its boot. The runtime
+		// says how far the create got.
 		res = m.reconcileCreate(ctx, cmd, record, prev.Time)
 	case seen && (!acts || expired):
 		// Accepted, and the agent died before it was done. An exec is
@@ -594,8 +596,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	releaseAct()
 	if res.unanswered && !killed && ctx.Err() == nil {
 		// Journaled as done, one lease request that failed, or a lease that
-		// expired during the load, would answer the command for good. It stays accepted, and is reconciled when the
-		// deployment delivers it again, which it does until it has an answer.
+		// expired during the load, would answer the command for good. It stays
+		// accepted, and is reconciled when the deployment delivers it again,
+		// which it does until it has an answer.
 		m.logf("managed command %s: %s %s, left unfinished until it is delivered again: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
 		return
 	}
@@ -634,10 +637,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 // refuseSecondCreate answers a create of a sandbox that another create is in
 // progress or waiting its turn for. It is refused rather than made to wait: it
 // would find the name taken after a create that worked, and after one that a
-// kill ended it would boot what the kill was for. It is journaled as done, so a
-// redelivery does not run it either. One that an agent accepted before is left
-// for its next delivery instead: what it booted then may be running, and only
-// reconcileCreate can say.
+// kill ended it would boot what the kill was for. It is journaled as done, so
+// a redelivery does not run it either. One that an agent accepted before is
+// left for its next delivery instead: what it booted then may be running, and
+// only reconcileCreate can say.
 func (m *managedCommander) refuseSecondCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, seen bool) {
 	if seen || !m.permitted() {
 		m.logf("did not run managed command %s: another create of %s is in progress", cmd.Command, cmd.Sandbox)
