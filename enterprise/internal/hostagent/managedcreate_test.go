@@ -771,6 +771,8 @@ func TestManagedCreateWaitsForALeaseThatCouldNotBeHad(t *testing.T) {
 			c.mr.hang = false
 			c.mr.mu.Unlock()
 			c.leaseWith(policyEntry("web", 1, webSpec))
+			// The failed request keeps the next one back until then.
+			c.clock.add(renewRetryMin)
 			// A delivery is dropped while the last one is still in flight, so
 			// it is delivered as the deployment does, until it is answered.
 			ok := waitFor(t, func() bool {
@@ -2312,5 +2314,54 @@ func TestManagedRefusalMetByARequestEndsEveryCreate(t *testing.T) {
 		if !errors.Is(r.ended(), errHostRefused) {
 			t.Errorf("the create %s ended with %v, want the refusal", name, r.ended())
 		}
+	}
+}
+
+// Creates share one back-off after a lease request that failed: within it a
+// second create, and the first delivered again, are left unanswered without a
+// request of their own. Once it is over, the next one asks.
+func TestManagedCreatesShareTheGapAfterAFailedLeaseRequest(t *testing.T) {
+	c := newCreateEnv(t)
+	done, cancel := c.start(t)
+	if !waitFor(t, func() bool { return c.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", c.out)
+	}
+	c.mr.answer(http.StatusServiceUnavailable, `{"error":{"code":"signing_unavailable"}}`)
+	first, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	now := c.clock.now()
+	stmt := managedStmtArgs(cid("c2"), hoststmt.ManagedCreate, "build-2",
+		createArgs("policy:web", 1, specDigest(webSpec)), now, now.Add(10*time.Minute))
+	unfinished := func(id string, n int) func() bool {
+		return func() bool { return c.count("managed command "+id+": create") == n }
+	}
+	for i, d := range []struct {
+		id  string
+		cmd controlroom.Command
+		n   int
+	}{
+		{cid("c1"), first, 1},
+		{cid("c2"), delivered(cid("c2"), stmt, c.signer.Sign(stmt)), 1},
+		{cid("c1"), first, 2},
+	} {
+		c.deliver(d.cmd)
+		if !waitFor(t, unfinished(d.id, d.n)) {
+			t.Fatalf("delivery %d was not left unfinished:\n%s", i, c.out)
+		}
+	}
+	if n := c.mr.requests(); n != 2 {
+		t.Errorf("%d lease requests, want the agent's first and one for all the creates", n)
+	}
+	if got := c.results(); len(got) != 0 {
+		t.Errorf("a create was answered: %+v", got)
+	}
+	c.clock.add(renewRetryMin)
+	// Dropped while its last delivery is still in flight, so delivered as the
+	// deployment does, on each poll.
+	if !waitFor(t, func() bool { c.deliver(first); return c.mr.requests() == 3 }) {
+		t.Errorf("%d lease requests after the gap, want one more\n%s", c.mr.requests(), c.out)
+	}
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
 	}
 }
