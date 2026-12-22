@@ -13,9 +13,11 @@ import (
 
 // sandboxOps runs a managed host's stop and remove the way brig stop and
 // brig rm do for a sandbox name: through wrap.Config's Stop and Remove, so
-// the session tokens are withdrawn, the boot is marked ended and, for a
-// remove, what brig keeps for the sandbox on the host goes with it. Each
-// then reads the runtime back, and only the read-back confirms.
+// the session tokens are withdrawn and, for a remove, what brig keeps for the
+// sandbox on the host goes with it. Unlike those commands, neither marks the
+// boot ended: a mark would let the next run lift a revocation the deployment
+// made for that boot, and a kill leaves none either. Each then reads the
+// runtime back, and only the read-back confirms.
 type sandboxOps struct {
 	// rt is the runtime the agent found when it started, and rtErr why it
 	// found none.
@@ -25,8 +27,9 @@ type sandboxOps struct {
 }
 
 // config is the wrap.Config brig stop and brig rm would build for sandbox,
-// with only what those two read: the name and the runtime. Its warnings go
-// to the agent log. ok is false, with the read-back to answer, when there is
+// with only what those two read: the name and the runtime. KeepBoot, which
+// brig stop and brig rm never set, is the one difference. Its warnings go to
+// the agent log. ok is false, with the read-back to answer, when there is
 // no runtime to drive.
 func (o sandboxOps) config(sandbox string) (cfg *wrap.Config, rb readBack, ok bool) {
 	if o.rt == nil {
@@ -36,7 +39,7 @@ func (o sandboxOps) config(sandbox string) (cfg *wrap.Config, rb readBack, ok bo
 	if !isFull {
 		return nil, readBack{State: stateUnknown, Detail: "the runtime found on this host cannot be driven to stop or remove a sandbox"}, false
 	}
-	return &wrap.Config{VMName: sandbox, Runtime: full, Err: logWriter(o.logf), NoTerminal: true}, readBack{}, true
+	return &wrap.Config{VMName: sandbox, Runtime: full, Err: logWriter(o.logf), NoTerminal: true, KeepBoot: true}, readBack{}, true
 }
 
 // stop stops the sandbox. One already stopped, or not there, confirms: that

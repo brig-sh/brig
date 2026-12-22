@@ -801,7 +801,9 @@ stops or removes the sandbox because you asked: `brig stop`, `brig rm`,
 `brig rm --all`, or `brig run --target <name> --recreate`. The first run
 after that lifts the revocation. A guest that powers itself off, a stop
 that the runtime or a host agent makes, and a restart that Brig makes on
-its own do not end the boot, and the revocation stays.
+its own do not end the boot, and the revocation stays. Like a kill, a
+managed stop or remove, which the Control Room sends to a managed host,
+does not end the boot, so a revocation for that boot stays.
 
 The guest home outlives the boot. What the contained guest wrote there
 runs again in the next boot, which gets its credentials once the

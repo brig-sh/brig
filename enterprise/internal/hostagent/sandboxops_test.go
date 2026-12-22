@@ -184,3 +184,49 @@ func TestSandboxOpsRefuseASandboxOfAnotherPlace(t *testing.T) {
 		}
 	}
 }
+
+// A managed stop or remove does not end the boot, as a kill does not: a mark
+// would let the next run lift a revocation the deployment made for that boot,
+// on a home the contained guest could write to. The mark of an earlier boot
+// is left as it was, and none is made where there was none.
+func TestAManagedStopOrRemoveDoesNotEndTheBoot(t *testing.T) {
+	marked := []byte(`{"` + managedSandbox + `":{"at":"2026-01-01T00:00:00Z","boot":"2025-12-31T00:00:00Z"}}`)
+	for _, op := range []string{"stop", "remove"} {
+		for name, before := range map[string][]byte{"no mark": nil, "an earlier mark": marked} {
+			t.Run(op+"/"+name, func(t *testing.T) {
+				state := t.TempDir()
+				t.Setenv("BRIG_STATE_DIR", state)
+				t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+				boots := []byte(`{"` + managedSandbox + `":{"bootedAt":"2026-01-02T03:04:05Z"}}`)
+				if err := os.WriteFile(filepath.Join(state, "boots.json"), boots, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				ended := filepath.Join(state, "ended.json")
+				if before != nil {
+					if err := os.WriteFile(ended, before, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rt := &opsRuntime{kind: "hull"}
+				o := sandboxOps{rt: rt, logf: t.Logf}
+				act := o.stop
+				if op == "remove" {
+					act = o.remove
+				}
+				if rb := act(managedSandbox); !rb.Confirmed || !slices.Contains(rt.acted, op+" "+managedSandbox) {
+					t.Fatalf("read-back %+v after %q, want the %s run and confirmed", rb, rt.acted, op)
+				}
+				after, err := os.ReadFile(ended)
+				if before == nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("a managed %s wrote ended.json: %s, %v", op, after, err)
+					}
+					return
+				}
+				if err != nil || !bytes.Equal(after, before) {
+					t.Errorf("a managed %s changed ended.json to %s, %v", op, after, err)
+				}
+			})
+		}
+	}
+}

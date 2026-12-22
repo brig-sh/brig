@@ -772,10 +772,13 @@ lease's `contain` grant permits with no consent asked, as no person owns the
 machine. On this version a managed stop or remove acts on any Brig sandbox with
 that runtime name. A stop or remove of a sandbox that Brig records on another
 runtime, or in another containerd namespace or address than the agent's, is
-not confirmed, and nothing is stopped or removed. Stops and removes run
-one at a time. A kill or credential revoke is not held in that order: it
-waits only for a stop or remove of its own sandbox that has already started,
-not for one still waiting its turn. Kills and credential revokes run one at a
+not confirmed, and nothing is stopped or removed. A managed stop or remove,
+like a kill, does not end the boot of the sandbox, so a credential revoke for
+that boot stays in force when the sandbox is run again. See
+[A revocation for one boot](broker.md#a-revocation-for-one-boot). Stops and
+removes run one at a time. A kill or credential revoke is not held in that
+order: it waits only for a stop or remove of its own sandbox that has already
+started, not for one still waiting its turn. Kills and credential revokes run one at a
 time among themselves. The agent holds at most eight commands at
 once, not counting kills and credential revokes, which have a limit of eight
 of their own. A command past its limit is taken on a later poll. Create and
