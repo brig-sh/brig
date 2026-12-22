@@ -1515,29 +1515,76 @@ func TestManagedCreateKeepsANarrowerLeaseAndBootsNothing(t *testing.T) {
 }
 
 // The gate is checked again after the load, just before the boot: a renewal
-// that takes manage away meanwhile leaves the create policy_not_loaded, with
-// nothing started and no record written.
+// that takes manage away meanwhile, or a lease that expires with no renewal,
+// starts nothing and writes no record. The closed gate says nothing of the
+// policy, so the create is left accepted and unanswered, as one that meets it
+// before its turn is, and boots when it is delivered again under an open gate.
 func TestManagedCreateChecksTheGateAtTheBoot(t *testing.T) {
-	c := newCreateEnv(t)
-	c.leaseWith(policyEntry("web", 1, webSpec))
-	c.alter = func(*loadedSandbox) {
-		c.mr.grant(hostlease.CapabilityReport, hostlease.CapabilityContain)
-		c.clock.add(31 * time.Minute)
-		if !waitFor(t, func() bool { return c.logged("the gate is closed: the managed lease does not grant") }) {
-			t.Errorf("the renewal did not close the gate:\n%s", c.out)
-		}
-	}
-	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
-	c.deliver(cmd)
-	c.runUntil(t, func() bool { return len(c.results()) == 1 })
-	if got := managedPayload(t, c.results()[0]); got.Confirmed || got.Result.Failure != failurePolicyNotLoaded {
-		t.Errorf("result %s, want failed with policy_not_loaded", c.results()[0].raw)
-	}
-	if loads, started := c.counts(); loads != 1 || started != 0 {
-		t.Errorf("%d loads and %d starts, want one load and no start", loads, started)
-	}
-	if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
-		t.Error("a record was written for a sandbox that was not started")
+	for name, tc := range map[string]struct {
+		shut   func(*createEnv)
+		after  time.Duration
+		closed string
+	}{
+		"lost a grant": {func(c *createEnv) { c.mr.grant(hostlease.CapabilityReport, hostlease.CapabilityContain) },
+			31 * time.Minute, "the gate is closed: the managed lease does not grant"},
+		"expired": {func(c *createEnv) { c.mr.answer(http.StatusBadGateway, "") },
+			61 * time.Minute, "the gate is closed: no unexpired managed lease"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			var once sync.Once
+			c.alter = func(*loadedSandbox) {
+				once.Do(func() {
+					tc.shut(c)
+					c.clock.add(tc.after)
+					if !waitFor(t, func() bool { return c.logged(tc.closed) }) {
+						t.Errorf("the gate did not close:\n%s", c.out)
+					}
+				})
+			}
+			now := c.clock.now()
+			stmt := managedStmtArgs(cid("c1"), hoststmt.ManagedCreate, "build-1",
+				createArgs("policy:web", 1, specDigest(webSpec)), now, now.Add(3*time.Hour))
+			cmd := delivered(cid("c1"), stmt, c.signer.Sign(stmt))
+			done, cancel := c.start(t)
+			c.deliver(cmd)
+			if !waitFor(t, func() bool { return c.logged("left unfinished until it is delivered again") }) {
+				t.Fatalf("the create was not left unfinished: %+v\n%s", c.results(), c.out)
+			}
+			if got := c.results(); len(got) != 0 {
+				t.Errorf("the create was answered: %+v", got)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 1 || lines[0].State != managedAccepted {
+				t.Errorf("journal = %+v, want the accepted line alone", lines)
+			}
+			if loads, started := c.counts(); loads != 1 || started != 0 {
+				t.Errorf("%d loads and %d starts, want one load and no start", loads, started)
+			}
+			if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+				t.Error("a record was written for a sandbox that was not started")
+			}
+
+			c.mr.answer(0, "")
+			c.mr.grant()
+			c.clock.add(31 * time.Minute)
+			ok := waitFor(t, func() bool {
+				if len(c.results()) == 0 {
+					c.deliver(cmd)
+				}
+				return len(c.results()) > 0
+			})
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("the create was never answered:\n%s", c.out)
+			}
+			if got := managedPayload(t, c.results()[0]); !got.Confirmed {
+				t.Errorf("result %s, want confirmed under the open gate", c.results()[0].raw)
+			}
+		})
 	}
 }
 

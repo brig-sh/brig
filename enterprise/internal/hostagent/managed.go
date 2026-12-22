@@ -68,7 +68,8 @@ type managedResult struct {
 	Result    managedRecord `json:"result"`
 
 	// unanswered marks a create that failed for want of an answer from the
-	// deployment, and says nothing of the create itself. It is neither
+	// deployment, or because the gate closed before its boot, which says
+	// nothing of the create itself. It is neither
 	// journaled as done nor posted, so the next delivery runs it again.
 	unanswered bool
 	// leftBehind marks a create whose cleanup could not remove what it
@@ -542,8 +543,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	var res managedResult
 	switch {
 	case seen && cmd.Kind == hoststmt.ManagedCreate:
-		// Accepted, and never done: the agent died first, or the request for
-		// its lease had no answer. The runtime says how far the create got.
+		// Accepted, and never done: the agent died first, the request for its
+		// lease had no answer, or the gate closed before its boot. The runtime says how far the create got.
 		res = m.reconcileCreate(ctx, cmd, record, prev.Time)
 	case seen && (!acts || expired):
 		// Accepted, and the agent died before it was done. An exec is
@@ -579,8 +580,8 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// not wait for the deployment to answer.
 	releaseAct()
 	if res.unanswered && ctx.Err() == nil {
-		// Journaled as done, one lease request that failed would answer the
-		// command for good. It stays accepted, and is reconciled when the
+		// Journaled as done, one lease request that failed, or a lease that
+		// expired during the load, would answer the command for good. It stays accepted, and is reconciled when the
 		// deployment delivers it again, which it does until it has an answer.
 		m.logf("managed command %s: %s %s, left unfinished until it is delivered again: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
 		return

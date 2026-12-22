@@ -395,16 +395,18 @@ func (m *managedCommander) sandboxState(sandbox string) (present bool, state str
 
 // stillLeased is why a create must not boot under p any more, or "" when the
 // lease held now is unexpired, grants what the gate needs and carries p with
-// its digest. The lease is read once, so all of that is of one lease.
-func (m *managedCommander) stillLeased(p hoststmt.ManagedPolicy) string {
+// its digest. The lease is read once, so all of that is of one lease. closed
+// is whether the gate is what closed: that says nothing of the policy, and
+// handleManaged leaves a command that meets it earlier unanswered too.
+func (m *managedCommander) stillLeased(p hoststmt.ManagedPolicy) (why string, closed bool) {
 	l, ok := m.lease()
 	if !ok || l.Expired(m.now()) || !grantsAll(l) {
-		return "the managed lease held now has expired or does not grant report, contain and manage"
+		return "the managed lease held now has expired or does not grant report, contain and manage", true
 	}
 	if _, err := l.SandboxPolicy(p.Ref, p.Revision, p.Digest); err != nil {
-		return fmt.Sprintf("the managed lease held now does not carry %s revision %d with digest %s", p.Ref, p.Revision, p.Digest)
+		return fmt.Sprintf("the managed lease held now does not carry %s revision %d with digest %s", p.Ref, p.Revision, p.Digest), false
 	}
-	return ""
+	return "", false
 }
 
 // taken is why a create must not start sandbox, or "" when the runtime lists
@@ -449,6 +451,9 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		r.Failure = failurePolicyNotLoaded
 		return managedResult{Detail: detail + "; nothing was started", Result: r}
 	}
+	unanswered := func(detail string) managedResult {
+		return managedResult{Detail: detail + "; nothing was started", Result: record, unanswered: true}
+	}
 	a := cmd.Create
 	if a.Policy == nil {
 		return notLoaded("the create names no policy, and a managed host starts no sandbox without one")
@@ -463,9 +468,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		return fail("%s; nothing was started", err)
 	}
 	if errors.Is(err, errNoLeaseAnswer) {
-		r := fail("%s; nothing was started", err)
-		r.unanswered = true
-		return r
+		return unanswered(err.Error())
 	}
 	if err != nil {
 		return notLoaded(err.Error())
@@ -534,7 +537,10 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	// since that grants less, or no longer carries the policy. A create that
 	// waited its turn or loaded slowly must not boot after the deployment took
 	// its permission or its policy away.
-	if why := m.stillLeased(*a.Policy); why != "" {
+	switch why, closed := m.stillLeased(*a.Policy); {
+	case closed:
+		return unanswered(why)
+	case why != "":
 		return notLoaded(why)
 	}
 	// not_after was judged when the create took its turn. A lease request and
