@@ -790,6 +790,57 @@ func TestManagedLeaserKeepsTheLaterIssuedLease(t *testing.T) {
 	}
 }
 
+// A renewal issued before the lease held, as after the deployment's clock
+// stepped back, is not kept, and the next one waits for the back-off rather
+// than for the next tick. The back-off grows while that goes on, and a lease
+// that is kept clears it.
+func TestManagedLeaserBacksOffAfterAnOlderRenewal(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	step := func(after time.Duration, want int, when string) {
+		t.Helper()
+		s.clock.add(after)
+		if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil {
+			t.Fatal(err)
+		}
+		if n := s.mr.requests(); n != want {
+			t.Fatalf("%d requests %s, want %d", n, when, want)
+		}
+	}
+	step(0, 1, "for the first lease")
+	first := ml.kept.IssuedAt
+	s.mr.mu.Lock()
+	s.mr.behind = 40 * time.Minute
+	s.mr.mu.Unlock()
+	step(31*time.Minute, 2, "at half life")
+	if !ml.kept.IssuedAt.Equal(first) || !ml.usable(s.clock.now()) {
+		t.Fatalf("the lease held was issued at %s, want the first one, at %s", ml.kept.IssuedAt, first)
+	}
+	step(time.Second, 2, "on the next tick")
+	step(renewRetryMin, 3, "once the back-off passed")
+	step(renewRetryMin, 3, "within the longer back-off")
+	step(renewRetryMin, 4, "once the longer back-off passed")
+
+	// What keep does alone: a lease it drops leaves the back-off as it was.
+	next, backoff := ml.nextTry, ml.backoff
+	older := ml.kept
+	older.IssuedAt = older.IssuedAt.Add(-time.Minute)
+	ml.mu.Lock()
+	ml.keep(s.clock.now(), s.deployment, older)
+	ml.mu.Unlock()
+	if !ml.nextTry.Equal(next) || ml.backoff != backoff || next.IsZero() {
+		t.Errorf("next try %s after %s, want %s after %s as before", ml.nextTry, ml.backoff, next, backoff)
+	}
+
+	s.mr.mu.Lock()
+	s.mr.behind = 0
+	s.mr.mu.Unlock()
+	step(4*renewRetryMin, 5, "once the deployment's clock is right")
+	if !ml.nextTry.IsZero() || ml.backoff != 0 || !ml.kept.IssuedAt.After(first) {
+		t.Errorf("next try %s after %s, want the new lease held with no back-off", ml.nextTry, ml.backoff)
+	}
+}
+
 // Each refusal that ends the agent closes the gate in memory at once, and a
 // lease the deployment signed before it that arrives after it is not taken,
 // in memory or on disk.

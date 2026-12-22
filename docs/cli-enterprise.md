@@ -760,6 +760,8 @@ While it holds no unexpired lease that grants `report`, `contain` and
 seconds, doubling up to 10 minutes. It logs each change of that state once.
 A renewal the Control Room is slow to answer holds up no kill, poll or create:
 until its answer comes, the agent goes by the lease it holds.
+A renewal that was issued before the lease it holds, as after the Control Room's
+clock stepped back, is not kept, and the agent asks again on that same back-off.
 If the deployment refuses a heartbeat, the agent logs that and asks for a lease
 at once. While the heartbeats after it are refused too, it does neither again:
 it asks on the usual schedule and back-off. It asks at once in the same way for
@@ -871,9 +873,9 @@ nothing and does not answer, as below. When the request brings no lease,
 because it timed out, the Control Room was out of reach or it answered another
 error, the agent starts nothing and does not answer: the command stays accepted
 in the journal, and the create runs again when the Control Room delivers it
-again, while it is still valid. After a request that failed, creates and
-renewals share one back-off of 30 seconds, doubling up to 10 minutes. A create
-that needs a new lease within it is left unanswered in the same way, and no
+again, while it is still valid. After a request that failed, or a renewal that
+was not kept, creates and renewals share one back-off of 30 seconds, doubling up
+to 10 minutes. A create that needs a new lease within it is left unanswered in the same way, and no
 request is made for it. It never takes another policy, or another revision, in
 its place, and a create that names no policy is answered `policy_not_loaded`,
 as is one for a policy that holds anything but egress rules, whose egress has

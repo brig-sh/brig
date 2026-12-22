@@ -4,6 +4,7 @@
 package hostagent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -211,20 +212,23 @@ func (m *managedLeaser) current() (hostlease.ManagedLease, bool) {
 // one that grants less is kept. A held lease that has expired allows nothing,
 // so any unexpired lease replaces it: after the deployment's clock stepped
 // back, every lease it signs is issued earlier, and an order that still held
-// would drop each one until a restart. Once a refusal ended the agent, no
-// lease is kept, and the one returned is empty. The caller holds m.mu.
+// would drop each one until a restart. A lease that is not kept leaves the
+// back-off as it was, since the lease held is no fresher for it. Once a refusal
+// ended the agent, no lease is kept, and the one returned is empty. The caller
+// holds m.mu.
 func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.ManagedLease) hostlease.ManagedLease {
 	if m.ended {
 		return hostlease.ManagedLease{}
 	}
 	// A request succeeded, so one an askNow wanted is done.
-	m.now, m.backoff, m.nextTry, m.failing = false, 0, time.Time{}, ""
+	m.now, m.failing = false, ""
 	m.answers++
 	if m.held(now) && (l.IssuedAt.Before(m.kept.IssuedAt) ||
 		l.IssuedAt.Equal(m.kept.IssuedAt) && grantsAll(l) && !grantsAll(m.kept)) {
 		m.note(now)
 		return m.kept
 	}
+	m.backoff, m.nextTry = 0, time.Time{}
 	m.kept, m.have = l, true
 	if err := m.leases.AcceptManaged(deployment, l); err != nil {
 		m.logf("could not keep the managed lease: %v", err)
@@ -252,9 +256,10 @@ func endsAgent(err error) bool {
 var errLeaseGrantsLess = errors.New("the lease held does not grant report, contain and manage")
 
 // fetchNow asks the deployment for a lease at once, whatever the age of the
-// one held, unless the back-off after a request that failed says to wait: an
-// unanswered create is delivered again every few seconds, and a lease route
-// that fails must not get a request for each. It then fails at once, and a
+// one held, unless the back-off after a request that failed, or that brought
+// step only an older lease, says to wait: an unanswered create is delivered
+// again every few seconds, and a lease route that fails must not get a request
+// for each. It then fails at once, and a
 // request of its own that fails sets the back-off too. It keeps any that is
 // unexpired, as step does, and returns it when it grants what the gate needs.
 // One that grants less is kept, which closes the gate, and is
@@ -271,7 +276,7 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 	wait, next := now.Before(m.nextTry), m.nextTry
 	m.mu.Unlock()
 	if wait {
-		return hostlease.ManagedLease{}, fmt.Errorf("the last lease request failed, and the agent does not ask again before %s", next.UTC().Format(time.RFC3339))
+		return hostlease.ManagedLease{}, fmt.Errorf("the last lease request brought no new lease, and the agent does not ask again before %s", next.UTC().Format(time.RFC3339))
 	}
 	l, err := hostlease.FetchManagedLease(ctx, m.deps, rec)
 	if err == nil && l.Expired(now) {
@@ -309,8 +314,8 @@ func (m *managedLeaser) fetchNow(ctx context.Context, now time.Time, rec hostlea
 }
 
 // backOff sets when a lease may be asked for again after a request at now
-// failed: renewRetryMin later, and twice as long after each failure in a row,
-// never more than renewRetryMax. A second request that was out when the first
+// failed, or brought step a lease that was not kept: renewRetryMin later, and
+// twice as long after each such request in a row, never more than renewRetryMax. A second request that was out when the first
 // one failed is the same failure and does not double it. The caller holds
 // m.mu.
 func (m *managedLeaser) backOff(now time.Time) {
@@ -395,7 +400,16 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		m.logf("%s; exiting", errGrantedAfterRefusal)
 		return errGrantedAfterRefusal
 	case err == nil:
+		alone := m.answers == answers
 		held := m.keep(now, rec.Deployment, l)
+		if alone && !bytes.Equal(held.Statement, l.Statement) {
+			// The lease held stays, and when it is past its half life the next
+			// tick would ask again, and each one after it, until that lease
+			// expires. When a create's
+			// request brought the lease held meanwhile, it is a new one, and a
+			// back-off would only hold up the next create that needs another.
+			m.backOff(now)
+		}
 		m.logf("renewed the managed lease until %s", held.ExpiresAt.UTC().Format(time.RFC3339))
 		return nil
 	case errors.Is(err, hostlease.ErrRevoked):
