@@ -802,7 +802,7 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 		state     string // what the runtime lists; "" is nothing
 		recordFor string // the command the record names; "" is no record
 		started   bool   // the record is marked started
-		boot      string // "other" is a boot of another run, "none" one the record does not hold
+		boot      string // "other" is a boot of another run, "none" one the record does not hold, "unrecorded" one brig holds no time for
 		advance   time.Duration
 		confirmed bool
 		removed   bool
@@ -821,6 +821,10 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 		{name: "stopped, booted by another run", state: "exited", recordFor: "c1", started: true, boot: "other"},
 		{name: "running, no boot recorded", state: "running", recordFor: "c1", boot: "none"},
 		{name: "nothing there, no boot recorded", recordFor: "c1", boot: "none", confirmed: true, starts: 1},
+		// After a crash the record's boot time shows only that this create
+		// booted a sandbox of the name once: with no time in brig's records,
+		// the one there now may be another run's.
+		{name: "running, brig holds no boot time", state: "running", recordFor: "c1", boot: "unrecorded"},
 		{name: "stopped and recorded, expired", state: "exited", recordFor: "c1", advance: time.Hour, removed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -838,7 +842,7 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 			}
 			// What the runtime lists booted a minute ago, by brig's records.
 			at := now.Add(-time.Minute)
-			if tc.state != "" {
+			if tc.state != "" && tc.boot != "unrecorded" {
 				c.boots[managedSandbox] = bootInfo{BootedAt: at}
 			}
 			switch tc.boot {
