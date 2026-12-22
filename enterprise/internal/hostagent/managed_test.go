@@ -456,8 +456,12 @@ func TestManagedUnverifiedIsAnsweredFailedAndNotRun(t *testing.T) {
 			t.Errorf("%s carries refused: %s", r.id, r.raw)
 		}
 	}
-	if r := m.results()[0]; r.payload.Result.Op != hoststmt.ManagedStop || r.payload.Result.Nonce != nonceOf(t, good) {
-		t.Errorf("the refusal does not name what the statement claimed: %s", r.raw)
+	// The two run in goroutines of their own, so they are answered in either
+	// order.
+	for _, r := range m.results() {
+		if r.id == cid("bad-sig") && (r.payload.Result.Op != hoststmt.ManagedStop || r.payload.Result.Nonce != nonceOf(t, good)) {
+			t.Errorf("the refusal does not name what the statement claimed: %s", r.raw)
+		}
 	}
 	if _, err := os.Stat(newManagedJournal(m.stateDir, managedConnector).path()); err == nil {
 		if lines := managedJournalLines(t, m.stateDir); len(lines) != 0 {
