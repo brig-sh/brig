@@ -769,6 +769,24 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 	return at.IsZero() || at.Equal(rec.BootedAt)
 }
 
+// runsUnrecorded is the boot of a sandbox that this agent created and that
+// runs, when brig's boot records hold none for the name, as when brig could
+// not write it and the cleanup of the create could not remove the sandbox. The
+// host commander asks it for a kill or a credential revoke, which would
+// otherwise be refused as of an unknown sandbox while that sandbox runs. The
+// evidence is that of mayRemove, and a sandbox that does not run is not
+// reported: the record outlives a brig rm, which drops the boot record too.
+func (m *managedCommander) runsUnrecorded(sandbox string) (time.Time, bool) {
+	rec, ok, err := m.records.read(sandbox)
+	if err != nil || !ok || rec.BootedAt.IsZero() || !m.boot(sandbox).BootedAt.IsZero() {
+		return time.Time{}, false
+	}
+	if present, state, err := m.sandboxState(sandbox); err != nil || !present || stoppedState(state) {
+		return time.Time{}, false
+	}
+	return rec.BootedAt, true
+}
+
 // cleanUpFailedStart removes what a start that failed left under rec's name,
 // when mayRemove shows that this create booted it, and rec's record. It
 // returns why, with what was cleaned up. Left in place, the record would
@@ -777,9 +795,12 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 // reconcileCreate. When the remove does not confirm, the record is kept: what
 // the runtime still lists is this create's, and a later stop or remove from the
 // Control Room still reaches it, whether brig's boot records hold its boot or
-// hold none: see refMismatch. A sandbox this create cannot be shown to have
-// booted is left as it is with its home, and only the record goes, since it
-// would claim that sandbox for this create.
+// hold none: see refMismatch. So does a kill or a credential revoke while the
+// run journal binds that boot to this deployment: see runsUnrecorded. One whose
+// line could not be written either is reached by a stop or remove alone. A
+// sandbox this create cannot be shown to have booted is left as it is with its
+// home, and only the record goes, since it would claim that sandbox for this
+// create.
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (detail string, leftBehind bool) {
 	did := "what it left was removed"
 	if m.mayRemove(rec) {
