@@ -585,6 +585,8 @@ The plan reports these refusals:
    a backend with no display
 5. a [route](policies.md#routes) whose secret is not in the store, or a store
    that does not open. The run stops with exit `6`
+6. a home that is a symlink, or that sits behind one in a directory the
+   sandbox can write, or a home path with a file where a directory should be
 
 With no runtime on PATH, `runtime.available` is `false`.
 

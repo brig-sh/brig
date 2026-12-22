@@ -85,6 +85,12 @@ func (c *Config) Plan() PlanDocument {
 	if refusal == nil {
 		refusal = c.routeStoreRefusal(routeStore)
 	}
+	// Last, where PrepareWorkspace reaches it. It only walks the path, and
+	// creates nothing, so a home that is not there yet is not a refusal here
+	// and is not made.
+	if refusal == nil {
+		refusal = c.checkWorkspacePathBeforeCreate()
+	}
 	if refusal != nil {
 		d.Refused = &PlanRefusal{Reason: refusal.Error()}
 	}
