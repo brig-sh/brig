@@ -903,7 +903,9 @@ Brig marks an existing managed record revoked. If it contained the host or
 turned its key off, Brig says so and marks nothing. A record that is kept
 clears the reporting agent's stop marker and the shown reporting notice that
 an earlier enrollment or `brig logout` left, as `brig login` does, so
-`brig host status` does not show the new host as stopped.
+`brig host status` does not show the new host as stopped. It also deletes the
+managed lease kept from an earlier enrollment, so `brig host serve` asks for a
+new one before it reports anything.
 
 Brig keeps the managed host record only in its secret store, never in a file of
 its own. The store is the operating system's keyring by default: the login
