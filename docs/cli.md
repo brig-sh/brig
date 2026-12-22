@@ -333,6 +333,7 @@ These cases fail:
 | --- | --- | --- |
 | the ref has no sandbox | `3` | `rm` says so and forgets the session. The next run of that ref starts a new session. A guest home that Brig created stays until that run deletes it, and `rm` prints its path |
 | Brig cannot update its record of sessions | `1` | `rm` keeps the session as it was |
+| the runtime cannot remove the sandbox, and still has it | `1` | `rm` revokes its session tokens, drops its published ports, and keeps its guest home and its session. Run `rm` again to retry |
 | `rm` removes the sandbox and cannot delete its guest home | `1` | `rm` names the home. The next run of the session deletes what is left of the home before it boots |
 
 ```bash
