@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -810,6 +811,73 @@ func TestLogoutTouchesNoHostStateWhenTheStoreFails(t *testing.T) {
 			}
 			if strings.Contains(out.String(), "--unreadable") {
 				t.Errorf("out offers to delete a record that may be intact: %q", out.String())
+			}
+		})
+	}
+}
+
+// noKeychainHosts is a host record store that opens and whose Load then finds
+// no keyring to read.
+type noKeychainHosts struct{ hostlease.Store }
+
+func (noKeychainHosts) Load(string) (hostlease.HostRecord, error) {
+	return hostlease.HostRecord{}, fmt.Errorf("%w: no D-Bus session bus", hostlease.ErrNoKeychain)
+}
+
+// A keyring that cannot be opened does not say that the host has no record: a
+// managed host's may be in it, out of this session's reach. brig logout writes
+// no stop marker, which would end brig host serve for good, keeps the managed
+// lease, and says that it could not read the record.
+func TestLogoutTouchesNoHostStateWhenTheKeyringDoesNotOpen(t *testing.T) {
+	for name, open := range map[string]func() (hostlease.Store, error){
+		"open": func() (hostlease.Store, error) {
+			return nil, fmt.Errorf("%w: no D-Bus session bus", hostlease.ErrNoKeychain)
+		},
+		"load": func() (hostlease.Store, error) { return noKeychainHosts{testHosts}, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := loginHost(t)
+			s := fakeDeployment(t, fakeas.Options{})
+			d, err := nofireauth.ParseDeployment(s.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := loginCmd(io.Discard, []string{s.URL, "--device"}); err != nil {
+				t.Fatal(err)
+			}
+			held := hostlease.HostRecord{Deployment: d.String(), HostKey: "managed-key", SigningKeyID: "k0", SigningPublicKey: make([]byte, 32), Managed: true}
+			if err := testHosts.Save(held); err != nil {
+				t.Fatal(err)
+			}
+			lease := hostlease.ManagedLease{Signed: hostlease.Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k0"}}
+			if err := testLeases.AcceptManaged(d.String(), lease); err != nil {
+				t.Fatal(err)
+			}
+			openHostStore = open
+			var out bytes.Buffer
+			if err := logoutCmd(&out, []string{s.URL}); err != nil {
+				t.Fatalf("%v\n%s", err, out.String())
+			}
+			if got, err := testHosts.Load(d.String()); err != nil || !got.Managed || got.HostKey != "managed-key" {
+				t.Errorf("logout changed the record: %+v, %v", got, err)
+			}
+			if kept, err := filepath.Glob(filepath.Join(testLeases.Dir(), "managed-lease-*")); err != nil || len(kept) != 1 {
+				t.Errorf("kept managed leases = %v (%v), want 1", kept, err)
+			}
+			dir, err := hostStateDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reason, stopped := hostlease.ReadStopMarker(dir, d.String()); stopped {
+				t.Errorf("logout wrote the stop marker %q", reason)
+			}
+			if _, ok := m.items[s.URL]; ok {
+				t.Error("the sign-in is still stored")
+			}
+			for _, w := range []string{"Cannot read the host record", "no D-Bus session bus", "kept the record, the stored lease and the reporting agent", "Logged out of"} {
+				if !strings.Contains(out.String(), w) {
+					t.Errorf("out lacks %q: %q", w, out.String())
+				}
 			}
 		})
 	}

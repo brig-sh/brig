@@ -659,9 +659,11 @@ item with the account that the message names. It still logs out of the
 sign-in. If the record turns out to be a managed host's, the next
 `brig logout` that can read it removes the stop marker it wrote. A store that
 does not answer, or does not open, says nothing about the record, which may be
-there and intact: `brig logout` keeps the record and the stored lease, leaves
-the reporting agent running, says what failed, and still logs out of the
-sign-in. Run `brig logout` again once the store answers.
+there and intact. That includes a keyring that cannot be opened, as in a
+session with no D-Bus session bus. `brig logout` then keeps the record and the
+stored leases, writes no stop marker, leaves the reporting agent running, says
+what failed, and goes on with the sign-in. Run `brig logout` again once the
+store answers.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the

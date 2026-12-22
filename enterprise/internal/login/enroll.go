@@ -273,18 +273,15 @@ func stopRunningAgent(d nofireauth.Deployment) {
 
 // forgetHost stops the reporting agent of d, then deletes its stored lease and
 // its host record from store, the one the caller read the record from. A
-// record that is not there is fine, and a nil store is a host with no
-// keychain, which holds none. The store is not opened again: a remote store
-// can fail the second open, and that failure is not a record that is gone.
+// record that is not there is fine. The store is not opened again: a remote
+// store can fail the second open, and that failure is not a record that is
+// gone.
 func forgetHost(out io.Writer, d nofireauth.Deployment, store hostlease.Store) {
 	dir, err := hostStateDir()
 	if err != nil {
 		dir = ""
 	}
 	f := hostlease.Forget(dir, d.String(), stopLoggedOut, forgetLeases, func() error {
-		if store == nil {
-			return nil
-		}
 		return store.Delete(d.String())
 	})
 	reportStop(out, d, f.Stopping, f.MarkerErr)

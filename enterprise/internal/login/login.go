@@ -769,18 +769,20 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	// record: it may be there and intact, and a managed host's. So nothing of
 	// the host is touched, no agent stopped and no lease deleted, and logout
 	// goes on with the sign-in, which the person asked to be rid of.
+	//
+	// A keyring that cannot be opened is no answer either. On a server it is
+	// often only out of this session's reach, with no session bus, while it
+	// holds a managed host's record. Taken as no record, logout wrote a stop
+	// marker, and brig host serve then exited for good.
 	var managed bool
 	var damaged, failed error
 	hosts, err := openHostStore()
 	switch {
 	case err == nil:
 		managed, damaged = managedRecord(hosts, d)
-		if hostlease.StoreFailed(damaged) {
+		if hostlease.StoreFailed(damaged) || errors.Is(damaged, hostlease.ErrNoKeychain) {
 			damaged, failed = nil, damaged
 		}
-	case errors.Is(err, hostlease.ErrNoKeychain):
-		// No keychain, so no record: the leases and the marker still go.
-		hosts = nil
 	default:
 		failed = err
 	}
