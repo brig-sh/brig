@@ -409,16 +409,24 @@ func (m *managedCommander) stillLeased(p hoststmt.ManagedPolicy) (why string, cl
 	return "", false
 }
 
-// taken is why a create must not start sandbox, or "" when the runtime lists
-// nothing under the name. A sandbox already under it is never taken over or
+// taken is why a create must not start sandbox, or "" when the runtime has
+// nothing under the name. A runtime that can say whether one sandbox exists is
+// asked that too: hull's list can leave stopped sandboxes out, and a start would
+// bring one of the name up with this create's secrets and policy. A sandbox already under it is never taken over or
 // replaced, whether this agent created it or not: one it did not create is
 // someone else's, and one it did runs under the policy of its own create,
 // which a later create does not change.
 func (m *managedCommander) taken(sandbox string) string {
-	switch present, _, err := m.sandboxState(sandbox); {
-	case err != nil:
+	present, _, err := m.sandboxState(sandbox)
+	if err != nil {
 		return "the sandbox list could not be read, so nothing was started: " + cleanReason(err)
-	case present:
+	}
+	if !present && m.exists != nil {
+		if present, err = m.exists(sandbox); err != nil {
+			return "whether a sandbox of the name is on this host could not be read, so nothing was started: " + cleanReason(err)
+		}
+	}
+	if present {
 		if _, ok, _ := m.records.read(sandbox); !ok {
 			return fmt.Sprintf("a sandbox named %s that this agent did not create is already on this host; it is not taken over or replaced, and nothing was started", sandbox)
 		}
