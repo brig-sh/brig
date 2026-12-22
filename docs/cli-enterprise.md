@@ -881,7 +881,10 @@ confirmed, and nothing is stopped or removed. A managed stop or remove,
 like a kill, does not end the boot of the sandbox, so a credential revoke for
 that boot stays in force when the sandbox is run again. See
 [A revocation for one boot](broker.md#a-revocation-for-one-boot). Creates, stops and removes
-run one at a time. A kill or credential revoke is not held in that order: it
+run one at a time. A stop or remove therefore waits for a create in progress,
+of any sandbox, until its sandbox is up and its plugins are installed, which can
+take minutes. One whose `not_after` passes meanwhile is answered `expired` and
+does nothing. A kill or credential revoke is not held in that order: it
 waits only for a command of its own sandbox that has already started, not for
 one still waiting its turn. A kill or credential revoke ends a create in
 progress for its sandbox: after it the agent starts no delivery of secrets and
