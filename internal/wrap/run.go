@@ -443,6 +443,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			return err
 		}
 	}
+	// This run boots the sandbox, so a relaxation decided for the boot that
+	// was up at Load is decided again, before anything reads the routes.
+	c.relaxForBoot()
 	// The boot this run replaces, read before its guest is removed. Another
 	// run of the name can boot and record its own boot before endOldBoot
 	// drops this one, and that record must stay. See endOldBoot.

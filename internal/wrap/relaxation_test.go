@@ -234,18 +234,36 @@ func TestBoundedRoutesAreTheBrigfiles(t *testing.T) {
 	}
 }
 
-// relaxedSandbox is a running sandbox of the target with rec in its boot
-// record, and one more run of the target into it under set.
-func relaxedSandbox(t *testing.T, rec *BootRelaxation, set *PolicySet, hook MCPCredential) (*Config, *fakeBroker, string) {
+// recordRelaxed writes a boot at bootedAt under rec to the boot record of
+// sandbox.
+func recordRelaxed(t *testing.T, sandbox string, bootedAt time.Time, rec *BootRelaxation) {
 	t.Helper()
-	p := targetLeaseHost(t, nil)
-	id := ProjectIdentity("/src/a", "dev", "", "shipped")
 	if err := updateBoots(func(all map[string]BootRecord) bool {
-		all[id.Sandbox] = BootRecord{BootedAt: time.Now().UTC(), Policies: []BootPolicy{}, Relaxation: rec}
+		all[sandbox] = BootRecord{BootedAt: bootedAt.UTC(), Policies: []BootPolicy{}, Relaxation: rec}
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// staleRuntime is mcpRuntime whose running sandbox has a stale network when
+// stale is set, so a run restarts it.
+type staleRuntime struct {
+	*mcpRuntime
+	stale bool
+}
+
+func (r *staleRuntime) NetworkStale(string, string, string, runtime.Egress) bool { return r.stale }
+
+// joiningRun is a running sandbox of the target with rec in its boot record,
+// and one more run of the target into it under set, loaded and approved. A
+// case sets what the run finds when it gets to the sandbox.
+func joiningRun(t *testing.T, rec *BootRelaxation, set *PolicySet, hook MCPCredential,
+	edit func(*Options)) (*Config, *staleRuntime, *fakeBroker, *bytes.Buffer) {
+	t.Helper()
+	p := targetLeaseHost(t, nil)
+	id := ProjectIdentity("/src/a", "dev", "", "shipped")
+	recordRelaxed(t, id.Sandbox, time.Now(), rec)
 	if err := runtime.RecordBootedNet(id.Sandbox, NetIsolated.RuntimeNet()); err != nil {
 		t.Fatal(err)
 	}
@@ -265,8 +283,12 @@ spec:
 	tg := &Target{Name: "dev", Root: "/src/a", Brigfile: "/src/a/Brigfile", ProfileAlias: "shipped",
 		ProfileSource: "builtin:claude-code"}
 	buf := noteOf(t)
-	rt := &mcpRuntime{livenessRuntime: &livenessRuntime{running: true}}
-	c := loadMCP(t, p, Options{Identity: &id, Target: tg, Policies: own, PolicySource: leaseSource(set), MCPCredential: hook}, rt)
+	rt := &staleRuntime{mcpRuntime: &mcpRuntime{livenessRuntime: &livenessRuntime{running: true}}}
+	o := Options{Identity: &id, Target: tg, Policies: own, PolicySource: leaseSource(set), MCPCredential: hook}
+	if edit != nil {
+		edit(&o)
+	}
+	c := loadMCP(t, p, o, rt)
 	rt.workspace = c.Workspace
 	c.OpenStore = func() (creds.SecretReader, error) {
 		return fakeSecretStore{"forge-token": "f", "other-mcp": "o", "nofire-token": nofireSecret}, nil
@@ -277,6 +299,13 @@ spec:
 	if err := c.PrepareWorkspace(); err != nil {
 		t.Fatal(err)
 	}
+	return c, rt, broker, buf
+}
+
+// relaxedSandbox is joiningRun, and has the run join the sandbox.
+func relaxedSandbox(t *testing.T, rec *BootRelaxation, set *PolicySet, hook MCPCredential) (*Config, *fakeBroker, string) {
+	t.Helper()
+	c, rt, broker, buf := joiningRun(t, rec, set, hook, nil)
 	if err := c.EnsureRunning(creds.Set{}); err != nil {
 		t.Fatal(err)
 	}
@@ -391,9 +420,9 @@ func TestARelaxationAddsTools(t *testing.T) {
 	}
 }
 
-// A nofire server that cannot be served brings no tools, so the run neither
-// says it has them nor records them. The route approved beside them still
-// applies, is named and is recorded.
+// A nofire server that cannot be served brings no tools, so the run does not
+// say it has them. The boot record holds them, as the run declared them. The
+// route approved beside them still applies, is named and is recorded.
 func TestARelaxationGivesNoToolsOfAnUnservedServer(t *testing.T) {
 	c, rt, out := targetLeaseRun(t, ownSet(t, repoRouteAndServer, fromBrigfile),
 		leaseSource(relaxedSet(true, []string{forgeDigest}, []string{"nofire_new"})), unreachableLease, nil)
@@ -406,9 +435,9 @@ func TestARelaxationGivesNoToolsOfAnUnservedServer(t *testing.T) {
 	admitted(t, c)
 	registeredMCP(t, c)
 	rec := BootRecords()[c.VMName].Relaxation
-	if rt.boots != 1 || rec == nil || len(rec.Tools) != 0 ||
+	if rt.boots != 1 || rec == nil || !slices.Equal(rec.Tools, []string{"nofire_new"}) ||
 		!slices.Equal(rec.Routes, []BootRoute{{Name: "forge", Digest: forgeDigest}}) {
-		t.Errorf("booted %d times and the boot record holds %+v, want the route and no tool", rt.boots, rec)
+		t.Errorf("booted %d times and the boot record holds %+v, want the route and the declared tool", rt.boots, rec)
 	}
 }
 
@@ -465,5 +494,262 @@ func TestABootThatCannotBeRecordedEndsTheRelaxedRoutes(t *testing.T) {
 	_, broker := registeredMCP(t, c)
 	if !slices.Equal(broker.routesEnded, []string{"forge"}) {
 		t.Errorf("ended %v, want forge", broker.routesEnded)
+	}
+}
+
+// forgeBoot is the boot record of a sandbox that relaxation id gave the route
+// forge.
+func forgeBoot(id string) *BootRelaxation {
+	return &BootRelaxation{ID: id, NotAfter: relaxedUntil, Routes: []BootRoute{{Name: "forge", Digest: forgeDigest}}}
+}
+
+// A run that Load took to join a sandbox, and that has to boot one after all,
+// goes by the relaxation active now and not by the old boot's. A route that
+// ended is not registered again. One that the relaxation of now lists too
+// applies with its deadline. One that came after the sandbox started was not
+// in what the target was approved with, so it is not added, and the run says
+// how to get it.
+func TestARestartDecidesTheRelaxationAgain(t *testing.T) {
+	r1 := relaxedSet(false, []string{forgeDigest}, nil)
+	for name, tc := range map[string]struct {
+		rec  *BootRelaxation
+		set  *PolicySet
+		want []string
+		id   string
+		says string
+	}{
+		"still held": {forgeBoot(relaxedID), r1, []string{"forge", "mine"}, relaxedID, ""},
+		"ended":      {forgeBoot(relaxedID), leaseSet(true, false), []string{"mine"}, "", ""},
+		"replaced":   {forgeBoot("earlier"), r1, []string{"forge", "mine"}, relaxedID, "lets this run have the Brigfile route forge"},
+		"came after": {nil, r1, []string{"mine"}, relaxedID, "run again to be asked for it"},
+	} {
+		for how, find := range map[string]func(*staleRuntime){
+			"restarted":         func(rt *staleRuntime) { rt.stale = true },
+			"stopped meanwhile": func(rt *staleRuntime) { rt.running = false },
+		} {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				c, rt, broker, buf := joiningRun(t, tc.rec, tc.set, nil, nil)
+				loaded := buf.Len()
+				find(rt)
+				if err := c.EnsureRunning(creds.Set{}); err != nil {
+					t.Fatal(err)
+				}
+				got := deadlines(broker)
+				var names []string
+				for n := range got {
+					names = append(names, n)
+				}
+				slices.Sort(names)
+				minted := mintedFor(broker)
+				slices.Sort(minted)
+				if rt.boots != 1 || !slices.Equal(names, tc.want) || !slices.Equal(minted, tc.want) {
+					t.Errorf("booted %d times, registered %v and minted for %v, want %v", rt.boots, names, minted, tc.want)
+				}
+				if at := got["forge"]; slices.Contains(tc.want, "forge") && (at == nil || !at.Equal(relaxedUntil)) {
+					t.Errorf("forge ends at %v, want %v", at, relaxedUntil)
+				}
+				rec := BootRecords()[c.VMName].Relaxation
+				if (rec == nil) != (tc.id == "") || (rec != nil && (rec.ID != tc.id || len(rec.Routes) != len(tc.want)-1)) {
+					t.Errorf("the boot record holds %+v, want the relaxation %q with its routes", rec, tc.id)
+				}
+				if out := buf.String()[loaded:]; (tc.says == "") != (out == "") || !strings.Contains(out, tc.says) {
+					t.Errorf("the restart printed %q, want %q in it", out, tc.says)
+				}
+			})
+		}
+	}
+}
+
+// Nobody is asked to approve the run of a profile, so its restart gets the
+// tools of a relaxation that came after the old boot, and says so.
+func TestARestartOfAProfileGetsTheToolsActiveNow(t *testing.T) {
+	var runs []MCPCredentialRun
+	p, home, up := runningMCPSandbox(t)
+	rt := &staleRuntime{mcpRuntime: up, stale: true}
+	set := relaxedSet(true, nil, []string{"nofire_new"})
+	buf := noteOf(t)
+	c := loadMCP(t, p, Options{Workspace: home, NoProject: true, PolicySource: leaseSource(set),
+		MCPCredential: buildsCredential(&runs)}, rt)
+	loaded := buf.Len()
+	servers, _ := registeredMCP(t, c)
+	want := append(slices.Clone(leaseTools), "nofire_new")
+	if got := servers["nofire"].Server.Tools.Allow; rt.boots != 1 || !slices.Equal(got, want) {
+		t.Errorf("booted %d times with the tools %v, want %v", rt.boots, got, want)
+	}
+	if out := buf.String()[loaded:]; !strings.Contains(out, "lets this run have the nofire tool nofire_new") {
+		t.Errorf("the restart printed %q, want the tool named", out)
+	}
+	if rec := BootRecords()[c.VMName].Relaxation; rec == nil || !slices.Equal(rec.Tools, []string{"nofire_new"}) {
+		t.Errorf("the boot record holds %+v", rec)
+	}
+	if got := set.Docs[0].Spec.MCP[0].Tools.Allow; !slices.Equal(got, leaseTools) {
+		t.Errorf("the lease's document was changed to %v", got)
+	}
+}
+
+// A run that asks for another network restarts the sandbox, which Load knows.
+// The relaxation active now is then laid out before the approval, so the
+// approval covers it and the new boot has it.
+func TestAChangedNetworkGetsTheRelaxationActiveNow(t *testing.T) {
+	c, rt, broker, buf := joiningRun(t, nil, relaxedSet(false, []string{forgeDigest}, nil), nil,
+		func(o *Options) {
+			o.Network = "shared"
+			// The posture of the old boot is read for a session of the index.
+			if err := writeSessionIndex(map[string]sessionEntry{o.Identity.Key: {Home: t.TempDir(), Sandbox: o.Identity.Sandbox}}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	if s := subjectOf(t, c); len(s.Routes) != 2 {
+		t.Errorf("the approval covers %+v, want forge and mine", s.Routes)
+	}
+	if strings.Contains(buf.String(), "came after") {
+		t.Errorf("Load printed %q of a sandbox this run restarts", buf)
+	}
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	if at := deadlines(broker)["forge"]; rt.boots != 1 || at == nil || !at.Equal(relaxedUntil) {
+		t.Errorf("booted %d times with forge until %v, want one boot until %v", rt.boots, at, relaxedUntil)
+	}
+}
+
+// A boot under a relaxation of which nothing applies records its id, so the
+// next run does not say that the relaxation came after the sandbox started.
+func TestARelaxationThatGaveNothingIsRecorded(t *testing.T) {
+	set := relaxedSet(false, []string{extraDigest}, nil)
+	c, rt, _ := targetLeaseRun(t, ownSet(t, repoRouteAndServer, fromBrigfile), leaseSource(set), nil, nil)
+	admitted(t, c)
+	registeredMCP(t, c)
+	rec := BootRecords()[c.VMName].Relaxation
+	if rt.boots != 1 || rec == nil || rec.ID != relaxedID || len(rec.Routes)+len(rec.Tools) != 0 {
+		t.Fatalf("booted %d times and the boot record holds %+v, want the id alone", rt.boots, rec)
+	}
+	_, broker, out := relaxedSandbox(t, rec, set, nil)
+	if strings.Contains(out, "came after") || !strings.Contains(out, "was started under the relaxation "+relaxedID+" and got none") {
+		t.Errorf("the next run printed %q", out)
+	}
+	if got := deadlines(broker); len(got) != 1 {
+		t.Errorf("registered %v, want the person's own route alone", got)
+	}
+}
+
+// While a relaxation holds, a run into the sandbox it added tools to has the
+// digest the target was approved with. Once it is over the run declares fewer
+// tools, so it is asked again, once.
+func TestAnEndedRelaxationOfToolsAsksAgain(t *testing.T) {
+	var runs []MCPCredentialRun
+	rec := &BootRelaxation{ID: relaxedID, NotAfter: relaxedUntil, Tools: []string{"nofire_new"}}
+	digest := func(rec *BootRelaxation, set *PolicySet, edit func(*Options)) string {
+		c, _, _, _ := joiningRun(t, rec, set, buildsCredential(&runs), edit)
+		s := subjectOf(t, c)
+		// Each run is on a host of its own here, and its home is not what is
+		// compared.
+		s.Mounts = nil
+		return ApprovalDigest(s)
+	}
+	held := relaxedSet(true, nil, []string{"nofire_new"})
+	before, again := digest(rec, held, nil), digest(rec, held, nil)
+	after, next := digest(rec, leaseSet(true, true), nil), digest(rec, leaseSet(true, true), nil)
+	if before != again {
+		t.Error("the digest changed while the relaxation holds")
+	}
+	if before == after {
+		t.Error("the digest did not change with the end of the relaxation")
+	}
+	if after != next {
+		t.Error("the digest changed again after the end")
+	}
+	// A route stays registered in the sandbox after its end, so a run that
+	// joins it declares the same.
+	routed := digest(forgeBoot(relaxedID), relaxedSet(false, []string{forgeDigest}, nil), nil)
+	if routed != digest(forgeBoot(relaxedID), leaseSet(true, false), nil) {
+		t.Error("the end of a relaxation of routes changed the digest of a run that joins")
+	}
+}
+
+// A sandbox that starts while the nofire server cannot be served is started
+// with the tools declared. The next run into it, with the server back, has the
+// same approval digest and the tools, and does not say that the relaxation
+// came late.
+func TestAnOutageAtTheBootKeepsTheApproval(t *testing.T) {
+	var runs []MCPCredentialRun
+	host := targetLeaseHost(t, nil)
+	source := leaseSource(relaxedSet(true, nil, []string{"nofire_new"}))
+	own := func() *PolicySet { return ownSet(t, repoRouteAndServer, fromBrigfile) }
+	boot, rt, out := targetLeaseLoad(t, host, own(), source, unreachableLease)
+	if strings.Contains(out, "nofire_new") {
+		t.Errorf("Load printed %q in the outage, want no tool", out)
+	}
+	was := admitted(t, boot)
+	registeredMCP(t, boot)
+	if rt.boots != 1 {
+		t.Fatalf("booted %d times", rt.boots)
+	}
+
+	id := ProjectIdentity("/src/a", "dev", "", "shipped")
+	tg := &Target{Name: "dev", Root: "/src/a", Brigfile: "/src/a/Brigfile", ProfileAlias: "shipped",
+		ProfileSource: "builtin:claude-code"}
+	buf := noteOf(t)
+	rt.running = true
+	next := loadMCP(t, host, Options{Identity: &id, Target: tg, Policies: own(), PolicySource: source,
+		MCPCredential: buildsCredential(&runs)}, rt)
+	if now := admitted(t, next); ApprovalDigest(now) != ApprovalDigest(was) {
+		t.Errorf("the digest changed after the outage:\n%s", strings.Join(ApprovalChanges(was, now), "\n"))
+	}
+	if strings.Contains(buf.String(), "came after") || !strings.Contains(buf.String(), "the nofire tool nofire_new") {
+		t.Errorf("Load printed %q, want the tool named and no late relaxation", buf)
+	}
+	servers, _ := registeredMCP(t, next)
+	if got := servers["nofire"].Server.Tools; rt.boots != 1 || got == nil || !slices.Contains(got.Allow, "nofire_new") {
+		t.Errorf("booted %d times and registered %+v, want the running sandbox to have the tool", rt.boots, servers)
+	}
+}
+
+// Another run stopped the sandbox and booted it again while this one waited at
+// a prompt. This run goes by the old boot, so it registers nothing unless the
+// new boot has the same routes. That holds for a run that joins a relaxed
+// sandbox and for one that wants no relaxation, whose smaller set of routes
+// would revoke the tokens of the agent running there.
+func TestAJoinedRunIsRefusedInAnotherRunsBoot(t *testing.T) {
+	held := relaxedSet(false, []string{forgeDigest}, nil)
+	for name, tc := range map[string]struct {
+		was, now *BootRelaxation
+		set      *PolicySet
+		refused  bool
+	}{
+		"rebooted without the relaxation":      {forgeBoot(relaxedID), nil, held, true},
+		"rebooted under another":               {forgeBoot(relaxedID), forgeBoot("another"), held, true},
+		"rebooted under the same":              {forgeBoot(relaxedID), forgeBoot(relaxedID), held, false},
+		"wants none, rebooted under one":       {nil, forgeBoot(relaxedID), leaseSet(true, false), true},
+		"no lease, rebooted under one":         {nil, forgeBoot(relaxedID), nil, true},
+		"wants none, rebooted under none":      {nil, nil, leaseSet(true, false), false},
+		"wants none, one that gave it nothing": {nil, &BootRelaxation{ID: relaxedID, NotAfter: relaxedUntil}, leaseSet(true, false), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, rt, broker, _ := joiningRun(t, tc.was, tc.set, nil, nil)
+			recordRelaxed(t, c.VMName, time.Now().Add(time.Second), tc.now)
+			err := c.EnsureRunning(creds.Set{})
+			if !tc.refused {
+				if err != nil || len(broker.registered) != 1 {
+					t.Errorf("EnsureRunning = %v, registered %+v, want the run to go on", err, broker.registered)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "another run started the sandbox") {
+				t.Errorf("EnsureRunning = %v, want a refusal", err)
+			}
+			if rt.boots != 0 || len(broker.calls) != 0 || len(broker.minted) != 0 {
+				t.Errorf("booted %d times, and the broker was asked %v", rt.boots, broker.calls)
+			}
+		})
+	}
+}
+
+// With no lease a run into a sandbox that was up under a relaxation at Load
+// goes on: nobody booted it since, and running again would change nothing.
+func TestARunWithNoLeaseJoinsARelaxedSandbox(t *testing.T) {
+	c, _, broker, _ := joiningRun(t, forgeBoot(relaxedID), nil, nil, nil)
+	if err := c.EnsureRunning(creds.Set{}); err != nil || len(broker.registered) != 1 {
+		t.Errorf("EnsureRunning = %v, registered %+v", err, broker.registered)
 	}
 }

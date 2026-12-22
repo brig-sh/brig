@@ -20,7 +20,9 @@ import (
 //
 // What applies is decided once, for the boot. The broker holds the deadline
 // of each route, and a call into a running sandbox adds nothing to it: such
-// a call goes by what the boot record says the sandbox was started with.
+// a call goes by what the boot record says the sandbox was started with. A
+// call that finds it has to boot the sandbox again decides again (see
+// relaxForBoot).
 
 // Relaxation is what a PolicySource lets apply beside its set until NotAfter.
 type Relaxation struct {
@@ -36,7 +38,13 @@ type Relaxation struct {
 }
 
 // BootRelaxation is the relaxation a sandbox was booted under, in its boot
-// record: the routes and tools it was started with because of it.
+// record: the routes and tools it was started with because of it. One with
+// neither says that nothing of the relaxation applied, which is not the same
+// as a sandbox that was started before it.
+//
+// Tools are those the set declared at the boot, also when its nofire server
+// could not be served then. An approval of a target covers what is declared,
+// so a later run has to declare the same.
 type BootRelaxation struct {
 	ID       string      `json:"id"`
 	NotAfter time.Time   `json:"notAfter"`
@@ -89,40 +97,46 @@ type runRelaxation struct {
 	// late is the id of a relaxation that came after the sandbox started, or
 	// "".
 	late string
+	// none says the sandbox was started under this relaxation, and nothing of
+	// it applied.
+	none bool
+	// unserved says the nofire server the tools were added to cannot be
+	// served in this run, so the run does not have them.
+	unserved bool
+	// supplied is the relaxation as the source gave it, or nil, for a run
+	// that has to boot the sandbox after all.
+	supplied *Relaxation
 	// applied are the routes that apply because of it, by name, with the
 	// digest of each.
 	applied map[string]string
 }
 
 // decideRelaxation is what of rel, the supplied relaxation or nil, applies
-// to a run of sandbox name, or nil for nothing.
+// to a run of sandbox name, or nil for nothing. booted is the relaxation in
+// the sandbox's boot record, or nil.
 //
 // A sandbox that runs keeps what it was booted under. One the runtime cannot
-// say of is taken for running, so it gains nothing.
-func decideRelaxation(rt runtime.Runtime, name string, rel *Relaxation) *runRelaxation {
-	booted := BootRecords()[name].Relaxation
+// say of is taken for running, so it gains nothing. restarts says that this
+// run restarts a sandbox that is up, whatever state it is in. It is then
+// decided as for a boot, and here rather than at the restart, so the approval
+// of a target covers what the new boot gets.
+func decideRelaxation(rt runtime.Runtime, name string, rel *Relaxation, booted *BootRelaxation, restarts bool) *runRelaxation {
 	if rel == nil && booted == nil {
 		return nil
 	}
 	running := false
-	if rt != nil {
+	if rt != nil && !restarts {
 		r, err := rt.Running(name)
 		running = r || err != nil
 	}
-	d := &runRelaxation{routes: map[string]bool{}, applied: map[string]string{}, joins: running}
 	if !running {
-		if rel == nil {
-			return nil
-		}
-		d.id, d.notAfter, d.tools = rel.ID, rel.NotAfter, slices.Clone(rel.Tools)
-		for _, digest := range rel.Routes {
-			d.routes[digest] = true
-		}
-		return d
+		return relaxationForBoot(rel)
 	}
+	d := &runRelaxation{routes: map[string]bool{}, applied: map[string]string{}, joins: true, supplied: rel}
 	if rel != nil && (booted == nil || booted.ID != rel.ID) {
 		d.late = rel.ID
 	}
+	d.none = rel != nil && d.late == "" && !booted.relaxes()
 	if booted == nil {
 		return d
 	}
@@ -138,6 +152,113 @@ func decideRelaxation(rt runtime.Runtime, name string, rel *Relaxation) *runRela
 		}
 	}
 	return d
+}
+
+// relaxationForBoot is what rel lets a run that boots its sandbox have, or nil
+// when rel is.
+func relaxationForBoot(rel *Relaxation) *runRelaxation {
+	if rel == nil {
+		return nil
+	}
+	d := &runRelaxation{id: rel.ID, notAfter: rel.NotAfter, tools: slices.Clone(rel.Tools),
+		routes: map[string]bool{}, applied: map[string]string{}, supplied: rel}
+	for _, digest := range rel.Routes {
+		d.routes[digest] = true
+	}
+	return d
+}
+
+// relaxForBoot decides the relaxation again for a run that Load took to join
+// a running sandbox and that boots one after all: the sandbox was stopped
+// meanwhile, or it did not answer, or its network or a share went stale. What
+// Load decided is the old boot's, and the old boot is gone.
+//
+// A route the active relaxation no longer lists is dropped before anything
+// registers it. A route or a tool that Load did not lay out is added only
+// where nobody was asked to approve the run, which leaves the tools of a
+// profile's run: the approval of a target covers what Load laid out, and
+// nothing here may add to it. That run says so, and the next one asks.
+func (c *Config) relaxForBoot() {
+	old := c.relaxation
+	if old == nil || !old.joins {
+		return
+	}
+	next := relaxationForBoot(old.supplied)
+	over := map[string]bool{}
+	for name, digest := range old.applied {
+		if next != nil && next.routes[digest] {
+			next.applied[name] = digest
+		} else {
+			over[name] = true
+		}
+	}
+	c.dropRoutes(over)
+	c.relaxation = next
+	if next == nil {
+		return
+	}
+	next.unserved = old.unserved
+	switch {
+	case c.target != nil:
+		next.tools = slices.DeleteFunc(next.tools, func(t string) bool { return !slices.Contains(old.tools, t) })
+	case c.suppliesNofire():
+		c.setTools(next.withTools(&PolicySet{Docs: c.policyDocs}).Docs)
+	default:
+		next.tools = nil
+	}
+	if c.Verbosity < Normal || (old.late == "" && !old.none) {
+		return
+	}
+	for _, note := range next.notes(c.VMName) {
+		Stderr.Say(note)
+	}
+	if c.target != nil {
+		Stderr.Say("brig starts " + c.VMName + " again with only what this run was approved with, so what else the " +
+			"relaxation " + printable(next.id) + " allows does not apply. Stop the sandbox with `brig stop` and " +
+			"run again to be asked for it")
+	}
+}
+
+// dropRoutes takes the routes named in over out of the run. Their secrets stay
+// on the host: Load withheld them, and that is not undone.
+func (c *Config) dropRoutes(over map[string]bool) {
+	if len(over) == 0 {
+		return
+	}
+	gone := func(r v1alpha1.Route) bool { return over[r.Name] }
+	c.routes = slices.DeleteFunc(slices.Clone(c.routes), gone)
+	c.policyDocs = slices.Clone(c.policyDocs)
+	for i := range c.policyDocs {
+		spec := &c.policyDocs[i].Spec
+		spec.Routes = slices.DeleteFunc(slices.Clone(spec.Routes), gone)
+	}
+}
+
+// suppliesNofire reports whether the supplied set declares the run's nofire
+// server. The set owns the preset then, so the run has no other.
+func (c *Config) suppliesNofire() bool {
+	return slices.ContainsFunc(c.mcpDeclared(), func(e policy.MCPEntry) bool {
+		return e.Server.Preset == v1alpha1.MCPPresetNofire && slices.Contains(c.mcpSupplied, e.Server.Name)
+	})
+}
+
+// setTools makes docs the documents of the run, which differ from the ones it
+// has in the tools of their MCP servers alone.
+func (c *Config) setTools(docs []policy.Policy) {
+	c.policyDocs = docs
+	tools := map[string]*v1alpha1.MCPTools{}
+	for _, doc := range docs {
+		for _, s := range doc.Spec.MCP {
+			tools[s.Name] = s.Tools
+		}
+	}
+	for _, entries := range []*[]policy.MCPEntry{&c.mcp, &c.mcpUnserved} {
+		*entries = slices.Clone(*entries)
+		for i := range *entries {
+			s := &(*entries)[i].Server
+			s.Tools = tools[s.Name]
+		}
+	}
 }
 
 // takes reports whether r, a route of a Brigfile's policy from origin as its
@@ -188,8 +309,8 @@ func (d *runRelaxation) deadline(name string) *time.Time {
 // withTools is set with the tools of the relaxation added to its nofire
 // server. The set is the source's, so it is copied and not changed. The tools
 // are dropped from the relaxation when the set has no such server, so nothing
-// records or prints tools the run does not have. withoutUnservedTools does the
-// same for a server that turns out not to be served.
+// records or prints tools the run does not have. A server that turns out not
+// to be served is another case: see withoutUnservedTools.
 func (d *runRelaxation) withTools(set *PolicySet) *PolicySet {
 	if d == nil || len(d.tools) == 0 {
 		return set
@@ -222,15 +343,17 @@ func (d *runRelaxation) withTools(set *PolicySet) *PolicySet {
 	return &out
 }
 
-// withoutUnservedTools drops the tools of the relaxation when the nofire
-// server they were added to is among unserved. The set's document keeps them:
-// it says what the run declares, which an approval of the target covers, and
-// that must not change with what a deployment answers.
+// withoutUnservedTools notes that the run does not have the tools of the
+// relaxation when the nofire server they were added to is among unserved. The
+// set's document keeps them, and so does the boot record: they say what the
+// run declares, which an approval of the target covers, and that must not
+// change with what a deployment answers, in this run or in the next one into
+// the same sandbox.
 func (d *runRelaxation) withoutUnservedTools(unserved []policy.MCPEntry) {
 	if d != nil && slices.ContainsFunc(unserved, func(e policy.MCPEntry) bool {
 		return e.Server.Preset == v1alpha1.MCPPresetNofire
 	}) {
-		d.tools = nil
+		d.unserved = true
 	}
 }
 
@@ -255,7 +378,7 @@ func (d *runRelaxation) notes(sandbox string) []string {
 	if len(held) > 0 {
 		what = append(what, countedNames("the Brigfile route", held))
 	}
-	if len(d.tools) > 0 {
+	if len(d.tools) > 0 && !d.unserved {
 		tools := make([]string, len(d.tools))
 		for i, t := range d.tools {
 			tools[i] = printable(t)
@@ -274,6 +397,11 @@ func (d *runRelaxation) notes(sandbox string) []string {
 		out = append(out, "the relaxation "+printable(d.late)+" came after "+sandbox+" started, so its routes and "+
 			"tools do not apply there. Stop the sandbox with `brig stop` and run again to start with them")
 	}
+	if d.none {
+		out = append(out, sandbox+" was started under the relaxation "+printable(d.id)+" and got none of its routes "+
+			"or tools, and it gains none while it runs. Stop the sandbox with `brig stop` and run again to start "+
+			"with those that apply to it")
+	}
 	return out
 }
 
@@ -285,11 +413,25 @@ func countedNames(what string, names []string) string {
 	return what + " " + strings.Join(names, ", ")
 }
 
+// relaxes reports whether b holds a route or a tool.
+func (b *BootRelaxation) relaxes() bool { return b != nil && len(b.Routes)+len(b.Tools) > 0 }
+
+// sameRelaxed reports whether a and b let a sandbox have the same routes and
+// tools until the same time. Two that let it have nothing are the same.
+func sameRelaxed(a, b *BootRelaxation) bool {
+	if !a.relaxes() || !b.relaxes() {
+		return a.relaxes() == b.relaxes()
+	}
+	return a.ID == b.ID && a.NotAfter.Equal(b.NotAfter) && slices.Equal(a.Routes, b.Routes) &&
+		slices.Equal(a.Tools, b.Tools)
+}
+
 // bootRelaxation is the relaxation as the boot record holds it, or nil when
-// this run has nothing because of one.
+// this run is under none. One of which nothing applied is recorded too, so a
+// later run does not take it for one that came after the boot.
 func (c *Config) bootRelaxation() *BootRelaxation {
 	d := c.relaxation
-	if d == nil || (len(d.applied) == 0 && len(d.tools) == 0) {
+	if d == nil || d.id == "" {
 		return nil
 	}
 	b := &BootRelaxation{ID: d.id, NotAfter: d.notAfter.UTC(), Tools: slices.Clone(d.tools)}
@@ -300,23 +442,37 @@ func (c *Config) bootRelaxation() *BootRelaxation {
 	return b
 }
 
-// lateRelaxationRefusal refuses to hand a running sandbox the relaxation of a
-// run that expected to boot it. Load found no sandbox, and another run has
-// booted one since, under another relaxation or none. Going on would add
-// routes to it live, so the person runs again, and that run goes by the boot
-// record.
+// lateRelaxationRefusal refuses a run into a sandbox that another run booted
+// since Load, under another relaxation than this run goes by, or under one
+// where this run goes by none, or the other way round. This run may have waited
+// at a prompt for as long as the person took.
+//
+// Going on would register this run's routes in place of the sandbox's. That
+// adds routes to it live, or takes away the ones it was started with and
+// revokes the tokens of the agent running there. So the person runs again, and
+// that run goes by the boot record.
 func (c *Config) lateRelaxationRefusal() error {
+	d, was, now := c.relaxation, c.bootAtLoad, BootRecords()[c.VMName]
 	want := c.bootRelaxation()
-	if want == nil || c.relaxation.joins {
+	if d == nil || d.joins {
+		// With no relaxation Load did not ask whether the sandbox runs. The
+		// boot it read of is the one it went by.
+		if now.BootedAt.Equal(was.BootedAt) && sameRelaxed(now.Relaxation, was.Relaxation) {
+			return nil
+		}
+		if d != nil {
+			want = was.Relaxation
+		}
+	}
+	if sameRelaxed(now.Relaxation, want) {
 		return nil
 	}
-	got := BootRecords()[c.VMName].Relaxation
-	if got != nil && got.ID == want.ID && got.NotAfter.Equal(want.NotAfter) &&
-		slices.Equal(got.Routes, want.Routes) && slices.Equal(got.Tools, want.Tools) {
-		return nil
+	under := want
+	if !want.relaxes() {
+		under = now.Relaxation
 	}
-	return fmt.Errorf("another run started the sandbox %s after this one read the relaxation %s, and a relaxation "+
-		"is not applied to a running sandbox; run the command again", c.VMName, printable(want.ID))
+	return fmt.Errorf("another run started the sandbox %s after this one read its policies, and the two do not have "+
+		"the same routes and tools of the relaxation %s; run the command again", c.VMName, printable(under.ID))
 }
 
 // endUnrecorded ends the routes of the relaxation when the boot record that

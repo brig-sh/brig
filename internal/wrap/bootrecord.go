@@ -53,8 +53,8 @@ type BootRecord struct {
 	// order they were merged. Empty, never null, when none was.
 	Policies []BootPolicy `json:"policies"`
 	// Relaxation is what a relaxation of the supplied policy let the sandbox
-	// be booted with, and nil when nothing did. A host agent ends its routes
-	// by it, and a later run goes by it for a sandbox that is up.
+	// be booted with, and nil when there was none. A host agent ends its
+	// routes by it, and a later run goes by it for a sandbox that is up.
 	Relaxation *BootRelaxation `json:"relaxation,omitempty"`
 }
 
