@@ -27,6 +27,8 @@ _brig_completion() {
 	out="$("${COMP_WORDS[0]}" __complete -- ${words[@]+"${words[@]}"} "$cur" 2>/dev/null)" || return
 	directive="${out%%$'\n'*}"
 
+	# Read one candidate per line to preserve spaces and prevent pathname
+	# expansion (for example, project[1] matching project1).
 	case "$directive" in
 	:names)
 		if [[ "$out" == *$'\n'* ]]; then
@@ -36,6 +38,8 @@ _brig_completion() {
 		fi
 		;;
 	:dirs)
+		# Directories come from the shell. The project slot is brig's; the
+		# filesystem is not.
 		while IFS= read -r candidate; do
 			COMPREPLY+=("$candidate")
 		done < <(compgen -d -- "$cur")
