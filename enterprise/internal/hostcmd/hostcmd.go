@@ -146,8 +146,9 @@ No argument takes the token itself: an argument that holds crenr_, the token's
 prefix, anywhere is refused unprinted, so the file's name must not hold it
 either. A managed host's enrollment accepts containment: once enrolled, the
 Control Room may stop sandboxes on this host, remove them, which deletes each
-sandbox and the guest home Brig made for it, and revoke their credentials. The
-command prints the host, the connector, the team, the environment, the pinned
+sandbox and the guest home Brig made for it, and revoke their credentials. It
+may also create a sandbox on it, which boots under the deployment's sandbox
+policy. The command prints the host, the connector, the team, the environment, the pinned
 signing key id, and where the host's own key is and its custody, never the
 token or a key.
 On Linux it makes the ECDSA half of the host's own key in the TPM, through
