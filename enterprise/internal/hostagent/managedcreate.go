@@ -505,7 +505,15 @@ func (m *managedCommander) taken(sandbox string) string {
 // this agent's, whatever brig's boot records and the agent's own hold: either
 // can go while the session stays, and every create of the name would then be
 // refused. See forgetGone.
-func (m *managedCommander) remembered(sandbox string) string {
+//
+// The index holds one entry for a ref, and the start writes the create's there.
+// So a session of ref under another sandbox name, as a run with BRIG_NAME
+// leaves, refuses the create too: brig would forget that run's home.
+func (m *managedCommander) remembered(sandbox, ref string) string {
+	if other, ok := wrap.SandboxOfRef(ref); ok && other != sandbox {
+		return fmt.Sprintf("a session of %s is remembered on this host under the sandbox name %s and is not the Control Room's; "+
+			"it is not replaced, and nothing was started", ref, other)
+	}
 	if !m.othersSession(sandbox) {
 		return ""
 	}
@@ -525,7 +533,7 @@ func (m *managedCommander) othersSession(sandbox string) bool {
 // someone else's for the name, it leaves all of that as it is. The caller has
 // seen that the sandbox is gone.
 func (m *managedCommander) forgetGone(sandbox string) error {
-	if m.remembered(sandbox) != "" {
+	if m.othersSession(sandbox) {
 		return nil
 	}
 	if _, err := wrap.ForgetSandbox(sandbox); err != nil {
@@ -607,7 +615,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if why := m.taken(cmd.Sandbox); why != "" {
 		return fail("%s", why)
 	}
-	if why := m.remembered(cmd.Sandbox); why != "" {
+	if why := m.remembered(cmd.Sandbox, cmd.SandboxRef); why != "" {
 		return fail("%s", why)
 	}
 	if err := m.forgetGone(cmd.Sandbox); err != nil {
@@ -687,7 +695,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if why := m.taken(cmd.Sandbox); why != "" {
 		return fail("%s", why)
 	}
-	if why := m.remembered(cmd.Sandbox); why != "" {
+	if why := m.remembered(cmd.Sandbox, cmd.SandboxRef); why != "" {
 		return fail("%s", why)
 	}
 	if err := m.homes.fresh(cmd.Sandbox); err != nil {
