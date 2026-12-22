@@ -774,7 +774,10 @@ the lease's `contain` grant permits with no consent asked, as no person owns
 the machine. A stop or remove of a sandbox that Brig records on another runtime,
 or in another containerd namespace or address than the agent's, is not
 confirmed, and nothing is stopped or removed. Creates, stops and removes
-run one at a time. A kill or credential revoke is not held in that order: it
+run one at a time. A stop or remove therefore waits for a create in progress,
+of any sandbox, until its sandbox is up and its plugins are installed, which can
+take minutes. One whose `not_after` passes meanwhile is answered `expired` and
+does nothing. A kill or credential revoke is not held in that order: it
 waits only for a command of its own sandbox that has already started, not for
 one still waiting its turn. A kill or credential revoke ends a create in
 progress for its sandbox: after it the agent starts no delivery of secrets and
