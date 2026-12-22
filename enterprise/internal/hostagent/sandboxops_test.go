@@ -256,7 +256,7 @@ func TestAFailedRemoveIsConfirmedOnlyWhenTheSandboxDoesNotExist(t *testing.T) {
 	}{
 		{"still there", refusal, true, nil, false, "still there after the remove: could not detach it"},
 		{"cannot say", refusal, false, errors.New("no answer"), false, "could not be read back: could not detach it"},
-		{"never there", refusal, false, nil, true, ""},
+		{"never there", refusal, false, nil, true, "a guest home Brig made for it, if any, was not deleted"},
 		{"remove worked", nil, false, errors.New("no answer"), true, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {

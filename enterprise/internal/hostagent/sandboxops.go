@@ -94,7 +94,14 @@ func (o sandboxOps) remove(sandbox string) readBack {
 		}
 	}
 	rb = readBack{State: stateAbsent, Confirmed: true}
-	if cfg.HomeErr != nil {
+	switch {
+	case rmErr != nil:
+		// The sandbox is gone, but wrap deletes the guest home only after a
+		// remove the runtime accepted. One that failed because the sandbox
+		// was already gone, removed with the runtime's own tool or by an
+		// agent that died before it finished, left the home.
+		rb.Detail = "the sandbox is gone, but the runtime's remove failed, so a guest home Brig made for it, if any, was not deleted and stays on the host until the next run of that session: " + cleanReason(rmErr)
+	case cfg.HomeErr != nil:
 		// Still confirmed, since the sandbox is gone, but an operator who reads
 		// only that would take the files of the guest as gone too.
 		rb.Detail = "the sandbox was removed, but its guest home could not be deleted and stays on the host until the next run of that session"
