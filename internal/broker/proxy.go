@@ -683,7 +683,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, a *auditLine, 
 			injectCredential(in, pr.Out.Header, value)
 		},
 		Transport:      trip,
-		ModifyResponse: trip.modifyResponse,
+		ModifyResponse: func(resp *http.Response) error { return trip.modifyResponse(r.Context(), resp) },
 		// An event stream reaches the guest event by event.
 		FlushInterval: -1,
 		ErrorLog:      log.New(io.Discard, "", 0),
@@ -786,9 +786,10 @@ type upstreamTrip struct {
 // modifyResponse redacts the response, then rewrites its denied tool calls.
 // The rewrite reads the redacted body, the one the guest would get, so the
 // text it keeps and the refusal it writes never carry the credential, and a
-// tool call the redactor touched is still found by its name.
-func (u *upstreamTrip) modifyResponse(resp *http.Response) error {
-	if err := u.redactResponse(resp); err != nil {
+// tool call the redactor touched is still found by its name. ctx is the
+// context of the guest's request, which ends with its grant.
+func (u *upstreamTrip) modifyResponse(ctx context.Context, resp *http.Response) error {
+	if err := u.redactResponse(ctx, resp); err != nil {
 		return err
 	}
 	return u.rewriteToolUse(resp)
