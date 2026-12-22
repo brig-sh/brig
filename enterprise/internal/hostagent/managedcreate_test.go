@@ -728,6 +728,77 @@ func TestManagedCreateRefusedLeaseEndsTheAgent(t *testing.T) {
 	}
 }
 
+// A create whose lease request the deployment answers with an error, or does
+// not answer in time, says nothing of its policy: it stays accepted and is not
+// answered. Delivered again once a lease that carries the policy can be had, it
+// boots, once.
+func TestManagedCreateWaitsForALeaseThatCouldNotBeHad(t *testing.T) {
+	for _, during := range []string{"503", "timeout"} {
+		t.Run(during, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.cfg.LeaseDeps.LeaseTimeout = 5 * time.Second
+			if during == "timeout" {
+				c.cfg.LeaseDeps.LeaseTimeout = time.Second
+			}
+			done, cancel := c.start(t)
+			if !waitFor(t, func() bool { return c.logged("the gate is open") }) {
+				t.Fatalf("the gate did not open:\n%s", c.out)
+			}
+			if during == "503" {
+				c.mr.answer(http.StatusServiceUnavailable, `{"error":{"code":"signing_unavailable"}}`)
+			} else {
+				c.mr.mu.Lock()
+				c.mr.hang = true
+				c.mr.mu.Unlock()
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			if !waitFor(t, func() bool { return c.logged("left unfinished until it is delivered again") }) {
+				t.Fatalf("the create was not left unfinished: %+v\n%s", c.results(), c.out)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 1 || lines[0].State != managedAccepted {
+				t.Errorf("journal = %+v, want the accepted line alone", lines)
+			}
+			if got := c.results(); len(got) != 0 {
+				t.Errorf("the create was answered: %+v", got)
+			}
+			if loads, started := c.counts(); loads != 0 || started != 0 {
+				t.Errorf("%d loads and %d starts, want none", loads, started)
+			}
+
+			c.mr.answer(0, "")
+			c.mr.mu.Lock()
+			c.mr.hang = false
+			c.mr.mu.Unlock()
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			// A delivery is dropped while the last one is still in flight, so
+			// it is delivered as the deployment does, until it is answered.
+			ok := waitFor(t, func() bool {
+				if len(c.results()) == 0 {
+					c.deliver(cmd)
+				}
+				return len(c.results()) > 0
+			})
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("the create was never answered:\n%s", c.out)
+			}
+			if got := managedPayload(t, c.results()[0]); !got.Confirmed {
+				t.Errorf("result %s, want confirmed", c.results()[0].raw)
+			}
+			if _, started := c.counts(); started != 1 {
+				t.Errorf("%d starts, want one", started)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 2 || lines[1].State != managedDone {
+				t.Errorf("journal = %+v, want the accepted line and a done line", lines)
+			}
+		})
+	}
+}
+
 // A create the agent's own stop made fail, in the request for a lease or in
 // the start, is not journaled as done and not answered: the next agent runs
 // it again when it is delivered again, and confirms it.
