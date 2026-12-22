@@ -207,9 +207,13 @@ type runningCreate struct {
 	accepted bool
 	// turned is set once the create holds its sandbox's lock, and answer is
 	// then the detail it was answered with when a kill or a credential revoke
-	// ended it, or "" when none did. Both are guarded by that lock.
-	turned bool
-	answer string
+	// ended it, or "" when none did. journaled is the result endUnjournaled
+	// wrote for it, or nil: the create then writes no line of its own, as an
+	// accepted one after that would have the next agent run it again. All
+	// three are guarded by that lock.
+	turned    bool
+	answer    string
+	journaled *managedResult
 }
 
 // ended is errCreateEnded once a kill or a credential revoke ended the create,
@@ -368,35 +372,46 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 	return m.creating[sandbox]
 }
 
-// endHeldBack journals r as done, failed, when a kill or a credential revoke
-// ended it while the in-flight bound held it back. No goroutine runs it, so
-// nothing else would before it is delivered again, and an agent started
-// meanwhile would boot it. One accepted before is left to reconcileCreate, as
-// what it booted then may be there. The caller holds the sandbox's lock.
-func (m *managedCommander) endHeldBack(r *runningCreate) {
+// endUnjournaled journals r as accepted and then done, failed, when a kill or a
+// credential revoke ended it before the journal held it: while the in-flight
+// bound held it back, or while it waited for actMu. The caller does so before
+// it answers the kill. An agent that died after that answer would otherwise
+// leave a create that the next one does not know, looks for no kill of, and
+// boots. One accepted before is left to reconcileCreate, as what it booted then
+// may be there. The caller holds the sandbox's lock, under which a create in
+// its turn writes its own lines.
+func (m *managedCommander) endUnjournaled(r *runningCreate) {
 	if r == nil || r.accepted || !errors.Is(r.ended(), errCreateEnded) {
 		return
 	}
-	held := func() bool { return m.creating[r.cmd.Sandbox] == r && !m.inFlight[r.cmd.Command] }
-	m.mu.Lock()
-	waits := held()
-	m.mu.Unlock()
-	if !waits {
+	cmd := r.cmd
+	_, seen, err := m.journal.find(cmd.Command)
+	if err != nil {
+		m.logf("could not read the managed command journal: %s", cleanReason(err))
 		return
 	}
-	cmd := r.cmd
+	if seen {
+		return
+	}
 	res := managedResult{Detail: errCreateEnded.Error() + "; nothing was started",
 		Result: managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}}
-	if err := m.journal.append(managedEntry{Time: m.now().UTC(), ID: cmd.Command, State: managedDone, Kind: cmd.Kind,
-		Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter, Result: &res}); err != nil {
+	entry := managedEntry{Time: m.now().UTC(), ID: cmd.Command, State: managedAccepted, Kind: cmd.Kind,
+		Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
+	err = m.journal.append(entry)
+	if err == nil {
+		entry.State, entry.Result = managedDone, &res
+		err = m.journal.append(entry)
+	}
+	if err != nil {
 		m.logf("could not write the managed command journal: %s", cleanReason(err))
 		return
 	}
+	r.journaled, r.answer = &res, res.Detail
 	// Forgotten only once journaled, and only while no goroutine has it: one
-	// that read the journal before the line must still find the create ended.
+	// that read the journal before the lines must still find the create ended.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if held() {
+	if m.creating[cmd.Sandbox] == r && !m.inFlight[cmd.Command] {
 		delete(m.creating, cmd.Sandbox)
 	}
 }
@@ -574,7 +589,7 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	ended := m.endCreate(sandbox, raw)
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
-	m.endHeldBack(ended)
+	m.endUnjournaled(ended)
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
 	// Judged again now that both locks are held, as for a managed command: see
@@ -700,12 +715,12 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// grant less. Nothing is answered then, so the deployment delivers the
 	// command again once the gate opens. This is asked for every kind, one that
 	// acts on nothing included: all of what follows journals the command and
-	// answers it. Only a create that was ended while it waited is journaled: a
-	// redelivery that the journal does not know looks for no kill, and would
-	// boot what the kill was for.
+	// answers it. Only a create that was ended while it waited is journaled,
+	// unless the kill that ended it did so: a redelivery that the journal does
+	// not know looks for no kill, and would boot what the kill was for.
 	if !m.permitted() {
 		m.logf("did not run managed command %s: the managed lease no longer allows it", id)
-		if ended := creating.ended(); ended != nil {
+		if ended := creating.ended(); ended != nil && creating.journaled == nil {
 			detail := ended.Error() + "; nothing was started"
 			if seen {
 				// An agent that died during it may have booted a sandbox, and
@@ -719,6 +734,14 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 				m.logf("could not write the managed command journal: %s", cleanReason(err))
 			}
 		}
+		return
+	}
+	if creating != nil && creating.journaled != nil {
+		// The kill that ended it while it waited has journaled its answer.
+		res := *creating.journaled
+		releaseAct()
+		m.logf("managed command %s: %s %s, failed: %s", id, cmd.Kind, cmd.Sandbox, res.Detail)
+		m.post(ctx, id, res)
 		return
 	}
 	// The agent was told to stop while the command waited its turn. It only
