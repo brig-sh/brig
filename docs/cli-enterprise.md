@@ -769,9 +769,10 @@ While that lease is held, it polls the Control Room for commands. It takes
 stop and remove of a sandbox, which it confirms only when the runtime reads the
 sandbox back as stopped or gone, and kill and credential revoke, which the
 lease's `contain` grant permits with no consent asked, as no person owns the
-machine. A stop or remove of a sandbox that Brig records on another runtime,
-or in another containerd namespace or address than the agent's, is not
-confirmed, and nothing is stopped or removed. Stops and removes run
+machine. On this version a managed stop or remove acts on any Brig sandbox with
+that runtime name. A stop or remove of a sandbox that Brig records on another
+runtime, or in another containerd namespace or address than the agent's, is
+not confirmed, and nothing is stopped or removed. Stops and removes run
 one at a time. A kill or credential revoke is not held in that order: it
 waits only for a stop or remove of its own sandbox that has already started,
 not for one still waiting its turn. Kills and credential revokes run one at a
