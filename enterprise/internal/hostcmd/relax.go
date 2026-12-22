@@ -148,8 +148,9 @@ or --allow-cidr allows one more destination. Give --lift all or these two, not
 both. --routes asks for the routes that the target's policies in the Brigfile
 here declare, which the lease's egress leaves out of a run: --target names the
 target, else it is the defaultTarget. Each --allow-tool adds one tool to the
-lease's nofire MCP server. At least one of these flags is required. --ttl is how long the relaxation lasts once approved,
-from 1m to 8h, 1h when omitted. --reason is required, at most 500 bytes.
+lease's nofire MCP server. At least one of these flags is required. --ttl is
+how long the relaxation lasts once approved, from 1m to 8h, 1h when omitted.
+--reason is required, at most 500 bytes.
 
 It prints the relaxation id and the policy invocation id, then waits for the
 decision, asking every 5 seconds, and prints it. Ctrl-C stops the waiting and
