@@ -151,9 +151,9 @@ may also create a sandbox on it, which boots under the deployment's sandbox
 policy, with the credentials its profile names, from the secret store of the
 user the agent runs as and from the environment of its service. The Control Room
 picks the profile, so it chooses which of those credentials reach a sandbox it
-creates. The command prints the host, the connector, the team, the environment, the pinned
-signing key id, and where the host's own key is and its custody, never the
-token or a key.
+creates. The command prints the host, the connector, the team, the environment,
+the pinned signing key id, and where the host's own key is and its custody,
+never the token or a key.
 On Linux it makes the ECDSA half of the host's own key in the TPM, through
 /dev/tpmrm0, so a copy of the record, a backup or a disk image cannot sign as
 the host on another machine; the ML-DSA half stays in the record. On the
