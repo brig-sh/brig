@@ -773,7 +773,8 @@ or in another containerd namespace or address than the agent's, is not
 confirmed, and nothing is stopped or removed. Stops and removes run
 one at a time. A kill or credential revoke is not held in that order: it
 waits only for a stop or remove of its own sandbox that has already started,
-not for one still waiting its turn. The agent holds at most eight commands at
+not for one still waiting its turn. Kills and credential revokes run one at a
+time among themselves. The agent holds at most eight commands at
 once, not counting kills and credential revokes, which have a limit of eight
 of their own. A command past its limit is taken on a later poll. Create and
 exec are answered as not supported yet, and nothing is run for them. A
