@@ -333,7 +333,7 @@ These cases fail:
 | --- | --- | --- |
 | the ref has no sandbox | `3` | `rm` says so and forgets the session. The next run of that ref starts a new session. A guest home that Brig created stays until that run deletes it, and `rm` prints its path |
 | Brig cannot update its record of sessions | `1` | `rm` keeps the session as it was |
-| the runtime cannot remove the sandbox, and still has it | `1` | `rm` revokes its session tokens, and keeps its guest home, its session and its published ports. Run `rm` again to retry |
+| the runtime cannot remove the sandbox, and still has it or cannot say whether it does | `1` | `rm` revokes its session tokens, and keeps its guest home, its session and its published ports. Run `rm` again to retry |
 | `rm` removes the sandbox and cannot delete its guest home | `1` | `rm` names the home. The next run of the session deletes what is left of the home before it boots |
 
 ```bash
@@ -347,6 +347,9 @@ each one by ref, sandbox name and state, then asks for confirmation.
   `1`.
 - To confirm in advance, for example in a script, pass `-y` (or `--yes`).
 - If there is nothing to remove, the command asks nothing and exits `0`.
+- A sandbox the runtime cannot remove, and still has or cannot say whether it
+  has, keeps its session and its published ports, as with `brig rm` of one. Run
+  the command again to retry.
 
 ```bash
 brig rm --all --dry-run
