@@ -1538,3 +1538,65 @@ func TestTheGrantTableKeepsSandboxesApart(t *testing.T) {
 		}
 	})
 }
+
+// The revoke of a route's grant is not held by a guest that stopped reading
+// either, on the divert socket and on the address listener: the blocked write
+// is cut, and the close of the connection does not block on the same full
+// socket. Measured before guestConn: the close waited up to 5 s to send
+// close_notify, and the revoke was answered 504, on every run over the divert
+// socket and on 6 of 144 over the address listener.
+func TestRevokingAGrantCutsARouteCallTheGuestStoppedReading(t *testing.T) {
+	for name, start := range map[string]func(t *testing.T) (*grantRig, *http.Client){
+		"divert socket": func(t *testing.T) (*grantRig, *http.Client) {
+			rig := newGrantRig(t)
+			added, err := rig.client.Add(injector.Sandbox{ID: "brig-a", Profile: "claude-code",
+				Routes: []injector.Route{grantedRoute()}, BrigInternal: internalA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return rig, guestClient(added.DivertSocket, internalA+":443", caPool(t, added))
+		},
+		"address listener": func(t *testing.T) (*grantRig, *http.Client) {
+			rig := &grantRig{up: newGrantUpstream(t)}
+			cfg := nodeConfig(t, io.Discard)
+			cfg.transport = transportTo(rig.up.Server)
+			rig.running = startBrokerWith(t, cfg, nil)
+			added, err := rig.client.Add(nodeSandbox("brig-a", "127.0.0.1", grantedRoute()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return rig, nodeClient(listenAddr(rig.running), caPool(t, added), nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig, c := start(t)
+			rig.grant(t, "inventory", in("g-1", fakeGrantValue, time.Hour))
+			req, err := http.NewRequest(http.MethodPost, "https://"+injector.BrigInternal+"/brig-a/r/inventory/v2/items",
+				strings.NewReader(rpcCallFlood))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+rig.mint(t, "brig-a", "inventory"))
+			resp, err := c.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The guest reads no more than the headers, so the broker's
+			// writes fill the socket and block.
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("the request was answered %s, want 200", resp.Status)
+			}
+			time.Sleep(500 * time.Millisecond)
+
+			begin := time.Now()
+			got, err := rig.client.Ungrant("brig-a", "g-1")
+			if err != nil || got.State != injector.GrantRevoked {
+				t.Fatalf("ungrant = %+v, %v", got, err)
+			}
+			if took := time.Since(begin); took > 3*time.Second {
+				t.Errorf("the revoke took %s to cut a request whose guest stopped reading", took)
+			}
+		})
+	}
+}
