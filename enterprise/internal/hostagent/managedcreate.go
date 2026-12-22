@@ -664,9 +664,10 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 // refuse a later create of the name as already on this host until a remove
 // from the Control Room, while a crash at the same point is cleaned by
 // reconcileCreate. When the remove does not confirm, the record is kept: what
-// the runtime still lists is this create's. A later stop or remove from the
-// Control Room is refused all the same, as brig's remove forgets the boot even
-// when it fails: see refMismatch. A sandbox this create cannot be shown to
+// the runtime still lists is this create's, and brig's remove keeps the boot
+// record of a sandbox it failed to remove, so a later stop or remove from the
+// Control Room still reaches it: see refMismatch. A sandbox this create cannot
+// be shown to
 // have booted is left as it is with its home, and only the record goes, since
 // it would claim that sandbox for this create.
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (detail string, leftBehind bool) {
@@ -808,10 +809,14 @@ func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
 		// A sandbox that is gone has no boot to compare: a remove that went
 		// through before the agent died, or one the runtime's own tool made,
 		// took brig's boot record with it. Nothing is under the name to act
-		// on, so the command goes on and reads back absent, and a confirmed
-		// remove deletes the record.
-		if present, err := m.onHost(cmd.Sandbox); err == nil && !present {
-			return ""
+		// on, so a stop or remove goes on, reads back absent, and a confirmed
+		// remove deletes the record. Never an exec: it reads the sandbox
+		// again before it runs, and one started under the name in between
+		// would be someone else's.
+		if cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove {
+			if present, err := m.onHost(cmd.Sandbox); err == nil && !present {
+				return ""
+			}
 		}
 		return fmt.Sprintf("the sandbox under the name %s is not the boot this agent created, by brig's boot records; nothing was done", cmd.Sandbox)
 	}
