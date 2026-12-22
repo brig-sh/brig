@@ -881,8 +881,8 @@ not write or read it, no time for the name. After the agent was killed during a
 create, it removes the sandbox only when
 `boots.json` holds that time.
 When that remove is not confirmed, the answer says so and the agent keeps its
-record. Brig keeps the boot of a sandbox it failed to remove, so a later stop
-or remove from the Control Room still reaches it. When `boots.json` holds
+record. A later stop or remove from the Control Room still reaches the sandbox,
+also when `boots.json` holds no time for the name. When `boots.json` holds
 another boot time for the name, as when a
 `brig run` took the name meanwhile, or the runtime never reported a boot, the
 agent leaves the sandbox and its guest home as they are, deletes only its own
@@ -902,7 +902,9 @@ the agent created as another `profile@name` is answered failed too, and nothing
 is done. So is one whose sandbox is not the boot the agent created:
 `boots.json` must hold the time of the boot that is in the agent's record. The
 record outlives a `brig rm`, and the name may since be that of a sandbox
-someone ran on the host. A stop or remove of a sandbox that is gone has no
+someone ran on the host. When the agent's record holds a boot time and
+`boots.json` holds none for the name, as when Brig could not write it, a stop
+or remove goes on, and an exec is refused. A stop or remove of a sandbox that is gone has no
 boot to compare, and goes on: a remove whose answer was lost because the agent
 was killed is confirmed when it is delivered again, and the record goes. An
 exec is never let through this way.
