@@ -1720,9 +1720,9 @@ func TestManagedCreateExpiredDuringTheLoadDoesNotBoot(t *testing.T) {
 }
 
 // A sandbox another run booted under the name, after the create last read the
-// list and before its boot, is not the create's: whether the start then fails, or
-// finds that sandbox up and reuses it, the sandbox is not removed. The create
-// is answered failed, says so, and deletes its own record alone.
+// list and before its boot, is not the create's: whether the start then fails,
+// or finds that sandbox up and reuses it, the sandbox is not removed. The
+// create is answered failed, says so, and deletes its own record alone.
 func TestManagedCreateLeavesAnotherRunsSandbox(t *testing.T) {
 	for name, startErr := range map[string]error{
 		"start fails":              errors.New("the name is taken"),
