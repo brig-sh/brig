@@ -238,6 +238,13 @@ func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {
 		{name: "another boot under the name", alter: func(_ *testing.T, x *execEnv) {
 			x.boots[managedSandbox] = bootInfo{BootedAt: testBoot.Add(time.Hour)}
 		}, detail: "not the boot this agent created"},
+		// Gone at the first look: the exception a stop or remove gets for a
+		// sandbox that is gone is never an exec's, since one started under
+		// the name before its second look would be someone else's.
+		{name: "another boot, gone at the first look", alter: func(_ *testing.T, x *execEnv) {
+			x.boots[managedSandbox] = bootInfo{}
+			x.rt.set(managedSandbox, "")
+		}, detail: "not the boot this agent created"},
 		{name: "a stopped sandbox", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, stateStopped) }, detail: "reads back as stopped"},
 		{name: "a sandbox that is gone", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, "") }, detail: "reads back as absent"},
 	} {
