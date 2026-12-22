@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/http"
 	"os"
@@ -105,6 +106,8 @@ type createEnv struct {
 func newCreateEnv(t *testing.T) *createEnv {
 	t.Helper()
 	c := &createEnv{managedCmdEnv: newEmptyManagedCmdEnv(t), rt: &fakeSandboxes{m: map[string]string{}}, boots: map[string]bootInfo{}}
+	// A create reads brig's session index, which is not to be the real one.
+	t.Setenv("BRIG_STATE_DIR", c.stateDir)
 	c.cfg.boots = func() map[string]bootInfo {
 		c.cmu.Lock()
 		defer c.cmu.Unlock()
@@ -318,12 +321,14 @@ func (*bootRuntime) Probe(brigruntime.ExecSpec) bool       { return true }
 func (*bootRuntime) List() ([]brigruntime.Instance, error) { return nil, nil }
 func (*bootRuntime) Run(brigruntime.RunSpec) error         { return nil }
 
-// The real load passes the boot on: a start through wrap tells the create of
-// the sandbox, its ref and its boot record.
-func TestManagedLoadTellsOfTheBoot(t *testing.T) {
-	dir := t.TempDir()
+// fakerProfile makes the profile faker the one the real load finds, on a state
+// directory of its own, which it returns. BRIG_WORKSPACE is set, as the
+// service of an agent could have it.
+func fakerProfile(t *testing.T) (state string) {
+	t.Helper()
+	dir, state := t.TempDir(), t.TempDir()
 	t.Setenv("BRIG_PROFILE_DIR", dir)
-	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	t.Setenv("BRIG_STATE_DIR", state)
 	t.Setenv("BRIG_WORKSPACE", t.TempDir())
 	t.Setenv("BRIG_VERIFY", "off")
 	body := "name: faker\nimage: img\nguestHome: /home/faker\nbinary: agent\nmem: 1024\ncpus: 1\n"
@@ -333,9 +338,16 @@ func TestManagedLoadTellsOfTheBoot(t *testing.T) {
 	if err := profile.Load(profile.Dir()); err != nil {
 		t.Fatal(err)
 	}
+	return state
+}
+
+// The real load passes the boot on: a start through wrap tells the create of
+// the sandbox, its ref and its boot record.
+func TestManagedLoadTellsOfTheBoot(t *testing.T) {
+	homes := newSandboxHomes(fakerProfile(t), managedConnector)
 	var told []wrap.BootedRun
 	l, err := sandboxOps{rt: &bootRuntime{}, logf: t.Logf}.load(createRequest{Profile: "faker", Name: "build-1",
-		CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, Booted: func(b wrap.BootedRun) { told = append(told, b) }})
+		Home: homes.path("brig-faker-build-1"), CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, Booted: func(b wrap.BootedRun) { told = append(told, b) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,6 +357,218 @@ func TestManagedLoadTellsOfTheBoot(t *testing.T) {
 	}
 	if len(told) != 1 || told[0].Sandbox != l.Sandbox || told[0].Ref != "faker@build-1" || told[0].Boot.BootedAt.IsZero() {
 		t.Errorf("told of %+v, want the one boot of %s", told, l.Sandbox)
+	}
+}
+
+// sharesRuntime is a bootRuntime that keeps what each boot was to mount.
+type sharesRuntime struct {
+	bootRuntime
+	shares []brigruntime.Share
+}
+
+func (r *sharesRuntime) Run(s brigruntime.RunSpec) error {
+	r.shares = append(r.shares, s.Shares...)
+	return nil
+}
+
+// plantSession has brig's session index under state remember a session for
+// sandbox on home, with a file a person left there, and returns that file and
+// the index.
+func plantSession(t *testing.T, state, ref, sandbox, home string, ephemeral bool) (work, index string) {
+	t.Helper()
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	work = filepath.Join(home, "work")
+	if err := os.WriteFile(work, []byte("a person's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := json.Marshal(map[string]any{ref: map[string]any{
+		"home": home, "sandbox": sandbox, "ephemeral": ephemeral, "runtime": "hull"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	index = filepath.Join(state, "sessions.json")
+	if err := os.WriteFile(index, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return work, index
+}
+
+// The real load mounts the home the agent names and no other, whatever brig
+// remembers for the name or BRIG_WORKSPACE says. A create refuses such a name
+// before the load; this is what holds when a session appears after that. A
+// load with no home named is refused, as it would fall back on those.
+func TestManagedLoadMountsOnlyTheAgentsHome(t *testing.T) {
+	const sandbox = "brig-faker-build-1"
+	for _, ephemeral := range []bool{false, true} {
+		t.Run(fmt.Sprint("ephemeral ", ephemeral), func(t *testing.T) {
+			state := fakerProfile(t)
+			planted := t.TempDir()
+			if ephemeral {
+				planted = filepath.Join(state, "homes", sandbox)
+			}
+			work, _ := plantSession(t, state, "faker@build-1", sandbox, planted, ephemeral)
+			homes := newSandboxHomes(state, managedConnector)
+			if err := homes.fresh(sandbox); err != nil {
+				t.Fatal(err)
+			}
+			rt := &sharesRuntime{}
+			req := createRequest{Profile: "faker", Name: "build-1", Home: homes.path(sandbox), CPUs: 1, MemMB: 512,
+				Policies: &wrap.PolicySet{}}
+			l, err := sandboxOps{rt: rt, logf: t.Logf}.load(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := l.start(); err != nil {
+				t.Logf("start: %v", err)
+			}
+			if len(rt.shares) != 1 || rt.shares[0].Host != homes.path(sandbox) {
+				t.Errorf("the boot mounts %+v, want %s alone", rt.shares, homes.path(sandbox))
+			}
+			if b, err := os.ReadFile(work); err != nil || string(b) != "a person's" {
+				t.Errorf("the planted home was touched: %q (%v)", b, err)
+			}
+			req.Home = ""
+			if _, err := (sandboxOps{rt: rt, logf: t.Logf}).load(req); err == nil {
+				t.Error("a load with no home of the agent's was let through")
+			}
+		})
+	}
+}
+
+// A create does not resume a session that brig remembers for its name, whether
+// a person gave it a directory with --workspace or brig made its guest home,
+// and whether it is there before the create or appears during the load. It
+// starts nothing, says why, and leaves the session and the directory alone. A
+// record this agent kept of an earlier boot of the name does not make the
+// session its own, nor does the agent's own home when a later boot, of a
+// person's run, mounted it.
+func TestManagedCreateRefusesARememberedSession(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ephemeral bool
+		during    bool
+		record    bool
+		later     bool // on the agent's home, booted since the record's boot
+	}{
+		{name: "a --workspace directory"},
+		{name: "a guest home brig made", ephemeral: true},
+		{name: "during the load", during: true},
+		{name: "beside a record of the agent's", record: true},
+		{name: "a later run on the agent's home", record: true, later: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			if tc.record {
+				c.created(t, "build-1")
+			}
+			home := t.TempDir()
+			if tc.ephemeral {
+				home = filepath.Join(c.stateDir, "homes", managedSandbox)
+			}
+			agents := newSandboxHomes(c.stateDir, managedConnector).path(managedSandbox)
+			if tc.later {
+				home = agents
+				c.booted(managedSandbox, testBoot.Add(time.Minute))
+			}
+			var work, index string
+			plant := func() {
+				work, index = plantSession(t, c.stateDir, "ubuntu@build-1", managedSandbox, home, tc.ephemeral)
+			}
+			wantLoads := 0
+			if tc.during {
+				c.alter, wantLoads = func(*loadedSandbox) { plant() }, 1
+			} else {
+				plant()
+			}
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			r := c.results()[0]
+			if got := managedPayload(t, r); got.Confirmed || !strings.Contains(got.Detail, "is remembered on this host and is not the Control Room's") {
+				t.Errorf("result %s, want failed for the remembered session", r.raw)
+			}
+			if loads, started := c.counts(); loads != wantLoads || started != 0 {
+				t.Errorf("%d loads and %d starts, want %d and none", loads, started, wantLoads)
+			}
+			if b, err := os.ReadFile(work); err != nil || string(b) != "a person's" {
+				t.Errorf("the remembered home was touched: %q (%v)", b, err)
+			}
+			if b, err := os.ReadFile(index); err != nil || !bytes.Contains(b, []byte(managedSandbox)) {
+				t.Errorf("the session was dropped: %s (%v)", b, err)
+			}
+			if _, err := os.Lstat(agents); !tc.later && !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("a refused create made a guest home (%v)", err)
+			}
+		})
+	}
+}
+
+// The home of a create is empty and 0700, whatever an earlier sandbox of the
+// name left there. A link left in it is removed, and what it names is not. The
+// session of a sandbox of the agent's own that was removed with the runtime's
+// tool is no one else's, so the name is taken again.
+func TestManagedCreateBootsOnAFreshHome(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	if err := newSandboxRecords(c.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("earlier"),
+		Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1", BootedAt: testBoot, Started: true}); err != nil {
+		t.Fatal(err)
+	}
+	c.boots[managedSandbox] = bootInfo{BootedAt: testBoot}
+	homes := newSandboxHomes(c.stateDir, managedConnector)
+	plantSession(t, c.stateDir, "ubuntu@build-1", managedSandbox, homes.path(managedSandbox), false)
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(outside), filepath.Join(homes.path(managedSandbox), "link")); err != nil {
+		t.Fatal(err)
+	}
+	c.alter = func(l *loadedSandbox) {
+		start := l.start
+		l.start = func() error {
+			fi, err := os.Lstat(homes.path(managedSandbox))
+			if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+				t.Errorf("the home at the start is %v (%v), want a 0700 directory", fi, err)
+			}
+			if left, err := os.ReadDir(homes.path(managedSandbox)); err != nil || len(left) != 0 {
+				t.Errorf("the home at the start holds %v (%v), want nothing", left, err)
+			}
+			return start()
+		}
+	}
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if r := c.results()[0]; !managedPayload(t, r).Confirmed {
+		t.Errorf("result %s, want confirmed", r.raw)
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "kept" {
+		t.Errorf("a file outside the home was touched: %q (%v)", b, err)
+	}
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	if len(c.loads) != 1 || c.loads[0].Home != homes.path(managedSandbox) {
+		t.Errorf("loads = %+v, want one on the agent's home", c.loads)
+	}
+}
+
+// A start that boots nothing leaves no guest home behind.
+func TestManagedCreateThatDidNotBootLeavesNoHome(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	c.alter = func(l *loadedSandbox) { l.start = func() error { return errors.New("no image") } }
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if r := c.results()[0]; managedPayload(t, r).Confirmed {
+		t.Errorf("result %s, want failed", r.raw)
+	}
+	if _, err := os.Lstat(newSandboxHomes(c.stateDir, managedConnector).path(managedSandbox)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the guest home is still there (%v)", err)
 	}
 }
 
@@ -654,17 +878,18 @@ func (r placedRuntime) Running(name string) (bool, error)     { return r.sb.Runn
 // is not in the runtime's list, and its sandbox may run there. The create is
 // refused before the load, says where the name is, and boots nothing. So is
 // one whose name is recorded there only during the load, just before the
-// start. One recorded in the agent's own place boots.
+// start. One recorded in the agent's own place is a session of someone else's,
+// and is refused as one.
 func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
 	for _, tc := range []struct {
 		name, place string
 		during      bool // the name is recorded during the load
-		boots       bool
+		own         bool // the place is the agent's
 	}{
 		{name: "another namespace", place: "brig"},
 		{name: "another address", place: "default at /run/other/containerd.sock"},
 		{name: "another namespace, during the load", place: "brig", during: true},
-		{name: "the agent's place", place: "default", boots: true},
+		{name: "the agent's place", place: "default", own: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -694,14 +919,12 @@ func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
 			r := c.results()[0]
 			got := managedPayload(t, r)
 			loads, started := c.counts()
-			if tc.boots {
-				if !got.Confirmed || started != 1 {
-					t.Errorf("result %s after %d starts, want it booted and confirmed", r.raw, started)
-				}
-				return
+			want := "recorded in another containerd namespace or address; nothing was started"
+			if tc.own {
+				want = "is remembered on this host and is not the Control Room's"
 			}
-			if got.Confirmed || !strings.Contains(got.Detail, "recorded in another containerd namespace or address; nothing was started") {
-				t.Errorf("result %s, want failed because the name is in another place", r.raw)
+			if got.Confirmed || !strings.Contains(got.Detail, want) {
+				t.Errorf("result %s, want failed saying %q", r.raw, want)
 			}
 			if loads != wantLoads || started != 0 {
 				t.Errorf("%d loads and %d starts, want %d and none", loads, started, wantLoads)
@@ -3205,7 +3428,7 @@ func TestManagedLoadRefusesAProfileAlias(t *testing.T) {
 	booted := false
 	load := func(name string) (*loadedSandbox, error) {
 		return sandboxOps{rt: &bootRuntime{}, logf: t.Logf}.load(createRequest{Profile: name, Name: "build-1",
-			CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, Booted: func(wrap.BootedRun) { booted = true }})
+			Home: filepath.Join(t.TempDir(), "brig-"+canonical+"-build-1"), CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}, Booted: func(wrap.BootedRun) { booted = true }})
 	}
 	l, err := load("claude")
 	if err == nil || !strings.Contains(err.Error(), `"claude" is an alias of the profile `+canonical) || !strings.Contains(err.Error(), "use "+canonical) {
@@ -3297,6 +3520,9 @@ func TestManagedCreateStartedAndGoneIsNotConfirmed(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.rt.set(managedSandbox, "")
+			// Its session outlives it too, on the home the agent kept for it.
+			plantSession(t, c.stateDir, "ubuntu@build-1", managedSandbox,
+				newSandboxHomes(c.stateDir, managedConnector).path(managedSandbox), false)
 			rt := partialList{c.rt, func(string) (bool, error) { return tc.exists, nil }}
 			c.cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
 			c.clock.add(tc.advance)

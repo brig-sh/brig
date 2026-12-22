@@ -24,6 +24,9 @@ type sandboxOps struct {
 	rt    sandboxRuntime
 	rtErr error
 	logf  func(string, ...any)
+	// homes are the guest homes the agent keeps for the sandboxes it created.
+	// brig deletes only a home it chose itself, so remove deletes these.
+	homes sandboxHomes
 }
 
 // config is the wrap.Config brig stop and brig rm would build for sandbox,
@@ -105,7 +108,16 @@ func (o sandboxOps) remove(sandbox string, last func() string) readBack {
 		}
 	}
 	rb = readBack{State: stateAbsent, Confirmed: true}
+	had, homeErr := false, error(nil)
+	if o.homes.dir != "" {
+		had, homeErr = o.homes.remove(sandbox)
+	}
 	switch {
+	case homeErr != nil:
+		o.logf("the guest home of %s could not be deleted: %s", sandbox, cleanReason(homeErr))
+		rb.Detail = "the sandbox is gone, but its guest home could not be deleted and stays on the host until the next create of that sandbox"
+	case rmErr != nil && had:
+		rb.Detail = "the sandbox is gone, and its guest home was deleted, but the runtime's remove failed: " + cleanReason(rmErr)
 	case rmErr != nil:
 		// The sandbox is gone, but wrap deletes the guest home only after a
 		// remove the runtime accepted. One that failed because the sandbox

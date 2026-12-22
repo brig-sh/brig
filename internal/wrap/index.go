@@ -371,6 +371,20 @@ func WorkspaceOfSandbox(vmName string) string {
 	return ""
 }
 
+// HomesOfSandbox is the guest home of every session the index records under
+// this sandbox name, and nil when it records none. The host agent asks it
+// before it creates a sandbox: a session it did not make is not its to resume,
+// and one entry of several could hide another.
+func HomesOfSandbox(vmName string) []string {
+	var homes []string
+	for _, entry := range readSessionIndex() {
+		if entry.Sandbox == vmName {
+			homes = append(homes, entry.Home)
+		}
+	}
+	return homes
+}
+
 // RefOfSandbox is the ref of whichever session is carrying this sandbox, or ""
 // when none is.
 //

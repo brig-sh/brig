@@ -48,9 +48,12 @@ var linkLocal = []netip.Prefix{
 type createRequest struct {
 	// Ctx ends the start when a kill, a credential revoke or a refusal of the
 	// host ends the create.
-	Ctx      context.Context
-	Profile  string
-	Name     string
+	Ctx     context.Context
+	Profile string
+	Name    string
+	// Home is the guest home the sandbox mounts, one of the agent's own: see
+	// sandboxHomes. The load takes no other.
+	Home     string
 	CPUs     int64
 	MemMB    int64
 	Policies *wrap.PolicySet
@@ -106,8 +109,15 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 	if t.RuntimeBin != "" {
 		return nil, fmt.Errorf("the profile %s names a runtime binary of its own, and a managed host starts sandboxes only with the runtime the agent was started with", req.Profile)
 	}
+	if req.Home == "" {
+		return nil, errors.New("the create names no guest home of the agent's own")
+	}
 	cfg, err := wrap.Load(t, wrap.Options{
-		Name:      req.Name,
+		Name: req.Name,
+		// Named, so that no home comes from the session index, from a home an
+		// older release left or from BRIG_WORKSPACE. Load puts the session's
+		// name after it, as it does after the profile's in the sandbox name.
+		Workspace: filepath.Join(filepath.Dir(req.Home), wrap.NamePrefix+t.Name),
 		NoProject: true,
 		Mem:       int(req.MemMB),
 		CPUs:      int(req.CPUs),
@@ -122,6 +132,9 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 	}, full)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Workspace != req.Home {
+		return nil, fmt.Errorf("the sandbox would mount the guest home %s, not %s, which the agent keeps for it", cfg.Workspace, req.Home)
 	}
 	w := logWriter(o.logf)
 	cfg.Out, cfg.Err, cfg.Progress = w, w, w
@@ -227,6 +240,51 @@ func (s sandboxRecords) remove(sandbox string) error {
 		return err
 	}
 	return nil
+}
+
+// sandboxHomes are the guest homes of the sandboxes a managed host created,
+// one directory each, beside the records. wrap.Load is given one by name, so a
+// managed sandbox never mounts a home that brig remembers for a session of a
+// person. brig takes a home it was given for the user's and never deletes it,
+// so the agent does: with the sandbox, and before a create uses the name again.
+type sandboxHomes struct {
+	dir string
+}
+
+func newSandboxHomes(stateDir, connector string) sandboxHomes {
+	dir := filepath.Join(stateDir, hostlease.HostDirName, "managed-"+connector, "homes")
+	// As wrap.Load makes it, which the load is held to. Without a current
+	// directory the two differ, and the load is refused.
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return sandboxHomes{dir: dir}
+}
+
+func (h sandboxHomes) path(sandbox string) string { return filepath.Join(h.dir, sandbox) }
+
+// fresh makes the home of sandbox, empty and 0700. What an earlier sandbox of
+// the name left there is deleted first. The caller has seen that no sandbox of
+// the name is on this host.
+func (h sandboxHomes) fresh(sandbox string) error {
+	if _, err := h.remove(sandbox); err != nil {
+		return err
+	}
+	if err := hoststmt.EnsureDir(h.dir); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(h.dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.Mkdir(sandbox, 0o700)
+}
+
+// remove deletes the home of sandbox, and reports whether there was one. A
+// link the guest left in it is removed, not followed.
+func (h sandboxHomes) remove(sandbox string) (bool, error) {
+	return wrap.RemoveHomeIn(h.dir, sandbox)
 }
 
 // managedPolicySet checks that a lease's policy entry is one a managed
@@ -438,6 +496,44 @@ func (m *managedCommander) taken(sandbox string) string {
 	return ""
 }
 
+// remembered is why a create must not start sandbox for a session that brig's
+// index records under the name, or "" when there is none or it is one this
+// agent made. A session outlives its sandbox: brig rm drops it, and the
+// runtime's own tool does not. It names the directory a person gave with
+// --workspace, or the guest home of their run, and a create that resumed it
+// would hand that to the Control Room's sandbox. A session is this agent's when
+// the agent's record holds the boot that brig's boot records hold for the name,
+// and the session mounts the home the agent keeps for it. See forgetGone.
+func (m *managedCommander) remembered(sandbox string) string {
+	homes := wrap.HomesOfSandbox(sandbox)
+	if len(homes) == 0 {
+		return ""
+	}
+	own := func(home string) bool { return home == m.homes.path(sandbox) }
+	if rec, ok, err := m.records.read(sandbox); err == nil && ok && m.bootedBy(rec) &&
+		!slices.ContainsFunc(homes, func(h string) bool { return !own(h) }) {
+		return ""
+	}
+	return fmt.Sprintf("a session of the name %s is remembered on this host and is not the Control Room's; "+
+		"its guest home is not taken over, and nothing was started", sandbox)
+}
+
+// forgetGone drops the session and the guest home of a sandbox this agent
+// created that is no longer on this host. It is asked while the agent's record
+// is there, since a session with no record is taken for someone else's, and
+// every later create of the name would be refused. A session that is someone
+// else's is left as it is. The caller has seen that the sandbox is gone.
+func (m *managedCommander) forgetGone(sandbox string) error {
+	if m.remembered(sandbox) != "" {
+		return nil
+	}
+	if _, err := wrap.ForgetSandbox(sandbox); err != nil {
+		return err
+	}
+	_, err := m.homes.remove(sandbox)
+	return err
+}
+
 // onHost reports whether a sandbox of the name is on this host, stopped ones
 // included: the runtime lists it, or, for one its list can leave out as
 // hull's plain ps does a stopped one, says that it exists.
@@ -510,6 +606,12 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if why := m.taken(cmd.Sandbox); why != "" {
 		return fail("%s", why)
 	}
+	if why := m.remembered(cmd.Sandbox); why != "" {
+		return fail("%s", why)
+	}
+	if err := m.forgetGone(cmd.Sandbox); err != nil {
+		return fail("what an earlier sandbox of the name left could not be deleted, so nothing was started: %s", cleanReason(err))
+	}
 	rec := sandboxRecord{
 		V: 1, Command: cmd.Command, Sandbox: cmd.Sandbox, SandboxRef: cmd.SandboxRef,
 		Policy: a.Policy.Ref, PolicyRevision: a.Policy.Revision, PolicyDigest: a.Policy.Digest,
@@ -522,7 +624,7 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	// sandbox that lacks either is a failed start. The hook runs inside start,
 	// before it returns.
 	var journalErr error
-	loaded, err := m.load(createRequest{Ctx: running.ctx, Profile: a.Profile, Name: a.Name, CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
+	loaded, err := m.load(createRequest{Ctx: running.ctx, Profile: a.Profile, Name: a.Name, Home: m.homes.path(cmd.Sandbox), CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
 		Booted: func(b wrap.BootedRun) {
 			// First, so that an agent that dies after this finds that the
 			// sandbox is this create's to remove. A write that fails is only
@@ -584,7 +686,16 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if why := m.taken(cmd.Sandbox); why != "" {
 		return fail("%s", why)
 	}
+	if why := m.remembered(cmd.Sandbox); why != "" {
+		return fail("%s", why)
+	}
+	if err := m.homes.fresh(cmd.Sandbox); err != nil {
+		return fail("the guest home could not be made, so nothing was started: %s", cleanReason(err))
+	}
 	if err := m.records.write(rec); err != nil {
+		if _, err := m.homes.remove(cmd.Sandbox); err != nil {
+			m.logf("could not delete the guest home of %s: %s", cmd.Sandbox, cleanReason(err))
+		}
 		return fail("the sandbox record could not be written, so nothing was started: %s", cleanReason(err))
 	}
 	err = loaded.start()
@@ -689,6 +800,9 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 			did = notBooted
 		default:
 			did = "it left no sandbox"
+			if err := m.forgetGone(rec.Sandbox); err != nil {
+				did += ", and its guest home could not be deleted: " + cleanReason(err)
+			}
 		}
 	}
 	if err := m.records.remove(rec.Sandbox); err != nil {
@@ -755,6 +869,11 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 				return managedResult{Detail: "the agent stopped while it created the sandbox, and what it left could not be removed: " + rb.Detail, Result: record, leftBehind: true}
 			}
 			left = rb.Detail
+		}
+		if !present {
+			if err := m.forgetGone(cmd.Sandbox); err != nil {
+				m.logf("could not delete what sandbox %s left: %s", cmd.Sandbox, cleanReason(err))
+			}
 		}
 		if err := m.records.remove(cmd.Sandbox); err != nil {
 			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))

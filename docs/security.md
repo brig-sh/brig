@@ -1875,6 +1875,12 @@ Control Room picks the profile, so it chooses which of those credentials reach
 a guest it creates, and nobody on the host is asked. Keep in that store and in
 that environment only what every sandbox of the deployment may have.
 
+The first promise holds for such a sandbox too. It mounts one host directory, a
+guest home that the host agent makes for it under Brig's state directory. A
+create never takes over a session that Brig remembers for a person on the host:
+it is refused, and it mounts neither their `--workspace` directory nor the guest
+home of their run.
+
 `brig host leave` stops the reporting agent, deletes a managed host's stored
 leases and its record, and sends nothing to the deployment. It prints
 the host name and the connector id from the record, never the host key, a
