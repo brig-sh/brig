@@ -25,15 +25,18 @@ type removerRuntime struct {
 	livenessRuntime
 	asked []string
 	held  []string
-	err   error
+	// kept is every reference the last call said must stay.
+	kept []string
+	err  error
 	// keepsAll is a runtime that removes no images, as hull on Linux.
 	keepsAll bool
 }
 
 func (r *removerRuntime) RemovesImages() bool { return !r.keepsAll }
 
-func (r *removerRuntime) RemoveImages(refs []string) ([]string, error) {
+func (r *removerRuntime) RemoveImages(refs, keep []string) ([]string, error) {
 	r.asked = append(r.asked, refs...)
+	r.kept = keep
 	if r.err != nil {
 		return nil, r.err
 	}
@@ -82,6 +85,10 @@ func TestABootRemovesTheVersionItReplaced(t *testing.T) {
 	}
 	if want := []string{agentRef + "old"}; !slices.Equal(rt.asked, want) {
 		t.Errorf("removed %v, want %v", rt.asked, want)
+	}
+	// The runtime compares these with the digests it knows an image by.
+	if want := []string{agentRef + "new"}; !slices.Equal(rt.kept, want) {
+		t.Errorf("told the runtime to keep %v, want %v", rt.kept, want)
 	}
 	if got, want := bootRefs(agentTag), []string{agentRef + "new"}; !slices.Equal(got, want) {
 		t.Errorf("recorded %v, want %v", got, want)

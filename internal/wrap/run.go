@@ -484,6 +484,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// incidental error, so the whole thing is the class.
 		return &VerifyRefusedError{Err: err}
 	}
+	// The image is resolved, and fetching the kernel below can take minutes.
+	noted := c.noteBootImage(time.Now())
+	if noted != nil {
+		c.progressf("could not record the image this run boots: %v", noted)
+	}
 	// And the kernel the sandbox boots, for a profile that boots a downloaded
 	// bundle rather than its own image. Checked here, beside the image, so the
 	// two refusals happen at the same point in the boot and under the same
@@ -655,10 +660,6 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// hull reports a pull, which nests in this phase. nerdctl does not, so its
 	// pull shows as the boot.
 	end := c.phase("starting sandbox " + c.VMName)
-	noted := c.noteBootImage(time.Now())
-	if noted != nil {
-		c.progressf("could not record the image this run boots: %v", noted)
-	}
 	err = c.Runtime.Run(spec)
 	end()
 	if err != nil {
