@@ -246,34 +246,43 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 	}()
 }
 
-// handle decodes one command and sends it by its type.
+// handle sends one command by the type its statement claims. A host command
+// goes to host whatever its signature looks like, so that one with none is
+// journaled and answered as a laptop's is. Only a statement that is no host
+// command gets the managed answer to one that is malformed.
 func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) {
 	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
+	if err1 == nil && peekType(stmt) == hoststmt.CommandType {
+		m.handleHost(ctx, raw, stmt)
+		return
+	}
 	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
 	if err1 != nil || err2 != nil || len(stmt) == 0 || len(sig) == 0 {
 		m.refuse(ctx, raw.ID, managedClaim{}, reasonMalformed)
 		return
 	}
-	switch peekType(stmt) {
-	case hoststmt.CommandType:
-		// The lock is keyed by what the statement claims, before it is
-		// verified; it only orders work, and host verifies before it acts.
-		unlock := m.locks.lock(peekClaim(stmt).Sandbox)
-		defer unlock()
-		m.hostMu.Lock()
-		defer m.hostMu.Unlock()
-		// Judged again now that both locks are held, as for a managed
-		// command: see handleManaged.
-		if !m.permitted() {
-			m.logf("did not run host command %s: the managed lease no longer allows it", raw.ID)
-			return
-		}
-		m.host.handle(ctx, raw)
-	case hoststmt.ManagedCommandType:
-		m.handleManaged(ctx, raw.ID, stmt, sig)
-	default:
+	if peekType(stmt) != hoststmt.ManagedCommandType {
 		m.refuse(ctx, raw.ID, peekManaged(stmt), hoststmt.ErrManagedWrongType.Reason)
+		return
 	}
+	m.handleManaged(ctx, raw.ID, stmt, sig)
+}
+
+// handleHost hands a kill or a credential revoke to host once it is its turn.
+func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Command, stmt []byte) {
+	// The lock is keyed by what the statement claims, before it is verified;
+	// it only orders work, and host verifies before it acts.
+	unlock := m.locks.lock(peekClaim(stmt).Sandbox)
+	defer unlock()
+	m.hostMu.Lock()
+	defer m.hostMu.Unlock()
+	// Judged again now that both locks are held, as for a managed command: see
+	// handleManaged.
+	if !m.permitted() {
+		m.logf("did not run host command %s: the managed lease no longer allows it", raw.ID)
+		return
+	}
+	m.host.handle(ctx, raw)
 }
 
 // handleManaged verifies a managed command, looks it up in the journal, and
