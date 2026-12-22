@@ -108,12 +108,15 @@ type managedLeaser struct {
 	// request is made under it: a kill, the poll loop and a create ask
 	// whether the gate is open, and would each wait behind a slow one. An
 	// answer is applied whole under it, so none reads a lease half replaced.
-	mu      sync.Mutex
-	loaded  bool
-	have    bool
-	kept    hostlease.ManagedLease
-	backoff time.Duration
-	nextTry time.Time
+	mu     sync.Mutex
+	loaded bool
+	have   bool
+	kept   hostlease.ManagedLease
+	// receivedAt is the host's clock when kept was taken from an answer, or
+	// zero for a lease an earlier agent kept, which does not say when it came.
+	receivedAt time.Time
+	backoff    time.Duration
+	nextTry    time.Time
 	// answers counts the leases keep was given, so that step can tell that a
 	// create's request was answered while its own was out.
 	answers int
@@ -144,6 +147,19 @@ type managedLeaser struct {
 func grantsAll(l hostlease.ManagedLease) bool {
 	return l.Grants(hostlease.CapabilityReport) && l.Grants(hostlease.CapabilityContain) &&
 		l.Grants(hostlease.CapabilityManage)
+}
+
+// halfLife is when the held lease is renewed. It counts from the host's clock
+// at the receipt, not from the server's IssuedAt: with the host's clock ahead
+// by more than half the lifetime, each fresh lease was already past its half
+// life, and the agent asked for another on every tick. A lease loaded from
+// disk has no time of receipt, so IssuedAt stands in until the next fetch.
+func (m *managedLeaser) halfLife() time.Time {
+	from := m.receivedAt
+	if from.IsZero() {
+		from = m.kept.IssuedAt
+	}
+	return from.Add(m.kept.ExpiresAt.Sub(m.kept.IssuedAt) / 2)
 }
 
 // usable reports whether the gate is open at now, for reports and commands
@@ -229,7 +245,8 @@ func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.Manag
 		return m.kept
 	}
 	m.backoff, m.nextTry = 0, time.Time{}
-	m.kept, m.have = l, true
+	// Half life counts from here, on the host's clock: see halfLife.
+	m.kept, m.have, m.receivedAt = l, true, m.deps.Now()
 	if err := m.leases.AcceptManaged(deployment, l); err != nil {
 		m.logf("could not keep the managed lease: %v", err)
 	}
@@ -354,11 +371,7 @@ func (m *managedLeaser) due(now time.Time, rec hostlease.HostRecord) (due bool, 
 			m.hold(l)
 		}
 	}
-	due = !m.held(now) || m.now
-	if !due {
-		half := m.kept.IssuedAt.Add(m.kept.ExpiresAt.Sub(m.kept.IssuedAt) / 2)
-		due = !now.Before(half)
-	}
+	due = !m.held(now) || m.now || !now.Before(m.halfLife())
 	if !due || now.Before(m.nextTry) {
 		m.note(now)
 		return false, m.answers
