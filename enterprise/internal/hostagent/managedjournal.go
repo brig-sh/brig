@@ -35,6 +35,12 @@ const (
 // answer, after not_after too, and the line is what answers it unchanged.
 const managedKeep = 24 * time.Hour
 
+// managedOpenKeep is how long the lines of an exec with no done line are
+// kept past the time it was accepted. The agent may be down for days after
+// the exec ended, or after a reboot took its supervisor, and the line is what
+// stops the redelivery from being taken as a new command.
+const managedOpenKeep = 30 * 24 * time.Hour
+
 // managedEntry is one line of a managed host's command journal. It never
 // holds a command's env: the values are secrets, and nothing of them is
 // written anywhere.
@@ -190,30 +196,36 @@ func (j *managedJournal) openExecs(sandbox string) ([]string, error) {
 }
 
 // prune drops each line past its keep time, by rewriting the journal
-// atomically, and with the last line of an exec its directory. The agent calls
-// it when the command loop starts and then hourly.
+// atomically, and with the lines of an exec its directory. The agent calls it
+// when the command loop starts and then hourly.
 func (j *managedJournal) prune(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// The execs past their keep time. Judged once each, by the last line, so
+	// all lines of an exec are kept or dropped together with its directory.
+	gone := map[string]bool{}
+	last, err := j.lastExecLines()
+	if err != nil {
+		return err
+	}
+	for id, line := range last {
+		gone[id] = j.execPastKeep(line, now)
+	}
 	var kept bytes.Buffer
 	dropped := 0
-	// The execs with a line dropped, each true while no line of it is kept.
-	execs := map[string]bool{}
-	_, err := hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+	_, err = hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
 		var line managedEntry
 		// A line that does not parse names no command, so no guard is lost
 		// with it.
-		parsed := json.Unmarshal(b, &line) == nil
-		isExec := parsed && line.Kind == hoststmt.ManagedExec && pathSafeID(line.ID)
-		if !parsed || j.pastKeep(line, isExec, now) {
-			dropped++
-			if _, seen := execs[line.ID]; isExec && !seen {
-				execs[line.ID] = true
-			}
-			return true
+		drop := json.Unmarshal(b, &line) != nil
+		if !drop && isExecLine(line) {
+			drop = gone[line.ID]
+		} else if !drop {
+			drop = !now.Before(line.NotAfter.Add(managedKeep))
 		}
-		if isExec {
-			execs[line.ID] = false
+		if drop {
+			dropped++
+			return true
 		}
 		kept.Write(b)
 		kept.WriteByte('\n')
@@ -224,35 +236,54 @@ func (j *managedJournal) prune(now time.Time) error {
 	}
 	// Before the lines: a directory left with no line would never be found
 	// again, while a line left with no directory is dropped by the next prune.
-	if err := j.removeExecDirs(execs); err != nil {
+	if err := j.removeExecDirs(gone); err != nil {
 		return err
 	}
 	return hoststmt.WriteFile(j.dir, CommandsJournalName, kept.Bytes())
 }
 
-// pastKeep reports whether line is past its keep time: managedKeep after its
-// command's not_after.
+// isExecLine reports whether line is one of an exec whose id can name its
+// directory.
+func isExecLine(line managedEntry) bool {
+	return line.Kind == hoststmt.ManagedExec && pathSafeID(line.ID)
+}
+
+// lastExecLines returns the last line of each exec, by id, without its
+// result. The caller holds mu.
+func (j *managedJournal) lastExecLines() (map[string]managedEntry, error) {
+	last := map[string]managedEntry{}
+	_, err := hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+		var line managedEntry
+		if json.Unmarshal(b, &line) == nil && isExecLine(line) {
+			line.Result = nil
+			last[line.ID] = line
+		}
+		return true
+	})
+	return last, err
+}
+
+// execPastKeep reports whether the exec whose last line is last is past its
+// keep time. Its lines are what stop a redelivery from being taken as a new
+// command, and they stay while its supervisor runs, however long that is.
 //
-// An exec can run far longer than that. Its line is what stops a redelivery
-// from being taken as a new command, so it stays while the supervisor runs,
-// and managedKeep past the exec's end: otherwise the answer of a long exec
-// would be dropped as soon as it was written, and one that was lost on its
-// way could not be sent again.
-func (j *managedJournal) pastKeep(line managedEntry, isExec bool, now time.Time) bool {
-	end := line.NotAfter
-	if isExec {
-		st, err := execsup.Inspect(j.execDir(line.ID))
-		if st.Status == execsup.Running || (err != nil && !errors.Is(err, fs.ErrNotExist)) {
-			// A directory that cannot be read may be a running one's.
-			return false
-		}
-		last := st.Outcome.EndedAt
-		if line.State == managedDone {
-			last = line.Time
-		}
-		if last.After(end) {
-			end = last
-		}
+// One that was answered is kept managedKeep past its answer, or past its
+// not_after when that is later: an answer lost on its way can be sent again.
+// One that was not is kept managedOpenKeep past the time it was accepted.
+// Neither its not_after nor its end is a guide then: a supervisor that a
+// reboot took recorded no end, and the exec may have run for days.
+func (j *managedJournal) execPastKeep(last managedEntry, now time.Time) bool {
+	st, err := execsup.Inspect(j.execDir(last.ID))
+	if st.Status == execsup.Running || (err != nil && !errors.Is(err, fs.ErrNotExist)) {
+		// A directory that cannot be read may be a running one's.
+		return false
+	}
+	if last.State != managedDone {
+		return !now.Before(last.Time.Add(managedOpenKeep))
+	}
+	end := last.NotAfter
+	if last.Time.After(end) {
+		end = last.Time
 	}
 	return !now.Before(end.Add(managedKeep))
 }
