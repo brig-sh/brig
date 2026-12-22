@@ -6,6 +6,7 @@ package hostagent
 import (
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,38 @@ import (
 func (s *serveEnv) sent() int {
 	paths, _, _ := s.mr.room.snapshot()
 	return len(paths)
+}
+
+// agentRequests counts the requests one agent sends, lease requests apart
+// from all others, as they leave its HTTP client.
+type agentRequests struct {
+	next          http.RoundTripper
+	leases, other atomic.Int32
+}
+
+func (c *agentRequests) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == hostlease.ManagedLeasePath {
+		c.leases.Add(1)
+	} else {
+		c.other.Add(1)
+	}
+	return c.next.RoundTrip(r)
+}
+
+// startNext starts an agent after an earlier one ended, with a log and a
+// request count of its own. The deployment's counts cannot tell the two
+// apart: an agent that ends cancels the request it has open, and the server
+// can count that request after the agent is gone, as if the next one sent it.
+func (s *serveEnv) startNext(t *testing.T) (*agentRun, *agentRequests) {
+	t.Helper()
+	s.out = &syncBuffer{}
+	s.cfg.out = s.out
+	client := *s.srv.Client()
+	reqs := &agentRequests{next: client.Transport}
+	client.Transport = reqs
+	s.cfg.HTTPClient, s.cfg.LeaseDeps.HTTP = &client, &client
+	a, _ := s.start(t)
+	return a, reqs
 }
 
 // A renewal that drops a capability closes the gate at once, though the wider
@@ -79,13 +112,12 @@ func TestServeForgetsTheLeaseWhenContainedOrKeyOff(t *testing.T) {
 				t.Errorf("the managed lease was kept: %v", err)
 			}
 			// The kept lease had 29 minutes left when the host rebooted.
-			sent, asked := s.sent(), s.mr.requests()
-			a, _ = s.start(t)
+			a, reqs := s.startNext(t)
 			if err := ended(t, a); !errors.Is(err, ErrNoRestart) {
 				t.Fatalf("after a restart: err = %v", err)
 			}
-			if s.mr.requests() != asked+1 || s.sent() != sent {
-				t.Errorf("after a restart: %d lease requests and %d reports, want 1 and 0", s.mr.requests()-asked, s.sent()-sent)
+			if asked, sent := reqs.leases.Load(), reqs.other.Load(); asked != 1 || sent != 0 {
+				t.Errorf("after a restart: %d lease requests and %d others, want 1 and 0:\n%s", asked, sent, s.out)
 			}
 		})
 	}
@@ -121,13 +153,25 @@ func TestServeForgetsTheLeaseWhenRevoked(t *testing.T) {
 			// 29 minutes left, and the deployment cannot sign a new one yet.
 			s.save(t)
 			s.mr.answer(http.StatusServiceUnavailable, `{"error":{"code":"signing_unavailable"}}`)
-			sent, asked := s.sent(), s.mr.requests()
-			s.start(t)
+			_, reqs := s.startNext(t)
 			if !waitFor(t, func() bool { return s.logged("the gate is closed") }) {
 				t.Errorf("the next agent did not start with its gate closed:\n%s", s.out)
 			}
-			if s.mr.requests() != asked+1 || s.sent() != sent {
-				t.Errorf("the next agent made %d lease requests and %d reports, want 1 and 0", s.mr.requests()-asked, s.sent()-sent)
+			if asked := reqs.leases.Load(); asked != 1 {
+				t.Errorf("the next agent made %d lease requests at start, want 1:\n%s", asked, s.out)
+			}
+			// The agent logs the closed gate before the point in its loop
+			// where it would report. By its third lease request it has passed
+			// that point twice, the second time with a heartbeat due, and the
+			// revoked lease would still have 9 minutes left.
+			for want := int32(2); want <= 3; want++ {
+				s.clock.add(renewRetryMax)
+				if !waitFor(t, func() bool { return reqs.leases.Load() == want }) {
+					t.Fatalf("the next agent did not make lease request %d:\n%s", want, s.out)
+				}
+			}
+			if sent := reqs.other.Load(); sent != 0 {
+				t.Errorf("the next agent sent %d requests with its gate closed, want 0:\n%s", sent, s.out)
 			}
 		})
 	}
