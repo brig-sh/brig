@@ -724,8 +724,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// acts on nothing included: all of what follows journals the command and
 	// answers it. Only a create that was ended while it waited is journaled: a
 	// redelivery that the journal does not know looks for no kill, and would
-	// boot what the kill was for.
-	if !m.permitted() {
+	// boot what the kill was for. An exec is the other exception, judged in
+	// checkExec: its values are handed out once, so a redelivery could not run
+	// it, and it is answered failed instead.
+	if !m.permitted() && cmd.Kind != hoststmt.ManagedExec {
 		m.logf("did not run managed command %s: the managed lease no longer allows it", id)
 		if ended := creating.ended(); ended != nil {
 			detail := ended.Error() + "; nothing was started"
