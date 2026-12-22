@@ -606,6 +606,11 @@ func TestManagedExecTimesOut(t *testing.T) {
 	if got := ranAs(t, x.results()[0], stmt); got.ExitCode != 124 {
 		t.Errorf("answered %+v, want exit code 124", got)
 	}
+	// Only the client on the host is known to have ended, and the answer
+	// claims no more.
+	if p := managedPayload(t, x.results()[0]); !strings.Contains(p.Detail, "may still run in the sandbox") {
+		t.Errorf("answered %q, want a detail that does not claim the command ended in the guest", p.Detail)
+	}
 }
 
 // Of a long output the answer holds the end, cut at a character, and says so.

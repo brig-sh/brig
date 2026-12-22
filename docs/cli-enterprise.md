@@ -1109,8 +1109,11 @@ broker or MCP variables that `brig exec` sets. <!-- retired-ok -->
 Each exec runs under a supervisor, a process of its own that the agent starts.
 The agent goes on taking commands meanwhile, for the same sandbox too. A stop
 or a remove of the sandbox first ends its running execs. When the command ends,
-the agent answers with its exit code: `124` when the timeout ended it, `143`
-when a stop or a remove did. The answer holds the last 32 KiB of the output
+the agent answers with its exit code: `124` when it reached its timeout, `143`
+when a stop or a remove ended it. At the timeout the agent tells the command
+to end and ends its client on the host. A process the command started, or one
+that ignores the signal, can go on running in the sandbox until the sandbox
+stops, and the answer says so. The answer holds the last 32 KiB of the output
 the supervisor kept, with stdout and stderr merged in the order they were
 written, and says when something was cut. The supervisor keeps the first 16
 MiB of the output and discards the rest, so for a command that prints more,
