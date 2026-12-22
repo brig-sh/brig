@@ -46,7 +46,9 @@ type JournalEntry struct {
 	// RelaxationID is the id of the lease's relaxation when the run was to
 	// put it in force on its sandbox. The line is written before the swap, so
 	// it names the relaxation even when the swap then failed and the sandbox
-	// stayed on the base policy. It is left out when the run had none to put
+	// stayed on the base policy. It names it too when the sandbox started
+	// with routes of the relaxation and its egress stays the base. It is left
+	// out when the run had none to put
 	// in force, so the line of a run with no relaxation is the line it was
 	// before relaxations.
 	RelaxationID string `json:"relaxation_id,omitempty"`

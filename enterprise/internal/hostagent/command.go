@@ -76,6 +76,8 @@ type bootInfo struct {
 	// the mode (off, warn, require).
 	VerificationOutcome string
 	VerificationMode    string
+	// Relaxation is what a relaxation let the sandbox start with, or nil.
+	Relaxation *wrap.BootRelaxation
 }
 
 // commander takes the deployment's containment commands: it polls, verifies
@@ -368,6 +370,7 @@ func bootRecords() map[string]bootInfo {
 			ImageDigest:         rec.Image.Digest,
 			VerificationOutcome: rec.Image.Verification.Outcome,
 			VerificationMode:    rec.Image.Verification.Mode,
+			Relaxation:          rec.Relaxation,
 		}
 	}
 	return out

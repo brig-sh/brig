@@ -131,6 +131,12 @@ type sandboxView struct {
 	// relaxations is the relaxation the run that booted each owned sandbox
 	// journaled, for the sandboxes whose line names one.
 	relaxations map[string]string
+	// relaxed is each owned sandbox whose boot record names routes a
+	// relaxation let it start with.
+	relaxed map[string]relaxedBoot
+	// up is every sandbox the last listing had as not stopped, this
+	// deployment's or not, with its current boot.
+	up map[string]time.Time
 	// listed is this deployment's sandboxes as the last listing that read
 	// them, each in hull's words, and fresh says whether the last refresh read
 	// one. A listing that fails keeps the one before: a runtime that cannot be
@@ -151,11 +157,15 @@ func (v *sandboxView) refresh() {
 	bound := v.journal.read()
 	boots := v.boots()
 	v.owned, v.scopes, v.relaxations = map[string]time.Time{}, map[string]string{}, map[string]string{}
+	v.relaxed = map[string]relaxedBoot{}
 	for name, b := range bound {
 		if rec, ok := boots[name]; ok && !rec.BootedAt.IsZero() && rec.BootedAt.Equal(b.at) {
 			v.owned[name], v.scopes[name] = b.at, b.scope
 			if b.relaxation != "" {
 				v.relaxations[name] = b.relaxation
+			}
+			if rec.Relaxation != nil && len(rec.Relaxation.Routes) > 0 {
+				v.relaxed[name] = relaxedBoot{at: b.at, relax: *rec.Relaxation}
 			}
 		}
 	}
@@ -168,7 +178,11 @@ func (v *sandboxView) refresh() {
 		return
 	}
 	listed := []controlroom.Sandbox{}
+	v.up = map[string]time.Time{}
 	for _, in := range list {
+		if !stoppedState(runtimeState(in.State)) {
+			v.up[in.Name] = boots[in.Name].BootedAt
+		}
 		if _, ok := v.owned[in.Name]; !ok {
 			continue
 		}
@@ -259,6 +273,29 @@ func (v *sandboxView) RunningRelaxations() map[string]journaledRelaxation {
 		}
 	}
 	return out
+}
+
+// RelaxedBoots is each live sandbox of this deployment that a relaxation let
+// start with routes of its Brigfile.
+func (v *sandboxView) RelaxedBoots() map[string]relaxedBoot {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := map[string]relaxedBoot{}
+	for name := range v.running() {
+		if b, ok := v.relaxed[name]; ok {
+			out[name] = b
+		}
+	}
+	return out
+}
+
+// Up reports whether the runtime last listed sandbox as not stopped, and its
+// boot record held the boot at boot.
+func (v *sandboxView) Up(sandbox string, boot time.Time) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	at, ok := v.up[sandbox]
+	return ok && at.Equal(boot)
 }
 
 // running is each live sandbox of this deployment with the boot that makes it
