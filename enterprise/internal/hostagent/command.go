@@ -170,11 +170,17 @@ func (c *commander) run(ctx context.Context) {
 // Any other command is verified, run when it passes, and journaled and
 // answered either way.
 func (c *commander) handle(ctx context.Context, raw controlroom.Command) {
+	c.handleAmended(ctx, raw, func(e CommandEntry) CommandEntry { return e })
+}
+
+// handleAmended is handle with the line of a command it decides passed through
+// amend before it is journaled and answered.
+func (c *commander) handleAmended(ctx context.Context, raw controlroom.Command, amend func(CommandEntry) CommandEntry) {
 	if prev, ok := findCommand(c.stateDir, c.deployment, raw.ID); ok && !decideAgain(prev, raw) {
 		c.post(ctx, raw.ID, resultOf(prev))
 		return
 	}
-	entry := c.decide(raw)
+	entry := amend(c.decide(raw))
 	if err := appendCommand(c.stateDir, entry); err != nil {
 		c.logf("could not write the command journal: %s", cleanReason(err))
 	}

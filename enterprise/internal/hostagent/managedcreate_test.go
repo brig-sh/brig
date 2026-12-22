@@ -1771,6 +1771,17 @@ func TestManagedKillEndsACreateOfItsSandbox(t *testing.T) {
 				!strings.Contains(got.Detail, errCreateEnded.Error()) || !strings.Contains(got.Detail, "what it left was removed") {
 				t.Errorf("the create was answered %s, want failed because it was ended, and cleaned up", create.raw)
 			}
+			// The kill is answered from the create it ended, and its journal line
+			// says the same as its answer.
+			got := kill.payload
+			if !got.Confirmed || got.Result.Refused != "" || got.Result.Op != op || got.Result.Sandbox != managedSandbox ||
+				got.Result.State != stateAbsent || !strings.Contains(got.Detail, "the command ended the create of the sandbox in progress") ||
+				!strings.Contains(got.Detail, "what it left was removed") {
+				t.Errorf("the %s was answered %s, want confirmed with the create it ended and what was removed", op, kill.raw)
+			}
+			if e, ok := findCommand(c.stateDir, c.deployment, "k1"); !ok || e.Outcome != OutcomeConfirmed || e.Reason != "" || e.Detail != got.Detail {
+				t.Errorf("the command journal holds %+v, want the %s as it was answered", e, op)
+			}
 			if up, _ := c.rt.Running(managedSandbox); up {
 				t.Error("the sandbox still runs")
 			}
@@ -1779,6 +1790,51 @@ func TestManagedKillEndsACreateOfItsSandbox(t *testing.T) {
 			}
 			if lines := managedJournalLines(t, c.stateDir); len(lines) != 2 || lines[1].State != managedDone {
 				t.Errorf("journal = %+v, want the create accepted and done", lines)
+			}
+		})
+	}
+}
+
+// A kill is answered from the create it ended only when it did end one and
+// nothing is under the name. A sandbox that is still there, or a create that
+// finished first, leaves the answer the kill has without the create, and so
+// does a refusal that says nothing of the sandbox.
+func TestManagedKillIsConfirmedOnlyForACreateItEnded(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reason    string
+		cause     error
+		turned    bool
+		answer    string
+		state     string // what the runtime lists under the name
+		confirmed bool
+	}{
+		{name: "cleaned up", reason: reasonUnknownSandbox, cause: errCreateEnded, turned: true, answer: "removed", confirmed: true},
+		{name: "waiting its turn", reason: reasonUnknownSandbox, cause: errCreateEnded, confirmed: true},
+		{name: "the view holds the boot removed", reason: reasonWrongBoot, cause: errCreateEnded, turned: true, answer: "removed", confirmed: true},
+		{name: "expired meanwhile", reason: hoststmt.ErrCmdExpired.Reason, cause: errCreateEnded, turned: true, answer: "removed", confirmed: true},
+		{name: "ran after the cleanup", cause: errCreateEnded, turned: true, answer: "removed", confirmed: true},
+		{name: "ran while the create waited", cause: errCreateEnded},
+		{name: "still there", reason: reasonUnknownSandbox, cause: errCreateEnded, turned: true, answer: "not removed", state: "running"},
+		{name: "the create finished first", reason: reasonUnknownSandbox, cause: errCreateEnded, turned: true},
+		{name: "a refusal of the host ended it", reason: reasonUnknownSandbox, cause: errHostRefused, turned: true, answer: "removed"},
+		{name: "replayed", reason: hoststmt.ErrCmdReplayed.Reason, cause: errCreateEnded, turned: true, answer: "removed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.rt.set(managedSandbox, tc.state)
+			m := c.polledCommander(t)
+			m.list = c.rt.List
+			r := m.beginCreate(hoststmt.ManagedCommand{Sandbox: managedSandbox}, c.clock.now(), false)
+			r.turned, r.answer = tc.turned, tc.answer
+			r.end(tc.cause)
+			in := CommandEntry{Sandbox: managedSandbox, Outcome: OutcomeRefused, Reason: tc.reason, Detail: "refused"}
+			if tc.reason == "" {
+				in.Outcome = OutcomeUnconfirmed
+			}
+			got := m.answerEnded(r, in)
+			if confirmed := got.Outcome == OutcomeConfirmed && got.Reason == "" && got.State == stateAbsent; confirmed != tc.confirmed || (!confirmed && got != in) {
+				t.Errorf("answered %+v, want confirmed %v", got, tc.confirmed)
 			}
 		})
 	}
