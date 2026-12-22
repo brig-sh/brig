@@ -48,9 +48,11 @@ func TestRowRefusal(t *testing.T) {
 		route   v1alpha1.Route
 		refused bool
 	}{
-		"plain":       {v1alpha1.Route{Name: "a", Credential: secret}, false},
-		"host mode":   {v1alpha1.Route{Name: "a", Credential: secret, Mode: v1alpha1.ModeHost}, false},
-		"vends":       {v1alpha1.Route{Name: "a", Credential: secret, Preset: v1alpha1.PresetAWS}, true},
+		"plain":     {v1alpha1.Route{Name: "a", Credential: secret}, false},
+		"host mode": {v1alpha1.Route{Name: "a", Credential: secret, Mode: v1alpha1.ModeHost}, false},
+		"vends":     {v1alpha1.Route{Name: "a", Credential: secret, Preset: v1alpha1.PresetAWS}, true},
+		"granted": {v1alpha1.Route{Name: "a",
+			Credential: &v1alpha1.CredentialRef{Grant: v1alpha1.GrantRequired}}, true},
 		"passthrough": {v1alpha1.Route{Name: "a", Passthrough: true}, true},
 		"other mode":  {v1alpha1.Route{Name: "a", Credential: secret, Mode: "elsewhere"}, true},
 	} {

@@ -188,7 +188,8 @@ func (d *runRelaxation) deadline(name string) *time.Time {
 // withTools is set with the tools of the relaxation added to its nofire
 // server. The set is the source's, so it is copied and not changed. The tools
 // are dropped from the relaxation when the set has no such server, so nothing
-// records or prints tools the run does not have.
+// records or prints tools the run does not have. withoutUnservedTools does the
+// same for a server that turns out not to be served.
 func (d *runRelaxation) withTools(set *PolicySet) *PolicySet {
 	if d == nil || len(d.tools) == 0 {
 		return set
@@ -219,6 +220,18 @@ func (d *runRelaxation) withTools(set *PolicySet) *PolicySet {
 		return set
 	}
 	return &out
+}
+
+// withoutUnservedTools drops the tools of the relaxation when the nofire
+// server they were added to is among unserved. The set's document keeps them:
+// it says what the run declares, which an approval of the target covers, and
+// that must not change with what a deployment answers.
+func (d *runRelaxation) withoutUnservedTools(unserved []policy.MCPEntry) {
+	if d != nil && slices.ContainsFunc(unserved, func(e policy.MCPEntry) bool {
+		return e.Server.Preset == v1alpha1.MCPPresetNofire
+	}) {
+		d.tools = nil
+	}
 }
 
 // notes are the lines a run prints of its relaxation: what applies because of

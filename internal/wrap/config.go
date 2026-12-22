@@ -912,11 +912,6 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 				}
 			}
 		}
-		if o.Verbosity >= Normal {
-			for _, note := range relax.notes(vmName) {
-				Stderr.Say(note)
-			}
-		}
 		bound, policyOrigins = over.docs, over.origins
 	}
 	// MCP servers are a guest service, served at brig.internal, and take
@@ -982,6 +977,14 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 					Stderr.Say(suppliedMCPNote([]string{name}, over.label) + " not applied: " + printable(why))
 				}
 			}
+			relax.withoutUnservedTools(mcpUnserved)
+		}
+	}
+	// Said only here, once it is known which servers of the set are served, so
+	// no tool is named as granted that the run does not have.
+	if o.Verbosity >= Normal {
+		for _, note := range relax.notes(vmName) {
+			Stderr.Say(note)
 		}
 	}
 	if over != nil {

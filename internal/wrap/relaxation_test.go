@@ -391,6 +391,27 @@ func TestARelaxationAddsTools(t *testing.T) {
 	}
 }
 
+// A nofire server that cannot be served brings no tools, so the run neither
+// says it has them nor records them. The route approved beside them still
+// applies, is named and is recorded.
+func TestARelaxationGivesNoToolsOfAnUnservedServer(t *testing.T) {
+	c, rt, out := targetLeaseRun(t, ownSet(t, repoRouteAndServer, fromBrigfile),
+		leaseSource(relaxedSet(true, []string{forgeDigest}, []string{"nofire_new"})), unreachableLease, nil)
+	if len(c.mcp) != 0 || len(c.mcpUnserved) != 1 {
+		t.Fatalf("the run serves %+v and leaves %+v unserved: the fixture is wrong", c.mcp, c.mcpUnserved)
+	}
+	if strings.Contains(out, "nofire_new") || !strings.Contains(out, "lets this run have the Brigfile route forge, until") {
+		t.Errorf("Load printed %q, want the route granted and no tool", out)
+	}
+	admitted(t, c)
+	registeredMCP(t, c)
+	rec := BootRecords()[c.VMName].Relaxation
+	if rt.boots != 1 || rec == nil || len(rec.Tools) != 0 ||
+		!slices.Equal(rec.Routes, []BootRoute{{Name: "forge", Digest: forgeDigest}}) {
+		t.Errorf("booted %d times and the boot record holds %+v, want the route and no tool", rt.boots, rec)
+	}
+}
+
 // A set with no nofire server gains none, and a relaxation that would open
 // every tool stops the run.
 func TestARelaxationCannotAddAServerOrAWildcard(t *testing.T) {
