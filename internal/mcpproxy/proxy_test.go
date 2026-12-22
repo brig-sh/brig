@@ -1063,6 +1063,122 @@ func TestServeBodyErrorBeforeFirstByte(t *testing.T) {
 	}
 }
 
+// endedByTheCut is a body that sends what it holds, then ends its call and
+// ends as a complete answer does: what a server that closes its answer when
+// it sees the broker go can get back before the connection is closed.
+type endedByTheCut struct {
+	held io.Reader
+	cut  func()
+}
+
+func (b *endedByTheCut) Read(p []byte) (int, error) {
+	if n, _ := b.held.Read(p); n > 0 {
+		return n, nil
+	}
+	b.cut()
+	return 0, io.EOF
+}
+
+func (b *endedByTheCut) Close() error { return nil }
+
+// cutServer is a guest-facing server whose calls the upstream body ends, as
+// a revoke ends the call of a grant, once the body has sent held. The answer
+// declares no length, as a stream does.
+func cutServer(t *testing.T, p *Proxy, tgt Target, held string) *httptest.Server {
+	return cutServerOfLength(t, p, tgt, held, -1)
+}
+
+// cutServerOfLength is cutServer for an answer that declares length, or none
+// when length is -1.
+func cutServerOfLength(t *testing.T, p *Proxy, tgt Target, held string, length int64) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		p.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			h := http.Header{}
+			h.Set("Content-Type", "text/event-stream")
+			return &http.Response{StatusCode: http.StatusOK, Header: h, ContentLength: length,
+				Body: &endedByTheCut{held: strings.NewReader(held), cut: cancel}}, nil
+		})
+		p.Serve(w, r.WithContext(ctx), tgt)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// A stream that ends because its call was ended is not a complete answer:
+// the guest sees a broken stream, and the record is an error.
+func TestServeAStreamThatEndsBecauseItsCallDidIsCut(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	s := cutServer(t, p, tgt, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n")
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if body, err := io.ReadAll(resp.Body); err == nil {
+		t.Errorf("the stream ended cleanly with %q, and the guest cannot tell it was cut", body)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict != VerdictError {
+			t.Errorf("record = %+v, want error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
+// An answer that declared its length is complete when its body ends, also
+// when its call ended after the last byte: the transport reports a short body
+// of a declared length itself. The guest gets all of it, and the record is
+// not an error.
+func TestServeAnAnswerOfADeclaredLengthIsWholeWhenItsCallEndsAfterIt(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	const answer = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"
+	s := cutServerOfLength(t, p, tgt, answer, int64(len(answer)))
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != answer {
+		t.Errorf("the answer = %q, %v, want all of %q and a clean end", body, err, answer)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict == VerdictError {
+			t.Errorf("record = %+v, want no error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
+// An answer that ends before its first byte because its call was ended is
+// not an empty answer either.
+func TestServeAnEmptyAnswerOfAnEndedCallIsAnError(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	s := cutServer(t, p, tgt, "")
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", resp.StatusCode)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict != VerdictError {
+			t.Errorf("record = %+v, want error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
 // A response over the bound the filter holds is answered with a JSON-RPC
 // error for the request, so the client is not left waiting on its id, and
 // the audit line says why.
