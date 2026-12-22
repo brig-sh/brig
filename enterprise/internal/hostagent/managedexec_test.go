@@ -227,6 +227,13 @@ func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {
 		}, detail: "did not create"},
 		{name: "another sandbox_ref", alter: func(t *testing.T, x *execEnv) { x.record(t, "ubuntu-build@1", true) }, detail: "was created as ubuntu-build@1"},
 		{name: "a create cut off", alter: func(t *testing.T, x *execEnv) { x.record(t, "ubuntu@build-1", false) }, detail: "did not finish"},
+		// Cut off before its boot: the record holds no boot time.
+		{name: "a create cut off before its boot", alter: func(t *testing.T, x *execEnv) {
+			if err := newSandboxRecords(x.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("c0"),
+				Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1"}); err != nil {
+				t.Fatal(err)
+			}
+		}, detail: "did not finish"},
 		// Removed and run again under the name with brig run: someone else's.
 		{name: "another boot under the name", alter: func(_ *testing.T, x *execEnv) {
 			x.boots[managedSandbox] = bootInfo{BootedAt: testBoot.Add(time.Hour)}
