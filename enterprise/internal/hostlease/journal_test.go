@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/brig-sh/brig/internal/wrap"
@@ -350,5 +351,22 @@ func TestScanLinesResumesAfterTheLastCompleteLine(t *testing.T) {
 	}
 	if _, err := ScanLines(path, 100, func([]byte) bool { return true }); !errors.Is(err, ErrJournalCut) {
 		t.Errorf("a scan past the end: %v, want ErrJournalCut", err)
+	}
+}
+
+// A read that fails partway is an error, with the lines before it passed on
+// and the offset after the last of them, so a caller can tell it from the end
+// of the journal and a later scan can go on from there.
+func TestScanReaderReturnsAReadErrorPartway(t *testing.T) {
+	broken := errors.New("input/output error")
+	for name, before := range map[string]string{"between lines": "a\nb\n", "inside a line": "a\nb\npart"} {
+		t.Run(name, func(t *testing.T) {
+			var got []string
+			next, err := ScanReader(io.MultiReader(strings.NewReader(before), iotest.ErrReader(broken)), 0,
+				func(l []byte) bool { got = append(got, string(l)); return true })
+			if !errors.Is(err, broken) || strings.Join(got, ",") != "a,b" || next != 4 {
+				t.Errorf("lines %q, next %d, err %v; want a,b and 4 with the read error", got, next, err)
+			}
+		})
 	}
 }
