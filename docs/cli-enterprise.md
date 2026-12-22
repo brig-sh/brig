@@ -900,7 +900,10 @@ nothing. A second create of a sandbox whose create is in progress or waiting is
 answered failed, and starts nothing. When a kill or revoke ends a create in
 progress, the agent starts no delivery of secrets and no plugin install,
 removes what the create booted, and answers the create failed. The kill or
-revoke then runs on what is left. Neither can cut short an image pull or boot
+revoke is then confirmed when the runtime has nothing under the name, and its
+answer says that it ended the create and what the create's cleanup removed. So
+is one that ended a create still waiting its turn. When a sandbox is still
+there, the kill or revoke runs on it as it does on any other. Neither can cut short an image pull or boot
 that the runtime has begun, so there it takes effect once the runtime returns.
 Only a kill or revoke that verifies, and that the agent has not answered
 before, ends a create. Kills and credential revokes run one at a time
