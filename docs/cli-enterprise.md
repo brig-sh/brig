@@ -758,7 +758,10 @@ host's own, and keeps the record only when the deployment answers `201`. A
 managed host's enrollment accepts containment: once it is enrolled, the Control
 Room may stop sandboxes on this host, remove them, which deletes each sandbox
 and the guest home Brig made for it, and revoke their credentials. It may also
-create a sandbox on it, which boots under the deployment's sandbox policy. On
+create a sandbox on it, which boots under the deployment's sandbox policy. Such a
+sandbox gets the credentials its profile names, so the Control Room chooses which
+of the host's credentials reach it. See
+[The NOFire AI login token](security.md#the-nofire-ai-login-token). On
 success Brig says so, and prints the host name, the connector id, the team, the
 environment, the pinned signing key id, and where the host's own key is and
 its custody, never the token or a key.
