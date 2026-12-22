@@ -95,8 +95,8 @@ type managedCommander struct {
 	logf    func(string, ...any)
 	// permitted reports whether the managed gate is open. It is asked before
 	// each poll; while it is closed the loop waits and polls nothing. It is
-	// asked again, from the command's goroutine, once a stop or remove holds
-	// its locks.
+	// asked again, from the command's goroutine, once a command holds its
+	// locks.
 	permitted func() bool
 	// ready is closed once the first report went out.
 	ready <-chan struct{}
@@ -262,6 +262,12 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 		defer unlock()
 		m.hostMu.Lock()
 		defer m.hostMu.Unlock()
+		// Judged again now that both locks are held, as for a managed
+		// command: see handleManaged.
+		if !m.permitted() {
+			m.logf("did not run host command %s: the managed lease no longer allows it", raw.ID)
+			return
+		}
 		m.host.handle(ctx, raw)
 	case hoststmt.ManagedCommandType:
 		m.handleManaged(ctx, raw.ID, stmt, sig)
@@ -332,8 +338,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	expired = expired || cmd.Expired(m.now())
 	// So can the managed gate: the lease may have expired, or a new one may
 	// grant less. Nothing is journaled or answered then, so the deployment
-	// delivers the command again once the gate opens.
-	if queued && !m.permitted() {
+	// delivers the command again once the gate opens. This is asked for every
+	// kind, one that acts on nothing included: all of what follows journals
+	// the command and answers it.
+	if !m.permitted() {
 		m.logf("did not run managed command %s: the managed lease no longer allows it", id)
 		return
 	}
