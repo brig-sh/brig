@@ -183,7 +183,9 @@ SIGTERM or SIGINT it exits 0 and leaves the sandboxes running. It exits 78 when
 a restart cannot help: the deployment revoked the host (it then marks the
 record revoked), refused it, or no longer leases it as a managed host, or the
 record is missing, damaged or brig login's, which brig host report serves, or a
-stop marker stands. It exits 1 on any other failure, for systemd to restart it.
+stop marker stands, or the command line has no URL, more than one, a URL that
+is not valid or an unknown flag. It exits 1 on any other failure, for systemd to
+restart it.
 
 brig host leave deletes a managed host's record, after it stops the reporting
 agent and deletes the stored leases. It sends nothing to the deployment, which
