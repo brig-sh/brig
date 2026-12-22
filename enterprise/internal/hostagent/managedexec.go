@@ -236,10 +236,16 @@ func (m *managedCommander) execResult(o execsup.Outcome, dir string, record mana
 	return managedResult{Confirmed: true, Detail: detail, Result: record}
 }
 
-// execTail returns the last maxExecOutput bytes of the output in dir, less
-// the rest of a character the cut fell in, and whether anything was cut. Bytes
-// that are not UTF-8 are replaced, as JSON would replace them.
+// execTail returns the end of the output in dir, and whether anything before
+// it was cut. Each byte that is not UTF-8 is replaced by U+FFFD, as
+// encoding/json does, and only then is the output cut to its last
+// maxExecOutput bytes, less the rest of a character the cut fell in: a
+// replacement is three bytes long, so output cut first could outgrow the cap.
 func execTail(dir string) (tail string, cut bool, err error) {
+	// No replacement is shorter than what it replaces, so the last
+	// maxExecOutput bytes of the replaced output come from no more bytes than
+	// that. The few more keep a character this first cut splits out of them.
+	const keep = maxExecOutput + utf8.UTFMax
 	var buf []byte
 	for off := int64(0); ; {
 		b, next, err := execsup.ReadOutput(dir, off, 1<<20)
@@ -251,14 +257,20 @@ func execTail(dir string) (tail string, cut bool, err error) {
 		}
 		off = next
 		buf = append(buf, b...)
-		if n := len(buf) - maxExecOutput; n > 0 {
+		if n := len(buf) - keep; n > 0 {
 			buf, cut = append(buf[:0], buf[n:]...), true
 		}
 	}
-	for i := 0; cut && i < utf8.UTFMax-1 && len(buf) > 0 && !utf8.RuneStart(buf[0]); i++ {
-		buf = buf[1:]
+	// The conversion to runes replaces byte by byte. strings.ToValidUTF8 would
+	// put one replacement for a whole run of invalid bytes.
+	tail = string([]rune(string(buf)))
+	if n := len(tail) - maxExecOutput; n > 0 {
+		for !utf8.RuneStart(tail[n]) {
+			n++
+		}
+		tail, cut = tail[n:], true
 	}
-	return strings.ToValidUTF8(string(buf), "\uFFFD"), cut, nil
+	return tail, cut, nil
 }
 
 // stopExecs ends every running exec of sandbox this agent, or one before it,
