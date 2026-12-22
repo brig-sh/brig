@@ -591,6 +591,14 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 		m.logf("did not run host command %s: the managed lease no longer allows it", raw.ID)
 		return
 	}
+	// The agent was told to stop while the command waited its turn. run waits
+	// for every command, so without this each one queued would still run, one
+	// after the other. The deployment delivers it again to the next agent. A
+	// create it ended is ended all the same: see handleManaged and endHeldBack.
+	if ctx.Err() != nil {
+		m.logf("did not run host command %s: the agent is stopping", raw.ID)
+		return
+	}
 	m.host.handleAmended(ctx, raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) })
 }
 
