@@ -2688,6 +2688,36 @@ func TestManagedRemoveBeforeARedeliveredCreateIsNotUndone(t *testing.T) {
 	}
 }
 
+// That holds when the remove's not_after is more than a day past as the agent
+// starts, and prunes its journal, while the create is valid still.
+func TestManagedRemoveDaysBeforeARedeliveredCreateIsNotUndone(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	now := c.clock.now()
+	stmt := managedStmtArgs(cid("c1"), hoststmt.ManagedCreate, "build-1", createArgs("policy:web", 1, specDigest(webSpec)), now, now.Add(7*24*time.Hour))
+	create := delivered(cid("c1"), stmt, c.signer.Sign(stmt))
+	j := newManagedJournal(c.stateDir, managedConnector)
+	for _, e := range []managedEntry{
+		{Time: now, ID: cid("c1"), State: managedAccepted, Kind: hoststmt.ManagedCreate, NotAfter: now.Add(7 * 24 * time.Hour)},
+		{Time: now.Add(time.Minute), ID: cid("r1"), State: managedDone, Kind: hoststmt.ManagedRemove, NotAfter: now.Add(10 * time.Minute),
+			Result: &managedResult{Confirmed: true, Detail: "removed"}},
+	} {
+		e.Sandbox = managedSandbox
+		if err := j.append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.clock.add(2 * 24 * time.Hour)
+	c.deliver(create)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if got := managedPayload(t, c.results()[0]); got.Confirmed || !strings.Contains(got.Detail, "a remove of the sandbox was confirmed after") {
+		t.Errorf("the create was answered %s, want failed for the remove", c.results()[0].raw)
+	}
+	if _, started := c.counts(); started != 0 {
+		t.Errorf("%d starts, want none", started)
+	}
+}
+
 // Only a remove of the sandbox that was confirmed since the create was accepted
 // keeps it from running again.
 func TestManagedJournalFindsAConfirmedRemoveSince(t *testing.T) {
