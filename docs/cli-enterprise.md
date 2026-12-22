@@ -893,7 +893,10 @@ longer leases it as a managed host, Brig also deletes the managed lease it
 kept, so an agent started later, as by a reboot or after the host is enrolled
 again, asks for a new one before it reports anything. The agent drops the lease
 it holds in memory at the same moment and takes no other, so a create still
-waiting its turn or being prepared then starts nothing.
+waiting its turn or being prepared then starts nothing. A create that has begun
+its start is ended as a kill ends one: the agent starts no delivery of secrets,
+removes what the create booted, and answers it failed. An image pull or a boot
+that the runtime has begun is not cut short, and is removed once it returns.
 A Control Room that cannot lease the host yet, because it has no environment
 or its team has no live team policy, is no exit: the agent keeps asking. Any
 other failure exits `1`, for systemd to restart it. That includes a keyring

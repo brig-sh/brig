@@ -413,7 +413,7 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 	}
 	permitted := func() bool { return containPermitted(*rs.rec.Load(), leases, ml, c.Now()) }
 	logf("taking managed host commands from %s whenever the managed lease allows", c.Deployment)
-	return &managedCommander{
+	mc := &managedCommander{
 		client:    rs.r.Client,
 		host:      c.newCommander(stateDir, p, rs, permitted, logf),
 		journal:   newManagedJournal(stateDir, p.rec.ConnectorID),
@@ -440,6 +440,8 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		},
 		boot: c.contain.boot,
 	}
+	ml.onRefused = mc.endCreates
+	return mc
 }
 
 // newCommander builds the commander of brig.host-command/v0 statements, for a
