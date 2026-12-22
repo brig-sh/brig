@@ -724,8 +724,9 @@ type askedRuntime struct {
 func (r *askedRuntime) Exists(string) (bool, error) { return r.exists, r.existsErr }
 
 // A removal that failed and left the sandbox there keeps what brig recorded of
-// it, so a host agent still knows the sandbox for its own and can kill it. One
-// that worked, or that failed for a sandbox that is gone, forgets it.
+// it, so a host agent still knows the sandbox for its own and can kill it, and
+// so does one after which the runtime cannot say. One that worked, or that
+// failed for a sandbox the runtime says is gone, forgets it.
 func TestAFailedRemoveKeepsTheRecordsOfASandboxThatStays(t *testing.T) {
 	const name = "brig-claude-code"
 	busy := errors.New("busy")
@@ -741,7 +742,10 @@ func TestAFailedRemoveKeepsTheRecordsOfASandboxThatStays(t *testing.T) {
 		{"no way to ask, but listed", &listedRuntime{removeErr: busy, listed: here}, true},
 		{"gone", &askedRuntime{listedRuntime{removeErr: busy, listed: others}, false, nil}, false},
 		{"no way to ask, and not listed", &listedRuntime{removeErr: busy, listed: others}, false},
-		{"nothing can say", &askedRuntime{listedRuntime{removeErr: busy, listErr: busy}, false, busy}, false},
+		// The runtime failed the remove and cannot answer either, as in one
+		// outage: the sandbox may still run, so what describes it stays.
+		{"nothing can say", &askedRuntime{listedRuntime{removeErr: busy, listErr: busy}, false, busy}, true},
+		{"no way to ask, and the list fails", &listedRuntime{removeErr: busy, listErr: busy}, true},
 		{"removed", &askedRuntime{listedRuntime{listed: others}, false, nil}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -753,6 +757,9 @@ func TestAFailedRemoveKeepsTheRecordsOfASandboxThatStays(t *testing.T) {
 			bootHome(t, c)
 			booted(c)
 			old := oldBoot(t, name)
+			if err := writeIndex(slugClaimIndexName, map[string]string{name: "claude-code"}); err != nil {
+				t.Fatal(err)
+			}
 			c.Runtime = tc.rt
 			if err := c.Remove(); (err == nil) != (tc.name == "removed") {
 				t.Fatalf("Remove = %v", err)
@@ -766,6 +773,9 @@ func TestAFailedRemoveKeepsTheRecordsOfASandboxThatStays(t *testing.T) {
 			}
 			if got := mustBootedNet(t, name); (got != "") != tc.kept {
 				t.Errorf("the network record is %q, want kept %v", got, tc.kept)
+			}
+			if _, claimed := readSlugClaimIndex()[name]; claimed != tc.kept {
+				t.Errorf("the slug claim is kept %v, want %v", claimed, tc.kept)
 			}
 		})
 	}
