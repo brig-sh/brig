@@ -19,6 +19,23 @@ func (s *serveEnv) sent() int {
 	return len(paths)
 }
 
+// settledSent is sent once it has stopped growing. A request that passed the
+// gate just before the gate closed can reach the deployment a moment after,
+// and belongs to the count before the change.
+func (s *serveEnv) settledSent(t *testing.T) int {
+	t.Helper()
+	last := s.sent()
+	if !waitFor(t, func() bool {
+		before := last
+		time.Sleep(100 * time.Millisecond)
+		last = s.sent()
+		return last == before
+	}) {
+		t.Fatalf("requests went on for the whole wait:\n%s", s.out)
+	}
+	return last
+}
+
 // agentRequests counts the requests one agent sends, lease requests apart
 // from all others, as they leave its HTTP client.
 type agentRequests struct {
@@ -69,7 +86,7 @@ func TestServeKeepsANarrowerLeaseAndClosesTheGate(t *testing.T) {
 	if err != nil || l.Grants(hostlease.CapabilityContain) || !l.Grants(hostlease.CapabilityReport) {
 		t.Errorf("the kept lease is not the narrower one: %v (%v)", l.Capabilities, err)
 	}
-	sent := s.sent()
+	sent := s.settledSent(t)
 	s.clock.add(28 * time.Minute)
 	time.Sleep(50 * time.Millisecond)
 	if n := s.sent(); n != sent {
