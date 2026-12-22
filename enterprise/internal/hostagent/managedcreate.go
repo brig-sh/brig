@@ -689,8 +689,10 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 
 // reconcileCreate answers a create that was accepted and never finished: the
 // agent stopped while it acted on it, or the request for its lease had no
-// answer. A sandbox running under a record of this command that is marked
-// started, in the boot the record holds, is the create done. One running with
+// answer. A record of this command that is marked started, in the boot that
+// brig's boot records hold, is the create done, whatever state the runtime
+// reads the sandbox back in: one that stopped since did so with work in its
+// guest home, which a remove would delete. One running with
 // no mark is a start the agent died in the middle of: its guest may never
 // have got its secrets, so it is a failed start, whatever the runtime says.
 // Short of a create done, what is under the name is removed, but only when
@@ -718,10 +720,10 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	// live path, a removal here needs brig's boot record to hold that time.
 	booted := ours && m.bootedBy(rec)
 	removable := booted
-	if booted && rec.Started && present && state == stateRunning {
+	if booted && rec.Started {
 		r := record
 		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest
-		return managedResult{Confirmed: true, Detail: "the sandbox is running under " + rec.Policy + " revision " + fmt.Sprint(rec.PolicyRevision), Result: r}
+		return managedResult{Confirmed: true, Detail: fmt.Sprintf("the sandbox was started under %s revision %d, and now reads back as %s", rec.Policy, rec.PolicyRevision, state), Result: r}
 	}
 	// left is what a remove that confirmed still left, such as a guest home
 	// it could not delete, or "".
