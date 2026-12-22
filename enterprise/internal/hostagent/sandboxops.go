@@ -43,14 +43,20 @@ func (o sandboxOps) config(sandbox string) (cfg *wrap.Config, rb readBack, ok bo
 }
 
 // stop stops the sandbox. One already stopped, or not there, confirms: that
-// is the end state a stop asks for.
-func (o sandboxOps) stop(sandbox string) readBack {
+// is the end state a stop asks for. last, when it is not nil, is asked just
+// before the stop, and a reason from it refuses the stop: see stillGone.
+func (o sandboxOps) stop(sandbox string, last func() string) readBack {
 	cfg, rb, ok := o.config(sandbox)
 	if !ok {
 		return rb
 	}
 	if rb, refused := elsewhere(cfg, "stopped or removed"); refused {
 		return rb
+	}
+	if last != nil {
+		if why := last(); why != "" {
+			return readBack{State: stateUnknown, Detail: why}
+		}
 	}
 	return readBackStopped(o.rt, sandbox, cfg.Stop())
 }
@@ -59,14 +65,19 @@ func (o sandboxOps) stop(sandbox string) readBack {
 // lists it. One that was not there confirms, as brig rm forgets it. After a
 // remove that failed, a runtime that can say whether one sandbox exists is
 // asked that too: hull's list can leave stopped sandboxes out, and one still
-// there would read as gone.
-func (o sandboxOps) remove(sandbox string) readBack {
+// there would read as gone. last is as for stop.
+func (o sandboxOps) remove(sandbox string, last func() string) readBack {
 	cfg, rb, ok := o.config(sandbox)
 	if !ok {
 		return rb
 	}
 	if rb, refused := elsewhere(cfg, "stopped or removed"); refused {
 		return rb
+	}
+	if last != nil {
+		if why := last(); why != "" {
+			return readBack{State: stateUnknown, Detail: why}
+		}
 	}
 	rmErr := cfg.Remove()
 	if cfg.HomeErr != nil {

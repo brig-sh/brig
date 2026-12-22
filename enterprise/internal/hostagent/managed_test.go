@@ -89,8 +89,8 @@ func newEmptyManagedCmdEnv(t *testing.T) *managedCmdEnv {
 	s.save(t)
 	s.mr.room.expect.Connector = managedConnector
 	m := &managedCmdEnv{serveEnv: s, back: readBack{State: stateAbsent, Confirmed: true}}
-	op := func(name string) func(string) readBack {
-		return func(sandbox string) readBack {
+	op := func(name string) func(string, func() string) readBack {
+		return func(sandbox string, _ func() string) readBack {
 			m.mu.Lock()
 			m.ran = append(m.ran, name+" "+sandbox)
 			release, back := m.release, m.back
@@ -620,7 +620,7 @@ func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 func TestManagedRemovesOfDifferentSandboxesDoNotOverlap(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	var active, overlaps atomic.Int32
-	m.cfg.contain.remove = func(string) readBack {
+	m.cfg.contain.remove = func(string, func() string) readBack {
 		if active.Add(1) > 1 {
 			overlaps.Add(1)
 		}

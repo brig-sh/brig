@@ -95,9 +95,10 @@ type Config struct {
 type containSeams struct {
 	kill   func(sandbox string) readBack
 	revoke func(sandbox, issuedBy string) readBack
-	// stop and remove are a managed host's stop and remove.
-	stop   func(sandbox string) readBack
-	remove func(sandbox string) readBack
+	// stop and remove are a managed host's stop and remove. last, when it is
+	// not nil, is asked just before either acts: see sandboxOps.stop.
+	stop   func(sandbox string, last func() string) readBack
+	remove func(sandbox string, last func() string) readBack
 	// load, list and elsewhere are a managed host's create: the sandbox
 	// resolved and not started, the runtime's list it is checked against, and
 	// why the session index says the name is another runtime's or place's.
