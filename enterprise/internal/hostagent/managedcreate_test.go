@@ -2603,6 +2603,10 @@ func TestManagedCommandsForANewerBootDoNothing(t *testing.T) {
 			t.Run(name+"/"+kind, func(t *testing.T) {
 				m := newManagedCmdEnv(t)
 				m.booted(managedSandbox, at)
+				// Someone else's sandbox runs under the name.
+				m.cfg.contain.list = func() ([]brigruntime.Instance, error) {
+					return []brigruntime.Instance{{Name: managedSandbox, State: "running"}}, nil
+				}
 				cmd, stmt := m.managedCommand(cid("c1"), kind)
 				m.deliver(cmd)
 				m.runUntil(t, func() bool { return len(m.results()) == 1 })
@@ -2619,6 +2623,24 @@ func TestManagedCommandsForANewerBootDoNothing(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A remove delivered again after the sandbox went, as when the agent died
+// between the runtime's remove and the done line, has no boot to compare: the
+// remove took brig's boot record. Nothing is under the name, so it is
+// confirmed as absent and the record goes, rather than refused for good.
+func TestManagedRemoveOfAGoneSandboxIsConfirmed(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	m.booted(managedSandbox, time.Time{})
+	m.cfg.contain.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+	cmd, stmt := m.managedCommand(cid("c1"), hoststmt.ManagedRemove)
+	m.deliver(cmd)
+	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	r := m.results()[0]
+	checkManagedPayload(t, r, true, hoststmt.ManagedRemove, nonceOf(t, stmt))
+	if _, ok, err := newSandboxRecords(m.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+		t.Errorf("the record of a sandbox that is gone is still there (%v)", err)
 	}
 }
 
@@ -2674,6 +2696,28 @@ func TestManagedCreateRefusesATakenNameTheListLeavesOut(t *testing.T) {
 				t.Error("a record claims the stopped sandbox")
 			}
 		})
+	}
+}
+
+// The reconcile of a create an agent died during asks the runtime whether a
+// stopped sandbox its list leaves out is there, as taken does: taken as gone,
+// its record would be dropped with the sandbox left out of reach.
+func TestManagedReconcileFindsAStoppedSandboxTheListLeavesOut(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	cmd := c.diedDuring(t)
+	// Stopped, and left out of the list.
+	c.rt.set(managedSandbox, "")
+	removed := func() bool { return slices.Contains(c.ops(), "remove "+managedSandbox) }
+	rt := partialList{c.rt, func(string) (bool, error) { return !removed(), nil }}
+	c.cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if !removed() {
+		t.Errorf("ops = %q, want the sandbox this create booted removed", c.ops())
+	}
+	if got := managedPayload(t, c.results()[0]); strings.Contains(got.Detail, "did not create") {
+		t.Errorf("result %s, want no claim that this agent did not create the sandbox", c.results()[0].raw)
 	}
 }
 
