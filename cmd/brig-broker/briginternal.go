@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/brig-sh/brig/internal/injector"
@@ -65,6 +67,34 @@ func (c *arrivedConn) Close() error {
 	err := c.Conn.Close()
 	c.once.Do(func() { close(c.done) })
 	return err
+}
+
+// guestConn is the connection to a guest under the broker's TLS. Once a write
+// on it has failed, every later write fails at once.
+//
+// A write to a guest that stopped reading is cut by a write deadline, and the
+// server then closes the connection. crypto/tls sends close_notify first, and
+// moves the deadline 5 s on for it, so on a socket that is still full the
+// close would block that long again, and hold what the request holds: its
+// slot, and the grant a revoke waits for. The alert is of no use there. The
+// failed write left part of a record, or none of it, and the guest can read
+// nothing that follows.
+type guestConn struct {
+	net.Conn
+	cut atomic.Bool
+}
+
+var errGuestCut = errors.New("an earlier write to the guest failed")
+
+func (c *guestConn) Write(b []byte) (int, error) {
+	if c.cut.Load() {
+		return 0, errGuestCut
+	}
+	n, err := c.Conn.Write(b)
+	if err != nil {
+		c.cut.Store(true)
+	}
+	return n, err
 }
 
 // connListener is the listener of the brig.internal route server. Its
@@ -147,7 +177,7 @@ func (l *divertSandbox) serveInternal(client net.Conn, pre preamble, a *divertAu
 		_ = client.Close()
 		return
 	}
-	tc := tls.Server(client, l.srv.ca.serverConfig())
+	tc := tls.Server(&guestConn{Conn: client}, l.srv.ca.serverConfig())
 	ctx, cancel := context.WithTimeout(l.ctx, tlsHandshakeTimeout)
 	err := tc.HandshakeContext(ctx)
 	cancel()
