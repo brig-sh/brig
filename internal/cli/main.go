@@ -4808,7 +4808,8 @@ func commandTTY(cfg *wrap.Config) bool {
 }
 
 // shellTTY is commandTTY for the shell path, where no words after the ref
-// mean an interactive login shell, which keeps its terminal.
+// mean a login shell. That shell keeps its terminal when brig's stdin is one,
+// and reads a script from stdin without a terminal when it is not.
 func shellTTY(cfg *wrap.Config, command []string) bool {
 	return wrap.GuestTTY(cfg.TTY, len(command) == 0, wrap.IsTerminal(os.Stdin), wrap.IsTerminal(os.Stdout))
 }

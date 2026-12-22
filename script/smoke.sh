@@ -4008,9 +4008,17 @@ grep -qF 'put -c in front of it' "$WORK/shhint.err" \
 grep -q -- '-- bash -l$' "$STUB_LOG" \
   && ok "sh with no command opens a login shell" \
   || bad "sh with no command opens a login shell -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
+# Stdin is not a terminal here, so that login shell reads a script: it gets no
+# guest terminal, which would echo the script into the output. --tty still
+# asks for one.
 grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -l$' | grep -q '^argv: exec -t ' \
-  && ok "the login shell keeps its guest terminal through a pipe" \
-  || bad "the login shell keeps its guest terminal through a pipe -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
+  && bad "a login shell with no terminal on stdin gets no guest terminal -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)" \
+  || ok "a login shell with no terminal on stdin gets no guest terminal"
+: > "$STUB_LOG"
+"$WORK/brig" sh --tty claude > /dev/null 2>&1
+grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -l$' | grep -q '^argv: exec -t ' \
+  && ok "--tty gives that login shell a guest terminal" \
+  || bad "--tty gives that login shell a guest terminal -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
 
 echo "== retired spellings =="
 # brig exec is the one retired spelling left: it still works and says what

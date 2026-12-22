@@ -1581,8 +1581,8 @@ func ShellCommandError(command []string) error {
 // Shell opens a login shell in the sandbox, or runs one command in it.
 //
 // tty is the caller's answer to GuestTTY. Shell used to force a guest terminal
-// on, which is right for the login shell and wrong for a command whose output
-// a script reads.
+// on, which is right for a login shell someone types into and wrong for a
+// command whose output a script reads, or a login shell that reads a script.
 func (c *Config) Shell(set creds.Set, command []string, tty bool) error {
 	if err := ShellCommandError(command); err != nil {
 		return err

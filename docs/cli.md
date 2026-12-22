@@ -222,12 +222,18 @@ brig sh claude cat /work/data.json > data.json
 echo '{"id":1}' | brig -q sh claude ./handler 2> handler.log
 ```
 
-`--tty` and `--no-tty` override that check. With no command, `brig sh` opens
-an interactive login shell on a guest terminal unless the line has `--no-tty`.
+With no command, `brig sh` opens an interactive login shell on a guest
+terminal when Brig's stdin is a terminal. When stdin is a pipe or a file, the
+login shell reads it as a script and runs without a guest terminal:
+
+```bash
+brig sh claude < setup.sh
+```
+
+`--tty` and `--no-tty` override both checks.
 
 A guest terminal needs a terminal on Brig's side on some runtimes. `--tty`
-through a pipe, and `brig sh <ref>` with no command and no terminal, depend on
-the runtime:
+through a pipe depends on the runtime:
 
 | Runtime | A guest terminal asked for without a terminal on Brig's side |
 | --- | --- |
@@ -1434,7 +1440,7 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `--skills` | (none) | off | copy your own `~/.claude` skills and plugins into the guest home. The host copy is never written. Same as `BRIG_SKILLS=1` |
 | `--network MODE` | `shared`, `isolated` or `offline` | the posture an existing sandbox was started with, then the profile's `network:`, then `isolated` (`shared` on `vz` or `qemu` when nothing names a posture) | the sandbox's network posture. A verb without the flag does not change the posture of a sandbox. If Brig cannot establish the posture of an existing sandbox, name one with this flag or `BRIG_NETWORK`. See [policies.md](policies.md) |
 | `--tty` | (none) | off | run the agent or the command on a guest terminal, even when Brig's stdin or stdout is not a terminal. Refused together with `--no-tty` as a usage error. `run`, `sh` and `exec` take both flags; a verb that runs no command refuses them |
-| `--no-tty` | (none) | off | run the agent or the command on plain pipes, even at a terminal. Without either flag, Brig uses a guest terminal when its stdin and stdout are both terminals, and always for `brig sh` with no command |
+| `--no-tty` | (none) | off | run the agent or the command on plain pipes, even at a terminal. Without either flag, Brig uses a guest terminal when its stdin and stdout are both terminals, and for `brig sh` with no command when its stdin is a terminal |
 | `--user USER` | a guest user, optionally `USER:GROUP` | the image's own user | with `sh` and `exec`: run the command as this guest user. No other verb takes it. See [`brig sh`](#brig-sh) |
 | `--workdir DIR` | an absolute guest directory | the project, or the guest home | with `sh` and `exec`: run the command in this guest directory. No other verb takes it |
 | `--offline` | (none) | off | shorthand for `--network offline`: the agent runs with its guest home, and nothing leaves the sandbox. Refused together with a different `--network` value. `pi` has its own `--offline`, which Brig reads first, so `brig run pi -- --offline` is how to pass it through |
