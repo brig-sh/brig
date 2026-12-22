@@ -532,7 +532,7 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) str
 // middle of: its guest may never have got its secrets, so it is a failed
 // start, whatever the runtime says. Short of a create done, what is under
 // the name is removed, but only when the record names this command and
-// mayRemove shows that its create booted it, since anything else is not this
+// bootedBy shows that its create booted it, since anything else is not this
 // create's to remove; then the create runs again while it is valid. A sandbox
 // it did not boot is left as it is, and the create is answered failed.
 func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
@@ -545,7 +545,11 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	if err != nil {
 		return managedResult{Detail: "the sandbox list could not be read, so the create was not run again: " + cleanReason(err), Result: record}
 	}
-	booted, removable := ours && m.bootedBy(rec), ours && m.mayRemove(rec)
+	// After a crash the record's boot time shows only that this create booted
+	// a sandbox of the name once, not that the one there now is it: unlike the
+	// live path, a removal here needs brig's boot record to hold that time.
+	booted := ours && m.bootedBy(rec)
+	removable := booted
 	if booted && rec.Started && present && state == stateRunning {
 		r := record
 		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest

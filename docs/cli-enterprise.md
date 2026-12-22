@@ -833,6 +833,8 @@ list that cannot be read included. The agent then removes the sandbox, but only
 when it can show that this create booted it: the agent writes the time of the
 boot in its own record as soon as the runtime made it, and `boots.json` must
 hold that time or, when Brig could not write or read it, no time for the name.
+After the agent was killed during a create, it removes the sandbox only when
+`boots.json` holds that time.
 When that remove is not confirmed, the answer says so and the agent keeps its
 record. When `boots.json` holds another boot time for the name, as when a
 `brig run` took the name meanwhile, or the runtime never reported a boot, the
