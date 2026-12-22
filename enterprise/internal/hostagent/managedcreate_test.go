@@ -2365,3 +2365,45 @@ func TestManagedCreatesShareTheGapAfterAFailedLeaseRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A definite refusal of a create's lease request, a host that cannot be leased
+// or a lease that does not verify, is an answer: the create fails with
+// policy_not_loaded and the reason, once, and is not left to be delivered
+// again. TestManagedCreateWaitsForALeaseThatCouldNotBeHad holds the other side.
+func TestManagedCreateRefusedALeaseIsPolicyNotLoaded(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+		status           int
+	}{
+		{"not leasable", `{"error":{"code":"host_not_leasable"}}`, "it has no environment or its team has no live team policy", http.StatusConflict},
+		// {} under a signature that is not one.
+		{"does not verify", `{"statement":"e30=","signature":"AAAA","key_id":"other"}`, "the lease names a signing key this host did not pin", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			done, cancel := c.start(t)
+			if !waitFor(t, func() bool { return c.logged("the gate is open") }) {
+				t.Fatalf("the gate did not open:\n%s", c.out)
+			}
+			c.mr.answer(tc.status, tc.body)
+			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(cmd)
+			ok := waitFor(t, func() bool { return len(c.results()) == 1 })
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("the create was not answered:\n%s", c.out)
+			}
+			r := c.results()[0]
+			c.checkNotLoaded(t, r)
+			if got := managedPayload(t, r); !strings.Contains(got.Detail, tc.want) {
+				t.Errorf("detail %q, want the reason %q", got.Detail, tc.want)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 2 || lines[1].State != managedDone {
+				t.Errorf("journal = %+v, want the create done", lines)
+			}
+		})
+	}
+}

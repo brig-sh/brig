@@ -335,9 +335,9 @@ func hasLinkLocalDeny(e policy.Egress) bool {
 	return slices.ContainsFunc(e.Deny, func(r v1alpha1.Rule) bool { return r.CIDR == linkLocalDeny })
 }
 
-// errNoLeaseAnswer is a create's lease request that brought no lease: it timed
-// out, the deployment was out of reach or answered an error, or what it sent
-// does not verify.
+// errNoLeaseAnswer is a create's lease request that had no answer: it timed
+// out or was held back after one that failed, or the deployment was out of
+// reach or answered an error that is not about this host.
 var errNoLeaseAnswer = errors.New("a new lease could not be had")
 
 // leasedPolicy finds the entry a create names in the lease held, and when
@@ -360,6 +360,11 @@ func (m *managedCommander) leasedPolicy(ctx context.Context, p hoststmt.ManagedP
 	switch {
 	case errors.Is(err, errLeaseGrantsLess):
 		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not allow a create under %s, nor does a new one: %w", named, err)
+	case errors.Is(err, hostlease.ErrNotLeasable), errors.Is(err, hostlease.ErrLeaseInvalid):
+		// The deployment did answer, and asking again would not change it
+		// soon: left unanswered, the create would be delivered again until its
+		// not_after and then fail with a reason that names neither.
+		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not allow a create under %s, and the request for a new one was refused: %s", named, cleanReason(err))
 	case err != nil:
 		return hostlease.ManagedLease{}, hostlease.ManagedPolicy{}, fmt.Errorf("the lease held does not allow a create under %s, and %w: %s", named, errNoLeaseAnswer, cleanReason(err))
 	}

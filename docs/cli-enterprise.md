@@ -832,11 +832,14 @@ carries it. It looks for the entry with that scope and revision in the lease it
 holds, and the digest must be the entry's. When the lease does not carry it, or
 no longer grants `report`, `contain` and `manage`, the agent asks for one new
 lease and looks again. When neither carries it, or the new lease does not grant
-all three, it starts nothing and answers failed with `policy_not_loaded`. Just
+all three, it starts nothing and answers failed with `policy_not_loaded`. The
+same answer, with the reason, goes to a create whose request the Control Room
+refuses because it cannot lease the host now (`host_not_leasable`), or answers
+with a lease that does not verify. Just
 before the start it checks again that the lease it holds is unexpired, grants
 all three and still carries that entry with that digest, and answers the same
 way when it does not. When the request brings no lease, because it timed out,
-the Control Room was out of reach or it answered an error, the agent starts
+the Control Room was out of reach or it answered another error, the agent starts
 nothing and does not answer: the command stays accepted in the journal, and the
 create runs again when the Control Room delivers it again, while it is still
 valid. After a request that failed, creates and renewals share one back-off of
