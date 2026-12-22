@@ -435,7 +435,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// Delivered on this path too: the tmpfs dies with the sandbox but
 			// a running one may have been booted before the secret existed,
 			// and rewriting a file the agent already read is how a rotated
-			// credential reaches a live session.
+			// credential reaches a live session. As after a boot, a run told
+			// to end hands the guest none.
+			if err := c.ended(); err != nil {
+				return err
+			}
 			return c.deliverSecretFiles()
 		}
 		// Nor is a sandbox taken down for a boot that the run told to end will
