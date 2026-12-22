@@ -810,8 +810,14 @@ at the sandbox. It confirms one that is running only when this create booted it
 and its record says that the start had finished, with the secrets delivered and
 the plugin installs over.
 It removes a sandbox that any other start of this create booted, and then runs
-the create again. A sandbox under the name that this create did not boot is left
-as it is, and the create is answered failed. A create
+the create again. A kill or credential revoke of a sandbox also ends a create of
+it that an agent died during: the next agent removes what that create booted,
+does not boot it again, and answers the create failed. That holds whether the
+kill or revoke ran before the create was delivered again or arrives while the
+create runs again. A credential revoke stops no sandbox, so one that still runs
+with its start finished is confirmed as above. A sandbox under the name that
+this create did not boot is left as it is, and the create is answered failed.
+A create
 that fails while the agent is stopping is not answered, and is run again in the
 same way, unless what it booted could not be removed: that create is answered
 failed, and its record stays for a remove from the Control Room to find. A
