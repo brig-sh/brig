@@ -3,6 +3,7 @@ package wrap
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -13,8 +14,9 @@ import (
 
 var errToldToEnd = errors.New("told to end")
 
-// endingRuntime ends the run's context when the guest is first probed, and
-// counts what the guest is handed after that.
+// endingRuntime ends the run's context when the guest is first probed, or
+// first answers the read of its marker, and counts what the guest is handed
+// after that.
 type endingRuntime struct {
 	*livenessRuntime
 	end     func()
@@ -24,7 +26,15 @@ type endingRuntime struct {
 
 func (r *endingRuntime) Probe(runtime.ExecSpec) bool { r.end(); return r.answers }
 func (r *endingRuntime) Feed(runtime.ExecSpec) error { r.handed++; return nil }
-func (r *endingRuntime) Output(runtime.ExecSpec) (string, error) {
+func (r *endingRuntime) Output(spec runtime.ExecSpec) (string, error) {
+	// The marker read asks the guest for its home, and hands it nothing.
+	if slices.Contains(spec.Cmd, markerReadScript) {
+		if !r.answers {
+			return "", errors.New("no answer")
+		}
+		r.end()
+		return r.livenessRuntime.Output(spec)
+	}
 	r.handed++
 	return "", errors.New("no answer")
 }
@@ -94,14 +104,22 @@ func TestARunToldToEndRestartsNothing(t *testing.T) {
 	}
 }
 
-// A guest found up that has not answered when the run is told to end is not
-// taken for a dead one: it may be another run's, and is not restarted.
+// A guest found up when the run is told to end is left as it was. One that has
+// not answered is not taken for a dead one: it may be another run's, and is not
+// restarted. One that has answered is handed no credentials.
 func TestARunToldToEndLeavesAGuestItFoundUp(t *testing.T) {
-	c, rt, _ := endingConfig(t, true, false)
-	if err := c.EnsureAgent(creds.Set{}); !errors.Is(err, errToldToEnd) {
-		t.Errorf("err = %v, want the cause the context ended with", err)
-	}
-	if rt.stops != 0 || rt.removes != 0 || rt.boots != 0 {
-		t.Errorf("%d stops, %d removes, %d boots, want the guest left alone", rt.stops, rt.removes, rt.boots)
+	for name, answers := range map[string]bool{"guest answers": true, "guest does not answer": false} {
+		t.Run(name, func(t *testing.T) {
+			c, rt, _ := endingConfig(t, true, answers)
+			if err := c.EnsureAgent(creds.Set{}); !errors.Is(err, errToldToEnd) {
+				t.Errorf("err = %v, want the cause the context ended with", err)
+			}
+			if rt.stops != 0 || rt.removes != 0 || rt.boots != 0 {
+				t.Errorf("%d stops, %d removes, %d boots, want the guest left alone", rt.stops, rt.removes, rt.boots)
+			}
+			if rt.handed != 0 {
+				t.Errorf("the guest was handed %d things after the run was told to end", rt.handed)
+			}
+		})
 	}
 }
