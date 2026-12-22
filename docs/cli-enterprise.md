@@ -800,9 +800,9 @@ A stop or remove the agent was killed during is run again only while it is
 still valid.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
-lets a command it has started finish first, and leaves a stop or remove still
-waiting its turn unanswered, for the next agent to take. A kill or credential
-revoke it has already taken still runs. It
+lets a command it has started finish first, and leaves a command still waiting
+its turn unanswered, a kill and a credential revoke included, for the next
+agent to take. It
 exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
 the host or turned its key off, contained it, or no longer leases it as a
 managed host. On the lease route a revoked host and a turned-off key get the
