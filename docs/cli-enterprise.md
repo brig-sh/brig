@@ -821,7 +821,10 @@ is run again only while it is still valid. For a create, the agent first looks
 at the sandbox. It confirms the create when this create booted the sandbox and
 its record says that the start had finished, with the secrets delivered and the
 plugin installs over. That holds when the sandbox has stopped since: the answer
-says its state, and nothing is removed or booted again.
+says its state, and nothing is removed or booted again. It does not hold when
+the sandbox is no longer on the host, as when someone removed it with the
+runtime's own tool: the create then runs again while it is valid, and is
+answered failed after that.
 It removes a sandbox that any other start of this create booted, and then runs
 the create again. A kill or credential revoke of a sandbox also ends a create of
 it that an agent died during: the next agent removes what that create booted,

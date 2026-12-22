@@ -2945,3 +2945,57 @@ func TestManagedCreateConfirmedDaysLateIsAnsweredTheSameAgain(t *testing.T) {
 		t.Errorf("answered %s, then %s, want confirmed twice with the same answer", first.raw, again.raw)
 	}
 }
+
+// A create whose start had finished, but whose sandbox was then removed with
+// the runtime's own tool, which leaves brig's boot record, is not confirmed. It
+// runs again while it is valid, and after its not_after it is answered failed,
+// saying that the sandbox is gone, and its record goes. One that is stopped and
+// that the runtime's list leaves out is still there, and is confirmed.
+func TestManagedCreateStartedAndGoneIsNotConfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		advance   time.Duration
+		exists    bool // the runtime says so, though its list leaves it out
+		confirmed bool
+		starts    int
+		detail    string
+	}{
+		{name: "valid", confirmed: true, starts: 1, detail: "the sandbox is running under policy:web"},
+		{name: "expired", advance: time.Hour, detail: "is no longer on this host"},
+		{name: "stopped, not listed", exists: true, confirmed: true, detail: "the sandbox was started under policy:web"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			cmd := c.diedDuring(t)
+			records := newSandboxRecords(c.stateDir, managedConnector)
+			rec, _, err := records.read(managedSandbox)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.Started = true
+			if err := records.write(rec); err != nil {
+				t.Fatal(err)
+			}
+			c.rt.set(managedSandbox, "")
+			rt := partialList{c.rt, func(string) (bool, error) { return tc.exists, nil }}
+			c.cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+			c.clock.add(tc.advance)
+			c.deliver(cmd)
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			r := c.results()[0]
+			if got := managedPayload(t, r); got.Confirmed != tc.confirmed || !strings.Contains(got.Detail, tc.detail) {
+				t.Errorf("result %s, want confirmed %v saying %q", r.raw, tc.confirmed, tc.detail)
+			}
+			if _, started := c.counts(); started != tc.starts {
+				t.Errorf("%d starts, want %d", started, tc.starts)
+			}
+			if got := c.ops(); len(got) != 0 {
+				t.Errorf("ops = %q, want none", got)
+			}
+			if _, ok, err := records.read(managedSandbox); ok != tc.confirmed || err != nil {
+				t.Errorf("the record is there: %v (%v), want %v", ok, err, tc.confirmed)
+			}
+		})
+	}
+}
