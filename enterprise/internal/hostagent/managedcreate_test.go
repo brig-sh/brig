@@ -1718,6 +1718,42 @@ func TestManagedKillEndsACreateOfItsSandbox(t *testing.T) {
 	}
 }
 
+// A kill that arrives after the start returned, while the create reads its
+// sandbox back, still ends the create: it is answered failed, and what it
+// booted is removed.
+func TestManagedKillAfterTheStartEndsTheCreate(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	var once sync.Once
+	c.cfg.contain.list = func() ([]brigruntime.Instance, error) {
+		if _, started := c.counts(); started > 0 {
+			once.Do(func() {
+				stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": hoststmt.OpKill})
+				c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+				if !waitFor(t, func() bool { return c.logged("ends the create of " + managedSandbox) }) {
+					t.Errorf("the kill did not end the create:\n%s", c.out)
+				}
+			})
+		}
+		return c.rt.List()
+	}
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 2 })
+	var create roomResult
+	for _, r := range c.results() {
+		if r.id == cid("c1") {
+			create = r
+		}
+	}
+	if got := managedPayload(t, create); got.Confirmed || !strings.Contains(got.Detail, errCreateEnded.Error()) {
+		t.Errorf("the create was answered %s, want failed because a kill ended it", create.raw)
+	}
+	if up, _ := c.rt.Running(managedSandbox); up {
+		t.Error("the sandbox still runs")
+	}
+}
+
 // Only a kill this host has yet to act on ends a create. One that is forged,
 // for another host, answered before, replayed, or first issued before the
 // create, for an earlier sandbox of the name, leaves it to finish.
