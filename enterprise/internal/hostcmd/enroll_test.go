@@ -121,7 +121,7 @@ func TestEnrollKeepsAManagedRecordAndSaysWhatItMeans(t *testing.T) {
 	for _, w := range []string{"web-1", "managed host", "c-7", "sre", "prod", e.key.KeyID() + " (pinned)", "user-readable", "may now stop sandboxes",
 		"remove them, which deletes each sandbox and the guest home", "revoke their credentials", "create a sandbox on it, which boots under the deployment's sandbox policy",
 		"gets the credentials its profile names, from the secret store of the user the agent runs as and from the environment of its service",
-		"it chooses which of those credentials reach a sandbox it creates", "brig host serve " + e.url + " runs this host's agent.\n"} {
+		"it chooses which of those credentials reach a sandbox it creates", "run a command in a sandbox it created", "brig host serve " + e.url + " runs this host's agent.\n"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("output lacks %q:\n%s", w, out)
 		}
