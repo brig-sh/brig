@@ -651,16 +651,19 @@ func (r placedRuntime) Running(name string) (bool, error)     { return r.sb.Runn
 
 // A name the session index records in another containerd namespace or address
 // is not in the runtime's list, and its sandbox may run there. The create is
-// refused before the load, says where the name is, and boots nothing. One
+// refused before the load, says where the name is, and boots nothing. So is one
+// whose name is recorded there only during the load, just before the start. One
 // recorded in the agent's own place boots.
 func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
 	for _, tc := range []struct {
 		name, place string
+		during      bool // the name is recorded during the load
 		boots       bool
 	}{
-		{"another namespace", "brig", false},
-		{"another address", "default at /run/other/containerd.sock", false},
-		{"the agent's place", "default", true},
+		{name: "another namespace", place: "brig"},
+		{name: "another address", place: "default at /run/other/containerd.sock"},
+		{name: "another namespace, during the load", place: "brig", during: true},
+		{name: "the agent's place", place: "default", boots: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCreateEnv(t)
@@ -672,8 +675,16 @@ func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
 			index := filepath.Join(state, "sessions.json")
 			before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
 				`","runtime":"nerdctl","place":"` + tc.place + `"}}`)
-			if err := os.WriteFile(index, before, 0o600); err != nil {
-				t.Fatal(err)
+			record := func() {
+				if err := os.WriteFile(index, before, 0o600); err != nil {
+					t.Error(err)
+				}
+			}
+			wantLoads := 0
+			if tc.during {
+				c.alter, wantLoads = func(*loadedSandbox) { record() }, 1
+			} else {
+				record()
 			}
 			c.cfg.runtime = func() (sandboxRuntime, error) { return placedRuntime{sb: c.rt}, nil }
 			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
@@ -691,8 +702,11 @@ func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
 			if got.Confirmed || !strings.Contains(got.Detail, "recorded in another containerd namespace or address; nothing was started") {
 				t.Errorf("result %s, want failed because the name is in another place", r.raw)
 			}
-			if loads != 0 || started != 0 {
-				t.Errorf("%d loads and %d starts, want none", loads, started)
+			if loads != wantLoads || started != 0 {
+				t.Errorf("%d loads and %d starts, want %d and none", loads, started, wantLoads)
+			}
+			if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+				t.Error("a record claims the sandbox of the other place")
 			}
 			if after, err := os.ReadFile(index); err != nil || !bytes.Equal(after, before) {
 				t.Errorf("the session index was rewritten: %s (%v)", after, err)
