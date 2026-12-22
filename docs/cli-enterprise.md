@@ -662,6 +662,12 @@ success Brig says so, and prints the host name, the connector id, the team, the
 environment, the pinned signing key id, and where the host's own key is and
 its custody, never the token or a key.
 
+**After an upgrade.** A host enrolled with a Brig that could not create
+sandboxes starts to take creates once its agent runs a Brig that can. Brig does
+not ask again, and the host record does not say which text its operator
+accepted. The operator can enroll the host again with a new token, which shows
+the current text, or stop the agent, which then takes no commands.
+
 #### The host's own key and the TPM
 
 The host's own key is a composite of ML-DSA-87 and ECDSA P-384. On Linux,

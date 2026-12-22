@@ -1875,6 +1875,13 @@ Control Room picks the profile, so it chooses which of those credentials reach
 a guest it creates, and nobody on the host is asked. Keep in that store and in
 that environment only what every sandbox of the deployment may have.
 
+This holds after an upgrade too. A host enrolled with a Brig that could only
+stop and remove sandboxes and revoke their credentials starts to take creates
+once its agent runs a Brig that can create them. Nobody is asked again, and the
+host record does not say which text was accepted. To see the current text,
+enroll the host again with `brig host enroll` and a new token. To take no
+creates, stop the agent: it takes no other command then either.
+
 The first promise holds for such a sandbox too. It mounts one host directory, a
 guest home that the host agent makes for it under Brig's state directory. A
 create never takes over a session that Brig remembers for a person on the host:
