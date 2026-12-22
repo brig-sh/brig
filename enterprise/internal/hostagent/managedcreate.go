@@ -425,14 +425,9 @@ func (m *managedCommander) stillLeased(p hoststmt.ManagedPolicy) (why string, cl
 // runs under the policy of its own create, which a later create does not
 // change.
 func (m *managedCommander) taken(sandbox string) string {
-	present, _, err := m.sandboxState(sandbox)
+	present, err := m.onHost(sandbox)
 	if err != nil {
-		return "the sandbox list could not be read, so nothing was started: " + cleanReason(err)
-	}
-	if !present && m.exists != nil {
-		if present, err = m.exists(sandbox); err != nil {
-			return "whether a sandbox of the name is on this host could not be read, so nothing was started: " + cleanReason(err)
-		}
+		return "whether a sandbox of the name is on this host could not be read, so nothing was started: " + cleanReason(err)
 	}
 	if present {
 		if _, ok, _ := m.records.read(sandbox); !ok {
@@ -441,6 +436,20 @@ func (m *managedCommander) taken(sandbox string) string {
 		return fmt.Sprintf("a sandbox named %s is already on this host; it is not replaced, and nothing was started", sandbox)
 	}
 	return ""
+}
+
+// onHost reports whether a sandbox of the name is on this host, stopped ones
+// included: the runtime lists it, or, for one its list can leave out as
+// hull's plain ps does a stopped one, says that it exists.
+func (m *managedCommander) onHost(sandbox string) (bool, error) {
+	present, _, err := m.sandboxState(sandbox)
+	if err != nil {
+		return false, err
+	}
+	if !present && m.exists != nil {
+		return m.exists(sandbox)
+	}
+	return present, nil
 }
 
 // create boots the sandbox a create names, under the policy its lease
@@ -712,9 +721,15 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 		return managedResult{Detail: "the sandbox record could not be read, so the create was not run again: " + cleanReason(err), Result: record}
 	}
 	ours = ours && rec.Command == cmd.Command
-	present, state, err := m.sandboxState(cmd.Sandbox)
+	_, state, err := m.sandboxState(cmd.Sandbox)
 	if err != nil {
 		return managedResult{Detail: "the sandbox list could not be read, so the create was not run again: " + cleanReason(err), Result: record}
+	}
+	// A stopped sandbox the list leaves out is still there: dropping its
+	// record would leave it out of reach of a stop or remove.
+	present, err := m.onHost(cmd.Sandbox)
+	if err != nil {
+		return managedResult{Detail: "whether the sandbox is on this host could not be read, so the create was not run again: " + cleanReason(err), Result: record}
 	}
 	// After a crash the record's boot time shows only that this create booted
 	// a sandbox of the name once, not that the one there now is it: unlike the
@@ -790,6 +805,14 @@ func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
 	case rec.SandboxRef != cmd.SandboxRef:
 		return fmt.Sprintf("the sandbox %s was created as %s, not %s; nothing was done", cmd.Sandbox, rec.SandboxRef, cmd.SandboxRef)
 	case !m.bootedBy(rec):
+		// A sandbox that is gone has no boot to compare: a remove that went
+		// through before the agent died, or one the runtime's own tool made,
+		// took brig's boot record with it. Nothing is under the name to act
+		// on, so the command goes on and reads back absent, and a confirmed
+		// remove deletes the record.
+		if present, err := m.onHost(cmd.Sandbox); err == nil && !present {
+			return ""
+		}
 		return fmt.Sprintf("the sandbox under the name %s is not the boot this agent created, by brig's boot records; nothing was done", cmd.Sandbox)
 	}
 	return ""
