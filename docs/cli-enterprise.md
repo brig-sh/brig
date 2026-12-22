@@ -855,7 +855,9 @@ range such as `0.0.0.0/0` overlaps it, so it is refused on a managed host. The
 egress of every managed sandbox also refuses `169.254.0.0/16`, whatever the
 policy says: the agent adds that deny rule to the policy the sandbox starts
 under, and the lease it keeps is left as it was signed. The sandbox starts on
-a network of its own, detached. The agent keeps a record of each sandbox it
+a network of its own, detached. The create must name the profile itself: an alias
+of one, such as `claude` for `claude-code`, is answered failed with the name to
+use, and nothing is started. The agent keeps a record of each sandbox it
 created, with the signed lease that carried its policy, beside the journal. It
 also writes the `runs.jsonl` line that `brig run` writes for a boot, so the
 sandbox is in its reports, and a kill or a credential revoke reaches it. A
