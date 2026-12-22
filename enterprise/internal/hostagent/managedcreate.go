@@ -577,6 +577,12 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if err := m.records.write(rec); err != nil {
 		return failStart(rec, "the sandbox started, and its record could not be marked so: "+cleanReason(err))
 	}
+	// A kill that came after the start returned ends the create too: for a
+	// create run again after a crash, it may predate this boot, and the kill
+	// itself would then be refused against it as one of an earlier sandbox.
+	if ended := running.ended(); ended != nil {
+		return failStart(rec, "the sandbox started, and then: "+cleanReason(ended))
+	}
 	r := record
 	r.Policy, r.PolicyRevision, r.PolicyDigest = a.Policy.Ref, a.Policy.Revision, a.Policy.Digest
 	return managedResult{Confirmed: true, Detail: "the sandbox is running under " + a.Policy.Ref + " revision " + fmt.Sprint(a.Policy.Revision), Result: r}
