@@ -293,6 +293,7 @@ func (s *server) endRoutes(w http.ResponseWriter, r *http.Request) {
 		}
 		rt, ok := s.handler.RegisteredRoute(id, name)
 		if !ok {
+			w.Header().Set(injector.RefusalHeader, injector.RefusalNoRoute)
 			http.Error(w, fmt.Sprintf("sandbox %s has no route %q, so no route was ended", id, name), http.StatusNotFound)
 			return
 		}
