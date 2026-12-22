@@ -229,7 +229,10 @@ func (m *managedCommander) execResult(o execsup.Outcome, dir string, record mana
 	detail := fmt.Sprintf("the command ended with exit code %d", o.ExitCode)
 	switch {
 	case o.TimedOut:
-		detail = "the command was ended at its timeout"
+		// Only the client on the host is known to have ended: a process the
+		// command started, or one that ignores the signal, can run on in the
+		// guest until the sandbox stops.
+		detail = "the command reached its timeout and was told to end; a process it started may still run in the sandbox until the sandbox stops"
 	case o.Killed:
 		detail = "the command was stopped"
 	}
