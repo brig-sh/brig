@@ -3583,6 +3583,60 @@ func TestManagedRemoveOfAGoneSandboxLeavesAPersonsSession(t *testing.T) {
 	}
 }
 
+// A stop or a remove of a sandbox that is there, while brig's boot records hold
+// no boot for the name, is refused when brig remembers a session for it on a
+// home that is not the agent's: the sandbox may be that person's run. A session
+// on the agent's own home does not stand in its way.
+func TestManagedOpWithNoBootTimeLeavesAPersonsSandbox(t *testing.T) {
+	for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove} {
+		for _, persons := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/a person's %v", kind, persons), func(t *testing.T) {
+				m := newManagedCmdEnv(t)
+				t.Setenv("BRIG_STATE_DIR", m.stateDir)
+				m.booted(managedSandbox, time.Time{})
+				m.cfg.contain.list = func() ([]brigruntime.Instance, error) {
+					return []brigruntime.Instance{{Name: managedSandbox, State: "running"}}, nil
+				}
+				home := newSandboxHomes(m.stateDir, managedConnector).path(managedSandbox)
+				if persons {
+					home = t.TempDir()
+				}
+				work, index := plantSession(t, m.stateDir, "ubuntu@build-1", managedSandbox, home, false)
+				before, err := os.ReadFile(index)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd, stmt := m.managedCommand(cid("c1"), kind)
+				m.deliver(cmd)
+				m.runUntil(t, func() bool { return len(m.results()) == 1 })
+				r := m.results()[0]
+				checkManagedPayload(t, r, !persons, kind, nonceOf(t, stmt))
+				if !persons {
+					if got, want := m.ops(), []string{kind + " " + managedSandbox}; !slices.Equal(got, want) {
+						t.Errorf("ops = %q, want %q", got, want)
+					}
+					return
+				}
+				if !strings.Contains(r.payload.Detail, "is remembered on this host and is not the Control Room's") {
+					t.Errorf("detail = %q, want that a person's session is remembered", r.payload.Detail)
+				}
+				if got := m.ops(); len(got) != 0 {
+					t.Errorf("ops ran on a person's sandbox: %q", got)
+				}
+				if after, err := os.ReadFile(index); err != nil || !bytes.Equal(after, before) {
+					t.Errorf("the session index changed: %s (%v)", after, err)
+				}
+				if b, err := os.ReadFile(work); err != nil || string(b) != "a person's" {
+					t.Errorf("the person's file was touched: %q (%v)", b, err)
+				}
+				if _, ok, err := newSandboxRecords(m.stateDir, managedConnector).read(managedSandbox); !ok || err != nil {
+					t.Errorf("the record is gone after a refused command (%v)", err)
+				}
+			})
+		}
+	}
+}
+
 // A stop or a remove of a sandbox that is gone looks again just before it
 // acts. A sandbox that came under the name since is someone else's: it is not
 // stopped or removed, what brig keeps for it stays, and the command is not
