@@ -672,7 +672,7 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (detail string, leftBehind bool) {
 	did := "what it left was removed"
 	if m.mayRemove(rec) {
-		rb := m.remove(rec.Sandbox)
+		rb := m.remove(rec.Sandbox, nil)
 		if !rb.Confirmed {
 			return fmt.Sprintf("%s; what it left could not be removed, and the runtime lists it as %s: %s", why, rb.State, rb.Detail), true
 		}
@@ -746,7 +746,7 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	left := ""
 	if ours {
 		if present && removable {
-			rb := m.remove(cmd.Sandbox)
+			rb := m.remove(cmd.Sandbox, nil)
 			if !rb.Confirmed {
 				// Journaled as done even if the agent stops now: see
 				// managedResult.leftBehind.
@@ -796,15 +796,18 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 // guest home. No boot time in brig's records does not show whose sandbox it
 // is, so an exec is refused then too, while a stop or a remove goes on where
 // mayRemove would let the create's own cleanup remove.
-func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
+//
+// gone is whether a stop or a remove may act only because nothing is under
+// the name. The caller asks stillGone again just before it acts.
+func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) (why string, gone bool) {
 	rec, ok, err := m.records.read(cmd.Sandbox)
 	switch {
 	case err != nil:
-		return "the sandbox record could not be read, so nothing was done: " + cleanReason(err)
+		return "the sandbox record could not be read, so nothing was done: " + cleanReason(err), false
 	case !ok:
-		return fmt.Sprintf("this host did not create the sandbox %s for the deployment; nothing was done", cmd.Sandbox)
+		return fmt.Sprintf("this host did not create the sandbox %s for the deployment; nothing was done", cmd.Sandbox), false
 	case rec.SandboxRef != cmd.SandboxRef:
-		return fmt.Sprintf("the sandbox %s was created as %s, not %s; nothing was done", cmd.Sandbox, rec.SandboxRef, cmd.SandboxRef)
+		return fmt.Sprintf("the sandbox %s was created as %s, not %s; nothing was done", cmd.Sandbox, rec.SandboxRef, cmd.SandboxRef), false
 	case !m.bootedBy(rec):
 		// A sandbox that is gone has no boot to compare: a remove that went
 		// through before the agent died, or one the runtime's own tool made,
@@ -815,16 +818,31 @@ func (m *managedCommander) refMismatch(cmd hoststmt.ManagedCommand) string {
 		// would be someone else's.
 		if cmd.Kind == hoststmt.ManagedStop || cmd.Kind == hoststmt.ManagedRemove {
 			if present, err := m.onHost(cmd.Sandbox); err == nil && !present {
-				return ""
+				return "", true
 			}
 			// The cleanup of a failed start may have tried to remove this
 			// sandbox on the same evidence and failed. Refused here, it would
 			// be out of the Control Room's reach, with its name taken.
 			if m.mayRemove(rec) {
-				return ""
+				return "", false
 			}
 		}
-		return fmt.Sprintf("the sandbox under the name %s is not the boot this agent created, by brig's boot records; nothing was done", cmd.Sandbox)
+		return fmt.Sprintf("the sandbox under the name %s is not the boot this agent created, by brig's boot records; nothing was done", cmd.Sandbox), false
+	}
+	return "", false
+}
+
+// stillGone is why a stop or a remove let through because its sandbox was gone
+// must not act after all, or "" when nothing is under the name still. A person
+// can run the name after refMismatch looked, and a remove would take that
+// sandbox and its guest home. Asked last, it leaves as little time as can be
+// for that, but not none: a run on this host takes no lock the agent holds.
+func (m *managedCommander) stillGone(sandbox string) string {
+	switch present, err := m.onHost(sandbox); {
+	case err != nil:
+		return "whether the sandbox is still gone could not be read, so nothing was done: " + cleanReason(err)
+	case present:
+		return fmt.Sprintf("another sandbox appeared under the name %s; nothing was done", sandbox)
 	}
 	return ""
 }

@@ -112,7 +112,7 @@ func newCreateEnv(t *testing.T) *createEnv {
 	c.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return c.rt, nil }, "hull")
 	c.cfg.contain.load = c.load
 	// A remove takes the sandbox out of the list, as the runtime would.
-	c.cfg.contain.remove = func(sandbox string) readBack {
+	c.cfg.contain.remove = func(sandbox string, _ func() string) readBack {
 		c.mu.Lock()
 		c.ran = append(c.ran, "remove "+sandbox)
 		c.mu.Unlock()
@@ -878,7 +878,7 @@ func TestManagedCreateCutOffByAStopWithAStuckCleanupIsDone(t *testing.T) {
 			return errors.New("signal: terminated")
 		}
 	}
-	c.cfg.contain.remove = func(sandbox string) readBack {
+	c.cfg.contain.remove = func(sandbox string, _ func() string) readBack {
 		return readBack{State: "running", Detail: "still there"}
 	}
 	done, cancel := c.start(t)
@@ -938,7 +938,7 @@ func TestManagedCreateReconciledDuringAStopWithAStuckRemoveIsDone(t *testing.T) 
 		t.Fatal(err)
 	}
 	removing, stopped := make(chan struct{}), make(chan struct{})
-	c.cfg.contain.remove = func(string) readBack {
+	c.cfg.contain.remove = func(string, func() string) readBack {
 		close(removing)
 		<-stopped
 		return readBack{State: "running", Detail: "still there"}
@@ -1110,7 +1110,7 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 				}
 			}
 			if tc.stuck {
-				c.cfg.contain.remove = func(sandbox string) readBack {
+				c.cfg.contain.remove = func(sandbox string, _ func() string) readBack {
 					c.mu.Lock()
 					c.ran = append(c.ran, "remove "+sandbox)
 					c.mu.Unlock()
@@ -1118,7 +1118,7 @@ func TestManagedCreateCleansUpAFailedStart(t *testing.T) {
 				}
 			}
 			if tc.homeLeft {
-				c.cfg.contain.remove = func(sandbox string) readBack {
+				c.cfg.contain.remove = func(sandbox string, _ func() string) readBack {
 					c.mu.Lock()
 					c.ran = append(c.ran, "remove "+sandbox)
 					c.mu.Unlock()
@@ -1242,7 +1242,7 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 				}
 			}
 			if tc.homeLeft {
-				c.cfg.contain.remove = func(sandbox string) readBack {
+				c.cfg.contain.remove = func(sandbox string, _ func() string) readBack {
 					c.mu.Lock()
 					c.ran = append(c.ran, "remove "+sandbox)
 					c.mu.Unlock()
@@ -1396,12 +1396,12 @@ func TestManagedRemoveKeepsTheRecordUntilItIsJournaled(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	path := newManagedJournal(m.stateDir, managedConnector).path()
 	remove := m.cfg.contain.remove
-	m.cfg.contain.remove = func(sandbox string) readBack {
+	m.cfg.contain.remove = func(sandbox string, last func() string) readBack {
 		// A directory at the journal's path is what the done line fails on.
 		if err := errors.Join(os.Rename(path, path+".kept"), os.Mkdir(path, 0o700)); err != nil {
 			t.Error(err)
 		}
-		return remove(sandbox)
+		return remove(sandbox, last)
 	}
 	cmd, _ := m.managedCommand(cid("c1"), hoststmt.ManagedRemove)
 	m.deliver(cmd)
@@ -2202,10 +2202,10 @@ func TestManagedCreateNotRunAgainForAKillIsDoneDuringAStop(t *testing.T) {
 	}
 	removing, stopped := make(chan struct{}), make(chan struct{})
 	remove := c.cfg.contain.remove
-	c.cfg.contain.remove = func(sandbox string) readBack {
+	c.cfg.contain.remove = func(sandbox string, last func() string) readBack {
 		close(removing)
 		<-stopped
-		return remove(sandbox)
+		return remove(sandbox, last)
 	}
 	done, cancel := c.start(t)
 	c.deliver(create)
@@ -2651,14 +2651,14 @@ func TestManagedStopAndRemoveReachWhatAFailedCleanupLeft(t *testing.T) {
 					}
 				}
 				remove := c.cfg.contain.remove
-				c.cfg.contain.remove = func(sandbox string) readBack {
+				c.cfg.contain.remove = func(sandbox string, last func() string) readBack {
 					if len(c.ops()) == 0 {
 						c.mu.Lock()
 						c.ran = append(c.ran, "failed remove "+sandbox)
 						c.mu.Unlock()
 						return readBack{State: stateRunning, Detail: "still there"}
 					}
-					return remove(sandbox)
+					return remove(sandbox, last)
 				}
 				create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
 				c.deliver(create)
@@ -2724,6 +2724,71 @@ func TestManagedRemoveOfAGoneSandboxIsConfirmed(t *testing.T) {
 	checkManagedPayload(t, r, true, hoststmt.ManagedRemove, nonceOf(t, stmt))
 	if _, ok, err := newSandboxRecords(m.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
 		t.Errorf("the record of a sandbox that is gone is still there (%v)", err)
+	}
+}
+
+// A stop or a remove of a sandbox that is gone looks again just before it
+// acts. A sandbox that came under the name since is someone else's: it is not
+// stopped or removed, what brig keeps for it stays, and the command is not
+// confirmed. A second look that fails does not show that it is still gone.
+func TestManagedOpOfAGoneSandboxLooksAgainBeforeItActs(t *testing.T) {
+	for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove} {
+		for _, tc := range []struct {
+			name   string
+			second []brigruntime.Instance
+			err    error
+			want   string
+		}{
+			{name: "another sandbox", second: []brigruntime.Instance{{Name: managedSandbox, State: "running"}}, want: "another sandbox appeared under the name"},
+			{name: "not readable", err: errors.New("no list"), want: "could not be read, so nothing was done: no list"},
+			{name: "still gone"},
+		} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				m := newManagedCmdEnv(t)
+				t.Setenv("BRIG_STATE_DIR", m.stateDir)
+				t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+				index := filepath.Join(m.stateDir, "sessions.json")
+				before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox + `","runtime":"hull"}}`)
+				if err := os.WriteFile(index, before, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				m.booted(managedSandbox, time.Time{})
+				rt := &opsRuntime{kind: "hull"}
+				m.cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+				// The agent's own stop and remove, through wrap, in place of the
+				// recorders.
+				m.cfg.contain.stop, m.cfg.contain.remove = nil, nil
+				reads := 0
+				m.cfg.contain.list = func() ([]brigruntime.Instance, error) {
+					if reads++; reads == 1 {
+						return nil, nil
+					}
+					return tc.second, tc.err
+				}
+				cmd, _ := m.managedCommand(cid("c1"), kind)
+				m.deliver(cmd)
+				m.runUntil(t, func() bool { return len(m.results()) == 1 })
+				r := m.results()[0]
+				if tc.want == "" {
+					if !r.payload.Confirmed || !slices.Contains(rt.acted, kind+" "+managedSandbox) {
+						t.Errorf("result %s after %q, want the %s run and confirmed", r.raw, rt.acted, kind)
+					}
+					return
+				}
+				if r.payload.Confirmed || !strings.Contains(r.payload.Detail, tc.want) {
+					t.Errorf("result %s, want unconfirmed saying %q", r.raw, tc.want)
+				}
+				if len(rt.acted) != 0 {
+					t.Errorf("the runtime was asked to %q, want nothing", rt.acted)
+				}
+				if after, err := os.ReadFile(index); err != nil || !bytes.Equal(after, before) {
+					t.Errorf("the session index was rewritten: %s (%v)", after, err)
+				}
+				if _, ok, err := newSandboxRecords(m.stateDir, managedConnector).read(managedSandbox); !ok || err != nil {
+					t.Errorf("the record is gone after a command that did nothing (%v)", err)
+				}
+			})
+		}
 	}
 }
 
