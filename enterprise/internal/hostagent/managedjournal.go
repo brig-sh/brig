@@ -35,6 +35,11 @@ const managedKeep = 24 * time.Hour
 // and what it booted may still be there. The line is what sends a late
 // redelivery to reconcileCreate: with it gone, the create is a new one that
 // has expired, and its sandbox and record would stay.
+//
+// The lines of a create done only after its not_after are kept as long. The
+// answer may have been lost, and by managedKeep the next prune could drop them
+// at once: a create confirmed late would then be answered expired when it is
+// delivered again, while its sandbox runs.
 const unansweredKeep = 30 * 24 * time.Hour
 
 // managedEntry is one line of a managed host's command journal. It never
@@ -165,20 +170,20 @@ func (j *managedJournal) find(id string) (e managedEntry, ok bool, err error) {
 }
 
 // prune drops each line kept past its command's not_after plus managedKeep, or
-// plus unansweredKeep for a create accepted and never done, by rewriting the
-// journal atomically. The agent calls it when the command loop starts and then
+// plus unansweredKeep for a create accepted and never done, or done only after
+// its not_after, by rewriting the journal atomically. The agent calls it when the command loop starts and then
 // hourly. A journal it could not read to its end is left as it is: rewritten,
 // it would lose the lines after the failure.
 func (j *managedJournal) prune(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	// The done line comes after the accepted one, so the journal is read once
-	// for what is done before a line is judged.
-	done := map[string]bool{}
+	// for what is done, and when, before a line is judged.
+	done := map[string]time.Time{}
 	if _, err := j.scan(j.path(), 0, func(b []byte) bool {
 		var line managedEntry
 		if json.Unmarshal(b, &line) == nil && line.State == managedDone {
-			done[line.ID] = true
+			done[line.ID] = line.Time
 		}
 		return true
 	}); err != nil {
@@ -190,7 +195,12 @@ func (j *managedJournal) prune(now time.Time) error {
 		var line managedEntry
 		// A line that does not parse names no command, so no guard is lost
 		// with it.
-		if json.Unmarshal(b, &line) != nil || !now.Before(line.NotAfter.Add(keepFor(line, done[line.ID]))) {
+		if json.Unmarshal(b, &line) != nil {
+			dropped++
+			return true
+		}
+		doneAt, isDone := done[line.ID]
+		if !now.Before(line.NotAfter.Add(keepFor(line, doneAt, isDone))) {
 			dropped++
 			return true
 		}
@@ -205,9 +215,12 @@ func (j *managedJournal) prune(now time.Time) error {
 }
 
 // keepFor is how long line is kept past its command's not_after. done is
-// whether the journal holds a done line for the command.
-func keepFor(line managedEntry, done bool) time.Duration {
-	if line.Kind == hoststmt.ManagedCreate && line.State == managedAccepted && !done {
+// whether the journal holds a done line for the command, and doneAt the time
+// of that line. A create done after its not_after is told by that time alone,
+// so one that was already expired when it first came is kept as long too,
+// which costs a line and changes no answer.
+func keepFor(line managedEntry, doneAt time.Time, done bool) time.Duration {
+	if line.Kind == hoststmt.ManagedCreate && (!done || doneAt.After(line.NotAfter)) {
 		return unansweredKeep
 	}
 	return managedKeep
