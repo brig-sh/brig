@@ -542,6 +542,22 @@ func TestManagedExecWithNoOutcomeIsNotConfirmed(t *testing.T) {
 			t.Errorf("detail = %q", r.payload.Detail)
 		}
 	})
+	t.Run("never began", func(t *testing.T) {
+		x := newExecEnv(t)
+		// A supervisor that takes the job and ends before it opens the spool.
+		x.cfg.contain.supervisor = func(string, string) ([]string, error) { return []string{"sh", "-c", "cat >/dev/null"}, nil }
+		cmd, stmt := x.execCommand(cid("e1"), execArgsOf(600, nil, "true"))
+		x.deliver(cmd)
+		x.runUntil(t, func() bool { return len(x.results()) == 1 })
+		r := x.results()[0]
+		checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, stmt))
+		if r.payload.Detail != "the supervisor ended before it started the command, so nothing was run" {
+			t.Errorf("detail = %q", r.payload.Detail)
+		}
+		if got := x.hull.execs(t); len(got) != 0 {
+			t.Errorf("hull ran %q", got)
+		}
+	})
 	t.Run("not started", func(t *testing.T) {
 		x := newExecEnv(t)
 		x.hull.bin += "-gone"
