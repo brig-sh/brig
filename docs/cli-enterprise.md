@@ -792,6 +792,8 @@ included, the agent neither runs nor answers it, and the Control Room delivers
 it again once a lease allows it.
 Before it acts, the agent records the command in a journal under its state directory, and a
 command delivered again is answered from that journal rather than run twice.
+If the journal cannot be read, the agent neither runs a managed command nor
+answers it, and the Control Room delivers it again.
 A stop or remove the agent was killed during is run again only while it is
 still valid.
 

@@ -322,8 +322,10 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	// wait for another sandbox's stop.
 	prev, seen, err := m.journal.find(id)
 	if err != nil {
-		m.logf("could not read the managed command journal: %s", cleanReason(err))
-		m.post(ctx, id, managedResult{Detail: errJournal.Error(), Result: record})
+		// Whether the command was done is not known, and a result would say
+		// that it was not and end its delivery. It is left unanswered, so the
+		// deployment delivers it again.
+		m.logf("did not run managed command %s: could not read the managed command journal: %s", id, cleanReason(err))
 		return
 	}
 	if seen && prev.State == managedDone && prev.Result != nil {

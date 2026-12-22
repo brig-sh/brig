@@ -186,6 +186,6 @@ func (j *managedJournal) prune(now time.Time) error {
 
 func (j *managedJournal) path() string { return filepath.Join(j.dir, CommandsJournalName) }
 
-// errJournal is a journal that could not be read or written: the command is
+// errJournal is a journal that could not be written: the command is
 // not acted on, since nothing would stop it from being acted on twice.
-var errJournal = errors.New("the command journal could not be read or written, so the command was not acted on")
+var errJournal = errors.New("the command journal could not be written, so the command was not acted on")
