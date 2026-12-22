@@ -483,7 +483,11 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		// not_after: one it knows is answered as above, however late.
 		res = managedResult{Detail: "expired", Result: record}
 	case !acts:
-		res = managedResult{Detail: "this agent does not run " + cmd.Kind + " yet", Result: record}
+		detail := m.refMismatch(cmd)
+		if detail == "" {
+			detail = "this agent does not run " + cmd.Kind + " yet"
+		}
+		res = managedResult{Detail: detail, Result: record}
 	default:
 		entry.Time, entry.State = now.UTC(), managedAccepted
 		if err := m.journal.append(entry); err != nil {
@@ -519,6 +523,15 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
 	if err := m.journal.append(entry); err != nil {
 		m.logf("could not write the managed command journal: %s", cleanReason(err))
+	} else if cmd.Kind == hoststmt.ManagedRemove && res.Confirmed {
+		// The record goes with the sandbox, so a later create of the name
+		// starts clean. It goes only once the remove is journaled as done: an
+		// agent that died between the two would find no record when the remove
+		// is delivered again, and answer that it never created the sandbox.
+		// One left behind names a sandbox that is gone.
+		if err := m.records.remove(cmd.Sandbox); err != nil {
+			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
+		}
 	}
 	outcome := "failed"
 	if res.Confirmed {
@@ -542,13 +555,6 @@ func (m *managedCommander) act(ctx context.Context, cmd hoststmt.ManagedCommand,
 		rb = m.stop(cmd.Sandbox)
 	} else {
 		rb = m.remove(cmd.Sandbox)
-		// The record goes with the sandbox, so a later create of the name
-		// starts clean. One left behind names a sandbox that is gone.
-		if rb.Confirmed {
-			if err := m.records.remove(cmd.Sandbox); err != nil {
-				m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
-			}
-		}
 	}
 	detail := rb.Detail
 	if detail == "" {

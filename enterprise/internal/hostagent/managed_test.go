@@ -39,7 +39,28 @@ type managedCmdEnv struct {
 	release chan struct{}
 }
 
+// The agent has created the sandboxes the tests' commands name.
 func newManagedCmdEnv(t *testing.T) *managedCmdEnv {
+	t.Helper()
+	m := newEmptyManagedCmdEnv(t)
+	m.created(t, "build-1", "build-2")
+	return m
+}
+
+// created writes the record a create of ubuntu@name leaves, for each name.
+func (m *managedCmdEnv) created(t *testing.T, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if err := newSandboxRecords(m.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("created " + name),
+			Sandbox: "brig-ubuntu-" + name, SandboxRef: "ubuntu@" + name, Started: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// newEmptyManagedCmdEnv is newManagedCmdEnv on a host whose agent has created
+// no sandbox.
+func newEmptyManagedCmdEnv(t *testing.T) *managedCmdEnv {
 	t.Helper()
 	s := newServeEnv(t)
 	s.rec.ConnectorID = managedConnector

@@ -850,9 +850,12 @@ already taken by a sandbox is refused: the agent does not take over or replace a
 sandbox it did not create. It looks before it prepares the sandbox and again
 just before the start. A name that Brig records on another runtime, or in
 another containerd namespace or address than the agent's, is refused in the same
-way, and nothing is started. A stop or remove that names a sandbox the agent
-created as another `profile@name` is answered failed, and nothing is
-done.
+way, and nothing is started. A stop, remove or exec of a sandbox that the agent
+holds no such record for is answered failed, says that this host did not create
+the sandbox, and does nothing: a sandbox someone runs on the host with
+`brig run` is not the Control Room's to stop or remove. One that names a sandbox
+the agent created as another `profile@name` is answered failed too, and nothing
+is done.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 lets a command it has started finish first, and leaves a stop or remove still
