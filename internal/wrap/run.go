@@ -350,6 +350,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// row for rules nothing is applying.
 			c.warnf("%s", c.networkRestart())
 		case !ready():
+			// A wait that ended with the run's context says nothing of the
+			// guest, so it is no reason to restart it.
+			if err := c.ended(); err != nil {
+				return err
+			}
 			// A guest that cannot be reached has said nothing about its mount.
 			// Its log goes with the restart, so it is read here.
 			c.warnGuestLog()
@@ -432,6 +437,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// and rewriting a file the agent already read is how a rotated
 			// credential reaches a live session.
 			return c.deliverSecretFiles()
+		}
+		// Nor is a sandbox taken down for a boot that the run told to end will
+		// not make.
+		if err := c.ended(); err != nil {
+			return err
 		}
 		// Before the guest is touched: a restart brig makes on its own does
 		// not end the boot a revocation scoped to a boot was for. See
@@ -585,6 +595,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return err
 	}
 
+	// The last look before the boot: the checks above can take a while, and
+	// a run told to end meanwhile must leave nothing to clean up.
+	if err := c.ended(); err != nil {
+		return err
+	}
+
 	c.progressf("starting sandbox %s...", c.VMName)
 	// What a runtime that cannot mount after boot needs handed to it now
 	// instead. Empty for hull, which execs as root and does the three-phase
@@ -692,7 +708,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// still has this workspace, and the next command has to resolve the same one
 	// to find out.
 	c.rememberSession()
-	if !c.waitReady() {
+	answered := c.waitReady()
+	// Before the credentials: a run told to end hands the guest none.
+	if err := c.ended(); err != nil {
+		return err
+	}
+	if !answered {
 		c.warnGuestLog()
 		return fmt.Errorf("sandbox did not become ready; check '%s'", c.logHint())
 	}
@@ -833,7 +854,17 @@ func (c *Config) warnBundleEnv() {
 		Do("or load the environment", ". "+env.File))
 }
 
-// waitReady waits for the in-guest agent.
+// ended is why the run must go no further, or nil while it may: the cause its
+// context ended with. A run given no context has nothing that ends it.
+func (c *Config) ended() error {
+	if c.ctx == nil {
+		return nil
+	}
+	return context.Cause(c.ctx)
+}
+
+// waitReady waits for the in-guest agent, until the run's context ends if it
+// has one.
 //
 // A running instance is not yet a reachable one: the runtime marks an
 // instance running as soon as the VMM process starts, while the guest agent
@@ -846,10 +877,10 @@ func (c *Config) waitReady() bool {
 	defer end()
 	deadline := time.Now().Add(c.ReadyTimeout)
 	for {
-		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}}) {
+		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}, Ctx: c.ctx}) {
 			return true
 		}
-		if time.Now().After(deadline) {
+		if c.ended() != nil || time.Now().After(deadline) {
 			return false
 		}
 		time.Sleep(300 * time.Millisecond)

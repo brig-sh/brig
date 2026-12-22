@@ -378,6 +378,8 @@ type Config struct {
 	policySourced bool
 	// bootedHook is the build's Booted, nil when it set none.
 	bootedHook func(BootedRun)
+	// ctx is the build's Ctx, nil when it set none. See ended.
+	ctx context.Context
 	// admitted is the digest of the approval the gate admitted this run of a
 	// target under, or "". See Admit.
 	admitted string
@@ -490,6 +492,12 @@ type Options struct {
 	// refused or failed before the boot. It must not fail the run, and is
 	// given the record even when brig could not write it. See BootedRun.
 	Booted func(BootedRun)
+	// Ctx, when set, ends a start that is still going when it ends: EnsureAgent
+	// and EnsureRunning boot nothing after that, stop waiting for the guest,
+	// deliver no credentials, install no plugin, and return its cause. They do
+	// not end a boot the runtime has begun, nor remove what they booted: that
+	// is the caller's to do, once they have returned.
+	Ctx context.Context
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
 	// BRIG_WORKSPACE do not apply to it, and Workspace must be empty. See
@@ -1177,6 +1185,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		policyDocs:     bound,
 		policySourced:  o.PolicySource != nil,
 		bootedHook:     o.Booted,
+		ctx:            o.Ctx,
 	}
 	if strictErr != nil {
 		return nil, strictErr
