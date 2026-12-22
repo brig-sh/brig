@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
+	"github.com/brig-sh/brig/enterprise/internal/compsig"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 )
@@ -804,6 +805,100 @@ func TestManagedQueuedWhenTheGateClosesIsNotRun(t *testing.T) {
 			t.Errorf("the remove was journaled: %+v", l)
 		}
 	}
+}
+
+// A kill or a credential revoke that waits behind a slow stop of its own
+// sandbox while the lease is taken away is neither run nor answered, and
+// nothing is journaled for it, as for a stop or a remove.
+func TestManagedHostCommandQueuedWhenTheGateClosesIsNotRun(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			// The kill is valid for two minutes, longer than the clock moves, so
+			// that only the gate can stop it.
+			m.mr.lifetime = 2 * time.Minute
+			m.killOf(t, "k1", managedSandbox)
+			var ran atomic.Int32
+			m.cfg.contain.kill = func(string) readBack { ran.Add(1); return readBack{State: stateStopped, Confirmed: true} }
+			m.cfg.contain.revoke = func(string, string) readBack { ran.Add(1); return readBack{State: stateRevoked, Confirmed: true} }
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+			m.release = make(chan struct{})
+			m.deliver(m.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-1"))
+			done, cancel := m.start(t)
+			ok := waitFor(t, func() bool { return len(m.ops()) == 1 })
+			if ok {
+				m.deliver(delivered("k1", stmt, m.signer.Sign(stmt)))
+				// Many polls' time for the command to reach its locks.
+				settled := m.polls() + 50
+				ok = waitFor(t, func() bool { return m.polls() >= settled })
+			}
+			ok = ok && m.dropManage(t)
+			close(m.release)
+			if ok {
+				ok = waitFor(t, func() bool {
+					return m.answered(cid("slow")) && (len(m.results()) > 1 || m.logged("did not run host command k1"))
+				})
+			}
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("the %s did not get its turn: results = %+v\n%s", op, m.results(), m.out)
+			}
+			if n := ran.Load(); n != 0 {
+				t.Errorf("the %s ran %d times", op, n)
+			}
+			for _, r := range m.results() {
+				if r.id == "k1" {
+					t.Errorf("the %s was answered %s", op, r.raw)
+				}
+			}
+			if e, ok := findCommand(m.stateDir, m.deployment, "k1"); ok {
+				t.Errorf("the %s was journaled: %+v", op, e)
+			}
+		})
+	}
+}
+
+// A command that finds the gate closed once it holds its locks is not
+// answered or journaled though it waited for nothing and acts on nothing.
+func TestManagedUnqueuedWhenTheGateIsClosedIsNotAnswered(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	now := m.clock.now()
+	expired := managedStmtFor(cid("expired"), hoststmt.ManagedStop, now.Add(-20*time.Minute), now.Add(-10*time.Minute))
+	create, _ := m.managedCommand(cid("create"), hoststmt.ManagedCreate)
+	pub, err := compsig.ParsePublicKey(m.signer.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &answerLog{}
+	mc := &managedCommander{
+		client: client, journal: newManagedJournal(m.stateDir, managedConnector), pub: pub,
+		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
+		permitted: func() bool { return false },
+	}
+	for _, cmd := range []controlroom.Command{create, delivered(cid("expired"), expired, m.signer.Sign(expired))} {
+		mc.handle(t.Context(), cmd)
+	}
+	if len(client.ids) != 0 {
+		t.Errorf("answered %q with the gate closed", client.ids)
+	}
+	if lines := managedJournalLines(t, m.stateDir); len(lines) != 0 {
+		t.Errorf("journaled %+v with the gate closed", lines)
+	}
+}
+
+// answerLog is a managedClient that keeps the id of each result posted.
+type answerLog struct{ ids []string }
+
+func (a *answerLog) PollCommandsWith(context.Context, []string) ([]controlroom.Command, error) {
+	return nil, nil
+}
+
+func (a *answerLog) PostCommandResult(_ context.Context, id string, _ any) error {
+	a.ids = append(a.ids, id)
+	return nil
 }
 
 // A stop answered before and delivered again gets its stored answer while a
