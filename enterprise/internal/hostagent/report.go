@@ -98,12 +98,14 @@ type containSeams struct {
 	// stop and remove are a managed host's stop and remove.
 	stop   func(sandbox string) readBack
 	remove func(sandbox string) readBack
-	// load and list are a managed host's create: the sandbox resolved and
-	// not started, and the runtime's list it is checked against.
-	load  func(createRequest) (*loadedSandbox, error)
-	list  func() ([]brigruntime.Instance, error)
-	boot  func(sandbox string) bootInfo
-	sleep func(ctx context.Context, d time.Duration) bool
+	// load, list and elsewhere are a managed host's create: the sandbox
+	// resolved and not started, the runtime's list it is checked against, and
+	// why the session index says the name is another runtime's or place's.
+	load      func(createRequest) (*loadedSandbox, error)
+	list      func() ([]brigruntime.Instance, error)
+	elsewhere func(sandbox string) string
+	boot      func(sandbox string) bootInfo
+	sleep     func(ctx context.Context, d time.Duration) bool
 }
 
 // Run is brig host report <deployment URL>, the hidden agent command. It never
@@ -342,6 +344,9 @@ func (c Config) run(ctx context.Context) error {
 	if c.contain.load == nil {
 		c.contain.load = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.load
 	}
+	if c.contain.elsewhere == nil {
+		c.contain.elsewhere = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.recordedElsewhere
+	}
 	if c.contain.list == nil {
 		c.contain.list = func() ([]brigruntime.Instance, error) {
 			if rt == nil {
@@ -435,10 +440,10 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		newLease: func(ctx context.Context) (hostlease.ManagedLease, error) {
 			return ml.fetchNow(ctx, c.Now(), *rs.rec.Load())
 		},
-		gateOpen: func() bool { return ml.usable(c.Now()) },
-		load:     c.contain.load,
-		list:     c.contain.list,
-		records:  newSandboxRecords(stateDir, p.rec.ConnectorID),
+		load:      c.contain.load,
+		list:      c.contain.list,
+		elsewhere: c.contain.elsewhere,
+		records:   newSandboxRecords(stateDir, p.rec.ConnectorID),
 		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) error {
 			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)
 		},
