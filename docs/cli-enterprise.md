@@ -1038,7 +1038,10 @@ even then, so when it is delivered again it is answered so, and starts nothing.
 If an agent was killed during that create before, what it booted is left for a
 stop or remove. Before it acts, the agent records the command in a journal
 under its state directory, and a command delivered again is answered from that
-journal rather than run twice. The journal keeps a command for a day after its
+journal rather than run twice. If the journal cannot be read, the agent neither
+runs a managed command nor answers it, and the Control Room delivers it again. A
+kill or credential revoke meanwhile still ends a create left that way.
+The journal keeps a command for a day after its
 `not_after`. It keeps a create for 30 days when it has no answer for it yet, or
 answered it only after its `not_after`, so one delivered again late is still
 looked at as follows, or gets the same answer again. It keeps a confirmed remove

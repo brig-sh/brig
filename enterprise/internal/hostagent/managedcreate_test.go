@@ -5,6 +5,7 @@ package hostagent
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -3407,6 +3408,53 @@ func TestManagedPollRegistersItsCreates(t *testing.T) {
 	m.registerCreates([]controlroom.Command{fresh})
 	if m.createOf(managedSandbox) != nil {
 		t.Error("a create answered before was noted")
+	}
+}
+
+// A create left for its next delivery because the journal could not be read
+// stays noted, whether the poll loop or its own goroutine met the read error,
+// so a kill meanwhile ends it: delivered again once the journal reads, it is
+// answered failed and boots nothing.
+func TestManagedKillEndsACreateWhoseJournalCouldNotBeRead(t *testing.T) {
+	for _, polled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noted before the error %v", polled), func(t *testing.T) {
+			c := newCreateEnv(t)
+			m := c.polledCommander(t)
+			client := &answerLog{}
+			m.client, m.permitted = client, func() bool { return true }
+			m.lease = func() (hostlease.ManagedLease, bool) { return hostlease.ManagedLease{}, false }
+			m.newLease = func(context.Context) (hostlease.ManagedLease, error) {
+				return hostlease.ManagedLease{}, errors.New("no lease")
+			}
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			deliver := func() {
+				m.dispatch(t.Context(), create)
+				m.wg.Wait()
+			}
+			reads := m.journal.scan
+			broken := func(string, int64, func([]byte) bool) (int64, error) { return 0, errors.New("input/output error") }
+			if !polled {
+				m.journal.scan = broken
+			}
+			m.registerCreates([]controlroom.Command{create})
+			m.journal.scan = broken
+			deliver()
+			if len(client.ids) != 0 {
+				t.Fatalf("answered %+v with the journal unreadable", client.results)
+			}
+			if r := m.endCreate(managedSandbox, c.kill(t, "k1")); r == nil {
+				t.Fatal("the kill found no create to end")
+			}
+			m.journal.scan = reads
+			m.registerCreates([]controlroom.Command{create})
+			deliver()
+			if rs := client.results; len(rs) != 1 || rs[0].Confirmed || !strings.Contains(rs[0].Detail, errCreateEnded.Error()) {
+				t.Errorf("answered %+v, want failed for the kill", rs)
+			}
+			if m.createOf(managedSandbox) != nil {
+				t.Error("the create is still noted once it was answered")
+			}
+		})
 	}
 }
 
