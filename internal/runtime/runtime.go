@@ -209,7 +209,7 @@ type ExecSpec struct {
 	// is wedged sets it, and its deadline wins over any longer one the runtime
 	// keeps of its own. Nil leaves the runtime's own bound, or none. hull
 	// applies it to Probe and Feed as well, since they share one agent call;
-	// nerdctl reads it in Output only.
+	// nerdctl reads it in Output and Probe.
 	Ctx context.Context
 	// Timeout, when set, is how long Output waits for the command, in place of
 	// the bound the runtime keeps of its own. That bound is sized for a
