@@ -413,7 +413,7 @@ func (m *managedLeaser) step(ctx context.Context, now time.Time, rec hostlease.H
 		if bytes.Equal(held.Statement, l.Statement) {
 			m.logf("renewed the managed lease until %s", held.ExpiresAt.UTC().Format(time.RFC3339))
 		} else {
-			m.logf("kept the managed lease until %s: the one granted was issued before it", held.ExpiresAt.UTC().Format(time.RFC3339))
+			m.logf("kept the managed lease held, until %s: the one granted is not newer", held.ExpiresAt.UTC().Format(time.RFC3339))
 		}
 		return nil
 	case errors.Is(err, hostlease.ErrRevoked):

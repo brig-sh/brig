@@ -1056,7 +1056,12 @@ is gone has no boot to compare, and goes on: a remove whose answer was lost
 because the agent was killed is confirmed when it is delivered again, and the
 record goes. The agent looks again just before it acts, and when a sandbox is
 under the name by then, or it cannot tell, it does nothing and answers failed.
-An exec is never let through this way.
+It also does nothing and answers failed while Brig remembers a session for the
+name on a home that is not the agent's, as after a person's own run whose
+sandbox went with the runtime's own tool: a remove would make Brig forget that
+session. The agent's record then stays, and the command gets the same answer
+until `brig rm` of that session drops it. An exec is never let through this
+way.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 lets a command it has started finish first, and leaves a stop or remove still
