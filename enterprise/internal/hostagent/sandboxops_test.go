@@ -5,28 +5,89 @@ package hostagent
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
 )
 
-// opsRuntime is a brig runtime of the given kind that lists no sandbox and
-// records each stop and remove. The embedded interface is nil: a stop or a
-// remove that asks for more than this panics.
+// opsRuntime is a brig runtime of the given kind that records each stop and
+// remove and lists no sandbox, or, with keeps set, goes on listing that one in
+// the state listed, as a runtime that refused the op does. The embedded
+// interface is nil: a stop or a remove that asks for more than this panics.
 type opsRuntime struct {
 	brigruntime.Runtime
-	kind  string
-	acted []string
+	kind          string
+	keeps, listed string
+	refusal       error // what a stop and a remove return
+	acted         []string
 }
 
-func (r *opsRuntime) Kind() string                          { return r.kind }
-func (r *opsRuntime) List() ([]brigruntime.Instance, error) { return nil, nil }
-func (r *opsRuntime) Running(string) (bool, error)          { return false, nil }
-func (r *opsRuntime) Stop(name string) error                { r.acted = append(r.acted, "stop "+name); return nil }
-func (r *opsRuntime) Remove(name string) error              { r.acted = append(r.acted, "remove "+name); return nil }
+func (r *opsRuntime) Kind() string { return r.kind }
+
+// LogsHint is what a stop that failed asks for, to name in its error.
+func (r *opsRuntime) LogsHint(string) string { return "the log" }
+
+func (r *opsRuntime) List() ([]brigruntime.Instance, error) {
+	if r.keeps == "" {
+		return nil, nil
+	}
+	return []brigruntime.Instance{{Name: r.keeps, State: r.listed}}, nil
+}
+
+func (r *opsRuntime) Running(name string) (bool, error) {
+	return name == r.keeps && r.listed == stateRunning, nil
+}
+
+func (r *opsRuntime) Stop(name string) error {
+	r.acted = append(r.acted, "stop "+name)
+	return r.refusal
+}
+
+func (r *opsRuntime) Remove(name string) error {
+	r.acted = append(r.acted, "remove "+name)
+	return r.refusal
+}
+
+// A sandbox the runtime still lists after the op is not confirmed, whether the
+// runtime said that it refused or claimed success. For a remove, a sandbox
+// that is listed as stopped is still there.
+func TestSandboxOpsDoNotConfirmASandboxStillListed(t *testing.T) {
+	for _, c := range []struct {
+		name, op, listed string
+		refusal          error
+		state, detail    string
+	}{
+		{"stop refused", "stop", "running", errors.New("no such permission"), stateRunning, "still running after the stop: "},
+		{"stop claimed", "stop", "running", nil, stateRunning, "still running after the stop"},
+		{"stop left it paused", "stop", "paused", nil, statePaused, "does not read back as stopped"},
+		{"remove refused", "remove", "running", errors.New("no such permission"), stateRunning, "still there after the remove: no such permission"},
+		{"remove claimed", "remove", "running", nil, stateRunning, "still there after the remove"},
+		{"remove only stopped it", "remove", "stopped", nil, stateStopped, "still there after the remove"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("BRIG_STATE_DIR", t.TempDir())
+			t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+			rt := &opsRuntime{kind: "hull", keeps: managedSandbox, listed: c.listed, refusal: c.refusal}
+			o := sandboxOps{rt: rt, logf: t.Logf}
+			act := o.stop
+			if c.op == "remove" {
+				act = o.remove
+			}
+			rb := act(managedSandbox)
+			if rb.Confirmed || rb.State != c.state || !strings.Contains(rb.Detail, c.detail) {
+				t.Errorf("read-back %+v, want unconfirmed, %s, with %q", rb, c.state, c.detail)
+			}
+			if !slices.Contains(rt.acted, c.op+" "+managedSandbox) {
+				t.Errorf("the runtime was asked to %q, want the %s", rt.acted, c.op)
+			}
+		})
+	}
+}
 
 // A sandbox the session index records on another runtime is not in the list
 // of the agent's runtime, which reads as gone. The stop and the remove of it
