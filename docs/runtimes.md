@@ -636,7 +636,8 @@ not by the tag:
 ### Old image versions
 
 On macOS, Brig removes the old versions of an image after a newer version
-boots. It does this in the background once the sandbox answers.
+boots. It does this in the background once the sandbox answers. It needs hull
+0.3.1 or later.
 
 Brig removes a version only when all of these are true:
 
@@ -647,7 +648,12 @@ Brig removes a version only when all of these are true:
 - Its last boot was more than an hour ago.
 - It is not the latest version that Brig booted under another name.
 
-To keep a version, set `BRIG_IMAGE` to its digest and boot it once.
+To keep a version, set `BRIG_IMAGE` to its digest and boot it once. The index
+digest and the manifest digest both work.
+
+Each state directory has its own list, and all of them share one hull store. If
+you use more than one `BRIG_STATE_DIR`, a version that you keep in one can be
+removed by a run in another. Brig pulls it again at its next boot.
 
 The list starts with the first boot of a Brig that keeps it. To clear images
 from before that, run `hull prune --all`. It removes every image that no
