@@ -111,7 +111,8 @@ type managedLeaser struct {
 	kept    hostlease.ManagedLease
 	backoff time.Duration
 	nextTry time.Time
-	// ended is set once step met a refusal that ends the agent. No lease is
+	// ended is set once step or fetchNow met a refusal that ends the agent,
+	// and step ends the agent if a lease is granted after it. No lease is
 	// held or taken after it: the commands in flight are waited for, and one
 	// of them must not find the gate open, nor open it again with an answer
 	// the deployment gave before the refusal.
