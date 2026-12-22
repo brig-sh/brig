@@ -317,3 +317,6 @@ func TestStatusReportsTheVerifyMode(t *testing.T) {
 		}
 	})
 }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (fakeRuntime) Budgets(runtime.RunSpec) []runtime.Budget { return nil }

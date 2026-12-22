@@ -498,13 +498,21 @@ brig info claude
 ```
 
 `brig info` prints the execution envelope and boots nothing:
-the sandbox name, the isolation, the guest home, the image, the verification
-mode, the network, every published port and the credentials by name.
-`brig --verbose run` prints the same envelope before it boots.
+the sandbox name, the isolation, the resource budgets, the guest home, the
+image, the verification mode, the network, every published port and the
+credentials by name. `brig --verbose run` prints the same envelope before it
+boots.
 
 The isolation row names the backend and the guest root. The network row
 gives the posture of the running sandbox, and that of the next boot when it
 differs.
+
+The `BUDGETS` row names the resource budgets the runtime enforces beyond
+memory and CPU count: `tasks`, `disk`, `stdout bytes` and `wall time`. Neither
+runtime enforces one today, so the row says
+`none (hull enforces no task, disk, stdout or wall-time budget)`.
+`brig info --json` carries the same list as `budgets`, which is `[]` when
+there are none. See [Runtimes](runtimes.md) for how Brig asks hull.
 
 If Brig cannot resolve a required secret, `info` fails with exit `6`. For a
 secret marked `required: false`, it prints a warning and exits `0`. Both

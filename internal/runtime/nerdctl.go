@@ -203,6 +203,10 @@ func (n *nerdctl) boundarySetting() string {
 	return strings.Join(causes, " and ")
 }
 
+// Budgets is none here: brig hands nerdctl a memory and CPU bound and nothing
+// else (see runArgs), so nothing else is enforced.
+func (n *nerdctl) Budgets(RunSpec) []Budget { return nil }
+
 // PinsDigest is true here: containerd's store is content-addressed, so a
 // reference of the form repo@sha256:... resolves to that exact object and, when
 // it is already present, is served from the store without a re-pull. That is
