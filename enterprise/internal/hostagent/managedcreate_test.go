@@ -2449,8 +2449,40 @@ func TestManagedKillBeforeARedeliveredCreateIsNotUndone(t *testing.T) {
 	}
 }
 
+// A create left unanswered has none in progress until it is delivered again. A
+// kill or a credential revoke that comes in that gap finds no sandbox and is
+// refused, and the create does not boot what it was for.
+func TestManagedKillBetweenDeliveriesEndsTheCreate(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			create, stmt := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			now := c.clock.now()
+			if err := newManagedJournal(c.stateDir, managedConnector).append(managedEntry{Time: now, ID: cid("c1"), State: managedAccepted,
+				Kind: hoststmt.ManagedCreate, Sandbox: managedSandbox, Nonce: nonceOf(t, stmt), NotAfter: now.Add(10 * time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
+			kill := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+			c.deliver(delivered("k1", kill, c.signer.Sign(kill)))
+			c.runUntil(t, func() bool { return len(c.results()) == 1 })
+			if r := c.results()[0]; r.payload.Result.Refused != reasonUnknownSandbox {
+				t.Fatalf("the %s was answered %s, want it refused as of an unknown sandbox", op, r.raw)
+			}
+			c.runDelivering(t, func() bool { return len(c.results()) == 2 }, create)
+			if got := managedPayload(t, c.results()[1]); got.Confirmed || !strings.Contains(got.Detail, containedDetail) {
+				t.Errorf("the create was answered %s, want failed for the %s", c.results()[1].raw, op)
+			}
+			if _, started := c.counts(); started != 0 {
+				t.Errorf("%d starts, want none", started)
+			}
+		})
+	}
+}
+
 // Only a kill or a credential revoke of the sandbox that was run since the
-// create began keeps the create from running again. With no boot in the
+// create began keeps the create from running again, or one refused as of an
+// unknown sandbox since the create was accepted. With no boot in the
 // record, the create began when it was accepted. A journal that cannot be read
 // does not show that no kill was run, so nothing boots then either.
 func TestManagedRedeliveredCreateLooksForAKillSinceItBegan(t *testing.T) {
@@ -2466,6 +2498,12 @@ func TestManagedRedeliveredCreateLooksForAKillSinceItBegan(t *testing.T) {
 		{name: "run before the boot", alter: func(e *CommandEntry) { e.Time = e.Time.Add(-time.Second) }, boots: true},
 		{name: "run before it was accepted, no record", alter: func(e *CommandEntry) { e.Time = e.Time.Add(-time.Second) }, noRecord: true, boots: true},
 		{name: "refused", alter: func(e *CommandEntry) { e.Outcome, e.Reason = OutcomeRefused, reasonWrongBoot }, boots: true},
+		{name: "refused as of an unknown sandbox, no record", noRecord: true,
+			alter: func(e *CommandEntry) { e.Outcome, e.Reason = OutcomeRefused, reasonUnknownSandbox }},
+		{name: "refused as of an unknown sandbox before it was accepted", noRecord: true, boots: true,
+			alter: func(e *CommandEntry) {
+				e.Outcome, e.Reason, e.Time = OutcomeRefused, reasonUnknownSandbox, e.Time.Add(-time.Second)
+			}},
 		{name: "of another sandbox", alter: func(e *CommandEntry) { e.Sandbox = "brig-ubuntu-build-2" }, boots: true},
 		{name: "for another deployment", alter: func(e *CommandEntry) { e.Deployment = "https://other.example.com" }, boots: true},
 		{name: "journal not readable", planted: true},
