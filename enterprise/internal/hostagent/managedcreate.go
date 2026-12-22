@@ -700,11 +700,13 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 // reconcileCreate answers a create that was accepted and never finished: the
 // agent stopped while it acted on it, or the request for its lease had no
 // answer. A record of this command that is marked started, in the boot that
-// brig's boot records hold, is the create done, whatever state the runtime
-// reads the sandbox back in: one that stopped since did so with work in its
-// guest home, which a remove would delete. One running with
-// no mark is a start the agent died in the middle of: its guest may never
-// have got its secrets, so it is a failed start, whatever the runtime says.
+// brig's boot records hold, is the create done while the sandbox is on this
+// host, whatever state the runtime reads it back in: one that stopped since did
+// so with work in its guest home, which a remove would delete. One removed with
+// the runtime's own tool leaves both records, and is not confirmed, since there
+// is no sandbox for the answer to be about. One running with no mark is
+// a start the agent died in the middle of: its guest may never have got its
+// secrets, so it is a failed start, whatever the runtime says.
 // Short of a create done, what is under the name is removed, but only when
 // the record names this command and bootedBy shows that its create booted it,
 // since anything else is not this create's to remove; then the create runs
@@ -736,7 +738,7 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	// live path, a removal here needs brig's boot record to hold that time.
 	booted := ours && m.bootedBy(rec)
 	removable := booted
-	if booted && rec.Started {
+	if booted && rec.Started && present {
 		r := record
 		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest
 		return managedResult{Confirmed: true, Detail: fmt.Sprintf("the sandbox was started under %s revision %d, and now reads back as %s", rec.Policy, rec.PolicyRevision, state), Result: r}
@@ -763,6 +765,9 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	}
 	if cmd.Expired(m.now()) {
 		detail := "the create was not finished before its not_after, so nothing more was done"
+		if booted && rec.Started {
+			detail = "the sandbox was started and is no longer on this host, and the create is past its not_after, so nothing more was done"
+		}
 		if left != "" {
 			detail += "; " + left
 		}
