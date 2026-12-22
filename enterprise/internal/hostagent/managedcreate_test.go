@@ -799,6 +799,51 @@ func TestManagedCreateWaitsForALeaseThatCouldNotBeHad(t *testing.T) {
 	}
 }
 
+// A create left unanswered because its lease request failed, and delivered
+// again only after its not_after, is answered with a detail that is true of
+// it: the agent never stopped, so the answer must not say that it did.
+func TestManagedCreateExpiredAfterALeaseThatCouldNotBeHad(t *testing.T) {
+	c := newCreateEnv(t)
+	done, cancel := c.start(t)
+	if !waitFor(t, func() bool { return c.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", c.out)
+	}
+	c.mr.answer(http.StatusServiceUnavailable, `{"error":{"code":"signing_unavailable"}}`)
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.deliver(cmd)
+	if !waitFor(t, func() bool { return c.logged("left unfinished until it is delivered again") }) {
+		t.Fatalf("the create was not left unfinished: %+v\n%s", c.results(), c.out)
+	}
+	if got := c.results(); len(got) != 0 {
+		t.Errorf("the create was answered: %+v", got)
+	}
+
+	c.mr.answer(0, "")
+	c.clock.add(10 * time.Minute)
+	// A delivery is dropped while the last one is still in flight, so it is
+	// delivered as the deployment does, until it is answered.
+	ok := waitFor(t, func() bool {
+		if len(c.results()) == 0 {
+			c.deliver(cmd)
+		}
+		return len(c.results()) > 0
+	})
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the create was never answered:\n%s", c.out)
+	}
+	want := "the create was not finished before its not_after, so nothing more was done"
+	if got := managedPayload(t, c.results()[0]); got.Confirmed || got.Detail != want {
+		t.Errorf("result %s, want failed with the detail %q", c.results()[0].raw, want)
+	}
+	if loads, started := c.counts(); loads != 0 || started != 0 {
+		t.Errorf("%d loads and %d starts, want none", loads, started)
+	}
+}
+
 // A create the agent's own stop made fail, in the request for a lease or in
 // the start, is not journaled as done and not answered: the next agent runs
 // it again when it is delivered again, and confirms it.
