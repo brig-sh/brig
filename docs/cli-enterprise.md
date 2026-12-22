@@ -904,10 +904,12 @@ is done. So is one whose sandbox is not the boot the agent created:
 record outlives a `brig rm`, and the name may since be that of a sandbox
 someone ran on the host. When the agent's record holds a boot time and
 `boots.json` holds none for the name, as when Brig could not write it, a stop
-or remove goes on, and an exec is refused. A stop or remove of a sandbox that is gone has no
-boot to compare, and goes on: a remove whose answer was lost because the agent
-was killed is confirmed when it is delivered again, and the record goes. An
-exec is never let through this way.
+or remove goes on, and an exec is refused. A stop or remove of a sandbox that
+is gone has no boot to compare, and goes on: a remove whose answer was lost
+because the agent was killed is confirmed when it is delivered again, and the
+record goes. The agent looks again just before it acts, and when a sandbox is
+under the name by then, or it cannot tell, it does nothing and answers failed.
+An exec is never let through this way.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
 lets a command it has started finish first, and leaves a stop or remove still
