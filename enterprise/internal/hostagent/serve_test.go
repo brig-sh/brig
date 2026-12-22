@@ -343,6 +343,73 @@ func TestServeRenewsAtHalfLife(t *testing.T) {
 	_ = ended(t, done)
 }
 
+// Half the lifetime counts from when the host received the lease, so a host
+// whose clock is ahead of the server's does not find each fresh lease past its
+// half life and ask again on every tick. With an hour's lease and the clock 40
+// minutes ahead, the lease expires on the host's clock after 20 minutes, before
+// that half life, and the agent asks then: an expired lease opens no gate.
+func TestServeRenewsFromTheReceiptWhenTheHostClockIsAhead(t *testing.T) {
+	for _, c := range []struct {
+		ahead, renew time.Duration
+	}{
+		{20 * time.Minute, 30 * time.Minute},
+		{40 * time.Minute, 20 * time.Minute},
+	} {
+		t.Run(c.ahead.String(), func(t *testing.T) {
+			s := newServeEnv(t)
+			s.mr.behind = c.ahead
+			s.start(t)
+			// Two rounds: a renewed lease is counted from its own receipt.
+			for want := 1; want <= 2; want++ {
+				if !waitFor(t, func() bool { return s.count("renewed the managed lease") == want }) {
+					t.Fatalf("lease %d was not taken:\n%s", want, s.out)
+				}
+				s.clock.add(c.renew - time.Minute)
+				// Many ticks pass in this time, and none of them asks.
+				time.Sleep(50 * time.Millisecond)
+				if n := s.mr.requests(); n != want {
+					t.Fatalf("%d lease requests a minute before the renewal is due, want %d", n, want)
+				}
+				s.clock.add(time.Minute)
+			}
+			if !waitFor(t, func() bool { return s.mr.requests() == 3 }) {
+				t.Fatalf("%d lease requests, want 3:\n%s", s.mr.requests(), s.out)
+			}
+			if s.logged("the gate is closed") {
+				t.Errorf("the gate closed between two leases:\n%s", s.out)
+			}
+		})
+	}
+}
+
+// A lease an earlier agent kept has no time of receipt, so the agent that
+// starts with it renews it at half its lifetime from when it was issued.
+func TestServeRenewsAKeptLeaseFromItsIssue(t *testing.T) {
+	s := newServeEnv(t)
+	a, cancel := s.start(t)
+	if !waitFor(t, func() bool { return s.logged("renewed the managed lease") }) {
+		t.Fatalf("no lease was taken at start:\n%s", s.out)
+	}
+	cancel()
+	if err := ended(t, a); err != nil {
+		t.Fatal(err)
+	}
+	s.clock.add(20 * time.Minute)
+	_, reqs := s.startNext(t)
+	if !waitFor(t, func() bool { return s.logged("the gate is open") }) {
+		t.Fatalf("the kept lease did not open the gate:\n%s", s.out)
+	}
+	s.clock.add(9 * time.Minute)
+	time.Sleep(50 * time.Millisecond)
+	if n := reqs.leases.Load(); n != 0 {
+		t.Errorf("%d lease requests 29 minutes after the issue, want 0", n)
+	}
+	s.clock.add(time.Minute)
+	if !waitFor(t, func() bool { return reqs.leases.Load() == 1 }) {
+		t.Errorf("%d lease requests 30 minutes after the issue, want 1:\n%s", reqs.leases.Load(), s.out)
+	}
+}
+
 // A 401 that refuses the key or a host_revoked marks the record revoked and
 // ends the agent for good; a 403 forbidden ends it for good and marks nothing.
 func TestServeStopsForGoodOnARefusal(t *testing.T) {
