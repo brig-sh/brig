@@ -155,9 +155,9 @@ func (e *routeEnder) pending(now time.Time) bool {
 }
 
 // release ends every route known at now, or only those keepOurs leaves to it,
-// for an agent that exits with none left to end them early: see relaxer.release, which runs under the same
-// budget. The calls start at once, and wait returns when they are done or
-// until fires.
+// for an agent that exits with none left to end them early: see
+// relaxer.release, which runs under the same budget. The calls start at once,
+// and wait returns when they are done or until fires.
 func (e *routeEnder) release(now time.Time) (wait func(until <-chan time.Time)) {
 	type result struct {
 		name, route string
