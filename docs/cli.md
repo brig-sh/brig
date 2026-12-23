@@ -1468,6 +1468,20 @@ the variable wins over the profile's field.
 `--mem` and `--cpus` take a positive whole number. Brig refuses anything
 else, including `0`.
 
+A sandbox gets its size when it boots. When you give `--mem` or `--cpus`
+(or `BRIG_MEM` or `BRIG_CPUS`) to a sandbox that is already running and the
+size is not the same, Brig prints a warning and restarts the sandbox with the
+new size. The restart disconnects any other session that uses the sandbox.
+If you ask for more vCPUs than the host has, Brig does not restart a sandbox
+that already has all of the host's vCPUs. If the runtime cannot report the
+size of the sandbox, Brig keeps the sandbox running and prints a warning. To
+change the size in that case, stop the sandbox and run it again.
+
+Brig also restarts a running sandbox for other reasons, for example for a
+change of network posture. That restart keeps the memory and the vCPUs the
+sandbox had. A size from the agent's profile or a Brigfile target applies only
+when Brig creates a new sandbox.
+
 ## `--json` output
 
 Which verbs accept `--json` depends on its position.

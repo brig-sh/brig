@@ -338,6 +338,21 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			}
 			return c.waitReady()
 		}
+		// The size the sandbox booted with, read once and only when something
+		// needs it: a run that names a size, or a restart, which keeps it.
+		// Reading it costs a runtime inspect that a plain reuse has no use for.
+		var size runtime.VM
+		sized := false
+		bootedSize := func() runtime.VM {
+			if !sized {
+				size, sized = c.runningSize(), true
+			}
+			return size
+		}
+		resize := ""
+		if c.asksSize() {
+			resize = c.sizeChange(bootedSize())
+		}
 		switch stale := c.projectShareStale(); {
 		case c.postureChanged() || c.networkStale():
 			if c.netRecovery == networkRecovered && !c.netExplicit {
@@ -350,6 +365,13 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// force on this sandbox -- and returning here would print a POLICY
 			// row for rules nothing is applying.
 			c.warnf("%s", c.networkRestart())
+		case resize != "":
+			// The size is fixed at boot too: no runtime brig drives resizes a
+			// live guest. Before the readiness wait, since a guest that is
+			// about to be replaced need not be waited for.
+			c.warnf("%s", notice.New(resize).
+				Note("a sandbox's size is fixed when it boots, so brig restarts it").
+				Note("%s", disconnects))
 		case !ready():
 			// A wait that ended with the run's context says nothing of the
 			// guest, so it is no reason to restart it.
@@ -383,6 +405,15 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		default:
 			if err := c.lateRelaxationRefusal(); err != nil {
 				return err
+			}
+			// Kept, although the run asked for a size: the runtime could not
+			// say what the sandbox has, and a restart on a guess would
+			// disconnect its other sessions. The run says so rather than
+			// return as if the guest had the size it asked for.
+			if c.asksSize() {
+				if w := c.sizeUnread(bootedSize()); w != "" {
+					c.warnf("%s", w)
+				}
 			}
 			// The broker has to know the sandbox before its agent sends a
 			// request, and the tokens of this exec are minted here. With no
@@ -457,6 +488,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		if err := c.holdBootRevocation(); err != nil {
 			return err
 		}
+		// Whatever the restart is for, the boot below replaces this sandbox,
+		// and a figure the run did not ask for stays what it was.
+		c.keepRunningSize(bootedSize())
 	}
 	// This run boots the sandbox, so a relaxation decided for the boot that
 	// was up at Load is decided again, before anything reads the routes.
