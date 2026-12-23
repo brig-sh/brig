@@ -583,9 +583,13 @@ check that can pass the next time, such as a machine id that could not be read.
 The agent then exits and leaves the routes, because an ended route does not come
 back. It still ends the routes of a sandbox that a run has since attached to for
 another deployment, because the next agent does not know of that sandbox. The
-same holds when the agent stops only to be restarted. The next run starts an
-agent, which ends the routes that the kept lease no longer holds. Until then,
-only `not_after` ends them. Your own routes and the sandbox go on. A run that
+same holds when the agent exits for another one to follow it: when it stops only
+to be restarted, when it finds that the host was enrolled again under a new host
+key, or when `brig host serve` gets `SIGTERM` or `SIGINT`. In these cases it
+also leaves the relaxed egress of this deployment's sandboxes in force, and puts
+back the base egress of a sandbox that has moved. The next agent ends the
+routes that the kept lease no longer holds. Until then, only `not_after` ends
+them. Your own routes and the sandbox go on. A run that
 joins the sandbox later goes on without the ended route. The route stays in the
 registration, so that the tokens of a running agent stay valid, but the run gets
 no token for it. The run does not need a secret that only the ended route names,
@@ -1073,8 +1077,11 @@ session. The agent's record then stays, and the command gets the same answer
 until `brig rm` of that session drops it. An exec is never let through this
 way.
 
-On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
-lets a command it has started finish first, and leaves a stop or remove still
+On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. A
+sandbox that has moved to another deployment loses the routes and the egress of
+a relaxation then, as said in
+[The routes and tools of a relaxation](#the-routes-and-tools-of-a-relaxation).
+The agent lets a command it has started finish first, and leaves a stop or remove still
 waiting its turn unanswered, for the next agent to take. A kill or credential
 revoke it has already taken still runs. It
 exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked

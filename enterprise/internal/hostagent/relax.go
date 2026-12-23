@@ -298,8 +298,8 @@ func (x *relaxer) failedAgain(name string, err error) bool {
 }
 
 // keepOurs has release leave the egress of the sandboxes in running, which
-// are this deployment's, for an agent that stops only to be restarted. See
-// routeEnder.keepOurs for why the others are not left.
+// are this deployment's, for an agent that exits with another one to follow
+// it. See routeEnder.keepOurs for why the others are not left.
 func (x *relaxer) keepOurs(running map[string]string) { x.ours = running }
 
 // release puts the base back on each sandbox this agent relaxed whose
