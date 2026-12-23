@@ -1149,11 +1149,11 @@ the egress of a relaxation then, as said in
 [The routes and tools of a relaxation](#the-routes-and-tools-of-a-relaxation).
 The agent lets a command it has started finish first, and leaves a command
 still waiting its turn unanswered, a kill and a credential revoke included, for
-the next agent to take. A create that a waiting kill or revoke ended still
-fails. It
-exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
-the host or turned its key off, contained it, or no longer leases it as a
-managed host. On the lease route a revoked host and a turned-off key get the
+the next agent to take. A waiting kill or revoke that already ended a create is
+the exception: the agent carries it through and journals it, and that create
+fails. It exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment
+revoked the host or turned its key off, contained it, or no longer leases it
+as a managed host. On the lease route a revoked host and a turned-off key get the
 same HTTP 401, and Brig marks the record revoked for both. A `host_revoked`
 answer with the reason `contained` or `key_off` does not mark the record. It
 also exits `78` when the record is missing, damaged, revoked or one that
