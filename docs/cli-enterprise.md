@@ -546,8 +546,10 @@ A run that has to restart a running sandbox decides them again, by the
 relaxation that is active then. A route that the relaxation no longer lists is
 not registered. When the restart is for a change of `--network`, the run gets
 what a first run would. For any other restart, such as a sandbox that does not
-answer, the run of a profile gets the added tools. The run of a target gets
-only what it was approved with, and Brig says how to be asked for the rest.
+answer, the run of a profile gets the added tools. It gets no route that it left
+out when it began, and Brig says to stop the sandbox and run it again for those
+that the Brigfile declares. The run of a target gets only what it was approved
+with, and Brig says how to be asked for the rest.
 
 If another run starts the sandbox again while this one waits, for example at a
 prompt, and the two do not have the same routes and tools of a relaxation, Brig
@@ -582,7 +584,10 @@ another deployment, because the next agent does not know of that sandbox. The
 same holds when the agent stops only to be restarted. The next run starts an
 agent, which ends the routes that the kept lease no longer holds. Until then,
 only `not_after` ends them. Your own routes and the sandbox go on. A run that joins the sandbox later goes on without the ended
-route.
+route. The route stays in the registration, so that the tokens of a running
+agent stay valid, but the run gets no token for it. The run does not need a
+secret that only the ended route names, so you can delete that secret. If the
+active relaxation lists the route again, the run needs the secret.
 
 A route ended this way stays ended after `brig stop` and a new run. It needs a
 new approval, with another `not_after`, to apply again. The broker keeps the

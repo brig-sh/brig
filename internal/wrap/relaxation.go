@@ -97,6 +97,9 @@ type runRelaxation struct {
 	// late is the id of a relaxation that came after the sandbox started, or
 	// "".
 	late string
+	// withheld says a joining run left out a route of the Brigfile that the
+	// supplied relaxation lists, since the sandbox was not started with it.
+	withheld bool
 	// none says the sandbox was started under this relaxation, and nothing of
 	// it applied.
 	none bool
@@ -206,16 +209,25 @@ func (c *Config) relaxForBoot() {
 	default:
 		next.tools = nil
 	}
-	if c.Verbosity < Normal || (old.late == "" && !old.none) {
+	if c.Verbosity < Normal {
 		return
 	}
-	for _, note := range next.notes(c.VMName) {
-		Stderr.Say(note)
+	if old.late != "" || old.none {
+		for _, note := range next.notes(c.VMName) {
+			Stderr.Say(note)
+		}
+		if c.target != nil {
+			Stderr.Say("brig starts " + c.VMName + " again with only what this run was approved with, so what else the " +
+				"relaxation " + printable(next.id) + " allows does not apply. Stop the sandbox with `brig stop` and " +
+				"run again to be asked for it")
+		}
 	}
-	if c.target != nil {
-		Stderr.Say("brig starts " + c.VMName + " again with only what this run was approved with, so what else the " +
-			"relaxation " + printable(next.id) + " allows does not apply. Stop the sandbox with `brig stop` and " +
-			"run again to be asked for it")
+	// Said also when the old boot was under the same relaxation: the new boot
+	// record names it, so no later run says that a route is missing.
+	if c.target == nil && old.withheld {
+		Stderr.Say("brig starts " + c.VMName + " again without the Brigfile routes that the relaxation " +
+			printable(next.id) + " allows and this run left out when it began. Stop the sandbox with `brig stop` " +
+			"and run again to start with them")
 	}
 }
 
@@ -270,6 +282,7 @@ func (d *runRelaxation) takes(r v1alpha1.Route, origin string) bool {
 	}
 	digest := rowOf(r, origin).Digest()
 	if _, ok := d.routes[digest]; !ok {
+		d.withheld = d.withheld || (d.supplied != nil && slices.Contains(d.supplied.Routes, digest))
 		return false
 	}
 	d.applied[r.Name] = digest
@@ -291,6 +304,19 @@ func (d *runRelaxation) ended(name string) bool {
 	}
 	digest, ok := d.applied[name]
 	return ok && !d.routes[digest]
+}
+
+// reading is routes without the ones that have ended, whose secrets nothing of
+// this run reads. An ended route stays among the routes of the run and is
+// registered as before (see runRelaxation.routes), and its secret stays
+// withheld from the guest. The store need not hold it.
+//
+// A route that the supplied relaxation lists again is not left out: a restart
+// can bring it back (see relaxForBoot), after the store was checked.
+func (d *runRelaxation) reading(routes []v1alpha1.Route) []v1alpha1.Route {
+	return slices.DeleteFunc(slices.Clone(routes), func(r v1alpha1.Route) bool {
+		return d.ended(r.Name) && (d.supplied == nil || !slices.Contains(d.supplied.Routes, d.applied[r.Name]))
+	})
 }
 
 // deadline is when the route name ends, or nil for a route the relaxation has
