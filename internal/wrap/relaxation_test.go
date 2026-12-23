@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -401,8 +402,8 @@ func TestAnEndedRelaxationKeepsThePersonsRoutes(t *testing.T) {
 // A run that joins a sandbox after the relaxation ended gets no token for the
 // route, so the store need not hold a secret that only this route names. The
 // secret stays out of the guest. It is still needed while the route holds,
-// when another route names it, and when the relaxation active now lists the
-// route again, since a restart would bring the route back.
+// when another route or an MCP server names it, and when the relaxation active
+// now lists the route again, since a restart would bring the route back.
 func TestAJoiningRunNeedsNoSecretOfAnEndedRoute(t *testing.T) {
 	for name, tc := range map[string]struct {
 		set   *PolicySet
@@ -418,6 +419,11 @@ func TestAJoiningRunNeedsNoSecretOfAnEndedRoute(t *testing.T) {
 		}(), nil, true},
 		"named by another route": {leaseSet(true, false), func(o *Options) {
 			o.Policies.Docs[1].Spec.Routes[0].Credential.SecretRef.Name = "forge-token"
+		}, true},
+		"named by an MCP server": {leaseSet(true, false), func(o *Options) {
+			server := mustPolicy(t, ownRouteAndServer).Spec.MCP[0]
+			server.Credential.SecretRef.Name = "forge-token"
+			o.Policies.Docs[1].Spec.MCP = []v1alpha1.MCPServer{server}
 		}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -553,7 +559,8 @@ func forgeBoot(id string) *BootRelaxation {
 // ended is not registered again. One that the relaxation of now lists too
 // applies with its deadline. One that came after the sandbox started was not
 // in what the target was approved with, so it is not added, and the run says
-// how to get it.
+// how to get it. It says so too when the old boot was under the same relaxation
+// and did not have the route.
 func TestARestartDecidesTheRelaxationAgain(t *testing.T) {
 	r1 := relaxedSet(false, []string{forgeDigest}, nil)
 	for name, tc := range map[string]struct {
@@ -567,6 +574,8 @@ func TestARestartDecidesTheRelaxationAgain(t *testing.T) {
 		"ended":      {forgeBoot(relaxedID), leaseSet(true, false), []string{"mine"}, "", ""},
 		"replaced":   {forgeBoot("earlier"), r1, []string{"forge", "mine"}, relaxedID, "lets this run have the Brigfile route forge"},
 		"came after": {nil, r1, []string{"mine"}, relaxedID, "run again to be asked for it"},
+		"left out": {&BootRelaxation{ID: relaxedID, NotAfter: relaxedUntil, Routes: []BootRoute{{Name: "extra", Digest: extraDigest}}},
+			r1, []string{"mine"}, relaxedID, "run again to be asked for it"},
 	} {
 		for how, find := range map[string]func(*staleRuntime){
 			"restarted":         func(rt *staleRuntime) { rt.stale = true },

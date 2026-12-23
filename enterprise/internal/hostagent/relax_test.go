@@ -890,6 +890,50 @@ func TestARestartStopPutsBackTheEgressOfAMovedSandbox(t *testing.T) {
 	}
 }
 
+// An agent whose gate fails for a passing reason finishes a revert that owes
+// no reverted line too, as a restart does: once the sandbox has moved to
+// another deployment, no later agent knows of it. Unlike a restart, it also
+// puts back the sandboxes of this deployment.
+func TestATransientExitFinishesARevertThatOwesNoLine(t *testing.T) {
+	e, _, srv := startAgentRoom(t)
+	defer srv.Close()
+	r := newRelaxEnv(t)
+	r.env = e
+	r.rx.leases, r.rx.journal = e.leases, hostlease.ReportFilesFor(e.stateDir, e.deployment).Relaxations
+	journal(t, e.stateDir, "brig-a", e.deployment)
+	journal(t, e.stateDir, "brig-b", "https://other.example.com")
+	until := testNow.Add(30 * time.Minute)
+	e.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", until))
+	r.rx.step(testNow, e.rec, map[string]string{"brig-a": relaxScope})
+	r.rx.unreverted["brig-b"] = pendingRevert{until: until}
+
+	rt := &fakeRuntime{list: []string{"brig-a running", "brig-b running"}}
+	v := newSandboxView(e.stateDir, e.deployment, rt, bootsImage(rt, "", "", ""))
+	cfg := e.config(srv, func() map[string]bool { return nil })
+	cfg.Now = func() time.Time { return testNow.Add(time.Minute) }
+	cfg.MachineID = func() (string, error) { return "", errors.New("busy") }
+	signer, err := e.rec.Signer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pass{rec: e.rec, signer: signer}
+	rs, _, err := cfg.build(e.stateDir, e.stateDir, hostlease.ReportFilesFor(e.stateDir, e.deployment), p, v, r.rx.logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With no GateEvery the first pass of the loop checks the gate.
+	if err := cfg.loop(context.Background(), e.stateDir, cfg.gate(e.stateDir), p, rs, nil, nil, nil, r.rx, r.rx.logf); err == nil {
+		t.Fatal("the gate did not fail")
+	}
+
+	if got := sortStrings(r.rt.reverts); fmt.Sprint(got) != "[brig-a brig-b]" {
+		t.Errorf("reverts = %v, want both sandboxes put back", got)
+	}
+	if got := r.lines(t); fmt.Sprint(got) != "[41/brig-a/applied 41/brig-a/reverted]" {
+		t.Errorf("lines = %v, want no line for brig-b", got)
+	}
+}
+
 // brig login stops a running agent with the "enrolled again" marker and
 // starts no agent of its own. The stopped agent puts the base back on the
 // sandbox it relaxed and sends the reverted line, as on logout: kept in
