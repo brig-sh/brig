@@ -58,10 +58,11 @@ func brokerEnd(r injector.RouteEnd) broker.RouteEnd {
 	return end
 }
 
+// expiry is when the record r has served its use.
+func expiry(r injector.RouteEnd) time.Time { return r.NotAfter.Add(routeEndKept) }
+
 // expired reports whether the record r has served its use at now.
-func expired(r injector.RouteEnd, now time.Time) bool {
-	return !now.Before(r.NotAfter.Add(routeEndKept))
-}
+func expired(r injector.RouteEnd, now time.Time) bool { return !now.Before(expiry(r)) }
 
 // pruneRouteEnds returns all without the records that expired at now. The
 // maps are new ones: a registration goes on to read the map it recorded, and
@@ -99,13 +100,13 @@ func checkNotAfter(rt injector.Route, expanded v1alpha1.Route, now time.Time) er
 	return nil
 }
 
-// hasRouteEnd reports whether the route k of sandbox id has an end on record
-// that has not expired.
-func (s *server) hasRouteEnd(id string, k routeKey) bool {
+// routeEnd returns the end on record of the route k of sandbox id, and
+// whether there is one that has not expired.
+func (s *server) routeEnd(id string, k routeKey) (injector.RouteEnd, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.routeEnds[id][k]
-	return ok && !expired(r, s.clock())
+	return r, ok && !expired(r, s.clock())
 }
 
 // errCannotEnd refuses to end a route in a mode that a divert handler
@@ -113,6 +114,14 @@ func (s *server) hasRouteEnd(id string, k routeKey) bool {
 // refuses a route that ended.
 func errCannotEnd(rt v1alpha1.Route) error {
 	return fmt.Errorf("route %s is mode %q, and the broker ends only a route it serves at brig.internal", rt.Name, rt.Mode)
+}
+
+// errEndOnRecord refuses a route whose end r is on record and that has moved
+// to a mode a divert handler serves, which would serve it past that end. It
+// says when the record expires, because no registration of the route in that
+// mode is taken before then.
+func errEndOnRecord(rt v1alpha1.Route, r injector.RouteEnd) error {
+	return fmt.Errorf("%w, and it has an end on record until %s", errCannotEnd(rt), expiry(r).UTC().Format(time.RFC3339))
 }
 
 // loadRouteEnds reads the records in dir that have not expired at now. A

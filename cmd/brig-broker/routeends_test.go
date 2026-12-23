@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -259,7 +260,7 @@ func TestADeadlineIsNotTheOneOfAnotherPolicysRoute(t *testing.T) {
 // A revocation keeps the records, and so does lifting it. Removing the
 // sandbox keeps them as well: brig removes it before every boot, so the
 // records go with the time and not with the sandbox.
-func TestRouteEndsGoWithTheSandboxAndNotWithARevocation(t *testing.T) {
+func TestRouteEndsOutliveARevocationAndARemoval(t *testing.T) {
 	r := newEndsRig(t)
 	deadline := endsStart.Add(time.Hour)
 	r.add(t, &deadline)
@@ -517,8 +518,86 @@ func TestARouteWithAnEndCannotMoveToADivertMode(t *testing.T) {
 	sb := relaxed(nil)
 	sb.Routes[0].Route.Mode = "relay"
 	sb.Modes = map[v1alpha1.RouteMode]json.RawMessage{"relay": json.RawMessage(`{}`)}
-	wantRefusal(t, r.client.AddSandbox(sb), http.StatusBadRequest, "has an end on record")
+	wantRefusal(t, r.client.AddSandbox(sb), http.StatusBadRequest,
+		"has an end on record until 2026-03-04T21:00:00Z")
 	r.wantEnded(t, "")
+}
+
+// hookStore is a memStore that runs onRead, once, before it reads name.
+type hookStore struct {
+	*memStore
+	name   string
+	once   sync.Once
+	onRead func()
+}
+
+func (h *hookStore) Read(name string) ([]byte, error) {
+	if name == h.name {
+		h.once.Do(h.onRead)
+	}
+	return h.memStore.Read(name)
+}
+
+// An end that another registration of the sandbox records while the checks of
+// this one run still refuses the move to a divert mode. The other
+// registration runs from the read of the gcp secret, which is after the first
+// look at the records and before the lock is taken.
+func TestAnEndRecordedDuringTheChecksRefusesADivertMode(t *testing.T) {
+	deadline := endsStart.Add(time.Hour)
+	const want = "has an end on record until 2026-03-04T21:00:00Z"
+	setup := func(t *testing.T, during func(r *endsRig)) (*endsRig, *fakeGCloud, error) {
+		relayMode(t)
+		r := &endsRig{u: newUpstream(t), clock: &atomic.Pointer[time.Time]{}}
+		r.at(endsStart)
+		store := &hookStore{memStore: newMemStore(), name: "gcp", onRead: func() { during(r) }}
+		if err := store.Create("gcp", []byte(gcpPointer)); err != nil {
+			t.Fatal(err)
+		}
+		var f *fakeGCloud
+		r.running, f = startGCPBroker(t, serverConfig{now: func() time.Time { return *r.clock.Load() },
+			openStore: func() (secret.Store, error) { return store, nil }}, r.u)
+		sb := relaxed(nil)
+		sb.Routes[0].Route.Mode = "relay"
+		sb.Routes = append(sb.Routes, gcpBrokerRoute())
+		sb.Modes = map[v1alpha1.RouteMode]json.RawMessage{"relay": json.RawMessage(`{}`)}
+		err := r.client.AddSandbox(sb)
+		if n := len(f.calls(t)); n != 1 {
+			t.Fatalf("the registration minted %d times, want 1", n)
+		}
+		return r, f, err
+	}
+
+	t.Run("the other registration stays", func(t *testing.T) {
+		r, _, err := setup(t, func(r *endsRig) {
+			if err := r.client.AddSandbox(relaxed(&deadline)); err != nil {
+				t.Error(err)
+			}
+		})
+		wantRefusal(t, err, http.StatusBadRequest, want)
+		token := r.mint(t, "brig-a", "anthropic")
+		r.wantServed(t, "anthropic", token)
+		r.at(deadline)
+		r.wantEnded(t, token)
+	})
+
+	// With no registration left, the token minted for the refused one goes.
+	t.Run("the other registration is removed", func(t *testing.T) {
+		r, f, err := setup(t, func(r *endsRig) {
+			if err := r.client.AddSandbox(relaxed(&deadline)); err != nil {
+				t.Error(err)
+			}
+			if _, err := r.client.RemoveSandbox("brig-a"); err != nil {
+				t.Error(err)
+			}
+		})
+		wantRefusal(t, err, http.StatusBadRequest, want)
+		if _, err := r.client.Add(gcpSandbox("brig-a")); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(f.calls(t)); n != 2 {
+			t.Errorf("minted %d times in all, want 2: the token of the refused registration was kept", n)
+		}
+	})
 }
 
 // A route that has ended is not checked at registration, so a login that
