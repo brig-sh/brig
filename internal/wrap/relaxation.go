@@ -390,8 +390,8 @@ func (d *runRelaxation) withoutUnservedTools(unserved []policy.MCPEntry) {
 }
 
 // notes are the lines a run prints of its relaxation: what applies because of
-// it and until when, what has ended, and one that came too late for the
-// sandbox.
+// it and until when, what has ended, one that came too late for the sandbox,
+// and that the sandbox was started without a route it allows.
 func (d *runRelaxation) notes(sandbox string) []string {
 	if d == nil {
 		return nil
@@ -433,6 +433,13 @@ func (d *runRelaxation) notes(sandbox string) []string {
 		out = append(out, sandbox+" was started under the relaxation "+printable(d.id)+" and got none of its routes "+
 			"or tools, and it gains none while it runs. Stop the sandbox with `brig stop` and run again to start "+
 			"with those that apply to it")
+	}
+	// The two lines above say it already for a sandbox that got nothing of
+	// the relaxation. One that got a part of it would otherwise lack the rest
+	// with no word of why, or of how to get it.
+	if d.withheld && d.late == "" && !d.none {
+		out = append(out, sandbox+" runs without the Brigfile routes that the relaxation "+printable(d.id)+
+			" allows and this run left out. Stop the sandbox with `brig stop` and run again to start with them")
 	}
 	return out
 }
