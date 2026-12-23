@@ -49,9 +49,10 @@ type routeEnder struct {
 }
 
 // keepOurs has release leave the routes of this deployment's sandboxes, for
-// an agent that exits for a reason that passes. The next agent ends the ones
-// its lease no longer holds. It does not know of a sandbox that has passed to
-// another deployment, so release still ends the routes of those.
+// an agent that exits for a reason that passes, or with another one to follow
+// it. The next agent ends the ones its lease no longer holds. It does not know
+// of a sandbox that has passed to another deployment, so release still ends the
+// routes of those.
 func (e *routeEnder) keepOurs() {
 	if e != nil {
 		e.onlyMoved = true

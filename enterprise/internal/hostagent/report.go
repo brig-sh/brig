@@ -582,7 +582,10 @@ type reporterState struct {
 // loop reports until a gate fails, a refusal stands, or the host has been idle
 // for idleStop. When it ends because the host is logged out, failed its gate,
 // or was refused or revoked, it first takes the relaxations it put in force off
-// the sandboxes, as no agent is left to end them early.
+// the sandboxes, as no agent is left to end them early. When it ends for
+// another agent to follow, as on a signal to a managed host's agent or after a
+// new enrollment, it does so only for the sandboxes that passed to another
+// deployment: see releaseMoved.
 //
 // ml is nil for a laptop. For a managed host it keeps the managed lease, in
 // place of rn, and the managed rules apply: the agent never ends for being
@@ -641,7 +644,9 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 				// hold the key and the identity the agent started with, and
 				// only a fresh agent builds them anew: this one would renew
 				// the lease with the new key and report with the old one.
+				// That agent goes on with this deployment's relaxations.
 				logf("%s; exiting", errReenrolled)
+				c.releaseMoved(rs, rx)
 				return errReenrolled
 			}
 			p = np
@@ -662,8 +667,10 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 					// holds, not of the one stored now. Marking the record
 					// would clear a key whose one-time token is already
 					// spent, and an end that no restart fixes would leave
-					// the new record with no agent.
+					// the new record with no agent. The next agent goes on
+					// with this deployment's relaxations.
 					logf("%s; exiting", errReenrolled)
+					c.releaseMoved(rs, rx)
 					return errReenrolled
 				}
 				if errors.Is(err, hostlease.ErrRevoked) {
@@ -727,8 +734,10 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 					// brig login enrolled the host again and the deployment
 					// renewed its key: the refusal is of the key this agent
 					// started with, not of the host. It exits without the stop
-					// marker, so the next run starts an agent with the new key.
+					// marker, so the next run starts an agent with the new key,
+					// which goes on with this deployment's relaxations.
 					logf("the host was enrolled again since this agent started; exiting")
+					c.releaseMoved(rs, rx)
 					return nil
 				}
 				if unread != nil {
@@ -756,8 +765,11 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		if !c.waitTick(ctx, t, stateDir) {
 			if managed && ctx.Err() != nil {
 				// systemd stops the agent with SIGTERM. The sandboxes are the
-				// host's, not the agent's: they are left running as they are.
+				// host's, not the agent's: they are left running as they are,
+				// but for what a relaxation gave one that passed to another
+				// deployment. ctx is over by now, so releaseMoved takes none.
 				logf("asked to stop; exiting and leaving the sandboxes running")
+				c.releaseMoved(rs, rx)
 				return nil
 			}
 			logf("a stop marker was written; exiting")
@@ -806,25 +818,37 @@ func (c Config) releaseAndSend(ctx context.Context, rs *reporterState, rx *relax
 // A restart would otherwise revert every relaxation still granted and send
 // reverted lines for them, and the next agent would swap them back in. That
 // agent's first step reconciles instead: it reverts a sandbox its lease holds
-// no relaxation for, and swaps in the one it holds. Only a sandbox that
-// passed to another deployment loses its routes and its relaxed egress here:
-// see routeEnder.keepOurs. The next agent sends the reverted lines, which stay
-// in the journal.
+// no relaxation for, and swaps in the one it holds. See releaseMoved for what
+// ends here.
 func (c Config) releaseOnStop(ctx context.Context, reason string, rs *reporterState, rx *relaxer) {
 	if hostlease.RestartOnly(reason) {
-		rs.view.refresh()
-		rx.routes.keepOurs()
-		rx.keepOurs(rs.view.RunningScopes())
-		now := c.Now()
-		// Beside the reverts, under the one budget, as in releaseAndSend.
-		budget := time.NewTimer(releaseBudget)
-		defer budget.Stop()
-		wait := rx.routes.release(now)
-		rx.release(now)
-		wait(budget.C)
+		c.releaseMoved(rs, rx)
 		return
 	}
 	c.releaseAndSend(ctx, rs, rx)
+}
+
+// releaseMoved ends the routes and the relaxed egress of the sandboxes that
+// passed to another deployment, and leaves those of this deployment's, for an
+// agent that exits with another one to follow it: see routeEnder.keepOurs. The
+// view is read again, or a sandbox that passed since the last tick would be
+// taken for this deployment's. The next agent sends the reverted lines, which
+// stay in the journal.
+//
+// It takes no context, as the one of an agent stopped by a signal is over
+// already and would end the release before it began. releaseBudget bounds the
+// wait instead.
+func (c Config) releaseMoved(rs *reporterState, rx *relaxer) {
+	rs.view.refresh()
+	rx.routes.keepOurs()
+	rx.keepOurs(rs.view.RunningScopes())
+	now := c.Now()
+	// Beside the reverts, under the one budget, as in releaseAndSend.
+	budget := time.NewTimer(releaseBudget)
+	defer budget.Stop()
+	wait := rx.routes.release(now)
+	rx.release(now)
+	wait(budget.C)
 }
 
 // stopCheck is how often the agent looks for the stop marker between ticks.
