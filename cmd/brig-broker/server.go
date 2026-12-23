@@ -606,11 +606,14 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// A route with an end on record that has moved to a mode a divert
-		// handler serves would be served past that end: refused.
-		if !expanded.Mode.AtBrigInternal() && s.hasRouteEnd(req.ID, routeKey{rt.Policy, expanded.Name}) {
-			http.Error(w, fmt.Sprintf("sandbox %s: %v, and it has an end on record", req.ID, errCannotEnd(expanded)),
-				http.StatusBadRequest)
-			return
+		// handler serves would be served past that end: refused. This one is
+		// refused before the slow checks, and the check under the lock below
+		// decides.
+		if !expanded.Mode.AtBrigInternal() {
+			if end, ok := s.routeEnd(req.ID, routeKey{rt.Policy, expanded.Name}); ok {
+				http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, errEndOnRecord(expanded, end)), http.StatusBadRequest)
+				return
+			}
 		}
 		sb.Routes = append(sb.Routes, broker.Route{Policy: rt.Policy, Route: expanded})
 	}
@@ -701,6 +704,21 @@ func (s *server) addSandbox(w http.ResponseWriter, r *http.Request) {
 		stale = other
 	}
 	ends := s.nextRouteEnds(req.ID, req.Routes)
+	// Again under the lock: another registration of the sandbox may have
+	// recorded an end during the checks, and a divert handler would serve the
+	// route past it.
+	for _, rt := range sb.Routes {
+		end, ok := ends[keyOf(rt)]
+		if !ok || rt.Route.Mode.AtBrigInternal() {
+			continue
+		}
+		if _, ok := s.sandboxes[req.ID]; !ok {
+			s.aws.forget(req.ID)
+			s.gcp.forget(req.ID)
+		}
+		http.Error(w, fmt.Sprintf("sandbox %s: %v", req.ID, errEndOnRecord(rt.Route, end)), http.StatusBadRequest)
+		return
+	}
 	if s.sandboxes[req.ID] == string(key) {
 		// The same routes with another deadline keep the key, so the tokens of
 		// a running agent stay valid and only the deadline changes.

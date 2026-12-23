@@ -1105,6 +1105,14 @@ record left behind can therefore refuse a registration of its route with no
 After that, such a registration serves the route with no end. A registration
 with another `notAfter` does not wait for it.
 
+The exception is a route with a record that moves to a mode a divert handler
+serves, any mode but `endpoint` and `host`. That handler would serve the
+route past its end, so the broker refuses every registration of the sandbox
+that has the route in that mode with 400, with or without a `notAfter`,
+until the record expires. When the registration carries no `notAfter`, the
+refusal says when that is, in UTC. A registration with the route in mode
+`endpoint` or `host` does not wait.
+
 These limits apply:
 
 - A request that passed the checks before the end runs to its end, a
