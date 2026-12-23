@@ -415,3 +415,71 @@ func TestAPassingGateFailureKeepsTheRoutes(t *testing.T) {
 		})
 	}
 }
+
+// An agent that exits for a passing reason ends the routes of a sandbox that
+// passed to another deployment since its last tick, and of no other: the next
+// agent of this deployment would not know of it. The interval is long, so the
+// tick at which the agent exits is the first to see the change.
+func TestATransientExitEndsTheRoutesOfAMovedSandbox(t *testing.T) {
+	for name, exit := range map[string]func(t *testing.T, e *env, unread *atomic.Bool){
+		"the machine id cannot be read": func(_ *testing.T, _ *env, unread *atomic.Bool) { unread.Store(true) },
+		"a restart marker": func(t *testing.T, e *env, _ *atomic.Bool) {
+			if err := hostlease.WriteStopMarker(e.stateDir, e.deployment, hostlease.StopIntrospectionChanged, testNow); err != nil {
+				t.Error(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _, srv := startAgentRoom(t)
+			defer srv.Close()
+			journal(t, e.stateDir, "brig-a", e.deployment)
+			journal(t, e.stateDir, "brig-b", e.deployment)
+			e.keepRelaxed(t, testNow, bothBlock())
+			rt := &swappingBrig{brigRuntime: func() map[string]bool { return map[string]bool{"brig-a": true, "brig-b": true} }}
+			cfg := e.config(srv, rt.brigRuntime)
+			cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+			cfg.ReportInterval, cfg.GateEvery = 2*time.Second, time.Millisecond
+			relax := bootedRoutes()
+			cfg.boots = func() map[string]bootInfo {
+				b := bootInfo{BootedAt: testBoot, Relaxation: &relax}
+				return map[string]bootInfo{"brig-a": b, "brig-b": b}
+			}
+			var unread atomic.Bool
+			cfg.MachineID = func() (string, error) {
+				if unread.Load() {
+					return "", errors.New("busy")
+				}
+				return testMachine, nil
+			}
+			var mu sync.Mutex
+			asked := []string{}
+			cfg.endRoute = func(sandbox, route string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				asked = append(asked, sandbox+"/"+route)
+				return nil
+			}
+			start := time.Now()
+			cfg.Now = func() time.Time { return testNow.Add(time.Since(start)) }
+			done := make(chan struct{})
+			go func() { cfg.run(context.Background()); close(done) }()
+			if !waitFor(t, func() bool { s, _ := rt.seen(); return len(s) == 2 }) {
+				t.Fatal("the agent never took a step")
+			}
+			// The step that ends the routes follows the swaps in the same tick.
+			time.Sleep(200 * time.Millisecond)
+			journal(t, e.stateDir, "brig-b", "https://other.example.com")
+			exit(t, e, &unread)
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatal("the agent did not exit")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if fmt.Sprint(asked) != "[brig-b/forge brig-b/tracker]" {
+				t.Errorf("asked = %v, want the routes of brig-b alone", asked)
+			}
+		})
+	}
+}

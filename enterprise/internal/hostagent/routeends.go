@@ -43,6 +43,19 @@ type routeEnder struct {
 	logf func(string, ...any)
 
 	known map[string]*relaxedBoot
+	// onlyMoved has release end only the routes of the sandboxes that are no
+	// longer this deployment's. See keepOurs.
+	onlyMoved bool
+}
+
+// keepOurs has release leave the routes of this deployment's sandboxes, for
+// an agent that exits for a reason that passes. The next agent ends the ones
+// its lease no longer holds. It does not know of a sandbox that has passed to
+// another deployment, so release still ends the routes of those.
+func (e *routeEnder) keepOurs() {
+	if e != nil {
+		e.onlyMoved = true
+	}
 }
 
 // take adds the boots the view has now and drops the ones that need nothing
@@ -141,8 +154,8 @@ func (e *routeEnder) pending(now time.Time) bool {
 	return false
 }
 
-// release ends every route known at now, for an agent that exits with none
-// left to end them early: see relaxer.release, which runs under the same
+// release ends every route known at now, or only those keepOurs leaves to it,
+// for an agent that exits with none left to end them early: see relaxer.release, which runs under the same
 // budget. The calls start at once, and wait returns when they are done or
 // until fires.
 func (e *routeEnder) release(now time.Time) (wait func(until <-chan time.Time)) {
@@ -153,8 +166,11 @@ func (e *routeEnder) release(now time.Time) (wait func(until <-chan time.Time)) 
 	}
 	var todo []result
 	if e != nil {
-		e.take(now)
+		mine := e.take(now)
 		for name, k := range e.known {
+			if _, ours := mine[name]; ours && e.onlyMoved {
+				continue
+			}
 			for _, r := range k.relax.Routes {
 				if !k.ended[r.Name] {
 					todo = append(todo, result{name: name, route: r.Name, k: k})
