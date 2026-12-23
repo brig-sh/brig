@@ -360,6 +360,42 @@ func TestARelaxationIsNotAppliedToARunningSandbox(t *testing.T) {
 	}
 }
 
+// A target's run that joins a sandbox booted under the same relaxation, which
+// got only a part of it, leaves an approved route out and says how to get it.
+// It says nothing when the sandbox has every approved route of the Brigfile.
+func TestAJoiningTargetSaysWhichRoutesItLeavesOut(t *testing.T) {
+	const leftOut = " runs without the Brigfile routes that the relaxation 7e1a0000-0000-4000-8000-000000000041 " +
+		"allows and this run left out. Stop the sandbox with `brig stop` and run again to start with them"
+	for name, tc := range map[string]struct {
+		rec    *BootRelaxation
+		routes []string
+		want   []string
+		says   bool
+	}{
+		"tools alone": {&BootRelaxation{ID: relaxedID, NotAfter: relaxedUntil, Tools: []string{"nofire_new"}},
+			[]string{forgeDigest}, []string{"mine"}, true},
+		"another route": {&BootRelaxation{ID: relaxedID, NotAfter: relaxedUntil, Routes: []BootRoute{{Name: "extra", Digest: extraDigest}}},
+			[]string{forgeDigest, extraDigest}, []string{"mine"}, true},
+		"started with it": {forgeBoot(relaxedID), []string{forgeDigest}, []string{"forge", "mine"}, false},
+		"not declared here": {&BootRelaxation{ID: relaxedID, NotAfter: relaxedUntil, Tools: []string{"nofire_new"}},
+			[]string{extraDigest}, []string{"mine"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var runs []MCPCredentialRun
+			c, _, out := relaxedSandbox(t, tc.rec, relaxedSet(true, tc.routes, []string{"nofire_new"}), buildsCredential(&runs))
+			if got := appliedRoutes(c); !slices.Equal(got, tc.want) {
+				t.Errorf("routes = %v, want %v", got, tc.want)
+			}
+			if got := strings.Contains(out, c.VMName+leftOut); got != tc.says {
+				t.Errorf("printed %q, want the routes said: %v", out, tc.says)
+			}
+			if strings.Contains(out, "came after") || strings.Contains(out, "got none") {
+				t.Errorf("printed %q of a sandbox the relaxation gave a part of itself", out)
+			}
+		})
+	}
+}
+
 // Once the relaxation is over, a call into the sandbox it was booted under
 // keeps the registration as it was, deadline included: another set of routes
 // would revoke the tokens of the agent already running. The route gets no
