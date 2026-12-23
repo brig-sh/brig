@@ -301,8 +301,10 @@ type Config struct {
 	// would have delivered them.
 	routeSkipped []string
 	// unreadSecrets are the secrets in routeSkipped that a credential source
-	// replaces. They are withheld from the guest and never read, so the
-	// store need not hold them. See sourceReplacedSecrets.
+	// replaces, or that only something not applied or a route that has ended
+	// names. They are withheld from the guest and never read, so the store
+	// need not hold them. See sourceReplacedSecrets and
+	// runRelaxation.reading.
 	unreadSecrets []string
 	// routeDecls are the profile's secret declarations before the routed
 	// ones were dropped, for the command a refusal of a missing one names.
@@ -1054,8 +1056,15 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if served || len(withheld) > 0 {
 		routeDecls = t.Secrets
 		brokered := brokeredSecrets(routes)
-		unreadSecrets = sourceReplacedSecrets(brokered, mcp, mcpCreds.Sources)
-		maps.Copy(brokered, brokeredMCPSecrets(mcp))
+		reading, ofMCP := brokeredSecrets(relax.reading(routes)), brokeredMCPSecrets(mcp)
+		unreadSecrets = sourceReplacedSecrets(reading, mcp, mcpCreds.Sources)
+		for name := range brokered {
+			// One a server names too was decided with the servers above.
+			if reading[name] == "" && ofMCP[name] == "" {
+				unreadSecrets = append(unreadSecrets, name)
+			}
+		}
+		maps.Copy(brokered, ofMCP)
 		for name, server := range withheld {
 			if _, read := brokered[name]; !read {
 				brokered[name] = server

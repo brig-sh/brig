@@ -398,6 +398,51 @@ func TestAnEndedRelaxationKeepsThePersonsRoutes(t *testing.T) {
 	}
 }
 
+// A run that joins a sandbox after the relaxation ended gets no token for the
+// route, so the store need not hold a secret that only this route names. The
+// secret stays out of the guest. It is still needed while the route holds,
+// when another route names it, and when the relaxation active now lists the
+// route again, since a restart would bring the route back.
+func TestAJoiningRunNeedsNoSecretOfAnEndedRoute(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set   *PolicySet
+		edit  func(*Options)
+		needs bool
+	}{
+		"ended":      {leaseSet(true, false), nil, false},
+		"still held": {relaxedSet(false, []string{forgeDigest}, nil), nil, true},
+		"listed by another": {func() *PolicySet {
+			s := relaxedSet(false, []string{forgeDigest}, nil)
+			s.Relaxation.ID = "another"
+			return s
+		}(), nil, true},
+		"named by another route": {leaseSet(true, false), func(o *Options) {
+			o.Policies.Docs[1].Spec.Routes[0].Credential.SecretRef.Name = "forge-token"
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, rt, broker, _ := joiningRun(t, forgeBoot(relaxedID), tc.set, nil, tc.edit)
+			c.OpenStore = func() (creds.SecretReader, error) { return fakeSecretStore{"other-mcp": "o"}, nil }
+			err := c.routeStoreRefusal(c.checkRouteStore())
+			if (err != nil) != tc.needs || (err != nil && !strings.Contains(err.Error(), "forge-token")) {
+				t.Errorf("the store check = %v, want a refusal for forge-token: %v", err, tc.needs)
+			}
+			if delivers(c, "forge-token") || !slices.Contains(c.routeSkipped, "forge-token") {
+				t.Errorf("forge-token is not withheld from the guest: %v", c.routeSkipped)
+			}
+			if tc.needs {
+				return
+			}
+			if err := c.EnsureRunning(creds.Set{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := mintedFor(broker); rt.boots != 0 || !slices.Equal(got, []string{"mine"}) {
+				t.Errorf("booted %d times and minted for %v, want the person's own route alone", rt.boots, got)
+			}
+		})
+	}
+}
+
 // A run started while the relaxation is active gets the lease's tools and the
 // added ones, and the lease's own document is not changed by it.
 func TestARelaxationAddsTools(t *testing.T) {
@@ -584,6 +629,48 @@ func TestARestartOfAProfileGetsTheToolsActiveNow(t *testing.T) {
 	}
 	if got := set.Docs[0].Spec.MCP[0].Tools.Allow; !slices.Equal(got, leaseTools) {
 		t.Errorf("the lease's document was changed to %v", got)
+	}
+}
+
+// The restart of a run with no target adds the tools and no route, since Load
+// left the routes out. It says so when the Brigfile declares one of them, also
+// when the old boot was under the same relaxation. The boot record names only
+// what applied.
+func TestARestartSaysWhichRoutesItLeavesOut(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rec    *BootRelaxation
+		digest string
+		says   bool
+	}{
+		"came after":         {nil, forgeDigest, true},
+		"tools alone before": {&BootRelaxation{ID: relaxedID, NotAfter: relaxedUntil, Tools: []string{"nofire_new"}}, forgeDigest, true},
+		"not declared here":  {nil, extraDigest, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var runs []MCPCredentialRun
+			p, home, up := runningMCPSandbox(t)
+			recordRelaxed(t, "brig-claude-code", time.Now(), tc.rec)
+			rt := &staleRuntime{mcpRuntime: up, stale: true}
+			buf := noteOf(t)
+			c := loadMCP(t, p, Options{Workspace: home, NoProject: true, Policies: ownSet(t, repoRouteAndServer, fromBrigfile),
+				PolicySource:  leaseSource(relaxedSet(true, []string{tc.digest}, []string{"nofire_new"})),
+				MCPCredential: buildsCredential(&runs)}, rt)
+			loaded := buf.Len()
+			servers, broker := registeredMCP(t, c)
+			if got := servers["nofire"].Server.Tools.Allow; rt.boots != 1 || !slices.Contains(got, "nofire_new") {
+				t.Fatalf("booted %d times with the tools %v, want one boot with the added tool", rt.boots, got)
+			}
+			if len(broker.registered) != 0 {
+				t.Errorf("registered %+v, want no route", broker.registered)
+			}
+			out := buf.String()[loaded:]
+			if got := strings.Contains(out, "again without the Brigfile routes that the relaxation "+relaxedID); got != tc.says {
+				t.Errorf("the restart printed %q, want the routes said: %v", out, tc.says)
+			}
+			if rec := BootRecords()[c.VMName].Relaxation; rec == nil || rec.ID != relaxedID || len(rec.Routes) != 0 {
+				t.Errorf("the boot record holds %+v, want the relaxation with no route", rec)
+			}
+		})
 	}
 }
 
