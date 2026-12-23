@@ -216,15 +216,16 @@ func (c *Config) relaxForBoot() {
 		for _, note := range next.notes(c.VMName) {
 			Stderr.Say(note)
 		}
-		if c.target != nil {
-			Stderr.Say("brig starts " + c.VMName + " again with only what this run was approved with, so what else the " +
-				"relaxation " + printable(next.id) + " allows does not apply. Stop the sandbox with `brig stop` and " +
-				"run again to be asked for it")
-		}
 	}
-	// Said also when the old boot was under the same relaxation: the new boot
-	// record names it, so no later run says that a route is missing.
-	if c.target == nil && old.withheld {
+	// A route left out is said also when the old boot was under the same
+	// relaxation: the new boot record names it, so no later run says that a
+	// route is missing.
+	switch {
+	case c.target != nil && (old.late != "" || old.none || old.withheld):
+		Stderr.Say("brig starts " + c.VMName + " again with only what this run was approved with, so what else the " +
+			"relaxation " + printable(next.id) + " allows does not apply. Stop the sandbox with `brig stop` and " +
+			"run again to be asked for it")
+	case c.target == nil && old.withheld:
 		Stderr.Say("brig starts " + c.VMName + " again without the Brigfile routes that the relaxation " +
 			printable(next.id) + " allows and this run left out when it began. Stop the sandbox with `brig stop` " +
 			"and run again to start with them")
@@ -313,6 +314,11 @@ func (d *runRelaxation) ended(name string) bool {
 //
 // A route that the supplied relaxation lists again is not left out: a restart
 // can bring it back (see relaxForBoot), after the store was checked.
+//
+// An ended route never vends. The broker resolves the secret of a route that
+// vends until the end is recorded there, which would need the store to hold
+// it. But only a route that takes let apply can end, and takes refuses one
+// that vends (see RowRefusal).
 func (d *runRelaxation) reading(routes []v1alpha1.Route) []v1alpha1.Route {
 	return slices.DeleteFunc(slices.Clone(routes), func(r v1alpha1.Route) bool {
 		return d.ended(r.Name) && (d.supplied == nil || !slices.Contains(d.supplied.Routes, d.applied[r.Name]))

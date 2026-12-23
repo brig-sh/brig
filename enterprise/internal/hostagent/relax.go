@@ -304,16 +304,17 @@ func (x *relaxer) keepOurs(running map[string]string) { x.ours = running }
 
 // release puts the base back on each sandbox this agent relaxed whose
 // relaxation is still before its not_after, and on each sandbox in
-// unreverted whose reverted line is still owed while it is inside its retry
-// bound: one that left the running set while relaxed, or whose journaled
-// relaxation the lease no longer holds. It is for an agent that exits
+// unreverted while it is inside its retry bound: one that left the running
+// set while relaxed, whose journaled relaxation the lease no longer holds, or
+// that an earlier agent may have left relaxed. The last owes no reverted
+// line, and is put back all the same: this agent is the only one that knows
+// to ask if the sandbox has moved. It is for an agent that exits
 // because the host was logged out, failed its gate, or was refused or
 // revoked: what this agent put in force is known only to it, and no agent is
 // left to end it early. It is best effort and waits at most releaseBudget; a
 // sandbox it could not put back keeps the relaxation until its enforcer ends
-// it at not_after. After keepOurs it leaves the sandboxes of this deployment,
-// and finishes every revert still asked again on the others, one that owes no
-// line too. It returns how many reverted lines it wrote.
+// it at not_after. After keepOurs it leaves the sandboxes of this deployment.
+// It returns how many reverted lines it wrote.
 func (x *relaxer) release(now time.Time) (written int) {
 	type result struct {
 		name string
@@ -335,7 +336,7 @@ func (x *relaxer) release(now time.Time) (written int) {
 		}
 	}
 	for name, p := range x.unreverted {
-		if _, dup := x.applied[name]; dup || left(name) || !p.within(now) || (!p.line && x.ours == nil) {
+		if _, dup := x.applied[name]; dup || left(name) || !p.within(now) {
 			continue
 		}
 		ends := "not_after"
