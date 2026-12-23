@@ -85,11 +85,13 @@ func (c *Config) Plan() PlanDocument {
 	if refusal == nil {
 		refusal = c.routeStoreRefusal(routeStore)
 	}
-	// Last, where PrepareWorkspace reaches it. It only walks the path, and
-	// creates nothing, so a home that is not there yet is not a refusal here
-	// and is not made.
+	// Last, where PrepareWorkspace reaches it, except with BRIG_GIT_CONFIG=true
+	// (off by default): BuildEnv then opens the workspace before EnsureRunning
+	// asks anything, so a refused home is the run's reason ahead of any above.
+	// It only reads the path, and creates nothing, so a home that is not there
+	// yet is not a refusal here and is not made.
 	if refusal == nil {
-		refusal = c.checkWorkspacePathBeforeCreate()
+		refusal = c.workspaceRefusal()
 	}
 	if refusal != nil {
 		d.Refused = &PlanRefusal{Reason: refusal.Error()}

@@ -176,6 +176,25 @@ func Marker(dir string) (string, error) {
 	return fmt.Sprintf("%s:%d", real, sys.Ino), nil
 }
 
+// refuseSpacedWorkspace refuses a workspace path with a space or a tab in it,
+// which the guest mount cannot carry.
+func (c *Config) refuseSpacedWorkspace() error {
+	if strings.ContainsAny(c.Workspace, " \t") {
+		return fmt.Errorf("workspace path must not contain spaces: %s", c.Workspace)
+	}
+	return nil
+}
+
+// workspaceRefusal is why PrepareWorkspace refuses the workspace path before it
+// creates anything, or nil. It reads the disk and writes none of it, so a plan
+// and a run of a target ask it without preparing the workspace.
+func (c *Config) workspaceRefusal() error {
+	if err := c.refuseSpacedWorkspace(); err != nil {
+		return err
+	}
+	return c.checkWorkspacePathBeforeCreate()
+}
+
 // PrepareWorkspace makes the host side of the sandbox ready. It runs whether
 // or not a VM has to be started: the workspace lives on the host, and the
 // marker written here is what the stale-share check reads back.
@@ -185,8 +204,8 @@ func Marker(dir string) (string, error) {
 // [workspaceRoot] rather than through paths joined onto c.Workspace. See
 // rootio.go for what that buys.
 func (c *Config) PrepareWorkspace() error {
-	if strings.ContainsAny(c.Workspace, " \t") {
-		return fmt.Errorf("workspace path must not contain spaces: %s", c.Workspace)
+	if err := c.refuseSpacedWorkspace(); err != nil {
+		return err
 	}
 	r, err := c.openWorkspace()
 	if err != nil {

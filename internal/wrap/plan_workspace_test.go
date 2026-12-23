@@ -69,13 +69,26 @@ func TestPlanReportsAWorkspaceTheRunRefuses(t *testing.T) {
 			}
 			return filepath.Join(link, "ws")
 		}, "on the way to it is a symlink to"},
-		{"a home that is a regular file", func(t *testing.T, base string) string {
+		{"a home below a regular file", func(t *testing.T, base string) string {
 			file := filepath.Join(base, "file")
 			if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			return filepath.Join(file, "ws")
 		}, "not a directory"},
+		{"a home that is a regular file", func(t *testing.T, base string) string {
+			file := filepath.Join(base, "file")
+			if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return file
+		}, "not a directory"},
+		{"a home path with a space", func(t *testing.T, base string) string {
+			return filepath.Join(base, "a b")
+		}, "workspace path must not contain spaces"},
+		{"a home path with a tab", func(t *testing.T, base string) string {
+			return filepath.Join(base, "a\tb")
+		}, "workspace path must not contain spaces"},
 		{"a home that does not exist yet", func(t *testing.T, base string) string {
 			return filepath.Join(base, "new", "home")
 		}, ""},
@@ -117,6 +130,9 @@ func TestPlanReportsAWorkspaceTheRunRefuses(t *testing.T) {
 				if strings.Contains(string(blob), `"refused"`) || strings.HasPrefix(text.String(), "REFUSED") {
 					t.Errorf("a plan with no refusal reports one:\n%s\n%s", blob, text.String())
 				}
+				if err := c.Refusal(); err != nil {
+					t.Errorf("Refusal = %v for a home the run takes", err)
+				}
 				return
 			}
 			if d.Refused == nil || !strings.Contains(d.Refused.Reason, tc.want) {
@@ -127,6 +143,12 @@ func TestPlanReportsAWorkspaceTheRunRefuses(t *testing.T) {
 			}
 			if !strings.HasPrefix(text.String(), "REFUSED") {
 				t.Errorf("the text plan does not open on the refusal:\n%s", text.String())
+			}
+
+			// A run of a target asks Refusal before it asks for an approval, so
+			// nobody is asked to approve a run the plan marks refused.
+			if err := c.Refusal(); err == nil || err.Error() != d.Refused.Reason {
+				t.Errorf("the plan says %q and Refusal says %v", d.Refused.Reason, err)
 			}
 
 			c.Runtime, c.Verify = &livenessRuntime{workspace: c.Workspace}, verify.Off
