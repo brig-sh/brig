@@ -577,9 +577,11 @@ kept lease no longer holds, on the same tick that puts the egress back. It ends
 them too when it exits for one of the reasons above, except for a failed gate
 check that can pass the next time, such as a machine id that could not be read.
 The agent then exits and leaves the routes, because an ended route does not come
-back. The next run starts an agent, which ends the routes that the kept lease no
-longer holds. Until then, only `not_after` ends them. Your own routes and the
-sandbox go on. A run that joins the sandbox later goes on without the ended
+back. It still ends the routes of a sandbox that a run has since attached to for
+another deployment, because the next agent does not know of that sandbox. The
+same holds when the agent stops only to be restarted. The next run starts an
+agent, which ends the routes that the kept lease no longer holds. Until then,
+only `not_after` ends them. Your own routes and the sandbox go on. A run that joins the sandbox later goes on without the ended
 route.
 
 A route ended this way stays ended after `brig stop` and a new run. It needs a

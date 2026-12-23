@@ -2042,7 +2042,8 @@ What it does not do:
   reporting agent ends it, or until `not_after`, whichever comes first. If
   the agent is killed, `not_after` is what ends the route. The same holds when
   the agent exits because it could not read the machine id, until the next run
-  starts an agent.
+  starts an agent. A sandbox that has passed to another deployment by then
+  loses its approved routes when the agent exits.
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.
