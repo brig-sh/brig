@@ -845,6 +845,51 @@ func TestARestartStopMarkerKeepsTheRelaxations(t *testing.T) {
 	}
 }
 
+// An agent that stops only to be restarted puts the base back on a sandbox
+// that passed to another deployment since its last tick, and finishes a revert
+// still asked again on one that passed before: the next agent knows of
+// neither. The sandboxes of this deployment keep their egress, and a revert
+// owed on one is left to the next agent.
+func TestARestartStopPutsBackTheEgressOfAMovedSandbox(t *testing.T) {
+	r := newRelaxEnv(t)
+	for _, name := range []string{"brig-a", "brig-b", "brig-c"} {
+		journal(t, r.stateDir, name, r.deployment)
+	}
+	rt := &fakeRuntime{list: []string{"brig-a running", "brig-b running", "brig-c running", "brig-d running", "brig-e running"}}
+	v := newSandboxView(r.stateDir, r.deployment, rt, bootsImage(rt, "", "", ""))
+	v.refresh()
+	until := testNow.Add(30 * time.Minute)
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", until))
+	r.rx.step(testNow, r.rec, v.RunningScopes())
+	if len(r.rt.swaps) != 3 {
+		t.Fatalf("swaps = %v, want three sandboxes relaxed", r.rt.swaps)
+	}
+	delete(r.rx.applied, "brig-c")
+	r.rx.unreverted = map[string]pendingRevert{
+		"brig-c": {id: relaxID, until: until, line: true},
+		"brig-d": {id: relaxID, until: until, line: true},
+		// Never applied by this agent, so no line is owed.
+		"brig-e": {until: until},
+	}
+
+	journal(t, r.stateDir, "brig-b", "https://other.example.com")
+	cfg := Config{Now: func() time.Time { return testNow.Add(time.Minute) }}
+	cfg.releaseOnStop(context.Background(), hostlease.StopIntrospectionChanged, &reporterState{view: v}, r.rx)
+
+	if got := sortStrings(r.rt.reverts); fmt.Sprint(got) != "[brig-b brig-d brig-e]" {
+		t.Errorf("reverts = %v, want the moved sandboxes alone", got)
+	}
+	var reverted []string
+	for _, l := range r.lines(t) {
+		if strings.HasSuffix(l, relaxReverted) {
+			reverted = append(reverted, l)
+		}
+	}
+	if got := sortStrings(reverted); fmt.Sprint(got) != "[41/brig-b/reverted 41/brig-d/reverted]" {
+		t.Errorf("reverted lines = %v, want one for each line owed", got)
+	}
+}
+
 // brig login stops a running agent with the "enrolled again" marker and
 // starts no agent of its own. The stopped agent puts the base back on the
 // sandbox it relaxed and sends the reverted line, as on logout: kept in

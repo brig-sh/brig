@@ -83,6 +83,9 @@ type relaxer struct {
 	// stepped is set once a step has read a verified lease. Before that,
 	// last says nothing: it is nil on every agent start.
 	stepped bool
+	// ours, when not nil, has release leave the sandboxes in it. See
+	// keepOurs.
+	ours map[string]string
 }
 
 // pendingRevert is a revert to ask again. rel is the relaxation it ends, or
@@ -294,6 +297,11 @@ func (x *relaxer) failedAgain(name string, err error) bool {
 	return true
 }
 
+// keepOurs has release leave the egress of the sandboxes in running, which
+// are this deployment's, for an agent that stops only to be restarted. See
+// routeEnder.keepOurs for why the others are not left.
+func (x *relaxer) keepOurs(running map[string]string) { x.ours = running }
+
 // release puts the base back on each sandbox this agent relaxed whose
 // relaxation is still before its not_after, and on each sandbox in
 // unreverted whose reverted line is still owed while it is inside its retry
@@ -303,7 +311,9 @@ func (x *relaxer) failedAgain(name string, err error) bool {
 // revoked: what this agent put in force is known only to it, and no agent is
 // left to end it early. It is best effort and waits at most releaseBudget; a
 // sandbox it could not put back keeps the relaxation until its enforcer ends
-// it at not_after. It returns how many reverted lines it wrote.
+// it at not_after. After keepOurs it leaves the sandboxes of this deployment,
+// and finishes every revert still asked again on the others, one that owes no
+// line too. It returns how many reverted lines it wrote.
 func (x *relaxer) release(now time.Time) (written int) {
 	type result struct {
 		name string
@@ -313,23 +323,26 @@ func (x *relaxer) release(now time.Time) (written int) {
 		// pending is set for an entry of unreverted, unset for one of
 		// applied.
 		pending bool
-		err     error
+		// line is whether a reverted line is owed.
+		line bool
+		err  error
 	}
+	left := func(name string) bool { _, ok := x.ours[name]; return ok }
 	var todo []result
 	for name, cur := range x.applied {
-		if cur.Active(now) {
-			todo = append(todo, result{name: name, id: cur.ID, ends: cur.NotAfter.Format(time.RFC3339)})
+		if cur.Active(now) && !left(name) {
+			todo = append(todo, result{name: name, id: cur.ID, ends: cur.NotAfter.Format(time.RFC3339), line: true})
 		}
 	}
 	for name, p := range x.unreverted {
-		if _, dup := x.applied[name]; dup || !p.line || !p.within(now) {
+		if _, dup := x.applied[name]; dup || left(name) || !p.within(now) || (!p.line && x.ours == nil) {
 			continue
 		}
 		ends := "not_after"
 		if p.rel != nil {
 			ends = p.rel.NotAfter.Format(time.RFC3339)
 		}
-		todo = append(todo, result{name: name, id: p.lineID(), ends: ends, pending: true})
+		todo = append(todo, result{name: name, id: p.lineID(), ends: ends, pending: true, line: p.line})
 	}
 	// One at a time: sandboxes on hull's shared network share one gateway.
 	// The channel holds every result, so the goroutine ends even after a
@@ -357,8 +370,10 @@ func (x *relaxer) release(now time.Time) (written int) {
 			} else {
 				delete(x.applied, r.name)
 			}
-			x.line(now, r.id, r.name, relaxReverted)
-			written++
+			if r.line {
+				x.line(now, r.id, r.name, relaxReverted)
+				written++
+			}
 		case <-timeout.C:
 			x.logf("gave up ending %d relaxations on exit after %s; their enforcers end them at not_after", n, releaseBudget)
 			return written

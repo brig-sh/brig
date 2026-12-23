@@ -583,11 +583,12 @@ back. It still ends the routes of a sandbox that a run has since attached to for
 another deployment, because the next agent does not know of that sandbox. The
 same holds when the agent stops only to be restarted. The next run starts an
 agent, which ends the routes that the kept lease no longer holds. Until then,
-only `not_after` ends them. Your own routes and the sandbox go on. A run that joins the sandbox later goes on without the ended
-route. The route stays in the registration, so that the tokens of a running
-agent stay valid, but the run gets no token for it. The run does not need a
-secret that only the ended route names, so you can delete that secret. If the
-active relaxation lists the route again, the run needs the secret.
+only `not_after` ends them. Your own routes and the sandbox go on. A run that
+joins the sandbox later goes on without the ended route. The route stays in the
+registration, so that the tokens of a running agent stay valid, but the run gets
+no token for it. The run does not need a secret that only the ended route names,
+so you can delete that secret. If the active relaxation lists the route again,
+the run needs the secret.
 
 A route ended this way stays ended after `brig stop` and a new run. It needs a
 new approval, with another `not_after`, to apply again. The broker keeps the
