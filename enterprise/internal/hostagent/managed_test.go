@@ -1731,6 +1731,63 @@ func TestManagedHostCommandQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
 	}
 }
 
+// A kill or a credential revoke that ended a create, and waits for the create's
+// cleanup when the agent is told to stop, is journaled as confirmed with what
+// it ended. Left for the next agent, which finds neither the create nor its
+// sandbox, it would be refused as of an unknown sandbox.
+func TestManagedHostCommandThatEndedACreateIsJournaledWhenTheAgentStops(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			waiting, free := c.startAndWait(t)
+			// The create holds its sandbox's lock while its cleanup hangs here.
+			removing, release := make(chan struct{}), make(chan struct{})
+			remove := c.cfg.contain.remove
+			c.cfg.contain.remove = func(sandbox string, last func() string) readBack {
+				close(removing)
+				<-release
+				return remove(sandbox, last)
+			}
+			done, cancel := c.start(t)
+			// Before the agent's own cleanup, which waits for the create.
+			letGo := sync.OnceFunc(func() { close(release) })
+			defer letGo()
+			defer free()
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(create)
+			select {
+			case <-waiting:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the create did not start:\n%s", c.out)
+			}
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+			c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+			select {
+			case <-removing:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the %s did not end the create:\n%s", op, c.out)
+			}
+			cancel()
+			letGo()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			e, ok := commandOf(t, c.stateDir, c.deployment, "k1")
+			if !ok {
+				t.Fatalf("the %s that ended the create was left unanswered:\n%s", op, c.out)
+			}
+			if e.Outcome != OutcomeConfirmed || e.Reason != "" || e.State != stateAbsent ||
+				!strings.Contains(e.Detail, "the command ended the create of the sandbox in progress") {
+				t.Errorf("the %s was journaled %+v, want it confirmed with the create it ended", op, e)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 2 || lines[1].State != managedDone || lines[1].Result.Confirmed {
+				t.Errorf("journal = %+v, want the create accepted, then done and failed", lines)
+			}
+		})
+	}
+}
+
 // lostPost is an answerLog whose first post is lost.
 type lostPost struct {
 	answerLog
