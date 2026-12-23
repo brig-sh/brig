@@ -656,9 +656,12 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	}
 	// The agent was told to stop while the command waited its turn. run waits
 	// for every command, so without this each one queued would still run, one
-	// after the other. The deployment delivers it again to the next agent. A
-	// create it ended is ended all the same: see handleManaged and endHeldBack.
-	if ctx.Err() != nil {
+	// after the other. The deployment delivers it again to the next agent. One
+	// that ended a create goes on: it has taken effect, and the next agent,
+	// which finds neither the create nor its sandbox, would refuse it as of an
+	// unknown sandbox. Its journal line does not depend on ctx, and answers it
+	// when it is delivered again if ctx cuts off the post of its result.
+	if ctx.Err() != nil && ended == nil {
 		m.logf("did not run host command %s: the agent is stopping", raw.ID)
 		return
 	}
