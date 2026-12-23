@@ -60,6 +60,24 @@ func TestAnExitWithAnAgentToFollowEndsOnlyWhatMoved(t *testing.T) {
 			// lease ends with it, the gate stays closed and no step runs.
 			return m, func() { m.moveB(t); cancel() }
 		}, nil, "asked to stop; exiting and leaving the sandboxes running"},
+		"a signal to a laptop agent": {func(t *testing.T) (*movedExit, func()) {
+			m := &movedExit{relaxEnv: newRelaxEnv(t)}
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			m.ctx = ctx
+			// A laptop agent has no gate to hold back the step of the tick, so
+			// brig-b moves and the signal comes at the first request after it.
+			var once sync.Once
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				once.Do(func() { m.moveB(t); cancel() })
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(srv.Close)
+			m.env = newEnvAt(t, srv.URL)
+			m.cfg = m.config(srv, func() map[string]bool { return nil })
+			m.cfg.GateEvery, m.cfg.ReportInterval = time.Hour, time.Hour
+			return m, func() {}
+		}, nil, "asked to stop; exiting and leaving the sandboxes running"},
 		"the gate finds another host key": {func(t *testing.T) (*movedExit, func()) {
 			s, m := managed(t)
 			// The first pass of the loop checks the gate.

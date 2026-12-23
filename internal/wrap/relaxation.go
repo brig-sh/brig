@@ -218,8 +218,8 @@ func (c *Config) relaxForBoot() {
 		}
 	}
 	// A route left out is said also when the old boot was under the same
-	// relaxation: the new boot record names it, so no later run says that a
-	// route is missing.
+	// relaxation: the person should hear it from the run that starts the
+	// sandbox again, not only from the next one that joins it.
 	switch {
 	case c.target != nil && (old.late != "" || old.none || old.withheld):
 		Stderr.Say("brig starts " + c.VMName + " again with only what this run was approved with, so what else the " +

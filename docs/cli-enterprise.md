@@ -585,7 +585,9 @@ back. It still ends the routes of a sandbox that a run has since attached to for
 another deployment, because the next agent does not know of that sandbox. The
 same holds when the agent exits for another one to follow it: when it stops only
 to be restarted, when it finds that the host was enrolled again under a new host
-key, or when `brig host serve` gets `SIGTERM` or `SIGINT`. In these cases it
+key, or when a signal stops it. `SIGTERM` stops both the agent that a run starts
+and `brig host serve`. `SIGINT` stops only `brig host serve`, because the agent
+that a run starts ignores it. In these cases it
 also leaves the relaxed egress of this deployment's sandboxes in force, and puts
 back the base egress of a sandbox that has moved. The next agent ends the
 routes that the kept lease no longer holds. Until then, only `not_after` ends
