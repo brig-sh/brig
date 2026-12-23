@@ -621,7 +621,13 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 					// ends the routes its lease no longer holds, and the
 					// broker ends them at not_after. The egress is put back
 					// all the same, since that agent can swap it in again.
-					rx.routes = nil
+					//
+					// A sandbox that passed to another deployment is one the
+					// next agent does not know of, so its routes end here. The
+					// view is read again, or one that passed since the last
+					// tick would be taken for this deployment's.
+					rs.view.refresh()
+					rx.routes.keepOurs()
 				}
 				c.releaseAndSend(ctx, rs, rx)
 				return gateError(reason, transient)
@@ -800,9 +806,16 @@ func (c Config) releaseAndSend(ctx context.Context, rs *reporterState, rx *relax
 // A restart would otherwise revert every relaxation still granted and send
 // reverted lines for them, and the next agent would swap them back in. That
 // agent's first step reconciles instead: it reverts a sandbox its lease holds
-// no relaxation for, and swaps in the one it holds.
+// no relaxation for, and swaps in the one it holds. Only the routes of a
+// sandbox that passed to another deployment end here, since that agent does
+// not know of it.
 func (c Config) releaseOnStop(ctx context.Context, reason string, rs *reporterState, rx *relaxer) {
 	if hostlease.RestartOnly(reason) {
+		rs.view.refresh()
+		rx.routes.keepOurs()
+		budget := time.NewTimer(releaseBudget)
+		defer budget.Stop()
+		rx.routes.release(c.Now())(budget.C)
 		return
 	}
 	c.releaseAndSend(ctx, rs, rx)
