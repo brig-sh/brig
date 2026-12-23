@@ -2046,8 +2046,9 @@ What it does not do:
   loses its approved routes when the agent exits. An agent that stops only to
   be restarted leaves the relaxed egress of the other sandboxes in force, and
   puts back the base egress of a sandbox that has moved to another deployment.
-  So does an agent that finds the host enrolled again under a new host key, and
-  a `brig host serve` that is stopped with `SIGTERM` or `SIGINT`.
+  So does an agent that finds the host enrolled again under a new host key, an
+  agent that is stopped with `SIGTERM`, and a `brig host serve` that is stopped
+  with `SIGINT`. The agent that a run starts ignores `SIGINT`.
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.

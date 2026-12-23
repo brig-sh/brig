@@ -583,9 +583,8 @@ type reporterState struct {
 // for idleStop. When it ends because the host is logged out, failed its gate,
 // or was refused or revoked, it first takes the relaxations it put in force off
 // the sandboxes, as no agent is left to end them early. When it ends for
-// another agent to follow, as on a signal to a managed host's agent or after a
-// new enrollment, it does so only for the sandboxes that passed to another
-// deployment: see releaseMoved.
+// another agent to follow, as on a signal or after a new enrollment, it does so
+// only for the sandboxes that passed to another deployment: see releaseMoved.
 //
 // ml is nil for a laptop. For a managed host it keeps the managed lease, in
 // place of rn, and the managed rules apply: the agent never ends for being
@@ -763,8 +762,9 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 			return nil
 		}
 		if !c.waitTick(ctx, t, stateDir) {
-			if managed && ctx.Err() != nil {
-				// systemd stops the agent with SIGTERM. The sandboxes are the
+			if ctx.Err() != nil {
+				// A signal: systemd stops a managed host's agent with SIGTERM,
+				// and a laptop's can be sent one too. The sandboxes are the
 				// host's, not the agent's: they are left running as they are,
 				// but for what a relaxation gave one that passed to another
 				// deployment. ctx is over by now, so releaseMoved takes none.
@@ -773,12 +773,9 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 				return nil
 			}
 			logf("a stop marker was written; exiting")
-			if ctx.Err() == nil {
-				reason, _ := hostlease.ReadStopMarker(stateDir, c.Deployment)
-				c.releaseOnStop(ctx, reason, rs, rx)
-				return stopMarkerError(reason)
-			}
-			return nil
+			reason, _ := hostlease.ReadStopMarker(stateDir, c.Deployment)
+			c.releaseOnStop(ctx, reason, rs, rx)
+			return stopMarkerError(reason)
 		}
 	}
 }
@@ -837,7 +834,9 @@ func (c Config) releaseOnStop(ctx context.Context, reason string, rs *reporterSt
 //
 // It takes no context, as the one of an agent stopped by a signal is over
 // already and would end the release before it began. releaseBudget bounds the
-// wait instead.
+// wait for the ends and the reverts instead. It does not cover the refresh,
+// which is the same listing of the runtime that each tick makes and has no
+// bound of its own.
 func (c Config) releaseMoved(rs *reporterState, rx *relaxer) {
 	rs.view.refresh()
 	rx.routes.keepOurs()
