@@ -540,7 +540,9 @@ the base back, or until the relaxation's `not_after`, whichever comes first.
 
 Brig decides them once, when a run starts its sandbox. A sandbox that was
 running before the approval gets neither, and the run that joins it says so.
-To get them, stop the sandbox with `brig stop` and run it again.
+The run also says so when the sandbox was started under the same relaxation but
+without a route that the relaxation allows and the Brigfile declares. To get
+them, stop the sandbox with `brig stop` and run it again.
 
 A run that has to restart a running sandbox decides them again, by the
 relaxation that is active then. A route that the relaxation no longer lists is
