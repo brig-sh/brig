@@ -386,7 +386,7 @@ func (c Config) run(ctx context.Context) error {
 	// A managed host's command loop polls only while its gate is open, and
 	// waits while it is closed: the managed leaser may open it again.
 	if ml != nil {
-		if mc := c.managedCommander(stateDir, p, rs, g.Leases, ml, logf); mc != nil {
+		if mc := c.managedCommander(ctx, stateDir, p, rs, g.Leases, ml, logf); mc != nil {
 			go func() { defer close(commandsDone); mc.run(cctx) }()
 		} else {
 			close(commandsDone)
@@ -427,8 +427,9 @@ func (c Config) commander(stateDir string, p pass, rs *reporterState, leases *ho
 }
 
 // managedCommander builds a managed host's command loop, or returns nil when
-// the record's connector id cannot name the directory of its journal.
-func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, ml *managedLeaser, logf func(string, ...any)) *managedCommander {
+// the record's connector id cannot name the directory of its journal. ctx is
+// the agent's own, which only a signal ends.
+func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, rs *reporterState, leases *hostlease.LeaseStore, ml *managedLeaser, logf func(string, ...any)) *managedCommander {
 	if !pathSafeID(p.rec.ConnectorID) {
 		logf("not taking commands: the connector id of the host record cannot name a journal directory")
 		return nil
@@ -444,6 +445,7 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		now:       c.Now,
 		logf:      logf,
 		permitted: permitted,
+		signalled: func() bool { return ctx.Err() != nil },
 		ready:     rs.scanned,
 		askLease:  ml.askNow,
 		stop:      c.contain.stop,
