@@ -4,14 +4,17 @@
 package hostagent
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -24,6 +27,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/execsup"
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 )
 
@@ -439,6 +443,77 @@ func TestManagedRemoveStopsTheExecOfAnEarlierAgent(t *testing.T) {
 	var st execsup.State
 	if !waitFor(t, func() bool { st, _ = execsup.Inspect(x.dir(cid("e1"))); return st.Status != execsup.Running }) || !st.Outcome.Killed {
 		t.Errorf("after the remove the exec is %+v, want it stopped", st)
+	}
+}
+
+// When the deployment refuses the host, the agent ends and polls no more, so
+// no stop could reach an exec: the refusal ends each one that runs, one an
+// earlier agent started and that was not delivered again included.
+func TestManagedRefusalOfTheHostEndsItsExecs(t *testing.T) {
+	x := newExecEnv(t)
+	running := func(id string) bool {
+		st, err := execsup.Inspect(x.dir(id))
+		return err != nil || st.Status == execsup.Running
+	}
+	early, _ := x.execCommand(cid("e1"), execArgsOf(600, nil, "sleep", "60"))
+	t.Cleanup(func() { _ = execsup.Stop(x.dir(cid("e1"))) })
+	x.deliver(early)
+	x.runUntil(t, func() bool { return len(x.hull.execs(t)) == 1 })
+	if !running(cid("e1")) {
+		t.Fatal("the exec did not survive its agent")
+	}
+
+	late, _ := x.execCommand(cid("e2"), execArgsOf(600, nil, "sleep", "60"))
+	t.Cleanup(func() { _ = execsup.Stop(x.dir(cid("e2"))) })
+	x.redeliver(late)
+	done, _ := x.start(t)
+	if !waitFor(t, func() bool { return len(x.hull.execs(t)) == 2 }) {
+		t.Fatalf("the second exec did not start\n%s", x.out)
+	}
+	x.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	x.mr.room.mu.Lock()
+	x.mr.room.pollStatus, x.mr.room.pollBody = http.StatusForbidden, `{"error":{"code":"manage_not_granted"}}`
+	x.mr.room.mu.Unlock()
+	if err := ended(t, done); !errors.Is(err, hostlease.ErrContained) {
+		t.Fatalf("err = %v, want contained\n%s", err, x.out)
+	}
+	for _, id := range []string{cid("e1"), cid("e2")} {
+		if !waitFor(t, func() bool { return !running(id) }) {
+			t.Errorf("exec %s still runs on a refused host", id)
+			continue
+		}
+		if st, err := execsup.Inspect(x.dir(id)); err != nil || !st.Outcome.Killed {
+			t.Errorf("exec %s is %+v, %v, want it ended by the signal", id, st, err)
+		}
+	}
+}
+
+// A refusal of the host that lands once an exec has passed the gate, and reads
+// the journal before the exec is in it, still ends the exec.
+func TestManagedRefusalOfTheHostEndsAnExecThatStartsMeanwhile(t *testing.T) {
+	x := newExecEnv(t)
+	m := &managedCommander{
+		now:       func() time.Time { return testNow },
+		permitted: func() bool { return true },
+		logf:      t.Logf,
+		sleep:     sleepCtx,
+		journal:   newManagedJournal(x.stateDir, managedConnector),
+		records:   newSandboxRecords(x.stateDir, managedConnector),
+		list:      x.rt.List,
+		boot:      func(string) bootInfo { return x.boots[managedSandbox] },
+	}
+	m.supervisor = func(dir, sandbox string) ([]string, error) {
+		m.endCreates()
+		m.stopExecs("")
+		return x.hull.argv(t, dir, sandbox), nil
+	}
+	cmd := hoststmt.ManagedCommand{Command: cid("e1"), Kind: hoststmt.ManagedExec, Sandbox: managedSandbox, SandboxRef: "ubuntu@build-1",
+		NotAfter: testNow.Add(time.Minute), Exec: &hoststmt.ManagedExecArgs{TimeoutSeconds: 600, Argv: []string{"sleep", "60"}}}
+	t.Cleanup(func() { _ = execsup.Stop(x.dir(cid("e1"))) })
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if _, answered := m.exec(ctx, cmd, false, nil, execLine("e1", managedAccepted, testNow, cmd.NotAfter), managedRecord{}, func() {}); !answered {
+		t.Error("the exec still runs on a refused host")
 	}
 }
 

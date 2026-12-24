@@ -466,7 +466,12 @@ func (c Config) managedCommander(stateDir string, p pass, rs *reporterState, lea
 		boot: c.contain.boot,
 	}
 	mc.host.created = mc.runsUnrecorded
-	ml.onRefused = mc.endCreates
+	ml.onRefused = func() {
+		// The creates first: that marks the host refused, which an exec that
+		// starts meanwhile looks for.
+		mc.endCreates()
+		mc.stopExecs("")
+	}
 	return mc
 }
 
