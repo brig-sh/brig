@@ -206,8 +206,8 @@ const execDirName = "exec"
 // execDir is the directory the supervisor of the exec id keeps its state in.
 func (j *managedJournal) execDir(id string) string { return filepath.Join(j.dir, execDirName, id) }
 
-// openExecs returns the ids of the execs of sandbox that were accepted and
-// are not done. It reads the journal and not the agent's memory, so it finds
+// openExecs returns the ids of the execs of sandbox, or of every sandbox when
+// it is "", that were accepted and are not done. It reads the journal and not the agent's memory, so it finds
 // one an earlier agent started, before the deployment delivers it again.
 func (j *managedJournal) openExecs(sandbox string) ([]string, error) {
 	j.mu.Lock()
@@ -215,7 +215,7 @@ func (j *managedJournal) openExecs(sandbox string) ([]string, error) {
 	open := map[string]bool{}
 	_, err := j.scan(j.path(), 0, func(b []byte) bool {
 		var line managedEntry
-		if json.Unmarshal(b, &line) != nil || line.Kind != hoststmt.ManagedExec || line.Sandbox != sandbox || !pathSafeID(line.ID) {
+		if json.Unmarshal(b, &line) != nil || !isExecLine(line) || (sandbox != "" && line.Sandbox != sandbox) {
 			return true
 		}
 		if line.State == managedAccepted {

@@ -125,7 +125,8 @@ func TestManagedPruneKeepsAnUnansweredExecPastItsNotAfter(t *testing.T) {
 	}
 }
 
-// openExecs finds the accepted execs of one sandbox that are not done.
+// openExecs finds the accepted execs of one sandbox that are not done, or
+// those of every sandbox.
 func TestManagedOpenExecs(t *testing.T) {
 	j := newManagedJournal(t.TempDir(), managedConnector)
 	other := execLine("other", managedAccepted, testNow, testNow)
@@ -141,5 +142,10 @@ func TestManagedOpenExecs(t *testing.T) {
 	got, err := j.openExecs(managedSandbox)
 	if err != nil || !slices.Equal(got, []string{cid("open")}) {
 		t.Errorf("open execs = %q, %v, want the one open", got, err)
+	}
+	want := []string{cid("open"), cid("other")}
+	slices.Sort(want)
+	if got, err := j.openExecs(""); err != nil || !slices.Equal(got, want) {
+		t.Errorf("open execs of every sandbox = %q, %v, want %q", got, err, want)
 	}
 }

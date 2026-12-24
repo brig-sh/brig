@@ -1163,6 +1163,10 @@ its start is ended as a kill ends one: the agent starts no delivery of secret
 files, removes what the create booted, and answers it failed. A guest that has
 booted holds the credentials of its boot environment until then. An image pull or a boot
 that the runtime has begun is not cut short, and is removed once it returns.
+The agent also ends every exec that still runs, with `SIGTERM` as a stop does:
+it polls no more, so no later stop could reach one. As at a timeout, a process
+that such an exec started can go on running in the sandbox, which itself stays
+up.
 A Control Room that cannot lease the host yet, because it has no environment
 or its team has no live team policy, is no exit: the agent keeps asking. Any
 other failure exits `1`, for systemd to restart it. That includes a keyring
