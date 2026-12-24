@@ -1043,7 +1043,7 @@ func (m *managedCmdEnv) bareCommander(t *testing.T, client managedClient) *manag
 		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
 		permitted: func() bool { return true },
 		records:   newSandboxRecords(m.stateDir, managedConnector),
-		boot:      m.cfg.contain.boot,
+		boot:      func(sandbox string) bootInfo { return m.cfg.boots()[sandbox] },
 	}
 }
 
@@ -1732,6 +1732,57 @@ func TestManagedJournalKeepsARemoveAsLongAsAnOpenCreate(t *testing.T) {
 		}
 		if _, ok, err := j.find("open"); err != nil || ok != slices.Contains(step.kept, "brig-open") {
 			t.Errorf("%s after not_after: the open create is kept %v (%v), want it to go with the remove", step.at, ok, err)
+		}
+	}
+}
+
+// hangingPost is a managedClient whose post of the result of hung waits until
+// release is closed. posted gets each id as its post starts.
+type hangingPost struct {
+	hung    string
+	posted  chan string
+	release chan struct{}
+}
+
+func (h *hangingPost) PollCommandsWith(context.Context, []string) ([]controlroom.Command, error) {
+	return nil, nil
+}
+
+func (h *hangingPost) PostCommandResult(_ context.Context, id string, _ any) error {
+	h.posted <- id
+	if id == h.hung {
+		<-h.release
+	}
+	return nil
+}
+
+// While the post of one command's result hangs, a second command for the same
+// sandbox runs and is answered, and so is one for another sandbox after it:
+// the second does not wait for the sandbox while it holds the lock every
+// create, stop and remove needs.
+func TestManagedHungPostHoldsUpNoOtherCommand(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	client := &hangingPost{hung: cid("first"), posted: make(chan string, 3), release: make(chan struct{})}
+	mc := m.bareCommander(t, client)
+	op := func(string, func() string) readBack { return readBack{State: stateAbsent, Confirmed: true} }
+	mc.stop, mc.remove = op, op
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(client.release)
+	for _, c := range []struct{ id, kind, name string }{
+		{"first", hoststmt.ManagedStop, "build-1"},
+		{"same sandbox", hoststmt.ManagedRemove, "build-1"},
+		{"other sandbox", hoststmt.ManagedStop, "build-2"},
+	} {
+		cmd := m.managedNamed(cid(c.id), c.kind, c.name)
+		wg.Go(func() { mc.handle(t.Context(), cmd) })
+		select {
+		case id := <-client.posted:
+			if id != cid(c.id) {
+				t.Fatalf("%s was answered, want %s", id, cid(c.id))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the command for the %s was not answered while the first one's post hung", c.id)
 		}
 	}
 }
