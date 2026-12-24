@@ -515,8 +515,7 @@ The swap needs a runtime that can make it:
 | a sandbox on the shared network, on any runtime | no, since its rules cover every sandbox on that network |
 
 On a runtime that cannot swap, the sandbox keeps the base egress, and the run
-prints a line that says the egress was not applied and why. The relaxation's
-routes and tools still apply.
+prints the egress-only line shown below.
 
 A run applies the relaxation only when the kept lease grants the `report`
 capability and no stop marker stands for the reporting agent, since only that
