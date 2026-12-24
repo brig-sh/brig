@@ -57,7 +57,11 @@ const containQuestion = "Your organization can stop sandboxes on this host, revo
 // sign-in to learn them. It never fails the login: every outcome is one line on
 // out, and the sign-in stays whatever the server answers, so a server without
 // the route does not break brig login. No line holds the token or the host key.
-func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, token string, trust map[string]string) {
+// It reports whether this login enrolled the host. A record kept from before
+// is not counted: after a refused sign-in, a lost answer or a failed save, the
+// deployment may already hold a key that record does not, and a run with it
+// is refused.
+func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, token string, trust map[string]string) bool {
 	// The reason is a whole message, not one server string: a server string in
 	// it was cut on its own already, and the cap of one would cut Brig's own
 	// words, such as the advice to revoke a connector that holds the host name.
@@ -67,7 +71,7 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 	store, err := openHostStore()
 	if err != nil {
 		skip("the host record needs a keychain: " + err.Error())
-		return
+		return false
 	}
 	// brig host enroll made a managed host's record with a one-time token.
 	// An enrollment over it would turn the host into a laptop that nobody
@@ -80,10 +84,10 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		// A record that cannot be read may be a managed host's. The save
 		// would refuse it after the request anyway, so none is sent.
 		skip(fmt.Sprintf("cannot read the host record for %s, so brig login did not enroll this host: %s", d, err))
-		return
+		return false
 	case managed:
 		keptManaged()
-		return
+		return false
 	}
 	rec, err := hostlease.Enroll(ctx, hostDeps(), d, token)
 	switch {
@@ -96,28 +100,28 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		switch {
 		case errors.As(merr, &kerr):
 			keptManaged()
-			return
+			return false
 		case merr != nil:
 			fmt.Fprintf(out, "Cannot record the revocation for %s: %s\n", d, nofireauth.CleanLine(merr.Error()))
 		}
 		fmt.Fprintf(out, "%s revoked this machine's enrollment, so this host does not report to it. You are still signed in, but a run on this host will not start until it is restored. Ask an administrator of %s to restore it.\n", d, d)
-		return
+		return false
 	case errors.Is(err, hostlease.ErrContained):
 		// No marker: a release lifts the containment, and the deployment
 		// renewed the host key while refusing, so a new login is the way back.
 		fmt.Fprintf(out, "%s contained this host, so it was not enrolled. You are still signed in. An administrator of %s can release it; then run brig login %s again.\n", d, d, d)
-		return
+		return false
 	case errors.Is(err, hostlease.ErrKeyOff):
 		// No marker: nothing is revoked, and after a reinstate the next login
 		// enrolls the host with the new signing key it mints.
 		fmt.Fprintf(out, "%s turned this host's key off, so it was not enrolled. You are still signed in. Ask an owner or an administrator of %s to reinstate this host, then run brig login %s again.\n", d, d, d)
-		return
+		return false
 	case errors.Is(err, hostlease.ErrSignInInvalid):
 		skip(d.String() + " did not accept the new sign-in for host enrollment")
-		return
+		return false
 	case err != nil:
 		skip(err.Error())
-		return
+		return false
 	}
 	// The trust store the person accepted is kept with the record, so the agent
 	// can refuse to report when the environment's trust store is not this one.
@@ -137,14 +141,16 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		var kerr *hostlease.KindError
 		if errors.As(err, &kerr) {
 			keptManaged()
-			return
+			return false
 		}
 		if errors.Is(err, hostlease.ErrSigningKeyChanged) {
+			// The record that stays pins the old key, so no new lease verifies
+			// against it and a run would be refused.
 			fmt.Fprintf(out, "The server's signing key changed, so the host record for %s was kept as it was. To trust the new key, run brig logout %s, then brig login %s.\n", d, d, d)
-			return
+			return false
 		}
 		skip("cannot keep the host record: " + err.Error())
-		return
+		return false
 	}
 	// An agent still running with the host key this enrollment replaced would
 	// be refused with it and write the stop marker after this login cleared
@@ -167,6 +173,7 @@ func enrollHost(ctx context.Context, out io.Writer, d nofireauth.Deployment, tok
 		}
 	}
 	fmt.Fprintf(out, "Host %s now reports to %s.\n", nofireauth.CleanLine(rec.Host), d)
+	return true
 }
 
 // offersContain reports whether the enrollment answer offered contain or
