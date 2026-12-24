@@ -219,6 +219,7 @@ func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {
 		{name: "a value for an exec that signs none", values: map[string]string{"MORE": wrong}, detail: `"MORE" is not one`},
 		{name: "a name that would go in argv", signs: map[string]string{"HOME": secret}, values: map[string]string{"HOME": secret}, detail: `"HOME" cannot be passed`},
 		{name: "a name that changes a host process", signs: map[string]string{"LD_PRELOAD": secret}, values: map[string]string{"LD_PRELOAD": secret}, detail: `"LD_PRELOAD" would also change`},
+		{name: "a name that sends hull to another containerd namespace", signs: map[string]string{"CONTAINERD_NAMESPACE": secret}, values: map[string]string{"CONTAINERD_NAMESPACE": secret}, detail: `"CONTAINERD_NAMESPACE" would also change`},
 		{name: "expired", alter: func(_ *testing.T, x *execEnv) { x.clock.add(11 * time.Minute) }, detail: "expired"},
 		{name: "a sandbox this agent did not create", alter: func(t *testing.T, x *execEnv) {
 			if err := newSandboxRecords(x.stateDir, managedConnector).remove(managedSandbox); err != nil {
@@ -314,6 +315,7 @@ func TestManagedExecRefusesNamesThatChangeAHostProcess(t *testing.T) {
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
 		"http_proxy", "https_proxy", "no_proxy", "all_proxy", "Https_Proxy",
 		"SSL_CERT_FILE", "SSL_CERT_DIR",
+		"CONTAINERD_NAMESPACE", "CONTAINERD_ADDRESS", "ROOTLESSKIT_STATE_DIR", "CNI_PATH", "NETCONFPATH",
 		"HOME", "PATH", "TMPDIR", "XDG_RUNTIME_DIR",
 	} {
 		err := check(name)
