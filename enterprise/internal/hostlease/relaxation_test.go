@@ -231,7 +231,7 @@ func TestTheJournalCarriesTheRelaxationOfTheRun(t *testing.T) {
 			if f != nil && len(f.swapped) != 0 {
 				t.Errorf("a swap was made: %v", f.swapped)
 			}
-			if tc.lease.Relaxation.Active(tc.now) && !strings.Contains(out.String(), "runs under the base policy") {
+			if tc.lease.Relaxation.Active(tc.now) && !strings.Contains(out.String(), "so its egress stays on the base policy") {
 				t.Errorf("a refused swap said %q", out.String())
 			}
 		})
