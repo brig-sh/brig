@@ -164,6 +164,23 @@ machine, says when it was issued and when it expires, and may carry a policy
 from the organization. Brig checks the signature over the bytes it received,
 then the connector, the machine id and the times.
 
+The deployment that a run asks is `BRIG_NOFIRE_URL`, else
+`https://my.nofire.ai`, as for `brig login` with no argument. A login with a
+`URL` argument does not change it, and `brig login` then prints the line shown
+[above](#brig-login). If this host has no host record for the deployment that
+the run asks, the run asks for no lease and uses your local policies. When the
+host is enrolled with another deployment, the run says so in one line, which
+`-q` hides:
+
+```
+brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled with https://nofire.example.com. This run asks for no lease and uses your local policies. BRIG_NOFIRE_URL selects the deployment
+```
+
+To run under the lease of that deployment, set `BRIG_NOFIRE_URL` to its URL.
+Brig finds the other deployments through the leases it keeps, so it prints no
+line for one that never gave this host a lease. It prints none for one that
+revoked this host, or for a managed host's record.
+
 ### What Brig takes from a lease policy
 
 Brig takes two keys from the policy in a lease, and drops the rest:
@@ -445,7 +462,9 @@ If the sign-in has expired or the keychain does not answer, Brig sends no reques
 
 A lease that fails verification is never replaced by the kept one. A host that
 is not enrolled, or a person who is not signed in, gets the stock behavior and
-no output.
+no output, with one exception: a run on a host that is enrolled with another
+deployment prints the line shown in [The host lease](#the-host-lease), signed
+in or not.
 
 Brig also refuses a lease whose policy `head_seq` is lower than the highest one
 it accepted for that deployment and scope. At that same `head_seq`, it refuses
@@ -1749,5 +1768,5 @@ supplies](broker.md#a-credential-the-build-supplies) lists the checks. See
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BRIG_NOFIRE_URL` | `https://my.nofire.ai` | the NOFire AI deployment `brig login` and `brig logout` use when no URL argument is given, and the one a run asks about recording. A value other than the default is confirmed before `brig login` contacts it. A run sends your token only to a deployment you signed in to (global only) |
+| `BRIG_NOFIRE_URL` | `https://my.nofire.ai` | the NOFire AI deployment `brig login` and `brig logout` use when no URL argument is given, and the one a run asks for its lease and about recording. A value other than the default is confirmed before `brig login` contacts it. A run sends your token only to a deployment you signed in to (global only) |
 | `BRIG_HOST_NAME` | the OS host name | the name `brig login` and `brig host enroll` enroll this host under. 1 to 253 ASCII letters, digits, dots, dashes or underscores, starting with a letter or a digit; anything else fails `brig login` before it contacts the deployment (global only) |
