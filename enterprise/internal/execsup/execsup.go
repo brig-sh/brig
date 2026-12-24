@@ -104,7 +104,8 @@ var errMarshal = errors.New("execsup: a value is written only to the supervisor'
 
 // ExecFunc runs the job's command and returns its exit code. It makes the
 // command's stdout and stderr both out, and ends the command when ctx is
-// cancelled. An error means the command could not be started.
+// cancelled. An error means the command was not started, whatever the state of
+// ctx: the outcome then says so, and not that a signal or the timeout ended it.
 type ExecFunc func(ctx context.Context, job Job, out *os.File) (exitCode int, err error)
 
 func (j Job) validate() error {
@@ -357,6 +358,7 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	if sctx.Err() != nil {
 		// Stopped before the command began, so it never begins: a runtime
 		// may start it whatever the state of its context.
+		execErr = context.Cause(sctx)
 		close(done)
 	} else {
 		go func() {
@@ -379,7 +381,9 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	}
 	// inTime, code and execErr are read only when exec has returned.
 	switch {
-	case ended && inTime && execErr != nil:
+	case ended && execErr != nil:
+		// Also when a stop came first: recorded as killed, a command that
+		// never ran would be answered as one that did.
 		out.ExitCode, out.Failure = -1, failNotStarted
 	case ended && inTime:
 		out.ExitCode = code

@@ -111,16 +111,25 @@ func execInSandbox(ctx context.Context, rt brigruntime.Runtime, sandbox string, 
 // runInto runs argv with env, no input, and both its output streams on out,
 // and returns its exit code. When ctx is cancelled it sends SIGTERM, which
 // hull passes on to the guest's command, and SIGKILL after execEndDelay: a
-// hull killed outright on Linux leaves the command running in the guest.
+// hull killed outright on Linux leaves the command running in the guest. An
+// error means argv was not started.
 func runInto(ctx context.Context, argv, env []string, out *os.File) (int, error) {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = env
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = execEndDelay
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	err := cmd.Wait()
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) {
+		if cmd.ProcessState != nil {
+			// Wait returns ctx's error for a hull that exits 0 after the
+			// signal. Passed on, it would say that the command never started.
+			return cmd.ProcessState.ExitCode(), nil
+		}
 		return 0, err
 	}
 	// A hull that a signal ended has no exit code of its own; the shell's

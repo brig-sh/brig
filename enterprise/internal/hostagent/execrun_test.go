@@ -4,6 +4,8 @@
 package hostagent
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,6 +156,36 @@ func TestSuperviseExecEndsTheCommandAtItsTimeout(t *testing.T) {
 	}
 	if d := time.Since(began); d > execEndDelay {
 		t.Errorf("the command was not ended by the signal: it took %v", d)
+	}
+}
+
+// Only a command that was not started is an error: execsup records that as not
+// started. One that ran and exited 0 on the signal is not one.
+func TestRunIntoFailsOnlyWhenNothingStarted(t *testing.T) {
+	out, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		// The trap is set once the command has printed.
+		defer cancel()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if fi, err := os.Stat(out.Name()); err == nil && fi.Size() > 0 {
+				return
+			}
+		}
+	}()
+	argv := []string{"sh", "-c", "trap 'exit 0' TERM; echo ready; i=0; while [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; exit 9"}
+	if code, err := runInto(ctx, argv, os.Environ(), out); code != 0 || err != nil {
+		t.Errorf("a command that exits 0 on the signal: %d, %v, want 0 and no error", code, err)
+	}
+	if _, err := runInto(ctx, argv, os.Environ(), out); !errors.Is(err, context.Canceled) {
+		t.Errorf("a command whose context had ended: %v, want the context's error", err)
+	}
+	if b, err := os.ReadFile(out.Name()); err != nil || string(b) != "ready\n" {
+		t.Errorf("the output is %q, %v, want that of one run", b, err)
 	}
 }
 
