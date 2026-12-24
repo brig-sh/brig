@@ -3839,6 +3839,73 @@ func TestManagedKillThatCannotReadItsJournalIsLeftBeforeItIsDecided(t *testing.T
 	}
 }
 
+// A kill or a credential revoke that ended a create, and was left unanswered
+// because the journal of host commands could not be read, is confirmed with what
+// it ended when it is delivered again after the create finished and was
+// forgotten. One that the journal turns out to hold an answer for gets that one.
+func TestManagedKillLeftUnansweredIsConfirmedOnceTheCreateIsForgotten(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		for _, answered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/answered before %v", op, answered), func(t *testing.T) {
+				c := newCreateEnv(t)
+				m := c.polledCommander(t)
+				client, kills := &answerLog{}, &resultLog{}
+				m.client, m.host.client, m.permitted = client, kills, func() bool { return true }
+				m.host.live = func(string) (time.Time, bool) { return time.Time{}, false }
+				m.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+				m.lease = func() (hostlease.ManagedLease, bool) { return hostlease.ManagedLease{}, false }
+				m.newLease = func(context.Context) (hostlease.ManagedLease, error) {
+					return hostlease.ManagedLease{}, errors.New("no lease")
+				}
+				// The deployment signs each delivery afresh, with a new nonce.
+				k1 := func() controlroom.Command {
+					stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+					return delivered("k1", stmt, c.signer.Sign(stmt))
+				}
+				if answered {
+					if err := appendCommand(c.stateDir, CommandEntry{Time: c.clock.now(), Deployment: c.deployment, ID: "k1", Op: op,
+						Sandbox: managedSandbox, Outcome: OutcomeConfirmed, State: stateStopped, Detail: "stored"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+				m.registerCreates([]controlroom.Command{create})
+				m.host.scan = func(_ string, from int64, _ func([]byte) bool) (int64, error) {
+					return from, errors.New("input/output error")
+				}
+				m.handle(t.Context(), k1())
+				if len(kills.results) != 0 {
+					t.Fatalf("answered %+v with the journal unreadable", kills.results)
+				}
+				m.dispatch(t.Context(), create)
+				m.wg.Wait()
+				if rs := client.results; len(rs) != 1 || rs[0].Confirmed || !strings.Contains(rs[0].Detail, errCreateEnded.Error()) {
+					t.Fatalf("the create was answered %+v, want failed for the %s", rs, op)
+				}
+				if r := m.createOf(managedSandbox); r != nil {
+					t.Fatalf("the create is noted still: %+v", r)
+				}
+
+				m.host.scan = hostlease.ScanLines
+				m.handle(t.Context(), k1())
+				want := "the command ended the create of the sandbox in progress, which was answered"
+				if answered {
+					want = "stored"
+				}
+				if rs := kills.results; len(rs) != 1 || !rs[0].Confirmed || rs[0].Result.Refused != "" || !strings.HasPrefix(rs[0].Detail, want) {
+					t.Errorf("the %s was answered %+v, want confirmed: %s", op, rs, want)
+				}
+				if e, ok := commandOf(t, c.stateDir, c.deployment, "k1"); !ok || e.Outcome != OutcomeConfirmed || !strings.HasPrefix(e.Detail, want) {
+					t.Errorf("the %s was journaled %+v, want confirmed: %s", op, e, want)
+				}
+				if len(m.heldKills) != 0 {
+					t.Errorf("%+v is still kept once it was answered", m.heldKills)
+				}
+			})
+		}
+	}
+}
+
 // A kill that ended a create is journaled and answered though the journal of
 // host commands cannot be read a second time. Left unanswered, it would find no
 // create when it is delivered again, and be refused as of an unknown sandbox.
