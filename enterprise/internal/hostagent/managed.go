@@ -202,6 +202,10 @@ var errCreateEnded = errors.New("a kill or a credential revoke for the sandbox e
 // host in a way that ends the agent, such as a containment.
 var errHostRefused = errors.New("the deployment refused this host, which ended the create")
 
+// notRunAgain is the end of the answer to a create that was ended and that an
+// earlier agent may have begun.
+const notRunAgain = "it was not run again, and what an earlier start of it left, if anything, was left as it is"
+
 // runningCreate is a create in progress. ctx ends only when a kill or a
 // credential revoke for its sandbox does it, with errCreateEnded as its cause,
 // or a refusal of the host does, with errHostRefused: an agent that is
@@ -215,9 +219,14 @@ type runningCreate struct {
 	// accepted is before this agent took it up: see firstBegan.
 	began time.Time
 	// accepted is whether the journal held the create as accepted before it
-	// was noted, or could not be read, so that what it booted then may still
-	// be there.
+	// was noted, so that what it booted then may still be there. It is false
+	// when the journal could not be read: see endUnjournaled.
 	accepted bool
+	// taken is set once the create's own goroutine has read the journal and
+	// goes on with it, so that it may have journaled the create itself. Until
+	// then that read can still fail, which leaves the create with no line. mu
+	// guards it.
+	taken bool
 	// turned is set once the create holds its sandbox's lock, and answer is
 	// then the detail it was answered with when a kill or a credential revoke
 	// ended it, or "" when none did. journaled is the result endUnjournaled
@@ -308,8 +317,9 @@ func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[st
 	m.mu.Unlock()
 	// One whose journal cannot be read is noted too, as it is left for its next
 	// delivery: a kill that found none would be refused, and the create would
-	// boot then. It may have been accepted before, so it is noted as if it was.
-	m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen || err != nil)
+	// boot then. It is not noted as accepted, which the journal did not say:
+	// endUnjournaled would then write no line for one that a kill ends.
+	m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen)
 }
 
 // beganAt is when a create began: firstBegan for one the journal holds as
@@ -393,31 +403,44 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 
 // endUnjournaled journals r as accepted and done, failed, in one append, when a
 // kill or a credential revoke ended it before the journal held it: while the
-// in-flight bound held it back, or while it waited for actMu. The caller does
-// so before it answers the kill. An agent that died after that answer would
-// otherwise leave a create that the next one does not know, looks for no kill
-// of, and boots. One accepted before is left to reconcileCreate, as what it
-// booted then may be there. The caller holds the sandbox's lock, under which a
-// create in its turn writes its own lines.
+// in-flight bound held it back, while it waited for actMu, or when the journal
+// could not be read for it, also while the goroutine that met the read error
+// has yet to return. The caller does so before it answers the kill. An agent
+// that died after that answer would otherwise leave a create that the next one
+// does not know, looks for no kill of, and boots. One accepted before is left
+// to reconcileCreate, as what it booted then may be there. The journal is read
+// again to tell, as it may not have been readable when r was noted. When it
+// still is not, r is journaled as done all the same: what it booted, if
+// anything, stays within reach of the kill and of a remove, while a create with
+// no line would boot. That is not for a create that its goroutine has taken: it
+// may have written its own lines, which these would replace. The caller holds
+// the sandbox's lock, under which a create in its turn writes its own lines.
 //
 // The accepted line holds when the create began, not when the kill came: see
 // beganAt. Should a power loss cut the write after the accepted line, the next
 // agent takes its time for the create's start, and a kill that came late is
 // still judged to be for this sandbox.
+//
+// An error is a journal that could not be written, or read for a create that
+// was taken. The create's end is then only in this agent's memory.
 func (m *managedCommander) endUnjournaled(r *runningCreate) error {
 	if r == nil || r.accepted || !errors.Is(r.ended(), errCreateEnded) {
 		return nil
 	}
 	cmd := r.cmd
-	_, seen, err := m.journal.find(cmd.Command)
-	if err != nil {
-		return err
-	}
-	if seen {
+	m.mu.Lock()
+	taken := r.taken
+	m.mu.Unlock()
+	detail := errCreateEnded.Error() + "; nothing was started"
+	if _, seen, err := m.journal.find(cmd.Command); err != nil {
+		if taken {
+			return err
+		}
+		detail = errCreateEnded.Error() + "; " + notRunAgain
+	} else if seen {
 		return nil
 	}
-	res := managedResult{Detail: errCreateEnded.Error() + "; nothing was started",
-		Result: managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}}
+	res := managedResult{Detail: detail, Result: managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}}
 	accepted := managedEntry{Time: r.began.UTC(), ID: cmd.Command, State: managedAccepted, Kind: cmd.Kind,
 		Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	done := accepted
@@ -769,6 +792,9 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 				m.refuseSecondCreate(ctx, cmd, record, seen)
 				return
 			}
+			m.mu.Lock()
+			creating.taken = true
+			m.mu.Unlock()
 		}
 		// Before the sandbox's lock: see actMu.
 		m.actMu.Lock()
@@ -808,7 +834,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 				// An agent that died during it may have booted a sandbox, and
 				// with the gate closed this one may not remove it. Its record
 				// stays, so a stop or a remove still reaches it.
-				detail = ended.Error() + "; it was not run again, and what an earlier start of it left, if anything, was left as it is"
+				detail = ended.Error() + "; " + notRunAgain
 			}
 			creating.answer = detail
 			entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &managedResult{Detail: detail, Result: record}
