@@ -1468,19 +1468,26 @@ the variable wins over the profile's field.
 `--mem` and `--cpus` take a positive whole number. Brig refuses anything
 else, including `0`.
 
-A sandbox gets its size when it boots. When you give `--mem` or `--cpus`
-(or `BRIG_MEM` or `BRIG_CPUS`) to a sandbox that is already running and the
+A sandbox gets its size when it boots. When you give `--mem` or `--cpus` to
+`brig run <ref>` or `brig sh` for a sandbox that is already running and the
 size is not the same, Brig prints a warning and restarts the sandbox with the
-new size. The restart disconnects any other session that uses the sandbox.
-If you ask for more vCPUs than the host has, Brig does not restart a sandbox
-that already has all of the host's vCPUs. If the runtime cannot report the
-size of the sandbox, Brig keeps the sandbox running and prints a warning. To
-change the size in that case, stop the sandbox and run it again.
+new size. The restart disconnects any other session that uses
+the sandbox. If you ask for more vCPUs than the host has, Brig does not restart
+a sandbox that already has all of the host's vCPUs. If the runtime cannot
+report the size of the sandbox, Brig keeps the sandbox running, prints a
+warning, and names the `brig stop` to run before you run it again.
 
-Brig also restarts a running sandbox for other reasons, for example for a
-change of network posture. That restart keeps the memory and the vCPUs the
-sandbox had. A size from the agent's profile or a Brigfile target applies only
-when Brig creates a new sandbox.
+Only the flags restart a running sandbox. A size from `BRIG_MEM` or
+`BRIG_CPUS`, from the agent's profile or from a Brigfile target applies when
+Brig boots a sandbox that is not running. Brig also restarts a running sandbox
+for other reasons, for example for a change of network posture. That restart
+keeps the memory and the vCPUs the sandbox had, except a figure that you give
+with a flag.
+
+A session of a Brigfile target is different. A size flag, or a changed size
+in the Brigfile, is a changed configuration: `brig run --target` refuses it
+and names `--recreate`. See
+[A changed configuration](brigfile.md#a-changed-configuration).
 
 ## `--json` output
 

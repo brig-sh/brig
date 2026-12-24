@@ -111,6 +111,10 @@ type Config struct {
 	Pull       string
 	Mem        int
 	CPUs       int
+	// bootMem and bootCPUs are the size a restart keeps from the sandbox it
+	// replaces, 0 for none. Apart from Mem and CPUs, which stay the size this
+	// run resolved: see keepRunningSize.
+	bootMem, bootCPUs int
 
 	// ReadyTimeout is how long to wait for the guest agent after the runtime
 	// reports the sandbox running. The two are not the same moment: the VMM
