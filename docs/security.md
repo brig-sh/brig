@@ -1883,9 +1883,12 @@ once its agent runs a Brig that can create them. Nobody is asked again, and the
 host record does not say which text was accepted. To see the current text,
 enroll the host again with `brig host enroll` and a new token. To take no
 creates, stop the agent: it takes no other command then either. A kill or
-credential revoke that has not yet run when the agent is told to stop is left
-for the next agent. Until that agent runs it, the sandbox keeps running with its
-credentials.
+credential revoke that has not yet run when the agent stops, for any reason, is
+left for the next agent. Until that agent runs it, the sandbox keeps running
+with its credentials; after a logout, or a stop marker, no next agent runs. A
+kill or credential revoke is also not run while the host's command journal
+cannot be read: it is delivered again on each poll, and the sandbox keeps its
+credentials until the journal reads.
 
 The first promise holds for such a sandbox too. It mounts one host directory, a
 guest home that the host agent makes for it under Brig's state directory. A
