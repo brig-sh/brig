@@ -194,22 +194,25 @@ type managedCommander struct {
 	// accepted line, and a redelivery answered from that would run the command
 	// again, or answer that it failed once past its not_after.
 	unjournaled map[string]managedResult
-	// heldKills is each kill or credential revoke that ran while the create it
-	// ended could not be journaled, by command id, until it is answered. mu
-	// guards it too.
+	// heldKills is each kill or credential revoke that ended a create, by
+	// command id, until it is answered. mu guards it too.
 	heldKills map[string]heldKill
 	wg        sync.WaitGroup
 }
 
-// heldKill is a kill or a credential revoke that ran and is not answered yet.
-// Its line is kept here and not in the journal of host commands: a redelivery
-// would be answered from that journal while the create has no done line, and an
-// agent started later would boot the create.
+// heldKill is a kill or a credential revoke that ended a create and is not
+// answered yet. The create can finish and be forgotten before the command is
+// delivered again. With no record of it, the command would then be refused as
+// of an unknown sandbox though it took effect.
 type heldKill struct {
 	// create is the create that the command ended.
 	create *runningCreate
-	// entry is the line of the command, to be journaled once the create is.
-	entry CommandEntry
+	// entry is the line of a command that ran while the done line of the create
+	// could not be written, and nil for one that did not run. It is kept here
+	// and not in the journal of host commands: a redelivery would be answered
+	// from that journal while the create has no done line, and an agent started
+	// later would boot the create.
+	entry *CommandEntry
 }
 
 // errCreateEnded is why a create ended that a kill or a credential revoke for
@@ -682,6 +685,11 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 	// it only orders work, and host verifies before it acts.
 	sandbox := peekClaim(stmt).Sandbox
 	ended, err := m.endCreate(sandbox, raw)
+	kept := m.heldKill(raw.ID)
+	if ended != nil && ended != kept.create {
+		kept = heldKill{create: ended}
+		m.holdKill(raw.ID, kept)
+	}
 	if err != nil {
 		// Left for its next delivery, whether or not it ended a create: the
 		// journal may hold its answer already. It is left before host reads the
@@ -693,14 +701,16 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 	}
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
+	// endedBefore is whether only an earlier delivery of the command ended a
+	// create, which may be forgotten by now.
+	endedBefore := ended == nil && kept.create != nil && kept.create.cmd.Sandbox == sandbox
+	if endedBefore {
+		ended = kept.create
+	}
 	// ran is whether an earlier delivery of the command ran, and its answer was
 	// held back. One refused for a reason that can pass is decided again, as it
 	// would be from the journal.
-	kept, ran := m.heldKill(raw.ID)
-	ran = ran && kept.entry.Sandbox == sandbox && !decideAgain(kept.entry, raw)
-	if ran {
-		ended = kept.create
-	}
+	ran := ended != nil && kept.entry != nil && !decideAgain(*kept.entry, raw)
 	// held is whether the answer is held back though the command runs: see
 	// below.
 	held := false
@@ -713,7 +723,9 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 		// keep its credentials while the journal stays as it is. It runs once:
 		// see heldKill.
 		m.logf("did not answer host command %s: could not read or write the managed command journal: %s", raw.ID, cleanReason(err))
-		if ran {
+		if ran || endedBefore {
+			// One that ended no create this time is not to run: endCreate found
+			// its answer in the journal, or it does not verify any more.
 			return commandResult{}, false
 		}
 		if present, err := m.onHost(sandbox); err == nil && !present {
@@ -744,33 +756,39 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 		return m.host.answer(raw)
 	}
 	if ran {
-		m.host.journal(kept.entry)
+		m.host.journal(*kept.entry)
 		m.dropHeldKill(raw.ID)
-		return resultOf(kept.entry), true
+		return resultOf(*kept.entry), true
 	}
-	// endCreate has read the journal for it, and no other command writes a line
-	// under its id meanwhile. Should a second read fail, the command would be
-	// left unanswered though it took effect, and be refused as of an unknown
-	// sandbox when it is delivered again.
 	amend := func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) }
 	if held {
 		entry := amend(m.host.decide(raw))
 		m.host.logDecided(entry)
-		m.holdKill(raw.ID, heldKill{create: ended, entry: entry})
+		m.holdKill(raw.ID, heldKill{create: ended, entry: &entry})
 		return commandResult{}, false
 	}
+	if endedBefore {
+		// The journal is read first here: it may hold an answer that could not
+		// be read when the command ended the create.
+		if res, ok = m.host.answerAmended(raw, amend); ok {
+			m.dropHeldKill(raw.ID)
+		}
+		return res, ok
+	}
+	// endCreate has read the journal for it, and no other command writes a line
+	// under its id meanwhile, so it is not read again: a read that fails would
+	// leave the command unanswered though it took effect.
 	res = m.host.decideAmended(raw, amend)
 	m.dropHeldKill(raw.ID)
 	return res, true
 }
 
-// heldKill is the kill or credential revoke id that an earlier delivery ran
-// and left unanswered. ok is false when there is none.
-func (m *managedCommander) heldKill(id string) (k heldKill, ok bool) {
+// heldKill is what is kept of the kill or credential revoke id. Its create is
+// nil when nothing is.
+func (m *managedCommander) heldKill(id string) heldKill {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	k, ok = m.heldKills[id]
-	return k, ok
+	return m.heldKills[id]
 }
 
 func (m *managedCommander) holdKill(id string, k heldKill) {

@@ -189,6 +189,12 @@ func (c *commander) handle(ctx context.Context, raw controlroom.Command) {
 // caller can give up its locks first. ok is false when the journal could not
 // be read, and the command is then not answered.
 func (c *commander) answer(raw controlroom.Command) (res commandResult, ok bool) {
+	return c.answerAmended(raw, func(e CommandEntry) CommandEntry { return e })
+}
+
+// answerAmended is answer, but a command that the journal does not answer has
+// its line passed through amend: see decideAmended.
+func (c *commander) answerAmended(raw controlroom.Command, amend func(CommandEntry) CommandEntry) (res commandResult, ok bool) {
 	prev, seen, err := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
 	if err != nil {
 		c.logUnread(raw.ID, err)
@@ -197,7 +203,7 @@ func (c *commander) answer(raw controlroom.Command) (res commandResult, ok bool)
 	if seen && !decideAgain(prev, raw) {
 		return resultOf(prev), true
 	}
-	return c.decideAmended(raw, func(e CommandEntry) CommandEntry { return e }), true
+	return c.decideAmended(raw, amend), true
 }
 
 // decideAmended decides a command that the journal is known not to answer, and
