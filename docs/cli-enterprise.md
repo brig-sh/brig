@@ -524,9 +524,11 @@ brig: the relaxed egress of <id> was not applied to <sandbox> by this run (<reas
 ```
 
 The line is about this run only. When the failure was the run's own, such as a
-runtime it could not find, the reporting agent can still put the relaxed egress
-in force on its next tick. When the runtime cannot swap at all, the egress
-stays on the base policy.
+runtime it could not find, and the run's journal line was written, the
+reporting agent can still put the relaxed egress in force on its next tick.
+When the runtime cannot swap at all, or the journal line was not written, the
+egress stays on the base policy: the agent relaxes only the boots it finds in
+the journal.
 
 While a sandbox is live and the kept lease carries a relaxation, or a request
 this host filed has not ended and no lease carries it yet, the reporting agent

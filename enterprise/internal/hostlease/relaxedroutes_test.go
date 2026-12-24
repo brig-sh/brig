@@ -175,10 +175,10 @@ func TestABootEndsTheRoutesARelaxationNoLongerHolds(t *testing.T) {
 	}
 }
 
-// The line of a relaxation whose egress was not applied says what stays on the
-// base policy. Where the routes of the boot stay in force it names the egress
+// The line of a relaxation whose egress was not applied says what this run did
+// not apply. Where the routes of the boot stay in force it names the egress
 // alone; where the run ends them too it names the whole run.
-func TestTheLineOfAnEgressNotAppliedSaysWhatStaysOnTheBase(t *testing.T) {
+func TestTheLineOfAnEgressNotAppliedSaysWhatThisRunDidNotApply(t *testing.T) {
 	const endedRoute = "brig: ended the route forge of the relaxation 7e1a0000-0000-4000-8000-000000000041 on brig-x, because the relaxation is over or no agent could end it early\n"
 	for name, tc := range map[string]struct {
 		kept      string
@@ -202,6 +202,8 @@ func TestTheLineOfAnEgressNotAppliedSaysWhatStaysOnTheBase(t *testing.T) {
 			want: "brig: the relaxation 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x because the lease does not grant the report capability, so no agent could end it early; it runs under the base policy\n" + endedRoute},
 		"agent stopped": {kept: extrasBlock, stop: true, ended: true,
 			want: "brig: the relaxation 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x because the reporting agent is stopped (logged out), so no agent could end it early; it runs under the base policy\n" + endedRoute},
+		"no runtime and no journal": {kept: extrasBlock, noRuntime: true, noJournal: true, ended: true,
+			want: "brig: the relaxed egress of 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x by this run (no runtime here)\n" + endedRoute},
 		"no journal": {kept: extrasBlock, noJournal: true, ended: true,
 			want: "brig: the relaxation 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x because the run journal could not be written, so it runs under the base policy\n" + endedRoute},
 	} {
