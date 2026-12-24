@@ -109,7 +109,7 @@ func (c *Config) Status(set creds.Set) {
 // its own is a claim about the future, and what this run will actually put on
 // the command line is the thing worth knowing.
 func (c *Config) reportArgv(set creds.Set) {
-	names := runtime.ArgvExposed(set.Vars)
+	names := runtime.ArgvExposed(slices.Concat(set.Vars, c.execVars))
 	if len(names) == 0 {
 		return
 	}
@@ -138,8 +138,12 @@ func (c *Config) reportArgv(set creds.Set) {
 // false statement about what the hatch does. HOME and the other names the
 // runtime reads for itself are on the command line with the hatch off too, so
 // they are not in it; see runtime.ArgvExposed.
+//
+// The variables of a --pass-env line are in it too. execSpec adds them to the
+// exec after the set, and the hatch puts their values on the command line as
+// it does a forwarded one.
 func (c *Config) warnArgvExposure(set creds.Set) {
-	names := runtime.ArgvExposed(set.Vars)
+	names := runtime.ArgvExposed(slices.Concat(set.Vars, c.execVars))
 	if len(names) == 0 {
 		return
 	}

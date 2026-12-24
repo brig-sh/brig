@@ -117,6 +117,87 @@ func TestShATargetTakesUserAndCwd(t *testing.T) {
 	}
 }
 
+// --pass-env takes a name, once per variable, in both spellings. A value on the
+// line is refused: it would sit on brig's own command line, which is what the
+// flag is there to avoid.
+func TestParseEnvNames(t *testing.T) {
+	for _, args := range [][]string{
+		{"--pass-env", "API_URL", "--pass-env", "REGION", "claude", "env"},
+		{"--pass-env=API_URL", "--pass-env=REGION", "claude", "env"},
+	} {
+		o, profileName, tail, err := parse("sh", args)
+		if err != nil {
+			t.Fatalf("brig sh %v: %v", args, err)
+		}
+		if profileName != "claude" || !slices.Equal(o.env, []string{"API_URL", "REGION"}) || !slices.Equal(tail, []string{"env"}) {
+			t.Errorf("brig sh %v: profile %q env %q tail %q", args, profileName, o.env, tail)
+		}
+	}
+	for _, name := range []string{"API_URL=https://x", "", "API-URL", "1ST", "A B"} {
+		_, _, _, err := parse("sh", []string{"--pass-env", name, "claude", "env"})
+		var usage *usageError
+		if !errors.As(err, &usage) {
+			t.Errorf("brig sh --pass-env %q: err = %v, want a usage error", name, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "https://x") {
+			t.Errorf("the refusal of --pass-env %q prints the value: %v", name, err)
+		}
+	}
+	// After the ref it is the command's own word.
+	o, _, tail, err := parse("sh", []string{"claude", "env", "--pass-env", "X"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.env) != 0 || !slices.Equal(tail, []string{"env", "--pass-env", "X"}) {
+		t.Errorf("an --pass-env after the ref was read as brig's: env %q, tail %q", o.env, tail)
+	}
+}
+
+// --pass-env is sh's, as --user is: the other verbs refuse it by name and do
+// nothing, and completion offers it only where it is read.
+func TestEnvBelongsToSh(t *testing.T) {
+	t.Setenv("API_URL", "https://example.test")
+	for _, verb := range []string{"run", "stop", "rm", "info", "plan"} {
+		rt := &removeRuntime{}
+		removeHost(t, rt)
+		args := []string{verb, "--pass-env", "API_URL", "faker"}
+		var err error
+		captureStderr(t, func() { _, err = run2(t, args) })
+		var usage *usageError
+		if !errors.As(err, &usage) || !strings.Contains(err.Error(), "--pass-env") || !strings.Contains(err.Error(), "brig sh") {
+			t.Errorf("brig %s: %v, want a usage error that names --pass-env and brig sh", strings.Join(args, " "), err)
+		}
+		if len(rt.removed) != 0 {
+			t.Errorf("brig %s removed %v", strings.Join(args, " "), rt.removed)
+		}
+		if honorsRunLine(verb, "pass-env") || slices.Contains(flagSpellings(posRun, verb), "--pass-env") {
+			t.Errorf("brig %s reads or completes --pass-env, and refuseExecFlags refuses it", verb)
+		}
+	}
+	for _, verb := range []string{"sh", "exec"} {
+		if !honorsRunLine(verb, "pass-env") {
+			t.Errorf("brig %s does not read --pass-env on its run line", verb)
+		}
+	}
+}
+
+// The approval of a target lists the host variables its run reads. A line
+// that adds one with --pass-env is refused, and the command does not run.
+func TestShATargetRefusesEnv(t *testing.T) {
+	t.Setenv("API_URL", "https://example.test")
+	rt := &projectRuntime{have: map[string]string{}}
+	root := projectsHost(t, rt)
+	seedTargetSession(t, rt, root, "dev", "")
+	t.Chdir(root)
+	_, _, err := runQuiet(t, "sh", "--pass-env", "API_URL", "--target", "dev", "--", "env")
+	if err == nil || !strings.Contains(err.Error(), "--pass-env") || !strings.Contains(err.Error(), "target dev") {
+		t.Errorf("sh --pass-env --target dev: err = %v, want a refusal that names --pass-env and the target", err)
+	}
+	if len(rt.execs) != 0 {
+		t.Errorf("the refused line ran %+v", rt.execs)
+	}
+}
+
 // --user and --workdir are sh's. A line that puts one after the ref on another
 // verb must not be told to move it before the profile, where it is refused,
 // and completion must not offer it there.
