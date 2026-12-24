@@ -190,7 +190,7 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 			fmt.Fprintf(out, format+"\n", a...)
 		}
 	}
-	in, ok := r.gather(ctx, say)
+	in, ok := r.gather(ctx, run.Verbosity, say)
 	if !ok {
 		r.remember(Decision{Outcome: NotEnrolled})
 		return nil, nil
@@ -241,8 +241,10 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 // enrolled with the deployment the person is signed in to, or the person is
 // not signed in: no opinion, and no lease request. It tells say when the host
 // record or the machine id could not be read, and when the host is enrolled
-// with another deployment only.
-func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) (Input, bool) {
+// with another deployment only. v is the verbosity of the run: a quiet one
+// would drop that last line, so it does not look for other enrollments, which
+// can wait on the keychain.
+func (r *Runner) gather(ctx context.Context, v wrap.Verbosity, say func(format string, a ...any)) (Input, bool) {
 	if r.Token == nil {
 		return Input{}, false
 	}
@@ -259,7 +261,9 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 	}
 	rec, found, rerr := r.loadRecord(ctx, d)
 	if !found && rerr == nil {
-		r.elsewhere.Do(func() { r.sayEnrolledElsewhere(ctx, d, say) })
+		if v >= wrap.Normal {
+			r.elsewhere.Do(func() { r.sayEnrolledElsewhere(ctx, d, say) })
+		}
 		return Input{}, false
 	}
 	if found && rec.Managed {

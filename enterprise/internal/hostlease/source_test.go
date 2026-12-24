@@ -316,6 +316,30 @@ func TestPolicySourceSaysTheHostIsEnrolledElsewhere(t *testing.T) {
 	}
 }
 
+// A quiet run would drop the line, so it must not wait on the keychain for it:
+// it reads the record of its own deployment and looks no further.
+func TestPolicySourceQuietDoesNotLookForOtherEnrollments(t *testing.T) {
+	t.Setenv("BRIG_NOFIRE_URL", "")
+	e := newSourceEnv(t, false)
+	e.r.Deployment = nil
+	e.keepLeaseOf(t, "https://one.example", nil)
+	open, opens := e.r.OpenStore, 0
+	e.r.OpenStore = func(ctx context.Context) (Store, error) {
+		opens++
+		return open(ctx)
+	}
+	e.r.Leases = func() (*LeaseStore, error) {
+		t.Error("a quiet run listed the kept leases")
+		return e.leases, nil
+	}
+	if set, err := e.ask(wrap.Quiet); set != nil || err != nil {
+		t.Fatalf("set = %+v, err = %v", set, err)
+	}
+	if opens != 1 {
+		t.Errorf("the host record store was opened %d times, want once", opens)
+	}
+}
+
 // The deployment that was signed in to with a URL argument is never asked by a
 // run that resolves another: the line is all it gets.
 func TestPolicySourceNeverAsksTheOtherDeployment(t *testing.T) {

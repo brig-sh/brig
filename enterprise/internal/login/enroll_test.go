@@ -178,6 +178,71 @@ func TestLoginSaysWhichDeploymentRunsUse(t *testing.T) {
 	}
 }
 
+// The advice to set BRIG_NOFIRE_URL is for a host that a run can get a lease
+// on. A login that left no usable host record says only which deployment the
+// other commands use.
+func TestLoginAdvisesTheVariableOnlyWithAUsableRecord(t *testing.T) {
+	refused := func(reason string) map[string]http.HandlerFunc {
+		return enrollRoute(403, `{"error":{"code":"host_revoked","reason":"`+reason+`"}}`, nil)
+	}
+	usable := &hostlease.HostRecord{HostKey: "old", SigningKeyID: "k1", SigningPublicKey: make([]byte, 32)}
+	managed := &hostlease.HostRecord{HostKey: "old", SigningKeyID: "k1", SigningPublicKey: make([]byte, 32), Managed: true}
+	revoked := &hostlease.HostRecord{SigningKeyID: "k1", SigningPublicKey: make([]byte, 32), Revoked: true}
+	for _, tc := range []struct {
+		name string
+		// before is the record the host has for the deployment, if any.
+		before *hostlease.HostRecord
+		extra  map[string]http.HandlerFunc
+		// noStore is a host whose record store does not open.
+		noStore bool
+		want    bool
+	}{
+		{name: "skipped, no record", extra: enrollRoute(500, "boom", nil)},
+		{name: "skipped, a usable record is kept", before: usable, extra: enrollRoute(500, "boom", nil), want: true},
+		{name: "skipped, a revoked record is kept", before: revoked, extra: enrollRoute(500, "boom", nil)},
+		{name: "sign-in not accepted, no record", extra: enrollRoute(401, "{}", nil)},
+		{name: "sign-in not accepted, a usable record is kept", before: usable, extra: enrollRoute(401, "{}", nil), want: true},
+		{name: "a managed host's record", before: managed, extra: enrollRoute(200, enrollAnswer(t), nil)},
+		{name: "revoked", before: usable, extra: enrollRoute(403, `{"error":{"code":"host_revoked"}}`, nil)},
+		{name: "contained", before: usable, extra: refused("contained")},
+		{name: "key off", before: usable, extra: refused("key_off")},
+		{name: "signing key changed", before: usable, extra: enrollRoute(200, enrollAnswer(t), nil)},
+		{name: "no keychain", extra: enrollRoute(200, enrollAnswer(t), nil), noStore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loginHost(t)
+			t.Setenv("BRIG_NOFIRE_URL", "")
+			s := fakeDeployment(t, fakeas.Options{Extra: tc.extra})
+			if tc.before != nil {
+				rec := *tc.before
+				rec.Deployment = s.URL
+				if err := testHosts.Save(rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.noStore {
+				open := openHostStore
+				t.Cleanup(func() { openHostStore = open })
+				openHostStore = func() (hostlease.Store, error) { return nil, hostlease.ErrNoKeychain }
+			}
+			var out bytes.Buffer
+			if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), "now reports to") {
+				t.Fatalf("out = %q, want an enrollment that did not happen", out.String())
+			}
+			want := "\nOther brig commands, runs included, use BRIG_NOFIRE_URL, else https://my.nofire.ai."
+			if tc.want {
+				want += " Set BRIG_NOFIRE_URL=" + s.URL + " for runs to ask this deployment for a lease."
+			}
+			if want += "\n"; !strings.HasSuffix(out.String(), want) {
+				t.Errorf("out = %q, want it to end with %q", out.String(), want)
+			}
+		})
+	}
+}
+
 // A login to the default deployment prints no such line, whatever
 // BRIG_NOFIRE_URL names. No test signs in to the real default, so this asks
 // the function that prints the line.
@@ -189,7 +254,7 @@ func TestLoginToTheDefaultSaysNothingAboutRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		sayOthersUse(&out, d)
+		sayOthersUse(&out, d, true)
 		if out.Len() != 0 {
 			t.Errorf("BRIG_NOFIRE_URL=%q: printed %q", env, out.String())
 		}

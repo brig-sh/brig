@@ -152,6 +152,9 @@ line that says which deployment the other commands use:
 Other brig commands, runs included, use BRIG_NOFIRE_URL, else https://my.nofire.ai. Set BRIG_NOFIRE_URL=https://nofire.example.com for runs to ask this deployment for a lease.
 ```
 
+When the login leaves no host record that a run can use, as when enrollment was
+skipped or refused, the line ends after its first sentence.
+
 ## The host lease
 
 A host that `brig login` enrolled asks the deployment for a lease at the start
@@ -459,7 +462,9 @@ If the sign-in has expired or the keychain does not answer, Brig sends no reques
 
 A lease that fails verification is never replaced by the kept one. A host that
 is not enrolled, or a person who is not signed in, gets the stock behavior and
-no output.
+no output, with one exception: a run on a host that is enrolled with another
+deployment prints the line shown in [The host lease](#the-host-lease), signed
+in or not.
 
 Brig also refuses a lease whose policy `head_seq` is lower than the highest one
 it accepted for that deployment and scope. At that same `head_seq`, it refuses

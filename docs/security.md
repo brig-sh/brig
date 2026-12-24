@@ -1035,7 +1035,9 @@ principal that the project's IAM lets write or delete secrets, can delete the
 host record of Brig Enterprise, or replace it with one it made. A run on a
 host with no record is a run on a host that is not enrolled: it asks for no
 lease and goes under your local policies, and nothing on the host says the
-record went. A replaced record can
+record went. At most, on a host that is also enrolled with another deployment,
+the run prints a line that names both. That line says the host is not enrolled,
+not that a record was deleted. A replaced record can
 pin a signing key of its maker's choosing, so a lease that key signs
 verifies, and it can hold another host key or another trust store. The lease
 binds a host only against people who cannot act as the VM's service account.
