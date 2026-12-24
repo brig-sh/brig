@@ -402,3 +402,8 @@ func (j *managedJournal) path() string { return filepath.Join(j.dir, CommandsJou
 // errJournal is a journal that could not be written: the command is not acted
 // on, since nothing would stop it from being acted on twice.
 var errJournal = errors.New("the command journal could not be written, so the command was not acted on")
+
+// errJournalUnread is the answer to an exec whose journal line could not be
+// read: whether it was taken before is not known, and its values are handed
+// out once, so a later delivery could not run it.
+var errJournalUnread = errors.New("the command journal could not be read, so the command was not acted on")
