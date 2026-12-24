@@ -379,20 +379,19 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 	return m.creating[sandbox]
 }
 
-// endUnjournaled journals r as accepted and then done, failed, when a kill or a
-// credential revoke ended it before the journal held it: while the in-flight
-// bound held it back, or while it waited for actMu. The caller does so before
-// it answers the kill. An agent that died after that answer would otherwise
-// leave a create that the next one does not know, looks for no kill of, and
-// boots. One accepted before is left to reconcileCreate, as what it booted then
-// may be there. The caller holds the sandbox's lock, under which a create in
-// its turn writes its own lines.
+// endUnjournaled journals r as accepted and done, failed, in one append, when a
+// kill or a credential revoke ended it before the journal held it: while the
+// in-flight bound held it back, or while it waited for actMu. The caller does
+// so before it answers the kill. An agent that died after that answer would
+// otherwise leave a create that the next one does not know, looks for no kill
+// of, and boots. One accepted before is left to reconcileCreate, as what it
+// booted then may be there. The caller holds the sandbox's lock, under which a
+// create in its turn writes its own lines.
 //
 // The accepted line holds when the create began, not when the kill came: see
-// beganAt. An agent that dies between the two lines leaves that one alone, and
-// the next takes its time for the create's start. A kill that came late would
-// then be judged to be for an earlier sandbox of the name, and would not end
-// the create.
+// beganAt. Should a power loss cut the write after the accepted line, the next
+// agent takes its time for the create's start, and a kill that came late is
+// still judged to be for this sandbox.
 func (m *managedCommander) endUnjournaled(r *runningCreate) {
 	if r == nil || r.accepted || !errors.Is(r.ended(), errCreateEnded) {
 		return
@@ -408,14 +407,12 @@ func (m *managedCommander) endUnjournaled(r *runningCreate) {
 	}
 	res := managedResult{Detail: errCreateEnded.Error() + "; nothing was started",
 		Result: managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}}
-	entry := managedEntry{Time: r.began.UTC(), ID: cmd.Command, State: managedAccepted, Kind: cmd.Kind,
+	accepted := managedEntry{Time: r.began.UTC(), ID: cmd.Command, State: managedAccepted, Kind: cmd.Kind,
 		Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
-	err = m.journal.append(entry)
-	if err == nil {
-		entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
-		err = m.journal.append(entry)
-	}
-	if err != nil {
+	done := accepted
+	done.Time, done.State, done.Result = m.now().UTC(), managedDone, &res
+	// One append, so that a crash cannot leave the accepted line alone.
+	if err := m.journal.append(accepted, done); err != nil {
 		m.logf("could not write the managed command journal: %s", cleanReason(err))
 		return
 	}

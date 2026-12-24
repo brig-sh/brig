@@ -117,17 +117,26 @@ func pathSafeID(s string) bool {
 	return true
 }
 
-// append writes e as one line and syncs it to disk before it returns: an
-// accepted line that was not on disk when the agent acted would let a
-// restart act again.
+// append writes each of es as one line and syncs them to disk before it
+// returns: an accepted line that was not on disk when the agent acted would
+// let a restart act again. The lines go in one write, so lines that belong
+// together, as the accepted and the done line of a create that never ran, are
+// not split by a crash between two appends.
 //
 // A journal cut short in its last line, as by a full disk or a power loss,
-// gets a newline first. Written onto the fragment, e would not parse and
+// gets a newline first. Written onto the fragment, a line would not parse and
 // would be lost, and a lost done line lets the command run again.
-func (j *managedJournal) append(e managedEntry) error {
-	line, err := json.Marshal(e)
-	if err != nil {
-		return err
+func (j *managedJournal) append(es ...managedEntry) error {
+	var line []byte
+	for i, e := range es {
+		b, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		if i > 0 {
+			line = append(line, '\n')
+		}
+		line = append(line, b...)
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
