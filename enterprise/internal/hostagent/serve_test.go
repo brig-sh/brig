@@ -80,7 +80,7 @@ func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if m.policies != nil {
 		policies = m.policies(len(m.asked))
 	}
-	issued := now.Add(-m.behind)
+	issued := now.UTC().Add(-m.behind)
 	stmt := managedStatementWith(m.t, m.e, issued, issued.Add(m.lifetime), policies, m.caps...)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"statement": base64.StdEncoding.EncodeToString(stmt),
@@ -431,6 +431,25 @@ func TestManagedLeaserKeepsTheGateOpenThroughARenewalWhenTheHostClockIsAhead(t *
 	}
 	if strings.Contains(logs.String(), "the gate is closed") {
 		t.Errorf("the gate closed in the renewal:\n%s", logs.String())
+	}
+}
+
+// The monotonic clock stands still while the host sleeps, so the renewal is due
+// by the wall clock alone. No test can suspend the host: this one checks that a
+// receipt read from a clock with a monotonic reading leaves none in the time
+// the renewal is due, as Before compares by the wall clock then.
+func TestManagedLeaserRenewsByTheWallClock(t *testing.T) {
+	s := newServeEnv(t)
+	s.clock.t = time.Now()
+	if !strings.Contains(s.clock.now().String(), " m=") {
+		t.Fatal("the clock carries no monotonic reading, so this test shows nothing")
+	}
+	ml := s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+		t.Fatalf("no lease opened the gate: %v", err)
+	}
+	if due := ml.halfLife().String(); strings.Contains(due, " m=") {
+		t.Errorf("the renewal is due at %s, which has a monotonic reading", due)
 	}
 }
 
