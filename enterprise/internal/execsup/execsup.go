@@ -242,18 +242,31 @@ func Start(dir string, job Job, argv []string) error {
 // value: without PATH, HOME, TMPDIR or XDG_RUNTIME_DIR it cannot find itself,
 // its store or its sockets, and a job's GUEST_DIR=/usr is in most PATHs. Such
 // a value was in the agent's environment already, and the supervisor's is no
-// wider than that. A runtime's own settings, such as HULL_BOOT_ASSETS or
-// CNI_PATH, are not among them: a job that names one, or holds a value found in
-// it, drops it, and the runtime then uses its default.
+// wider than that. The names that say which containerd holds the sandbox stay
+// too: see selectsContainerd. A runtime's other settings, such as
+// HULL_BOOT_ASSETS or CNI_PATH, are not among them: a job that names one, or
+// holds a value found in it, drops it, and the runtime then uses its default.
 func launchEnv(environ []string, job Job) []string {
 	var env []string
 	for _, kv := range environ {
 		name, val, _ := strings.Cut(kv, "=")
-		if runtime.ReadsForItself(name) || !holdsVar(name, val, job.Env) {
+		if runtime.ReadsForItself(name) || selectsContainerd(name) || !holdsVar(name, val, job.Env) {
 			env = append(env, kv)
 		}
 	}
 	return env
+}
+
+// selectsContainerd reports whether a variable of this name says which
+// containerd, namespace or rootless state the runtime uses. Without the
+// agent's own setting the runtime would use its default, and run the command
+// in a sandbox of the same name there, which the agent never checked.
+func selectsContainerd(name string) bool {
+	switch name {
+	case "CONTAINERD_NAMESPACE", "CONTAINERD_ADDRESS", "ROOTLESSKIT_STATE_DIR":
+		return true
+	}
+	return false
 }
 
 func holdsVar(name, val string, vars []Var) bool {
