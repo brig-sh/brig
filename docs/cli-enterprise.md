@@ -979,103 +979,102 @@ it reporting again.
 It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
-While that lease is held, it polls the Control Room for commands and
-announces on each poll that it can load a sandbox policy. It takes exec in a
-sandbox, described below. It takes create,
-stop and remove of a sandbox, which it confirms only when the runtime reads the
-sandbox back as running, stopped or gone, and kill and credential revoke, which
-the lease's `contain` grant permits with no consent asked, as no person owns
-the machine. A stop or remove of a sandbox that Brig records on another runtime,
-or in another containerd namespace or address than the agent's, is not
-confirmed, and nothing is stopped or removed. A managed stop or remove,
-like a kill, does not end the boot of the sandbox, so a credential revoke for
-that boot stays in force when the sandbox is run again. See
-[A revocation for one boot](broker.md#a-revocation-for-one-boot). A remove that
-fails and leaves the sandbox there keeps Brig's record of its boot, so the
-agent still takes a kill or a credential revoke of it, and a later remove
-retries. Creates, stops and removes run one at a time. A stop or remove therefore waits for a create in progress,
-of any sandbox, until its sandbox is up and its plugins are installed, which can
-take minutes. One whose `not_after` passes meanwhile is answered `expired` and
-does nothing. A kill or credential revoke is not held in that order: it
-waits only for a command of its own sandbox that has already started, not for
-one still waiting its turn, nor for an exec that runs. A kill or credential
-revoke ends a create of its
-sandbox, one still waiting its turn included, which then fails and boots
-nothing. A second create of a sandbox whose create is in progress or waiting is
-answered failed, and starts nothing. When a kill or revoke ends a create in
-progress, the agent starts no delivery of secret files and no plugin install,
-removes what the create booted, and answers the create failed. Credentials that
-the profile passes in the environment are part of the boot: a guest that has
-booted holds them until that cleanup removes it. The kill or
-revoke is then confirmed when the runtime has nothing under the name, and its
-answer says that it ended the create and what the create's cleanup removed. So
-is one that ended a create still waiting its turn. When a sandbox is still
-there, the kill or revoke runs on it as it does on any other. Neither can cut
-short an image pull or boot that the runtime has begun, so there it takes
-effect once the runtime returns. Only a kill or revoke that verifies, and that
-the agent has not answered before, ends a create. One first issued more than a
-minute before the create began is for an earlier sandbox of the name, and does
-not end it. A create the agent has not seen before began when it was issued,
-not when it reached the host, so a kill issued just after it ends it even when
-both arrive late. Kills and credential revokes run one at a time among
-themselves. The agent holds at most eight commands at once, not counting execs,
-or kills and credential revokes, which have a limit of eight of their own. A command
-past its limit is taken on a later poll. The agent notes every create a poll
-brings before it starts any command of that poll, so a kill or revoke that
-comes with the create, or while the create is past the limit, ends it too. A
-create ended while past the limit, or while it waits its turn, is recorded as
-failed before the kill or revoke is answered. It starts nothing when it is
-delivered again, also when the agent was killed in between. A command that does
-not verify against the pinned key is answered as failed and not run. A command
-the agent has not seen before is answered as failed and not run when it reaches
-the host at or after its `not_after`, or when its `not_after` passes while it
-waits its turn. A create is also answered as failed, and starts nothing, when
-its `not_after` passes while the agent prepares the sandbox. If the lease stops
-allowing commands while one other than an exec waits its turn, the agent
-neither runs nor answers it, and the Control Room delivers it again once a lease allows it. A create
-that a kill or credential revoke ended while it waited is recorded as failed
-even then, so when it is delivered again it is answered so, and starts nothing.
-If an agent was killed during that create before, what it booted is left for a
-stop or remove. Before it acts, the agent records the command in a journal
-under its state directory, and a command delivered again is answered from that
-journal rather than run twice. The agent keeps kills and credential
-revokes in a journal of their own. If the journal of a command cannot be read,
-the agent neither runs the command nor answers it, a kill and a credential
-revoke included, and the Control Room delivers it again. A kill or credential
-revoke meanwhile still ends a create left that way, and an agent started later
-does not start it either. If the
+While that lease is held, it polls the Control Room for commands and announces
+on each poll that it can load a sandbox policy. It takes exec in a sandbox,
+described below. It takes create, stop and remove of a sandbox, which it
+confirms only when the runtime reads the sandbox back as running, stopped or
+gone, and kill and credential revoke, which the lease's `contain` grant permits
+with no consent asked, as no person owns the machine. A stop or remove of a
+sandbox that Brig records on another runtime, or in another containerd namespace
+or address than the agent's, is not confirmed, and nothing is stopped or
+removed. A managed stop or remove, like a kill, does not end the boot of the
+sandbox, so a credential revoke for that boot stays in force when the sandbox is
+run again. See [A revocation for one boot](broker.md#a-revocation-for-one-boot).
+A remove that fails and leaves the sandbox there keeps Brig's record of its
+boot, so the agent still takes a kill or a credential revoke of it, and a later
+remove retries. Creates, stops and removes run one at a time. A stop or remove
+therefore waits for a create in progress, of any sandbox, until its sandbox is
+up and its plugins are installed, which can take minutes. One whose `not_after`
+passes meanwhile is answered `expired` and does nothing. A kill or credential
+revoke is not held in that order: it waits only for a command of its own sandbox
+that has already started, not for one still waiting its turn, nor for an exec
+that runs. A kill or credential revoke ends a create of its sandbox, one still
+waiting its turn included, which then fails and boots nothing. A second create
+of a sandbox whose create is in progress or waiting is answered failed, and
+starts nothing. When a kill or revoke ends a create in progress, the agent
+starts no delivery of secret files and no plugin install, removes what the
+create booted, and answers the create failed. Credentials that the profile
+passes in the environment are part of the boot: a guest that has booted holds
+them until that cleanup removes it. The kill or revoke is then confirmed when
+the runtime has nothing under the name, and its answer says that it ended the
+create and what the create's cleanup removed. So is one that ended a create
+still waiting its turn. When a sandbox is still there, the kill or revoke runs
+on it as it does on any other. Neither can cut short an image pull or boot that
+the runtime has begun, so there it takes effect once the runtime returns. Only a
+kill or revoke that verifies, and that the agent has not answered before, ends a
+create. One first issued more than a minute before the create began is for an
+earlier sandbox of the name, and does not end it. A create the agent has not
+seen before began when it was issued, not when it reached the host, so a kill
+issued just after it ends it even when both arrive late. Kills and credential
+revokes run one at a time among themselves. The agent holds at most eight
+commands at once, not counting execs, or kills and credential revokes, which
+have a limit of eight of their own. A command past its limit is taken on a later
+poll. The agent notes every create a poll brings before it starts any command of
+that poll, so a kill or revoke that comes with the create, or while the create
+is past the limit, ends it too. A create ended while past the limit, or while it
+waits its turn, is recorded as failed before the kill or revoke is answered. It
+starts nothing when it is delivered again, also when the agent was killed in
+between. A command that does not verify against the pinned key is answered as
+failed and not run. A command the agent has not seen before is answered as
+failed and not run when it reaches the host at or after its `not_after`, or when
+its `not_after` passes while it waits its turn. A create is also answered as
+failed, and starts nothing, when its `not_after` passes while the agent prepares
+the sandbox. If the lease stops allowing commands while one other than an exec
+waits its turn, the agent neither runs nor answers it, and the Control Room
+delivers it again once a lease allows it. A create that a kill or credential
+revoke ended while it waited is recorded as failed even then, so when it is
+delivered again it is answered so, and starts nothing. If an agent was killed
+during that create before, what it booted is left for a stop or remove. Before
+it acts, the agent records the command in a journal under its state directory,
+and a command delivered again is answered from that journal rather than run
+twice. The agent keeps kills and credential revokes in a journal of their own.
+If the journal of a command cannot be read, the agent neither runs the command
+nor answers it, a kill and a credential revoke included, and the Control Room
+delivers it again. A kill or credential revoke left that way still ends a create
+of its sandbox in progress. One that comes while a create is left that way ends
+that create too, and an agent started later does not start it either. If the
 result of a managed command cannot be written to the journal, the agent keeps
-the result in memory while it runs, and answers a new delivery with that.
-The journal keeps a command for a day after its
-`not_after`. It keeps a create for 30 days when it has no answer for it yet, or
-answered it only after its `not_after`, so one delivered again late is still
-looked at as follows, or gets the same answer again. It keeps a confirmed remove
-for 30 days too, and for as long as it keeps a create of that sandbox it has no
-answer for, so a create delivered again does not undo it. A command the agent
-was killed during is run again only while it is still valid, and an exec never
-is. For a create, the agent first looks at the sandbox. It confirms the create
-when this create booted the sandbox and its record says that the start had
-finished, with the secrets delivered and the plugin installs over. That holds
-when the sandbox has stopped since: the answer says its state, and nothing is
-removed or booted again. It does not hold when the sandbox is no longer on the
-host, as when someone removed it with the runtime's own tool: the create then
-runs again while it is valid, and is answered failed after that. It removes a
-sandbox that any other start of this create booted, and then runs the create
-again. A kill or credential revoke of a sandbox also ends a create of it that an
-agent died during: the next agent removes what that create booted, does not boot
-it again, and answers the create failed. That holds whether the kill or revoke
-ran before the create was delivered again or arrives while the create runs
-again. It holds too for a kill or revoke that found no sandbox and was refused
-as `unknown_sandbox` once the create was accepted, as while the create waits
-unanswered for its next delivery, however long ago it was first issued. A remove
-that was confirmed since the create was accepted ends it the same way, so a
-sandbox that was removed does not run again. A create whose start had finished
-is confirmed as above, a sandbox that a kill has stopped since included. A
-sandbox under the name that this create did not boot is left as it is, and the
-create is answered failed. A create that fails while the agent is stopping is
-not answered, and is run again in the same way, unless what it booted could not
-be removed: that create is answered failed, and its record stays. A create that
-has not started its sandbox when the agent begins to stop does not start it.
+the result in memory while it runs, and answers a new delivery with that. The
+journal keeps a command for a day after its `not_after`. It keeps a create for
+30 days when it has no answer for it yet, or answered it only after its
+`not_after`, so one delivered again late is still looked at as follows, or gets
+the same answer again. It keeps a confirmed remove for 30 days too, and for as
+long as it keeps a create of that sandbox it has no answer for, so a create
+delivered again does not undo it. A command the agent was killed during is run
+again only while it is still valid, and an exec never is. For a create, the
+agent first looks at the sandbox. It confirms the create when this create booted
+the sandbox and its record says that the start had finished, with the secrets
+delivered and the plugin installs over. That holds when the sandbox has stopped
+since: the answer says its state, and nothing is removed or booted again. It
+does not hold when the sandbox is no longer on the host, as when someone removed
+it with the runtime's own tool: the create then runs again while it is valid,
+and is answered failed after that. It removes a sandbox that any other start of
+this create booted, and then runs the create again. A kill or credential revoke
+of a sandbox also ends a create of it that an agent died during: the next agent
+removes what that create booted, does not boot it again, and answers the create
+failed. That holds whether the kill or revoke ran before the create was
+delivered again or arrives while the create runs again. It holds too for a kill
+or revoke that found no sandbox and was refused as `unknown_sandbox` once the
+create was accepted, as while the create waits unanswered for its next delivery,
+however long ago it was first issued. A remove that was confirmed since the
+create was accepted ends it the same way, so a sandbox that was removed does not
+run again. A create whose start had finished is confirmed as above, a sandbox
+that a kill has stopped since included. A sandbox under the name that this
+create did not boot is left as it is, and the create is answered failed. A
+create that fails while the agent is stopping is not answered, and is run again
+in the same way, unless what it booted could not be removed: that create is
+answered failed, and its record stays. A create that has not started its sandbox
+when the agent begins to stop does not start it.
 
 A create names a sandbox and the policy it runs under: a scope, a revision and
 a digest. The agent starts the sandbox only under that policy, as its lease
