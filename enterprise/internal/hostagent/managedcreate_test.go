@@ -3270,7 +3270,10 @@ func TestManagedKillIsNotAnsweredWhenTheCreateItEndedCannotBeJournaled(t *testin
 // A kill whose create's done line cannot be written still runs when a sandbox
 // of the name is on the host, as one that a create an earlier agent began may
 // have booted: it would otherwise keep its credentials while the journal stays
-// as it is. Its answer is held back, so the kill is delivered again.
+// as it is. Its answer is held back for as long as that line cannot be written,
+// however often the kill is delivered, and the kill runs once. Delivered again
+// once the line can be written, it is answered after the create is journaled,
+// with what its one run did.
 func TestManagedKillRunsOnAPresentSandboxWhenTheCreateItEndedCannotBeJournaled(t *testing.T) {
 	c := newCreateEnv(t)
 	client, kills := &answerLog{}, &resultLog{}
@@ -3290,14 +3293,34 @@ func TestManagedKillRunsOnAPresentSandboxWhenTheCreateItEndedCannotBeJournaled(t
 	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
 	kill := c.kill(t, "k1")
 	restore := blockJournalWrites(t, m.journal)
-	defer restore()
 	m.registerCreates([]controlroom.Command{create})
-	m.handle(t.Context(), kill)
-	if killed != 1 {
-		t.Errorf("the kill ran %d times, want once on the sandbox that is there", killed)
+	for _, delivery := range []string{"first", "second"} {
+		m.handle(t.Context(), kill)
+		if killed != 1 {
+			t.Errorf("%s delivery: the kill ran %d times, want once on the sandbox that is there", delivery, killed)
+		}
+		if len(kills.results) != 0 {
+			t.Errorf("%s delivery: the kill was answered %+v, want its answer held back", delivery, kills.results)
+		}
+		if e, ok := commandOf(t, c.stateDir, c.deployment, "k1"); ok {
+			t.Errorf("%s delivery: the kill was journaled %+v, want no line before the create has one", delivery, e)
+		}
 	}
-	if len(kills.results) != 0 {
-		t.Errorf("the kill was answered %+v, want its answer held back", kills.results)
+	restore()
+
+	// The deployment signs each delivery afresh, with a new nonce.
+	m.handle(t.Context(), c.kill(t, "k1"))
+	if e, seen, err := m.journal.find(cid("c1")); err != nil || !seen || e.State != managedDone || e.Result == nil || e.Result.Confirmed {
+		t.Errorf("journal holds %+v (seen %v, %v), want the create done and failed", e, seen, err)
+	}
+	if rs := kills.results; len(rs) != 1 || !rs[0].Confirmed || rs[0].Result.State != stateStopped {
+		t.Errorf("the kill was answered %+v, want what its run did", rs)
+	}
+	if e, ok := commandOf(t, c.stateDir, c.deployment, "k1"); !ok || e.Outcome != OutcomeConfirmed {
+		t.Errorf("the kill was journaled %+v, want confirmed", e)
+	}
+	if killed != 1 {
+		t.Errorf("the kill ran %d times in all, want once", killed)
 	}
 }
 
