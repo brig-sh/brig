@@ -149,17 +149,20 @@ func grantsAll(l hostlease.ManagedLease) bool {
 		l.Grants(hostlease.CapabilityManage)
 }
 
-// halfLife is when the held lease is renewed. It counts from the host's clock
-// at the receipt, not from the server's IssuedAt: with the host's clock ahead
-// by more than half the lifetime, each fresh lease was already past its half
-// life, and the agent asked for another on every tick. A lease loaded from
-// disk has no time of receipt, so IssuedAt stands in until the next fetch.
+// halfLife is when the held lease is renewed: midway between its receipt and
+// its expiry, both read on the host's clock. It does not count from the
+// server's IssuedAt: with the host's clock ahead by more than half the
+// lifetime, each fresh lease was already past its half life, and the agent
+// asked for another on every tick. Nor does it add half the lifetime to the
+// receipt: with that same clock the lease expires here first, and the gate was
+// closed while the renewal was out. A lease loaded from disk has no time of
+// receipt, so IssuedAt stands in until the next fetch.
 func (m *managedLeaser) halfLife() time.Time {
 	from := m.receivedAt
 	if from.IsZero() {
 		from = m.kept.IssuedAt
 	}
-	return from.Add(m.kept.ExpiresAt.Sub(m.kept.IssuedAt) / 2)
+	return from.Add(m.kept.ExpiresAt.Sub(from) / 2)
 }
 
 // usable reports whether the gate is open at now, for reports and commands
