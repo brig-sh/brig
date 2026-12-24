@@ -510,7 +510,8 @@ func TestManagedCreateRefusesARememberedSession(t *testing.T) {
 // A create does not start while brig remembers a session of its profile@name
 // under another sandbox name, as a run with BRIG_NAME leaves, whether that is
 // there before the create or appears during the load: the start would write its
-// own entry over it. The entry and the home it names stay as they are.
+// own entry over it. The entry and the home it names stay as they are. The
+// other name is a person's: the agent logs it, and the answer does not hold it.
 func TestManagedCreateRefusesASessionOfItsRefUnderAnotherName(t *testing.T) {
 	for _, during := range []bool{false, true} {
 		t.Run(fmt.Sprintf("during the load %v", during), func(t *testing.T) {
@@ -532,8 +533,14 @@ func TestManagedCreateRefusesASessionOfItsRefUnderAnotherName(t *testing.T) {
 			c.runUntil(t, func() bool { return len(c.results()) == 1 })
 			r := c.results()[0]
 			if got := managedPayload(t, r); got.Confirmed ||
-				!strings.Contains(got.Detail, "a session of ubuntu@build-1 is remembered on this host under the sandbox name brig-mine-build-1") {
+				!strings.Contains(got.Detail, "is remembered on this host under another sandbox name") {
 				t.Errorf("result %s, want failed for the session of the ref", r.raw)
+			}
+			if strings.Contains(r.raw, "brig-mine") {
+				t.Errorf("result %s names the person's sandbox", r.raw)
+			}
+			if !strings.Contains(c.out.String(), "brig-mine-build-1") {
+				t.Errorf("the log does not name the person's sandbox:\n%s", c.out)
 			}
 			if loads, started := c.counts(); loads != wantLoads || started != 0 {
 				t.Errorf("%d loads and %d starts, want %d and none", loads, started, wantLoads)
