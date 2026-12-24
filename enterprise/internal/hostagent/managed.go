@@ -168,7 +168,8 @@ type managedCommander struct {
 
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and
-	// rewrites one file for each check, and two at once could lose a nonce.
+	// rewrites one file for each check, and two at once could lose a nonce. It
+	// orders no post, so it is released before one.
 	hostMu sync.Mutex
 	// actMu runs one create, stop or remove at a time, whatever its sandbox:
 	// each reads and rewrites whole files that every sandbox shares, such as
@@ -630,8 +631,19 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 	return m.handleManaged(ctx, raw.ID, stmt, sig, raw.Env)
 }
 
-// handleHost hands a kill or a credential revoke to host once it is its turn.
+// handleHost hands a kill or a credential revoke to host once it is its turn,
+// and posts its result once both locks are released, so that no other command
+// waits for the deployment to answer: see handleManaged.
 func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Command, stmt []byte) {
+	if res, ok := m.answerHost(ctx, raw, stmt); ok {
+		m.host.post(ctx, raw.ID, res)
+	}
+}
+
+// answerHost decides and journals a kill or a credential revoke once it is its
+// turn, and returns the result to post. ok is false when the command is left
+// unanswered, for its next delivery.
+func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Command, stmt []byte) (res commandResult, ok bool) {
 	// The lock is keyed by what the statement claims, before it is verified;
 	// it only orders work, and host verifies before it acts.
 	sandbox := peekClaim(stmt).Sandbox
@@ -643,7 +655,7 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 		// create would be refused as of an unknown sandbox while the create
 		// waits its turn.
 		m.host.logUnread(raw.ID, err)
-		return
+		return commandResult{}, false
 	}
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
@@ -652,7 +664,7 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 		// which would find no line for the create and boot it. Left unanswered,
 		// it is delivered again and ends the create there too.
 		m.logf("did not answer host command %s: could not write the managed command journal: %s", raw.ID, cleanReason(err))
-		return
+		return commandResult{}, false
 	}
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
@@ -660,7 +672,7 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	// handleManaged.
 	if !m.permitted() {
 		m.logf("did not run host command %s: the managed lease no longer allows it", raw.ID)
-		return
+		return commandResult{}, false
 	}
 	// The agent was told to stop while the command waited its turn. run waits
 	// for every command, so without this each one queued would still run, one
@@ -671,17 +683,16 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	// when it is delivered again if ctx cuts off the post of its result.
 	if ctx.Err() != nil && ended == nil {
 		m.logf("did not run host command %s: the agent is stopping", raw.ID)
-		return
+		return commandResult{}, false
 	}
 	if ended == nil {
-		m.host.handle(ctx, raw)
-		return
+		return m.host.answer(raw)
 	}
 	// endCreate has read the journal for it, and no other command writes a line
 	// under its id meanwhile. Should a second read fail, the command would be
 	// left unanswered though it took effect, and be refused as of an unknown
 	// sandbox when it is delivered again.
-	m.host.decideAmended(ctx, raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) })
+	return m.host.decideAmended(raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) }), true
 }
 
 // answerEnded is the journal line of a kill or a credential revoke that ended
