@@ -248,8 +248,11 @@ func (m *managedLeaser) keep(now time.Time, deployment string, l hostlease.Manag
 		return m.kept
 	}
 	m.backoff, m.nextTry = 0, time.Time{}
-	// Half life counts from here, on the host's clock: see halfLife.
-	m.kept, m.have, m.receivedAt = l, true, m.deps.Now()
+	// Half life counts from here, on the host's clock: see halfLife. Round
+	// strips the monotonic reading, which stands still while the host sleeps:
+	// compared by it, a renewal that came due in a suspend waited until the
+	// lease expired by the wall clock.
+	m.kept, m.have, m.receivedAt = l, true, m.deps.Now().Round(0)
 	if err := m.leases.AcceptManaged(deployment, l); err != nil {
 		m.logf("could not keep the managed lease: %v", err)
 	}
