@@ -809,10 +809,15 @@ func (m *managedCommander) mayRemove(rec sandboxRecord) bool {
 // host commander asks it for a kill or a credential revoke, which would
 // otherwise be refused as of an unknown sandbox while that sandbox runs. The
 // evidence is that of mayRemove, and a sandbox that does not run is not
-// reported: the record outlives a brig rm, which drops the boot record too.
+// reported: the record outlives a brig rm, which drops the boot record too. Nor
+// is one while brig remembers a person's session for the name, as a stop or a
+// remove of it is refused then: see refMismatch.
 func (m *managedCommander) runsUnrecorded(sandbox string) (time.Time, bool) {
 	rec, ok, err := m.records.read(sandbox)
 	if err != nil || !ok || rec.BootedAt.IsZero() || !m.boot(sandbox).BootedAt.IsZero() {
+		return time.Time{}, false
+	}
+	if m.othersSession(sandbox) {
 		return time.Time{}, false
 	}
 	if present, state, err := m.sandboxState(sandbox); err != nil || !present || stoppedState(state) {
@@ -882,7 +887,9 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 // again while it is valid. A sandbox it did not boot is left as it is, and
 // the create is answered failed. So is one that brig's boot records hold no
 // boot for, while the record holds one: it may be this create's, so the record
-// is kept, and a later stop or remove reaches the sandbox. See mayRemove.
+// is kept, and a later stop or remove reaches the sandbox. See mayRemove. While
+// brig remembers a person's session for the name, that sandbox may well be the
+// person's, so the record goes, and no later command reaches it.
 //
 // The create does not run again once a kill or a credential revoke of the
 // sandbox was run since the boot its record holds or, with no boot there,
@@ -936,20 +943,22 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 				m.logf("could not delete what sandbox %s left: %s", cmd.Sandbox, cleanReason(err))
 			}
 		}
+		leftAlone := notBooted
 		if present && !removable && m.mayRemove(rec) {
-			if m.othersSession(cmd.Sandbox) {
-				// The stop or remove notShown points to is refused while a
-				// person's session is remembered for the name.
-				return managedResult{Detail: "the agent stopped while it created the sandbox; a sandbox of the name was left as it is, " +
-					"and a session of the name is remembered on this host that is not the Control Room's", Result: record}
+			if !m.othersSession(cmd.Sandbox) {
+				return managedResult{Detail: "the agent stopped while it created the sandbox; " + notShown, Result: record}
 			}
-			return managedResult{Detail: "the agent stopped while it created the sandbox; " + notShown, Result: record}
+			// Kept, the record would let a command reach the sandbox once the
+			// session is forgotten, though nothing shows that it is this
+			// create's.
+			leftAlone = "a sandbox of the name was left as it is, " +
+				"and a session of the name is remembered on this host that is not the Control Room's"
 		}
 		if err := m.records.remove(cmd.Sandbox); err != nil {
 			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
 		}
 		if present && !removable {
-			return managedResult{Detail: "the agent stopped while it created the sandbox; " + notBooted, Result: record}
+			return managedResult{Detail: "the agent stopped while it created the sandbox; " + leftAlone, Result: record}
 		}
 	}
 	if cmd.Expired(m.now()) {

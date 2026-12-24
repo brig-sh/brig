@@ -1113,49 +1113,51 @@ the runtime made it, and `boots.json` must hold that time or, when Brig could
 not write or read it, no time for the name. After the agent was killed during a
 create, it removes the sandbox only when
 `boots.json` holds that time. When `boots.json` holds no time for the name, it
-leaves the sandbox, keeps its own record, and answers the create failed.
-When that remove is not confirmed, the answer says so and the agent keeps its
-record. A later stop or remove from the Control Room still reaches the sandbox,
-also when `boots.json` holds no time for the name. A kill or credential revoke
-reaches it then too while it runs, unless its `runs.jsonl` line could not be
-written or a run for another deployment took the name since. When `boots.json`
-holds another boot time for the name, as when a
-`brig run` took the name meanwhile, or the runtime never reported a boot, the
-agent leaves the sandbox and its guest home as they are, deletes only its own
-record, and says so in the answer. A name
-already taken by a sandbox is refused: the agent does not take over or replace a
-sandbox it did not create. A stopped sandbox takes its name too, also one that
-the runtime's list leaves out, and when the runtime cannot say whether there is
-one, nothing is started. The agent looks before it prepares the sandbox and
-again just before the start. A name that Brig records on another runtime, or in
-another containerd namespace or address than the agent's, is refused in the same
-way, at both looks, and nothing is started. So is a name that Brig remembers a
-session for, unless that session is on the guest home the agent keeps for the
-name and `boots.json` holds the boot in the agent's record, or no boot, for the
-name. Another boot there is a person's run that resumed that home, whose files
-stay. The answer says that the session is not the Control Room's, and neither
-the directory a person gave with `--workspace` nor the guest home of their run
-is mounted. A create is refused too while Brig remembers a session of its
-`profile@name` under another sandbox name, as after a run with `BRIG_NAME`:
-starting it would replace what Brig remembers of that run. The answer does not
-give that sandbox name, and the agent's log on the host does. `brig rm` of that
-session, with the same `BRIG_NAME` if it had one, frees the name. The guest home
-of a created sandbox is a directory the agent makes for it, empty and with mode
-`0700`, beside its record. Do not keep your own files there. A remove from the
-Control Room deletes it with the sandbox, and a create of the same name starts
-on a new one. A `brig rm` on the host leaves it, as it leaves any guest home
-Brig did not choose itself. A stop, remove or exec of a sandbox that the agent
-holds no such record for is answered failed, says that this host did not create
-the sandbox, and does nothing: a sandbox someone runs on the host with
-`brig run` is not the Control Room's to stop or remove. One that names a sandbox
-the agent created as another `profile@name` is answered failed too, and nothing
-is done. So is one whose sandbox is not the boot the agent created:
-`boots.json` must hold the time of the boot that is in the agent's record. The
-record outlives a `brig rm`, and the name may since be that of a sandbox
-someone ran on the host. When the agent's record holds a boot time and
-`boots.json` holds none for the name, as when Brig could not write it, a stop
-or remove goes on, and an exec is refused. A stop or remove of a sandbox that
-is gone has no boot to compare, and goes on: a remove whose answer was lost
+leaves the sandbox, keeps its own record, and answers the create failed. While
+Brig also remembers a session for the name that is not the Control Room's, it
+deletes its record instead, so no later command reaches that sandbox. When the
+agent's own remove of the sandbox is not confirmed, the answer says so and the
+agent keeps its record. A later stop or remove from the Control Room still
+reaches the sandbox, also when `boots.json` holds no time for the name. A kill
+or credential revoke reaches it then too while it runs, unless its `runs.jsonl`
+line could not be written, a run for another deployment took the name since, or
+Brig remembers a session for the name that is not the Control Room's. When
+`boots.json` holds another boot time for the name, as when a `brig run` took the
+name meanwhile, or the runtime never reported a boot, the agent leaves the
+sandbox and its guest home as they are, deletes only its own record, and says so
+in the answer. A name already taken by a sandbox is refused: the agent does not
+take over or replace a sandbox it did not create. A stopped sandbox takes its
+name too, also one that the runtime's list leaves out, and when the runtime
+cannot say whether there is one, nothing is started. The agent looks before it
+prepares the sandbox and again just before the start. A name that Brig records
+on another runtime, or in another containerd namespace or address than the
+agent's, is refused in the same way, at both looks, and nothing is started. So
+is a name that Brig remembers a session for, unless that session is on the guest
+home the agent keeps for the name and `boots.json` holds the boot in the agent's
+record, or no boot, for the name. Another boot there is a person's run that
+resumed that home, whose files stay. The answer says that the session is not the
+Control Room's, and neither the directory a person gave with `--workspace` nor
+the guest home of their run is mounted. A create is refused too while Brig
+remembers a session of its `profile@name` under another sandbox name, as after a
+run with `BRIG_NAME`: starting it would replace what Brig remembers of that run.
+The answer does not give that sandbox name, and the agent's log on the host
+does. `brig rm` of that session, with the same `BRIG_NAME` if it had one, frees
+the name. The guest home of a created sandbox is a directory the agent makes for
+it, empty and with mode `0700`, beside its record. Do not keep your own files
+there. A remove from the Control Room deletes it with the sandbox, and a create
+of the same name starts on a new one. A `brig rm` on the host leaves it, as it
+leaves any guest home Brig did not choose itself. A stop, remove or exec of a
+sandbox that the agent holds no such record for is answered failed, says that
+this host did not create the sandbox, and does nothing: a sandbox someone runs
+on the host with `brig run` is not the Control Room's to stop or remove. One
+that names a sandbox the agent created as another `profile@name` is answered
+failed too, and nothing is done. So is one whose sandbox is not the boot the
+agent created: `boots.json` must hold the time of the boot that is in the
+agent's record. The record outlives a `brig rm`, and the name may since be that
+of a sandbox someone ran on the host. When the agent's record holds a boot time
+and `boots.json` holds none for the name, as when Brig could not write it, a
+stop or remove goes on, and an exec is refused. A stop or remove of a sandbox
+that is gone has no boot to compare, and goes on: a remove whose answer was lost
 because the agent was killed is confirmed when it is delivered again, and the
 record goes. The agent looks again just before it acts, and when a sandbox is
 under the name by then, or it cannot tell, it does nothing and answers failed.
