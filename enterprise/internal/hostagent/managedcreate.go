@@ -506,11 +506,14 @@ func (m *managedCommander) taken(sandbox string) string {
 //
 // The index holds one entry for a ref, and the start writes the create's there.
 // So a session of ref under another sandbox name, as a run with BRIG_NAME
-// leaves, refuses the create too: brig would forget that run's home.
+// leaves, refuses the create too: brig would forget that run's home. That name
+// is a person's own, and the reason goes to the Control Room, so only the
+// agent's log on this host says it.
 func (m *managedCommander) remembered(sandbox, ref string) string {
 	if other, ok := wrap.SandboxOfRef(ref); ok && other != sandbox {
-		return fmt.Sprintf("a session of %s is remembered on this host under the sandbox name %s and is not the Control Room's; "+
-			"it is not replaced, and nothing was started", ref, other)
+		m.logf("a session of %s is remembered under the sandbox name %s, so no sandbox %s is created", ref, other, sandbox)
+		return "a session of the create's sandbox_ref is remembered on this host under another sandbox name and is not the Control Room's; " +
+			"it is not replaced, and nothing was started"
 	}
 	if !m.othersSession(sandbox) {
 		return ""
