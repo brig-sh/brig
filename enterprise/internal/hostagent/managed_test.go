@@ -1043,6 +1043,9 @@ func (a *answerLog) PollCommandsWith(context.Context, []string) ([]controlroom.C
 	return nil, nil
 }
 
+// PollCommands lets an answerLog stand in for the host commander's client too.
+func (a *answerLog) PollCommands(context.Context) ([]controlroom.Command, error) { return nil, nil }
+
 func (a *answerLog) PostCommandResult(_ context.Context, id string, _ any) error {
 	a.ids = append(a.ids, id)
 	return nil

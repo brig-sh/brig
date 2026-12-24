@@ -392,18 +392,17 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 // beganAt. Should a power loss cut the write after the accepted line, the next
 // agent takes its time for the create's start, and a kill that came late is
 // still judged to be for this sandbox.
-func (m *managedCommander) endUnjournaled(r *runningCreate) {
+func (m *managedCommander) endUnjournaled(r *runningCreate) error {
 	if r == nil || r.accepted || !errors.Is(r.ended(), errCreateEnded) {
-		return
+		return nil
 	}
 	cmd := r.cmd
 	_, seen, err := m.journal.find(cmd.Command)
 	if err != nil {
-		m.logf("could not read the managed command journal: %s", cleanReason(err))
-		return
+		return err
 	}
 	if seen {
-		return
+		return nil
 	}
 	res := managedResult{Detail: errCreateEnded.Error() + "; nothing was started",
 		Result: managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}}
@@ -413,8 +412,7 @@ func (m *managedCommander) endUnjournaled(r *runningCreate) {
 	done.Time, done.State, done.Result = m.now().UTC(), managedDone, &res
 	// One append, so that a crash cannot leave the accepted line alone.
 	if err := m.journal.append(accepted, done); err != nil {
-		m.logf("could not write the managed command journal: %s", cleanReason(err))
-		return
+		return err
 	}
 	r.journaled, r.answer = &res, res.Detail
 	// Forgotten only once journaled, and only while no goroutine has it: one
@@ -424,6 +422,7 @@ func (m *managedCommander) endUnjournaled(r *runningCreate) {
 	if m.creating[cmd.Sandbox] == r && !m.inFlight[cmd.Command] {
 		delete(m.creating, cmd.Sandbox)
 	}
+	return nil
 }
 
 // endCreate ends the create, in progress or still waiting its turn, of the
@@ -611,7 +610,14 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	ended := m.endCreate(sandbox, raw)
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
-	m.endUnjournaled(ended)
+	if err := m.endUnjournaled(ended); err != nil {
+		// Answered now, the command would not be delivered again, and an
+		// agent started later would find no line for the create and boot it.
+		// Left unanswered, it is delivered again and ends the create then. The
+		// create stays ended in this agent's memory meanwhile.
+		m.logf("did not answer host command %s: could not read or write the managed command journal: %s", raw.ID, cleanReason(err))
+		return
+	}
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
 	// Judged again now that both locks are held, as for a managed command: see
