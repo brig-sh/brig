@@ -67,14 +67,17 @@
 // exec-supervisor. Its directory is exec/<command id>/ beside the journal.
 // The supervisor outlives the agent, so an exec survives a restart: the next
 // agent takes it up from the journal and the directory, and never runs it
-// again. While it runs it holds none of the locks and slots the other
-// commands need, and a stop or a remove of the sandbox ends it first. A
-// refusal of the host that ends the agent ends it too. It is answered with its
-// exit code and the last 32 KiB of its output, stdout and stderr merged. The output is not streamed while the command runs yet. An
-// environment value is checked against the digest the exec signed, goes to the
-// supervisor on its pipe and to hull in its environment, and the agent never
-// writes it to disk, a log or an answer. Where the command prints a value of 4
-// bytes or more as it is, the supervisor masks it.
+// again. While it runs it holds none of the locks and slots the other commands
+// need, and a stop or a remove of the sandbox ends it first. A refusal of the
+// host that ends the agent ends it too. It is answered with its exit code and
+// the last 32 KiB of its output, stdout and stderr merged. The output is not
+// streamed while the command runs yet. An environment value is checked against
+// the digest the exec signed, goes to the supervisor on its pipe and to hull in
+// its environment, and the agent writes it to no file, log or answer of its
+// own. The command's output can still hold one: the supervisor masks a value of
+// 4 bytes or more that the command prints as it is, and the output, which the
+// answer and the journal's done line carry, keeps a shorter value or one
+// printed encoded.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
