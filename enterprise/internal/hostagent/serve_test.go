@@ -434,6 +434,25 @@ func TestManagedLeaserKeepsTheGateOpenThroughARenewalWhenTheHostClockIsAhead(t *
 	}
 }
 
+// The monotonic clock stands still while the host sleeps, so the renewal is due
+// by the wall clock alone. No test can suspend the host: this one checks that a
+// receipt read from a clock with a monotonic reading leaves none in the time
+// the renewal is due, as Before compares by the wall clock then.
+func TestManagedLeaserRenewsByTheWallClock(t *testing.T) {
+	s := newServeEnv(t)
+	s.clock.t = time.Now()
+	if !strings.Contains(s.clock.now().String(), " m=") {
+		t.Fatal("the clock carries no monotonic reading, so this test shows nothing")
+	}
+	ml := s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+		t.Fatalf("no lease opened the gate: %v", err)
+	}
+	if due := ml.halfLife().String(); strings.Contains(due, " m=") {
+		t.Errorf("the renewal is due at %s, which has a monotonic reading", due)
+	}
+}
+
 // A lease an earlier agent kept has no time of receipt, so the agent that
 // starts with it renews it at half its lifetime from when it was issued.
 func TestServeRenewsAKeptLeaseFromItsIssue(t *testing.T) {
