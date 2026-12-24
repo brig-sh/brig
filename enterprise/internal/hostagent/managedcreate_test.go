@@ -3374,6 +3374,7 @@ func (c *createEnv) polledCommander(t *testing.T) *managedCommander {
 			nonces: hoststmt.NewFileNonceStore(filepath.Join(c.stateDir, hostlease.HostDirName), c.deployment)},
 		journal: newManagedJournal(c.stateDir, managedConnector), records: newSandboxRecords(c.stateDir, managedConnector),
 		pub: pub, expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: c.clock.now, logf: logf,
+		signalled: func() bool { return false },
 	}
 }
 
