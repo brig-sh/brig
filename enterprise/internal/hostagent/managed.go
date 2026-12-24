@@ -678,13 +678,21 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 	}
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
+	// held is whether the answer is held back though the command runs: see
+	// below.
+	held := false
 	if err := m.endUnjournaled(ended); err != nil {
-		// Answered now, the command would not be delivered again, and an
-		// agent started later would find no line for the create and boot it.
-		// Left unanswered, it is delivered again and ends the create then. The
-		// create stays ended in this agent's memory meanwhile.
+		// Answered now, the command would not be delivered to the next agent,
+		// which would find no line for the create and boot it. Left unanswered,
+		// it is delivered again and ends the create there too. It still runs
+		// when a sandbox of the name is on the host, or that cannot be told: a
+		// create that an earlier agent began may have booted it, and it would
+		// keep its credentials while the journal stays as it is.
 		m.logf("did not answer host command %s: could not read or write the managed command journal: %s", raw.ID, cleanReason(err))
-		return commandResult{}, false
+		if present, err := m.onHost(sandbox); err == nil && !present {
+			return commandResult{}, false
+		}
+		held = true
 	}
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
@@ -712,7 +720,8 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 	// under its id meanwhile. Should a second read fail, the command would be
 	// left unanswered though it took effect, and be refused as of an unknown
 	// sandbox when it is delivered again.
-	return m.host.decideAmended(raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) }), true
+	res = m.host.decideAmended(raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) })
+	return res, !held
 }
 
 // answerEnded is the journal line of a kill or a credential revoke that ended
