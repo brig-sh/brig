@@ -19,14 +19,19 @@ const sizeReadTimeout = 10 * time.Second
 // hostCPUs is the number of CPUs of this host. A variable so a test can pin it.
 var hostCPUs = goruntime.NumCPU
 
-// sizeAsked reports whether a size came from this run: a flag or a setting.
+// sizeAsked reports whether a size came from this command line's flag.
 //
-// The same line the network draws. The profile's mem and cpus, and a Brigfile
-// target's, are what a new sandbox boots with, not a request to resize one
-// that is up: a sandbox started with --cpus 4 and then run with no flag would
-// otherwise be restarted back down to the profile's figure.
+// The profile's mem and cpus, and a Brigfile target's, are what a new sandbox
+// boots with, not a request to resize one that is up: a sandbox started with
+// --cpus 4 and then run with no flag would otherwise be restarted back down to
+// the profile's figure.
+//
+// BRIG_MEM and BRIG_CPUS are defaults of the same kind, unlike BRIG_NETWORK.
+// A setting is exported in a shell and reaches every verb from it, so with
+// BRIG_CPUS=2 exported, a `brig sh` from a second terminal would restart, under
+// the agent, a sandbox started with --cpus 4. A flag is said for one command.
 func sizeAsked(origin string) bool {
-	return origin == "flag" || strings.HasPrefix(origin, "env ")
+	return origin == "flag"
 }
 
 // asksSize reports whether this run names the memory or the vCPUs.
@@ -114,9 +119,11 @@ func (c *Config) sizeUnread(vm runtime.VM) string {
 	if len(flags) == 0 {
 		return ""
 	}
-	asked := strings.Join(flags, " ")
+	// By stopCommand, not RawName: RawName is the session's label, which is
+	// empty for the agent's default session and is not a ref for a named one.
 	return notice.Newf("brig could not read the size of the running sandbox %s, so it keeps the size it has", c.VMName).
-		Note("its size is fixed when it boots. To boot it with %s, `brig stop %s` and run it again", asked, c.RawName).
+		Note("a sandbox's size is fixed when it boots").
+		Do("to boot it with "+strings.Join(flags, " ")+", stop it and run it again", c.stopCommand()).
 		String()
 }
 
@@ -127,11 +134,30 @@ func (c *Config) sizeUnread(vm runtime.VM) string {
 // share or a guest that does not answer. None of those is a request to resize
 // it, but the boot used to take the profile's figures, so a sandbox started
 // with --mem 8192 came back with the profile's memory after any of them.
+//
+// Into the boot's own figures, not into Mem and CPUs. Those are the size this
+// run resolved, and a Brigfile target's configuration digest is taken from
+// them after the boot. A target configured for 4 vCPUs on a 2-CPU host runs
+// with 2; a digest taken with the 2 kept here would match no later run of the
+// unchanged target, and each would be refused as a changed configuration.
 func (c *Config) keepRunningSize(vm runtime.VM) {
 	if !sizeAsked(c.origins.CPUs) && vm.CPUs > 0 {
-		c.CPUs = vm.CPUs
+		c.bootCPUs = vm.CPUs
 	}
 	if !sizeAsked(c.origins.Mem) && vm.MemMiB > 0 {
-		c.Mem = vm.MemMiB
+		c.bootMem = vm.MemMiB
 	}
+}
+
+// bootSize is the memory and vCPUs the boot is handed: Mem and CPUs, except
+// for a figure keepRunningSize kept from the sandbox the boot replaces.
+func (c *Config) bootSize() (mem, cpus int) {
+	mem, cpus = c.Mem, c.CPUs
+	if c.bootMem > 0 {
+		mem = c.bootMem
+	}
+	if c.bootCPUs > 0 {
+		cpus = c.bootCPUs
+	}
+	return mem, cpus
 }

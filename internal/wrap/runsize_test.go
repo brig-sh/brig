@@ -100,7 +100,7 @@ func TestARunAskingForAnotherMemoryAndVCPUsNamesBoth(t *testing.T) {
 	pinHostCPUs(t, 16)
 	c, live, errOut := sizedConfig(t, 2048, 2)
 	c.CPUs, c.origins.CPUs = 3, "flag"
-	c.Mem, c.origins.Mem = 3072, "env BRIG_MEM"
+	c.Mem, c.origins.Mem = 3072, "flag"
 
 	if err := c.EnsureRunning(creds.Set{}); err != nil {
 		t.Fatal(err)
@@ -175,27 +175,104 @@ func TestMoreVCPUsThanTheHostHasDoNotRestartEveryRun(t *testing.T) {
 // A runtime that cannot say what size the sandbox has is no reason to restart
 // it, since that would disconnect its other sessions on a guess. But the run
 // asked for a size, and returning in silence reads as a guest that has it.
+//
+// The way on names the sandbox by its ref. RawName is only the session's
+// label: `dev` for liveness@dev, which `brig stop dev` reads as an agent, and
+// empty for the agent's default session.
 func TestASizeThatCannotBeReadIsSaidAndNotRestarted(t *testing.T) {
-	live := &livenessRuntime{running: true}
-	c := livenessConfig(t, live)
-	profileSized(c)
-	var errOut bytes.Buffer
-	c.Err, c.Verbosity = &errOut, Normal
-	c.RawName = "claude@dev"
-	c.Mem, c.origins.Mem = 4096, "flag"
+	for _, tc := range []struct{ label, stop string }{
+		{"dev", "brig stop liveness@dev"},
+		{"", "brig stop liveness"},
+	} {
+		t.Run("label="+tc.label, func(t *testing.T) {
+			live := &livenessRuntime{running: true}
+			c := livenessConfig(t, live)
+			profileSized(c)
+			// What Load sets for liveness@<label>: the label, the slug the
+			// ref is made of, and the sandbox named after both.
+			c.RawName, c.Slug = tc.label, tc.label
+			if tc.label != "" {
+				c.VMName = "brig-liveness-" + tc.label
+			}
+			// A sandbox that is up was recorded when it booted.
+			c.rememberSession()
+			var errOut bytes.Buffer
+			c.Err, c.Verbosity = &errOut, Normal
+			c.Mem, c.origins.Mem = 4096, "flag"
+
+			if err := c.EnsureRunning(creds.Set{}); err != nil {
+				t.Fatal(err)
+			}
+			if live.stops != 0 || live.boots != 0 {
+				t.Errorf("a sandbox of unknown size was restarted on a guess (%d stops, %d boots)",
+					live.stops, live.boots)
+			}
+			out := errOut.String()
+			if !strings.Contains(out, "could not read the size of the running sandbox") {
+				t.Errorf("the run did not say the size it asked for was not applied:\n%s", out)
+			}
+			if !strings.Contains(out, "--mem 4096") || !strings.Contains(out, tc.stop) {
+				t.Errorf("the warning does not say %q to get the size:\n%s", tc.stop, out)
+			}
+			if strings.Contains(out, "brig stop ") && !strings.Contains(out, tc.stop) {
+				t.Errorf("the warning names a stop that is not the sandbox's ref:\n%s", out)
+			}
+		})
+	}
+}
+
+// BRIG_CPUS exported in a shell reaches every verb run from it. A sandbox
+// started with --cpus 4 must not be restarted under its agent by a flagless
+// `brig sh` from a second terminal that has BRIG_CPUS=2.
+func TestASettingDoesNotRestartARunningSandbox(t *testing.T) {
+	pinHostCPUs(t, 16)
+	c, live, errOut := sizedConfig(t, 4096, 4)
+	c.CPUs, c.origins.CPUs = 2, "env BRIG_CPUS"
+	c.Mem, c.origins.Mem = 2048, "env BRIG_MEM"
 
 	if err := c.EnsureRunning(creds.Set{}); err != nil {
 		t.Fatal(err)
 	}
 	if live.stops != 0 || live.boots != 0 {
-		t.Errorf("a sandbox of unknown size was restarted on a guess (%d stops, %d boots)", live.stops, live.boots)
+		t.Errorf("a size from a setting restarted the running sandbox (%d stops, %d boots)", live.stops, live.boots)
 	}
-	out := errOut.String()
-	if !strings.Contains(out, "could not read the size of the running sandbox") {
-		t.Errorf("the run did not say the size it asked for was not applied:\n%s", out)
+	if strings.Contains(errOut.String(), "this run asks for") {
+		t.Errorf("a size from a setting was put as a request to resize:\n%s", errOut.String())
 	}
-	if !strings.Contains(out, "--mem 4096") || !strings.Contains(out, "`brig stop claude@dev`") {
-		t.Errorf("the warning does not say how to get the size:\n%s", out)
+}
+
+// A restart that keeps the running size must leave the size this run resolved,
+// which a Brigfile target's configuration digest is taken from. A target
+// configured for 4 vCPUs runs with 2 on a 2-CPU host; recorded with 2, its
+// digest would match no later run of the unchanged target, and each would be
+// refused as a changed configuration.
+func TestARestartKeepingTheSizeLeavesTheConfigDigest(t *testing.T) {
+	pinHostCPUs(t, 2)
+	live := &livenessRuntime{running: true}
+	c := livenessConfig(t, live)
+	c.Mem, c.CPUs = 4096, 4
+	c.origins.Mem, c.origins.CPUs = "target dev", "target dev"
+	c.Runtime = &sizedPostureRuntime{
+		postureRuntime: &postureRuntime{livenessRuntime: live, booted: "isolated"},
+		mem:            3072,
+		cpus:           2,
+	}
+	c.Network = NetShared
+	before := c.ConfigDigest()
+
+	if err := c.EnsureRunning(creds.Set{}); err != nil {
+		t.Fatal(err)
+	}
+	if live.boots != 1 || live.spec.CPUs != 2 || live.spec.Mem != 3072 {
+		t.Fatalf("%d boots with %d vCPUs and %d MB, want the restart with the 2 and 3072 the sandbox had",
+			live.boots, live.spec.CPUs, live.spec.Mem)
+	}
+	if c.Mem != 4096 || c.CPUs != 4 {
+		t.Errorf("the run's size is %d MB and %d vCPUs after the restart, want the 4096 and 4 it resolved",
+			c.Mem, c.CPUs)
+	}
+	if after := c.ConfigDigest(); after != before {
+		t.Errorf("the configuration digest changed across a restart that kept the size: %s, was %s", after, before)
 	}
 }
 

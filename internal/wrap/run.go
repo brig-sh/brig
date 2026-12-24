@@ -660,6 +660,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// that derives them, so the spec that boots and the spec that was checked
 	// before the boot cannot disagree about any of them.
 	check := c.backendSpec(hypervisor)
+	mem, cpus := c.bootSize()
 	spec := runtime.RunSpec{
 		Name:     check.Name,
 		Hostname: guestHostname(check.Name, ws.dir),
@@ -686,8 +687,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// what this line asked for: the record is the sandbox's, and the boot
 		// is where it is made true again after a gateway that forgot it.
 		Publish: check.Publish,
-		Mem:     c.Mem,
-		CPUs:    c.CPUs,
+		Mem:     mem,
+		CPUs:    cpus,
 		// The workspace first, which is the guest's home, then this run's
 		// project if it named one. The host's agent configuration is copied
 		// into the workspace rather than mounted, so it needs no share of its
