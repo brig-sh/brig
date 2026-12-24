@@ -8,7 +8,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -754,6 +756,14 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		// that it was not and end its delivery. It is left unanswered, so the
 		// deployment delivers it again.
 		m.logf("did not run managed command %s: could not read the managed command journal: %s", id, cleanReason(err))
+		// An exec is answered failed instead: its values are handed out once,
+		// so a redelivery could not run it, and would be answered that a
+		// variable is missing. One that was started before has a directory. It
+		// needs no values, and may have run, so it is left as the others are.
+		if _, statErr := os.Lstat(m.journal.execDir(id)); cmd.Kind == hoststmt.ManagedExec && errors.Is(statErr, fs.ErrNotExist) {
+			m.post(ctx, id, managedResult{Detail: errJournalUnread.Error(), Result: record})
+			return false
+		}
 		return true
 	}
 	if seen && prev.State == managedDone && prev.Result != nil {

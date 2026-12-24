@@ -1087,6 +1087,57 @@ func TestManagedJournalReadErrorIsNotAnswered(t *testing.T) {
 	}
 }
 
+// An exec whose journal cannot be read is answered failed at once, since a
+// later delivery would not carry its values, and nothing is run or journaled
+// for it. One that an earlier delivery started may have run, so it is left
+// unanswered, and gets its stored result once the journal reads.
+func TestManagedExecWithAnUnreadableJournalIsAnswered(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		t.Run(fmt.Sprintf("started before %v", started), func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			client := &answerLog{}
+			mc := m.bareCommander(t, client)
+			mc.supervisor = func(string, string) ([]string, error) {
+				t.Error("the exec was run")
+				return nil, errors.New("not run")
+			}
+			cmd := m.managedNamed(cid("c1"), hoststmt.ManagedExec, "build-1")
+			stored := managedResult{Confirmed: true, Detail: "stored"}
+			id := cid("other")
+			if started {
+				id = cid("c1")
+				if err := os.MkdirAll(mc.journal.execDir(id), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mc.journal.append(managedEntry{ID: id, State: managedDone,
+				NotAfter: m.clock.now().Add(10 * time.Minute), Result: &stored}); err != nil {
+				t.Fatal(err)
+			}
+			reads := mc.journal.scan
+			failsPartway(mc.journal, 0)
+			mc.handle(t.Context(), cmd)
+			if lines := managedJournalLines(t, m.stateDir); len(lines) != 1 {
+				t.Errorf("journal = %+v, want nothing new", lines)
+			}
+			if !started {
+				if rs := client.results; len(rs) != 1 || rs[0].Confirmed || rs[0].Detail != errJournalUnread.Error() || rs[0].Result.Nonce == "" {
+					t.Errorf("answered %+v, want failed for the journal", rs)
+				}
+				return
+			}
+			if len(client.ids) != 0 {
+				t.Errorf("answered %+v, want no answer for an exec that may have run", client.results)
+			}
+			mc.journal.scan = reads
+			mc.handle(t.Context(), cmd)
+			if rs := client.results; len(rs) != 1 || rs[0] != stored {
+				t.Errorf("then answered %+v, want the stored result", rs)
+			}
+		})
+	}
+}
+
 // answerLog is a managedClient that keeps the id of each result posted, and
 // each managed result.
 type answerLog struct {
