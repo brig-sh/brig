@@ -141,6 +141,61 @@ func TestLoginSaysWhenAnotherConnectorHoldsTheHostName(t *testing.T) {
 	}
 }
 
+// A URL argument chooses the deployment of the login alone. When the other
+// commands use another one, brig login says so after the enrollment.
+func TestLoginSaysWhichDeploymentRunsUse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// env is BRIG_NOFIRE_URL; URL in it stands for the deployment's URL.
+		env  string
+		want bool
+	}{
+		{"BRIG_NOFIRE_URL is unset", "", true},
+		{"BRIG_NOFIRE_URL names another deployment", "https://other.example", true},
+		{"BRIG_NOFIRE_URL does not parse", "http://[bad", true},
+		{"BRIG_NOFIRE_URL names the deployment", "URL", false},
+		{"BRIG_NOFIRE_URL normalises to the deployment", "URL/", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loginHost(t)
+			s := fakeDeployment(t, fakeas.Options{Extra: enrollRoute(200, enrollAnswer(t), nil)})
+			t.Setenv("BRIG_NOFIRE_URL", strings.Replace(tc.env, "URL", s.URL, 1))
+			var out bytes.Buffer
+			if err := loginCmd(&out, []string{s.URL, "--device"}); err != nil {
+				t.Fatal(err)
+			}
+			want := "Host test-host now reports to " + s.URL + ".\n"
+			if tc.want {
+				want += "Other brig commands, runs included, use BRIG_NOFIRE_URL, else https://my.nofire.ai. Set BRIG_NOFIRE_URL=" + s.URL + " for runs to ask this deployment for a lease.\n"
+			}
+			if !strings.HasSuffix(out.String(), want) {
+				t.Errorf("out = %q, want it to end with %q", out.String(), want)
+			}
+			if !tc.want && strings.Contains(out.String(), "Other brig commands") {
+				t.Errorf("out = %q, want no line about other commands", out.String())
+			}
+		})
+	}
+}
+
+// A login to the default deployment prints no such line, whatever
+// BRIG_NOFIRE_URL names. No test signs in to the real default, so this asks
+// the function that prints the line.
+func TestLoginToTheDefaultSaysNothingAboutRuns(t *testing.T) {
+	for _, env := range []string{"", "https://other.example"} {
+		t.Setenv("BRIG_NOFIRE_URL", env)
+		d, err := nofireauth.ParseDeployment("https://my.nofire.ai")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		sayOthersUse(&out, d)
+		if out.Len() != 0 {
+			t.Errorf("BRIG_NOFIRE_URL=%q: printed %q", env, out.String())
+		}
+	}
+}
+
 // The host name is the server's text. It reaches the terminal cleaned.
 func TestLoginPrintsTheServersHostNameCleaned(t *testing.T) {
 	loginHost(t)
