@@ -440,8 +440,11 @@ type statusDTO struct {
 	KeyGone      bool   `json:"key_gone,omitempty"`
 	KeyUnchecked string `json:"key_unchecked,omitempty"`
 	// LastCommand is the last containment command the agent took or refused.
-	LastCommand *CommandFields `json:"last_command,omitempty"`
-	Lease       *LeaseFields   `json:"lease,omitempty"`
+	// LastCommandUnread is why status could not tell: the command journal could
+	// not be read. The agent decides no kill or credential revoke then.
+	LastCommand       *CommandFields `json:"last_command,omitempty"`
+	LastCommandUnread string         `json:"last_command_unread,omitempty"`
+	Lease             *LeaseFields   `json:"lease,omitempty"`
 }
 
 // CommandFields is one line of the command journal as status shows it. Of a
@@ -460,22 +463,25 @@ type CommandFields struct {
 // the host enrolled, its text cleaned: a refused command's fields are whatever
 // its sender wrote. The journal names a deployment by its URL, and after a
 // logout and login the URL may serve another deployment, whose status must not
-// show the commands of the one before.
-func lastCommand(deployment string, enrolledAt time.Time) *CommandFields {
+// show the commands of the one before. unread is why the journal could not be
+// read, cleaned too, or empty. There is no last command then, rather than one
+// that a line past the failure may have followed.
+func lastCommand(deployment string, enrolledAt time.Time) (last *CommandFields, unread string) {
 	ls, err := openLeases()
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	// Status shows no last command when the journal cannot be read, rather
-	// than one that a line past the failure may have followed.
 	e, ok, err := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment, enrolledAt)
-	if err != nil || !ok {
-		return nil
+	if err != nil {
+		return nil, clean(err.Error())
+	}
+	if !ok {
+		return nil, ""
 	}
 	return &CommandFields{
 		Op: clean(e.Op), Sandbox: clean(e.Sandbox), IssuedBy: clean(e.IssuedBy),
 		Time: e.Time.UTC().Format(time.RFC3339), Outcome: clean(e.Outcome), Reason: clean(e.Reason),
-	}
+	}, ""
 }
 
 // agentFields reads the reporting agent's state for a deployment: whether an
@@ -534,6 +540,7 @@ func statusCmd(out io.Writer, args []string) error {
 			revokedAt = rec.RevokedAt.UTC().Format(time.RFC3339)
 		}
 		running, lastReport, stopped := agentFields(d.String())
+		last, unread := lastCommand(d.String(), rec.EnrolledAt)
 		ar := running
 		dto = statusDTO{
 			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
@@ -541,7 +548,7 @@ func statusCmd(out io.Writer, args []string) error {
 			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm,
 			ReportingKeyID: rec.ReportingKeyID, ReportingCustody: rec.ReportingCustody,
 			RevokedAt: revokedAt, AgentRunning: &ar, AgentLastReport: lastReport, AgentStopped: clean(stopped),
-			Contain: rec.Contain, LastCommand: lastCommand(d.String(), rec.EnrolledAt),
+			Contain: rec.Contain, LastCommand: last, LastCommandUnread: unread,
 			Lease: &lf,
 		}
 		if rec.Managed {
@@ -647,6 +654,9 @@ func statusCmd(out io.Writer, args []string) error {
 			outcome += " (" + c.Reason + ")"
 		}
 		row("Last command", fmt.Sprintf("%s %s by %s at %s: %s", c.Op, c.Sandbox, c.IssuedBy, c.Time, outcome))
+	}
+	if dto.LastCommandUnread != "" {
+		row("Last command", "not known: the host command journal could not be read: "+dto.LastCommandUnread)
 	}
 	row("Lease state", lf.State)
 	row("Lease expiry", lf.Expiry)
