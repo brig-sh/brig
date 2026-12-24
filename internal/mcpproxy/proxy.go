@@ -595,7 +595,12 @@ func (x *exchange) relay(resp *http.Response, rpcMethod string, value []byte) {
 	if err != nil {
 		if resp.StatusCode >= 300 {
 			// An error status carries its meaning without the body, which
-			// the filter could not judge.
+			// the filter could not judge. A body that the end of the call
+			// cut was not read, which is a failed answer: the guest gets
+			// the same status, and the record says error.
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				x.rec.Verdict = VerdictError
+			}
 			h.Del("Content-Type")
 			x.writeHeader(resp.StatusCode)
 			return
