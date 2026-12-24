@@ -1042,6 +1042,7 @@ func (m *managedCmdEnv) bareCommander(t *testing.T, client managedClient) *manag
 		client: client, journal: newManagedJournal(m.stateDir, managedConnector), pub: pub,
 		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
 		permitted: func() bool { return true },
+		signalled: func() bool { return false },
 		records:   newSandboxRecords(m.stateDir, managedConnector),
 		boot:      func(sandbox string) bootInfo { return m.cfg.boots()[sandbox] },
 	}
@@ -1953,6 +1954,66 @@ func TestManagedHostCommandQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
 			if r.id == id {
 				t.Errorf("%s was answered %s", id, r.raw)
 			}
+		}
+	}
+}
+
+// Kills and credential revokes that wait their turn when the agent ends for a
+// reason other than a signal, here a stop marker, are run and journaled: no
+// next agent may come, and the sandbox would keep its credentials.
+func TestManagedHostCommandQueuedWhenTheAgentEndsWithNoSignalIsRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	first := m.killOf(t, "running", managedSandbox)
+	started, release := make(chan struct{}, 3), make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(release) })
+	var ran atomic.Int32
+	op := func(state string) readBack {
+		ran.Add(1)
+		started <- struct{}{}
+		<-release
+		return readBack{State: state, Confirmed: true}
+	}
+	m.cfg.contain.kill = func(string) readBack { return op(stateStopped) }
+	m.cfg.contain.revoke = func(string, string) readBack { return op(stateRevoked) }
+	// The command loop alone sleeps with its context.
+	var loopOver atomic.Bool
+	m.cfg.contain.sleep = func(ctx context.Context, _ time.Duration) bool {
+		context.AfterFunc(ctx, func() { loopOver.Store(true) })
+		return sleepCtx(ctx, time.Millisecond)
+	}
+	m.deliver(first)
+	done, _ := m.start(t)
+	// Before the agent's own cleanup, which waits for the kill.
+	defer letGo()
+	if !waitFor(t, func() bool { return len(started) == 1 }) {
+		t.Fatalf("the first kill did not start:\n%s", m.out)
+	}
+	queued := []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials}
+	for _, name := range queued {
+		stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": name})
+		m.deliver(delivered(name, stmt, m.signer.Sign(stmt)))
+	}
+	// Many polls' time for both to reach their locks.
+	settled := m.polls() + 50
+	if !waitFor(t, func() bool { return m.polls() >= settled }) {
+		t.Fatalf("the commands were not queued:\n%s", m.out)
+	}
+	if err := hostlease.WriteStopMarker(m.stateDir, m.deployment, "logged out", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(t, loopOver.Load) {
+		t.Fatalf("the stop marker did not end the agent:\n%s", m.out)
+	}
+	letGo()
+	if err := ended(t, done); err == nil {
+		t.Error("the agent returned nil, as for a signal")
+	}
+	if n := ran.Load(); n != 3 {
+		t.Errorf("%d commands ran, want the one started and the two queued\n%s", n, m.out)
+	}
+	for _, id := range queued {
+		if e, ok := commandOf(t, m.stateDir, m.deployment, id); !ok || e.Outcome != OutcomeConfirmed {
+			t.Errorf("%s was journaled %+v (%v), want it confirmed", id, e, ok)
 		}
 	}
 }

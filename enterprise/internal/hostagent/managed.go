@@ -130,6 +130,10 @@ type managedCommander struct {
 	// asked again, from the command's goroutine, once a command holds its
 	// locks.
 	permitted func() bool
+	// signalled reports whether a signal told the agent to stop. The ctx of run
+	// does not say so: it also ends when the main loop does for another reason,
+	// such as a logout, after which no next agent may come.
+	signalled func() bool
 	// ready is closed once the first report went out.
 	ready <-chan struct{}
 	// askLease makes the managed leaser ask for a lease at its next step.
@@ -672,7 +676,7 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 // and posts its result once both locks are released, so that no other command
 // waits for the deployment to answer: see handleManaged.
 func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Command, stmt []byte) {
-	if res, ok := m.answerHost(ctx, raw, stmt); ok {
+	if res, ok := m.answerHost(raw, stmt); ok {
 		m.host.post(ctx, raw.ID, res)
 	}
 }
@@ -680,7 +684,7 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 // answerHost decides and journals a kill or a credential revoke once it is its
 // turn, and returns the result to post. ok is false when the command is left
 // unanswered, for its next delivery.
-func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Command, stmt []byte) (res commandResult, ok bool) {
+func (m *managedCommander) answerHost(raw controlroom.Command, stmt []byte) (res commandResult, ok bool) {
 	// The lock is keyed by what the statement claims, before it is verified;
 	// it only orders work, and host verifies before it acts.
 	sandbox := peekClaim(stmt).Sandbox
@@ -741,14 +745,17 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 		m.logf("did not run host command %s: the managed lease no longer allows it", raw.ID)
 		return commandResult{}, false
 	}
-	// The agent was told to stop while the command waited its turn. run waits
-	// for every command, so without this each one queued would still run, one
-	// after the other. The deployment delivers it again to the next agent. One
-	// that ended a create goes on: it has taken effect, and the next agent,
-	// which finds neither the create nor its sandbox, would refuse it as of an
-	// unknown sandbox. Its journal line does not depend on ctx, and answers it
-	// when it is delivered again if ctx cuts off the post of its result.
-	if ctx.Err() != nil && ended == nil {
+	// A signal told the agent to stop while the command waited its turn. run
+	// waits for every command, so without this each one queued would still run,
+	// one after the other. The deployment delivers it again to the next agent.
+	// When the agent ends for another reason the command runs: no next agent
+	// may come, and the sandbox would keep its credentials. One that ended a
+	// create goes on after a signal too: it has taken effect, and the next
+	// agent, which finds neither the create nor its sandbox, would refuse it as
+	// of an unknown sandbox. Its journal line does not depend on the ctx of
+	// run, and answers it when it is delivered again if that ctx cuts off the
+	// post of its result.
+	if ended == nil && m.signalled() {
 		m.logf("did not run host command %s: the agent is stopping", raw.ID)
 		return commandResult{}, false
 	}
