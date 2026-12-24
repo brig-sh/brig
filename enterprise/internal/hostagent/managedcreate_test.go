@@ -3206,6 +3206,67 @@ func TestManagedKilledCreateWithAnUnreadJournalIsNotBootedByTheNextAgent(t *test
 	}
 }
 
+// A kill that ends a create left for its next delivery is neither journaled
+// nor answered when the create's done line cannot be written: the next agent
+// would find no line for the create and boot it. The create stays ended, and
+// the kill is delivered again, to this agent or to the next one, which then
+// ends the create before it boots.
+func TestManagedKillIsNotAnsweredWhenTheCreateItEndedCannotBeJournaled(t *testing.T) {
+	for _, restarted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restarted %v", restarted), func(t *testing.T) {
+			c := newCreateEnv(t)
+			client, kills := &answerLog{}, &resultLog{}
+			agent := func() *managedCommander {
+				m := c.polledCommander(t)
+				m.client, m.host.client, m.permitted = client, kills, func() bool { return true }
+				m.host.live = func(string) (time.Time, bool) { return time.Time{}, false }
+				m.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+				// A create that runs looks for its policy in the lease first.
+				m.lease = func() (hostlease.ManagedLease, bool) {
+					t.Error("the create was run")
+					return hostlease.ManagedLease{}, false
+				}
+				m.newLease = func(context.Context) (hostlease.ManagedLease, error) {
+					return hostlease.ManagedLease{}, errors.New("no lease")
+				}
+				return m
+			}
+			m := agent()
+			if err := m.journal.append(managedEntry{ID: cid("c0"), State: managedDone}); err != nil {
+				t.Fatal(err)
+			}
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			kill := c.kill(t, "k1")
+			// Neither a read nor an append works while this holds.
+			restore := blockJournalWrites(t, m.journal)
+			m.registerCreates([]controlroom.Command{create})
+			r := m.createOf(managedSandbox)
+			m.handle(t.Context(), kill)
+			if _, ok := commandOf(t, c.stateDir, c.deployment, "k1"); ok || len(kills.results) != 0 {
+				t.Errorf("the kill was journaled %v and answered %+v, want neither", ok, kills.results)
+			}
+			if r == nil || !errors.Is(r.ended(), errCreateEnded) || m.createOf(managedSandbox) != r {
+				t.Fatalf("the create is %+v, want it noted still, and ended", r)
+			}
+			restore()
+
+			if restarted {
+				m = agent()
+			}
+			m.registerCreates([]controlroom.Command{create, kill})
+			m.handle(t.Context(), kill)
+			if rs := kills.results; len(rs) != 1 || !rs[0].Confirmed {
+				t.Errorf("the kill delivered again was answered %+v, want confirmed", rs)
+			}
+			m.dispatch(t.Context(), create)
+			m.wg.Wait()
+			if rs := client.results; len(rs) != 1 || rs[0].Confirmed || !strings.Contains(rs[0].Detail, errCreateEnded.Error()) {
+				t.Errorf("the create was answered %+v, want failed for the kill", rs)
+			}
+		})
+	}
+}
+
 // A create noted while its journal could not be read, that the journal turns
 // out to hold as accepted, is not journaled as done when a kill ends it: what
 // it booted may be there, and only reconcileCreate removes that.
