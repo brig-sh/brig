@@ -147,13 +147,18 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 // host process loads or behaves. A value reaches the guest through hull's own
 // environment on the host, so such a name would act on hull too: an
 // LD_PRELOAD could load a library the guest wrote into a host process. The
-// names the runtime reads for itself, such as HOME, are not repeated here:
+// CONTAINERD_, ROOTLESSKIT_ and CNI names below say which containerd daemon,
+// namespace, rootless state and CNI config hull uses, so an exec value under
+// one of them would send hull to a sandbox the agent never created or checked.
+// The names the runtime reads for itself, such as HOME, are not repeated here:
 // see ReadsForItself.
 func changesHostProcess(name string) bool {
 	switch name {
 	case "GLIBC_TUNABLES",
 		"GODEBUG", "GOTRACEBACK", "GOGC", "GOMEMLIMIT", "GOMAXPROCS",
-		"SSL_CERT_FILE", "SSL_CERT_DIR":
+		"SSL_CERT_FILE", "SSL_CERT_DIR",
+		"CONTAINERD_NAMESPACE", "CONTAINERD_ADDRESS", "ROOTLESSKIT_STATE_DIR",
+		"CNI_PATH", "NETCONFPATH":
 		return true
 	}
 	// Programs read the proxy settings in either case.
