@@ -482,7 +482,8 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time, relaxed
 		// reads it always knows the sandbox may hold it: one that read its
 		// view before the line and then saw the relaxation end is told at
 		// its next step, and reverts it. A line that could not be written
-		// would leave the swap unknown to every agent, so there is no swap.
+		// would leave the swap unknown to every agent, so there is no swap,
+		// and settleRoutes ends the routes for the same reason.
 		switch {
 		case rel != nil && err != nil:
 			fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s because the run journal could not be written, so it runs under the base policy\n",
@@ -521,6 +522,12 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time, relaxed
 // that keeps the agent from starting, leaves no agent to do either, and the
 // relaxation would hold until not_after whatever the deployment decides. The
 // run stays on the base policy then.
+//
+// Each line says what stays on the base policy. settleRoutes makes the same
+// checks of the kept lease and the agent, so where one of them fails it ends
+// the routes too, and the line names the whole run. It does not ask for the
+// runtime, so where only that is missing the routes stay in force, and the
+// line names the egress alone.
 func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, any) {
 	if d.Lease == nil || d.Lease.ActiveRelaxation(r.now()) == nil {
 		return nil, nil
@@ -554,7 +561,7 @@ func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, 
 	// its binary: the time between the line and the swap stays short.
 	rt, err := find()
 	if err != nil {
-		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s (%s), so it runs under the base policy\n",
+		fmt.Fprintf(r.out(), "brig: the relaxed egress of %s was not applied to %s (%s), so its egress stays on the base policy\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
 		return nil, nil
 	}
@@ -562,13 +569,15 @@ func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, 
 }
 
 // swap puts rel in force on sandbox through rt, after its journal line was
-// written. A runtime that cannot swap leaves the run on the base policy and
+// written. A runtime that cannot swap leaves the egress on the base policy and
 // says so: a run never gets relaxed egress the host could not revert. The
-// line then names a relaxation the sandbox does not hold, and the agent's
-// revert of it puts back the base the sandbox already has.
+// routes of rel do not need the swap and stay in force, so what is printed
+// names the egress alone. The journal line then names a relaxation whose
+// egress the sandbox does not hold, and the agent's revert of it puts back
+// the base the sandbox already has.
 func (r *Runner) swap(rt any, sandbox string, rel *Relaxation) bool {
 	if err := SwapRelaxation(rt, sandbox, rel); err != nil {
-		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s (%s), so it runs under the base policy\n",
+		fmt.Fprintf(r.out(), "brig: the relaxed egress of %s was not applied to %s (%s), so its egress stays on the base policy\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
 		return false
 	}

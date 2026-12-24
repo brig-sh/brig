@@ -510,7 +510,16 @@ capability and no stop marker stands for the reporting agent, since only that
 agent can end a relaxation early. Otherwise the run stays on the base policy,
 and Brig prints one line that says the relaxation was not applied and why.
 The run writes its `runs.jsonl` line, which names the relaxation, before the
-swap. If that line cannot be written, there is no swap.
+swap. If that line cannot be written, there is no swap, and Brig ends the
+relaxation's routes and prints that the run is on the base policy.
+
+If only the swap is not possible, because the runtime cannot be found or
+refuses it, the relaxation's routes still apply. The line then names the egress
+alone:
+
+```
+brig: the relaxed egress of <id> was not applied to <sandbox> (<reason>), so its egress stays on the base policy
+```
 
 While a sandbox is live and the kept lease carries a relaxation, or a request
 this host filed has not ended and no lease carries it yet, the reporting agent
