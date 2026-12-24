@@ -4,6 +4,7 @@
 package hostagent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -60,8 +61,26 @@ type renewer struct {
 	off     bool
 	backoff time.Duration
 	nextTry time.Time
-	// lastFetch is when the last renewal was answered with a lease.
+	// lastFetch is when the last renewal was answered with a lease, on the
+	// host's wall clock, and fetched is the statement of that lease. A run can
+	// have replaced the kept lease since, and lastFetch is not when the host
+	// received that one.
 	lastFetch time.Time
+	fetched   []byte
+}
+
+// halfLife is when kept is renewed: midway between its receipt and its expiry,
+// both read on the host's clock, as managedLeaser.halfLife has it. Counted from
+// the server's IssuedAt with the host's clock ahead by more than half the
+// lifetime, each fresh lease was already past its half life, and the renewer
+// asked for another on every tick. A lease this renewer did not fetch has no
+// known time of receipt, so IssuedAt stands in until the next renewal.
+func (r *renewer) halfLife(kept hostlease.Lease) time.Time {
+	from := kept.IssuedAt
+	if !r.lastFetch.IsZero() && bytes.Equal(kept.Statement, r.fetched) {
+		from = r.lastFetch
+	}
+	return from.Add(kept.ExpiresAt.Sub(from) / 2)
 }
 
 // step renews the kept lease when a sandbox is live and half its lifetime has
@@ -79,7 +98,7 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 		// expiry there is nothing left to keep alive.
 		return false
 	}
-	half := kept.IssuedAt.Add(kept.ExpiresAt.Sub(kept.IssuedAt) / 2)
+	half := r.halfLife(kept)
 	pending, isPending := "", false
 	if r.stateDir != "" {
 		var aged bool
@@ -129,7 +148,9 @@ func (r *renewer) step(ctx context.Context, now time.Time, rec hostlease.HostRec
 	}
 	switch {
 	case err == nil:
-		r.backoff, r.nextTry, r.lastFetch = 0, time.Time{}, now
+		// Round strips the monotonic reading, which stands still while the
+		// host sleeps, so a renewal that came due in a suspend is not late.
+		r.backoff, r.nextTry, r.lastFetch, r.fetched = 0, time.Time{}, now.Round(0), fresh.Statement
 		r.logf("renewed the lease until %s", fresh.ExpiresAt.UTC().Format(time.RFC3339))
 		if isPending {
 			r.settlePending(ctx, rec, tok.Token, pending, fresh)
