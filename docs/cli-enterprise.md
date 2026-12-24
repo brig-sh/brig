@@ -1100,9 +1100,10 @@ sets `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered failed: Brig can
 pass those to the runtime only on its command line.
 An exec that sets a name that changes how a host process runs is answered
 failed too, because a value reaches the guest through hull's environment on
-the host. Those names are the ones that start with `LD_`, `DYLD_`, `HULL_`,
-`BRIG_` or `MALLOC_`, and `GLIBC_TUNABLES`, `GODEBUG`, `GOTRACEBACK`, `GOGC`,
-`GOMEMLIMIT`, `GOMAXPROCS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and
+the host. Those names are the ones that start with `LD_`, `DYLD_`, `HULL_` or
+`BRIG_`, or with `MALLOC` in any letter case, and `GLIBC_TUNABLES`, `GODEBUG`,
+`GOTRACEBACK`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS`, `SSL_CERT_FILE` and
+`SSL_CERT_DIR`, and
 `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` in any letter case.
 The names that choose which containerd, namespace, rootless state and CNI
 config hull uses are refused too: `CONTAINERD_NAMESPACE`, `CONTAINERD_ADDRESS`,

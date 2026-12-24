@@ -330,6 +330,7 @@ func TestManagedExecRefusesNamesThatChangeAHostProcess(t *testing.T) {
 	for _, name := range []string{
 		"LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "HULL_BOOT_ASSETS", "HULL_REGISTRY_TOKEN",
 		"BRIG_ENV_ARGV", "MALLOC_CONF", "MALLOC_ARENA_MAX", "GLIBC_TUNABLES",
+		"MallocStackLogging", "MallocStackLoggingDirectory", "MallocLogFile",
 		"GODEBUG", "GOTRACEBACK", "GOGC", "GOMEMLIMIT", "GOMAXPROCS",
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
 		"http_proxy", "https_proxy", "no_proxy", "all_proxy", "Https_Proxy",
