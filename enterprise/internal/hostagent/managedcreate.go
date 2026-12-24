@@ -510,8 +510,8 @@ func (m *managedCommander) taken(sandbox string) string {
 // is a person's own, and the reason goes to the Control Room, so only the
 // agent's log on this host says it.
 func (m *managedCommander) remembered(sandbox, ref string) string {
-	if other, ok := wrap.SandboxOfRef(ref); ok && other != sandbox {
-		m.logf("a session of %s is remembered under the sandbox name %s, so no sandbox %s is created", ref, other, sandbox)
+	if rec, ok := wrap.RecordedSandbox(ref); ok && rec.Sandbox != sandbox {
+		m.logf("a session of %s is remembered under the sandbox name %s, so no sandbox %s is created", ref, rec.Sandbox, sandbox)
 		return "a session of the create's sandbox_ref is remembered on this host under another sandbox name and is not the Control Room's; " +
 			"it is not replaced, and nothing was started"
 	}
