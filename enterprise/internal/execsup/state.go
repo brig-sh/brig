@@ -35,7 +35,8 @@ const failNotStarted = "the command could not be started"
 var ErrUsed = errors.New("execsup: the directory already holds a command")
 
 // Outcome is exit.json. ExitCode is 124 after the timeout, 143 after SIGTERM,
-// and -1 with Failure set when the command could not be started.
+// and -1 with Failure set when the command could not be started, a SIGTERM
+// that came before it was included.
 type Outcome struct {
 	ExitCode  int       `json:"exit_code"`
 	StartedAt time.Time `json:"started_at"`

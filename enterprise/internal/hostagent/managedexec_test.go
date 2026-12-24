@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -607,6 +608,56 @@ func TestManagedExecWithNoOutcomeIsNotConfirmed(t *testing.T) {
 		r := x.results()[0]
 		checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, stmt))
 		if r.payload.Detail != "the supervisor ended before it started the command, so nothing was run" {
+			t.Errorf("detail = %q", r.payload.Detail)
+		}
+		if got := x.hull.execs(t); len(got) != 0 {
+			t.Errorf("hull ran %q", got)
+		}
+	})
+	t.Run("stopped before it started", func(t *testing.T) {
+		if goruntime.GOOS != "linux" {
+			// The stop is timed by hull's version question, and only a Linux
+			// host asks it before the command runs.
+			t.Skip("only a Linux host asks hull for its version")
+		}
+		x := newExecEnv(t)
+		// The stop comes while the supervisor asks hull for its version, before
+		// it runs the command. The script waits for it, for at most 10 s.
+		asked := filepath.Join(t.TempDir(), "asked")
+		script := `#!/bin/sh
+if [ "$1" = --version ]; then
+	: > '` + asked + `'
+	i=0; until [ -e '` + asked + `.go' ] || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done
+	echo "hull version 0.1.0-rc40 (go1.26.4, linux/amd64)"; exit 0
+fi
+echo "$*" >> '` + x.hull.calls + `'
+`
+		if err := os.WriteFile(x.hull.bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd, stmt := x.execCommand(cid("e1"), execArgsOf(600, nil, "true"))
+		x.deliver(cmd)
+		done, cancel := x.start(t)
+		if !waitFor(t, func() bool { _, err := os.Stat(asked); return err == nil }) {
+			t.Fatalf("the supervisor did not ask for hull's version\n%s", x.out)
+		}
+		if err := execsup.Stop(x.dir(cid("e1"))); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond) // for the signal to be delivered
+		if err := os.WriteFile(asked+".go", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !waitFor(t, x.answered(cid("e1"))) {
+			t.Fatalf("not answered\n%s", x.out)
+		}
+		cancel()
+		if err := ended(t, done); err != nil {
+			t.Fatal(err)
+		}
+		r := x.results()[0]
+		checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, stmt))
+		if !strings.Contains(r.payload.Detail, "could not be started") {
 			t.Errorf("detail = %q", r.payload.Detail)
 		}
 		if got := x.hull.execs(t); len(got) != 0 {
