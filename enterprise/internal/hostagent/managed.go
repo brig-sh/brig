@@ -688,7 +688,15 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 		m.logf("did not run host command %s: the agent is stopping", raw.ID)
 		return
 	}
-	m.host.handleAmended(ctx, raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) })
+	if ended == nil {
+		m.host.handle(ctx, raw)
+		return
+	}
+	// endCreate has read the journal for it, and no other command writes a line
+	// under its id meanwhile. Should a second read fail, the command would be
+	// left unanswered though it took effect, and be refused as of an unknown
+	// sandbox when it is delivered again.
+	m.host.decideAmended(ctx, raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) })
 }
 
 // answerEnded is the journal line of a kill or a credential revoke that ended
