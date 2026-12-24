@@ -1107,6 +1107,81 @@ func cutServerOfLength(t *testing.T, p *Proxy, tgt Target, held string, length i
 	return s
 }
 
+// answerServer is a guest-facing server whose upstream answers with what
+// answer returns. cut ends the call, as a revoke ends the call of a grant.
+func answerServer(t *testing.T, p *Proxy, tgt Target, answer func(cut func()) *http.Response) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		p.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return answer(cancel), nil
+		})
+		p.Serve(w, r.WithContext(ctx), tgt)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// An error answer in JSON whose body the end of its call cut was not read.
+// The guest gets the status without a body, as for a body that could not be
+// judged, and the record is an error and not a forwarded call.
+func TestServeAnErrorAnswerCutByTheEndOfItsCallIsRecordedAsAnError(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	s := answerServer(t, p, tgt, func(cut func()) *http.Response {
+		h := http.Header{}
+		h.Set("Content-Type", "application/json")
+		return &http.Response{StatusCode: http.StatusInternalServerError, Header: h, ContentLength: -1,
+			Body: &endedByTheCut{held: strings.NewReader(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,`), cut: cut}}
+	})
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status = %d, want the upstream's 500", resp.StatusCode)
+	}
+	if body, _ := io.ReadAll(resp.Body); len(body) != 0 {
+		t.Errorf("the guest got %q of a body that was cut", body)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict != VerdictError {
+			t.Errorf("record = %+v, want error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
+// An error answer whose body arrived whole but cannot be judged is still a
+// forwarded call: its status reached the guest, and nothing was cut.
+func TestServeAnErrorAnswerThatCannotBeJudgedIsStillForwarded(t *testing.T) {
+	u := newUpstream(t, jsonResult(`{}`))
+	p, tgt, a := setup(u, defaultCreds())
+	a.done = make(chan Record, 4)
+	s := answerServer(t, p, tgt, func(func()) *http.Response {
+		h := http.Header{}
+		h.Set("Content-Type", "text/plain")
+		return &http.Response{StatusCode: http.StatusInternalServerError, Header: h, ContentLength: -1,
+			Body: io.NopCloser(strings.NewReader("upstream is down"))}
+	})
+	resp := guestPost(t, s.URL, callEcho)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status = %d, want the upstream's 500", resp.StatusCode)
+	}
+	if body, _ := io.ReadAll(resp.Body); len(body) != 0 {
+		t.Errorf("the guest got %q of a body that was not judged", body)
+	}
+	select {
+	case r := <-a.done:
+		if r.Verdict != Forward {
+			t.Errorf("record = %+v, want forwarded", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no record")
+	}
+}
+
 // A stream that ends because its call was ended is not a complete answer:
 // the guest sees a broken stream, and the record is an error.
 func TestServeAStreamThatEndsBecauseItsCallDidIsCut(t *testing.T) {
