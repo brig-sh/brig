@@ -501,10 +501,8 @@ func (m *managedCommander) taken(sandbox string) string {
 // A session outlives its sandbox: brig rm drops it, and the runtime's own tool
 // does not. It names the directory a person gave with --workspace, or the guest
 // home of their run, and a create that resumed it would hand that to the
-// Control Room's sandbox. A session on the home the agent keeps for the name is
-// this agent's, whatever brig's boot records and the agent's own hold: either
-// can go while the session stays, and every create of the name would then be
-// refused. See forgetGone.
+// Control Room's sandbox. See othersSession for whose a session is, and
+// forgetGone.
 //
 // The index holds one entry for a ref, and the start writes the create's there.
 // So a session of ref under another sandbox name, as a run with BRIG_NAME
@@ -521,11 +519,30 @@ func (m *managedCommander) remembered(sandbox, ref string) string {
 		"its guest home is not taken over, and nothing was started", sandbox)
 }
 
-// othersSession reports whether brig remembers a session for sandbox on a home
-// that is not the one the agent keeps for the name: a person's.
+// othersSession reports whether brig remembers a session for sandbox that is a
+// person's. One on a home that is not the one the agent keeps for the name is.
+//
+// So is one on the agent's home while brig's boot records hold a boot of the
+// name that the agent's record does not. A session outlives a sandbox removed
+// with the runtime's own tool, and a person's run of the name with no
+// workspace then resumes it, on that home. Taken for the agent's, it would let
+// a create or a remove delete the person's files. With no boot there the
+// session is the agent's: brig rm --all can prune the boot and leave the
+// session, and every create of the name would then be refused.
 func (m *managedCommander) othersSession(sandbox string) bool {
+	homes := wrap.HomesOfSandbox(sandbox)
+	if len(homes) == 0 {
+		return false
+	}
 	own := m.homes.path(sandbox)
-	return slices.ContainsFunc(wrap.HomesOfSandbox(sandbox), func(h string) bool { return h != own })
+	if slices.ContainsFunc(homes, func(h string) bool { return h != own }) {
+		return true
+	}
+	if m.boot(sandbox).BootedAt.IsZero() {
+		return false
+	}
+	rec, ok, err := m.records.read(sandbox)
+	return err != nil || !ok || !m.bootedBy(rec)
 }
 
 // forgetGone drops the session and the guest home of a sandbox this agent
