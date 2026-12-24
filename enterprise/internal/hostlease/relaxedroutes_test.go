@@ -193,9 +193,9 @@ func TestTheLineOfAnEgressNotAppliedSaysWhatStaysOnTheBase(t *testing.T) {
 		ended bool
 	}{
 		"swap refused": {kept: extrasBlock, swapErr: errors.New("the enforcer refused it"),
-			want: "brig: the relaxed egress of 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x (the enforcer refused it), so its egress stays on the base policy\n"},
+			want: "brig: the relaxed egress of 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x by this run (the enforcer refused it)\n"},
 		"no runtime": {kept: extrasBlock, noRuntime: true,
-			want: "brig: the relaxed egress of 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x (no runtime here), so its egress stays on the base policy\n"},
+			want: "brig: the relaxed egress of 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x by this run (no runtime here)\n"},
 		"ended before the boot": {ended: true,
 			want: "brig: the relaxation 7e1a0000-0000-4000-8000-000000000041 ended before brig-x booted, so it runs under the base policy\n" + endedRoute},
 		"no report capability": {kept: extrasBlock, noReport: true, ended: true,

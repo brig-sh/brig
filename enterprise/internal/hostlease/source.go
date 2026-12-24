@@ -523,7 +523,7 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time, relaxed
 // relaxation would hold until not_after whatever the deployment decides. The
 // run stays on the base policy then.
 //
-// Each line says what stays on the base policy. settleRoutes makes the same
+// Each line says what this run did not apply. settleRoutes makes the same
 // checks of the kept lease and the agent, so where one of them fails it ends
 // the routes too, and the line names the whole run. It does not ask for the
 // runtime, so where only that is missing the routes stay in force, and the
@@ -561,7 +561,7 @@ func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, 
 	// its binary: the time between the line and the swap stays short.
 	rt, err := find()
 	if err != nil {
-		fmt.Fprintf(r.out(), "brig: the relaxed egress of %s was not applied to %s (%s), so its egress stays on the base policy\n",
+		fmt.Fprintf(r.out(), "brig: the relaxed egress of %s was not applied to %s by this run (%s)\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
 		return nil, nil
 	}
@@ -577,7 +577,7 @@ func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, 
 // the base the sandbox already has.
 func (r *Runner) swap(rt any, sandbox string, rel *Relaxation) bool {
 	if err := SwapRelaxation(rt, sandbox, rel); err != nil {
-		fmt.Fprintf(r.out(), "brig: the relaxed egress of %s was not applied to %s (%s), so its egress stays on the base policy\n",
+		fmt.Fprintf(r.out(), "brig: the relaxed egress of %s was not applied to %s by this run (%s)\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
 		return false
 	}

@@ -520,8 +520,13 @@ refuses it, the line names the egress alone. The relaxation's routes still
 apply when the boot was given them and the kept lease still holds them:
 
 ```
-brig: the relaxed egress of <id> was not applied to <sandbox> (<reason>), so its egress stays on the base policy
+brig: the relaxed egress of <id> was not applied to <sandbox> by this run (<reason>)
 ```
+
+The line is about this run only. When the failure was the run's own, such as a
+runtime it could not find, the reporting agent can still put the relaxed egress
+in force on its next tick. When the runtime cannot swap at all, the egress
+stays on the base policy.
 
 While a sandbox is live and the kept lease carries a relaxation, or a request
 this host filed has not ended and no lease carries it yet, the reporting agent
