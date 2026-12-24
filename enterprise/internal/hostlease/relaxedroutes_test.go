@@ -175,6 +175,86 @@ func TestABootEndsTheRoutesARelaxationNoLongerHolds(t *testing.T) {
 	}
 }
 
+// The line of a relaxation whose egress was not applied says what stays on the
+// base policy. Where the routes of the boot stay in force it names the egress
+// alone; where the run ends them too it names the whole run.
+func TestTheLineOfAnEgressNotAppliedSaysWhatStaysOnTheBase(t *testing.T) {
+	const endedRoute = "brig: ended the route forge of the relaxation 7e1a0000-0000-4000-8000-000000000041 on brig-x, because the relaxation is over or no agent could end it early\n"
+	for name, tc := range map[string]struct {
+		kept      string
+		noReport  bool
+		stop      bool
+		noJournal bool
+		noRuntime bool
+		swapErr   error
+		// want is the whole output, but for the last line of a journal that
+		// could not be written, which holds a path.
+		want  string
+		ended bool
+	}{
+		"swap refused": {kept: extrasBlock, swapErr: errors.New("the enforcer refused it"),
+			want: "brig: the relaxed egress of 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x (the enforcer refused it), so its egress stays on the base policy\n"},
+		"no runtime": {kept: extrasBlock, noRuntime: true,
+			want: "brig: the relaxed egress of 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x (no runtime here), so its egress stays on the base policy\n"},
+		"ended before the boot": {ended: true,
+			want: "brig: the relaxation 7e1a0000-0000-4000-8000-000000000041 ended before brig-x booted, so it runs under the base policy\n" + endedRoute},
+		"no report capability": {kept: extrasBlock, noReport: true, ended: true,
+			want: "brig: the relaxation 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x because the lease does not grant the report capability, so no agent could end it early; it runs under the base policy\n" + endedRoute},
+		"agent stopped": {kept: extrasBlock, stop: true, ended: true,
+			want: "brig: the relaxation 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x because the reporting agent is stopped (logged out), so no agent could end it early; it runs under the base policy\n" + endedRoute},
+		"no journal": {kept: extrasBlock, noJournal: true, ended: true,
+			want: "brig: the relaxation 7e1a0000-0000-4000-8000-000000000041 was not applied to brig-x because the run journal could not be written, so it runs under the base policy\n" + endedRoute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSigner(t)
+			state := t.TempDir()
+			rec, ls := s.record(), NewLeaseStore(state)
+			decided := s.verified(t, extrasStatement(extrasBlock, true), testNow, nil)
+			if err := ls.Accept(rec.Deployment, s.verified(t, extrasStatement(tc.kept, !tc.noReport), testNow, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stop {
+				if err := WriteStopMarker(state, testDeployment, "logged out", testNow); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.noJournal {
+				// A directory where the journal goes: no line can be appended.
+				if err := os.MkdirAll(filepath.Join(state, HostDirName, JournalName), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := &fakeSwapper{err: tc.swapErr}
+			var ended []string
+			var out strings.Builder
+			r := &Runner{StateDir: func() (string, error) { return state, nil }, Now: func() time.Time { return testNow },
+				Runtime: func() (any, error) {
+					if tc.noRuntime {
+						return nil, errors.New("no runtime here")
+					}
+					return f, nil
+				},
+				Leases:   func() (*LeaseStore, error) { return ls, nil },
+				EndRoute: func(_, route string) error { ended = append(ended, route); return nil }, Out: &out}
+			r.remember(Decision{Outcome: Current, Deployment: testDeployment, Lease: &decided, record: &rec})
+			r.RecordBoot(wrap.BootedRun{Sandbox: "brig-x", Boot: bootedWith(extrasRouteA)})
+			if len(f.swapped) != 0 {
+				t.Errorf("a swap was made: %v", f.swapped)
+			}
+			if (len(ended) != 0) != tc.ended {
+				t.Errorf("ended = %v, want a route ended: %v", ended, tc.ended)
+			}
+			got := out.String()
+			if tc.noJournal {
+				got, _, _ = strings.Cut(got, "brig: could not write the run journal: ")
+			}
+			if got != tc.want {
+				t.Errorf("output = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // An end that failed says when the route ends by itself.
 func TestABootThatCannotEndARouteSaysWhenItEnds(t *testing.T) {
 	s := newSigner(t)
