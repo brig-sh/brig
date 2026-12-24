@@ -254,3 +254,18 @@ func TestLaunchEnvKeepsWhatTheRuntimeReads(t *testing.T) {
 		t.Errorf("launchEnv = %q, want %q", got, kept)
 	}
 }
+
+// The agent's containerd selectors stay when they hold a value of the job:
+// without them the runtime would look for the sandbox in its default place.
+// The runtime's other settings are still dropped.
+func TestLaunchEnvKeepsTheContainerdSelectors(t *testing.T) {
+	job := Job{Argv: []string{"true"}, Env: []Var{{"STAGE", NewValue("prod")}}}
+	kept := []string{
+		"CONTAINERD_NAMESPACE=brig-prod", "CONTAINERD_ADDRESS=/run/prod/containerd.sock",
+		"ROOTLESSKIT_STATE_DIR=/run/prod/rootless",
+	}
+	got := launchEnv(append(slices.Clone(kept), "CNI_PATH=/opt/prod/cni", "HULL_BOOT_ASSETS=/opt/prod/boot"), job)
+	if !slices.Equal(got, kept) {
+		t.Errorf("launchEnv = %q, want %q", got, kept)
+	}
+}
