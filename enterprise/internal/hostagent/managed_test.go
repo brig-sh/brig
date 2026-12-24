@@ -1307,6 +1307,41 @@ func TestManagedJournalReadErrorIsNotAnAbsence(t *testing.T) {
 	}
 }
 
+// Entries appended together go in one write, after a newline when the journal
+// was cut short, so the accepted and done lines of a create that never ran
+// cannot be split by a crash between two appends.
+func TestManagedJournalAppendsEntriesInOneWrite(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	const fragment = `{"time":"2026-01-01T00:00:00Z","id":"`
+	if err := os.MkdirAll(filepath.Dir(j.path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(j.path(), []byte(fragment), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accepted := managedEntry{ID: cid("c1"), State: managedAccepted, NotAfter: testNow}
+	done := accepted
+	done.State, done.Result = managedDone, &managedResult{Detail: "ended"}
+	if err := j.append(accepted, done); err != nil {
+		t.Fatal(err)
+	}
+	a, err := json.Marshal(accepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := json.Marshal(done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fragment + "\n" + string(a) + "\n" + string(d) + "\n"
+	if got, _ := os.ReadFile(j.path()); string(got) != want {
+		t.Errorf("journal = %q, want %q", got, want)
+	}
+	if e, ok, err := j.find(cid("c1")); err != nil || !ok || e.State != managedDone {
+		t.Errorf("find = %+v, %v, %v, want the done entry", e, ok, err)
+	}
+}
+
 // An entry appended after a line that was cut short is on a line of its own,
 // so find sees it, and the lines before the cut one are untouched.
 func TestManagedJournalAppendsAfterACutLine(t *testing.T) {
