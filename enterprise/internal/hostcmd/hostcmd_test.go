@@ -232,8 +232,9 @@ func TestStatusShowsTheLastCommand(t *testing.T) {
 	}
 }
 
-// Status shows no last command when the command journal cannot be read, and
-// still shows the rest: a line past the failure may be the last one.
+// Status shows no last command when the command journal cannot be read, as a
+// line past the failure may be the last one. It says that the journal could
+// not be read and why, and still shows the rest.
 func TestStatusShowsNoLastCommandWhenTheJournalCannotBeRead(t *testing.T) {
 	def := canon(t, signedIn)
 	r := rec(def, true, "sre")
@@ -247,8 +248,22 @@ func TestStatusShowsNoLastCommandWhenTheJournalCannotBeRead(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(filepath.Dir(ls.Dir()), "host", hostagent.CommandsJournalName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := hostStatus(t); !strings.Contains(got, "Containment:      accepted") || strings.Contains(got, "Last command") {
-		t.Errorf("status with an unreadable command journal:\n%s", got)
+	got := hostStatus(t)
+	for _, w := range []string{"Containment:      accepted", "Last command:     not known: the host command journal could not be read: ", "Lease state:"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("status lacks %q:\n%s", w, got)
+		}
+	}
+	var out bytes.Buffer
+	if err := hostCmd(&out, []string{"status", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	var doc statusDocument
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Data.LastCommand != nil || doc.Data.LastCommandUnread == "" {
+		t.Errorf("status --json shows %+v, unread %q; want no command and the reason", doc.Data.LastCommand, doc.Data.LastCommandUnread)
 	}
 }
 

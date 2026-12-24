@@ -773,6 +773,12 @@ is `current`, `expired`, `none` or `revoked`. A lease that is missing, or does
 not verify, is `none`, and its other fields are `none` too. A lease with no
 policy has `none` for the policy fields.
 
+Once the host's agent has taken or refused a kill or credential revoke, status
+shows the last one as `Last command:`, and `--json` has it in `last_command`. If
+the journal of those commands cannot be read, the row says so and why, and
+`--json` puts the reason in `last_command_unread`. The agent leaves every kill
+and credential revoke unanswered while that lasts.
+
 For a managed host, the lease is the managed lease that
 [`brig host serve`](#brig-host-serve) keeps, verified the same way. Its policy
 fields are `none`: a managed lease carries a policy for each sandbox, not one
