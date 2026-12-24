@@ -335,7 +335,7 @@ func TestManagedExecRefusesNamesThatChangeAHostProcess(t *testing.T) {
 
 // While more execs run than the agent takes other commands at once, a kill of
 // their sandbox is answered, and so is a stop, which ends them. Each is then
-// answered as stopped.
+// answered as ended by SIGTERM.
 func TestManagedKillAndStopAreTakenWhileExecsRun(t *testing.T) {
 	x := newExecEnv(t)
 	x.boots[managedSandbox] = bootInfo{BootedAt: testBoot}
@@ -397,6 +397,11 @@ func TestManagedKillAndStopAreTakenWhileExecsRun(t *testing.T) {
 		r, _ := x.answer(id)
 		if got := ranAs(t, r, stmt); got.ExitCode != 143 {
 			t.Errorf("a stopped exec was answered %+v, want exit code 143", got)
+		}
+		// The supervisor does not know who sent the signal, and the answer
+		// does not say.
+		if d := r.payload.Detail; !strings.Contains(d, "SIGTERM") || strings.Contains(d, "stop") || strings.Contains(d, "remove") {
+			t.Errorf("a stopped exec was answered %q, want SIGTERM and no reason for it", d)
 		}
 	}
 }
