@@ -169,23 +169,25 @@ func Forget(stateDir, deployment, reason string, forgetLeases func(string) error
 }
 
 // The reasons of a stop marker brig writes to end an agent it means to
-// replace: brig host introspection enable or disable, and a fresh
-// enrollment.
+// replace: brig host introspection enable or disable, a fresh enrollment by
+// brig login, and one by brig host enroll.
 const (
 	StopIntrospectionChanged = "introspection changed"
 	StopEnrolledAgain        = "enrolled again"
+	StopManagedEnrolledAgain = "managed host enrolled again"
 )
 
 // RestartOnly reports whether a stop marker's reason is one written only to
 // restart the agent. The agent that sees one exits without reverting its
 // relaxations, as they are still granted and the next agent's first step
-// reconciles them. Only StopIntrospectionChanged is one: brig host
-// introspection starts the next agent itself. A fresh enrollment starts no
-// agent, so an agent it stopped that kept its relaxations would leave no
-// agent to end them early until the next run, and it reverts them as on
-// logout.
+// reconciles them. StopIntrospectionChanged is one: brig host introspection
+// starts the next agent itself. StopManagedEnrolledAgain is one too: systemd
+// starts brig host serve again, but only when it does not exit 78, as it does
+// for any other marker. A fresh enrollment by brig login starts no agent, so
+// an agent it stopped that kept its relaxations would leave no agent to end
+// them early until the next run, and it reverts them as on logout.
 func RestartOnly(reason string) bool {
-	return reason == StopIntrospectionChanged
+	return reason == StopIntrospectionChanged || reason == StopManagedEnrolledAgain
 }
 
 // stopMarker is what the stop file holds: why the agent stopped and when.

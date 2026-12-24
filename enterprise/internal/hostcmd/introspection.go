@@ -187,8 +187,8 @@ func introspectionStatus(out io.Writer, d nofireauth.Deployment, rec hostlease.H
 // brig command sets it.
 var StartAgent func(deployment string)
 
-// agentRestartWait is how long enable and disable wait for a running
-// reporting agent to stop, as brig logout waits.
+// agentRestartWait is how long enable and disable, and brig host enroll, wait
+// for a running reporting agent to stop, as brig logout waits.
 var agentRestartWait = 5 * time.Second
 
 // restartAgent ends the reporting agent running for deployment, if one is,
