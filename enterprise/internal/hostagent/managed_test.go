@@ -1583,3 +1583,57 @@ func TestManagedJournalKeepsAConfirmedRemove(t *testing.T) {
 		}
 	}
 }
+
+// A confirmed remove is kept as long as an unanswered create of its sandbox,
+// however much later the create's not_after is, and the two go together. A
+// create that was answered, or one of another sandbox, does not keep it.
+func TestManagedJournalKeepsARemoveAsLongAsAnOpenCreate(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	day := 24 * time.Hour
+	since := testNow.Add(-time.Hour)
+	// The longest is past what a time.Duration can hold.
+	forever := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, e := range []managedEntry{
+		{ID: "open", Sandbox: "brig-open", NotAfter: testNow.Add(90 * day)},
+		{ID: "sooner", Sandbox: "brig-open", NotAfter: testNow.Add(60 * day)},
+		{ID: "forever", Sandbox: "brig-forever", NotAfter: forever},
+		{ID: "answered", Sandbox: "brig-answered", NotAfter: testNow.Add(90 * day)},
+		{ID: "answered", Sandbox: "brig-answered", NotAfter: testNow.Add(90 * day), State: managedDone, Result: &managedResult{}},
+	} {
+		e.Time, e.Kind = since, hoststmt.ManagedCreate
+		if e.State == "" {
+			e.State = managedAccepted
+		}
+		if err := j.append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sandboxes := []string{"brig-open", "brig-forever", "brig-answered", "brig-other"}
+	for _, sandbox := range sandboxes {
+		if err := j.append(managedEntry{Time: since, ID: "remove " + sandbox, State: managedDone, Kind: hoststmt.ManagedRemove,
+			Sandbox: sandbox, NotAfter: testNow, Result: &managedResult{Confirmed: true}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		kept []string
+	}{
+		{30*day - time.Second, sandboxes},
+		{30 * day, []string{"brig-open", "brig-forever"}},
+		{120*day - time.Second, []string{"brig-open", "brig-forever"}},
+		{120 * day, []string{"brig-forever"}},
+	} {
+		if err := j.prune(testNow.Add(step.at)); err != nil {
+			t.Fatal(err)
+		}
+		for _, sandbox := range sandboxes {
+			if got, err := j.removedSince(sandbox, since); err != nil || got != slices.Contains(step.kept, sandbox) {
+				t.Errorf("%s after not_after: the remove of %s is found %v (%v)", step.at, sandbox, got, err)
+			}
+		}
+		if _, ok, err := j.find("open"); err != nil || ok != slices.Contains(step.kept, "brig-open") {
+			t.Errorf("%s after not_after: the open create is kept %v (%v), want it to go with the remove", step.at, ok, err)
+		}
+	}
+}
