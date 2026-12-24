@@ -70,9 +70,11 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 #
 # v0.1.0-rc7 is the floor: it is the first release carrying the rootless
 # bundle, so BRIG_INSTALL_ROOTLESS against anything older fails naming the
-# asset it wanted. rc26 is the pin. It carries hull dfb8f96, built from that
+# asset it wanted. rc27 is the pin. It carries hull 91932d8, built from that
 # commit on main, hvi 0.1.0-rc.5, boot-assets 0.2.6 and brig v0.7.1, and makes
-# hull the runtime when it carries one. Its urunc asks for /dev/vhost-vsock
+# hull the runtime when it carries one. Its hull gateway can swap a running
+# sandbox's egress until a deadline, which a policy relaxation needs; rc26's
+# could not. Its urunc asks for /dev/vhost-vsock
 # only when the monitor is qemu, so a host without vhost_vsock, WSL2 with the
 # module unloaded or a nested guest, boots hvi, where rc25 refused it;
 # BRIG_RUNTIME still names nerdctl. It carries the urunc that reads hull's
@@ -93,7 +95,7 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 # model is. A user install makes the host packages and the subuid range itself
 # when the user has sudo.
 RUNTIME_REPO=NOFireAI/brig-standalone-linux
-RUNTIME_VERSION=v0.1.0-rc26
+RUNTIME_VERSION=v0.1.0-rc27
 RUNTIME_SIG_IDENTITY='^https://github.com/NOFireAI/brig-standalone-linux/.github/workflows/release.yml@refs/tags/'
 RUNTIME_SIG_ISSUER=https://token.actions.githubusercontent.com
 
