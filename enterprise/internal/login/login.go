@@ -581,15 +581,13 @@ func runLogin(out, ask io.Writer, d nofireauth.Deployment, src nofireauth.URLSou
 // sayOthersUse says that the URL argument of brig login chose d for this login
 // alone, when the other commands resolve another deployment. Without the line a
 // person takes the login as the choice for runs too, and a run that asks
-// another deployment gets no lease from d. It says nothing for the default,
-// or when BRIG_NOFIRE_URL already names d. A value that does not parse names
+// another deployment gets no lease from d. It says nothing when the other
+// commands resolve d too: BRIG_NOFIRE_URL names it, or it is the default and
+// BRIG_NOFIRE_URL is unset. A value that does not parse names
 // no deployment, so it gets the line. The advice to set BRIG_NOFIRE_URL needs
 // enrolled, that this login enrolled the host with d: otherwise a run that
 // asks d may get no lease, or be refused.
 func sayOthersUse(out io.Writer, d nofireauth.Deployment, enrolled bool) {
-	if d.String() == nofireauth.DefaultURL {
-		return
-	}
 	if used, _, err := nofireauth.ResolveDeployment("", os.Getenv(nofireauth.EnvURL)); err == nil && used.String() == d.String() {
 		return
 	}

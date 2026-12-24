@@ -249,11 +249,15 @@ func TestLoginAdvisesTheVariableOnlyAfterItEnrolled(t *testing.T) {
 	}
 }
 
-// A login to the default deployment prints no such line, whatever
-// BRIG_NOFIRE_URL names. No test signs in to the real default, so this asks
-// the function that prints the line.
-func TestLoginToTheDefaultSaysNothingAboutRuns(t *testing.T) {
-	for _, env := range []string{"", "https://other.example"} {
+// A login to the default deployment prints the line only when BRIG_NOFIRE_URL
+// names another one, which the other commands then use. No test signs in to
+// the real default, so this asks the function that prints the line.
+func TestLoginToTheDefaultSaysSoOnlyWhenTheVariableNamesAnother(t *testing.T) {
+	for env, want := range map[string]string{
+		"":                      "",
+		"https://my.nofire.ai":  "",
+		"https://other.example": "Other brig commands, runs included, use BRIG_NOFIRE_URL, else https://my.nofire.ai. Set BRIG_NOFIRE_URL=https://my.nofire.ai for runs to ask this deployment for a lease.\n",
+	} {
 		t.Setenv("BRIG_NOFIRE_URL", env)
 		d, err := nofireauth.ParseDeployment("https://my.nofire.ai")
 		if err != nil {
@@ -261,8 +265,8 @@ func TestLoginToTheDefaultSaysNothingAboutRuns(t *testing.T) {
 		}
 		var out bytes.Buffer
 		sayOthersUse(&out, d, true)
-		if out.Len() != 0 {
-			t.Errorf("BRIG_NOFIRE_URL=%q: printed %q", env, out.String())
+		if out.String() != want {
+			t.Errorf("BRIG_NOFIRE_URL=%q: printed %q, want %q", env, out.String(), want)
 		}
 	}
 }
