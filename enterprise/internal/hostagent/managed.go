@@ -194,7 +194,22 @@ type managedCommander struct {
 	// accepted line, and a redelivery answered from that would run the command
 	// again, or answer that it failed once past its not_after.
 	unjournaled map[string]managedResult
-	wg          sync.WaitGroup
+	// heldKills is each kill or credential revoke that ran while the create it
+	// ended could not be journaled, by command id, until it is answered. mu
+	// guards it too.
+	heldKills map[string]heldKill
+	wg        sync.WaitGroup
+}
+
+// heldKill is a kill or a credential revoke that ran and is not answered yet.
+// Its line is kept here and not in the journal of host commands: a redelivery
+// would be answered from that journal while the create has no done line, and an
+// agent started later would boot the create.
+type heldKill struct {
+	// create is the create that the command ended.
+	create *runningCreate
+	// entry is the line of the command, to be journaled once the create is.
+	entry CommandEntry
 }
 
 // errCreateEnded is why a create ended that a kill or a credential revoke for
@@ -678,6 +693,14 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 	}
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
+	// ran is whether an earlier delivery of the command ran, and its answer was
+	// held back. One refused for a reason that can pass is decided again, as it
+	// would be from the journal.
+	kept, ran := m.heldKill(raw.ID)
+	ran = ran && kept.entry.Sandbox == sandbox && !decideAgain(kept.entry, raw)
+	if ran {
+		ended = kept.create
+	}
 	// held is whether the answer is held back though the command runs: see
 	// below.
 	held := false
@@ -687,8 +710,12 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 		// it is delivered again and ends the create there too. It still runs
 		// when a sandbox of the name is on the host, or that cannot be told: a
 		// create that an earlier agent began may have booted it, and it would
-		// keep its credentials while the journal stays as it is.
+		// keep its credentials while the journal stays as it is. It runs once:
+		// see heldKill.
 		m.logf("did not answer host command %s: could not read or write the managed command journal: %s", raw.ID, cleanReason(err))
+		if ran {
+			return commandResult{}, false
+		}
 		if present, err := m.onHost(sandbox); err == nil && !present {
 			return commandResult{}, false
 		}
@@ -716,12 +743,49 @@ func (m *managedCommander) answerHost(ctx context.Context, raw controlroom.Comma
 	if ended == nil {
 		return m.host.answer(raw)
 	}
+	if ran {
+		m.host.journal(kept.entry)
+		m.dropHeldKill(raw.ID)
+		return resultOf(kept.entry), true
+	}
 	// endCreate has read the journal for it, and no other command writes a line
 	// under its id meanwhile. Should a second read fail, the command would be
 	// left unanswered though it took effect, and be refused as of an unknown
 	// sandbox when it is delivered again.
-	res = m.host.decideAmended(raw, func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) })
-	return res, !held
+	amend := func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) }
+	if held {
+		entry := amend(m.host.decide(raw))
+		m.host.logDecided(entry)
+		m.holdKill(raw.ID, heldKill{create: ended, entry: entry})
+		return commandResult{}, false
+	}
+	res = m.host.decideAmended(raw, amend)
+	m.dropHeldKill(raw.ID)
+	return res, true
+}
+
+// heldKill is the kill or credential revoke id that an earlier delivery ran
+// and left unanswered. ok is false when there is none.
+func (m *managedCommander) heldKill(id string) (k heldKill, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok = m.heldKills[id]
+	return k, ok
+}
+
+func (m *managedCommander) holdKill(id string, k heldKill) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.heldKills == nil {
+		m.heldKills = map[string]heldKill{}
+	}
+	m.heldKills[id] = k
+}
+
+func (m *managedCommander) dropHeldKill(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.heldKills, id)
 }
 
 // answerEnded is the journal line of a kill or a credential revoke that ended
