@@ -178,8 +178,10 @@ brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled wi
 
 To run under the lease of that deployment, set `BRIG_NOFIRE_URL` to its URL.
 Brig finds the other deployments through the leases it keeps, so it prints no
-line for one that never gave this host a lease. It prints none for one that
-revoked this host, or for a managed host's record.
+line for one that never gave this host a lease. It prints none for a record
+that a run could not use: one revoked by its deployment, a managed host's, one
+pinned to a signing algorithm this Brig does not accept, or one made on
+another machine.
 
 ### What Brig takes from a lease policy
 
