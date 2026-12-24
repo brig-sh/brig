@@ -2240,7 +2240,9 @@ func TestManagedLateKillEndsACreateLeftAccepted(t *testing.T) {
 	if r == nil {
 		t.Fatal("the kill did not end the create")
 	}
-	m.endUnjournaled(r)
+	if err := m.endUnjournaled(r); err != nil {
+		t.Fatal(err)
+	}
 	lines := managedJournalLines(t, c.stateDir)
 	if len(lines) != 2 || lines[0].State != managedAccepted || lines[1].State != managedDone {
 		t.Fatalf("journal = %+v, want the create accepted, then done", lines)
@@ -2264,6 +2266,28 @@ func TestManagedLateKillEndsACreateLeftAccepted(t *testing.T) {
 	}
 	if next.endCreate(managedSandbox, kill) == nil {
 		t.Error("the kill delivered to the next agent did not end the create")
+	}
+}
+
+// A kill that ends a create the journal does not hold is left unanswered when
+// the create's lines cannot be written: answered, it would not be delivered
+// again, and an agent started later would find no line for the create and
+// boot it. The create stays ended.
+func TestManagedKillIsNotAnsweredWhenTheCreateCannotBeJournaled(t *testing.T) {
+	c := newCreateEnv(t)
+	client := &answerLog{}
+	m := c.polledCommander(t)
+	m.client, m.host.client, m.permitted = client, client, func() bool { return true }
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	m.registerCreates([]controlroom.Command{create})
+	r := m.createOf(managedSandbox)
+	failsPartway(m.journal, 0)
+	m.handle(t.Context(), c.kill(t, "k1"))
+	if len(client.ids) != 0 {
+		t.Errorf("answered %q with the create's lines unwritten, want nothing", client.ids)
+	}
+	if r == nil || !errors.Is(r.ended(), errCreateEnded) {
+		t.Errorf("the create is %+v, want it ended", r)
 	}
 }
 
