@@ -1253,6 +1253,10 @@ its start is ended as a kill ends one: the agent starts no delivery of secret
 files, removes what the create booted, and answers it failed. A guest that has
 booted holds the credentials of its boot environment until then. An image pull or a boot
 that the runtime has begun is not cut short, and is removed once it returns.
+The agent also ends every exec that still runs, with `SIGTERM` as a stop does:
+it polls no more, so no later stop could reach one. As at a timeout, a process
+that such an exec started can go on running in the sandbox, which itself stays
+up.
 A Control Room that cannot lease the host yet, because it has no environment
 or its team has no live team policy, is no exit: the agent keeps asking. Any
 other failure exits `1`, for systemd to restart it. That includes a keyring
@@ -1266,8 +1270,9 @@ agent to stop. The agent exits `1`, so that systemd starts one that uses the new
 host key. An agent that was not told, or was still busy, exits `1` within a
 minute, once it finds the new key. That holds too when the deployment refuses
 the old key first, whatever the reason, and the refusal does not mark the new
-record revoked. If the keyring cannot be read when the deployment revokes the
-key, Brig marks nothing and exits `1`.
+record revoked. Execs that still run are ended by such a refusal all the same,
+and the next agent answers them with `143`. If the keyring cannot be read when
+the deployment revokes the key, Brig marks nothing and exits `1`.
 
 An HTTP 401 counts as a revocation only when it is the Control Room's own
 answer for a host key it does not accept. The lease route gives that answer

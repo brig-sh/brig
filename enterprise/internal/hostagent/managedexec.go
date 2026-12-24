@@ -90,6 +90,14 @@ func (m *managedCommander) exec(ctx context.Context, cmd hoststmt.ManagedCommand
 			return managedResult{Detail: "the command could not be started: " + cleanReason(err), Result: record}, true
 		}
 		m.logf("managed command %s: exec in %s started", cmd.Command, cmd.Sandbox)
+		// A refusal of the host after the gate was asked above can have read
+		// the journal before the accepted line, and missed this exec.
+		m.mu.Lock()
+		refused := m.hostRefused
+		m.mu.Unlock()
+		if refused {
+			m.stopExec(cmd.Command)
+		}
 	}
 	unlock()
 	return m.awaitExec(ctx, dir, record)
@@ -295,19 +303,26 @@ func execTail(dir string) (tail string, cut bool, err error) {
 	return tail, cut, nil
 }
 
-// stopExecs ends every running exec of sandbox this agent, or one before it,
-// started, so no supervisor outlives its sandbox. Each is answered by the
-// goroutine that waits for it, once its supervisor records the outcome. One
-// that cannot be stopped does not hold up the stop or the remove, which ends
-// its command too.
+// stopExecs ends every running exec of sandbox, or of every sandbox when it is
+// "", that this agent, or one before it, started. A stop or a remove calls it,
+// so no supervisor outlives its sandbox, and so does a refusal of the host,
+// after which no agent polls for the stop that would end one. Each is answered
+// by the goroutine that waits for it, once its supervisor records the outcome.
+// One that cannot be stopped does not hold up the stop or the remove, which
+// ends its command too. It takes none of the commander's locks.
 func (m *managedCommander) stopExecs(sandbox string) {
 	ids, err := m.journal.openExecs(sandbox)
 	if err != nil {
-		m.logf("could not read the managed command journal for the execs of %s: %s", sandbox, cleanReason(err))
+		m.logf("could not read the managed command journal for the execs to stop: %s", cleanReason(err))
 	}
 	for _, id := range ids {
-		if err := execsup.Stop(m.journal.execDir(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			m.logf("could not stop the exec %s of %s: %s", id, sandbox, cleanReason(err))
-		}
+		m.stopExec(id)
+	}
+}
+
+// stopExec ends the exec id if it runs.
+func (m *managedCommander) stopExec(id string) {
+	if err := execsup.Stop(m.journal.execDir(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		m.logf("could not stop the exec %s: %s", id, cleanReason(err))
 	}
 }

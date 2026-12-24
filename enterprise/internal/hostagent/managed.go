@@ -182,7 +182,7 @@ type managedCommander struct {
 	// the creates in progress, by sandbox.
 	mu              sync.Mutex
 	creating        map[string]*runningCreate
-	hostRefused     bool // set by endCreates: no create runs after it
+	hostRefused     bool // set by endCreates: no create or exec runs after it
 	inFlight        map[string]bool
 	managedInFlight int
 	hostInFlight    int
