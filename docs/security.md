@@ -1884,7 +1884,9 @@ their environment values, once its agent runs a Brig that can run them. Nobody
 is asked again, and the host record does not say which text was accepted. To see
 the current text, enroll the host again with `brig host enroll` and a new token.
 To take no creates and no execs, stop the agent: it takes no other command then
-either.
+either. A kill or credential revoke that has not yet run when the agent is told
+to stop is left for the next agent. Until that agent runs it, the sandbox keeps
+running with its credentials.
 
 The first promise holds for such a sandbox too. It mounts one host directory, a
 guest home that the host agent makes for it under Brig's state directory. A
