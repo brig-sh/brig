@@ -181,7 +181,12 @@ func changesHostProcess(name string) bool {
 	case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY":
 		return true
 	}
-	for _, prefix := range []string{"LD_", "DYLD_", "HULL_", "BRIG_", "MALLOC_"} {
+	// glibc spells its malloc settings MALLOC_ and macOS's libmalloc spells
+	// them Malloc, as MallocLogFile, which names a file it writes on the host.
+	if strings.HasPrefix(strings.ToUpper(name), "MALLOC") {
+		return true
+	}
+	for _, prefix := range []string{"LD_", "DYLD_", "HULL_", "BRIG_"} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
