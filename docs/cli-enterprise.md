@@ -1063,7 +1063,8 @@ stay. The answer says that the session is not the Control Room's, and neither
 the directory a person gave with `--workspace` nor the guest home of their run
 is mounted. A create is refused too while Brig remembers a session of its
 `profile@name` under another sandbox name, as after a run with `BRIG_NAME`:
-starting it would replace what Brig remembers of that run. `brig rm` of that
+starting it would replace what Brig remembers of that run. The answer does not
+give that sandbox name, and the agent's log on the host does. `brig rm` of that
 session, with the same `BRIG_NAME` if it had one, frees the name. The guest home
 of a created sandbox is a directory the agent makes for it, empty and with mode
 `0700`, beside its record. Do not keep your own files there. A remove from the
