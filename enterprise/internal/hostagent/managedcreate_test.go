@@ -2276,6 +2276,7 @@ func TestManagedKillIsNotAnsweredWhenTheCreateCannotBeJournaled(t *testing.T) {
 	client := &answerLog{}
 	m := c.polledCommander(t)
 	m.client, m.host.client, m.permitted = client, client, func() bool { return true }
+	m.list = func() ([]brigruntime.Instance, error) { return nil, nil }
 	if err := m.journal.append(managedEntry{ID: cid("c0"), State: managedDone}); err != nil {
 		t.Fatal(err)
 	}
@@ -3615,6 +3616,40 @@ func TestManagedKillIsNotAnsweredWhenTheCreateItEndedCannotBeJournaled(t *testin
 				t.Errorf("the create was answered %+v, want failed for the kill", rs)
 			}
 		})
+	}
+}
+
+// A kill whose create's done line cannot be written still runs when a sandbox
+// of the name is on the host, as one that a create an earlier agent began may
+// have booted: it would otherwise keep its credentials while the journal stays
+// as it is. Its answer is held back, so the kill is delivered again.
+func TestManagedKillRunsOnAPresentSandboxWhenTheCreateItEndedCannotBeJournaled(t *testing.T) {
+	c := newCreateEnv(t)
+	client, kills := &answerLog{}, &resultLog{}
+	m := c.polledCommander(t)
+	m.client, m.host.client, m.permitted = client, kills, func() bool { return true }
+	m.boot = func(string) bootInfo { return bootInfo{BootedAt: testBoot} }
+	live := func(string) (time.Time, bool) { return testBoot, true }
+	m.host.live, m.host.bound, m.host.boot = live, live, m.boot
+	killed := 0
+	m.host.kill = func(string) readBack { killed++; return readBack{State: stateStopped, Confirmed: true} }
+	m.list = func() ([]brigruntime.Instance, error) {
+		return []brigruntime.Instance{{Name: managedSandbox, State: "running"}}, nil
+	}
+	if err := m.journal.append(managedEntry{ID: cid("c0"), State: managedDone}); err != nil {
+		t.Fatal(err)
+	}
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	kill := c.kill(t, "k1")
+	restore := blockJournalWrites(t, m.journal)
+	defer restore()
+	m.registerCreates([]controlroom.Command{create})
+	m.handle(t.Context(), kill)
+	if killed != 1 {
+		t.Errorf("the kill ran %d times, want once on the sandbox that is there", killed)
+	}
+	if len(kills.results) != 0 {
+		t.Errorf("the kill was answered %+v, want its answer held back", kills.results)
 	}
 }
 
