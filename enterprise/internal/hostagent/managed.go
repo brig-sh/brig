@@ -676,10 +676,25 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 // and posts its result once both locks are released, so that no other command
 // waits for the deployment to answer: see handleManaged.
 func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Command, stmt []byte) {
-	if res, ok := m.answerHost(raw, stmt); ok {
-		m.host.post(ctx, raw.ID, res)
+	res, ok := m.answerHost(raw, stmt)
+	if !ok {
+		return
 	}
+	if ctx.Err() != nil {
+		// The command loop ended for another reason than a signal, and the
+		// command ran all the same: see answerHost. Posted on that ctx, the
+		// result would fail, and the Control Room would keep the command
+		// pending though it took effect.
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostPostAfterStop)
+		defer cancel()
+		ctx = pctx
+	}
+	m.host.post(ctx, raw.ID, res)
 }
+
+// hostPostAfterStop bounds the post of a kill's or a credential revoke's
+// result once the command loop has ended.
+const hostPostAfterStop = 10 * time.Second
 
 // answerHost decides and journals a kill or a credential revoke once it is its
 // turn, and returns the result to post. ok is false when the command is left
