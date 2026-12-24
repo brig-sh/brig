@@ -3121,6 +3121,119 @@ func TestManagedKillEndsACreateWhoseJournalCouldNotBeRead(t *testing.T) {
 	}
 }
 
+// A create left unanswered because its journal could not be read, and ended by
+// a kill, is journaled as done before the kill is answered, so an agent started
+// then does not boot it. That holds while the goroutine that met the read error
+// has yet to return, for a create noted while the journal could not be read, and
+// when the journal still cannot be read as the kill comes.
+func TestManagedKilledCreateWithAnUnreadJournalIsNotBootedByTheNextAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// noted is whether the journal could be read as the poll loop noted the
+		// create, inFlight whether its goroutine still runs as the kill comes,
+		// and readable whether the journal reads again by then.
+		noted, inFlight, readable bool
+	}{
+		{"in flight", true, true, true},
+		{"in flight, still unreadable", true, true, false},
+		{"noted unread", false, false, true},
+		{"noted unread, still unreadable", false, false, false},
+		{"noted unread, in flight", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCreateEnv(t)
+			m := c.polledCommander(t)
+			client, kills := &answerLog{}, &resultLog{}
+			m.client, m.host.client, m.permitted = client, kills, func() bool { return true }
+			m.host.live = func(string) (time.Time, bool) { return time.Time{}, false }
+			m.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+			failed, release := make(chan struct{}), make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			defer free()
+			// The create's goroutine logs the read error just before it returns.
+			m.logf = func(format string, _ ...any) {
+				if strings.Contains(format, "could not read the managed command journal") {
+					close(failed)
+					<-release
+				}
+			}
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			reads := m.journal.scan
+			broken := func(string, int64, func([]byte) bool) (int64, error) { return 0, errors.New("input/output error") }
+			if !tc.noted {
+				m.journal.scan = broken
+			}
+			m.registerCreates([]controlroom.Command{create})
+			m.journal.scan = broken
+			if tc.inFlight {
+				m.dispatch(t.Context(), create)
+				<-failed
+			}
+			if tc.readable {
+				m.journal.scan = reads
+			}
+			m.handle(t.Context(), c.kill(t, "k1"))
+			if rs := kills.results; len(rs) != 1 || !rs[0].Confirmed {
+				t.Fatalf("answered the kill %+v, want confirmed", rs)
+			}
+			e, _, err := newManagedJournal(c.stateDir, managedConnector).find(cid("c1"))
+			if err != nil || e.State != managedDone || e.Result == nil || !strings.Contains(e.Result.Detail, errCreateEnded.Error()) {
+				t.Errorf("journal holds %+v (%v) once the kill was answered, want the create done, failed for the kill", e, err)
+			}
+			free()
+			m.wg.Wait()
+			if len(client.ids) != 0 {
+				t.Fatalf("answered %+v with the journal unreadable", client.results)
+			}
+
+			next := c.polledCommander(t)
+			next.client, next.permitted = client, func() bool { return true }
+			// A create that runs looks for its policy in the lease first.
+			next.lease = func() (hostlease.ManagedLease, bool) {
+				t.Error("the next agent ran the create")
+				return hostlease.ManagedLease{}, false
+			}
+			next.newLease = func(context.Context) (hostlease.ManagedLease, error) {
+				return hostlease.ManagedLease{}, errors.New("no lease")
+			}
+			next.registerCreates([]controlroom.Command{create})
+			next.dispatch(t.Context(), create)
+			next.wg.Wait()
+			if rs := client.results; len(rs) != 1 || rs[0].Confirmed || !strings.Contains(rs[0].Detail, errCreateEnded.Error()) {
+				t.Errorf("the next agent answered %+v, want failed for the kill", rs)
+			}
+		})
+	}
+}
+
+// A create noted while its journal could not be read, that the journal turns
+// out to hold as accepted, is not journaled as done when a kill ends it: what
+// it booted may be there, and only reconcileCreate removes that.
+func TestManagedKilledCreateThatWasAcceptedIsLeftToReconcile(t *testing.T) {
+	c := newCreateEnv(t)
+	m := c.polledCommander(t)
+	m.host.client, m.permitted = &resultLog{}, func() bool { return true }
+	m.host.live = func(string) (time.Time, bool) { return time.Time{}, false }
+	m.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	if err := m.journal.append(managedEntry{Time: c.clock.now(), ID: cid("c1"), State: managedAccepted,
+		Kind: hoststmt.ManagedCreate, Sandbox: managedSandbox}); err != nil {
+		t.Fatal(err)
+	}
+	reads := m.journal.scan
+	failsPartway(m.journal, 0)
+	m.registerCreates([]controlroom.Command{create})
+	m.journal.scan = reads
+	r := m.createOf(managedSandbox)
+	m.handle(t.Context(), c.kill(t, "k1"))
+	if r == nil || !errors.Is(r.ended(), errCreateEnded) {
+		t.Fatal("the kill did not end the create")
+	}
+	if e, _, err := m.journal.find(cid("c1")); err != nil || e.State != managedAccepted {
+		t.Errorf("journal holds %+v (%v), want the create accepted still", e, err)
+	}
+}
+
 // A create that a kill ended while it waited, with the gate closed by its
 // turn, is answered so when it is delivered again also when its done line could
 // not be written: the redelivery looks for no kill, and would boot it.
