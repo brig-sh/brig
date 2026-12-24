@@ -505,6 +505,19 @@ sandbox's egress enforcer holds: at `not_after` the base comes back with no
 Brig process alive. Only a sandbox that booted under the lease policy's scope
 is relaxed. A sandbox that booted under your local policies is not.
 
+The swap needs a runtime that can make it:
+
+| Runtime | Swaps egress |
+| --- | --- |
+| hull on Linux, from the runtime bundle `install.sh` installs | from bundle `v0.1.0-rc27`, which builds hull `91932d8` |
+| hull on macOS | from a hull built at or after `1dc8510`; the `v0.3.3` release cannot |
+| nerdctl | yes, through Brig's own resolver |
+| a sandbox on the shared network, on any runtime | no, since its rules cover every sandbox on that network |
+
+On a runtime that cannot swap, the sandbox keeps the base egress, and the run
+prints a line that says the egress was not applied and why. The relaxation's
+routes and tools still apply.
+
 A run applies the relaxation only when the kept lease grants the `report`
 capability and no stop marker stands for the reporting agent, since only that
 agent can end a relaxation early. Otherwise the run stays on the base policy,
