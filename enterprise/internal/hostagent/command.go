@@ -180,23 +180,31 @@ func (c *commander) run(ctx context.Context) {
 // known. It is then neither run nor answered, and the deployment delivers it
 // again.
 func (c *commander) handle(ctx context.Context, raw controlroom.Command) {
+	if res, ok := c.answer(raw); ok {
+		c.post(ctx, raw.ID, res)
+	}
+}
+
+// answer is handle but for the post: it returns the result to post, so that a
+// caller can give up its locks first. ok is false when the journal could not
+// be read, and the command is then not answered.
+func (c *commander) answer(raw controlroom.Command) (res commandResult, ok bool) {
 	prev, seen, err := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
 	if err != nil {
 		c.logUnread(raw.ID, err)
-		return
+		return commandResult{}, false
 	}
 	if seen && !decideAgain(prev, raw) {
-		c.post(ctx, raw.ID, resultOf(prev))
-		return
+		return resultOf(prev), true
 	}
-	c.decideAmended(ctx, raw, func(e CommandEntry) CommandEntry { return e })
+	return c.decideAmended(raw, func(e CommandEntry) CommandEntry { return e }), true
 }
 
 // decideAmended decides a command that the journal is known not to answer, and
-// passes its line through amend before it is journaled and answered. It does
-// not read the journal, so a read that fails cannot keep a command that has
-// already ended a create from its answer.
-func (c *commander) decideAmended(ctx context.Context, raw controlroom.Command, amend func(CommandEntry) CommandEntry) {
+// passes its line through amend before it is journaled. It returns the result
+// to post. It does not read the journal, so a read that fails cannot keep a
+// command that has already ended a create from its answer.
+func (c *commander) decideAmended(raw controlroom.Command, amend func(CommandEntry) CommandEntry) commandResult {
 	entry := amend(c.decide(raw))
 	if err := appendCommand(c.stateDir, entry); err != nil {
 		c.logf("could not write the command journal: %s", cleanReason(err))
@@ -206,7 +214,7 @@ func (c *commander) decideAmended(ctx context.Context, raw controlroom.Command, 
 	} else {
 		c.logf("ran command %s: %s %s, %s", raw.ID, entry.Op, entry.Sandbox, entry.Outcome)
 	}
-	c.post(ctx, raw.ID, resultOf(entry))
+	return resultOf(entry)
 }
 
 // logUnread says that command id was left alone because the command journal

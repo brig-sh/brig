@@ -1806,6 +1806,8 @@ func (h *hangingPost) PollCommandsWith(context.Context, []string) ([]controlroom
 	return nil, nil
 }
 
+func (h *hangingPost) PollCommands(context.Context) ([]controlroom.Command, error) { return nil, nil }
+
 func (h *hangingPost) PostCommandResult(_ context.Context, id string, _ any) error {
 	h.posted <- id
 	if id == h.hung {
@@ -1842,6 +1844,58 @@ func TestManagedHungPostHoldsUpNoOtherCommand(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("the command for the %s was not answered while the first one's post hung", c.id)
 		}
+	}
+}
+
+// While the post of a kill's or a credential revoke's result hangs, a stop of
+// its sandbox runs and is answered, and so are a stop and a kill of another
+// sandbox after it. The command is journaled before its post, and runs once.
+func TestManagedHungPostOfAKillHoldsUpNoOtherCommand(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.created(t, "build-1", "build-2")
+			client := &hangingPost{hung: "first", posted: make(chan string, 4), release: make(chan struct{})}
+			mc := c.polledCommander(t)
+			mc.client, mc.host.client, mc.permitted = client, client, func() bool { return true }
+			mc.boot = func(string) bootInfo { return bootInfo{BootedAt: testBoot} }
+			mc.stop = func(string, func() string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+			var ran atomic.Int32
+			act := func(state string) readBack { ran.Add(1); return readBack{State: state, Confirmed: true} }
+			live := func(string) (time.Time, bool) { return testBoot, true }
+			mc.host.live, mc.host.bound, mc.host.boot = live, live, mc.boot
+			mc.host.kill = func(string) readBack { return act(stateStopped) }
+			mc.host.revoke = func(string, string) readBack { return act(stateRevoked) }
+			host := func(id, sandbox string) controlroom.Command {
+				stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": sandbox, "op": op})
+				return delivered(id, stmt, c.signer.Sign(stmt))
+			}
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			defer close(client.release)
+			for _, cmd := range []controlroom.Command{
+				host("first", managedSandbox),
+				c.managedNamed(cid("same sandbox"), hoststmt.ManagedStop, "build-1"),
+				c.managedNamed(cid("other sandbox"), hoststmt.ManagedStop, "build-2"),
+				host("other-kill", "brig-ubuntu-build-2"),
+			} {
+				wg.Go(func() { mc.handle(t.Context(), cmd) })
+				select {
+				case id := <-client.posted:
+					if id != cmd.ID {
+						t.Fatalf("%s was answered, want %s", id, cmd.ID)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s was not answered while the post of the %s hung", cmd.ID, op)
+				}
+			}
+			if e, ok := commandOf(t, c.stateDir, c.deployment, "first"); !ok || e.Outcome != OutcomeConfirmed {
+				t.Errorf("the %s was journaled %+v before its post returned, want confirmed", op, e)
+			}
+			if n := ran.Load(); n != 2 {
+				t.Errorf("%d host commands ran, want each of the two once", n)
+			}
+		})
 	}
 }
 
