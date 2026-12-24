@@ -232,6 +232,26 @@ func TestStatusShowsTheLastCommand(t *testing.T) {
 	}
 }
 
+// Status shows no last command when the command journal cannot be read, and
+// still shows the rest: a line past the failure may be the last one.
+func TestStatusShowsNoLastCommandWhenTheJournalCannotBeRead(t *testing.T) {
+	def := canon(t, signedIn)
+	r := rec(def, true, "sre")
+	r.Contain = hostlease.ContainAccepted
+	setup(t, true, r)
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory in the journal's place cannot be read, for root either.
+	if err := os.MkdirAll(filepath.Join(filepath.Dir(ls.Dir()), "host", hostagent.CommandsJournalName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := hostStatus(t); !strings.Contains(got, "Containment:      accepted") || strings.Contains(got, "Last command") {
+		t.Errorf("status with an unreadable command journal:\n%s", got)
+	}
+}
+
 // A command taken before this enrollment is not shown: the deployment at the
 // same URL may be another one since the host last logged in, with its own
 // commands.
