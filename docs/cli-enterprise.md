@@ -1104,6 +1104,9 @@ the host. Those names are the ones that start with `LD_`, `DYLD_`, `HULL_`,
 `BRIG_` or `MALLOC_`, and `GLIBC_TUNABLES`, `GODEBUG`, `GOTRACEBACK`, `GOGC`,
 `GOMEMLIMIT`, `GOMAXPROCS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and
 `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` in any letter case.
+The names that choose which containerd, namespace, rootless state and CNI
+config hull uses are refused too: `CONTAINERD_NAMESPACE`, `CONTAINERD_ADDRESS`,
+`ROOTLESSKIT_STATE_DIR`, `CNI_PATH` and `NETCONFPATH`.
 An exec sees only the variables it signs and what the runtime itself provides.
 Brig sets no working directory for it, no `HOME`, and none of the profile,
 broker or MCP variables that `brig exec` sets. <!-- retired-ok -->
