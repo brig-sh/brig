@@ -1877,10 +1877,12 @@ that environment only what every sandbox of the deployment may have.
 
 This holds after an upgrade too. A host enrolled with a Brig that could only
 stop and remove sandboxes and revoke their credentials starts to take creates
-once its agent runs a Brig that can create them. Nobody is asked again, and the
-host record does not say which text was accepted. To see the current text,
-enroll the host again with `brig host enroll` and a new token. To take no
-creates, stop the agent: it takes no other command then either.
+once its agent runs a Brig that can create them. It starts to take execs, with
+their environment values, once its agent runs a Brig that can run them. Nobody
+is asked again, and the host record does not say which text was accepted. To see
+the current text, enroll the host again with `brig host enroll` and a new token.
+To take no creates and no execs, stop the agent: it takes no other command then
+either.
 
 The first promise holds for such a sandbox too. It mounts one host directory, a
 guest home that the host agent makes for it under Brig's state directory. A
@@ -1901,11 +1903,13 @@ agent created, and can give it environment values. The agent hands a value to
 the command only when it matches a keyed digest in the signed command. The
 value goes to the command's supervisor on a pipe, and to the runtime in its
 environment, never on a command line, whatever `BRIG_ENV_ARGV` says. The agent
-writes no value to its journal, its log or its answer. The supervisor replaces
-a value of 4 bytes or more in the command's output with `[masked]`. A shorter
-value, or one that the command prints encoded, is not caught, so it reaches the
-output kept on the host and the answer. A process that runs as the same user on
-the host can read the values while the command runs.
+writes no value to its log, and its journal and its answer can hold one only
+inside the command's output. The supervisor replaces a value of 4 bytes or more
+in that output with `[masked]`. A shorter value, or one that the command prints
+encoded, is not caught. It can stay in the output kept on the host, and so in
+the answer and in the done line of the journal, which holds the answer. A
+process that runs as the same user on the host can read the values while the
+command runs.
 
 Those values reach the guest through hull's environment on the host, so a name
 that changes how a host process loads or behaves would act on hull too. The
