@@ -80,6 +80,28 @@ func TestServeRestartsForARecordEnrolledAgainOnAnyRefusal(t *testing.T) {
 	}
 }
 
+// brig host enroll stops the agent with a marker, so the agent ends at once,
+// and with a status systemd restarts. So does one systemd starts before the
+// enrollment has cleared the marker: exiting 78 would leave the new record with
+// no agent.
+func TestServeRestartsOnTheMarkerOfANewEnrollment(t *testing.T) {
+	s := newServeEnv(t)
+	a, _ := s.start(t)
+	if !waitFor(t, func() bool { return s.logged("the gate is open") }) {
+		t.Fatalf("the gate did not open:\n%s", s.out)
+	}
+	if err := hostlease.WriteStopMarker(s.stateDir, s.deployment, hostlease.StopManagedEnrolledAgain, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := ended(t, a); err == nil || errors.Is(err, ErrNoRestart) {
+		t.Errorf("the running agent ended with %v, want an error a restart fixes\n%s", err, s.out)
+	}
+	a, _ = s.start(t)
+	if err := ended(t, a); err == nil || errors.Is(err, ErrNoRestart) {
+		t.Errorf("the next agent ended with %v, want an error a restart fixes\n%s", err, s.out)
+	}
+}
+
 // With the keyring unreadable at a refusal that marks nothing, nothing says
 // that the host was enrolled again, so the refusal stands.
 func TestServeStopsForGoodWhenContainedAndTheRecordCannotBeRead(t *testing.T) {
