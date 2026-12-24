@@ -1604,8 +1604,9 @@ func TestManagedCreateAcceptedWithoutDone(t *testing.T) {
 }
 
 // The same reconcile, with a person's session remembered for the name, leaves
-// the sandbox as it is but does not promise that a stop or a remove reaches it:
-// those are refused while that session is remembered.
+// the sandbox as it is but does not promise that a stop or a remove reaches it.
+// It drops the record, so those are refused, also once brig has forgotten the
+// session.
 func TestManagedReconcileNamesAPersonsSessionInsteadOfAPromise(t *testing.T) {
 	c := newCreateEnv(t)
 	c.leaseWith(policyEntry("web", 1, webSpec))
@@ -1618,6 +1619,20 @@ func TestManagedReconcileNamesAPersonsSessionInsteadOfAPromise(t *testing.T) {
 	if got.Confirmed || strings.Contains(got.Detail, "still reaches it") ||
 		!strings.Contains(got.Detail, "is remembered on this host that is not the Control Room's") {
 		t.Errorf("the create was answered %s, want failed naming the person's session, with no promise", c.results()[0].raw)
+	}
+	if _, ok, err := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
+		t.Errorf("the record still claims a person's sandbox (%v)", err)
+	}
+	if err := os.Remove(filepath.Join(c.stateDir, "sessions.json")); err != nil {
+		t.Fatal(err)
+	}
+	stop, _ := c.managedCommand(cid("c2"), hoststmt.ManagedStop)
+	remove, _ := c.managedCommand(cid("c3"), hoststmt.ManagedRemove)
+	c.runDelivering(t, func() bool { return len(c.results()) == 3 }, stop, remove)
+	for _, r := range c.results()[1:] {
+		if r.payload.Confirmed || !strings.Contains(r.payload.Detail, "this host did not create the sandbox") {
+			t.Errorf("answered %s, want refused as a sandbox this host did not create", r.raw)
+		}
 	}
 	if got := c.ops(); len(got) != 0 {
 		t.Errorf("ops = %q, want none", got)
@@ -3647,8 +3662,9 @@ func TestManagedStopAndRemoveReachWhatAFailedCleanupLeft(t *testing.T) {
 // A kill and a credential revoke reach such a sandbox too, by the agent's own
 // record of the create, though brig's boot records hold no boot for the name.
 // They are refused, and nothing is run, once those hold another boot, once the
-// run journal says that a run for another deployment took the name, or when
-// the sandbox does not run or the record is gone.
+// run journal says that a run for another deployment took the name, while brig
+// remembers a person's session for the name, or when the sandbox does not run
+// or the record is gone.
 func TestManagedKillReachesWhatAFailedCleanupLeft(t *testing.T) {
 	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
 		for _, tc := range []struct {
@@ -3662,6 +3678,13 @@ func TestManagedKillReachesWhatAFailedCleanupLeft(t *testing.T) {
 			}},
 			{name: "another deployment", alter: func(t *testing.T, c *createEnv) {
 				journalBoot(t, c.stateDir, managedSandbox, "https://other.example.com", hostlease.FormatBootedAt(c.clock.now()))
+			}},
+			{name: "a person's session", alter: func(t *testing.T, c *createEnv) {
+				plantSession(t, c.stateDir, "ubuntu@build-1", managedSandbox, t.TempDir(), true)
+			}},
+			{name: "a session on the agent's home", runs: true, alter: func(t *testing.T, c *createEnv) {
+				plantSession(t, c.stateDir, "ubuntu@build-1", managedSandbox,
+					newSandboxHomes(c.stateDir, managedConnector).path(managedSandbox), false)
 			}},
 			{name: "stopped", alter: func(_ *testing.T, c *createEnv) { c.rt.set(managedSandbox, stateStopped) }},
 			{name: "no record", alter: func(t *testing.T, c *createEnv) {
