@@ -247,23 +247,25 @@ func (readOnlyNonces) Remember(string, time.Time) error { return nil }
 // before, is no replay, and was not first issued for an earlier sandbox of the
 // name. It spends no nonce and writes nothing, as handle decides the command
 // again. A create is ended only on a command that passes, as one ended on a
-// command that is then refused would have been stopped by nobody. A journal
-// that cannot be read is an error, as for handle.
-func (c *commander) mayAct(raw controlroom.Command, began time.Time) (bool, error) {
-	prev, seen, err := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
-	if err != nil {
-		return false, err
-	}
-	if seen && !decideAgain(prev, raw) {
+// command that is then refused would have been stopped by nobody.
+//
+// unread is the error of a journal that could not be read, which does not say
+// whether raw was answered before. raw is then judged without that: ending a
+// create that can be asked for again is safer than letting one boot that a
+// kill was for. The nonce of a command decided before still refuses the same
+// statement, and its first issue one that is for an earlier sandbox.
+func (c *commander) mayAct(raw controlroom.Command, began time.Time) (acts bool, unread error) {
+	prev, seen, unread := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
+	if unread == nil && seen && !decideAgain(prev, raw) {
 		return false, nil
 	}
 	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
 	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
 	if err1 != nil || err2 != nil {
-		return false, nil
+		return false, unread
 	}
 	cmd, err := hoststmt.Check(stmt, sig, c.pub, c.expect, c.now(), readOnlyNonces{c.nonces})
-	return err == nil && !wrongBoot(cmd, bootInfo{BootedAt: began}), nil
+	return err == nil && !wrongBoot(cmd, bootInfo{BootedAt: began}), unread
 }
 
 // resultOf is the result a journal line records. The first answer to a
