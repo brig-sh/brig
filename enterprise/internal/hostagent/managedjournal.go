@@ -46,9 +46,10 @@ const managedKeep = 24 * time.Hour
 // at once: a create confirmed late would then be answered expired when it is
 // delivered again, while its sandbox runs.
 //
-// The done line of a confirmed remove is kept as long too: it is what keeps
-// such a create, delivered again and still valid, from booting the sandbox
-// after the Control Room was told that it is gone. See removedSince.
+// The done line of a confirmed remove is kept at least as long too: it is what
+// keeps such a create, delivered again and still valid, from booting the
+// sandbox after the Control Room was told that it is gone. See removedSince and
+// keepFor.
 const unansweredKeep = 30 * 24 * time.Hour
 
 // managedOpenKeep is how long the lines of an exec with no done line are
@@ -239,23 +240,38 @@ func (j *managedJournal) openExecs(sandbox string) ([]string, error) {
 // prune drops each line past its keep time, by rewriting the journal
 // atomically, and with the lines of an exec its directory. A create accepted
 // and never done, or done only after its not_after, and a confirmed remove are
-// kept unansweredKeep past their not_after. The agent calls it when the command
-// loop starts and then hourly. A journal it could not read to its end is left
-// as it is: rewritten, it would lose the lines after the failure.
+// kept unansweredKeep past their not_after, and the remove for longer while a
+// create of its sandbox has no answer: see keepFor. The agent calls it when the
+// command loop starts and then hourly. A journal it could not read to its end
+// is left as it is: rewritten, it would lose the lines after the failure.
 func (j *managedJournal) prune(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	// The done line comes after the accepted one, so the journal is read once
-	// for what is done, and when, before a line is judged.
+	// for what is done, and when, and for the creates that are not, before a
+	// line is judged.
 	done := map[string]time.Time{}
+	open := map[string]managedEntry{}
 	if _, err := j.scan(j.path(), 0, func(b []byte) bool {
 		var line managedEntry
-		if json.Unmarshal(b, &line) == nil && line.State == managedDone {
+		switch {
+		case json.Unmarshal(b, &line) != nil:
+		case line.State == managedDone:
 			done[line.ID] = line.Time
+			delete(open, line.ID)
+		case line.Kind == hoststmt.ManagedCreate:
+			open[line.ID] = line
 		}
 		return true
 	}); err != nil {
 		return err
+	}
+	// The latest not_after of the unanswered creates of each sandbox.
+	openUntil := map[string]time.Time{}
+	for _, line := range open {
+		if line.NotAfter.After(openUntil[line.Sandbox]) {
+			openUntil[line.Sandbox] = line.NotAfter
+		}
 	}
 	// The execs past their keep time. Judged once each, by the last line, so
 	// all lines of an exec are kept or dropped together with its directory.
@@ -278,7 +294,11 @@ func (j *managedJournal) prune(now time.Time) error {
 			drop = gone[line.ID]
 		} else if !drop {
 			doneAt, isDone := done[line.ID]
-			drop = !now.Before(line.NotAfter.Add(keepFor(line, doneAt, isDone)))
+			from := line.NotAfter
+			if until := openUntil[line.Sandbox]; line.confirmedRemove() && until.After(from) {
+				from = until
+			}
+			drop = !now.Before(from.Add(keepFor(line, doneAt, isDone)))
 		}
 		if drop {
 			dropped++
@@ -304,6 +324,13 @@ func (j *managedJournal) prune(now time.Time) error {
 // of that line. A create done after its not_after is told by that time alone,
 // so one that was already expired when it first came is kept as long too,
 // which costs a line and changes no answer.
+//
+// For a confirmed remove, prune counts from the not_after of an unanswered
+// create of the same sandbox when that is later than the remove's own. A
+// create's validity has no upper bound, so one accepted before the remove can
+// outlive it by any time, and the remove is all that keeps it from booting
+// when it is delivered again. The two then go in the same prune. A create that
+// is done is answered from its own line and needs no remove.
 func keepFor(line managedEntry, doneAt time.Time, done bool) time.Duration {
 	if line.Kind == hoststmt.ManagedCreate && (!done || doneAt.After(line.NotAfter)) {
 		return unansweredKeep
