@@ -92,6 +92,39 @@ func TestManagedPruneKeepsAnExecThatRuns(t *testing.T) {
 	}
 }
 
+// A command's lifetime has no cap. An unanswered exec whose not_after is more
+// than 30 days after it was accepted keeps its line and its directory until 30
+// days past that not_after: dropped before it, a redelivery would run the
+// command a second time.
+func TestManagedPruneKeepsAnUnansweredExecPastItsNotAfter(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	notAfter := testNow.Add(60 * 24 * time.Hour)
+	if err := j.append(execLine("open", managedAccepted, testNow, notAfter)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(j.execDir(cid("open")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		when string
+		at   time.Time
+		keep bool
+	}{
+		{"30 days after the accept, still valid", testNow.Add(managedOpenKeep + time.Hour), true},
+		{"within 30 days of its not_after", notAfter.Add(managedOpenKeep - time.Hour), true},
+		{"past 30 days from its not_after", notAfter.Add(managedOpenKeep + time.Hour), false},
+	} {
+		if err := j.prune(c.at); err != nil {
+			t.Fatal(err)
+		}
+		_, found, err := j.find(cid("open"))
+		_, serr := os.Stat(j.execDir(cid("open")))
+		if err != nil || found != c.keep || (serr == nil) != c.keep {
+			t.Errorf("%s: line %v, directory %v, want both %v (%v)", c.when, found, serr == nil, c.keep, err)
+		}
+	}
+}
+
 // openExecs finds the accepted execs of one sandbox that are not done.
 func TestManagedOpenExecs(t *testing.T) {
 	j := newManagedJournal(t.TempDir(), managedConnector)

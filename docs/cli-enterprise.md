@@ -1223,7 +1223,8 @@ process of the unit when it stops the agent. The supervisor keeps the masked
 output, at most 16 MiB of it, under `exec/` beside the journal. The agent
 deletes it with the journal's lines, a day after the command's `not_after` or
 its answer, whichever is later. It keeps an exec that it has not answered for
-30 days after it accepted it, and for as long as the supervisor runs.
+30 days after it accepted it or after the command's `not_after`, whichever is
+later, and for as long as the supervisor runs.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes and their execs
 running. A sandbox that has moved to another deployment loses the routes and
