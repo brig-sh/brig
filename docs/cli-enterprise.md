@@ -1181,10 +1181,12 @@ hands the values out once, beside it. Every name must have a value that matches
 its digest, and no other value may come with them. An exec that fails a check
 is answered failed with the reason, and nothing is run. That holds too when the
 lease stops allowing commands while the exec waits its turn: its values are
-handed out once, and a later delivery would not carry them. The agent never
-writes the values to disk and never puts them on a command line, so an exec that
-sets `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered failed: Brig can
-pass those to the runtime only on its command line.
+handed out once, and a later delivery would not carry them. The agent writes
+the values to no file of its own and never puts them on a command line, so an
+exec that sets `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered
+failed: Brig can pass those to the runtime only on its command line. A value
+that the command prints can still be in its output, as said in
+[docs/security.md](security.md).
 An exec that sets a name that changes how a host process runs is answered
 failed too, because a value reaches the guest through hull's environment on
 the host. Those names are the ones that start with `LD_`, `DYLD_`, `HULL_` or
