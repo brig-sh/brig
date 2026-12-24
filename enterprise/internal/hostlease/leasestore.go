@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -116,6 +118,30 @@ func (s *LeaseStore) load(deployment string) (Signed, []byte) {
 		return Signed{}, nil
 	}
 	return Signed{Statement: f.Statement, Signature: f.Signature, KeyID: f.KeyID}, blob
+}
+
+// deployments returns the deployments that have a lease file, sorted. The
+// names are what the files say, unverified: whoever can write the directory
+// can plant one. A directory or a file that cannot be read adds none.
+func (s *LeaseStore) deployments() []string {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), "lease-") || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		var f storedLease
+		// The file is named by a hash of its deployment, so one deployment
+		// has one file and is returned once.
+		if path := filepath.Join(s.dir, e.Name()); readJSON(path, &f) && s.path("lease", f.Deployment) == path {
+			names = append(names, f.Deployment)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // Floors returns the head_seq floors of the deployment, empty when there are

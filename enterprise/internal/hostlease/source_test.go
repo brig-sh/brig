@@ -220,6 +220,120 @@ func TestPolicySourceNotEnrolledHasNoOpinion(t *testing.T) {
 	}
 }
 
+// keepLeaseOf enrolls the host with deployment, as brig login does: a host
+// record, changed by edit when it is not nil, and the first lease.
+func (e *sourceEnv) keepLeaseOf(t *testing.T, deployment string, edit func(*HostRecord)) {
+	t.Helper()
+	rec := e.rec
+	rec.Deployment = deployment
+	if edit != nil {
+		edit(&rec)
+	}
+	st, err := e.r.OpenStore(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	e.keepLeaseOnly(t, deployment)
+}
+
+func (e *sourceEnv) keepLeaseOnly(t *testing.T, deployment string) {
+	t.Helper()
+	if err := e.leases.Accept(deployment, Lease{Signed: Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A run asks the deployment BRIG_NOFIRE_URL names, else the default. On a host
+// enrolled only with another one it says so once, and still asks nobody.
+func TestPolicySourceSaysTheHostIsEnrolledElsewhere(t *testing.T) {
+	const one = "brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled with https://one.example. This run asks for no lease and uses your local policies. BRIG_NOFIRE_URL selects the deployment\n"
+	const two = "brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled with https://one.example, https://two.example. This run asks for no lease and uses your local policies. BRIG_NOFIRE_URL selects the deployment\n"
+	enrollOne := func(t *testing.T, e *sourceEnv) { e.keepLeaseOf(t, "https://one.example", nil) }
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, e *sourceEnv)
+		v     wrap.Verbosity
+		want  string
+	}{
+		{"another deployment", enrollOne, wrap.Normal, one},
+		{"two other deployments", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://two.example", nil)
+			enrollOne(t, e)
+		}, wrap.Normal, two},
+		{"not signed in", func(t *testing.T, e *sourceEnv) {
+			enrollOne(t, e)
+			*e.token = TokenResult{}
+		}, wrap.Normal, one},
+		{"quiet", enrollOne, wrap.Quiet, ""},
+		{"no records at all", func(*testing.T, *sourceEnv) {}, wrap.Normal, ""},
+		{"a lease file with no host record", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOnly(t, "https://one.example")
+		}, wrap.Normal, ""},
+		{"a revoked record", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://one.example", func(r *HostRecord) { r.Revoked = true })
+		}, wrap.Normal, ""},
+		{"a managed host's record", func(t *testing.T, e *sourceEnv) {
+			e.keepLeaseOf(t, "https://one.example", func(r *HostRecord) { r.Managed = true })
+		}, wrap.Normal, ""},
+		{"the other record cannot be read", func(t *testing.T, e *sourceEnv) {
+			enrollOne(t, e)
+			// The second open is the one for the other deployment.
+			open, opens := e.r.OpenStore, 0
+			e.r.OpenStore = func(ctx context.Context) (Store, error) {
+				if opens++; opens == 2 {
+					return nil, errors.New("the keychain is locked")
+				}
+				return open(ctx)
+			}
+		}, wrap.Normal, ""},
+		{"the lease store cannot be opened", func(t *testing.T, e *sourceEnv) {
+			enrollOne(t, e)
+			e.r.Leases = func() (*LeaseStore, error) { return nil, errors.New("no home") }
+		}, wrap.Normal, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BRIG_NOFIRE_URL", "")
+			e := newSourceEnv(t, false)
+			e.r.Deployment = nil
+			e.status(500, "")
+			tc.setup(t, e)
+			// A second question in the same run prints nothing more.
+			for range 2 {
+				if set, err := e.ask(tc.v); set != nil || err != nil {
+					t.Fatalf("set = %+v, err = %v", set, err)
+				}
+			}
+			if e.out.String() != tc.want {
+				t.Errorf("printed %q, want %q", e.out.String(), tc.want)
+			}
+			if d := e.r.Decision(); d.Outcome != NotEnrolled {
+				t.Errorf("outcome = %s", d.Outcome)
+			}
+		})
+	}
+}
+
+// The deployment that was signed in to with a URL argument is never asked by a
+// run that resolves another: the line is all it gets.
+func TestPolicySourceNeverAsksTheOtherDeployment(t *testing.T) {
+	t.Setenv("BRIG_NOFIRE_URL", "")
+	e := newSourceEnv(t, false)
+	e.r.Deployment = nil
+	e.serve(t, statementMap(policyMap("team", 5, docYAML)))
+	e.keepLeaseOf(t, e.srv.URL, nil)
+	set, err := e.ask(wrap.Normal)
+	if set != nil || err != nil || e.hits.Load() != 0 {
+		t.Fatalf("set = %+v, err = %v, hits = %d", set, err, e.hits.Load())
+	}
+	want := "brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled with " + e.srv.URL + ". This run asks for no lease and uses your local policies. BRIG_NOFIRE_URL selects the deployment\n"
+	if e.out.String() != want {
+		t.Errorf("printed %q, want %q", e.out.String(), want)
+	}
+}
+
 func TestPolicySourceWithNoTokenSourceHasNoOpinion(t *testing.T) {
 	e := newSourceEnv(t, true)
 	e.r.Token = nil
