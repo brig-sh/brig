@@ -1536,6 +1536,10 @@ func bootRevocationText(r injector.Revocation) string {
 // ExecCwd and ExecUser are the line's own --workdir and --user. HOME and the rest
 // of the environment stay the profile's whichever user runs the command: the
 // line asked for another user, not for another session.
+//
+// execVars are the line's own --pass-env, after everything the session sets.
+// ExecEnvRefusal and execEnvCollision keep them from sharing a name with any
+// of it, so the order decides nothing.
 func (c *Config) execSpec(set creds.Set, argv []string, tty bool) runtime.ExecSpec {
 	cwd := c.GuestCwd
 	if c.ExecCwd != "" {
@@ -1547,7 +1551,7 @@ func (c *Config) execSpec(set creds.Set, argv []string, tty bool) runtime.ExecSp
 		Cwd:     cwd,
 		User:    c.ExecUser,
 		TTY:     tty,
-		Env:     c.guestEnv(set),
+		Env:     append(c.guestEnv(set), c.execVars...),
 		Counted: true,
 		Relay:   c.Relay,
 	}
@@ -1606,6 +1610,9 @@ func (c *Config) guestEnv(set creds.Set) []runtime.Var {
 // Exec hands the terminal to a command inside the sandbox. It does not return
 // on success.
 func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
+	if err := c.execEnvCollision(set); err != nil {
+		return err
+	}
 	return c.Runtime.Replace(c.execSpec(set, argv, tty))
 }
 
@@ -1615,6 +1622,9 @@ func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
 // Replace cannot. The spec is Exec's own, so the child inherits everything the
 // handover would have carried.
 func (c *Config) ExecAttached(set creds.Set, argv []string, tty bool) (int, error) {
+	if err := c.execEnvCollision(set); err != nil {
+		return 0, err
+	}
 	return c.Runtime.Attach(c.execSpec(set, argv, tty))
 }
 

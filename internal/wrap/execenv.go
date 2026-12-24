@@ -1,0 +1,196 @@
+package wrap
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/runtime"
+)
+
+// execEnvNameRE is the name of a variable --pass-env can carry: what a shell
+// accepts as one. A value is never on the line, so there is no = to allow.
+var execEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// ExecEnvNameError refuses a word --pass-env cannot mean, before anything is
+// loaded: a NAME=value, which would put the value on brig's own command line,
+// or a word no shell would take as a name.
+func ExecEnvNameError(name string) error {
+	if n, _, ok := strings.Cut(name, "="); ok {
+		return fmt.Errorf("--pass-env takes the name of a variable and reads its value from brig's own "+
+			"environment, so that the value is on no command line: set %s and pass --pass-env %s", n, n)
+	}
+	if !execEnvNameRE.MatchString(name) {
+		return fmt.Errorf("--pass-env needs the name of an environment variable, such as API_URL, not %q", name)
+	}
+	return nil
+}
+
+// ExecEnvRefusal reads the variables --pass-env names out of brig's environment
+// and refuses the ones the command must not get. It runs before anything
+// boots, on what Load already knows.
+//
+// --pass-env is a second way into the guest, beside the profile's bindings, and it
+// must not be a way around what decides those:
+//
+//   - a target: its approval lists the host variables the run reads, and a
+//     line that added one would run what nobody approved
+//   - the profile's denylist and the unresolved-reference guard, as for a
+//     forwarded value
+//   - a name the session sets, so the command never runs with a value other
+//     than the one the session reports
+//   - a name the profile binds and a route or a brokered secret took out,
+//     which brig keeps on the host for this run
+//   - the GitHub token under a route that keeps it on the host, bound or not
+//   - the variables that select another AWS or Google identity under a route
+//     that vends one
+//   - HOME, PATH, TMPDIR and XDG_*, whose values brig passes on the runtime's
+//     command line and which name host paths
+//   - BRIG_*, which is brig's own, and HULL_TELEMETRY_*, which brig sets on the
+//     hull call that would carry the value
+//   - a variable a route of this run sets in the guest
+func (c *Config) ExecEnvRefusal() error {
+	return c.execEnvRefusal(os.LookupEnv)
+}
+
+func (c *Config) execEnvRefusal(lookup func(string) (string, bool)) (err error) {
+	c.execVars = nil
+	if len(c.ExecEnv) == 0 {
+		return nil
+	}
+	// A refused line carries nothing, not the names that came before the
+	// one refused.
+	defer func() {
+		if err != nil {
+			c.execVars = nil
+		}
+	}()
+	if c.target != nil {
+		return fmt.Errorf("--pass-env does not go with %s: the approval of a target lists the host "+
+			"variables its run reads, and a line that adds one is not what was approved. "+
+			"Bind the variable in the target's profile", c.subject())
+	}
+	seen := map[string]bool{}
+	for _, name := range c.ExecEnv {
+		if err := ExecEnvNameError(name); err != nil {
+			return err
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if err := c.execEnvNameRefusal(name); err != nil {
+			return err
+		}
+		value, ok := lookup(name)
+		if !ok || value == "" {
+			return fmt.Errorf("--pass-env %s: %s is not set in brig's environment, or is empty. "+
+				"Set it for this line: %s=... brig sh --pass-env %s ...", name, name, name, name)
+		}
+		if why, ok := creds.Admit(c.Profile, name, value, true, creds.Options{
+			AllowRefs:   c.AllowRefs,
+			AllowDenied: c.AllowDenied,
+		}); !ok {
+			return fmt.Errorf("--pass-env %s: %s", name, why)
+		}
+		c.execVars = append(c.execVars, runtime.Var{Name: name, Value: value})
+	}
+	return nil
+}
+
+// execEnvNameRefusal is the part of ExecEnvRefusal that the name alone
+// decides.
+func (c *Config) execEnvNameRefusal(name string) error {
+	switch {
+	case strings.HasPrefix(name, "BRIG_"):
+		return fmt.Errorf("--pass-env %s: the BRIG_ names are brig's own, and the guest gets the ones brig sets", name)
+	case strings.HasPrefix(name, "HULL_TELEMETRY_"):
+		// The value travels in the environment of the hull process, after
+		// what telemetryEnv put there, so it would replace brig's own.
+		return fmt.Errorf("--pass-env %s: brig sets the HULL_TELEMETRY_ names on the hull call itself, and yours "+
+			"would replace them. Set it in the command: brig sh <ref> -c '%s=... <command>'", name, name)
+	case runtime.ReadsForItself(name):
+		return fmt.Errorf("--pass-env %s: brig passes %s on the runtime's command line, and yours names a path "+
+			"on this host. Set it in the command: brig sh <ref> -c '%s=... <command>'", name, name, name)
+	case slices.Contains(bindingNames(c.Env), name):
+		return fmt.Errorf("--pass-env %s: %s binds %s already, and the command gets that value", name, c.profileNoun(), name)
+	case slices.Contains(c.boundEnv, name):
+		return fmt.Errorf("--pass-env %s: %s binds %s, and a policy of this run keeps it on the host", name, c.profileNoun(), name)
+	case c.githubKept != "" && slices.Contains(githubTokenVars, name):
+		return fmt.Errorf("--pass-env %s: this sandbox reaches GitHub through route %s, which keeps the token on the host",
+			name, c.githubKept)
+	case c.vends() && slices.Contains(awsShadowVars, name):
+		return fmt.Errorf("--pass-env %s: policy %s declares a route that vends AWS keys, and the AWS SDKs read %s "+
+			"before the route", name, c.vendList(), name)
+	case c.gcpRoute() && gcpShadow(name):
+		return fmt.Errorf("--pass-env %s: gcp route %s is the Google identity of this run, and %s can select another",
+			name, c.gcpList(), name)
+	}
+	if route := c.routeSetting(name); route != "" {
+		return fmt.Errorf("--pass-env %s: route %s sets %s for every command, and the command gets that value",
+			name, route, name)
+	}
+	return nil
+}
+
+// routeSetting is the route of this run whose guest.env sets name, or "". It
+// follows what HostEndpoint.GuestEnv does with the block: a route that has
+// ended sets nothing, and {route.url} is set only for a route reached at a
+// route URL.
+func (c *Config) routeSetting(name string) string {
+	for _, r := range c.routes {
+		if r.Guest == nil || c.relaxation.ended(r.Name) {
+			continue
+		}
+		v, ok := r.Guest.Env[name]
+		if !ok || (v == v1alpha1.PlaceholderRouteURL && !r.Mode.AtBrigInternal()) {
+			continue
+		}
+		return r.Name
+	}
+	return ""
+}
+
+// ExecEnvSetRefusal refuses a --pass-env name that the resolved set already
+// hands every command: a forwarded variable, or one brig adds itself, such as
+// GIT_TERMINAL_PROMPT. BuildEnv knows these before anything boots, so the
+// caller asks here, between BuildEnv and EnsureRunning, and a stopped sandbox
+// is not started for a line brig then refuses.
+func (c *Config) ExecEnvSetRefusal(set creds.Set) error {
+	return c.execEnvHeld(set.Vars)
+}
+
+// execEnvCollision refuses a --pass-env name that something else hands the
+// same exec. ExecEnvRefusal and ExecEnvSetRefusal have refused what was known
+// before the boot, a route's guest.env included. What brig adds to wire a
+// route or an MCP server, such as GIT_CONFIG_COUNT, the CA variables and the
+// MCP token, is settled only once the sandbox is up, so this runs then, over
+// everything the exec carries.
+func (c *Config) execEnvCollision(set creds.Set) error {
+	if len(c.execVars) == 0 {
+		return nil
+	}
+	return c.execEnvHeld(c.guestEnv(set))
+}
+
+// execEnvHeld refuses the first --pass-env name that is also in vars.
+func (c *Config) execEnvHeld(vars []runtime.Var) error {
+	if len(c.execVars) == 0 {
+		return nil
+	}
+	held := map[string]bool{}
+	for _, v := range vars {
+		held[v.Name] = true
+	}
+	for _, v := range c.execVars {
+		if held[v.Name] {
+			return fmt.Errorf("--pass-env %s: the session sets %s for every command, and the command gets that value",
+				v.Name, v.Name)
+		}
+	}
+	return nil
+}

@@ -4020,6 +4020,41 @@ grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -l$' | grep -q '^argv: exec -
   && ok "--tty gives that login shell a guest terminal" \
   || bad "--tty gives that login shell a guest terminal -- got: $(grep '^argv: exec' "$STUB_LOG" | tail -1)"
 
+# --pass-env hands the one command a variable of brig's own environment. The line
+# carries the name, and the value goes to the runtime in its environment, so
+# the value is on no command line. A name the profile denies is refused as it
+# is from BRIG_FORWARD_ENV, and a NAME=value is refused before anything runs.
+: > "$STUB_LOG"
+SMOKE_API_URL=https://smoke.invalid/v1 "$WORK/brig" sh --pass-env SMOKE_API_URL claude env > /dev/null 2>"$WORK/shenv.err"; rc=$?
+shenvline="$(grep '^argv: exec ' "$STUB_LOG" | grep -- '-- bash -lc "$@" bash env$')"
+case "$rc $shenvline" in
+  "0 "*"--env SMOKE_API_URL "*) ok "sh --pass-env names the variable on the exec" ;;
+  *) bad "sh --pass-env names the variable on the exec -- rc $rc: $shenvline $(cat "$WORK/shenv.err")" ;;
+esac
+grep '^argv:' "$STUB_LOG" | grep -q 'smoke.invalid' \
+  && bad "the value of an sh --pass-env variable reached argv: $(grep 'smoke.invalid' "$STUB_LOG")" \
+  || ok "the value of an sh --pass-env variable never reaches argv"
+: > "$STUB_LOG"
+ANTHROPIC_API_KEY=sk-metered "$WORK/brig" sh --pass-env ANTHROPIC_API_KEY claude env > /dev/null 2>"$WORK/shenv.err"; rc=$?
+[ "$rc" != 0 ] && ! grep -q -- '-- bash -lc "$@" bash env$' "$STUB_LOG" && grep -q 'denylist' "$WORK/shenv.err" \
+  && ok "sh --pass-env refuses a denied key and runs nothing" \
+  || bad "sh --pass-env refuses a denied key and runs nothing -- rc $rc: $(cat "$WORK/shenv.err")"
+grep -q 'sk-metered' "$STUB_LOG" "$WORK/shenv.err" \
+  && bad "a denied key's value was printed or reached the runtime through sh --pass-env" \
+  || ok "a denied key's value goes nowhere through sh --pass-env"
+: > "$STUB_LOG"
+"$WORK/brig" sh --pass-env SMOKE_API_URL=x claude env > /dev/null 2>"$WORK/shenv.err"; rc=$?
+[ "$rc" = 2 ] && ! grep -q '^argv: exec ' "$STUB_LOG" \
+  && ok "sh --pass-env NAME=value is a usage error and runs nothing" \
+  || bad "sh --pass-env NAME=value is a usage error and runs nothing -- rc $rc: $(cat "$WORK/shenv.err")"
+# A name brig sets for every command is refused before the boot: the line
+# names a sandbox that does not exist, and nothing starts one.
+: > "$STUB_LOG"
+GIT_TERMINAL_PROMPT=1 "$WORK/brig" sh --pass-env GIT_TERMINAL_PROMPT claude@pass-env-cold env > /dev/null 2>"$WORK/shenv.err"; rc=$?
+[ "$rc" != 0 ] && ! grep -q -e '^argv: run ' -e '^argv: exec ' "$STUB_LOG" && grep -q 'GIT_TERMINAL_PROMPT' "$WORK/shenv.err" \
+  && ok "sh --pass-env refuses a name brig sets before it boots anything" \
+  || bad "sh --pass-env refuses a name brig sets before it boots anything -- rc $rc: $(grep '^argv: ' "$STUB_LOG") $(cat "$WORK/shenv.err")"
+
 echo "== retired spellings =="
 # brig exec is the one retired spelling left: it still works and says what
 # replaces it, and names no release, because it stays until brig sh can pipe a
