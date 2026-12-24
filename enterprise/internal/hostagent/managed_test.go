@@ -167,7 +167,9 @@ func managedStmtArgs(id, kind, name, args string, issued, notAfter time.Time) []
 		`"not_after":"%s","sandbox":"brig-ubuntu-NAME","sandbox_ref":"ubuntu@NAME","type":"brig.managed-host-command/v0"}`,
 		args, id, managedConnector, issued.UTC().Format(time.RFC3339), kind, managedNonces.Add(1),
 		notAfter.UTC().Format(time.RFC3339))
-	return []byte(strings.ReplaceAll(stmt, "NAME", name))
+	// NAMESPACE stays as it is, or an exec that signs CONTAINERD_NAMESPACE
+	// would carry another name.
+	return []byte(strings.NewReplacer("NAMESPACE", "NAMESPACE", "NAME", name).Replace(stmt))
 }
 
 // managedCommand is a managed command signed by the deployment's key, valid
