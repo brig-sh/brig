@@ -285,3 +285,26 @@ func TestEnvValuesRefuseGob(t *testing.T) {
 		}
 	}
 }
+
+// An env of null decodes to an empty map and not a nil one. It holds no value,
+// so the Command gob-encodes as one with no env key does, and decodes again.
+func TestACommandWithoutEnvValuesGobEncodes(t *testing.T) {
+	for _, answer := range []string{`{"id":"c1","env":null}`, `{"id":"c1","env":{}}`, `{"id":"c1"}`} {
+		var cmd, got Command
+		if err := json.Unmarshal([]byte(answer), &cmd); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(cmd); err != nil {
+			t.Errorf("%s: encode: %v", answer, err)
+			continue
+		}
+		if err := gob.NewDecoder(&buf).Decode(&got); err != nil || got.ID != "c1" || len(got.Env) != 0 {
+			t.Errorf("%s: decoded id %q, names %v, err = %v", answer, got.ID, got.Env.Names(), err)
+		}
+	}
+	var env EnvValues
+	if err := env.GobDecode([]byte(secretValue)); !errors.Is(err, ErrEnvMalformed) || strings.Contains(err.Error(), secretValue) || env != nil {
+		t.Errorf("data that holds something: err = %v, names %v", err, env.Names())
+	}
+}

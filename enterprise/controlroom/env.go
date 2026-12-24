@@ -14,8 +14,9 @@ import (
 // EnvValues is a run's variables as a command delivers them: name to value.
 // The values are secrets. When the map is reached through exported fields, fmt
 // and log/slog print it with the values redacted, and encoding/json,
-// encoding/xml and encoding/gob refuse to encode it. Printing shows the names,
-// which are not secret and tell an operator what was delivered.
+// encoding/xml and encoding/gob refuse to encode it. gob takes an empty map,
+// which holds no value. Printing shows the names, which are not secret and
+// tell an operator what was delivered.
 //
 // The redaction holds only when the value is reached through exported fields.
 // fmt and slog's text handler print a value reached through an unexported
@@ -105,9 +106,27 @@ func (e EnvValues) MarshalJSON() ([]byte, error) { return nil, ErrEnvEncode }
 // still reach the values through the map.
 func (e EnvValues) MarshalText() ([]byte, error) { return nil, ErrEnvEncode }
 
-// GobEncode refuses: see ErrEnvEncode. encoding/gob does not use the JSON or
-// text methods, and would otherwise write every value in clear.
-func (e EnvValues) GobEncode() ([]byte, error) { return nil, ErrEnvEncode }
+// GobEncode refuses a map that holds values: see ErrEnvEncode. encoding/gob
+// does not use the JSON or text methods, and would otherwise write every value
+// in clear. An empty map holds none and encodes as no bytes: a Command whose
+// env was null has one, where gob leaves out the nil map of one with no env.
+func (e EnvValues) GobEncode() ([]byte, error) {
+	if len(e) > 0 {
+		return nil, ErrEnvEncode
+	}
+	return nil, nil
+}
+
+// GobDecode takes what GobEncode writes, no bytes, and leaves the map as it is.
+// Without it gob refuses to decode any Command, as a type that encodes itself
+// must also decode itself. Data that holds anything did not come from
+// GobEncode.
+func (e *EnvValues) GobDecode(data []byte) error {
+	if len(data) > 0 {
+		return ErrEnvMalformed
+	}
+	return nil
+}
 
 // UnmarshalJSON reads the wire form, an object of name to string value. null
 // leaves the map empty. A duplicate name is refused rather than letting the
