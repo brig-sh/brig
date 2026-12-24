@@ -72,6 +72,7 @@ func TestServeNeedsAURL(t *testing.T) {
 		{"an extra argument", []string{"serve", "https://a.example", "https://b.example"}, "brig host serve takes at most one deployment URL"},
 		{"a URL that does not parse", []string{"serve", "https://user@a.example"}, "has a user name or password"},
 		{"an unknown flag", []string{"serve", "--bogus", "https://a.example"}, "brig host serve: flag provided but not defined"},
+		{"a flag that holds the token prefix", []string{"serve", "--token-file=/etc/brig/crenr_x", "https://a.example"}, "Brig did not print it"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := hostCmd(io.Discard, c.args)
