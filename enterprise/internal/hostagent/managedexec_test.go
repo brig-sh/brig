@@ -202,6 +202,21 @@ func TestManagedExecRunsAndIsAnswered(t *testing.T) {
 	}
 }
 
+// BRIG_STATE_DIR can be a relative path. The supervisor runs in /, and still
+// finds the exec's directory under it.
+func TestManagedExecRunsWithARelativeStateDir(t *testing.T) {
+	x := newExecEnv(t)
+	t.Chdir(filepath.Dir(x.stateDir))
+	x.stateDir = filepath.Base(x.stateDir)
+	t.Setenv("BRIG_STATE_DIR", x.stateDir)
+	cmd, stmt := x.execCommand(cid("e1"), execArgsOf(30, nil, "sh", "-c", "echo over; exit 5"))
+	x.deliver(cmd)
+	x.runUntil(t, func() bool { return len(x.results()) == 1 })
+	if got := ranAs(t, x.results()[0], stmt); got.ExitCode != 5 || got.Stdout != "over\n" {
+		t.Errorf("answered %+v", got)
+	}
+}
+
 // Each check that fails answers the exec confirmed false, names no value,
 // and runs nothing.
 func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -68,7 +69,13 @@ func claimsExec(raw controlroom.Command) bool {
 func (m *managedCommander) exec(ctx context.Context, cmd hoststmt.ManagedCommand, seen bool, values controlroom.EnvValues, entry managedEntry, record managedRecord, unlock func()) (res managedResult, answered bool) {
 	dir := m.journal.execDir(cmd.Command)
 	if !seen {
-		argv, err := m.checkExec(cmd, values, dir)
+		// The supervisor runs in /, where a dir under a relative
+		// BRIG_STATE_DIR is another directory, and execsup.Start refuses one.
+		var argv []string
+		abs, err := filepath.Abs(dir)
+		if err == nil {
+			argv, err = m.checkExec(cmd, values, abs)
+		}
 		if err != nil {
 			// A check can fail because the agent is stopping. Nothing is
 			// journaled, so the next agent checks again.
@@ -79,7 +86,7 @@ func (m *managedCommander) exec(ctx context.Context, cmd hoststmt.ManagedCommand
 			m.logf("could not write the managed command journal: %s", cleanReason(err))
 			return managedResult{Detail: errJournal.Error(), Result: record}, true
 		}
-		if err := execsup.Start(dir, execJob(*cmd.Exec, values), argv); err != nil {
+		if err := execsup.Start(abs, execJob(*cmd.Exec, values), argv); err != nil {
 			return managedResult{Detail: "the command could not be started: " + cleanReason(err), Result: record}, true
 		}
 		m.logf("managed command %s: exec in %s started", cmd.Command, cmd.Sandbox)
