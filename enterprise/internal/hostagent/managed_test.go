@@ -2015,6 +2015,9 @@ func TestManagedHostCommandQueuedWhenTheAgentEndsWithNoSignalIsRun(t *testing.T)
 		if e, ok := commandOf(t, m.stateDir, m.deployment, id); !ok || e.Outcome != OutcomeConfirmed {
 			t.Errorf("%s was journaled %+v (%v), want it confirmed", id, e, ok)
 		}
+		if !m.answered(id) {
+			t.Errorf("%s ran and was not answered: its post was cut off with the loop", id)
+		}
 	}
 }
 
