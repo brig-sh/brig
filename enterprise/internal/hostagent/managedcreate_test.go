@@ -3630,9 +3630,65 @@ func TestManagedEndedCreateThatWasNotJournaledIsNotBooted(t *testing.T) {
 	}
 }
 
-// A kill whose journal cannot be read when it looks for a create to end is not
-// decided at all, though a later read would work: refused as of an unknown
-// sandbox, it would leave the create it did not end to boot.
+// A kill or a credential revoke for a sandbox whose create is in progress ends
+// the create also when the journal of host commands cannot be read: the create
+// fails and boots nothing. The command itself is neither run nor answered, as
+// the journal may hold its answer.
+func TestManagedKillWithAnUnreadableJournalEndsTheCreate(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			// A directory in the journal's place cannot be read, for root either.
+			if err := os.MkdirAll(commandsJournal(c.stateDir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			loading, release := make(chan struct{}), make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			c.alter = func(*loadedSandbox) {
+				close(loading)
+				<-release
+			}
+			done, cancel := c.start(t)
+			defer free()
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(create)
+			select {
+			case <-loading:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the create did not begin:\n%s", c.out)
+			}
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+			c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+			if !waitFor(t, func() bool { return c.logged("did not run command k1: could not read the command journal") }) {
+				t.Fatalf("the %s was not taken:\n%s", op, c.out)
+			}
+			free()
+			ok := waitFor(t, func() bool { return c.hasResult(cid("c1")) })
+			cancel()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				t.Fatalf("the create was not answered:\n%s", c.out)
+			}
+			if got := managedPayload(t, c.resultFor(t, cid("c1"))); got.Confirmed || !strings.Contains(got.Detail, errCreateEnded.Error()) {
+				t.Errorf("the create was answered %+v, want failed because the %s ended it", got, op)
+			}
+			if _, started := c.counts(); started != 0 {
+				t.Errorf("%d starts, want none", started)
+			}
+			if c.hasResult("k1") {
+				t.Errorf("the %s was answered %s, want no answer", op, c.resultFor(t, "k1").raw)
+			}
+		})
+	}
+}
+
+// A kill whose journal cannot be read when it looks for a create to end ends
+// the create and is not decided, though a later read would work. It spends no
+// nonce, so the same statement delivered again is not refused as a replay: it
+// is confirmed with the create it ended.
 func TestManagedKillThatCannotReadItsJournalIsLeftBeforeItIsDecided(t *testing.T) {
 	c := newCreateEnv(t)
 	m := c.polledCommander(t)
@@ -3655,12 +3711,12 @@ func TestManagedKillThatCannotReadItsJournalIsLeftBeforeItIsDecided(t *testing.T
 		t.Fatalf("the kill was journaled %v and answered %+v, want neither", ok, client.results)
 	}
 	r := m.createOf(managedSandbox)
-	if r == nil || r.ended() != nil {
-		t.Fatalf("the create in progress is %+v, want it going on", r)
+	if r == nil || !errors.Is(r.ended(), errCreateEnded) {
+		t.Fatalf("the create in progress is %+v, want it ended", r)
 	}
 	m.handle(t.Context(), kill)
-	if !errors.Is(r.ended(), errCreateEnded) {
-		t.Error("the kill delivered again did not end the create")
+	if rs := client.results; len(rs) != 1 || !rs[0].Confirmed {
+		t.Errorf("answered %+v once delivered again, want confirmed", rs)
 	}
 }
 

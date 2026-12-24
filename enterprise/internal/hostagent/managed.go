@@ -470,19 +470,20 @@ func (m *managedCommander) endUnjournaled(r *runningCreate) error {
 // that has booted holds them until the create's cleanup removes it.
 // The create fails, removes what it booted, and gives up the lock. raw is
 // verified first. It returns the create, or nil when raw ends none. An error
-// is a command journal that could not be read, so whether raw ends the create
-// is not known.
+// is a command journal that could not be read. raw ends the create then too,
+// but is not to be decided: see mayAct.
 func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) (*runningCreate, error) {
 	r := m.createOf(sandbox)
 	if r == nil {
 		return nil, nil
 	}
-	if ends, err := m.host.mayAct(raw, r.began); err != nil || !ends {
+	ends, err := m.host.mayAct(raw, r.began)
+	if !ends {
 		return nil, err
 	}
 	m.logf("command %s ends the create of %s in progress", raw.ID, sandbox)
 	r.end(errCreateEnded)
-	return r, nil
+	return r, err
 }
 
 // run polls until ctx ends. It returns only once every command it started
@@ -653,9 +654,11 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	sandbox := peekClaim(stmt).Sandbox
 	ended, err := m.endCreate(sandbox, raw)
 	if err != nil {
-		// Left here, before host reads the journal again: should that read
-		// work, the command would be refused as of an unknown sandbox while the
-		// create it did not end waits its turn, and the create would then boot.
+		// Left for its next delivery, whether or not it ended a create: the
+		// journal may hold its answer already. It is left before host reads the
+		// journal again: decided on a read that works then, one that ended no
+		// create would be refused as of an unknown sandbox while the create
+		// waits its turn.
 		m.host.logUnread(raw.ID, err)
 		return
 	}
