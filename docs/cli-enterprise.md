@@ -1040,7 +1040,8 @@ journal rather than run twice. The agent keeps kills and credential
 revokes in a journal of their own. If the journal of a command cannot be read,
 the agent neither runs the command nor answers it, a kill and a credential
 revoke included, and the Control Room delivers it again. A kill or credential
-revoke meanwhile still ends a create left that way. If the
+revoke meanwhile still ends a create left that way, and an agent started later
+does not start it either. If the
 result of a managed command cannot be written to the journal, the agent keeps
 the result in memory while it runs, and answers a new delivery with that.
 The journal keeps a command for a day after its
