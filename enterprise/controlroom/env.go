@@ -110,9 +110,9 @@ func (e EnvValues) MarshalText() ([]byte, error) { return nil, ErrEnvEncode }
 func (e EnvValues) GobEncode() ([]byte, error) { return nil, ErrEnvEncode }
 
 // UnmarshalJSON reads the wire form, an object of name to string value. null
-// leaves the map nil. A duplicate name is refused rather than letting the last
-// one win, as encoding/json would: two values for one name mean the answer is
-// not what the deployment meant to send. No error names a value.
+// leaves the map empty. A duplicate name is refused rather than letting the
+// last one win, as encoding/json would: two values for one name mean the answer
+// is not what the deployment meant to send. No error names a value.
 //
 // A receiver that already holds values is refused for the same reason.
 // encoding/json matches keys without regard to case and calls this once for
@@ -123,7 +123,9 @@ func (e *EnvValues) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("%w: the env object appears more than once", ErrEnvMalformed)
 	}
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		*e = nil
+		// Empty, not nil, so that a later env key is still seen as a second
+		// object.
+		*e = EnvValues{}
 		return nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))

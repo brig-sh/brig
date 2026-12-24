@@ -91,8 +91,10 @@ func TestPollDecodesACommandsEnv(t *testing.T) {
 	if len(env) != 2 || env["API_KEY"] != secretValue || env["OTHER"] != "" {
 		t.Errorf("env names = %v", env.Names())
 	}
-	if cmds[1].Env != nil || cmds[2].Env != nil {
-		t.Errorf("an absent or null env decoded to %d and %d names", len(cmds[1].Env), len(cmds[2].Env))
+	// An absent env leaves the map nil. A null one leaves it empty, so that an
+	// env key after it is seen as a second object.
+	if cmds[1].Env != nil || cmds[2].Env == nil || len(cmds[2].Env) != 0 {
+		t.Errorf("an absent or null env decoded to %#v and %#v", cmds[1].Env, cmds[2].Env)
 	}
 }
 
@@ -182,6 +184,19 @@ func TestASecondEnvObjectIsRefused(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), secretValue) {
 			t.Errorf("%s: the error names the value: %v", second, err)
+		}
+	}
+
+	// A first env of null is an env key too, so an object after it is a second.
+	for _, answer := range []string{
+		`{"id":"c1","env":null,"ENV":{"A":"` + secretValue + `"}}`,
+		`{"id":"c1","env":null,"env":{"A":"` + secretValue + `"}}`,
+		`{"id":"c1","env":null,"ENV":null}`,
+	} {
+		var cmd Command
+		err := json.Unmarshal([]byte(answer), &cmd)
+		if !errors.Is(err, ErrEnvMalformed) || !strings.Contains(err.Error(), "more than once") {
+			t.Errorf("%s: err = %v, names = %v", answer, err, cmd.Env.Names())
 		}
 	}
 
