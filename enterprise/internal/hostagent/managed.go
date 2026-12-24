@@ -408,29 +408,30 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 // journal is read again to tell, as it may not have been readable when r was
 // noted. When it still is not, r is journaled as done all the same: what it
 // booted, if anything, stays within reach of the kill and of a remove, while a
-// create with no line would boot. The caller holds the sandbox's lock.
-func (m *managedCommander) endHeldBack(r *runningCreate) {
+// create with no line would boot. It returns the error of a line that could not
+// be written: r stays noted and ended, but only in this agent's memory. The
+// caller holds the sandbox's lock.
+func (m *managedCommander) endHeldBack(r *runningCreate) error {
 	if r == nil || r.accepted || !errors.Is(r.ended(), errCreateEnded) {
-		return
+		return nil
 	}
 	cmd := r.cmd
 	m.mu.Lock()
 	waits := m.creating[cmd.Sandbox] == r && !r.taken
 	m.mu.Unlock()
 	if !waits {
-		return
+		return nil
 	}
 	detail := errCreateEnded.Error() + "; nothing was started"
 	if _, seen, err := m.journal.find(cmd.Command); err != nil {
 		detail = errCreateEnded.Error() + "; " + notRunAgain
 	} else if seen {
-		return
+		return nil
 	}
 	res := managedResult{Detail: detail, Result: managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}}
 	if err := m.journal.append(managedEntry{Time: m.now().UTC(), ID: cmd.Command, State: managedDone, Kind: cmd.Kind,
 		Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter, Result: &res}); err != nil {
-		m.logf("could not write the managed command journal: %s", cleanReason(err))
-		return
+		return err
 	}
 	// Forgotten only once journaled, and only while no goroutine has it: one
 	// that read the journal before the line must still find the create ended.
@@ -439,6 +440,7 @@ func (m *managedCommander) endHeldBack(r *runningCreate) {
 	if m.creating[cmd.Sandbox] == r && !m.inFlight[cmd.Command] {
 		delete(m.creating, cmd.Sandbox)
 	}
+	return nil
 }
 
 // endCreate ends the create, in progress or still waiting its turn, of the
@@ -644,7 +646,13 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	}
 	unlock := m.locks.lock(sandbox)
 	defer unlock()
-	m.endHeldBack(ended)
+	if err := m.endHeldBack(ended); err != nil {
+		// Answered now, the command would not be delivered to the next agent,
+		// which would find no line for the create and boot it. Left unanswered,
+		// it is delivered again and ends the create there too.
+		m.logf("did not answer host command %s: could not write the managed command journal: %s", raw.ID, cleanReason(err))
+		return
+	}
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
 	// Judged again now that both locks are held, as for a managed command: see
