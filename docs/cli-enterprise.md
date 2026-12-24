@@ -511,7 +511,7 @@ The swap needs a runtime that can make it:
 | --- | --- |
 | hull on Linux, from the runtime bundle `install.sh` installs | from bundle `v0.1.0-rc27`, which builds hull `91932d8` |
 | hull on macOS | from a hull built at or after `1dc8510`; the `v0.3.3` release cannot |
-| nerdctl | yes, through Brig's own resolver |
+| nerdctl | yes, through Brig's own resolver, with nft 0.9.4 and Linux 5.4 or later |
 | a sandbox on the shared network, on any runtime | no, since its rules cover every sandbox on that network |
 
 On a runtime that cannot swap, the sandbox keeps the base egress, and the run
