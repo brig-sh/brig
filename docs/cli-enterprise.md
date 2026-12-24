@@ -1161,7 +1161,8 @@ same HTTP 401, and Brig marks the record revoked for both. A `host_revoked`
 answer with the reason `contained` or `key_off` does not mark the record. It
 also exits `78` when the record is missing, damaged, revoked or one that
 `brig login` made, or a stop marker stands, and when the command line has no
-URL, more than one, a URL that is not valid or an unknown flag. A unit with
+URL, more than one, a URL that is not valid, an unknown flag or an argument that
+holds `crenr_`, the prefix of an enrollment token. A unit with
 `RestartPreventExitStatus=78` then stays stopped.
 When the deployment revoked or contained the host, turned its key off, or no
 longer leases it as a managed host, Brig also deletes the managed lease it

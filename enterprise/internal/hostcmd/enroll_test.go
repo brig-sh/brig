@@ -719,6 +719,9 @@ func TestHostRefusesATokenBeforeTheCommand(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "did not print it") || strings.Contains(err.Error()+out.String(), token) {
 			t.Errorf("brig host %d args: err = %v, out = %q", len(args), err, out.String())
 		}
+		if code := cli.ExitCode(err); code != 2 {
+			t.Errorf("brig host %d args: exit %d, want 2: only serve exits 78", len(args), code)
+		}
 	}
 }
 

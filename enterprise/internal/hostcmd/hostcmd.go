@@ -190,8 +190,9 @@ a restart cannot help: the deployment revoked the host (it then marks the
 record revoked), refused it, or no longer leases it as a managed host, or the
 record is missing, damaged or brig login's, which brig host report serves, a
 stop marker stands, the runtime is not hull or nerdctl run as root, or the
-command line has no URL, more than one, a URL that is not valid or an unknown
-flag. It exits 1 on any other failure, for systemd to restart it.
+command line has no URL, more than one, a URL that is not valid, an unknown
+flag or an argument that holds crenr_. It exits 1 on any other failure, for
+systemd to restart it.
 
 brig host leave deletes a managed host's record, after it stops the reporting
 agent and deletes the stored leases. It sends nothing to the deployment, which
@@ -267,6 +268,11 @@ func hostCmd(out io.Writer, args []string) error {
 	// Before anything can quote an argument: brig host --token-file=TOKEN
 	// enroll is an unknown command, and that error names it.
 	if tokenOnCommandLine(args) {
+		if args[0] == "serve" {
+			// As serveCmd does for a command line it cannot use: the unit
+			// holds that line, so a restart would only be refused again.
+			return noRestart(errTokenOnCommandLine())
+		}
 		return errTokenOnCommandLine()
 	}
 	if len(args) == 0 {
