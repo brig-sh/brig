@@ -144,6 +144,17 @@ are still signed in. A host record that Brig cannot read is treated the same
 way, as it may be a managed host's. [`brig host leave`](#brig-host-leave)
 deletes a managed host's record.
 
+A `URL` argument chooses the deployment for that login only. When it is not
+the default and `BRIG_NOFIRE_URL` does not name it, `brig login` ends with a
+line that says which deployment the other commands use:
+
+```
+Other brig commands, runs included, use BRIG_NOFIRE_URL, else https://my.nofire.ai. Set BRIG_NOFIRE_URL=https://nofire.example.com for runs to ask this deployment for a lease.
+```
+
+When this login did not enroll the host, as when enrollment was skipped or
+refused, the line ends after its first sentence.
+
 ## The host lease
 
 A host that `brig login` enrolled asks the deployment for a lease at the start
