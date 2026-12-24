@@ -206,15 +206,26 @@ func (c *commander) answer(raw controlroom.Command) (res commandResult, ok bool)
 // command that has already ended a create from its answer.
 func (c *commander) decideAmended(raw controlroom.Command, amend func(CommandEntry) CommandEntry) commandResult {
 	entry := amend(c.decide(raw))
-	if err := appendCommand(c.stateDir, entry); err != nil {
+	c.journal(entry)
+	c.logDecided(entry)
+	return resultOf(entry)
+}
+
+// journal writes the line of a decided command. One that cannot be written is
+// logged, and the command is answered all the same.
+func (c *commander) journal(e CommandEntry) {
+	if err := appendCommand(c.stateDir, e); err != nil {
 		c.logf("could not write the command journal: %s", cleanReason(err))
 	}
-	if entry.Outcome == OutcomeRefused {
-		c.logf("refused command %s (%s): %s", raw.ID, entry.Op, entry.Reason)
+}
+
+// logDecided says what was decided for a command.
+func (c *commander) logDecided(e CommandEntry) {
+	if e.Outcome == OutcomeRefused {
+		c.logf("refused command %s (%s): %s", e.ID, e.Op, e.Reason)
 	} else {
-		c.logf("ran command %s: %s %s, %s", raw.ID, entry.Op, entry.Sandbox, entry.Outcome)
+		c.logf("ran command %s: %s %s, %s", e.ID, e.Op, e.Sandbox, e.Outcome)
 	}
-	return resultOf(entry)
 }
 
 // logUnread says that command id was left alone because the command journal
