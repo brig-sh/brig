@@ -940,12 +940,12 @@ brig host serve URL
 `brig host serve` runs the agent of a host that `brig host enroll` enrolled
 with a token, in the foreground, for systemd to run. It never detaches. With
 the host key it asks the Control Room for a managed lease, which it verifies
-with the pinned signing key and keeps, and it renews the lease at half its
-lifetime, counted on the host's clock from when it received the lease, or when
-the lease expires on that clock if that is sooner. An agent that restarts
-counts a lease it kept from the time the Control Room issued it. It sends a
-heartbeat every 30 seconds and reports the host's sandboxes. Unlike the agent
-a run starts, it never exits for being idle.
+with the pinned signing key and keeps. It renews the lease midway between when
+it received the lease and when the lease expires, both on the host's clock: at
+half the lease's lifetime when that clock is right, and sooner when it is ahead.
+An agent that restarts counts a lease it kept from the time the Control Room
+issued it. It sends a heartbeat every 30 seconds and reports the host's
+sandboxes. Unlike the agent a run starts, it never exits for being idle.
 The snapshot lists no sandboxes yet: the agent reports only those a run
 started under the host record, and no run uses a managed host's record yet.
 Sandboxes show up once runs on the host use the managed record.

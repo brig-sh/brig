@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -343,17 +344,17 @@ func TestServeRenewsAtHalfLife(t *testing.T) {
 	_ = ended(t, done)
 }
 
-// Half the lifetime counts from when the host received the lease, so a host
-// whose clock is ahead of the server's does not find each fresh lease past its
-// half life and ask again on every tick. With an hour's lease and the clock 40
-// minutes ahead, the lease expires on the host's clock after 20 minutes, before
-// that half life, and the agent asks then: an expired lease opens no gate.
+// The half life is midway between when the host received the lease and when the
+// lease expires on the host's clock, so a host whose clock is ahead of the
+// server's does not find each fresh lease past its half life and ask again on
+// every tick. With an hour's lease and the clock 40 minutes ahead, the lease
+// expires on the host's clock after 20 minutes, and the agent asks after 10.
 func TestServeRenewsFromTheReceiptWhenTheHostClockIsAhead(t *testing.T) {
 	for _, c := range []struct {
 		ahead, renew time.Duration
 	}{
-		{20 * time.Minute, 30 * time.Minute},
-		{40 * time.Minute, 20 * time.Minute},
+		{20 * time.Minute, 20 * time.Minute},
+		{40 * time.Minute, 10 * time.Minute},
 	} {
 		t.Run(c.ahead.String(), func(t *testing.T) {
 			s := newServeEnv(t)
@@ -379,6 +380,57 @@ func TestServeRenewsFromTheReceiptWhenTheHostClockIsAhead(t *testing.T) {
 				t.Errorf("the gate closed between two leases:\n%s", s.out)
 			}
 		})
+	}
+}
+
+// With the host's clock ahead by more than half the lifetime, the renewal is
+// still asked for while the lease is held, so the gate is open before the
+// request, while it is out and after it.
+func TestManagedLeaserKeepsTheGateOpenThroughARenewalWhenTheHostClockIsAhead(t *testing.T) {
+	s := newServeEnv(t)
+	s.mr.behind = 40 * time.Minute
+	var logs syncBuffer
+	ml := s.cfg.resolved().managedLeaser(s.leases, func(f string, a ...any) { fmt.Fprintf(&logs, f+"\n", a...) })
+	note := func() {
+		ml.mu.Lock()
+		defer ml.mu.Unlock()
+		ml.note(s.clock.now())
+	}
+	var during []bool
+	ml.deps.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		during = append(during, ml.usable(s.clock.now()))
+		if len(during) > 1 {
+			// The log would say here that the gate closed.
+			note()
+		}
+		return s.srv.Client().Transport.RoundTrip(r)
+	})}
+	step := func(after time.Duration, want int) {
+		t.Helper()
+		s.clock.add(after)
+		if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil {
+			t.Fatal(err)
+		}
+		if n := s.mr.requests(); n != want {
+			t.Fatalf("%d lease requests, want %d", n, want)
+		}
+		if !ml.usable(s.clock.now()) {
+			t.Fatal("the gate is closed after the step")
+		}
+	}
+	step(0, 1)
+	received := s.clock.now()
+	if due, expiry := ml.halfLife(), ml.kept.ExpiresAt; !due.Equal(received.Add(10*time.Minute)) || !due.Before(expiry) {
+		t.Errorf("the renewal is due %s after the receipt and the lease expires %s after it, want 10m and 20m",
+			due.Sub(received), expiry.Sub(received))
+	}
+	step(10*time.Minute-time.Second, 1)
+	step(time.Second, 2)
+	if len(during) != 2 || during[0] || !during[1] {
+		t.Errorf("the gate was open during each request: %v, want false for the first lease and true for its renewal", during)
+	}
+	if strings.Contains(logs.String(), "the gate is closed") {
+		t.Errorf("the gate closed in the renewal:\n%s", logs.String())
 	}
 }
 
