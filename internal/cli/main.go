@@ -153,6 +153,8 @@ flags (before the agent's own arguments; -- ends brig's parsing):
       --user USER        with sh: run the command as this guest user, a name
                          or a number, optionally USER:GROUP
       --workdir DIR      with sh: run the command in this guest directory
+      --pass-env NAME    with sh: give the command this variable of brig's own
+                         environment; repeatable. A name, never NAME=value
       --isolation MODE   microvm: refuse the run unless brig can show the guest
                          gets a kernel of its own. No variable sets it, so
                          none can weaken it
@@ -868,6 +870,12 @@ func dispatch(args []string) error {
 	}
 	cfg.TTY = opts.ttyMode
 	cfg.ExecUser, cfg.ExecCwd = opts.user, opts.cwd
+	// Before the store is opened and before anything boots: a line whose
+	// --pass-env is refused runs nothing.
+	cfg.ExecEnv = opts.env
+	if err := cfg.ExecEnvRefusal(); err != nil {
+		return err
+	}
 	// Every verb reads the store `brig secret ls` lists, through the same
 	// seam, so a run looks for a route's secret where the import put it.
 	cfg.OpenStore = func() (creds.SecretReader, error) { return openStore() }
@@ -933,6 +941,11 @@ func dispatch(args []string) error {
 
 	set, err := cfg.BuildEnv()
 	if err != nil {
+		return err
+	}
+	// A --pass-env name the resolved set already carries is refused here, before
+	// EnsureRunning starts a stopped sandbox for a line that then runs nothing.
+	if err := cfg.ExecEnvSetRefusal(set); err != nil {
 		return err
 	}
 
@@ -1179,7 +1192,10 @@ type options struct {
 	// the line, so an empty value is refused and not read as "not set".
 	user, cwd           string
 	userGiven, cwdGiven bool
-	json                bool
+	// env is --pass-env, once per variable: names read from brig's environment
+	// for the one command `brig sh` runs.
+	env  []string
+	json bool
 	// all is `brig network unpublish --all`, which withdraws every port this
 	// sandbox offers.
 	all bool
@@ -1337,6 +1353,11 @@ var brigFlags = []struct {
 	// brig reads its flags first, so `brig run pi --cwd x` would stop reaching pi.
 	{long: "user", value: true, position: posRun, shOnly: true},
 	{long: "workdir", value: true, position: posRun, shOnly: true},
+	// --pass-env names a variable of brig's own environment for that
+	// command. It takes a name and never a value, so the value is on no
+	// command line; see wrap.ExecEnvRefusal for what it refuses. It is not
+	// --env, which pi has as a flag of its own, as with --workdir above.
+	{long: "pass-env", value: true, position: posRun, shOnly: true},
 	// --isolation microvm requires a boundary brig can establish, and refuses
 	// the run when the ISOLATION row would say less. It is read on every verb
 	// that boots or joins a sandbox, as --network is, and nowhere else, so it
@@ -2182,6 +2203,7 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 		{"no-tty", "", func(n string) { fs.BoolVar(&o.noTTY, n, false, "") }},
 		{"user", "", func(n string) { fs.StringVar(&o.user, n, "", "") }},
 		{"workdir", "", func(n string) { fs.StringVar(&o.cwd, n, "", "") }},
+		{"pass-env", "", func(n string) { fs.Var(repeated{&o.env}, n, "") }},
 		// The run-line spelling of --json. info answers it; every other run-line
 		// verb refuses it by name -- see the run() dispatch. Its being brig's own
 		// token here rather than the agent's is what makes that refusal possible.
@@ -4893,6 +4915,11 @@ func checkExecFlags(o options) error {
 	if o.cwdGiven && !strings.HasPrefix(o.cwd, "/") {
 		return usagef("--workdir needs an absolute directory in the guest, such as /work, not %q", o.cwd)
 	}
+	for _, name := range o.env {
+		if err := wrap.ExecEnvNameError(name); err != nil {
+			return usagef("%s", err)
+		}
+	}
 	return nil
 }
 
@@ -4917,15 +4944,19 @@ func refuseExecFlags(verb string, opts options) error {
 		return usagef("%s decides the terminal of a command, and -d runs none: drop one",
 			ttyFlagName(opts.ttyMode))
 	}
-	if !opts.userGiven && !opts.cwdGiven {
+	if !opts.userGiven && !opts.cwdGiven && len(opts.env) == 0 {
 		return nil
 	}
 	if verb == "sh" || verb == "exec" {
 		return nil
 	}
 	name := "--user"
-	if !opts.userGiven {
+	switch {
+	case opts.userGiven:
+	case opts.cwdGiven:
 		name = "--workdir"
+	default:
+		name = "--pass-env"
 	}
 	return usagef("%s goes with `brig sh`, which runs one command in a sandbox, not `brig %s`", name, verb)
 }

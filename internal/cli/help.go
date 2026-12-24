@@ -103,6 +103,9 @@ flags:
       --user USER     run the command as this guest user: a name or a
                       number, optionally USER:GROUP
       --workdir DIR   run the command in this guest directory
+      --pass-env NAME
+                      give the command this variable of brig's own
+                      environment; repeatable
       --isolation MODE
                       microvm: refuse a run not shown to be a microVM
       --publish PORT  open a guest port on the host; repeatable

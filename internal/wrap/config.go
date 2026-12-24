@@ -79,6 +79,18 @@ type Config struct {
 	// already up, and nothing about the sandbox itself.
 	ExecUser string
 	ExecCwd  string
+	// ExecEnv is --pass-env of `brig sh`: names of variables in brig's own
+	// environment that the one command of this line gets, beside what the
+	// session binds. ExecEnvRefusal reads their values into execVars.
+	ExecEnv  []string
+	execVars []runtime.Var
+	// boundEnv are the names the profile and BRIG_FORWARD_ENV bind, before
+	// a route or a brokered secret took any of them out. A name that is here
+	// and not in Env is one brig keeps on the host for this run.
+	boundEnv []string
+	// githubKept is the route that keeps the GitHub token on the host, or ""
+	// when no route does or BRIG_FORWARD_GITHUB_TOKEN put the token back.
+	githubKept string
 
 	Workspace string
 	// EphemeralHome is set when brig chose Workspace because the run named
@@ -713,6 +725,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 
 	bindings, envWarnings := envOverride(t.Env, env.Fields("FORWARD_ENV", nil))
+	boundEnv := bindingNames(bindings)
+	githubKept := ""
 
 	// The security switches are read strictly: an unrecognised value on any of
 	// them refuses the run rather than being guessed either way. strict marks
@@ -1117,6 +1131,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		t, bindings, tokenWarnings = withoutGitHubToken(t, bindings, routes,
 			strict("FORWARD_GITHUB_TOKEN", false), env.setting("FORWARD_GITHUB_TOKEN"))
 		envWarnings = append(envWarnings, tokenWarnings...)
+		if api, git := githubRoutes(routes); !strict("FORWARD_GITHUB_TOKEN", false) {
+			githubKept = firstNonEmpty(git, api)
+		}
 	}
 	// A route of a Brigfile's policy that the supplied set's egress took out
 	// would have kept the host's GitHub token out of the guest. The token
@@ -1127,6 +1144,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		t, bindings, tokenWarnings = withoutUnappliedGitHubToken(t, bindings, over.github,
 			strict("FORWARD_GITHUB_TOKEN", false), env.setting("FORWARD_GITHUB_TOKEN"))
 		envWarnings = append(envWarnings, tokenWarnings...)
+		if !strict("FORWARD_GITHUB_TOKEN", false) {
+			githubKept = over.github
+		}
 	}
 	// Dropped here rather than only where the guest env is built, so the run's
 	// own reports -- the CREDENTIALS row, plan, info -- never name a variable
@@ -1174,6 +1194,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		ReadyTimeout:   time.Duration(env.Int("READY_TIMEOUT", 30)) * time.Second,
 		Env:            bindings,
 		envWarnings:    envWarnings,
+		boundEnv:       boundEnv,
+		githubKept:     githubKept,
 		OpenStore:      openStore,
 		MacOSVersion:   macOSVersion,
 		GitConfig:      strict("GIT_CONFIG", false),

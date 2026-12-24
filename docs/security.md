@@ -344,6 +344,25 @@ stays off the command line either way. The guest agent logs the argv of
 every exec. On some backends that log is a file on host disk, and a value on
 the command line stays in it after the exec ends.
 
+### A variable for one command
+
+`brig sh --pass-env NAME` hands one command a variable from Brig's own environment.
+It is a second way into the guest, and it is held to what decides the first.
+`brig sh --pass-env` refuses a name on the profile's `deny` list, and the command does not run.
+It also refuses a name the session sets, a name a route or a brokered secret
+keeps on the host, the GitHub token under a route to GitHub, and the variables
+that select another AWS or Google identity under a route that vends one.
+A line with `--target` refuses `--pass-env`, because the approval of a target lists
+the host variables its run reads. [`brig sh`](cli.md#brig-sh) has the whole
+list.
+
+The value follows the rule above: it goes to the runtime in its environment,
+and only the name is on a command line, unless `BRIG_ENV_ARGV=1` is set.
+Anything in the guest that can read the command's environment can read the
+value while the command runs. The command starts from a login shell, so a
+profile file the agent changed in the guest home runs first, with the value in
+its environment, and can keep it.
+
 ### What is still exposed
 
 Give the agent a narrow credential. Prefer a fine-grained `GH_TOKEN` scoped
