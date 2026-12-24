@@ -891,23 +891,27 @@ device, or with the TPM off in its firmware, `brig host status` says the key
 was not checked and why: turned back on, the TPM holds the key again.
 
 `brig host enroll` does not replace a record that `brig login` made, and sends
-nothing then: that record holds the policy its runs must obey. The store of
-host records itself refuses to replace a record of the other kind, so a record
-that `brig login` saves while the enrollment request is out is kept too, and
-Brig says that the token is spent. It may enroll again over its own managed
-record, with a new key of the host's own, and the signing key pinned at the
-first enrollment stays pinned. To enroll with a deployment whose signing key
-changed, run [`brig host leave`](#brig-host-leave) first. If the deployment enrolled the host and Brig cannot
-keep the record, the answer is lost, or the answer is HTTP 500 or above, such
-as a gateway's 502 or 504 that can come after the deployment enrolled the
-host, Brig says so: the token may be spent, and a new one is needed. If the deployment answers that it revoked the host,
-Brig marks an existing managed record revoked. If it contained the host or
-turned its key off, Brig says so and marks nothing. A record that is kept
-clears the reporting agent's stop marker and the shown reporting notice that
-an earlier enrollment or `brig logout` left, as `brig login` does, so
-`brig host status` does not show the new host as stopped. It also deletes the
-managed lease kept from an earlier enrollment, so `brig host serve` asks for a
-new one before it reports anything.
+nothing then: that record holds the policy its runs must obey. The store of host
+records itself refuses to replace a record of the other kind, so a record that
+`brig login` saves while the enrollment request is out is kept too, and Brig
+says that the token is spent. It may enroll again over its own managed record,
+with a new key of the host's own, and the signing key pinned at the first
+enrollment stays pinned. To enroll with a deployment whose signing key changed,
+run [`brig host leave`](#brig-host-leave) first. If the deployment enrolled the
+host and Brig cannot keep the record, the answer is lost, or the answer is HTTP
+500 or above, such as a gateway's 502 or 504 that can come after the deployment
+enrolled the host, Brig says so: the token may be spent, and a new one is
+needed. If the deployment answers that it revoked the host, Brig marks an
+existing managed record revoked. If it contained the host or turned its key off,
+Brig says so and marks nothing. A record that is kept clears the reporting
+agent's stop marker and the shown reporting notice that an earlier enrollment or
+`brig logout` left, as `brig login` does, so `brig host status` does not show
+the new host as stopped. It also deletes the managed lease kept from an earlier
+enrollment, so `brig host serve` asks for a new one before it reports anything.
+It first stops a `brig host serve` that is still running for the deployment,
+which could write that lease back, and waits up to 5 seconds for it. That agent
+exits `1`, so systemd starts it again under the new enrollment. If it has not
+stopped by then, Brig says so: restart it yourself.
 
 Brig keeps the managed host record only in its secret store, never in a file of
 its own. The store is the operating system's keyring by default: the login
@@ -1244,12 +1248,13 @@ the session bus is up, and a TPM that fails or does not answer in time. A
 keyring that stops answering while the agent runs does not end it: the agent
 goes on with the record it holds and reads the keyring again a minute later.
 
-If `brig host enroll` enrolls the host again while the agent runs, the agent
-exits `1` within a minute, so that systemd starts one that uses the new host
-key. That holds too when the deployment refuses the old key first, whatever
-the reason, and the refusal does not mark the new record revoked. If the
-keyring cannot be read when the deployment revokes the key, Brig marks nothing
-and exits `1`.
+If `brig host enroll` enrolls the host again while the agent runs, it tells the
+agent to stop. The agent exits `1`, so that systemd starts one that uses the new
+host key. An agent that was not told, or was still busy, exits `1` within a
+minute, once it finds the new key. That holds too when the deployment refuses
+the old key first, whatever the reason, and the refusal does not mark the new
+record revoked. If the keyring cannot be read when the deployment revokes the
+key, Brig marks nothing and exits `1`.
 
 An HTTP 401 counts as a revocation only when it is the Control Room's own
 answer for a host key it does not accept. The lease route gives that answer

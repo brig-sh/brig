@@ -510,6 +510,92 @@ func TestEnrollForgetsTheKeptManagedLease(t *testing.T) {
 	}
 }
 
+// A brig host serve still running when the host enrolls again holds the old
+// record and lease in memory, and can write that lease back. The enrollment
+// stops it before it deletes the lease, with a marker that lets systemd start
+// the next one, and clears the marker.
+func TestEnrollStopsARunningServeBeforeItForgetsTheLease(t *testing.T) {
+	e := newEnroll(t, nil)
+	if _, err := e.run(e.url, "--token-file", e.tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	ls := keepManagedLease(t, e.url)
+	dir := filepath.Dir(ls.Dir())
+	unlock, ok, err := hostlease.TryLock(dir, e.url)
+	if err != nil || !ok {
+		t.Fatalf("TryLock = %v, %v", ok, err)
+	}
+	// The agent stands for itself: it exits when it sees the stop marker, and
+	// a renewal that was out by then writes the old lease back.
+	type seen struct {
+		reason string
+		err    error
+	}
+	saw := make(chan seen, 1)
+	go func() {
+		defer unlock()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if reason, stopped := hostlease.ReadStopMarker(dir, e.url); stopped {
+				time.Sleep(50 * time.Millisecond)
+				l := hostlease.ManagedLease{Signed: hostlease.Signed{Statement: []byte("old"), Signature: []byte("g"), KeyID: "k"}}
+				saw <- seen{reason, ls.AcceptManaged(e.url, l)}
+				return
+			}
+		}
+		saw <- seen{}
+	}()
+	out, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	switch s := <-saw; {
+	case s.reason == "":
+		t.Fatal("the enrollment did not tell the running agent to stop")
+	case s.err != nil:
+		t.Fatal(s.err)
+	case !hostlease.RestartOnly(s.reason):
+		t.Errorf("the marker says %q, on which brig host serve exits 78 and stays down", s.reason)
+	}
+	if left := managedLeaseFiles(t, ls); len(left) != 0 {
+		t.Errorf("the lease the old agent wrote back is kept: %v", left)
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, e.url); stopped {
+		t.Error("the enrollment left the stop marker in place")
+	}
+	if strings.Contains(out, "Restart it") {
+		t.Errorf("the agent stopped, and the enrollment asks for a restart:\n%s", out)
+	}
+}
+
+// An agent that does not stop in time does not fail the enrollment, whose
+// token is spent: one line says to restart it.
+func TestEnrollSaysWhenARunningServeDoesNotStop(t *testing.T) {
+	e := newEnroll(t, nil)
+	old := agentRestartWait
+	agentRestartWait = 100 * time.Millisecond
+	t.Cleanup(func() { agentRestartWait = old })
+	ls, err := openLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(ls.Dir())
+	unlock, ok, err := hostlease.TryLock(dir, e.url)
+	if err != nil || !ok {
+		t.Fatalf("TryLock = %v, %v", ok, err)
+	}
+	defer unlock()
+	out, err := e.run(e.url, "--token-file", e.tokenFile)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if n := strings.Count(out, "The running brig host serve for "+e.url+" has not stopped yet. Restart it"); n != 1 {
+		t.Errorf("%d lines say to restart the agent, want 1:\n%s", n, out)
+	}
+	if _, stopped := hostlease.ReadStopMarker(dir, e.url); stopped {
+		t.Error("the enrollment left the stop marker in place")
+	}
+}
+
 // A kept managed lease that cannot be deleted is one line, and the enrollment,
 // whose token is spent, still stands.
 func TestEnrollSaysWhenItCannotForgetTheManagedLease(t *testing.T) {
