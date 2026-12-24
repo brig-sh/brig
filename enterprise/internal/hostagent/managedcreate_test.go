@@ -3313,6 +3313,44 @@ func TestManagedKillThatCannotReadItsJournalIsLeftBeforeItIsDecided(t *testing.T
 	}
 }
 
+// A kill that ended a create is journaled and answered though the journal of
+// host commands cannot be read a second time. Left unanswered, it would find no
+// create when it is delivered again, and be refused as of an unknown sandbox.
+func TestManagedKillThatEndedACreateIsAnsweredWhenItsJournalReadsOnlyOnce(t *testing.T) {
+	c := newCreateEnv(t)
+	m := c.polledCommander(t)
+	client := &resultLog{}
+	m.host.client, m.permitted = client, func() bool { return true }
+	m.host.live = func(string) (time.Time, bool) { return time.Time{}, false }
+	m.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	m.registerCreates([]controlroom.Command{create})
+	r := m.createOf(managedSandbox)
+	reads := 0
+	m.host.scan = func(path string, from int64, fn func([]byte) bool) (int64, error) {
+		if reads++; reads > 1 {
+			return from, errors.New("input/output error")
+		}
+		return hostlease.ScanLines(path, from, fn)
+	}
+	kill := c.kill(t, "k1")
+	m.handle(t.Context(), kill)
+	if r == nil || !errors.Is(r.ended(), errCreateEnded) {
+		t.Fatal("the kill did not end the create")
+	}
+	if e, ok := commandOf(t, c.stateDir, c.deployment, "k1"); !ok || e.Outcome != OutcomeConfirmed {
+		t.Errorf("journal holds %+v, want the kill confirmed", e)
+	}
+	if rs := client.results; len(rs) != 1 || !rs[0].Confirmed {
+		t.Errorf("answered %+v, want confirmed", rs)
+	}
+	m.host.scan = hostlease.ScanLines
+	m.handle(t.Context(), kill)
+	if rs := client.results; len(rs) == 0 || !rs[len(rs)-1].Confirmed {
+		t.Errorf("answered %+v once delivered again, want confirmed", rs)
+	}
+}
+
 // A kill ends a create that the in-flight bound holds back. The create is
 // journaled as done then, so the next agent does not boot it either, and it is
 // answered failed when it is delivered again.
