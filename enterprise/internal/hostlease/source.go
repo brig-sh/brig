@@ -107,6 +107,8 @@ type Runner struct {
 	// booted is each sandbox RecordBoot was told this process booted.
 	booted     map[string]bool
 	journalErr sync.Once
+	// elsewhere keeps the line about other enrollments to one per run.
+	elsewhere sync.Once
 }
 
 func (r *Runner) now() time.Time {
@@ -188,7 +190,7 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 			fmt.Fprintf(out, format+"\n", a...)
 		}
 	}
-	in, ok := r.gather(ctx, say)
+	in, ok := r.gather(ctx, run.Verbosity, say)
 	if !ok {
 		r.remember(Decision{Outcome: NotEnrolled})
 		return nil, nil
@@ -238,8 +240,11 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 // gather reads what Decide needs. It reports false when the host is not
 // enrolled with the deployment the person is signed in to, or the person is
 // not signed in: no opinion, and no lease request. It tells say when the host
-// record or the machine id could not be read.
-func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) (Input, bool) {
+// record or the machine id could not be read, and when the host is enrolled
+// with another deployment only. v is the verbosity of the run: a quiet one
+// would drop that last line, so it does not look for other enrollments, which
+// can wait on the keychain.
+func (r *Runner) gather(ctx context.Context, v wrap.Verbosity, say func(format string, a ...any)) (Input, bool) {
 	if r.Token == nil {
 		return Input{}, false
 	}
@@ -256,6 +261,9 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 	}
 	rec, found, rerr := r.loadRecord(ctx, d)
 	if !found && rerr == nil {
+		if v >= wrap.Normal {
+			r.elsewhere.Do(func() { r.sayEnrolledElsewhere(ctx, d, say) })
+		}
 		return Input{}, false
 	}
 	if found && rec.Managed {
@@ -338,6 +346,56 @@ func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec H
 		return HostRecord{}, false, nil
 	}
 	return rec, err == nil, err
+}
+
+// sayEnrolledElsewhere prints one line when this host has no record for d and
+// is enrolled with another deployment. Without it, a person who signed in to
+// that one with a URL argument takes the run as under its lease. It only
+// reports: the run never asks the other deployment, since BRIG_NOFIRE_URL and
+// the default alone choose where a run sends a token.
+func (r *Runner) sayEnrolledElsewhere(ctx context.Context, d nofireauth.Deployment, say func(format string, a ...any)) {
+	others := r.enrolledElsewhere(ctx, d)
+	if len(others) == 0 {
+		return
+	}
+	say("brig: this host is not enrolled with %s, but it is enrolled with %s. This run asks for no lease and uses your local policies. %s selects the deployment",
+		d, strings.Join(others, ", "), nofireauth.EnvURL)
+}
+
+// enrolledElsewhere is the deployments other than d whose lease a run on this
+// host could ask for. The keychain names a host record by a hash, so the
+// records cannot be listed by deployment: the kept leases name the candidates,
+// and the host record of each one confirms it. An enrollment that never got a
+// lease is therefore missed. A record a run would get no lease with, or would
+// be refused with, is left out (HostRecord.Runnable). A failure to read leaves
+// a deployment out, and all the reads share one KeychainWait, so a slow
+// keychain does not hold the run once for each.
+func (r *Runner) enrolledElsewhere(ctx context.Context, d nofireauth.Deployment) []string {
+	ls, err := r.leases()
+	if err != nil {
+		return nil
+	}
+	readID := r.MachineID
+	if readID == nil {
+		readID = MachineID
+	}
+	mid, err := readID()
+	if err != nil {
+		mid = ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, KeychainWait)
+	defer cancel()
+	var others []string
+	for _, name := range ls.deployments() {
+		other, err := nofireauth.ParseDeployment(name)
+		if err != nil || other.String() == d.String() {
+			continue
+		}
+		if rec, found, err := r.loadRecord(ctx, other); err == nil && found && rec.Runnable(mid) {
+			others = append(others, nofireauth.CleanLine(rec.Deployment))
+		}
+	}
+	return others
 }
 
 func (r *Runner) openStore() func(context.Context) (Store, error) {

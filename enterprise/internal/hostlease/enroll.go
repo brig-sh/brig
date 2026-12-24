@@ -196,6 +196,18 @@ const (
 	ContainDeclined = "declined"
 )
 
+// Runnable reports whether a run on the machine machineID can ask for a lease
+// with r. A run gets none with a revoked record or a managed host's, and
+// Decide refuses one pinned to another signing algorithm or made on another
+// machine. An empty machineID, one that could not be read, skips the machine
+// check, as Decide does.
+func (r HostRecord) Runnable(machineID string) bool {
+	if r.Revoked || r.Managed || r.Algorithm() != compsig.Algorithm {
+		return false
+	}
+	return machineID == "" || CheckMachine(r.MachineID, machineID) == nil
+}
+
 // Algorithm is the signing algorithm the record pinned, with an empty field
 // read as ed25519.
 func (r HostRecord) Algorithm() string {
