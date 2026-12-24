@@ -127,6 +127,23 @@ func TestSuperviseExecRunsAScriptOnTheAgentsHull(t *testing.T) {
 	}
 }
 
+// hull gets the containerd selectors the agent has even when a value of the
+// job is in them, so it looks for the sandbox where the agent checked it.
+func TestSuperviseExecKeepsTheAgentsContainerd(t *testing.T) {
+	h := newFakeHull(t)
+	t.Setenv("CONTAINERD_NAMESPACE", "brig-prod")
+	t.Setenv("CONTAINERD_ADDRESS", "/run/prod/containerd.sock")
+	t.Setenv("ROOTLESSKIT_STATE_DIR", "/run/prod/rootless")
+	o, out := h.supervised(t, execsup.Job{
+		Script: `echo "$CONTAINERD_NAMESPACE $CONTAINERD_ADDRESS $ROOTLESSKIT_STATE_DIR"`,
+		Env:    []execsup.Var{{Name: "STAGE", Value: execsup.NewValue("prod")}},
+	})
+	// The value is masked in the output, as in any other.
+	if want := "brig-[masked] /run/[masked]/containerd.sock /run/[masked]/rootless\n"; o.ExitCode != 0 || out != want {
+		t.Errorf("outcome %+v, output %q, want %q", o, out, want)
+	}
+}
+
 // At its timeout the command is ended, and not left to run on.
 func TestSuperviseExecEndsTheCommandAtItsTimeout(t *testing.T) {
 	h := newFakeHull(t)
