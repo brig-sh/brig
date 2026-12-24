@@ -1913,8 +1913,10 @@ agent refuses an exec that signs one, and runs nothing: a name that starts with
 `LD_`, `DYLD_`, `HULL_`, `BRIG_`, `MALLOC_` or `XDG_`, a setting of the Go
 runtime or of glibc such as `GODEBUG` or `GLIBC_TUNABLES`, a proxy setting such
 as `HTTPS_PROXY` in any letter case, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `HOME`,
-`PATH` and `TMPDIR`. Any other name that a host tool reads is still applied to
-hull.
+`PATH` and `TMPDIR`, and the names that choose which containerd, namespace,
+rootless state and CNI config hull uses: `CONTAINERD_NAMESPACE`,
+`CONTAINERD_ADDRESS`, `ROOTLESSKIT_STATE_DIR`, `CNI_PATH` and `NETCONFPATH`. Any
+other name that a host tool reads is still applied to hull.
 
 A proxy from `HTTPS_PROXY` or `HTTP_PROXY` gets a notice and no question:
 `brig login` and `brig logout` print `Using the proxy <URL> (from <variable>)`,
