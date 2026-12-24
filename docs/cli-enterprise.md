@@ -514,6 +514,10 @@ The swap needs a runtime that can make it:
 | nerdctl | yes, through Brig's own resolver, with nft 0.9.4 and Linux 5.4 or later |
 | a sandbox on the shared network, on any runtime | no, since its rules cover every sandbox on that network |
 
+A sandbox keeps the gateway it booted with. After `install.sh` moves the Linux
+runtime bundle to rc27, a sandbox that was already running still cannot swap:
+stop it and boot it again.
+
 On a runtime that cannot swap, the sandbox keeps the base egress, and the run
 prints the egress-only line shown below.
 
