@@ -387,6 +387,12 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 // boots. One accepted before is left to reconcileCreate, as what it booted then
 // may be there. The caller holds the sandbox's lock, under which a create in
 // its turn writes its own lines.
+//
+// The accepted line holds when the create began, not when the kill came: see
+// beganAt. An agent that dies between the two lines leaves that one alone, and
+// the next takes its time for the create's start. A kill that came late would
+// then be judged to be for an earlier sandbox of the name, and would not end
+// the create.
 func (m *managedCommander) endUnjournaled(r *runningCreate) {
 	if r == nil || r.accepted || !errors.Is(r.ended(), errCreateEnded) {
 		return
@@ -402,11 +408,11 @@ func (m *managedCommander) endUnjournaled(r *runningCreate) {
 	}
 	res := managedResult{Detail: errCreateEnded.Error() + "; nothing was started",
 		Result: managedRecord{Op: cmd.Kind, Sandbox: cmd.Sandbox, Nonce: cmd.Nonce}}
-	entry := managedEntry{Time: m.now().UTC(), ID: cmd.Command, State: managedAccepted, Kind: cmd.Kind,
+	entry := managedEntry{Time: r.began.UTC(), ID: cmd.Command, State: managedAccepted, Kind: cmd.Kind,
 		Sandbox: cmd.Sandbox, Nonce: cmd.Nonce, NotAfter: cmd.NotAfter}
 	err = m.journal.append(entry)
 	if err == nil {
-		entry.State, entry.Result = managedDone, &res
+		entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
 		err = m.journal.append(entry)
 	}
 	if err != nil {
