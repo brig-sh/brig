@@ -2204,6 +2204,54 @@ func TestManagedKillAfterAPollGapEndsTheCreate(t *testing.T) {
 	}
 }
 
+// A kill that ends a create the journal does not hold journals it as accepted
+// when it began, not when the kill came. An agent that dies before the done
+// line leaves the accepted one alone, and the kill, delivered to the next agent
+// long after it was issued, still ends the create.
+func TestManagedLateKillEndsACreateLeftAccepted(t *testing.T) {
+	c := newCreateEnv(t)
+	issued := c.clock.now()
+	create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+	c.clock.add(hoststmt.CommandSkew + 4*time.Minute)
+	now := c.clock.now()
+	stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox,
+		"command_issued_at": issued.Add(5 * time.Second).Format(time.RFC3339), "issued_at": now.Format(time.RFC3339),
+		"expires_at": now.Add(2 * time.Minute).Format(time.RFC3339)})
+	kill := delivered("k1", stmt, c.signer.Sign(stmt))
+
+	m := c.polledCommander(t)
+	m.registerCreates([]controlroom.Command{create})
+	r := m.endCreate(managedSandbox, kill)
+	if r == nil {
+		t.Fatal("the kill did not end the create")
+	}
+	m.endUnjournaled(r)
+	lines := managedJournalLines(t, c.stateDir)
+	if len(lines) != 2 || lines[0].State != managedAccepted || lines[1].State != managedDone {
+		t.Fatalf("journal = %+v, want the create accepted, then done", lines)
+	}
+	if !lines[0].Time.Equal(issued) || !lines[1].Time.Equal(now) {
+		t.Errorf("accepted at %s and done at %s, want %s and %s", lines[0].Time, lines[1].Time, issued, now)
+	}
+
+	// The agent died between the two lines.
+	b, err := os.ReadFile(m.journal.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.journal.path(), b[:bytes.IndexByte(b, '\n')+1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next := c.polledCommander(t)
+	next.registerCreates([]controlroom.Command{create})
+	if next.createOf(managedSandbox) == nil {
+		t.Fatal("the create was not noted")
+	}
+	if next.endCreate(managedSandbox, kill) == nil {
+		t.Error("the kill delivered to the next agent did not end the create")
+	}
+}
+
 // A kill is answered from the create it ended only when it did end one and
 // nothing is under the name. A sandbox that is still there, or a create that
 // finished first, leaves the answer the kill has without the create, and so
