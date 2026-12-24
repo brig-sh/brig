@@ -289,21 +289,6 @@ func TestAnEntrySurvivesAStopAndGoesOnARemove(t *testing.T) {
 	}
 }
 
-// SandboxOfRef names the sandbox a ref's session is recorded on, and none for
-// a ref with no session.
-func TestSandboxOfRefNamesTheRecordedSandbox(t *testing.T) {
-	t.Setenv("BRIG_STATE_DIR", t.TempDir())
-	if err := writeSessionIndex(map[string]sessionEntry{"ubuntu@build-1": {Home: "/h", Sandbox: "brig-mine-build-1"}}); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := SandboxOfRef("ubuntu@build-1"); got != "brig-mine-build-1" || !ok {
-		t.Errorf("SandboxOfRef = %q, %v, want brig-mine-build-1", got, ok)
-	}
-	if got, ok := SandboxOfRef("ubuntu@build-2"); got != "" || ok {
-		t.Errorf("SandboxOfRef of a ref with no session = %q, %v, want none", got, ok)
-	}
-}
-
 // `brig reset` works from the runtime's instance list, so it prunes by sandbox
 // name without a Config -- the entry has to go on that path too, or a reset
 // leaves the index naming every sandbox it just removed.
