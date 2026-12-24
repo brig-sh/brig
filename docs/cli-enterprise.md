@@ -511,11 +511,12 @@ agent can end a relaxation early. Otherwise the run stays on the base policy,
 and Brig prints one line that says the relaxation was not applied and why.
 The run writes its `runs.jsonl` line, which names the relaxation, before the
 swap. If that line cannot be written, there is no swap, and Brig ends the
-relaxation's routes and prints that the run is on the base policy.
+relaxation's routes. When the runtime was found, Brig also prints that the run
+is on the base policy; when it was not, the only line is the one below.
 
 If only the swap is not possible, because the runtime cannot be found or
-refuses it, the relaxation's routes still apply. The line then names the egress
-alone:
+refuses it, the line names the egress alone. The relaxation's routes still
+apply when the boot was given them and the kept lease still holds them:
 
 ```
 brig: the relaxed egress of <id> was not applied to <sandbox> (<reason>), so its egress stays on the base policy
