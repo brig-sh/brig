@@ -53,9 +53,10 @@ const managedKeep = 24 * time.Hour
 const unansweredKeep = 30 * 24 * time.Hour
 
 // managedOpenKeep is how long the lines of an exec with no done line are
-// kept past the time it was accepted. The agent may be down for days after
-// the exec ended, or after a reboot took its supervisor, and the line is what
-// stops the redelivery from being taken as a new command.
+// kept past the time it was accepted, or past its not_after when that is
+// later. The agent may be down for days after the exec ended, or after a
+// reboot took its supervisor, and the line is what stops the redelivery from
+// being taken as a new command.
 const managedOpenKeep = 30 * 24 * time.Hour
 
 // managedEntry is one line of a managed host's command journal. It never
@@ -377,23 +378,24 @@ func (j *managedJournal) lastExecLines() (map[string]managedEntry, error) {
 //
 // One that was answered is kept managedKeep past its answer, or past its
 // not_after when that is later: an answer lost on its way can be sent again.
-// One that was not is kept managedOpenKeep past the time it was accepted.
-// Neither its not_after nor its end is a guide then: a supervisor that a
-// reboot took recorded no end, and the exec may have run for days.
+// One that was not is kept managedOpenKeep past the time it was accepted, or
+// past its not_after when that is later. A command's lifetime has no cap, and
+// until its not_after a redelivery that no line answers would run it again.
+// Its end is no guide: a supervisor that a reboot took recorded none.
 func (j *managedJournal) execPastKeep(last managedEntry, now time.Time) bool {
 	st, err := execsup.Inspect(j.execDir(last.ID))
 	if st.Status == execsup.Running || (err != nil && !errors.Is(err, fs.ErrNotExist)) {
 		// A directory that cannot be read may be a running one's.
 		return false
 	}
-	if last.State != managedDone {
-		return !now.Before(last.Time.Add(managedOpenKeep))
-	}
-	end := last.NotAfter
+	end, keep := last.NotAfter, managedKeep
 	if last.Time.After(end) {
 		end = last.Time
 	}
-	return !now.Before(end.Add(managedKeep))
+	if last.State != managedDone {
+		keep = managedOpenKeep
+	}
+	return !now.Before(end.Add(keep))
 }
 
 // removeExecDirs deletes the directory of each exec in execs that is true. It
