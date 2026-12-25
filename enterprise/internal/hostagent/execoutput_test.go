@@ -541,6 +541,49 @@ func TestManagedExecOutputIsHeldWhileTheGateIsClosed(t *testing.T) {
 	})
 }
 
+// endedSender is a sender of the output in dir, of an exec that has ended.
+func endedSender(dir string, logf func(string, ...any), take func(int64, []byte) (controlroom.OutputAnswer, error)) *outputSender {
+	s := &outputSender{client: appendClient{take: take}, logf: logf, id: "e1", dir: dir,
+		pace:      outputPace{flush: outputFlushEvery, keepalive: outputKeepalive, final: outputFinalWait},
+		permitted: func() bool { return true }, ending: make(chan struct{})}
+	close(s.ending)
+	return s
+}
+
+// A read of the spool that fails once after the exec ended does not lose the
+// rest of the output: the sender looks again a flush later.
+func TestManagedExecOutputIsReadAgainAfterAFailedLastLook(t *testing.T) {
+	dir, _ := spoolDir(t, "the tail\n")
+	synctest.Test(t, func(t *testing.T) {
+		// A directory that others can read is refused. The sender logs the
+		// refusal, and the next look finds the directory as it should be.
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		failed := 0
+		logf := func(format string, args ...any) {
+			failed++
+			t.Logf(format, args...)
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Error(err)
+			}
+		}
+		var sent string
+		s := endedSender(dir, logf, func(offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+			sent += string(batch)
+			return controlroom.OutputAnswer{NextOffset: offset + int64(len(batch)), State: controlroom.OutputOpen}, nil
+		})
+		began := time.Now()
+		s.run(t.Context(), false)
+		if failed != 1 || sent != "the tail\n" {
+			t.Errorf("%d failed reads, sent %q", failed, sent)
+		}
+		if d := time.Since(began); d != outputFlushEvery {
+			t.Errorf("looked again after %v, want %v", d, outputFlushEvery)
+		}
+	})
+}
+
 func TestWholeLines(t *testing.T) {
 	for _, c := range []struct {
 		spooled           string
