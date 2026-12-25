@@ -128,7 +128,13 @@ func (s *outputSender) run(ctx context.Context, takenUp bool) {
 			s.logf("could not read the output of exec %s to send it: %s", s.id, cleanReason(err))
 		}
 		if final && len(spooled) == 0 {
-			return
+			if err == nil || errors.Is(err, fs.ErrNotExist) {
+				return
+			}
+			// A failed read does not say that nothing is left. finish bounds
+			// how long this looks again.
+			s.wait(ctx, s.pace.flush, true)
+			continue
 		}
 		if !s.permitted() {
 			// Before held is judged, so that a line's one more look comes after
