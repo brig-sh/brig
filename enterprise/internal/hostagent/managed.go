@@ -187,9 +187,12 @@ type managedCommander struct {
 
 	// mu guards the commands in flight, by id, the count of each class, the
 	// creates in progress, by sandbox, and unjournaled.
-	mu              sync.Mutex
-	creating        map[string]*runningCreate
-	hostRefused     bool // set by endCreates: no create or exec runs after it
+	mu       sync.Mutex
+	creating map[string]*runningCreate
+	// hostRefused is set by endCreates. No create runs after it. An exec that
+	// passed the gate before it can still start; it then reads hostRefused and
+	// stops itself: see exec.
+	hostRefused     bool
 	inFlight        map[string]bool
 	managedInFlight int
 	hostInFlight    int
