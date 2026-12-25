@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
@@ -1898,6 +1899,81 @@ func TestManagedHungPostOfAKillHoldsUpNoOtherCommand(t *testing.T) {
 			}
 		})
 	}
+}
+
+// loopEndPost is a client whose post returns only once the command loop has
+// ended, and fails if the post's own ctx ended with it. posting is closed as
+// the post starts.
+type loopEndPost struct {
+	answerLog
+	loop    context.Context
+	posting chan struct{}
+}
+
+func (l *loopEndPost) PostCommandResult(ctx context.Context, id string, result any) error {
+	close(l.posting)
+	<-l.loop.Done()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return l.answerLog.PostCommandResult(ctx, id, result)
+}
+
+// A post in flight when the command loop ends is not cut off with it: the
+// result of a managed command, and that of a kill, still reach the deployment.
+func TestManagedPostInFlightWhenTheLoopEndsCompletes(t *testing.T) {
+	c := newCreateEnv(t)
+	c.created(t, "build-1")
+	for id, cmd := range map[string]controlroom.Command{
+		cid("stop"): c.managedNamed(cid("stop"), hoststmt.ManagedStop, "build-1"),
+		"k1":        c.kill(t, "k1"),
+	} {
+		t.Run(id, func(t *testing.T) {
+			loop, end := context.WithCancel(t.Context())
+			defer end()
+			client := &loopEndPost{loop: loop, posting: make(chan struct{})}
+			mc := c.polledCommander(t)
+			mc.client, mc.host.client, mc.permitted = client, client, func() bool { return true }
+			mc.boot = func(string) bootInfo { return bootInfo{BootedAt: testBoot} }
+			mc.stop = func(string, func() string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+			live := func(string) (time.Time, bool) { return testBoot, true }
+			mc.host.live, mc.host.bound, mc.host.boot = live, live, mc.boot
+			mc.host.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+			mc.dispatch(loop, cmd)
+			select {
+			case <-client.posting:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the result was not posted")
+			}
+			end()
+			mc.wg.Wait()
+			if !slices.Equal(client.ids, []string{id}) {
+				t.Errorf("posted %q, want the result of %s once the loop ended", client.ids, id)
+			}
+		})
+	}
+}
+
+// A post has hostPostAfterStop from the end of the loop, however long it was in
+// flight before that, and no longer.
+func TestPostContextEndsAfterTheLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, end := context.WithCancel(t.Context())
+		ctx, cancel := postContext(loop)
+		defer cancel()
+		time.Sleep(time.Hour)
+		end()
+		time.Sleep(hostPostAfterStop - time.Nanosecond)
+		synctest.Wait()
+		if err := ctx.Err(); err != nil {
+			t.Errorf("the post's ctx ended early: %v", err)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if ctx.Err() == nil {
+			t.Errorf("the post's ctx has not ended %s after the loop", hostPostAfterStop)
+		}
+	})
 }
 
 // Kills and credential revokes that wait their turn when the agent is told to

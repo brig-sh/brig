@@ -767,16 +767,22 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 // loop has ended.
 const hostPostAfterStop = 10 * time.Second
 
-// postContext is the context to post a result on: ctx, that of the command
-// loop, or once the loop has ended one that lasts hostPostAfterStop. A command
-// can finish after the loop ended. Posted on the loop's ctx, its result would
-// fail, and with no next agent the Control Room would keep the command pending
-// though it took effect.
-func postContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx.Err() == nil {
-		return ctx, func() {}
+// postContext is the context to post a result on. It outlives loop, the ctx of
+// the command loop, by hostPostAfterStop, and ends at once when the caller
+// cancels it. A command can finish after the loop ended, and a post can be in
+// flight as it ends. Cut off with the loop, the result would be lost, and with
+// no next agent the Control Room would keep the command pending though it took
+// effect.
+func postContext(loop context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(loop))
+	stop := context.AfterFunc(loop, func() {
+		sleepCtx(ctx, hostPostAfterStop)
+		cancel()
+	})
+	return ctx, func() {
+		stop()
+		cancel()
 	}
-	return context.WithTimeout(context.WithoutCancel(ctx), hostPostAfterStop)
 }
 
 // answerHost decides and journals a kill or a credential revoke once it is its
