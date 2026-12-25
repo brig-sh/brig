@@ -719,21 +719,26 @@ func (m *managedCommander) handleHost(ctx context.Context, raw controlroom.Comma
 	if !ok {
 		return
 	}
-	if ctx.Err() != nil {
-		// The command loop ended for another reason than a signal, and the
-		// command ran all the same: see answerHost. Posted on that ctx, the
-		// result would fail, and the Control Room would keep the command
-		// pending though it took effect.
-		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostPostAfterStop)
-		defer cancel()
-		ctx = pctx
-	}
+	ctx, cancel := postContext(ctx)
+	defer cancel()
 	m.host.post(ctx, raw.ID, res)
 }
 
-// hostPostAfterStop bounds the post of a kill's or a credential revoke's
-// result once the command loop has ended.
+// hostPostAfterStop bounds the post of a command's result once the command
+// loop has ended.
 const hostPostAfterStop = 10 * time.Second
+
+// postContext is the context to post a result on: ctx, that of the command
+// loop, or once the loop has ended one that lasts hostPostAfterStop. A command
+// can finish after the loop ended. Posted on the loop's ctx, its result would
+// fail, and with no next agent the Control Room would keep the command pending
+// though it took effect.
+func postContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), hostPostAfterStop)
+}
 
 // answerHost decides and journals a kill or a credential revoke once it is its
 // turn, and returns the result to post. ok is false when the command is left
@@ -1042,12 +1047,15 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		m.post(ctx, id, res)
 		return
 	}
-	// The agent was told to stop while the command waited its turn. It only
-	// lets a command already started finish: this one has not, and the
-	// deployment delivers it again to the next agent. One that expired
-	// meanwhile runs nothing, and is answered so below, and so is a create
-	// that a kill ended meanwhile: the next agent must not boot it.
-	if queued && !expired && ctx.Err() != nil && creating.ended() == nil {
+	// A signal told the agent to stop while the command waited its turn. It
+	// only lets a command already started finish: this one has not, and the
+	// deployment delivers it again to the next agent. When the agent ends for
+	// another reason no next agent may come, so a stop or a remove runs, as a
+	// kill does: see answerHost. A create goes on too, but boots nothing: see
+	// create. One that expired meanwhile runs nothing, and is answered so
+	// below, and so is a create that a kill ended meanwhile: the next agent
+	// must not boot it.
+	if queued && !expired && m.signalled() && creating.ended() == nil {
 		m.logf("did not run managed command %s: the agent is stopping", id)
 		return
 	}
@@ -1226,6 +1234,8 @@ func (m *managedCommander) refuse(ctx context.Context, id string, c managedClaim
 // and the journal answers the redelivery, or unjournaled when the journal
 // could not take the result.
 func (m *managedCommander) post(ctx context.Context, id string, res managedResult) {
+	ctx, cancel := postContext(ctx)
+	defer cancel()
 	err := m.client.PostCommandResult(ctx, id, res)
 	if err == nil || errors.Is(err, controlroom.ErrCommandID) {
 		return
