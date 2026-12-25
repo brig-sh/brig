@@ -1265,11 +1265,15 @@ Control Room stores at most 64 MiB of the output of one exec. Once it says that
 it takes no more, because a limit cut the output or because the exec has ended
 for it, the agent stops sending. The command runs on, and the signed answer
 still ends the exec. When the Control Room cannot take the output for now, the
-agent waits and sends it again. When the command ends, the agent sends what is
-left before it answers, for at most 5 seconds. A command that prints faster than
-the Control Room takes output, 512 KiB a second for one host after the first
-4 MiB, can end with some of its output not sent. The answer holds the last
-32 KiB all the same.
+agent waits and sends it again. The agent sends output, and the empty parts too,
+only while it holds an unexpired lease that grants `report`, `contain` and
+`manage`. Without one the command runs on and its output falls silent, and after
+2 minutes the Control Room may move the exec to `outcome_unknown`. The signed
+answer still settles it. Once such a lease is held again, the agent goes on from
+where it stopped. When the command ends, the agent sends what is left before it
+answers, for at most 5 seconds. A command that prints faster than the Control
+Room takes output, 512 KiB a second for one host after the first 4 MiB, can end
+with some of its output not sent. The answer holds the last 32 KiB all the same.
 
 An exec survives a restart of the agent. The supervisor runs on, and the next
 agent waits for it and answers. That agent asks the Control Room how much of the

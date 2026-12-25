@@ -1924,22 +1924,26 @@ Room, the deployment still accepts the host key that the record held. It
 refuses a record that `brig login` made, and deletes one that it cannot read
 only with `--unreadable`.
 
-On a managed host the Control Room can run a command in a sandbox that the
-agent created, and can give it environment values. The agent hands a value to
-the command only when it matches a keyed digest in the signed command. The
-value goes to the command's supervisor on a pipe, and to the runtime in its
+On a managed host the Control Room can run a command in a sandbox that the agent
+created, and can give it environment values. The agent hands a value to the
+command only when it matches a keyed digest in the signed command. The value
+goes to the command's supervisor on a pipe, and to the runtime in its
 environment, never on a command line, whatever `BRIG_ENV_ARGV` says. The agent
 writes no value to its log, and its journal and what it sends can hold one only
 inside the command's output. That output leaves the host while the command runs:
 the agent sends it to the Control Room about once a second, and its last 32 KiB
-in the answer. The supervisor replaces a value of 4 bytes or more
-in that output with `[masked]` before it writes it to disk, and the agent sends
-only what is on disk. The Control Room masks what it gets again. A shorter
-value, or one that the command prints encoded, is not caught by the supervisor.
-It can stay in the output kept on the host, and so in what the agent sends and
-in the done line of the journal, which holds the answer. Anything else the
-command prints, such as a file of the sandbox, is sent as it is. A process that
-runs as the same user on the host can read the values while the command runs.
+in the answer. It sends output during the run only while the managed lease
+allows it to report. While the lease does not, the stream falls silent and the
+Control Room may move the exec to `outcome_unknown` after 2 minutes. The signed
+answer is still sent, with those last 32 KiB, and settles the exec. The
+supervisor replaces a value of 4 bytes or more in that output with `[masked]`
+before it writes it to disk, and the agent sends only what is on disk. The
+Control Room masks what it gets again. A shorter value, or one that the command
+prints encoded, is not caught by the supervisor. It can stay in the output kept
+on the host, and so in what the agent sends and in the done line of the journal,
+which holds the answer. Anything else the command prints, such as a file of the
+sandbox, is sent as it is. A process that runs as the same user on the host can
+read the values while the command runs.
 
 Those values reach the guest through hull's environment on the host, so a name
 that changes how a host process loads or behaves would act on hull too. The
