@@ -252,6 +252,10 @@ type runningCreate struct {
 	// then that read can still fail, which leaves the create with no line. mu
 	// guards it.
 	taken bool
+	// unseen is set once the poll loop has read the journal and found no line
+	// for the create, which shows that it was not done before. It stays unset
+	// while that read fails. mu guards it.
+	unseen bool
 	// turned is set once the create holds its sandbox's lock, and answer is
 	// then the detail it was answered with when a kill or a credential revoke
 	// ended it, or "" when none did. journaled is the result endUnjournaled
@@ -344,7 +348,12 @@ func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[st
 	// delivery: a kill that found none would be refused, and the create would
 	// boot then. It is not noted as accepted, which the journal did not say:
 	// endUnjournaled would then write no line for one that a kill ends.
-	m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen)
+	r := m.beginCreate(cmd, m.beganAt(cmd, prev, seen), seen)
+	if r != nil && err == nil && !seen {
+		m.mu.Lock()
+		r.unseen = true
+		m.mu.Unlock()
+	}
 }
 
 // beganAt is when a create began: firstBegan for one the journal holds as
@@ -435,30 +444,33 @@ func (m *managedCommander) createOf(sandbox string) *runningCreate {
 // does not know, looks for no kill of, and boots. One accepted before is left
 // to reconcileCreate, as what it booted then may be there. The journal is read
 // again to tell, as it may not have been readable when r was noted. When it
-// still is not, r is journaled as done all the same: what it booted, if
-// anything, stays within reach of the kill and of a remove, while a create with
-// no line would boot. That is not for a create that its goroutine has taken: it
-// may have written its own lines, which these would replace. The caller holds
-// the sandbox's lock, under which a create in its turn writes its own lines.
+// cannot be read, r is journaled as done all the same if an earlier read found
+// no line for it, as a create with no line would boot. That is not for one that
+// no read has shown to have no line: the journal may hold it as done and
+// confirmed, and a failed line after that one would answer its redelivery
+// failed though the sandbox booted. Nor is it for a create that its goroutine
+// has taken: it may have written its own lines, which these would replace. The
+// caller holds the sandbox's lock, under which a create in its turn writes its
+// own lines.
 //
 // The accepted line holds when the create began, not when the kill came: see
 // beganAt. Should a power loss cut the write after the accepted line, the next
 // agent takes its time for the create's start, and a kill that came late is
 // still judged to be for this sandbox.
 //
-// An error is a journal that could not be written, or read for a create that
-// was taken. The create's end is then only in this agent's memory.
+// An error is a journal that could not be written, or that could not be read
+// for a create that was taken or that may be done. The create's end is then only in this agent's memory.
 func (m *managedCommander) endUnjournaled(r *runningCreate) error {
 	if r == nil || r.accepted || !errors.Is(r.ended(), errCreateEnded) {
 		return nil
 	}
 	cmd := r.cmd
 	m.mu.Lock()
-	taken := r.taken
+	mayBeDone := r.taken || !r.unseen
 	m.mu.Unlock()
 	detail := errCreateEnded.Error() + "; nothing was started"
 	if _, seen, err := m.journal.find(cmd.Command); err != nil {
-		if taken {
+		if mayBeDone {
 			return err
 		}
 		detail = errCreateEnded.Error() + "; " + notRunAgain

@@ -1052,26 +1052,29 @@ or credential revoke left that way still ends a create of its sandbox in
 progress. One that comes while a create is left that way ends that create too,
 and an agent started later does not start it either. If the journal cannot
 record that the create ended, the kill or revoke is not answered, and the
-Control Room delivers it again. It still runs when a sandbox of the name is on
-the host, or the agent cannot tell, as a create an earlier agent began may have
-booted one. If the result of a managed command cannot be written to the journal,
-the agent keeps the result in memory while it runs, and answers a new delivery
-with that. The journal keeps a command for a day after its `not_after`. It keeps
-a create for 30 days when it has no answer for it yet, or answered it only after
-its `not_after`, so one delivered again late is still looked at as follows, or
-gets the same answer again. It keeps a confirmed remove for 30 days too, and for
-as long as it keeps a create of that sandbox it has no answer for, so a create
-delivered again does not undo it. A command the agent was killed during is run
-again only while it is still valid, and an exec never is. For a create, the
-agent first looks at the sandbox. It confirms the create when this create booted
-the sandbox and its record says that the start had finished, with the secrets
-delivered and the plugin installs over. That holds when the sandbox has stopped
-since: the answer says its state, and nothing is removed or booted again. It
-does not hold when the sandbox is no longer on the host, as when someone removed
-it with the runtime's own tool: the create then runs again while it is valid,
-and is answered failed after that. It removes a sandbox that any other start of
-this create booted, and then runs the create again. A kill or credential revoke
-of a sandbox also ends a create of it that an agent died during: the next agent
+Control Room delivers it again. Nor is it answered while the journal cannot be
+read and may hold an answer for the create: a create confirmed before is then
+still answered confirmed when it is delivered again. In both cases the kill or
+revoke still runs when a sandbox of the name is on the host, or the agent cannot
+tell, as a create an earlier agent began may have booted one. If the result of a
+managed command cannot be written to the journal, the agent keeps the result in
+memory while it runs, and answers a new delivery with that. The journal keeps a
+command for a day after its `not_after`. It keeps a create for 30 days when it
+has no answer for it yet, or answered it only after its `not_after`, so one
+delivered again late is still looked at as follows, or gets the same answer
+again. It keeps a confirmed remove for 30 days too, and for as long as it keeps
+a create of that sandbox it has no answer for, so a create delivered again does
+not undo it. A command the agent was killed during is run again only while it is
+still valid, and an exec never is. For a create, the agent first looks at the
+sandbox. It confirms the create when this create booted the sandbox and its
+record says that the start had finished, with the secrets delivered and the
+plugin installs over. That holds when the sandbox has stopped since: the answer
+says its state, and nothing is removed or booted again. It does not hold when
+the sandbox is no longer on the host, as when someone removed it with the
+runtime's own tool: the create then runs again while it is valid, and is
+answered failed after that. It removes a sandbox that any other start of this
+create booted, and then runs the create again. A kill or credential revoke of a
+sandbox also ends a create of it that an agent died during: the next agent
 removes what that create booted, does not boot it again, and answers the create
 failed. That holds whether the kill or revoke ran before the create was
 delivered again or arrives while the create runs again. It holds too for a kill
