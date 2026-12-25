@@ -864,6 +864,12 @@ not ask again, and the host record does not say which text its operator
 accepted. The operator can enroll the host again with a new token, which shows
 the current text, or stop the agent, which then takes no commands.
 
+Restart `brig host serve` after each upgrade of Brig, and before you enroll the
+host again: a running agent is still the Brig it started from. One from before
+`brig host enroll` gave its stop a reason of its own takes that stop for a `brig
+logout`, exits `78`, and stays stopped in a unit with
+`RestartPreventExitStatus=78`. Start it again then.
+
 #### The host's own key and the TPM
 
 The host's own key is a composite of ML-DSA-87 and ECDSA P-384. On Linux,
@@ -916,8 +922,9 @@ the new host as stopped. It also deletes the managed lease kept from an earlier
 enrollment, so `brig host serve` asks for a new one before it reports anything.
 It first stops a `brig host serve` that is still running for the deployment,
 which could write that lease back, and waits up to 5 seconds for it. That agent
-exits `1`, so systemd starts it again under the new enrollment. If it has not
-stopped by then, Brig says so: restart it yourself.
+exits `1`, so systemd starts it again under the new enrollment. One that starts
+before the lease is deleted exits `1` too, so it cannot load that lease. If it
+has not stopped by then, Brig says so: restart it yourself.
 
 Brig keeps the managed host record only in its secret store, never in a file of
 its own. The store is the operating system's keyring by default: the login
