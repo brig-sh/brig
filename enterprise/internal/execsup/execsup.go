@@ -46,8 +46,12 @@ import (
 )
 
 const (
-	// MaxSpool is the most of the output out.log holds.
-	MaxSpool = 16 << 20
+	// MaxSpool is the most of the output out.log holds. The agent streams the
+	// output from there, and the Control Room keeps at most 64 MiB of a
+	// stream, so a smaller spool would cut a stream short of that. It is also
+	// the disk that one command can take on the host until its directory is
+	// pruned.
+	MaxSpool = 64 << 20
 	// KillGrace is how long the supervisor waits for ExecFunc to return once
 	// it has cancelled it.
 	KillGrace = 10 * time.Second
