@@ -217,6 +217,33 @@ type heldKill struct {
 	// from that journal while the create has no done line, and an agent started
 	// later would boot the create.
 	entry *CommandEntry
+	// nonce is the nonce the command spent as it ran. See heldNonce.
+	nonce heldNonce
+}
+
+// heldNonce is a nonce store that keeps the nonce it is given in memory, for a
+// command that runs while its answer is held back. On disk, the nonce would
+// refuse the same statement as replayed after a restart. That agent finds no
+// line for the create and none for the command, so the command would no longer
+// end the create, and the sandbox would boot. This agent does not run the
+// command twice meanwhile: see heldKill.entry.
+type heldNonce struct {
+	hoststmt.NonceStore
+	nonce string
+	until time.Time
+}
+
+func (h *heldNonce) Remember(nonce string, until time.Time) error {
+	h.nonce, h.until = nonce, until
+	return nil
+}
+
+// spend records the nonce on disk, once the command is answered.
+func (h *heldNonce) spend() error {
+	if h.nonce == "" {
+		return nil
+	}
+	return h.NonceStore.Remember(h.nonce, h.until)
 }
 
 // errCreateEnded is why a create ended that a kill or a credential revoke for
@@ -791,14 +818,21 @@ func (m *managedCommander) answerHost(raw controlroom.Command, stmt []byte) (res
 	}
 	if ran {
 		m.host.journal(*kept.entry)
+		if err := kept.nonce.spend(); err != nil {
+			m.logf("could not record the nonce of host command %s: %s", raw.ID, cleanReason(err))
+		}
 		m.dropHeldKill(raw.ID)
 		return resultOf(*kept.entry), true
 	}
 	amend := func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) }
 	if held {
-		entry := amend(m.host.decide(raw))
+		k := heldKill{create: ended, nonce: heldNonce{NonceStore: m.host.nonces}}
+		host := *m.host
+		host.nonces = &k.nonce
+		entry := amend(host.decide(raw))
 		m.host.logDecided(entry)
-		m.holdKill(raw.ID, heldKill{create: ended, entry: &entry})
+		k.entry = &entry
+		m.holdKill(raw.ID, k)
 		return commandResult{}, false
 	}
 	if endedBefore {
