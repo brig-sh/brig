@@ -229,7 +229,8 @@ type heldKill struct {
 // refuse the same statement as replayed after a restart. That agent finds no
 // line for the create and none for the command, so the command would no longer
 // end the create, and the sandbox would boot. This agent does not run the
-// command twice meanwhile: see heldKill.entry.
+// command twice meanwhile: see heldKill.entry. Nor does it run the statement
+// under another command id: see hostNonces.
 type heldNonce struct {
 	hoststmt.NonceStore
 	nonce string
@@ -247,6 +248,41 @@ func (h *heldNonce) spend() error {
 		return nil
 	}
 	return h.NonceStore.Remember(h.nonce, h.until)
+}
+
+// hostNonces is the nonce store of the host command id. It also takes for
+// seen a nonce that another command holds in memory: see heldNonce. The disk
+// does not know that nonce yet, so the same statement delivered under a second
+// id would otherwise run again. A nonce that id itself holds is not seen, as
+// the command delivered again must still end a create and get its answer.
+type hostNonces struct {
+	hoststmt.NonceStore
+	m  *managedCommander
+	id string
+}
+
+func (u hostNonces) Seen(nonce string) bool {
+	return u.m.heldByAnother(u.id, nonce) || u.NonceStore.Seen(nonce)
+}
+
+// heldByAnother reports whether a held kill other than id spent nonce.
+func (m *managedCommander) heldByAnother(id, nonce string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for other, k := range m.heldKills {
+		if other != id && k.nonce.nonce == nonce {
+			return true
+		}
+	}
+	return false
+}
+
+// hostFor is host for the command id, with the nonces that other held kills
+// spent taken for seen.
+func (m *managedCommander) hostFor(id string) *commander {
+	host := *m.host
+	host.nonces = hostNonces{NonceStore: m.host.nonces, m: m, id: id}
+	return &host
 }
 
 // errCreateEnded is why a create ended that a kill or a credential revoke for
@@ -544,7 +580,7 @@ func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) (*
 	if r == nil {
 		return nil, nil
 	}
-	ends, err := m.host.mayAct(raw, r.began)
+	ends, err := m.hostFor(raw.ID).mayAct(raw, r.began)
 	if !ends {
 		return nil, err
 	}
@@ -821,8 +857,9 @@ func (m *managedCommander) answerHost(raw controlroom.Command, stmt []byte) (res
 		m.logf("did not run host command %s: the agent is stopping", raw.ID)
 		return commandResult{}, false
 	}
+	host := m.hostFor(raw.ID)
 	if ended == nil {
-		return m.host.answer(raw)
+		return host.answer(raw)
 	}
 	if ran {
 		m.host.journal(*kept.entry)
@@ -834,8 +871,7 @@ func (m *managedCommander) answerHost(raw controlroom.Command, stmt []byte) (res
 	}
 	amend := func(e CommandEntry) CommandEntry { return m.answerEnded(ended, e) }
 	if held {
-		k := heldKill{create: ended, nonce: heldNonce{NonceStore: m.host.nonces}}
-		host := *m.host
+		k := heldKill{create: ended, nonce: heldNonce{NonceStore: host.nonces}}
 		host.nonces = &k.nonce
 		entry := amend(host.decide(raw))
 		m.host.logDecided(entry)
@@ -846,7 +882,7 @@ func (m *managedCommander) answerHost(raw controlroom.Command, stmt []byte) (res
 	if endedBefore {
 		// The journal is read first here: it may hold an answer that could not
 		// be read when the command ended the create.
-		if res, ok = m.host.answerAmended(raw, amend); ok {
+		if res, ok = host.answerAmended(raw, amend); ok {
 			m.dropHeldKill(raw.ID)
 		}
 		return res, ok
@@ -854,7 +890,7 @@ func (m *managedCommander) answerHost(raw controlroom.Command, stmt []byte) (res
 	// endCreate has read the journal for it, and no other command writes a line
 	// under its id meanwhile, so it is not read again: a read that fails would
 	// leave the command unanswered though it took effect.
-	res = m.host.decideAmended(raw, amend)
+	res = host.decideAmended(raw, amend)
 	m.dropHeldKill(raw.ID)
 	return res, true
 }

@@ -3817,6 +3817,63 @@ func TestManagedHeldKillEndsTheCreateAfterARestart(t *testing.T) {
 	}
 }
 
+// The statement of a kill that ran, and whose answer is held back, is refused as
+// replayed under another command id, though its nonce is not on disk yet. The
+// kill runs once, whether the create it ended is noted still or forgotten, and
+// it is answered with what its run did once the journal can be written.
+func TestManagedHeldKillIsNotRunAgainUnderAnotherID(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		t.Run(fmt.Sprintf("create forgotten %v", forgotten), func(t *testing.T) {
+			c := newCreateEnv(t)
+			kills := &resultLog{}
+			m := c.polledCommander(t)
+			m.host.nonces.(*hoststmt.FileNonceStore).Clock = c.clock.now
+			m.client, m.host.client, m.permitted = &answerLog{}, kills, func() bool { return true }
+			m.boot = func(string) bootInfo { return bootInfo{BootedAt: testBoot} }
+			live := func(string) (time.Time, bool) { return testBoot, true }
+			m.host.live, m.host.bound, m.host.boot = live, live, m.boot
+			killed := 0
+			m.host.kill = func(string) readBack { killed++; return readBack{State: stateStopped, Confirmed: true} }
+			m.list = func() ([]brigruntime.Instance, error) {
+				return []brigruntime.Instance{{Name: managedSandbox, State: "running"}}, nil
+			}
+			if err := m.journal.append(managedEntry{ID: cid("c0"), State: managedDone}); err != nil {
+				t.Fatal(err)
+			}
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			kill := c.kill(t, "k1")
+			replay := kill
+			replay.ID = "k2"
+			restore := blockJournalWrites(t, m.journal)
+			m.registerCreates([]controlroom.Command{create})
+			m.handle(t.Context(), kill)
+			if killed != 1 || len(kills.results) != 0 {
+				t.Fatalf("the kill ran %d times and was answered %+v, want it run once and held back", killed, kills.results)
+			}
+			if forgotten {
+				m.createDone(cid("c1"))
+			}
+
+			m.handle(t.Context(), replay)
+			if rs := kills.results; len(rs) != 1 || rs[0].Result.Refused != hoststmt.ErrCmdReplayed.Reason {
+				t.Errorf("the statement under another id was answered %+v, want it refused as replayed", rs)
+			}
+			if killed != 1 {
+				t.Errorf("the kill ran %d times, want once", killed)
+			}
+
+			restore()
+			m.handle(t.Context(), kill)
+			if rs := kills.results; len(rs) != 2 || !rs[1].Confirmed || rs[1].Result.State != stateStopped {
+				t.Errorf("the kill delivered again was answered %+v, want what its run did", rs)
+			}
+			if killed != 1 {
+				t.Errorf("the kill ran %d times in all, want once", killed)
+			}
+		})
+	}
+}
+
 // A create noted while its journal could not be read, that the journal turns
 // out to hold as accepted, is not journaled as done when a kill ends it: what
 // it booted may be there, and only reconcileCreate removes that.
