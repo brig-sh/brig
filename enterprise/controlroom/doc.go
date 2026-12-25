@@ -33,9 +33,10 @@
 // the verdict, never the arguments or the result.
 //
 // The Client also carries the containment command routes Brig Enterprise's
-// agent uses: a long poll for commands, and the post of each command's result
-// as a batch on the same chain as the reports. It only moves bytes: the agent
-// verifies each command's signature and decides whether to act on it.
+// agent uses: a long poll for commands, the output of a running exec as it
+// comes, and the post of each command's result as a batch on the same chain as
+// the reports. It only moves bytes: the agent verifies each command's signature
+// and decides whether to act on it.
 //
 // On a laptop or a standalone host, the Reporter also reads the host's own
 // logs, which name the sandbox in the line or in the file name: the
