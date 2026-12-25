@@ -1909,8 +1909,9 @@ cases:
   `brig ls` or `brig rm --all`. `brig ls` drops the session and the boot of a
   sandbox that the runtime does not list. `brig rm --all` drops the boot and
   leaves the session.
-- `brig rm` of the name, or `brig rm --all`, removed their sandbox. Both drop
-  the session and the boot, and leave the home.
+- `brig rm` of the name ran, whether it removed their sandbox or found it gone,
+  or `brig rm --all` removed it. Each drops the session and the boot, and leaves
+  the home. Copy the files out of that home before you run it.
 - A later `brig run` of the name dropped the boot that it replaces, and then its
   sandbox did not start.
 - Brig could not write the boot of their run to `boots.json`, and only warned.
