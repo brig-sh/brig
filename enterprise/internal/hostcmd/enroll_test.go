@@ -57,9 +57,10 @@ func newEnroll(t *testing.T, recs func(url string) []hostlease.HostRecord) *enro
 			return
 		}
 		b, _ := json.Marshal(map[string]any{
-			"connector": map[string]any{"id": "c-7", "host": "web-1", "team": "sre", "environment": "prod"},
-			"host_key":  secretKey,
-			"signing":   map[string]any{"key_id": e.key.KeyID(), "algorithm": compsig.Algorithm, "public_key": base64.StdEncoding.EncodeToString(e.key.Public)},
+			"connector": map[string]any{"id": "c-7", "host": "web-1", "team": "sre",
+				"environment": map[string]any{"id": "5d0c1a52-3f0e-4b1b-9a55-0c6f1f7f2b11", "name": "prod", "production": false}},
+			"host_key": secretKey,
+			"signing":  map[string]any{"key_id": e.key.KeyID(), "algorithm": compsig.Algorithm, "public_key": base64.StdEncoding.EncodeToString(e.key.Public)},
 		})
 		w.Write(b)
 	}))
