@@ -3478,7 +3478,7 @@ func TestManagedKillEndsACreateWhoseJournalCouldNotBeRead(t *testing.T) {
 // a kill, is journaled as done before the kill is answered, so an agent started
 // then does not boot it. That holds while the goroutine that met the read error
 // has yet to return, for a create noted while the journal could not be read, and
-// when the journal still cannot be read as the kill comes.
+// when the journal could be read as the create was noted and not since.
 func TestManagedKilledCreateWithAnUnreadJournalIsNotBootedByTheNextAgent(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -3490,7 +3490,6 @@ func TestManagedKilledCreateWithAnUnreadJournalIsNotBootedByTheNextAgent(t *test
 		{"in flight", true, true, true},
 		{"in flight, still unreadable", true, true, false},
 		{"noted unread", false, false, true},
-		{"noted unread, still unreadable", false, false, false},
 		{"noted unread, in flight", false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3554,6 +3553,75 @@ func TestManagedKilledCreateWithAnUnreadJournalIsNotBootedByTheNextAgent(t *test
 			next.wg.Wait()
 			if rs := client.results; len(rs) != 1 || rs[0].Confirmed || !strings.Contains(rs[0].Detail, errCreateEnded.Error()) {
 				t.Errorf("the next agent answered %+v, want failed for the kill", rs)
+			}
+		})
+	}
+}
+
+// A kill that ends a create noted while the journal could not be read, and that
+// comes while it still cannot, is left unanswered and writes no line for the
+// create: the journal may hold it as done. One that it holds as confirmed is
+// answered so again when it is delivered again, not failed for the kill. One
+// that it holds no line for is journaled as failed when the kill is delivered
+// again, and does not boot. The kill is answered then, in both cases.
+func TestManagedKilledCreateThatMayBeDoneGetsNoLineWhileTheJournalIsUnread(t *testing.T) {
+	for _, confirmed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("confirmed before %v", confirmed), func(t *testing.T) {
+			c := newCreateEnv(t)
+			m := c.polledCommander(t)
+			client, kills := &answerLog{}, &resultLog{}
+			m.client, m.host.client, m.permitted = client, kills, func() bool { return true }
+			m.host.live = func(string) (time.Time, bool) { return time.Time{}, false }
+			m.list = func() ([]brigruntime.Instance, error) { return nil, nil }
+			// A create that runs looks for its policy in the lease first.
+			m.lease = func() (hostlease.ManagedLease, bool) {
+				t.Error("the create was run")
+				return hostlease.ManagedLease{}, false
+			}
+			m.newLease = func(context.Context) (hostlease.ManagedLease, error) {
+				return hostlease.ManagedLease{}, errors.New("no lease")
+			}
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			before := 0
+			if confirmed {
+				if err := m.journal.append(managedEntry{Time: c.clock.now(), ID: cid("c1"), State: managedDone, Kind: hoststmt.ManagedCreate,
+					Sandbox: managedSandbox, Result: &managedResult{Confirmed: true, Detail: "the sandbox is running"}}); err != nil {
+					t.Fatal(err)
+				}
+				before = 1
+			}
+			reads := m.journal.scan
+			m.journal.scan = func(string, int64, func([]byte) bool) (int64, error) { return 0, errors.New("input/output error") }
+			m.registerCreates([]controlroom.Command{create})
+			r := m.createOf(managedSandbox)
+			m.handle(t.Context(), c.kill(t, "k1"))
+			if r == nil || !errors.Is(r.ended(), errCreateEnded) {
+				t.Fatalf("the create is %+v, want it ended", r)
+			}
+			if len(kills.results) != 0 {
+				t.Errorf("the kill was answered %+v with the journal unreadable, want no answer", kills.results)
+			}
+			m.journal.scan = reads
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != before {
+				t.Fatalf("journal = %+v, want no line written for the kill", lines)
+			}
+
+			m.handle(t.Context(), c.kill(t, "k1"))
+			if rs := kills.results; len(rs) != 1 || !rs[0].Confirmed {
+				t.Errorf("the kill delivered again was answered %+v, want confirmed", rs)
+			}
+			m.registerCreates([]controlroom.Command{create})
+			m.dispatch(t.Context(), create)
+			m.wg.Wait()
+			want := errCreateEnded.Error()
+			if confirmed {
+				want = "the sandbox is running"
+			}
+			if rs := client.results; len(rs) != 1 || rs[0].Confirmed != confirmed || !strings.Contains(rs[0].Detail, want) {
+				t.Errorf("the create was answered %+v, want confirmed %v: %s", rs, confirmed, want)
+			}
+			if m.createOf(managedSandbox) != nil {
+				t.Error("the create is still noted once it was answered")
 			}
 		})
 	}
