@@ -70,6 +70,8 @@ type fakeRoom struct {
 	// whose answer was lost, as one is when a test ends the agent mid-request,
 	// is answered as the deployment does: with success, storing nothing twice.
 	taken map[string]bool
+	// output is the streams of the execs' output.
+	output fakeOutput
 }
 
 // roomResult is one result the fake deployment took.
@@ -87,6 +89,10 @@ func (f *fakeRoom) handler() http.Handler {
 		f.paths = append(f.paths, r.URL.Path)
 		if r.URL.Path == controlroom.Base+"/agent/commands/poll" {
 			f.poll(w, r)
+			return
+		}
+		if id, ok := commandOutputID(r.URL.Path); ok {
+			f.output.serve(f.t, w, r, id)
 			return
 		}
 		if ct := r.Header.Get("Content-Type"); ct != hoststmt.ContentType {

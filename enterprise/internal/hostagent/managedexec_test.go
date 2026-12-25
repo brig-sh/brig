@@ -494,6 +494,7 @@ func TestManagedRefusalOfTheHostEndsItsExecs(t *testing.T) {
 func TestManagedRefusalOfTheHostEndsAnExecThatStartsMeanwhile(t *testing.T) {
 	x := newExecEnv(t)
 	m := &managedCommander{
+		client:    &answerLog{},
 		now:       func() time.Time { return testNow },
 		permitted: func() bool { return true },
 		logf:      t.Logf,

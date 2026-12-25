@@ -111,6 +111,8 @@ type containSeams struct {
 	// supervisor is the command line of the supervisor of a managed host's
 	// exec.
 	supervisor func(dir, sandbox string) ([]string, error)
+	// outputPace is the cadence of the output of a managed host's exec.
+	outputPace outputPace
 	boot       func(sandbox string) bootInfo
 	sleep      func(ctx context.Context, d time.Duration) bool
 }
@@ -462,6 +464,7 @@ func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, r
 		records:    newSandboxRecords(stateDir, p.rec.ConnectorID),
 		homes:      newSandboxHomes(stateDir, p.rec.ConnectorID),
 		supervisor: c.contain.supervisor,
+		outputPace: c.contain.outputPace,
 		recordBoot: func(l hostlease.ManagedLease, e hostlease.ManagedPolicy, b wrap.BootedRun) error {
 			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)
 		},
