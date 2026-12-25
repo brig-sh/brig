@@ -2021,6 +2021,68 @@ func TestManagedHostCommandQueuedWhenTheAgentEndsWithNoSignalIsRun(t *testing.T)
 	}
 }
 
+// A stop and a remove that wait their turn when the agent ends for a reason
+// other than a signal, here a stop marker, are run and answered, and so is the
+// stop that had started: no next agent may come, and the Control Room would keep
+// each of them pending. A create that waits then still boots nothing, as no
+// agent is left to take a kill for its sandbox.
+func TestManagedQueuedWhenTheAgentEndsWithNoSignalIsRun(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	c.created(t, "build-1", "build-2", "build-3")
+	c.release = make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(c.release) })
+	// The command loop alone sleeps with its context.
+	var loopOver atomic.Bool
+	c.cfg.contain.sleep = func(ctx context.Context, _ time.Duration) bool {
+		context.AfterFunc(ctx, func() { loopOver.Store(true) })
+		return sleepCtx(ctx, time.Millisecond)
+	}
+	c.deliver(c.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-1"))
+	done, _ := c.start(t)
+	// Before the agent's own cleanup, which waits for the stop.
+	defer letGo()
+	if !waitFor(t, func() bool { return len(c.ops()) == 1 }) {
+		t.Fatalf("the first stop did not start:\n%s", c.out)
+	}
+	now := c.clock.now()
+	create := managedStmtArgs(cid("create"), hoststmt.ManagedCreate, "build-4",
+		createArgs("policy:web", 1, specDigest(webSpec)), now, now.Add(10*time.Minute))
+	c.deliver(c.managedNamed(cid("stop"), hoststmt.ManagedStop, "build-2"),
+		c.managedNamed(cid("remove"), hoststmt.ManagedRemove, "build-3"),
+		delivered(cid("create"), create, c.signer.Sign(create)))
+	// Many polls' time for each to reach its turn.
+	settled := c.polls() + 50
+	if !waitFor(t, func() bool { return c.polls() >= settled }) {
+		t.Fatalf("the commands were not queued:\n%s", c.out)
+	}
+	if err := hostlease.WriteStopMarker(c.stateDir, c.deployment, "logged out", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(t, loopOver.Load) {
+		t.Fatalf("the stop marker did not end the agent:\n%s", c.out)
+	}
+	letGo()
+	if err := ended(t, done); err == nil {
+		t.Error("the agent returned nil, as for a signal")
+	}
+	for _, op := range []string{"stop brig-ubuntu-build-2", "remove brig-ubuntu-build-3"} {
+		if !slices.Contains(c.ops(), op) {
+			t.Errorf("ops = %q, want %s among them\n%s", c.ops(), op, c.out)
+		}
+	}
+	for _, id := range []string{cid("slow"), cid("stop"), cid("remove")} {
+		if !c.answered(id) {
+			t.Errorf("%s was not answered:\n%s", id, c.out)
+		} else if r := c.resultFor(t, id); !r.payload.Confirmed {
+			t.Errorf("%s was answered %s, want confirmed", id, r.raw)
+		}
+	}
+	if _, started := c.counts(); started != 0 || c.answered(cid("create")) {
+		t.Errorf("the create started %d sandboxes and was answered %v, want neither", started, c.answered(cid("create")))
+	}
+}
+
 // A kill or a credential revoke that ended a create, and waits for the create's
 // cleanup when the agent is told to stop, is journaled as confirmed with what
 // it ended. Left for the next agent, which finds neither the create nor its
