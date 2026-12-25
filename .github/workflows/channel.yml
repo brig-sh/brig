@@ -204,6 +204,12 @@ jobs:
       # goreleaser takes a release's version from the nearest tag, and
       # git.ignore_tags only matches whole names, so a per-build tag on main
       # itself would become the nearest tag for the next release.
+      #
+      # The step body lives in script/channel-release.sh so it is shellcheck-ed
+      # and its guards self-tested in CI. The guards are what keep a run that
+      # main has moved past, or a second run for an already published tag,
+      # from failing; a skipped run writes no tag output and the steps below
+      # do not run.
       - name: Publish the channel release
         id: release
         env:
@@ -212,33 +218,13 @@ jobs:
           V: ${{ steps.version.outputs.value }}
           SOURCE: ${{ steps.channel.outputs.source }}
           CHANNEL: ${{ steps.channel.outputs.name }}
-        run: |
-          set -euo pipefail
-          TAG="channel-$CHANNEL-$V"
-          BUILT="$(git rev-parse --short HEAD)"
-          SIDE="$(git -c user.name=brig-sh-bot -c user.email=bot@brig.sh \
-            commit-tree 'HEAD^{tree}' -p HEAD \
-            -m "brig $V, the $CHANNEL channel build of $BUILT")"
-          # The checkout persisted no credentials, so the push is given one.
-          git push "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-            "$SIDE:refs/tags/$TAG"
-          # Both editions, from this one build, as on a stable release.
-          # checksums.txt as well as the archives: the tap's CI asks each
-          # release whether it really published the sha256 its cask claims,
-          # and a channel cask has to answer that the same way a stable one
-          # does.
-          gh release create "$TAG" --draft --prerelease --verify-tag \
-            --title "brig $V ($CHANNEL channel)" \
-            --notes "Built from $SOURCE at $BUILT. Not a release." \
-            dist/brig-"$V"-*.tar.gz dist/brig-enterprise-"$V"-*.tar.gz \
-            dist/checksums.txt
-          gh release edit "$TAG" --draft=false
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+        run: .workflow/script/channel-release.sh
 
       # One cask per edition. All six brig casks, two editions on three
       # channels, install a binary named brig, and Homebrew reads only the
       # conflicts of the cask being installed, so each names the other five.
       - name: Render the casks
+        if: steps.release.outputs.tag != ''
         env:
           V: ${{ steps.version.outputs.value }}
           CHANNEL: ${{ steps.channel.outputs.name }}
@@ -280,6 +266,7 @@ jobs:
       # anyone else.
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: tap-token
+        if: steps.release.outputs.tag != ''
         continue-on-error: true
         with:
           app-id: ${{ vars.NOFIRE_BOT_APP_ID }}
@@ -291,6 +278,7 @@ jobs:
       # channel cask is regenerated on every merge, and a reviewed PR per merge
       # is noise nobody reads. hull's channel publishes the same way.
       - name: Update the tap
+        if: steps.release.outputs.tag != ''
         env:
           GH_TOKEN: ${{ steps.tap-token.outputs.token || secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           CHANNEL: ${{ steps.channel.outputs.name }}
@@ -345,6 +333,7 @@ jobs:
       # both are removed here. The concurrency group keeps another publish of
       # this channel from running meanwhile, so nothing here is in flight.
       - name: Prune the older builds of this channel
+        if: steps.release.outputs.tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHANNEL: ${{ steps.channel.outputs.name }}
