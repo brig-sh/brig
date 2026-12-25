@@ -221,8 +221,10 @@ func (s *outputSender) run(ctx context.Context, takenUp bool) {
 
 // refusedForGood reports whether an append fails the same way however often
 // it is sent: a 4xx that says so of the request itself, or of an exec that was
-// not delivered to this host. A refusal of the key or of the lease can pass,
-// and the gate stops the agent when it does not.
+// not delivered to this host. A refusal of the key or of the lease can pass.
+// When the deployment refuses the host for good, the managed leaser finds that
+// out when it asks for a lease, and ends the agent. A lease that lapsed or
+// grants less does not end it: run then holds its appends until the gate opens.
 func refusedForGood(err error) bool {
 	if errors.Is(err, controlroom.ErrCommandID) || errors.Is(err, controlroom.ErrOutputBatch) {
 		return true
