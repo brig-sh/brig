@@ -567,6 +567,96 @@ func TestEnrollStopsARunningServeBeforeItForgetsTheLease(t *testing.T) {
 	}
 }
 
+// markerProbe is the output of an enrollment. It keeps the stop marker that
+// stands as the line that holds on is written.
+type markerProbe struct {
+	bytes.Buffer
+	on, dir, url string
+	reason       string
+}
+
+func (p *markerProbe) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), p.on) {
+		p.reason, _ = hostlease.ReadStopMarker(p.dir, p.url)
+	}
+	return p.Buffer.Write(b)
+}
+
+// With no brig host serve running, the stop marker still stands while the
+// enrollment deletes the kept lease, so one that starts meanwhile exits, to be
+// started again, and does not load that lease. The marker is gone after.
+func TestEnrollKeepsAServeFromStartingBeforeItForgetsTheLease(t *testing.T) {
+	e := newEnroll(t, nil)
+	ls := keepManagedLease(t, e.url)
+	files := managedLeaseFiles(t, ls)
+	if len(files) != 1 {
+		t.Fatalf("managed leases = %v", files)
+	}
+	// The delete fails on a directory that is not empty, and its line is
+	// written as the lease would go.
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(files[0], "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(ls.Dir())
+	out := &markerProbe{on: "Could not delete the kept managed lease", dir: dir, url: e.url}
+	if err := hostCmd(out, []string{"enroll", e.url, "--token-file", e.tokenFile}); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out.reason != hostlease.StopManagedEnrolledAgain {
+		t.Errorf("the marker said %q as the lease was deleted, want %q\n%s", out.reason, hostlease.StopManagedEnrolledAgain, out)
+	}
+	if reason, stopped := hostlease.ReadStopMarker(dir, e.url); stopped {
+		t.Errorf("the enrollment left the stop marker in place: %q", reason)
+	}
+}
+
+// A signal that comes while the enrollment waits for a running agent does not
+// end it before the stop marker is cleared: a marker left behind would end each
+// brig host serve that systemd starts. Without the hold, the signal ends this
+// test binary.
+func TestEnrollInterruptedWhileItWaitsClearsTheStopMarker(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		t.Run(sig.String(), func(t *testing.T) {
+			e := newEnroll(t, nil)
+			ls := keepManagedLease(t, e.url)
+			dir := filepath.Dir(ls.Dir())
+			unlock, ok, err := hostlease.TryLock(dir, e.url)
+			if err != nil || !ok {
+				t.Fatalf("TryLock = %v, %v", ok, err)
+			}
+			sent := make(chan error, 1)
+			go func() {
+				defer unlock()
+				for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+					if _, stopped := hostlease.ReadStopMarker(dir, e.url); stopped {
+						sent <- syscall.Kill(os.Getpid(), sig)
+						// Time for the signal to arrive before the wait ends.
+						time.Sleep(50 * time.Millisecond)
+						return
+					}
+				}
+				sent <- errors.New("no stop marker was written")
+			}()
+			out, err := e.run(e.url, "--token-file", e.tokenFile)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if err := <-sent; err != nil {
+				t.Fatal(err)
+			}
+			if _, stopped := hostlease.ReadStopMarker(dir, e.url); stopped {
+				t.Error("the enrollment left the stop marker in place")
+			}
+			if left := managedLeaseFiles(t, ls); len(left) != 0 {
+				t.Errorf("the kept lease is still there: %v", left)
+			}
+		})
+	}
+}
+
 // An agent that does not stop in time does not fail the enrollment, whose
 // token is spent: one line says to restart it.
 func TestEnrollSaysWhenARunningServeDoesNotStop(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -192,17 +193,10 @@ func enrollCmd(out io.Writer, args []string) error {
 	// not the enrollment, so it would still verify, and brig host serve would
 	// report under it before it asked for one of the new enrollment. An agent
 	// still running holds the old record and that lease in memory and could
-	// write the lease back, so it is stopped first. The marker goes last: while
-	// it stands, the agent systemd starts next exits before it reads the lease.
+	// write the lease back, so it is stopped first.
 	if ls, err := openLeases(); err == nil {
 		dir := filepath.Dir(ls.Dir())
-		stopRunningServe(out, dir, d)
-		if err := ls.ForgetManaged(d.String()); err != nil {
-			fmt.Fprintf(out, "Could not delete the kept managed lease for %s: %s\n", d, clean(err.Error()))
-		}
-		if err := hostlease.RemoveStopMarker(dir, d.String()); err != nil {
-			fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s\n", d, clean(err.Error()))
-		}
+		forgetManagedLease(out, ls, dir, d)
 		_ = hostlease.RemoveAnnounced(dir, d.String())
 	}
 	row := func(label, v string) { fmt.Fprintf(out, "%-14s %s\n", label+":", v) }
@@ -224,18 +218,43 @@ func enrollCmd(out io.Writer, args []string) error {
 	return nil
 }
 
+// forgetManagedLease deletes the kept managed lease for d while a stop marker
+// stands, and clears the marker last: while it stands, the agent systemd starts
+// next exits before it reads the lease. It clears the marker however it
+// returns, and holds back a signal that would end Brig meanwhile, for at most
+// about agentRestartWait. A marker left behind would make each start of brig
+// host serve exit 1, and systemd would start it again without end. A signal
+// inherited as ignored stays ignored.
+func forgetManagedLease(out io.Writer, ls *hostlease.LeaseStore, dir string, d nofireauth.Deployment) {
+	held := make(chan os.Signal, 1)
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(sig) {
+			signal.Notify(held, sig)
+		}
+	}
+	defer signal.Stop(held)
+	defer func() {
+		if err := hostlease.RemoveStopMarker(dir, d.String()); err != nil {
+			fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s. brig host serve exits while that file is there, so delete it.\n", d, clean(err.Error()))
+		}
+	}()
+	stopRunningServe(out, dir, d)
+	if err := ls.ForgetManaged(d.String()); err != nil {
+		fmt.Fprintf(out, "Could not delete the kept managed lease for %s: %s\n", d, clean(err.Error()))
+	}
+}
+
 // stopRunningServe ends a brig host serve for d that is running, if one is, as
 // brig login ends a laptop's agent: it writes the stop marker, waits briefly
-// for the agent's lock, and leaves the marker for the enrollment to clear. The
+// for the agent's lock, and leaves the marker for its caller to clear. The
 // marker's reason is not brig login's: brig host serve exits 78 on that one,
 // and a unit with RestartPreventExitStatus=78 would then leave the new record
-// with no agent. With no agent running it writes nothing.
+// with no agent. It writes the marker with no agent running too: one that
+// starts before the kept lease is deleted could load that lease, and would hold
+// it until its half life. With none running the wait ends at once.
 func stopRunningServe(out io.Writer, dir string, d nofireauth.Deployment) {
-	if !hostlease.LockHeld(dir, d.String()) {
-		return
-	}
 	if err := hostlease.WriteStopMarker(dir, d.String(), hostlease.StopManagedEnrolledAgain, now()); err != nil {
-		fmt.Fprintf(out, "Could not tell the running brig host serve for %s to stop: %s. Restart it so that it uses the new enrollment.\n", d, clean(err.Error()))
+		fmt.Fprintf(out, "Could not write the stop marker that ends a running brig host serve for %s: %s. If one runs, restart it so that it uses the new enrollment.\n", d, clean(err.Error()))
 		return
 	}
 	if !hostlease.WaitForUnlock(dir, d.String(), agentRestartWait) {
