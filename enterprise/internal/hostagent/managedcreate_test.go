@@ -3745,6 +3745,78 @@ func TestManagedKillRunsOnAPresentSandboxWhenTheCreateItEndedCannotBeJournaled(t
 	}
 }
 
+// A kill that ran while its answer was held back spends no nonce on disk until
+// it is answered. An agent started meanwhile takes the same statement again,
+// not as a replay, and ends the create with it, which the journal does not know
+// and which would boot otherwise. Once it is answered, the statement is a
+// replay under any id.
+func TestManagedHeldKillEndsTheCreateAfterARestart(t *testing.T) {
+	for _, restarted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("restarted %v", restarted), func(t *testing.T) {
+			c := newCreateEnv(t)
+			client, kills := &answerLog{}, &resultLog{}
+			up := true
+			agent := func() *managedCommander {
+				m := c.polledCommander(t)
+				m.client, m.host.client, m.permitted = client, kills, func() bool { return true }
+				m.host.nonces.(*hoststmt.FileNonceStore).Clock = c.clock.now
+				m.boot = func(string) bootInfo { return bootInfo{BootedAt: testBoot} }
+				live := func(string) (time.Time, bool) { return testBoot, up }
+				m.host.live, m.host.bound, m.host.boot = live, live, m.boot
+				m.host.kill = func(string) readBack { up = false; return readBack{State: stateAbsent, Confirmed: true} }
+				m.list = func() ([]brigruntime.Instance, error) {
+					if !up {
+						return nil, nil
+					}
+					return []brigruntime.Instance{{Name: managedSandbox, State: "running"}}, nil
+				}
+				// A create that runs looks for its policy in the lease first.
+				m.lease = func() (hostlease.ManagedLease, bool) {
+					t.Error("the create was run")
+					return hostlease.ManagedLease{}, false
+				}
+				m.newLease = func(context.Context) (hostlease.ManagedLease, error) {
+					return hostlease.ManagedLease{}, errors.New("no lease")
+				}
+				return m
+			}
+			m := agent()
+			if err := m.journal.append(managedEntry{ID: cid("c0"), State: managedDone}); err != nil {
+				t.Fatal(err)
+			}
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			kill := c.kill(t, "k1")
+			restore := blockJournalWrites(t, m.journal)
+			m.registerCreates([]controlroom.Command{create})
+			m.handle(t.Context(), kill)
+			if up || len(kills.results) != 0 {
+				t.Fatalf("the sandbox is up %v and the kill was answered %+v, want it run and held back", up, kills.results)
+			}
+			restore()
+
+			if restarted {
+				m = agent()
+			}
+			m.registerCreates([]controlroom.Command{create, kill})
+			m.handle(t.Context(), kill)
+			m.dispatch(t.Context(), create)
+			m.wg.Wait()
+			if rs := kills.results; len(rs) != 1 || !rs[0].Confirmed {
+				t.Errorf("the kill delivered again was answered %+v, want confirmed", rs)
+			}
+			if rs := client.results; len(rs) != 1 || rs[0].Confirmed || !strings.Contains(rs[0].Detail, errCreateEnded.Error()) {
+				t.Errorf("the create was answered %+v, want failed for the kill", rs)
+			}
+			replay := kill
+			replay.ID = "k2"
+			m.handle(t.Context(), replay)
+			if rs := kills.results; len(rs) != 2 || rs[1].Result.Refused != hoststmt.ErrCmdReplayed.Reason {
+				t.Errorf("the statement under another id was answered %+v, want it refused as replayed", rs)
+			}
+		})
+	}
+}
+
 // A create noted while its journal could not be read, that the journal turns
 // out to hold as accepted, is not journaled as done when a kill ends it: what
 // it booted may be there, and only reconcileCreate removes that.
