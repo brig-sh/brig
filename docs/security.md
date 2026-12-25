@@ -1898,12 +1898,22 @@ The first promise holds for such a sandbox too. It mounts one host directory, a
 guest home that the host agent makes for it under Brig's state directory. A
 create never takes over a session that Brig remembers for a person on the host:
 it is refused, and it mounts neither their `--workspace` directory nor the guest
-home of their run. One session is not covered: that of a person's run that
-resumed the guest home the agent made, once its sandbox was removed with the
-runtime's own tool and `brig rm --all` dropped the record of its boot. Nothing
-then shows that the session is a person's. A later create or remove of the name
-deletes that home with the files of their run, and the new sandbox starts on an
-empty one.
+home of their run. One run is not covered: that of a person who resumed the
+guest home the agent made, once `boots.json` holds no boot for the name. Nothing
+then shows that the files in that home are a person's. A later create or remove
+of the name from the Control Room deletes the home with the files of their run,
+and a new sandbox starts on an empty one. The boot is missing in each of these
+cases:
+
+- Their sandbox was removed with the runtime's own tool, and then someone ran
+  `brig ls` or `brig rm --all`. `brig ls` drops the session and the boot of a
+  sandbox that the runtime does not list. `brig rm --all` drops the boot and
+  leaves the session.
+- `brig rm` of the name, or `brig rm --all`, removed their sandbox. Both drop
+  the session and the boot, and leave the home.
+- A later `brig run` of the name dropped the boot that it replaces, and then its
+  sandbox did not start.
+- Brig could not write the boot of their run to `boots.json`, and only warned.
 
 `brig host leave` stops the reporting agent, deletes a managed host's stored
 leases and its record, and sends nothing to the deployment. It prints

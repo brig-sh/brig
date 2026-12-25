@@ -1175,30 +1175,34 @@ there. A remove from the Control Room deletes it with the sandbox, and a create
 of the same name starts on a new one. A `brig rm` on the host leaves it, as it
 leaves any guest home Brig did not choose itself. A person's `brig run` of the
 name can resume that home, and Brig tells their session from the agent's only by
-the boot in `boots.json`. When their sandbox was removed with the runtime's own
-tool, `brig rm --all` drops that boot and leaves the session, which then counts
-as the agent's. A later create or remove of the name deletes the home with the
-files of that run. A stop, remove or exec of a sandbox that the agent holds no
-such record for is answered failed, says that this host did not create the
-sandbox, and does nothing: a sandbox someone runs on the host with `brig run` is
-not the Control Room's to stop or remove. One that names a sandbox the agent
-created as another `profile@name` is answered failed too, and nothing is done.
-So is one whose sandbox is not the boot the agent created: `boots.json` must
-hold the time of the boot that is in the agent's record. The record outlives a
-`brig rm`, and the name may since be that of a sandbox someone ran on the host.
-When the agent's record holds a boot time and `boots.json` holds none for the
-name, as when Brig could not write it, a stop or remove goes on, and an exec is
-refused. A stop or remove of a sandbox that is gone has no boot to compare, and
-goes on: a remove whose answer was lost because the agent was killed is
-confirmed when it is delivered again, and the record goes. The agent looks again
-just before it acts, and when a sandbox is under the name by then, or it cannot
-tell, it does nothing and answers failed. In both cases, whether the sandbox is
-there or gone, it also does nothing and answers failed while Brig remembers a
-session for the name on a home that is not the agent's, or on the agent's while
-`boots.json` holds another boot for the name, as after a person's own run whose
-sandbox went with the runtime's own tool: a remove would make Brig forget that
-session. The agent's record then stays, and the command gets the same answer
-until `brig rm` of that session drops it. An exec is never let through this way.
+the boot in `boots.json`. Once no boot is there, a later create or remove of the
+name deletes the home with the files of that run. When their sandbox was removed
+with the runtime's own tool, `brig ls` drops both the session and the boot, and
+`brig rm --all` drops the boot and leaves the session, which then counts as the
+agent's. A `brig rm` or `brig rm --all` that removes their sandbox drops both
+and leaves the home. The boot is missing too when a later `brig run` of the name
+dropped the one it replaces and then did not start, and when Brig could not
+write it. A stop, remove or exec of a sandbox that the agent holds no such
+record for is answered failed, says that this host did not create the sandbox,
+and does nothing: a sandbox someone runs on the host with `brig run` is not the
+Control Room's to stop or remove. One that names a sandbox the agent created as
+another `profile@name` is answered failed too, and nothing is done. So is one
+whose sandbox is not the boot the agent created: `boots.json` must hold the time
+of the boot that is in the agent's record. The record outlives a `brig rm`, and
+the name may since be that of a sandbox someone ran on the host. When the
+agent's record holds a boot time and `boots.json` holds none for the name, as
+when Brig could not write it, a stop or remove goes on, and an exec is refused.
+A stop or remove of a sandbox that is gone has no boot to compare, and goes on:
+a remove whose answer was lost because the agent was killed is confirmed when it
+is delivered again, and the record goes. The agent looks again just before it
+acts, and when a sandbox is under the name by then, or it cannot tell, it does
+nothing and answers failed. In both cases, whether the sandbox is there or gone,
+it also does nothing and answers failed while Brig remembers a session for the
+name on a home that is not the agent's, or on the agent's while `boots.json`
+holds another boot for the name, as after a person's own run whose sandbox went
+with the runtime's own tool: a remove would make Brig forget that session. The
+agent's record then stays, and the command gets the same answer until `brig rm`
+of that session drops it. An exec is never let through this way.
 
 An exec names a sandbox, a timeout, and an argument list or a script, which
 runs under `sh`. It runs on hull alone: on nerdctl the agent answers that exec
