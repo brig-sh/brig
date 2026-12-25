@@ -47,6 +47,10 @@ type outputPace struct {
 // it sends holds no more than the answer does. No log line here holds a byte
 // of it.
 //
+// It sends nothing while the managed gate is closed, as the agent reports
+// nothing then. It keeps its offset, and goes on from there once the gate
+// opens.
+//
 // It holds none of the commander's locks or slots. A failure to send never
 // touches the exec: the command runs on, and the signed result answers it.
 type outputSender struct {
@@ -55,6 +59,9 @@ type outputSender struct {
 	id     string
 	dir    string
 	pace   outputPace
+	// permitted reports whether the managed gate is open. It is asked before
+	// each append, an empty one included.
+	permitted func() bool
 
 	cancel context.CancelFunc
 	// ending is closed once the exec has ended, and done once run returned.
@@ -67,7 +74,7 @@ type outputSender struct {
 // loop's; the caller ends it with finish otherwise.
 func (m *managedCommander) sendOutput(ctx context.Context, id, dir string, takenUp bool) *outputSender {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &outputSender{client: m.client, logf: m.logf, id: id, dir: dir, cancel: cancel,
+	s := &outputSender{client: m.client, logf: m.logf, id: id, dir: dir, permitted: m.permitted, cancel: cancel,
 		pace: outputPace{
 			flush:     orDefault(m.outputPace.flush, outputFlushEvery),
 			keepalive: orDefault(m.outputPace.keepalive, outputKeepalive),
@@ -122,6 +129,13 @@ func (s *outputSender) run(ctx context.Context, takenUp bool) {
 		}
 		if final && len(spooled) == 0 {
 			return
+		}
+		if !s.permitted() {
+			// Before held is judged, so that a line's one more look comes after
+			// the gate opens. An exec that ended waits here too, until finish
+			// gives up on it: a renewed lease may come in time.
+			s.wait(ctx, s.pace.flush, true)
+			continue
 		}
 		var batch []byte
 		if !ask {
