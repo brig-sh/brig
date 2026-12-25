@@ -4,6 +4,7 @@
 package hostagent
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,7 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
@@ -448,6 +452,93 @@ func TestManagedExecOutputGoesInBatches(t *testing.T) {
 	if out := ranAs(t, r, stmt); out.ExitCode != 0 || len(out.Stdout) != maxExecOutput {
 		t.Errorf("answered exit code %d and %d bytes", out.ExitCode, len(out.Stdout))
 	}
+}
+
+// appendClient is a managedClient that takes output alone.
+type appendClient struct {
+	managedClient
+	take func(offset int64, batch []byte) (controlroom.OutputAnswer, error)
+}
+
+func (c appendClient) AppendCommandOutput(_ context.Context, _ string, offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+	return c.take(offset, batch)
+}
+
+// spoolDir is the directory of an exec that printed out, and the func that
+// prints more.
+func spoolDir(t *testing.T, out string) (dir string, more func(string)) {
+	t.Helper()
+	dir = t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	more = func(s string) {
+		t.Helper()
+		f, err := os.OpenFile(filepath.Join(dir, "out.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	more(out)
+	return dir, more
+}
+
+// While the managed gate is closed nothing of a running exec's output leaves
+// the host, no keepalive either. Once it opens the stream goes on where it
+// was. An exec that ends with the gate closed sends nothing more, and its
+// result waits for no longer than the final wait.
+func TestManagedExecOutputIsHeldWhileTheGateIsClosed(t *testing.T) {
+	dir, more := spoolDir(t, "one\n")
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			open atomic.Bool
+			mu   sync.Mutex
+			sent []outputAppend
+		)
+		open.Store(true)
+		m := &managedCommander{logf: t.Logf, permitted: open.Load, client: appendClient{take: func(offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !open.Load() {
+				t.Errorf("sent %q at %d with the gate closed", batch, offset)
+			}
+			sent = append(sent, outputAppend{offset: offset, body: string(batch)})
+			return controlroom.OutputAnswer{NextOffset: offset + int64(len(batch)), State: controlroom.OutputOpen}, nil
+		}}}
+		// after lets d pass, and returns what was sent meanwhile.
+		after := func(d time.Duration) []outputAppend {
+			time.Sleep(d)
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			got := sent
+			sent = nil
+			return got
+		}
+		s := m.sendOutput(t.Context(), "e1", dir, false)
+		if got := after(outputFlushEvery / 2); !slices.Equal(got, []outputAppend{{body: "one\n"}}) {
+			t.Fatalf("sent %+v with the gate open", got)
+		}
+		open.Store(false)
+		after(3 * outputKeepalive)
+		more("two\n")
+		after(3 * outputKeepalive)
+		open.Store(true)
+		if got := after(outputFlushEvery); !slices.Equal(got, []outputAppend{{offset: 4, body: "two\n"}}) {
+			t.Errorf("sent %+v once the gate opened, want the rest from 4", got)
+		}
+		open.Store(false)
+		more("three\n")
+		began := time.Now()
+		s.finish()
+		if d := time.Since(began); d != outputFinalWait {
+			t.Errorf("the exec's end waited %v, want %v", d, outputFinalWait)
+		}
+	})
 }
 
 func TestWholeLines(t *testing.T) {
