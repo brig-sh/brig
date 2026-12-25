@@ -319,6 +319,10 @@ func (p *pollScript) PollCommandsWith(context.Context, []string) ([]controlroom.
 
 func (p *pollScript) PostCommandResult(context.Context, string, any) error { return nil }
 
+func (*pollScript) AppendCommandOutput(context.Context, string, int64, []byte) (controlroom.OutputAnswer, error) {
+	return controlroom.OutputAnswer{State: controlroom.OutputEnded}, nil
+}
+
 // Only the first of the polls refused in a row for want of a grant asks for a
 // lease, since asking clears the lease back-off. Another failure between them
 // does not end the row; an accepted poll does.
@@ -1162,6 +1166,10 @@ func (a *answerLog) PostCommandResult(_ context.Context, id string, result any) 
 	return nil
 }
 
+func (*answerLog) AppendCommandOutput(context.Context, string, int64, []byte) (controlroom.OutputAnswer, error) {
+	return controlroom.OutputAnswer{State: controlroom.OutputEnded}, nil
+}
+
 // A stop answered before and delivered again gets its stored answer while a
 // stop of another sandbox hangs: it runs nothing, so it waits for no turn.
 func TestManagedStoredAnswerDoesNotWaitForAHungStop(t *testing.T) {
@@ -1816,6 +1824,10 @@ func (h *hangingPost) PostCommandResult(_ context.Context, id string, _ any) err
 		<-h.release
 	}
 	return nil
+}
+
+func (*hangingPost) AppendCommandOutput(context.Context, string, int64, []byte) (controlroom.OutputAnswer, error) {
+	return controlroom.OutputAnswer{State: controlroom.OutputEnded}, nil
 }
 
 // While the post of one command's result hangs, a second command for the same

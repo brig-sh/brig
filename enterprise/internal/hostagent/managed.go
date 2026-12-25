@@ -60,6 +60,7 @@ const (
 type managedClient interface {
 	PollCommandsWith(ctx context.Context, capabilities []string) ([]controlroom.Command, error)
 	PostCommandResult(ctx context.Context, id string, result any) error
+	AppendCommandOutput(ctx context.Context, id string, offset int64, batch []byte) (controlroom.OutputAnswer, error)
 }
 
 // managedResult is the payload of a managed command's result. It has no
@@ -168,6 +169,8 @@ type managedCommander struct {
 	// supervisor is the command line of the supervisor of an exec, given its
 	// directory and its sandbox, or why this host runs none.
 	supervisor func(dir, sandbox string) ([]string, error)
+	// outputPace is the cadence of the output of a running exec.
+	outputPace outputPace
 
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and
