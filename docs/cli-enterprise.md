@@ -1097,8 +1097,8 @@ in the same way, unless what it booted could not be removed: that create is
 answered failed, and its record stays. A create that has not started its sandbox
 when the agent begins to stop does not start it.
 
-A create names a sandbox and the policy it runs under: a scope, a revision and
-a digest. The agent starts the sandbox only under that policy, as its lease
+A create names a sandbox and the policy it runs under: a scope, a revision and a
+digest. The agent starts the sandbox only under that policy, as its lease
 carries it. It looks for the entry with that scope and revision in the lease it
 holds, and the digest must be the entry's. When the lease does not carry it, or
 no longer grants `report`, `contain` and `manage`, the agent asks for one new
@@ -1106,40 +1106,39 @@ lease and looks again. When neither carries it, or the new lease does not grant
 all three, it starts nothing and answers failed with `policy_not_loaded`. The
 same answer, with the reason, goes to a create whose request the Control Room
 refuses because it cannot lease the host now (`host_not_leasable`), or answers
-with a lease that does not verify. Just
-before the start it checks again that the lease it holds still carries that
-entry with that digest, and answers the same way when it does not. When that
-lease has expired by then, or no longer grants all three, the agent starts
-nothing and does not answer, as below. When the request brings no lease,
-because it timed out, the Control Room was out of reach or it answered another
-error, the agent starts nothing and does not answer: the command stays accepted
-in the journal, and the create runs again when the Control Room delivers it
-again, while it is still valid. After a request that failed, or a renewal that
-was not kept, creates and renewals share one back-off of 30 seconds, doubling up
-to 10 minutes. A create that needs a new lease within it is left unanswered in
-the same way, and no request is made for it. It never takes another policy, or
-another revision, in its place, and a create that names no policy is answered
-`policy_not_loaded`, as is one for a policy that holds anything but egress
-rules, whose egress has no `default`, or whose `allow` list names a range that
-overlaps `169.254.0.0/16`. An allow-all range such as `0.0.0.0/0` overlaps it,
-so it is refused on a managed host. The egress of every managed sandbox also
-refuses `169.254.0.0/16`, whatever the policy says: the agent adds that deny
-rule to the policy the sandbox starts under, and the lease it keeps is left as
-it was signed. The sandbox starts on a network of its own, detached. The create
-must name the profile itself: an alias of one, such as `claude` for
-`claude-code`, is answered failed with the name to use, and nothing is started.
-The agent keeps a record of each sandbox it created, with the signed lease that
-carried its policy, beside the journal. It also writes the `runs.jsonl` line
-that `brig run` writes for a boot, so the sandbox is in its reports, and a kill
-or a credential revoke reaches it. A create whose line cannot be written, or
-whose boot is not in Brig's own boot records (`boots.json`) after the start, is
-answered failed. So is one whose start failed, or whose sandbox the runtime
-does not list as running after it, a list that cannot be read included. The
-agent then removes the sandbox, but only when it can show that this create
-booted it: the agent writes the time of the boot in its own record as soon as
-the runtime made it, and `boots.json` must hold that time or, when Brig could
-not write or read it, no time for the name. After the agent was killed during a
-create, it removes the sandbox only when
+with a lease that does not verify. Just before the start it checks again that
+the lease it holds still carries that entry with that digest, and answers the
+same way when it does not. When that lease has expired by then, or no longer
+grants all three, the agent starts nothing and does not answer, as below. When
+the request brings no lease, because it timed out, the Control Room was out of
+reach or it answered another error, the agent starts nothing and does not
+answer: the command stays accepted in the journal, and the create runs again
+when the Control Room delivers it again, while it is still valid. After a
+request that failed, or a renewal that was not kept, creates and renewals share
+one back-off of 30 seconds, doubling up to 10 minutes. A create that needs a new
+lease within it is left unanswered in the same way, and no request is made for
+it. It never takes another policy, or another revision, in its place, and a
+create that names no policy is answered `policy_not_loaded`, as is one for a
+policy that holds anything but egress rules, whose egress has no `default`, or
+whose `allow` list names a range that overlaps `169.254.0.0/16`. An allow-all
+range such as `0.0.0.0/0` overlaps it, so it is refused on a managed host. The
+egress of every managed sandbox also refuses `169.254.0.0/16`, whatever the
+policy says: the agent adds that deny rule to the policy the sandbox starts
+under, and the lease it keeps is left as it was signed. The sandbox starts on a
+network of its own, detached. The create must name the profile itself: an alias
+of one, such as `claude` for `claude-code`, is answered failed with the name to
+use, and nothing is started. The agent keeps a record of each sandbox it
+created, with the signed lease that carried its policy, beside the journal. It
+also writes the `runs.jsonl` line that `brig run` writes for a boot, so the
+sandbox is in its reports, and a kill or a credential revoke reaches it. A
+create whose line cannot be written, or whose boot is not in Brig's own boot
+records (`boots.json`) after the start, is answered failed. So is one whose
+start failed, or whose sandbox the runtime does not list as running after it, a
+list that cannot be read included. The agent then removes the sandbox, but only
+when it can show that this create booted it: the agent writes the time of the
+boot in its own record as soon as the runtime made it, and `boots.json` must
+hold that time or, when Brig could not write or read it, no time for the name.
+After the agent was killed during a create, it removes the sandbox only when
 `boots.json` holds that time. When `boots.json` holds no time for the name, it
 leaves the sandbox, keeps its own record, and answers the create failed. While
 Brig also remembers a session for the name that is not the Control Room's, it
@@ -1174,28 +1173,32 @@ the name. The guest home of a created sandbox is a directory the agent makes for
 it, empty and with mode `0700`, beside its record. Do not keep your own files
 there. A remove from the Control Room deletes it with the sandbox, and a create
 of the same name starts on a new one. A `brig rm` on the host leaves it, as it
-leaves any guest home Brig did not choose itself. A stop, remove or exec of a
-sandbox that the agent holds no such record for is answered failed, says that
-this host did not create the sandbox, and does nothing: a sandbox someone runs
-on the host with `brig run` is not the Control Room's to stop or remove. One
-that names a sandbox the agent created as another `profile@name` is answered
-failed too, and nothing is done. So is one whose sandbox is not the boot the
-agent created: `boots.json` must hold the time of the boot that is in the
-agent's record. The record outlives a `brig rm`, and the name may since be that
-of a sandbox someone ran on the host. When the agent's record holds a boot time
-and `boots.json` holds none for the name, as when Brig could not write it, a
-stop or remove goes on, and an exec is refused. A stop or remove of a sandbox
-that is gone has no boot to compare, and goes on: a remove whose answer was lost
-because the agent was killed is confirmed when it is delivered again, and the
-record goes. The agent looks again just before it acts, and when a sandbox is
-under the name by then, or it cannot tell, it does nothing and answers failed.
-In both cases, whether the sandbox is there or gone, it also does nothing and
-answers failed while Brig remembers a session for the name on a home that is not
-the agent's, or on the agent's while `boots.json` holds another boot for the
-name, as after a person's own run whose sandbox went with the runtime's own
-tool: a remove would make Brig forget that session. The agent's record then
-stays, and the command gets the same answer until `brig rm` of that session
-drops it. An exec is never let through this way.
+leaves any guest home Brig did not choose itself. A person's `brig run` of the
+name can resume that home, and Brig tells their session from the agent's only by
+the boot in `boots.json`. When their sandbox was removed with the runtime's own
+tool, `brig rm --all` drops that boot and leaves the session, which then counts
+as the agent's. A later create or remove of the name deletes the home with the
+files of that run. A stop, remove or exec of a sandbox that the agent holds no
+such record for is answered failed, says that this host did not create the
+sandbox, and does nothing: a sandbox someone runs on the host with `brig run` is
+not the Control Room's to stop or remove. One that names a sandbox the agent
+created as another `profile@name` is answered failed too, and nothing is done.
+So is one whose sandbox is not the boot the agent created: `boots.json` must
+hold the time of the boot that is in the agent's record. The record outlives a
+`brig rm`, and the name may since be that of a sandbox someone ran on the host.
+When the agent's record holds a boot time and `boots.json` holds none for the
+name, as when Brig could not write it, a stop or remove goes on, and an exec is
+refused. A stop or remove of a sandbox that is gone has no boot to compare, and
+goes on: a remove whose answer was lost because the agent was killed is
+confirmed when it is delivered again, and the record goes. The agent looks again
+just before it acts, and when a sandbox is under the name by then, or it cannot
+tell, it does nothing and answers failed. In both cases, whether the sandbox is
+there or gone, it also does nothing and answers failed while Brig remembers a
+session for the name on a home that is not the agent's, or on the agent's while
+`boots.json` holds another boot for the name, as after a person's own run whose
+sandbox went with the runtime's own tool: a remove would make Brig forget that
+session. The agent's record then stays, and the command gets the same answer
+until `brig rm` of that session drops it. An exec is never let through this way.
 
 An exec names a sandbox, a timeout, and an argument list or a script, which
 runs under `sh`. It runs on hull alone: on nerdctl the agent answers that exec

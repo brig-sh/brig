@@ -1898,7 +1898,12 @@ The first promise holds for such a sandbox too. It mounts one host directory, a
 guest home that the host agent makes for it under Brig's state directory. A
 create never takes over a session that Brig remembers for a person on the host:
 it is refused, and it mounts neither their `--workspace` directory nor the guest
-home of their run.
+home of their run. One session is not covered: that of a person's run that
+resumed the guest home the agent made, once its sandbox was removed with the
+runtime's own tool and `brig rm --all` dropped the record of its boot. Nothing
+then shows that the session is a person's. A later create or remove of the name
+deletes that home with the files of their run, and the new sandbox starts on an
+empty one.
 
 `brig host leave` stops the reporting agent, deletes a managed host's stored
 leases and its record, and sends nothing to the deployment. It prints
