@@ -38,7 +38,7 @@ func (u *upstreamTrip) redactResponse(ctx context.Context, resp *http.Response) 
 		}
 	}
 	// Read before the length is dropped: see cutBody for why it matters.
-	declared := resp.ContentLength >= 0
+	declared := resp.ContentLength >= 0 || unzippedOfADeclaredLength(resp)
 	// The length changes with each replacement.
 	resp.Header.Del("Content-Length")
 	resp.ContentLength = -1
@@ -64,6 +64,7 @@ func (u *upstreamTrip) redactResponse(ctx context.Context, resp *http.Response) 
 // An answer that declared its length is not wrapped. The transport holds its
 // body to that length and reports a short one as io.ErrUnexpectedEOF, so its
 // io.EOF says that every byte arrived, also when ctx ended after the last one.
+// See unzippedOfADeclaredLength for an answer whose gzip the transport undid.
 type cutBody struct {
 	io.ReadCloser
 	ctx context.Context
@@ -75,6 +76,23 @@ func (b *cutBody) Read(p []byte) (int, error) {
 		err = b.ctx.Err()
 	}
 	return n, err
+}
+
+// unzippedOfADeclaredLength reports whether resp is an answer that declared
+// its length and whose gzip the transport undid.
+//
+// The transport drops the length of such an answer, since the length was of
+// the compressed body, so ContentLength no longer says that there was one.
+// What is left to tell is how HTTP/1.1 frames a body: by a length, in chunks,
+// or by the close of the connection. An answer that is neither chunked nor
+// ended by the close had a length. Its body is still held to that length
+// under the gzip reader, and a short one is still io.ErrUnexpectedEOF.
+//
+// An answer with a length that also closes its connection is not told from
+// one the close ends, and HTTP/2 has no such mark. Both count as answers
+// with no declared length, which cuts a complete one at most.
+func unzippedOfADeclaredLength(resp *http.Response) bool {
+	return resp.Uncompressed && resp.ProtoMajor == 1 && len(resp.TransferEncoding) == 0 && !resp.Close
 }
 
 // errEncoded is a response body in a content coding the broker cannot read.
