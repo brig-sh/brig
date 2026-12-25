@@ -70,14 +70,21 @@
 // again. While it runs it holds none of the locks and slots the other commands
 // need, and a stop or a remove of the sandbox ends it first. A refusal of the
 // host that ends the agent ends it too. It is answered with its exit code and
-// the last 32 KiB of its output, stdout and stderr merged. The output is not
-// streamed while the command runs yet. An environment value is checked against
-// the digest the exec signed, goes to the supervisor on its pipe and to hull in
-// its environment, and the agent writes it to no file, log or answer of its
-// own. The command's output can still hold one: the supervisor masks a value of
-// 4 bytes or more that the command prints as it is, and the output, which the
-// answer and the journal's done line carry, keeps a shorter value or one
-// printed encoded.
+// the last 32 KiB of its output, stdout and stderr merged. An environment value
+// is checked against the digest the exec signed, goes to the supervisor on its
+// pipe and to hull in its environment, and the agent writes it to no file, log
+// or answer of its own. The command's output can still hold one: the supervisor
+// masks a value of 4 bytes or more that the command prints as it is, and the
+// output, which the stream, the answer and the journal's done line carry, keeps
+// a shorter value or one printed encoded.
+//
+// The output is also sent while the command runs, from the masked spool, about
+// once a second. The deployment stores at most 64 MiB of it, as much as the
+// spool holds. An empty append every 30 s keeps the stream of a silent command
+// open. The next agent after a restart asks the deployment for its offset and
+// goes on from there. The sender stops once the deployment says that the stream
+// ended or was cut, which does not touch the command, and otherwise once the
+// command ended and the rest is sent, for which the answer waits at most 5 s.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
