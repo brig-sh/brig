@@ -670,3 +670,349 @@ EOF
     res check Broker "$G_SCAN" fail "rules dummy $h1 hits, gcp dummy $h2, in ${#dump} bytes"
   fi
 }
+
+# ------------------------------------------- landed by 2026-12-25
+
+# check_v080_sandbox_size: one sandbox for two changes. A script on stdin of
+# brig sh runs on plain pipes. A size flag restarts a running sandbox, and a
+# setting does not. The guest's boot id tells a restart from none.
+check_v080_sandbox_size() {
+  local G_IN="brig sh reads a script on stdin with no guest terminal: no echo, LF, stderr apart, its exit status (1e10de8d)"
+  local G_SET="BRIG_CPUS and BRIG_MEM do not restart a running sandbox (ba1548a9)"
+  local G_CPU="brig run --cpus restarts a running sandbox at the new size, says so, and keeps its memory (3889f509)"
+  local ref=ubuntu@size out rc=0 err="$OUT/e2e-stdin.err" cr
+  local probe='echo BOOT=$(cat /proc/sys/kernel/random/boot_id); echo CPUS=$(nproc); echo MEMKB=$(awk "/^MemTotal/ { print \$2 }" /proc/meminfo)'
+  out="$(bto 900 brig run -d "$ref" --cpus 1 --mem 1024 < /dev/null 2>&1)" || rc=$?
+  echo "brig run -d $ref --cpus 1 --mem 1024: exit $rc: $out"
+  if [ "$rc" != 0 ]; then
+    for cr in "$G_IN" "$G_SET" "$G_CPU"; do res check Runtime "$cr" fail "the boot failed, exit $rc: $(echo "$out" | one_line 300)"; done
+    bto 120 brig rm "$ref" < /dev/null > /dev/null 2>&1 || true
+    return 0
+  fi
+
+  rc=0
+  # stdout goes to a file: a command substitution would hide nothing here,
+  # but the check is about its exact bytes.
+  printf '%s\n' '# e2e-echo-marker' 'test -t 0 && echo IN=tty || echo IN=pipe' 'echo to-stderr >&2' 'exit 5' |
+    bto 120 brig sh "$ref" > "$OUT/e2e-stdin.out" 2> "$err" || rc=$?
+  cr="$(tr -cd '\r' < "$OUT/e2e-stdin.out" | wc -c | tr -d ' ')"
+  echo "a script on stdin: exit $rc, $cr CRs; stdout:"; cat "$OUT/e2e-stdin.out"; echo "stderr:"; cat "$err"
+  if [ "$rc" = 5 ] && [ "$(cat "$OUT/e2e-stdin.out")" = IN=pipe ] && [ "$cr" = 0 ] && grep -qx to-stderr "$err"; then
+    res check CLI "$G_IN" pass "exit 5; stdout is exactly IN=pipe, no CR; to-stderr on stderr alone"
+  else
+    res check CLI "$G_IN" fail "exit $rc, want 5; $cr CRs; stdout [$(one_line 200 < "$OUT/e2e-stdin.out")]; stderr [$(one_line 200 < "$err")]"
+  fi
+  rm -f "$OUT/e2e-stdin.out" "$err"
+
+  local g0 g1 g2 b0 b1 b2 r1=0 r2=0 o1 o2
+  g0="$(gsh "$ref" "$probe")" || true
+  o1="$(BRIG_CPUS=2 BRIG_MEM=2048 bto 300 brig run -d "$ref" < /dev/null 2>&1)" || r1=$?
+  echo "BRIG_CPUS=2 BRIG_MEM=2048 brig run -d $ref: exit $r1: $o1"
+  g1="$(gsh "$ref" "$probe")" || true
+  b0="$(kv BOOT "$g0")"; b1="$(kv BOOT "$g1")"
+  if [ "$r1" = 0 ] && [ -n "$b0" ] && [ "$b0" = "$b1" ] && [ "$(kv CPUS "$g1")" = 1 ]; then
+    res check Runtime "$G_SET" pass "the same boot, still 1 vCPU, after a run with BRIG_CPUS=2 and BRIG_MEM=2048"
+  else
+    res check Runtime "$G_SET" fail "exit $r1; boot [$b0] then [$b1]; vCPUs [$(kv CPUS "$g0")] then [$(kv CPUS "$g1")]: $(echo "$o1" | one_line 200)"
+  fi
+
+  o2="$(bto 900 brig run -d "$ref" --cpus 2 < /dev/null 2>&1)" || r2=$?
+  echo "brig run -d $ref --cpus 2: exit $r2: $o2"
+  g2="$(gsh "$ref" "$probe")" || true
+  b2="$(kv BOOT "$g2")"
+  # 1024 MB asked at the first boot: the profile's own figure is above it.
+  if [ "$r2" = 0 ] && [ -n "$b2" ] && [ "$b2" != "$b1" ] && [ "$(kv CPUS "$g2")" = 2 ] &&
+     [ "$(kv MEMKB "$g2")" -le 1048576 ] && echo "$o2" | gq 'the running sandbox has 1 vCPUs, and this run asks for 2 vCPUs'; then
+    res check Runtime "$G_CPU" pass "a new boot with 2 vCPUs and $(kv MEMKB "$g2") kB, as before: $(echo "$o2" | grep 'asks for' | one_line 160)"
+  else
+    res check Runtime "$G_CPU" fail "exit $r2; boot [$b1] then [$b2]; vCPUs [$(kv CPUS "$g2")], want 2; memory [$(kv MEMKB "$g2")] kB, want at most 1048576: $(echo "$o2" | one_line 240)"
+  fi
+  bto 300 brig rm "$ref" < /dev/null > /dev/null 2>&1 || true
+}
+
+# check_v080_rm: brig rm reaches a sandbox whose profile is not loaded, and a
+# removal the runtime refuses loses nothing. The refusing runtime is the real
+# hull behind a script that fails rm alone.
+check_v080_rm() {
+  local G_OWN="brig rm removes a recorded sandbox whose profile is not loaded, and no other verb reaches it (ce96573c, e039ca23)"
+  local G_KEEP="A sandbox the runtime cannot remove keeps its session and guest home, and the next brig rm removes it (367b57cf, dcceb43e)"
+  local dir="$OUT/e2e-profiles" f out rc=0 js dry r1=0 r2=0 r3=0 o1 o2 o3 home
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  f="$(v080_profile ubuntu e2e-own)"
+  if [ -z "$f" ] || [ ! -f "$f" ]; then
+    res check CLI "$G_OWN" fail "agent export wrote no file"
+  else
+    mv "$f" "$dir/e2e-own.yaml"
+    out="$(BRIG_PROFILE_DIR="$dir" bto 900 brig run -d e2e-own < /dev/null 2>&1)" || rc=$?
+    echo "brig run -d e2e-own from $dir: exit $rc: $out"
+    js="$(bto 60 brig ls --json < /dev/null 2>&1 || true)"
+    o1="$(bto 60 brig sh e2e-own -- true < /dev/null 2>&1)" || r1=$?
+    dry="$(bto 60 brig rm e2e-own --dry-run < /dev/null 2>&1 || true)"
+    o2="$(bto 300 brig rm e2e-own < /dev/null 2>&1)" || r2=$?
+    o3="$(bto 60 brig rm e2e-own < /dev/null 2>&1)" || r3=$?
+    echo "ls --json: $js"; echo "sh: exit $r1: $o1"; echo "rm --dry-run: $dry"
+    echo "rm: exit $r2: $o2"; echo "rm again: exit $r3: $o3"
+    if [ "$rc" = 0 ] && echo "$js" | gq '"recordedRef": *"e2e-own"' && [ "$r1" = 3 ] &&
+       echo "$dry" | gq 'would remove e2e-own' && [ "$r2" = 0 ] && echo "$o2" | gq 'profile e2e-own is not loaded' &&
+       [ "$r3" = 3 ] && echo "$o3" | gq 'unknown profile' && [ -z "$(sandboxes)" ]; then
+      res check CLI "$G_OWN" pass "ls --json has recordedRef e2e-own; sh: exit 3; rm: exit 0, $(echo "$o2" | grep 'not loaded' | one_line 160); a second rm: exit 3"
+    else
+      res check CLI "$G_OWN" fail "run exit $rc; recordedRef: $(echo "$js" | grep -c recordedRef || true); sh exit $r1; rm exit $r2: $(echo "$o2" | one_line 200); again exit $r3: $(echo "$o3" | one_line 100); brig ls: [$(sandboxes)]"
+    fi
+    BRIG_PROFILE_DIR="$dir" bto 300 brig rm e2e-own < /dev/null > /dev/null 2>&1 || true
+  fi
+
+  # The hull brig drives: named on macOS, in the bundle on Linux.
+  local real="${BRIG_RUNTIME_BIN:-}"
+  is_mac || real="$BUNDLE_DIR/bin/hull"
+  if [ ! -x "$real" ]; then
+    res check CLI "$G_KEEP" skip "brig drives no hull on this host"
+    rm -rf "$dir"
+    return 0
+  fi
+  printf '#!/bin/sh\n[ "$1" = rm ] && { echo "e2e: rm refused" >&2; exit 1; }\nexec "%s" "$@"\n' "$real" > "$dir/hull"
+  chmod +x "$dir/hull"
+  rc=0; r1=0; r2=0
+  out="$(bto 900 brig run -d ubuntu@keep < /dev/null 2>&1)" || rc=$?
+  echo "brig run -d ubuntu@keep: exit $rc: $out"
+  home="${BRIG_STATE_DIR:-$HOME/.brig}/homes/brig-ubuntu-keep"
+  o1="$(BRIG_RUNTIME=hull BRIG_RUNTIME_BIN="$dir/hull" bto 300 brig rm ubuntu@keep < /dev/null 2>&1)" || r1=$?
+  js="$([ -d "$home" ] && echo kept || echo gone)"
+  dry="$(bto 60 brig ls < /dev/null 2>&1 || true)"
+  o2="$(bto 300 brig rm ubuntu@keep < /dev/null 2>&1)" || r2=$?
+  echo "rm with a hull that refuses: exit $r1: $o1"; echo "guest home: $js"; echo "ls: $dry"; echo "rm: exit $r2: $o2"
+  if [ "$rc" = 0 ] && [ "$r1" = 1 ] && [ "$js" = kept ] && [ "$r2" = 0 ] && [ ! -d "$home" ] && [ -z "$(sandboxes)" ]; then
+    res check CLI "$G_KEEP" pass "refused: exit 1, $(echo "$o1" | grep -v '^ ' | one_line 160), guest home kept; then rm: exit 0, sandbox and home gone"
+  else
+    res check CLI "$G_KEEP" fail "run exit $rc; refused rm exit $r1: $(echo "$o1" | one_line 200); guest home $js; rm exit $r2: $(echo "$o2" | one_line 160); home after: $([ -d "$home" ] && echo there || echo gone)"
+  fi
+  bto 300 brig rm ubuntu@keep < /dev/null > /dev/null 2>&1 || true
+  rm -rf "$dir"
+}
+
+# gw_api SANDBOX: the API socket of SANDBOX's own network gateway, from its
+# command line.
+gw_api() {
+  # shellcheck disable=SC2009
+  ps -axww -o command= | grep '[n]etwork-gateway' | grep -F "$1" | sed -n 's/.* --api \([^ ]*\).*/\1/p' | head -n 1
+}
+
+# check_v080_grant: a route whose policy sets credential.grant has no secret
+# in the store. The broker refuses its requests until a grant is placed on
+# stdin, and again once the grant is revoked, has expired or its sandbox has
+# stopped. The same sandbox carries the swap of a running gateway's egress,
+# which rc26's hull did not have (#917).
+check_v080_grant() {
+  local G_DOC="policy check names a granted credential, and refuses a grant beside a secret or with another value (bd142e31)"
+  local G_ARG="brig broker grant takes the value from stdin alone, and no refusal repeats one put on the command line (e8b654f4, dc329bad)"
+  local G_GATE="A granted route is refused with grant.missing before the grant and after ungrant, and forwarded between (042e0a27)"
+  local G_END="A grant ends at --expires-in, and with its sandbox (042e0a27)"
+  local G_SCAN="A granted value is nowhere the guest can read, in no broker log and on no host command line (17de2109)"
+  local G_SWAP="hull's gateway swaps a running sandbox's egress, and puts the base back by DELETE and at the deadline (bdd36df0, ea4691d6)"
+  local boots=("$G_ARG" "$G_GATE" "$G_END" "$G_SCAN" "$G_SWAP")
+  local ref=claude-code@grant sb=brig-claude-code-grant n out rc=0 ls b1 b2 val bad="" o r
+  unset GH_TOKEN
+  val="e2e-dummy-grant-$(rand_hex 16)"
+
+  # grant_policy NAME CREDENTIAL
+  grant_policy() {
+    put_policy "$1" << YAML
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: { name: $1 }
+spec:
+  egress:
+    default: deny
+  routes:
+    - name: echo
+      upstream: $ECHO_ORIGIN
+      credential: $2
+      inject: { headers: { set: [{ name: X-E2e-Credential, value: "{value}" }] } }
+      guest:
+        env: { E2E_ROUTE_URL: "{route.url}", E2E_ROUTE_TOKEN: "{session.token}" }
+      request: { allow: { methods: [GET], paths: [/headers] } }
+YAML
+  }
+  grant_policy e2e-grant '{ grant: required }'
+  grant_policy e2e-bad-grant-both '{ grant: required, secretRef: { name: e2e-none } }'
+  grant_policy e2e-bad-grant-value '{ grant: optional }'
+  # shellcheck disable=SC2064
+  trap "bto 300 brig rm $ref < /dev/null > /dev/null 2>&1 || true; bto 60 brig policy detach e2e-grant claude-code -n grant < /dev/null > /dev/null 2>&1 || true; rm -f '$POLICY_DIR'/e2e-grant.yaml '$POLICY_DIR'/e2e-bad-grant-*.yaml" EXIT
+  ls="$(bto 60 brig policy ls < /dev/null 2>&1 || true)"
+  b1="$(echo "$ls" | grep 'e2e-bad-grant-both' || true)"
+  b2="$(echo "$ls" | grep 'e2e-bad-grant-value' || true)"
+  rm -f "$POLICY_DIR"/e2e-bad-grant-*.yaml
+  run 60 brig policy attach e2e-grant claude-code -n grant < /dev/null || true
+  out="$(bto 60 brig policy check claude-code -n grant < /dev/null 2>&1)" || rc=$?
+  echo "policy ls: $b1 / $b2"; echo "policy check: exit $rc: $out"
+  if [ "$rc" = 0 ] && echo "$out" | gq -E 'credential +granted at run time' &&
+     echo "$b1" | gq 'credential.grant cannot be set beside credential.secretRef' &&
+     echo "$b2" | gq 'credential.grant "optional" is not "required"'; then
+    res check Policy "$G_DOC" pass "$(echo "$out" | grep 'granted at run time' | one_line 200); both bad documents refused"
+  else
+    res check Policy "$G_DOC" fail "check exit $rc: $(echo "$out" | one_line 200); beside a secret: [$(echo "$b1" | one_line 140)]; another value: [$(echo "$b2" | one_line 140)]"
+  fi
+
+  # No secret store is opened: a granted route reads none.
+  rc=0
+  out="$(bto 900 brig run -d "$ref" ${BROKER_RUN_ARGS[@]+"${BROKER_RUN_ARGS[@]}"} < /dev/null 2>&1)" || rc=$?
+  echo "brig run -d $ref: exit $rc: $out"
+  if [ "$rc" != 0 ]; then
+    for n in "${boots[@]}"; do res check Broker "$n" fail "brig run -d $ref exit $rc: $(echo "$out" | one_line 300)"; done
+    return 0
+  fi
+
+  # ask: the route's answer, as "<code> <granted|missing|other>".
+  ask() {
+    local a c b
+    a="$(GSH_QUIET=1 gsh "$ref" "$REQ; req GET \"\$E2E_ROUTE_URL/headers\" -H \"Authorization: Bearer \$E2E_ROUTE_TOKEN\"")" || true
+    c="$(kv HTTP "$a" | cut -c1-3)"
+    b="$(kv BODY "$a")"
+    if echo "$b" | gq -i '"x-e2e-credential":"\[redacted\]"'; then echo "$c granted"
+    elif [ "$c" = 403 ] && echo "$b" | gq 'none is granted to it now'; then echo "$c missing"
+    else echo "$c other: $(echo "$b" | one_line 160)"; fi
+  }
+  # place ID TTL: the grant, with the value on stdin.
+  place() { printf '%s' "$val" | bto 60 brig broker grant "$sb" --route echo --id "$1" --expires-in "$2" 2>&1; }
+
+  # A value on the command line, twice wrong, and one that is not UTF-8.
+  r=0; o="$(bto 60 brig broker grant "$sb" "$val" --route echo --id g0 --expires-in 1h < /dev/null 2>&1)" || r=$?
+  echo "$o" | gq -F "$val" && bad="$bad operand-repeated"; [ "$r" = 2 ] || bad="$bad operand:exit$r"
+  r=0; o="$(bto 60 brig broker grant "$sb" --value="$val" --route echo --id g0 --expires-in 1h < /dev/null 2>&1)" || r=$?
+  echo "$o" | gq -F "$val" && bad="$bad flag-repeated"; [ "$r" = 2 ] || bad="$bad flag:exit$r"
+  r=0; o="$(bto 60 brig broker grant "$sb" --route echo --id g0 --expires-in 1h < /dev/null 2>&1)" || r=$?
+  [ "$r" = 1 ] || bad="$bad empty:exit$r"
+  r=0; o="$(printf 'e2e\377' | bto 60 brig broker grant "$sb" --route echo --id g0 --expires-in 1h 2>&1)" || r=$?
+  { [ "$r" = 1 ] && echo "$o" | gq 'not valid UTF-8'; } || bad="$bad utf8:exit$r"
+  r=0; o="$(printf x | bto 60 brig broker grant "$sb" --route echo --id g0 --expires-in 25h 2>&1)" || r=$?
+  [ "$r" = 2 ] || bad="$bad ttl:exit$r"
+  if [ -z "$bad" ]; then
+    res check Broker "$G_ARG" pass "an operand and a --value flag: exit 2, the value not repeated; empty stdin and a byte outside UTF-8: exit 1; 25h: exit 2"
+  else
+    res check Broker "$G_ARG" fail "wrong:$bad; last: $(echo "$o" | one_line 200)"
+  fi
+
+  local a0 a1 a2 a3 a4 a5 p1 u1 dump h1 h2 h3
+  a0="$(ask)"
+  p1="$(place g1 1h)" || true
+  a1="$(ask)"
+  dump="$(GSH_TIMEOUT=600 GSH_QUIET=1 gsh "$ref" "$SCAN")" || true
+  h1="$(count_of "$val" "$dump")"
+  h2="$(count_of "$val" "$(find "$BROKER_DIR" -name '*.log' -exec cat {} + 2> /dev/null)")"
+  h3="$(count_of "$val" "$(ps -axww -o command= 2> /dev/null)")"
+  u1="$(bto 60 brig broker ungrant "$sb" g1 < /dev/null 2>&1 || true)"
+  a2="$(ask)"
+  echo "before: $a0; grant: $p1; granted: $a1; ungrant: $u1; after: $a2"
+  if [ "$a0" = "403 missing" ] && [ "$a1" = "200 granted" ] && [ "$a2" = "403 missing" ] && grep -q 'check=grant.missing' "$BROKER_DIR/audit.log"; then
+    res check Broker "$G_GATE" pass "before: 403; granted: 200, the upstream got the header, [redacted] on the way back; after ungrant: 403; audit check=grant.missing"
+  else
+    res check Broker "$G_GATE" fail "before [$a0], granted [$a1], after ungrant [$a2]; grant said: $(echo "$p1" | one_line 200)"
+  fi
+  if [ "$h1" = 0 ] && [ "$h2" = 0 ] && [ "$h3" = 0 ] && [ "${#dump}" -gt 1000 ]; then
+    res check Broker "$G_SCAN" pass "0 hits in ${#dump} bytes of the guest, in the broker's logs and in the host's process list, with the grant live"
+  else
+    res check Broker "$G_SCAN" fail "guest $h1 hits in ${#dump} bytes, broker logs $h2, host process list $h3"
+  fi
+
+  place g2 20s || true
+  a3="$(ask)"
+  sleep 21
+  a4="$(ask)"
+
+  # The gateway's swap, before the stop below. open: whether example.com
+  # answers from the guest, straight through the gateway.
+  local api c1 c2 c3 s0 s1 s2 s3 s4
+  open() { kv OPEN "$(gsh "$ref" 'curl -sS -m 10 -o /dev/null https://example.com 2> /dev/null && echo OPEN=yes || echo OPEN=no')"; }
+  # until SECONDS: that far ahead, RFC 3339.
+  until_in() { python3 -c 'import datetime,sys; print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(seconds=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }
+  api="$(gw_api "$sb" || true)"
+  if [ -z "$api" ]; then
+    res check Network "$G_SWAP" skip "no hull gateway of $sb with an API socket on this host"
+  else
+    s0="$(open)"
+    c1="$(curl -sS -m 10 --unix-socket "$api" -o /dev/null -w '%{http_code}' -X PUT -d "{\"default\":\"allow\",\"until\":\"$(until_in 300)\"}" http://gw/egress 2>&1 || true)"
+    s1="$(open)"
+    c2="$(curl -sS -m 10 --unix-socket "$api" -o /dev/null -w '%{http_code}' -X DELETE http://gw/egress 2>&1 || true)"
+    s2="$(open)"
+    c3="$(curl -sS -m 10 --unix-socket "$api" -o /dev/null -w '%{http_code}' -X PUT -d "{\"default\":\"allow\",\"until\":\"$(until_in 15)\"}" http://gw/egress 2>&1 || true)"
+    s3="$(open)"
+    sleep 17
+    s4="$(open)"
+    echo "base $s0; PUT $c1 $s1; DELETE $c2 $s2; PUT for 15 s $c3 $s3; after it $s4"
+    if [ "$s0 $c1 $s1 $c2 $s2 $c3 $s3 $s4" = "no 200 yes 200 no 200 yes no" ]; then
+      res check Network "$G_SWAP" pass "example.com under default: deny is closed, open after a swap to allow, closed after DELETE, open for a 15 s swap and closed after it"
+    else
+      res check Network "$G_SWAP" fail "example.com open: base $s0; swap (HTTP $c1) $s1; DELETE (HTTP $c2) $s2; 15 s swap (HTTP $c3) $s3; after it $s4. Want no, yes, no, yes, no"
+    fi
+  fi
+
+  place g3 1h || true
+  run 300 brig stop "$ref" < /dev/null || true
+  bto 900 brig run -d "$ref" ${BROKER_RUN_ARGS[@]+"${BROKER_RUN_ARGS[@]}"} < /dev/null 2>&1 || true
+  a5="$(ask)"
+  echo "a 20 s grant: $a3, then $a4; a 1 h grant after stop and a new boot: $a5"
+  if [ "$a3" = "200 granted" ] && [ "$a4" = "403 missing" ] && [ "$a5" = "403 missing" ]; then
+    res check Broker "$G_END" pass "a 20 s grant: 200, then 403 after it; a 1 h grant: 403 after brig stop and a new boot"
+  else
+    res check Broker "$G_END" fail "a 20 s grant: [$a3] then [$a4]; after stop and a new boot: [$a5]"
+  fi
+}
+
+# check_v080_old_images: once a newer version of an image boots, brig removes
+# the versions it booted before under that name, and nothing else (#889). Two
+# small images, pulled by digest, stand for old versions of claude-code's: one
+# last booted two hours ago, and one a minute ago, which the hour of grace
+# keeps. A third is in no record, as an image the user pulled. macOS only:
+# brig leaves hull's images on Linux alone.
+check_v080_old_images() {
+  local G="A newer image that boots removes the older version brig booted, and keeps a recent one and one brig never booted (4c3f8fff, #889)"
+  local state="${BRIG_STATE_DIR:-$HOME/.brig}/images.json" img refs="" t d old new mine out rc=0 list i
+  for t in 1.35 1.36 1.37; do
+    d="$(python3 - "$t" << 'PY'
+import json, sys, urllib.request
+repo = "library/busybox"
+tok = json.load(urllib.request.urlopen(f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull", timeout=30))["token"]
+r = urllib.request.Request(f"https://registry-1.docker.io/v2/{repo}/manifests/{sys.argv[1]}", method="HEAD", headers={
+    "Authorization": "Bearer " + tok, "Accept": "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json"})
+print(urllib.request.urlopen(r, timeout=30).headers["Docker-Content-Digest"])
+PY
+)" || true
+    case "$d" in sha256:*) ;; *) res check Runtime "$G" skip "Docker Hub gave no digest for busybox:$t"; return 0 ;; esac
+    if ! run 300 hull pull "docker.io/library/busybox@$d" < /dev/null; then
+      res check Runtime "$G" skip "hull pull of busybox:$t by digest failed"
+      return 0
+    fi
+    refs="$refs docker.io/library/busybox@$d"
+  done
+  old="$(echo "$refs" | awk '{ print $1 }')"; new="$(echo "$refs" | awk '{ print $2 }')"; mine="$(echo "$refs" | awk '{ print $3 }')"
+  img="$(bto 30 brig agent show claude-code --json < /dev/null | field image)"
+  python3 - "$state" "$img" "$old" "$new" << 'PY'
+import datetime, json, os, sys
+path, img, old, new = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc)
+stamp = lambda s: (now - datetime.timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+all_ = json.load(open(path)) if os.path.exists(path) else {}
+all_[img] = [{"bootRef": old, "usedAt": stamp(7200)}, {"bootRef": new, "usedAt": stamp(60)}] + (all_.get(img) or [])
+os.makedirs(os.path.dirname(path), exist_ok=True)
+json.dump(all_, open(path, "w"))
+PY
+  out="$(bto 900 brig run -d claude-code@oldimg --mem 2048 < /dev/null 2>&1)" || rc=$?
+  echo "brig run -d claude-code@oldimg: exit $rc: $out"
+  # The removal goes on after brig has returned.
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    list="$(bto 60 hull images --json < /dev/null 2>&1 || true)"
+    echo "$list" | gq -F "${old#*@}" || break
+    sleep 2
+  done
+  echo "after $i looks, hull images: $list"; echo "images.json:"; cat "$state" || true
+  local h_old h_new h_mine
+  h_old="$(echo "$list" | grep -cF "$old" || true)"; h_new="$(echo "$list" | grep -cF "$new" || true)"; h_mine="$(echo "$list" | grep -cF "$mine" || true)"
+  if [ "$rc" = 0 ] && [ "$h_old" = 0 ] && [ "$h_new" -ge 1 ] && [ "$h_mine" -ge 1 ]; then
+    res check Runtime "$G" pass "removed: the version last booted 2 h ago; kept: the one booted 1 min ago, and one not in brig's record"
+  else
+    res check Runtime "$G" fail "run exit $rc; in hull's store: booted 2 h ago $h_old, want 0; booted 1 min ago $h_new, want 1; not in the record $h_mine, want 1: $(echo "$out" | tail -n 2 | one_line 200)"
+  fi
+  bto 300 brig rm claude-code@oldimg < /dev/null > /dev/null 2>&1 || true
+  for t in $refs; do bto 60 hull rmi "$t" < /dev/null > /dev/null 2>&1 || true; done
+}

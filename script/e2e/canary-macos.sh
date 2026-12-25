@@ -64,6 +64,10 @@ export E2E_RECORDS="$OUT/records.jsonl"
 exec > >(tee -a "$LOGS/canary.log") 2>&1
 
 export DO_NOT_TRACK=1
+# A runner has no TERM, and gsh gives brig a pty. With TERM set, brig styles
+# its notices and drops the "brig: " prefix gsh filters on, so a canary run by
+# hand would fail checks that pass in CI.
+export TERM=dumb
 unset DOCKER_CONFIG BRIG_NETWORK BRIG_HYPERVISOR
 # The shipped profiles bind env.GH_TOKEN into every guest, and the runner
 # account's own environment is not this file's to trust.
@@ -1620,6 +1624,10 @@ if [ -f "$OUT/setup.ok" ]; then
   block plugins check_v080_plugins
   block targets check_v080_targets
   block v080-routes check_v080_routes
+  block sandbox-size check_v080_sandbox_size
+  block rm-records check_v080_rm
+  block grant check_v080_grant
+  block old-images check_v080_old_images
   block gateway check_shared_gateway
   block reach check_reach
   block cosign check_cosign_hang

@@ -67,6 +67,10 @@ exec > >(tee -a "$LOGS/canary.log") 2>&1
 # brig's own usage data stays off for the whole run. --dnt would test a flag,
 # not the default path a user takes.
 export DO_NOT_TRACK=1
+# A runner has no TERM, and gsh gives brig a pty. With TERM set, brig styles
+# its notices and drops the "brig: " prefix gsh filters on, so a canary run by
+# hand would fail checks that pass in CI.
+export TERM=dumb
 # The HOME gate is about a pull with no DOCKER_CONFIG, so nothing here sets it.
 unset DOCKER_CONFIG
 # The job's token arrives as E2E_GH_TOKEN and is set on each gh call alone.
@@ -2069,6 +2073,9 @@ if [ -f "$OUT/setup.ok" ]; then
   block plugins check_v080_plugins
   block targets check_v080_targets
   block v080-routes check_v080_routes
+  block sandbox-size check_v080_sandbox_size
+  block rm-records check_v080_rm
+  block grant check_v080_grant
   block cosign check_cosign_hang
   block record check_record_refusals
   block fallback check_docker_fallback
