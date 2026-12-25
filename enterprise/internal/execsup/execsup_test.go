@@ -171,6 +171,22 @@ func TestRunMasksValues(t *testing.T) {
 	}
 }
 
+// A command can spool as much as the Control Room keeps of one stream, past
+// the 16 MiB that was once the cap.
+func TestRunSpoolsUpToTheStreamCap(t *testing.T) {
+	if MaxSpool != 64<<20 {
+		t.Errorf("MaxSpool = %d, want 64 MiB", MaxSpool)
+	}
+	const printed = 17 << 20
+	r := start(t, Job{Script: fmt.Sprintf("head -c %d /dev/zero", printed), Timeout: 20 * time.Second}, time.Second, MaxSpool)
+	if o := r.wait(t); o.ExitCode != 0 || o.TimedOut || o.Truncated {
+		t.Errorf("outcome %+v", o)
+	}
+	if got := len(r.output(t)); got != printed {
+		t.Errorf("spool holds %d bytes, want %d", got, printed)
+	}
+}
+
 // Past the cap the supervisor keeps draining, so the command finishes
 // normally, and records the truncation.
 func TestRunCapsTheSpool(t *testing.T) {
