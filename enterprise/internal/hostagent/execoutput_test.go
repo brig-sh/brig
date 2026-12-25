@@ -584,6 +584,40 @@ func TestManagedExecOutputIsReadAgainAfterAFailedLastLook(t *testing.T) {
 	})
 }
 
+// Each append that fails halves the next batch, so that one that was too large
+// or too slow gets through in the end, but none goes below outputMinBatch. An
+// append that is taken doubles the next one again.
+func TestManagedExecOutputGoesInSmallerBatchesAfterAFailure(t *testing.T) {
+	const line = "0123456789abcde\n" // a power of two, so batches are full
+	want := strings.Repeat(line, 3<<20/len(line))
+	dir, _ := spoolDir(t, want)
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			sizes  []int
+			stored strings.Builder
+		)
+		s := endedSender(dir, t.Logf, func(offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+			sizes = append(sizes, len(batch))
+			if offset != int64(stored.Len()) {
+				t.Errorf("append %d is at %d, want %d", len(sizes), offset, stored.Len())
+			}
+			if len(sizes) <= 6 {
+				return controlroom.OutputAnswer{}, &controlroom.StatusError{Status: http.StatusServiceUnavailable}
+			}
+			stored.Write(batch)
+			return controlroom.OutputAnswer{NextOffset: int64(stored.Len()), State: controlroom.OutputOpen}, nil
+		})
+		s.run(t.Context(), false)
+		if stored.String() != want {
+			t.Errorf("the deployment holds %d bytes, want the %d printed", stored.Len(), len(want))
+		}
+		first := []int{1 << 20, 512 << 10, 256 << 10, 128 << 10, outputMinBatch, outputMinBatch, outputMinBatch, 2 * outputMinBatch}
+		if len(sizes) < len(first) || !slices.Equal(sizes[:len(first)], first) {
+			t.Errorf("batches of %v bytes, want %v first", sizes, first)
+		}
+	})
+}
+
 func TestWholeLines(t *testing.T) {
 	for _, c := range []struct {
 		spooled           string
