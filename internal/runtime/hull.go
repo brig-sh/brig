@@ -27,7 +27,7 @@ import (
 
 // hull drives the microVM runtime of that name. On macOS it boots the guest on
 // a hypervisor of its own. On Linux it is a containerd client that boots the
-// guest through urunc, and it is to take nerdctl's place there.
+// guest through urunc.
 type hull struct {
 	bin string
 	// linux marks a hull built for Linux. Its command line differs from the
@@ -107,8 +107,9 @@ func newHullFor(bin, goos string) (Runtime, error) {
 		p, err := exec.LookPath("hull")
 		if err != nil {
 			if goos == "linux" {
-				return nil, fmt.Errorf("%w: BRIG_RUNTIME is hull, and no hull is on PATH. "+
-					"Point BRIG_RUNTIME_BIN at a build, or unset BRIG_RUNTIME to use nerdctl", ErrNoRuntime)
+				return nil, fmt.Errorf("%w: brig drives hull, and none was there. The runtime bundle carries one: "+
+					"see https://github.com/brig-sh/brig/blob/main/docs/install.md#linux, "+
+					"or point BRIG_RUNTIME_BIN at a build", ErrNoRuntime)
 			}
 			return nil, fmt.Errorf("%w: brig drives hull on macOS, and none was there. "+
 				"See https://github.com/brig-sh/brig/blob/main/docs/install.md, "+
@@ -138,30 +139,12 @@ func builtFor(version string) string {
 }
 
 // BootsLinuxBundle is true on hull on Linux, which boots the runtime bundle's
-// files through urunc as nerdctl does. On macOS the bundle plays no part. See
+// files through urunc. On macOS the bundle plays no part. See
 // LinuxBundleBooter.
 func (h *hull) BootsLinuxBundle() bool { return h.linux }
 
 func (h *hull) Kind() string { return "hull" }
 
-// Fallback says that BRIG_CONTAINERD_RUNTIME is set and hull does not read
-// it. The variable picks nerdctl's containerd shim. hull on Linux boots every
-// sandbox through urunc whatever it names, and hull on macOS has no shim, so
-// the value was ignored without a word, runc included. That is not a weaker
-// boundary, since the guest keeps a kernel of its own, but it is not the run
-// the reader set up.
-func (h *hull) Fallback() string {
-	v := os.Getenv("BRIG_CONTAINERD_RUNTIME")
-	if v == "" {
-		return ""
-	}
-	if h.linux {
-		return fmt.Sprintf("BRIG_CONTAINERD_RUNTIME=%s is not read by hull, which boots every sandbox "+
-			"through %s. It applies to the nerdctl runtime", v, uruncShim)
-	}
-	return fmt.Sprintf("BRIG_CONTAINERD_RUNTIME=%s is not read by hull. It applies to the nerdctl "+
-		"runtime on Linux", v)
-}
 func (h *hull) Bin() string { return h.bin }
 
 // Isolation is a microVM on every hull backend: vz, hvi and qemu are all
@@ -180,9 +163,8 @@ func (h *hull) Bin() string { return h.bin }
 // hull's to change.
 //
 // hull on Linux has no backend of its own: its guest boots on containerd and
-// urunc, as nerdctl's does, so its row is the urunc row, built by the same
-// call. The hypervisor is the monitor linuxMonitor picks on a generic boot,
-// which is hvi where the run names none or vz, and urunc's own default on any
+// urunc, so its row is the urunc row, built by containerdIsolation. The
+// hypervisor is the monitor linuxMonitor picks on a generic boot, which is hvi where the run names none or vz, and urunc's own default on any
 // other boot, where brig names none. The rootfs is the mode brig hands urunc
 // or urunc's default, never a --rootfs-type: hull on Linux passes none, and on
 // Linux how the VM reaches its root is urunc's decision. A boot that brings its
@@ -384,9 +366,8 @@ func hypervisorOrDefault(hv string) string { return orDefault(hv, "hvi") }
 
 // DefaultHypervisor is the backend a run on rt boots on when neither the
 // profile nor BRIG_HYPERVISOR names one: hvi, or vz for a graphical profile.
-// It is empty where the choice is not a macOS backend: hull on Linux and
-// nerdctl pick their monitor themselves, and with no runtime there is no
-// backend to name.
+// It is empty where the choice is not a macOS backend: hull on Linux picks
+// its monitor itself, and with no runtime there is no backend to name.
 func DefaultHypervisor(rt Runtime, gui bool) string {
 	if rt == nil || rt.Kind() != "hull" || IsLinuxHull(rt) {
 		return ""
@@ -502,8 +483,8 @@ func (h *hull) assetFetcher(spec RunSpec) assetFetcher {
 // BootAssets, made ahead of Run. It asks hull where the assets live with no
 // deadline, as a run does. See BootResolver.
 //
-// hull on Linux resolves as nerdctl does: brig's own asset directory, filled
-// by oras, and hull's `assets dir` and `assets pull` are not asked. wrap
+// hull on Linux resolves to brig's own asset directory, filled by oras, and
+// hull's `assets dir` and `assets pull` are not asked. wrap
 // resolves before Run, so this is the fetch a Linux run gets. Asking hull here
 // while runLinux and doctor go to oras would fetch through one tool and check
 // through another.
@@ -893,9 +874,9 @@ func (h *hull) runLinux(spec RunSpec) error {
 	}
 	// hull checks the kernel against the record beside it before it boots.
 	fillBootRecord(spec)
-	// oras rather than `hull assets pull`, as on nerdctl and in
-	// ResolveBootAssets. A run wrap drives arrives with BootAssets resolved,
-	// so this fetches only for a caller that resolved none.
+	// oras rather than `hull assets pull`, as in ResolveBootAssets. A run wrap
+	// drives arrives with BootAssets resolved, so this fetches only for a
+	// caller that resolved none.
 	args, envVals, err := linuxRunArgs(spec, gatewaySock, gatewayCidr, orasFetcher(spec))
 	if err != nil {
 		// No guest will boot behind the forwards installed above, and a
@@ -968,8 +949,8 @@ func (h *hull) CanRun(spec RunSpec) error {
 }
 
 // linuxHullPath is the run path of hull on Linux. Its guest boots on urunc
-// whatever monitor the run names, so the path names the shim, as nerdctl's
-// does, and never reads a row of hull's macOS backends.
+// whatever monitor the run names, so the path names the shim, and never reads
+// a row of hull's macOS backends.
 var linuxHullPath = RunPath{"hull", uruncShim}
 
 // macGatewayPath is the run path of the macOS hull's gateway. hvi is the only
@@ -1126,7 +1107,7 @@ func supports(spec RunSpec, hv string) error {
 	// reports a policy and enforces nothing -- worse than no policy, because
 	// someone would rely on it.
 	//
-	// The answer comes from the contract, so this and the nerdctl refusal
+	// The answer comes from the contract, so this and the Linux refusal
 	// read one table. A backend the table does not know answers unknown and
 	// is refused too. See capability.go.
 	if err := requireEgress(spec, RunPath{"hull", hv}); err != nil {
@@ -1364,9 +1345,8 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 		args = append(args, "--hostname", spec.Hostname)
 	}
 	if spec.GenericBoot {
-		// The monitor is named, as on nerdctl, because the bundle ships the
-		// one brig boots on and urunc's own default may not be there. See
-		// linuxMonitor.
+		// The monitor is named because the bundle ships the one brig boots
+		// on, and urunc's own default may not be there. See linuxMonitor.
 		monitor, err := linuxMonitor(spec.Hypervisor)
 		if err != nil {
 			return nil, nil, err
@@ -1400,8 +1380,8 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 	}
 	// The snapshotter brig decided the rootfs mode by, so the snapshot urunc
 	// builds the overlay from is the one brig checked. hull on Linux would
-	// otherwise take its namespace's default, which nerdctl's configuration
-	// does not reach.
+	// otherwise take its namespace's default, which the snapshotter setting
+	// of the runtime bundle does not reach.
 	snapshotter, _ := containerdSnapshotter()
 	args = append(args, "--snapshotter", snapshotter)
 	for _, s := range spec.Shares {
@@ -1421,8 +1401,8 @@ func linuxRunArgs(spec RunSpec, gatewaySock, gatewayCidr string, fetch assetFetc
 		return nil, nil, err
 	}
 	args = append(args, envArgs...)
-	// The container's command is what keeps it up, as on nerdctl: a
-	// container exits when its command does, and the sandbox has to outlive
+	// The container's command is what keeps it up: a container exits when
+	// its command does, and the sandbox has to outlive
 	// every exec in it. The image's own command would end it at once.
 	args = append(args, withDigest(spec.Image, spec.Digest), "sleep", "infinity")
 	return args, envVals, nil
@@ -1891,10 +1871,8 @@ func (h *hull) NetworkStale(name, hypervisor, net string, e Egress) bool {
 // PruneNetworks stops the isolated gateways whose sandbox is gone, and reports
 // how many went.
 //
-// The same job the nerdctl adapter does with `network rm`, over a different
-// primitive: here a sandbox's network is a process, so tidying one is stopping
-// it. This is what catches the gateway of a sandbox that died without a `brig
-// stop` -- Stop and Remove clear their own, and nothing else would.
+// A sandbox's network here is a process, so tidying one is stopping it. This
+// is what catches the gateway of a sandbox that died without a `brig stop` -- Stop and Remove clear their own, and nothing else would.
 //
 // Optional on the same terms as NetworkPruner, and asserted for by reset.
 func (h *hull) PruneNetworks(inUse []string) int {

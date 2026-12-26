@@ -19,7 +19,7 @@ func overlayHost(t *testing.T) {
 	t.Cleanup(func() { hullMke2fs, lookMke2fs = hull, look })
 	hullMke2fs = bin
 	lookMke2fs = func() bool { return true }
-	for _, name := range []string{"CONTAINERD_SNAPSHOTTER", "BRIG_CONTAINERD_RUNTIME", "HULL_ROOTFS_MODE", "HULL_HVI_ROOTFS_UPPER"} {
+	for _, name := range []string{"CONTAINERD_SNAPSHOTTER", "HULL_ROOTFS_MODE", "HULL_HVI_ROOTFS_UPPER"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("NERDCTL_TOML", filepath.Join(t.TempDir(), "none.toml"))
@@ -89,50 +89,14 @@ func TestHullOverlayRoot(t *testing.T) {
 	}
 }
 
-// urunc needs nerdctl, its own shim, the overlayfs snapshotter and mke2fs.
-// Each one missing is named.
-func TestNerdctlOverlayRoot(t *testing.T) {
-	overlayHost(t)
-	n := &nerdctl{bin: "/usr/local/bin/nerdctl"}
-	if got := n.overlayRoot(); !got.Available {
-		t.Fatalf("everything there: %+v", got)
-	}
-	if got := OverlayRootFor(n); !got.Available {
-		t.Errorf("OverlayRootFor does not ask nerdctl's probe: %+v", got)
-	}
-	if got := (&nerdctl{bin: "/usr/bin/docker"}).overlayRoot(); got.Available || !strings.Contains(got.Why, "docker") {
-		t.Errorf("docker: %+v", got)
-	}
-
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "io.containerd.kata.v2")
-	if got := n.overlayRoot(); got.Available || !strings.Contains(got.Why, "kata") {
-		t.Errorf("another shim: %+v", got)
-	}
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "io.containerd.urunc.v2")
-	if got := n.overlayRoot(); !got.Available {
-		t.Errorf("urunc named outright: %+v", got)
-	}
-
-	t.Setenv("CONTAINERD_SNAPSHOTTER", "devmapper")
-	if got := n.overlayRoot(); got.Available || !strings.Contains(got.Why, "devmapper (CONTAINERD_SNAPSHOTTER)") {
-		t.Errorf("devmapper: %+v", got)
-	}
-	t.Setenv("CONTAINERD_SNAPSHOTTER", "")
-
-	lookMke2fs = func() bool { return false }
-	if got := n.overlayRoot(); got.Available || !strings.Contains(got.Why, "e2fsprogs") {
-		t.Errorf("no mke2fs: %+v", got)
-	}
-}
-
-// nerdctl takes the snapshotter from CONTAINERD_SNAPSHOTTER, then from its
-// nerdctl.toml, then uses overlayfs.
+// The snapshotter comes from CONTAINERD_SNAPSHOTTER, then from the
+// runtime bundle's nerdctl.toml, then is overlayfs.
 func TestContainerdSnapshotter(t *testing.T) {
 	overlayHost(t)
 	toml := filepath.Join(t.TempDir(), "nerdctl.toml")
 	t.Setenv("NERDCTL_TOML", toml)
 
-	if got, from := containerdSnapshotter(); got != "overlayfs" || from != "nerdctl's default" {
+	if got, from := containerdSnapshotter(); got != "overlayfs" || from != "containerd's default" {
 		t.Errorf("no file, no variable: %q from %q", got, from)
 	}
 	for body, want := range map[string]string{
@@ -164,17 +128,17 @@ func TestContainerdSnapshotter(t *testing.T) {
 // The monitor half of the default, as doctor reports it and the run decides it.
 func TestOverlayMonitorFor(t *testing.T) {
 	overlayHost(t)
-	h, n := &hull{}, &nerdctl{bin: "/usr/local/bin/nerdctl"}
+	h, l := &hull{}, &hull{linux: true}
 	for _, c := range []struct {
 		rt   Runtime
 		hv   string
 		want bool
 	}{
 		{h, "", true}, {h, "vz", true}, {h, "hvi", true}, {h, "qemu", false},
-		{n, "", true}, {n, "hvi", true}, {n, "cloud-hypervisor", true}, {n, "firecracker", false},
+		{l, "", true}, {l, "hvi", true}, {l, "cloud-hypervisor", true}, {l, "firecracker", false},
 	} {
 		if ok, why := OverlayMonitorFor(c.rt, c.hv); ok != c.want || (!ok && why == "") {
-			t.Errorf("%T %q: %v %q, want %v with a reason when false", c.rt, c.hv, ok, why, c.want)
+			t.Errorf("%+v %q: %v %q, want %v with a reason when false", c.rt, c.hv, ok, why, c.want)
 		}
 	}
 	t.Setenv("HULL_ROOTFS_MODE", "overlay-block")

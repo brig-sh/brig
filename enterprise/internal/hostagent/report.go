@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -73,9 +72,6 @@ type Config struct {
 	// bootRecords. The view and the command loop's check before an op both
 	// read through it.
 	boots func() map[string]bootInfo
-	// rootless reports whether nerdctl runs rootless here; the default is
-	// the runtime package's own answer.
-	rootless func() bool
 	// endRoute ends a relaxed route of a sandbox; the default asks the
 	// credential broker of this host.
 	endRoute func(sandbox, route string) error
@@ -243,9 +239,6 @@ func (c Config) resolved() Config {
 	if c.boots == nil {
 		c.boots = bootRecords
 	}
-	if c.rootless == nil {
-		c.rootless = brigruntime.Rootless
-	}
 	if c.endRoute == nil {
 		c.endRoute = func(sandbox, route string) error {
 			return hostlease.EndRelaxedRoute(sandbox, route, "brig host report")
@@ -329,7 +322,7 @@ func (c Config) run(ctx context.Context) error {
 	if p.rec.Managed {
 		// A managed host runs other people's sandboxes. Before the gate can
 		// open, the agent holds it to the runtimes it is built against.
-		if err := managedRuntimeError(rt, rtErr, c.rootless); err != nil {
+		if err := managedRuntimeError(rt, rtErr); err != nil {
 			logf("not serving: %v", err)
 			return c.end(err)
 		}
@@ -943,19 +936,15 @@ func (c Config) markRevoked(deployment string, logf func(string, ...any)) {
 
 // runtimeName is the runtime the sandboxes are reported under: the kind of rt,
 // the runtime the agent lists and stops them with, which is the one brig ls
-// drives. The platform alone does not say: a Linux host that carries hull runs
-// its sandboxes on hull, and BRIG_RUNTIME names either runtime anywhere. With
-// no runtime, or one that names no kind, it is the platform's default.
+// drives. With no runtime, or one that names no kind, it is hull, the one
+// runtime brig drives on every platform.
 func runtimeName(rt sandboxRuntime) string {
 	if k, ok := rt.(interface{ Kind() string }); ok {
 		if kind := k.Kind(); kind != "" {
 			return kind
 		}
 	}
-	if runtime.GOOS == "darwin" {
-		return "hull"
-	}
-	return "nerdctl"
+	return "hull"
 }
 
 func orDefault(d, def time.Duration) time.Duration {

@@ -47,3 +47,21 @@ func TestLoadProfilesRefusesTheRemovedTemplateDir(t *testing.T) {
 		t.Errorf("beside BRIG_PROFILE_DIR it decides nothing: %v", err)
 	}
 }
+
+// The daemon refuses a BRIG_CONTAINERD_RUNTIME that is set, as the CLI does.
+// hull boots on urunc whatever it names, so a daemon started with it in its
+// service environment would boot a run that is not the one it set up. Empty
+// is unset, and is not refused.
+func TestLoadProfilesRefusesTheRemovedContainerdRuntime(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
+	t.Setenv("BRIG_TEMPLATE_DIR", "")
+	t.Setenv("BRIG_CONTAINERD_RUNTIME", "io.containerd.kata.v2")
+	if err := loadProfiles(); err == nil || !strings.Contains(err.Error(), "BRIG_CONTAINERD_RUNTIME was removed") {
+		t.Errorf("loadProfiles must refuse BRIG_CONTAINERD_RUNTIME by name: %v", err)
+	}
+	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
+	if err := loadProfiles(); err != nil {
+		t.Errorf("an empty BRIG_CONTAINERD_RUNTIME was refused: %v", err)
+	}
+}

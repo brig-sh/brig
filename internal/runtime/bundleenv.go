@@ -17,7 +17,7 @@ var nodeWidePrefix = "/var/lib/brig/data"
 // a runtime, and against the boot bundle on any other.
 //
 // Asked rather than read off Kind, because hull is both: on macOS the bundle
-// plays no part, and on Linux it boots the bundle's files as nerdctl does.
+// plays no part, and on Linux it boots the bundle's files.
 // Optional, and a runtime without it boots no bundle files: wrap gives its
 // directory the boot bundle's check, which does not list them and so refuses
 // rather than waves them through.
@@ -59,10 +59,8 @@ func (e BundleEnv) Fix() string {
 // MissingBundleEnv says whether exe is the brig inside a runtime bundle's tree,
 // run without the environment that tree's launcher sets.
 //
-// The binary works without it, far enough to fail somewhere else. nerdctl then
-// has no configuration of the bundle's, so it looks for CNI plugins in
-// /opt/cni/bin, and keeps networks in a configuration of its own, which collide
-// with the launcher's on the bridge device. BRIG_BOOT_ASSETS is unset, so brig
+// The binary works without it, far enough to fail somewhere else. The runtime
+// then has none of the bundle's configuration. BRIG_BOOT_ASSETS is unset, so brig
 // boots whatever boot bundle it has fetched. Up to 0.1.10 that init cannot mount
 // the virtiofs root urunc hands it, and the guest fails with "exec sleep failed".
 // None of these errors names the launcher. The bundle's own bin directory is an
@@ -86,8 +84,8 @@ func MissingBundleEnv(exe string) (BundleEnv, bool) {
 }
 
 // InBundleTree says whether a binary sits in the bin directory of a runtime
-// bundle's tree. brig and nerdctl both live there: the bundle's brig-env.sh sets
-// BRIG_RUNTIME_BIN to $prefix/bin/nerdctl.
+// bundle's tree. brig and the runtime both live there: the bundle's brig-env.sh
+// points BRIG_RUNTIME_BIN at the runtime under $prefix/bin.
 func InBundleTree(bin string) bool {
 	if resolved, err := filepath.EvalSymlinks(bin); err == nil {
 		bin = resolved

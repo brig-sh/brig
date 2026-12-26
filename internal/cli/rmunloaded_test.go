@@ -93,7 +93,6 @@ func TestAnUnloadedProfileIsStillRefusedElsewhere(t *testing.T) {
 	})
 	t.Run("another runtime", func(t *testing.T) {
 		rt := unloadedHost(t, "nerdctl")
-		pathWith(t, "")
 		var err error
 		captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@a"}) })
 		var other *wrap.OtherRuntimeError
@@ -211,11 +210,10 @@ func TestRemoveOfAnUnloadedProfileLeavesAnotherNamedSandbox(t *testing.T) {
 	}
 }
 
-// The refusal of a session on a runtime that is gone names --forget. --forget
+// The refusal of a session on a runtime brig no longer drives names --forget. --forget
 // does not read the record, so the refusal says what it needs first.
 func TestRefusalOfAnUnloadedProfileOnAGoneRuntimeNamesTheProfileDirectory(t *testing.T) {
 	unloadedHost(t, "nerdctl")
-	pathWith(t, "")
 	var err error
 	captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@a"}) })
 	if err == nil || !strings.Contains(err.Error(), "BRIG_PROFILE_DIR") {

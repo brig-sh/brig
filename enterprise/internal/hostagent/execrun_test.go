@@ -220,13 +220,13 @@ func TestExecIsServedOnHullAlone(t *testing.T) {
 	if got := strings.Join(argv[1:], " "); got != "host exec-supervisor /d "+managedSandbox+" /opt/hull" {
 		t.Errorf("argv = %q", argv)
 	}
-	nerdctl := namedRuntime{kind: "nerdctl", bin: "/opt/nerdctl"}
-	const want = "exec is not supported on nerdctl"
-	if _, err := (sandboxOps{rt: nerdctl}).supervisorArgv("/d", managedSandbox); err == nil || err.Error() != want {
+	other := namedRuntime{kind: "other", bin: "/opt/other"}
+	const want = "exec is not supported on other"
+	if _, err := (sandboxOps{rt: other}).supervisorArgv("/d", managedSandbox); err == nil || err.Error() != want {
 		t.Errorf("err = %v, want %q", err, want)
 	}
 	// Attach on the embedded nil runtime would panic.
-	if _, err := execInSandbox(t.Context(), nerdctl, managedSandbox, execsup.Job{Argv: []string{"true"}}, nil); err == nil || err.Error() != want {
+	if _, err := execInSandbox(t.Context(), other, managedSandbox, execsup.Job{Argv: []string{"true"}}, nil); err == nil || err.Error() != want {
 		t.Errorf("err = %v, want %q", err, want)
 	}
 	if _, err := (sandboxOps{}).supervisorArgv("/d", managedSandbox); err == nil {

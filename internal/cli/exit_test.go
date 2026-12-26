@@ -150,7 +150,6 @@ func TestAPolicyNothingEnforcesExits7(t *testing.T) {
 		{"hull", "hull", "vz"},
 		{"hull", "hull", "qemu"},
 		{"hull", "hull", "krun"}, // no record, so unknown
-		{"nerdctl", "docker", ""},
 	} {
 		t.Run(c.name+" "+c.hv, func(t *testing.T) {
 			rt := stubRuntime(t, c.kind, c.name)
@@ -213,42 +212,6 @@ func TestAFailedGatewayProbeExits7(t *testing.T) {
 	})
 }
 
-// On nerdctl the table answers enforced too, and an nft probe in the
-// bridges' namespace decides at boot. A probe that fails exits 7, as on hvi.
-func TestAFailedNFTProbeExits7(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("BRIG_GATEWAY_DIR", "")
-	bin := t.TempDir()
-	for name, sh := range map[string]string{
-		"nerdctl": "#!/bin/sh\nexit 0\n",
-		"nsenter": "#!/bin/sh\necho 'nsenter: reassociate to namespace failed: Operation not permitted' >&2\nexit 1\n",
-		"nft":     "#!/bin/sh\necho 'Error: Could not process rule: Operation not permitted' >&2\nexit 1\n",
-	} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(sh), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	state := t.TempDir()
-	if err := os.WriteFile(filepath.Join(state, "child_pid"), []byte("4242\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("ROOTLESSKIT_STATE_DIR", state)
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("BRIG_RUNTIME", "nerdctl")
-	t.Setenv("BRIG_RUNTIME_BIN", filepath.Join(bin, "nerdctl"))
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
-	rt, err := runtime.DetectFor(runtime.Preference{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = rt.Run(runtime.RunSpec{Name: "brig-exit", Image: "img", Net: "isolated",
-		Egress: runtime.Egress{Default: "deny"}})
-	err = fmt.Errorf("could not start the sandbox: %w", err)
-	if got := exitCode(err); got != 7 {
-		t.Fatalf("exitCode = %d, want 7, for %v", got, err)
-	}
-}
-
 func TestOtherRefusalsAndBootFailuresDoNotExit7(t *testing.T) {
 	t.Run("a port on vz", func(t *testing.T) {
 		rt := stubRuntime(t, "hull", "hull")
@@ -260,16 +223,6 @@ func TestOtherRefusalsAndBootFailuresDoNotExit7(t *testing.T) {
 			Hypervisor: "vz", Net: "shared", Publish: []runtime.Publication{pub}})
 		if err == nil {
 			t.Fatal("vz took a published port")
-		}
-		if got := exitCode(err); got != 1 {
-			t.Errorf("exitCode = %d, want 1, for %v", got, err)
-		}
-	})
-	t.Run("a window on nerdctl", func(t *testing.T) {
-		rt := stubRuntime(t, "nerdctl", "nerdctl")
-		err := rt.(runtime.RunChecker).CanRun(runtime.RunSpec{Name: "brig-exit", GUI: true})
-		if err == nil {
-			t.Fatal("nerdctl took a graphical profile")
 		}
 		if got := exitCode(err); got != 1 {
 			t.Errorf("exitCode = %d, want 1, for %v", got, err)
@@ -317,7 +270,6 @@ func TestAWindowRefusalAnswersBeforeThePolicy(t *testing.T) {
 		kind, name, hv string
 	}{
 		{"hull", "hull", "qemu"},
-		{"nerdctl", "nerdctl", ""},
 	} {
 		t.Run(c.name+" "+c.hv, func(t *testing.T) {
 			rt := stubRuntime(t, c.kind, c.name)
@@ -523,7 +475,7 @@ func TestAnIsolationRefusalExits7(t *testing.T) {
 		isolation runtime.Isolation
 	}{
 		{"a shim brig cannot place", runtime.Isolation{Boundary: runtime.BoundaryUnknown,
-			Detail: "nerdctl over containerd, io.containerd.kata.v2", Setting: "BRIG_CONTAINERD_RUNTIME"}},
+			Detail: "io.containerd.kata.v2 shim", Setting: "BRIG_RUNTIME_BIN"}},
 		{"no runtime in hand", runtime.Isolation{Boundary: runtime.BoundaryUnknown,
 			Detail: "no runtime, so brig cannot tell what a sandbox here would stand on"}},
 	} {

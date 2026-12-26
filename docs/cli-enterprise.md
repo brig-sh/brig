@@ -544,7 +544,6 @@ The swap needs a runtime that can make it:
 | --- | --- |
 | hull on Linux, from the runtime bundle `install.sh` installs | from bundle `v0.1.0-rc27`, which builds hull `91932d8` |
 | hull on macOS | from a hull built at or after `1dc8510`; the `v0.3.3` release cannot |
-| nerdctl | yes, through Brig's own resolver, with nft 0.9.4 and Linux 5.4 or later |
 | a sandbox on the shared network, on any runtime | no, since its rules cover every sandbox on that network |
 
 A sandbox keeps the gateway it booted with. After `install.sh` moves the Linux
@@ -967,11 +966,8 @@ The snapshot lists no sandboxes yet: the agent reports only those a run
 started under the host record, and no run uses a managed host's record yet.
 Sandboxes show up once runs on the host use the managed record.
 
-It serves the runtimes whose sandbox networking it is built against: hull,
-and nerdctl run as root, so on nerdctl the agent must run as root. On rootless
-nerdctl, on docker (a fallback to docker included), on a runtime binary not
-named `nerdctl` that Brig drives as nerdctl, such as podman, on any other
-runtime, or with none, it says which runtime it found and exits `78`.
+It serves hull, the runtime whose sandbox networking it is built against. On
+any other runtime, or with none, it says what it found and exits `78`.
 
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
@@ -1207,8 +1203,7 @@ stays, and the command gets the same answer until `brig rm` of that session
 drops it. An exec is never let through this way.
 
 An exec names a sandbox, a timeout, and an argument list or a script, which
-runs under `sh`. It runs on hull alone: on nerdctl the agent answers that exec
-is not supported there. The agent runs it only while it is valid, in a sandbox
+runs under `sh`. The agent runs it only while it is valid, in a sandbox
 that this agent created as the same `profile@name`, that reads back as running,
 and that is still the boot the create made, by Brig's boot records. A sandbox
 someone removed and ran again under the name, or one that booted again, gets no
@@ -1465,9 +1460,8 @@ and the warden reads the same instance records. Every verb uses that hull,
 so `brig ls`, `brig doctor` and `brig info` show it as the runtime.
 
 A run is not introspected, and runs as you asked, when you set one of these
-to something other than the package's: `BRIG_RUNTIME` (other than `hull`),
-`BRIG_RUNTIME_BIN`, the hypervisor (other than `hvi`), `BRIG_BOOT_ASSETS` or
-`HULL_BOOT_ASSETS`. With a package that keeps a signed record of its guest,
+to something other than the package's: `BRIG_RUNTIME_BIN`, the hypervisor
+(other than `hvi`), `BRIG_BOOT_ASSETS` or `HULL_BOOT_ASSETS`. With a package that keeps a signed record of its guest,
 as described below, the same holds for `BRIG_VERIFY_RUNTIME_IDENTITY` and
 `BRIG_VERIFY_RUNTIME_ISSUER` set to anything but the package's signer. With
 an older package, it holds for `BRIG_VERIFY=require` instead. These settings
@@ -1610,8 +1604,7 @@ true:
   sign-in](#an-expired-sign-in)). The deployment is `BRIG_NOFIRE_URL`, else
   `https://my.nofire.ai`, as for `brig login` with no argument. A token you
   stored for another deployment does not count.
-- The runtime is hull. With nerdctl nothing is recorded, and `BRIG_RUNTIME`
-  can select it. Only `brig run`, `brig sh` and `brig exec` are recorded, and <!-- retired-ok -->
+- The runtime is hull. Only `brig run`, `brig sh` and `brig exec` are recorded, and <!-- retired-ok -->
   not under `--json`, with `--detach`, or for a GUI agent. `brig exec` driven <!-- retired-ok -->
   over a pipe, as a script or another tool's transport runs it, fails the
   next condition and is not recorded.
@@ -1635,9 +1628,8 @@ true:
   deployment once, with a 3 second timeout.
 
 No setting exists to turn recording on or off. A deployment you did not sign
-in to, such as one `BRIG_NOFIRE_URL` names, `--json`, `brig exec` and <!-- retired-ok -->
-`BRIG_RUNTIME=nerdctl` exist for other reasons, and each leaves a run
-unrecorded.
+in to, such as one `BRIG_NOFIRE_URL` names, `--json` and `brig exec` exist <!-- retired-ok -->
+for other reasons, and each leaves a run unrecorded.
 
 If any of these fails, or the deployment is down, the run goes on as it always
 does, with no message and no delay beyond the timeout. Three cases print

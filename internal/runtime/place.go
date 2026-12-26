@@ -11,19 +11,16 @@ var placeOS = goruntime.GOOS
 
 // ContainerdPlace is where a runtime of kind keeps its sandboxes in
 // containerd: the namespace, and the address when one is set. It is "" for a
-// runtime with no such place, docker and hull on macOS.
+// runtime with no such place, hull on macOS among them.
 //
-// hull on Linux and nerdctl read CONTAINERD_NAMESPACE and CONTAINERD_ADDRESS
+// hull on Linux reads CONTAINERD_NAMESPACE and CONTAINERD_ADDRESS
 // themselves; brig passes neither. A brig run without the bundle launcher's
 // environment therefore lists the default namespace, which holds none of the
 // sandboxes the launcher's runs booted. A listing from one place says nothing
 // about the sandboxes of another, so `brig ls` records the place with each
 // session and prunes only those of the place it listed.
 func ContainerdPlace(kind string) string {
-	switch {
-	case kind == "nerdctl":
-	case kind == "hull" && placeOS == "linux":
-	default:
+	if kind != "hull" || placeOS != "linux" {
 		return ""
 	}
 	place := os.Getenv("CONTAINERD_NAMESPACE")

@@ -161,7 +161,6 @@ func TestVersionToken(t *testing.T) {
 		{"hull v0.1.0-rc29 (4f5b4cb, 2026-09-24, go1.26.5, darwin/arm64)\n", "0.1.0-rc29"},
 		{"hull v0.1.0-rc29.0.20260924234257-4f5b4cb92893 (4f5b4cb, 2026-09-24, go1.26.5, darwin/arm64)\n",
 			"0.1.0-rc29.0.20260924234257-4f5b4cb92893"},
-		{"nerdctl version 2.3.5\n", "2.3.5"},
 		{"hull dev (4f5b4cb, 2026-09-24, go1.26.5, darwin/arm64)\n", ""},
 		{"", ""},
 	}

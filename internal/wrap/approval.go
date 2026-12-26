@@ -315,7 +315,12 @@ var approvalAgentSettings = []string{
 
 // approvalGlobalSettings are the settings read under BRIG_<KEY> alone, by the
 // runtime and the broker. Each names a program brig runs, the kernel it
-// boots, the shim that decides the boundary, or what reaches a command line.
+// boots, or what reaches a command line.
+//
+// CONTAINERD_RUNTIME named the shim of the nerdctl runtime. It is a removed
+// setting now, refused when it has a value, and it stays on this list: a run
+// that exports it empty still records it in the subject, and dropping it would
+// change the digest of every approval such a run was given.
 var approvalGlobalSettings = []string{
 	"BOOT_ASSETS", "BOOT_ASSETS_REF", "BROKER_BIN", "CONTAINERD_RUNTIME", "ENV_ARGV", "GATEWAY_SOCK",
 	"RUNTIME", "RUNTIME_BIN",

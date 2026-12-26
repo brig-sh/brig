@@ -29,7 +29,7 @@ func TestOutputWaitsForAsLongAsTheSpecSays(t *testing.T) {
 	if out, err := h.Output(spec); err != nil || strings.TrimSpace(out) != "done" {
 		t.Errorf("with a Timeout, Output = %q, %v", out, err)
 	}
-	for name, rt := range map[string]Runtime{"hull": h, "nerdctl": &nerdctl{bin: bin}} {
+	for name, rt := range map[string]Runtime{"hull": h, "hull on Linux": &hull{bin: bin, linux: true}} {
 		spec.Timeout = 50 * time.Millisecond
 		if _, err := rt.Output(spec); err == nil {
 			t.Errorf("%s: Output outlasted its Timeout", name)

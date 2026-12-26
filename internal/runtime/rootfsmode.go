@@ -100,10 +100,8 @@ func OverlayRootFor(rt Runtime) OverlayRoot {
 			return uruncHostOverlayRoot()
 		}
 		return hullOverlayRoot()
-	case *nerdctl:
-		return r.overlayRoot()
 	}
-	return OverlayRoot{Why: "brig builds one on hull and on nerdctl with urunc only"}
+	return OverlayRoot{Why: "brig builds one on hull only"}
 }
 
 // hullMke2fs is the mke2fs hull formats the overlay disks with. hull runs this
@@ -131,8 +129,6 @@ func OverlayMonitorFor(rt Runtime, hv string) (bool, string) {
 			return linuxHullOverlayMonitor(hv)
 		}
 		return hullOverlayMonitor(hypervisorOrDefault(hv))
-	case *nerdctl:
-		return r.overlayMonitor(RunSpec{GenericBoot: true, Hypervisor: hv})
 	}
 	return false, ""
 }
@@ -162,24 +158,9 @@ func hullRootfsMode(spec RunSpec, hv string) (string, error) {
 // uruncOverlayMonitors are the urunc monitors that boot an overlay root.
 var uruncOverlayMonitors = map[string]bool{"hvi": true, "cloud-hypervisor": true, "qemu": true}
 
-// overlayRoot is whether urunc can build an overlay root under this driver.
-// The rootfs mode is a urunc annotation, which docker does not carry and
-// another shim does not read. urunc builds the disks from an overlayfs
-// snapshot, and refuses a container from any other snapshotter, and it formats
-// them with mke2fs.
-func (n *nerdctl) overlayRoot() OverlayRoot {
-	if n.isDocker() {
-		return OverlayRoot{Why: "docker does not carry the rootfs mode to urunc; use nerdctl"}
-	}
-	if shim := containerdRuntime(); !isUruncShim(shim) {
-		return OverlayRoot{Why: fmt.Sprintf("BRIG_CONTAINERD_RUNTIME=%s is not urunc, which builds the overlay root", shim)}
-	}
-	return uruncHostOverlayRoot()
-}
-
 // uruncHostOverlayRoot is whether this host has what urunc builds an overlay
-// root with, whichever client hands it the container: an overlayfs snapshot,
-// and mke2fs to format the disks.
+// root with. urunc builds the disks from an overlayfs snapshot, and refuses a
+// container from any other snapshotter, and it formats them with mke2fs.
 func uruncHostOverlayRoot() OverlayRoot {
 	if snap, from := containerdSnapshotter(); snap != "overlayfs" {
 		return OverlayRoot{Why: fmt.Sprintf("the containerd snapshotter is %s (%s), and urunc builds the overlay root from overlayfs only", snap, from)}
@@ -190,19 +171,10 @@ func uruncHostOverlayRoot() OverlayRoot {
 	return OverlayRoot{Available: true}
 }
 
-// rootfsMode is the rootfs mode brig hands urunc in the annotation, or "" when
-// it hands none. Like monitor, only a generic boot on nerdctl carries one. A
-// monitor urunc does not run is CanRun's to refuse, and takes no default here.
-func (n *nerdctl) rootfsMode(spec RunSpec) (string, error) {
-	monitor, _ := n.overlayMonitor(spec)
-	return rootfsModeFor(spec, monitor, n.overlayRoot())
-}
-
 // linuxHullRootfsMode is the rootfs mode brig hands urunc through hull on
-// Linux, or "" for urunc's own root. It is nerdctl's decision less the two
-// questions only nerdctl raises, docker and another shim: hull boots urunc
-// alone and carries annotations. A monitor urunc does not run is CanRun's
-// to refuse, and takes no overlay here.
+// Linux, or "" for urunc's own root. hull boots urunc alone and carries the
+// mode as an annotation. A monitor urunc does not run is CanRun's to refuse,
+// and takes no overlay here.
 func linuxHullRootfsMode(spec RunSpec) (string, error) {
 	monitor, _ := linuxHullOverlayMonitor(spec.Hypervisor)
 	return rootfsModeFor(spec, monitor, uruncHostOverlayRoot())
@@ -222,31 +194,13 @@ func linuxHullOverlayMonitor(hv string) (bool, string) {
 	return true, ""
 }
 
-// overlayMonitor is whether the urunc monitor spec runs on takes the overlay
-// root, and why not when it does not.
-func (n *nerdctl) overlayMonitor(spec RunSpec) (bool, string) {
-	m, err := n.monitor(spec)
-	switch {
-	case err != nil:
-		return false, err.Error()
-	case !uruncOverlayMonitors[m]:
-		return false, "urunc's " + orDefault(m, "default") + " monitor takes no overlay root"
-	}
-	return true, ""
-}
-
-// isUruncShim reports whether a BRIG_CONTAINERD_RUNTIME value is a runtime
-// name containerd resolves to the urunc shim. See shimBoundary.
-func isUruncShim(shim string) bool {
-	return strings.HasPrefix(shim, "io.containerd.") && shimBinary(shim) == uruncShimBinary
-}
-
-// containerdSnapshotter is the snapshotter nerdctl unpacks into, and where
-// that answer came from. nerdctl takes it from CONTAINERD_SNAPSHOTTER, then
-// from the snapshotter key of its nerdctl.toml, and uses overlayfs when
-// neither names one. brig passes nerdctl no --snapshotter, and passes hull on
-// Linux this answer, which hull would not find for itself. The runtime bundle
-// sets both the variable and the file, to overlayfs unless the user switched.
+// containerdSnapshotter is the snapshotter hull on Linux unpacks into, and
+// where that answer came from: CONTAINERD_SNAPSHOTTER, then the snapshotter
+// setting of the runtime bundle, the snapshotter key of the nerdctl.toml it
+// installs, and overlayfs, containerd's default, when neither names one. brig
+// passes hull on Linux this answer, which hull would not find for itself. The
+// runtime bundle sets both the variable and the file, to overlayfs unless the
+// user switched.
 func containerdSnapshotter() (snapshotter, from string) {
 	if v := os.Getenv("CONTAINERD_SNAPSHOTTER"); v != "" {
 		return v, "CONTAINERD_SNAPSHOTTER"
@@ -255,12 +209,13 @@ func containerdSnapshotter() (snapshotter, from string) {
 	if v := tomlSnapshotter(path); v != "" {
 		return v, path
 	}
-	return "overlayfs", "nerdctl's default"
+	return "overlayfs", "containerd's default"
 }
 
-// nerdctlToml is the config file nerdctl reads: NERDCTL_TOML, else
-// /etc/nerdctl/nerdctl.toml for root and the one under the user's config
-// directory for anyone else, as nerdctl decides it.
+// nerdctlToml is the file that holds the snapshotter setting of the runtime
+// bundle: NERDCTL_TOML, else /etc/nerdctl/nerdctl.toml for root and the one
+// under the user's config directory for anyone else. Installed bundles write
+// the setting there, so brig reads it where they put it.
 func nerdctlToml() string {
 	if v := os.Getenv("NERDCTL_TOML"); v != "" {
 		return v

@@ -9,20 +9,16 @@ import (
 	"testing"
 )
 
-// kindRuntime is a sandboxRuntime that names its kind, and its binary: bin
-// when set, else the wrapped runtime's own, else one named for the kind.
+// kindRuntime is a sandboxRuntime that names its kind, and its binary: the
+// wrapped runtime's own, else one named for the kind.
 type kindRuntime struct {
 	sandboxRuntime
 	kind string
-	bin  string
 }
 
 func (k kindRuntime) Kind() string { return k.kind }
 
 func (k kindRuntime) Bin() string {
-	if k.bin != "" {
-		return k.bin
-	}
 	if b, ok := k.sandboxRuntime.(interface{ Bin() string }); ok {
 		return b.Bin()
 	}
@@ -36,56 +32,39 @@ func ofKind(rt func() (sandboxRuntime, error), kind string) func() (sandboxRunti
 		if err != nil {
 			return nil, err
 		}
-		return kindRuntime{r, kind, ""}, nil
+		return kindRuntime{r, kind}, nil
 	}
 }
 
-// The managed agent serves hull and rootful nerdctl alone. Any other runtime,
-// docker that brig fell back to included, or none, ends it for good before it
+// The managed agent serves hull alone. Any other runtime, or none, ends it for good before it
 // asks for a lease.
 func TestServeRefusesARuntimeOutsideTheList(t *testing.T) {
 	for _, c := range []struct {
-		kind     string
-		bin      string
-		rootless bool
-		none     bool
-		ok       bool
-		says     string
+		kind string
+		none bool
+		ok   bool
+		says string
 	}{
 		{kind: "hull", ok: true},
-		{kind: "hull", rootless: true, ok: true},
-		{kind: "nerdctl", ok: true},
-		{kind: "nerdctl", rootless: true, says: "rootless nerdctl"},
-		{kind: "docker", says: "docker"},
 		{kind: "podman", says: "podman"},
-		// What the nerdctl adapter reports for a binary not named docker.
-		{kind: "nerdctl", bin: "/usr/bin/podman", says: `a binary named "podman"`},
 		{kind: "", says: "names no kind"},
 		{none: true, says: "no runtime was found"},
 	} {
 		name := c.kind
-		if c.bin != "" {
-			name += " as " + c.bin
-		}
-		if c.rootless {
-			name += " rootless"
-		}
 		if c.none {
 			name = "none"
 		}
 		t.Run(name, func(t *testing.T) {
 			s := newServeEnv(t)
-			rootless := c.rootless
-			s.cfg.rootless = func() bool { return rootless }
 			switch {
 			case c.none:
-				s.cfg.runtime = func() (sandboxRuntime, error) { return nil, errors.New("install nerdctl") }
+				s.cfg.runtime = func() (sandboxRuntime, error) { return nil, errors.New("install hull") }
 			case c.kind == "":
 				s.cfg.runtime = func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return nil }), nil }
 			default:
-				kind, bin := c.kind, c.bin
+				kind := c.kind
 				s.cfg.runtime = func() (sandboxRuntime, error) {
-					return kindRuntime{brigRuntime(func() map[string]bool { return nil }), kind, bin}, nil
+					return kindRuntime{brigRuntime(func() map[string]bool { return nil }), kind}, nil
 				}
 			}
 			if c.ok {
@@ -106,7 +85,7 @@ func TestServeRefusesARuntimeOutsideTheList(t *testing.T) {
 			if !errors.Is(err, ErrNoRestart) {
 				t.Fatalf("err = %v, want one a restart cannot fix", err)
 			}
-			for _, want := range []string{c.says, "a managed host supports hull and rootful nerdctl"} {
+			for _, want := range []string{c.says, "a managed host supports hull"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("the error does not say %q: %v", want, err)
 				}
