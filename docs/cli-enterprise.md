@@ -1249,22 +1249,44 @@ the command started, or one that ignores the signal, can go on running in the
 sandbox until the sandbox stops, and the answer says so. The answer holds the
 last 32 KiB of the output the supervisor kept, with stdout and stderr merged in
 the order they were written, and says when something was cut. The supervisor
-keeps the first 16 MiB of the output and discards the rest, so for a command
+keeps the first 64 MiB of the output and discards the rest, so for a command
 that prints more, the answer ends at that point and not at the end of the
 output. A value of 4 bytes or more that the command prints as it is reads
-`[masked]` there. The output is not streamed to the Control Room while the
-command runs yet.
+`[masked]` there.
+
+The agent also sends the output to the Control Room while the command runs,
+about once a second and at most 1 MiB at a time. It sends what the supervisor
+kept, so the same values read `[masked]`, and the Control Room masks each part
+again. A part ends at a line end where it can. A line that has no end yet, such
+as a prompt, is sent about a second or two later as it is. While the command
+prints nothing, the agent sends an empty part every 30 seconds, as the Control
+Room gives up on an exec whose output it has not heard of for 2 minutes. The
+Control Room stores at most 64 MiB of the output of one exec. Once it says that
+it takes no more, because a limit cut the output or because the exec has ended
+for it, the agent stops sending. The command runs on, and the signed answer
+still ends the exec. When the Control Room cannot take the output for now, the
+agent waits and sends it again. The agent sends output, and the empty parts too,
+only while it holds an unexpired lease that grants `report`, `contain` and
+`manage`. Without one the command runs on and its output falls silent, and after
+2 minutes the Control Room may move the exec to `outcome_unknown`. The signed
+answer still settles it. Once such a lease is held again, the agent goes on from
+where it stopped. When the command ends, the agent sends what is left before it
+answers, for at most 5 seconds. A command that prints faster than the Control
+Room takes output, 512 KiB a second for one host after the first 4 MiB, can end
+with some of its output not sent. The answer holds the last 32 KiB all the same.
 
 An exec survives a restart of the agent. The supervisor runs on, and the next
-agent waits for it and answers. It never runs an exec a second time: one that
+agent waits for it and answers. That agent asks the Control Room how much of the
+output it holds and goes on from there, with what the command printed
+meanwhile. It never runs an exec a second time: one that
 the last agent accepted and did not start is answered failed. Under systemd
 this needs `KillMode=process` in the unit, as by default systemd ends every
 process of the unit when it stops the agent. The supervisor keeps the masked
-output, at most 16 MiB of it, under `exec/` beside the journal. The agent
-deletes it with the journal's lines, a day after the command's `not_after` or
-its answer, whichever is later. It keeps an exec that it has not answered for
-30 days after it accepted it or after the command's `not_after`, whichever is
-later, and for as long as the supervisor runs.
+output, at most 64 MiB of it for each exec, under `exec/` beside the journal.
+The agent deletes it with the journal's lines, a day after the command's
+`not_after` or its answer, whichever is later. It keeps an exec that it has not
+answered for 30 days after it accepted it or after the command's `not_after`,
+whichever is later, and for as long as the supervisor runs.
 
 On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes and their execs
 running. A sandbox that has moved to another deployment loses the routes and the

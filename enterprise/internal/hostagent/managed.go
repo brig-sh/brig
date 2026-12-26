@@ -60,6 +60,7 @@ const (
 type managedClient interface {
 	PollCommandsWith(ctx context.Context, capabilities []string) ([]controlroom.Command, error)
 	PostCommandResult(ctx context.Context, id string, result any) error
+	AppendCommandOutput(ctx context.Context, id string, offset int64, batch []byte) (controlroom.OutputAnswer, error)
 }
 
 // managedResult is the payload of a managed command's result. It has no
@@ -128,7 +129,7 @@ type managedCommander struct {
 	// permitted reports whether the managed gate is open. It is asked before
 	// each poll; while it is closed the loop waits and polls nothing. It is
 	// asked again, from the command's goroutine, once a command holds its
-	// locks.
+	// locks, and before each part of an exec's output is sent.
 	permitted func() bool
 	// signalled reports whether a signal told the agent to stop. The ctx of run
 	// does not say so: it also ends when the main loop does for another reason,
@@ -168,6 +169,8 @@ type managedCommander struct {
 	// supervisor is the command line of the supervisor of an exec, given its
 	// directory and its sandbox, or why this host runs none.
 	supervisor func(dir, sandbox string) ([]string, error)
+	// outputPace is the cadence of the output of a running exec.
+	outputPace outputPace
 
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and

@@ -62,8 +62,9 @@ func claimsExec(raw controlroom.Command) bool {
 // one it holds as accepted, which an earlier agent started, without running
 // it again. The caller holds the sandbox's lock, and exec calls unlock before
 // it waits, so that a kill, a stop or a remove of the sandbox is taken while
-// the command runs. answered is false when the agent is stopping and the exec
-// is left as it is for the next agent.
+// the command runs. The exec's output is sent while exec waits, and the rest of
+// it before exec returns. answered is false when the agent is stopping and the
+// exec is left as it is for the next agent.
 //
 // values are secrets: no error, log line or journal line here may hold one.
 func (m *managedCommander) exec(ctx context.Context, cmd hoststmt.ManagedCommand, seen bool, values controlroom.EnvValues, entry managedEntry, record managedRecord, unlock func()) (res managedResult, answered bool) {
@@ -100,6 +101,10 @@ func (m *managedCommander) exec(ctx context.Context, cmd hoststmt.ManagedCommand
 		}
 	}
 	unlock()
+	out := m.sendOutput(ctx, cmd.Command, dir, seen)
+	// Before the caller posts the result, which settles the command: the
+	// deployment takes no output after it.
+	defer out.finish()
 	return m.awaitExec(ctx, dir, record)
 }
 
