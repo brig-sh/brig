@@ -185,7 +185,10 @@ func (c *Config) Refusal() error {
 			return err
 		}
 	}
-	return c.routeStoreRefusal(c.checkRouteStore())
+	if err := c.routeStoreRefusal(c.checkRouteStore()); err != nil {
+		return err
+	}
+	return c.workspaceRefusal()
 }
 
 // TargetOf is the Brigfile target this run was resolved from, and false on a
