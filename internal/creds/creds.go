@@ -109,6 +109,13 @@ type Options struct {
 // configuration its author wrote deliberately, and second-guessing it would
 // refuse a perfectly good value that merely looks like a reference.
 func admit(t profile.Profile, name, value string, fromEnv bool, opt Options) (string, bool) {
+	return Admit(t, name, value, fromEnv, opt)
+}
+
+// Admit is the pair of guards Bind applies to every value, for a caller that
+// hands the guest a variable no binding names: `brig sh --pass-env`. One rule, so
+// a name the profile denies is denied on every path into the guest.
+func Admit(t profile.Profile, name, value string, fromEnv bool, opt Options) (string, bool) {
 	if t.Denied(name) && !opt.AllowDenied {
 		n := notice.Newf("not forwarding %s: it is on the %s denylist", name, t.Name)
 		if profile.Billing(name) {

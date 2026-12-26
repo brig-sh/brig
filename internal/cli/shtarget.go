@@ -54,6 +54,11 @@ func shTarget(verb string, opts options, tail []string, wantJSON bool) error {
 	cfg, ref := at.cfg, at.ref
 	cfg.TTY = opts.ttyMode
 	cfg.ExecUser, cfg.ExecCwd = opts.user, opts.cwd
+	// Refused for every target, before the policy source is asked.
+	cfg.ExecEnv = opts.env
+	if err := cfg.ExecEnvRefusal(); err != nil {
+		return err
+	}
 	if err := askPolicySource(cfg, ref); err != nil {
 		return err
 	}

@@ -282,6 +282,47 @@ The command does not start, and `brig sh` exits `1`, in these cases:
 These were checked on hull. `brig run`, and every verb but `sh` and `exec`, refuse both
 flags as a usage error.
 
+`--pass-env` passes the command a variable from Brig's own environment, beside what
+the session binds. It takes a name and stands between `sh` and the ref. Repeat
+it for more than one variable:
+
+```bash
+API_URL=https://staging.example.com brig sh --pass-env API_URL claude ./check.sh
+```
+
+Brig reads the value from its environment when the line runs, and hands it to
+that command only: the agent, and a later `brig sh`, are not given it. The
+command starts from a login shell, which first runs the profile files of the
+guest home. Code the agent left in one of them can read the value and keep it.
+The value goes to
+the runtime in its environment, so only the name is on a command line, unless
+`BRIG_ENV_ARGV=1` is set. With that set, the warning of the run names the
+variable.
+
+`--pass-env` hands the guest what you name, so treat a credential you pass this
+way as one the sandbox holds. It is refused, and the command does not run, in
+these cases:
+
+| Refused | Why |
+| --- | --- |
+| `NAME=value` | the value would be on Brig's own command line. This one is a usage error |
+| a name that is unset or empty in Brig's environment | the command would run without what the line asked for |
+| a name on the profile's `deny` list | as for a forwarded variable. `BRIG_ALLOW_DENIED=1` applies here too |
+| a value that looks like an unresolved secret reference | as for a forwarded variable. `BRIG_ALLOW_REFS=1` applies here too |
+| a name the session sets | the command gets the session's value |
+| a name the profile binds and a policy of the run keeps on the host | such as a secret a route brokers |
+| `GH_TOKEN` or `GITHUB_TOKEN` under a route to GitHub | the route keeps the token on the host. `BRIG_FORWARD_GITHUB_TOKEN=1` applies here too |
+| a variable that selects another AWS or Google identity, under a route that vends one | the same names a run refuses from the profile |
+| `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable | Brig passes these on the runtime's command line, and yours name host paths. Set one inside the command |
+| a `BRIG_` name | those are Brig's own |
+| a `HULL_TELEMETRY_` name | Brig sets those on its call to hull. Set one inside the command |
+| `--target` | the approval of a target lists the host variables its run reads |
+
+Brig makes these refusals before anything boots, with one exception. The names
+Brig adds to connect the guest to a route or an MCP server, such as
+`GIT_CONFIG_COUNT`, are known only once the sandbox is up, and are refused then.
+A name in the `guest.env` of a route is refused before the boot.
+
 ```bash
 brig sh --target dev [--session <name>] [-f <path>] [-- command...]
 ```
@@ -1396,7 +1437,7 @@ the agent.
 | Position | Flags |
 | --- | --- |
 | Global | `--verbose`, `-q`/`--quiet`, `--json` |
-| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--isolation`, `--publish` and `--json` |
+| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--pass-env`, `--isolation`, `--publish` and `--json` |
 
 Brig refuses any other flag in the global position by name:
 
@@ -1458,6 +1499,7 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `--no-tty` | (none) | off | run the agent or the command on plain pipes, even at a terminal. Without either flag, Brig uses a guest terminal when its stdin and stdout are both terminals, and for `brig sh` with no command when its stdin is a terminal |
 | `--user USER` | a guest user, optionally `USER:GROUP` | the image's own user | with `sh` and `exec`: run the command as this guest user. No other verb takes it. See [`brig sh`](#brig-sh) |
 | `--workdir DIR` | an absolute guest directory | the project, or the guest home | with `sh` and `exec`: run the command in this guest directory. No other verb takes it |
+| `--pass-env NAME` | the name of a variable in Brig's environment | nothing added | with `sh` and `exec`: give the command this variable, beside what the session binds. Repeatable. No other verb takes it, and `--target` refuses it. See [`brig sh`](#brig-sh) |
 | `--offline` | (none) | off | shorthand for `--network offline`: the agent runs with its guest home, and nothing leaves the sandbox. Refused together with a different `--network` value. `pi` has its own `--offline`, which Brig reads first, so `brig run pi -- --offline` is how to pass it through |
 | `--isolation MODE` | `microvm` | off | require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container`, an `unknown` boundary and docker are all refused, and the refusal names the setting to change. It has no variable and no profile field, so nothing a run inherits can weaken it. It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `container` is not a value: a shim that shares the host kernel is refused without being asked. See [Exit 7 cases](#exit-7-cases) |
 | `--publish PORT` | `3000`, `8080:80`, `127.0.0.1:8080:80`, `5353:53/udp` | nothing published | open a guest port on the host. Repeatable. Binds to `127.0.0.1` unless the address says otherwise. There is no `-p`, which stays the agent's flag. See [`brig network`](#brig-network) |
@@ -1764,8 +1806,9 @@ each of these does with the credential in the guest.
 | `BRIG_SECRET_STORE_PREFIX` (global only) | (none) | begins every secret id Brig writes to a remote store. Required with `gcp-secret-manager`, and each host needs a prefix of its own: hosts that share one share a host record and a login. Lower-case letters and digits, from a letter, at most 40 bytes. It holds no `-`: Brig adds one after it, which keeps the ids of two prefixes apart. Any other value is refused |
 
 Brig reads these from its own environment. A run does not forward them into
-a guest unless you name one in `BRIG_FORWARD_ENV` or a profile's `env:`. A
-Brigfile approval does not cover them.
+a guest unless you name one in `BRIG_FORWARD_ENV` or a profile's `env:`.
+`brig sh --pass-env` refuses a `BRIG_` name. A Brigfile approval does not cover
+them.
 
 ### Image verification
 
