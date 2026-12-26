@@ -24,11 +24,24 @@ type runReport struct {
 	Hostname bool `json:"hostname"`
 }
 
+// budgetReport is which resource budgets a hull says a sandbox it boots
+// has enforced, as `hull version --json` would print it under
+// capabilities.budgets. No hull prints the section yet. A key this hull does
+// not print reads as false, so a hull that adds the section one budget at a
+// time is never read as enforcing one it did not name.
+type budgetReport struct {
+	Tasks       bool `json:"tasks"`
+	Disk        bool `json:"disk"`
+	StdoutBytes bool `json:"stdoutBytes"`
+	WallTime    bool `json:"wallTime"`
+}
+
 // hullReport is capabilities as a hull printed it. A section is nil when the
 // hull printed none, which is every hull older than that section.
 type hullReport struct {
 	Gateway *gatewayReport `json:"gateway"`
 	Run     *runReport     `json:"run"`
+	Budgets *budgetReport  `json:"budgets"`
 }
 
 // hullReports holds what each hull binary answered: a *hullReport, empty for
@@ -86,6 +99,22 @@ func runReportOf(bin string) (*runReport, bool) {
 		return nil, false
 	}
 	return r.Run, true
+}
+
+// budgetReportOf returns which budgets the hull at bin says it enforces, and
+// false when that hull has no such report. False is every hull today, and
+// every hull whose `version --json` fails, does not answer in time or prints
+// something that is not the document: none of those confirm a budget.
+//
+// It waits the short wait of the run report, not a probe's: `brig info` asks
+// it on every call and `brig --verbose run` before each boot, and a late
+// answer costs only the row, which then says no budget.
+func budgetReportOf(bin string) (*budgetReport, bool) {
+	r, ok := hullReportWithin(bin, runReportTimeout)
+	if !ok || r.Budgets == nil {
+		return nil, false
+	}
+	return r.Budgets, true
 }
 
 // hullReportWithin asks the hull at bin for its capabilities once, and keeps

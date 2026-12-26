@@ -65,3 +65,6 @@ func TestEachVerbLooksAtTheProjectsGitOrDoesNot(t *testing.T) {
 		})
 	}
 }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (r *listedRuntime) Budgets(runtime.RunSpec) []runtime.Budget { return nil }

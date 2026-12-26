@@ -111,6 +111,14 @@ An older hull refuses the flag as unknown, so it boots with its own default
 name. This question waits a few seconds at most, since a run that asks no
 gateway question should not wait on a probe's timeout.
 
+The same report says which resource budgets a sandbox has enforced, under
+`capabilities.budgets`: `tasks`, `disk`, `stdoutBytes` and `wallTime`, each
+true or false. No hull prints that section yet, so Brig reports no budget on
+hull. A hull whose `version --json` fails, prints something else, or has no
+`capabilities.budgets` also reports none, and a key the section leaves out
+is a budget the hull does not enforce. nerdctl reports none. `brig info`
+names the answer in its `BUDGETS` row.
+
 The name is the sandbox name without `brig-`, then 8 hex digits of an HMAC of
 the sandbox name and the guest home. A sandbox name with nothing left once
 `brig-` and the characters a host name cannot carry are gone gives
@@ -392,6 +400,7 @@ Brig asks the runtime few questions about itself:
 | is this hull at least the release Brig needs, and can it pin a digest? Asked once per command | `hull --version` |
 | does this hull enforce a policy? | `version --json`, and `network-gateway --help` on a hull with no capability report. See [Egress policy answers](#egress-policy-answers) |
 | does this hull route `brig.internal`? | `version --json`, and on a hull with no capability report whether `network-gateway --help` lists `--divert`. See [Route mode answers](#route-mode-answers) |
+| which resource budgets does this hull enforce? Asked by `brig info` and the envelope of `brig --verbose run` | `version --json`, under `capabilities.budgets`. No report means no budget |
 
 On an old build, Brig refuses a hull release older than the one it needs,
 and otherwise drops one feature at a time:

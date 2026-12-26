@@ -2493,6 +2493,11 @@ The guarantee is about reachability, not resources. An isolated sandbox
 costs one more network on the host. `brig rm --all`
 prunes them.
 
+Brig bounds a sandbox's memory and CPU count, and the ulimits a profile sets
+on hull on macOS. It bounds no task count, disk use, stdout volume or wall
+time for the sandbox as a whole. `brig info` names, in its `BUDGETS` row, the
+budgets the runtime enforces. On hull and nerdctl that is none today.
+
 Brig does not promise that one sandbox cannot reach another under a `shared`
 network. A sandbox gets `shared` in these cases:
 

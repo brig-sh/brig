@@ -866,3 +866,6 @@ func TestTheRestartLineAsksTheRuntimeOnceForEachAnswer(t *testing.T) {
 		t.Errorf("one restart warning asked the runtime %d times, want at most 2", counted.asked)
 	}
 }
+
+// Budgets answers the envelope's BUDGETS row: none, as every runtime does today.
+func (reportRuntime) Budgets(runtime.RunSpec) []runtime.Budget { return nil }
