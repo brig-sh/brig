@@ -90,6 +90,21 @@ func TestNerdctlProbeHonoursCtx(t *testing.T) {
 	}
 }
 
+// The same rule on hull. The bound is under the agent call's own deadline, so
+// a probe that ignores its context fails here.
+func TestHullProbeHonoursCtx(t *testing.T) {
+	h := &hull{bin: scriptBin(t, "hull", "exec sleep 30")}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if h.Probe(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"/bin/true"}}) {
+		t.Error("a probe cut off by its context said the guest answered")
+	}
+	if took := time.Since(start); took > agentCallTimeout/2 {
+		t.Errorf("Probe took %s with a 200ms context", took)
+	}
+}
+
 func assertOutputBounded(t *testing.T, rt interface {
 	Output(ExecSpec) (string, error)
 }) {
