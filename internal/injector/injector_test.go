@@ -1297,8 +1297,10 @@ func TestACallThatStopsTheIdleBrokerWaitsForItToExit(t *testing.T) {
 			return 200, `{"pid":1}`
 		case "/stop":
 			time.AfterFunc(200*time.Millisecond, func() {
-				_ = os.Remove(filepath.Join(dir, PIDName))
+				// The caller returns as soon as the pidfile is gone, so the exit is
+				// recorded before the file goes.
 				exited.Store(true)
+				_ = os.Remove(filepath.Join(dir, PIDName))
 			})
 			return 200, `{"stopping":true}`
 		}
