@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/egress"
 )
 
@@ -87,7 +88,7 @@ func TestEgressSpecIgnoresOrderAndKeepsSides(t *testing.T) {
 
 func TestOrphanTables(t *testing.T) {
 	listing := "table inet brig_egress_claude-a\ntable inet brig_egress_claude-b\n" +
-		"table inet firewalld\ntable ip nat\n"
+		"table inet firewalld\ntable ip nat\ntable inet " + egress.ProbeTable + "\n"
 	got := orphanTables(listing, map[string]bool{"brig-claude-a": true})
 	if len(got) != 1 || got[0] != "brig_egress_claude-b" {
 		t.Errorf("orphanTables = %q", got)
@@ -348,36 +349,93 @@ func TestPruneLeavesASandboxThatBootedSince(t *testing.T) {
 	}
 }
 
-// The probe runs nft in the namespace. An nft that refuses there refuses the
-// boot with what it said.
-func TestNerdctlRefusesWhenNFTFailsInTheNamespace(t *testing.T) {
-	d := newNerdctlDouble(t)
+// kernelWithoutInet puts a kernel without nftables' inet family under nerdctl: a rootless
+// namespace that nsenter enters, and an nft that lists tables and refuses an
+// inet table, as a kernel without CONFIG_NF_TABLES_INET does. It logs every
+// script it is handed to the file it returns.
+func kernelWithoutInet(t *testing.T) (scripts string) {
+	t.Helper()
 	state := t.TempDir()
 	if err := os.WriteFile(filepath.Join(state, "child_pid"), []byte("4242\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("ROOTLESSKIT_STATE_DIR", state)
 	bin := t.TempDir()
+	scripts = filepath.Join(bin, "scripts")
 	for name, sh := range map[string]string{
 		"nsenter": "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
-		"nft":     "#!/bin/sh\necho 'Error: Could not process rule: Operation not permitted' >&2\nexit 1\n",
+		"nft": "#!/bin/sh\n[ \"$1\" = list ] && exit 0\n" +
+			"tee -a '" + scripts + "' | grep -q '^add table inet ' &&\n" +
+			"  { echo 'Error: Could not process rule: Operation not supported' >&2; exit 1; }\n" +
+			"exit 0\n",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(sh), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return scripts
+}
+
+// The probe runs nft in the namespace. An nft that refuses there refuses the
+// boot with what it said. The nft here is a kernel without the inet family: it lists tables,
+// and refuses an inet table. `nft list tables` was the probe then, and passed.
+func TestNerdctlRefusesWhenNFTFailsInTheNamespace(t *testing.T) {
+	d := newNerdctlDouble(t)
+	kernelWithoutInet(t)
 	err := (&nerdctl{bin: d.bin}).Run(RunSpec{Name: "brig-s", Image: "img", Net: "isolated",
 		Egress: Egress{Default: "deny"}})
 	var ce *CapabilityError
 	if !errors.As(err, &ce) || ce.State != Unknown {
 		t.Fatalf("want a capability refusal, got %v", err)
 	}
-	if msg := err.Error(); !strings.Contains(msg, "list tables` failed") || !strings.Contains(msg, "Operation not permitted") {
-		t.Errorf("the refusal does not name the probe and what nft said: %v", err)
+	if msg := err.Error(); !strings.Contains(msg, "nft -f -` could not install a scratch copy") ||
+		!strings.Contains(msg, "Operation not supported") || !strings.Contains(msg, "CONFIG_NF_TABLES_INET") {
+		t.Errorf("the refusal does not name the probe, what nft said and the kernel: %v", err)
 	}
 	if strings.Contains(d.calls(), "run ") {
 		t.Errorf("a refused boot reached `nerdctl run`: %q", d.calls())
+	}
+}
+
+// brig policy check asks the probe the boot asks, so on a kernel without the inet family it
+// refuses the egress rules and an endpoint route as the run does, with the
+// same words, where it said enforced. The probe hands nft the scratch table
+// and its deletion in one script, so nothing is left in the namespace.
+func TestCheckProbesTheTableTheBootInstalls(t *testing.T) {
+	d := newNerdctlDouble(t)
+	scripts := kernelWithoutInet(t)
+	n := &nerdctl{bin: d.bin}
+	for name, c := range map[string]struct {
+		err  error
+		prop Property
+	}{
+		"egress":   {n.ProbeEgress(Egress{Default: "deny"}), EgressPolicy},
+		"endpoint": {n.ProbeBrigInternal(), RouteModeProperty(v1alpha1.ModeEndpoint)},
+	} {
+		var ce *CapabilityError
+		if !errors.As(c.err, &ce) || ce.State != Unknown || ce.Property != c.prop {
+			t.Errorf("%s: want unknown for %s, got %v", name, c.prop, c.err)
+			continue
+		}
+		if !strings.Contains(c.err.Error(), "Operation not supported") {
+			t.Errorf("%s: the refusal does not quote nft: %v", name, c.err)
+		}
+	}
+	blob, err := os.ReadFile(scripts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(string(blob), "delete table inet "+egress.ProbeTable+"\n") {
+		t.Errorf("the probe's script does not end by deleting its table:\n%s", blob)
+	}
+	if strings.Contains(d.calls(), "run ") {
+		t.Errorf("a probe reached `nerdctl run`: %q", d.calls())
+	}
+	// docker is refused by the capability table, and nothing of brig's goes
+	// on its bridges to probe.
+	if err := (&nerdctl{bin: "/usr/bin/docker"}).ProbeEgress(Egress{Default: "deny"}); err != nil {
+		t.Errorf("docker was probed: %v", err)
 	}
 }
 
