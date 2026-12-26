@@ -14,6 +14,7 @@ import (
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/buildinfo"
+	"github.com/brig-sh/brig/internal/hullstub"
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -1140,6 +1141,33 @@ func egressEnforced(t *testing.T) {
 	})
 }
 
+// onEachRuntime runs body once on each runtime brig drives on Linux, each
+// named by BRIG_RUNTIME and a stub that succeeds at every command. check asks
+// the runtime even for a test that is about something else, and left alone
+// it asks whatever docker or nerdctl the host running the test has on PATH:
+// the result then turns on that host, and hull, the default, is never asked.
+// Off Linux the hull stub is read as the macOS hull, which these tests do not
+// turn on either.
+func onEachRuntime(t *testing.T, body func(t *testing.T)) {
+	t.Helper()
+	for _, kind := range []string{"nerdctl", "hull"} {
+		t.Run(kind, func(t *testing.T) {
+			script := "#!/bin/sh\nexit 0\n"
+			if kind == "hull" {
+				script = hullstub.Linux(script)
+			}
+			bin := filepath.Join(t.TempDir(), kind)
+			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("BRIG_RUNTIME", kind)
+			t.Setenv("BRIG_RUNTIME_BIN", bin)
+			t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
+			body(t)
+		})
+	}
+}
+
 // loadTestProfiles points the profile registry at a fresh, empty directory
 // and loads it, so a test sees only the built-ins (claude-code, ubuntu, ...)
 // with nothing left over from another test.
@@ -1299,46 +1327,48 @@ func TestAttachAcceptsASlugCleanSessionName(t *testing.T) {
 // Holding the readers to the same rule would print a binding in ls that
 // nothing could then inspect or remove.
 func TestDetachAndCheckAcceptASessionNameAttachWouldRefuse(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("BRIG_POLICY_DIR", dir)
-	writePolicyFile(t, dir, "no-net", noNetBody)
-	loadTestProfiles(t)
-	// Written directly: attach is exactly what will not produce this.
-	var a policy.Attachments
-	a.AttachToSession("no-net", "claude-code", "My Work")
-	if err := a.Save(dir); err != nil {
-		t.Fatal(err)
-	}
+	onEachRuntime(t, func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("BRIG_POLICY_DIR", dir)
+		writePolicyFile(t, dir, "no-net", noNetBody)
+		loadTestProfiles(t)
+		// Written directly: attach is exactly what will not produce this.
+		var a policy.Attachments
+		a.AttachToSession("no-net", "claude-code", "My Work")
+		if err := a.Save(dir); err != nil {
+			t.Fatal(err)
+		}
 
-	// The listing names it, so the listing's own spelling has to work.
-	listed, err := captureStdout(t, listPolicies)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(listed, "claude-code -n My Work") {
-		t.Fatalf("the listing does not name the binding: %q", listed)
-	}
+		// The listing names it, so the listing's own spelling has to work.
+		listed, err := captureStdout(t, listPolicies)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(listed, "claude-code -n My Work") {
+			t.Fatalf("the listing does not name the binding: %q", listed)
+		}
 
-	seen, err := captureStdout(t, func() error {
-		return checkPolicy([]string{"claude-code", "-n", "My Work"})
+		seen, err := captureStdout(t, func() error {
+			return checkPolicy([]string{"claude-code", "-n", "My Work"})
+		})
+		if err != nil {
+			t.Fatalf("check could not inspect a recorded binding: %v", err)
+		}
+		if !strings.Contains(seen, "no-net") {
+			t.Errorf("check did not report the recorded binding: %q", seen)
+		}
+
+		if err := detachPolicy([]string{"no-net", "claude-code", "-n", "My Work"}); err != nil {
+			t.Fatalf("detach could not remove a recorded binding: %v", err)
+		}
+		after, err := policy.LoadAttachments(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(after.Sessions) != 0 {
+			t.Errorf("the binding survived detach: %+v", after.Sessions)
+		}
 	})
-	if err != nil {
-		t.Fatalf("check could not inspect a recorded binding: %v", err)
-	}
-	if !strings.Contains(seen, "no-net") {
-		t.Errorf("check did not report the recorded binding: %q", seen)
-	}
-
-	if err := detachPolicy([]string{"no-net", "claude-code", "-n", "My Work"}); err != nil {
-		t.Fatalf("detach could not remove a recorded binding: %v", err)
-	}
-	after, err := policy.LoadAttachments(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(after.Sessions) != 0 {
-		t.Errorf("the binding survived detach: %+v", after.Sessions)
-	}
 }
 
 // -n given but empty -- a literal `-n ""`, or `-n "$SESSION"` with an
@@ -1790,21 +1820,23 @@ func TestCheckSaysWhereThePolicyIsEnforced(t *testing.T) {
 // what cannot be enforced, the note is noise -- there is nothing to read as
 // a verdict in the first place.
 func TestCheckOmitsTheNoteWhenThereIsNothingToMisread(t *testing.T) {
-	t.Setenv("BRIG_POLICY_DIR", t.TempDir())
-	loadTestProfiles(t)
+	onEachRuntime(t, func(t *testing.T) {
+		t.Setenv("BRIG_POLICY_DIR", t.TempDir())
+		loadTestProfiles(t)
 
-	nothingBound, err := captureStdout(t, func() error { return checkPolicy([]string{"claude-code"}) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(nothingBound, policy.EnforcementNote) {
-		t.Errorf("the note was printed with nothing bound: %q", nothingBound)
-	}
+		nothingBound, err := captureStdout(t, func() error { return checkPolicy([]string{"claude-code"}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(nothingBound, policy.EnforcementNote) {
+			t.Errorf("the note was printed with nothing bound: %q", nothingBound)
+		}
 
-	refused, _ := captureStdout(t, func() error { return checkPolicy([]string{"ubuntu"}) })
-	if strings.Contains(refused, policy.EnforcementNote) {
-		t.Errorf("the note was printed beside a refusal: %q", refused)
-	}
+		refused, _ := captureStdout(t, func() error { return checkPolicy([]string{"ubuntu"}) })
+		if strings.Contains(refused, policy.EnforcementNote) {
+			t.Errorf("the note was printed beside a refusal: %q", refused)
+		}
+	})
 }
 
 func TestCheckListsTheEffectivePolicies(t *testing.T) {
@@ -1901,64 +1933,68 @@ func TestCheckFollowsTheSlugTheRunUses(t *testing.T) {
 // something can inspect and remove -- and says what it is, rather than
 // letting the name read as rules in force.
 func TestCheckNamesARecordedRowNoRunReaches(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("BRIG_POLICY_DIR", dir)
-	writePolicyFile(t, dir, "no-net", noNetBody)
-	loadTestProfiles(t)
-	var a policy.Attachments
-	a.AttachToSession("no-net", "claude-code", "My Work")
-	if err := a.Save(dir); err != nil {
-		t.Fatal(err)
-	}
+	onEachRuntime(t, func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("BRIG_POLICY_DIR", dir)
+		writePolicyFile(t, dir, "no-net", noNetBody)
+		loadTestProfiles(t)
+		var a policy.Attachments
+		a.AttachToSession("no-net", "claude-code", "My Work")
+		if err := a.Save(dir); err != nil {
+			t.Fatal(err)
+		}
 
-	var out string
-	warning := captureStderr(t, func() {
-		var err error
-		out, err = captureStdout(t, func() error {
-			return checkPolicy([]string{"claude-code", "-n", "My Work"})
+		var out string
+		warning := captureStderr(t, func() {
+			var err error
+			out, err = captureStdout(t, func() error {
+				return checkPolicy([]string{"claude-code", "-n", "My Work"})
+			})
+			if err != nil {
+				t.Errorf("check could not inspect a recorded binding: %v", err)
+			}
 		})
-		if err != nil {
-			t.Errorf("check could not inspect a recorded binding: %v", err)
+		if !strings.Contains(out, "no-net") {
+			t.Errorf("check did not report the recorded binding: %q", out)
+		}
+		if !strings.Contains(warning, "no run reaches") {
+			t.Errorf("check did not say the row is unreachable: %q", warning)
+		}
+		if !strings.Contains(warning, "my-work") {
+			t.Errorf("the warning does not name the session a run would start: %q", warning)
 		}
 	})
-	if !strings.Contains(out, "no-net") {
-		t.Errorf("check did not report the recorded binding: %q", out)
-	}
-	if !strings.Contains(warning, "no run reaches") {
-		t.Errorf("check did not say the row is unreachable: %q", warning)
-	}
-	if !strings.Contains(warning, "my-work") {
-		t.Errorf("the warning does not name the session a run would start: %q", warning)
-	}
 }
 
 // A name with no usable character in it slugs to nothing, so no session
 // starts from it at all. The warning has to say that, rather than report the
 // empty slug as a session a run would reach.
 func TestCheckNamesARowUnderAnUnusableName(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("BRIG_POLICY_DIR", dir)
-	writePolicyFile(t, dir, "no-net", noNetBody)
-	loadTestProfiles(t)
-	var a policy.Attachments
-	a.AttachToSession("no-net", "claude-code", "!!!")
-	if err := a.Save(dir); err != nil {
-		t.Fatal(err)
-	}
+	onEachRuntime(t, func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("BRIG_POLICY_DIR", dir)
+		writePolicyFile(t, dir, "no-net", noNetBody)
+		loadTestProfiles(t)
+		var a policy.Attachments
+		a.AttachToSession("no-net", "claude-code", "!!!")
+		if err := a.Save(dir); err != nil {
+			t.Fatal(err)
+		}
 
-	warning := captureStderr(t, func() {
-		if _, err := captureStdout(t, func() error {
-			return checkPolicy([]string{"claude-code", "-n", "!!!"})
-		}); err != nil {
-			t.Errorf("check could not inspect a recorded binding: %v", err)
+		warning := captureStderr(t, func() {
+			if _, err := captureStdout(t, func() error {
+				return checkPolicy([]string{"claude-code", "-n", "!!!"})
+			}); err != nil {
+				t.Errorf("check could not inspect a recorded binding: %v", err)
+			}
+		})
+		if !strings.Contains(warning, "no usable characters") {
+			t.Errorf("the warning does not say why nothing reaches the row: %q", warning)
+		}
+		if strings.Contains(warning, `starts ""`) {
+			t.Errorf("the warning names the empty slug as a session: %q", warning)
 		}
 	})
-	if !strings.Contains(warning, "no usable characters") {
-		t.Errorf("the warning does not say why nothing reaches the row: %q", warning)
-	}
-	if strings.Contains(warning, `starts ""`) {
-		t.Errorf("the warning names the empty slug as a session: %q", warning)
-	}
 }
 
 // A row no run reaches cannot fail the command. check's exit status is its
@@ -1968,60 +2004,64 @@ func TestCheckNamesARowUnderAnUnusableName(t *testing.T) {
 // is TestCheckFailsWhenABoundPolicyDoesNotExist, where the binding is one a
 // run really carries and the failure is the point.
 func TestCheckDoesNotFailOnAStrayRowThatDoesNotLoad(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("BRIG_POLICY_DIR", dir)
-	loadTestProfiles(t)
-	// No policy file for it: the name is recorded and loads under nothing.
-	var a policy.Attachments
-	a.AttachToSession("ghost", "claude-code", "My Work")
-	if err := a.Save(dir); err != nil {
-		t.Fatal(err)
-	}
+	onEachRuntime(t, func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("BRIG_POLICY_DIR", dir)
+		loadTestProfiles(t)
+		// No policy file for it: the name is recorded and loads under nothing.
+		var a policy.Attachments
+		a.AttachToSession("ghost", "claude-code", "My Work")
+		if err := a.Save(dir); err != nil {
+			t.Fatal(err)
+		}
 
-	var out string
-	warning := captureStderr(t, func() {
-		var err error
-		out, err = captureStdout(t, func() error {
-			return checkPolicy([]string{"claude-code", "-n", "My Work"})
+		var out string
+		warning := captureStderr(t, func() {
+			var err error
+			out, err = captureStdout(t, func() error {
+				return checkPolicy([]string{"claude-code", "-n", "My Work"})
+			})
+			if err != nil {
+				t.Errorf("a row no run reaches failed the command: %v", err)
+			}
 		})
-		if err != nil {
-			t.Errorf("a row no run reaches failed the command: %v", err)
+		if !strings.Contains(out, "ghost") {
+			t.Errorf("check did not name the recorded row: %q", out)
+		}
+		if !strings.Contains(warning, "no run reaches") {
+			t.Errorf("check did not say the row is unreachable: %q", warning)
 		}
 	})
-	if !strings.Contains(out, "ghost") {
-		t.Errorf("check did not name the recorded row: %q", out)
-	}
-	if !strings.Contains(warning, "no run reaches") {
-		t.Errorf("check did not say the row is unreachable: %q", warning)
-	}
 }
 
 // The remedy the warning prints is for one row, so with one row it is a line
 // to run rather than a template to edit.
 func TestTheStrayWarningNamesThePolicyToDetach(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("BRIG_POLICY_DIR", dir)
-	writePolicyFile(t, dir, "no-net", noNetBody)
-	loadTestProfiles(t)
-	var a policy.Attachments
-	a.AttachToSession("no-net", "claude-code", "My Work")
-	if err := a.Save(dir); err != nil {
-		t.Fatal(err)
-	}
+	onEachRuntime(t, func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("BRIG_POLICY_DIR", dir)
+		writePolicyFile(t, dir, "no-net", noNetBody)
+		loadTestProfiles(t)
+		var a policy.Attachments
+		a.AttachToSession("no-net", "claude-code", "My Work")
+		if err := a.Save(dir); err != nil {
+			t.Fatal(err)
+		}
 
-	warning := captureStderr(t, func() {
-		if _, err := captureStdout(t, func() error {
-			return checkPolicy([]string{"claude-code", "-n", "My Work"})
-		}); err != nil {
-			t.Error(err)
+		warning := captureStderr(t, func() {
+			if _, err := captureStdout(t, func() error {
+				return checkPolicy([]string{"claude-code", "-n", "My Work"})
+			}); err != nil {
+				t.Error(err)
+			}
+		})
+		if !strings.Contains(warning, `detach no-net claude-code -n "My Work"`) {
+			t.Errorf("the warning does not give the line that removes the row: %q", warning)
+		}
+		if strings.Contains(warning, "<policy>") {
+			t.Errorf("the warning kept the placeholder with one row to name: %q", warning)
 		}
 	})
-	if !strings.Contains(warning, `detach no-net claude-code -n "My Work"`) {
-		t.Errorf("the warning does not give the line that removes the row: %q", warning)
-	}
-	if strings.Contains(warning, "<policy>") {
-		t.Errorf("the warning kept the placeholder with one row to name: %q", warning)
-	}
 }
 
 func TestCheckFailsOnAShellProfile(t *testing.T) {
@@ -2064,11 +2104,13 @@ func TestCheckRejectsAnEmptySessionName(t *testing.T) {
 }
 
 func TestCheckCmdDispatch(t *testing.T) {
-	t.Setenv("BRIG_POLICY_DIR", t.TempDir())
-	loadTestProfiles(t)
-	if err := policyCmd([]string{"check", "claude-code"}); err != nil {
-		t.Errorf("policy check dispatch failed: %v", err)
-	}
+	onEachRuntime(t, func(t *testing.T) {
+		t.Setenv("BRIG_POLICY_DIR", t.TempDir())
+		loadTestProfiles(t)
+		if err := policyCmd([]string{"check", "claude-code"}); err != nil {
+			t.Errorf("policy check dispatch failed: %v", err)
+		}
+	})
 }
 
 const noNetEnvelope = "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\n" +

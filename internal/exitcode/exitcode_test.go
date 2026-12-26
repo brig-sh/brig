@@ -39,6 +39,9 @@ func TestOfClassifiesEachErrorClass(t *testing.T) {
 		{"a credential failure", &creds.MissingSecretsError{}, Credentials},
 		{"a run path that cannot enforce a property", capabilityRefusal(runtime.CannotEnforce), 7},
 		{"a run path whose answer is unknown", capabilityRefusal(runtime.Unknown), 7},
+		// The class is the type's on any run path, hull's too.
+		{"a hull run path that cannot enforce a property", hullCapabilityRefusal(runtime.CannotEnforce), 7},
+		{"a hull run path whose answer is unknown", hullCapabilityRefusal(runtime.Unknown), 7},
 		{"a target run with no approval", &wrap.ApprovalRequiredError{Err: errors.New("approve it")}, Approval},
 		{"a wrapped approval refusal keeps its class",
 			wrapped(&wrap.ApprovalRequiredError{Err: errors.New("approve it")}), Approval},
@@ -46,8 +49,10 @@ func TestOfClassifiesEachErrorClass(t *testing.T) {
 		{"a wrapped verify failure keeps its class",
 			wrapped(&wrap.VerifyRefusedError{Err: errors.New("mismatch")}), Verify},
 		{"a wrapped capability refusal keeps its class", wrapped(capabilityRefusal(runtime.CannotEnforce)), 7},
+		{"a wrapped hull capability refusal keeps its class", wrapped(hullCapabilityRefusal(runtime.CannotEnforce)), 7},
 		// The class is the type. A message that reads like the refusal is not one.
 		{"the refusal's words without its type", errors.New(capabilityRefusal(runtime.CannotEnforce).Error()), Failure},
+		{"a hull refusal's words without its type", errors.New(hullCapabilityRefusal(runtime.CannotEnforce).Error()), Failure},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -64,18 +69,38 @@ func capabilityRefusal(state runtime.Capability) error {
 		Why: "the container network is not filtered", Remedy: "Detach the policy"}
 }
 
+func hullCapabilityRefusal(state runtime.Capability) error {
+	return &runtime.CapabilityError{Property: runtime.EgressPolicy,
+		Path: runtime.RunPath{Runtime: "hull", Backend: "vz"}, State: state,
+		Why: "vmnet", Remedy: "Run it on hvi"}
+}
+
 // brigd classifies the same numbers brig does, and the two agree by
 // construction, so the isolation refusal is pinned here as it is in cmd/brig.
 func TestAnIsolationRefusalIsClass7(t *testing.T) {
-	refusal := runtime.RequireMicroVM(runtime.Isolation{Boundary: runtime.BoundaryContainer,
-		Detail: "nerdctl over containerd, runc", Setting: "BRIG_CONTAINERD_RUNTIME"})
-	if got := Of(refusal); got != Capability {
-		t.Errorf("Of(refusal) = %d, want %d", got, Capability)
-	}
-	if got := Of(fmt.Errorf("context: %w", refusal)); got != Capability {
-		t.Errorf("a wrapped refusal is %d, want %d", got, Capability)
-	}
-	if got := Of(errors.New(refusal.Error())); got != Failure {
-		t.Errorf("the refusal's words without its type are %d, want %d", got, Failure)
+	// The class is the type's, whatever the words name: a shim that shares
+	// the host kernel, and the refusal wrap gives a run with no runtime in
+	// hand, whose words name no runtime at all.
+	for _, c := range []struct {
+		name      string
+		isolation runtime.Isolation
+	}{
+		{"a shim that shares the host kernel", runtime.Isolation{Boundary: runtime.BoundaryContainer,
+			Detail: "nerdctl over containerd, runc", Setting: "BRIG_CONTAINERD_RUNTIME"}},
+		{"no runtime in hand", runtime.Isolation{Boundary: runtime.BoundaryUnknown,
+			Detail: "no runtime, so brig cannot tell what a sandbox here would stand on"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			refusal := runtime.RequireMicroVM(c.isolation)
+			if got := Of(refusal); got != Capability {
+				t.Errorf("Of(refusal) = %d, want %d", got, Capability)
+			}
+			if got := Of(fmt.Errorf("context: %w", refusal)); got != Capability {
+				t.Errorf("a wrapped refusal is %d, want %d", got, Capability)
+			}
+			if got := Of(errors.New(refusal.Error())); got != Failure {
+				t.Errorf("the refusal's words without its type are %d, want %d", got, Failure)
+			}
+		})
 	}
 }

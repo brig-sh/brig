@@ -90,6 +90,21 @@ func TestNerdctlProbeHonoursCtx(t *testing.T) {
 	}
 }
 
+// The same rule on hull. The bound is under the agent call's own deadline, so
+// a probe that ignores its context fails here.
+func TestHullProbeHonoursCtx(t *testing.T) {
+	h := &hull{bin: scriptBin(t, "hull", "exec sleep 30")}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if h.Probe(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"/bin/true"}}) {
+		t.Error("a probe cut off by its context said the guest answered")
+	}
+	if took := time.Since(start); took > agentCallTimeout/2 {
+		t.Errorf("Probe took %s with a 200ms context", took)
+	}
+}
+
 func assertOutputBounded(t *testing.T, rt interface {
 	Output(ExecSpec) (string, error)
 }) {
@@ -296,6 +311,23 @@ func TestNerdctlOutputBlamesTheGuestOnlyForAKill(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	defer cancel()
 	_, err := n.Output(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"uptime"}})
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Output = %v, want exit status 1 and no deadline", err)
+	}
+}
+
+// On hull on Linux, whose exec the deadline stops with SIGTERM, a command
+// that fails on its own is a failed command too, even when the deadline
+// passes while a child keeps the pipe open. Only an exec the deadline
+// stopped says the guest did not answer.
+func TestLinuxHullOutputBlamesTheGuestOnlyForAKill(t *testing.T) {
+	// The deadline falls between the exit and the end of the 1s wait for the
+	// pipe, with room for a slow start on a loaded machine.
+	h := &hull{bin: scriptBin(t, "hull", "sleep 3 &\nexit 1"), linux: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	_, err := h.Output(ExecSpec{Ctx: ctx, Name: "vm", Cmd: []string{"uptime"}})
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() != 1 || errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Output = %v, want exit status 1 and no deadline", err)
