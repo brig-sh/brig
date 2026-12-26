@@ -231,3 +231,12 @@ jobs:
         run: |
           sh -n script/hull-linux-boot.sh
           shellcheck script/hull-linux-boot.sh
+
+      # channel.yml runs this script on a push to main, where the job holds a
+      # token that can write this repository and the tap. Its guards are
+      # shell, so they are checked and self-tested here on every pull request.
+      - name: Check the channel release script
+        run: |
+          bash -n script/channel-release.sh
+          shellcheck script/channel-release.sh
+          script/channel-release.sh --self-test
