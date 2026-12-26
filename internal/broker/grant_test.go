@@ -2,6 +2,8 @@ package broker
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -410,6 +412,124 @@ func TestAnAnswerOfADeclaredLengthIsWholeWhenItsGrantEndsAfterIt(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil || string(body) != answer {
 		t.Errorf("the answer = %q, %v, want all of %q and a clean end", body, err, answer)
+	}
+}
+
+// endsItsGrantAtTheEnd is the body of an upstream answer that ends the
+// grant of its request once the upstream has sent all of it, and reports the
+// end only after the request has seen the grant go.
+type endsItsGrantAtTheEnd struct {
+	io.ReadCloser
+	ctx context.Context
+	end func()
+}
+
+func (b *endsItsGrantAtTheEnd) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.end()
+		<-b.ctx.Done()
+	}
+	return n, err
+}
+
+// The transport drops the length of an answer whose gzip it undoes. Such an
+// answer is still whole when its body ends, also when the grant ended after
+// the last byte, and the guest gets all of it. A gzip answer sent in chunks
+// declared no length, and is cut as any other.
+//
+// Two answers with a length are cut as well, because nothing on them tells
+// them from an answer with no length: one that also closes its connection,
+// and one over HTTP/2. Each case here is kept out by one condition alone, so
+// a change that drops the condition fails it.
+func TestAGzipAnswerOfADeclaredLengthIsWholeWhenItsGrantEndsAfterIt(t *testing.T) {
+	const answer = "data: one\n\n"
+	for _, tc := range []struct {
+		name    string
+		chunked bool
+		closes  bool
+		http2   bool
+		whole   bool
+	}{
+		{name: "declared length", whole: true},
+		{name: "chunked", chunked: true},
+		{name: "length and close", closes: true},
+		{name: "http/2", http2: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := startUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				var zipped bytes.Buffer
+				zw := gzip.NewWriter(&zipped)
+				_, _ = io.WriteString(zw, answer)
+				_ = zw.Close()
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Content-Encoding", "gzip")
+				if tc.closes {
+					w.Header().Set("Connection", "close")
+				}
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				} else {
+					w.Header().Set("Content-Length", strconv.Itoa(zipped.Len()))
+				}
+				_, _ = w.Write(zipped.Bytes())
+			}, func(u *upstream) { u.EnableHTTP2 = tc.http2 })
+			grants := newFakeGrants()
+			r := newRig(t, up, []Route{grantedRoute(t, "inventory", up.URL)}, withGrants(grants))
+			base := up.Client().Transport
+			var got atomic.Pointer[http.Response]
+			grants.place("brig-a", "inventory", "g-1", fakeGranted).transport = roundTripFunc(
+				func(req *http.Request) (*http.Response, error) {
+					resp, err := base.RoundTrip(req)
+					if err != nil {
+						return nil, err
+					}
+					got.Store(resp)
+					resp.Body = &endsItsGrantAtTheEnd{ReadCloser: resp.Body, ctx: req.Context(),
+						end: func() { grants.end("brig-a", "inventory") }}
+					return resp, nil
+				})
+
+			req, err := http.NewRequest("GET", r.srv.URL+"/brig-a/r/inventory/v2/stream", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+r.mint("brig-a", "inventory"))
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			sent := got.Load()
+			if sent == nil || !sent.Uncompressed {
+				t.Fatalf("the transport did not undo the gzip of the answer: %+v", sent)
+			}
+			// Each case must reach the broker as the answer it is named for,
+			// or it passes for the wrong reason.
+			wantProto := 1
+			if tc.http2 {
+				wantProto = 2
+			}
+			if sent.ProtoMajor != wantProto {
+				t.Fatalf("the upstream spoke %s, want HTTP/%d", sent.Proto, wantProto)
+			}
+			if sent.Close != tc.closes {
+				t.Fatalf("the answer closes its connection = %v, want %v", sent.Close, tc.closes)
+			}
+			if chunked := len(sent.TransferEncoding) > 0; chunked != tc.chunked {
+				t.Fatalf("the transfer encoding of the answer = %v, want chunked = %v", sent.TransferEncoding, tc.chunked)
+			}
+			if !tc.whole {
+				if err == nil {
+					t.Errorf("the answer ended cleanly after %q, and the guest cannot tell it was cut", body)
+				}
+				return
+			}
+			if err != nil || string(body) != answer {
+				t.Errorf("the answer = %q, %v, want all of %q and a clean end", body, err, answer)
+			}
+		})
 	}
 }
 
