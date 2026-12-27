@@ -541,6 +541,56 @@ func TestManagedExecOutputIsHeldWhileTheGateIsClosed(t *testing.T) {
 	})
 }
 
+// Once the deployment refused the host no lease can open the gate again, so the
+// sender of an exec with output left to send does not wait for one: it ends by
+// itself while the exec runs, and does not hold back the answer of one that
+// ended.
+func TestManagedExecOutputDoesNotWaitOnARefusedHost(t *testing.T) {
+	for _, ends := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the exec ended %v", ends), func(t *testing.T) {
+			dir, more := spoolDir(t, "one\n")
+			synctest.Test(t, func(t *testing.T) {
+				var (
+					open atomic.Bool
+					sent atomic.Int32
+				)
+				open.Store(true)
+				m := &managedCommander{logf: t.Logf, permitted: open.Load, client: appendClient{take: func(offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+					sent.Add(1)
+					return controlroom.OutputAnswer{NextOffset: offset + int64(len(batch)), State: controlroom.OutputOpen}, nil
+				}}}
+				s := m.sendOutput(t.Context(), "e1", dir, false)
+				synctest.Wait()
+				// The gate closes first, as in managedLeaser.refused, and the
+				// sender is waiting for it to open when the refusal is known.
+				open.Store(false)
+				more("two\n")
+				time.Sleep(3 * outputFlushEvery / 2)
+				synctest.Wait()
+				select {
+				case <-s.done:
+					t.Fatal("the sender ended though the host was not refused")
+				default:
+				}
+				m.endCreates()
+				began := time.Now()
+				if ends {
+					s.finish()
+				} else {
+					<-s.done
+					s.cancel()
+				}
+				if d := time.Since(began); d > outputFlushEvery {
+					t.Errorf("the sender ended %v after the refusal, want at most %v", d, outputFlushEvery)
+				}
+				if n := sent.Load(); n != 1 {
+					t.Errorf("%d appends, want the one from before the gate closed", n)
+				}
+			})
+		})
+	}
+}
+
 // endedSender is a sender of the output in dir, of an exec that has ended.
 func endedSender(dir string, logf func(string, ...any), take func(int64, []byte) (controlroom.OutputAnswer, error)) *outputSender {
 	s := &outputSender{client: appendClient{take: take}, logf: logf, id: "e1", dir: dir,
