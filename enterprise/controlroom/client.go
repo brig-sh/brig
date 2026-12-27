@@ -658,6 +658,19 @@ var outputCodes = map[string]bool{
 	"unavailable": true, "invalid_request": true, "not_found": true,
 }
 
+// flatErrorCode reads the code of an {"error":"<code>"} body, the shape the
+// output route gives its own refusals. errorCode does not read it, and a
+// mismatch without its code would be retried at the same offset for good.
+func flatErrorCode(data []byte) string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(data, &e) != nil {
+		return ""
+	}
+	return e.Error
+}
+
 // AppendCommandOutput sends batch, the bytes of the output of command id from
 // offset on. offset is the count of bytes sent before it. An empty batch keeps
 // the stream open and stores nothing. The batch goes as it is, with the host's
@@ -688,6 +701,9 @@ func (c *Client) AppendCommandOutput(ctx context.Context, id string, offset int6
 	known := json.Unmarshal(data, &a) == nil && a.NextOffset != nil && *a.NextOffset >= 0
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		se := statusError(resp, data)
+		if se.Code == "" {
+			se.Code = flatErrorCode(data)
+		}
 		if !outputCodes[se.Code] {
 			se.Code = ""
 		}
