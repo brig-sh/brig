@@ -88,6 +88,16 @@ func TestAppendCommandOutputErrorsHoldNoOutput(t *testing.T) {
 		{"unavailable", 503, "", `{"error":{"code":"unavailable"}}`, isStatus(503, "unavailable", 0)},
 		{"invalid", 400, "", `{"error":{"code":"invalid_request"}}`, isStatus(400, "invalid_request", 0)},
 		{"not found", 404, "", `{"error":{"code":"not_found"}}`, isStatus(404, "not_found", 0)},
+		{"flat mismatch", 409, "", `{"error":"offset_mismatch","next_offset":42}`, func(err error) bool {
+			var m *OffsetMismatchError
+			return errors.As(err, &m) && m.NextOffset == 42
+		}},
+		{"flat mismatch with no offset", 409, "", `{"error":"offset_mismatch"}`, isStatus(409, "offset_mismatch", 0)},
+		{"flat mismatch with a negative offset", 409, "", `{"error":"offset_mismatch","next_offset":-1}`, isStatus(409, "offset_mismatch", 0)},
+		{"flat too large", 413, "", `{"error":"batch_too_large"}`, isStatus(413, "batch_too_large", 0)},
+		{"flat rate limited", 429, "2", `{"error":"rate_limited"}`, isStatus(429, "rate_limited", 2*time.Second)},
+		{"flat unavailable", 503, "", `{"error":"unavailable"}`, isStatus(503, "unavailable", 0)},
+		{"a flat code that repeats the request", 400, "", `{"error":"` + output + `"}`, isStatus(400, "", 0)},
 		{"a page that repeats the request", 502, "", "bad gateway: " + output, isStatus(502, "", 0)},
 		{"a code that repeats the request", 400, "", `{"code":"` + output + `"}`, isStatus(400, "", 0)},
 		{"not JSON", 200, "", output, func(err error) bool { return errors.Is(err, ErrOutputAnswer) }},

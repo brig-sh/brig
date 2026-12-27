@@ -66,7 +66,7 @@ func (o *fakeOutput) serve(t *testing.T, w http.ResponseWriter, r *http.Request,
 	if have := int64(len(o.stored[id])); offset != have {
 		a.status = http.StatusConflict
 		w.WriteHeader(a.status)
-		fmt.Fprintf(w, `{"error":{"code":"offset_mismatch","message":"m"},"next_offset":%d}`, have)
+		fmt.Fprintf(w, `{"error":"offset_mismatch","next_offset":%d}`, have)
 		return
 	}
 	o.stored[id] = append(o.stored[id], body...)
