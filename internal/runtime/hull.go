@@ -1878,7 +1878,15 @@ func (h *hull) PruneNetworks(inUse []string) int {
 		if live[sock] {
 			continue
 		}
+		// Behind a stale record, stopGatewayAt stops the gateway listening on
+		// the socket instead, so that one counts too.
+		owned := false
 		if pid, ok := gatewayPID(sock); ok && ownsGateway(pid, sock) {
+			owned = true
+		} else if pid, ok := listenerPID(qemuGatewaySocket(sock)); ok && ownsGateway(pid, sock) {
+			owned = true
+		}
+		if owned {
 			gone++
 		}
 		stopGatewayAt(sock)

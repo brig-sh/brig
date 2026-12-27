@@ -551,12 +551,14 @@ func ensureIsolatedGateway(bin string, path RunPath, name string, index int, pol
 	}
 	// A gateway serving something else has to be gone before the replacement
 	// starts, and gone is not the same as asked to go. shutDownGateway is best
-	// effort: the record can be missing, the pid can belong to something else,
-	// hull can outlive the grace period. Any of those leaves the old process
-	// listening -- and startGateway judges success on the socket answering, so
-	// the old one would satisfy it while the new one died unseen on "socket is
-	// in use". The boot would then run under the previous rules with the new
-	// ones recorded beside it, which NetworkStale reads as current, so it would
+	// effort: what listens on the socket can be something other than brig's
+	// gateway, and hull can outlive the grace period. (A missing or stale
+	// record is covered: the stop then finds the gateway by the process
+	// listening on its socket.) Either leaves the old process listening -- and
+	// startGateway judges success on the socket answering, so the old one
+	// would satisfy it while the new one died unseen on "socket is in use".
+	// The boot would then run under the previous rules with the new ones
+	// recorded beside it, which NetworkStale reads as current, so it would
 	// never be corrected.
 	if gatewayReachable(sock) {
 		shutDownGateway(name)

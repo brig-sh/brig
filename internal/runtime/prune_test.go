@@ -111,6 +111,22 @@ func TestPruneNetworksLeavesAReusedPidAlone(t *testing.T) {
 	}
 }
 
+// A gateway behind a stale record is still stopped by the prune, through the
+// process listening on its socket, so it counts among those pruned.
+func TestPruneNetworksCountsAGatewayBehindAStaleRecord(t *testing.T) {
+	scratchIsolatedDir(t)
+	sock := mustSocket(t, "brig-stale")
+	pid := startHelperGateway(t, sock, false, false)
+	// The record names a pid that is not the gateway: the test's own.
+	recordGateway(t, "brig-stale", os.Getpid())
+
+	h := &hull{bin: "hull"}
+	if got := h.PruneNetworks(nil); got != 1 {
+		t.Errorf("pruned %d, want 1: the gateway listening on the socket was stopped", got)
+	}
+	waitGone(t, pid, sock)
+}
+
 // A host with no isolated sandboxes has nothing to prune, and a missing
 // gateway directory is that case on a fresh install rather than an error.
 func TestPruneNetworksToleratesAnEmptyHost(t *testing.T) {
