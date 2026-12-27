@@ -997,6 +997,15 @@ func IsLinuxHull(rt Runtime) bool {
 	return ok && h.linux
 }
 
+// IsMacHull reports whether rt is the macOS hull: a hull that keeps its
+// instances in a store and binds a socket per instance there, which hull on
+// Linux does not. Tests that stand in for a runtime do not pass this, so only
+// the real adapter is held to the store's socket path limit.
+func IsMacHull(rt Runtime) bool {
+	h, ok := rt.(*hull)
+	return ok && !h.linux
+}
+
 // endpointLinuxHullWhy is why hull on Linux serves a route in mode endpoint.
 // The sandbox is on a gateway of its own there, as on hvi, and brig starts it
 // with the same diverts and the same brig.internal record. A run on

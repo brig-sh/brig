@@ -50,7 +50,15 @@ func (r *legacySpecRuntime) Stop(name string) error {
 func legacySpecSession(t *testing.T) (profile.Profile, *legacySpecRuntime, string) {
 	t.Helper()
 	p, home := legacySession(t, "ubuntu")
-	t.Setenv("HOME", t.TempDir())
+	// hull keeps its instance sockets under $HOME, and macOS's Unix socket
+	// limit includes the test directory; a HOME there would push hull's agent
+	// socket past the limit, so use one at the top of /tmp.
+	hullHome, err := os.MkdirTemp("/tmp", "brig-home-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(hullHome) })
+	t.Setenv("HOME", hullHome)
 	t.Setenv("BRIG_GATEWAY_SOCK", "")
 	// macOS's Unix socket limit includes the test directory. Keep this private
 	// directory short enough that the socket has the same name Brig derives.

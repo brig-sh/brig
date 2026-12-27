@@ -173,6 +173,12 @@ func (c *Config) backendRefusal(hypervisor string) error {
 	if err := c.preflightHypervisor(hypervisor); err != nil {
 		return err
 	}
+	// hull's instance sockets sit under the user's home, so a long HOME and
+	// label can overflow the unix socket path limit before hull starts. See
+	// hullSocketRefusal.
+	if err := c.hullSocketRefusal(); err != nil {
+		return err
+	}
 	// What this backend cannot honour about the run, refused here rather than
 	// inside Run: the path that finds the sandbox already up never calls Run,
 	// and a policy nothing can enforce must not be waved through by the
