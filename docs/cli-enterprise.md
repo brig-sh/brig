@@ -1274,6 +1274,9 @@ where it stopped. When the command ends, the agent sends what is left before it
 answers, for at most 5 seconds. A command that prints faster than the Control
 Room takes output, 512 KiB a second for one host after the first 4 MiB, can end
 with some of its output not sent. The answer holds the last 32 KiB all the same.
+When a command ends just as the agent stops, the last of its output may never
+reach the Control Room's stream: the answer still holds the last 32 KiB, and the
+supervisor's copy on the host still holds all that it kept.
 
 An exec survives a restart of the agent. The supervisor runs on, and the next
 agent waits for it and answers. That agent asks the Control Room how much of the
