@@ -168,6 +168,13 @@ func (s *outputSender) run(ctx context.Context, takenUp bool) {
 			// Sent again at once, the same batch could go round without end.
 			err = controlroom.ErrOutputAnswer
 		}
+		if err == nil && ans.NextOffset > offset+int64(len(batch)) {
+			// It cannot hold more than this batch brought. Taken at its word,
+			// it would leave a gap in the stream, or an offset past the spool,
+			// from which only keepalives would ever go out.
+			s.logf("the deployment says it holds more output of exec %s than was sent; not sending more of it", s.id)
+			return
+		}
 		if err == nil {
 			// Bytes sent, or the count learned: there may be more to send. A
 			// running exec is looked at once each flush all the same, which
@@ -182,6 +189,18 @@ func (s *outputSender) run(ctx context.Context, takenUp bool) {
 		}
 
 		var mismatch *controlroom.OffsetMismatchError
+		if errors.As(err, &mismatch) {
+			past, readErr := s.pastSpool(mismatch.NextOffset)
+			if past {
+				s.logf("the deployment names an offset outside the output of exec %s; not sending more of it", s.id)
+				return
+			}
+			if readErr != nil {
+				// Whether the offset is good is not known, so it is not taken:
+				// the next append, at the old one, is told it again.
+				err = readErr
+			}
+		}
 		if errors.As(err, &mismatch) {
 			again := !moved && mismatch.NextOffset != offset
 			// answered is cleared so that an append at the right offset goes
@@ -221,6 +240,17 @@ func (s *outputSender) run(ctx context.Context, takenUp bool) {
 		}
 		s.wait(ctx, wait, true)
 	}
+}
+
+// pastSpool reports whether offset is outside the output spooled so far: below
+// 0, or past its end.
+func (s *outputSender) pastSpool(offset int64) (bool, error) {
+	if offset <= 0 {
+		return offset < 0, nil
+	}
+	// The spool reaches offset if it holds the byte before it.
+	b, _, err := execsup.ReadOutput(s.dir, offset-1, 1)
+	return err == nil && len(b) == 0, err
 }
 
 // refusedForGood reports whether an append fails the same way however often
