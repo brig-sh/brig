@@ -74,6 +74,14 @@ func (c *Config) diverts() runtime.Divert {
 func (c *Config) runtimeEgress() runtime.Egress {
 	e := runtimeEgress(c.Egress)
 	e.Divert = c.diverts()
+	if c.targetStack() != nil {
+		// Before the stack is up there is no way to its services yet, and a
+		// backend that cannot carry one is refused all the same.
+		e.Divert.Stack = &runtime.StackRoutes{}
+		if c.stackUp != nil {
+			e.Divert.Stack = c.stackUp.Routes
+		}
+	}
 	if e.Default == "deny" {
 		e.Allow = allowDiverted(e.Allow, e.Divert)
 	}

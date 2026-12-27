@@ -11,6 +11,7 @@ import (
 	"github.com/brig-sh/brig/internal/notice"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/session"
+	"github.com/brig-sh/brig/internal/stack"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -168,6 +169,14 @@ func findProjectSessionFor(opts options, reaching, forgetting bool) (projectSess
 		if err != nil {
 			return projectSessionAt{}, err
 		}
+		if !present && !reaching {
+			// A run killed between the two leaves services and no sandbox.
+			services, err := stack.Of(id.Sandbox)
+			if err != nil {
+				return projectSessionAt{}, err
+			}
+			present = len(services) > 0
+		}
 		if !present {
 			if reaching {
 				return projectSessionAt{}, ref.notStarted(id.Sandbox)
@@ -253,6 +262,9 @@ func removeProject(cfg *wrap.Config, ref projectRef, dryRun bool) error {
 			return notFoundf("no sandbox for %s; the runtime reported none, so `%s` would forget its session",
 				ref, ref.command("rm"))
 		}
+		if err := cfg.RemoveStack(); err != nil {
+			return fmt.Errorf("could not remove the services of %s: %w", ref, err)
+		}
 		if _, err := wrap.ForgetProject(cfg.VMName); err != nil {
 			return fmt.Errorf("no sandbox for %s; the runtime reported none, but brig could not forget its "+
 				"session: %w", ref, err)
@@ -303,9 +315,32 @@ func removeProject(cfg *wrap.Config, ref projectRef, dryRun bool) error {
 	return nil
 }
 
+// serviceOf is the service the sandbox called name runs, and the sandbox of
+// the session it belongs to, from the records of the stacks.
+func serviceOf(name string) (service, session string, ok bool) {
+	if !stack.IsService(name) {
+		return "", "", false
+	}
+	recs, _ := stack.Records()
+	for _, rec := range recs {
+		for _, svc := range rec.Services {
+			if svc.Name == name {
+				return svc.Service, rec.Session, true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // projectLabel is how a listing names the session of a project sandbox:
 // its target, its session and its project, from the project index.
 func projectLabel(name string) string {
+	if svc, session, ok := serviceOf(name); ok {
+		return "service " + svc + " of " + projectLabel(session)
+	}
+	if stack.IsService(name) {
+		return "a service of a stack that brig has no record of"
+	}
 	ps, ok := wrap.LookupProject(name)
 	if !ok {
 		return "a session of a Brigfile target that brig has no record of"

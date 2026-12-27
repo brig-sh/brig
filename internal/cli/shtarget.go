@@ -9,6 +9,7 @@ import (
 
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/stack"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -212,6 +213,17 @@ type TargetSessionDocument struct {
 	// Brigfile is the file the session was last started from, when brig
 	// recorded one. It may be gone.
 	Brigfile string `json:"brigfile,omitempty"`
+	// Services are the services of its stack that brig started. Omitted when
+	// there are none.
+	Services []TargetSessionService `json:"services,omitempty"`
+}
+
+// TargetSessionService is one service of the session's stack.
+type TargetSessionService struct {
+	Name    string `json:"name"`
+	Sandbox string `json:"sandbox"`
+	// State is running or stopped.
+	State string `json:"state"`
 }
 
 // TargetSessionProject is where the project is on the host and in the guest.
@@ -256,6 +268,20 @@ func targetSessionData(cfg *wrap.Config, ref projectRef) (TargetSessionDocument,
 			state = "paused"
 		}
 	}
+	started, err := stack.Of(cfg.VMName)
+	if err != nil {
+		return TargetSessionDocument{}, err
+	}
+	var services []TargetSessionService
+	for _, svc := range started {
+		s := TargetSessionService{Name: svc.Service, Sandbox: svc.Name, State: "stopped"}
+		if up, err := cfg.Runtime.Running(svc.Name); err != nil {
+			return TargetSessionDocument{}, err
+		} else if up {
+			s.State = "running"
+		}
+		services = append(services, s)
+	}
 	tg, _ := cfg.TargetOf()
 	return TargetSessionDocument{
 		Target:   ref.target,
@@ -267,6 +293,7 @@ func targetSessionData(cfg *wrap.Config, ref projectRef) (TargetSessionDocument,
 		Home:     TargetSessionHome{Host: cfg.Workspace, Guest: cfg.Profile.GuestHome},
 		Profile:  cfg.Profile.Name,
 		Brigfile: tg.Brigfile,
+		Services: services,
 	}, nil
 }
 
@@ -291,6 +318,9 @@ func printTargetSession(w io.Writer, d TargetSessionDocument, ref projectRef) {
 	row("HOME", home)
 	if d.Brigfile != "" {
 		row("BRIGFILE", d.Brigfile)
+	}
+	for _, s := range d.Services {
+		row("SERVICE", s.Name+" "+s.State+" (sandbox "+s.Sandbox+")")
 	}
 	_ = tw.Flush()
 	fmt.Fprintf(w, "\n`%s` shows what a run of it gets. `%s` runs a command in it, and hands it no credential.\n",

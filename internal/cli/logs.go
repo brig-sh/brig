@@ -11,6 +11,7 @@ import (
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/session"
+	"github.com/brig-sh/brig/internal/stack"
 	"github.com/brig-sh/brig/internal/termfilter"
 	"github.com/brig-sh/brig/internal/wrap"
 )
@@ -22,6 +23,27 @@ type logsOptions struct {
 	// and what hull reads as "all".
 	tail int
 	raw  bool
+}
+
+// serviceSandbox is the sandbox of a service of the session's stack. The
+// Brigfile is not read, so the services are those brig started.
+func serviceSandbox(session, service string, ref projectRef) (string, error) {
+	services, err := stack.Of(session)
+	if err != nil {
+		return "", err
+	}
+	var names []string
+	for _, svc := range services {
+		if svc.Service == service {
+			return svc.Name, nil
+		}
+		names = append(names, svc.Service)
+	}
+	if len(names) == 0 {
+		return "", notFoundf("%s has no services running, so there is no log of %s. `%s` starts them", ref, service,
+			ref.command("run"))
+	}
+	return "", notFoundf("%s runs no service %s. It runs %s", ref, service, strings.Join(names, ", "))
 }
 
 // logsCmd streams a sandbox's log, the one thing no brig command pointed at
@@ -38,6 +60,7 @@ func logsCmd(args []string) error {
 	o := logsOptions{tail: -1}
 	var gateway bool
 	ref := ""
+	service, serviceGiven := "", false
 	// --target, --session and -f name a session of a target, as they do on
 	// stop and rm. Read here, since logs parses its own line.
 	var t options
@@ -74,6 +97,14 @@ func logsCmd(args []string) error {
 				return usagef("--tail needs a number, not %q", raw)
 			}
 			o.tail = n
+		case a == "--service":
+			v, err := value(&i, a)
+			if err != nil {
+				return err
+			}
+			service, serviceGiven = v, true
+		case strings.HasPrefix(a, "--service="):
+			service, serviceGiven = a[len("--service="):], true
 		case a == "--target" || a == "--session" || a == "-f" || a == "--file":
 			v, err := value(&i, a)
 			if err != nil {
@@ -94,6 +125,15 @@ func logsCmd(args []string) error {
 		}
 	}
 
+	if serviceGiven {
+		switch {
+		case !t.targetGiven:
+			return usagef("--service names a service of the stack of a Brigfile target; `brig logs --service <name>` " +
+				"needs --target <name> too")
+		case service == "":
+			return usagef("--service needs the name of a service")
+		}
+	}
 	if t.targetGiven || t.sessionGiven || t.fileGiven {
 		switch {
 		case !t.targetGiven && t.sessionGiven:
@@ -118,6 +158,13 @@ func logsCmd(args []string) error {
 		at, err := findProjectSession(t, true)
 		if err != nil {
 			return err
+		}
+		if serviceGiven {
+			name, err := serviceSandbox(at.cfg.VMName, service, at.ref)
+			if err != nil {
+				return err
+			}
+			return logsFor(at.cfg.Runtime, name, "service "+service+" of "+at.ref.String(), o, os.Stdout)
 		}
 		// A stopped sandbox still has a log, and reading it boots nothing.
 		return logsFor(at.cfg.Runtime, at.cfg.VMName, at.ref.String(), o, os.Stdout)

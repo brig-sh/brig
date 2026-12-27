@@ -4192,6 +4192,135 @@ build="$("$WORK/brig" version | sed 's/^brig //; s/, community)$/)/')"
   && ok "doctor opens with the brig build" \
   || bad "doctor opens with the brig build -- want '$build', got: $(head -1 "$WORK/doctor.out")"
 
+echo "== target stack =="
+# A target with a compose stack: nothing of it starts before the approval, its
+# services start before the agent and get nothing of the host's, and they go
+# with the session. The stub above holds one sandbox. This one holds each in a
+# file of its own, and answers as the gateway of a stack.
+sk="$WORK/stack"
+mkdir -p "$sk/vms" "$sk/proj/conf"
+cat > "$sk/hull" <<'STUB'
+#!/bin/bash
+set -u
+vms="$(dirname "$0")/vms"; log="$(dirname "$0")/log"
+verb="$1"; shift
+case "$verb" in
+  --version) echo 'hull version 0.3.0 (go1.26.8, darwin/arm64)' ;;
+  version)
+    printf '{"version": "v0.4.0", "capabilities": {"gateway": {"api": true, "egressDefault": true, "divert": true, "divertLinkLocal": true%s}, "run": {"hostname": true}}}\n' "${STUB_FORWARD:-, \"forwardUnix\": true}" ;;
+  ps) for f in "$vms"/*; do [ -f "$f" ] && echo "$(basename "$f") $(cat "$f")"; done ;;
+  run)
+    echo "run $*" >> "$log"
+    env | grep -c 'smoke-host-value' | sed 's/^/leaked /' >> "$log"
+    prev=""
+    for a in "$@"; do
+      [ "$prev" = --name ] && echo running > "$vms/$a"
+      [ "$prev" = --env-fd ] && { printf 'vars '; tr '\0' ' ' <&"$a"; echo; } >> "$log"
+      prev="$a"
+    done ;;
+  inspect) [ -f "$vms/$1" ] && echo "{\"name\": \"$1\"}" || { echo "error: instance not found: $1" >&2; exit 1; } ;;
+  exec) echo "exec $*" >> "$log" ;;
+  logs) for a in "$@"; do :; done; echo "log of $a" ;;
+  stop) echo "stop $1" >> "$log"; [ -f "$vms/$1" ] && echo stopped > "$vms/$1" ;;
+  rm) echo "rm $1" >> "$log"; rm "$vms/$1" 2>/dev/null ;;
+  network-gateway)
+    case " $* " in *" --help "*) echo '--egress-default --divert host:port=socket'; exit 0 ;; esac
+    echo "gateway $*" >> "$log"
+    exec python3 -c "$STACK_GATEWAY" network-gateway "$@" ;;
+esac
+exit 0
+STUB
+chmod +x "$sk/hull"
+# It answers on the socket brig waits for, and says yes to each question on
+# the API, which here is whether a port of a service answers.
+export STACK_GATEWAY='import os, socket, sys, threading, time
+a = sys.argv
+def serve(path, say):
+    os.path.exists(path) and os.unlink(path)
+    s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(8)
+    while True:
+        c, _ = s.accept()
+        if say:
+            c.recv(4096); c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+        c.close()
+for flag, say in ("--qemu-socket", False), ("--api", True):
+    if flag in a: threading.Thread(target=serve, args=(a[a.index(flag) + 1], say), daemon=True).start()
+time.sleep(120)'
+echo 'listen 80' > "$sk/proj/conf/web.conf"
+cat > "$sk/proj/Brigfile" <<'BF'
+apiVersion: brig.sh/v1alpha1
+profiles:
+  tool: {inline: {name: in-sandbox, binary: sh, image: smoke/image:latest, guestHome: /root, mem: 256, cpus: 1}}
+targets:
+  dev: {profile: tool, stack: {file: compose.yaml}}
+BF
+cat > "$sk/proj/compose.yaml" <<'YML'
+services:
+  web: {image: "web:1", depends_on: [db], volumes: ["./conf:/etc/web"], expose: [80]}
+  db: {image: "postgres:17", environment: {POSTGRES_PASSWORD: smoke-pw}, expose: [5432]}
+YML
+skbrig() { SMOKE_HOST_VAR=smoke-host-value BRIG_RUNTIME_BIN="$sk/hull" BRIG_HYPERVISOR=hvi BRIG_NETWORK=isolated \
+  BRIG_GATEWAY_DIR="$WORK/sg" "$WORK/brig" "$@" < /dev/null 2>&1; }
+: > "$sk/log"
+out="$(skbrig run --target dev -f "$sk/proj/Brigfile" -d)"; rc=$?
+digest="$(printf '%s\n' "$out" | sed -n 's/.*--approve \(sha256:[0-9a-f]*\).*/\1/p' | head -n 1)"
+[ "$rc" = 8 ] && [ -n "$digest" ] && ! grep -q '^run\|^gateway' "$sk/log" \
+  && ok "a stack nobody approved starts nothing" \
+  || bad "a stack nobody approved starts nothing -- got $rc: $out; $(cat "$sk/log")"
+case "$out" in
+  *smoke-pw*) bad "the approval of a stack shows the value of a variable" ;;
+  *"service db: postgres:17"*"POSTGRES_PASSWORD"*) ok "the approval of a stack names its services and variables" ;;
+  *) bad "the approval of a stack names its services and variables -- got: $out" ;;
+esac
+out="$(skbrig run --target dev -f "$sk/proj/Brigfile" -d --approve "$digest")"; rc=$?
+order="$(sed -n 's/^run .*\(postgres:17\|web:1\|smoke\/image:latest\).*/\1/p' "$sk/log" | tr '\n' ' ')"
+[ "$rc" = 0 ] && [ "$order" = "postgres:17 web:1 smoke/image:latest " ] \
+  && ok "the services of a stack start in order, and before the agent" \
+  || bad "the services of a stack start in order, and before the agent -- got $rc, $order: $out"
+grep -q '^vars POSTGRES_PASSWORD=smoke-pw $' "$sk/log" && ! grep '^run' "$sk/log" | grep -q smoke-pw \
+  && ok "a variable of a service is not on a command line" \
+  || bad "a variable of a service is not on a command line -- got: $(cat "$sk/log")"
+grep '^run' "$sk/log" | grep 'web:1' | grep -q -- "--shared-dir [^ ]*/conf:/etc/web:ro" \
+  && ok "a service mounts its directory read-only" \
+  || bad "a service mounts its directory read-only -- got: $(grep '^run' "$sk/log" | grep web:1)"
+gw="$(grep '^gateway' "$sk/log")"
+case "$gw" in
+  *"--forward unix:"*"--divert 198.18.2.2:5432="*) ok "the agent's gateway diverts the port of a service" ;;
+  *) bad "the agent's gateway diverts the port of a service -- got: $gw" ;;
+esac
+printf '%s\n' "$gw" | grep -- '--forward' | grep -q -- '--egress-default deny' \
+  && ok "the services reach nothing outside by default" \
+  || bad "the services reach nothing outside by default -- got: $gw"
+out="$(skbrig ls)"
+case "$out" in
+  *"service db of target dev"*) ok "ls shows a service under its session" ;;
+  *) bad "ls shows a service under its session -- got: $out" ;;
+esac
+out="$(skbrig logs --target dev -f "$sk/proj/Brigfile" --service db)"
+case "$out" in
+  "log of brig---db-"*) ok "logs --service reads the log of a service" ;;
+  *) bad "logs --service reads the log of a service -- got: $out" ;;
+esac
+out="$(skbrig stop --target dev -f "$sk/proj/Brigfile")"; rc=$?
+[ "$rc" = 0 ] && ! ls "$sk/vms" | grep -q '^brig---' && ! ls -d "$WORK"/sg/stack-*.d > /dev/null 2>&1 \
+  && ok "stop takes the services and their network with the agent" \
+  || bad "stop takes the services and their network with the agent -- got $rc: $out; $(ls "$sk/vms" "$WORK/sg")"
+skbrig rm --target dev -f "$sk/proj/Brigfile" > /dev/null
+rm "$sk/proj/conf/web.conf"; rmdir "$sk/proj/conf"; ln -s "$WORK/pd-outside" "$sk/proj/conf"
+: > "$sk/log"
+out="$(skbrig run --target dev -f "$sk/proj/Brigfile" -d --approve "$digest")"; rc=$?
+case "$rc:$out" in
+  "1:"*"service web"*"symlink"*) ok "a service's mount through a link is refused" ;;
+  *) bad "a service's mount through a link is refused -- got $rc: $out" ;;
+esac
+grep -q '^run' "$sk/log" && bad "the refused mount started a sandbox" || ok "the refused mount starts nothing"
+out="$(STUB_FORWARD=" " skbrig run --target dev -f "$sk/proj/Brigfile" -d)"; rc=$?
+case "$rc:$out" in
+  "7:"*"forwardUnix"*) ok "a hull that cannot forward to a service is refused with exit 7" ;;
+  *) bad "a hull that cannot forward to a service is refused with exit 7 -- got $rc: $out" ;;
+esac
+skbrig rm --all -y > /dev/null
+
 echo "== brigfile =="
 # The Brigfile verbs read one file and write at most one. They run nothing, so
 # the stub's log must not gain a line while they work. Each runs in a project

@@ -166,7 +166,7 @@ const logsUsage = `brig logs -- stream a sandbox's log
 
 usage:
   brig logs <ref> [--follow] [--tail N] [--raw]
-  brig logs --target NAME [--session NAME] [-f PATH] [--follow] [--tail N] [--raw]
+  brig logs --target NAME [--session NAME] [-f PATH] [--service NAME] [--follow] [--tail N] [--raw]
   brig logs --gateway [<ref>]
 
 Streams the sandbox's log. Given --gateway it reads the gateway's log instead:
@@ -178,6 +178,7 @@ flags:
       --target NAME   read the log of a session of this target
       --session NAME  with --target: the named session, not the default one
   -f, --file PATH     with --target: the project is the directory of PATH
+      --service NAME  with --target: read the log of this service of its stack
       --follow   keep the stream open and print lines as they appear
       --tail N   print the last N lines (all of them by default)
       --raw      print the runtime's bytes without filtering terminal control

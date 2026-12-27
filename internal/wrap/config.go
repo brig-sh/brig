@@ -20,6 +20,7 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/secret"
 	"github.com/brig-sh/brig/internal/session"
+	"github.com/brig-sh/brig/internal/stack"
 	"github.com/brig-sh/brig/internal/verify"
 )
 
@@ -410,6 +411,12 @@ type Config struct {
 	// such a run are bound when it starts, not part of the configuration the
 	// sandbox was booted from, so ConfigDigest leaves them out.
 	policySourced bool
+	// egressSupplied is set when a supplied set owns the egress of the run.
+	egressSupplied bool
+	// stackUp is the running stack, once startStack has started or found it.
+	stackUp *stack.Up
+	// bootAssets is what findBootAssets found.
+	bootAssets *runtime.BootAssets
 	// bootedHook is the build's Booted, nil when it set none.
 	bootedHook func(BootedRun)
 	// ctx is the build's Ctx, nil when it set none. See ended.
@@ -1135,6 +1142,17 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if len(o.services) > 0 && network != NetOffline {
 		network = NetIsolated
 	}
+	// So does a stack: its services are reached through diverts, which only a
+	// gateway of the sandbox's own can hold.
+	if o.Target != nil && o.Target.Stack != nil {
+		if network != NetOffline {
+			network = NetIsolated
+		}
+		if over != nil && over.egress && len(o.Target.Stack.Policies) > 0 && o.Verbosity >= Normal {
+			Stderr.Say(over.label + " decides the egress of this run, so the policies of the stack are not " +
+				"applied: its services reach nothing outside it")
+		}
+	}
 	if routesErr == nil {
 		var tokenWarnings []string
 		t, bindings, tokenWarnings = withoutGitHubToken(t, bindings, routes,
@@ -1265,6 +1283,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		routeOrigin:    routeOrigin,
 		policyDocs:     bound,
 		policySourced:  o.PolicySource != nil,
+		egressSupplied: over != nil && over.egress,
 		bootedHook:     o.Booted,
 		ctx:            o.Ctx,
 	}

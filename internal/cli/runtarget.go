@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -208,11 +209,24 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 }
 
 // targetDocuments are the documents a target reads through its Brigfile:
-// its profile and its policies, each with the bytes the loader read.
+// its profile, its policies and its compose file, each with the bytes the
+// loader read.
 func targetDocuments(rt brigfile.ResolvedTarget) []wrap.ApprovalSource {
 	docs := []wrap.ApprovalSource{{Kind: "profile", Alias: rt.Profile.Alias,
 		Source: rt.Profile.Source.String(), Bytes: rt.Profile.Doc}}
-	for _, p := range rt.Policies {
+	policies := rt.Policies
+	if rt.Stack != nil {
+		docs = append(docs, wrap.ApprovalSource{Kind: "compose", Alias: "stack", Source: "file:" + rt.Stack.File,
+			Bytes: rt.Stack.Doc})
+		policies = slices.Concat(policies, rt.Stack.Policies)
+	}
+	seen := map[string]bool{}
+	for _, p := range policies {
+		// The agent and the services can share one.
+		if seen[p.Alias] {
+			continue
+		}
+		seen[p.Alias] = true
 		docs = append(docs, wrap.ApprovalSource{Kind: "policy", Alias: p.Alias, Source: p.Source.String(),
 			Bytes: p.Doc})
 	}

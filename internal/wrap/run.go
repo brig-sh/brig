@@ -177,7 +177,10 @@ func (c *Config) backendRefusal(hypervisor string) error {
 	// inside Run: the path that finds the sandbox already up never calls Run,
 	// and a policy nothing can enforce must not be waved through by the
 	// accident of the sandbox happening to be running. See checkBackend.
-	return c.checkBackend(hypervisor)
+	if err := c.checkBackend(hypervisor); err != nil {
+		return err
+	}
+	return c.stackRefusal()
 }
 
 // mountRefusal refuses a guest home or a project that reaches brig's gateway
@@ -314,6 +317,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		if c.netRecovery == networkAbsent {
 			return fmt.Errorf("sandbox %s appeared after its network was inspected; run the command again "+
 				"to recover its posture before reusing it", c.VMName)
+		}
+		// Ahead of the look at the network: the gateway of the sandbox holds
+		// the way to the services, and is compared with it below.
+		if err := c.startStack(); err != nil {
+			return err
 		}
 		// Two things can be wrong with the mounts of a sandbox that is up, and
 		// both are answered the same way, so they share the one recreate below
@@ -577,20 +585,13 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// bundle rather than its own image. Checked here, beside the image, so the
 	// two refusals happen at the same point in the boot and under the same
 	// setting.
-	if err := c.verifyBootAssets(); err != nil {
-		return &VerifyRefusedError{Err: err}
-	}
-	// The kernel and initrd are found, and fetched when missing, before the
-	// summary. Inside Run the fetch came after it, and the summary spoke for
-	// files not yet on disk (#234).
-	bootAssets, err := c.resolveBootAssets()
+	bootAssets, err := c.findBootAssets()
 	if err != nil {
-		return fmt.Errorf("could not start the sandbox: %w", err)
+		return err
 	}
-	// The files just resolved are the ones the runtime boots, so they are
-	// the ones compared with the bundle whose signature verified above.
-	if err := c.checkBootDigests(bootAssets); err != nil {
-		return &VerifyRefusedError{Err: err}
+	if !c.Profile.GenericBoot {
+		// They are for the services alone. This image boots its own kernel.
+		bootAssets = runtime.BootAssets{}
 	}
 	// Both checks are in, so the run can state the outcome in one line. Here
 	// rather than inside either check, because there is one answer for the step
@@ -605,6 +606,22 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	if gone {
 		c.endOldBoot(!running, oldBoot, goneAt)
 	}
+	// After the checks too, so a refused run starts no service, and before
+	// the sandbox, whose gateway takes the way to them when it starts.
+	if c.targetStack() == nil {
+		// The target had a stack when this session last ran, if one is left.
+		if err := c.RemoveStack(); err != nil {
+			return fmt.Errorf("could not stop the services this target no longer has: %w", err)
+		}
+	}
+	if err := c.startStack(); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil && !booted {
+			c.dropFreshStack()
+		}
+	}()
 	// Once the checks above have passed, so a refused run starts no broker.
 	// The broker has to know the sandbox before its agent sends a request,
 	// and the tokens of this exec are minted here.
@@ -1282,7 +1299,16 @@ func (c *Config) projectShareStale() string {
 // sandbox is still up has not established the end state, and treating that as
 // "gone anyway" puts the swallow back: the user is told a VM holding a
 // forwarded credential is down when nothing checked.
+//
+// The services of a target's stack stop after it, and only once it is down.
 func (c *Config) Stop() error {
+	if err := c.stopSandbox(); err != nil {
+		return err
+	}
+	return c.StopStack()
+}
+
+func (c *Config) stopSandbox() error {
 	// Before the tokens go: this runtime cannot stop a sandbox of another, and
 	// would revoke the tokens of one still running there. See runtimeRefusal.
 	if err := c.runtimeRefusal(); err != nil {
@@ -1367,6 +1393,12 @@ func (c *Config) Remove() error {
 		runtime.ForgetBootedNet(c.VMName)
 		ForgetBoot(c.VMName)
 	}
+	var stackErr error
+	if !stays {
+		if stackErr = c.RemoveStack(); stackErr != nil {
+			stackErr = fmt.Errorf("could not remove the services of the stack: %w", stackErr)
+		}
+	}
 	// After the record goes, and only when the sandbox went: a person asked
 	// for this removal, so it ends the boot. See EndedBoot.
 	if err == nil {
@@ -1379,7 +1411,7 @@ func (c *Config) Remove() error {
 	if IsProjectSandbox(c.VMName) {
 		_, _ = Revoke(c.VMName)
 	}
-	return err
+	return errors.Join(err, stackErr)
 }
 
 // SandboxStays reports whether a sandbox the runtime failed to remove is to be
@@ -1829,7 +1861,7 @@ func (c *Config) publishLive() error {
 // files that arrive are the ones checked rather than whatever the tag names
 // by then.
 func (c *Config) resolveBootAssets() (runtime.BootAssets, error) {
-	if !c.Profile.GenericBoot {
+	if !c.bootsBundle() {
 		return runtime.BootAssets{}, nil
 	}
 	r, ok := c.Runtime.(runtime.BootResolver)

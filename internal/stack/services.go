@@ -30,6 +30,9 @@ type Stack struct {
 	Egress runtime.Egress
 	// Services are in start order, as compose.Stack has them.
 	Services []Service
+	// Assets finds the boot assets, once and only when a service has to boot:
+	// a run that finds them all up needs none. Nil leaves them to Run.
+	Assets func() (runtime.BootAssets, error)
 	// Notice takes a line for each step. Nil says nothing.
 	Notice io.Writer
 }
@@ -57,31 +60,127 @@ var (
 	relayTo = StartRelay
 )
 
-// SandboxName is the sandbox of a service of the session's stack. A session's
-// name has no two dashes in a row (see session.Slug), so no session and no
-// other stack derives it.
-func SandboxName(session, service string) string { return session + "--" + service }
+// SetForTest puts relay in the place of StartRelay and takes the waits out,
+// for the tests of a package that runs a stack on a runtime of its own. It
+// returns what undoes that.
+func SetForTest(relay func(*runtime.StackNet) (string, error)) (undo func()) {
+	wasRelay, wasSettle, wasPoll, wasLog := relayTo, settleTime, pollEvery, logWait
+	relayTo, settleTime, pollEvery, logWait = relay, 0, time.Millisecond, 10*time.Millisecond
+	return func() { relayTo, settleTime, pollEvery, logWait = wasRelay, wasSettle, wasPoll, wasLog }
+}
 
-// record is what brig runs for a stack. It is written before each thing it
+// servicePrefix starts the sandbox name of every service. The sandbox of a
+// Brigfile target starts with its first two dashes and goes on with the
+// target's name, which starts with a letter, and no profile's sandbox has two
+// dashes there. So no session has the name of a service. See
+// wrap.ProjectIdentity.
+const servicePrefix = "brig---"
+
+// serviceLabelMax keeps the whole name at 47 bytes, as long as a target's own
+// sandbox name may be, and for the same reason: macOS takes a socket path of
+// at most 103 bytes, and hull puts one below a directory of this name.
+const serviceLabelMax = 19
+
+// SandboxName is the sandbox of a service of the session's stack. The hash
+// makes it this session's; the service in front of it is for a person who
+// reads `hull ps`.
+func SandboxName(session, service string) string {
+	sum := sha256.Sum256([]byte("brig-service-v1\x00" + session + "\x00" + service))
+	return servicePrefix + service[:min(len(service), serviceLabelMax)] + "-" + hex.EncodeToString(sum[:])[:20]
+}
+
+// IsService reports whether name is the sandbox of a service of some stack.
+func IsService(name string) bool { return strings.HasPrefix(name, servicePrefix) }
+
+// Record is what brig runs for a stack. It is written before each thing it
 // names is started, so a brig that is killed leaves nothing that the next one
 // does not find.
-type record struct {
+type Record struct {
+	// Session is the sandbox name of the session the stack belongs to.
+	Session string `json:"session"`
 	// Config stands for the stack the services were started from. It is a
 	// digest, because the variables it covers can hold a password.
 	Config string `json:"config,omitempty"`
-	// Services are sandbox names.
-	Services []string `json:"services"`
+	// Services are the services that were started, in that order.
+	Services []Sandbox `json:"services"`
+}
+
+// Sandbox is the sandbox of one service.
+type Sandbox struct {
+	Service string `json:"service"`
+	Name    string `json:"sandbox"`
+}
+
+// Records returns what brig runs for every stack. A record that cannot be
+// read is left out of the list and named in the error.
+func Records() ([]Record, error) {
+	paths, err := runtime.StackRecords()
+	if err != nil {
+		return nil, err
+	}
+	var out []Record
+	var failed []error
+	for _, path := range paths {
+		rec, err := readRecord(path)
+		if err != nil {
+			failed = append(failed, err)
+		} else if rec.Session != "" {
+			out = append(out, rec)
+		}
+	}
+	return out, errors.Join(failed...)
+}
+
+// Of returns the services brig started for the session called name, and none
+// for a session with no stack.
+func Of(name string) ([]Sandbox, error) {
+	path, err := runtime.StackRecord(name)
+	if errors.Is(err, runtime.ErrStackDir) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	rec, err := readRecord(path)
+	return rec.Services, err
+}
+
+// readRecord returns the record at path, and an empty one when there is none.
+func readRecord(path string) (Record, error) {
+	var rec Record
+	blob, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return rec, nil
+	}
+	if err == nil {
+		err = json.Unmarshal(blob, &rec)
+	}
+	if err != nil {
+		return Record{}, fmt.Errorf("the record %s of a stack cannot be read: %w", path, err)
+	}
+	return rec, nil
+}
+
+// Support returns why rt cannot run s, or nil. It starts nothing.
+func Support(rt runtime.Runtime, s Stack) error { return runtime.StackSupport(rt, s.spec()) }
+
+// Up is a stack that is running.
+type Up struct {
+	// Routes is the session's way to the services.
+	Routes *runtime.StackRoutes
+	// Fresh says that this call started all of it: nothing was running
+	// before, so nothing is lost when the caller stops it again.
+	Fresh bool
 }
 
 // Start starts the services of s that are not running, waits until each one
-// is ready, and returns the session's way to them.
+// is ready, and returns the running stack.
 //
 // A stack that changed is stopped and started afresh. In one that did not, a
 // running service keeps running, with what it holds. When a service fails,
 // everything this call started is stopped again.
-func Start(ctx context.Context, rt runtime.Runtime, s Stack) (*runtime.StackRoutes, error) {
+func Start(ctx context.Context, rt runtime.Runtime, s Stack) (*Up, error) {
 	spec := s.spec()
-	if err := runtime.StackSupport(rt, spec); err != nil {
+	if err := Support(rt, s); err != nil {
 		return nil, err
 	}
 	m, err := open(ctx, rt, s.Name, s.Notice)
@@ -89,6 +188,7 @@ func Start(ctx context.Context, rt runtime.Runtime, s Stack) (*runtime.StackRout
 		return nil, err
 	}
 	defer m.unlock()
+	m.assets = s.Assets
 	config, err := s.fingerprint()
 	if err != nil {
 		return nil, err
@@ -107,8 +207,18 @@ func Start(ctx context.Context, rt runtime.Runtime, s Stack) (*runtime.StackRout
 	if err := m.save(); err != nil {
 		return nil, err
 	}
-	m.net, err = m.StartStack(spec)
+	up, err := m.start(ctx, spec, s.Services)
 	if err != nil {
+		return nil, errors.Join(err, m.undo())
+	}
+	return up, nil
+}
+
+// start is Start once the stack is recorded, so what it leaves behind when it
+// fails is undo's to clear.
+func (m *manager) start(ctx context.Context, spec runtime.StackSpec, services []Service) (*Up, error) {
+	var err error
+	if m.net, err = m.StartStack(spec); err != nil {
 		return nil, err
 	}
 	if m.net.Fresh {
@@ -116,11 +226,12 @@ func Start(ctx context.Context, rt runtime.Runtime, s Stack) (*runtime.StackRout
 			return nil, err
 		}
 	}
-	socket, err := m.startAll(ctx, s.Services)
+	fresh := len(m.rec.Services) == 0
+	socket, err := m.startAll(ctx, services)
 	if err != nil {
-		return nil, errors.Join(err, m.undo())
+		return nil, err
 	}
-	return m.net.Routes(socket), nil
+	return &Up{Routes: m.net.Routes(socket), Fresh: fresh}, nil
 }
 
 // Stop stops the stack of the session called name and removes its services.
@@ -133,7 +244,9 @@ func Remove(rt runtime.Runtime, name string) error { return end(rt, name, true) 
 
 func end(rt runtime.Runtime, name string, forget bool) error {
 	path, err := runtime.StackRecord(name)
-	if err != nil {
+	if errors.Is(err, runtime.ErrStackDir) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	// Asked before the lock is taken, which leaves a file behind: most
@@ -153,10 +266,16 @@ func end(rt runtime.Runtime, name string, forget bool) error {
 	if !forget {
 		return m.StopStack(name)
 	}
-	if err := m.RemoveStack(name); err != nil {
+	return m.forget()
+}
+
+// forget removes the network of a stack with no services left, gives its
+// addresses back and removes the record.
+func (m *manager) forget() error {
+	if err := m.RemoveStack(m.name); err != nil {
 		return err
 	}
-	return os.Remove(path)
+	return os.Remove(m.path)
 }
 
 func (s Stack) spec() runtime.StackSpec {
@@ -230,14 +349,19 @@ type manager struct {
 	rt     runtime.Runtime
 	name   string
 	path   string
-	rec    record
+	rec    Record
 	net    *runtime.StackNet
 	unlock func()
 	notice io.Writer
 	// started are the sandboxes this call started, and since is when each
 	// service was started or found running.
-	started []string
-	since   map[string]time.Time
+	started []Sandbox
+	// first says that there was no record: the session never had a stack.
+	first bool
+	since map[string]time.Time
+	// assets is Stack.Assets, and found what it returned.
+	assets func() (runtime.BootAssets, error)
+	found  *runtime.BootAssets
 }
 
 // open takes the stack's lock and reads its record. Two runs of one session
@@ -255,16 +379,14 @@ func open(ctx context.Context, rt runtime.Runtime, name string, notice io.Writer
 	if m.unlock, err = m.lock(ctx); err != nil {
 		return nil, fmt.Errorf("could not lock the stack of %s: %w", name, err)
 	}
-	blob, err := os.ReadFile(path)
-	if err == nil {
-		err = json.Unmarshal(blob, &m.rec)
-	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if m.rec, err = readRecord(path); err != nil {
 		m.unlock()
-		// Not read as empty: its services would run on with nothing to stop
-		// them.
-		return nil, fmt.Errorf("the record of the stack of %s cannot be read: %w", name, err)
+		// Not taken for an empty one: its services would run on with nothing
+		// to stop them.
+		return nil, err
 	}
+	m.first = m.rec.Session == ""
+	m.rec.Session = name
 	return m, nil
 }
 
@@ -315,7 +437,7 @@ func (m *manager) save() error {
 
 func (m *manager) say(format string, a ...any) {
 	if m.notice != nil {
-		_, _ = fmt.Fprintf(m.notice, format+"\n", a...)
+		_, _ = fmt.Fprintf(m.notice, "brig: "+format+"\n", a...)
 	}
 }
 
@@ -348,7 +470,8 @@ func (m *manager) startAll(ctx context.Context, services []Service) (string, err
 // ensure starts svc unless it is running.
 func (m *manager) ensure(ctx context.Context, svc Service) error {
 	name := SandboxName(m.name, svc.Name)
-	if slices.Contains(m.rec.Services, name) {
+	box := Sandbox{Service: svc.Name, Name: name}
+	if slices.Contains(m.rec.Services, box) {
 		up, err := m.rt.Running(name)
 		if err != nil {
 			return err
@@ -357,7 +480,7 @@ func (m *manager) ensure(ctx context.Context, svc Service) error {
 			m.since[svc.Name] = time.Now()
 			return nil
 		}
-		if err := m.takeDown([]string{name}); err != nil {
+		if err := m.takeDown([]Sandbox{box}); err != nil {
 			return err
 		}
 	} else if there, err := m.Exists(name); err != nil {
@@ -366,11 +489,11 @@ func (m *manager) ensure(ctx context.Context, svc Service) error {
 		return fmt.Errorf("a sandbox called %s exists, and brig did not start it for this stack. "+
 			"Remove or rename it", name)
 	}
-	m.rec.Services = append(m.rec.Services, name)
+	m.rec.Services = append(m.rec.Services, box)
 	if err := m.save(); err != nil {
 		return err
 	}
-	m.started = append(m.started, name)
+	m.started = append(m.started, box)
 	m.say("starting service %s (%s)", svc.Name, svc.Run.Image)
 	return m.boot(ctx, svc)
 }
@@ -378,6 +501,16 @@ func (m *manager) ensure(ctx context.Context, svc Service) error {
 // boot starts svc and waits until it stays up.
 func (m *manager) boot(ctx context.Context, svc Service) error {
 	run := svc.runSpec(m.name)
+	if m.assets != nil {
+		if m.found == nil {
+			found, err := m.assets()
+			if err != nil {
+				return err
+			}
+			m.found = &found
+		}
+		run.BootAssets = *m.found
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -531,17 +664,17 @@ func (m *manager) awaitHealth(ctx context.Context, svc Service) error {
 
 // takeDown stops and removes sandboxes, the last started first, and takes
 // each one that is gone off the record. It goes on past one that fails.
-func (m *manager) takeDown(names []string) error {
+func (m *manager) takeDown(boxes []Sandbox) error {
 	var failed []error
-	names = slices.Clone(names)
-	for _, name := range slices.Backward(names) {
-		if err := m.discard(name); err != nil {
-			failed = append(failed, fmt.Errorf("could not stop %s: %w", name, err))
+	boxes = slices.Clone(boxes)
+	for _, box := range slices.Backward(boxes) {
+		if err := m.discard(box.Name); err != nil {
+			failed = append(failed, fmt.Errorf("could not stop service %s (%s): %w", box.Service, box.Name, err))
 			continue
 		}
-		m.rec.Services = slices.DeleteFunc(m.rec.Services, func(s string) bool { return s == name })
+		m.rec.Services = slices.DeleteFunc(m.rec.Services, func(b Sandbox) bool { return b == box })
 	}
-	if len(names) > 0 {
+	if len(boxes) > 0 {
 		failed = append(failed, m.save())
 	}
 	return errors.Join(failed...)
@@ -566,14 +699,21 @@ func (m *manager) discard(name string) error {
 
 // undo takes down what this call started. A service that was running before
 // is not this call's to stop, and neither is the network it is on.
+//
+// The first start of a session leaves nothing at all. The session is recorded
+// only once its sandbox boots, so no rm would find what is left, and there is
+// address space for few stacks.
 func (m *manager) undo() error {
 	if err := m.takeDown(m.started); err != nil {
 		return err
 	}
-	if len(m.rec.Services) == 0 {
-		return m.StopStack(m.name)
+	switch {
+	case len(m.rec.Services) > 0:
+		return nil
+	case m.first:
+		return m.forget()
 	}
-	return nil
+	return m.StopStack(m.name)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

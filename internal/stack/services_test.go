@@ -30,6 +30,8 @@ type fakeHull struct {
 	netUp bool
 
 	refuse error
+	// noNet is why the network does not start.
+	noNet error
 	// dies returns the log of a sandbox that stops at boot, or "".
 	dies func(name string) string
 	log  map[string]string
@@ -61,6 +63,9 @@ func (f *fakeHull) CanRunStack(runtime.StackSpec) error { return f.refuse }
 func (f *fakeHull) StartStack(spec runtime.StackSpec) (*runtime.StackNet, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.noNet != nil {
+		return nil, f.noNet
+	}
 	net := &runtime.StackNet{Fresh: !f.netUp}
 	for _, s := range spec.Services {
 		net.Services = append(net.Services, runtime.ServiceAddr{Name: s.Name, Sockets: map[int]string{1: "/s"}})
@@ -166,7 +171,7 @@ func (f *fakeHull) Logs(spec runtime.LogsSpec) error {
 func (f *fakeHull) took() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	did := strings.Join(f.did, ", ")
+	did := readable(strings.Join(f.did, ", "))
 	f.did = nil
 	return did
 }
@@ -191,13 +196,24 @@ const (
 	allDown = "stop brig-s--cache, rm brig-s--cache, stop brig-s--web, rm brig-s--web, stop brig-s--db, rm brig-s--db"
 )
 
+// box is the sandbox of a service of webStack.
+func box(service string) string { return SandboxName("brig-s", service) }
+
+// readable writes the sandbox of each service of webStack as brig-s--name.
+func readable(s string) string {
+	for _, service := range []string{"db", "web", "cache"} {
+		s = strings.ReplaceAll(s, box(service), "brig-s--"+service)
+	}
+	return s
+}
+
 func mustStart(t *testing.T, f *fakeHull, s Stack) *runtime.StackRoutes {
 	t.Helper()
-	routes, err := Start(t.Context(), f, s)
+	up, err := Start(t.Context(), f, s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return routes
+	return up.Routes
 }
 
 func wantDid(t *testing.T, f *fakeHull, want string) {
@@ -217,7 +233,7 @@ func recordOf(t *testing.T) string {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	return string(blob)
+	return readable(string(blob))
 }
 
 // A service that another one needs healthy is healthy before that one starts,
@@ -226,10 +242,10 @@ func TestServicesStartInOrder(t *testing.T) {
 	f := newFakeHull(t)
 	checks := 0
 	f.health = func(spec runtime.ExecSpec) (string, error) {
-		if _, started := f.runs["brig-s--web"]; started && checks < 3 {
+		if _, started := f.runs[box("web")]; started && checks < 3 {
 			t.Error("web started before db was healthy")
 		}
-		if spec.Name != "brig-s--db" || !slices.Equal(spec.Cmd, []string{"/bin/sh", "-c", "pg_isready"}) ||
+		if spec.Name != box("db") || !slices.Equal(spec.Cmd, []string{"/bin/sh", "-c", "pg_isready"}) ||
 			len(spec.Env) != 1 || spec.Env[0].Value != "hunter2" || spec.Timeout != time.Second {
 			t.Errorf("the check ran as %+v", spec)
 		}
@@ -243,7 +259,7 @@ func TestServicesStartInOrder(t *testing.T) {
 	if routes.Socket != "/s/relay.sock" || len(routes.Services) != 3 {
 		t.Errorf("the routes are %+v", routes)
 	}
-	db, web := f.runs["brig-s--db"][0], f.runs["brig-s--web"][0]
+	db, web := f.runs[box("db")][0], f.runs[box("web")][0]
 	if db.Image != "db:1" || db.Hostname != "db" || db.Mem != 1024 || db.CPUs != 1 || len(db.Env) != 1 || web.Mem != 512 {
 		t.Errorf("db ran as %+v, and web with %d MB", db, web.Mem)
 	}
@@ -261,7 +277,7 @@ func TestAHealthyServiceIsReadyOnceItsPortAnswers(t *testing.T) {
 		if service != "db" {
 			return nil
 		}
-		if _, started := f.runs["brig-s--web"]; started && tries < 3 {
+		if _, started := f.runs[box("web")]; started && tries < 3 {
 			t.Error("web started before db's port answered")
 		}
 		if tries++; tries < 3 {
@@ -281,7 +297,7 @@ func TestARunningServiceIsKept(t *testing.T) {
 	f.took()
 	mustStart(t, f, webStack(nil))
 	wantDid(t, f, "")
-	f.up["brig-s--web"] = false
+	f.up[box("web")] = false
 	mustStart(t, f, webStack(nil))
 	wantDid(t, f, "rm brig-s--web, run brig-s--web")
 	// A check that changed is no reason to lose what a service holds.
@@ -320,7 +336,7 @@ func TestAServiceTakenOutIsStopped(t *testing.T) {
 	s := webStack(nil)
 	s.Services = s.Services[:2]
 	mustStart(t, f, s)
-	if _, there := f.up["brig-s--cache"]; there || strings.Contains(recordOf(t), "cache") {
+	if _, there := f.up[box("cache")]; there || strings.Contains(recordOf(t), "cache") {
 		t.Errorf("cache is still there: %v, %s", f.up, recordOf(t))
 	}
 }
@@ -342,8 +358,8 @@ func TestAServiceRefusedKVMSaysSo(t *testing.T) {
 	f := newFakeHull(t)
 	f.dies = func(string) string { return kvmLog }
 	_, err := Start(t.Context(), f, webStack(nil))
-	if err == nil || !strings.Contains(err.Error(), "service db was refused /dev/kvm") || len(f.runs["brig-s--db"]) != 1 {
-		t.Errorf("a host with no /dev/kvm: %d boots, %v", len(f.runs["brig-s--db"]), err)
+	if err == nil || !strings.Contains(err.Error(), "service db was refused /dev/kvm") || len(f.runs[box("db")]) != 1 {
+		t.Errorf("a host with no /dev/kvm: %d boots, %v", len(f.runs[box("db")]), err)
 	}
 	if len(f.up) != 0 || f.netUp {
 		t.Errorf("left behind: %v, network %v", f.up, f.netUp)
@@ -364,7 +380,7 @@ func TestTheReasonAServiceStoppedMayComeLate(t *testing.T) {
 	f.health = func(runtime.ExecSpec) (string, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.up["brig-s--db"] = false
+		f.up[box("db")] = false
 		return "", errors.New("exit status 1")
 	}
 	if _, err := Start(t.Context(), f, s); err == nil || !strings.Contains(err.Error(), "It printed nothing") {
@@ -377,7 +393,7 @@ func TestTheReasonAServiceStoppedMayComeLate(t *testing.T) {
 func TestAFailedStartLeavesNothing(t *testing.T) {
 	f := newFakeHull(t)
 	f.dies = func(name string) string {
-		if name == "brig-s--web" {
+		if name == box("web") {
 			return "\x1b]0;owned\x07no such table\n"
 		}
 		return ""
@@ -387,9 +403,39 @@ func TestAFailedStartLeavesNothing(t *testing.T) {
 		!strings.Contains(err.Error(), "no such table") || strings.ContainsAny(err.Error(), "\x1b\x07") {
 		t.Errorf("the error is %q", err)
 	}
-	wantDid(t, f, "net up, run brig-s--db, run brig-s--web, rm brig-s--web, stop brig-s--db, rm brig-s--db, net down")
-	if strings.Contains(recordOf(t), "brig-s--") {
-		t.Errorf("the record still holds %s", recordOf(t))
+	wantDid(t, f, "net up, run brig-s--db, run brig-s--web, rm brig-s--web, stop brig-s--db, rm brig-s--db, net down, net back")
+	if rec := recordOf(t); rec != "" {
+		t.Errorf("the record still holds %s", rec)
+	}
+
+	// A session that ran before keeps its addresses, which its sandbox knows.
+	f.dies = nil
+	mustStart(t, f, webStack(nil))
+	if err := Stop(f, "brig-s"); err != nil {
+		t.Fatal(err)
+	}
+	f.took()
+	f.dies = func(string) string { return "broken" }
+	if _, err := Start(t.Context(), f, webStack(nil)); err == nil {
+		t.Fatal("the start passed")
+	}
+	wantDid(t, f, "net up, run brig-s--db, rm brig-s--db, net down")
+}
+
+// A network that does not start is a failed start too. Its addresses are
+// taken before it starts, and no rm finds a session that never ran.
+func TestANetworkThatDoesNotStartLeavesNothing(t *testing.T) {
+	f := newFakeHull(t)
+	f.noNet = errors.New("the gateway did not come up")
+	if _, err := Start(t.Context(), f, webStack(nil)); !errors.Is(err, f.noNet) {
+		t.Errorf("the error is %v", err)
+	}
+	wantDid(t, f, "net down, net back")
+	if rec := recordOf(t); rec != "" {
+		t.Errorf("the record still holds %s", rec)
+	}
+	if recs, err := Records(); err != nil || len(recs) != 0 {
+		t.Errorf("Records = %v, %v, want none", recs, err)
 	}
 }
 
@@ -399,13 +445,13 @@ func TestAFailedStartKeepsWhatWasRunning(t *testing.T) {
 	f := newFakeHull(t)
 	mustStart(t, f, webStack(nil))
 	f.took()
-	f.up["brig-s--cache"] = false
+	f.up[box("cache")] = false
 	f.dies = func(string) string { return "broken" }
 	if _, err := Start(t.Context(), f, webStack(nil)); err == nil {
 		t.Fatal("the start passed")
 	}
 	wantDid(t, f, "rm brig-s--cache, run brig-s--cache, rm brig-s--cache")
-	if !f.netUp || !f.up["brig-s--db"] || !f.up["brig-s--web"] {
+	if !f.netUp || !f.up[box("db")] || !f.up[box("web")] {
 		t.Errorf("what was running went: %v, network %v", f.up, f.netUp)
 	}
 	if rec := recordOf(t); !strings.Contains(rec, "db") || !strings.Contains(rec, "web") {
@@ -415,12 +461,12 @@ func TestAFailedStartKeepsWhatWasRunning(t *testing.T) {
 
 func TestASandboxBrigDidNotStartIsLeftAlone(t *testing.T) {
 	f := newFakeHull(t)
-	f.up["brig-s--web"] = true
+	f.up[box("web")] = true
 	_, err := Start(t.Context(), f, webStack(nil))
-	if err == nil || !strings.Contains(err.Error(), "brig-s--web exists") {
+	if err == nil || !strings.Contains(readable(err.Error()), "brig-s--web exists") {
 		t.Errorf("the start: %v", err)
 	}
-	if !f.up["brig-s--web"] || strings.Contains(f.took(), "web") {
+	if !f.up[box("web")] || strings.Contains(f.took(), "web") {
 		t.Error("a sandbox that is not the stack's was touched")
 	}
 }
@@ -465,11 +511,11 @@ func TestTheStartPeriodCounts(t *testing.T) {
 
 func TestAServiceThatDiesBeforeItIsHealthy(t *testing.T) {
 	f := newFakeHull(t)
-	f.log["brig-s--db"] = "initdb: error"
+	f.log[box("db")] = "initdb: error"
 	f.health = func(runtime.ExecSpec) (string, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.up["brig-s--db"] = false
+		f.up[box("db")] = false
 		return "", errors.New("exit status 1")
 	}
 	s := webStack(nil)
@@ -547,12 +593,12 @@ func TestAServiceThatWillNotStopIsNotForgotten(t *testing.T) {
 	f := newFakeHull(t)
 	mustStart(t, f, webStack(nil))
 	f.took()
-	f.stuck = "brig-s--web"
-	if err := Remove(f, "brig-s"); err == nil || !strings.Contains(err.Error(), "brig-s--web") {
+	f.stuck = box("web")
+	if err := Remove(f, "brig-s"); err == nil || !strings.Contains(readable(err.Error()), "brig-s--web") {
 		t.Errorf("the removal: %v", err)
 	}
 	wantDid(t, f, "stop brig-s--cache, rm brig-s--cache, stop brig-s--db, rm brig-s--db")
-	if rec := recordOf(t); !strings.Contains(rec, "web") || strings.Contains(rec, "db") || !f.netUp {
+	if rec := recordOf(t); !strings.Contains(rec, "--web") || strings.Contains(rec, "--db") || !f.netUp {
 		t.Errorf("the record is %s, and the network is up: %v", rec, f.netUp)
 	}
 	f.stuck = ""

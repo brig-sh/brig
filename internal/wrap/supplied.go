@@ -75,6 +75,8 @@ func checkSupplied(set *PolicySet) error {
 
 // overlay is a supplied set laid over the run's own policies.
 type overlay struct {
+	// egress says the set owns the egress of the run.
+	egress bool
 	// docs are the policies the run is bound to: the person's own, less what
 	// the set owns, then the set's. A policy with nothing left to apply is
 	// not among them. origins says where each came from, at the same index,
@@ -122,7 +124,7 @@ func lay(own []policy.Policy, ownOrigins []string, repo func(i int) bool, set *P
 			names[s.Name] = true
 		}
 	}
-	o := overlay{label: suppliedLabel(set), withheld: map[string]string{}}
+	o := overlay{egress: egress, label: suppliedLabel(set), withheld: map[string]string{}}
 	// stays is what the secrets of something that is not applied do, in the
 	// note, and records each as withheld under by.
 	stays := func(by string, secrets []string) string {

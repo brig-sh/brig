@@ -372,7 +372,7 @@ func (c *Config) confirm(question string) bool {
 // compares the files with it once they are resolved. The summary names the
 // boot assets only after that comparison.
 func (c *Config) verifyBootAssets() error {
-	if c.Verify == verify.Off || !c.Profile.GenericBoot {
+	if c.Verify == verify.Off || !c.bootsBundle() {
 		return nil
 	}
 	// The Linux runtime bundle's kernel and initrd are its own, and the boot
@@ -517,7 +517,7 @@ var registryDigests = verify.BundleDigests
 // one brig cannot check, has already said so, and there is no digest to
 // bind.
 func (c *Config) checkBootDigests(assets runtime.BootAssets) error {
-	if c.Verify == verify.Off || !c.Profile.GenericBoot {
+	if c.Verify == verify.Off || !c.bootsBundle() {
 		return nil
 	}
 	if c.bundleRecord != "" {

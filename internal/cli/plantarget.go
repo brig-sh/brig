@@ -134,11 +134,6 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 	if err != nil {
 		return nil, err
 	}
-	// Refused rather than run without its services: the agent would start in
-	// a project whose database is not there, and nothing would say why.
-	if rt.Stack != nil {
-		return nil, fmt.Errorf("target %s has a stack, and this brig reads one but does not run it yet", rt.Name)
-	}
 	p, base := applyOverrides(rt)
 	set, err := targetPolicies(rt)
 	if err != nil {
@@ -186,6 +181,7 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 		BuiltIn:       builtIn,
 		Base:          base,
 		RmCommand:     projectRef{target: rt.Name, session: opts.session, file: opts.file}.command("rm"),
+		Stack:         targetStack(rt.Stack),
 	}
 	if file := ignoredUserFile(rt.Profile); file != "" {
 		name := rt.Profile.Source.Ref
@@ -319,6 +315,19 @@ func bindingRefs(p profile.Profile) []string {
 	}
 	for _, f := range p.Files {
 		add(f.Ref)
+	}
+	return out
+}
+
+// targetStack is the stack of a target as wrap takes it, or nil.
+func targetStack(rs *brigfile.ResolvedStack) *wrap.TargetStack {
+	if rs == nil {
+		return nil
+	}
+	out := &wrap.TargetStack{File: rs.File, Doc: rs.Doc, Stack: rs.Stack}
+	for _, rp := range rs.Policies {
+		out.Policies = append(out.Policies, rp.Policy)
+		out.Origins = append(out.Origins, fmt.Sprintf("brigfile %s (%s)", rp.Alias, rp.Source))
 	}
 	return out
 }

@@ -113,7 +113,14 @@ func StackSupport(rt Runtime, spec StackSpec) error {
 	if s, ok := rt.(StackRunner); ok {
 		return s.CanRunStack(spec)
 	}
-	return requireStack(RoutePath(rt, spec.Hypervisor))
+	path := RoutePath(rt, spec.Hypervisor)
+	if err := requireStack(path); err != nil {
+		return err
+	}
+	// The table speaks for a path, and this adapter for that path has no way
+	// to do it.
+	return &CapabilityError{Property: ComposeStack, Path: path, State: CannotEnforce,
+		Why: rt.Kind() + " runs no compose stack", Remedy: "Use a target with no stack"}
 }
 
 func requireStack(path RunPath) error {
@@ -183,10 +190,14 @@ func stackSocket(name string) (string, error) {
 			return sock, nil
 		}
 	}
-	return "", fmt.Errorf("the gateway directory %s is too deep for the sockets of a compose stack: "+
+	return "", fmt.Errorf("the gateway directory %s %w: "+
 		"a path there exceeds the %d bytes one fits in. Set BRIG_GATEWAY_DIR to somewhere shorter",
-		dir, sockaddrUnMax)
+		dir, ErrStackDir, sockaddrUnMax)
 }
+
+// ErrStackDir is wrapped by the refusal of a gateway directory that no stack
+// can run in, so that none has.
+var ErrStackDir = errors.New("is too deep for the sockets of a compose stack")
 
 // hullStaging is what hull adds to the directory of a forward's socket while
 // it creates it, which has to fit in a socket path too: "/.hull-api", ten
@@ -205,6 +216,28 @@ func StackRecord(name string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSuffix(sock, ".sock") + ".record", nil
+}
+
+// StackRecords returns the path of every record there is.
+func StackRecords() ([]string, error) {
+	dir, err := gatewayDir()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("could not look for the stacks brig runs: %w", err)
+	}
+	var out []string
+	for _, e := range entries {
+		if name := e.Name(); strings.HasPrefix(name, stackPrefix) && strings.HasSuffix(name, ".record") {
+			out = append(out, filepath.Join(dir, name))
+		}
+	}
+	return out, nil
 }
 
 // stackForwards is the directory holding the socket of each forward of the
