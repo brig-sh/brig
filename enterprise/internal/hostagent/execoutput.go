@@ -62,6 +62,9 @@ type outputSender struct {
 	// permitted reports whether the managed gate is open. It is asked before
 	// each append, an empty one included.
 	permitted func() bool
+	// refused reports whether the deployment refused the host for good. The
+	// managed gate is closed by then, and does not open again.
+	refused func() bool
 
 	cancel context.CancelFunc
 	// ending is closed once the exec has ended, and done once run returned.
@@ -74,7 +77,7 @@ type outputSender struct {
 // loop's; the caller ends it with finish otherwise.
 func (m *managedCommander) sendOutput(ctx context.Context, id, dir string, takenUp bool) *outputSender {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &outputSender{client: m.client, logf: m.logf, id: id, dir: dir, permitted: m.permitted, cancel: cancel,
+	s := &outputSender{client: m.client, logf: m.logf, id: id, dir: dir, permitted: m.permitted, refused: m.isHostRefused, cancel: cancel,
 		pace: outputPace{
 			flush:     orDefault(m.outputPace.flush, outputFlushEvery),
 			keepalive: orDefault(m.outputPace.keepalive, outputKeepalive),
@@ -137,6 +140,11 @@ func (s *outputSender) run(ctx context.Context, takenUp bool) {
 			continue
 		}
 		if !s.permitted() {
+			if s.refused() {
+				// No lease can come, so waiting would only hold back the
+				// exec's answer.
+				return
+			}
 			// Before held is judged, so that a line's one more look comes after
 			// the gate opens. An exec that ended waits here too, until finish
 			// gives up on it: a renewed lease may come in time.

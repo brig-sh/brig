@@ -194,7 +194,8 @@ type managedCommander struct {
 	creating map[string]*runningCreate
 	// hostRefused is set by endCreates. No create runs after it. An exec that
 	// passed the gate before it can still start; it then reads hostRefused and
-	// stops itself: see exec.
+	// stops itself: see exec. The sender of an exec's output reads it through
+	// isHostRefused.
 	hostRefused     bool
 	inFlight        map[string]bool
 	managedInFlight int
@@ -482,6 +483,13 @@ func (m *managedCommander) endCreates() {
 		m.logf("the deployment refused this host, which ends the create of %s in progress", sandbox)
 		r.end(errHostRefused)
 	}
+}
+
+// isHostRefused reports whether the deployment refused this host for good.
+func (m *managedCommander) isHostRefused() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hostRefused
 }
 
 // createDone forgets the create that the command id is, if it is noted still.
