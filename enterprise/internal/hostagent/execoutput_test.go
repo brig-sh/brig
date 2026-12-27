@@ -618,6 +618,61 @@ func TestManagedExecOutputGoesInSmallerBatchesAfterAFailure(t *testing.T) {
 	})
 }
 
+// An append that the deployment stored, but whose answer was lost, is met with a
+// mismatch when it is sent again. The sender goes on from the offset named at
+// once and with no smaller batch, also when it had moved to another offset just
+// before, as an agent that takes an exec up does.
+func TestManagedExecOutputGoesOnAtOnceAfterALostAnswer(t *testing.T) {
+	const line = "0123456789abcde\n" // a power of two, so batches are full
+	const held = 1 << 20
+	want := strings.Repeat(line, 4<<20/len(line))
+	dir, _ := spoolDir(t, want)
+	for _, c := range []struct {
+		name string
+		lost error
+	}{
+		{"no answer", controlroom.ErrUnreachable},
+		{"unavailable", &controlroom.StatusError{Status: http.StatusServiceUnavailable}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				type sent struct {
+					offset int64
+					size   int
+					at     time.Duration
+				}
+				var got []sent
+				began, stored := time.Now(), want[:held]
+				s := endedSender(dir, t.Logf, func(offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+					got = append(got, sent{offset, len(batch), time.Since(began)})
+					if offset != int64(len(stored)) {
+						return controlroom.OutputAnswer{}, &controlroom.OffsetMismatchError{NextOffset: int64(len(stored))}
+					}
+					stored += string(batch)
+					if len(got) == 2 {
+						return controlroom.OutputAnswer{}, c.lost
+					}
+					return controlroom.OutputAnswer{NextOffset: int64(len(stored)), State: controlroom.OutputOpen}, nil
+				})
+				s.run(t.Context(), true)
+				if stored != want {
+					t.Errorf("the deployment holds %d bytes, want the %d printed", len(stored), len(want))
+				}
+				first := []sent{
+					{0, 0, 0},
+					{held, 1 << 20, 0},
+					// The lost answer alone halves the batch and is waited after.
+					{held, 512 << 10, outputRetryMin},
+					{2 * held, 512 << 10, outputRetryMin},
+				}
+				if len(got) < len(first) || !slices.Equal(got[:len(first)], first) {
+					t.Errorf("sent %+v, want %+v first", got, first)
+				}
+			})
+		})
+	}
+}
+
 func TestWholeLines(t *testing.T) {
 	for _, c := range []struct {
 		spooled           string
