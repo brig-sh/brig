@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,6 +34,7 @@ import (
 // Optional on the same terms as NetworkPruner. StackSupport asks for it, and
 // refuses a runtime without it.
 type StackRunner interface {
+	Exister
 	// CanRunStack returns why spec would be refused, or nil. It asks the
 	// runtime what it can do and starts nothing.
 	CanRunStack(spec StackSpec) error
@@ -43,6 +46,12 @@ type StackRunner interface {
 	// sandbox and the image; the network, the ports and the command are the
 	// stack's.
 	RunService(net *StackNet, service string, run RunSpec) error
+	// ProbeService returns nil when service answers a TCP connection on port.
+	// The gateway makes the connection, from the services' own network.
+	ProbeService(net *StackNet, service string, port int) error
+	// CheckService runs spec, a service's health check, in its sandbox, and
+	// returns the end of what it printed. The error is nil when it exited 0.
+	CheckService(spec ExecSpec) (string, error)
 	// StopStack stops the network of the stack called name. Its services must
 	// be stopped first: one left running loses its network.
 	StopStack(name string) error
@@ -79,6 +88,9 @@ type StackService struct {
 type StackNet struct {
 	// Services are the services of the spec, in its order.
 	Services []ServiceAddr
+	// Fresh says that StartStack started the network, rather than finding it
+	// running. A service that was up before is not on it, and has none.
+	Fresh bool
 
 	spec   StackSpec
 	socket string
@@ -180,6 +192,20 @@ func stackSocket(name string) (string, error) {
 // it creates it, which has to fit in a socket path too: "/.hull-api", ten
 // digits and "/s".
 const hullStaging = 22
+
+// StackRecord is where brig records what it runs for the stack called name. It
+// is beside the stack's gateway and outside Dir, because it outlives both: it
+// is how a later brig finds the services of one that was killed.
+//
+// No session can take the name of another file there: none of those ends in
+// .record.
+func StackRecord(name string) (string, error) {
+	sock, err := stackSocket(name)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(sock, ".sock") + ".record", nil
+}
 
 // stackForwards is the directory holding the socket of each forward of the
 // stack's gateway on sock.
@@ -297,6 +323,7 @@ func (h *hull) StartStack(spec StackSpec) (*StackNet, error) {
 	if _, err := startGateway(h.bin, sock, subnet, gateway, spec.Egress, want, extra...); err != nil {
 		return nil, err
 	}
+	net.Fresh = true
 	return net, nil
 }
 
@@ -426,6 +453,71 @@ func (h *hull) RunService(net *StackNet, service string, run RunSpec) error {
 	h.sayWarnings(run, said)
 	return nil
 }
+
+// ProbeService asks the gateway to connect. Dialling the port's socket on the
+// host would not do: the gateway accepts there before it tries the service.
+func (h *hull) ProbeService(net *StackNet, service string, port int) error {
+	i := slices.IndexFunc(net.Services, func(s ServiceAddr) bool { return s.Name == service })
+	if i < 0 {
+		return fmt.Errorf("the stack has no service %s", service)
+	}
+	addr := netip.AddrPortFrom(net.Services[i].Addr, uint16(port)).String()
+	body, status, err := gatewayAPI(gatewayAPISocket(net.socket), http.MethodGet, "/probe/tcp?addr="+url.QueryEscape(addr), nil)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("service %s does not answer on port %d: %s", service, port, message(body, status))
+	}
+	return nil
+}
+
+// maxCheckOutput is how much of a check's output is kept, from its end. It is
+// there to explain a failure.
+const maxCheckOutput = 2048
+
+// CheckService runs a health check. See StackRunner.
+//
+// The service's variables go with it, since compose lets a check read them and
+// hull on macOS starts a command without them. They go on a descriptor, for
+// the reason serviceArgs gives.
+func (h *hull) CheckService(spec ExecSpec) (string, error) {
+	vars, release, err := envRecords(spec.Env)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	spec.Env = nil
+	cmd, cancel, _, err := h.agentCall(spec)
+	if err != nil {
+		return "", err
+	}
+	defer cancel()
+	// After the program and "exec", before the instance.
+	cmd.Args = slices.Insert(cmd.Args, 2, "--env-fd", "3")
+	cmd.ExtraFiles = []*os.File{vars}
+	cmd.Env = mergeEnv(telemetryEnv(false))
+	var out tail
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err = cmd.Run()
+	return string(out), err
+}
+
+// tail is a writer that keeps the last maxCheckOutput bytes.
+type tail []byte
+
+func (t *tail) Write(p []byte) (int, error) {
+	*t = append(*t, p...)
+	if over := len(*t) - maxCheckOutput; over > 0 {
+		*t = append((*t)[:0], (*t)[over:]...)
+	}
+	return len(p), nil
+}
+
+// RefusedKVM reports whether log is that of a VM that may not open /dev/kvm.
+// hull has reported success by then, so the sandbox's log is the only place
+// that says so.
+func RefusedKVM(log string) bool { return strings.Contains(log, "hvi: Permission denied") }
 
 // imageUser is how hull begins both things it says about an image's user: the
 // refusal of a name, and the warning about a number.

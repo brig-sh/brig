@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"errors"
+	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -38,6 +40,8 @@ func newStackHull(t *testing.T, linux bool, report, runSays, runExit string) sta
 		"' -test.run='^TestGatewayHelperProcess$' -- \"$@\" ;;\n" +
 		"run) printf '%s\\n' \"$@\" > '" + dir + "/argv'; env > '" + dir + "/env'; cat <&3 > '" + dir + "/fd3'\n" +
 		"  echo '" + runSays + "' >&2; exit " + runExit + " ;;\n" +
+		"exec) printf '%s\\n' \"$@\" > '" + dir + "/argv'; env > '" + dir + "/env'; cat <&3 > '" + dir + "/fd3'\n" +
+		"  echo out; echo '" + runSays + "' >&2; exit " + runExit + " ;;\n" +
 		"esac\n"
 	bin := filepath.Join(dir, "hull")
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
@@ -626,5 +630,120 @@ func TestASessionWithAStackIsRefusedWhereItCannotReachIt(t *testing.T) {
 			tt.run.Egress.Divert.Stack = stack
 			checkStackRefusal(t, tt.rt.CanRun(tt.run), CannotEnforce, "a target with no stack")
 		})
+	}
+}
+
+// A check gets its service's variables, and hull itself does not.
+func TestAHealthCheckRunsInTheService(t *testing.T) {
+	h := newStackHull(t, true, stackReport, "no response", "2")
+	out, err := h.CheckService(ExecSpec{Name: "brig-s-db", Cmd: []string{"/bin/sh", "-c", "pg_isready -U $U"},
+		Env: []Var{{Name: "LD_PRELOAD", Value: "/evil.so"}, {Name: "U", Value: "hunter2"}}, Timeout: 20 * time.Second})
+	if err == nil || !strings.Contains(out, "out") || !strings.Contains(out, "no response") {
+		t.Errorf("the check that failed: %q, %v", out, err)
+	}
+	if got := h.read(t, "argv"); got != "exec\n--env-fd\n3\nbrig-s-db\n--\n/bin/sh\n-c\npg_isready -U $U\n" {
+		t.Errorf("the check ran as %q", got)
+	}
+	if got := h.read(t, "fd3"); got != "LD_PRELOAD=/evil.so\x00U=hunter2\x00" {
+		t.Errorf("descriptor 3 held %q", got)
+	}
+	if env := h.read(t, "env"); strings.Contains(env, "evil") || strings.Contains(env, "hunter2") {
+		t.Error("a variable of the service reached hull's own environment")
+	}
+	h = newStackHull(t, true, stackReport, "", "0")
+	if _, err := h.CheckService(ExecSpec{Name: "brig-s-db", Cmd: []string{"true"}, Timeout: 20 * time.Second}); err != nil {
+		t.Errorf("the check that passed: %v", err)
+	}
+}
+
+func TestTheEndOfACheckIsKept(t *testing.T) {
+	var out tail
+	for range 1000 {
+		_, _ = out.Write([]byte("0123456789"))
+	}
+	_, _ = out.Write([]byte("the reason"))
+	if len(out) != maxCheckOutput || !strings.HasSuffix(string(out), "789the reason") {
+		t.Errorf("%d bytes, ending %q", len(out), out[len(out)-20:])
+	}
+}
+
+// The gateway makes the connection, and is asked for the service's address.
+func TestProbeService(t *testing.T) {
+	h := newStackHull(t, true, stackReport, "", "0")
+	sock, err := stackSocket("brig-s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	net := stackLayout(testStack(), sock, 0)
+	if err := h.ProbeService(net, "db", 5432); err == nil {
+		t.Error("a service on a network that is down answers")
+	}
+	serveProbe(t, gatewayAPISocket(sock), "198.18.2.2:5432")
+	if err := h.ProbeService(net, "db", 5432); err != nil {
+		t.Error(err)
+	}
+	if err := h.ProbeService(net, "minio", 9000); err == nil || !strings.Contains(err.Error(), "refused by the guest") {
+		t.Errorf("a port nothing listens on: %v", err)
+	}
+	if err := h.ProbeService(net, "nobody", 1); err == nil {
+		t.Error("a service the stack does not have answers")
+	}
+}
+
+// serveProbe is a gateway's API behind which only open answers.
+func serveProbe(t *testing.T, sock, open string) {
+	t.Helper()
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/probe/tcp" || r.URL.Query().Get("addr") != open {
+			http.Error(w, "refused by the guest", http.StatusServiceUnavailable)
+		}
+	})}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+}
+
+// Only the caller that started the network knows that nothing is on it.
+func TestAStackNetworkSaysWhetherItIsFresh(t *testing.T) {
+	h := newStackHull(t, true, stackReport, "", "0")
+	if !h.start(t, testStack()).Fresh {
+		t.Error("the first start found a network")
+	}
+	if h.start(t, testStack()).Fresh {
+		t.Error("the second start says it started the network")
+	}
+}
+
+func TestTheRecordOfAStackIsItsOwnFile(t *testing.T) {
+	scratchHome(t)
+	seen := map[string]string{}
+	for _, name := range []string{"brig-s", "brig-t", "nets", "nets.json", strings.Repeat("n", 200)} {
+		path, err := StackRecord(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other, taken := seen[path]; taken {
+			t.Errorf("%s and %s share %s", name, other, path)
+		}
+		seen[path] = name
+	}
+	alloc, err := stackNetworks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name, taken := seen[alloc.path]; taken {
+		t.Errorf("the record of %s is the file of the networks", name)
+	}
+}
+
+func TestRefusedKVM(t *testing.T) {
+	if !RefusedKVM("booting /urunc-boot/kernel with 512 MiB ...\nhvi: Permission denied (os error 13)\n") {
+		t.Error("the boot that was refused is not recognised")
+	}
+	if RefusedKVM("postgres: could not open file: Permission denied\n") {
+		t.Error("a service's own error is taken for it")
 	}
 }
