@@ -673,6 +673,118 @@ func TestManagedExecOutputGoesOnAtOnceAfterALostAnswer(t *testing.T) {
 	}
 }
 
+// An offset that the output does not reach is not taken: the sender of a running
+// exec says so once and ends, and sends no keepalive after it. One at the end of
+// the spool is good.
+func TestManagedExecOutputStopsAtAnOffsetOutOfBounds(t *testing.T) {
+	const text = "text-the-command-printed\n"
+	dir, _ := spoolDir(t, text)
+	taken := func(next int64) func([]byte) (controlroom.OutputAnswer, error) {
+		return func([]byte) (controlroom.OutputAnswer, error) {
+			return controlroom.OutputAnswer{NextOffset: next, State: controlroom.OutputOpen}, nil
+		}
+	}
+	mismatch := func(next int64) func([]byte) (controlroom.OutputAnswer, error) {
+		return func([]byte) (controlroom.OutputAnswer, error) {
+			return controlroom.OutputAnswer{}, &controlroom.OffsetMismatchError{NextOffset: next}
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		first func([]byte) (controlroom.OutputAnswer, error)
+		stops bool
+	}{
+		{"taken, past the batch", taken(int64(len(text)) + 1), true},
+		{"taken, at the end of the batch", taken(int64(len(text))), false},
+		{"mismatch, past the spool", mismatch(int64(len(text)) + 1), true},
+		{"mismatch, below 0", mismatch(-1), true},
+		{"mismatch, at the end of the spool", mismatch(int64(len(text))), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var (
+					mu   sync.Mutex
+					log  []string
+					sent []int64
+				)
+				logf := func(format string, args ...any) {
+					mu.Lock()
+					defer mu.Unlock()
+					log = append(log, fmt.Sprintf(format, args...))
+				}
+				m := &managedCommander{logf: logf, permitted: func() bool { return true }, client: appendClient{take: func(offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					sent = append(sent, offset)
+					if len(sent) == 1 {
+						return c.first(batch)
+					}
+					return controlroom.OutputAnswer{NextOffset: offset + int64(len(batch)), State: controlroom.OutputOpen}, nil
+				}}}
+				s := m.sendOutput(t.Context(), "e1", dir, false)
+				time.Sleep(3 * outputKeepalive)
+				synctest.Wait()
+				stopped := false
+				select {
+				case <-s.done:
+					stopped = true
+				default:
+				}
+				s.finish()
+				if stopped != c.stops {
+					t.Errorf("stopped %v, want %v", stopped, c.stops)
+				}
+				if !c.stops {
+					if len(sent) < 3 || sent[1] != int64(len(text)) || len(log) != 0 {
+						t.Errorf("sent at %v and logged %q, want it to go on from %d", sent, log, len(text))
+					}
+					return
+				}
+				if len(sent) != 1 {
+					t.Errorf("sent at %v, want the one append", sent)
+				}
+				if len(log) != 1 || !strings.Contains(log[0], "not sending more of it") || strings.Contains(log[0], strings.TrimSpace(text)) {
+					t.Errorf("logged %q, want one line with no output in it", log)
+				}
+			})
+		})
+	}
+}
+
+// An offset named while the spool cannot be read is not taken unchecked: the
+// sender asks again at the old one.
+func TestManagedExecOutputDoesNotTakeAnOffsetItCannotCheck(t *testing.T) {
+	dir, _ := spoolDir(t, "one\ntwo\n")
+	synctest.Test(t, func(t *testing.T) {
+		mode := func(m os.FileMode) {
+			if err := os.Chmod(dir, m); err != nil {
+				t.Error(err)
+			}
+		}
+		// A directory that others can read is refused, until the sender logs
+		// that it could not read it.
+		logf := func(format string, args ...any) {
+			t.Logf(format, args...)
+			mode(0o700)
+		}
+		var sent []outputAppend
+		s := endedSender(dir, logf, func(offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+			sent = append(sent, outputAppend{offset: offset, body: string(batch)})
+			if offset != 4 {
+				if len(sent) == 1 {
+					mode(0o755)
+				}
+				return controlroom.OutputAnswer{}, &controlroom.OffsetMismatchError{NextOffset: 4}
+			}
+			return controlroom.OutputAnswer{NextOffset: offset + int64(len(batch)), State: controlroom.OutputOpen}, nil
+		})
+		s.run(t.Context(), true)
+		if want := []outputAppend{{}, {}, {offset: 4, body: "two\n"}}; !slices.Equal(sent, want) {
+			t.Errorf("sent %+v, want %+v", sent, want)
+		}
+	})
+}
+
 func TestWholeLines(t *testing.T) {
 	for _, c := range []struct {
 		spooled           string
