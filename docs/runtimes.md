@@ -234,7 +234,33 @@ hull network-gateway --socket <path> --qemu-socket <path>.qemu
       --host brig.internal=<gateway-ip>]                   # brig.internal
      [--host <route>.brig.internal=<gateway-ip>]...       # each host route
      [--divert 169.254.170.2:80=<divert socket>]          # a route that vends
+     [--host <service>=<service ip>]...                   # each service of a stack
+     [--divert <service ip>:<port>=<relay socket>]...     # each port it declares
 ```
+
+For the [stack](brigfile.md#the-stack-of-a-target) of a Brigfile target, from
+`internal/runtime/stack.go`:
+
+```
+hull version --json                     # capabilities.gateway.forwardUnix is required
+hull network-gateway --socket <path> --qemu-socket <path>.qemu
+     --subnet <a /27 of the stack's own> --gateway-ip <first address on it>
+     --api <api socket>
+     --egress-default <allow|deny>                    # deny without a policy
+     [--egress-allow <rule>]... [--egress-deny <rule>]...
+     --host <service>=<service ip>...
+     [--forward unix:<socket>=<service ip>:<port>]...  # each declared port
+hull run --detach --name <service sandbox> --net shared
+     --gateway-sock <path> --gateway-cidr <service ip>/27
+     [--shared-dir <host>:<guest>:ro]...
+     --env-fd 3 ... -- <image> [<command>...]          # values through a pipe
+hull exec --env-fd 3 <service sandbox> -- <check>...   # a healthcheck
+```
+
+A service runs the entrypoint of its image, not `sleep infinity`. Brig asks
+the gateway (`GET /probe/tcp`) whether a port of a service answers. One more
+process runs for each stack: `brig __stack-relay`, which carries the
+connections of the agent to the services, and ends when the stack stops.
 
 Every exec goes through `hull exec`, and every kind of exec builds the same
 argv (`execArgs`). The terminal handover replaces the Brig process with
@@ -246,7 +272,9 @@ Brig takes the gateway subnets from 198.18.0.0/15, the range that RFC 2544
 reserves for network benchmarking. The public internet never routes that
 range and almost nothing uses it, so a sandbox network is unlikely to
 collide with a network that you need to reach. Brig does not use the
-sibling 198.19.0.0/16, because OrbStack uses it.
+sibling 198.19.0.0/16, because OrbStack uses it. The networks of stacks are
+in 198.18.2.0/23, which has room for 16. A session keeps the network of its
+stack until `brig rm`.
 
 On Linux, hull boots with another `hull run`, from `linuxRunArgs` in
 `internal/runtime/hull.go`. It does not ask `hull assets`: oras fetches the
@@ -620,6 +648,8 @@ there, run a root image.
   profiles pin the `:root` tags there.
 - A numeric non-root user joins the gateway as that user, and cannot write the
   gateway's socket. hvi exits, and a sandbox with a network does not boot.
+  For a service of a [stack](brigfile.md#the-stack-of-a-target), Brig stops the
+  run and names the service.
 
 Build such an image with `USER 0`.
 

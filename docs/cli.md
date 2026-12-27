@@ -157,6 +157,10 @@ covers boots nothing, exits `8`, and prints the digest of the approval. See
 | `--approve <digest>` | Approve this run without a question. The digest must be the digest of this run |
 | `--recreate` | Boot the session's sandbox again on the same guest home, when its configuration changed |
 
+When the target has a [stack](brigfile.md#the-stack-of-a-target), the run
+starts its services first and waits until they are ready. If a service does
+not start, the agent does not start.
+
 The target line also takes `--image`, `--mem`, `--cpus`, `--network`,
 `--offline`, `--tty`, `--no-tty`, `--publish`, `--skills`, `-d` and `--json`. It refuses `--home`
 and `--no-project`.
@@ -349,7 +353,8 @@ brig stop --target dev [--session <name>] [-f <path>]
 With `--target`, `stop` stops a session of a target of the repository's
 [Brigfile](brigfile.md#stop-and-remove-a-session). It does not read the
 Brigfile. It exits `3` when Brig has no record of the session and the runtime
-has no sandbox for it.
+has no sandbox for it. It stops the services of the session's
+[stack](brigfile.md#the-stack-of-a-target) too, and their data goes.
 
 ### `brig rm`
 
@@ -421,8 +426,9 @@ brig rm --target dev [--session <name>] [-f <path>] [--dry-run]
 With `--target`, `rm` removes a session of a target of the repository's
 [Brigfile](brigfile.md#stop-and-remove-a-session), with its guest home and
 its approval. It does not read the Brigfile. The cases in the table above
-apply to it too.
-`brig rm --all` removes the sandboxes of targets with the rest.
+apply to it too. It removes the services of the session's stack as well.
+`brig rm --all` removes the sandboxes of targets, and their services, with the
+rest.
 
 ```bash
 brig rm --forget claude [--dry-run]
@@ -491,7 +497,8 @@ them the same way, and `-q` prints nothing. Nothing is pruned.
 The sessions of [Brigfile targets](brigfile.md#what-brig-ls-shows) follow
 in a second table, with the columns `TARGET`, `SESSION`, `SANDBOX`, `STATE`
 and `PROJECT`. The table is printed only when there is such a session. A
-session of a target has no ref, so `-q` leaves it out.
+session of a target has no ref, so `-q` leaves it out. The services of a
+session's [stack](brigfile.md#the-stack-of-a-target) follow it, one row each.
 
 In `brig --json ls`, a sandbox of a target has a `project` object and no
 `ref`:
@@ -505,6 +512,14 @@ In `brig --json ls`, a sandbox of a target has a `project` object and no
 | `brigfile` | the Brigfile the session was started from |
 
 A sandbox of a profile has no `project` object.
+
+The sandbox of a service of a stack has a `service` object, and no `ref` and
+no `project`:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | the service, omitted when Brig has no record of the stack |
+| `session` | the sandbox name of the session it belongs to, omitted likewise |
 
 In `brig --json ls`, a sandbox has a `boot` object that records what Brig
 booted it with. Brig writes it when the runtime starts the sandbox, and
@@ -536,7 +551,7 @@ brig logs claude --follow
 
 ```
 brig logs <ref> [--follow] [--tail N] [--raw]
-brig logs --target <name> [--session <name>] [-f <path>] [--follow] [--tail N] [--raw]
+brig logs --target <name> [--session <name>] [-f <path>] [--service <name>] [--follow] [--tail N] [--raw]
 brig logs --gateway [<ref>]
 ```
 
@@ -550,6 +565,7 @@ stopped. It does not read the Brigfile. It refuses `--gateway`.
 | `--tail N` | show the last `N` lines. Default: `-1`, meaning every line |
 | `--raw` | keep terminal control sequences, which Brig strips by default |
 | `--gateway` | read the network gateway's log instead of the sandbox's own |
+| `--service <name>` | with `--target`, read the log of this service of the session's [stack](brigfile.md#the-stack-of-a-target). Exits `3` when Brig runs no such service |
 
 With no ref, `--gateway` reads the log of the gateway that `shared` sandboxes
 use. With a ref, it reads the gateway log of that sandbox. Only an isolated
@@ -599,11 +615,13 @@ brig info --target dev [--session <name>] [-f <path>]
 
 With `--target`, `info` reports a session of a target of the repository's
 [Brigfile](brigfile.md#reach-a-running-session): its sandbox, whether it is
-running, its runtime, its profile, its project, its guest home and the
-Brigfile it was started from. It does not read the Brigfile, so it does not
+running, its runtime, its profile, its project, its guest home, the Brigfile
+it was started from and the services of its stack. It does not read the
+Brigfile, so it does not
 show what a run of the target gets: `brig plan --target` does. `--json`
-prints `kind: TargetSession`. A session that Brig has no record of, and no
-sandbox for, exits `3`.
+prints `kind: TargetSession`, with a `services` list for a stack: the `name`,
+the `sandbox` and the `state` (`running` or `stopped`) of each. A session that
+Brig has no record of, and no sandbox for, exits `3`.
 
 ### `brig plan`
 
@@ -648,6 +666,10 @@ The plan of a target adds these rows to the plan of a profile:
   URLs that the route takes over in the guest, and the guest variables that
   it sets
 - `ARGS`: the arguments the agent gets
+- `STACK`: the compose file, then each service with its image, its size, the
+  ports that the agent reaches, its variables by name, its mounts, its volumes
+  and its command. Then what the services can reach, and what the file asks for
+  that has no effect
 - `NOTE`: for example, that a file of yours that overrides a built-in does
   not apply, or that the session's sandbox was started with a different
   configuration
@@ -811,6 +833,7 @@ Each entry of `mcp` has:
 | `policies` | each policy, with `name` and `from`: `brigfile <alias> (<source>)`, `builtin profile <name>` or `attachment to <name>` |
 | `notes` | notes about the target, omitted when there are none |
 | `args` | the arguments the agent gets |
+| `stack` | the stack, [below](#the-stack-object). Omitted when the target has none |
 
 A mount has `host`, `guest` and `mode`. `mode` is `read-write` for the home
 and the project, and `copy` for a skills directory. The project of a
@@ -826,6 +849,32 @@ fields:
 | `required` | whether the run stops without it |
 | `state` | `resolved`, `unresolved`, `withheld` or `unknown`, as in [Credentials in the plan](#credentials-in-the-plan) |
 | `reason` | why the credential is not `resolved`, omitted when it is |
+
+#### The stack object
+
+| Field | Meaning |
+| --- | --- |
+| `file` | the compose file, relative to the directory that holds the Brigfile |
+| `sha256` | the digest of that file |
+| `services` | the services in start order, below |
+| `egress` | what the services reach outside the stack: `default`, `allow` and `deny` |
+| `policies` | the policies behind `egress`, each with `name` and `from`. Empty when a supplied policy set decides the egress of the run |
+| `noEffect` | what the file asks for and Brig does not do |
+
+Each service has:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | the service |
+| `image` | the image reference |
+| `imagePinned` | `true` when the image is named by digest |
+| `command` | the command in place of the image's own, omitted when the file gives none |
+| `env` | the names of its variables |
+| `ports` | the TCP ports that the agent reaches |
+| `mounts` | its mounts, each with `host`, `guest` and `mode`, which is `read-only` |
+| `volumes` | the directories in the guest that start empty |
+| `limits` | `mem` in MB and `cpus` |
+| `sha256` | a digest of all that Brig takes from the file for the service, the values of its variables included |
 
 ### `brig network`
 
@@ -1703,6 +1752,11 @@ A [route](broker.md#route-modes) is refused with `7` too, where the run
 cannot serve it: on `vz` or `qemu`, with no network, and on an
 `hvi` runtime too old to serve routes. So is a route in a mode this build of
 Brig does not serve.
+
+A target with a [stack](brigfile.md#the-stack-of-a-target) is refused with `7`
+on every runtime but hull on `hvi`, on a hull whose gateway cannot forward a
+unix socket, and with no network. On macOS, so is a stack with a service that
+sets `command`.
 
 `brig network publish` refuses with `7` on `vz`, `qemu` and a macOS
 backend that Brig does not know. On `hvi` and hull on Linux it records the

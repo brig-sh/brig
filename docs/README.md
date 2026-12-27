@@ -18,6 +18,7 @@ New to Brig? Read [the README](../README.md), then follow the
 | Open a port in the sandbox to the host | [`brig network`](cli.md#brig-network) |
 | Run my own agent or my own image | [Writing an agent profile](profiles.md) and [Guest images](guest-image.md) |
 | Describe how a repository runs under Brig | [The Brigfile](brigfile.md) |
+| Run an agent beside a database or other services from a compose file | [The stack of a target](brigfile.md#the-stack-of-a-target) |
 | Run many sandboxes from one herdr client | [herdr](herdr.md) |
 | Fix an error | [Troubleshooting](troubleshooting.md) |
 | Turn on shell completion | [Completions](completions.md) |

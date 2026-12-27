@@ -66,6 +66,7 @@ A target has these fields:
 | `overrides` | no | `cpus`, `mem` (in MB) or `image`, in place of the profile's value, and `plugins`, added to the profile's |
 | `args` | no | The arguments the agent gets. Arguments after `--` on the run line replace them |
 | `projectDir` | no | The directory the target mounts as its project, below the directory that holds the Brigfile, or `none`. See [The project of a target](#the-project-of-a-target) |
+| `stack` | no | Services from a compose file, each in a sandbox of its own beside the agent's. See [The stack of a target](#the-stack-of-a-target) |
 
 An alias or a target name uses lowercase letters, digits, `.`, `-` and `_`,
 and starts with a letter or a digit.
@@ -157,6 +158,8 @@ repository. Read the plan before you run a target. The plan shows:
   uses
 - for each route, its preset, the git URLs it takes over in the guest, and
   the guest variables that it sets
+- for a [stack](#the-stack-of-a-target), each service with its image, its
+  ports and its mounts, and what the services can reach
 
 `brig plan --target` takes the flags `--session`, `--image`, `--mem`,
 `--cpus`, `--network`, `--offline`, `--publish`, `--skills` and `--json`. It
@@ -305,6 +308,119 @@ what it works on itself, and no directory of yours should change.
 A change to `projectDir` changes what the guest reaches, so Brig asks for
 approval again and recreates the sandbox.
 
+## The stack of a target
+
+A target can start the services that its project needs, such as a database,
+from a compose file:
+
+```yaml
+targets:
+  dev:
+    profile: claude
+    policies: [anthropic]
+    stack:
+      file: compose.yaml
+      services: [db, minio]     # and what they depend on
+      env: {PG_TAG: "17"}       # fills ${PG_TAG} in the compose file
+      policies: [registry]      # what the services may reach
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `file` | yes | The compose file, relative to the directory that holds the Brigfile |
+| `services` | no | The services to run. What they depend on is added. Without it, every service that has no `profiles` runs |
+| `env` | no | Values for the `${VAR}` of the compose file |
+| `policies` | no | Policy aliases that open egress for the services. They may hold egress rules only |
+
+Each service runs in a microVM of its own. `brig run --target` starts them in
+the order of `depends_on`, waits until they are ready, then starts the agent.
+The agent reaches a service by its name, on the ports that the compose file
+declares:
+
+```bash
+brig run --target dev                        # starts db and minio, then the agent
+brig sh --target dev -- psql -h db -U postgres
+brig logs --target dev --service db
+brig stop --target dev                       # stops the agent, then the services
+```
+
+Use the name of the service, not `localhost`: `db:5432`.
+
+A stack needs hull on the `hvi` backend, and a hull whose `hull version
+--json` has `capabilities.gateway.forwardUnix`. On any other runtime Brig
+refuses the run and exits `7`. A run with `--offline` is refused too, since
+the agent has no network to reach a service on. A target with a stack is
+always `isolated`, also when you ask for `--network shared`.
+
+### Who reaches what
+
+| From | To | Allowed |
+| --- | --- | --- |
+| The agent | A service | The TCP ports that the compose file declares, under `ports` or `expose` |
+| A service | Another service | Every port, by name |
+| A service | The agent, or the credential broker | No |
+| A service | The internet | No, unless a policy under `stack.policies` allows it |
+| The host | A service | No. Brig publishes no port of a service on the host |
+
+The policies of the target do not apply to the services, and the policies of
+the stack do not apply to the agent. But the agent can ask a service to
+connect for it. So **the agent can reach what the services can reach.** Give
+the services no more than you would give the agent. The plan says so when a
+stack has a policy.
+
+A service gets no guest home, no credential from your store and no variable of
+your environment. See [Compose stacks](security.md#compose-stacks).
+
+### What Brig reads of a compose file
+
+| Handling | Keys of a service |
+| --- | --- |
+| Used | `image`, `command`, `environment`, `ports`, `expose`, `depends_on`, `healthcheck`, `volumes`, `mem_limit`, `cpus`, `profiles` |
+| Accepted, with no effect | `container_name`, `restart`, `labels`, `logging`, `networks`, `hostname`, `stop_grace_period`, `x-*`, and the host half of `ports`. The plan lists each one that the file uses, except `x-*` |
+| Refused by name | Every other key, such as `build`, `entrypoint`, `env_file`, `secrets`, `privileged`, `network_mode` and `extends` |
+
+Brig checks only the services that the target runs. A compose file can keep a
+service with `build:` as long as the stack leaves it out.
+
+- **Variables.** `${VAR}` gets its value from `stack.env`, or from its own
+  default, such as `${PG_TAG:-17}`. Brig reads neither your environment nor a
+  `.env` file. A variable with no value and no default is an error.
+- **Mounts.** A service can mount a directory of the project, always
+  read-only. Brig refuses the project itself, a path outside the project, a
+  path through a link, and a single file. Put a file in a directory of its
+  own and mount that.
+- **Volumes.** A named volume starts empty, and its data goes when the
+  service stops. Two services cannot mount one volume.
+- **Size.** A service gets 1024 MB and 1 vCPU, unless the file sets
+  `mem_limit` or `cpus`. A part of a CPU counts as a whole one.
+- **Limits.** A stack has at most 24 services, and a service at most 64
+  ports. A name is one lowercase label, such as `db`.
+- **UDP.** Brig refuses a UDP port. The agent reaches a service over TCP only.
+
+These do not work yet:
+
+- a service that runs once and ends, such as a migration. Every service must
+  keep running, and `service_completed_successfully` is refused.
+- `command` on macOS, where hull runs a command in place of the image's
+  entrypoint
+- on Linux, an image that does not run as root. See [Limitations of hull on
+  Linux](runtimes.md#limitations-of-hull-on-linux).
+
+### When a service is ready
+
+A service with a `healthcheck` is ready when its check passes and its ports
+answer. Without one, it is ready when its ports answer. A check that does not
+pass in the time that the file gives it stops the run, and Brig prints the
+last output of the check. When a port does not answer within a minute, Brig
+says so and goes on.
+
+When a service stops while the stack starts, the run fails and Brig prints
+the end of its log. A failed start stops what it started, and leaves a
+service that was already running.
+
+The services keep running after the agent exits, as the sandbox of the agent
+does, so the next run is quick. A run starts a service again if it stopped.
+
 ## The approval
 
 A Brigfile is the repository's. An agent in a sandbox can change the
@@ -356,6 +472,10 @@ needs that is not in your store.
 - the egress rules
 - each route: where it sends requests, which secrets in your store it uses,
   and whether it hands the guest cloud keys
+- the compose file of a stack, by its sha256, and each service: its image,
+  its command, its variables, its ports, its mounts, its size and its health
+  check. The plan names the variables. A change to a value asks again too
+- what the services of a stack can reach
 - each agent plugin, with the GitHub repository and the ref it comes from
 - the image reference, and whether a digest pins it
 - the memory and the vCPUs
@@ -380,7 +500,8 @@ The approval holds names, paths and digests. It holds no secret value.
 - **An image named by a tag.** The tag can point at other bytes after you
   approve, and the prompt says so. To fix the bytes, name the image by digest
   in `overrides.image`. [Image verification](security.md#guest-images) still
-  runs at every boot.
+  runs at every boot. The image of a service can be a tag too, and Brig does
+  not check who made it.
 - **The value of a secret.** The plan names each secret that a route or a
   binding uses, and where each route sends it. If the secret is in your
   store, the run uses it. Read the route rows before you approve.
@@ -470,8 +591,11 @@ Brigfile is deleted, and after the target is gone from it.
   as it does there.
 - If Brig has no record of the session and the runtime has no sandbox for
   it, the command exits `3`. The error names the project and the target.
+- `stop` and `rm` also stop the services of the session's
+  [stack](#the-stack-of-a-target), after the sandbox of the agent. The data
+  of a service goes with it.
 - `brig rm --all` removes the sandboxes of targets too, with their guest
-  homes.
+  homes and their services.
 
 ### Reach a running session
 
@@ -510,11 +634,13 @@ the target is gone from it.
 - `brig sh --target` refuses the flags that only shape a boot, such as
   `--image`, `--mem`, `--network` and `--publish`.
 - `brig logs --target` reads the log of a session, running or stopped. It
-  refuses `--gateway`.
+  refuses `--gateway`. With `--service <name>` it reads the log of a service
+  of the session's stack.
 - `brig info --target` prints the session's sandbox, whether it is running,
-  its runtime, its profile, its project, its guest home and the Brigfile it
-  was started from. `--json` prints `kind: TargetSession`. It does not show
-  what a run of the target gets: `brig plan --target` does.
+  its runtime, its profile, its project, its guest home, the Brigfile it was
+  started from and the services of its stack. `--json` prints
+  `kind: TargetSession`. It does not show what a run of the target gets:
+  `brig plan --target` does.
 
 `brig network` takes a ref only and refuses `--target`. A target's published
 ports are part of the run you approve, so `brig run --target <name>
@@ -532,6 +658,9 @@ sessions of profiles. Its columns are `TARGET`, `SESSION`, `SANDBOX`,
 | `STATE` is `unlisted` | Brig has a record of the session, and the runtime did not list its sandbox | `brig rm --target <name>` |
 | `STATE` is `on <runtime>` | Another runtime booted the session, and Brig keeps it on that runtime | `brig rm --target <name>` under that runtime, or `brig rm --forget --target <name>` if that runtime is gone |
 | `TARGET` is `-` and `PROJECT` is `unknown` | The runtime has a sandbox of a target that Brig has no record of | `brig rm --all` |
+
+The services of a session's stack follow it, indented, one row each. `TARGET`
+is then the name of the service.
 
 A session of a target has no ref, so `brig ls -q` prints no line for it. In
 `brig ls --json`, each one has a `project` object. See
@@ -553,6 +682,12 @@ brig rm --target dev               # removes the session and its guest home
 
 `--recreate` asks for your approval of the new configuration first. Then it
 removes the sandbox and boots a new one. The guest home stays.
+
+A service that you add to or remove from a stack, and a port that you change,
+change the sandbox of the agent too, so they need `--recreate`. Any other
+change to a stack does not: the next run asks for your approval. If an image,
+a command, a variable, a mount, a size or a policy of the stack changed, that
+run starts all the services again, and their data goes.
 
 ### The state directory
 

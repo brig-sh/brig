@@ -172,9 +172,14 @@ the guest home. That complicates the model the tool is built around: the
 agent can reach a small, named set of host directories. Nobody has yet
 shown that the cost is worth paying.
 
+A compose file that the agent only uses does not need this. A
+[Brigfile target](brigfile.md#the-stack-of-a-target) runs its services beside
+the agent, each in a sandbox of its own, and the agent cannot start or stop
+one.
+
 **Reopens when** people report concrete workflows that need it. Examples are
 a repo whose tests bring up containers, and a compose file that the agent is
-meant to run. When those workflows exist, and a runtime under Brig supports
+meant to run itself. When those workflows exist, and a runtime under Brig supports
 them without a privileged guest, this becomes an ordinary feature
 discussion.
 
@@ -252,11 +257,11 @@ named.
 | Remote operation | [#482](https://github.com/brig-sh/brig/issues/482) |
 | Kubernetes operation | [#483](https://github.com/brig-sh/brig/issues/483) |
 
-Two related pieces of work are in progress too: an OpenShell compute driver
-that boots Brig sandboxes
-([#484](https://github.com/brig-sh/brig/issues/484)), and a compose stack
-run as a set of sandboxes
-([#485](https://github.com/brig-sh/brig/issues/485)).
+A related piece of work is in progress too: an OpenShell compute driver that
+boots Brig sandboxes
+([#484](https://github.com/brig-sh/brig/issues/484)). A compose stack, run as
+a set of sandboxes, is done: see
+[The stack of a target](brigfile.md#the-stack-of-a-target).
 
 Until remote operation ships, `ssh` to the host and run Brig there.
 

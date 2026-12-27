@@ -29,6 +29,9 @@ The guest can reach:
   [Network egress](#network-egress) and [Host services](#host-services))
 - a port another sandbox listens on, when both use `shared`, on `hvi` and on
   Linux (see [Sandbox to sandbox](#sandbox-to-sandbox))
+- the declared TCP ports of the services of a Brigfile target's stack, and
+  through them what those services can reach (see
+  [Compose stacks](#compose-stacks))
 - any hostmount volume a profile declares (see [The boundary](#the-boundary))
 
 The guest cannot reach:
@@ -1378,6 +1381,9 @@ A target can ask for:
   repository names
 - agent plugins, from a GitHub repository that the repository names
 - the arguments the agent gets
+- a stack: services from a compose file, each with an image that the
+  repository names, in a microVM of its own (see
+  [Compose stacks](#compose-stacks))
 
 A profile the repository wrote cannot name a host path, a host program, the
 source of a secret, a variable from your environment, the shared network or a
@@ -1487,6 +1493,79 @@ other path that boots a sandbox, refuses one.
 - **Two Brig processes that write approvals at the same moment can lose
   one.** The next run asks again.
 
+## Compose stacks
+
+A [Brigfile target](brigfile.md#the-stack-of-a-target) can start services from
+a compose file, such as a database. The compose file is in the repository, and
+the agent can change it. So the approval covers it, as it covers the Brigfile.
+
+### What a service gets
+
+**Each service runs in a microVM of its own.** It boots the kernel that Brig
+checks, whatever kernel its image carries (see
+[The kernel, not only the image](#the-kernel-not-only-the-image)).
+
+**A service gets no guest home, no credential from your store and no variable
+of your environment.** A `${VAR}` in the compose file gets its value from the
+Brigfile or from its own default. Brig reads neither your environment nor a
+`.env` file for one.
+
+**A service mounts only directories of the project, and only read-only.** The
+agent can write in the project, so Brig opens each directory as it opens the
+project itself: a path that leaves the project, or that goes through a link,
+is refused. Brig refuses the whole project as a mount.
+
+**The value of a variable of a service is not on a command line of the
+host.** Brig hands it to the runtime through a pipe. The plan shows the
+variable by name.
+
+### The network of a stack
+
+The services share a network that holds nothing else. The agent keeps the
+isolated network that every new sandbox has. No route joins the two. A Brig
+process on the host carries each connection of the agent across, over unix
+sockets that only you and root can open.
+
+**The agent reaches a service only on a TCP port that the compose file
+declares.** The process is started with the list of those ports, and refuses
+any other destination.
+
+**A service cannot open a connection to the agent or to the credential
+broker.** Nothing carries a connection that way.
+
+**A service reaches nothing outside its stack, unless a policy under
+`stack.policies` allows it.** Such a policy may hold egress rules only. One
+with a route or an MCP server is refused, because it would give the service
+the use of a credential.
+
+Brig publishes no port of a service on the host. The services of two sessions
+are on two networks.
+
+### Limits of a stack
+
+- **The agent can reach what the services can reach.** It can ask a service to
+  connect for it, and many images can do that: a database that loads from a
+  URL, or a proxy. A policy under `stack.policies` is therefore also a policy
+  for the agent. The plan says so.
+- **Under a host lease or another policy set that decides the egress of the
+  run, the policies of a stack do not apply.** The services then reach nothing
+  outside the stack. If they did, the agent could go past that set through a
+  service.
+- **Brig does not check who made the image of a service.** The
+  [signature check](#guest-images) covers the image of the agent. The plan
+  says so, and says which images are named by a tag. A tag can point at other
+  bytes after you approve.
+- **Between services there is no filter.** Each one reaches every port of the
+  others.
+- **A service can read what the agent sends to it.** Do not make the agent
+  send a credential to a service that you do not trust with it.
+- **The containment of a host lease stops the sandbox of the agent, not the
+  services.** They hold no credential of yours. They run until `brig stop` or
+  `brig rm`.
+
+The tests that ran on real microVMs, and what they did not cover, are in
+[the record](manual-tests/compose-stack-2026-12-27.md).
+
 ## Guest images
 
 An image is code that runs with your credentials, so Brig checks where it
@@ -1590,7 +1669,9 @@ the same [`BRIG_VERIFY` mode](#verification-modes), as a second check with its
 own trust root.
 
 `cursor` and `claude-desktop` boot the kernel in their own image, so nothing
-in this section applies to them. `cursor` has no published image today.
+in this section applies to them, except on a target with a
+[stack](#compose-stacks): its services boot the kernel that Brig checks.
+`cursor` has no published image today.
 `brig agent ls` marks it `(no published image)`, and a run of it fails before
 any of these checks.
 
@@ -2445,7 +2526,8 @@ hull on Linux sandboxes unless another posture is named (see
 existing shared sandbox onto it.
 
 `isolated` gives the sandbox a network of its own. No other sandbox is on
-that network, whatever the backend does with a shared one. A sandbox that
+that network, whatever the backend does with a shared one. The services of a
+[stack](#compose-stacks) are on another network. A sandbox that
 carries an egress policy is isolated whether or not it asked to be.
 
 `isolated` is **refused** on `vz` and on `qemu`, where Brig owns no network

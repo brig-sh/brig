@@ -167,6 +167,9 @@ keeps a record of the posture that you asked for, and the sandbox goes back
 to it after you detach the policy. Until the next boot, `brig info` names
 `isolated`, the posture that the sandbox runs with.
 
+A Brigfile target with a [stack](brigfile.md#the-stack-of-a-target) is moved
+to `isolated` in the same way.
+
 To keep `isolated` after a detach, ask for it with `--network isolated`
 while the policy is attached. Brig restarts the sandbox to record that
 posture.
@@ -2027,6 +2030,22 @@ brig: a policy applies to this sandbox, and hull on hvi cannot enforce the egres
 If Brig cannot check the hull binary, the answer is `unknown` and Brig
 refuses the boot. The refusal names the binary and the error.
 
+### The services of a compose stack
+
+The services of a [stack](brigfile.md#the-stack-of-a-target) have a network of
+their own, with a gateway of its own. It starts with `default: deny` and no
+`allow` rule, so the services reach each other and nothing else. A policy of
+the agent does not apply to them.
+
+`stack.policies` in the Brigfile names the policies that open that gateway.
+They follow the rules on this page, with two differences:
+
+- With no policy, the default is `deny`. For a sandbox it is `allow`.
+- A policy with `routes` or `mcp` is refused.
+
+A policy of the stack also reaches the agent, which can ask a service to
+connect for it. See [Limits of a stack](security.md#limits-of-a-stack).
+
 ### Properties of a bound policy
 
 - **The rules are fixed when the sandbox boots.** An edit to a policy
@@ -2068,6 +2087,7 @@ orders deny, allow and default.
 | [Egress conformance on hull on Linux, bundle v0.1.0-rc23, rootless](manual-tests/egress-conformance-hull-linux-v0.1.0-rc23-rootless.md) | a urunc guest on hull on Linux, on hvi, from the runtime bundle, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | a rootful runtime bundle, an arm64 host |
 | [Egress conformance on hull on Linux, bundle v0.1.0-rc26, rootless](manual-tests/egress-conformance-hull-linux-v0.1.0-rc26-rootless.md) | a urunc guest on hull on Linux, on hvi, from the runtime bundle, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | a rootful runtime bundle, an arm64 host |
 | [Egress conformance on hull on Linux, bundle v0.1.0-rc27, rootless](manual-tests/egress-conformance-hull-linux-v0.1.0-rc27-rootless.md) | a urunc guest on hull on Linux, on hvi, from the runtime bundle, probes under `brig sh` | the network conformance suite under both defaults, including a `deny` rule that overrides an `allow` rule | a rootful runtime bundle, an arm64 host |
+| [A compose stack on hull on Linux](manual-tests/compose-stack-2026-12-27.md) | two services and an agent, on hull on Linux, on hvi, with `brig run --target` | an agent under `default: deny` that reaches its services, and services under `default: deny` with one `host` allow | the network conformance suite, macOS |
 
 `script/egress-conformance.sh -backend hull-linux` runs the same suite on
 hull on Linux, with the hull the runtime bundle ships. Its record is
