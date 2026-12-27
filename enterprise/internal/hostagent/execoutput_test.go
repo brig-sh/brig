@@ -668,6 +668,51 @@ func TestManagedExecOutputGoesInSmallerBatchesAfterAFailure(t *testing.T) {
 	})
 }
 
+// A refusal that can pass does not end the stream: the output is sent again and
+// delivered. A 400 says that the request itself is bad, so it ends the stream
+// for good.
+func TestManagedExecOutputRetriesOnlyARefusalThatCanPass(t *testing.T) {
+	const text = "one\n"
+	dir, _ := spoolDir(t, text)
+	for _, c := range []struct {
+		name   string
+		status int
+		stops  bool
+	}{
+		{name: "unauthorized", status: http.StatusUnauthorized},
+		{name: "forbidden", status: http.StatusForbidden},
+		{name: "request timeout", status: http.StatusRequestTimeout},
+		{name: "conflict with no offset", status: http.StatusConflict},
+		{name: "too large", status: http.StatusRequestEntityTooLarge},
+		{name: "bad request", status: http.StatusBadRequest, stops: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var (
+					sent   int
+					stored string
+				)
+				s := endedSender(dir, t.Logf, func(offset int64, batch []byte) (controlroom.OutputAnswer, error) {
+					sent++
+					if sent == 1 {
+						return controlroom.OutputAnswer{}, &controlroom.StatusError{Status: c.status}
+					}
+					stored += string(batch)
+					return controlroom.OutputAnswer{NextOffset: offset + int64(len(batch)), State: controlroom.OutputOpen}, nil
+				})
+				s.run(t.Context(), false)
+				wantSent, want := 2, text
+				if c.stops {
+					wantSent, want = 1, ""
+				}
+				if sent != wantSent || stored != want {
+					t.Errorf("%d appends, delivered %q, want %d and %q", sent, stored, wantSent, want)
+				}
+			})
+		})
+	}
+}
+
 // An append that the deployment stored, but whose answer was lost, is met with a
 // mismatch when it is sent again. The sender goes on from the offset named at
 // once and with no smaller batch, also when it had moved to another offset just
