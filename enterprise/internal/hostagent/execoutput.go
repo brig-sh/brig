@@ -191,6 +191,10 @@ func (s *outputSender) run(ctx context.Context, takenUp bool) {
 			if again {
 				continue
 			}
+		} else {
+			// The deployment may have stored the append and its answer been
+			// lost. The mismatch that the next one then meets is the first.
+			moved = false
 		}
 		var status *controlroom.StatusError
 		if errors.As(err, &status) && status.Status == http.StatusTooManyRequests {
