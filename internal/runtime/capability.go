@@ -134,13 +134,17 @@ func Answer(p Property, path RunPath) Record {
 			}
 		}
 	}
-	without := "detach the policy"
-	if p == ComposeStack {
-		without = "use a target with no stack"
-	}
 	return Record{Property: p, Path: path, State: Unknown,
 		Why:    "brig holds no answer for this run path",
-		Remedy: "Run it on hull's hvi backend (BRIG_HYPERVISOR=hvi), or " + without}
+		Remedy: "Run it on hull's hvi backend (BRIG_HYPERVISOR=hvi), or " + doWithout(p)}
+}
+
+// doWithout is how a refusal tells the reader to run without p.
+func doWithout(p Property) string {
+	if p == ComposeStack {
+		return "use a target with no stack"
+	}
+	return "detach the policy"
 }
 
 // CapabilityError refuses a run because its run path does not enforce a
@@ -237,7 +241,7 @@ func linuxHullOnHvi(p Property, hypervisor string) error {
 	return &CapabilityError{Property: p, Path: linuxHullPath, State: CannotEnforce,
 		Why: fmt.Sprintf("hull on Linux joins a sandbox to its network gateway only on hvi, "+
 			"and this run asks for %s", monitor),
-		Remedy: "Unset BRIG_HYPERVISOR to boot on hvi, or detach the policy"}
+		Remedy: "Unset BRIG_HYPERVISOR to boot on hvi, or " + doWithout(p)}
 }
 
 // RequireGatewayMonitor is linuxHullOnHvi for a run on rt: nil unless rt is

@@ -30,6 +30,7 @@ import (
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/session"
+	"github.com/brig-sh/brig/internal/stack"
 	"github.com/brig-sh/brig/internal/telemetry"
 	"github.com/brig-sh/brig/internal/wrap"
 )
@@ -345,6 +346,11 @@ func enterpriseOnlyf(verb string) error {
 // Main runs brig on os.Args with what o adds, and exits the process.
 func Main(o Options) {
 	register(o)
+	// The relay brig starts for a session with a compose stack. It reads no
+	// profile and no state, so it is handled before anything else.
+	if len(os.Args) > 1 && os.Args[1] == stack.Verb {
+		os.Exit(stack.Main(os.Args[2:], os.Stderr))
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			handlePanic(r)

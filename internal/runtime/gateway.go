@@ -809,7 +809,7 @@ func (e Egress) divertArgs(gw netip.Addr) []string {
 			args = append(args, "--host", h+"="+gw.String())
 		}
 	}
-	return args
+	return append(args, e.Divert.Stack.args()...)
 }
 
 func (r DivertRoute) arg() string { return net.JoinHostPort(r.Host, strconv.Itoa(r.Port)) }
@@ -1028,6 +1028,7 @@ func gatewaySpec(index int, e Egress) string {
 		}
 	}
 	slices.Sort(diverts)
+	diverts = append(diverts, e.Divert.Stack.args()...)
 	return strings.Join(append(append(parts, e.specLines()...), diverts...), "\n")
 }
 

@@ -193,15 +193,8 @@ func (h *hull) CanRunStack(spec StackSpec) error {
 		return err
 	}
 	if h.linux {
-		monitor, err := linuxMonitor(spec.Hypervisor)
-		if err != nil {
+		if err := linuxHullOnHvi(ComposeStack, spec.Hypervisor); err != nil {
 			return err
-		}
-		if monitor != monitorHvi {
-			return &CapabilityError{Property: ComposeStack, Path: path, State: CannotEnforce,
-				Why: "hull on Linux joins a service to the stack's network only on hvi, and this run asks for " +
-					monitor,
-				Remedy: "Unset BRIG_HYPERVISOR to boot on hvi, or use a target with no stack"}
 		}
 	}
 	if err := h.checkStack(spec, path); err != nil {
@@ -321,6 +314,52 @@ func stackLayout(spec StackSpec, sock string, index int) *StackNet {
 		net.Services = append(net.Services, at)
 	}
 	return net
+}
+
+// Dir is the directory of the network's sockets. It is there for as long as
+// the network is, and what is put in it goes with it.
+func (n *StackNet) Dir() string { return stackForwards(n.socket) }
+
+// StackRoutes is how a session's guest reaches the services of its stack. The
+// session's gateway answers their names and diverts their ports.
+type StackRoutes struct {
+	// Socket is the relay that carries the connections across. See
+	// internal/stack.
+	Socket   string
+	Services []ServiceAddr
+}
+
+// Routes returns the way to the services of n through the relay on socket. A
+// service that declares no port is left out: its name would lead a guest to
+// an address where nothing answers.
+func (n *StackNet) Routes(socket string) *StackRoutes {
+	r := &StackRoutes{Socket: socket}
+	for _, s := range n.Services {
+		if len(s.Sockets) > 0 {
+			r.Services = append(r.Services, s)
+		}
+	}
+	return r
+}
+
+// args is the routes as the session's gateway takes them.
+func (r *StackRoutes) args() []string {
+	if r == nil {
+		return nil
+	}
+	var args []string
+	for _, s := range r.Services {
+		args = append(args, "--host", s.Name+"="+s.Addr.String())
+		var ports []int
+		for port := range s.Sockets {
+			ports = append(ports, port)
+		}
+		slices.Sort(ports)
+		for _, port := range ports {
+			args = append(args, "--divert", gatewayDivert(DivertRoute{Host: s.Addr.String(), Port: port}, r.Socket))
+		}
+	}
+	return args
 }
 
 // gatewayArgs is what the stack's gateway takes that no other gateway does: a
@@ -508,7 +547,8 @@ func stopStackGateway(sock string) bool {
 	if !stopGatewayAt(sock) {
 		return false
 	}
-	// Brig made the directory and only the gateway writes in it.
+	// Brig made the directory for the gateway and the relay. The relay exits
+	// once its socket is gone; see internal/stack.
 	_ = os.RemoveAll(stackForwards(sock))
 	return true
 }

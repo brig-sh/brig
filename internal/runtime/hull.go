@@ -1106,6 +1106,11 @@ func linuxSupports(spec RunSpec) error {
 				return err
 			}
 		}
+		if spec.Egress.Divert.Stack != nil {
+			if err := linuxHullOnHvi(ComposeStack, spec.Hypervisor); err != nil {
+				return err
+			}
+		}
 	}
 	if err := checkSetup(spec, linuxHullPath); err != nil {
 		return err

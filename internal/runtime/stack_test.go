@@ -561,3 +561,70 @@ func TestAStackThatDoesNotFit(t *testing.T) {
 		t.Errorf("hull was run: %s", got)
 	}
 }
+
+// sessionEgress is the egress of a session under a policy, with the services
+// of net beside it.
+func sessionEgress(net *StackNet) Egress {
+	return Egress{Default: "deny", Allow: []Rule{{Host: "api.example"}},
+		Divert: Divert{BrigInternal: true, Socket: "/b/broker.sock", Stack: net.Routes("/s/relay.sock")}}
+}
+
+// The session's gateway answers the services' names and diverts their declared
+// ports to the relay. Negative: nothing of the stack goes to the broker, no
+// rule opens to its network, and a service with no port is not named.
+func TestTheSessionsGatewayDivertsToTheStack(t *testing.T) {
+	h := newStackHull(t, true, stackReport, "", "0")
+	spec := testStack()
+	spec.Services = append(spec.Services, StackService{Name: "worker"})
+	e := sessionEgress(h.start(t, spec))
+	args := strings.Join(slices.Concat(e.args(), e.divertArgs(netip.MustParseAddr("198.18.1.1"))), " ")
+	want := "--egress-default deny --egress-allow host=api.example " +
+		"--divert 198.18.1.1:443=/b/broker.sock --host brig.internal=198.18.1.1 " +
+		"--host db=198.18.2.2 --divert 198.18.2.2:5432=/s/relay.sock " +
+		"--host minio=198.18.2.3 --divert 198.18.2.3:9000=/s/relay.sock --divert 198.18.2.3:9001=/s/relay.sock"
+	if args != want {
+		t.Errorf("the session's gateway takes\n%s\nwant\n%s", args, want)
+	}
+}
+
+// A session with a stack is on a network of its own whatever posture it asked
+// for, and one whose stack changed is stale: its gateway reads its diverts
+// once.
+func TestAStackIsPartOfTheSessionsNetwork(t *testing.T) {
+	h := newStackHull(t, true, stackReport, "", "0")
+	stack := h.start(t, testStack())
+	with := Egress{Divert: Divert{Stack: stack.Routes("/s/relay.sock")}}
+	if !isolatedNet("shared", with) {
+		t.Error("a session with a stack would join the shared network")
+	}
+	if gatewaySpec(0, with) == gatewaySpec(0, Egress{}) {
+		t.Error("a session that gained a stack is not stale")
+	}
+	changed := testStack()
+	changed.Services[1].Ports = []int{9000}
+	other := Egress{Divert: Divert{Stack: stackLayout(changed, stack.socket, 0).Routes("/s/relay.sock")}}
+	if gatewaySpec(0, with) == gatewaySpec(0, other) {
+		t.Error("a session whose stack changed is not stale")
+	}
+}
+
+// Negative: a session is refused where its gateway could not divert to the
+// services, with the class that exits 7.
+func TestASessionWithAStackIsRefusedWhereItCannotReachIt(t *testing.T) {
+	stack := &StackRoutes{Socket: "/s/relay.sock"}
+	for _, tt := range []struct {
+		name string
+		rt   RunChecker
+		run  RunSpec
+	}{
+		{"vz", &hull{}, RunSpec{Hypervisor: "vz"}},
+		{"offline on macOS", &hull{}, RunSpec{Net: "none"}},
+		{"offline on Linux", &hull{linux: true}, RunSpec{Net: "none"}},
+		{"qemu on Linux", &hull{linux: true}, RunSpec{Hypervisor: "qemu"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.run.Egress.Divert.Stack = stack
+			checkStackRefusal(t, tt.rt.CanRun(tt.run), CannotEnforce, "a target with no stack")
+		})
+	}
+}
