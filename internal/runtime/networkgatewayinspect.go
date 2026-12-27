@@ -29,5 +29,9 @@ func inspectedGatewayControl(name, control string) (string, error) {
 		return "", fmt.Errorf("inspect network of %s: gateway %q could be isolated or an older shared override; "+
 			"no gateway spec is available beside the recorded socket", name, control)
 	}
+	if stackSocketName(control) {
+		return "", fmt.Errorf("inspect network of %s: it is a service on the network of a compose stack, "+
+			"which is not one of a sandbox's network postures", name)
+	}
 	return "shared", nil
 }

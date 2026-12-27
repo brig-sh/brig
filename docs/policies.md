@@ -186,7 +186,8 @@ the stale session, and `brig rm <ref>` forgets it.
 If you changed `BRIG_GATEWAY_DIR` or `BRIG_GATEWAY_SOCK` since the sandbox
 booted, Brig cannot find its network records. Restore the settings, or name
 `--network`. Brig rejects a `BRIG_GATEWAY_SOCK` override named
-`sandbox-*.sock`, because isolated gateways use that name. Older releases
+`sandbox-*.sock`, because isolated gateways use that name, and one named
+`stack-*.sock`, which the gateways of compose stacks use. Older releases
 allowed a shared override with that name, and Brig can report a sandbox
 started that way as `isolated` when it is shared.
 

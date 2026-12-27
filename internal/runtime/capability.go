@@ -24,6 +24,10 @@ type Property string
 // EgressPolicy is the egress rule set a policy puts on a sandbox.
 const EgressPolicy Property = "egress policy"
 
+// ComposeStack is the services of a compose file on a network of their own,
+// which the session's guest reaches only at the ports they declare.
+const ComposeStack Property = "compose stack"
+
 // RunPath is one runtime with one backend: hull with vz, hvi or qemu on macOS,
 // or hull with its containerd shim on Linux. A property is enforced or not by
 // the pair, and hull alone says nothing: the same binary enforces a policy on
@@ -85,7 +89,23 @@ var records = []Record{
 	{EgressPolicy, linuxHullPath, Enforced,
 		"brig puts the rules on the hull network gateway that is this sandbox's only way out",
 		""},
+
+	// The services sit on a hull network gateway of their own, so a stack
+	// runs where brig owns one. CanRunStack asks that hull whether its
+	// gateway takes what a stack needs.
+	{ComposeStack, macGatewayPath, Enforced, stackWhy, ""},
+	{ComposeStack, linuxHullPath, Enforced, stackWhy, ""},
+	{ComposeStack, RunPath{"hull", "vz"}, CannotEnforce,
+		"vz takes its network from vmnet, and brig keeps the services apart from the session at a " +
+			"network gateway that only the hvi backend uses",
+		"Run it on hvi (BRIG_HYPERVISOR=hvi), or use a target with no stack"},
+	{ComposeStack, RunPath{"hull", "qemu"}, CannotEnforce,
+		"qemu takes its network from vmnet, and brig keeps the services apart from the session at a " +
+			"network gateway that only the hvi backend uses",
+		"Run it on hvi (BRIG_HYPERVISOR=hvi), or use a target with no stack"},
 }
+
+const stackWhy = "brig puts the services on a hull network gateway of their own"
 
 // Records returns every answer brig holds for a property.
 func Records(p Property) []Record {
@@ -114,9 +134,13 @@ func Answer(p Property, path RunPath) Record {
 			}
 		}
 	}
+	without := "detach the policy"
+	if p == ComposeStack {
+		without = "use a target with no stack"
+	}
 	return Record{Property: p, Path: path, State: Unknown,
 		Why:    "brig holds no answer for this run path",
-		Remedy: "Run it on hull's hvi backend (BRIG_HYPERVISOR=hvi), or detach the policy"}
+		Remedy: "Run it on hull's hvi backend (BRIG_HYPERVISOR=hvi), or " + without}
 }
 
 // CapabilityError refuses a run because its run path does not enforce a
@@ -137,6 +161,9 @@ type CapabilityError struct {
 }
 
 func (e *CapabilityError) Error() string {
+	if e.Property == ComposeStack {
+		return e.stackError()
+	}
 	var head string
 	if e.State == CannotEnforce {
 		head = fmt.Sprintf("a policy applies to this sandbox, and %s cannot enforce the %s",
@@ -151,6 +178,19 @@ func (e *CapabilityError) Error() string {
 	}
 	msg += ". " + e.Remedy + ". brig will not boot a sandbox under a policy nothing enforces"
 	return msg
+}
+
+// stackError is Error for a target's compose stack, which no policy asks for.
+func (e *CapabilityError) stackError() string {
+	msg := fmt.Sprintf("this target has a compose stack, and %s cannot run one: ", e.Path)
+	if e.State != CannotEnforce {
+		msg = fmt.Sprintf("this target has a compose stack, and whether %s can run one is %s: ", e.Path, Unknown)
+	}
+	msg += e.Why
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg + ". " + e.Remedy
 }
 
 func (e *CapabilityError) Unwrap() error { return e.Err }
