@@ -52,7 +52,7 @@ func TestInfoNamesNoBudgetInWords(t *testing.T) {
 
 	text, blob := infoOutput(t, c)
 
-	if got, want := budgetsRow(t, text), "none (hull enforces no task, disk, stdout or wall-time budget)"; got != want {
+	if got, want := budgetsRow(t, text), "none reported by hull (no task, disk, stdout or wall-time budget confirmed)"; got != want {
 		t.Errorf("BUDGETS row = %q, want %q", got, want)
 	}
 	if !strings.Contains(blob, `"budgets":[]`) {

@@ -1,6 +1,9 @@
 package runtime
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // Budget is a bound on what a sandbox may use, beyond the memory and CPU
 // count every run already sets. A runtime enforces one or it does not; brig
@@ -26,19 +29,35 @@ const (
 var Budgets = []Budget{BudgetTasks, BudgetDisk, BudgetStdout, BudgetWallTime}
 
 // BudgetsLine is the budgets as the envelope prints them: the ones bs names,
-// or a sentence saying kind enforces none of them.
+// then the ones it does not, or a sentence saying kind reported none.
 //
 // None is said in words, naming each budget, rather than left as an empty row
 // or a bare "none". The memory and CPU bounds a run does have make it easy to
 // read a quiet row as "the usual limits apply", and the person reading it is
 // deciding whether a runaway agent can fill their disk.
+//
+// The row says what was confirmed, not what the runtime lacks. A probe that
+// failed or answered too late gives no budget, and so does a runtime that
+// answered none, and a definite "enforces no budget" would be false of the
+// first the day a runtime enforces one.
+//
+// A partial list names the rest, so a row that reads "wall time" is not taken
+// to cover the disk as well.
 func BudgetsLine(bs []Budget, kind string) string {
 	if len(bs) == 0 {
-		return "none (" + kind + " enforces no task, disk, stdout or wall-time budget)"
+		return "none reported by " + kind + " (no task, disk, stdout or wall-time budget confirmed)"
 	}
-	names := make([]string, len(bs))
-	for i, b := range bs {
-		names[i] = string(b)
+	var on, off []string
+	for _, b := range Budgets {
+		if slices.Contains(bs, b) {
+			on = append(on, string(b))
+		} else {
+			off = append(off, string(b))
+		}
 	}
-	return strings.Join(names, ", ")
+	line := strings.Join(on, ", ")
+	if len(off) > 0 {
+		line += " (not confirmed: " + strings.Join(off, ", ") + ")"
+	}
+	return line
 }

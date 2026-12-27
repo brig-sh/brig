@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -62,7 +63,7 @@ func TestAFailedVersionProbeReportsNoBudget(t *testing.T) {
 }
 
 // Neither runtime brig drives enforces a budget today, and BudgetsLine says
-// so by naming each one.
+// none was confirmed by naming each one.
 func TestRuntimesReportNoBudget(t *testing.T) {
 	bin, _ := reportHull(t, `{"version": "v0.3.2", "capabilities": {"run": {"hostname": true}}}`, 0, helpWithout)
 	for _, rt := range []Runtime{
@@ -74,12 +75,45 @@ func TestRuntimesReportNoBudget(t *testing.T) {
 		if got != nil {
 			t.Errorf("%s reported %q, want no budget", rt.Kind(), got)
 		}
-		want := "none (" + rt.Kind() + " enforces no task, disk, stdout or wall-time budget)"
+		want := "none reported by " + rt.Kind() + " (no task, disk, stdout or wall-time budget confirmed)"
 		if line := BudgetsLine(got, rt.Kind()); line != want {
 			t.Errorf("%s row = %q, want %q", rt.Kind(), line, want)
 		}
 	}
 	if line := BudgetsLine(Budgets, "hull"); line != "tasks, disk, stdout bytes, wall time" {
 		t.Errorf("the row of every budget = %q", line)
+	}
+}
+
+// A row that lists some budgets names the rest as not confirmed, so a hull
+// that bounds only the wall time is not read as bounding the disk too. The
+// row names them in Budgets order, whatever order the runtime gave.
+func TestABudgetsRowNamesWhatIsNotConfirmed(t *testing.T) {
+	for _, c := range []struct {
+		bs   []Budget
+		want string
+	}{
+		{[]Budget{BudgetWallTime}, "wall time (not confirmed: tasks, disk, stdout bytes)"},
+		{[]Budget{BudgetWallTime, BudgetTasks}, "tasks, wall time (not confirmed: disk, stdout bytes)"},
+		{[]Budget{BudgetTasks, BudgetDisk, BudgetStdout}, "tasks, disk, stdout bytes (not confirmed: wall time)"},
+	} {
+		if got := BudgetsLine(c.bs, "hull"); got != c.want {
+			t.Errorf("BudgetsLine(%q) = %q, want %q", c.bs, got, c.want)
+		}
+	}
+}
+
+// A hull whose report failed gets the row of no confirmed budget, never one
+// that says the hull lacks them: the answer brig has is that nothing was
+// confirmed, and the hull may enforce what it could not report.
+func TestAFailedProbeRowClaimsNothingOfTheHull(t *testing.T) {
+	bin, _ := reportHull(t, `{"version": "v9.0.0", "capabilities": {"budgets": {"tasks": true}}}`, 1, helpWithout)
+	h := &hull{bin: bin}
+	line := BudgetsLine(h.Budgets(RunSpec{}), h.Kind())
+	if want := "none reported by hull (no task, disk, stdout or wall-time budget confirmed)"; line != want {
+		t.Errorf("a failed report's row = %q, want %q", line, want)
+	}
+	if strings.Contains(line, "enforces no") {
+		t.Errorf("a failed report's row says what the hull lacks: %q", line)
 	}
 }
