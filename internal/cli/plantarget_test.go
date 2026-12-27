@@ -840,3 +840,20 @@ func TestPlanTargetRefusesAProjectDirThatIsNoDirectory(t *testing.T) {
 		}
 	}
 }
+
+// A target with a stack is refused, by plan and by run, and not started
+// without the services it names.
+func TestATargetWithAStackIsNotRunWithoutIt(t *testing.T) {
+	targetHost(t, map[string]string{
+		brigfile.FileName: "apiVersion: brig.sh/v1alpha1\nprofiles:\n  mine: {file: .brig/claude.yaml}\n" +
+			"targets:\n  dev: {profile: mine, stack: {file: compose.yaml}}\n",
+		".brig/claude.yaml": repoClaudeProfile,
+		"compose.yaml":      "services: {db: {image: postgres}}\n",
+	})
+	for _, verb := range []string{"plan", "run"} {
+		_, err := captureStdout(t, func() error { return run([]string{verb, "--target", "dev"}) })
+		if err == nil || !strings.Contains(err.Error(), "target dev has a stack") {
+			t.Errorf("brig %s: %v, want a refusal that names the stack", verb, err)
+		}
+	}
+}

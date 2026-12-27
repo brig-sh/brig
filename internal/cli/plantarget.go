@@ -134,6 +134,11 @@ func loadTarget(verb string, opts options, l *brigfile.Loaded) (*targetRun, erro
 	if err != nil {
 		return nil, err
 	}
+	// Refused rather than run without its services: the agent would start in
+	// a project whose database is not there, and nothing would say why.
+	if rt.Stack != nil {
+		return nil, fmt.Errorf("target %s has a stack, and this brig reads one but does not run it yet", rt.Name)
+	}
 	p, base := applyOverrides(rt)
 	set, err := targetPolicies(rt)
 	if err != nil {

@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
+	"github.com/brig-sh/brig/internal/compose"
 	"github.com/brig-sh/brig/internal/policy"
 	"github.com/brig-sh/brig/internal/profile"
 )
@@ -91,6 +93,23 @@ type ResolvedTarget struct {
 	// ProjectDir is the target's projectDir as written: empty, ".", a path
 	// below the Brigfile's directory, or none.
 	ProjectDir string
+	// Stack is the services the target runs beside the agent, or nil.
+	Stack *ResolvedStack
+}
+
+// ResolvedStack is the stack of a target, with its compose file read and the
+// services it selects checked.
+type ResolvedStack struct {
+	// File is the compose file's path relative to the project root, and Doc
+	// its bytes.
+	File string
+	Doc  []byte
+	// The services in start order, and what the file asks for that brig does
+	// not do. A mount's source is relative to the project root, and nothing
+	// has opened it.
+	compose.Stack
+	// Policies open egress for the services. Each holds egress rules alone.
+	Policies []ResolvedPolicy
 }
 
 // MountsNoProject reports whether the target mounts no host directory as its
@@ -166,6 +185,67 @@ func (l *Loaded) resolve(root *os.Root) error {
 		if err := policy.CheckCoverage(p.Profile); err != nil {
 			return fmt.Errorf("targets.%s: %w, so the target cannot list policies", name, err)
 		}
+	}
+	return l.checkStacks(root)
+}
+
+// checkStacks reads the compose file of every target that has a stack, and
+// checks what the target selects from it.
+func (l *Loaded) checkStacks(root *os.Root) error {
+	for _, name := range sortedKeys(l.Project.Targets) {
+		s := l.Project.Targets[name].Stack
+		if s == nil {
+			continue
+		}
+		if l.composed[s.File] == nil {
+			doc, err := l.read(root, s.File)
+			if err != nil {
+				return fmt.Errorf("targets.%s.stack.file: %w", name, err)
+			}
+			if l.composed[s.File], err = compose.Parse(doc); err != nil {
+				return fmt.Errorf("targets.%s.stack.file: %s: %w", name, s.File, err)
+			}
+		}
+		if _, err := l.stack(name, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stack resolves the stack of target name from the bytes Load read.
+func (l *Loaded) stack(name string, s *Stack) (*ResolvedStack, error) {
+	where := "targets." + name + ".stack"
+	selected, err := l.composed[s.File].Select(compose.Options{Services: s.Services, Env: s.Env, Dir: path.Dir(s.File)})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %s: %w", where, s.File, err)
+	}
+	out := &ResolvedStack{File: s.File, Doc: bytes.Clone(l.Files[s.File]), Stack: selected}
+	for _, alias := range s.Policies {
+		rp, err := l.freshPolicy(alias)
+		if err != nil {
+			return nil, err
+		}
+		if err := refuseStackPolicy(rp.Policy); err != nil {
+			return nil, fmt.Errorf("%s.policies: %s: %w", where, alias, err)
+		}
+		out.Policies = append(out.Policies, rp)
+	}
+	return out, nil
+}
+
+// refuseStackPolicy refuses a policy that does more than open egress. A route
+// or an MCP server hands the guest the use of one of the reader's
+// credentials, and a service is an image the repository chose that needs
+// none of them.
+func refuseStackPolicy(p policy.Policy) error {
+	if len(p.Spec.Routes) > 0 {
+		return fmt.Errorf("policy %s declares routes, and a service of a stack gets no credential; "+
+			"list a policy that holds egress rules alone", p.Metadata.Name)
+	}
+	if len(p.Spec.MCP) > 0 {
+		return fmt.Errorf("policy %s declares MCP servers, and a service of a stack gets no credential; "+
+			"list a policy that holds egress rules alone", p.Metadata.Name)
 	}
 	return nil
 }
@@ -476,16 +556,30 @@ func (l *Loaded) Target(name string) (ResolvedTarget, error) {
 			continue
 		}
 		seen[alias] = true
-		rp := l.Policies[alias]
-		pol, err := policy.Parse(rp.Doc)
+		rp, err := l.freshPolicy(alias)
 		if err != nil {
-			return ResolvedTarget{}, fmt.Errorf("policies.%s: %w", alias, err)
+			return ResolvedTarget{}, err
 		}
-		rp.Policy = pol
-		rp.Doc = bytes.Clone(rp.Doc)
 		out.Policies = append(out.Policies, rp)
 	}
+	if t.Stack != nil {
+		if out.Stack, err = l.stack(name, t.Stack); err != nil {
+			return ResolvedTarget{}, err
+		}
+	}
 	return out, nil
+}
+
+// freshPolicy parses a resolved policy again from its document.
+func (l *Loaded) freshPolicy(alias string) (ResolvedPolicy, error) {
+	rp := l.Policies[alias]
+	pol, err := policy.Parse(rp.Doc)
+	if err != nil {
+		return ResolvedPolicy{}, fmt.Errorf("policies.%s: %w", alias, err)
+	}
+	rp.Policy = pol
+	rp.Doc = bytes.Clone(rp.Doc)
+	return rp, nil
 }
 
 // fresh parses a resolved profile again from its document.

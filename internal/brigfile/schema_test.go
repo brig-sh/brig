@@ -69,6 +69,7 @@ func TestTheSchemaMatchesTheTypes(t *testing.T) {
 		"policyAlias":  {defs["policyAlias"], reflect.TypeOf(PolicyAlias{})},
 		"target":       {defs["target"], reflect.TypeOf(Target{})},
 		"overrides":    {defs["overrides"], reflect.TypeOf(Overrides{})},
+		"stack":        {defs["stack"], reflect.TypeOf(Stack{})},
 		"plugin":       {defs["plugin"], reflect.TypeOf(profile.Plugin{})},
 	} {
 		node := object(t, c.node, where)

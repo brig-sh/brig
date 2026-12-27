@@ -116,6 +116,9 @@ func lookup(name string, env map[string]string, skip bool) (string, error) {
 	return v, nil
 }
 
+// IsVariable reports whether s is a name a ${VAR} can have.
+func IsVariable(s string) bool { return s != "" && variable(s) == s }
+
 // variable returns the variable name s starts with.
 func variable(s string) string {
 	for i := 0; i < len(s); i++ {

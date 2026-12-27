@@ -117,6 +117,9 @@ func TestParseMinimal(t *testing.T) {
 
 // Every refusal names where in the file the problem is, so a reader can find
 // the line without reading the parser.
+// withStack is minimal with a stack on its target.
+func withStack(stack string) string { return minimal + "    stack: " + stack + "\n" }
+
 func TestParseRefuses(t *testing.T) {
 	cases := []struct {
 		name string
@@ -213,6 +216,17 @@ func TestParseRefuses(t *testing.T) {
 		// A merge key that repeats an alias is still a key given twice.
 		{"a merge key that repeats an alias", strings.Replace(minimal, "targets:\n", "targets:\n  <<: {dev: {profile: claude}}\n", 1),
 			[]string{`"dev"`, "already set"}},
+		{"a stack with no value", withStack(""), []string{"targets.dev.stack", "no value"}},
+		{"a stack with no file", withStack("{services: [db]}"), []string{"targets.dev.stack.file", "required"}},
+		{"a stack file above the project", withStack("{file: ../compose.yaml}"), []string{"targets.dev.stack.file", ".."}},
+		{"an absolute stack file", withStack("{file: /etc/compose.yaml}"), []string{"targets.dev.stack.file", "absolute"}},
+		{"an unknown stack field", withStack("{file: c.yaml, network: host}"), []string{"targets.dev.stack.network"}},
+		{"a service listed twice", withStack("{file: c.yaml, services: [db, db]}"), []string{"targets.dev.stack.services", "twice"}},
+		{"a stack variable that is not a name", withStack("{file: c.yaml, env: {A-B: x}}"), []string{"targets.dev.stack.env", `"A-B"`}},
+		{"an unquoted stack variable", withStack("{file: c.yaml, env: {PG: 17}}"), []string{"targets.dev.stack.env.PG", "quote"}},
+		{"a stack naming a missing policy", withStack("{file: c.yaml, policies: [web]}"), []string{"targets.dev.stack.policies", `"web"`}},
+		{"a stack naming one policy twice", withStack("{file: c.yaml, policies: [agent, agent]}"),
+			[]string{"targets.dev.stack.policies", "twice"}},
 		{"a list at the top", "- apiVersion: brig.sh/v1alpha1\n", nil},
 		{"an empty file", "", []string{"apiVersion is required"}},
 	}

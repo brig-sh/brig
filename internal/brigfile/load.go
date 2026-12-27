@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/brig-sh/brig/internal/compose"
 )
 
 // ErrNotFound is what Discover returns when the project has no Brigfile.
@@ -96,6 +98,10 @@ type Loaded struct {
 	Profiles map[string]ResolvedProfile
 	// Policies holds each policy alias, resolved.
 	Policies map[string]ResolvedPolicy
+
+	// composed holds each compose file by its path. Every target can name the
+	// same one, and reading its YAML is the slow part of checking a stack.
+	composed map[string]*compose.File
 }
 
 // Load reads the Brigfile at path, every file it names, and resolves every
@@ -143,6 +149,7 @@ func Load(path string) (*Loaded, error) {
 		Files:    map[string][]byte{},
 		Profiles: map[string]ResolvedProfile{},
 		Policies: map[string]ResolvedPolicy{},
+		composed: map[string]*compose.File{},
 	}
 	if err := l.resolve(root); err != nil {
 		return nil, fmt.Errorf("%s: %w", where, err)
