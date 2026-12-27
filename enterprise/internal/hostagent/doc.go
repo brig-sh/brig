@@ -83,8 +83,10 @@
 // spool holds. An empty append every 30 s keeps the stream of a silent command
 // open. The next agent after a restart asks the deployment for its offset and
 // goes on from there. The sender stops once the deployment says that the stream
-// ended or was cut, which does not touch the command, and otherwise once the
-// command ended and the rest is sent, for which the answer waits at most 5 s.
+// ended or was cut, refuses an append for good, names an offset that is out of
+// bounds, or refuses the host. The first three do not touch the command.
+// Otherwise it stops once the command ended and the rest is sent, for which the
+// answer waits at most 5 s.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:
