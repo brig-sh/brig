@@ -119,13 +119,7 @@ func (g *swapRig) serve(t *testing.T) {
 
 func (g *swapRig) waitLog(t *testing.T, line string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(g.logged.String(), line) {
-		if time.Now().After(deadline) {
-			t.Fatalf("no %q in the log:\n%s", line, g.logged.String())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitLogged(t, g.logged, line)
 }
 
 func shortTick(t *testing.T) {

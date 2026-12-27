@@ -148,6 +148,20 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
+// waitLogged waits until line is in logged. The wait is longer than the nft
+// runs it may cover, since a run that is slow but inside nftTimeout is not a
+// failure, and a test that gives up sooner kills it.
+func waitLogged(t *testing.T, logged *syncBuffer, line string) {
+	t.Helper()
+	deadline := time.Now().Add(controlTimeout)
+	for !strings.Contains(logged.String(), line) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %q in the log:\n%s", line, logged.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // brig boots the guest once the resolver logs that it is up. By then a deny
 // rule for a literal host must have its addresses in the table. The upstream
 // answers late, so a refresh that ran after the line would show.
@@ -170,13 +184,7 @@ func TestServeIsUpOnlyOnceTheHostsArePinned(t *testing.T) {
 	go func() {
 		served <- serve(ctx, k, r, nil, Network{Gateway: netip.MustParseAddr("127.0.0.1")}, RefreshInterval, 0, 1, logger, nil)
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(logged.String(), "egress resolver on ") {
-		if time.Now().After(deadline) {
-			t.Fatalf("the resolver never came up:\n%s", logged.String())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitLogged(t, logged, "egress resolver on ")
 	pins.mu.Lock()
 	denied := len(pins.sets[SetDenyHost])
 	pins.mu.Unlock()

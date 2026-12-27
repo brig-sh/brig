@@ -373,13 +373,7 @@ func TestServeIsUpOnlyOnceTheDivertIsReady(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() { served <- serve(ctx, k, r, rl, n, RefreshInterval, 0, 0, logger, nil) }()
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(logged.String(), "egress resolver on ") {
-		if time.Now().After(deadline) {
-			t.Fatalf("the resolver never came up:\n%s", logged.String())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitLogged(t, logged, "egress resolver on ")
 	if !d.Set.Match(netip.MustParseAddrPort("160.79.104.10:443")) {
 		t.Error("the resolver was up before the diverted host was diverted")
 	}
