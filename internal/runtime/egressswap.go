@@ -70,11 +70,11 @@ type EgressSwapper interface {
 	// diverts stay as the sandbox booted with them.
 	//
 	// Under a deny default the sandbox booted with an allow for the host of
-	// each diverted route (see allowDiverted in internal/wrap). The enforcer
-	// keeps those allows under a relaxed deny default too, as it knows the
-	// diverts it was started with, so neither relaxed nor the PUT body to
-	// hull's gateway carries them. A deny rule in relaxed that names a
-	// diverted host still wins.
+	// each diverted route (see allowDiverted in internal/wrap). Neither relaxed
+	// nor the PUT body to hull's gateway carries those allows, and the gateway
+	// installs only the rules it is sent. So under a relaxed deny default that
+	// does not name a diverted host, the ports of that host other than the
+	// diverted one are refused until the revert.
 	//
 	// Every connection is judged again under the rules in force on its next
 	// packet, so a connection opened under relaxed and refused by the base is
