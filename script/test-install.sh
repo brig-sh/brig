@@ -74,10 +74,15 @@ out=""; url=""
 while [ \$# -gt 0 ]; do
   case "\$1" in
     -o) out="\$2"; shift 2 ;;
+    -w) shift 2 ;;
     -*) shift ;;
     *) url="\$1"; shift ;;
   esac
 done
+case "\$url" in
+  https://github.com/brig-sh/brig/releases/latest)
+    printf %s "\${url%latest}tag/v9.9.9"; exit 0 ;;
+esac
 src="$T/srv/\${url#https://github.com/}"
 [ -f "\$src" ] || exit 22
 if [ -n "\$out" ]; then cp "\$src" "\$out"; else cat "\$src"; fi
@@ -102,7 +107,8 @@ printf '#!/bin/sh\necho old brig\n' > "$T/usrlocal/bin/brig"
 chmod 0755 "$T/usrlocal/bin/brig"
 
 # run_install <PATH>: install.sh with the given PATH, output in $T/out.log.
-# BRIG_EDITION is unset unless $edition names one.
+# BRIG_EDITION is unset unless $edition names one. BRIG_VERSION is the fixture's
+# unless $brig_version is set, and an empty one leaves install.sh to look it up.
 run_install() {
   rm -rf "${T:?}/home"
   mkdir -p "$T/home"
@@ -110,7 +116,7 @@ run_install() {
   env -u XDG_DATA_HOME -u BRIG_VERSION -u BRIG_RUNTIME_VERSION -u BRIG_EDITION \
     ${edition:+"BRIG_EDITION=$edition"} \
     HOME="$T/home" PATH="$1" \
-    BRIG_VERSION=v9.9.9 BRIG_RUNTIME_VERSION=v0.0.0-test \
+    BRIG_VERSION="${brig_version-v9.9.9}" BRIG_RUNTIME_VERSION=v0.0.0-test \
     BRIG_INSTALL_COSIGN=0 BRIG_INSTALL_DIR="$T/usrlocal/bin" \
     sh "$here/install.sh" > "$T/out.log" 2>&1
   rc=$?
@@ -227,3 +233,13 @@ if grep -q "downloading" "$T/out.log" || [ -n "$(ls -A "$T/home")" ]; then
   fail "BRIG_EDITION=enterprize downloaded or wrote something"
 fi
 ok "an unknown BRIG_EDITION is refused before any download"
+
+# 8. The GitHub API refuses the request, as it does past its rate limit: the
+#     version comes from the releases/latest redirect.
+edition=""
+brig_version=""
+run_install "$T/stub:$T/usrlocal/bin:$user_bin:$base"
+[ "$rc" = 0 ] || { cat "$T/out.log" >&2; fail "an install without the GitHub API failed"; }
+grep -q "downloading brig-9.9.9-linux-amd64.tar.gz" "$T/out.log" \
+  || { cat "$T/out.log" >&2; fail "the release was not found without the GitHub API"; }
+ok "an install finds the release when the GitHub API refuses"

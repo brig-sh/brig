@@ -169,6 +169,15 @@ newest_tag() {
     | sed -n 's/^[[:space:]{]*"tag_name": *"\(v[^"]*\)".*/\1/p' | head -1
 }
 
+# latest_tag <repo> names the release that github.com/<repo>/releases/latest
+# redirects to. That is not an API call, so it works for an address that has
+# used up its 60 API requests an hour. It never names a prerelease, and prints
+# nothing for a repo that has only those.
+latest_tag() {
+  curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest" \
+    | sed -n 's|.*/releases/tag/\(v[^/]*\)$|\1|p'
+}
+
 # install_from <dir> <name> puts one executable in DEST.
 install_from() {
   if [ -w "$DEST" ]; then
@@ -210,6 +219,7 @@ fetch_brig() {
   brig_version="${BRIG_VERSION:-}"
   if [ -z "$brig_version" ]; then
     brig_version=$(newest_tag "$BRIG_REPO")
+    [ -n "$brig_version" ] || brig_version=$(latest_tag "$BRIG_REPO")
     [ -n "$brig_version" ] || die "could not work out the newest version; set BRIG_VERSION"
   fi
 
