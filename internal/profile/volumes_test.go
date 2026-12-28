@@ -289,10 +289,19 @@ func TestAQuotedModeParsesAsOctal(t *testing.T) {
 // YAML reads a bare 0644 as the number 420. Decoded into a plain string, it
 // arrived as "420" and the file was created 0o420.
 func TestAnUnquotedModeIsRefused(t *testing.T) {
-	for _, mode := range []string{"0644", "0640", "0400", "0600", "644", "true"} {
-		_, err := Parse([]byte(fileBase + "    mode: " + mode + "\n"))
+	for _, tc := range []struct{ mode, decoded string }{
+		{"0644", "420"}, {"0640", "416"}, {"0400", "256"}, {"0600", "384"}, {"644", "644"}, {"true", ""},
+	} {
+		_, err := Parse([]byte(fileBase + "    mode: " + tc.mode + "\n"))
 		if err == nil || !strings.Contains(err.Error(), "mode must be a quoted string") {
-			t.Errorf("mode: %s gave %v; want the quoted-string refusal", mode, err)
+			t.Errorf("mode: %s gave %v; want the quoted-string refusal", tc.mode, err)
+			continue
+		}
+		if tc.decoded != "" && !strings.Contains(err.Error(), "decoded number "+tc.decoded) {
+			t.Errorf("mode: %s gave %v; want decoded number %s", tc.mode, err, tc.decoded)
+		}
+		if tc.decoded == "" && strings.Contains(err.Error(), "decoded number") {
+			t.Errorf("mode: %s gave %v; want no numeric diagnostic", tc.mode, err)
 		}
 	}
 }
@@ -302,7 +311,8 @@ func TestANumericModeInAJSONProfileIsRefused(t *testing.T) {
 		"mem": 1, "cpus": 1, "secrets": ["cred"],
 		"volumes": [{"kind": "tmpfs", "path": ".cfg"}],
 		"files": [{"ref": "secrets.cred", "path": ".cfg/c", "mode": 420}]}`
-	if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "mode must be a quoted string") {
-		t.Errorf("Parse = %v; want the quoted-string refusal", err)
+	if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "mode must be a quoted string") ||
+		!strings.Contains(err.Error(), "decoded number 420") {
+		t.Errorf("Parse = %v; want the quoted-string refusal naming 420", err)
 	}
 }
