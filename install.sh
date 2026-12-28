@@ -68,11 +68,11 @@ DEST="${BRIG_INSTALL_DIR:-/usr/local/bin}"
 # decide the brig version, since install_runtime replaces the brig the bundle
 # carries, so it moves only when the runtime itself does.
 #
-# v0.1.0-rc7 is the floor: it is the first release carrying the rootless
-# bundle, so BRIG_INSTALL_ROOTLESS against anything older fails naming the
-# asset it wanted. rc27 is the pin. It carries hull 91932d8, built from that
-# commit on main, hvi 0.1.0-rc.5, boot-assets 0.2.6 and brig v0.7.1, and makes
-# hull the runtime when it carries one. Its hull gateway can swap a running
+# v0.1.0-rc24 is the floor: it is the first release whose launcher runs hull.
+# An older one sets BRIG_RUNTIME=nerdctl, which this brig refuses, so
+# install_runtime refuses to install it. rc27 is the pin. It carries hull
+# 91932d8, built from that commit on main, hvi 0.1.0-rc.5, boot-assets 0.2.6
+# and brig v0.7.1, and makes hull the runtime when it carries one. Its hull gateway can swap a running
 # sandbox's egress until a deadline, which a policy relaxation needs; rc26's
 # could not. Its urunc asks for /dev/vhost-vsock
 # only when the monitor is qemu, so a host without vhost_vsock, WSL2 with the
@@ -320,6 +320,10 @@ resolve_cosign() {
 # answer this script gives for DEST, so the two agree without being told.
 install_runtime() {
   version="${BRIG_RUNTIME_VERSION:-$RUNTIME_VERSION}"
+  case "$version" in
+    v0.1.0-rc[0-9] | v0.1.0-rc1[0-9] | v0.1.0-rc2[0-3])
+      die "the runtime bundle $version runs nerdctl, which brig no longer drives. Set BRIG_RUNTIME_VERSION to v0.1.0-rc24 or later, or unset it" ;;
+  esac
 
   # brig goes into the bundle's tree, behind its launchers, so there is no
   # directory of ours for BRIG_INSTALL_DIR to choose.
