@@ -164,12 +164,13 @@ func (h *hull) Bin() string { return h.bin }
 //
 // hull on Linux has no backend of its own: its guest boots on containerd and
 // urunc, so its row is the urunc row, built by containerdIsolation. The
-// hypervisor is the monitor linuxMonitor picks on a generic boot, which is hvi where the run names none or vz, and urunc's own default on any
-// other boot, where brig names none. The rootfs is the mode brig hands urunc
-// or urunc's default, never a --rootfs-type: hull on Linux passes none, and on
-// Linux how the VM reaches its root is urunc's decision. A boot that brings its
-// own root names none. Otherwise brig plan would show vz on a host that has
-// none, or a hull default root that no Linux boot has.
+// hypervisor is the monitor linuxMonitor picks on a generic boot, which is hvi
+// where the run names none or vz, and urunc's own default on any other boot,
+// where brig names none. The rootfs is the mode brig hands urunc or urunc's
+// default, never a --rootfs-type: hull on Linux passes none, and on Linux how
+// the VM reaches its root is urunc's decision. A boot that brings its own root
+// names none. Otherwise brig plan would show vz on a host that has none, or a
+// hull default root that no Linux boot has.
 func (h *hull) Isolation(spec RunSpec) Isolation {
 	if h.linux {
 		return linuxHullIsolation(spec)

@@ -439,9 +439,9 @@ on the host. See [The nerdctl runtime](migration.md#the-nerdctl-runtime).
 `--forget` refuses a session of hull, which `rm` removes, and does not go
 with `--all`.
 
-`--forget` works with no hull on `PATH` too. It still refuses a session of
-hull, with exit code `4`, since the sandbox may be running. Put hull back on
-`PATH`, or point `BRIG_RUNTIME_BIN` at it, and `rm` removes the session. An
+`--forget` works with no hull on `PATH` too, and for a session whose profile
+Brig does not have. With no hull it still refuses a session of hull, with exit
+code `4`, since the sandbox may be running. Put hull back on `PATH`, or point `BRIG_RUNTIME_BIN` at it, and `rm` removes the session. An
 unknown `BRIG_RUNTIME` still exits `4`, and `rm` without `--forget` and `stop`
 still need a runtime.
 
@@ -469,7 +469,12 @@ such as `on nerdctl`, in place of its state: the runtime that Brig finds
 cannot list its sandbox. Brig refuses its ref under this runtime, so `-q`
 leaves it out. In `brig --json ls` its `state` is `other-runtime`, and
 `recordedRuntime` names the runtime. `brig rm --forget <ref>` forgets the
-session.
+session of a runtime that Brig no longer drives.
+
+With no runtime on `PATH`, `brig ls` lists the sessions of hull in the same way,
+as `on hull`, since nothing can say what state they are in. `--forget` refuses
+those, because their sandboxes may be running. Put hull back on `PATH`, and
+`brig ls` shows their state again.
 
 In `brig --json ls`, `recordedRef` is the ref that Brig recorded when it
 created the sandbox. It is present for every sandbox that has a record, also
@@ -1835,7 +1840,7 @@ does and does not catch.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BRIG_RUNTIME` (global only) | `hull` | which runtime to drive. `hull` is the only value. `nerdctl`, removed in v0.8.0, is refused with exit `4` on every verb, and any other value, `docker` included, is refused as unknown. A session stays on the runtime that booted it: a run, `brig stop` and `brig rm` refuse a session booted on nerdctl or docker, and `brig rm --forget <ref>` forgets it. On Linux, a session that an older release recorded with no runtime counts as booted on nerdctl. See [The nerdctl runtime](migration.md#the-nerdctl-runtime) |
+| `BRIG_RUNTIME` (global only) | `hull` | which runtime to drive. `hull` is the only value. `nerdctl`, removed in v0.8.0, is refused with exit `4` on every verb that needs a runtime, and any other value, `docker` included, is refused as unknown. A session stays on the runtime that booted it: a run, `brig stop` and `brig rm` refuse a session booted on nerdctl or docker, and `brig rm --forget <ref>` forgets it. On Linux, a session that an older release recorded with no runtime counts as booted on nerdctl. See [The nerdctl runtime](migration.md#the-nerdctl-runtime) |
 | `BRIG_RUNTIME_BIN` (global only) | `hull`, found on `PATH` | path to the `hull` binary |
 | `BRIG_HYPERVISOR` | the agent's own `hypervisor:` field, else `hvi`, or `vz` on macOS for a `gui` profile | `vz`, `hvi` or `qemu` on macOS. On Linux, for a `genericBoot` profile: `hvi`, `cloud-hypervisor`, `qemu` or `firecracker`, with `vz` and an empty value meaning `hvi`. Wins over the agent's own field when set |
 | `BRIG_ROOTFS_MODE` | unset: `overlay-block` where the host can build it, else the runtime's own root | The root of a `genericBoot` profile whose `rootfsType` is unset or `virtiofs`. `overlay-block` boots the image read-only with a sparse 16 GiB writable disk per sandbox. Unset, Brig falls back to the runtime's own root without a message. Set to `overlay-block`, a host that cannot build it refuses the run and says why. `virtiofs` keeps the runtime's own root. Any other value is refused, as is `overlay-block` on another profile or next to a `block` or `9pfs` rootfs type. The overlay needs `brew install e2fsprogs` on macOS (`vz` and `hvi`), and the overlayfs snapshotter and `mke2fs` on Linux (`hvi`, `cloud-hypervisor` and `qemu`). `brig doctor` says whether the overlay is available. See [The guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot) |

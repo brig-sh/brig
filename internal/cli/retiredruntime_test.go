@@ -63,24 +63,37 @@ func TestDockerIsAnUnknownRuntime(t *testing.T) {
 	}
 }
 
-// Negative: a BRIG_CONTAINERD_RUNTIME that is set is refused before any verb
-// that boots or lists, as a removed BRIG_TEMPLATE_DIR is: hull boots on urunc
-// whatever it names. Empty is unset, and is not refused.
+// Negative: a BRIG_CONTAINERD_RUNTIME that names another shim than urunc's is
+// refused before any verb that boots or lists, with exit 4 as BRIG_RUNTIME is:
+// hull boots on urunc whatever it names. --json run still prints its Run
+// object. Empty is unset, and it and urunc's shim are not refused.
 func TestTheRemovedContainerdRuntimeIsRefused(t *testing.T) {
 	for _, args := range retiredRuntimeLines {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			scratchHost(t)
 			t.Setenv("BRIG_CONTAINERD_RUNTIME", "io.containerd.kata.v2")
-			_, err := captureStdout(t, func() error { return run(args) })
+			out, err := captureStdout(t, func() error { return run(args) })
 			if err == nil || !strings.Contains(err.Error(), "BRIG_CONTAINERD_RUNTIME was removed") {
 				t.Fatalf("%v, want the removed setting refused", err)
 			}
+			if got := exitCode(err); got != exitRuntime {
+				t.Errorf("exit %d, want %d", got, exitRuntime)
+			}
+			if args[0] == "--json" && args[1] == "run" {
+				if !strings.Contains(out, `"exit":4`) || !strings.Contains(out, "BRIG_CONTAINERD_RUNTIME was removed") {
+					t.Errorf("the Run object does not carry the refusal:\n%s", out)
+				}
+			} else if out != "" {
+				t.Errorf("a refused line printed a report:\n%s", out)
+			}
 		})
 	}
-	scratchHost(t)
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
-	if _, err := captureStdout(t, func() error { return run([]string{"ls"}) }); err != nil {
-		t.Errorf("an empty BRIG_CONTAINERD_RUNTIME was refused: %v", err)
+	for _, v := range []string{"", "io.containerd.urunc.v2"} {
+		scratchHost(t)
+		t.Setenv("BRIG_CONTAINERD_RUNTIME", v)
+		if _, err := captureStdout(t, func() error { return run([]string{"ls"}) }); err != nil {
+			t.Errorf("BRIG_CONTAINERD_RUNTIME=%q was refused: %v", v, err)
+		}
 	}
 }
 

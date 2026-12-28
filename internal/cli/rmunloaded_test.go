@@ -118,7 +118,7 @@ func TestAnUnloadedProfileIsStillRefusedElsewhere(t *testing.T) {
 	})
 	t.Run("other verbs", func(t *testing.T) {
 		rt := unloadedHost(t, "hull")
-		for _, args := range [][]string{{"stop", "mytool@a"}, {"sh", "mytool@a", "true"}, {"rm", "mytool@a", "--forget"}} {
+		for _, args := range [][]string{{"stop", "mytool@a"}, {"sh", "mytool@a", "true"}} {
 			var err error
 			captureStderr(t, func() { _, err = run2(t, args) })
 			if err == nil || !strings.Contains(err.Error(), "unknown profile") {
@@ -210,13 +210,85 @@ func TestRemoveOfAnUnloadedProfileLeavesAnotherNamedSandbox(t *testing.T) {
 	}
 }
 
-// The refusal of a session on a runtime brig no longer drives names --forget. --forget
-// does not read the record, so the refusal says what it needs first.
-func TestRefusalOfAnUnloadedProfileOnAGoneRuntimeNamesTheProfileDirectory(t *testing.T) {
-	unloadedHost(t, "nerdctl")
+// rm --forget clears the session of a profile brig does not have, on a runtime
+// it no longer drives. The refusal of a plain rm names --forget, and a deleted
+// profile left the session with no command that could clear it. It works with
+// a runtime and with none, touches no sandbox, and --dry-run forgets nothing.
+func TestForgetReachesASessionOfAnUnloadedProfile(t *testing.T) {
+	for _, installed := range []bool{true, false} {
+		rt := unloadedHost(t, "nerdctl")
+		if !installed {
+			swap(t, &detectRuntime, func() (runtime.Runtime, error) {
+				return nil, runtime.ErrNoRuntime
+			})
+		}
+		var revoked []string
+		swap(t, &revokeRoutes, func(name string) error {
+			revoked = append(revoked, name)
+			return nil
+		})
+		var err error
+		captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@a", "--forget", "--dry-run"}) })
+		if err != nil || wrap.RefOfSandbox("brig-mytool-a") != "mytool@a" || len(revoked) != 0 {
+			t.Fatalf("runtime %v, --dry-run: %v, session %q, revoked %v", installed, err,
+				wrap.RefOfSandbox("brig-mytool-a"), revoked)
+		}
+		stderr := captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@a", "--forget"}) })
+		if err != nil {
+			t.Fatalf("runtime %v: brig rm mytool@a --forget: %v", installed, err)
+		}
+		if !strings.Contains(stderr, "forgot mytool@a, which nerdctl booted") || !strings.Contains(stderr, "/ws/a stays on the host") {
+			t.Errorf("runtime %v: --forget said %q", installed, stderr)
+		}
+		if got := wrap.RefOfSandbox("brig-mytool-a"); got != "" || !slices.Equal(revoked, []string{"brig-mytool-a"}) {
+			t.Errorf("runtime %v: session %q, revoked %v, want it forgotten", installed, got, revoked)
+		}
+		if len(rt.removed) != 0 || wrap.WorkspaceOfSandbox("brig-faker") != "/ws/faker" {
+			t.Errorf("runtime %v: --forget removed %v, brig-faker's home is %q", installed, rt.removed,
+				wrap.WorkspaceOfSandbox("brig-faker"))
+		}
+	}
+}
+
+// Negative: --forget of an unloaded profile's session on hull is refused, as it
+// is with the profile loaded, and a ref with no record is an unknown profile.
+func TestForgetOfAnUnloadedProfileRefusesHullsSession(t *testing.T) {
+	rt := unloadedHost(t, "hull")
 	var err error
-	captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@a"}) })
-	if err == nil || !strings.Contains(err.Error(), "BRIG_PROFILE_DIR") {
-		t.Fatalf("brig rm mytool@a: %v, want it to name BRIG_PROFILE_DIR", err)
+	captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@a", "--forget"}) })
+	if got := exitCode(err); got != exitUsage || !strings.Contains(err.Error(), "`brig rm mytool@a` removes it") {
+		t.Errorf("--forget of hull's session: exit %d, %v", got, err)
+	}
+	captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@b", "--forget"}) })
+	if err == nil || !strings.Contains(err.Error(), "unknown profile") {
+		t.Errorf("--forget of a ref with no record: %v, want unknown profile", err)
+	}
+	swap(t, &detectRuntime, func() (runtime.Runtime, error) {
+		return nil, runtime.ErrNoRuntime
+	})
+	captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@a", "--forget"}) })
+	exitOf(t, err, exitRuntime)
+	if len(rt.removed) != 0 || wrap.RefOfSandbox("brig-mytool-a") != "mytool@a" {
+		t.Errorf("the refused --forget removed %v, session now %q", rt.removed, wrap.RefOfSandbox("brig-mytool-a"))
+	}
+}
+
+// Negative: a runtime brig cannot use is what stops rm of a recorded session,
+// so rm says that and exits 4, as it does with the profile loaded. It said
+// "unknown profile", which hid that BRIG_RUNTIME names a removed runtime.
+func TestRemoveOfAnUnloadedProfileNamesTheRuntimeProblem(t *testing.T) {
+	for _, verb := range [][]string{{"rm", "mytool@a"}, {"rm", "mytool@a", "--forget"}} {
+		unloadedHost(t, "nerdctl")
+		swap(t, &detectRuntime, runtime.Detect)
+		t.Setenv("BRIG_RUNTIME", "nerdctl")
+		var err error
+		captureStderr(t, func() { _, err = run2(t, verb) })
+		exitOf(t, err, exitRuntime)
+		if err == nil || !strings.Contains(err.Error(), "BRIG_RUNTIME=nerdctl was removed") {
+			t.Errorf("brig %s: %v, want the removed runtime named", strings.Join(verb, " "), err)
+		}
+		if wrap.RefOfSandbox("brig-mytool-a") != "mytool@a" {
+			t.Errorf("brig %s forgot the session", strings.Join(verb, " "))
+		}
 	}
 }

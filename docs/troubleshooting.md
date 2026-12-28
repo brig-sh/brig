@@ -931,15 +931,14 @@ brig: runtime unavailable: BRIG_RUNTIME=nerdctl was removed in v0.8.0, and brig 
 ```
 
 ```
-BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: hull boots every sandbox through io.containerd.urunc.v2. Unset it
+brig: runtime unavailable: BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: hull boots every sandbox through io.containerd.urunc.v2. Unset it
 ```
 
 ```
-brig: the sandbox brig-ubuntu-x1 was booted on nerdctl, which brig no longer drives. `brig rm <ref> --forget` forgets the session, touches no sandbox and keeps its guest home. A sandbox that still runs has to be removed with nerdctl itself
+brig: the sandbox brig-ubuntu-x1 was booted on nerdctl, which brig no longer drives. If it still runs, remove it with nerdctl itself first. Then `brig rm <ref> --forget` forgets the session. It touches no sandbox, but the next run of the ref deletes a guest home that brig created
 ```
 
-**Exit code:** `4` for `BRIG_RUNTIME=nerdctl`, `1` for a session booted on
-nerdctl.
+**Exit code:** `4` for either variable, `1` for a session booted on nerdctl.
 
 **Cause:** v0.8.0 removed the nerdctl runtime. Brig drives hull alone.
 

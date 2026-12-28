@@ -71,6 +71,38 @@ func TestForgetWithNoRuntimeKeepsTheHome(t *testing.T) {
 	}
 }
 
+// What the refusal of a nerdctl session warns of: --forget keeps a guest home
+// brig created, and the next run of the ref, which finds no session owning it,
+// deletes it and boots on a new one.
+func TestTheRunAfterAForgetDeletesTheHomeBrigCreated(t *testing.T) {
+	home, _ := noRuntimeHost(t, "nerdctl", "hull")
+	os.Unsetenv("BRIG_WORKSPACE")
+	rt := &noSandboxRuntime{}
+	swap(t, &detectRuntimeFor, func(runtime.Preference) (runtime.Runtime, error) { return rt, nil })
+
+	_, _, err := runQuiet(t, "run", "faker@x1", "-d")
+	if err == nil || !strings.Contains(err.Error(), "the next run of the ref deletes a guest home that brig created") {
+		t.Fatalf("run of a nerdctl session: %v, want it refused with that warning", err)
+	}
+	if _, _, err := runQuiet(t, "rm", "faker@x1", "--forget"); err != nil {
+		t.Fatalf("rm --forget: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "work")); err != nil {
+		t.Fatalf("rm --forget deleted the guest home: %v", err)
+	}
+	if _, _, err := runQuiet(t, "run", "faker@x1", "-d"); err != nil {
+		t.Fatalf("run after --forget: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "work")); !os.IsNotExist(err) {
+		t.Errorf("the run after --forget kept the old guest home: %v", err)
+	}
+}
+
+// noSandboxRuntime is a jsonRuntime that knows no sandbox and can say so.
+type noSandboxRuntime struct{ jsonRuntime }
+
+func (*noSandboxRuntime) Exists(string) (bool, error) { return false, nil }
+
 // Negative: with no runtime on PATH, rm --forget of a session recorded on hull
 // is refused, exit 4, and the entry stays. hull may be merely off PATH with its
 // sandbox running, and forgetting it would leave that sandbox with no record.

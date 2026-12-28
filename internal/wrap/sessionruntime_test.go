@@ -145,7 +145,8 @@ func TestSandboxesOfOtherRuntimes(t *testing.T) {
 // The refusal names a setting that selects the session's runtime. For a
 // runtime brig no longer drives there is none: no value of BRIG_RUNTIME or
 // BRIG_RUNTIME_BIN reaches it, so the refusal names brig rm --forget, the one
-// way past.
+// way past. Removing the sandbox comes before it: the next run deletes a home
+// brig created, which a sandbox left running still uses.
 func TestTheRefusalNamesASettingThatWorks(t *testing.T) {
 	msg := (&OtherRuntimeError{Sandbox: "brig-probe-x1", Recorded: "hull", Current: "other"}).Error()
 	if !strings.Contains(msg, "set BRIG_RUNTIME=hull ") {
@@ -153,10 +154,14 @@ func TestTheRefusalNamesASettingThatWorks(t *testing.T) {
 	}
 	for _, kind := range []string{"nerdctl", "docker"} {
 		msg := (&OtherRuntimeError{Sandbox: "brig-probe-x1", Recorded: kind, Current: "hull"}).Error()
-		for _, want := range []string{"no longer drives", "brig rm <ref> --forget", "removed with " + kind + " itself"} {
+		for _, want := range []string{"no longer drives", "brig rm <ref> --forget", "remove it with " + kind + " itself first",
+			"the next run of the ref deletes a guest home that brig created"} {
 			if !strings.Contains(msg, want) {
 				t.Errorf("%s: %q does not say %q", kind, msg, want)
 			}
+		}
+		if strings.Index(msg, "remove it with") > strings.Index(msg, "--forget") {
+			t.Errorf("%s: %q names --forget before removing the sandbox", kind, msg)
 		}
 		if strings.Contains(msg, "BRIG_RUNTIME") {
 			t.Errorf("%s: %q names a setting that no longer reaches it", kind, msg)

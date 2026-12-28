@@ -112,7 +112,7 @@ The same report says which resource budgets a sandbox has enforced, under
 true or false. No hull prints that section yet, so Brig reports no budget on
 hull. A hull whose `version --json` fails, prints something else, or has no
 `capabilities.budgets` also reports none, and a key the section leaves out
-is a budget the hull does not enforce. nerdctl reports none. `brig info`
+is a budget the hull does not enforce. `brig info`
 names the answer in its `BUDGETS` row.
 
 The name is the sandbox name without `brig-`, then 8 hex digits of an HMAC of
@@ -630,9 +630,9 @@ Brig refuses three more runs on hull on Linux, before anything boots:
   `--network offline`.
 - A run on `firecracker`. Every run shares at least its workspace, and
   firecracker has no shared filesystem.
-- A run with `BRIG_CONTAINERD_RUNTIME` set. hull boots every sandbox
-  through `io.containerd.urunc.v2`, so no other containerd shim can be
-  chosen.
+- A run with `BRIG_CONTAINERD_RUNTIME` set to anything but
+  `io.containerd.urunc.v2`. hull boots every sandbox through that shim, so no
+  other can be chosen.
 
 ## Swapping one out
 

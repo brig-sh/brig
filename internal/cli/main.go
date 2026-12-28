@@ -509,6 +509,9 @@ func dispatch(args []string) error {
 	// A setting of the runtime brig no longer drives is refused the same way,
 	// before anything boots, rather than left unread.
 	if err := runtime.RemovedSettings(); err != nil {
+		// A --json run or sh still ends in a Run object, as one refused for
+		// BRIG_RUNTIME does.
+		startJSONRun(verb, rest)
 		return err
 	}
 	// Profiles are read before anything looks a name up, so a file can stand
@@ -682,11 +685,7 @@ func dispatch(args []string) error {
 	// with the resolved ref once parse has one. Without this a typo in the ref
 	// left stdout empty under --json, and a script's rule that the last line
 	// of stdout is brig's held for every refusal but that one.
-	if verb == "run" || verb == "sh" {
-		if wantJSON, operand := peekRunLine(rest); globalJSON || wantJSON {
-			jsonRun = &jsonRunContext{ref: operand}
-		}
-	}
+	startJSONRun(verb, rest)
 	// plan, stop and rm --target name a target with the flag, so a bare word
 	// on the line is a second answer to the same question. Refused before
 	// parse, which would read the word as a ref and refuse it as one.
@@ -791,11 +790,15 @@ func dispatch(args []string) error {
 				"`brig agent ls` lists them", verb, verb)
 		}
 		// rm reaches a sandbox whose profile is not loaded through the
-		// session that recorded it. See removeUnloaded.
-		if verb == "rm" && !rmForget {
+		// session that recorded it. See removeUnloaded and forgetUnloaded.
+		if verb == "rm" {
 			label := session.Slug(opts.load.Name)
 			ref := session.Ref{Agent: profileName, Label: label}.String()
-			if handled, err := removeUnloaded(ref, rmDryRun); handled {
+			unloaded := removeUnloaded
+			if rmForget {
+				unloaded = forgetUnloaded
+			}
+			if handled, err := unloaded(ref, rmDryRun); handled {
 				return err
 			}
 		}
@@ -3131,6 +3134,14 @@ func takeRemoveFlags(args []string) (rest []string, o removeOpts, err error) {
 // the extra step of a target's session, which a target's rm also forgets, and
 // nil for a profile's session.
 func forgetSession(cfg *wrap.Config, ref, command string, dryRun bool, forgetProject func() error) error {
+	// Read before the entry that names the home goes.
+	return forgetRecorded(cfg, ref, command, dryRun, forgetNotes(cfg, ref), forgetProject)
+}
+
+// forgetRecorded is forgetSession with what stays on the host, as notes, read
+// by the caller: a session whose profile is not loaded has no Config to read
+// it from. See forgetUnloaded.
+func forgetRecorded(cfg *wrap.Config, ref, command string, dryRun bool, stays []string, forgetProject func() error) error {
 	err := cfg.RuntimeRefusal()
 	if cfg.Runtime == nil {
 		// RuntimeRefusal refuses nothing with no runtime, so plan and info
@@ -3145,8 +3156,6 @@ func forgetSession(cfg *wrap.Config, ref, command string, dryRun bool, forgetPro
 		return usagef("--forget forgets a session that brig records on another runtime, and %s is not one. "+
 			"`%s` removes it", ref, command)
 	}
-	// Read before the entry that names the home goes.
-	stays := forgetNotes(cfg, ref)
 	if dryRun {
 		fmt.Printf("would forget %s (sandbox %s, recorded on %s), and touch no sandbox\n", ref, cfg.VMName, other.Recorded)
 		for _, n := range stays {
@@ -3456,6 +3465,68 @@ func removeWithoutConfig(rt runtime.Runtime, name string) (home string, homeErr 
 	return home, homeErr, false, nil
 }
 
+// unloadedSession is the session the index records for ref, whose profile brig
+// does not have, and false when rm has none to act on.
+func unloadedSession(ref string) (wrap.RecordedSession, bool) {
+	rec, ok := wrap.RecordedSandbox(ref)
+	if !ok || !strings.HasPrefix(rec.Sandbox, sandboxPrefix) {
+		return wrap.RecordedSession{}, false
+	}
+	// BRIG_NAME names the sandbox of this line, whatever the ref records. A
+	// line that names another sandbox is not asking about the recorded one.
+	if asked := os.Getenv("BRIG_NAME"); asked != "" && asked != rec.Sandbox {
+		return wrap.RecordedSession{}, false
+	}
+	return rec, true
+}
+
+// unloadedStays is what rm of a recorded session leaves on the host, as rm of
+// a loaded profile says it: a guest home you named, and the project.
+func unloadedStays(rec wrap.RecordedSession) []string {
+	var stays []string
+	if !rec.Ephemeral && rec.Home != "" {
+		stays = append(stays, "the guest home "+rec.Home+" stays on the host")
+	}
+	if rec.Project != "" {
+		stays = append(stays, "the project "+rec.Project+" stays on the host")
+	}
+	return stays
+}
+
+// forgetUnloaded is `brig rm --forget <ref>` for a ref whose profile brig does
+// not have. handled is false when the session index records no sandbox for the
+// ref, and the caller then answers "unknown profile".
+//
+// The refusal of a session on a runtime brig no longer drives names --forget as
+// the way past, and no setting reaches that runtime. With the profile file
+// deleted, asking for the profile first left a session nothing could clear.
+// What it forgets, and what it refuses, is forgetSession's.
+func forgetUnloaded(ref string, dryRun bool) (handled bool, err error) {
+	rec, ok := unloadedSession(ref)
+	if !ok {
+		return false, nil
+	}
+	rt, err := detectRuntime()
+	if err != nil {
+		// As for a loaded profile: a missing runtime is the case --forget is
+		// for, and a broken setting is a mistake to fix.
+		if !errors.Is(err, runtime.ErrNoRuntime) {
+			return true, err
+		}
+		rt = nil
+	}
+	stays := unloadedStays(rec)
+	if home := wrap.EphemeralHomeOf(rec.Sandbox); home != "" {
+		// Not only "the next run deletes it", as for a loaded profile: with no
+		// profile, that run answers "unknown profile".
+		profile, _, _ := strings.Cut(ref, "@")
+		stays = append([]string{"the guest home " + home + " stays on the host; delete it yourself, or run " + ref +
+			" with the directory of profile " + profile + " in BRIG_PROFILE_DIR, which deletes it"}, stays...)
+	}
+	cfg := &wrap.Config{VMName: rec.Sandbox, Runtime: rt}
+	return true, forgetRecorded(cfg, ref, "brig rm "+ref, dryRun, stays, nil)
+}
+
 // removeUnloaded is `brig rm <ref>` for a ref whose profile brig does not
 // have. handled is false when the session index records no sandbox for the
 // ref that the runtime still holds, and the caller then answers "unknown
@@ -3477,30 +3548,20 @@ func removeWithoutConfig(rt runtime.Runtime, name string) (home string, homeErr 
 // session recorded on another kind of runtime is refused by name, as rm of a
 // loaded profile refuses it.
 func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
-	rec, ok := wrap.RecordedSandbox(ref)
-	if !ok || !strings.HasPrefix(rec.Sandbox, sandboxPrefix) {
+	rec, ok := unloadedSession(ref)
+	if !ok {
 		return false, nil
 	}
 	name := rec.Sandbox
 	profile, _, _ := strings.Cut(ref, "@")
-	// BRIG_NAME names the sandbox of this line, whatever the ref records. A
-	// line that names another sandbox is not asking about the recorded one.
-	if asked := os.Getenv("BRIG_NAME"); asked != "" && asked != name {
-		return false, nil
-	}
+	// The record matched, so the ref is known, and what stops the removal is
+	// the runtime: say that, as rm of a loaded profile does. "Unknown profile"
+	// here hid a BRIG_RUNTIME that names a removed runtime.
 	rt, err := detectRuntime()
 	if err != nil {
-		return false, nil
+		return true, err
 	}
 	if err := wrap.RuntimeRefusalFor(name, rt); err != nil {
-		// The refusal names `brig rm --forget` when brig no longer drives the
-		// other runtime, and --forget needs the profile: it does not read the
-		// record. Say so, or the advice leads to "unknown profile".
-		var other *wrap.OtherRuntimeError
-		if errors.As(err, &other) && other.Retired() {
-			return true, fmt.Errorf("%w. Set BRIG_PROFILE_DIR to the directory of "+
-				"profile %s first: --forget needs the profile", err, profile)
-		}
 		return true, err
 	}
 	if !recordedSandboxPresent(rt, name) {
@@ -3508,15 +3569,7 @@ func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
 	}
 	sayFallback(rt)
 	unloaded := "profile " + profile + " is not loaded; using the sandbox recorded for " + ref
-	// What stays on the host, as rm of a loaded profile says it: a guest home
-	// you named, and the project.
-	var stays []string
-	if !rec.Ephemeral && rec.Home != "" {
-		stays = append(stays, "the guest home "+rec.Home+" stays on the host")
-	}
-	if rec.Project != "" {
-		stays = append(stays, "the project "+rec.Project+" stays on the host")
-	}
+	stays := unloadedStays(rec)
 	if dryRun {
 		if home := wrap.EphemeralHomeOf(name); home != "" {
 			fmt.Printf("would remove %s (sandbox %s) and its guest home %s\n", ref, name, home)
@@ -4827,6 +4880,17 @@ func jsonUnsupportedf(verb string) error {
 // sandbox name -- become known at different depths of dispatch. nil means this
 // invocation is not a --json run, so run() prints nothing on the way out.
 var jsonRun *jsonRunContext
+
+// startJSONRun makes the Run context of a --json run or sh, off the token the
+// reader typed, and does nothing for any other line.
+func startJSONRun(verb string, rest []string) {
+	if verb != "run" && verb != "sh" {
+		return
+	}
+	if wantJSON, operand := peekRunLine(rest); globalJSON || wantJSON {
+		jsonRun = &jsonRunContext{ref: operand}
+	}
+}
 
 // jsonRunContext carries the two fields every Run object names whatever its
 // stage: the ref that was typed and the sandbox it resolved to.
