@@ -143,6 +143,13 @@ func TestParseEnvNames(t *testing.T) {
 			t.Errorf("the refusal of --pass-env %q prints the value: %v", name, err)
 		}
 	}
+	// Nor is a value given in place of the name.
+	for _, word := range []string{"sk-ant-api03-not-a-real-key", "notARealKey=="} {
+		_, _, _, err := parse("sh", []string{"--pass-env", word, "claude", "env"})
+		if err == nil || strings.Contains(err.Error(), strings.TrimRight(word, "=")) {
+			t.Errorf("brig sh --pass-env %q: err = %v, want a refusal that does not repeat the word", word, err)
+		}
+	}
 	// After the ref it is the command's own word.
 	o, _, tail, err := parse("sh", []string{"claude", "env", "--pass-env", "X"})
 	if err != nil {

@@ -2,6 +2,9 @@ package wrap
 
 import (
 	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -96,7 +99,7 @@ func TestExecEnvRefusesWhatTheSessionDecides(t *testing.T) {
 		want  string
 	}{
 		{"UNSET", nil, "not set"},
-		{"EMPTY", nil, "not set"},
+		{"EMPTY", nil, "EMPTY is empty"},
 		{"METERED_KEY", nil, "denylist"},
 		{"VAULT_REF", nil, "unresolved secret reference"},
 		{"BRIG_PROJECT", nil, "brig's own"},
@@ -124,7 +127,11 @@ func TestExecEnvRefusesWhatTheSessionDecides(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("--pass-env %q: err = %v, want a refusal that says %q", tc.name, err, tc.want)
 		}
-		if err != nil && tc.name != "" && tc.name != "API_URL" && !strings.Contains(err.Error(), strings.SplitN(tc.name, "=", 2)[0]) {
+		// A word that is no variable of brig's environment may be a
+		// credential, so only a name brig knows is repeated.
+		_, set := host[tc.name]
+		known := set || strings.HasPrefix(tc.name, "HULL_TELEMETRY_")
+		if err != nil && known && tc.name != "API_URL" && !strings.Contains(err.Error(), tc.name) {
 			t.Errorf("--pass-env %q: the refusal does not name it: %v", tc.name, err)
 		}
 		for _, secret := range []string{"sk-metered", "ghp_real", "from-host", "op://vault/item/field"} {
@@ -395,6 +402,107 @@ spec:
 	}
 	if len(c.execVars) != 0 {
 		t.Errorf("the refused line left %d variables for the exec", len(c.execVars))
+	}
+}
+
+// A line that passes a value where the name goes must not have it printed: the
+// message goes to a terminal or a build log. Some of these are spelled like a
+// name, so only the lookup tells them apart, and one ends in the = of base64.
+func TestExecEnvDoesNotRepeatAWordThatMayBeAValue(t *testing.T) {
+	for _, word := range []string{
+		"sk-ant-api03-not-a-real-key", "ghp_notARealToken0123456789", "AKIANOTAREALKEY00000",
+		"bm90IGEgcmVhbCBrZXk=", "notARealKey==", "user:pass@host", "two words",
+	} {
+		for _, line := range [][]string{{word}, {"API_URL", word}} {
+			c := &Config{VMName: "vm", ExecEnv: line}
+			err := c.execEnvRefusal(lineEnv(map[string]string{"API_URL": "https://example.test"}))
+			if err == nil {
+				t.Errorf("--pass-env %q was admitted", line)
+				continue
+			}
+			if strings.Contains(err.Error(), strings.TrimRight(word, "=")) {
+				t.Errorf("--pass-env %q: the refusal repeats the word: %v", line, err)
+			}
+		}
+	}
+
+	c := &Config{VMName: "vm", ExecEnv: []string{"API_URL", "UNSET"}}
+	err := c.execEnvRefusal(lineEnv(map[string]string{"API_URL": "https://example.test"}))
+	if err == nil || !strings.Contains(err.Error(), "number 2") {
+		t.Errorf("err = %v, want a refusal that says which --pass-env it is about", err)
+	}
+}
+
+// A profile can read a credential from a host variable with another name than
+// the guest's. When a policy takes the credential out of the guest, that host
+// name brings back the same value, so it is refused as the guest's name is.
+func TestExecEnvRefusesTheHostNameOfACredentialAPolicyKeeps(t *testing.T) {
+	const route = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: brokered}
+spec:
+  routes:
+    - name: git
+      preset: github-token
+      upstream: %s
+      credential: {secretRef: {name: gh-token}}
+`
+	for _, tc := range []struct {
+		name, upstream, body, host string
+	}{
+		{"a chain that names the brokered secret", "https://ghe.example.com",
+			"secrets:\n  - {name: gh-token, required: false}\n" +
+				"env:\n  - {name: GH_TOKEN, refs: [env.WORK_TOKEN, secrets.gh-token]}\n", "WORK_TOKEN"},
+		{"a GitHub token under a route to GitHub", "https://github.com",
+			"env:\n  - {name: GH_TOKEN, ref: env.WORK_TOKEN}\n", "WORK_TOKEN"},
+		{"an env source of the brokered secret", "https://ghe.example.com",
+			"secrets:\n  - {name: gh-token, required: false, from: env, var: WORK_TOKEN}\n", "WORK_TOKEN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
+			t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
+			t.Setenv("BRIG_POLICY_DIR", dir)
+			t.Setenv("WORK_TOKEN", "value-kept-on-the-host")
+			t.Setenv("OTHER_TOKEN", "value-nothing-reads")
+			doc := fmt.Sprintf(route, tc.upstream)
+			if err := os.WriteFile(filepath.Join(dir, "brokered.yaml"), []byte(doc), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			load := func(policies ...string) *Config {
+				p := testProfile(t, tc.body)
+				p.Policy = policies
+				c, err := Load(p, Options{}, fakeRuntime{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+
+			c := load("brokered")
+			c.ExecEnv = []string{tc.host}
+			err := c.ExecEnvRefusal()
+			if err == nil || !strings.Contains(err.Error(), tc.host) || !strings.Contains(err.Error(), "keeps it on the host") {
+				t.Errorf("--pass-env %s: err = %v, want a refusal that names it", tc.host, err)
+			}
+			if err != nil && strings.Contains(err.Error(), "value-kept-on-the-host") {
+				t.Errorf("the refusal prints the value: %v", err)
+			}
+			if len(c.execVars) != 0 {
+				t.Errorf("the refused line left %d variables for the exec", len(c.execVars))
+			}
+			c.ExecEnv = []string{"OTHER_TOKEN"}
+			if err := c.ExecEnvRefusal(); err != nil {
+				t.Errorf("a variable nothing reads was refused: %v", err)
+			}
+
+			// With no policy nothing is withheld, and the name is the caller's.
+			c = load()
+			c.ExecEnv = []string{tc.host}
+			if err := c.ExecEnvRefusal(); err != nil {
+				t.Errorf("without the policy --pass-env %s was refused: %v", tc.host, err)
+			}
+		})
 	}
 }
 

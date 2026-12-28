@@ -88,6 +88,10 @@ type Config struct {
 	// a route or a brokered secret took any of them out. A name that is here
 	// and not in Env is one brig keeps on the host for this run.
 	boundEnv []string
+	// hostKept are the variables of brig's own environment that hold what a
+	// route or a brokered secret took out, by the name the host has for them,
+	// which a profile can make another than the guest's. See hostNamesKept.
+	hostKept map[string]string
 	// githubKept is the route that keeps the GitHub token on the host, or ""
 	// when no route does or BRIG_FORWARD_GITHUB_TOKEN put the token back.
 	githubKept string
@@ -725,7 +729,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 
 	bindings, envWarnings := envOverride(t.Env, env.Fields("FORWARD_ENV", nil))
-	boundEnv := bindingNames(bindings)
+	declared, boundEnv := slices.Clone(bindings), bindingNames(bindings)
 	githubKept := ""
 
 	// The security switches are read strictly: an unrecognised value on any of
@@ -1148,6 +1152,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 			githubKept = over.github
 		}
 	}
+	hostKept := hostNamesKept(declared, bindings, routeDecls, routeSkipped)
 	// Dropped here rather than only where the guest env is built, so the run's
 	// own reports -- the CREDENTIALS row, plan, info -- never name a variable
 	// the guest does not get. See projectVar.
@@ -1195,6 +1200,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		Env:            bindings,
 		envWarnings:    envWarnings,
 		boundEnv:       boundEnv,
+		hostKept:       hostKept,
 		githubKept:     githubKept,
 		OpenStore:      openStore,
 		MacOSVersion:   macOSVersion,

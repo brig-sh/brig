@@ -310,7 +310,7 @@ these cases:
 | a name on the profile's `deny` list | as for a forwarded variable. `BRIG_ALLOW_DENIED=1` applies here too |
 | a value that looks like an unresolved secret reference | as for a forwarded variable. `BRIG_ALLOW_REFS=1` applies here too |
 | a name the session sets | the command gets the session's value |
-| a name the profile binds and a policy of the run keeps on the host | such as a secret a route brokers |
+| a name the profile binds and a policy of the run keeps on the host | such as a secret a route brokers. The host variable the profile reads it from is refused too, when it has another name |
 | `GH_TOKEN` or `GITHUB_TOKEN` under a route to GitHub | the route keeps the token on the host. `BRIG_FORWARD_GITHUB_TOKEN=1` applies here too |
 | a variable that selects another AWS or Google identity, under a route that vends one | the same names a run refuses from the profile |
 | `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable | Brig passes these on the runtime's command line, and yours name host paths. Set one inside the command |
@@ -322,6 +322,10 @@ Brig makes these refusals before anything boots, with one exception. The names
 Brig adds to connect the guest to a route or an MCP server, such as
 `GIT_CONFIG_COUNT`, are known only once the sandbox is up, and are refused then.
 A name in the `guest.env` of a route is refused before the boot.
+
+If the word is not a variable name, or no such variable is set, the refusal does not
+repeat it. The word can be a credential, when a line says `--pass-env "$TOKEN"`
+for `--pass-env TOKEN`.
 
 ```bash
 brig sh --target dev [--session <name>] [-f <path>] [-- command...]

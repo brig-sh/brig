@@ -1,6 +1,7 @@
 package wrap
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
@@ -19,13 +21,20 @@ var execEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // ExecEnvNameError refuses a word --pass-env cannot mean, before anything is
 // loaded: a NAME=value, which would put the value on brig's own command line,
 // or a word no shell would take as a name.
+//
+// The refusal does not repeat the word. A line that says --pass-env "$TOKEN"
+// for --pass-env TOKEN hands brig the credential, and the message goes to a
+// terminal or a build log. The part before an = is no safer: a base64 value
+// ends in one.
 func ExecEnvNameError(name string) error {
-	if n, _, ok := strings.Cut(name, "="); ok {
-		return fmt.Errorf("--pass-env takes the name of a variable and reads its value from brig's own "+
-			"environment, so that the value is on no command line: set %s and pass --pass-env %s", n, n)
+	if strings.Contains(name, "=") {
+		return errors.New("--pass-env takes the name of a variable and reads its value from brig's own " +
+			"environment, so that the value is on no command line: set the variable and pass its name, " +
+			"as in API_URL=... brig sh --pass-env API_URL")
 	}
 	if !execEnvNameRE.MatchString(name) {
-		return fmt.Errorf("--pass-env needs the name of an environment variable, such as API_URL, not %q", name)
+		return errors.New("--pass-env needs the name of an environment variable, such as API_URL, " +
+			"and got a word that cannot be one")
 	}
 	return nil
 }
@@ -44,7 +53,8 @@ func ExecEnvNameError(name string) error {
 //   - a name the session sets, so the command never runs with a value other
 //     than the one the session reports
 //   - a name the profile binds and a route or a brokered secret took out,
-//     which brig keeps on the host for this run
+//     which brig keeps on the host for this run, under the name the guest
+//     would have had and the names brig reads it from on the host
 //   - the GitHub token under a route that keeps it on the host, bound or not
 //   - the variables that select another AWS or Google identity under a route
 //     that vends one
@@ -75,7 +85,7 @@ func (c *Config) execEnvRefusal(lookup func(string) (string, bool)) (err error) 
 			"Bind the variable in the target's profile", c.subject())
 	}
 	seen := map[string]bool{}
-	for _, name := range c.ExecEnv {
+	for i, name := range c.ExecEnv {
 		if err := ExecEnvNameError(name); err != nil {
 			return err
 		}
@@ -87,9 +97,20 @@ func (c *Config) execEnvRefusal(lookup func(string) (string, bool)) (err error) 
 			return err
 		}
 		value, ok := lookup(name)
-		if !ok || value == "" {
-			return fmt.Errorf("--pass-env %s: %s is not set in brig's environment, or is empty. "+
-				"Set it for this line: %s=... brig sh --pass-env %s ...", name, name, name, name)
+		if ok && value == "" {
+			return fmt.Errorf("--pass-env %s: %s is empty in brig's environment", name, name)
+		}
+		if !ok {
+			// The word may be a credential and not a name, as in
+			// ExecEnvNameError: many tokens are spelled like a name. So the
+			// refusal says which --pass-env it is about, and not what it said.
+			which := "--pass-env"
+			if len(c.ExecEnv) > 1 {
+				which = fmt.Sprintf("--pass-env number %d of this line", i+1)
+			}
+			return fmt.Errorf("%s names a variable that is not set in brig's environment. "+
+				"Pass the name and not the value, and set the variable for this line: "+
+				"API_URL=... brig sh --pass-env API_URL ...", which)
 		}
 		if why, ok := creds.Admit(c.Profile, name, value, true, creds.Options{
 			AllowRefs:   c.AllowRefs,
@@ -120,6 +141,9 @@ func (c *Config) execEnvNameRefusal(name string) error {
 		return fmt.Errorf("--pass-env %s: %s binds %s already, and the command gets that value", name, c.profileNoun(), name)
 	case slices.Contains(c.boundEnv, name):
 		return fmt.Errorf("--pass-env %s: %s binds %s, and a policy of this run keeps it on the host", name, c.profileNoun(), name)
+	case c.hostKept[name] != "":
+		return fmt.Errorf("--pass-env %s: %s reads %s from %s, and a policy of this run keeps it on the host",
+			name, c.profileNoun(), c.hostKept[name], name)
 	case c.githubKept != "" && slices.Contains(githubTokenVars, name):
 		return fmt.Errorf("--pass-env %s: this sandbox reaches GitHub through route %s, which keeps the token on the host",
 			name, c.githubKept)
@@ -135,6 +159,39 @@ func (c *Config) execEnvNameRefusal(name string) error {
 			name, route, name)
 	}
 	return nil
+}
+
+// hostNamesKept maps each host variable that brig reads a withheld credential
+// from to what it reads from it. before and after are the bindings of a run
+// without and with its policies. A binding that is in before and not in after
+// was taken out, and an env. ref of it is a second name for what it would have
+// delivered.
+// brokered are the secrets the broker holds, and a from: env source of one is
+// such a name too.
+func hostNamesKept(before, after []profile.EnvBinding, decls []profile.SecretDecl, brokered []string) map[string]string {
+	kept := map[string]string{}
+	left := bindingNames(after)
+	for _, b := range before {
+		if slices.Contains(left, b.Name) {
+			continue
+		}
+		for _, raw := range b.RefList() {
+			if r, err := profile.ParseRef(raw); err == nil && r.Namespace == profile.NamespaceEnv {
+				kept[r.Name] = b.Name
+			}
+		}
+	}
+	for _, d := range decls {
+		if !slices.Contains(brokered, d.Name) {
+			continue
+		}
+		for _, s := range d.SourceList() {
+			if s.From == profile.SourceEnv && kept[s.Var] == "" {
+				kept[s.Var] = "secret " + d.Name
+			}
+		}
+	}
+	return kept
 }
 
 // routeSetting is the route of this run whose guest.env sets name, or "". It
