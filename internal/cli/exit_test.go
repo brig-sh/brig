@@ -325,7 +325,7 @@ func TestNetworkPublishUnderAPolicyVzCannotEnforceExits7(t *testing.T) {
 // given, one line each, to the returned file.
 func absentHull(t *testing.T) (runtime.Runtime, string) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOME", shortHome(t))
 	log := filepath.Join(t.TempDir(), "argv.log")
 	bin := filepath.Join(t.TempDir(), "hull")
 	script := "#!/bin/sh\necho \"$*\" >> '" + log + "'\necho \"instance not found: $2\" >&2\nexit 1\n"

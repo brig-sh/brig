@@ -17,6 +17,19 @@ import (
 // every sandbox the person running the test owns. With none, detection fails
 // before any of these verbs touches an instance, and what is left to observe is
 // exactly what these tests are about -- whether brig accepted the line.
+// shortHome makes a HOME directly under /tmp. hull keeps its instance sockets
+// under HOME, and macOS's Unix socket path limit includes the test directory;
+// t.TempDir() carries the long test name and would trip that limit.
+func shortHome(t *testing.T) string {
+	t.Helper()
+	home, err := os.MkdirTemp("/tmp", "brig-home-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	return home
+}
+
 func scratchHost(t *testing.T) {
 	t.Helper()
 	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
