@@ -715,13 +715,15 @@ func otherRuntimeName(bin string) string {
 // longer reads, or nil. BRIG_CONTAINERD_RUNTIME picked the containerd shim of
 // the nerdctl runtime, and hull boots every sandbox through urunc whatever it
 // names. Ignoring it would boot a run that is not the one the reader set up,
-// with no line saying so, so a value that is set is refused. Empty is unset.
+// with no line saying so, so a value that is set is refused. Empty is unset,
+// and the urunc shim is what hull boots on, so a line that names it gets the
+// run it asked for.
 func RemovedSettings() error {
-	if os.Getenv("BRIG_CONTAINERD_RUNTIME") == "" {
+	if v := os.Getenv("BRIG_CONTAINERD_RUNTIME"); v == "" || v == uruncShim {
 		return nil
 	}
-	return errors.New("BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: " +
-		"hull boots every sandbox through " + uruncShim + ". Unset it")
+	return fmt.Errorf("%w: BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: "+
+		"hull boots every sandbox through %s. Unset it", ErrBadRuntime, uruncShim)
 }
 
 // runtimeBinFromProfile resolves the path a profile named.

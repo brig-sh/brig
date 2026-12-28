@@ -125,7 +125,9 @@ func GatewayDir() (string, error) { return gatewayDir() }
 // runtime, which brig no longer drives, kept their records and control
 // sockets. A resolver of a sandbox that brig rm --forget left running still
 // listens there, and a control socket takes a swap that relaxes a sandbox's
-// egress, so wrap keeps every directory a guest mounts from reaching it.
+// egress. wrap refuses a mount that reaches it on any runtime other than hull.
+// See mountRefusal in internal/wrap/run.go for why a guest of hull cannot
+// connect to a socket through its mount.
 func EgressDir() (string, error) {
 	dir, err := gatewayDir()
 	if err != nil {

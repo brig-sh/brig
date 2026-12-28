@@ -6,12 +6,15 @@ import (
 )
 
 // hull reads no BRIG_CONTAINERD_RUNTIME and boots on urunc whatever it names,
-// so a value that is set is refused, on either platform, rather than boot a
-// run the reader did not set up. Empty is unset, and is not refused.
+// so a value that names another shim is refused, on either platform, rather than
+// boot a run the reader did not set up. Empty is unset, and is not refused, and
+// neither is urunc's shim, which is what the run boots on.
 func TestHullSaysItDoesNotReadTheContainerdRuntime(t *testing.T) {
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
-	if err := RemovedSettings(); err != nil {
-		t.Errorf("nothing set: %v", err)
+	for _, v := range []string{"", uruncShim} {
+		t.Setenv("BRIG_CONTAINERD_RUNTIME", v)
+		if err := RemovedSettings(); err != nil {
+			t.Errorf("BRIG_CONTAINERD_RUNTIME=%q: %v", v, err)
+		}
 	}
 	t.Setenv("BRIG_CONTAINERD_RUNTIME", "io.containerd.runc.v2")
 	err := RemovedSettings()

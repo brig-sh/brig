@@ -494,14 +494,16 @@ routes:
 | 0.5.0 | `BRIG_TEMPLATE_DIR` | `BRIG_PROFILE_DIR` |
 | 0.8.0 | `BRIG_RUNTIME=nerdctl` | unset `BRIG_RUNTIME`, or set it to `hull`. See [The nerdctl runtime](#the-nerdctl-runtime) |
 | 0.8.0 | `BRIG_RUNTIME=docker` | unset `BRIG_RUNTIME`, or set it to `hull` |
-| 0.8.0 | `BRIG_CONTAINERD_RUNTIME` | unset it. hull boots every sandbox through `io.containerd.urunc.v2` |
+| 0.8.0 | `BRIG_CONTAINERD_RUNTIME` | unset it. `io.containerd.urunc.v2` is still accepted. hull boots every sandbox through `io.containerd.urunc.v2` |
 
 Brig refuses to start while `BRIG_TEMPLATE_DIR` is set and
 `BRIG_PROFILE_DIR` is not, rather than read the built-in profiles in place of
 the directory it named. Set `BRIG_PROFILE_DIR` to the same directory. Beside
 `BRIG_PROFILE_DIR`, which always won, it is ignored. Brig refuses a run that
-still sets `BRIG_CREDENTIALS_CMD`. It refuses every verb while `BRIG_RUNTIME`
-names `nerdctl` or `docker`, or `BRIG_CONTAINERD_RUNTIME` has a value.
+still sets `BRIG_CREDENTIALS_CMD`. While `BRIG_RUNTIME` names `nerdctl` or
+`docker`, it refuses every verb that needs a runtime. While
+`BRIG_CONTAINERD_RUNTIME` names a shim other than `io.containerd.urunc.v2`, it
+refuses every verb.
 
 ## Boot assets
 
@@ -563,19 +565,20 @@ Do these steps with the Brig that you have now, which still drives nerdctl.
 
 ### After the upgrade
 
-v0.8.0 refuses `BRIG_RUNTIME=nerdctl` on every verb, `brig ls` included,
-with exit code 4:
+v0.8.0 refuses `BRIG_RUNTIME=nerdctl` on every verb that needs a runtime,
+`brig ls` included, with exit code 4:
 
 ```
 brig: runtime unavailable: BRIG_RUNTIME=nerdctl was removed in v0.8.0, and brig drives hull alone. Unset BRIG_RUNTIME. If you did not set it, your runtime bundle did: install the current one (https://github.com/brig-sh/brig/blob/main/docs/install.md#linux)
 ```
 
 `BRIG_RUNTIME=docker` is refused as an unknown value:
-`unknown BRIG_RUNTIME "docker" (want hull)`. A `BRIG_CONTAINERD_RUNTIME` with
-a value is refused too:
+`unknown BRIG_RUNTIME "docker" (want hull)`. A `BRIG_CONTAINERD_RUNTIME` that
+names a shim other than `io.containerd.urunc.v2` is refused too, on every verb
+and with exit code 4:
 
 ```
-BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: hull boots every sandbox through io.containerd.urunc.v2. Unset it
+brig: runtime unavailable: BRIG_CONTAINERD_RUNTIME was removed in v0.8.0 with the nerdctl runtime: hull boots every sandbox through io.containerd.urunc.v2. Unset it
 ```
 
 If you upgraded before you removed your nerdctl sandboxes, `brig ls` still
@@ -584,11 +587,12 @@ lists each session, as `on nerdctl` in place of its state. In
 `nerdctl`. A session that docker booted reads `docker` in the same places.
 hull cannot reach that sandbox, and Brig does not boot a second one on the
 same guest home, so there is nothing to reattach to. A run, `brig sh`,
-`brig plan`, `brig stop` and `brig rm <ref>` of the session are refused with
-exit code 1:
+`brig stop` and `brig rm <ref>` of the session are refused with exit code 1.
+`brig plan` prints the same refusal and exits 0, as it does for every run that
+would be refused:
 
 ```
-brig: the sandbox brig-ubuntu-x1 was booted on nerdctl, which brig no longer drives. `brig rm <ref> --forget` forgets the session, touches no sandbox and keeps its guest home. A sandbox that still runs has to be removed with nerdctl itself
+brig: the sandbox brig-ubuntu-x1 was booted on nerdctl, which brig no longer drives. If it still runs, remove it with nerdctl itself first. Then `brig rm <ref> --forget` forgets the session. It touches no sandbox, but the next run of the ref deletes a guest home that brig created
 ```
 
 To clear the session, forget it:
@@ -597,10 +601,11 @@ To clear the session, forget it:
 brig rm <ref> --forget
 ```
 
-`--forget` works under hull, and on a host with no runtime at all. It keeps
-the guest home. For a guest home that Brig created for that session alone,
-the next run of the ref deletes it. If the nerdctl sandbox still runs on that
-home, the run deletes it underneath the sandbox, so remove the sandbox first.
+`--forget` works under hull, on a host with no runtime at all, and for a
+session whose profile you deleted. It keeps the guest home. For a guest home
+that Brig created for that session alone, the next run of the ref deletes it.
+If the nerdctl sandbox still runs on that home, the run deletes it underneath
+the sandbox, so remove the sandbox first.
 
 ### What `--forget` leaves on the host
 

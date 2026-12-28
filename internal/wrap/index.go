@@ -588,16 +588,13 @@ type OtherRuntimeError struct {
 func (e *OtherRuntimeError) Error() string {
 	if retiredRuntime(e.Recorded) {
 		return fmt.Sprintf("the sandbox %s was booted on %s, which brig no longer drives. "+
-			"`brig rm <ref> --forget` forgets the session, touches no sandbox and keeps its guest home. "+
-			"A sandbox that still runs has to be removed with %s itself", e.Sandbox, e.Recorded, e.Recorded)
+			"If it still runs, remove it with %s itself first. Then `brig rm <ref> --forget` forgets the session. "+
+			"It touches no sandbox, but the next run of the ref deletes a guest home that brig created",
+			e.Sandbox, e.Recorded, e.Recorded)
 	}
 	return fmt.Sprintf("the sandbox %s runs on %s, not %s: set BRIG_RUNTIME=%s to use it or to remove it",
 		e.Sandbox, e.Recorded, e.Current, e.Recorded)
 }
-
-// Retired reports whether the sandbox was booted on a runtime this release no
-// longer drives, whose refusal therefore names brig rm --forget.
-func (e *OtherRuntimeError) Retired() bool { return retiredRuntime(e.Recorded) }
 
 // retiredRuntime reports whether kind is a runtime an older release booted
 // sandboxes on and this one does not drive: nerdctl, and docker, which the
