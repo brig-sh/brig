@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -109,12 +110,16 @@ func stubRuntime(t *testing.T, kind, name string) runtime.Runtime {
 
 // stubLinuxHull is stubRuntime for hull on Linux, the runtime a Linux host
 // detects by default. A stub that says it is hull on Linux is read as one on a
-// Linux host only, so the test skips anywhere else.
+// Linux host only, so the test skips anywhere else. On a Linux host a stub that
+// is not read as one fails the test: a skip there would hide a broken detection.
 func stubLinuxHull(t *testing.T) runtime.Runtime {
 	t.Helper()
+	if goruntime.GOOS != "linux" {
+		t.Skip("a stub of hull on Linux is read as the macOS hull on " + goruntime.GOOS)
+	}
 	rt := detectStub(t, "hull", "hull", hullstub.Linux("#!/bin/sh\nexit 1\n"))
 	if !runtime.IsLinuxHull(rt) {
-		t.Skip("a stub of hull on Linux is read as the macOS hull on this host")
+		t.Fatal("the stub was not taken for hull on Linux")
 	}
 	return rt
 }
