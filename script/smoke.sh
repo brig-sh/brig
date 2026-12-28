@@ -22,7 +22,11 @@ cd "$(dirname "$0")/.."
 exec < /dev/null
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# hull keeps its instance sockets under HOME, and macOS's Unix socket path
+# limit is short. A HOME under a long TMPDIR (macOS's default) would fail the
+# ephemeral-home cases, so those use this short scratch HOME at the top of /tmp.
+SMOKE_HOME="$(mktemp -d /tmp/brig-smoke-home.XXXXXX)"
+trap 'rm -rf "$WORK" "$SMOKE_HOME"' EXIT
 # brig runs with the caller's HOME here, which one assertion below depends on.
 # Telemetry would read and write that home's ~/.hull, so it is off.
 export HULL_TELEMETRY_DISABLED=1
@@ -2422,15 +2426,14 @@ echo "== ephemeral guest home =="
 # is scratch too: an older release's ~/brig/claude-code on the machine running
 # this would otherwise be picked up as the session's home.
 EPH="$BRIG_STATE_DIR/homes/brig-claude-code"
-mkdir -p "$WORK/home"
-out="$(env -u BRIG_WORKSPACE HOME="$WORK/home" "$WORK/brig" run claude -d 2>&1)"
+out="$(env -u BRIG_WORKSPACE HOME="$SMOKE_HOME" "$WORK/brig" run claude -d 2>&1)"
 case "$out" in
   *"the guest home of claude-code is temporary"*) ok "a run with no --home says its home is ephemeral" ;;
   *) bad "a run with no --home says its home is ephemeral -- got: $out" ;;
 esac
 [ -d "$EPH" ] && ok "a run with no --home creates its home under the state dir" \
   || bad "a run with no --home creates its home under the state dir"
-out="$(env -u BRIG_WORKSPACE HOME="$WORK/home" "$WORK/brig" rm claude 2>&1)"
+out="$(env -u BRIG_WORKSPACE HOME="$SMOKE_HOME" "$WORK/brig" rm claude 2>&1)"
 case "$out" in
   *"removed claude and its guest home $EPH"*) ok "rm names the ephemeral home it deleted" ;;
   *) bad "rm names the ephemeral home it deleted -- got: $out" ;;
@@ -2440,12 +2443,12 @@ esac
 
 # A first boot that fails records no session, so rm finds nothing to remove.
 # The home brig created for it goes with the failure. A --home it created stays.
-env -u BRIG_WORKSPACE HOME="$WORK/home" STUB_RUN_FAIL=1 \
+env -u BRIG_WORKSPACE HOME="$SMOKE_HOME" STUB_RUN_FAIL=1 \
   "$WORK/brig" run claude -d > "$WORK/failboot.out" 2>&1 \
   && bad "a boot the runtime refused exited 0"
 [ ! -e "$EPH" ] && ok "a failed first boot deletes the home it created" \
   || bad "a failed first boot left its home at $EPH: $(cat "$WORK/failboot.out")"
-env -u BRIG_WORKSPACE HOME="$WORK/home" STUB_RUN_FAIL=1 \
+env -u BRIG_WORKSPACE HOME="$SMOKE_HOME" STUB_RUN_FAIL=1 \
   "$WORK/brig" run claude --home "$WORK/failhome" -d > /dev/null 2>&1
 [ -f "$WORK/failhome/.brig-workspace" ] && ok "a failed boot keeps a --home it created" \
   || bad "a failed boot deleted the --home $WORK/failhome"

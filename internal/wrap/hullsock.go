@@ -59,27 +59,35 @@ func (c *Config) hullSocketRefusal() error {
 
 	// The label is the part of the name that gives way. What surrounds it
 	// differs with where the name came from: a profile run puts the slug
-	// after "brig-<profile>-", a Brigfile target puts the label before its
-	// id, and a name from BRIG_NAME is the user's own string with no label
-	// in it to shorten.
+	// after "brig-<profile>-", a Brigfile target puts the target name and
+	// optionally a session slug before its id, and a BRIG_NAME is the
+	// user's own string with the slug appended when one was given.
 	switch {
 	case c.identity != nil:
 		id := strings.TrimPrefix(c.identity.Key, projectKeyPrefix)
-		return hullLabelRefusal(msg, nameMax-len(projectPrefix)-1-len(id))
-	case c.VMName != NamePrefix+c.Profile.Name && strings.HasPrefix(c.VMName, NamePrefix+c.Profile.Name+"-"):
-		return hullLabelRefusal(msg, nameMax-len(NamePrefix)-len(c.Profile.Name)-1)
+		labelMax := nameMax - len(projectPrefix) - 1 - len(id)
+		if c.target != nil && c.target.Session == "" {
+			return hullLabelRefusal(msg, "target name", labelMax)
+		}
+		if c.target != nil {
+			return hullLabelRefusal(msg, "label", labelMax-len(c.target.Name)-1)
+		}
+		return hullLabelRefusal(msg, "label", labelMax)
+	case c.Slug != "":
+		return hullLabelRefusal(msg, "label", nameMax-(len(c.VMName)-len(c.Slug)))
 	}
-	if nameMax <= 0 {
+	if nameMax < len(NamePrefix) {
 		return fmt.Errorf("%s; under this HOME no sandbox name fits: use a shorter HOME", msg)
 	}
 	return fmt.Errorf("%s; under this HOME a sandbox name can be at most %d characters: use a shorter name or a shorter HOME", msg, nameMax)
 }
 
-// hullLabelRefusal is the refusal for a name that carries a label, given the
-// longest label that fits under this HOME.
-func hullLabelRefusal(msg string, labelMax int) error {
+// hullLabelRefusal is the refusal for a name that carries a label (or, for a
+// Brigfile target with no session, a target name), given the longest such
+// part that fits under this HOME.
+func hullLabelRefusal(msg, what string, labelMax int) error {
 	if labelMax <= 0 {
-		return fmt.Errorf("%s; under this HOME no label fits: use a shorter HOME", msg)
+		return fmt.Errorf("%s; under this HOME no %s fits: use a shorter HOME", msg, what)
 	}
-	return fmt.Errorf("%s; under this HOME a label can be at most %d characters: shorten the label or use a shorter HOME", msg, labelMax)
+	return fmt.Errorf("%s; under this HOME a %s can be at most %d characters: shorten the %s or use a shorter HOME", msg, what, labelMax, what)
 }

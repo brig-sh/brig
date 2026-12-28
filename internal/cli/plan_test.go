@@ -227,6 +227,7 @@ func contains(list []string, s string) bool {
 func bareHost(t *testing.T) {
 	t.Helper()
 	scratchHost(t)
+	t.Setenv("HOME", shortHome(t))
 	t.Setenv("BRIG_PROFILE_DIR", writeProfile(t, "name: bare\nimage: i\nguestHome: /home/b\n"+
 		"binary: b\nmem: 1024\ncpus: 2\n"))
 	bin := filepath.Join(t.TempDir(), "hull")
