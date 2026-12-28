@@ -55,7 +55,7 @@ func hullStale(network, net string, e runtime.Egress) bool {
 }
 
 // hullLegacyRuntime is legacyNetworkRuntime as hull, which answers
-// NetworkStale where nerdctl does not.
+// NetworkStale where the stand-in for nerdctl does not.
 type hullLegacyRuntime struct{ *legacyNetworkRuntime }
 
 func (r *hullLegacyRuntime) NetworkStale(_, _, net string, e runtime.Egress) bool {
@@ -63,10 +63,10 @@ func (r *hullLegacyRuntime) NetworkStale(_, _, net string, e runtime.Egress) boo
 }
 
 // onLegacyRuntimes runs body as a subtest on nerdctl and on hull. A legacy
-// sandbox's network is recovered the same way on each, but only hull is asked
-// whether the network is stale, so a rule that held on nerdctl alone could
-// rest on a question nerdctl is never asked. body builds its stand-in of kind
-// and hands Load what as makes of it.
+// sandbox's network is recovered the same way on each. The real adapters both
+// answer NetworkStale; of the stand-ins here only hull's does, so a rule that
+// held on nerdctl's alone could rest on a question it is never asked. body
+// builds its stand-in of kind and hands Load what as makes of it.
 func onLegacyRuntimes(t *testing.T, body func(t *testing.T, kind string, as func(*legacyNetworkRuntime) runtime.Runtime)) {
 	t.Helper()
 	for _, kind := range []string{"nerdctl", "hull"} {

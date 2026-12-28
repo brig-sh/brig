@@ -950,15 +950,16 @@ func TestManagedCreateRefusesANameTakenDuringTheLoad(t *testing.T) {
 	}
 }
 
-// placedRuntime is a whole runtime of kind nerdctl whose list is a
+// placedRuntime is a whole runtime of the given kind whose list is a
 // fakeSandboxes, so the agent asks the session index about its places.
 type placedRuntime struct {
 	brigruntime.Runtime
-	sb *fakeSandboxes
+	kind string
+	sb   *fakeSandboxes
 }
 
-func (placedRuntime) Kind() string                            { return "nerdctl" }
-func (placedRuntime) Bin() string                             { return "/usr/local/bin/nerdctl" }
+func (r placedRuntime) Kind() string                          { return r.kind }
+func (r placedRuntime) Bin() string                           { return "/usr/local/bin/" + r.kind }
 func (placedRuntime) Stop(string) error                       { return nil }
 func (r placedRuntime) List() ([]brigruntime.Instance, error) { return r.sb.List() }
 func (r placedRuntime) Running(name string) (bool, error)     { return r.sb.Running(name) }
@@ -980,51 +981,54 @@ func TestManagedCreateRefusesANameOfAnotherPlace(t *testing.T) {
 		{name: "another namespace, during the load", place: "brig", during: true},
 		{name: "the agent's place", place: "default", own: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := newCreateEnv(t)
-			c.leaseWith(policyEntry("web", 1, webSpec))
-			state := t.TempDir()
-			t.Setenv("BRIG_STATE_DIR", state)
-			t.Setenv("CONTAINERD_NAMESPACE", "")
-			t.Setenv("CONTAINERD_ADDRESS", "")
-			index := filepath.Join(state, "sessions.json")
-			before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
-				`","runtime":"nerdctl","place":"` + tc.place + `"}}`)
-			record := func() {
-				if err := os.WriteFile(index, before, 0o600); err != nil {
-					t.Error(err)
+		for _, kind := range []string{"nerdctl", "hull"} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				skipUnlessPlaced(t, kind)
+				c := newCreateEnv(t)
+				c.leaseWith(policyEntry("web", 1, webSpec))
+				state := t.TempDir()
+				t.Setenv("BRIG_STATE_DIR", state)
+				t.Setenv("CONTAINERD_NAMESPACE", "")
+				t.Setenv("CONTAINERD_ADDRESS", "")
+				index := filepath.Join(state, "sessions.json")
+				before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
+					`","runtime":"` + kind + `","place":"` + tc.place + `"}}`)
+				record := func() {
+					if err := os.WriteFile(index, before, 0o600); err != nil {
+						t.Error(err)
+					}
 				}
-			}
-			wantLoads := 0
-			if tc.during {
-				c.alter, wantLoads = func(*loadedSandbox) { record() }, 1
-			} else {
-				record()
-			}
-			c.cfg.runtime = func() (sandboxRuntime, error) { return placedRuntime{sb: c.rt}, nil }
-			cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
-			c.deliver(cmd)
-			c.runUntil(t, func() bool { return len(c.results()) == 1 })
-			r := c.results()[0]
-			got := managedPayload(t, r)
-			loads, started := c.counts()
-			want := "recorded in another containerd namespace or address; nothing was started"
-			if tc.own {
-				want = "is remembered on this host and is not the Control Room's"
-			}
-			if got.Confirmed || !strings.Contains(got.Detail, want) {
-				t.Errorf("result %s, want failed saying %q", r.raw, want)
-			}
-			if loads != wantLoads || started != 0 {
-				t.Errorf("%d loads and %d starts, want %d and none", loads, started, wantLoads)
-			}
-			if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
-				t.Error("a record claims the sandbox of the other place")
-			}
-			if after, err := os.ReadFile(index); err != nil || !bytes.Equal(after, before) {
-				t.Errorf("the session index was rewritten: %s (%v)", after, err)
-			}
-		})
+				wantLoads := 0
+				if tc.during {
+					c.alter, wantLoads = func(*loadedSandbox) { record() }, 1
+				} else {
+					record()
+				}
+				c.cfg.runtime = func() (sandboxRuntime, error) { return placedRuntime{kind: kind, sb: c.rt}, nil }
+				cmd, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+				c.deliver(cmd)
+				c.runUntil(t, func() bool { return len(c.results()) == 1 })
+				r := c.results()[0]
+				got := managedPayload(t, r)
+				loads, started := c.counts()
+				want := "recorded in another containerd namespace or address; nothing was started"
+				if tc.own {
+					want = "is remembered on this host and is not the Control Room's"
+				}
+				if got.Confirmed || !strings.Contains(got.Detail, want) {
+					t.Errorf("result %s, want failed saying %q", r.raw, want)
+				}
+				if loads != wantLoads || started != 0 {
+					t.Errorf("%d loads and %d starts, want %d and none", loads, started, wantLoads)
+				}
+				if _, ok, _ := newSandboxRecords(c.stateDir, managedConnector).read(managedSandbox); ok {
+					t.Error("a record claims the sandbox of the other place")
+				}
+				if after, err := os.ReadFile(index); err != nil || !bytes.Equal(after, before) {
+					t.Errorf("the session index was rewritten: %s (%v)", after, err)
+				}
+			})
+		}
 	}
 }
 

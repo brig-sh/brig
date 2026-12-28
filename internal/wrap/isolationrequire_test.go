@@ -86,6 +86,7 @@ type boundaryRuntime struct {
 }
 
 func (r *boundaryRuntime) Kind() string                                { return "other" }
+func (r *boundaryRuntime) Bin() string                                 { return "/usr/local/bin/other" }
 func (r *boundaryRuntime) Isolation(runtime.RunSpec) runtime.Isolation { return r.got }
 
 // shortOfAMicroVM is a boundaryRuntime that cannot say what its sandbox
@@ -188,6 +189,25 @@ func TestARunNotRequiringAMicroVMIsNotRefusedForIsolation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// aMicroVM is the row of a runtime that boots a microVM.
+var aMicroVM = runtime.Isolation{Boundary: runtime.BoundaryVM, Detail: "a runtime that boots a microVM"}
+
+// sandboxReader is a boundaryRuntime that can also say what a running sandbox
+// stands on, which is what the requirement reads for a run that joins one.
+type sandboxReader struct {
+	*boundaryRuntime
+	sandbox runtime.Isolation
+}
+
+func (r *sandboxReader) SandboxIsolation(string) (runtime.Isolation, error) { return r.sandbox, nil }
+
+// joining is a sandboxReader whose boot would be a microVM and whose sandbox
+// is up when running is set, standing on sandbox.
+func joining(running bool, sandbox runtime.Isolation) *sandboxReader {
+	return &sandboxReader{boundaryRuntime: &boundaryRuntime{
+		livenessRuntime: &livenessRuntime{running: running}, got: aMicroVM}, sandbox: sandbox}
 }
 
 // The requirement is met by what the row establishes, and nothing else gets in
@@ -337,12 +357,21 @@ func TestIsolationRefusalIsTheCheckARunMakes(t *testing.T) {
 		if run := c.checkBackend(c.hypervisor()); run == nil || run.Error() != err.Error() {
 			t.Errorf("a run says %v, and the check for info says %v: they must be the same", run, err)
 		}
+		if plan := c.Plan(); plan.Refused == nil || plan.Refused.Reason != err.Error() {
+			t.Errorf("the plan does not carry the refusal: %+v", plan.Refused)
+		}
+		if runErr := c.EnsureRunning(creds.Set{}); !errors.As(runErr, &refusal) {
+			t.Fatalf("EnsureRunning = %v, want the isolation refusal", runErr)
+		}
+		if rt.boots != 0 {
+			t.Error("a refused run booted a sandbox")
+		}
 
 		if err := loadRequiringOn(t, rt, "").IsolationRefusal(); err != nil {
 			t.Errorf("a line that required nothing was refused: %v", err)
 		}
 
-		rt.got = runtime.Isolation{Boundary: runtime.BoundaryVM, Detail: "a runtime that boots a microVM"}
+		rt.got = aMicroVM
 		if err := loadRequiringOn(t, rt, "microvm").IsolationRefusal(); err != nil {
 			t.Errorf("a microVM was refused: %v", err)
 		}
@@ -388,6 +417,9 @@ func inspected(t *testing.T, log string) bool {
 // found a sandbox booted on a shim brig cannot place joined with exit 0 once the
 // variable that chose it was unset: the requirement said nothing about the guest
 // the run used.
+//
+// On nerdctl, and on a runtime of no driver whose new boot would be a microVM,
+// so the rule does not rest on how nerdctl reads its sandbox.
 func TestARunRequiringAMicroVMIsRefusedWhenItJoinsASandboxThatIsNotOne(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -428,6 +460,37 @@ func TestARunRequiringAMicroVMIsRefusedWhenItJoinsASandboxThatIsNotOne(t *testin
 			if startedSomething(t, log) {
 				b, _ := os.ReadFile(log)
 				t.Errorf("a refused run started something:\n%s", b)
+			}
+		})
+	}
+	for name, sandbox := range map[string]runtime.Isolation{
+		"another runtime, a shim brig cannot place": {Boundary: runtime.BoundaryUnknown,
+			Detail: "io.containerd.kata.v2 shim; brig cannot tell whether that shim boots a kernel of its own"},
+		"another runtime, a shared kernel": {Boundary: runtime.BoundaryContainer,
+			Detail: "io.containerd.runc.v2 shim; the guest shares the host kernel"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateState(t)
+			rt := joining(true, sandbox)
+			c := loadRequiringOn(t, rt, "microvm")
+
+			err := c.checkBackend(c.hypervisor())
+			var refusal *runtime.IsolationError
+			if !errors.As(err, &refusal) {
+				t.Fatalf("checkBackend = %v, want the isolation refusal", err)
+			}
+			if refusal.Got != sandbox {
+				t.Errorf("the refusal reads %+v, want what the sandbox stands on, %+v", refusal.Got, sandbox)
+			}
+			if plan := c.Plan(); plan.Refused == nil || plan.Refused.Reason != err.Error() {
+				t.Errorf("the plan does not carry the refusal: %+v", plan.Refused)
+			}
+			if runErr := c.EnsureRunning(creds.Set{}); !errors.As(runErr, &refusal) {
+				t.Fatalf("EnsureRunning = %v, want the isolation refusal", runErr)
+			}
+			if rt.boots != 0 || rt.stops != 0 || rt.removes != 0 {
+				t.Errorf("a refused run acted on the sandbox: %d boots, %d stops, %d removes",
+					rt.boots, rt.stops, rt.removes)
 			}
 		})
 	}

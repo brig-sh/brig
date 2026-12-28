@@ -121,8 +121,9 @@ func TestUnindexedNetworkDiscoveryErrorsDoNotAuthorizeRecreation(t *testing.T) {
 	}
 }
 
-// On nerdctl and on hull: only hull is asked whether the network of the guest
-// that appeared is stale, and the refusal must not wait on that answer.
+// On nerdctl and on hull. The real adapters both answer NetworkStale; of the
+// stand-ins here only hull's does, and the refusal of the guest that appeared
+// must not wait on that answer.
 func TestAnUnindexedSandboxAppearingAfterDiscoveryIsNotJoined(t *testing.T) {
 	for _, kind := range []string{"nerdctl", "hull"} {
 		t.Run(kind, func(t *testing.T) {
