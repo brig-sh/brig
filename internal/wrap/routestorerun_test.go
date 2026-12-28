@@ -166,6 +166,51 @@ func TestARunThatLosesTheBootKeepsTheRunningSandboxRegistered(t *testing.T) {
 	}
 }
 
+// bootedBeforeRemove is a sandbox that another brig boots after this run
+// found it stopped and before it clears the name: the runtime refuses to
+// remove a running instance, which still holds the name.
+type bootedBeforeRemove struct {
+	tagHull
+	checks *int
+}
+
+func (b bootedBeforeRemove) Running(string) (bool, error) {
+	*b.checks++
+	return *b.checks > 1, nil
+}
+
+func (b bootedBeforeRemove) Remove(name string) error {
+	return errors.New("cannot remove running instance " + name)
+}
+
+func (b bootedBeforeRemove) Exists(string) (bool, error) { return true, nil }
+
+// A run that finds the sandbox stopped, then cannot clear the name because
+// another brig booted it meanwhile, is refused and leaves the registration
+// that sandbox's guest is served by: the same #614 from an earlier window.
+func TestARunThatFindsTheNameTakenByABootKeepsTheSandboxRegistered(t *testing.T) {
+	t.Setenv("BRIG_HYPERVISOR", "hvi")
+	rec := &hullRecorder{}
+	checks := 0
+	cfg := routedConfig(t, claudeEndpoint, bootedBeforeRemove{tagHull{rec}, &checks})
+	shortStateDir(t)
+	cfg.Verify = verify.Off
+	cfg.OpenStore = func() (creds.SecretReader, error) { return fakeSecretStore{"claude-credentials": "{}"}, nil }
+	broker := &fakeBroker{}
+	cfg.broker = broker
+
+	err := cfg.EnsureRunning(creds.Set{})
+	if err == nil || !strings.Contains(err.Error(), "its name is taken") {
+		t.Fatalf("EnsureRunning = %v, want the run refused because the name is taken", err)
+	}
+	if rec.spec != nil {
+		t.Errorf("the run booted although the name was taken")
+	}
+	if len(broker.calls) != 0 {
+		t.Errorf("the broker was asked %v, want the running sandbox's registration left alone", broker.calls)
+	}
+}
+
 // A routed run removes the sandbox from the broker before it registers it.
 // The registration is then a new one, with a new key, so a token of the
 // guest before it is refused although the routes are the same. A removal

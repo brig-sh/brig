@@ -593,7 +593,9 @@ since. A run registers its sandbox after the checks before boot, image
 verification included. A run that fails before its sandbox boots removes it
 from the broker again, which stops the broker when no sandbox is left. It
 leaves the registration when the sandbox is running all the same, booted by
-another brig, such as an exec, while the run was on its way. A run
+another brig, such as an exec, while the run was on its way, before the run
+cleared the sandbox's name or after it, or left running by the run's own boot
+when it failed after creating the instance. A run
 whose registration the broker refuses stops the broker it started for it.
 A run that boots a guest, a restart included, removes the sandbox from the
 broker first, so the tokens of the guest before it are refused even when

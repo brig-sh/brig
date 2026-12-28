@@ -331,7 +331,14 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// registration, and the same registration again would keep its tokens
 	// valid. It is removed first, so serveRoutes registers the sandbox with a
 	// new key, or leaves it out when no route is left.
-	c.forgetRoutes()
+	//
+	// Unless the sandbox was not running at the check above and is running
+	// now: another brig, an exec, booted it in between, so the runtime could
+	// not remove it, and the registration is what its guest's tokens are
+	// served by (#614). It stays, and nameStillHeld refuses this run.
+	if running || !c.bootedMeanwhile(removeErr) {
+		c.forgetRoutes()
+	}
 	// After the registration goes, so a guest the runtime keeps holds no
 	// valid token either.
 	if err := c.nameStillHeld(removeErr); err != nil {
@@ -341,17 +348,17 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// before it boots one removes the sandbox from the broker, which stops
 	// when it serves no other, rather than leave it registered for nothing.
 	//
-	// Unless the sandbox is running all the same: another brig, an exec,
-	// booted it while this run was on its way, and the registration is what
-	// its guest's tokens are served by. Removing it would refuse every one
-	// of them (#614). A runtime that cannot say is answered with the removal,
-	// which refuses tokens rather than keeps them.
+	// Unless the sandbox is running all the same, and the registration is
+	// what its guest's tokens are served by. Mostly another brig, an exec,
+	// booted it while this run was on its way, and removing the registration
+	// would refuse every one of its tokens (#614). The runtime cannot tell
+	// that from this run's own boot having created the instance and then
+	// failed; that guest keeps the registration as well, which serves it no
+	// route beyond its own. A runtime that cannot say is answered with the
+	// removal, which refuses tokens rather than keeps them.
 	booted := false
 	defer func() {
-		if err != nil && !booted && len(c.routes) > 0 {
-			if running, rerr := c.Runtime.Running(c.VMName); rerr == nil && running {
-				return
-			}
+		if err != nil && !booted && len(c.routes) > 0 && !c.runningNow() {
 			c.forgetRoutes()
 		}
 	}()
@@ -1019,6 +1026,20 @@ func (c *Config) Remove() error {
 // When the runtime cannot say whether the sandbox is there, or has no way to
 // say, the boot goes ahead as it did before: the runtime refuses a name that
 // is taken, so the boot cannot take a second sandbox's name.
+// runningNow reports whether the sandbox is running. A runtime that cannot
+// say counts as not running, so a caller that keeps a registration only for a
+// running sandbox removes it then, which refuses tokens rather than keeps them.
+func (c *Config) runningNow() bool {
+	running, err := c.Runtime.Running(c.VMName)
+	return err == nil && running
+}
+
+// bootedMeanwhile reports whether the runtime could not remove the sandbox
+// because it is running, booted after this run found it stopped.
+func (c *Config) bootedMeanwhile(removeErr error) bool {
+	return removeErr != nil && c.runningNow()
+}
+
 func (c *Config) nameStillHeld(removeErr error) error {
 	if removeErr == nil {
 		return nil
