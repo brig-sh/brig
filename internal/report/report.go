@@ -89,13 +89,28 @@ type Input struct {
 	// the process and can send it SIGCONT, which would resume it.
 	Paused string
 	// PauseUnknown is why the pause state could not be read, or empty. It is
-	// said in the summary and holds nothing back.
+	// said in the summary, and holds back what Paused does unless the VM's
+	// status says it is running.
 	PauseUnknown string
 }
 
 // mayRun is whether the sandbox runs or may: the guest is worth asking.
 func (in Input) mayRun() bool {
 	return in.Paused == "" && (in.Running || in.RunningUnknown != "")
+}
+
+// heldBack is why nothing is run in the guest and its VMM is not sampled, or
+// empty. A sandbox whose pause state could not be read may be paused, so only
+// a VM status of running lets the report in. vm is the zero value when
+// inspect gave no answer.
+func (in Input) heldBack(vm runtime.VM) string {
+	switch {
+	case in.Paused != "":
+		return in.Paused
+	case in.PauseUnknown != "" && vm.Status != "running":
+		return "pause state unknown, " + in.PauseUnknown
+	}
+	return ""
 }
 
 // Section is one titled part of the report.
@@ -176,10 +191,10 @@ func Collect(ctx context.Context, rt runtime.Runtime, in Input, progress io.Writ
 	step("VMM")
 	r.inspect(ctx, rt)
 
-	if in.mayRun() {
+	if in.mayRun() && in.heldBack(r.VM) == "" {
 		step("guest")
 	}
-	r.Probes = runProbes(ctx, rt, in)
+	r.Probes = runProbes(ctx, rt, in, r.VM)
 	r.add("Guest probes", rt.Kind()+" exec, "+in.ProbeTimeout.String()+" each", r.probesBody())
 
 	step("console log")
@@ -335,8 +350,8 @@ func (r *Report) inspect(ctx context.Context, rt runtime.Runtime) {
 	}
 	r.add("VMM process", fmt.Sprintf("ps, pid %d", vm.PID), stats)
 
-	if r.in.Paused != "" {
-		r.add("VMM stacks", "", "not sampled: "+r.in.Paused)
+	if held := r.in.heldBack(vm); held != "" {
+		r.add("VMM stacks", "", "not sampled: "+held)
 		return
 	}
 
