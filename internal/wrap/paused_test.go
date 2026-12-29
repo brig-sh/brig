@@ -132,7 +132,7 @@ func TestAPausedSandboxIsRefusedBeforeItsHomeIsWritten(t *testing.T) {
 // and that refusal must not take the launcher hint with it.
 func TestEnsureRunningWarnsBeforeAFailedPauseReadRefuses(t *testing.T) {
 	bundleExecutable(t)
-	rr := &resolvingRuntime{assets: givenAssets(t), kind: "nerdctl"}
+	rr := &resolvingRuntime{assets: givenAssets(t), kind: "hull"}
 	c := resolvingConfig(t, verify.Warn, rr)
 	c.Runtime = &unreadableRuntime{unreachableRuntime{rr}}
 
