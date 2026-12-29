@@ -420,6 +420,8 @@ service that was already running.
 
 The services keep running after the agent exits, as the sandbox of the agent
 does, so the next run is quick. A run starts a service again if it stopped.
+It does not wait again for a port that did not answer, until the service
+starts afresh.
 
 ## The approval
 

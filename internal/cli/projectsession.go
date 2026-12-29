@@ -171,11 +171,12 @@ func findProjectSessionFor(opts options, reaching, forgetting bool) (projectSess
 		}
 		if !present && !reaching {
 			// A run killed between the two leaves services and no sandbox.
-			services, err := stack.Of(id.Sandbox)
+			// Once they are stopped, the record still holds their network,
+			// and rm is what gives it back.
+			present, err = stack.Recorded(id.Sandbox)
 			if err != nil {
 				return projectSessionAt{}, err
 			}
-			present = len(services) > 0
 		}
 		if !present {
 			if reaching {

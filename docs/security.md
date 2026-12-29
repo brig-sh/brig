@@ -1249,8 +1249,16 @@ exported.
 A sandbox from another session that still runs with an overlapping project
 can swap a component in that window. One example is `~/monorepo` while this
 run names `~/monorepo/frontend`. The guest home has the same gap, and so does
-a hostmount volume source. To close the gap, the runtime must accept a
-directory handle and not a path.
+a hostmount volume source.
+
+A directory that a service of a [stack](#compose-stacks) mounts has the gap
+too. The agent of the same session can use it, because it can be running
+while a new run starts the services again. Brig checks the directory once more
+right before each service boots, so the wait for another service is not part
+of the window. The time that the runtime takes, such as to pull the image, is
+part of it.
+
+To close the gap, the runtime must accept a directory handle and not a path.
 
 ### What the host runs from the project
 

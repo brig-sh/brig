@@ -189,6 +189,33 @@ func TestAStackGatewayIsReusedOnlyForTheSameStack(t *testing.T) {
 	}
 }
 
+// Negative: the relay of a gateway that died by itself does not outlive it into
+// the next one. It answers, and knows only the ports of the stack as it was.
+func TestAStackOnADeadGatewayGetsAnEmptyDirectory(t *testing.T) {
+	h := newStackHull(t, true, stackReport, "", "0")
+	relay := filepath.Join(h.start(t, testStack()).Dir(), "relay.sock")
+	l, err := net.Listen("unix", relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	sock, _ := stackSocket("brig-s")
+	killGatewaysOn(sock)
+	for deadline := time.Now().Add(5 * time.Second); gatewayReachable(sock); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the gateway did not die")
+		}
+	}
+	changed := testStack()
+	changed.Services[0].Ports = []int{5432, 5433}
+	if !h.start(t, changed).Fresh {
+		t.Error("the network is not reported as fresh")
+	}
+	if _, err := os.Lstat(relay); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the old relay still answers for the new stack: %v", err)
+	}
+}
+
 // Negative: a gateway brig cannot stop is not taken for the new stack's. Its
 // forwards and its rules are the old ones.
 func TestAStackDoesNotRunOnAGatewayItCannotReplace(t *testing.T) {
@@ -530,7 +557,8 @@ func TestStackSocketsFitInASockaddr(t *testing.T) {
 
 // hull takes a forward's socket only as an absolute path.
 func TestStackSocketsAreAbsolute(t *testing.T) {
-	scratchHome(t)
+	// The checkout can be too deep for a socket below it.
+	t.Chdir(scratchHome(t))
 	t.Setenv("BRIG_GATEWAY_DIR", "gw")
 	if sock, err := stackSocket("brig-s"); err != nil || !filepath.IsAbs(sock) {
 		t.Errorf("stackSocket = %q, %v", sock, err)

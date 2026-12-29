@@ -44,6 +44,10 @@ type Service struct {
 	// opened mounts, the boot assets, and the size of a service whose file
 	// gives none. Start fills in the rest from the file.
 	Run runtime.RunSpec
+	// Recheck, if set, is asked right before the service boots, and an error
+	// keeps it from booting. What was checked before Start may no longer hold:
+	// a service can wait minutes for another to be healthy.
+	Recheck func() error
 }
 
 // The waits, as variables so that a test need not sit through them.
@@ -71,8 +75,8 @@ func SetForTest(relay func(*runtime.StackNet) (string, error)) (undo func()) {
 
 // servicePrefix starts the sandbox name of every service. The sandbox of a
 // Brigfile target starts with its first two dashes and goes on with the
-// target's name, which starts with a letter, and no profile's sandbox has two
-// dashes there. So no session has the name of a service. See
+// target's name, which starts with a letter or digit, and no profile's sandbox
+// has two dashes there. So no session has the name of a service. See
 // wrap.ProjectIdentity.
 const servicePrefix = "brig---"
 
@@ -103,6 +107,10 @@ type Record struct {
 	Config string `json:"config,omitempty"`
 	// Services are the services that were started, in that order.
 	Services []Sandbox `json:"services"`
+	// Silent are the declared ports, by service, that did not answer in the
+	// whole of portWait. The next run asks each of them once, and does not
+	// wait that long again.
+	Silent map[string][]int `json:"silent,omitempty"`
 }
 
 // Sandbox is the sandbox of one service.
@@ -142,6 +150,19 @@ func Of(name string) ([]Sandbox, error) {
 	}
 	rec, err := readRecord(path)
 	return rec.Services, err
+}
+
+// Recorded reports whether the session called name has a record of a stack. One
+// whose services are stopped has, and holds the addresses of its network.
+func Recorded(name string) (bool, error) {
+	path, err := runtime.StackRecord(name)
+	if errors.Is(err, runtime.ErrStackDir) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	rec, err := readRecord(path)
+	return rec.Session != "", err
 }
 
 // readRecord returns the record at path, and an empty one when there is none.
@@ -514,6 +535,11 @@ func (m *manager) boot(ctx context.Context, svc Service) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if svc.Recheck != nil {
+		if err := svc.Recheck(); err != nil {
+			return fmt.Errorf("service %s: %w", svc.Name, err)
+		}
+	}
 	if err := m.RunService(m.net, svc.Name, run); err != nil {
 		return err
 	}
@@ -605,8 +631,18 @@ func (m *manager) await(ctx context.Context, svc Service) error {
 			}
 			// Not a failure: a file may declare a port that its service opens
 			// later, or only when it is configured to.
-			if !time.Now().Before(deadline) {
+			silent := slices.Contains(m.rec.Silent[svc.Name], port)
+			if silent || !time.Now().Before(deadline) {
 				m.say("service %s does not answer on port %d; going on without it", svc.Name, port)
+				if !silent {
+					if m.rec.Silent == nil {
+						m.rec.Silent = map[string][]int{}
+					}
+					m.rec.Silent[svc.Name] = append(m.rec.Silent[svc.Name], port)
+					if err := m.save(); err != nil {
+						return err
+					}
+				}
 				break
 			}
 			if err := sleep(ctx, pollEvery); err != nil {
@@ -658,7 +694,9 @@ func (m *manager) awaitHealth(ctx context.Context, svc Service) error {
 		if err := sleep(ctx, min(pause, every, time.Until(deadline))); err != nil {
 			return err
 		}
-		pause *= 2
+		// Never past every: a pause that only doubles overflows after some 35
+		// of them, and the check then runs with no pause at all.
+		pause = min(2*pause, every)
 	}
 }
 
@@ -673,6 +711,7 @@ func (m *manager) takeDown(boxes []Sandbox) error {
 			continue
 		}
 		m.rec.Services = slices.DeleteFunc(m.rec.Services, func(b Sandbox) bool { return b == box })
+		delete(m.rec.Silent, box.Service)
 	}
 	if len(boxes) > 0 {
 		failed = append(failed, m.save())

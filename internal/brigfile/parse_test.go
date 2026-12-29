@@ -115,11 +115,11 @@ func TestParseMinimal(t *testing.T) {
 	}
 }
 
-// Every refusal names where in the file the problem is, so a reader can find
-// the line without reading the parser.
 // withStack is minimal with a stack on its target.
 func withStack(stack string) string { return minimal + "    stack: " + stack + "\n" }
 
+// Every refusal names where in the file the problem is, so a reader can find
+// the line without reading the parser.
 func TestParseRefuses(t *testing.T) {
 	cases := []struct {
 		name string

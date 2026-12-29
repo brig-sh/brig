@@ -30,6 +30,8 @@ type stackRuntime struct {
 	netUp    bool
 	labels   map[string]string
 	health   error
+	// checked, if set, is called for each health check.
+	checked func()
 }
 
 func (r *stackRuntime) note(verb, name string) {
@@ -90,7 +92,12 @@ func (r *stackRuntime) RunService(_ *runtime.StackNet, service string, spec runt
 	return nil
 }
 func (r *stackRuntime) ProbeService(*runtime.StackNet, string, int) error { return nil }
-func (r *stackRuntime) CheckService(runtime.ExecSpec) (string, error)     { return "", r.health }
+func (r *stackRuntime) CheckService(runtime.ExecSpec) (string, error) {
+	if r.checked != nil {
+		r.checked()
+	}
+	return "", r.health
+}
 func (r *stackRuntime) StopStack(string) error {
 	r.netUp = false
 	r.did = append(r.did, "net down")
@@ -296,6 +303,30 @@ func TestAServiceMountsOnlyADirectoryOfTheProject(t *testing.T) {
 	}
 }
 
+// Negative: a directory that is swapped for a link while the run waits for
+// another service is not handed to the service. An agent that is already up can
+// write in the project during that wait.
+func TestAMountSwappedDuringTheStartIsRefused(t *testing.T) {
+	outside := t.TempDir()
+	rt := stackHost(t, map[string]string{"compose.yaml": strings.NewReplacer(
+		"depends_on: [db]", "depends_on: {db: {condition: service_healthy}}",
+		"expose: [5432]", "expose: [5432]\n    healthcheck: {test: [CMD, pg_isready]}").Replace(stackCompose)})
+	rt.checked = func() {
+		_ = os.RemoveAll("conf")
+		if err := os.Symlink(outside, "conf"); err != nil && !errors.Is(err, os.ErrExist) {
+			t.Error(err)
+		}
+	}
+	answer(t, strings.NewReader("y\n"))
+	_, _, err := runQuiet(t, "run", "--target", "dev")
+	if err == nil || !strings.Contains(err.Error(), "service web: refusing to hand") {
+		t.Errorf("the run: %v", err)
+	}
+	if got := rt.took(); got != "run db, stop db, rm db, net down" {
+		t.Errorf("did %s", got)
+	}
+}
+
 // A runtime that cannot run a stack refuses the target with exit 7, and so
 // does a run with no network.
 func TestAStackTheRuntimeCannotRunIsRefused(t *testing.T) {
@@ -406,6 +437,33 @@ func TestTheStackGoesWithItsSession(t *testing.T) {
 	})
 }
 
+// The network of a stack is one of a few. A session that never booted, and
+// whose services are stopped, still holds one, and rm gives it back.
+func TestRemovingAStoppedStackWithNoSessionFreesItsNetwork(t *testing.T) {
+	rt := stackHost(t, nil)
+	approveDev(t)
+	session := sessionSandbox(t)
+	delete(rt.have, session)
+	if _, err := wrap.ForgetProject(session); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, err := runQuiet(t, "stop", "--target", "dev"); err != nil {
+		t.Fatalf("%v\n%s", err, stderr)
+	}
+	if left, err := stack.Of(session); err != nil || len(left) != 0 {
+		t.Fatalf("stop left %v, %v", left, err)
+	}
+	rt.took()
+	_, _, err := runQuiet(t, "rm", "--target", "dev")
+	exitOf(t, err, 3)
+	if got := rt.took(); got != "net down" {
+		t.Errorf("did %s", got)
+	}
+	if held, err := stack.Recorded(session); err != nil || held {
+		t.Errorf("the stack is still recorded: %v, %v", held, err)
+	}
+}
+
 // A stack whose session is on another runtime is not removed from this one,
 // which would find no service and forget the ones that run there.
 func TestRemovingEverythingLeavesAStackOfAnotherRuntime(t *testing.T) {
@@ -429,7 +487,7 @@ func TestRemovingEverythingLeavesAStackOfAnotherRuntime(t *testing.T) {
 // otherRuntime is a runtime of another kind, with no sandboxes.
 type otherRuntime struct{ targetRuntime }
 
-func (*otherRuntime) Kind() string { return "nerdctl" }
+func (*otherRuntime) Kind() string { return "other" }
 
 // ls, info and logs show the services under their session, and never as
 // sessions brig does not know.

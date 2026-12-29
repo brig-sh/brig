@@ -25,8 +25,8 @@ const startTimeout = 10 * time.Second
 // answers. The session's gateway diverts to it: see runtime.StackNet.Routes.
 //
 // One that answers is always the right one. It is in the directory of the
-// stack's gateway, and a stack that changed gets a new gateway and an empty
-// directory.
+// stack's gateway, and StartStack empties that whenever it starts a gateway,
+// as it does for a stack that changed.
 func StartRelay(n *runtime.StackNet) (string, error) { return startRelay(n.Dir(), n.Services) }
 
 func startRelay(dir string, services []runtime.ServiceAddr) (string, error) {

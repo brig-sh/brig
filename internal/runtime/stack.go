@@ -350,6 +350,12 @@ func (h *hull) StartStack(spec StackSpec) (*StackNet, error) {
 			return nil, stackStillUp(spec.Name, sock)
 		}
 	}
+	// Emptied also when the last gateway died by itself. Its relay may live on
+	// here, with the ports of the stack as it was, and would be taken for the
+	// relay of this one. See stopStackGateway.
+	if err := os.RemoveAll(stackForwards(sock)); err != nil {
+		return nil, fmt.Errorf("could not clear the directory of the stack's sockets: %w", err)
+	}
 	if err := os.MkdirAll(stackForwards(sock), 0o700); err != nil {
 		return nil, fmt.Errorf("could not create the directory of the stack's sockets: %w", err)
 	}

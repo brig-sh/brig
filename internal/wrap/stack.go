@@ -271,16 +271,26 @@ func (c *Config) startStack() error {
 		return err
 	}
 	for i, svc := range c.targetStack().Services {
+		var dirs []*heldDir
 		for _, m := range svc.Mounts {
 			if m.Volume {
 				continue
 			}
 			held := mounts[c.mountSource(m)]
-			if err := held.verifyStillOurs(); err != nil {
-				return fmt.Errorf("service %s: %w", svc.Name, err)
-			}
+			dirs = append(dirs, held)
 			s.Services[i].Run.Shares = append(s.Services[i].Run.Shares,
 				runtime.Share{Host: held.dir, Guest: m.Target, ReadOnly: true})
+		}
+		// Asked right before the service boots, not here. An agent that is
+		// already up can write in the project while this run waits for
+		// another service.
+		s.Services[i].Recheck = func() error {
+			for _, held := range dirs {
+				if err := held.verifyStillOurs(); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
 	base := c.ctx

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/brig-sh/brig/internal/compose"
@@ -494,6 +495,44 @@ func TestAServiceThatIsNeverHealthy(t *testing.T) {
 	}
 }
 
+// Negative: a check with many retries keeps its pace to the end, also after a
+// start period, whose own pace is another. Each check is a hull exec in a guest
+// that is still starting.
+func TestAHealthCheckIsNeverABusyLoop(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		health compose.Health
+		most   int
+	}{
+		{"many retries", compose.Health{Interval: time.Second, Retries: 60}, 64},
+		{"a long start period", compose.Health{Interval: 30 * time.Second, Retries: 3,
+			StartPeriod: 5 * time.Minute, StartInterval: 5 * time.Second}, 72},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeHull(t)
+			pollEvery = 250 * time.Millisecond
+			checks := 0
+			f.health = func(runtime.ExecSpec) (string, error) {
+				if checks++; checks > 10*tt.most {
+					return "", nil
+				}
+				return "", errors.New("exit status 1")
+			}
+			s := webStack(nil)
+			tt.health.Test, tt.health.Timeout = []string{"check"}, time.Second
+			s.Services[0].Health = &tt.health
+			synctest.Test(t, func(t *testing.T) {
+				if _, err := Start(t.Context(), f, s); err == nil || !strings.Contains(err.Error(), "not healthy") {
+					t.Errorf("the start: %v", err)
+				}
+			})
+			if checks < tt.most/2 || checks > tt.most {
+				t.Errorf("%d checks, want at most %d", checks, tt.most)
+			}
+		})
+	}
+}
+
 // The start period is on top of the retries.
 func TestTheStartPeriodCounts(t *testing.T) {
 	f := newFakeHull(t)
@@ -537,6 +576,63 @@ func TestAPortThatNeverAnswersIsSaid(t *testing.T) {
 	mustStart(t, f, webStack(&said))
 	if !strings.Contains(said.String(), "service cache does not answer on port 80") || strings.Contains(said.String(), "web does not") {
 		t.Errorf("said %q", said.String())
+	}
+}
+
+// The wait for a port that never opens is for the first run. The next one asks
+// once, until the service starts afresh.
+func TestAPortThatNeverAnswersIsWaitedForOnce(t *testing.T) {
+	f := newFakeHull(t)
+	probes := 0
+	f.port = func(service string, _ int) error {
+		if service == "cache" {
+			probes++
+			return errors.New("refused")
+		}
+		return nil
+	}
+	mustStart(t, f, webStack(nil))
+	if probes < 2 {
+		t.Errorf("the first run asked %d times", probes)
+	}
+	probes, portWait = 0, time.Hour
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var said bytes.Buffer
+	if _, err := Start(ctx, f, webStack(&said)); err != nil {
+		t.Fatalf("the second run waited again: %v", err)
+	}
+	if probes != 1 || !strings.Contains(said.String(), "service cache does not answer on port 80") {
+		t.Errorf("the second run asked %d times and said %q", probes, said.String())
+	}
+	probes, portWait = 0, 50*time.Millisecond
+	changed := webStack(nil)
+	changed.Services[2].Run.Image = "cache:2"
+	mustStart(t, f, changed)
+	if probes < 2 {
+		t.Errorf("a service that started afresh was asked %d times", probes)
+	}
+}
+
+// Negative: a service whose Recheck fails does not boot, and what the check
+// guards is looked at after the wait for a dependency, not before it.
+func TestAServiceIsRecheckedRightBeforeItBoots(t *testing.T) {
+	f := newFakeHull(t)
+	moved := false
+	f.health = func(runtime.ExecSpec) (string, error) { moved = true; return "", nil }
+	s := webStack(nil)
+	s.Services[1].Recheck = func() error {
+		if moved {
+			return errors.New("the directory moved")
+		}
+		return nil
+	}
+	_, err := Start(t.Context(), f, s)
+	if err == nil || !strings.Contains(err.Error(), "service web: the directory moved") {
+		t.Errorf("the start: %v", err)
+	}
+	if len(f.runs[box("web")]) != 0 || len(f.up) != 0 {
+		t.Errorf("web booted %d times, and %v is left", len(f.runs[box("web")]), f.up)
 	}
 }
 
