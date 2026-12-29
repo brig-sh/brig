@@ -129,6 +129,54 @@ func TestHostFactsStopWhenTheControlPlaneRefusesThem(t *testing.T) {
 	}
 }
 
+// A report that fails can still be delivered later, by the resend of its
+// sealed batch, so the facts accepted before it are sent again.
+func TestHostFactsAreSentAgainAfterAFailedReport(t *testing.T) {
+	room := &strictRoom{knows: true, announce: true}
+	var fail bool
+	facts := &HostFacts{OS: "linux", CPUs: 4}
+	r, repeat := factsReporter(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if fail {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		room.ServeHTTP(w, req)
+	}), facts)
+	repeat()
+	repeat()
+	facts.CPUs, fail = 8, true
+	repeat()
+	facts.CPUs, fail = 4, false
+	r.mu.Lock()
+	r.next = time.Time{} // past the back-off
+	r.mu.Unlock()
+	repeat()
+	repeat()
+	want := []string{"", `{"os":"linux","cpus":4}`, "", `{"os":"linux","cpus":4}`}
+	if got := strings.Join(room.blocks, "|"); got != strings.Join(want, "|") {
+		t.Fatalf("host_facts of each report = %q, want %q", room.blocks, want)
+	}
+}
+
+// A control plane that stops asking and asks again is sent the facts again,
+// unchanged as they are.
+func TestHostFactsAreSentAgainWhenAskedAgain(t *testing.T) {
+	room := &strictRoom{knows: true, announce: true}
+	_, repeat := factsReporter(t, room, &HostFacts{OS: "linux"})
+	repeat()
+	repeat()
+	room.announce = false
+	repeat()
+	repeat()
+	room.announce = true
+	repeat()
+	repeat()
+	want := []string{"", `{"os":"linux"}`, "", "", "", `{"os":"linux"}`}
+	if got := strings.Join(room.blocks, "|"); got != strings.Join(want, "|") {
+		t.Fatalf("host_facts of each report = %q, want %q", room.blocks, want)
+	}
+}
+
 func TestAnUnreadableAnswerAnnouncesNothingAndFailsNothing(t *testing.T) {
 	for _, body := range []string{"", "ok", "[]", `{"capabilities":"host_facts"}`} {
 		a := reportAnswer{hostFacts: true}

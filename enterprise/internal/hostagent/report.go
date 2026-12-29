@@ -369,8 +369,13 @@ func (c Config) run(ctx context.Context) error {
 		logf("could not start reporting: %v", err)
 		return c.end(fmt.Errorf("could not start reporting: %w", err))
 	}
-	facts := hostFactReaders()
-	rs.r.HostFacts = func() controlroom.HostFacts { return facts.read(rt) }
+	// Not waited for on the way out: a probe can outlast the few seconds
+	// brig logout gives the agent.
+	facts := &hostFacts{readers: hostFactReaders(), rt: rt}
+	fctx, stopFacts := context.WithCancel(ctx)
+	defer stopFacts()
+	go facts.watch(fctx, c.ReportInterval)
+	rs.r.HostFacts = facts.read
 	rs.r.Load()
 	logf("reporting this host's sandboxes to %s", c.Deployment)
 

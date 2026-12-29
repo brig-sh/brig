@@ -6,10 +6,15 @@ package hostagent
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
-	"os/user"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/brig-sh/brig/enterprise/controlroom"
 )
 
 // factsRuntime is a runtime that says its kind and binary, as brig's do.
@@ -32,7 +37,9 @@ func fakeFactReaders(goos, arch, release, versionLine string) factReaders {
 
 func encodeFacts(t *testing.T, f factReaders, rt sandboxRuntime) string {
 	t.Helper()
-	b, err := json.Marshal(f.read(rt))
+	h := &hostFacts{readers: f, rt: rt}
+	h.refresh(time.Now())
+	b, err := json.Marshal(h.read())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,25 +98,134 @@ func TestMemTotalAndPrettyName(t *testing.T) {
 	}
 }
 
-// The readers of this machine, with a runtime installed under the home and
-// printing it, send no user name, home or path.
+// What a runtime is installed as and prints can name a user and a home. The
+// markers are made up, so the test does not depend on who runs it.
 func TestHostFactsNameNoUserHomeOrPath(t *testing.T) {
-	u, err := user.Current()
-	if err != nil {
-		t.Skip(err)
+	const user = "zq7kx-user"
+	home := filepath.Join(t.TempDir(), "zq7kx-home", user)
+	bin := filepath.Join(home, "zq7kx-bin", "hull")
+	f := fakeFactReaders("linux", "amd64", "Ubuntu 24.04.1 LTS", "")
+	f.runtimeVersion = func(ran string) (string, error) {
+		return "hull v0.3.1 (" + ran + ", " + home + ", " + user + ")", nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Skip(err)
-	}
-	f := hostFactReaders()
-	f.runtimeVersion = func(bin string) (string, error) { return "hull v0.3.1 (" + bin + ", " + u.Username + ")", nil }
-	got := encodeFacts(t, f, factsRuntime{kind: "hull", bin: home + "/bin/hull"})
-	for _, private := range []string{u.Username, home} {
+	got := encodeFacts(t, f, factsRuntime{kind: "hull", bin: bin})
+	for _, private := range []string{"zq7kx", user, home, bin} {
 		if strings.Contains(got, private) {
 			t.Errorf("the facts hold %q: %s", private, got)
 		}
 	}
+	var block map[string]json.RawMessage
+	var rt map[string]string
+	if err := json.Unmarshal([]byte(got), &block); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(block["runtime"], &rt); err != nil {
+		t.Fatal(err)
+	}
+	keys := slices.Sorted(maps.Keys(block))
+	want := []string{"arch", "brig_version", "cpus", "memory_mb", "os", "os_version", "runtime"}
+	if !slices.Equal(keys, want) {
+		t.Errorf("keys = %q, want %q", keys, want)
+	}
+	if keys, want := slices.Sorted(maps.Keys(rt)), []string{"kind", "version"}; !slices.Equal(keys, want) {
+		t.Errorf("runtime keys = %q, want %q", keys, want)
+	}
+}
+
+func TestOSVersionIsBoundedAndCleaned(t *testing.T) {
+	long := strings.Repeat("é", 200)
+	for in, want := range map[string]string{
+		long:                               strings.Repeat("é", maxOSVersion),
+		"Ubuntu\x00 \x1b[31m24.04\t\u202e": "Ubuntu [31m24.04",
+		"Debian 13\nsecond line":           "Debian 13",
+		"Debian 13\u2028second line":       "Debian 13",
+		"\x01\x02 \t":                      "",
+		"bad \xff":                         "",
+	} {
+		if got := cleanOSVersion(in); got != want {
+			t.Errorf("cleanOSVersion(%q) = %q, want %q", in, got, want)
+		}
+	}
+	f := fakeFactReaders("linux", "amd64", "\x7f", "")
+	if got := encodeFacts(t, f, nil); strings.Contains(got, "os_version") {
+		t.Errorf("facts = %s, want no os_version", got)
+	}
+}
+
+// readAtOnce is h.read(), failing the test when it waits.
+func readAtOnce(t *testing.T, h *hostFacts) controlroom.HostFacts {
+	t.Helper()
+	done := make(chan controlroom.HostFacts, 1)
+	go func() { done <- h.read() }()
+	select {
+	case f := <-done:
+		return f
+	case <-time.After(5 * time.Second):
+		t.Fatal("reading the facts waited on the version probe")
+		return controlroom.HostFacts{}
+	}
+}
+
+func TestReadingHostFactsDoesNotWaitForTheVersionProbe(t *testing.T) {
+	entered, answer := make(chan struct{}), make(chan string)
+	f := fakeFactReaders("linux", "amd64", "", "")
+	f.runtimeVersion = func(string) (string, error) {
+		entered <- struct{}{}
+		return <-answer, nil
+	}
+	h := &hostFacts{readers: f, rt: factsRuntime{kind: "hull", bin: "/usr/bin/hull"}}
+	start := time.Now()
+	for i, c := range []struct{ cached, answer string }{
+		{"", "hull 1.0.0"},
+		{"1.0.0", "hull 1.1.0"},
+	} {
+		done := make(chan struct{})
+		go func() { defer close(done); h.refresh(start.Add(time.Duration(i) * versionRefresh)) }()
+		<-entered
+		if got := readAtOnce(t, h).Runtime.Version; got != c.cached {
+			t.Errorf("version while probing = %q, want %q", got, c.cached)
+		}
+		answer <- c.answer
+		<-done
+	}
+	if got := readAtOnce(t, h).Runtime.Version; got != "1.1.0" {
+		t.Errorf("version = %q, want 1.1.0", got)
+	}
+}
+
+func TestTheRuntimeVersionIsAskedAgainHourlyOrOnANewBinary(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "hull")
+	write := func(body string, mtime time.Time) {
+		t.Helper()
+		if err := os.WriteFile(bin, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(bin, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := 0
+	f := fakeFactReaders("linux", "amd64", "", "")
+	f.runtimeVersion = func(string) (string, error) { asked++; return "hull 1.0.0", nil }
+	h := &hostFacts{readers: f, rt: factsRuntime{kind: "hull", bin: bin}}
+	now, then := time.Now(), time.Unix(1_700_000_000, 0)
+	check := func(what string, at time.Time, want int) {
+		t.Helper()
+		h.refresh(at)
+		if asked != want {
+			t.Errorf("%s: asked %d times, want %d", what, asked, want)
+		}
+	}
+	write("a", then)
+	check("first", now, 1)
+	check("within the hour", now.Add(versionRefresh-time.Second), 1)
+	check("after an hour", now.Add(versionRefresh), 2)
+	write("ab", then)
+	check("another size", now.Add(versionRefresh), 3)
+	write("ab", then.Add(time.Second))
+	check("another time", now.Add(versionRefresh), 4)
+	h.rt = factsRuntime{kind: "hull", bin: bin + "-other"}
+	check("another path", now.Add(versionRefresh), 5)
 }
 
 // The agent reads the facts of its host and sends them in a signed report,
