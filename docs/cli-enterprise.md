@@ -835,7 +835,7 @@ body of a sandbox report, so the batch signature covers them:
     "os_version": "Ubuntu 24.04.1 LTS",
     "cpus": 8,
     "memory_mb": 16384,
-    "runtime": { "kind": "nerdctl", "version": "2.3.5" }
+    "runtime": { "kind": "hull", "version": "0.8.0" }
   }
 }
 ```
