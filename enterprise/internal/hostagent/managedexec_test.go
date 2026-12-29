@@ -722,6 +722,7 @@ if [ "$1" = --version ]; then
 	i=0; until [ -e '` + asked + `.go' ] || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done
 	echo "hull version 0.1.0-rc40 (go1.26.4, linux/amd64)"; exit 0
 fi
+[ "$1" = ps ] && exit 0
 echo "$*" >> '` + x.hull.calls + `'
 `
 		if err := os.WriteFile(x.hull.bin, []byte(script), 0o700); err != nil {

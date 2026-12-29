@@ -258,7 +258,9 @@ func repoDigest(out string) string {
 }
 
 // Running asks for the running containers under this exact name. The filter
-// already excludes a stopped one, so an empty listing is a genuine no.
+// already excludes a stopped one. docker lists a paused container there and
+// nerdctl does not, so an empty listing is followed by Paused: a paused
+// sandbox is up, and read as down it would be removed and booted again.
 //
 // A `ps` that did not run is an error rather than a no, for the reason on
 // Runtime.Running: a containerd that is not up answers nothing, and reading
@@ -279,7 +281,36 @@ func (n *nerdctl) Running(name string) (bool, error) {
 			return true, nil
 		}
 	}
+	return n.Paused(name)
+}
+
+// Paused reads the status of the container under this exact name, stopped and
+// paused ones included.
+func (n *nerdctl) Paused(name string) (bool, error) {
+	cmd := exec.Command(n.bin, "ps", "-a", "--filter", "name=^"+name+"$", "--format", "{{.Names}}\t{{.Status}}")
+	cmd.Env = mergeEnv(telemetryEnv(false))
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		if said := strings.TrimSpace(errb.String()); said != "" {
+			return false, fmt.Errorf("%s ps: %w: %s", n.bin, err, firstLines(said, 3))
+		}
+		return false, fmt.Errorf("%s ps: %w", n.bin, err)
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		got, status, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if ok && got == name && pausedStatus(status) {
+			return true, nil
+		}
+	}
 	return false, nil
+}
+
+// pausedStatus reports whether a status column says paused. nerdctl prints
+// "Paused", or "Pausing" on the way there, and docker "Up 3 minutes (Paused)".
+func pausedStatus(status string) bool {
+	s := strings.ToLower(strings.TrimSpace(status))
+	return s == statePaused || s == "pausing" || strings.HasSuffix(s, "(paused)")
 }
 
 // SandboxIsolation reads the shim a sandbox was created with, off the runtime
@@ -349,6 +380,11 @@ func (n *nerdctl) list(ctx context.Context) ([]Instance, error) {
 		name, state, ok := strings.Cut(strings.TrimSpace(line), "\t")
 		if !ok || name == "" {
 			continue
+		}
+		// One word for a paused sandbox, as hull lists it: docker's "Up ...
+		// (Paused)" reads as a running one.
+		if pausedStatus(state) {
+			state = statePaused
 		}
 		list = append(list, Instance{Name: name, State: state})
 	}

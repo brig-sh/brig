@@ -457,6 +457,20 @@ type VMInspector interface {
 	VM(ctx context.Context, name string) (VM, error)
 }
 
+// PauseReader is implemented by a runtime that can pause a sandbox. A paused
+// sandbox counts as up to Running, and brig neither replaces nor enters it:
+// pause holds a sandbox contained, and a new guest would undo that. Optional:
+// a runtime that does not implement it is never paused.
+//
+// An error means the state could not be read, and a caller treats the sandbox
+// as paused.
+type PauseReader interface {
+	Paused(name string) (bool, error)
+}
+
+// statePaused is the state List and a PauseReader know a paused sandbox by.
+const statePaused = "paused"
+
 // Instance is one sandbox as the runtime sees it.
 type Instance struct {
 	Name  string
