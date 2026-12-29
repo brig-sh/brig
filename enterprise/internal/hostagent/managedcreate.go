@@ -569,18 +569,41 @@ func (m *managedCommander) leasedPolicy(ctx context.Context, p hoststmt.ManagedP
 }
 
 // sandboxState reads the runtime's list for sandbox: whether it is there,
-// and its state as a read-back names it.
+// and its state as a read-back names it. A runtime can list one name twice,
+// so every row with the name is read: a paused or pausing row wins, then a
+// running one, then the first of any other state. A stopped row listed first
+// must not hide a live sandbox.
 func (m *managedCommander) sandboxState(sandbox string) (present bool, state string, err error) {
 	list, err := m.list()
 	if err != nil {
 		return false, stateUnknown, err
 	}
+	best := -1
 	for _, in := range list {
-		if in.Name == sandbox {
-			return true, runtimeState(in.State), nil
+		if in.Name != sandbox {
+			continue
+		}
+		s := runtimeState(in.State)
+		if rank := stateRank(s); rank > best {
+			best, state = rank, s
 		}
 	}
-	return false, stateAbsent, nil
+	if best < 0 {
+		return false, stateAbsent, nil
+	}
+	return true, state, nil
+}
+
+// stateRank orders the states of rows that share a name: paused or pausing
+// first, then running, then anything else.
+func stateRank(state string) int {
+	switch strings.ToLower(state) {
+	case statePaused, "pausing":
+		return 2
+	case stateRunning:
+		return 1
+	}
+	return 0
 }
 
 // stillLeased is why a create must not boot under p any more, or "" when the

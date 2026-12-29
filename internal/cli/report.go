@@ -383,8 +383,9 @@ func reportSessions() string {
 }
 
 // reportState reads whether the sandbox runs and whether it is paused into
-// in, both under one deadline. Once that has passed the runtime is asked
-// nothing more, so a hung one costs one deadline and counts as one timeout.
+// in, both under one deadline. Once that has passed the second question is
+// not asked, so the two questions cost one deadline and count as one timeout.
+// The listing and inspect that the report makes elsewhere keep their own.
 func reportState(in *report.Input, rt runtime.Runtime, name string) {
 	ctx, cancel := context.WithTimeout(context.Background(), reportStateTimeout)
 	defer cancel()
