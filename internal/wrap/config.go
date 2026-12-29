@@ -105,11 +105,22 @@ type Config struct {
 	RemovedHome string
 	// HomeErr is why Remove could not delete an ephemeral home, or nil.
 	HomeErr error
+	// LockWaiting, when set, runs before this command waits for another brig
+	// command on the sandbox, and what it returns runs once the wait is over,
+	// however it ended. A program that holds a lock of its own across the run
+	// lets it go for the wait. See LockWait.
+	LockWaiting func() (over func())
 	// KeepBoot is set by the deployment's host agent, and by nothing else: a
 	// stop or remove made for it does not end the boot, so a boot-scoped
 	// revocation stays. Stop and Remove then record no EndedBoot, and do all
 	// else as they do for brig stop and brig rm.
 	KeepBoot bool
+	// LockWait bounds the wait for another brig command that is starting or
+	// removing this sandbox. Zero waits until it is done: a person can end
+	// the wait, and a program that cannot sets this. See sandboxlock.go.
+	LockWait time.Duration
+	// lockHeld is set while this command holds the sandbox lock.
+	lockHeld bool
 	// legacyHome is the ~/brig directory an older release would have used for
 	// this session, or "" when there is none. See ephemeralNotice.
 	legacyHome string

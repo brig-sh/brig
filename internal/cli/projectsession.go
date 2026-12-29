@@ -226,6 +226,13 @@ func removeProject(cfg *wrap.Config, ref projectRef, dryRun bool) error {
 	if err := cfg.RuntimeRefusal(); err != nil {
 		return err
 	}
+	if !dryRun {
+		unlock, err := cfg.LockForRemoval()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	present, err := projectSandboxPresent(cfg.Runtime, cfg.VMName)
 	if err != nil {
 		return err

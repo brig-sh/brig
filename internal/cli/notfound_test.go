@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
@@ -375,5 +377,48 @@ func TestStopIsNotGatedOnTheSandboxExisting(t *testing.T) {
 	}
 	if rt.lists != 0 {
 		t.Errorf("stop consulted the sandbox list %d times; it must not gate on existence", rt.lists)
+	}
+}
+
+// bootingRuntime lists its sandbox only once the boot has returned, as hull
+// does.
+type bootingRuntime struct {
+	listRuntime
+	up atomic.Bool
+}
+
+func (r *bootingRuntime) List() ([]runtime.Instance, error) {
+	if !r.up.Load() || r.removed {
+		return nil, nil
+	}
+	return []runtime.Instance{{Name: "brig-claude-code", State: "running"}}, nil
+}
+
+// An rm during a boot found no sandbox listed, said so, and forgot the records
+// of one that then came up and kept running.
+func TestRemoveSandboxWaitsForOneThatIsBooting(t *testing.T) {
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	rt := &bootingRuntime{}
+	booted, err := (&wrap.Config{VMName: "brig-claude-code", Runtime: rt}).LockForRemoval()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- removeSandbox(&wrap.Config{VMName: "brig-claude-code", Runtime: rt}, "claude", false)
+	}()
+	select {
+	case err := <-done:
+		t.Errorf("rm did not wait for the boot: %v", err)
+		return
+	case <-time.After(300 * time.Millisecond):
+	}
+	rt.up.Store(true)
+	booted()
+	if err := <-done; err != nil {
+		t.Errorf("rm failed: %v", err)
+	}
+	if !rt.removed {
+		t.Error("the sandbox that came up was not removed")
 	}
 }

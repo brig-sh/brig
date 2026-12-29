@@ -155,6 +155,26 @@ sandbox.
 Brig keeps its own records under `~/.brig`. That layout is not a stable
 interface. Do not script against its files.
 
+## Two commands on one session
+
+Several `brig sh` and `brig run` commands can use one sandbox at the same
+time. Only one command at a time starts or removes it, and the others wait. A
+command that waits for more than a second says so.
+
+| Command | While another command starts the sandbox |
+| --- | --- |
+| `brig run`, `brig sh` | waits, then uses the sandbox that came up |
+| `brig rm` | stops the sandbox at once, waits, then removes it |
+| `brig stop` | does not wait. Run it again if the sandbox comes up after it |
+
+A run that waited exits `1` and says to run it again in two cases: both
+commands were the first run of the session, or it waited to restart a sandbox
+that another command restarted.
+
+This holds for commands that share a state directory, `~/.brig` or
+`BRIG_STATE_DIR`, and not for the commands of the runtime itself, such as
+`hull rm`.
+
 ## Sessions of a Brigfile target
 
 A target of a [Brigfile](brigfile.md) has sessions of its own.

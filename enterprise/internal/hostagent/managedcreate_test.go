@@ -452,6 +452,43 @@ func TestManagedLoadMountsOnlyTheAgentsHome(t *testing.T) {
 	}
 }
 
+// A person's first run of the same name can hold the sandbox through a pull or
+// a question. The create gives up instead of holding up every other sandbox of
+// the host, says why, and boots nothing.
+func TestManagedCreateGivesUpWaitingForAPersonsRun(t *testing.T) {
+	const sandbox = "brig-faker-build-1"
+	state := fakerProfile(t)
+	shortLockWait(t)
+	homes := newSandboxHomes(state, managedConnector)
+	if err := homes.fresh(sandbox); err != nil {
+		t.Fatal(err)
+	}
+	rt := &sharesRuntime{}
+	l, err := sandboxOps{rt: rt, logf: t.Logf}.load(createRequest{Profile: "faker", Name: "build-1",
+		Home: homes.path(sandbox), CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	free, err := (&wrap.Config{VMName: sandbox, Runtime: &opsRuntime{kind: "hull"}}).LockForRemoval()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer free()
+	done := make(chan error, 1)
+	go func() { done <- l.start() }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, wrap.ErrLockWait) {
+			t.Errorf("err = %v, want ErrLockWait", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the create still waits for the other command")
+	}
+	if len(rt.shares) != 0 {
+		t.Errorf("the create booted a sandbox with %+v", rt.shares)
+	}
+}
+
 // A create does not resume a session that brig remembers for its name, whether
 // a person gave it a directory with --workspace or brig made its guest home,
 // and whether it is there before the create or appears during the load. It

@@ -6,11 +6,19 @@ package hostagent
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/brig-sh/brig/internal/creds"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
+
+// lockWait bounds how long a create or a remove waits for a brig command that
+// is booting or removing the same sandbox. Both hold actMu meanwhile, which
+// holds up the creates, stops and removes of every other sandbox. A remove has
+// stopped its sandbox before the wait, so only the removal is late, and the
+// deployment can ask again. A var for tests.
+var lockWait = 30 * time.Second
 
 // sandboxOps runs a managed host's stop and remove the way brig stop and
 // brig rm do for a sandbox name: through wrap.Config's Stop and Remove, so
@@ -46,7 +54,7 @@ func (o sandboxOps) config(sandbox string) (cfg *wrap.Config, rb readBack, ok bo
 	if !isFull {
 		return nil, readBack{State: stateUnknown, Detail: "the runtime found on this host cannot be driven to stop or remove a sandbox"}, false
 	}
-	return &wrap.Config{VMName: sandbox, Runtime: full, Err: logWriter(o.logf), NoTerminal: true, KeepBoot: true}, readBack{}, true
+	return &wrap.Config{VMName: sandbox, Runtime: full, Err: logWriter(o.logf), NoTerminal: true, KeepBoot: true, LockWait: lockWait}, readBack{}, true
 }
 
 // stop stops the sandbox. One already stopped, or not there, confirms: that
@@ -87,6 +95,11 @@ func (o sandboxOps) remove(sandbox string, last func() string) readBack {
 		}
 	}
 	rmErr := cfg.Remove()
+	if errors.Is(rmErr, wrap.ErrLockWait) {
+		// The runtime does not list a sandbox that is still booting, so the
+		// read-back below would confirm one that then comes up.
+		return readBack{State: stateUnknown, Detail: "the sandbox was stopped and not removed: " + cleanReason(rmErr)}
+	}
 	if cfg.HomeErr != nil {
 		o.logf("the guest home of %s could not be deleted: %s", sandbox, cleanReason(cfg.HomeErr))
 	}

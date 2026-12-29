@@ -388,6 +388,7 @@ func newDaemon() *daemon {
 // exist, and connections are handled concurrently: without this, two clients
 // asking for the same sandbox at the same moment both find it absent and both
 // boot it. Held across EnsureRunning and Stop, not just around the inventory.
+// ensure lets it go while it waits for a brig command outside the daemon.
 func (d *daemon) lockFor(vm string) *sync.Mutex {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -732,6 +733,7 @@ func (d *daemon) config(req Request) (*wrap.Config, *bytes.Buffer, error) {
 	// way: its warnings come from Err, which is the buffer above.
 	cfg.Verbosity = wrap.Verbose
 	cfg.NoTerminal = true
+	cfg.LockWait = lockWait
 	return cfg, said, nil
 }
 
@@ -749,6 +751,12 @@ func warnings(buf *bytes.Buffer) []string {
 	return out
 }
 
+// lockWait bounds how long an ensure waits for a brig command on the same
+// sandbox. That command can be waiting for an answer from a person who has
+// left, and a client of brigd has no way to end the wait. It is long enough
+// for the pull of an image.
+const lockWait = 10 * time.Minute
+
 // ensure boots the sandbox if it is not already up, using exactly the CLI's
 // path: same workspace preparation, same credential resolution, same
 // stale-share check.
@@ -760,6 +768,13 @@ func (d *daemon) ensure(req Request) Response {
 	lock := d.lockFor(cfg.VMName)
 	lock.Lock()
 	defer lock.Unlock()
+	// Let go while another brig command has the sandbox, which can be for as
+	// long as lockWait. A stop needs this lock too, and must not wait behind a
+	// command that is not the daemon's.
+	cfg.LockWaiting = func() func() {
+		lock.Unlock()
+		return lock.Lock
+	}
 
 	// A paused sandbox is refused ahead of BuildEnv, which writes to the guest
 	// home. A pause read that fails is EnsureRunning's to refuse.

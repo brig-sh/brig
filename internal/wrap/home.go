@@ -202,6 +202,11 @@ func (c *Config) reapOrphanHome() {
 	if _, err := os.Lstat(c.Workspace); err != nil {
 		return
 	}
+	// A run that waited for another looked for its session before that one
+	// recorded it. See sandboxlock.go.
+	if _, owned := ephemeralEntry(c.VMName); owned {
+		return
+	}
 	if exists, err := sandboxExists(c.Runtime, c.VMName); err != nil || exists {
 		return
 	}
@@ -211,6 +216,19 @@ func (c *Config) reapOrphanHome() {
 		c.warnf("%s", notice.New("deleted the guest home "+c.Workspace+", which no sandbox owned").
 			Note("its sandbox was removed outside brig, or an earlier run stopped before it booted"))
 	}
+}
+
+// mayDeleteHome returns whether this run may delete the guest home, as one no
+// sandbox owned or after a boot that failed. It is false for a home that is on
+// record or that the run named. See reapOrphanHome and dropUnbootedHome.
+func (c *Config) mayDeleteHome() bool {
+	if !c.EphemeralHome || c.homeRemembered || c.homeGiven {
+		return false
+	}
+	if _, owned := LookupProject(c.VMName); owned && IsProjectSandbox(c.VMName) {
+		return c.createsEphemeralHome()
+	}
+	return true
 }
 
 // createsEphemeralHome returns whether this run is about to create an
