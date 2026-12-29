@@ -295,7 +295,7 @@ if [ "$(uname -s)" = Linux ]; then
   for f in Image bzImage container-initrd; do printf 'stand-in\n' > "$bh/assets/$f"; done
   bh_brig() {
     HOME="$bh/home" LH_LOG="$bh/argv.log" BRIG_RUNTIME=hull BRIG_RUNTIME_BIN="$WORK/lh/hull" \
-      BRIG_WORKSPACE="$bh/ws" BRIG_STATE_DIR="$bh/state" BRIG_GATEWAY_DIR="$bh/gw" \
+      BRIG_STATE_DIR="$bh/state" BRIG_GATEWAY_DIR="$bh/gw" \
       BRIG_NETWORK=offline \
       BRIG_VERIFY=off BRIG_BOOT_ASSETS="$bh/assets" BRIG_READY_TIMEOUT=5 \
       BRIG_NOFIRE_URL="$LOGIN_URL" "$WORK/brig" "$@"
