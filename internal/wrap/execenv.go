@@ -1,7 +1,6 @@
 package wrap
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -18,25 +17,36 @@ import (
 // accepts as one. A value is never on the line, so there is no = to allow.
 var execEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// ExecEnvNameError refuses a word --pass-env cannot mean, before anything is
+// ExecEnvNamesError refuses a word --pass-env cannot mean, before anything is
 // loaded: a NAME=value, which would put the value on brig's own command line,
-// or a word no shell would take as a name.
+// or a word no shell would take as a name. names are the words of one line.
 //
-// The refusal does not repeat the word. A line that says --pass-env "$TOKEN"
+// The refusal says which --pass-env it is about and does not repeat the word. A line that says --pass-env "$TOKEN"
 // for --pass-env TOKEN hands brig the credential, and the message goes to a
 // terminal or a build log. The part before an = is no safer: a base64 value
 // ends in one.
-func ExecEnvNameError(name string) error {
-	if strings.Contains(name, "=") {
-		return errors.New("--pass-env takes the name of a variable and reads its value from brig's own " +
-			"environment, so that the value is on no command line: set the variable and pass its name, " +
-			"as in API_URL=... brig sh --pass-env API_URL")
-	}
-	if !execEnvNameRE.MatchString(name) {
-		return errors.New("--pass-env needs the name of an environment variable, such as API_URL, " +
-			"and got a word that cannot be one")
+func ExecEnvNamesError(names []string) error {
+	for i, name := range names {
+		if strings.Contains(name, "=") {
+			return fmt.Errorf("%s takes the name of a variable and reads its value from brig's own "+
+				"environment, so that the value is on no command line: set the variable and pass its name, "+
+				"as in API_URL=... brig sh --pass-env API_URL", whichPassEnv(i, len(names)))
+		}
+		if !execEnvNameRE.MatchString(name) {
+			return fmt.Errorf("%s needs the name of an environment variable, such as API_URL, "+
+				"and got a word that cannot be one", whichPassEnv(i, len(names)))
+		}
 	}
 	return nil
+}
+
+// whichPassEnv names the --pass-env at index i of the n on a line, for a
+// refusal that must not repeat its word.
+func whichPassEnv(i, n int) string {
+	if n == 1 {
+		return "--pass-env"
+	}
+	return fmt.Sprintf("--pass-env number %d of this line", i+1)
 }
 
 // ExecEnvRefusal reads the variables --pass-env names out of brig's environment
@@ -84,33 +94,29 @@ func (c *Config) execEnvRefusal(lookup func(string) (string, bool)) (err error) 
 			"variables its run reads, and a line that adds one is not what was approved. "+
 			"Bind the variable in the target's profile", c.subject())
 	}
+	if err := ExecEnvNamesError(c.ExecEnv); err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	for i, name := range c.ExecEnv {
-		if err := ExecEnvNameError(name); err != nil {
-			return err
-		}
 		if seen[name] {
 			continue
 		}
 		seen[name] = true
+		value, ok := lookup(name)
+		if !ok {
+			// The word may be a credential and not a name, as in
+			// ExecEnvNamesError: many tokens are spelled like a name. So this
+			// comes before every refusal that repeats the name.
+			return fmt.Errorf("%s names a variable that is not set in brig's environment. "+
+				"Pass the name and not the value, and set the variable for this line: "+
+				"API_URL=... brig sh --pass-env API_URL ...", whichPassEnv(i, len(c.ExecEnv)))
+		}
 		if err := c.execEnvNameRefusal(name); err != nil {
 			return err
 		}
-		value, ok := lookup(name)
-		if ok && value == "" {
+		if value == "" {
 			return fmt.Errorf("--pass-env %s: %s is empty in brig's environment", name, name)
-		}
-		if !ok {
-			// The word may be a credential and not a name, as in
-			// ExecEnvNameError: many tokens are spelled like a name. So the
-			// refusal says which --pass-env it is about, and not what it said.
-			which := "--pass-env"
-			if len(c.ExecEnv) > 1 {
-				which = fmt.Sprintf("--pass-env number %d of this line", i+1)
-			}
-			return fmt.Errorf("%s names a variable that is not set in brig's environment. "+
-				"Pass the name and not the value, and set the variable for this line: "+
-				"API_URL=... brig sh --pass-env API_URL ...", which)
 		}
 		if why, ok := creds.Admit(c.Profile, name, value, true, creds.Options{
 			AllowRefs:   c.AllowRefs,
@@ -162,36 +168,61 @@ func (c *Config) execEnvNameRefusal(name string) error {
 }
 
 // hostNamesKept maps each host variable that brig reads a withheld credential
-// from to what it reads from it. before and after are the bindings of a run
-// without and with its policies. A binding that is in before and not in after
-// was taken out, and an env. ref of it is a second name for what it would have
-// delivered.
-// brokered are the secrets the broker holds, and a from: env source of one is
-// such a name too.
-func hostNamesKept(before, after []profile.EnvBinding, decls []profile.SecretDecl, brokered []string) map[string]string {
+// from to what it reads from it. brokered are the secrets the broker holds,
+// and decls the profile's secret declarations with those still in it. A
+// from: env source of a brokered secret is such a variable.
+func hostNamesKept(decls []profile.SecretDecl, brokered []string) map[string]string {
 	kept := map[string]string{}
+	for _, name := range brokered {
+		for _, host := range secretHostNames(decls, name) {
+			kept[host] = "secret " + name
+		}
+	}
+	return kept
+}
+
+// addHostNamesKept adds to kept the host variables of the bindings that the
+// policies of a run took out: the ones in before and not in after. An env. ref
+// of such a binding is a second name for what it would have delivered, and so
+// is a from: env source of a secret it names, brokered or not.
+func addHostNamesKept(kept map[string]string, before, after []profile.EnvBinding, decls []profile.SecretDecl) {
 	left := bindingNames(after)
 	for _, b := range before {
 		if slices.Contains(left, b.Name) {
 			continue
 		}
 		for _, raw := range b.RefList() {
-			if r, err := profile.ParseRef(raw); err == nil && r.Namespace == profile.NamespaceEnv {
+			r, err := profile.ParseRef(raw)
+			if err != nil {
+				continue
+			}
+			switch r.Namespace {
+			case profile.NamespaceEnv:
 				kept[r.Name] = b.Name
+			case profile.NamespaceSecrets:
+				for _, host := range secretHostNames(decls, r.Name) {
+					kept[host] = b.Name
+				}
 			}
 		}
 	}
+}
+
+// secretHostNames are the variables of brig's own environment that the secret
+// name can be imported from.
+func secretHostNames(decls []profile.SecretDecl, name string) []string {
+	var names []string
 	for _, d := range decls {
-		if !slices.Contains(brokered, d.Name) {
+		if d.Name != name {
 			continue
 		}
 		for _, s := range d.SourceList() {
-			if s.From == profile.SourceEnv && kept[s.Var] == "" {
-				kept[s.Var] = "secret " + d.Name
+			if s.From == profile.SourceEnv {
+				names = append(names, s.Var)
 			}
 		}
 	}
-	return kept
+	return names
 }
 
 // routeSetting is the route of this run whose guest.env sets name, or "". It
