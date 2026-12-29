@@ -82,12 +82,7 @@ func readBackStopped(rt sandboxRuntime, sandbox string, stopErr error) readBack 
 	if err != nil {
 		return readBack{State: stateUnknown, Detail: "the sandbox list could not be read back: " + cleanReason(err)}
 	}
-	state := stateAbsent
-	for _, in := range list {
-		if in.Name == sandbox {
-			state = runtimeState(in.State)
-		}
-	}
+	_, state := namedState(list, sandbox)
 	running, err := rt.Running(sandbox)
 	switch {
 	case err != nil:
@@ -141,6 +136,43 @@ func runtimeState(s string) string {
 		return lower
 	}
 	return s
+}
+
+// namedState is the state of sandbox in a runtime's list as a read-back
+// names it, and whether the list holds the name at all. A runtime can list
+// one name twice, so every row with the name is read and the one that says
+// the most about a live sandbox wins: paused or pausing, then running, then
+// any state that is not stopped, then stopped. Rows of one rank keep the
+// first. A stopped row must not hide a sandbox that runs or still boots,
+// whichever of the two is listed first.
+func namedState(list []brigruntime.Instance, sandbox string) (present bool, state string) {
+	best := -1
+	for _, in := range list {
+		if in.Name != sandbox {
+			continue
+		}
+		s := runtimeState(in.State)
+		if rank := stateRank(s); rank > best {
+			best, state = rank, s
+		}
+	}
+	if best < 0 {
+		return false, stateAbsent
+	}
+	return true, state
+}
+
+// stateRank orders the states of rows that share a name, see namedState.
+func stateRank(state string) int {
+	switch strings.ToLower(state) {
+	case statePaused, "pausing":
+		return 3
+	case stateRunning:
+		return 2
+	case stateStopped:
+		return 0
+	}
+	return 1
 }
 
 // stoppedState reports whether a read-back state, in hull's words, says the
