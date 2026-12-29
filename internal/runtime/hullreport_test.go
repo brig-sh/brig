@@ -5,7 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -226,5 +228,35 @@ func TestGatewayAnswersDoesNotWaitAProbesBoundOnAWedgedHull(t *testing.T) {
 	}
 	if got != GatewayByProbe {
 		t.Errorf("GatewayAnswers = %q for a hull that never answered", got)
+	}
+}
+
+// A wrapper script for hull can leave a child holding the output pipe. The
+// version question ends all the same, with what the script printed.
+func TestVersionIsNotHeldByAChildOfHull(t *testing.T) {
+	dir := t.TempDir()
+	bin, pidFile := filepath.Join(dir, "hull"), filepath.Join(dir, "pid")
+	script := "#!/bin/sh\necho 'hull version 0.1.0-rc40'\nsleep 30 &\necho $! > '" + pidFile + "'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := &hull{bin: bin}
+	began := time.Now()
+	out := h.version()
+	took := time.Since(began)
+	blob, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(blob)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if h.versionErr != nil || strings.TrimSpace(out) != "hull version 0.1.0-rc40" {
+		t.Errorf("version = %q, %v", out, h.versionErr)
+	}
+	if took > 10*time.Second {
+		t.Errorf("the question took %v", took)
 	}
 }

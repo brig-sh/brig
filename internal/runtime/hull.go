@@ -68,7 +68,15 @@ func (h *hull) version() string {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, h.bin, "--version")
 		cmd.Env = mergeEnv(telemetryEnv(false))
+		// Without WaitDelay a child that a wrapper script left behind holds
+		// the output pipe open, and the deadline does not end the question.
+		cmd.WaitDelay = time.Second
 		out, err := cmd.Output()
+		// hull exited 0, and only such a child held the pipe: the answer is
+		// hull's, not a failure.
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
 		h.versionOut, h.versionErr = string(out), err
 	})
 	return h.versionOut

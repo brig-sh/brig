@@ -8,7 +8,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -286,5 +289,55 @@ func TestAPauseReadThatDoesNotAnswerRefusesTheExec(t *testing.T) {
 	const want = "cannot tell whether the sandbox is paused: no answer in 100ms"
 	if _, err := execRuntime(t.Context(), managedSandbox, h.bin, 100*time.Millisecond); err == nil || err.Error() != want {
 		t.Errorf("err = %v, want %q", err, want)
+	}
+}
+
+// A Stop ends the context of the supervisor's work ahead of the command, which
+// returns then, whichever question hull has not answered.
+func TestAPauseReadOrDetectionEndsWithItsContext(t *testing.T) {
+	for _, question := range []string{"ps", "--version"} {
+		t.Run(question, func(t *testing.T) {
+			if question == "--version" && goruntime.GOOS != "linux" {
+				t.Skip("only a Linux host asks hull for its version")
+			}
+			h := newFakeHull(t)
+			asked := filepath.Join(t.TempDir(), "asked")
+			script := "#!/bin/sh\n[ \"$1\" = " + question + " ] && { echo $$ > '" + asked + ".new'; mv '" +
+				asked + ".new' '" + asked + "'; exec sleep 30; }\n"
+			if err := os.WriteFile(h.bin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("BRIG_RUNTIME", "hull")
+			t.Setenv("BRIG_RUNTIME_BIN", h.bin)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			returned := make(chan error, 1)
+			go func() {
+				_, err := execRuntime(ctx, managedSandbox, h.bin, time.Minute)
+				returned <- err
+			}()
+			var pid int
+			if !waitFor(t, func() bool {
+				b, err := os.ReadFile(asked)
+				if err != nil {
+					return false
+				}
+				pid, err = strconv.Atoi(strings.TrimSpace(string(b)))
+				return err == nil
+			}) {
+				t.Fatalf("hull was not asked %s", question)
+			}
+			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+			cancel()
+			// Under the 5 s that hull's version question is given.
+			select {
+			case err := <-returned:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("err = %v, want the context's", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("it did not return when its context ended")
+			}
+		})
 	}
 }
