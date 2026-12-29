@@ -1,14 +1,13 @@
 name: herdr
 desc: Claude Code with a herdr server, managed over SSH
 binary: claude
-# :latest, not :root as the other published profiles say. herdr is built on
-# root only, so its default stock image is already the root one and there is
+# herdr is built on root only, so its :latest is the root build and there is
 # no separate :root tag.
 image: ghcr.io/brig-sh/herdr-stock:latest
 
 # herdr is claude-code plus sshd and a herdr server in the image, so one herdr
 # client on the host can manage many sandboxes as remote machines, one agent
-# each. Everything below is claude-code's, field for field, and
+# each. Everything below but guestHome is claude-code's, field for field, and
 # claude-code.yaml carries the reasoning for each. The fields are written out
 # rather than referenced because a spec has no way to inherit another, the
 # same trade claude-desktop makes for its secret.
@@ -23,8 +22,8 @@ image: ghcr.io/brig-sh/herdr-stock:latest
 hypervisor: hvi
 network: isolated
 genericBoot: true
-# Root, as claude-code. herdr needs it in any case: sshd only starts a
-# session as root.
+# Root, where claude-code runs as claude: sshd only starts a session as
+# root.
 guestHome: /root
 
 hostConfigDir: ~/.claude
@@ -76,6 +75,8 @@ volumes:
     path: .claude/history.jsonl
     file: true
 
+# IS_SANDBOX is load-bearing here: Claude Code refuses
+# --dangerously-skip-permissions as root without it.
 env:
   - name: IS_SANDBOX
     value: "1"

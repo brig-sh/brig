@@ -19,12 +19,13 @@ import "embed"
 // opencode and pi are example profiles that build and run but have had less
 // mileage. cursor is unpublished pending a terms check.
 //
-// The published images default to :root (herdr's to :latest, its only tag),
-// which is a multi-arch index covering linux/arm64 and linux/amd64 -- so one
-// reference is right on both an Apple Silicon Mac and an x86 Linux host, and
-// the runtime picks the matching manifest. community-images also publishes :arm64 and :amd64, and an
-// immutable :<arch>-<sha> pin per build; pin with --image when you want a build
-// that cannot move under you.
+// The published images default to :latest, which runs as the image's own
+// account (root for herdr) and is a multi-arch index covering linux/arm64 and
+// linux/amd64 -- so one reference is right on both an Apple Silicon Mac and an
+// x86 Linux host, and the runtime picks the matching manifest.
+// community-images also publishes :root, :arm64 and :amd64, and an immutable
+// :<arch>-<sha> pin per build; pin with --image when you want a build that
+// cannot move under you.
 //
 //go:embed specs/*.yaml
 var builtinFS embed.FS

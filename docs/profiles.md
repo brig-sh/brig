@@ -102,15 +102,15 @@ names the file that won, which depends on how the file names sort.
 
 | profile | alias | kind | image |
 | --- | --- | --- | --- |
-| `claude-code` | `claude` | agent | `ghcr.io/brig-sh/claude-code-stock:root` |
+| `claude-code` | `claude` | agent | `ghcr.io/brig-sh/claude-code-stock:latest` |
 | `claude-desktop` | `desktop` | gui | `ghcr.io/nofireai/urunc-claude-desktop:aarch64` |
-| `codex` |  | agent | `ghcr.io/brig-sh/codex-stock:root` |
+| `codex` |  | agent | `ghcr.io/brig-sh/codex-stock:latest` |
 | `cursor` |  | agent, example profile | `ghcr.io/brig-sh/cursor:latest` |
-| `gemini` |  | agent, example profile | `ghcr.io/brig-sh/gemini-stock:root` |
-| `grok` |  | agent, example profile | `ghcr.io/brig-sh/grok-stock:root` |
+| `gemini` |  | agent, example profile | `ghcr.io/brig-sh/gemini-stock:latest` |
+| `grok` |  | agent, example profile | `ghcr.io/brig-sh/grok-stock:latest` |
 | `herdr` | `herd` | agent | `ghcr.io/brig-sh/herdr-stock:latest` |
-| `opencode` |  | agent, example profile | `ghcr.io/brig-sh/opencode-stock:root` |
-| `pi` |  | agent, example profile | `ghcr.io/brig-sh/pi-stock:root` |
+| `opencode` |  | agent, example profile | `ghcr.io/brig-sh/opencode-stock:latest` |
+| `pi` |  | agent, example profile | `ghcr.io/brig-sh/pi-stock:latest` |
 | `ubuntu` |  | shell | `docker.io/library/ubuntu:latest` |
 
 - "example profile" is the profile's own `desc:`, which `brig agent ls`
@@ -219,7 +219,7 @@ $ brig info mine
 ...
 brig: workspace /Users/you/.brig/homes/brig-mine (sandbox brig-mine)
 brig: runtime hull (/opt/homebrew/bin/hull)
-brig: image ghcr.io/brig-sh/claude-code-stock:root (pull missing)
+brig: image ghcr.io/brig-sh/claude-code-stock:latest (pull missing)
 brig: image verification: warn, against brig's own trust policy
 brig: forwarding to guest:
 brig:   GH_TOKEN(secret)
@@ -375,8 +375,8 @@ of those secrets, or Brig's own environment.
 
 ```yaml
 name: mine
-image: ghcr.io/brig-sh/claude-code-stock:root
-guestHome: /root
+image: ghcr.io/brig-sh/claude-code-stock:latest
+guestHome: /home/claude
 binary: claude
 mem: 4096
 cpus: 4

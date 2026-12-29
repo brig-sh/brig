@@ -589,7 +589,7 @@ boots. It does this in the background once the sandbox answers. It needs hull
 Brig removes a version only when all of these are true:
 
 - Brig booted it earlier under the same image name, such as
-  `ghcr.io/brig-sh/claude-code-stock:root`. `images.json` in the state
+  `ghcr.io/brig-sh/claude-code-stock:latest`. `images.json` in the state
   directory holds that list.
 - No sandbox refers to it, running or stopped.
 - Its last boot was more than an hour ago.
@@ -610,18 +610,19 @@ To return the freed space to the Mac, run `hull store compact`.
 
 ## Limitations of hull on Linux
 
-Two limits come from hull and urunc, not from Brig. Until they are fixed
-there, run a root image.
+The published agent profiles, except `herdr`, run as a named user of their
+image and not as root. On Linux that needs two things of the runtime. They
+come from hull and urunc, not from Brig.
 
-- hull refuses an image whose `USER` is a name. Its message says that hull on
-  Linux takes only a numeric uid and gid, or root, since resolving the name
-  would mean reading the image's files. The non-root tags of the community
-  images name their user, so they cannot run on hull on Linux, and the shipped
-  profiles pin the `:root` tags there.
-- A numeric non-root user joins the gateway as that user, and cannot write the
-  gateway's socket. hvi exits, and a sandbox with a network does not boot.
+- A hull that resolves a named `USER`. hull 0.3.3 refuses such an image. Its
+  message says that hull on Linux takes only a numeric uid and gid, or root.
+- On a rootless install, a urunc that runs hvi as the user who started
+  containerd. With an older one, a non-root user joins the gateway as a user
+  that cannot write the gateway's socket. hvi exits, and a sandbox with a
+  network does not boot.
 
-Build such an image with `USER 0`.
+An image that runs as root, as `herdr` and `ubuntu`, needs neither. For an
+image of your own on a runtime without them, build it with `USER 0`.
 
 Brig refuses three more runs on hull on Linux, before anything boots:
 

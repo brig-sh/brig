@@ -16,11 +16,12 @@ import (
 // Under /run rather than anywhere in the workspace, so the pin never reaches
 // host disk and never survives a boot.
 //
-// It is not out of the agent's reach. The shipped profiles run the guest as
-// root, so the agent can write here too. A root guest can rewrite its own
-// mount table either way, and which host paths are exposed is decided
-// host-side, so this path keeps the pin off the workspace rather than away
-// from the agent.
+// brig creates it as root. An agent that is not root, as on the published
+// agent profiles, cannot write between a privileged mount and its source. On
+// a profile whose guest is root, as herdr, the agent can write here too. A
+// root guest can rewrite its own mount table either way, and which host paths
+// are exposed is decided host-side, so there this path keeps the pin off the
+// workspace rather than away from the agent.
 const persistRoot = "/run/brig/persist"
 
 // guestRootUser is who the mounting execs run as. The mount syscall is the
@@ -92,7 +93,7 @@ func (c *Config) deliverSecretFiles() error {
 // credential there, which also means such an agent cannot write its own state
 // into it until this runs -- including on a profile with no files: binding at
 // all, where nothing else would ever hand it over. Where the guest is root, as
-// on claude-code, the ownership holds nothing back: secretFileScript is what
+// on herdr, the ownership holds nothing back: secretFileScript is what
 // keeps the value on the tmpfs there.
 func (c *Config) releaseTmpfs() error {
 	var roots []string

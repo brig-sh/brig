@@ -675,9 +675,10 @@ Brig passed these runs to nerdctl. hull on Linux refuses them, or they do not
 boot. See
 [Limitations of hull on Linux](runtimes.md#limitations-of-hull-on-linux).
 
-- hull refuses an image whose `USER` is a name. Build the image with
-  `USER 0`.
-- An image with a numeric non-root `USER` does not boot with a network.
+- An image whose `USER` is a name, as the published agent images, needs a
+  hull that resolves it. hull 0.3.3 refuses one.
+- On a rootless install, an image with a non-root `USER` boots with a network
+  only on a urunc that runs hvi as the user who started containerd.
 - A run with a network boots only on the `hvi` monitor.
 - A run on `firecracker` is refused.
 - No other containerd shim can be chosen.
