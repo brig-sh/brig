@@ -876,11 +876,10 @@ record, and a run lifts nothing when the boot it finds is another one.
 
 These limits apply:
 
-- The guest home outlives the boot. What the contained guest wrote there,
-  such as a startup file of a shell or of the agent, runs again in the next
-  boot, which gets its credentials after the lift. Look through the home
-  before you run the sandbox again, or `brig rm` it, which deletes a guest
-  home that Brig created.
+- The guest home does not outlive the boot, so a startup file the contained
+  guest wrote there does not run again. The paths the profile keeps, and
+  the project, do outlive it: the next boot reads them, and gets its
+  credentials after the lift. `brig rm` deletes the kept paths.
 - A record of the end of a boot that Brig could not write leaves the
   revocation in place until you stop the sandbox again.
 

@@ -78,8 +78,8 @@ The sandbox keeps running after the agent exits, so the next
 `brig run claude` starts at once. When you are done:
 
 ```bash
-brig stop claude                 # stop the sandbox, keep its guest home
-brig rm claude                   # remove the sandbox and its guest home
+brig stop claude                 # stop the sandbox, keep the paths its profile keeps
+brig rm claude                   # remove the sandbox and those paths
 ```
 
 `brig stop` and `brig rm` do not touch `~/code/demo`. Delete it yourself when
@@ -88,8 +88,9 @@ with the output of each.
 
 ## What the sandbox can reach
 
-- **Files.** The project and the guest home are real host directories, not
-  copies. The agent can change or delete anything in the project, `.git`
+- **Files.** The project is a real host directory, not a copy. The guest
+  home is in the sandbox and goes when it stops, except the paths the
+  profile keeps. The agent can change or delete anything in the project, `.git`
   included, and git on the host runs the hooks named there. Check them before
   your next git command. See
   [What the host runs from the project](docs/security.md#what-the-host-runs-from-the-project).
@@ -112,7 +113,7 @@ with the output of each.
 ## Next steps
 
 - [Log an agent in, or give it Git access](docs/authentication.md)
-- [Run several sessions, and keep a guest home](docs/sessions.md)
+- [Run several sessions, and see what outlives a stop](docs/sessions.md)
 - [Restrict what the sandbox can reach](docs/policies.md)
 - [Run an agent of your own](docs/profiles.md)
 - [Fix an error](docs/troubleshooting.md)

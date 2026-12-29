@@ -217,7 +217,7 @@ only and never a value.
 ```console
 $ brig info mine
 ...
-brig: workspace /Users/you/.brig/homes/brig-mine (sandbox brig-mine)
+brig: sandbox brig-mine
 brig: runtime hull (/opt/homebrew/bin/hull)
 brig: image ghcr.io/brig-sh/claude-code-stock:root (pull missing)
 brig: image verification: warn, against brig's own trust policy
@@ -230,7 +230,7 @@ brig: guest git over HTTPS: off (BRIG_GIT_CONFIG=1 to enable)
 
 - `(secret)` marks a variable from the secret store.
 - The `...` stands for the block that comes first (`PROFILE`, `SANDBOX`,
-  `WORKSPACE` and the rest).
+  `HOME` and the rest).
 - `brig info` resolves secrets as a run does. A profile that misses a
   required secret fails here as it does under `brig run`.
 
@@ -242,16 +242,17 @@ all. See [Forwarded values](runtimes.md#forwarded-values).
 
 ## `reserved`
 
-`reserved: true` stops a session name from landing on the guest home that
+`reserved: true` stops a session name from landing on the sandbox that
 another profile owns.
 
-A session's guest home is named after the agent and the label, joined by a
-dash, so the pair can spell another profile's name. `claude-desktop` sets
+A session's sandbox, and the directory of its kept paths, are named after
+the agent and the label, joined by a dash, so the pair can spell another
+profile's name. `claude-desktop` sets
 `reserved: true`, so Brig refuses a session whose agent and label join to
 `claude-desktop`.
 
 - `brig run claude@desktop` is allowed. `claude` is an alias of
-  `claude-code`, so its guest home is `~/.brig/homes/brig-claude-code-desktop`.
+  `claude-code`, so its sandbox is `brig-claude-code-desktop`.
 - If you name a profile of your own `claude`, it wins over the alias, and
   Brig refuses `claude@desktop`.
 - `brig agent import` refuses a profile named `desktop`.
@@ -334,9 +335,9 @@ one, import a profile of the same name.
 
 | field | required | what it is |
 | --- | --- | --- |
-| `name` | yes | The profile name. It becomes the guest home directory and the sandbox name. So it is restricted to lowercase letters, digits, dot, dash and underscore |
+| `name` | yes | The profile name. It becomes the sandbox name and the name of the directory of its kept paths. So it is restricted to lowercase letters, digits, dot, dash and underscore |
 | `image` | yes | The guest image to boot |
-| `guestHome` | yes | Absolute path where the guest home is mounted. The agent's state lands here, which makes the guest home the unit of persistence |
+| `guestHome` | yes | Absolute path of the home of the image's user. Brig sets `HOME` to it and creates it when the image has none. It is on the sandbox's own disk and goes at every boot: only what [`volumes`](#volumes) names as `kind: hostmount` is kept |
 | `kind` | no | The sort of workload: `agent` (the default), `shell` or `gui`. See [`kind`](#kind) |
 | `binary` | yes, for `kind: agent` | The agent CLI inside the guest |
 | `mem`, `cpus` | yes | Guest size. Both must be greater than zero |
@@ -359,7 +360,7 @@ one, import a profile of the same name.
 | `plugins` | no | The agent plugins Brig installs in the guest. Needs `pluginInstall`. See [`plugins`](#plugins) |
 | `pluginInstall` | no | A script that installs an agent plugin in the guest. See [`pluginInstall`](#plugininstall) |
 | `onboarding` | no | A first-run state file to seed. See [`onboarding`](#onboarding) |
-| `reserved` | no | Marks a profile that owns the guest home a session name can otherwise slug onto. See [`reserved`](#reserved) |
+| `reserved` | no | Marks a profile that owns the sandbox name a session name can otherwise slug onto. See [`reserved`](#reserved) |
 | `unpublished` | no | Brig ships the profile but no image for it. `brig run` says so and stops before the pull. Pass `--image` with one you built. `cursor` is the one that carries it |
 | `policy` | no | Names of policies attached to this profile inline: every run carries all of them, unioned with whatever is attached separately by name |
 
@@ -642,7 +643,7 @@ A `tmpfs` can instead be mounted at a fixed guest path with `at:`:
 volumes:
   - kind: tmpfs
     path: .claude               # memory-only: nothing written here reaches the host
-    at: /brig/claude            # optional: mount it here, off the home share
+    at: /brig/claude            # optional: mount it here, outside the home
     size: 512m                  # optional, default 64m
   - kind: hostmount
     path: .claude/sessions      # ... except these, kept across boots
@@ -668,35 +669,54 @@ your disk. That is what makes a `files:` binding safe.
   files grow, needs more than a directory of configuration.
 
 **`at:`** mounts a `tmpfs` at an absolute guest path instead of at
-`guestHome/path`. The guest home is a share from the host. If the host
-renames or replaces a directory on it, for example with `git clean -fdx`, the
-guest can drop a mount there. The path then leads back to host disk, and the
-next credential the agent writes lands there. So put memory-only state at a
-path of Brig's own, such as `/brig/<name>`, and point the agent there with
-`env:`.
+`guestHome/path`. Use it to keep an agent's memory-only state at a path of
+Brig's own, such as `/brig/<name>`, whatever the image's home holds there,
+and point the agent at it with `env:`.
 
 - Keep writing `path:`, `hostmount` entries and `files:` bindings relative to
   `guestHome`. Brig maps them to the same relative path under `at:`.
-- A host-side rename of the home cannot move a `hostmount` under a relocated
-  `tmpfs` either.
 - On the `hvi` backend, `/brig` sits on a per-sandbox root that only the
   host user writes.
 - Only `kind: tmpfs` takes `at:`. Brig refuses, at parse time, an `at:` that
   is not absolute and clean, that is `/`, that is `guestHome` or overlaps it,
   that sits in a system directory (`/proc`, `/sys`, `/dev`, `/run`, `/tmp`,
   `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/var`) or in `/work`,
-  where a project is mounted, or that overlaps another `tmpfs`'s `at:`. It
+  where a project is mounted, that overlaps `/brig/persist`, where Brig
+  mounts the kept paths, or that overlaps another `tmpfs`'s `at:`. It
   also refuses two `tmpfs` volumes whose `path:` values nest when either one
   sets `at:`.
 - `claude-code` mounts its `.claude` `tmpfs` at `/brig/claude` and sets
   `CLAUDE_CONFIG_DIR` to it. `claude-desktop` still covers `.claude` inside
   the guest home.
 
-**`kind: hostmount`** names an exception under a `tmpfs`: one path that
-keeps its host copy from the guest home across boots.
+**`kind: hostmount`** names an exception under a `tmpfs`: one path that is
+kept on the host across boots. The hostmounts are all of the guest home that
+survives a boot. Everything else in it starts again from the image.
 
+- The path lives in the sandbox's persist directory,
+  `~/.brig/persist/<sandbox>`, at the same relative path. Brig shares that
+  directory into the guest at `/brig/persist`, and binds each path from
+  there to its place under the `tmpfs`. `brig rm` deletes it with the
+  sandbox.
+- A profile with no `hostmount` gets no such share. The project is then the
+  one host directory the guest can write.
 - Brig refuses `source:`, `size:` and `at:` on it.
-- A `hostmount` that is not nested under a `tmpfs` is a parse error.
+- A `hostmount` that is not nested under a `tmpfs` is a parse error. So a
+  profile cannot yet keep a path of the home that no `tmpfs` covers, such as
+  a cache directory or codex's `~/.codex`.
+- Brig refuses a symlink at a kept path, or on the way to it, before the
+  boot. See
+  [Writing into the persist directory](security.md#writing-into-the-persist-directory).
+- On a rootful Linux install, root creates the persist directory, and urunc
+  does not map a guest user onto a volume that root owns. A profile with
+  hostmounts whose image runs as a user other than root cannot write its
+  kept paths there. The shipped profiles run as root, so none hits this
+  today.
+
+`claude-code` keeps eight paths under `~/.claude`. The `codex`, `gemini`,
+`grok`, `opencode`, `pi`, `cursor` and `ubuntu` profiles keep nothing, so a
+login made in one of those guests, such as codex's `~/.codex/auth.json`,
+lasts until the sandbox stops.
 
 **`kind: volume`** is reserved for a named volume that several sandboxes
 share. Brig refuses it as not yet supported.
@@ -759,8 +779,9 @@ Brig runs the agent's own installer. What the agent gets depends on it:
   allow the plugin's repository.
 - **A private repository** needs such a route, or git credentials in the
   guest.
-- **A plugin is installed once for each guest home.** Brig does not update it
-  later, and does not remove it when you take it off the list. Use the
+- **A plugin is installed once for each guest home.** The home is new at
+  every boot, so the first `brig run` after a boot installs it again. Brig
+  does not update it later, and does not remove it when you take it off the list. Use the
   agent's own plugin command for both.
 - **A failed install does not stop the agent.** Brig prints a warning with the
   end of the installer's output, and tries again on the next run. One plugin
@@ -773,7 +794,8 @@ Brig runs the agent's own installer. What the agent gets depends on it:
   another one. See [Agent plugins](security.md#agent-plugins).
 - **Another `ref` is installed again on the next run.** `claude-code`, `herdr`,
   `codex` and `grok` refuse to move a marketplace they have to another ref, and the
-  warning says so. Start from a new guest home for those.
+  warning says so. Stop the sandbox for those: the next boot starts from a
+  new guest home.
 
 ## `pluginInstall`
 
@@ -816,8 +838,10 @@ onboarding:
   that records trust per directory. Brig sets it for the directory that each
   run starts in, resolved to the git repository root.
 - Brig never seeds anything that contains a credential.
-- An older `claude-code` workspace has `.claude.json` at its root. Brig moves
-  it into `.claude` once, before boot, and never over a file already there.
+- Where the profile keeps `file` across boots with a `hostmount`, as
+  `claude-code` does, Brig writes it on the host, in the persist directory.
+  Otherwise the file is in the guest, and Brig seeds it there after each
+  boot, with the trust entry of the run's directory in it.
 
 ## A worked example
 
@@ -860,7 +884,7 @@ initrd.
 ```yaml
 name: plain-ubuntu
 image: docker.io/library/ubuntu:latest
-guestHome: /root/work
+guestHome: /root
 kind: shell
 binary: bash
 genericBoot: true

@@ -58,7 +58,7 @@ version, and brigd refuses a version it does not know.
 | --- | --- |
 | Profiles | `$XDG_CONFIG_HOME/brig`, default `~/.config/brig` |
 | Policies | The `policies` directory inside it |
-| A guest home you name with `--home` or `BRIG_WORKSPACE` | Where you put it. It is yours, and Brig never deletes it. |
+| A guest home that a release before v0.8.0 kept on the host | Where it was: `~/.brig/homes/<sandbox>`, or the directory you named with `--home` or `BRIG_WORKSPACE`. Brig no longer mounts it and never deletes it. |
 | Secrets | Under the service name `sh.brig.secret`: in the login keychain on macOS, and in the default collection of your Secret Service keyring on Linux |
 | The NOFire AI login token | Under the service name `sh.brig.login`, in the same keychain or keyring, one item for each deployment |
 | The host record of a NOFire AI enrollment | Under the service name `sh.brig.hostlease`, in the same keychain or keyring, one item for each deployment |
@@ -80,8 +80,8 @@ These can change without a deprecation cycle:
 - The layout of `~/.brig`, Brig's state directory, its session index, its
   record of the sessions of Brigfile targets (`projects.json`), and the
   approvals of their runs (`approvals.json`).
-  This includes the default guest home under `~/.brig/homes`, which Brig
-  creates and deletes for you.
+  This includes the paths a profile keeps across boots, under
+  `~/.brig/persist`, which Brig creates and deletes for you.
 - Profile file fields other than those the current `brig agent export`
   header documents.
 - The wording of any human-readable output. Parse `--json` output and do not
@@ -119,7 +119,7 @@ removed none. v0.5.0 removed the rest of the retired spellings. Among them
 are the profile keys `forward:`, `statePaths:`, `shell:` and `gui:`, and the
 `BRIG_TEMPLATE_DIR` setting, which printed no notice at run time.
 
-Three exceptions:
+Four exceptions:
 
 - `brig exec` names no release. It stays until `brig sh` can pipe a command's
   output ([#335](https://github.com/brig-sh/brig/issues/335)). Its notice says
@@ -133,6 +133,11 @@ Three exceptions:
   that it took in place of nerdctl, and `BRIG_CONTAINERD_RUNTIME`. No
   release before it printed a notice. See
   [The nerdctl runtime](migration.md#the-nerdctl-runtime).
+- v0.8.0 removed the guest home on the host: `--home`, `BRIG_WORKSPACE`, and
+  the directory under `~/.brig/homes` that Brig mounted when a run named
+  neither. No release before it printed a notice. `--home` is refused
+  wherever it is on the line, and a run with `BRIG_WORKSPACE` set is
+  refused. See [The guest home](migration.md#the-guest-home).
 
 ## Breaking changes
 

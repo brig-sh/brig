@@ -1,6 +1,6 @@
 # Sessions, homes and projects
 
-Each session of an agent has its own guest home and its own sandbox.
+Each session of an agent has its own sandbox, and so its own guest home.
 
 Run a second session of the same agent, next to the default one:
 
@@ -10,18 +10,15 @@ brig ls                    # lists claude-code and claude-code@refactor
 brig rm claude@refactor    # removes that session only
 ```
 
-Keep the guest home of a session after `brig rm`, by naming it:
+The guest home is in the sandbox and goes when it stops. What you want to
+keep goes in the project, which is a directory on your host:
 
 ```bash
-brig run --home ~/brig-homes/claude claude ~/code/demo
+brig run claude ~/code/demo    # ~/code/demo is /work/demo in the sandbox
 ```
 
-Brig creates the directory if it is missing, and never deletes it. A
-session with a label appends it: `--home ~/brig-homes/claude` on
-`claude@refactor` uses `~/brig-homes/claude-refactor`.
-
 <p align="center">
-  <img alt="What the built-in claude-code profile mounts. The project you name, ~/code/demo, is mounted read-write at /work/demo. The guest home, ~/.brig/homes/brig-claude-code, is mounted as the agent's home. Other projects, your documents, your keychain and your SSH agent do not reach the sandbox." src="../assets/sandbox-mounts.svg" width="820">
+  <img alt="What the built-in claude-code profile mounts. The project you name, ~/code/demo, is mounted read-write at /work/demo. The guest home is in the sandbox, and only the paths the profile keeps are on the host, in ~/.brig/persist/brig-claude-code. Other projects, your documents, your keychain and your SSH agent do not reach the sandbox." src="../assets/sandbox-mounts.svg" width="820">
 </p>
 
 ## The ref
@@ -42,55 +39,64 @@ An agent wins over an alias. If you create your own profile named `claude`,
 that name runs your profile. The built-in `claude-code` is then reachable
 only by its full name.
 
-A label selects the guest home and the sandbox name, for every agent.
+A label selects the sandbox name, for every agent.
 `brig run` of `claude-code` also passes the label to the agent as its
 display name. `brig sh` does not, and no other profile receives it.
 
 ## The guest home
 
-The guest home is a host directory mounted as the agent's home. `brig ls`
-and `brig info` print it as `WORKSPACE`, and `BRIG_WORKSPACE` sets it. Both
-names mean the guest home.
+The guest home is the profile's `guestHome`, a directory on the sandbox's
+own disk. No host directory is mounted as it. Brig makes the sandbox again
+at every boot, so the home starts from the image each time: a file in it is
+gone after `brig stop` and `brig run`, after a resize, and after any restart
+Brig makes.
 
-To keep the guest home, name it with `--home <dir>` or `BRIG_WORKSPACE`. If
-the run names none, Brig creates one under its own state directory:
+Two things outlive a boot:
+
+- The project. It is a host directory, and Brig never deletes it.
+- The paths the profile keeps, which it names in
+  [`volumes`](profiles.md#volumes) as `kind: hostmount`. `claude-code` keeps
+  eight paths under `~/.claude`: the conversation, your settings and memory,
+  plugins, skills and the agent's own state file. The `codex`, `gemini`,
+  `grok`, `opencode`, `pi`, `cursor` and `ubuntu` profiles keep nothing, so
+  a login made in one of those guests lasts until the sandbox stops.
+
+Brig keeps those paths under its own state directory:
 
 ```
-~/.brig/homes/<sandbox name>
+~/.brig/persist/<sandbox name>
 ```
 
 The sandbox name is `brig-<resolved agent name>[-<label>]`. An alias that
 you typed does not change it.
 
-| Ref | Guest home |
+| Ref | Kept paths |
 | --- | --- |
-| `claude` | `~/.brig/homes/brig-claude-code` |
-| `claude@refactor` | `~/.brig/homes/brig-claude-code-refactor` |
+| `claude` | `~/.brig/persist/brig-claude-code` |
+| `claude@refactor` | `~/.brig/persist/brig-claude-code-refactor` |
 
-| Guest home | What happens to it |
-| --- | --- |
-| You named it | Brig never deletes it. It survives every command described here. A named session appends `-<label>` to it. |
-| Brig created it | It belongs to the sandbox. It survives `brig stop` and a host reboot, and `brig rm` deletes it. |
+`brig ls` prints that directory as `WORKSPACE`, and `brig info` prints it in
+the `KEPT` row, for a profile that keeps something. The directory belongs to
+the sandbox. It survives `brig stop` and a host reboot, and `brig rm`
+deletes it. The first run of a session says on stderr that the home is in
+the sandbox, and what is kept.
 
-After `brig rm` deletes a guest home, the next `brig run` of the same session
-starts from an empty home. The first run of a session whose guest home Brig
-created says so on stderr.
+Brig also deletes that directory in two other cases. In both, Brig first
+confirms that no sandbox of that name exists, stopped or running.
 
-Brig also deletes a guest home that it created in two other cases. In both,
-Brig first confirms that no sandbox of that name exists, stopped or running.
-
-- A first run whose boot fails deletes the home it created.
-- A home can remain after a sandbox was removed outside Brig, or after a run
-  was killed before its sandbox booted. Brig deletes that home before the
+- A first run whose boot fails deletes the directory it created.
+- A directory can remain after a sandbox was removed outside Brig, or after
+  a run was killed before its sandbox booted. Brig deletes it before the
   next run of that session boots, and says so on stderr.
 
 <details>
-<summary>Sessions from releases before 0.3.0</summary>
+<summary>Sessions from releases before 0.8.0</summary>
 
-Releases before 0.3.0 kept the default guest home in
-`~/brig/<resolved agent name>[-<label>]`. Such a session keeps that home
-while its sandbox exists. After you remove the sandbox, pass
-`--home ~/brig/<resolved agent name>` to continue to use it.
+Releases before 0.8.0 mounted a host directory as the guest home:
+`~/.brig/homes/<sandbox name>`, a directory named with `--home` or
+`BRIG_WORKSPACE`, or `~/brig/<resolved agent name>[-<label>]` before 0.3.0.
+Brig no longer mounts, reads or deletes those directories. See
+[The guest home](migration.md#the-guest-home).
 
 </details>
 
@@ -130,18 +136,19 @@ project. The restart warning names the missing directory.
 
 ## What survives
 
-`claude-code`, `claude-desktop` and `herdr` declare a memory-backed mount.
-For a profile that declares none, an in-guest login lands on host disk and
-survives every stop. `brig rm` deletes it when Brig created the guest home.
+`claude-code`, `claude-desktop` and `herdr` declare a memory-backed mount,
+and keep some paths under it on the host. For every profile, the rest of the
+guest home is on the sandbox's own disk, and an in-guest login there lasts
+until the sandbox stops.
 
-| Event | Guest home | Memory-backed mount (`claude-code`, `claude-desktop`, `herdr`) | The sandbox | What Brig recorded |
-| --- | --- | --- | --- | --- |
-| The agent exits | kept | kept, the sandbox is still up | still running | unchanged |
-| `brig stop` | kept | gone with the sandbox | stopped, still named in `brig ls` | kept |
-| `brig rm` | deleted if Brig created it, kept if you named it | gone | removed | dropped |
-| `brig rm --all` | as `brig rm`, every session | gone | every sandbox removed | dropped, every session |
-| The sandbox is removed outside Brig, then `brig rm` | kept, and the next run of the ref deletes it if Brig created it | gone with the sandbox | already gone, and `rm` exits `3` | dropped |
-| A host reboot | kept, an ordinary host directory | gone, guest memory cannot survive a reboot | depends on the runtime | kept as host files |
+| Event | Guest home | Kept paths (`claude-code`, `claude-desktop`, `herdr`) | Memory-backed mount (the same profiles) | The sandbox | What Brig recorded |
+| --- | --- | --- | --- | --- | --- |
+| The agent exits | kept, the sandbox is still up | kept | kept, the sandbox is still up | still running | unchanged |
+| `brig stop` | gone at the next boot | kept | gone with the sandbox | stopped, still named in `brig ls` | kept |
+| `brig rm` | gone | deleted | gone | removed | dropped |
+| `brig rm --all` | gone, every session | deleted, every session | gone | every sandbox removed | dropped, every session |
+| The sandbox is removed outside Brig, then `brig rm` | gone | kept, and the next run of the ref deletes them | gone with the sandbox | already gone, and `rm` exits `3` | dropped |
+| A host reboot | gone at the next boot | kept, an ordinary host directory | gone, guest memory cannot survive a reboot | depends on the runtime | kept as host files |
 
 `brig stop` and `brig rm` do not touch a project. The `/work` of a target
 with [`projectDir: none`](brigfile.md#the-project-of-a-target) is not a host

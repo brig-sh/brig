@@ -68,7 +68,7 @@ Every sandbox runs under one of three postures:
 | --- | --- |
 | `shared` | one network for every sandbox using this posture on the host. Opt-in, except for the `vz` profiles and retained older sessions |
 | `isolated` | a network of this sandbox's own. The default for new `hvi` and hull on Linux sandboxes |
-| `offline` | no route out. The agent runs, the guest home is mounted, nothing leaves |
+| `offline` | no route out. The agent runs, the project is mounted, nothing leaves |
 
 ```bash
 brig run claude                         # a new sandbox gets its own network

@@ -357,7 +357,7 @@ already logged in to.
 
 **Cause:** `claude-code` and `herdr` keep the Claude Code login in memory,
 never on host disk, so `brig stop` loses it. The other profiles keep their
-login in the guest home, where it survives a stop.
+login in the guest home, which is in the sandbox and goes at a stop too.
 
 **Fix:** Import the login that is on this Mac into the Brig secret store,
 once:
@@ -777,8 +777,9 @@ its screen. Other causes are a VMM or network gateway that stopped.
    brig run claude --mem 8192 -- --resume
    ```
 
-   `brig stop` keeps the guest home, and the conversations of the agent are in
-   it. Do not use `brig rm`, which deletes a guest home that Brig created.
+   `brig stop` keeps the paths the profile keeps across boots, and the
+   conversations of `claude-code` are among them. Do not use `brig rm`, which
+   deletes them.
 
 4. If the verdict names no fix, attach the file to a
    [bug report](https://github.com/brig-sh/brig/issues/new?template=bug_report.md).
@@ -987,29 +988,30 @@ it.
 ## Sandbox restarted on `brig sh`
 
 Brig warns and recreates the sandbox in the five cases below (see
-[Sessions, homes and projects](sessions.md)). The guest home stays on the
-host. Every other session on that sandbox disconnects at the restart.
+[Sessions, homes and projects](sessions.md)). The project and the paths the
+profile keeps stay on the host. The rest of the guest home starts again from
+the image. Every other session on that sandbox disconnects at the restart.
 
-### Different guest home
+### Stale share of the kept paths
 
 ```
-brig: the running sandbox is not mounting /Users/alex/work: its share went stale
-  ↳ the directory was renamed or replaced, or the workspace changed
+brig: the running sandbox is not mounting /Users/alex/.brig/persist/brig-claude-code: its share went stale
   ↳ brig restarts it, and any other session using this sandbox will be disconnected
 ```
 
-**Cause:** A `--home` (or `BRIG_WORKSPACE`) differs from the guest home that
-the running sandbox mounts. The same happens when the directory was renamed,
-or deleted and created again at the same path: the running sandbox still
-mounts the old directory, and its guest home reads back empty.
+**Cause:** The directory of the paths the profile keeps was renamed, or
+deleted and created again at the same path, while the sandbox ran. The
+running sandbox still mounts the old directory.
 
-**Fix:** The `WORKSPACE` column shows which guest home a sandbox mounts:
+A sandbox that a Brig before v0.8.0 booted is restarted the same way, with
+this heading:
 
-```bash
-brig ls
+```
+brig: the running sandbox was booted by an older brig, with a host directory as its home
 ```
 
-If you did not intend to change the guest home, remove the `--home` flag.
+**Fix:** None is needed: Brig restarts the sandbox. See
+[The guest home](migration.md#the-guest-home) for the files of the old home.
 
 ### Different network policy
 
@@ -1090,19 +1092,19 @@ above the warning are the end of its log, and the restart deletes that log.
 **Fix:** Read those lines. If the guest fails again on the restart, see
 [The sandbox never became ready](#the-sandbox-never-became-ready).
 
-### The guest did not say which home it mounts
+### The guest did not say what it mounts
 
 ```
-brig: the running sandbox brig-claude-work did not say whether it mounts /Users/alex/work, so brig does not restart it under the sessions using it; run the command again, or `brig stop` the sandbox so the next run boots it
+brig: the running sandbox brig-claude-work did not say what it mounts, so brig does not restart it under the sessions using it; run the command again, or `brig stop` the sandbox so the next run boots it
 ```
 
-**Cause:** Brig reads the guest home's marker back out of the guest before it
+**Cause:** Brig reads the marker of the kept paths back out of the guest before it
 reuses a running sandbox. The guest did not answer that read: the exec failed
 on every attempt, or ran into its deadline. Brig cannot tell whether the share
 went stale, so it leaves the sandbox running rather than disconnect the other
 sessions on it. This is not a restart. A guest that answers and has no marker
 is a stale share, and Brig restarts it (see
-[Different guest home](#different-guest-home)).
+[Stale share of the kept paths](#stale-share-of-the-kept-paths)).
 
 **Fix:** Run the command again. If it fails the same way, stop the sandbox,
 and the next run boots it:
@@ -1136,31 +1138,23 @@ brew trust brig-sh/brig
 
 The command runs, and you can continue the install.
 
-## Symlinked guest home refused
+## Symlink in the kept paths refused
 
 ```
-brig: refusing to write /Users/alex/.brig/homes/brig-claude-code/.claude/.claude.json:
+brig: refusing to write /Users/alex/.brig/persist/brig-claude-code/.claude/.claude.json:
 it is a symlink to "/Users/alex/.ssh/authorized_keys", and brig writes only
-regular files inside the workspace. The workspace is mounted read-write as the
-sandbox's home, so that link was put there from inside the sandbox, to have brig
--- which runs as you, on the host -- reach a file the sandbox cannot. Nothing
-was written; inspect /Users/alex/.brig/homes/brig-claude-code/.claude/.claude.json and
-remove it before running brig again: a symlink leads out of a directory brig is
-checking
+regular files [...]
 ```
 
-**Cause:** Brig writes state files into the guest home as you, on the host.
+**Cause:** Brig writes state files into the paths the profile keeps as you, on the host.
 It refuses to follow a symlink in place of one. See
-[Writing into the workspace](security.md#writing-into-the-workspace).
+[Writing into the persist directory](security.md#writing-into-the-persist-directory).
 
 **Fix:** A retry gives the same refusal. Brig writes only regular files
 there, so you or the sandbox created the link.
 
 1. Inspect the path that the message names.
-2. Remove the link, or point the guest home at a different directory.
-
-Brig refuses a `--home` that is a symlink in the same way. Name the real
-directory.
+2. Remove the link.
 
 **Confirm:**
 

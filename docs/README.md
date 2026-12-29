@@ -9,7 +9,7 @@ New to Brig? Read [the README](../README.md), then follow the
 | --- | --- |
 | Install Brig, or check a download | [Install](install.md) |
 | Run a first agent on a throwaway project | [Quickstart](quickstart.md) |
-| Run a second session, keep a guest home, or change the project | [Sessions, homes and projects](sessions.md) |
+| Run a second session, see what outlives a stop, or change the project | [Sessions, homes and projects](sessions.md) |
 | Start an agent logged in | [Authentication](authentication.md) |
 | Give the agent Git access over HTTPS | [Git access in the guest](authentication.md#git-access-in-the-guest) |
 | Store a token or a certificate for an agent | [Secrets](secrets.md) |
@@ -32,7 +32,7 @@ New to Brig? Read [the README](../README.md), then follow the
 | Profile | The file that says how to run an agent: its image, guest home and credentials. |
 | Session, or ref | One selected session of an agent, written `<agent>[@<label>]`, such as `claude` or `claude@refactor`. |
 | Sandbox | The microVM that runs a session. |
-| Guest home | The host directory that the sandbox mounts as the agent's home. `brig ls`, `brig info` and `BRIG_WORKSPACE` call it the workspace. |
+| Guest home | The agent's home in the sandbox, on the sandbox's own disk. It goes when the sandbox stops, except the paths the profile keeps, which are in `~/.brig/persist/<sandbox>` on the host. |
 | Project | The host directory you name on the run line. The agent works on it at `/work/<name>`. |
 
 ## Understand

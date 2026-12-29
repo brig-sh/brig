@@ -76,8 +76,8 @@ Before the agent starts, Brig prints the notes that apply to this run:
   [Telemetry](telemetry.md).
 - The first run downloads the guest image and the boot assets, and caches
   them. Later runs start faster.
-- A note says that the guest home is temporary, and that `brig rm` deletes
-  it.
+- A note says that the guest home is in the sandbox and goes when it stops,
+  and which paths the profile keeps across boots.
 - When a secret store is available, Brig lists the secrets that the agent
   runs without. These are optional, and the run continues.
 - One line says that the signatures verified:
@@ -115,11 +115,12 @@ The sandbox keeps running after the agent exits. A second
 
 ```
 REF          SANDBOX           STATE      WORKSPACE
-claude-code  brig-claude-code  running    /Users/you/.brig/homes/brig-claude-code
+claude-code  brig-claude-code  running    /Users/you/.brig/persist/brig-claude-code
 ```
 
-`WORKSPACE` is the guest home: the directory on the host that the sandbox
-mounts as the agent's home, for its settings and history.
+`WORKSPACE` is the directory on the host of the paths the profile keeps
+across boots, such as the agent's settings and history. The guest home
+itself is in the sandbox.
 
 ## 4. Stop and remove
 
@@ -127,16 +128,16 @@ mounts as the agent's home, for its settings and history.
 brig stop claude
 ```
 
-`brig stop` stops the sandbox. The session, its guest home and the project
-stay. The next `brig run claude` boots the sandbox again with the same
+`brig stop` stops the sandbox. The session, its kept paths and the project
+stay. The rest of the guest home goes. The next `brig run claude` boots the sandbox again with the same
 project.
 
 ```bash
 brig rm claude
 ```
 
-`brig rm` removes the sandbox and deletes the guest home that Brig created,
-`~/.brig/homes/brig-claude-code`. It prints the guest home it deleted, and
+`brig rm` removes the sandbox and deletes its kept paths,
+`~/.brig/persist/brig-claude-code`. It prints the directory it deleted, and
 the project it left:
 
 ```
@@ -179,8 +180,8 @@ Then continue with `cat ~/code/demo/hello.txt`, and with
 
 - [Authentication](authentication.md): start the agent logged in, or give it
   Git access.
-- [Sessions, homes and projects](sessions.md): run several sessions, and keep
-  a guest home.
+- [Sessions, homes and projects](sessions.md): run several sessions, and see
+  what outlives a stop.
 - [Policies](policies.md): restrict what the sandbox can reach.
 - [The Brigfile](brigfile.md): write down how a repository runs, and run it
   with `brig run --target`.
