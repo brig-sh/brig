@@ -265,12 +265,13 @@ func TestAnExecInAPausedSandboxIsRefused(t *testing.T) {
 	h := newFakeHull(t)
 	h.psAnswers(t, "echo '"+managedSandbox+" paused'")
 	o, _ := h.supervised(t, execsup.Job{Argv: []string{"true"}})
-	if o.Failure == "" || len(h.execs(t)) != 0 {
-		t.Errorf("outcome %+v after %q, want not started", o, h.execs(t))
+	const want = "the command could not be started: sandbox is paused: resume it first"
+	if o.Failure != want || len(h.execs(t)) != 0 {
+		t.Errorf("outcome %+v after %q, want %q", o, h.execs(t), want)
 	}
 	t.Setenv("BRIG_RUNTIME", "hull")
 	t.Setenv("BRIG_RUNTIME_BIN", h.bin)
-	if _, err := execRuntime(managedSandbox, h.bin, pauseReadLimit); !errors.Is(err, wrap.ErrSandboxPaused) {
+	if _, err := execRuntime(t.Context(), managedSandbox, h.bin, pauseReadLimit); !errors.Is(err, wrap.ErrSandboxPaused) {
 		t.Errorf("err = %v, want the paused refusal", err)
 	}
 }
@@ -283,7 +284,7 @@ func TestAPauseReadThatDoesNotAnswerRefusesTheExec(t *testing.T) {
 	t.Setenv("BRIG_RUNTIME", "hull")
 	t.Setenv("BRIG_RUNTIME_BIN", h.bin)
 	const want = "cannot tell whether the sandbox is paused: no answer in 100ms"
-	if _, err := execRuntime(managedSandbox, h.bin, 100*time.Millisecond); err == nil || err.Error() != want {
+	if _, err := execRuntime(t.Context(), managedSandbox, h.bin, 100*time.Millisecond); err == nil || err.Error() != want {
 		t.Errorf("err = %v, want %q", err, want)
 	}
 }
