@@ -161,6 +161,30 @@ func TestSuperviseExecEndsTheCommandAtItsTimeout(t *testing.T) {
 	}
 }
 
+// psAnswers has h answer `ps` with the shell commands in answer.
+func (h fakeHull) psAnswers(t *testing.T, answer string) {
+	t.Helper()
+	b, err := os.ReadFile(h.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := strings.Replace(string(b), `[ "$1" = ps ] && exit 0`, `[ "$1" = ps ] && { `+answer+`; exit 0; }`, 1)
+	if err := os.WriteFile(h.bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The job's timeout is the command's: a pause read that takes longer than it
+// does not stop the command from starting, nor from reaching the timeout.
+func TestSuperviseExecTimesTheCommandAndNotThePauseRead(t *testing.T) {
+	h := newFakeHull(t)
+	h.psAnswers(t, "sleep 1.5")
+	o, _ := h.supervised(t, execsup.Job{Argv: []string{"sleep", "30"}, Timeout: time.Second})
+	if !o.TimedOut || o.ExitCode != 124 || o.Failure != "" {
+		t.Errorf("outcome %+v, want the timeout", o)
+	}
+}
+
 // Only a command that was not started is an error: execsup records that as not
 // started. One that ran and exited 0 on the signal is not one.
 func TestRunIntoFailsOnlyWhenNothingStarted(t *testing.T) {
@@ -239,24 +263,27 @@ func TestExecIsServedOnHullAlone(t *testing.T) {
 // A managed exec does not enter a paused sandbox.
 func TestAnExecInAPausedSandboxIsRefused(t *testing.T) {
 	h := newFakeHull(t)
-	script := "#!/bin/sh\n[ \"$1\" = ps ] && { echo '" + managedSandbox + " paused'; exit 0; }\n" +
-		"echo \"$*\" >> '" + h.calls + "'\n"
-	if err := os.WriteFile(h.bin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
+	h.psAnswers(t, "echo '"+managedSandbox+" paused'")
+	o, _ := h.supervised(t, execsup.Job{Argv: []string{"true"}})
+	if o.Failure == "" || len(h.execs(t)) != 0 {
+		t.Errorf("outcome %+v after %q, want not started", o, h.execs(t))
 	}
 	t.Setenv("BRIG_RUNTIME", "hull")
 	t.Setenv("BRIG_RUNTIME_BIN", h.bin)
-	rt, err := brigruntime.Detect()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = execInSandbox(t.Context(), rt, managedSandbox, execsup.Job{Argv: []string{"true"}}, nil)
-	if !errors.Is(err, wrap.ErrSandboxPaused) {
+	if _, err := execRuntime(managedSandbox, h.bin, pauseReadLimit); !errors.Is(err, wrap.ErrSandboxPaused) {
 		t.Errorf("err = %v, want the paused refusal", err)
 	}
-	for _, call := range h.execs(t) {
-		if strings.HasPrefix(call, "exec ") {
-			t.Errorf("hull ran %q", call)
-		}
+}
+
+// The job's timeout does not cover the pause read, so the read has a bound of
+// its own, and one that does not answer refuses the exec.
+func TestAPauseReadThatDoesNotAnswerRefusesTheExec(t *testing.T) {
+	h := newFakeHull(t)
+	h.psAnswers(t, "exec sleep 2")
+	t.Setenv("BRIG_RUNTIME", "hull")
+	t.Setenv("BRIG_RUNTIME_BIN", h.bin)
+	const want = "cannot tell whether the sandbox is paused: no answer in 100ms"
+	if _, err := execRuntime(managedSandbox, h.bin, 100*time.Millisecond); err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
 	}
 }

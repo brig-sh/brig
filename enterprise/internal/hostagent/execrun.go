@@ -4,9 +4,11 @@
 package hostagent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +28,10 @@ const ExecSupervisorCommand = "exec-supervisor"
 // SIGTERM before it is killed. It is under execsup.KillGrace, so the
 // supervisor sees hull gone before it gives up on it.
 const execEndDelay = 5 * time.Second
+
+// pauseReadLimit bounds the pause read of a managed exec, which comes before
+// the job's timeout starts and so is not bounded by it.
+const pauseReadLimit = 10 * time.Second
 
 // supervisorArgv is the command line of the supervisor of one exec: this
 // binary, the hidden subcommand, the exec's directory, the sandbox and the
@@ -66,20 +72,49 @@ func SuperviseExec(args []string) error {
 		return errors.New("the exec supervisor takes a directory, a sandbox and a hull binary")
 	}
 	dir, sandbox, bin := args[0], args[1], args[2]
-	return execsup.Run(context.Background(), dir, os.Stdin, func(ctx context.Context, job execsup.Job, out *os.File) (int, error) {
-		// The agent's hull, whatever this process was left of the settings
-		// that name it.
-		for name, value := range map[string]string{"BRIG_RUNTIME": "hull", "BRIG_RUNTIME_BIN": bin} {
-			if err := os.Setenv(name, value); err != nil {
-				return 0, err
-			}
-		}
-		rt, err := brigruntime.Detect()
-		if err != nil {
-			return 0, err
+	// The job is taken off the pipe first, so the agent, which writes it
+	// there, does not wait for the pause read.
+	input, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return errors.New("the exec supervisor cannot read the job")
+	}
+	// Ahead of execsup.Run, which starts the job's timeout: that time is the
+	// command's alone. A refusal is returned from the exec, so that it is
+	// recorded as a command that was not started.
+	rt, refused := execRuntime(sandbox, bin, pauseReadLimit)
+	return execsup.Run(context.Background(), dir, bytes.NewReader(input), func(ctx context.Context, job execsup.Job, out *os.File) (int, error) {
+		if refused != nil {
+			return 0, refused
 		}
 		return execInSandbox(ctx, rt, sandbox, job, out)
 	})
+}
+
+// execRuntime is the runtime an exec of sandbox runs on, the hull at bin. It
+// is an error when the sandbox is paused, or when that is not known within
+// limit.
+func execRuntime(sandbox, bin string, limit time.Duration) (brigruntime.Runtime, error) {
+	// The agent's hull, whatever this process was left of the settings that
+	// name it.
+	for name, value := range map[string]string{"BRIG_RUNTIME": "hull", "BRIG_RUNTIME_BIN": bin} {
+		if err := os.Setenv(name, value); err != nil {
+			return nil, err
+		}
+	}
+	rt, err := brigruntime.Detect()
+	if err != nil {
+		return nil, err
+	}
+	// The read takes no context, so one past limit is left behind. Its `ps`
+	// is not killed, and may outlive this process.
+	read := make(chan error, 1)
+	go func() { read <- wrap.PausedRefusal(rt, sandbox) }()
+	select {
+	case err := <-read:
+		return rt, err
+	case <-time.After(limit):
+		return nil, fmt.Errorf("cannot tell whether the sandbox is paused: no answer in %v", limit)
+	}
 }
 
 // execInSandbox runs job in sandbox through hull, with the command's stdout
@@ -94,9 +129,6 @@ func execInSandbox(ctx context.Context, rt brigruntime.Runtime, sandbox string, 
 	// process's own streams, deaf to ctx.
 	if rt.Kind() != "hull" {
 		return 0, fmt.Errorf("exec is not supported on %s", rt.Kind())
-	}
-	if err := wrap.PausedRefusal(rt, sandbox); err != nil {
-		return 0, err
 	}
 	argv := job.Argv
 	if job.Script != "" {
