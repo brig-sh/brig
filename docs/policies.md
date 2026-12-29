@@ -992,9 +992,8 @@ The guest gets `BRIG_GCP_URL`, `BRIG_GCP_TOKEN`, one
 bound route that names one of these, or any other
 `CLOUDSDK_API_ENDPOINT_OVERRIDES_` variable. gcloud reads its access token
 from a file, not from a variable. Brig writes the session token to
-`/brig/gcp/token`, owned by the guest user (root when the guest has no
-account of that name) and mode `0600`, and sets
-`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` to that path, so gcloud in the guest works
+`/brig/gcp/token`, owned by the user the agent runs as and mode `0600`, and
+sets `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` to that path, so gcloud in the guest works
 with no setup. Tools that read the token themselves still get
 `BRIG_GCP_TOKEN`. A run whose profile or `BRIG_FORWARD_ENV` sets
 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` is refused, as below.

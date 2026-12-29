@@ -183,6 +183,13 @@ case "$verb" in
       cat "$(cat "$STUB_STATE.share")/.brig-workspace" 2>/dev/null || :
       exit 0
     fi
+    # Who the image runs as, which brig asks before it hands anything over.
+    # Not root, so a check can tell the answer from a guess: every guest home
+    # here is /root.
+    if [ "$1" = sh ] && case "${3:-}" in *'u=$(id -u'*) true ;; *) false ;; esac; then
+      printf '1000:1000\n'
+      exit 0
+    fi
     # The plugin installer, which says how it went in its last line.
     if [ "$1" = sh ] && case "${3:-}" in *.brig-plugins*) true ;; *) false ;; esac; then
       printf 'env-plugin:%s|%s|%s\n' "${6:-}" "${7:-}" "${8:-}" >> "$STUB_LOG"
@@ -746,10 +753,16 @@ grep '^argv: run ' "$STUB_LOG" | grep -q -- ':/work' \
   && bad "a projectDir: none run shared a directory at /work -- got: $(grep '^argv: run' "$STUB_LOG")" \
   || ok "a projectDir: none run shares nothing at /work"
 # The script is several lines, and its last carries the arguments: the path
-# and the guest user.
-grep -qF 'chown -h -- "$2" "$1" sh /work root' "$STUB_LOG" \
+# and the user the image runs as.
+grep -qF 'chown -h -- "$2" "$1" sh /work 1000:1000' "$STUB_LOG" \
   && ok "a projectDir: none run creates /work in the sandbox" \
   || bad "a projectDir: none run creates /work -- got: $(grep '^argv: exec' "$STUB_LOG")"
+# As the image's own user: an exec with -u would answer for that user instead.
+asked="$(grep '^argv: exec .*id -u' "$STUB_LOG")"
+case "$asked" in
+  *" -u root "*|"") bad "brig asks the guest who the image runs as -- got: $asked" ;;
+  *) ok "brig asks the guest who the image runs as" ;;
+esac
 grep -q "^PROJECT .*/work (in the sandbox's root filesystem, no host directory; deleted when the sandbox stops)" "$WORK/guestproj.out" \
   && ok "the envelope names /work in the sandbox" \
   || bad "the envelope names /work in the sandbox -- got: $(cat "$WORK/guestproj.out")"

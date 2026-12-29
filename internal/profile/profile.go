@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // Kind is what sort of workload a profile is, and decides what brig does with
@@ -275,12 +276,15 @@ func (p Profile) Denied(name string) bool {
 // GuestUser is the guest account the home directory belongs to, derived from
 // GuestHome so a profile states it once.
 //
-// Only meaningful for a profile whose workspace IS the home directory. The
-// ubuntu profile mounts at /root/work, so this reads "work" for it; nothing
-// consumes it there, and anything that starts to should take the account from
-// the image instead.
+// It is a reading of a path and not the account the agent runs as, which is
+// the image's USER: ubuntu mounts at /root/work, so this reads "work" for it,
+// and that image has no such account. Whatever hands the agent a file asks the
+// guest instead. Only for a gui profile, whose agent the image starts itself,
+// does it ask about this account: see guestOwner in internal/wrap.
 func (p Profile) GuestUser() string {
-	h := p.GuestHome
+	// A trailing slash is taken by everything else that reads GuestHome, and
+	// would leave no name here.
+	h := strings.TrimRight(p.GuestHome, "/")
 	for i := len(h) - 1; i >= 0; i-- {
 		if h[i] == '/' {
 			return h[i+1:]

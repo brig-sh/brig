@@ -22,7 +22,7 @@ func TestDeliveryCreatesTheGuestProject(t *testing.T) {
 	}
 }
 
-// The agent runs as the profile's user, and /work is where it clones.
+// The agent runs as the image's user, and /work is where it clones.
 func TestDeliveryHandsTheGuestProjectToTheGuestUser(t *testing.T) {
 	g := newGuestFake()
 	c := deliveryConfig(t, g)
@@ -30,8 +30,8 @@ func TestDeliveryHandsTheGuestProjectToTheGuestUser(t *testing.T) {
 	if err := c.deliverSecretFiles(); err != nil {
 		t.Fatalf("deliverSecretFiles: %v", err)
 	}
-	if got := ownerOf(g.files["/work"]); got != "x" {
-		t.Errorf("/work is owned by %s, want the guest user x", got)
+	if got := ownerOf(g.files["/work"]); got != testGuestOwner {
+		t.Errorf("/work is owned by %s, want the guest user %s", got, testGuestOwner)
 	}
 }
 

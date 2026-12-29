@@ -200,6 +200,9 @@ func TestGuestUser(t *testing.T) {
 		"/home/agent": "agent",
 		"/root":       "root",
 		"/root/work":  "work",
+		// Validate takes a trailing slash, and so must this.
+		"/home/agent/": "agent",
+		"/":            "",
 	} {
 		if got := (Profile{GuestHome: home}).GuestUser(); got != want {
 			t.Errorf("GuestUser() for %q = %q, want %q", home, got, want)

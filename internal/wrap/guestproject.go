@@ -14,8 +14,8 @@ func guestProjectLine(guest string) string {
 	return guest + " (in the sandbox's root filesystem, no host directory; deleted when the sandbox stops)"
 }
 
-// guestProjectScript makes $1 a directory owned by $2, and refuses a $1 that
-// is a link or anything but a directory.
+// guestProjectScript makes $1 a directory owned by $2, a uid:gid, and refuses
+// a $1 that is a link or anything but a directory.
 //
 // It runs as root on every command, the running path included. Under a root
 // guest the agent can replace /work between two commands. Following a link
@@ -40,7 +40,11 @@ func (c *Config) ensureGuestProject() error {
 	if !c.ProjectOnGuest {
 		return nil
 	}
-	out, err := c.guestOutput("sh", "-c", guestProjectScript, "sh", guestProjectRoot, c.Profile.GuestUser())
+	owner, err := c.guestOwner()
+	if err != nil {
+		return err
+	}
+	out, err := c.guestOutput("sh", "-c", guestProjectScript, "sh", guestProjectRoot, owner)
 	if err == nil {
 		return nil
 	}

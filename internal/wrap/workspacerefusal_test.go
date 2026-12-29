@@ -48,9 +48,12 @@ func (r *identityRuntime) Run(spec runtime.RunSpec) error {
 }
 
 // Output runs the marker read on this machine, pointed at the directory the
-// guest mounts. Every other command is a delivery into the guest, which this
-// test does not look at, and it succeeds.
+// guest mounts, and answers who the image runs as. Every other command is a
+// delivery into the guest, which this test does not look at, and it succeeds.
 func (r *identityRuntime) Output(spec runtime.ExecSpec) (string, error) {
+	if spec.Cmd[len(spec.Cmd)-1] == guestOwnerScript {
+		return testGuestOwner + "\n", nil
+	}
 	argv := make([]string, len(spec.Cmd))
 	read := false
 	for i, arg := range spec.Cmd {

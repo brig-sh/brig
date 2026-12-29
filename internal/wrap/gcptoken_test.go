@@ -16,6 +16,9 @@ import (
 const gcpSessionToken = "gcp-session-token-value"
 
 func gcpTokenConfig(g *caGuest, home string) *Config {
+	if g.owner == "" {
+		g.owner = testGuestOwner
+	}
 	return &Config{Runtime: g, VMName: "brig-a", Profile: profile.Profile{GuestHome: home}, gcpToken: gcpSessionToken}
 }
 
@@ -25,11 +28,16 @@ func gcpTokenConfig(g *caGuest, home string) *Config {
 // held once it is.
 func TestTheGCPTokenFileHoldsTheSessionToken(t *testing.T) {
 	for _, c := range []struct{ home, owner string }{
-		{"/home/agent", "agent"},
-		{"/root", "root"},
-		{"", "root"},
+		{"/home/agent", "1000:1000"},
+		// An image that runs as another user than the home suggests, both
+		// ways, and a home whose last element is no account.
+		{"/home/agent", "0:0"},
+		{"/root", "1000:1000"},
+		{"/root", "0:0"},
+		{"/root/work", "0:0"},
+		{"", "0:0"},
 	} {
-		g := &caGuest{files: map[string]string{}}
+		g := &caGuest{files: map[string]string{}, owner: c.owner}
 		cfg := gcpTokenConfig(g, c.home)
 		if err := cfg.deliverSecretFiles(); err != nil {
 			t.Fatal(err)
@@ -97,8 +105,8 @@ func TestTheGCPTokenFileIsReplacedWhole(t *testing.T) {
 		if len(g.files) != 1 || g.files[injector.GuestGCPTokenPath] != token {
 			t.Fatalf("after delivery %d the guest holds %v, want the new token alone and whole", i, g.files)
 		}
-		if got := g.owners[injector.GuestGCPTokenPath]; got != "agent|600" {
-			t.Errorf("after delivery %d %s is %q, want agent|600", i, injector.GuestGCPTokenPath, got)
+		if got := g.owners[injector.GuestGCPTokenPath]; got != testGuestOwner+"|600" {
+			t.Errorf("after delivery %d %s is %q, want %s|600", i, injector.GuestGCPTokenPath, got, testGuestOwner)
 		}
 	}
 	if len(temps) < 2 || temps[0] == temps[len(temps)-1] {
@@ -180,8 +188,8 @@ func TestAGCPRunPointsGCloudAtTheTokenFile(t *testing.T) {
 
 // The create script is run as root in a user namespace, so it can chown, and
 // with the guest's sh. The file it leaves is 0600 and empty, owned by the
-// account named when the guest has it and by root when it has not, as on the
-// ubuntu profile, whose home /root/work names no account. A link planted at
+// uid:gid named. An owner it cannot give the file to stops it, so the token
+// never goes into a file that is another account's. A link planted at
 // the directory is refused and nothing is made where it points, and a link
 // planted at the file is replaced, never written through. It is skipped where
 // an unprivileged user namespace is not allowed.
@@ -197,37 +205,39 @@ func TestTheGCPTokenCreateScriptLeavesTheFileToItsOwner(t *testing.T) {
 		return string(out), err
 	}
 	look := func(p string) string {
-		out, err := exec.Command("unshare", "-r", "stat", "-c", "%U|%a|%s", p).CombinedOutput()
+		out, err := exec.Command("unshare", "-r", "stat", "-c", "%u:%g|%a|%s", p).CombinedOutput()
 		if err != nil {
 			t.Fatalf("stat %s: %v %s", p, err, out)
 		}
 		return strings.TrimSpace(string(out))
 	}
-	for _, owner := range []string{"root", "no-such-brig-account"} {
-		base := t.TempDir()
-		dir := filepath.Join(base, "gcp")
-		file := filepath.Join(dir, "token.x.new")
-		if out, err := run(dir, file, owner); err != nil {
-			t.Fatalf("%s: script = %v %q", owner, err, out)
-		}
-		if got := look(file); got != "root|600|0" {
-			t.Errorf("%s: the file is %q, want root|600|0", owner, got)
-		}
-		if got := look(dir); !strings.HasPrefix(got, "root|755|") {
-			t.Errorf("%s: the directory is %q, want root|755", owner, got)
-		}
+	base := t.TempDir()
+	dir := filepath.Join(base, "gcp")
+	file := filepath.Join(dir, "token.x.new")
+	if out, err := run(dir, file, "0:0"); err != nil {
+		t.Fatalf("script = %v %q", err, out)
+	}
+	if got := look(file); got != "0:0|600|0" {
+		t.Errorf("the file is %q, want 0:0|600|0", got)
+	}
+	if got := look(dir); !strings.HasPrefix(got, "0:0|755|") {
+		t.Errorf("the directory is %q, want 0:0|755", got)
+	}
+	// The namespace maps no uid but 0, so this chown fails.
+	if out, err := run(dir, file, "1000:1000"); err == nil {
+		t.Errorf("the script went on past an owner it could not set: %q", out)
 	}
 
-	base := t.TempDir()
+	base = t.TempDir()
 	outside := filepath.Join(base, "outside")
 	if err := os.Mkdir(outside, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(base, "gcp")
+	dir = filepath.Join(base, "gcp")
 	if err := os.Symlink(outside, dir); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := run(dir, filepath.Join(dir, "token.x.new"), "root"); err == nil || !strings.Contains(out, "is a link") {
+	if out, err := run(dir, filepath.Join(dir, "token.x.new"), "0:0"); err == nil || !strings.Contains(out, "is a link") {
 		t.Errorf("a linked directory: script = %v %q, want it refused", err, out)
 	}
 	if ents, _ := os.ReadDir(outside); len(ents) != 0 {
@@ -243,11 +253,11 @@ func TestTheGCPTokenCreateScriptLeavesTheFileToItsOwner(t *testing.T) {
 	if err := os.WriteFile(target, []byte("untouched"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	file := filepath.Join(dir, "token.x.new")
+	file = filepath.Join(dir, "token.x.new")
 	if err := os.Symlink(target, file); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := run(dir, file, "root"); err != nil {
+	if out, err := run(dir, file, "0:0"); err != nil {
 		t.Fatalf("a linked file: script = %v %q", err, out)
 	}
 	if fi, err := os.Lstat(file); err != nil || !fi.Mode().IsRegular() {

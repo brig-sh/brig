@@ -255,6 +255,8 @@ type caGuest struct {
 	// owners holds the owner and mode of each file gcpTokenCreateScript
 	// made, as "owner|mode", and follows it through a rename.
 	owners map[string]string
+	// owner is what the guest answers guestOwnerScript.
+	owner string
 }
 
 func (g *caGuest) Kind() string { return "hull" }
@@ -262,6 +264,9 @@ func (g *caGuest) MaxFeed() int { return 256 }
 
 func (g *caGuest) Output(spec runtime.ExecSpec) (string, error) {
 	g.argv = append(g.argv, strings.Join(spec.Cmd, "\x00"))
+	if spec.User == "" && spec.Cmd[2] == guestOwnerScript {
+		return g.owner + "\n", nil
+	}
 	if spec.User != guestRootUser {
 		return "", fmt.Errorf("ran %q as %q", spec.Cmd, spec.User)
 	}
