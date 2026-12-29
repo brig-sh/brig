@@ -8,8 +8,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/brig-sh/brig/internal/report"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
@@ -285,8 +288,8 @@ func TestReportOfAPausedSandbox(t *testing.T) {
 	}
 }
 
-// brig report is how a broken runtime is diagnosed: a pause read that fails is
-// said, and the guest is asked as it was before.
+// A sandbox whose pause cannot be read may be paused. With no VM status to say
+// it is running, the report says why and asks the guest nothing.
 func TestReportWithAPauseStateItCannotRead(t *testing.T) {
 	rt := &pauseReportRuntime{reportRuntime: reportRuntime{runningErr: errors.New("cannot list")},
 		err: errors.New("cannot connect to the daemon")}
@@ -300,7 +303,79 @@ func TestReportWithAPauseStateItCannotRead(t *testing.T) {
 	if !strings.Contains(string(text), want) {
 		t.Errorf("the report does not say %q:\n%s", want, text)
 	}
-	if rt.asked == 0 {
-		t.Error("the guest was not probed")
+	const skipped = "nothing was asked of the guest: pause state unknown, the runtime said: cannot connect"
+	if !strings.Contains(string(text), skipped) {
+		t.Errorf("the report does not say %q:\n%s", skipped, text)
+	}
+	if rt.asked != 0 {
+		t.Errorf("asked the guest %d times", rt.asked)
+	}
+}
+
+// hungRuntime does not answer what it is asked about a sandbox until release
+// is closed. With up set it does say that the sandbox runs.
+type hungRuntime struct {
+	reportRuntime
+	up           bool
+	release      chan struct{}
+	pausedCalled atomic.Int32
+}
+
+func (r *hungRuntime) Running(string) (bool, error) {
+	if !r.up {
+		<-r.release
+	}
+	return true, nil
+}
+
+func (r *hungRuntime) Paused(string) (bool, error) {
+	r.pausedCalled.Add(1)
+	<-r.release
+	return false, nil
+}
+
+// The two questions share one deadline, so a hung runtime costs it once and
+// counts as one timeout.
+func TestReportAsksAHungRuntimeUnderOneDeadline(t *testing.T) {
+	const deadline = 500 * time.Millisecond
+	swap(t, &reportStateTimeout, deadline)
+	const want = "the runtime did not answer within 500ms"
+	for name, tc := range map[string]struct {
+		up          bool
+		pausedCalls int32
+	}{
+		"nothing answers":      {false, 0},
+		"only running answers": {true, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := &hungRuntime{up: tc.up, release: make(chan struct{})}
+			t.Cleanup(func() { close(rt.release) })
+
+			var in report.Input
+			start := time.Now()
+			reportState(&in, rt, "brig-claude-code")
+			if took := time.Since(start); took < deadline || took >= 2*deadline {
+				t.Errorf("took %s, want about %s", took, deadline)
+			}
+			if in.TimedOut != 1 {
+				t.Errorf("TimedOut = %d, want 1", in.TimedOut)
+			}
+			if in.Running != tc.up || (in.RunningUnknown == "") != tc.up || in.PauseUnknown != want {
+				t.Errorf("running %v, unknown %q, pause unknown %q", in.Running, in.RunningUnknown, in.PauseUnknown)
+			}
+			if n := rt.pausedCalled.Load(); n != tc.pausedCalls {
+				t.Errorf("asked about the pause %d times, want %d", n, tc.pausedCalls)
+			}
+
+			reportHost(t, &wrap.Config{VMName: "brig-claude-code", Network: "shared"}, rt)
+			_, path := runReport(t, "claude")
+			text, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(text), "timed out     1 steps\n") {
+				t.Errorf("the report does not count one timeout:\n%s", text)
+			}
+		})
 	}
 }
