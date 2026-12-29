@@ -51,6 +51,10 @@ func hostFactReaders() factReaders {
 // binary is asked again, when the file has not changed.
 const versionRefresh = time.Hour
 
+// versionRetry is how long after a failed probe the binary is asked again. The
+// wait doubles with each failure that follows, up to versionRefresh.
+const versionRetry = time.Minute
+
 // maxOSVersion is the most characters of a release string that are sent.
 const maxOSVersion = 64
 
@@ -73,6 +77,7 @@ type hostFacts struct {
 	version string        // the runtime's version, or "" when none was read
 	asked   runtimeBinary // the binary last asked
 	askedAt time.Time     // when; zero before the first time
+	retry   time.Duration // the wait after a failed probe, or 0 after one that answered
 }
 
 // binary is the runtime's binary when it may be run. Only an absolute path is:
@@ -87,7 +92,9 @@ func (h *hostFacts) binary() (string, bool) {
 
 // refresh asks the runtime for its version when it was never asked, when
 // versionRefresh has passed, or when the binary's path, size or modification
-// time changed. It waits for the answer.
+// time changed. A probe that fails leaves the version of an unchanged binary as
+// it was, and is tried again sooner, from versionRetry on. It waits for the
+// answer.
 func (h *hostFacts) refresh(now time.Time) {
 	bin, ok := h.binary()
 	if !ok {
@@ -99,23 +106,30 @@ func (h *hostFacts) refresh(now time.Time) {
 		seen.size, seen.mtime = fi.Size(), fi.ModTime().UnixNano()
 	}
 	h.mu.Lock()
-	if !h.askedAt.IsZero() && seen == h.asked && now.Sub(h.askedAt) < versionRefresh {
+	wait := versionRefresh
+	if h.retry > 0 {
+		wait = h.retry
+	}
+	if !h.askedAt.IsZero() && seen == h.asked && now.Sub(h.askedAt) < wait {
 		h.mu.Unlock()
 		return
 	}
 	if seen != h.asked {
-		h.version = "" // it was another binary's
+		h.version, h.retry = "", 0 // they were another binary's
 	}
 	h.asked, h.askedAt = seen, now
 	h.mu.Unlock()
-	// Only the version word is kept, never the rest of the output.
-	version := ""
-	if out, err := h.readers.runtimeVersion(bin); err == nil {
-		version = brigruntime.VersionToken(out)
-	}
+	out, err := h.readers.runtimeVersion(bin)
 	h.mu.Lock()
-	h.version = version
-	h.mu.Unlock()
+	defer h.mu.Unlock()
+	if err != nil {
+		// A loaded host can time a probe out, which says nothing new about
+		// the binary.
+		h.retry = min(max(2*h.retry, versionRetry), versionRefresh)
+		return
+	}
+	// Only the version word is kept, never the rest of the output.
+	h.version, h.retry = brigruntime.VersionToken(out), 0
 }
 
 // watch refreshes at once and then each interval, until ctx ends.
