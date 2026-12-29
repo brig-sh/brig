@@ -6,10 +6,15 @@ package hostagent
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
@@ -42,36 +47,134 @@ func hostFactReaders() factReaders {
 	}
 }
 
-// read gathers the facts of this host and of rt, the runtime the agent found,
-// or nil. What cannot be read is left out.
-func (f factReaders) read(rt sandboxRuntime) controlroom.HostFacts {
+// versionRefresh is the longest the runtime's version is kept before its
+// binary is asked again, when the file has not changed.
+const versionRefresh = time.Hour
+
+// maxOSVersion is the most characters of a release string that are sent.
+const maxOSVersion = 64
+
+// runtimeBinary is what tells one runtime binary from another without running
+// it.
+type runtimeBinary struct {
+	path        string
+	size, mtime int64
+}
+
+// hostFacts holds the facts of a host and of its runtime. Asking the runtime
+// for its version starts a process, which can take seconds or wedge, so
+// refresh does that away from the agent's loop, and read, which the loop
+// calls, only takes what refresh left.
+type hostFacts struct {
+	readers factReaders
+	rt      sandboxRuntime // the runtime the agent found, or nil
+
+	mu      sync.Mutex
+	version string        // the runtime's version, or "" when none was read
+	asked   runtimeBinary // the binary last asked
+	askedAt time.Time     // when; zero before the first time
+}
+
+// binary is the runtime's binary when it may be run. Only an absolute path is:
+// a relative one would be looked up from wherever the agent happens to stand.
+func (h *hostFacts) binary() (string, bool) {
+	named, ok := h.rt.(interface{ Bin() string })
+	if !ok || !filepath.IsAbs(named.Bin()) {
+		return "", false
+	}
+	return named.Bin(), true
+}
+
+// refresh asks the runtime for its version when it was never asked, when
+// versionRefresh has passed, or when the binary's path, size or modification
+// time changed. It waits for the answer.
+func (h *hostFacts) refresh(now time.Time) {
+	bin, ok := h.binary()
+	if !ok {
+		return
+	}
+	seen := runtimeBinary{path: bin}
+	// A binary that cannot be read is asked all the same, and does not answer.
+	if fi, err := os.Stat(bin); err == nil {
+		seen.size, seen.mtime = fi.Size(), fi.ModTime().UnixNano()
+	}
+	h.mu.Lock()
+	if !h.askedAt.IsZero() && seen == h.asked && now.Sub(h.askedAt) < versionRefresh {
+		h.mu.Unlock()
+		return
+	}
+	if seen != h.asked {
+		h.version = "" // it was another binary's
+	}
+	h.asked, h.askedAt = seen, now
+	h.mu.Unlock()
+	// Only the version word is kept, never the rest of the output.
+	version := ""
+	if out, err := h.readers.runtimeVersion(bin); err == nil {
+		version = brigruntime.VersionToken(out)
+	}
+	h.mu.Lock()
+	h.version = version
+	h.mu.Unlock()
+}
+
+// watch refreshes at once and then each interval, until ctx ends.
+func (h *hostFacts) watch(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		h.refresh(time.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// read gathers the facts of this host and of its runtime. It starts no
+// process. What cannot be read is left out.
+func (h *hostFacts) read() controlroom.HostFacts {
+	f := h.readers
 	facts := controlroom.HostFacts{
 		BrigVersion: f.version,
 		OS:          f.os,
 		Arch:        f.arch,
 		CPUs:        f.cpus,
 		MemoryMB:    f.memory() >> 20,
+		OSVersion:   cleanOSVersion(f.osVersion()),
 	}
-	if v := f.osVersion(); utf8.ValidString(v) {
-		facts.OSVersion = v
-	}
-	named, ok := rt.(interface {
-		Kind() string
-		Bin() string
-	})
+	named, ok := h.rt.(interface{ Kind() string })
 	if !ok {
 		return facts
 	}
 	facts.Runtime = &controlroom.HostRuntime{Kind: named.Kind()}
-	// Only an absolute path is run: a relative one would be looked up from
-	// wherever the agent happens to stand. Only the version word is sent,
-	// never the rest of the output.
-	if bin := named.Bin(); filepath.IsAbs(bin) {
-		if out, err := f.runtimeVersion(bin); err == nil {
-			facts.Runtime.Version = brigruntime.VersionToken(out)
-		}
-	}
+	h.mu.Lock()
+	facts.Runtime.Version = h.version
+	h.mu.Unlock()
 	return facts
+}
+
+// cleanOSVersion bounds a release string, which on Linux is text an
+// administrator can edit: its first line, printable characters only, and at
+// most maxOSVersion of them. One that is not UTF-8 is left out.
+func cleanOSVersion(v string) string {
+	if !utf8.ValidString(v) {
+		return ""
+	}
+	if i := strings.IndexAny(v, "\r\n\u2028\u2029"); i >= 0 {
+		v = v[:i]
+	}
+	v = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, v))
+	if r := []rune(v); len(r) > maxOSVersion {
+		v = strings.TrimSpace(string(r[:maxOSVersion]))
+	}
+	return v
 }
 
 // memTotal is the MemTotal of a /proc/meminfo, in bytes, or 0.
