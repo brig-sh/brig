@@ -88,8 +88,8 @@ func SuperviseExec(args []string) error {
 }
 
 // execRuntime is the runtime an exec of sandbox runs on, the hull at bin. It
-// is an error when the sandbox is paused, when that is not known within limit,
-// or when ctx ends first.
+// is an error when the sandbox is paused, and when the runtime is not found
+// and the pause state read within limit, or before ctx ends.
 func execRuntime(ctx context.Context, sandbox, bin string, limit time.Duration) (brigruntime.Runtime, error) {
 	// The agent's hull, whatever this process was left of the settings that
 	// name it.
@@ -98,17 +98,24 @@ func execRuntime(ctx context.Context, sandbox, bin string, limit time.Duration) 
 			return nil, err
 		}
 	}
-	rt, err := brigruntime.Detect()
-	if err != nil {
-		return nil, err
+	// Neither the detection nor the read takes a context, so one that is given
+	// up on leaves this goroutine, and the hull it asked, behind. That is
+	// fine here: the supervisor exits, and the goroutine ends with it.
+	type found struct {
+		rt  brigruntime.Runtime
+		err error
 	}
-	// The read takes no context, so one that is given up on is left behind.
-	// Its `ps` is not killed, and may outlive this process.
-	read := make(chan error, 1)
-	go func() { read <- wrap.PausedRefusal(rt, sandbox) }()
+	answered := make(chan found, 1)
+	go func() {
+		rt, err := brigruntime.Detect()
+		if err == nil {
+			err = wrap.PausedRefusal(rt, sandbox)
+		}
+		answered <- found{rt, err}
+	}()
 	select {
-	case err := <-read:
-		return rt, err
+	case a := <-answered:
+		return a.rt, a.err
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
 	case <-time.After(limit):

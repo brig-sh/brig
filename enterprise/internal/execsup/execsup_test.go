@@ -574,17 +574,22 @@ func runPreStart(t *testing.T, before PreStart) (Outcome, bool) {
 // A Stop's SIGTERM that comes during a PreStart is caught, ends its context,
 // and is recorded as a command that was not started.
 func TestASigtermDuringAPreStartIsRecordedAsNotStarted(t *testing.T) {
+	cancelled := false
 	o, ran := runPreStart(t, func(ctx context.Context) error {
 		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 			return err
 		}
 		select {
 		case <-ctx.Done():
+			cancelled = true
 			return context.Cause(ctx)
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Second):
 			return errors.New("the signal did not end the context")
 		}
 	})
+	if !cancelled {
+		t.Error("the stop did not end the PreStart's context")
+	}
 	if ran || o.Killed || o.TimedOut || o.ExitCode != -1 || o.Failure != failNotStarted {
 		t.Errorf("outcome %+v, ran %v; want not started", o, ran)
 	}
