@@ -121,6 +121,12 @@ type Config struct {
 	LockWait time.Duration
 	// lockHeld is set while this command holds the sandbox lock.
 	lockHeld bool
+	// claim is the lock of a run that requires a new session, until
+	// EnsureRunning takes it over. mustBeNew stays set. See ClaimNew.
+	claim     *sandboxLock
+	mustBeNew bool
+	// known is set when Load found a session here. See sessionExists.
+	known bool
 	// legacyHome is the ~/brig directory an older release would have used for
 	// this session, or "" when there is none. See ephemeralNotice.
 	legacyHome string
@@ -1238,6 +1244,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		EphemeralHome:  ephemeral,
 		legacyHome:     legacyHome,
 		homeRemembered: remembered,
+		known:          knownSandbox,
 		homeGiven:      given,
 		VMName:         vmName,
 		Image:          firstNonEmpty(o.Image, env.String("IMAGE", t.Image)),

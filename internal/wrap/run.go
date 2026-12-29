@@ -339,6 +339,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			"refusing to start a second one over it: %w", c.VMName, err)
 	}
 	if running {
+		// The claim found no sandbox, and no brig command of this build could
+		// boot one since. The runtime's own command line could.
+		if c.mustBeNew {
+			return c.existsError()
+		}
 		// The boot the checks below are about.
 		checked := recordedBoot(c.VMName)
 		if c.netRecovery == networkAbsent {

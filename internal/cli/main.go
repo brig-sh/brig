@@ -135,6 +135,8 @@ flags (before the agent's own arguments; -- ends brig's parsing):
       --home PATH        host directory to mount as the guest home
       --no-project       with run or plan: this session's project is not
                          mounted, whatever it ran with last
+      --new              with run: start a new session, and refuse with exit 9
+                         when it exists
       --mem MB           guest memory
       --cpus N           guest vCPUs
   -d, --detach           with run: start the sandbox and exit
@@ -737,6 +739,15 @@ func dispatch(args []string) error {
 		return usagef("--no-project belongs to `brig run` and `brig plan`, not `brig %s`. "+
 			"A session runs without its project from the next `brig run --no-project` onwards", verb)
 	}
+	// A verb that ignored --new would do to an existing session what the line
+	// asked not to.
+	if opts.fresh && verb != "run" {
+		return usagef("--new goes with `brig run`, not `brig %s`", verb)
+	}
+	if opts.fresh && opts.recreate {
+		return usagef("--new and --recreate ask for different things: --new refuses a session that " +
+			"exists, and --recreate boots one again; drop one")
+	}
 	if err := rejectTail(verb, tail); err != nil {
 		return err
 	}
@@ -891,6 +902,14 @@ func dispatch(args []string) error {
 		jsonRun.sandbox = cfg.VMName
 		// A program reads a --json run, so it gets no progress line.
 		cfg.NoSpinner = true
+	}
+	// Ahead of everything below that reads or writes the session: a run that
+	// requires a new one leaves one that exists as it is.
+	if opts.fresh {
+		if err := cfg.ClaimNew(); err != nil {
+			return err
+		}
+		defer cfg.ReleaseNew()
 	}
 	// Ahead of the .git look, which is recorded, and of BuildEnv, which writes
 	// to the guest home: a paused sandbox is left exactly as it is. A pause read
@@ -1162,7 +1181,9 @@ type options struct {
 	load      wrap.Options
 	nameGiven bool
 	detach    bool
-	offline   bool
+	// fresh is --new: start the session, and refuse one that exists.
+	fresh   bool
+	offline bool
 	// tty and noTTY are --tty and --no-tty. parse refuses the two together
 	// and leaves the answer in ttyMode.
 	tty, noTTY bool
@@ -1309,6 +1330,9 @@ var brigFlags = []struct {
 	// value: a directory is what the positional says, and this says the
 	// absence of one.
 	{long: "no-project", position: posRun, runOnly: true},
+	// --new requires that the run starts the session, and refuses one that
+	// exists. See wrap.Config.ClaimNew.
+	{long: "new", position: posRun, runOnly: true},
 	{long: "detach", short: "d", position: posRun, runOnly: true},
 	{long: "skills", position: posRun},
 	{long: "network", value: true, position: posRun},
@@ -2171,6 +2195,7 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 		{"skills", "", func(n string) { fs.BoolVar(&o.load.Skills, n, false, "") }},
 		// Run this session with no project, whatever it ran with last.
 		{"no-project", "", func(n string) { fs.BoolVar(&o.load.NoProject, n, false, "") }},
+		{"new", "", func(n string) { fs.BoolVar(&o.fresh, n, false, "") }},
 		// The posture this run takes: shared or offline. Refused by name later
 		// if it is neither, in the one place every source of it is resolved.
 		{"network", "", func(n string) { fs.StringVar(&o.load.Network, n, "", "") }},

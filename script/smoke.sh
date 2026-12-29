@@ -4524,10 +4524,39 @@ case "$rc:$out" in
     fi ;;
   *) bad "an edit to a policy the Brigfile names is a run the approval does not cover -- got $rc: $out" ;;
 esac
+# The session is there, so a run that requires a new one is refused before it
+# asks for an approval, and touches nothing.
+: > "$STUB_LOG"
+out="$(cd "$rproj" && "${bf_tgt[@]}" run --target dev -d --new < /dev/null 2>&1)"; rc=$?
+if [ "$rc" = 9 ] && ! grep -q '^argv: \(run\|rm\|stop\)' "$STUB_LOG"; then
+  ok "run --target --new refuses a session that exists with 9 and leaves it as it is"
+else
+  bad "run --target --new refuses a session that exists with 9 -- got $rc: $out $(cat "$STUB_LOG")"
+fi
 "${bf_tgt[@]}" rm --target dev -f "$rproj/Brigfile" > /dev/null 2>&1
 grep -q 'brig--dev-' "$WORK/bf-tgt/approvals.json" 2>/dev/null \
   && bad "rm --target left the approval: $(cat "$WORK/bf-tgt/approvals.json")" \
   || ok "rm --target drops the approval of the session"
+
+# run --new starts a session once: of two at the same time one boots it, and
+# the next is refused. The stub's boot takes a moment, so the two overlap.
+new=(env BRIG_STATE_DIR="$WORK/new-state" STUB_STATE="$WORK/new-instance" BRIG_GATEWAY_DIR="$WORK/new-gw" "$WORK/brig")
+: > "$STUB_LOG"
+"${new[@]}" run --new -d claude@once > "$WORK/new1.out" 2>&1 & new1=$!
+"${new[@]}" run --new -d claude@once > "$WORK/new2.out" 2>&1 & new2=$!
+wait "$new1"; rc1=$?
+wait "$new2"; rc2=$?
+case "$rc1 $rc2" in
+  "0 9"|"9 0")
+    [ "$(grep -c '^argv: run.*brig-claude-code-once' "$STUB_LOG")" = 1 ] \
+      && ok "of two runs with --new one boots the session, and the other exits 9" \
+      || bad "two runs with --new booted more than once: $(grep '^argv: run' "$STUB_LOG")" ;;
+  *) bad "of two runs with --new one boots the session, and the other exits 9 -- got $rc1 and $rc2: $(cat "$WORK/new1.out" "$WORK/new2.out")" ;;
+esac
+out="$("${new[@]}" run --new -d claude@once 2>&1)"; rc=$?
+[ "$rc" = 9 ] && ok "run --new exits 9 when the session exists" \
+  || bad "run --new exits 9 when the session exists -- got $rc: $out"
+"${new[@]}" rm claude@once > /dev/null 2>&1
 
 # What a Brigfile promises, one case each, on a state of its own and with
 # empty profile and policy directories: a checkout has to carry everything its
