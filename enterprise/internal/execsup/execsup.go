@@ -112,6 +112,13 @@ var errMarshal = errors.New("execsup: a value is written only to the supervisor'
 // ctx: the outcome then says so, and not that a signal or the timeout ended it.
 type ExecFunc func(ctx context.Context, job Job, out *os.File) (exitCode int, err error)
 
+// PreStart is what Run does before it starts the command: after a Stop is
+// caught, and before the job's timeout starts. It returns once ctx is done,
+// which a Stop does. An error means the command is not to start. Its text is
+// recorded in the outcome, so it holds nothing of the job, which it is not
+// given.
+type PreStart func(ctx context.Context) error
+
 func (j Job) validate() error {
 	if (len(j.Argv) == 0) == (j.Script == "") {
 		return errors.New("execsup: a job has exactly one of argv and a script")
@@ -288,8 +295,9 @@ func holdsVar(name, val string, vars []Var) bool {
 // Run is the supervisor: it reads the job from stdin, runs it through exec
 // with its output spooled to out.log, and writes exit.json. It returns an
 // error only when it could not do that bookkeeping; the command's own failure
-// is in exit.json.
-func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error {
+// is in exit.json. Each of before runs in turn ahead of exec, up to the first
+// that fails.
+func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc, before ...PreStart) error {
 	// SIGTERM, or the caller's ctx, ends the command as the timeout does. It is
 	// caught before anything else: Inspect reports running from the claimed
 	// pid, so a Stop can come before the job is read.
@@ -315,6 +323,14 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	}
 	if err := claimed(root); err != nil {
 		return err
+	}
+	// Ahead of the spool: a supervisor that dies in here reads as one that
+	// never began the command.
+	var refused error
+	for _, check := range before {
+		if refused = check(sctx); refused != nil {
+			break
+		}
 	}
 	spool, err := root.OpenFile(outName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
@@ -358,11 +374,16 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	// inTime is whether exec returned before anything cancelled it: its exit
 	// code is then the command's own, however close the stop or the deadline.
 	var inTime bool
+	// why is what a PreStart said, when its refusal is why nothing ran.
+	var why string
 	done := make(chan struct{})
 	if sctx.Err() != nil {
 		// Stopped before the command began, so it never begins: a runtime
 		// may start it whatever the state of its context.
 		execErr = context.Cause(sctx)
+		close(done)
+	} else if refused != nil {
+		execErr, why = refused, ": "+refused.Error()
 		close(done)
 	} else {
 		go func() {
@@ -388,7 +409,7 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	case ended && execErr != nil:
 		// Also when a stop came first: recorded as killed, a command that
 		// never ran would be answered as one that did.
-		out.ExitCode, out.Failure = -1, failNotStarted
+		out.ExitCode, out.Failure = -1, failNotStarted+why
 	case ended && inTime:
 		out.ExitCode = code
 	case context.Cause(ectx) == errTimedOut:

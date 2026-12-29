@@ -540,6 +540,64 @@ func TestTimeoutBeforeTheCommandStartsIsNotRecordedAsTimedOut(t *testing.T) {
 	}
 }
 
+// runPreStart runs a job under Run in this process, with before ahead of it,
+// and returns the outcome and whether the command was started.
+func runPreStart(t *testing.T, before PreStart) (Outcome, bool) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "job")
+	root, err := openDir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := claim(root, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	var pipe bytes.Buffer
+	if err := writeJob(&pipe, Job{Script: "echo ran"}); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	if err := Run(context.Background(), dir, &pipe, func(context.Context, Job, *os.File) (int, error) {
+		ran = true
+		return 0, nil
+	}, before); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Inspect(dir)
+	if err != nil || st.Status != Finished {
+		t.Fatalf("Inspect = %+v, %v; want finished", st, err)
+	}
+	return st.Outcome, ran
+}
+
+// A Stop's SIGTERM that comes during a PreStart is caught, ends its context,
+// and is recorded as a command that was not started.
+func TestASigtermDuringAPreStartIsRecordedAsNotStarted(t *testing.T) {
+	o, ran := runPreStart(t, func(ctx context.Context) error {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(10 * time.Second):
+			return errors.New("the signal did not end the context")
+		}
+	})
+	if ran || o.Killed || o.TimedOut || o.ExitCode != -1 || o.Failure != failNotStarted {
+		t.Errorf("outcome %+v, ran %v; want not started", o, ran)
+	}
+}
+
+// A PreStart that fails keeps the command from starting, and says why.
+func TestAFailedPreStartIsRecordedWithItsReason(t *testing.T) {
+	o, ran := runPreStart(t, func(context.Context) error { return errors.New("not now") })
+	if ran || o.ExitCode != -1 || o.Failure != failNotStarted+": not now" {
+		t.Errorf("outcome %+v, ran %v; want not started, with the reason", o, ran)
+	}
+}
+
 // Start refuses what would only fail, or change, inside the supervisor.
 func TestStartRefusesAJobItCannotCarry(t *testing.T) {
 	abs := filepath.Join(t.TempDir(), "job")

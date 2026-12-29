@@ -4,11 +4,9 @@
 package hostagent
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -72,28 +70,27 @@ func SuperviseExec(args []string) error {
 		return errors.New("the exec supervisor takes a directory, a sandbox and a hull binary")
 	}
 	dir, sandbox, bin := args[0], args[1], args[2]
-	// The job is taken off the pipe first, so the agent, which writes it
-	// there, does not wait for the pause read.
-	input, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return errors.New("the exec supervisor cannot read the job")
-	}
-	// Ahead of execsup.Run, which starts the job's timeout: that time is the
-	// command's alone. A refusal is returned from the exec, so that it is
-	// recorded as a command that was not started.
-	rt, refused := execRuntime(sandbox, bin, pauseReadLimit)
-	return execsup.Run(context.Background(), dir, bytes.NewReader(input), func(ctx context.Context, job execsup.Job, out *os.File) (int, error) {
-		if refused != nil {
-			return 0, refused
-		}
-		return execInSandbox(ctx, rt, sandbox, job, out)
-	})
+	// The runtime is found and the pause state read ahead of the command,
+	// where a Stop is already caught and the job's timeout has not started:
+	// that time is the command's alone.
+	var rt brigruntime.Runtime
+	return execsup.Run(context.Background(), dir, os.Stdin,
+		func(ctx context.Context, job execsup.Job, out *os.File) (int, error) {
+			return execInSandbox(ctx, rt, sandbox, job, out)
+		},
+		func(ctx context.Context) error {
+			var err error
+			if rt, err = execRuntime(ctx, sandbox, bin, pauseReadLimit); err != nil {
+				return errors.New(cleanReason(err))
+			}
+			return nil
+		})
 }
 
 // execRuntime is the runtime an exec of sandbox runs on, the hull at bin. It
-// is an error when the sandbox is paused, or when that is not known within
-// limit.
-func execRuntime(sandbox, bin string, limit time.Duration) (brigruntime.Runtime, error) {
+// is an error when the sandbox is paused, when that is not known within limit,
+// or when ctx ends first.
+func execRuntime(ctx context.Context, sandbox, bin string, limit time.Duration) (brigruntime.Runtime, error) {
 	// The agent's hull, whatever this process was left of the settings that
 	// name it.
 	for name, value := range map[string]string{"BRIG_RUNTIME": "hull", "BRIG_RUNTIME_BIN": bin} {
@@ -105,13 +102,15 @@ func execRuntime(sandbox, bin string, limit time.Duration) (brigruntime.Runtime,
 	if err != nil {
 		return nil, err
 	}
-	// The read takes no context, so one past limit is left behind. Its `ps`
-	// is not killed, and may outlive this process.
+	// The read takes no context, so one that is given up on is left behind.
+	// Its `ps` is not killed, and may outlive this process.
 	read := make(chan error, 1)
 	go func() { read <- wrap.PausedRefusal(rt, sandbox) }()
 	select {
 	case err := <-read:
 		return rt, err
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
 	case <-time.After(limit):
 		return nil, fmt.Errorf("cannot tell whether the sandbox is paused: no answer in %v", limit)
 	}

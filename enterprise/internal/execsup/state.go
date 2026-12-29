@@ -27,7 +27,8 @@ const (
 )
 
 // failNotStarted is the one failure exit.json records. The runtime's own
-// error text is left out: it can quote the command and its environment.
+// error text is left out: it can quote the command and its environment. Only
+// the text of a PreStart, which is given neither, follows it.
 const failNotStarted = "the command could not be started"
 
 // ErrUsed is a directory that already holds a command: one directory is one
