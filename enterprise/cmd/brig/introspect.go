@@ -10,7 +10,9 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/introspection"
+	"github.com/brig-sh/brig/internal/cli"
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/session"
 	"github.com/brig-sh/brig/internal/wrap"
@@ -61,6 +63,76 @@ func applyIntrospection(stateDir, deployment, platform string, args []string,
 	}
 	if act.Notice != "" && bootVerbs[verb(args)] {
 		fmt.Fprintln(stderr, act.Notice)
+	}
+}
+
+// notEnabledNotice is the line for a run whose lease grants introspection
+// and whose person accepted it, on a Mac with no runtime record for the
+// deployment, or "" for any other run. Such a run boots on the stock runtime,
+// and Activate cannot say so: it decides before the host record and the lease
+// are read, and with no runtime record it knows of nothing to miss. contain is
+// the decision's consent, dec.Contain().
+//
+// The record is missing when enable was never run, after a disable, which
+// leaves the package installed, and when the last enable was for another
+// deployment, since there is one record. The line is true of all three: it
+// says introspection is not enabled, never that the package is not installed.
+//
+// With a runtime record for the deployment it says nothing, whatever state the
+// package is in, because Activate has already spoken for an override and a
+// broken package, and a run gets one such line at most.
+func notEnabledNotice(stateDir, platform string, args []string, dec hostlease.Decision, contain string) string {
+	if platform != introspection.PlatformDarwinARM64 {
+		return ""
+	}
+	// The core asks the policy source for exec too, and a PolicyRun does not
+	// name its verb.
+	v := verb(args)
+	if v != "run" && v != "sh" {
+		return ""
+	}
+	// sh --target never boots: it enters a session of a target that is
+	// already there, or refuses one that is not running, and asks the policy
+	// source before it knows which. The line would describe a boot that does
+	// not happen. run --target boots, so it is told.
+	if v == "sh" && shReachesTarget(args) {
+		return ""
+	}
+	if dec.Outcome != hostlease.Current && dec.Outcome != hostlease.Cached {
+		return ""
+	}
+	if dec.Lease == nil || !dec.Lease.Grants(hostlease.CapabilityIntrospect) || contain != hostlease.ContainAccepted {
+		return ""
+	}
+	if r, ok := introspection.ReadRuntimeRecord(stateDir); ok && r.Deployment == dec.Deployment {
+		return ""
+	}
+	return "brig: this run is not introspected: " + dec.Deployment +
+		" grants introspection and you accepted it, and it is not enabled on this host." +
+		" brig host introspection enable turns it on"
+}
+
+// shReachesTarget reports whether args are a sh that reaches a session of a
+// target. The core reads the words after the verb with its own flag table, so
+// a --target after the ref stays the guest command's: `brig sh claude cargo
+// build --target x` boots, and is told.
+func shReachesTarget(args []string) bool {
+	for i, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			return cli.ShReachesTarget(args[i+1:])
+		}
+	}
+	return false
+}
+
+// sayNotEnabled prints notEnabledNotice for this invocation.
+func sayNotEnabled(dec hostlease.Decision) {
+	stateDir, err := wrap.StateDir()
+	if err != nil {
+		return
+	}
+	if line := notEnabledNotice(stateDir, runtime.GOOS+"/"+runtime.GOARCH, os.Args[1:], dec, dec.Contain()); line != "" {
+		fmt.Fprintln(os.Stderr, line)
 	}
 }
 

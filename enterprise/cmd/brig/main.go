@@ -68,6 +68,9 @@ func main() {
 				default:
 					ensureAgent(dec.Deployment, true, os.Stderr)
 				}
+				// The lease and the host record are first known here, long after
+				// introspect ran.
+				sayNotEnabled(*dec)
 			}
 			return ps, err
 		},
