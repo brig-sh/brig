@@ -125,6 +125,7 @@ func reportCmd(stdout, stderr io.Writer, args []string) error {
 		if timedOut {
 			in.TimedOut++
 		}
+		in.Paused = reportPaused(rt, name)
 		in.SessionRecord = reportSessionRecord(cfg)
 		var gw runtime.GatewayFiles
 		in.Logs, gw = reportLogs(cfg, rt, name)
@@ -403,6 +404,24 @@ func reportRunning(rt runtime.Runtime, name string) (bool, string, bool) {
 		return res.ok, "", false
 	case <-time.After(reportStepTimeout):
 		return false, "the runtime did not answer within " + reportStepTimeout.String(), true
+	}
+}
+
+// reportPaused is why the report keeps out of the sandbox name, or empty. As
+// in reportRunning, the runtime may not answer, and a state that was not read
+// is taken as paused.
+func reportPaused(rt runtime.Runtime, name string) string {
+	done := make(chan error, 1)
+	go func() { done <- wrap.PausedRefusal(rt, name) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return err.Error()
+		}
+		return ""
+	case <-time.After(reportStepTimeout):
+		return wrap.ErrSandboxPaused.Error() + " (the runtime did not say within " +
+			reportStepTimeout.String() + " whether it is)"
 	}
 }
 

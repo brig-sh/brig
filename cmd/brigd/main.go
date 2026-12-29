@@ -769,6 +769,10 @@ func (d *daemon) ensure(req Request) Response {
 	// or create, depending on the secret; there is no brigd client in this
 	// repo today, so whatever renders
 	// Response.Error next must not collapse those newlines onto one line.
+	// Ahead of BuildEnv, which writes to the guest home.
+	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
+		return withWarnings(errResp(err), said)
+	}
 	set, err := cfg.BuildEnv()
 	if err != nil {
 		return withWarnings(errResp(err), said)

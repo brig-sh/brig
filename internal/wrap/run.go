@@ -221,6 +221,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	if err := c.sessionRefusal(); err != nil {
 		return err
 	}
+	// Before anything is recorded, written to the guest home or registered:
+	// a paused sandbox is left exactly as it is.
+	if err := c.PausedRefusal(); err != nil {
+		return err
+	}
 	// Before anything is prepared or booted: a name that sanitises onto a
 	// sandbox another name already owns is refused here rather than dropped
 	// into that sandbox's home directory. See slugclaim.go.
@@ -483,6 +488,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// Nor is a sandbox taken down for a boot that the run told to end will
 		// not make.
 		if err := c.ended(); err != nil {
+			return err
+		}
+		// Asked again: a sandbox paused while brig waited for its guest does
+		// not answer, and must not be restarted for that.
+		if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
 			return err
 		}
 		// Before the guest is touched: a restart brig makes on its own does
@@ -1622,6 +1632,9 @@ func (c *Config) guestEnv(set creds.Set) []runtime.Var {
 // Exec hands the terminal to a command inside the sandbox. It does not return
 // on success.
 func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
+	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
+		return err
+	}
 	if err := c.execEnvCollision(set); err != nil {
 		return err
 	}
@@ -1634,6 +1647,9 @@ func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
 // Replace cannot. The spec is Exec's own, so the child inherits everything the
 // handover would have carried.
 func (c *Config) ExecAttached(set creds.Set, argv []string, tty bool) (int, error) {
+	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
+		return 0, err
+	}
 	if err := c.execEnvCollision(set); err != nil {
 		return 0, err
 	}

@@ -251,3 +251,19 @@ func TestARevokeAnOlderBrokerCannotScopeFails(t *testing.T) {
 		t.Fatalf("%d revokes and %d status reads, want one scoped revoke and no fallback", len(b.asked), b.read)
 	}
 }
+
+// A paused sandbox reads as running and lists as paused. A kill of one is
+// confirmed only once it is gone, never while it still reads paused.
+func TestAKillOfAPausedSandboxIsNotConfirmedUntilItIsGone(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		rt := &fakeRuntime{list: []string{"brig-a paused"}, running: running}
+		rb := rt.killer(nil).kill("brig-a")
+		if rb.Confirmed || rb.State != statePaused {
+			t.Errorf("running %v: read-back %+v, want unconfirmed and paused", running, rb)
+		}
+	}
+	rt := &fakeRuntime{}
+	if rb := rt.killer(nil).kill("brig-a"); !rb.Confirmed || rb.State != stateAbsent {
+		t.Errorf("read-back %+v, want confirmed once gone", rb)
+	}
+}
