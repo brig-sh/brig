@@ -85,8 +85,8 @@ names=(
 	'brig agent list|save|load -> brig agent ls|export|import'
 	'brig policy list -> brig policy ls'
 	'brig secret list|rm -> brig secret ls|delete'
-	'the run-line short flags -t -m -n -w -> --image --mem <agent>@<label> --home'
-	'--name / --workspace on the run line -> <agent>@<label> / --home'
+	'the run-line short flags -t -m -n -w -> --image --mem <agent>@<label> <dir>'
+	'--name / --workspace on the run line -> <agent>@<label> / <dir>'
 )
 
 # Print "<line>:<command text>" for every place a reader could copy a command

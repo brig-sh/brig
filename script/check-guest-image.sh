@@ -141,9 +141,9 @@ printf 'runtime: %s (%s)\n' "$KIND" "${RT:-none found}"
 if dry; then
 	printf '\nBRIG_DRY_RUN is set, so nothing was booted and nothing was checked.\n'
 	printf 'The boot would be:\n'
-	printf '  BRIG_IMAGE=%s BRIG_VERIFY=off %s run -d %s@image-check --home <scratch>\n' \
+	printf '  BRIG_IMAGE=%s BRIG_VERIFY=off %s run -d %s@image-check\n' \
 		"$IMAGE" "$BRIG_BIN" "$PROFILE"
-	printf '  %s rm %s@image-check --home <scratch>\n' "$BRIG_BIN" "$PROFILE"
+	printf '  %s rm %s@image-check\n' "$BRIG_BIN" "$PROFILE"
 	# shellcheck disable=SC2016 # the backquotes are printed, not run
 	printf 'and each requirement would run as `%s exec -u root <sandbox>`.\n' \
 		"$(basename "${RT:-$KIND}")"
@@ -161,10 +161,6 @@ NAME=""        # the sandbox, once brig has named it
 BOOT_FAILED="" # brig's create returned an error, whatever came up
 
 WORK="$(mktemp -d)"
-# brig suffixes the session slug onto the workspace it is given, so the
-# directory it actually uses is <WORKSPACE>-image-chec. Keeping the base inside
-# a directory of our own means one rm -rf covers whatever it created.
-WORKSPACE="$WORK/workspace"
 BOOTLOG="$WORK/boot.log"
 
 # shellcheck disable=SC2329 # invoked by the trap below
@@ -172,7 +168,7 @@ cleanup() {
 	# Unconditionally, not only when the boot printed a name: a create that
 	# failed after the sandbox was up leaves one behind holding the name, and
 	# `brig rm` on a sandbox that was never created is a no-op.
-	"$BRIG_BIN" rm "$PROFILE@image-check" --home "$WORKSPACE" >/dev/null 2>&1
+	"$BRIG_BIN" rm "$PROFILE@image-check" >/dev/null 2>&1
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -195,7 +191,7 @@ export BRIG_IMAGE="$IMAGE"
 export BRIG_VERIFY=off
 
 printf '\n'
-if BOOTED="$("$BRIG_BIN" run -d "$PROFILE@image-check" --home "$WORKSPACE" 2>"$BOOTLOG")"; then
+if BOOTED="$("$BRIG_BIN" run -d "$PROFILE@image-check" 2>"$BOOTLOG")"; then
 	NAME="$(printf '%s\n' "$BOOTED" | tail -1 | tr -d '[:space:]')"
 else
 	# A create that fails during credential delivery leaves the sandbox
