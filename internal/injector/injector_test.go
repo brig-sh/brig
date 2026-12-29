@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1281,6 +1282,74 @@ func TestACallRightAfterAnIdleStopIsNotReset(t *testing.T) {
 		if list, err := Revocations(dir); err != nil || len(list) != 0 {
 			t.Fatalf("round %d: Revocations after the lift = %+v, %v, want none", i, list, err)
 		}
+	}
+}
+
+// A stopping broker removes its pid file and then releases its lock. A broker
+// started between the two loses the lock and exits, and the one it lost to
+// never answers again, so brig starts another rather than wait for it. The
+// test is the stopping broker: it holds the lock with no pid file, and
+// releases it only once the broker brig started has said that it lost.
+func TestAStartThatLosesToAStoppingBrokerStartsAgain(t *testing.T) {
+	setBroker(t)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, LockName), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopBroker(dir) })
+	type result struct {
+		b   *Broker
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		b, err := Register(dir, claudeSandbox(t, "brig-a"))
+		done <- result{b, err}
+	}()
+	var got result
+	for lost := false; !lost; {
+		select {
+		case got = <-done:
+			t.Fatalf("Register returned with the lock still held: %+v, %v", got.b, got.err)
+		case <-time.After(10 * time.Millisecond):
+			lost = strings.Contains(logSince(filepath.Join(dir, LogName), 0), "another broker is serving")
+		}
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got = <-done; got.err != nil {
+		t.Fatalf("Register after the stopping broker released its lock: %v", got.err)
+	}
+	if pid, ok := livePID(dir); !ok || pid != got.b.Status.PID {
+		t.Errorf("the pid file names %d %v, want the broker that answered, %d", pid, ok, got.b.Status.PID)
+	}
+}
+
+// Each broker start runs is judged by its own words. One that fails after an
+// earlier one lost the lock is reported as it failed, not taken for another
+// that lost.
+func TestABrokerThatFailsAfterALostStartIsReported(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(t.TempDir(), "brig-broker")
+	script := "#!/bin/sh\nif [ -e \"$2/lost\" ]; then echo 'no key'; exit 1; fi\n" +
+		": > \"$2/lost\"\necho 'another broker is serving'\n"
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := start(stub, dir); err == nil || !strings.Contains(err.Error(), "exited: no key") {
+		t.Errorf("start = %v, want the second broker's own error", err)
 	}
 }
 
