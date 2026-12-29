@@ -80,6 +80,18 @@ type Decision struct {
 	record *HostRecord
 }
 
+// Contain is the person's answer in the host record the decision read (see
+// HostRecord.Contain), or "" for a decision made from no record. The decision
+// carries it so that a caller after PolicySource does not read the keychain a
+// second time: a locked one can hold each read for KeychainWait, and a record
+// replaced in between would pair one enrollment's lease with another's consent.
+func (d Decision) Contain() string {
+	if d.record == nil {
+		return ""
+	}
+	return d.record.Contain
+}
+
 // Decide is the decision at the start of a run. It reads no clock, disk or
 // network. Its rules:
 //

@@ -1547,6 +1547,12 @@ func namesTarget(args []string) bool {
 	return false
 }
 
+// ShReachesTarget reports whether a line of sh, the words after the verb,
+// reaches a session of a target, which never boots. An edition that speaks
+// about a boot before the verb runs asks here, so it reads the line with the
+// same flag table and cannot fall behind it.
+func ShReachesTarget(args []string) bool { return namesTarget(args) }
+
 // targetWordf refuses a bare word on a line that names a target. The target
 // and the session say which sandbox, and the Brigfile's directory is the
 // project, so a word there is a second answer to one of them, or a command
