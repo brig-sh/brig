@@ -1561,6 +1561,14 @@ is not introspected, what is missing, and that `enable` installs it again.
 Brig refuses nothing here because the run is still bound by its lease and its
 policies. Only the warden's view is missing, and every run says so.
 
+If the lease grants introspection and you accepted it at login, but `enable`
+was never run for that deployment, there is no package to boot on. `brig run`
+and `brig sh` then boot on the stock runtime and say so in one line:
+
+```
+brig: this run is not introspected: https://my.nofire.ai grants introspection and you accepted it, and the introspection package is not installed. brig host introspection enable installs it
+```
+
 The package's guest is the telemetry kernel and its initrd, not Brig's
 signed boot bundle. From rc13 on, the package lists both files in
 `data/boot/SHA256SUMS`, and its release's `checksums.txt` lists that file.

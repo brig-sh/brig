@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/introspection"
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/session"
@@ -61,6 +62,50 @@ func applyIntrospection(stateDir, deployment, platform string, args []string,
 	}
 	if act.Notice != "" && bootVerbs[verb(args)] {
 		fmt.Fprintln(stderr, act.Notice)
+	}
+}
+
+// notInstalledNotice is the line for a run whose lease grants introspection
+// and whose person accepted it, on a Mac where brig host introspection enable
+// was never run for the deployment, or "" for any other run. Such a run boots
+// on the stock runtime, and Activate cannot say so: it decides before the host
+// record and the lease are read, and with no runtime record it knows of
+// nothing to miss. contain is the decision's consent, dec.Contain().
+//
+// With a runtime record for the deployment it says nothing, whatever state the
+// package is in, because Activate has already spoken for an override and a
+// broken package, and a run gets one such line at most.
+func notInstalledNotice(stateDir, platform string, args []string, dec hostlease.Decision, contain string) string {
+	if platform != introspection.PlatformDarwinARM64 {
+		return ""
+	}
+	// The core asks the policy source for exec too, and a PolicyRun does not
+	// name its verb.
+	if v := verb(args); v != "run" && v != "sh" {
+		return ""
+	}
+	if dec.Outcome != hostlease.Current && dec.Outcome != hostlease.Cached {
+		return ""
+	}
+	if dec.Lease == nil || !dec.Lease.Grants(hostlease.CapabilityIntrospect) || contain != hostlease.ContainAccepted {
+		return ""
+	}
+	if r, ok := introspection.ReadRuntimeRecord(stateDir); ok && r.Deployment == dec.Deployment {
+		return ""
+	}
+	return "brig: this run is not introspected: " + dec.Deployment +
+		" grants introspection and you accepted it, and the introspection package is not installed." +
+		" brig host introspection enable installs it"
+}
+
+// sayNotInstalled prints notInstalledNotice for this invocation.
+func sayNotInstalled(dec hostlease.Decision) {
+	stateDir, err := wrap.StateDir()
+	if err != nil {
+		return
+	}
+	if line := notInstalledNotice(stateDir, runtime.GOOS+"/"+runtime.GOARCH, os.Args[1:], dec, dec.Contain()); line != "" {
+		fmt.Fprintln(os.Stderr, line)
 	}
 }
 
