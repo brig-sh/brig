@@ -351,6 +351,9 @@ brig stop claude
 Stops the sandbox and keeps its name and state on disk. Stopping a sandbox
 that is not running is not an error.
 
+`brig stop --instance <id> claude` stops only the boot that has that ID. See
+[Act on one boot of a sandbox](sessions.md#act-on-one-boot-of-a-sandbox).
+
 ```bash
 brig stop --target dev [--session <name>] [-f <path>]
 ```
@@ -372,6 +375,9 @@ brig rm claude
   creates one when the run names no `--home` or `BRIG_WORKSPACE`.
 - `rm` leaves a guest home that you named, and your project, and prints the
   path of each.
+
+`brig rm --instance <id> claude` removes only the boot that has that ID. See
+[Act on one boot of a sandbox](sessions.md#act-on-one-boot-of-a-sandbox).
 
 [Sessions](sessions.md) lists what survives each command.
 
@@ -523,6 +529,7 @@ has no `boot` object.
 | Field | Meaning |
 | --- | --- |
 | `bootedAt` | when the boot started, in UTC |
+| `instance` | the random ID of this boot, which [`--instance`](sessions.md#act-on-one-boot-of-a-sandbox) takes. Omitted for a sandbox that an older release booted |
 | `home` | the guest home of the boot, a directory on the host. Omitted for a boot that an older release recorded |
 | `image.ref` | the image reference that the run named |
 | `image.digest` | the digest that Brig told the runtime to boot. Omitted when the tag booted (see [Digest pinning](security.md#digest-pinning)) |
@@ -1470,7 +1477,7 @@ the agent.
 | Position | Flags |
 | --- | --- |
 | Global | `--verbose`, `-q`/`--quiet`, `--json` |
-| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `--new`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--pass-env`, `--isolation`, `--publish` and `--json` |
+| Run-line | `--image`, `--home`, `--mem`, `--cpus`, `--no-project`, `--new`, `-d`/`--detach`, `--skills`, `--network`, `--offline`, `--tty`, `--no-tty`, `--user`, `--workdir`, `--pass-env`, `--instance`, `--isolation`, `--publish` and `--json` |
 
 Brig refuses any other flag in the global position by name:
 
@@ -1534,6 +1541,7 @@ On a run line with no ref, `--target`, `--session`, `-f`, `--approve` and
 | `--user USER` | a guest user, optionally `USER:GROUP` | the image's own user | with `sh` and `exec`: run the command as this guest user. No other verb takes it. See [`brig sh`](#brig-sh) |
 | `--workdir DIR` | an absolute guest directory | the project, or the guest home | with `sh` and `exec`: run the command in this guest directory. No other verb takes it |
 | `--pass-env NAME` | the name of a variable in Brig's environment | nothing added | with `sh` and `exec`: give the command this variable, beside what the session binds. Repeatable. No other verb takes it, and `--target` refuses it. See [`brig sh`](#brig-sh) |
+| `--instance ID` | an instance ID, 16 hexadecimal digits | any boot | with `sh`, `exec`, `stop` and `rm`: act only on this boot of the sandbox, and refuse with exit `9` when it is another. Any other verb refuses the flag, and so do `rm --all` and `rm --forget`. See [Act on one boot of a sandbox](sessions.md#act-on-one-boot-of-a-sandbox) |
 | `--offline` | (none) | off | shorthand for `--network offline`: the agent runs with its guest home, and nothing leaves the sandbox. Refused together with a different `--network` value. `pi` has its own `--offline`, which Brig reads first, so `brig run pi -- --offline` is how to pass it through |
 | `--isolation MODE` | `microvm` | off | require a microVM. The run is refused with exit `7` unless the `ISOLATION` row says `microVM`, so a `container` or an `unknown` boundary is refused. It has no variable and no profile field, so nothing a run inherits can weaken it. It is refused, not forwarded, when it stands in the agent's arguments, where Brig would not read it; after `--` and in a `brig sh` command it is the agent's or the guest's own. `microvm` is the only value. See [Exit 7 cases](#exit-7-cases) |
 | `--publish PORT` | `3000`, `8080:80`, `127.0.0.1:8080:80`, `5353:53/udp` | nothing published | open a guest port on the host. Repeatable. Binds to `127.0.0.1` unless the address says otherwise. There is no `-p`, which stays the agent's flag. See [`brig network`](#brig-network) |
@@ -1651,11 +1659,12 @@ column of `brig network ls` reads `unknown`. On Linux a port always reports
 outcome as one compact JSON line, the last line of stdout:
 
 ```json
-{"apiVersion":"brig.sh/v1alpha1","kind":"Run","data":{"ref":"claude","sandbox":"brig-claude-code","stage":"agent","exit":0}}
+{"apiVersion":"brig.sh/v1alpha1","kind":"Run","data":{"ref":"claude","sandbox":"brig-claude-code","instance":"5f0c9a1be27d4408","stage":"agent","exit":0}}
 ```
 
 | Field | Meaning |
 | --- | --- |
+| `data.instance` | the [instance](sessions.md#act-on-one-boot-of-a-sandbox) of the sandbox that the command started or found. Omitted when it got to neither, or when Brig has no record of the boot |
 | `data.stage` | `"brig"`: Brig refused before the agent ran, and `data.error` carries the reason. `"agent"`: the agent ran. `"gui"`: a windowed agent. `"detached"`: applies under `-d` |
 | `data.exit` | the agent's own exit status when `stage` is `"agent"`, and one of Brig's own exit codes otherwise |
 | `data.signal` | the signal, when a signal killed the agent |
@@ -1677,7 +1686,7 @@ on success, and the usual error line on stderr. See
 | `6` | a required secret was not resolved, or the secret store did not open. A declared secret marked `required: false` produces a warning and no failure |
 | `7` | the runtime and backend cannot enforce a property bound to the sandbox, or cannot confirm they do, or a run that required `--isolation microvm` would not get one. The refusal names the property, the runtime and the backend, or the boundary and the setting. See [Exit 7 cases](#exit-7-cases) |
 | `8` | a run of a Brigfile target that no approval covers. Nothing booted. The refusal names the digest that approves the run. See [The approval](brigfile.md#the-approval) |
-| `9` | the session is not as the line required, and nothing was done: `brig run --new` found that the session exists, or that another command is starting, using or removing it |
+| `9` | the session is not as the line required, and nothing was done: `brig run --new` found that the session exists, or that another command is starting, using or removing it, or `--instance` names another boot of the sandbox |
 
 [Stability](stability.md) lists this table as stable to script against.
 

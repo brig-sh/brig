@@ -4556,6 +4556,30 @@ esac
 out="$("${new[@]}" run --new -d claude@once 2>&1)"; rc=$?
 [ "$rc" = 9 ] && ok "run --new exits 9 when the session exists" \
   || bad "run --new exits 9 when the session exists -- got $rc: $out"
+
+# --instance: the ID that run --json prints names one boot. Another ID, an empty
+# one and the ID of a boot that is over stop, remove and run nothing.
+id="$("${new[@]}" --json run -d claude@once 2>/dev/null | sed -n 's/.*"instance":"\([0-9a-f]*\)".*/\1/p')"
+[ "${#id}" = 16 ] && ok "run --json prints the instance of the sandbox" || bad "run --json prints the instance of the sandbox -- got '$id'"
+: > "$STUB_LOG"
+got=""
+for line in "sh --instance 0123456789abcdef claude@once true" "stop --instance 0123456789abcdef claude@once" \
+  "rm --instance 0123456789abcdef claude@once" "rm --instance= claude@once"; do
+  # shellcheck disable=SC2086 # the words of the line
+  "${new[@]}" $line > /dev/null 2>&1; got="$got $?"
+done
+if [ "$got" = " 9 9 9 2" ] && ! grep -q '^argv: \(run\|exec\|stop\|rm\)' "$STUB_LOG"; then
+  ok "sh, stop and rm --instance leave another boot alone and exit 9, and an empty ID is a usage error"
+else
+  bad "sh, stop and rm --instance leave another boot alone -- got$got: $(cat "$STUB_LOG")"
+fi
+"${new[@]}" sh --instance "$id" claude@once true > /dev/null 2>"$WORK/inst.err"; rc=$?
+[ "$rc" = 0 ] && ok "sh --instance runs in the boot it names" || bad "sh --instance runs in the boot it names -- got $rc: $(cat "$WORK/inst.err")"
+"${new[@]}" rm claude@once > /dev/null 2>&1
+"${new[@]}" run -d claude@once > /dev/null 2>&1
+"${new[@]}" rm --instance "$id" claude@once > /dev/null 2>&1; rc=$?
+[ "$rc" = 9 ] && ok "rm --instance refuses the sandbox that took the name of the one it means" \
+  || bad "rm --instance refuses the sandbox that took the name of the one it means -- got $rc"
 "${new[@]}" rm claude@once > /dev/null 2>&1
 
 # What a Brigfile promises, one case each, on a state of its own and with

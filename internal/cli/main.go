@@ -153,6 +153,9 @@ flags (before the agent's own arguments; -- ends brig's parsing):
       --user USER        with sh: run the command as this guest user, a name
                          or a number, optionally USER:GROUP
       --workdir DIR      with sh: run the command in this guest directory
+      --instance ID      with sh, stop and rm: act only on this boot of the
+                         sandbox, and refuse with exit 9 when it is another.
+                         brig --json run and brig --json ls print the ID
       --pass-env NAME    with sh: give the command this variable of brig's own
                          environment; repeatable. A name, never NAME=value
       --isolation MODE   microvm: refuse the run unless brig can show the guest
@@ -748,6 +751,13 @@ func dispatch(args []string) error {
 		return usagef("--new and --recreate ask for different things: --new refuses a session that " +
 			"exists, and --recreate boots one again; drop one")
 	}
+	if opts.instanceGiven && !readsInstance(verb) {
+		return usagef("--instance goes with `brig sh`, `brig stop` and `brig rm`, not `brig %s`", verb)
+	}
+	if opts.instanceGiven && rmForget {
+		return usagef("--forget forgets a session whose sandbox this runtime does not have, so there is " +
+			"no instance to check: drop --instance")
+	}
 	if err := rejectTail(verb, tail); err != nil {
 		return err
 	}
@@ -798,11 +808,13 @@ func dispatch(args []string) error {
 		if verb == "rm" {
 			label := session.Slug(opts.load.Name)
 			ref := session.Ref{Agent: profileName, Label: label}.String()
-			unloaded := removeUnloaded
+			handled, err := false, error(nil)
 			if rmForget {
-				unloaded = forgetUnloaded
+				handled, err = forgetUnloaded(ref, rmDryRun)
+			} else {
+				handled, err = removeUnloaded(ref, opts.instance, rmDryRun)
 			}
-			if handled, err := unloaded(ref, rmDryRun); handled {
+			if handled {
 				return err
 			}
 		}
@@ -900,6 +912,7 @@ func dispatch(args []string) error {
 	// name still empty, which is honest: no sandbox was named yet.
 	if jsonRun != nil {
 		jsonRun.sandbox = cfg.VMName
+		jsonRun.instance = cfg.BootedInstance
 		// A program reads a --json run, so it gets no progress line.
 		cfg.NoSpinner = true
 	}
@@ -910,6 +923,12 @@ func dispatch(args []string) error {
 			return err
 		}
 		defer cfg.ReleaseNew()
+	}
+	// The same for a line that names an instance. Each verb asks again under
+	// the lock it acts under.
+	cfg.Instance = opts.instance
+	if err := checkInstance(verb, cfg); err != nil {
+		return err
 	}
 	// Ahead of the .git look, which is recorded, and of BuildEnv, which writes
 	// to the guest home: a paused sandbox is left exactly as it is. A pause read
@@ -1064,6 +1083,22 @@ func dispatch(args []string) error {
 	return runAgent(cfg, set, t, tail, opts.detach, jsonRun != nil)
 }
 
+// checkInstance refuses a line whose --instance is not the boot of the sandbox
+// that is there, before the verb reads or writes anything of the session.
+func checkInstance(verb string, cfg *wrap.Config) error {
+	if cfg.Instance == "" {
+		return nil
+	}
+	// This runtime cannot see a sandbox of another, and would call it gone.
+	if err := cfg.RuntimeRefusal(); err != nil {
+		return err
+	}
+	if verb == "sh" || verb == "exec" {
+		return cfg.CheckInstanceUp()
+	}
+	return cfg.CheckInstance()
+}
+
 // showsEnvelope reports whether this invocation prints the execution envelope
 // before it boots. Two rules, and they are independent: which verbs have a
 // boundary worth naming, and whether the reader asked to see it.
@@ -1194,8 +1229,11 @@ type options struct {
 	userGiven, cwdGiven bool
 	// env is --pass-env, once per variable: names read from brig's environment
 	// for the one command `brig sh` runs.
-	env  []string
-	json bool
+	env []string
+	// instance is --instance, the boot of the sandbox the line is for.
+	instance      string
+	instanceGiven bool
+	json          bool
 	// all is `brig network unpublish --all`, which withdraws every port this
 	// sandbox offers.
 	all bool
@@ -1361,6 +1399,9 @@ var brigFlags = []struct {
 	// command line; see wrap.ExecEnvRefusal for what it refuses. It is not
 	// --env, which pi has as a flag of its own, as with --workdir above.
 	{long: "pass-env", value: true, position: posRun, shOnly: true},
+	// --instance names the boot of the sandbox the line is for. stop and rm
+	// read it too; see readsInstance.
+	{long: "instance", value: true, position: posRun, shOnly: true},
 	// --isolation microvm requires a boundary brig can establish, and refuses
 	// the run when the ISOLATION row would say less. It is read on every verb
 	// that boots or joins a sandbox, as --network is, and nowhere else, so it
@@ -2105,6 +2146,8 @@ func honorsRunLine(verb, long string) bool {
 			continue
 		}
 		switch {
+		case f.long == "instance":
+			return readsInstance(verb)
 		case f.shOnly:
 			return verb == "sh" || verb == "exec"
 		case f.commandOnly:
@@ -2124,6 +2167,12 @@ func honorsRunLine(verb, long string) bool {
 		}
 	}
 	return true
+}
+
+// readsInstance reports whether verb reads --instance: the verbs that act on a
+// sandbox that is there. run may boot one, which gives it another instance.
+func readsInstance(verb string) bool {
+	return verb == "sh" || verb == "exec" || verb == "stop" || verb == "rm"
 }
 
 // readsProject reports whether verb reads a project: the bare word after the
@@ -2214,6 +2263,7 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 		{"user", "", func(n string) { fs.StringVar(&o.user, n, "", "") }},
 		{"workdir", "", func(n string) { fs.StringVar(&o.cwd, n, "", "") }},
 		{"pass-env", "", func(n string) { fs.Var(repeated{&o.env}, n, "") }},
+		{"instance", "", func(n string) { fs.StringVar(&o.instance, n, "", "") }},
 		// The run-line spelling of --json. info answers it; every other run-line
 		// verb refuses it by name -- see the run() dispatch. Its being brig's own
 		// token here rather than the agent's is what makes that refusal possible.
@@ -2255,6 +2305,13 @@ func parse(verb string, args []string) (o options, profileName string, tail []st
 	o.userGiven, o.cwdGiven = seen(fs, "user"), seen(fs, "workdir")
 	if err := checkExecFlags(o); err != nil {
 		return options{}, "", nil, err
+	}
+	// An empty value above all: `brig rm --instance "$ID" <ref>` with ID unset
+	// must not remove whatever is there.
+	o.instanceGiven = seen(fs, "instance")
+	if o.instanceGiven && !wrap.ValidInstance(o.instance) {
+		return options{}, "", nil, usagef("--instance needs an instance ID as `brig --json run` and "+
+			"`brig --json ls` print it, 16 hexadecimal digits, not %q", o.instance)
 	}
 	o.approveGiven = seen(fs, "approve")
 	if verb == "run" && runTargetLine(args) {
@@ -3449,8 +3506,8 @@ func noSandboxf(ref string) error {
 // and `brig rm <ref>` does it for a session whose profile is not loaded. Both
 // work from a sandbox name: a sandbox need not correspond to a profile brig
 // can still look up, so neither has a Config to ask.
-func removeWithoutConfig(rt runtime.Runtime, name string) (home string, homeErr error, stayed bool, err error) {
-	cfg := &wrap.Config{VMName: name, Runtime: rt, Err: os.Stderr, Verbosity: verbosity}
+func removeWithoutConfig(rt runtime.Runtime, name, instance string) (home string, homeErr error, stayed bool, err error) {
+	cfg := &wrap.Config{VMName: name, Runtime: rt, Err: os.Stderr, Verbosity: verbosity, Instance: instance}
 	unlock, err := cfg.LockForRemoval()
 	if err != nil {
 		return "", nil, true, err
@@ -3569,7 +3626,7 @@ func forgetUnloaded(ref string, dryRun bool) (handled bool, err error) {
 // does not record the binary, and `brig rm --all` has the same limit. A
 // session recorded on another kind of runtime is refused by name, as rm of a
 // loaded profile refuses it.
-func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
+func removeUnloaded(ref, instance string, dryRun bool) (handled bool, err error) {
 	rec, ok := unloadedSession(ref)
 	if !ok {
 		return false, nil
@@ -3590,6 +3647,10 @@ func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
 		return false, nil
 	}
 	sayFallback(rt)
+	if err := (&wrap.Config{VMName: name, Runtime: rt, Err: os.Stderr, Verbosity: verbosity,
+		Instance: instance}).CheckInstance(); err != nil {
+		return true, err
+	}
 	unloaded := "profile " + profile + " is not loaded; using the sandbox recorded for " + ref
 	stays := unloadedStays(rec)
 	if dryRun {
@@ -3604,7 +3665,7 @@ func removeUnloaded(ref string, dryRun bool) (handled bool, err error) {
 	// Before the removal forgets the look brig took at the project's .git,
 	// as `brig rm --all` does.
 	wrap.CheckSandboxGit(name, verbosity)
-	home, homeErr, _, err := removeWithoutConfig(rt, name)
+	home, homeErr, _, err := removeWithoutConfig(rt, name, instance)
 	if err != nil {
 		return true, fmt.Errorf("could not remove %s (sandbox %s): %w", ref, name, err)
 	}
@@ -3709,7 +3770,7 @@ func removeAll(spelling string, args []string, o removeOpts) error {
 	removed, homesGone := 0, 0
 	var stays []string
 	for _, inst := range mine {
-		home, homeErr, stayed, err := removeWithoutConfig(rt, inst.Name)
+		home, homeErr, stayed, err := removeWithoutConfig(rt, inst.Name, "")
 		if homeErr != nil {
 			warnf("%v", homeErr)
 		}
@@ -4919,6 +4980,10 @@ func startJSONRun(verb string, rest []string) {
 type jsonRunContext struct {
 	ref     string
 	sandbox string
+	// instance answers with the boot the command made or found, once it has.
+	// Asked when the object is printed, so a run that failed after its boot
+	// still names the sandbox it left.
+	instance func() string
 }
 
 // detectRuntimeFor is the seam the run-line tests replace, so a test can drive a
@@ -4937,23 +5002,31 @@ var detectRuntimeFor = runtime.DetectFor
 type runData struct {
 	Ref     string `json:"ref"`
 	Sandbox string `json:"sandbox"`
-	Stage   string `json:"stage"`
-	Exit    int    `json:"exit"`
-	Error   string `json:"error,omitempty"`
-	Signal  string `json:"signal,omitempty"`
+	// Instance is the boot that the command made or found, omitted when it got
+	// to neither or brig has no record of it.
+	Instance string `json:"instance,omitempty"`
+	Stage    string `json:"stage"`
+	Exit     int    `json:"exit"`
+	Error    string `json:"error,omitempty"`
+	Signal   string `json:"signal,omitempty"`
 }
 
 // writeRunObject prints one Run object to stdout, compact, on its own line. It
 // reads the ref and sandbox off jsonRun, so every caller names them the same way
 // and none has to thread them through.
 func writeRunObject(stage string, exit int, errMsg, signal string) error {
+	instance := ""
+	if jsonRun.instance != nil {
+		instance = jsonRun.instance()
+	}
 	return writeJSONLine(os.Stdout, "Run", runData{
-		Ref:     jsonRun.ref,
-		Sandbox: jsonRun.sandbox,
-		Stage:   stage,
-		Exit:    exit,
-		Error:   errMsg,
-		Signal:  signal,
+		Ref:      jsonRun.ref,
+		Sandbox:  jsonRun.sandbox,
+		Instance: instance,
+		Stage:    stage,
+		Exit:     exit,
+		Error:    errMsg,
+		Signal:   signal,
 	})
 }
 

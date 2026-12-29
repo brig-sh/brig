@@ -107,6 +107,8 @@ flags:
       --pass-env NAME
                       give the command this variable of brig's own
                       environment; repeatable
+      --instance ID   act only on this boot of the sandbox, and refuse with
+                      exit 9 when it is another
       --isolation MODE
                       microvm: refuse a run not shown to be a microVM
       --publish PORT  open a guest port on the host; repeatable
@@ -118,7 +120,7 @@ brig help lists every command, every flag and every setting.
 const stopUsage = `brig stop -- stop the sandbox and keep it
 
 usage:
-  brig stop <ref>
+  brig stop <ref> [--instance ID]
   brig stop --target NAME [--session NAME] [-f PATH]
 
 Stopping a sandbox that is not running is not an error: that is already the
@@ -133,6 +135,8 @@ flags:
       --target NAME   stop a session of this target
       --session NAME  with --target: the named session, not the default one
   -f, --file PATH     with --target: the project is the directory of PATH
+      --instance ID   act only on this boot of the sandbox, and refuse with
+                      exit 9 when it is another
 
 brig help lists every command, every flag and every setting.
 `
@@ -140,7 +144,7 @@ brig help lists every command, every flag and every setting.
 const rmUsage = `brig rm -- stop and remove the sandbox
 
 usage:
-  brig rm <ref> [--dry-run]
+  brig rm <ref> [--instance ID] [--dry-run]
   brig rm --target NAME [--session NAME] [-f PATH] [--dry-run]
   brig rm --all [--dry-run] [-y]
 
@@ -157,6 +161,8 @@ flags:
       --target NAME   remove a session of this target
       --session NAME  with --target: the named session, not the default one
   -f, --file PATH     with --target: the project is the directory of PATH
+      --instance ID   act only on this boot of the sandbox, and refuse with
+                      exit 9 when it is another
       --dry-run       report what would be removed, and stop
   -y, --yes           with --all: the answer, given in advance
 

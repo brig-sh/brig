@@ -185,6 +185,10 @@ func projectLifecycle(verb string, opts options, dryRun, forget bool) error {
 		return err
 	}
 	cfg, ref := at.cfg, at.ref
+	cfg.Instance = opts.instance
+	if err := checkInstance(verb, cfg); err != nil {
+		return err
+	}
 	// As `brig stop <ref>` and `brig rm <ref>` do: a change the guest made to
 	// the project's .git is named before the reader follows with git.
 	wrap.CheckSandboxGit(cfg.VMName, verbosity)

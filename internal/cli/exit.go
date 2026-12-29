@@ -96,6 +96,10 @@ func exitCode(err error) int {
 	if errors.As(err, &nf) {
 		return exitNotFound
 	}
+	var gone *wrap.NoSandboxError
+	if errors.As(err, &gone) {
+		return exitNotFound
+	}
 	// A runtime that works and cannot enforce what the run asked for, or cannot
 	// confirm it does. Read ahead of the runtime class, since the refusal is
 	// about a property the run asked for and 7 is the code that says so.
