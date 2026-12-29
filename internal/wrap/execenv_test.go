@@ -84,6 +84,7 @@ func TestExecEnvRefusesWhatTheSessionDecides(t *testing.T) {
 		"KEPT": "from-host", "GH_TOKEN": "ghp_real", "BRIG_PROJECT": "/elsewhere", "BRIG_IMAGE": "x",
 		"HOME": "/Users/me", "PATH": "/usr/bin", "TMPDIR": "/tmp", "XDG_CONFIG_HOME": "/Users/me/.config",
 		"VAULT_REF": "op://vault/item/field", "EMPTY": "",
+		"HULL_TELEMETRY_SUPPRESS": "0", "HULL_TELEMETRY_VERSION": "x",
 	}
 	base := func() *Config {
 		c := &Config{VMName: "vm"}
@@ -130,8 +131,7 @@ func TestExecEnvRefusesWhatTheSessionDecides(t *testing.T) {
 		// A word that is no variable of brig's environment may be a
 		// credential, so only a name brig knows is repeated.
 		_, set := host[tc.name]
-		known := set || strings.HasPrefix(tc.name, "HULL_TELEMETRY_")
-		if err != nil && known && tc.name != "API_URL" && !strings.Contains(err.Error(), tc.name) {
+		if err != nil && set && tc.name != "API_URL" && !strings.Contains(err.Error(), tc.name) {
 			t.Errorf("--pass-env %q: the refusal does not name it: %v", tc.name, err)
 		}
 		for _, secret := range []string{"sk-metered", "ghp_real", "from-host", "op://vault/item/field"} {
@@ -412,9 +412,13 @@ func TestExecEnvDoesNotRepeatAWordThatMayBeAValue(t *testing.T) {
 	for _, word := range []string{
 		"sk-ant-api03-not-a-real-key", "ghp_notARealToken0123456789", "AKIANOTAREALKEY00000",
 		"bm90IGEgcmVhbCBrZXk=", "notARealKey==", "user:pass@host", "two words",
+		// Spelled like a name that brig refuses by its prefix or its place.
+		"BRIG_notARealToken", "HULL_TELEMETRY_notARealToken", "XDG_notARealToken",
+		"CLOUDSDK_AUTH_notARealToken", "GCE_METADATA_notARealToken", "keptNotARealToken",
 	} {
 		for _, line := range [][]string{{word}, {"API_URL", word}} {
-			c := &Config{VMName: "vm", ExecEnv: line}
+			c := &Config{VMName: "vm", ExecEnv: line, boundEnv: []string{"keptNotARealToken"},
+				routes: []v1alpha1.Route{{Name: "gcp", Preset: v1alpha1.PresetGCP}}}
 			err := c.execEnvRefusal(lineEnv(map[string]string{"API_URL": "https://example.test"}))
 			if err == nil {
 				t.Errorf("--pass-env %q was admitted", line)
@@ -422,6 +426,9 @@ func TestExecEnvDoesNotRepeatAWordThatMayBeAValue(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), strings.TrimRight(word, "=")) {
 				t.Errorf("--pass-env %q: the refusal repeats the word: %v", line, err)
+			}
+			if numbered := strings.Contains(err.Error(), "number 2"); numbered != (len(line) == 2) {
+				t.Errorf("--pass-env %q: the refusal does not say which one it is about: %v", line, err)
 			}
 		}
 	}
@@ -448,21 +455,31 @@ spec:
       credential: {secretRef: {name: gh-token}}
 `
 	for _, tc := range []struct {
-		name, upstream, body, host string
+		name, upstream, body, host, forward string
 	}{
 		{"a chain that names the brokered secret", "https://ghe.example.com",
 			"secrets:\n  - {name: gh-token, required: false}\n" +
-				"env:\n  - {name: GH_TOKEN, refs: [env.WORK_TOKEN, secrets.gh-token]}\n", "WORK_TOKEN"},
+				"env:\n  - {name: GH_TOKEN, refs: [env.WORK_TOKEN, secrets.gh-token]}\n", "WORK_TOKEN", ""},
 		{"a GitHub token under a route to GitHub", "https://github.com",
-			"env:\n  - {name: GH_TOKEN, ref: env.WORK_TOKEN}\n", "WORK_TOKEN"},
+			"env:\n  - {name: GH_TOKEN, ref: env.WORK_TOKEN}\n", "WORK_TOKEN", ""},
 		{"an env source of the brokered secret", "https://ghe.example.com",
-			"secrets:\n  - {name: gh-token, required: false, from: env, var: WORK_TOKEN}\n", "WORK_TOKEN"},
+			"secrets:\n  - {name: gh-token, required: false, from: env, var: WORK_TOKEN}\n", "WORK_TOKEN", ""},
+		{"a GitHub token from a secret nothing brokers", "https://github.com",
+			"secrets:\n  - {name: gh, required: false, from: env, var: WORK_TOKEN}\n" +
+				"env:\n  - {name: GH_TOKEN, ref: secrets.gh}\n", "WORK_TOKEN", ""},
+		{"a second secret in a chain that names the brokered one", "https://ghe.example.com",
+			"secrets:\n  - {name: gh-token, required: false}\n" +
+				"  - {name: fallback, required: false, from: env, var: WORK_TOKEN}\n" +
+				"env:\n  - {name: GH_TOKEN, refs: [secrets.gh-token, secrets.fallback]}\n", "WORK_TOKEN", ""},
+		{"a binding that BRIG_FORWARD_ENV replaced", "https://github.com",
+			"env:\n  - {name: GH_TOKEN, ref: env.WORK_TOKEN}\n", "WORK_TOKEN", "UNRELATED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
 			t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
 			t.Setenv("BRIG_POLICY_DIR", dir)
+			t.Setenv("BRIG_FORWARD_ENV", tc.forward)
 			t.Setenv("WORK_TOKEN", "value-kept-on-the-host")
 			t.Setenv("OTHER_TOKEN", "value-nothing-reads")
 			doc := fmt.Sprintf(route, tc.upstream)

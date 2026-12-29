@@ -5042,10 +5042,8 @@ func checkExecFlags(o options) error {
 	if o.cwdGiven && !strings.HasPrefix(o.cwd, "/") {
 		return usagef("--workdir needs an absolute directory in the guest, such as /work, not %q", o.cwd)
 	}
-	for _, name := range o.env {
-		if err := wrap.ExecEnvNameError(name); err != nil {
-			return usagef("%s", err)
-		}
+	if err := wrap.ExecEnvNamesError(o.env); err != nil {
+		return usagef("%s", err)
 	}
 	return nil
 }

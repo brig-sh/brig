@@ -3934,10 +3934,11 @@ grep -q 'sk-metered' "$STUB_LOG" "$WORK/shenv.err" \
   && ok "sh --pass-env NAME=value is a usage error and runs nothing" \
   || bad "sh --pass-env NAME=value is a usage error and runs nothing -- rc $rc: $(cat "$WORK/shenv.err")"
 # A line that passes the value where the name goes is refused, and the refusal
-# does not print it: one word cannot be a name, the other is spelled like one.
+# does not print it: one word cannot be a name, one is spelled like a name, and
+# one is spelled like a name brig keeps for itself.
 : > "$STUB_LOG"
 leaked=""
-for word in sk-ant-smoke-pasted ghp_smokePasted; do
+for word in sk-ant-smoke-pasted ghp_smokePasted BRIG_smokePasted; do
   "$WORK/brig" sh --pass-env "$word" claude env > "$WORK/shenv.out" 2>"$WORK/shenv.err" && leaked="$leaked $word:ran"
   grep -q "$word" "$WORK/shenv.out" "$WORK/shenv.err" "$STUB_LOG" && leaked="$leaked $word:printed"
 done
