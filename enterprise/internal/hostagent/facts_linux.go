@@ -13,10 +13,4 @@ func physicalMemory() uint64 {
 	return memTotal(b)
 }
 
-func osVersion() string {
-	b, err := os.ReadFile("/etc/os-release")
-	if err != nil {
-		return ""
-	}
-	return prettyName(b)
-}
+func osVersion() string { return releaseName(osReleasePaths) }

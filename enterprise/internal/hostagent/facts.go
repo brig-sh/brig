@@ -55,7 +55,8 @@ const versionRefresh = time.Hour
 // wait doubles with each failure that follows, up to versionRefresh.
 const versionRetry = time.Minute
 
-// maxOSVersion is the most characters of a release string that are sent.
+// maxOSVersion is the most characters of a release string that are sent, and
+// the most a version word may have to be sent at all.
 const maxOSVersion = 64
 
 // runtimeBinary is what tells one runtime binary from another without running
@@ -151,7 +152,7 @@ func (h *hostFacts) watch(ctx context.Context, interval time.Duration) {
 func (h *hostFacts) read() controlroom.HostFacts {
 	f := h.readers
 	facts := controlroom.HostFacts{
-		BrigVersion: f.version,
+		BrigVersion: boundVersion(f.version),
 		OS:          f.os,
 		Arch:        f.arch,
 		CPUs:        f.cpus,
@@ -164,7 +165,7 @@ func (h *hostFacts) read() controlroom.HostFacts {
 	}
 	facts.Runtime = &controlroom.HostRuntime{Kind: named.Kind()}
 	h.mu.Lock()
-	facts.Runtime.Version = h.version
+	facts.Runtime.Version = boundVersion(h.version)
 	h.mu.Unlock()
 	return facts
 }
@@ -191,6 +192,19 @@ func cleanOSVersion(v string) string {
 	return v
 }
 
+// boundVersion is v when it can be sent as a version, and "" otherwise. A
+// version word is what a binary says of itself, a runtime wrapper included,
+// so it is held to the rule of a release string: UTF-8, printable characters
+// only, at most maxOSVersion of them. One that breaks it is dropped whole,
+// since part of a version names another one.
+func boundVersion(v string) string {
+	if !utf8.ValidString(v) || utf8.RuneCountInString(v) > maxOSVersion ||
+		strings.ContainsFunc(v, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return ""
+	}
+	return v
+}
+
 // memTotal is the MemTotal of a /proc/meminfo, in bytes, or 0.
 func memTotal(meminfo []byte) uint64 {
 	sc := bufio.NewScanner(bytes.NewReader(meminfo))
@@ -213,6 +227,25 @@ func prettyName(osRelease []byte) string {
 	for sc.Scan() {
 		if v, ok := strings.CutPrefix(sc.Text(), "PRETTY_NAME="); ok {
 			return strings.TrimSpace(strings.Trim(v, `"'`))
+		}
+	}
+	return ""
+}
+
+// osReleasePaths are where os-release(5) has the file, in the order it is
+// looked for.
+var osReleasePaths = []string{"/etc/os-release", "/usr/lib/os-release"}
+
+// releaseName is the PRETTY_NAME of the first of paths that can be read and
+// has one, or "".
+func releaseName(paths []string) string {
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if name := prettyName(b); name != "" {
+			return name
 		}
 	}
 	return ""

@@ -6,10 +6,13 @@ package controlroom
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +130,95 @@ func TestHostFactsStopWhenTheControlPlaneRefusesThem(t *testing.T) {
 	if room.refused != 1 || len(room.blocks) != 4 {
 		t.Fatalf("refused %d, took %d reports; want 1 and 4", room.refused, len(room.blocks))
 	}
+}
+
+// A control plane that goes on announcing the capability while it refuses the
+// block is sent it less and less often, and every other report goes out.
+func TestARefusedHostFactsBlockIsHeldBack(t *testing.T) {
+	var (
+		refuse = true
+		at     time.Duration   // of the tick being made
+		sentAt []time.Duration // of each report that carried the block
+		events int
+	)
+	room := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			HostFacts json.RawMessage `json:"host_facts"`
+			Events    []Event         `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if r.URL.Path == Base+"/agent/events" {
+			events += len(body.Events)
+			fmt.Fprintf(w, `{"accepted":%d}`, len(body.Events))
+			return
+		}
+		if body.HostFacts != nil {
+			sentAt = append(sentAt, at)
+			if refuse {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		_, _ = io.WriteString(w, `{"capabilities":["host_facts"]}`)
+	})
+	facts := &HostFacts{OS: "linux"}
+	r, _ := factsReporter(t, room, facts)
+	r.Registry = registry{cid: "brig-ubuntu"}
+	r.Sources = []Source{WardenSource()}
+	log := filepath.Join(r.Dir, cid+".warden.ndjson")
+
+	start, lines := time.Now(), 0
+	// run ticks every snapshotEvery up to until, each tick with a new line
+	// and changed facts, and returns when the block went, from the first.
+	run := func(until time.Duration) []time.Duration {
+		t.Helper()
+		sentAt = nil
+		for ; at <= until; at += snapshotEvery {
+			appendLines(t, log, finding(fmt.Sprint(lines))+"\n")
+			lines++
+			facts.CPUs++
+			sent, before := len(sentAt), events
+			r.Tick(context.Background(), start.Add(at))
+			// Only the tick of a refusal keeps its events, for the next.
+			if refused := refuse && len(sentAt) > sent; !refused && events != lines {
+				t.Fatalf("at %s: %d of %d events sent", at, events, lines)
+			} else if refused && events != before {
+				t.Fatalf("at %s: events went after a refused snapshot", at)
+			}
+		}
+		return slices.Clone(sentAt)
+	}
+	after := func(got []time.Duration, minutes ...int) {
+		t.Helper()
+		var from []time.Duration
+		for _, g := range got {
+			from = append(from, g-got[0])
+		}
+		var want []time.Duration
+		for _, m := range minutes {
+			want = append(want, time.Duration(m)*time.Minute)
+		}
+		if !slices.Equal(from, want) {
+			t.Fatalf("the block went after %v, want %v", from, want)
+		}
+	}
+
+	// The first tick precedes the announcement, so the first block is at the
+	// second. The waits are 5, 10, 20, 40, 60 and 60 minutes.
+	after(run(snapshotEvery+3*time.Hour), 0, 5, 15, 35, 75, 135)
+
+	// The next one is accepted, and changes then go as they come.
+	refuse = false
+	accepted := run(snapshotEvery + 195*time.Minute + snapshotEvery)
+	if want := []time.Duration{snapshotEvery + 195*time.Minute, 2*snapshotEvery + 195*time.Minute}; !slices.Equal(accepted, want) {
+		t.Fatalf("once accepted the block went at %v, want %v", accepted, want)
+	}
+
+	// Refused again, the wait starts over.
+	refuse = true
+	after(run(at+15*time.Minute), 0, 5, 15)
 }
 
 // A report that fails can still be delivered later, by the resend of its
