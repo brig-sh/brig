@@ -14,6 +14,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/internal/execsup"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // fakeHull is a hull that runs an exec's command as a local process, with the
@@ -28,6 +29,7 @@ func newFakeHull(t *testing.T) fakeHull {
 	// it on.
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then echo "hull version 0.1.0-rc40 (go1.26.4, linux/amd64)"; exit 0; fi
+[ "$1" = ps ] && exit 0
 [ "$1" = exec ] || exit 64
 echo "$*" >> '` + h.calls + `'
 while [ "$1" != -- ]; do shift; done
@@ -231,5 +233,30 @@ func TestExecIsServedOnHullAlone(t *testing.T) {
 	}
 	if _, err := (sandboxOps{}).supervisorArgv("/d", managedSandbox); err == nil {
 		t.Error("a supervisor for no runtime")
+	}
+}
+
+// A managed exec does not enter a paused sandbox.
+func TestAnExecInAPausedSandboxIsRefused(t *testing.T) {
+	h := newFakeHull(t)
+	script := "#!/bin/sh\n[ \"$1\" = ps ] && { echo '" + managedSandbox + " paused'; exit 0; }\n" +
+		"echo \"$*\" >> '" + h.calls + "'\n"
+	if err := os.WriteFile(h.bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIG_RUNTIME", "hull")
+	t.Setenv("BRIG_RUNTIME_BIN", h.bin)
+	rt, err := brigruntime.Detect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = execInSandbox(t.Context(), rt, managedSandbox, execsup.Job{Argv: []string{"true"}}, nil)
+	if !errors.Is(err, wrap.ErrSandboxPaused) {
+		t.Errorf("err = %v, want the paused refusal", err)
+	}
+	for _, call := range h.execs(t) {
+		if strings.HasPrefix(call, "exec ") {
+			t.Errorf("hull ran %q", call)
+		}
 	}
 }

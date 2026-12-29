@@ -130,6 +130,10 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	if err := cfg.Refusal(); err != nil {
 		return err
 	}
+	// Before the approval is recorded, and before --recreate or the boot.
+	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
+		return err
+	}
 	d := cfg.Plan()
 	if err := missingRequired(cfg, d); err != nil {
 		return err

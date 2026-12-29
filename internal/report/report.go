@@ -84,10 +84,16 @@ type Input struct {
 	// ResolveError is why the ref could not be resolved, when it could not.
 	// The report is still written, for the host alone.
 	ResolveError string
+	// Paused is why brig holds the sandbox to be paused, or empty. Nothing is
+	// then run in the guest and its VMM is not sampled: the stack tools stop
+	// the process and can send it SIGCONT, which would resume it.
+	Paused string
 }
 
 // mayRun is whether the sandbox runs or may: the guest is worth asking.
-func (in Input) mayRun() bool { return in.Running || in.RunningUnknown != "" }
+func (in Input) mayRun() bool {
+	return in.Paused == "" && (in.Running || in.RunningUnknown != "")
+}
 
 // Section is one titled part of the report.
 type Section struct {
@@ -325,6 +331,11 @@ func (r *Report) inspect(ctx context.Context, rt runtime.Runtime) {
 		r.vmmCPU, r.haveCPU = cpu, true
 	}
 	r.add("VMM process", fmt.Sprintf("ps, pid %d", vm.PID), stats)
+
+	if r.in.Paused != "" {
+		r.add("VMM stacks", "", "not sampled: "+r.in.Paused)
+		return
+	}
 
 	sctx, cancel = context.WithTimeout(ctx, stackTimeout)
 	r.step("VMM stacks; this pauses the VMM while its threads are read")
