@@ -82,11 +82,11 @@ func TestMarkerWriteRefusesAPlantedSymlink(t *testing.T) {
 func TestOnboardingSeedRefusesADanglingSymlink(t *testing.T) {
 	ws, outside := t.TempDir(), t.TempDir()
 	victim := filepath.Join(outside, "created-by-brig.json")
-	plantLink(t, ws, claudeState, victim)
+	plantLink(t, ws, claudeStateFile, victim)
 
 	c := testConfig(t, ws, ws)
 	err := c.seedOnboarding(mustRoot(t, c))
-	wantRefused(t, err, claudeState)
+	wantRefused(t, err, claudeStateFile)
 
 	if _, serr := os.Lstat(victim); !os.IsNotExist(serr) {
 		t.Errorf("brig created a file outside the workspace: %v", serr)
@@ -105,11 +105,11 @@ func TestTrustGuestCwdRefusesToReadOutOfTheWorkspace(t *testing.T) {
 	if err := os.WriteFile(victim, []byte(secret), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	plantLink(t, ws, claudeState, victim)
+	plantLink(t, ws, claudeStateFile, victim)
 
 	c := testConfig(t, ws, ws)
 	err := c.trustGuestCwd(mustRoot(t, c))
-	wantRefused(t, err, claudeState)
+	wantRefused(t, err, claudeStateFile)
 
 	if blob, _ := os.ReadFile(victim); string(blob) != secret {
 		t.Errorf("the host file was rewritten: %s", blob)
@@ -208,9 +208,9 @@ func TestSymlinkedWorkspaceRootIsRefused(t *testing.T) {
 	}
 }
 
-// The advice names the flag that sets the guest home. --workspace is a
-// retired spelling of --home, so naming it sent the reader to a word brig
-// only accepts with a deprecation notice.
+// The advice names the setting that moves the directory. No flag does:
+// --home and --workspace are removed, and naming either sent the reader to a
+// word brig refuses.
 func TestAWorkspaceLinkRefusalNamesTheHomeFlag(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
@@ -228,19 +228,23 @@ func TestAWorkspaceLinkRefusalNamesTheHomeFlag(t *testing.T) {
 		err := c.PrepareWorkspace()
 		wantRefused(t, err, "link")
 		msg := err.Error()
-		if !strings.Contains(msg, "Point --home (or BRIG_WORKSPACE) at the real directory") {
-			t.Errorf("%s: the refusal does not name --home: %v", ws, err)
+		if !strings.Contains(msg, "BRIG_STATE_DIR") {
+			t.Errorf("%s: the refusal does not name BRIG_STATE_DIR: %v", ws, err)
 		}
-		if strings.Contains(msg, "--workspace") {
-			t.Errorf("%s: the refusal names the retired --workspace: %v", ws, err)
+		for _, gone := range []string{"--home", "--workspace", "BRIG_WORKSPACE"} {
+			if strings.Contains(msg, gone) {
+				t.Errorf("%s: the refusal names the removed %s: %v", ws, gone, err)
+			}
 		}
 	}
 }
 
-// The credential helper is written mode 0755. A link planted at it turns
-// "regenerate our helper" into making an arbitrary host file executable and
-// filling it with a script -- the worst of the git pair, and why both go
-// through the root even though this half needs BRIG_GIT_CONFIG=1.
+// The credential helper is written mode 0755. It is written in the guest now,
+// so a link planted at it on the host is never reached: SetupGit writes no
+// file there. In the guest the write replaces a link and does not follow it,
+// so a link the agent left at the helper's path does not turn "regenerate our
+// helper" into making the file it names executable and filling it with a
+// script.
 func TestSetupGitRefusesASymlinkedCredentialHelper(t *testing.T) {
 	ws, outside := t.TempDir(), t.TempDir()
 	victim := filepath.Join(outside, "notes.txt")
@@ -251,8 +255,20 @@ func TestSetupGitRefusesASymlinkedCredentialHelper(t *testing.T) {
 
 	c := gitConfig(t, ws)
 	var set creds.Set
-	err := c.SetupGit(&set)
-	wantRefused(t, err, credentialHelper)
+	if err := c.SetupGit(&set); err != nil {
+		t.Fatalf("SetupGit touched the host directory: %v", err)
+	}
+
+	// And the guest side, with the home on this machine.
+	home := t.TempDir()
+	plantLink(t, home, credentialHelper, victim)
+	c.Profile.GuestHome, c.Runtime = home, &gitGuest{}
+	if err := c.deliverGitFiles(); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(home, credentialHelper)); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("the helper in the home is not a regular file: %v, %v", fi, err)
+	}
 
 	blob, _ := os.ReadFile(victim)
 	if string(blob) != "notes\n" {
@@ -260,29 +276,6 @@ func TestSetupGitRefusesASymlinkedCredentialHelper(t *testing.T) {
 	}
 	if st, _ := os.Stat(victim); st != nil && st.Mode()&0o111 != 0 {
 		t.Errorf("the host file was made executable: %v", st.Mode())
-	}
-}
-
-// wireInclude appends, which needs no truncation to do damage: two lines of
-// git configuration land at the end of whatever the link names. It also hands
-// the path to `git config -f`, which resolves symlinks itself, so the check
-// has to happen before git is invoked, not after.
-func TestSetupGitRefusesASymlinkedGitconfig(t *testing.T) {
-	ws, outside := t.TempDir(), t.TempDir()
-	victim := filepath.Join(outside, "victim.cfg")
-	if err := os.WriteFile(victim, []byte("[user]\n\tname = someone\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	plantLink(t, ws, ".gitconfig", victim)
-
-	c := gitConfig(t, ws)
-	var set creds.Set
-	err := c.SetupGit(&set)
-	wantRefused(t, err, ".gitconfig")
-
-	blob, _ := os.ReadFile(victim)
-	if strings.Contains(string(blob), "[include]") {
-		t.Errorf("the host file was appended to: %s", blob)
 	}
 }
 
@@ -303,7 +296,7 @@ func TestPrepareWorkspaceStillWorksWithoutAnAttack(t *testing.T) {
 	if !strings.Contains(string(marker), ws) {
 		t.Errorf("marker = %q", marker)
 	}
-	state, err := os.ReadFile(filepath.Join(ws, claudeState))
+	state, err := os.ReadFile(filepath.Join(ws, claudeStateFile))
 	if err != nil {
 		t.Fatalf("no onboarding seed was written: %v", err)
 	}

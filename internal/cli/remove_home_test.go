@@ -11,17 +11,16 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
-// ephemeralHost is removeHost with no BRIG_WORKSPACE, and an index that
-// records home as the ephemeral guest home of the faker session, on hull. On
-// Linux hull refuses an entry with no runtime as nerdctl's. It returns home,
-// created with a file in it.
+// ephemeralHost is removeHost with an index that records home as the
+// directory of the faker session, on hull. On Linux hull refuses an entry
+// with no runtime as nerdctl's. It returns home, created with a file in it.
+//
+// homeUnderState is the session's persist directory, which rm deletes. Any
+// other home is the guest home an older release mounted and recorded, which
+// rm leaves on the host.
 func ephemeralHost(t *testing.T, rt runtime.Runtime, home func(state string) string) string {
 	t.Helper()
 	removeHost(t, rt)
-	t.Setenv("BRIG_WORKSPACE", "")
-	if err := os.Unsetenv("BRIG_WORKSPACE"); err != nil {
-		t.Fatal(err)
-	}
 	dir := home(os.Getenv("BRIG_STATE_DIR"))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -30,6 +29,9 @@ func ephemeralHost(t *testing.T, rt runtime.Runtime, home func(state string) str
 		t.Fatal(err)
 	}
 	index := `{"faker": {"home": "` + dir + `", "sandbox": "brig-faker", "ephemeral": true, "runtime": "hull"}}`
+	if dir == homeUnderState(os.Getenv("BRIG_STATE_DIR")) {
+		index = `{"faker": {"home": "` + dir + `", "sandbox": "brig-faker", "ephemeral": true, "persist": true, "runtime": "hull"}}`
+	}
 	if err := os.WriteFile(filepath.Join(os.Getenv("BRIG_STATE_DIR"), "sessions.json"),
 		[]byte(index), 0o600); err != nil {
 		t.Fatal(err)
@@ -37,7 +39,7 @@ func ephemeralHost(t *testing.T, rt runtime.Runtime, home func(state string) str
 	return dir
 }
 
-func homeUnderState(state string) string { return filepath.Join(state, "homes", "brig-faker") }
+func homeUnderState(state string) string { return filepath.Join(state, "persist", "brig-faker") }
 
 func TestRemoveRefDeletesTheEphemeralHome(t *testing.T) {
 	rt := twoSandboxes()
@@ -49,7 +51,7 @@ func TestRemoveRefDeletesTheEphemeralHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "removed faker and its guest home " + home; !strings.Contains(stderr, want) {
+	if want := "removed faker and its kept files in " + home; !strings.Contains(stderr, want) {
 		t.Errorf("stderr does not say %q:\n%s", want, stderr)
 	}
 	if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
@@ -64,7 +66,7 @@ func TestRemoveRefDryRunNamesTheEphemeralHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "would remove faker (sandbox brig-faker) and its guest home " + home; !strings.Contains(out, want) {
+	if want := "would remove faker (sandbox brig-faker) and its kept files in " + home; !strings.Contains(out, want) {
 		t.Errorf("stdout does not say %q:\n%s", want, out)
 	}
 	if len(rt.removed) != 0 {
@@ -75,28 +77,58 @@ func TestRemoveRefDryRunNamesTheEphemeralHome(t *testing.T) {
 	}
 }
 
-// The sandbox goes, the home cannot, and rm says so with exit 1: a recorded
-// home outside ~/.brig/homes is refused by the delete.
+// The sandbox goes, its kept files cannot, and rm says so with exit 1. The
+// directory above them is made read-only, so the delete fails.
+//
+// A guest home an older release recorded is another matter: rm never tries
+// to delete it, so leaving it is a success, and rm says where it is.
 func TestRemoveRefExitsOneWhenTheHomeStays(t *testing.T) {
-	rt := twoSandboxes()
-	outside := t.TempDir()
-	home := ephemeralHost(t, rt, func(string) string { return filepath.Join(outside, "home") })
-	_, err := captureStdout(t, func() error { return run([]string{"rm", "faker"}) })
-	if err == nil {
-		t.Fatal("rm reported success with the home left behind")
-	}
-	if got := exitCode(err); got != 1 {
-		t.Errorf("exit %d, want 1: %v", got, err)
-	}
-	if !strings.Contains(err.Error(), "removed faker") || !strings.Contains(err.Error(), home) {
-		t.Errorf("the error does not name the removal and the home: %v", err)
-	}
-	if len(rt.removed) != 1 || rt.removed[0] != "brig-faker" {
-		t.Errorf("removed %v, want brig-faker", rt.removed)
-	}
-	if _, err := os.Stat(home); err != nil {
-		t.Errorf("a home outside ~/.brig/homes was deleted: %v", err)
-	}
+	t.Run("kept files that cannot be deleted", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("root deletes from a read-only directory")
+		}
+		rt := twoSandboxes()
+		home := ephemeralHost(t, rt, homeUnderState)
+		parent := filepath.Dir(home)
+		if err := os.Chmod(parent, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+		_, err := captureStdout(t, func() error { return run([]string{"rm", "faker"}) })
+		if err == nil {
+			t.Fatal("rm reported success with the kept files left behind")
+		}
+		if got := exitCode(err); got != 1 {
+			t.Errorf("exit %d, want 1: %v", got, err)
+		}
+		if !strings.Contains(err.Error(), "removed faker") || !strings.Contains(err.Error(), home) {
+			t.Errorf("the error does not name the removal and the directory: %v", err)
+		}
+		if len(rt.removed) != 1 || rt.removed[0] != "brig-faker" {
+			t.Errorf("removed %v, want brig-faker", rt.removed)
+		}
+	})
+	t.Run("a home an older brig mounted", func(t *testing.T) {
+		rt := twoSandboxes()
+		outside := t.TempDir()
+		home := ephemeralHost(t, rt, func(string) string { return filepath.Join(outside, "home") })
+		var err error
+		stderr := captureStderr(t, func() {
+			_, err = captureStdout(t, func() error { return run([]string{"rm", "faker"}) })
+		})
+		if err != nil {
+			t.Fatalf("rm of a session with an old home: %v", err)
+		}
+		if want := "the guest home " + home + ", which an older brig mounted, stays on the host"; !strings.Contains(stderr, want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr)
+		}
+		if len(rt.removed) != 1 || rt.removed[0] != "brig-faker" {
+			t.Errorf("removed %v, want brig-faker", rt.removed)
+		}
+		if _, err := os.Stat(filepath.Join(home, "agent-state")); err != nil {
+			t.Errorf("a guest home an older brig mounted was deleted: %v", err)
+		}
+	})
 }
 
 // goneRuntime has no sandboxes, and when asked about one says it has none,
@@ -109,12 +141,12 @@ type goneRuntime struct {
 func (r *goneRuntime) Exists(string) (bool, error) { return false, r.err }
 
 // rm of a session whose sandbox the runtime reports missing forgets the
-// session and leaves the guest home brig created for the next run of the ref
-// to delete. The boot notice said rm deletes that home, so rm names it and
-// says what will. --dry-run says the same. A home the run named and a project
-// stay as on any rm, and rm says so without promising that a run deletes
-// them. A runtime that cannot say keeps the session, so the home is still the
-// session's and nothing is said about it.
+// session and leaves the files brig kept for it for the next run of the ref
+// to delete. The boot notice said rm deletes them, so rm names them and says
+// what will. --dry-run says the same. A guest home an older brig mounted and
+// a project stay as on any rm, and rm says so without promising that a run
+// deletes them. A runtime that cannot say keeps the session, so the files are
+// still the session's and nothing is said about them.
 func TestRemoveRefNamesTheHomeOfAForgottenSession(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -138,7 +170,7 @@ func TestRemoveRefNamesTheHomeOfAForgottenSession(t *testing.T) {
 				at = func(string) string { return filepath.Join(outside, "home") }
 			}
 			home := ephemeralHost(t, rt, at)
-			entry := map[string]any{"home": home, "sandbox": "brig-faker", "ephemeral": !tt.named, "runtime": "hull"}
+			entry := map[string]any{"home": home, "sandbox": "brig-faker", "ephemeral": !tt.named, "persist": !tt.named, "runtime": "hull"}
 			project := ""
 			if tt.project {
 				project = t.TempDir()
@@ -157,8 +189,11 @@ func TestRemoveRefNamesTheHomeOfAForgottenSession(t *testing.T) {
 			if got := exitCode(err); got != exitNotFound {
 				t.Fatalf("exit %d, want %d: %v", got, exitNotFound, err)
 			}
-			stays := "the guest home " + home + " stays on the host"
+			stays := "its kept files in " + home + " stay on the host"
 			deletes := stays + "; the next run of faker deletes it"
+			if tt.named {
+				stays = "the guest home " + home + ", which an older brig mounted, stays on the host"
+			}
 			switch {
 			case !tt.wantNote:
 				if strings.Contains(stderr, stays) {

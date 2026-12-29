@@ -25,7 +25,9 @@ type targetPlanDoc struct {
 			Reason string `json:"reason"`
 		} `json:"refused"`
 		Home struct {
-			Host string `json:"host"`
+			Host  string `json:"host"`
+			Guest string `json:"guest"`
+			Mode  string `json:"mode"`
 		} `json:"home"`
 		Project *struct {
 			Host  string `json:"host"`
@@ -233,8 +235,9 @@ func TestPlanTargetReadsNoSettingOfTheProfileNameItChose(t *testing.T) {
 }
 
 // A repository profile called claude-code is not your claude-code session.
-// Two projects with two targets each are four sandboxes and four homes, none
-// of them yours, and BRIG_NAME and BRIG_WORKSPACE move none of them.
+// Two projects with two targets each are four sandboxes, none of them yours,
+// and BRIG_NAME and BRIG_WORKSPACE move none of them. Each home is in its own
+// sandbox, so no plan names a host directory for one.
 func TestPlanTargetSandboxesAreTheirOwn(t *testing.T) {
 	brigfileBody := "apiVersion: brig.sh/v1alpha1\nprofiles:\n  mine: {file: .brig/claude.yaml}\n" +
 		"targets:\n  dev: {profile: mine}\n  ci: {profile: mine}\n"
@@ -250,31 +253,29 @@ func TestPlanTargetSandboxesAreTheirOwn(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	yourHome := filepath.Join(os.Getenv("BRIG_STATE_DIR"), "homes", "brig-claude-code")
-
-	sandboxes, homes := map[string]bool{}, map[string]bool{}
+	sandboxes := map[string]bool{}
 	for _, root := range []string{first, second} {
 		t.Chdir(root)
 		for _, target := range []string{"dev", "ci"} {
 			d := planTargetJSON(t, "--target", target).Data
-			if !strings.HasPrefix(d.Sandbox, "brig--"+target+"-") || d.Home.Host == yourHome ||
+			if !strings.HasPrefix(d.Sandbox, "brig--"+target+"-") || d.Sandbox == "brig-claude-code" || d.Home.Host != "" ||
 				d.Project == nil || d.Project.Host != root || d.Target.Root != root {
 				t.Errorf("%s %s: sandbox %s, home %s, project %+v", root, target, d.Sandbox, d.Home.Host, d.Project)
 			}
-			sandboxes[d.Sandbox], homes[d.Home.Host] = true, true
+			sandboxes[d.Sandbox] = true
 
 			t.Setenv("BRIG_NAME", "brig-claude-code")
 			t.Setenv("BRIG_WORKSPACE", t.TempDir())
 			again := planTargetJSON(t, "--target", target).Data
-			if again.Sandbox != d.Sandbox || again.Home.Host != d.Home.Host {
-				t.Errorf("BRIG_NAME and BRIG_WORKSPACE moved %s %s to %s %s", d.Sandbox, d.Home.Host,
-					again.Sandbox, again.Home.Host)
+			if again.Sandbox != d.Sandbox || again.Home != d.Home {
+				t.Errorf("BRIG_NAME and BRIG_WORKSPACE moved %s %+v to %s %+v", d.Sandbox, d.Home,
+					again.Sandbox, again.Home)
 			}
 			os.Unsetenv("BRIG_NAME")
 		}
 	}
-	if len(sandboxes) != 4 || len(homes) != 4 {
-		t.Errorf("four targets planned %d sandboxes and %d homes", len(sandboxes), len(homes))
+	if len(sandboxes) != 4 {
+		t.Errorf("four targets planned %d sandboxes", len(sandboxes))
 	}
 }
 
@@ -514,7 +515,7 @@ func TestPlanTargetWritesNothing(t *testing.T) {
 	swap(t, &startTelemetry, func(command string, _ bool) { started = append(started, command) })
 
 	dirs := []string{dir, home, pol, os.Getenv("BRIG_PROFILE_DIR"), os.Getenv("BRIG_STATE_DIR"),
-		os.Getenv("BRIG_WORKSPACE"), os.Getenv("BRIG_GATEWAY_DIR")}
+		os.Getenv("BRIG_GATEWAY_DIR")}
 	before := map[string][]string{}
 	for _, d := range dirs {
 		before[d] = listing(t, d)

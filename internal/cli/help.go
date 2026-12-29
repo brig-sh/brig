@@ -37,7 +37,6 @@ a setting or to this line asks again.
 
 flags:
       --image IMAGE   guest image to boot
-      --home PATH     host directory to mount as the guest home
       --no-project    mount no project this session, even one it ran with last
       --mem MB        guest memory
       --cpus N        guest vCPUs
@@ -57,8 +56,8 @@ flags of a run of a target:
       --session NAME    a session of the target, with its own sandbox and home
   -f, --file PATH       read this Brigfile instead of looking for one
       --approve DIGEST  approve this run by its digest, without a question
-      --recreate        boot the session's sandbox again, on the same guest home,
-                        when its configuration changed
+      --recreate        boot the session's sandbox again when its configuration
+                        changed; it keeps the files its profile keeps
 
 brig help lists every command, every flag and every setting.
 `
@@ -92,7 +91,6 @@ flags:
       --session NAME  with --target: the named session, not the default one
   -f, --file PATH     with --target: the project is the directory of PATH
       --image IMAGE   guest image to boot
-      --home PATH     host directory to mount as the guest home
       --mem MB        guest memory
       --cpus N        guest vCPUs
       --skills        copy your ~/.claude skills and plugins into the guest home
@@ -149,7 +147,7 @@ its path; a guest home you named and your project are host directories, and are
 left alone.
 
 With --target it removes a session of a target of this repository's Brigfile,
-with its guest home. It works after the Brigfile is deleted or the target is
+with the files brig kept for it. It works after the Brigfile is deleted or the target is
 gone from it.
 
 flags:
@@ -208,7 +206,6 @@ flags:
       --session NAME  with --target: the named session, not the default one
   -f, --file PATH     with --target: the project is the directory of PATH
       --image IMAGE   guest image to boot
-      --home PATH     host directory to mount as the guest home
       --network MODE  shared, isolated or offline (or BRIG_NETWORK)
       --offline       shorthand for --network offline
       --isolation MODE
@@ -244,7 +241,6 @@ flags:
       --session NAME  with --target: plan the named session, not the default one
   -f, --file PATH     with --target: read this Brigfile instead of looking for one
       --image IMAGE   guest image to boot
-      --home PATH     host directory to mount as the guest home
       --no-project    plan with no project, even one the session ran with last
       --mem MB        guest memory
       --cpus N        guest vCPUs

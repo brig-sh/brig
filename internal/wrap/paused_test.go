@@ -52,10 +52,6 @@ func TestEveryWayInRefusesAPausedSandbox(t *testing.T) {
 		"exec":     func(c *Config) error { return c.Exec(creds.Set{}, []string{"true"}, false) },
 		"attached": func(c *Config) error { _, err := c.ExecAttached(creds.Set{}, []string{"true"}, false); return err },
 		"sh":       func(c *Config) error { return c.Shell(creds.Set{}, nil, false) },
-		"attach to its home": func(c *Config) error {
-			_, err := c.attachableHome()
-			return err
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, rt := pausedConfig(t, true)
@@ -163,7 +159,9 @@ func (r pausedAsTheGuestIsRead) Output(spec runtime.ExecSpec) (string, error) {
 func TestASandboxPausedDuringTheRunIsNotRestarted(t *testing.T) {
 	c, rt := pausedConfig(t, true)
 	rt.paused = false
-	// A stale share is a restart brig decides on by itself.
+	// A stale share is a restart brig decides on by itself. Only a profile
+	// that keeps a path has a share to go stale.
+	c.Profile.Volumes = keptVolumes()
 	c.Workspace = t.TempDir()
 	c.Runtime = pausedAsTheGuestIsRead{rt}
 

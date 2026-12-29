@@ -111,7 +111,7 @@ func TestEnsureRunningDoesNotCallADeadGuestAStaleShare(t *testing.T) {
 // A guest that answers with the wrong marker is the case the stale message is for.
 func TestEnsureRunningStillReportsAStaleShare(t *testing.T) {
 	rt := &livenessRuntime{running: true}
-	c := livenessConfig(t, rt)
+	c := livenessKeptConfig(t, rt)
 	wrong := &wrongMarker{livenessRuntime: rt}
 	c.Runtime = wrong
 

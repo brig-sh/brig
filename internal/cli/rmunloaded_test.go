@@ -131,21 +131,33 @@ func TestAnUnloadedProfileIsStillRefusedElsewhere(t *testing.T) {
 	})
 }
 
-// A guest home that could not be deleted is exit 1 and names the home, as the
-// rm of a loaded profile promises. The sandbox is gone all the same.
+// Kept files that could not be deleted are exit 1 and the error names their
+// directory, as the rm of a loaded profile promises. The sandbox is gone all
+// the same.
 //
-// The home here is one brig would never delete: the index marks it as brig's
-// own, and it is not under the homes directory.
+// The directory above them is read-only here, so the delete fails.
 func TestRemoveOfAnUnloadedProfileReportsAHomeItCouldNotDelete(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root deletes from a read-only directory")
+	}
 	rt := unloadedHost(t, "hull")
-	body := `{"mytool@a":{"home":"/ws/a","sandbox":"brig-mytool-a","runtime":"hull","ephemeral":true}}`
-	if err := os.WriteFile(filepath.Join(os.Getenv("BRIG_STATE_DIR"), "sessions.json"), []byte(body), 0o600); err != nil {
+	state := os.Getenv("BRIG_STATE_DIR")
+	kept := filepath.Join(state, "persist", "brig-mytool-a")
+	if err := os.MkdirAll(kept, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(kept), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(kept), 0o755) })
+	body := `{"mytool@a":{"home":"` + kept + `","sandbox":"brig-mytool-a","runtime":"hull","ephemeral":true,"persist":true}}`
+	if err := os.WriteFile(filepath.Join(state, "sessions.json"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var err error
 	captureStderr(t, func() { _, err = run2(t, []string{"rm", "mytool@a"}) })
-	if err == nil || !strings.Contains(err.Error(), "removed mytool@a, but") || !strings.Contains(err.Error(), "/ws/a") {
-		t.Fatalf("brig rm mytool@a: %v, want an error that names the home", err)
+	if err == nil || !strings.Contains(err.Error(), "removed mytool@a, but") || !strings.Contains(err.Error(), kept) {
+		t.Fatalf("brig rm mytool@a: %v, want an error that names the directory", err)
 	}
 	// The advice must not be "the next run deletes it": with the profile not
 	// loaded, that run answers "unknown profile".
@@ -174,7 +186,10 @@ func TestRemoveOfAnUnloadedProfileAsksWhetherAStoppedSandboxExists(t *testing.T)
 	inner.list = nil
 	removeHost(t, &existingRuntime{inner})
 	swap(t, &revokeRoutes, func(string) error { return nil })
-	body := `{"mytool@a":{"home":"/ws/a","sandbox":"brig-mytool-a","runtime":"hull"}}`
+	// An entry an older brig wrote: the guest home it mounted, which is
+	// still on the host.
+	old := t.TempDir()
+	body := `{"mytool@a":{"home":"` + old + `","sandbox":"brig-mytool-a","runtime":"hull"}}`
 	if err := os.WriteFile(filepath.Join(os.Getenv("BRIG_STATE_DIR"), "sessions.json"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -186,12 +201,15 @@ func TestRemoveOfAnUnloadedProfileAsksWhetherAStoppedSandboxExists(t *testing.T)
 	if !slices.Equal(inner.removed, []string{"brig-mytool-a"}) {
 		t.Errorf("removed %v, want brig-mytool-a", inner.removed)
 	}
-	// A home you named stays, and rm says where it is.
+	// A home an older brig mounted stays, and rm says where it is.
 	if !strings.Contains(stderr, "profile mytool is not loaded; using the sandbox recorded for mytool@a") {
 		t.Errorf("rm did not say it used the record of an unloaded profile: %q", stderr)
 	}
-	if !strings.Contains(stderr, "the guest home /ws/a stays on the host") {
+	if !strings.Contains(stderr, "the guest home "+old+", which an older brig mounted, stays on the host") {
 		t.Errorf("rm did not name the guest home it left: %q", stderr)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("rm deleted a guest home an older brig mounted: %v", err)
 	}
 }
 
@@ -217,6 +235,13 @@ func TestRemoveOfAnUnloadedProfileLeavesAnotherNamedSandbox(t *testing.T) {
 func TestForgetReachesASessionOfAnUnloadedProfile(t *testing.T) {
 	for _, installed := range []bool{true, false} {
 		rt := unloadedHost(t, "nerdctl")
+		// The guest home the nerdctl release mounted, still on the host.
+		old := t.TempDir()
+		body := `{"mytool@a":{"home":"` + old + `","sandbox":"brig-mytool-a","runtime":"nerdctl"},` +
+			`"faker":{"home":"/ws/faker","sandbox":"brig-faker","runtime":"hull"}}`
+		if err := os.WriteFile(filepath.Join(os.Getenv("BRIG_STATE_DIR"), "sessions.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if !installed {
 			swap(t, &detectRuntime, func() (runtime.Runtime, error) {
 				return nil, runtime.ErrNoRuntime
@@ -237,7 +262,7 @@ func TestForgetReachesASessionOfAnUnloadedProfile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runtime %v: brig rm mytool@a --forget: %v", installed, err)
 		}
-		if !strings.Contains(stderr, "forgot mytool@a, which nerdctl booted") || !strings.Contains(stderr, "/ws/a stays on the host") {
+		if !strings.Contains(stderr, "forgot mytool@a, which nerdctl booted") || !strings.Contains(stderr, old+", which an older brig mounted, stays on the host") {
 			t.Errorf("runtime %v: --forget said %q", installed, stderr)
 		}
 		if got := wrap.RefOfSandbox("brig-mytool-a"); got != "" || !slices.Equal(revoked, []string{"brig-mytool-a"}) {

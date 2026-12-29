@@ -20,21 +20,11 @@ import (
 // invocation and the next, which today is the host directory its sandbox was
 // started with.
 //
-// Every invocation resolves the workspace from scratch -- --workspace, then
-// BRIG_WORKSPACE, then ~/.brig/homes/<sandbox> -- and EnsureRunning compares
-// the running sandbox against whatever that produced. That is right for an
-// invocation that names a directory and wrong for one that does not: a session
-// created with --workspace never matches its own default, so the next flagless
-// verb reads the mismatch as a stale share and restarts the sandbox. The work
-// survives that, because it is in the workspace on the host. The guest's
-// memory-only state does not, and an in-sandbox login goes with it.
-//
-// So the path a sandbox was started with is written down, and read back when
-// the invocation names none. It is an index and not a source of truth: the
-// runtime stays authoritative about what is actually mounted, the stale-share
-// check still runs against whatever path is resolved, and an explicit
-// --workspace or BRIG_WORKSPACE still wins -- asking for a different directory
-// is something a user is entitled to do, restart and all.
+// A session's sandbox, project and network are fixed at boot, and a verb that
+// names none of them is not asking for different ones. So what a sandbox was
+// started with is written down, and read back when the invocation names
+// none. It is an index and not a source of truth: the runtime stays
+// authoritative about what is actually mounted.
 //
 // Keyed by the ref: agent@label, and the bare agent for a session that has no
 // label, built from the resolved profile name and the slug. Three things
@@ -87,10 +77,11 @@ const (
 
 // sessionEntry is what the index records about one session.
 //
-// Home is the guest's home directory on the host -- the same path the run
-// calls the workspace. It is named for what it is to the session rather than
-// for the flag that supplies it, because it is the directory that makes the
-// session the session: an entry with a different home is a different session.
+// Home is the sandbox's persist directory on the host -- the path the run
+// calls the workspace. The name is from the releases that mounted a host
+// directory as the guest home and recorded it here. An entry one of them
+// wrote names that home, which nothing mounts now and brig never deletes.
+// See OldHomeOf.
 //
 // Sandbox is the instance carrying the session at the moment, which is the
 // part that is not identity: it is removed and recreated by an ordinary
@@ -109,10 +100,13 @@ const (
 // cannot be attached to a live sandbox and this is what the next run compares
 // against to find out whether it has to recreate one. See projectShareStale.
 //
-// Ephemeral is set when brig chose Home itself, because the run named no
-// workspace. Such a home goes with the sandbox on `brig rm`. An entry without
-// it keeps its home, which covers every session recorded by an older release.
-// See DropEphemeralHome.
+// Ephemeral is set when Home is brig's own, which goes with the sandbox on
+// `brig rm`, and not when a caller named it. An older release set it for a
+// guest home it chose itself. Nothing reads it now. See DropEphemeralHome.
+//
+// Persist is set by every release that keeps the guest home in the guest:
+// Home is then a persist directory. An entry without it names the guest home
+// an older release mounted.
 //
 // Runtime is the kind of runtime that booted the sandbox: hull, or nerdctl or
 // docker for a session an older release booted. Every runtime reads this one
@@ -131,6 +125,7 @@ type sessionEntry struct {
 	Sandbox   string `json:"sandbox"`
 	Project   string `json:"project,omitempty"`
 	Ephemeral bool   `json:"ephemeral,omitempty"`
+	Persist   bool   `json:"persist,omitempty"`
 	Runtime   string `json:"runtime,omitempty"`
 	// Place is where the runtime keeps the sandbox, runtime.ContainerdPlace
 	// when the session was last run, "" for a runtime with no such place and
@@ -772,10 +767,14 @@ func (c *Config) rememberSession() {
 	dropLegacyWorkspaceIndex()
 	key := c.sessionRef()
 	entry := sessionEntry{
-		Home:      c.Workspace,
-		Sandbox:   c.VMName,
-		Project:   c.Project,
-		Ephemeral: c.EphemeralHome,
+		Home:    c.Workspace,
+		Sandbox: c.VMName,
+		Project: c.Project,
+		// Deleted with the sandbox unless a caller owns it. Written for an
+		// older release that reads this file: it takes Home for a guest
+		// home, and without the flag would keep it on `brig rm`.
+		Ephemeral: !c.persistGiven,
+		Persist:   true,
 		Runtime:   runtimeKind(c.Runtime),
 		Place:     runtime.ContainerdPlace(runtimeKind(c.Runtime)),
 	}
@@ -785,9 +784,9 @@ func (c *Config) rememberSession() {
 	}
 	index[key] = entry
 	if err := writeSessionIndex(index); err != nil {
-		c.warnf("%s", notice.Newf("could not record %s as the workspace of %s: %v", c.Workspace, c.VMName, err).
-			Note("a later command that names no workspace falls back to the default one "+
-				"and restarts the sandbox"))
+		c.warnf("%s", notice.Newf("could not record the session of %s: %v", c.VMName, err).
+			Note("a later command that names no project takes the sandbox for one without, "+
+				"and restarts it"))
 	}
 }
 

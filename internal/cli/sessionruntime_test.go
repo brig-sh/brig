@@ -29,7 +29,7 @@ func sessionOn(t *testing.T, kind string) string {
 	dir := t.TempDir()
 	t.Setenv("BRIG_STATE_DIR", dir)
 	t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
-	home := filepath.Join(dir, "homes", "brig-probe-x1")
+	home := filepath.Join(dir, "persist", "brig-probe-x1")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}

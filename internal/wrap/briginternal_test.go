@@ -261,6 +261,12 @@ func (g *caGuest) Kind() string { return "hull" }
 func (g *caGuest) MaxFeed() int { return 256 }
 
 func (g *caGuest) Output(spec runtime.ExecSpec) (string, error) {
+	// What brig writes into the guest home runs as the image's user. This
+	// guest takes it as done and keeps no record of it: its cases are about
+	// what root writes outside the home.
+	if len(spec.Cmd) > 2 && spec.Cmd[0] == "sh" && homeScript(spec.Cmd[2]) && spec.User == "" {
+		return "", nil
+	}
 	g.argv = append(g.argv, strings.Join(spec.Cmd, "\x00"))
 	if spec.User != guestRootUser {
 		return "", fmt.Errorf("ran %q as %q", spec.Cmd, spec.User)

@@ -21,7 +21,6 @@ func scratchHost(t *testing.T) {
 	t.Helper()
 	t.Setenv("BRIG_PROFILE_DIR", t.TempDir())
 	t.Setenv("BRIG_STATE_DIR", t.TempDir())
-	t.Setenv("BRIG_WORKSPACE", t.TempDir())
 	t.Setenv("BRIG_RUNTIME", "")
 	emptyPath(t)
 }

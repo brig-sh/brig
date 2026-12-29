@@ -163,10 +163,11 @@ func TestCompletePositions(t *testing.T) {
 		name:      "run-line flags are brig's own, up to the ref",
 		words:     []string{"run", "--"},
 		directive: dirNames,
-		want:      []string{"--home", "--image", "--mem", "--cpus", "--network", "--skills", "--detach", "--no-project", "--offline"},
-		// --name and --workspace are deprecated; --memory is undocumented; -q
-		// on the run line is the retiring position, not the flag.
-		absent: []string{"--name", "--workspace", "--memory", "--quiet", "--verbose"},
+		want:      []string{"--image", "--mem", "--cpus", "--network", "--skills", "--detach", "--no-project", "--offline"},
+		// --name and --workspace are deprecated; --memory is undocumented;
+		// --home is removed, and read only to be refused; -q on the run line
+		// is the retiring position, not the flag.
+		absent: []string{"--name", "--workspace", "--home", "--memory", "--quiet", "--verbose"},
 	}, {
 		name:      "a flag only run acts on is not offered by a verb that continues a session",
 		words:     []string{"sh", "--"},
@@ -182,10 +183,6 @@ func TestCompletePositions(t *testing.T) {
 		words:     []string{"run", "claude", "--network", ""},
 		directive: dirNames,
 		exactly:   []string{"isolated", "offline", "shared"},
-	}, {
-		name:      "a flag naming a host directory hands the slot to the shell",
-		words:     []string{"run", "--home", ""},
-		directive: dirDirs,
 	}, {
 		// bash splits on '=', so the inline spelling arrives as three tokens.
 		name:      "the inline spelling of a flag completes like the spaced one",
@@ -210,7 +207,7 @@ func TestCompletePositions(t *testing.T) {
 		name:      "brig's own flags stand on either side of the ref",
 		words:     []string{"run", "claude", "--"},
 		directive: dirNames,
-		want:      []string{"--mem", "--home"},
+		want:      []string{"--mem", "--image"},
 	}, {
 		name:      "and everything past the end of brig's parsing is",
 		words:     []string{"run", "claude", "--", "-"},

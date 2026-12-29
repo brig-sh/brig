@@ -12,21 +12,22 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
-// A run that names no workspace gets a guest home brig creates for it, under
-// the state directory and named after the sandbox. That home belongs to the
-// sandbox: `brig rm` deletes it with the sandbox, so the next run of the same
-// command starts clean. A home named with --home or BRIG_WORKSPACE outside
-// that directory is the user's, and brig never deletes it.
+// Every sandbox has a persist directory brig creates for it, under the state
+// directory and named after the sandbox. It belongs to the sandbox: `brig rm`
+// deletes it with the sandbox, so the next run of the same command starts
+// clean. See persist.go for what it holds.
 //
-// Which of the two a session has is recorded in the session index. An entry
-// without the flag keeps its home, and that includes every session started by
-// a release that put homes in ~/brig.
+// The functions here keep the word home in their names. They were written for
+// the guest home an older release kept in the same way, and the host agent
+// calls the exported ones.
 
-// homesDirName is the directory under stateDir that holds ephemeral homes.
-const homesDirName = "homes"
+// homesDirName is the directory under stateDir that holds the persist
+// directories. Not "homes": that name holds the guest homes of older
+// releases, which brig leaves alone. See oldHomesDirName.
+const homesDirName = "persist"
 
-// homesDir returns the absolute path of the directory brig creates ephemeral
-// guest homes in.
+// homesDir returns the absolute path of the directory brig creates persist
+// directories in.
 func homesDir() (string, error) {
 	dir, err := stateDir()
 	if err != nil {
@@ -72,7 +73,7 @@ func sandboxExists(rt runtime.Runtime, vmName string) (bool, error) {
 func removeHome(home string) (bool, error) {
 	dir, name, ok := homeName(home)
 	if !ok {
-		return false, fmt.Errorf("the guest home %s is not under the homes "+
+		return false, fmt.Errorf("%s is not under the persist "+
 			"directory, so brig left it in place", home)
 	}
 	return RemoveHomeIn(dir, name)
@@ -103,101 +104,95 @@ func RemoveHomeIn(dir, name string) (bool, error) {
 		return nil
 	})
 	if err := root.RemoveAll(name); err != nil {
-		return false, fmt.Errorf("could not delete the guest home %s: %w", filepath.Join(dir, name), err)
+		return false, fmt.Errorf("could not delete %s: %w", filepath.Join(dir, name), err)
 	}
 	return true, nil
 }
 
-// ephemeralEntry returns the index entry of the session carrying vmName when
-// its home is one brig created, and false otherwise.
+// persistDirOf returns the persist directory of vmName, and whether a session
+// brig recorded owns it.
 //
-// A session of a Brigfile target is also found through the project index,
-// whose entry `brig ls` never prunes: its home is always one brig created.
-// Only a project sandbox is looked up there, so a profile's sandbox reads
-// sessions.json alone, as it always has.
-func ephemeralEntry(vmName string) (sessionEntry, bool) {
+// A session owns it once the index records it as the session's directory. A
+// session of a Brigfile target is also found through the project index, whose
+// entry `brig ls` never prunes.
+func persistDirOf(vmName string) (dir string, owned bool) {
+	dir, err := defaultWorkspace(vmName)
+	if err != nil {
+		return "", false
+	}
 	for _, entry := range readSessionIndex() {
-		if entry.Sandbox == vmName && entry.Ephemeral {
-			return entry, true
+		if entry.Sandbox == vmName && filepath.Clean(entry.Home) == dir {
+			return dir, true
 		}
 	}
 	if IsProjectSandbox(vmName) {
-		if ps, ok := LookupProject(vmName); ok {
-			return sessionEntry{Home: ps.Home, Sandbox: vmName, Ephemeral: true}, true
+		if _, ok := LookupProject(vmName); ok {
+			return dir, true
 		}
 	}
-	return sessionEntry{}, false
+	return dir, false
 }
 
-// EphemeralHomeOf returns the guest home `brig rm` would delete with vmName,
-// or "" when it would keep it or there is none on disk.
+// EphemeralHomeOf returns the persist directory `brig rm` would delete with
+// vmName, or "" when there is none on disk.
 func EphemeralHomeOf(vmName string) string {
-	entry, ok := ephemeralEntry(vmName)
-	if !ok {
+	dir, _ := persistDirOf(vmName)
+	if dir == "" {
 		return ""
 	}
-	if _, err := os.Lstat(entry.Home); err != nil {
+	if _, err := os.Lstat(dir); err != nil {
 		return ""
 	}
-	return entry.Home
+	return dir
 }
 
-// DropEphemeralHome deletes the guest home of vmName when brig created it, and
-// returns the path it deleted, or "" when there was nothing to delete.
+// DropEphemeralHome deletes the persist directory of vmName, and returns the
+// path it deleted, or "" when there was nothing to delete.
 //
-// Call it only after the runtime has removed the sandbox, and before
-// ForgetSandbox drops the record it reads.
+// Call it only after the runtime has removed the sandbox.
+//
+// The directory is found by the sandbox's name, not through the session
+// index: it is brig's own, and an index entry an older release wrote names a
+// guest home, which brig never deletes. See OldHomeOf.
 //
 // For a session of a Brigfile target it also drops the project entry, and
-// does that first. A home whose delete fails is then a home no session owns,
-// which the next run deletes. The other order could leave an entry naming a
-// home that is gone. An entry that cannot be dropped keeps its home.
+// does that first. A directory whose delete fails is then one no session
+// owns, which the next run deletes. The other order could leave an entry
+// naming a directory that is gone. An entry that cannot be dropped keeps its
+// directory.
 func DropEphemeralHome(vmName string) (string, error) {
 	if IsProjectSandbox(vmName) {
-		if ps, ok := LookupProject(vmName); ok {
+		if _, ok := LookupProject(vmName); ok {
 			if _, err := ForgetProject(vmName); err != nil {
 				return "", err
 			}
-			if removed, err := removeHome(ps.Home); err != nil || !removed {
-				return "", err
-			}
-			return ps.Home, nil
 		}
 	}
-	entry, ok := ephemeralEntry(vmName)
-	if !ok {
-		return "", nil
+	dir, err := defaultWorkspace(vmName)
+	if err != nil {
+		return "", err
 	}
-	removed, err := removeHome(entry.Home)
+	removed, err := removeHome(dir)
 	if err != nil || !removed {
 		return "", err
 	}
-	return entry.Home, nil
+	return dir, nil
 }
 
-// reapOrphanHome deletes an ephemeral home that no session owns before a run
-// boots on it.
+// reapOrphanHome deletes a persist directory that no session owns before a
+// run boots on it.
 //
-// Such a home is left behind when its sandbox went away without `brig rm`,
-// through the runtime's own CLI or a reinstall, and `brig ls` pruned the
-// entry. Booting on it would hand a new sandbox the old guest state. The
-// runtime has to say the sandbox does not exist, stopped or running: a
-// listing that leaves stopped sandboxes out makes `brig ls` prune the entry
-// of a stopped one, and that sandbox still owns its home. A runtime that
-// cannot say deletes nothing. A home the run named is never reaped, even
-// inside the homes directory.
+// Such a directory is left behind when its sandbox went away without
+// `brig rm`, through the runtime's own CLI or a reinstall, and `brig ls`
+// pruned the entry. Booting on it would hand a new sandbox the kept state of
+// the old one. The runtime has to say the sandbox does not exist, stopped or
+// running: a listing that leaves stopped sandboxes out makes `brig ls` prune
+// the entry of a stopped one, and that sandbox still owns its directory. A
+// runtime that cannot say deletes nothing. A directory the caller named is
+// the caller's, and is never reaped.
 func (c *Config) reapOrphanHome() {
-	if !c.EphemeralHome || c.homeRemembered || c.homeGiven {
+	if _, owned := persistDirOf(c.VMName); owned || c.persistGiven {
 		return
-	}
-	// A session of a Brigfile target owns its home while the project index
-	// has its entry. hull says "instance not found" for a sandbox whose
-	// metadata it cannot read, and a recreate removes the sandbox on purpose
-	// and keeps the home for the next boot.
-	if IsProjectSandbox(c.VMName) {
-		if _, owned := LookupProject(c.VMName); owned {
-			return
-		}
 	}
 	if _, err := os.Lstat(c.Workspace); err != nil {
 		return
@@ -208,31 +203,31 @@ func (c *Config) reapOrphanHome() {
 	if removed, err := removeHome(c.Workspace); err != nil {
 		c.warnf("%v", err)
 	} else if removed {
-		c.warnf("%s", notice.New("deleted the guest home "+c.Workspace+", which no sandbox owned").
+		c.warnf("%s", notice.New("deleted "+c.Workspace+", the kept files of a sandbox that is gone").
 			Note("its sandbox was removed outside brig, or an earlier run stopped before it booted"))
 	}
 }
 
-// createsEphemeralHome returns whether this run is about to create an
-// ephemeral home that no session owns. Call it before PrepareWorkspace.
+// createsEphemeralHome returns whether this run is about to create a persist
+// directory that no session owns. Call it before PrepareWorkspace.
 func (c *Config) createsEphemeralHome() bool {
-	if !c.EphemeralHome || c.homeRemembered || c.homeGiven {
+	if _, owned := persistDirOf(c.VMName); owned || c.persistGiven {
 		return false
 	}
 	_, err := os.Lstat(c.Workspace)
 	return errors.Is(err, os.ErrNotExist)
 }
 
-// dropUnbootedHome deletes the ephemeral home this run created, after a boot
-// that failed.
+// dropUnbootedHome deletes the persist directory this run created, after a
+// boot that failed.
 //
 // The session is recorded only once the runtime has booted the sandbox.
 // Before that, `brig rm` finds nothing to remove, so no later command would
-// delete the home. It stays when the index records a session for it, and when
-// the runtime holds a sandbox of this name or cannot say whether it does: that
-// sandbox may have the home mounted.
+// delete the directory. It stays when the index records a session for it, and
+// when the runtime holds a sandbox of this name or cannot say whether it
+// does: that sandbox may have it mounted.
 func (c *Config) dropUnbootedHome() {
-	if _, owned := ephemeralEntry(c.VMName); owned {
+	if _, owned := persistDirOf(c.VMName); owned {
 		return
 	}
 	if exists, err := sandboxExists(c.Runtime, c.VMName); err != nil || exists {
@@ -241,55 +236,54 @@ func (c *Config) dropUnbootedHome() {
 	if removed, err := removeHome(c.Workspace); err != nil {
 		c.warnf("%v", err)
 	} else if removed {
-		c.progressf("deleted the guest home %s, since no sandbox booted on it",
-			c.Workspace)
+		c.progressf("deleted %s, since no sandbox booted on it", c.Workspace)
 	}
 }
 
-// ephemeralNotice tells the user that this run's guest home goes with the
-// sandbox. It prints only when brig is about to create that home, so it
-// shows once per session.
+// ephemeralNotice tells the user that the guest home of this run is in the
+// sandbox and goes when it stops. It prints only when brig is about to create
+// the session's persist directory, so it shows once per session.
 func (c *Config) ephemeralNotice() {
-	if !c.EphemeralHome {
+	// A caller that names the directory runs with nobody at a terminal, and
+	// the advice below is a command line.
+	if c.persistGiven {
 		return
 	}
 	if _, err := os.Lstat(c.Workspace); err == nil {
 		return
 	}
-	// A target has no ref, and its profile's name is the repository's word:
-	// `brig rm <that name>` would remove your own session of that profile.
-	// Its project is set by its Brigfile, or is /work for projectDir: none,
-	// and its home is always brig's own, so there is no other way
-	// to keep work to offer.
-	if c.target != nil {
-		rows := notice.New("the guest home of "+c.subject()+" is temporary").
-			Note("`%s` deletes it and every file in it", c.target.RmCommand)
-		if c.ProjectOnGuest {
-			rows.Note("%s is in the sandbox and goes when the sandbox stops", c.GuestProject)
-		} else {
-			rows.Note("only %s is shared with it", c.Project)
-		}
-		c.warnf("%s", rows)
-		return
+	rows := notice.New("the guest home of " + c.subject() + " is in the sandbox, and goes when it stops")
+	if kept := c.keptPaths(); len(kept) > 0 {
+		rows.Note("kept across boots, until `%s`: %s", c.rmCommand(), strings.Join(kept, ", "))
 	}
-	ref := sessionKey(c.Profile.Name, c.Slug)
-	rows := notice.New("the guest home of "+ref+" is temporary").
-		Note("`brig rm %s` deletes it and every file in it", ref)
 	switch {
+	case c.ProjectOnGuest:
+		rows.Note("%s is in the sandbox too", c.GuestProject)
 	case c.Project != "":
-		// The project is on the host and outlives the sandbox. What goes is
-		// everything the agent kept outside it.
-		rows.Note("only %s is shared with it", c.Project).
-			Do("to keep the guest home", "brig run "+ref+" "+c.Project+" --home <dir>")
-	default:
-		rows.Do("to keep your work, share a project", "brig run "+ref+" <dir>").
-			Do("to keep the guest home", "brig run "+ref+" --home <dir>")
+		rows.Note("%s is shared with it, and stays on the host", c.Project)
+	case c.target == nil:
+		// A target's project is set by its Brigfile, so there is no line to
+		// offer it.
+		rows.Do("to keep your work, share a project", "brig run "+sessionKey(c.Profile.Name, c.Slug)+" <dir>")
 	}
 	c.warnf("%s", rows)
-	if c.legacyHome != "" {
-		// --home takes the base, and a named session appends its slug to it.
-		c.warnf("%s", notice.New("the default guest home moved").
-			Note("the old one is %s", c.legacyHome).
-			Do("to keep using it", "brig run "+ref+" --home "+legacyDefaultWorkspace(c.Profile, "")))
+}
+
+// keptPaths are the profile's hostmount paths, as the home names them.
+func (c *Config) keptPaths() []string {
+	var out []string
+	for _, h := range c.Profile.HostMounts() {
+		out = append(out, homeRel(h.Path))
 	}
+	return out
+}
+
+// rmCommand is the command that removes this run's sandbox. A target has no
+// ref, and its profile's name is the repository's word: `brig rm <that name>`
+// would remove your own session of that profile.
+func (c *Config) rmCommand() string {
+	if c.target != nil {
+		return c.target.RmCommand
+	}
+	return "brig rm " + sessionKey(c.Profile.Name, c.Slug)
 }

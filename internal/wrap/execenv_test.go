@@ -477,7 +477,6 @@ spec:
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
-			t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
 			t.Setenv("BRIG_POLICY_DIR", dir)
 			t.Setenv("BRIG_FORWARD_ENV", tc.forward)
 			t.Setenv("WORK_TOKEN", "value-kept-on-the-host")

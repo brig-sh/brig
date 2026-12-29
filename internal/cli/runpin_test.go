@@ -93,7 +93,7 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run faker: %v\n%s", err, stderr)
 	}
-	dirs := map[string]string{"state": os.Getenv("BRIG_STATE_DIR"), "home": os.Getenv("BRIG_WORKSPACE"),
+	dirs := map[string]string{"state": os.Getenv("BRIG_STATE_DIR"), "home": filepath.Join(os.Getenv("BRIG_STATE_DIR"), "persist", "brig-faker"),
 		"project": project}
 	got := specText(t, rt, dirs)
 	const want = `{
@@ -109,11 +109,6 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
    "Mem": 1024,
    "CPUs": 1,
    "Shares": [
-    {
-     "Host": "<home>",
-     "Guest": "/home/faker",
-     "ReadOnly": false
-    },
     {
      "Host": "<project>",
      "Guest": "/work/PROJECT_BASE",
@@ -221,7 +216,11 @@ func TestARunOfAProfileHandsTheRuntimeWhatItDid(t *testing.T) {
 	for role, dir := range dirs {
 		stderr = strings.ReplaceAll(stderr, dir, "<"+role+">")
 	}
-	if stderr != "brig: BRIG_VERIFY=off, so the guest image is not checked before it boots\n" {
+	// The first run of a session says where its home is. The faker profile
+	// keeps nothing, so the project is the one share, above.
+	if stderr != "brig: the guest home of faker is in the sandbox, and goes when it stops\n"+
+		"brig:   ↳ <project> is shared with it, and stays on the host\n"+
+		"brig: BRIG_VERIFY=off, so the guest image is not checked before it boots\n" {
 		t.Errorf("a run of a profile says something else now:\n%q", stderr)
 	}
 }

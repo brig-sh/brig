@@ -21,7 +21,8 @@ func envelopeConfig() *Config {
 		Pull:      "missing",
 		Runtime:   fakeRuntime{},
 		Profile: profile.Profile{
-			Name: "claude-code",
+			Name:      "claude-code",
+			GuestHome: "/root",
 			Files: []profile.FileBinding{{
 				Ref:  "secrets.claude-credentials",
 				Path: ".claude/.credentials.json",
@@ -38,7 +39,7 @@ func envelopeConfig() *Config {
 }
 
 // The block names the boundary a run is about to trust: the session, the
-// profile, the sandbox and its runtime, the workspace, the image, and every
+// profile, the sandbox and its runtime, where the home is, the image, and every
 // credential handed in -- the file-delivered one and the environment one alike.
 func TestEnvelopeNamesTheBoundary(t *testing.T) {
 	c := envelopeConfig()
@@ -55,7 +56,7 @@ func TestEnvelopeNamesTheBoundary(t *testing.T) {
 		"PROFILE      claude-code",
 		"SANDBOX      brig-claude-code-review (hull)",
 		"ISOLATION    microVM (hull, hvi backend, rootfs hull default)",
-		"WORKSPACE    /Users/me/src/brig (read-write)",
+		"HOME         /root (in the sandbox, goes when it stops)",
 		"IMAGE        ghcr.io/brig-sh/claude-code:latest (pull missing)",
 	} {
 		if !strings.Contains(got, want) {
@@ -66,6 +67,32 @@ func TestEnvelopeNamesTheBoundary(t *testing.T) {
 	// a file, and the variable forwarded through the environment.
 	if !strings.Contains(got, "claude-credentials") || !strings.Contains(got, "GH_TOKEN") {
 		t.Errorf("the CREDENTIALS row is missing a credential:\n%s", got)
+	}
+	// This profile keeps nothing, so no host directory is behind the home
+	// and the block must not name one.
+	if strings.Contains(got, "KEPT") || strings.Contains(got, c.Workspace) {
+		t.Errorf("a profile that keeps nothing was shown a host directory:\n%s", got)
+	}
+}
+
+// A profile that keeps paths across boots shares its persist directory, and
+// the block says which host directory that is and which paths of the home
+// are bound from it. It is the one part of the home that is on the host.
+func TestEnvelopeNamesTheKeptPaths(t *testing.T) {
+	c := envelopeConfig()
+	c.Profile.Volumes = []profile.Volume{
+		{Kind: profile.VolumeTmpfs, Path: ".claude"},
+		{Kind: profile.VolumeHostMount, Path: ".claude/sessions"},
+		{Kind: profile.VolumeHostMount, Path: ".claude/history.jsonl", File: true},
+	}
+	out := &bytes.Buffer{}
+	c.renderEnvelope(out, creds.Set{})
+	want := "KEPT         /Users/me/src/brig (read-write): ~/.claude/sessions, ~/.claude/history.jsonl"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("the block does not carry %q:\n%s", want, out.String())
+	}
+	if !strings.Contains(out.String(), "HOME         /root (in the sandbox, goes when it stops)") {
+		t.Errorf("the block does not say the home is in the sandbox:\n%s", out.String())
 	}
 }
 

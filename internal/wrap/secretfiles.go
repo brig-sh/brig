@@ -11,18 +11,6 @@ import (
 	"github.com/brig-sh/brig/internal/runtime"
 )
 
-// persistRoot is where a hostmount is pinned while the tmpfs goes over it.
-//
-// Under /run rather than anywhere in the workspace, so the pin never reaches
-// host disk and never survives a boot.
-//
-// It is not out of the agent's reach. The shipped profiles run the guest as
-// root, so the agent can write here too. A root guest can rewrite its own
-// mount table either way, and which host paths are exposed is decided
-// host-side, so this path keeps the pin off the workspace rather than away
-// from the agent.
-const persistRoot = "/run/brig/persist"
-
 // guestRootUser is who the mounting execs run as. The mount syscall is the
 // only privileged thing here; every target is created under a directory root
 // already owns, so nothing else needs the privilege. On a profile whose guest
@@ -33,7 +21,7 @@ const guestRootUser = "root"
 // the guest.
 //
 // The order is the design. volumes: covers the agent's config directory with
-// a tmpfs, so a credential written there cannot reach host disk. files: then
+// a tmpfs, so a credential written there stays in memory. files: then
 // writes it into that tmpfs as an ordinary file, never a bind mount on its own
 // path: agents rewrite a credential file atomically (temp file, then rename),
 // and rename onto a mountpoint returns EBUSY.
@@ -70,19 +58,28 @@ func (c *Config) deliverSecretFiles() error {
 	if err := c.deliverGCPToken(); err != nil {
 		return err
 	}
-	if len(c.Profile.Volumes) == 0 && len(c.Profile.Files) == 0 {
-		return nil
-	}
-	if err := c.mountVolumes(); err != nil {
+	// The home before anything is mounted in it: a tmpfs mount point made by
+	// root in a home that is not there yet would leave the home root's.
+	if err := c.ensureGuestHome(); err != nil {
 		return err
 	}
-	if err := c.verifyVolumes(); err != nil {
-		return err
+	if len(c.Profile.Volumes) > 0 || len(c.Profile.Files) > 0 {
+		if err := c.mountVolumes(); err != nil {
+			return err
+		}
+		if err := c.verifyVolumes(); err != nil {
+			return err
+		}
+		if err := c.writeSecretFiles(); err != nil {
+			return err
+		}
+		if err := c.releaseTmpfs(); err != nil {
+			return err
+		}
 	}
-	if err := c.writeSecretFiles(); err != nil {
-		return err
-	}
-	return c.releaseTmpfs()
+	// Last, once every mount is in place and handed over: what brig writes
+	// into the home itself. None of it is a secret. See guesthome.go.
+	return c.deliverHomeFiles()
 }
 
 // releaseTmpfs hands each covered directory to the guest user.
@@ -102,22 +99,23 @@ func (c *Config) releaseTmpfs() error {
 	return c.chownGuest(roots, c.Profile.GuestUser())
 }
 
-// prepareVolumeTargets creates each hostmount's host-side path, before
-// anything covers it.
+// prepareVolumeTargets creates each hostmount's host-side path, before the
+// sandbox boots.
 //
-// Host-side and through the workspace root, which is what makes it safe. Every
-// one of these paths is inside the workspace, which the sandbox has had write
-// access to for weeks; a root-run `mount --bind` that followed a planted
-// symlink here would be an arbitrary-write primitive reaching whatever the
-// link named on the host. os.Root refuses an escaping link outright and
-// workspaceRoot.exists refuses one that stays inside, so a link anywhere on
-// the path fails the run naming the path rather than being repaired.
+// Host-side and through the root of the persist directory, which is what
+// makes it safe. Every one of these paths is inside that directory, which the
+// sandbox has had write access to for as long as it ran; a root-run
+// `mount --bind` that followed a planted symlink here would be an
+// arbitrary-write primitive reaching whatever the link named on the host.
+// os.Root refuses an escaping link outright and workspaceRoot.exists refuses
+// one that stays inside, so a link anywhere on the path fails the run naming
+// the path rather than being repaired.
 //
 // Run before the sandbox is created, not only before delivery: a container
 // runtime takes its mounts at create time, so a source that does not exist yet
 // is a boot that fails or a directory the runtime invents.
 func (c *Config) prepareVolumeTargets() error {
-	if len(c.Profile.Volumes) == 0 {
+	if len(c.Profile.HostMounts()) == 0 {
 		return nil
 	}
 	r, err := c.openWorkspace()
@@ -128,39 +126,38 @@ func (c *Config) prepareVolumeTargets() error {
 	return c.ensureVolumeTargets(r)
 }
 
-// ensureVolumeTargets walks every volume path through the root and makes each
-// the right kind, refusing a symlink at any component.
+// ensureVolumeTargets walks every hostmount path through the root and makes
+// each the right kind, refusing a symlink at any component.
 //
 // It takes the root rather than opening its own so the boot's second pass can
-// run it against the handle it already holds: the hostmount sources are paths
-// inside the workspace, so the guest owns every component the way it owns the
-// home and the project, and a source checked when the run began can be a symlink
-// by the time it is handed to the runtime one restart later. Re-running this
-// immediately before the share is built is the second look the workspace and the
-// project already get, and the one a hostmount source lacked. ensureTarget
-// refuses a symlink at any component, leaves an existing well-typed target
-// alone, and recreates one the guest removed -- so a clean run is unchanged, a
-// deleted source is remade empty rather than bound as whatever took its place,
-// and a symlinked one is refused before its source reaches the runtime.
+// run it against the handle it already holds: the sources are paths inside the
+// persist directory, which the guest can write, so the guest owns every
+// component, and a source checked when the run began can be a symlink by the
+// time it is handed to the runtime one restart later. Re-running this
+// immediately before the share is built is the second look the directory and
+// the project already get. ensureTarget refuses a symlink at any component,
+// leaves an existing well-typed target alone, and recreates one the guest
+// removed -- so a clean run is unchanged, a deleted source is remade empty
+// rather than bound as whatever took its place, and a symlinked one is refused
+// before its source reaches the runtime.
+//
+// Only the hostmounts. A tmpfs is made in the guest, and a directory for it
+// here would be one more thing on the host for no reader.
 func (c *Config) ensureVolumeTargets(r *workspaceRoot) error {
-	if len(c.Profile.Volumes) == 0 {
-		return nil
-	}
-	for _, v := range profile.MountOrder(c.Profile.Volumes) {
-		wantFile := v.Kind == profile.VolumeHostMount && v.File
-		if err := ensureTarget(r, v.Path, wantFile); err != nil {
+	for _, v := range c.Profile.HostMounts() {
+		if err := ensureTarget(r, v.Path, v.File); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ensureTarget creates one volume path in the workspace as the right kind,
+// ensureTarget creates one path in the persist directory as the right kind,
 // refusing a symlink at any component rather than writing through it.
 //
 // What is already there wins over what the profile guessed: a bind mount fails
-// when the target is a directory and the source a file, and the workspace is
-// where that state actually lives. file: is consulted only for a path that
+// when the target is a directory and the source a file, and the persist
+// directory is where that state actually lives. file: is consulted only for a path that
 // does not exist yet, which is the one case nothing else can answer.
 func ensureTarget(r *workspaceRoot, rel string, wantFile bool) error {
 	parts := strings.Split(slashClean(rel), "/")
@@ -183,7 +180,7 @@ func ensureTarget(r *workspaceRoot, rel string, wantFile bool) error {
 				return err
 			}
 			if info.IsDir() == wantFile {
-				return fmt.Errorf("volume %s is a %s in the workspace but the profile "+
+				return fmt.Errorf("volume %s is a %s on the host but the profile "+
 					"declares it as a %s; a bind mount onto the wrong kind of target fails",
 					r.path(prefix), kindWord(!info.IsDir()), kindWord(wantFile))
 			}
@@ -209,16 +206,13 @@ func kindWord(file bool) string {
 	return "directory"
 }
 
-// mountVolumes does the three phases, in the one order that works.
+// mountVolumes covers each tmpfs and binds the hostmounts in under it.
 //
-// Once tmpfs covers the directory the host copies underneath are unreachable,
-// so brig pins every hostmount first -- binding it to a path outside the
-// directory about to be covered -- and bound back in afterwards. Proven in a
-// guest in this order; any other loses the state it was meant to keep.
-//
-// A tmpfs with at: covers nothing in the home, so it needs no pin: its
-// hostmounts are bound straight from their path in the home share to the same
-// relative path under at:.
+// A hostmount's source is its path under persistGuest, the share of the
+// sandbox's persist directory. That share is outside the home and outside
+// every at:, so a tmpfs never covers a source, and the order is only: cover,
+// then bind. When the home was itself a share, the sources were under the
+// directory about to be covered and had to be pinned elsewhere first.
 func (c *Config) mountVolumes() error {
 	mounted, err := c.guestMountpoints()
 	if err != nil {
@@ -226,12 +220,8 @@ func (c *Config) mountVolumes() error {
 	}
 	p := c.Profile
 
-	// A tmpfs that is already there is either a re-delivery or a container
-	// runtime that took it at create time. Either way the host copies below it
-	// are already gone, so pinning is not something to retry -- it is
-	// something that had to happen before this moment.
-	//
-	// The same holds for a relocated one, for a different reason: once it is
+	// A tmpfs that is already there is a re-delivery. Its hostmounts were
+	// bound when it was mounted, and are not bound now: once the tmpfs is
 	// handed to the guest user, a bind under it would be root following
 	// whatever the agent left at the target. So hostmounts are bound only
 	// under a tmpfs this pass mounted, while root still owns it.
@@ -241,9 +231,8 @@ func (c *Config) mountVolumes() error {
 			continue
 		}
 		// A sandbox booted before the profile named at: still has the tmpfs
-		// in the home, over the very paths the hostmounts would be bound
-		// from. Binding from there would hand the agent memory it believes
-		// persists, so the sandbox has to be made again.
+		// in the home. A running sandbox cannot move it, so the sandbox has
+		// to be made again.
 		if v.At != "" && mounted[c.guestPath(v.Path)] {
 			return fmt.Errorf("%s is mounted in the guest home by an older version of this "+
 				"profile, which now mounts it at %s, and a running sandbox cannot move it. "+
@@ -251,74 +240,49 @@ func (c *Config) mountVolumes() error {
 		}
 		cover = append(cover, v)
 	}
-	// coveredBy is the tmpfs this pass mounts above a hostmount, if any.
-	coveredBy := func(h profile.Volume) (profile.Volume, bool) {
-		var found profile.Volume
-		ok := false
+	// covered reports whether this pass mounts a tmpfs above h.
+	covered := func(h profile.Volume) bool {
 		for _, t := range cover {
-			if profile.Under(h.Path, t.Path) && (!ok || profile.Under(t.Path, found.Path)) {
-				found, ok = t, true
+			if profile.Under(h.Path, t.Path) {
+				return true
 			}
 		}
-		return found, ok
-	}
-	pinning := func(h profile.Volume) bool {
-		t, ok := coveredBy(h)
-		return ok && t.At == ""
-	}
-	relocating := func(h profile.Volume) bool {
-		t, ok := coveredBy(h)
-		return ok && t.At != ""
+		return false
 	}
 
 	if len(cover) > 0 {
-		// Phase 1: pin, before anything covers the directory.
-		for _, h := range p.HostMounts() {
-			if !pinning(h) || mounted[pinPath(h.Path)] {
-				continue
-			}
-			if err := c.createGuestTarget(pinPath(h.Path), h.File); err != nil {
-				return err
-			}
-			if err := c.guestRoot("mount", "--bind", c.guestPath(h.Path), pinPath(h.Path)); err != nil {
-				return fmt.Errorf("could not pin %s before covering it: %w", h.Path, err)
-			}
+		// The sources have to be there before anything is bound from them. A
+		// guest with no share of the persist directory would bind a path of
+		// its own disk, and the agent would write state it believes is kept.
+		if len(p.HostMounts()) > 0 && !mounted[persistGuest] {
+			return fmt.Errorf("%s is not mounted in the sandbox, so the paths the profile "+
+				"keeps would be lost at shutdown. Stop the sandbox and run again: brig rm %s",
+				persistGuest, c.VMName)
 		}
-		// Phase 2: cover. Left root-owned until releaseTmpfs, which says why.
+		// Cover. Left root-owned until releaseTmpfs, which says why. The
+		// mount point is made first: the home is the image's own, and nothing
+		// has created a directory of the profile's in it.
 		for _, t := range cover {
-			// A relocated mount point is not in the home, so nothing has
-			// made it yet on a runtime that did not create it at boot.
-			if t.At != "" {
-				if err := c.guestRoot("mkdir", "-p", t.At); err != nil {
-					return fmt.Errorf("could not create %s for %s: %w", t.At, t.Path, err)
-				}
+			target := c.mountTarget(t.Path)
+			if err := c.guestRoot("mkdir", "-p", target); err != nil {
+				return fmt.Errorf("could not create %s for %s: %w", target, t.Path, err)
 			}
 			if err := c.guestRoot("mount", "-t", "tmpfs", "-o", t.TmpfsOptions(),
-				"tmpfs", c.mountTarget(t.Path)); err != nil {
+				"tmpfs", target); err != nil {
 				return fmt.Errorf("could not make %s ephemeral: %w", t.Path, err)
 			}
 		}
-		// Phase 3: bind the pinned paths back in, and the hostmounts under a
-		// relocated tmpfs in from the home share.
+		// Bind each kept path in from the share, parents before children.
 		for _, h := range p.HostMounts() {
-			if relocating(h) {
-				target := c.mountTarget(h.Path)
-				if err := c.createGuestTarget(target, h.File); err != nil {
-					return err
-				}
-				if err := c.guestRoot("mount", "--bind", c.guestPath(h.Path), target); err != nil {
-					return fmt.Errorf("could not bind %s into %s: %w", h.Path, target, err)
-				}
+			if !covered(h) {
 				continue
 			}
-			if !pinning(h) {
-				continue
-			}
-			if err := c.createGuestTarget(c.guestPath(h.Path), h.File); err != nil {
+			target := c.mountTarget(h.Path)
+			if err := c.createGuestTarget(target, h.File); err != nil {
 				return err
 			}
-			if err := c.guestRoot("mount", "--bind", pinPath(h.Path), c.guestPath(h.Path)); err != nil {
-				return fmt.Errorf("could not bind %s back in after covering it: %w", h.Path, err)
+			if err := c.guestRoot("mount", "--bind", persistSource(h.Path), target); err != nil {
+				return fmt.Errorf("could not bind %s into %s: %w", h.Path, target, err)
 			}
 		}
 		if mounted, err = c.guestMountpoints(); err != nil {
@@ -563,9 +527,9 @@ func (c *Config) chownGuest(dirs []string, user string) error {
 	return nil
 }
 
-// createGuestTarget makes a mount target of the right kind under a directory
-// root already owns -- /run/brig/persist, or a tmpfs brig has not handed over
-// yet. Neither is writable by the agent, so no symlink can be waiting.
+// createGuestTarget makes a mount target of the right kind under a tmpfs brig
+// has not handed over yet. Root owns it and the agent cannot write it, so no
+// symlink can be waiting.
 func (c *Config) createGuestTarget(target string, file bool) error {
 	if file {
 		return c.guestRoot("sh", "-c", `set -e; mkdir -p -- "$(dirname "$1")"; `+
@@ -612,11 +576,10 @@ func (c *Config) guestPath(rel string) string { return path(c.Profile.GuestHome,
 // mountTarget is where the guest sees a volume or file path once the volumes
 // are mounted: under a tmpfs's at: when one covers it, else guestPath.
 //
-// guestPath stays the answer for where the workspace copy is, which is what a
-// hostmount under a relocated tmpfs is bound FROM. Everything that mounts,
-// checks or writes the covered side goes through here, so a profile's
-// relative paths mean the same thing wherever its tmpfs lives. The deepest
-// relocated tmpfs wins, so a path is translated by the mount it really sits on.
+// Everything that mounts, checks or writes a volume or file path goes through
+// here, so a profile's relative paths mean the same thing wherever its tmpfs
+// lives. The deepest relocated tmpfs wins, so a path is translated by the
+// mount it really sits on.
 func (c *Config) mountTarget(rel string) string {
 	var best profile.Volume
 	for _, t := range c.Profile.Tmpfs() {
@@ -649,14 +612,6 @@ func slashDir(p string) string {
 	return p[:i]
 }
 
-// pinPath is where one hostmount waits out the cover. The path is escaped
-// rather than flattened: two distinct volume paths must not collide on one pin
-// and quietly swap each other's contents.
-func pinPath(rel string) string {
-	escaped := strings.ReplaceAll(rel, "%", "%25")
-	return persistRoot + "/" + strings.ReplaceAll(escaped, "/", "%2F")
-}
-
 func (c *Config) guestRoot(argv ...string) error {
 	_, err := c.guestOutput(argv...)
 	return err
@@ -685,12 +640,10 @@ func nonEmptyLines(s string) []string {
 // privileged exec to mount with, so the tmpfs and the hostmounts have to be
 // part of the create request; runc orders mounts by destination depth, which
 // is the same rule MountOrder applies.
-// home is the workspace path the boot just re-checked and holds a handle to,
-// not c.Workspace read afresh: a hostmount source is built under it, so the path
-// handed to the runtime is the one ensureVolumeTargets verified, the same way
-// shares threads the checked home and project rather than re-reading the config.
-// They are equal today, and passing the checked one keeps them equal if the held
-// path ever stops being c.Workspace verbatim.
+// home is the persist directory the boot just re-checked and holds a handle
+// to, not c.Workspace read afresh: a hostmount source is built under it, so the
+// path handed to the runtime is the one ensureVolumeTargets verified, the same
+// way shares threads the checked directories rather than re-reading the config.
 func (c *Config) createTimeVolumes(home string) (tmpfs []string, shares []runtime.Share) {
 	if c.Runtime.Kind() == "hull" {
 		return nil, nil
@@ -701,17 +654,11 @@ func (c *Config) createTimeVolumes(home string) (tmpfs []string, shares []runtim
 			tmpfs = append(tmpfs, c.mountTarget(v.Path)+":"+v.TmpfsOptions())
 		case profile.VolumeHostMount:
 			// The host side is a bare path, and nothing checks that it still
-			// names the directory prepareVolumeTargets made. The workspace gets
-			// that check from verifyStillOurs, and a hostmount gets none. On a
-			// restart the guest is still running while brig prepares these
-			// paths, so that is the window a swapped component has.
-			//
-			// The tmpfs cover is the only thing between the guest and that
-			// gap. It hides the host directories under it from the guest's
-			// view of its home, and every hostmount in a shipped profile sits
-			// under the .claude cover. Nothing in this code adds a check of its
-			// own, so a new profile's volumes: get read against this comment
-			// before the profile ships.
+			// names the directory prepareVolumeTargets made. The persist
+			// directory gets that check from verifyStillOurs, and a path
+			// below it gets none. On a restart the guest is still running
+			// while brig prepares these paths, so that is the window a
+			// swapped component has.
 			shares = append(shares, runtime.Share{
 				Host:  filepath.Join(home, filepath.FromSlash(v.Path)),
 				Guest: c.mountTarget(v.Path),

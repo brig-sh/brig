@@ -860,8 +860,6 @@ func qualify(flag string, directive string, candidates []string) (string, []stri
 // --isolation are the closed sets; the rest take a host path or a number.
 func flagValue(flag string) operand {
 	switch flag {
-	case "--home":
-		return opDir
 	case "--image":
 		return opFile
 	case "--network":

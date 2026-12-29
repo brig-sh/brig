@@ -395,12 +395,12 @@ func TestAsRootALinkAtTheTopOfThePathIsFollowed(t *testing.T) {
 	}
 }
 
-// The project is a SECOND share. The home share is what makes the session the
-// session, so it stays exactly where it was -- first, and mounting the
-// workspace at the guest home.
+// The project is a SECOND share for a profile that keeps paths: the persist
+// directory comes first, at its own guest path, and the project after it.
+// Nothing is shared at the guest home, which is in the sandbox.
 func TestTheProjectIsASecondShareAndTheHomeIsUnchanged(t *testing.T) {
 	rt := &livenessRuntime{}
-	c := livenessConfig(t, rt)
+	c := livenessKeptConfig(t, rt)
 	project := filepath.Join(t.TempDir(), "myproject")
 	mustMkdir(t, project)
 	mustMountProject(t, c, project)
@@ -409,7 +409,7 @@ func TestTheProjectIsASecondShareAndTheHomeIsUnchanged(t *testing.T) {
 		t.Fatalf("the run failed: %v", err)
 	}
 	want := []runtime.Share{
-		{Host: c.Workspace, Guest: c.Profile.GuestHome},
+		{Host: c.Workspace, Guest: "/brig/persist"},
 		{Host: project, Guest: "/work/myproject"},
 	}
 	if len(rt.spec.Shares) != len(want) {
@@ -422,24 +422,34 @@ func TestTheProjectIsASecondShareAndTheHomeIsUnchanged(t *testing.T) {
 	}
 }
 
-// And with no project the mount set is the one share it always was.
+// And with no project the mount set is the persist directory alone, for a
+// profile that keeps paths, and empty for one that keeps none.
 func TestWithoutAProjectTheMountSetIsUnchanged(t *testing.T) {
 	rt := &livenessRuntime{}
-	c := livenessConfig(t, rt)
+	c := livenessKeptConfig(t, rt)
 
 	if err := c.EnsureRunning(creds.Set{}); err != nil {
 		t.Fatalf("the run failed: %v", err)
 	}
-	want := []runtime.Share{{Host: c.Workspace, Guest: c.Profile.GuestHome}}
+	want := []runtime.Share{{Host: c.Workspace, Guest: "/brig/persist"}}
 	if len(rt.spec.Shares) != 1 || rt.spec.Shares[0] != want[0] {
 		t.Errorf("shares = %+v, want %+v", rt.spec.Shares, want)
+	}
+
+	plain := &livenessRuntime{}
+	if err := livenessConfig(t, plain).EnsureRunning(creds.Set{}); err != nil {
+		t.Fatalf("the run of a profile that keeps nothing failed: %v", err)
+	}
+	if len(plain.spec.Shares) != 0 {
+		t.Errorf("a profile that keeps nothing, with no project, was handed %+v", plain.spec.Shares)
 	}
 }
 
 // A share cannot be attached to a live sandbox -- shares are --shared-dir
 // arguments to `hull run`, and the Runtime interface has no add-share method --
-// so a run that names a different project has to recreate the sandbox. That is
-// cheap precisely because the home is a host directory which survives it.
+// so a run that names a different project has to recreate the sandbox. The
+// home is in the sandbox and goes with it: what a profile keeps, and the
+// project, are on the host and survive it.
 func TestASandboxIsRecreatedWhenTheProjectChanges(t *testing.T) {
 	rt := &livenessRuntime{running: true}
 	c := livenessConfig(t, rt)
@@ -480,8 +490,8 @@ func TestASandboxIsRecreatedWhenTheProjectChanges(t *testing.T) {
 	if rt.stops == 0 || rt.removes == 0 {
 		t.Errorf("the old sandbox was not torn down (%d stops, %d removes)", rt.stops, rt.removes)
 	}
-	if rt.spec.Shares[1].Host != second {
-		t.Errorf("the recreated sandbox mounts %q, want %q", rt.spec.Shares[1].Host, second)
+	if len(rt.spec.Shares) != 1 || rt.spec.Shares[0].Host != second {
+		t.Errorf("the recreated sandbox mounts %+v, want %q alone", rt.spec.Shares, second)
 	}
 
 	// And the other direction: a later run of the same session that names no
@@ -497,7 +507,7 @@ func TestASandboxIsRecreatedWhenTheProjectChanges(t *testing.T) {
 	if rt.boots != 1 {
 		t.Errorf("dropping the project booted %d sandboxes, want 1", rt.boots)
 	}
-	if len(rt.spec.Shares) != 1 {
+	if len(rt.spec.Shares) != 0 {
 		t.Errorf("the recreated sandbox still has %+v mounted", rt.spec.Shares)
 	}
 }

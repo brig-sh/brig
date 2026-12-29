@@ -297,7 +297,6 @@ func TestInfoRefusesWhatARunWouldRefuseForItsIsolation(t *testing.T) {
 			t.Setenv("BRIG_RUNTIME", "hull")
 			t.Setenv("BRIG_RUNTIME_BIN", stub)
 			t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
-			t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
 			t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
 			args := []string{"info", "--isolation", "microvm", "claude-code"}
 			out, err := captureStdout(t, func() error { return run(args) })

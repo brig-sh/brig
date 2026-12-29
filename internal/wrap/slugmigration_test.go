@@ -9,22 +9,22 @@ import (
 
 // The session the migration notice exists for: a name longer than the ten
 // characters an older release cut it to, whose old home is still on disk. Its
-// sandbox and its home both move, so the notice has to name both directories
-// -- the old one so it can be moved or deleted, the new one so the reader can
-// see where the session went.
+// sandbox moves, so the notice has to name the old home, so it can be moved
+// or deleted, and the new sandbox, so the reader can see where the session
+// went. Such a session was started under ~/brig, which is where its home is.
 func TestALongNameIsToldItsHomeHasMoved(t *testing.T) {
-	isolateState(t)
-	base := filepath.Join(t.TempDir(), "ws")
+	_, home := isolateHome(t)
+	base := filepath.Join(home, "brig", "claude-code")
 	// The directory the old budget gave "refactoring". Its being here is half
 	// of what the notice is decided on.
 	mustMkdir(t, base+"-refactorin")
 
-	c := mustLoad(t, Options{Name: "refactoring", Workspace: base})
+	c := mustLoad(t, Options{Name: "refactoring"})
 	if len(c.slugMigration) == 0 {
 		t.Fatal("a session whose home has moved was told nothing")
 	}
 	notice := strings.Join(c.slugMigration, " ")
-	for _, want := range []string{base + "-refactorin", base + "-refactoring"} {
+	for _, want := range []string{base + "-refactorin", "brig-claude-code-refactoring", "brig-claude-code-refactorin)"} {
 		if !strings.Contains(notice, want) {
 			t.Errorf("the notice does not name %s: %s", want, notice)
 		}
@@ -36,10 +36,9 @@ func TestALongNameIsToldItsHomeHasMoved(t *testing.T) {
 // nothing for the reader to move and the notice would be noise -- which is how
 // people learn to skip the ones that do apply to them.
 func TestNoMigrationNoticeWhenTheOldHomeIsNotThere(t *testing.T) {
-	isolateState(t)
-	base := filepath.Join(t.TempDir(), "ws")
+	isolateHome(t)
 
-	c := mustLoad(t, Options{Name: "refactoring", Workspace: base})
+	c := mustLoad(t, Options{Name: "refactoring"})
 	if len(c.slugMigration) != 0 {
 		t.Errorf("a session with nothing orphaned was warned: %v", c.slugMigration)
 	}
@@ -49,11 +48,10 @@ func TestNoMigrationNoticeWhenTheOldHomeIsNotThere(t *testing.T) {
 // has not moved and its directory being there means nothing. Ten characters is
 // the boundary, and it is on the silent side of it.
 func TestNoMigrationNoticeForANameTheOldBudgetLeftAlone(t *testing.T) {
-	isolateState(t)
-	base := filepath.Join(t.TempDir(), "ws")
-	mustMkdir(t, base+"-exactlyten")
+	_, home := isolateHome(t)
+	mustMkdir(t, filepath.Join(home, "brig", "claude-code")+"-exactlyten")
 
-	c := mustLoad(t, Options{Name: "exactlyten", Workspace: base})
+	c := mustLoad(t, Options{Name: "exactlyten"})
 	if len(c.slugMigration) != 0 {
 		t.Errorf("a name that was never cut was warned: %v", c.slugMigration)
 	}

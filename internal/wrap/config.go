@@ -97,30 +97,33 @@ type Config struct {
 	// when no route does or BRIG_FORWARD_GITHUB_TOKEN put the token back.
 	githubKept string
 
+	// Workspace is the sandbox's persist directory on the host, which brig
+	// creates under its state directory and deletes on `brig rm`. It holds
+	// the paths the profile's hostmount volumes keep across boots, and it is
+	// shared into the guest only when the profile has one. It is not the
+	// guest home, which is on the sandbox's own disk. See persist.go.
 	Workspace string
-	// EphemeralHome is set when brig chose Workspace because the run named
-	// none. `brig rm` deletes such a home with the sandbox.
-	EphemeralHome bool
-	// RemovedHome is the home Remove deleted, or "" when it kept one.
+	// RemovedHome is the persist directory Remove deleted, or "" when there
+	// was none.
 	RemovedHome string
-	// HomeErr is why Remove could not delete an ephemeral home, or nil.
+	// HomeErr is why Remove could not delete the persist directory, or nil.
 	HomeErr error
+	// OldHome is the guest home an older release recorded for the session
+	// Remove removed, when it is still on the host. Remove leaves it there.
+	OldHome string
+	// persistGiven is set when the caller named Workspace, and so owns it:
+	// brig then neither reaps nor deletes it. See Options.Workspace.
+	persistGiven bool
+	// homeShared is set when the running guest said its home is a mount
+	// point, which only a sandbox an older release booted has. See
+	// readGuestMarker.
+	homeShared bool
 	// KeepBoot is set by the deployment's host agent, and by nothing else: a
 	// stop or remove made for it does not end the boot, so a boot-scoped
 	// revocation stays. Stop and Remove then record no EndedBoot, and do all
 	// else as they do for brig stop and brig rm.
 	KeepBoot bool
-	// legacyHome is the ~/brig directory an older release would have used for
-	// this session, or "" when there is none. See ephemeralNotice.
-	legacyHome string
-	// homeRemembered is set when Workspace came from the session index. An
-	// ephemeral home that was not remembered belongs to no session yet. See
-	// reapOrphanHome.
-	homeRemembered bool
-	// homeGiven is set when the run named Workspace with --home or
-	// BRIG_WORKSPACE. See reapOrphanHome.
-	homeGiven bool
-	VMName    string
+	VMName   string
 	// HostConfig are host directories seeded into the workspace, empty unless
 	// the run opted in. See hostProjections.
 	HostConfig []hostSeed
@@ -465,8 +468,13 @@ const IsolationMicroVM = "microvm"
 // Options are the per-invocation overrides a command line can supply. Each
 // one outranks the corresponding setting, which outranks the profile.
 type Options struct {
-	Name      string // session name, as typed
-	Image     string
+	Name  string // session name, as typed
+	Image string
+	// Workspace names the sandbox's persist directory, for a caller that
+	// keeps the directories of its sandboxes itself and deletes them itself:
+	// the host agent of a managed host. No command line sets it. Empty takes
+	// the one brig creates under its state directory and deletes on
+	// `brig rm`.
 	Workspace string
 	// Project is the directory named as run's positional argument, to be
 	// mounted beside the guest home. Relative is fine: it is resolved against
@@ -596,9 +604,6 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		return nil, fmt.Errorf("cannot determine the current directory: %w", err)
 	}
 
-	if o.Identity != nil && o.Workspace != "" {
-		return nil, errors.New("a Brigfile target's guest home is brig's own; it takes no --home")
-	}
 	// Before anything reads the state directory for this session: a project
 	// that holds it, or lies inside it, could have written what is read.
 	if o.Identity != nil && o.Target != nil && o.Target.Root != "" {
@@ -648,84 +653,40 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		vmName += "-" + slug
 	}
 
-	// Whether this invocation named a directory at all, tracked apart from the
-	// value: the default is a directory too, and telling a chosen one from a
-	// derived one is what lets the remembered path beat the second and not the
-	// first.
-	base, given := "", false
-	if v, ok := env.Get("WORKSPACE"); ok && v != "" && o.Identity == nil {
-		base, given = v, true
+	// --home and BRIG_WORKSPACE named a host directory to mount as the guest
+	// home. No run mounts one now: HOME is the image's own directory on the
+	// sandbox's disk, and what a profile keeps across boots is in the
+	// directory resolved below. Refused, not ignored, so a script that relied
+	// on a browsable home learns it here and not from an empty directory.
+	//
+	// Not for a caller that names the persist directory itself, the host
+	// agent: the setting in its service environment never chose its
+	// directory, and refusing would stop every create over a variable nobody
+	// there typed. Nor for a target, which never read it.
+	if v, ok := env.Get("WORKSPACE"); ok && v != "" && o.Identity == nil && o.Workspace == "" {
+		return nil, homeRemoved(env.SettingName("WORKSPACE"))
 	}
-	if o.Workspace != "" {
-		base, given = o.Workspace, true
+	if o.Identity != nil && o.Workspace != "" {
+		return nil, errors.New("a Brigfile target's persist directory is brig's own; it takes no other")
 	}
-	var workspace string
+	// Named after the sandbox, which already carries the slug, so two
+	// sandboxes never share a directory brig deletes with one of them. A home
+	// an older release recorded for this session is not read back: nothing
+	// mounts it, and it stays where it is. See persist.go.
+	workspace, err := defaultWorkspace(vmName)
+	if err != nil {
+		return nil, err
+	}
+	// A caller that keeps the directories of its sandboxes itself names one.
+	// The session's name goes after it, as it does after the profile's in the
+	// sandbox name.
+	given := o.Workspace != ""
 	if given {
-		// Made absolute whichever of the two supplied it. A relative
-		// --workspace was already resolved here and a relative BRIG_WORKSPACE
-		// was not, which meant one exported variable named a different host
-		// directory from every directory you ran brig in: same sandbox name,
-		// same profile, and a workspace that moved with your shell. The
-		// sandbox's home is a host path, so it is resolved once, here, against
-		// the directory the command was actually invoked from.
-		abs, err := filepath.Abs(base)
-		if err != nil {
+		if workspace, err = filepath.Abs(o.Workspace); err != nil {
 			return nil, err
 		}
-		base = abs
-		// A named session suffixes the slug onto whatever the base already
-		// is, so an exported BRIG_WORKSPACE keeps working alongside --name
-		// instead of fighting it. An unnamed run adds nothing.
-		workspace = base
 		if slug != "" {
 			workspace += "-" + slug
-		}
-	} else {
-		// Named after the sandbox, which already carries the slug, so two
-		// sandboxes never share a home brig will delete with one of them.
-		if workspace, err = defaultWorkspace(vmName); err != nil {
-			return nil, err
-		}
-	}
-	// Nothing on this invocation named a directory, so the one the sandbox was
-	// started with beats the default just computed. Without this, a session
-	// created with --workspace matches its own default on no later command, and
-	// every flagless verb takes that for a stale share and restarts it -- see
-	// index.go. The suffix is not reapplied: what was recorded is the workspace
-	// as it was finally resolved, slug and all.
-	//
-	// Looked up by ref, which is the profile as it resolved and the slug, so
-	// the entry a run under one spelling of the profile wrote is the entry a
-	// run under its alias reads. Both halves of the key are in hand here.
-	//
-	// A home brig chose goes with the sandbox on `brig rm`. A home the run
-	// named never does, wherever it is. A remembered home keeps what was
-	// recorded with it, so a session an older release started under ~/brig
-	// keeps its home.
-	ephemeral := !given
-	remembered := false
-	if !given {
-		if home, eph := rememberedWorkspace(key, vmName); home != "" {
-			workspace, ephemeral, remembered = home, eph, true
-		}
-	}
-	// The directory an older release would have given this session, when it is
-	// still there. A sandbox that release booted on it keeps it: resolving the
-	// new default would read as a stale share and restart the sandbox onto an
-	// empty home. Otherwise the first run on a new ephemeral home names it, so
-	// work kept there is not taken for lost. See ephemeralNotice.
-	//
-	// A target has no such directory: no older release ran one, and the path
-	// is built from the profile name, which is the repository's to choose.
-	legacyHome := ""
-	if !given && !remembered && o.Identity == nil {
-		dir := legacyDefaultWorkspace(t, slug)
-		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
-			if exists, err := sandboxExists(rt, vmName); err == nil && exists {
-				workspace, ephemeral = dir, false
-			} else {
-				legacyHome = dir
-			}
 		}
 	}
 
@@ -1194,10 +1155,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		RawName:        rawName,
 		Slug:           slug,
 		Workspace:      workspace,
-		EphemeralHome:  ephemeral,
-		legacyHome:     legacyHome,
-		homeRemembered: remembered,
-		homeGiven:      given,
+		persistGiven:   given,
 		VMName:         vmName,
 		Image:          firstNonEmpty(o.Image, env.String("IMAGE", t.Image)),
 		Pull:           env.String("PULL", "missing"),
@@ -1271,7 +1229,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if strictErr != nil {
 		return nil, strictErr
 	}
-	c.GuestCwd = GuestCwd(cwd, c.Workspace, t.GuestHome)
+	// The home, until a project replaces it below: no host directory maps
+	// into the home, so the directory brig was run in names nothing there.
+	c.GuestCwd = t.GuestHome
 	// And then the project, which replaces that derivation: it is a directory
 	// of its own, mounted beside the home, so the cwd-under-home rule has
 	// nothing to say about it. Resolved after the Config exists because it
@@ -1342,11 +1302,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	//
 	// A target has no older slug: its name is new with the Brigfile.
 	if o.Identity == nil {
-		noticeBase := base
-		if !given {
-			noticeBase = legacyDefaultWorkspace(t, "")
-		}
-		c.slugMigration = c.slugMigrationNotice(noticeBase, vmBase)
+		c.slugMigration = c.slugMigrationNotice(legacyDefaultWorkspace(t, ""), vmBase)
 	}
 	if err := c.resolveGitIdentity(); err != nil {
 		return nil, err
@@ -1387,9 +1343,8 @@ func (c *Config) KeptProject() string {
 // disk, since a long name that never ran has nothing orphaned to name.
 //
 // The old home is read back from the session index first and derived only as a
-// fallback, so a session started under --workspace or BRIG_WORKSPACE is named
-// where it actually is rather than where this invocation's base would have put
-// it.
+// fallback, so a session an older release started with a home it was given
+// is named where it actually is.
 func (c *Config) slugMigrationNotice(base, vmBase string) []string {
 	if c.RawName == "" {
 		return nil
@@ -1411,8 +1366,8 @@ func (c *Config) slugMigrationNotice(base, vmBase string) []string {
 	}
 	return []string{notice.Newf("session %q used to be shortened to %q and now keeps its name in full",
 		c.RawName, old).
-		Note("its new home and sandbox: %s (%s)", c.Workspace, c.VMName).
-		Note("nothing reads the old ones now: %s (%s)", oldWorkspace, oldVM).
+		Note("its new sandbox: %s", c.VMName).
+		Note("nothing reads the old home and sandbox now: %s (%s)", oldWorkspace, oldVM).
 		Note("the work in %s is on the host, so you can move or delete it", oldWorkspace).
 		Note("state inside the old sandbox does not come across, so this session can ask you to log in again").String()}
 }
@@ -1527,10 +1482,10 @@ func bindingNames(bindings []profile.EnvBinding) []string {
 // openStore is the default OpenStore: the system keyring, opened on demand.
 func openStore() (creds.SecretReader, error) { return secret.Open() }
 
-// defaultWorkspace returns the guest home brig creates for a sandbox when the
-// run names none, ~/.brig/homes/<sandbox>. It sits with the rest of brig's
-// state, so deleting it on `brig rm` never touches a directory the user made.
-// See homesDir.
+// defaultWorkspace returns the persist directory brig creates for a sandbox,
+// ~/.brig/persist/<sandbox>. It sits with the rest of brig's state, so
+// deleting it on `brig rm` never touches a directory the user made. See
+// homesDir.
 func defaultWorkspace(vmName string) (string, error) {
 	dir, err := homesDir()
 	if err != nil {
@@ -1731,7 +1686,7 @@ func (c *Config) mountProject(dir string) error {
 // guest path mirrors the host layout under GuestHome, so the agent finds them
 // where it already looks.
 //
-// These are copied into the workspace rather than mounted read-only from the
+// These are copied rather than mounted read-only from the
 // host. Read-only was the safer-looking choice and the wrong one: agents write
 // inside these directories -- installing a plugin, populating a cache -- and a
 // read-only mount turns that into an I/O error rather than a refusal it can
@@ -1758,19 +1713,20 @@ func hostProjections(t profile.Profile, enabled bool) []hostSeed {
 		}
 		out = append(out, hostSeed{
 			Host: hostPath,
-			// Mirror the host layout: ~/.claude/skills becomes
-			// <workspace>/.claude/skills, which the guest sees at
-			// <guest home>/.claude/skills because the workspace is the home.
+			// Mirror the host layout: ~/.claude/skills lands at
+			// <guest home>/.claude/skills, or where the tmpfs that covers
+			// it is mounted.
 			Rel: filepath.Join(filepath.Base(root), rel),
 		})
 	}
 	return out
 }
 
-// hostSeed is one host directory copied into the workspace.
+// hostSeed is one host directory copied for the guest.
 //
-// Rel is relative to the workspace, which is the guest's home, so the agent
-// finds the result at the path it already looks in.
+// Rel is relative to the guest home, so the agent finds the result at the
+// path it already looks in. A Rel the profile keeps across boots is copied
+// into the persist directory on the host, and any other into the guest.
 type hostSeed struct {
 	Host string
 	Rel  string

@@ -47,9 +47,9 @@ files:
 #
 # .config/Claude -- the Electron app's own profile, which is where the desktop
 # app keeps its window state and its logged-in session -- is deliberately NOT
-# here. It sits outside .claude, so no tmpfs covers it and the workspace keeps
-# it exactly as it always did; a hostmount under no tmpfs would mount the
-# workspace onto itself and is refused at parse time.
+# here. It sits outside .claude, so no tmpfs covers it. It is in the guest
+# home, on the sandbox's own disk, and goes when the sandbox stops: a
+# hostmount under no tmpfs is refused at parse time, so nothing can keep it.
 volumes:
   - kind: tmpfs
     path: .claude
@@ -79,12 +79,13 @@ env:
 deny: [ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN]
 
 # brig never writes to this host path -- the credential lives in the tmpfs
-# above -- so one found in the workspace is a real token left by an older brig.
+# above -- so one found in the persist directory is a real token, which a
+# process in the sandbox wrote there.
 staleCredentialFiles: [.claude/.credentials.json]
 
 mem: 6144
 cpus: 4
-# This profile owns ~/brig/claude-desktop, so a session called "desktop" is
-# refused rather than landing a Claude Code session on the Desktop app's
-# workspace.
+# This profile owns the sandbox brig-claude-desktop, so a session called
+# "desktop" is refused rather than landing a Claude Code session on the
+# Desktop app's sandbox and kept paths.
 reserved: true

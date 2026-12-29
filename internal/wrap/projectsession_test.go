@@ -173,7 +173,7 @@ func TestPruningAndReapingNeverTakeAProjectHome(t *testing.T) {
 	}
 
 	next := loadProject(t, "/src/a", "dev", "")
-	if next.homeRemembered {
+	if home, _ := rememberedWorkspace(next.sessionRef(), next.VMName); home != "" {
 		t.Fatal("the home is remembered through sessions.json, so this case tests nothing")
 	}
 	next.Runtime = &listingRuntime{}

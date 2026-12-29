@@ -749,7 +749,7 @@ func TestBrigfileVerbsTouchNothing(t *testing.T) {
 	})
 
 	dirs := []string{dir, home, os.Getenv("BRIG_PROFILE_DIR"), os.Getenv("BRIG_STATE_DIR"),
-		os.Getenv("BRIG_WORKSPACE"), os.Getenv("BRIG_GATEWAY_DIR")}
+		os.Getenv("BRIG_GATEWAY_DIR")}
 	before := map[string][]string{}
 	for _, d := range dirs {
 		before[d] = listing(t, d)

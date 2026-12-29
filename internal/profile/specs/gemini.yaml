@@ -10,7 +10,7 @@ network: isolated
 genericBoot: true
 # The root account, which is what makes this work on a rootless Linux install:
 # rootlesskit maps container uid 0 to the invoking user, so a root guest IS
-# that user -- it opens /dev/kvm and owns the workspace it writes. A guest on
+# that user -- it opens /dev/kvm and owns the project it writes. A guest on
 # 501 or 1000 lands on a subuid that owns nothing. It costs nothing on macOS,
 # where hvi presents the host user's files as uid 0 by default.
 #

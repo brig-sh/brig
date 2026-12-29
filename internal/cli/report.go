@@ -448,7 +448,7 @@ func reportSessionRecord(cfg *wrap.Config) string {
 	if project == "" {
 		project = "(none)"
 	}
-	return fmt.Sprintf("home     %s\nsandbox  %s\nproject  %s\nprofile  %s\nmem      %d MB (what the next boot gets)\ncpus     %d\nnetwork  %s\n",
+	return fmt.Sprintf("kept     %s\nsandbox  %s\nproject  %s\nprofile  %s\nmem      %d MB (what the next boot gets)\ncpus     %d\nnetwork  %s\n",
 		cfg.Workspace, cfg.VMName, project, cfg.Profile.Name, cfg.Mem, cfg.CPUs, cfg.Network)
 }
 

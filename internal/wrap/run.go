@@ -194,8 +194,8 @@ func (c *Config) mountRefusal() error {
 	if c.Runtime != nil && c.Runtime.Kind() == "hull" {
 		return nil
 	}
-	if c.Workspace != "" {
-		if err := checkMountGateway(c.Workspace, "the guest home"); err != nil {
+	if c.Workspace != "" && c.sharesPersist() {
+		if err := checkMountGateway(c.Workspace, "the directory of the paths the profile keeps"); err != nil {
 			return err
 		}
 	}
@@ -267,12 +267,13 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// line. The set is the whole of what the runtime will be handed: the git
 	// plumbing and SetupGit have both added to it.
 	c.warnArgvExposure(set)
-	// Before PrepareWorkspace creates the home, which is how the notice tells
-	// a new session from a later run of one.
+	// Before PrepareWorkspace creates the persist directory, which is how the
+	// notices tell a new session from a later run of one.
 	c.reapOrphanHome()
+	c.oldHomeNotice()
 	c.ephemeralNotice()
-	// A home this run creates belongs to no session until the boot records
-	// one, so a failed boot deletes it. See dropUnbootedHome.
+	// A directory this run creates belongs to no session until the boot
+	// records one, so a failed boot deletes it. See dropUnbootedHome.
 	if c.createsEphemeralHome() {
 		defer func() {
 			if err != nil {
@@ -280,10 +281,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			}
 		}()
 	}
-	// A home that holds a cloud identity is refused here, before anything is
-	// written to it, unless the run may attach to the sandbox up on it. See
-	// attachableHome, and bootRefusal below for the run that boots after all.
-	if err := c.prepareWorkspace(c.attachableHome); err != nil {
+	if err := c.PrepareWorkspace(); err != nil {
 		return err
 	}
 	// Before the sandbox exists, not only before delivery: a container runtime
@@ -410,12 +408,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// Other sessions may be using this sandbox, and a restart
 			// disconnects them. A guest that did not answer has said nothing
 			// about its share, so it is left running.
-			return fmt.Errorf("the running sandbox %s did not say whether it mounts %s, so brig "+
+			return fmt.Errorf("the running sandbox %s did not say what it mounts, so brig "+
 				"does not restart it under the sessions using it; run the command again, or "+
-				"`brig stop` the sandbox so the next run boots it", c.VMName, c.Workspace)
+				"`brig stop` the sandbox so the next run boots it", c.VMName)
 		case mount == mountStale:
-			c.warnf("%s", notice.New("the running sandbox is not mounting "+c.Workspace+": its share went stale").
-				Note("the directory was renamed or replaced, or the workspace changed").
+			c.warnf("%s", notice.New(c.staleMountReason()).
 				Note("brig restarts it, and %s", disconnects))
 		default:
 			if err := c.lateRelaxationRefusal(); err != nil {
@@ -490,6 +487,13 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			if err := c.ended(); err != nil {
 				return err
 			}
+			// A check this run makes and the boot did not: a policy attached
+			// since, with a route that recreated nothing. The home passed no
+			// such check, so it is looked at now. See guestIdentityRefusal.
+			if err := c.guestIdentityRefusal(c.uncheckedAtBoot()); err != nil {
+				return fmt.Errorf("%w. Stop the sandbox, and the next run boots it on a new home: %s",
+					err, c.stopCommand())
+			}
 			return c.deliverSecretFiles()
 		}
 		// Nor is a sandbox taken down for a boot that the run told to end will
@@ -515,15 +519,6 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// This run boots the sandbox, so a relaxation decided for the boot that
 	// was up at Load is decided again, before anything reads the routes.
 	c.relaxForBoot()
-	// Every path from here boots, a first boot or the recreate of a running
-	// sandbox, and the new guest's SDK reads the home before the route,
-	// whoever wrote the identity there. prepareWorkspace let a home with one
-	// through for a sandbox that was up, and that sandbox may have stopped
-	// since. Refused before a running sandbox is stopped, so the sessions
-	// using it keep it.
-	if err := c.bootRefusal(); err != nil {
-		return err
-	}
 	// The boot this run replaces, read before its guest is removed. Another
 	// run of the name can boot and record its own boot before endOldBoot
 	// drops this one, and that record must stay. See endOldBoot.
@@ -718,11 +713,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		Publish: check.Publish,
 		Mem:     mem,
 		CPUs:    cpus,
-		// The workspace first, which is the guest's home, then this run's
-		// project if it named one. The host's agent configuration is copied
-		// into the workspace rather than mounted, so it needs no share of its
-		// own -- see seedHostConfig. volumeShares is empty on hull and carries
-		// the profile's hostmounts on a container runtime.
+		// The persist directory, for a profile that keeps something, then
+		// this run's project if it named one. The host's agent configuration
+		// is copied rather than mounted, so it needs no share of its own --
+		// see seedHostConfig. volumeShares is empty on hull and carries the
+		// profile's hostmounts on a container runtime.
 		Shares:   c.shares(ws.dir, project, volumeShares),
 		Tmpfs:    tmpfs,
 		Env:      c.guestEnv(set),
@@ -807,6 +802,20 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	}
 	if c.Profile.IsGUI() {
 		focusWindow()
+	}
+	// Before the guest is handed a credential or runs the agent: the home is
+	// the image's own, and an identity the image ships there would win over
+	// the route. The sandbox is stopped, since a later command would attach
+	// to it without this check. See guestIdentityRefusal.
+	if err := c.guestIdentityRefusal(c.homeChecks()); err != nil {
+		// As Stop does, without ending the boot: no person asked for this
+		// stop, so a revocation scoped to the boot stays.
+		c.forgetRoutes()
+		if stopErr := c.Runtime.Stop(c.VMName); stopErr != nil {
+			return fmt.Errorf("%w; and the sandbox could not be stopped (%v), so stop it "+
+				"before the next run: %s", err, stopErr, c.stopCommand())
+		}
+		return fmt.Errorf("%w; brig stopped the sandbox", err)
 	}
 	return c.deliverSecretFiles()
 }
@@ -1099,7 +1108,8 @@ func guestLogLine(line string) string {
 	return line
 }
 
-// workspaceMount is what a running guest said about its home share.
+// workspaceMount is what a running guest said about its mounts: the share of
+// the persist directory, or that it has none.
 type workspaceMount int
 
 const (
@@ -1107,16 +1117,34 @@ const (
 	mountUnknown workspaceMount = iota
 	// mountMatches is a guest that read back this workspace's marker.
 	mountMatches
-	// mountStale is a guest that read back another marker or none, or a
-	// workspace whose own marker cannot be read on the host.
+	// mountStale is a guest that read back another marker or none, a guest
+	// whose home is a mount, or a persist directory whose own marker cannot
+	// be read on the host.
 	mountStale
 )
 
-// markerReadScript prints the file at $1, and nothing when the guest cannot
-// read it. hull hands back only stdout and exits 1 both for a dropped agent
-// connection and for a command that failed, so a missing marker has to come
-// back as an answer: an empty one, with the exec succeeding.
-const markerReadScript = `cat -- "$1" 2>/dev/null || :`
+// markerReadScript says what the guest mounts, in up to two lines.
+//
+// The first is "home-mounted" when $2, the guest home, is a mount point. No
+// boot of this release mounts anything there, so it is a sandbox an older
+// release booted on a home share, and it is restarted like any stale share.
+// The mount table is read by the shell, since a minimal image may carry no
+// awk or mountpoint.
+//
+// Then the file at $1, the marker in the share of the persist directory, and
+// nothing when the guest cannot read it. $1 is empty for a profile that keeps
+// nothing, which has no share to ask about. hull hands back only stdout and
+// exits 1 both for a dropped agent connection and for a command that failed,
+// so a missing marker has to come back as an answer: an empty one, with the
+// exec succeeding.
+const markerReadScript = `while read -r _ _ _ _ mp _; do
+  [ "$mp" = "$2" ] && echo home-mounted
+done < /proc/self/mountinfo
+[ -z "$1" ] || cat -- "$1" 2>/dev/null || :`
+
+// homeMounted is the line markerReadScript prints for a guest home that is a
+// mount point.
+const homeMounted = "home-mounted"
 
 // mountReadAttempts is how many times guestMountsWorkspace reads the marker
 // before it gives up. mountReadBackoff times the attempt is the pause after a
@@ -1126,16 +1154,17 @@ var (
 	mountReadBackoff  = 500 * time.Millisecond
 )
 
-// guestMountsWorkspace asks the guest which workspace it actually has.
+// guestMountsWorkspace asks the guest which persist directory it actually has.
 //
 // Only a reachable guest can answer for its own share, so the caller waits for
 // one first. An exec that cannot land says nothing about the mount, and treating
 // that silence as "stale" is how a second invocation would destroy a VM the first
 // one is still booting, or one that other sessions are using.
 //
-// A guest that answers is stale unless it reads back this workspace's marker,
+// A guest that answers is stale unless it reads back this directory's marker,
 // and that includes reading back nothing: a directory deleted and created again
-// at the same path leaves the guest bound to the old one, and its home empty.
+// at the same path leaves the guest bound to the old one. A profile that keeps
+// nothing has no share, and its guest is stale only when its home is a mount.
 // An exec that failed is not an answer. The read is idempotent, and under
 // parallel execs the agent connection can drop while the guest is fine, so it
 // is tried again. A read that ran into the agent call's deadline is not: the
@@ -1163,11 +1192,11 @@ func (c *Config) guestMountsWorkspace(tried int) workspaceMount {
 	}
 }
 
-// hostMarker reads this workspace's marker on the host.
+// hostMarker reads the persist directory's marker on the host.
 func (c *Config) hostMarker() ([]byte, bool) {
-	// Through the root like every other workspace access: the marker is read
-	// back out of the guest's own home, and following a symlink there would
-	// compare the guest's answer against some unrelated host file.
+	// Through the root like every other access to it: the marker is read
+	// back out of a directory the guest can write, and following a symlink
+	// there would compare the guest's answer against some unrelated host file.
 	r, err := c.openWorkspace()
 	if err != nil {
 		return nil, false
@@ -1177,40 +1206,61 @@ func (c *Config) hostMarker() ([]byte, bool) {
 	return want, err == nil
 }
 
-// readGuestMarker reads the marker out of the guest's home once and compares
-// it with want. An error is an exec that failed, which is not an answer.
+// readGuestMarker asks the guest once what it mounts and compares the answer
+// with want. An error is an exec that failed, which is not an answer.
 func (c *Config) readGuestMarker(want []byte) (workspaceMount, error) {
+	marker := ""
+	if c.sharesPersist() {
+		marker = persistGuest + "/" + markerFile
+	}
 	seen, err := c.Runtime.Output(runtime.ExecSpec{
 		Name: c.VMName,
-		Cmd:  []string{"sh", "-c", markerReadScript, "sh", c.Profile.GuestHome + "/" + markerFile},
+		Cmd:  []string{"sh", "-c", markerReadScript, "sh", marker, c.Profile.GuestHome},
 	})
 	if err != nil {
 		return mountUnknown, err
 	}
-	if strings.TrimSpace(seen) == strings.TrimSpace(string(want)) {
+	seen = strings.TrimSpace(seen)
+	if first, _, _ := strings.Cut(seen, "\n"); strings.TrimSpace(first) == homeMounted {
+		c.homeShared = true
+		return mountStale, nil
+	}
+	if marker == "" || seen == strings.TrimSpace(string(want)) {
 		return mountMatches, nil
 	}
 	return mountStale, nil
 }
 
-// shares is the mount set this run hands the runtime: the guest home, the
-// project when there is one, then whatever the profile's volumes need on a
-// runtime that cannot mount after boot.
+// staleMountReason says why the running sandbox's mounts are not this run's.
+func (c *Config) staleMountReason() string {
+	if c.homeShared {
+		return "the running sandbox was booted by an older brig, with a host directory as its home"
+	}
+	return "the running sandbox is not mounting " + c.Workspace + ": its share went stale"
+}
+
+// shares is the mount set this run hands the runtime: the persist directory
+// when the profile keeps something in it, the project when there is one, then
+// whatever the profile's volumes need on a runtime that cannot mount after
+// boot.
 //
-// The home is first and unconditional. It is what makes the session the
-// session -- the stale-share check reads its marker back out of it, and the
-// smoke test reads the first share as the home -- so a project arrives after
-// it rather than in front of it or instead of it.
+// There is no share for the guest home. HOME is a directory on the sandbox's
+// own disk, so nothing the agent writes there is on the host.
+//
+// The persist directory is shared only for a profile with a hostmount. For
+// any other profile it holds nothing the guest needs, and not sharing it
+// leaves the project as the one host directory the guest can write.
 //
 // Both host paths come from the caller rather than from c.Workspace and
 // c.Project. Each is the path a held directory handle was just checked
-// against, which is why one is held.
-//
-// The project is held for the same reason the home is. The guest has it
-// read-write for as long as the sandbox is up, so it can swap a component and
-// redirect the next run that names a path through it.
-func (c *Config) shares(home, project string, volumes []runtime.Share) []runtime.Share {
-	shares := []runtime.Share{{Host: home, Guest: c.Profile.GuestHome}}
+// against, which is why one is held. The guest has both read-write for as
+// long as the sandbox is up, so it can swap a component and redirect the next
+// run that names a path through it.
+func (c *Config) shares(persist, project string, volumes []runtime.Share) []runtime.Share {
+	var shares []runtime.Share
+	if c.sharesPersist() {
+		shares = append(shares, runtime.Share{Host: persist, Guest: persistGuest})
+	}
 	if project != "" {
 		shares = append(shares, runtime.Share{Host: project, Guest: c.GuestProject})
 	}
@@ -1314,11 +1364,10 @@ func (c *Config) Stop() error {
 		c.VMName, c.logHint(), err)
 }
 
-// Remove stops the sandbox and clears the instance holding its name. A guest
-// home brig created goes with it, and RemovedHome names it. A home named with
-// --home or BRIG_WORKSPACE stays on the host. The index entry goes too, so the
-// next sandbox to take this name resolves its workspace the ordinary way
-// instead of inheriting one chosen for a sandbox that no longer exists.
+// Remove stops the sandbox and clears the instance holding its name. Its
+// persist directory goes with it, and RemovedHome names it. A guest home an
+// older release kept on the host stays, and OldHome names it. The index entry
+// goes too, so the next sandbox to take this name starts as a new session.
 //
 // The home is deleted only when the runtime removed the sandbox, because a
 // sandbox that is still there may still be using it.
@@ -1346,6 +1395,9 @@ func (c *Config) Remove() error {
 	_ = c.Runtime.Stop(c.VMName)
 	err := c.Runtime.Remove(c.VMName)
 	if err == nil {
+		// Before the delete and before the session is forgotten, which is
+		// where the home an older release recorded is read from.
+		c.OldHome = OldHomeOf(c.VMName)
 		c.RemovedHome, c.HomeErr = DropEphemeralHome(c.VMName)
 	}
 	stays := err != nil && SandboxStays(c.Runtime, c.VMName)

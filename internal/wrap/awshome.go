@@ -25,7 +25,8 @@ func underAWSDir(rel string) bool {
 // put something at ~/.aws in the guest: a volume, a files: binding, the
 // onboarding file, or a host config seed, which also may not copy the host's
 // own ~/.aws or a directory that holds it. It reads
-// the profile only; PrepareWorkspace checks the workspace itself.
+// the profile only; guestIdentityRefusal checks what the image put in the
+// home.
 func (c *Config) awsHomeRefusal() error {
 	if !c.vends() {
 		return nil
@@ -47,8 +48,7 @@ func (c *Config) awsHomeRefusal() error {
 			why = append(why, fmt.Sprintf("the file %s from %s", f.Path, f.Ref))
 		}
 	}
-	// seedOnboarding writes the seed after the workspace refusals have run,
-	// so a seed there would boot on a fresh home.
+	// The seed is written into the home at every boot.
 	if ob := c.Profile.Onboarding; ob != nil && ob.File != "" && underAWSDir(ob.File) {
 		why = append(why, fmt.Sprintf("the onboarding file %s", ob.File))
 	}
@@ -77,34 +77,3 @@ func (c *Config) awsHomeRefusal() error {
 // from. The rest of ~/.aws is the CLI's own cache, which the aws CLI in the
 // guest writes there itself.
 var awsIdentityFiles = []string{awsDir + "/credentials", awsDir + "/config"}
-
-// awsWorkspaceRefusal refuses a run with a route that vends whose guest home
-// already holds an AWS identity file, such as a home named with --home ~. It
-// looks through the workspace root: a link at .aws or at the file is not
-// followed, and is refused like the file. A .aws that is not a directory
-// holds nothing.
-func (c *Config) awsWorkspaceRefusal(r *workspaceRoot) error {
-	if !c.vends() {
-		return nil
-	}
-	if info, err := r.lstat(awsDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return c.awsFileRefusal(r, awsDir)
-	}
-	for _, rel := range awsIdentityFiles {
-		_, err := r.lstat(rel)
-		switch {
-		case absent(err):
-			continue
-		case err != nil:
-			return err
-		}
-		return c.awsFileRefusal(r, rel)
-	}
-	return nil
-}
-
-func (c *Config) awsFileRefusal(r *workspaceRoot, rel string) error {
-	return fmt.Errorf("policy %s declares a route that vends AWS keys, and the guest home %s holds %s, "+
-		"which the AWS SDKs read before the route; move it out of the guest home, or run with "+
-		"another --home", c.vendList(), r.dir, rel)
-}

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,10 +16,9 @@ import (
 	"github.com/brig-sh/brig/internal/notice"
 )
 
-// The two managed files brig writes into the workspace when guest git is
+// The two managed files brig writes into the guest home when guest git is
 // enabled. Neither holds a secret: the token travels as environment and the
-// helper reads it there. That is what makes putting them in the workspace
-// acceptable at all.
+// helper reads it there. See deliverGitFiles for how they get there.
 const (
 	credentialHelper = ".brig-git-credential"
 	managedGitconfig = ".gitconfig.brig"
@@ -201,9 +199,9 @@ var errNotRegularFile = errors.New("not a regular file")
 // anything that is not a regular file, deciding from the OPEN DESCRIPTOR
 // rather than from a prior stat.
 //
-// This is the workspace rule from openRegular, applied to a path outside the
-// workspace. os.Root does not reach here -- hosts.yml is the host's file, not
-// the guest's home -- so nothing checked what was at the path, and a plain
+// This is the rule from openRegular, applied to a path outside any directory
+// the guest can write. os.Root does not reach here -- hosts.yml is the host's
+// file -- so nothing checked what was at the path, and a plain
 // os.Open of a FIFO waits for a writer that never comes. The read happens at
 // the end of Load, so one `mkfifo ~/.config/gh/hosts.yml` hung every verb that
 // loads a profile, with no output and nothing to diagnose. A directory or a
@@ -235,23 +233,16 @@ func openHostFile(path string) (*os.File, error) {
 	return f, nil
 }
 
-// SetupGit writes the managed git files into the workspace and adds the
-// plumbing variables that make them work.
+// SetupGit adds the plumbing variables that make the managed git files work,
+// and says so when the username paired with the token is a guess.
 //
-// The workspace is a host directory mounted as the guest home, so this is
-// written host-side. Both files are regenerated on every run so an upgrade
-// takes effect, and are wired in by an [include] appended once to .gitconfig
-// -- your own .gitconfig is never rewritten.
+// It writes nothing. The files go into the guest home, which is in the guest,
+// so they are written with an exec once the sandbox is up. See
+// deliverGitFiles.
 func (c *Config) SetupGit(set *creds.Set) error {
 	if !c.GitConfig {
 		return nil
 	}
-	r, err := c.openWorkspace()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = r.Close() }()
-
 	if !c.GitUserFromHost {
 		if _, overridden := c.env.Get("GIT_USER"); !overridden {
 			c.warnf("%s", notice.Newf("github.user is not set, falling back to %q", c.GitUser).
@@ -263,21 +254,10 @@ func (c *Config) SetupGit(set *creds.Set) error {
 
 	// The username travels as environment, not baked into the helper, so
 	// changing it takes effect without regenerating anything. URUNC_GIT_USER
-	// goes too, for a workspace still carrying the Homebrew wrapper's helper.
+	// goes too, for a guest still carrying the Homebrew wrapper's helper.
 	set.AddPlumbing("BRIG_GIT_USER", c.GitUser)
 	set.AddPlumbing("URUNC_GIT_USER", c.GitUser)
-
-	// Both of these are written into the guest's own home, so both go through
-	// the root: an executable script is the last file to write through a
-	// symlink a sandbox chose, since mode 0755 at a path the guest names is a
-	// program the host may later run.
-	if err := r.writeIfChanged(credentialHelper, credentialHelperScript, 0o755); err != nil {
-		return err
-	}
-	if err := r.writeIfChanged(managedGitconfig, c.managedGitconfig(), 0o644); err != nil {
-		return err
-	}
-	return c.wireInclude(r)
+	return nil
 }
 
 // credentialHelperScript answers git's credential query from GH_TOKEN in the
@@ -306,108 +286,4 @@ func (c *Config) managedGitconfig() string {
 			host, c.Profile.GuestHome, credentialHelper)
 	}
 	return b.String()
-}
-
-// wireInclude appends the [include] to the workspace .gitconfig, once.
-//
-// It asks git whether the include is in effect rather than grepping for the
-// path. A .gitconfig whose last line carries no newline gets the appended
-// section glued onto it, and git then reads the result as a `path` key of the
-// preceding section: the string is present, so a grep concludes "already
-// wired" while the include never loads. Silently, and for good.
-//
-// This is a file the agent owns and appends to, in a directory the sandbox can
-// write, so the append goes through the root -- otherwise a .gitconfig
-// replaced by a symlink turns "add one section" into appending to any file the
-// host user can write. The read comes first, before git is handed the path,
-// for the same reason: `git config -f` resolves symlinks itself and would read
-// out of the workspace on brig's behalf.
-
-// includeIsWired reports whether a gitconfig already names brig's include file.
-//
-// Deliberately literal: it looks for an include.path assignment whose value is
-// exactly includePath, inside an [include] section. Anything it fails to
-// understand reads as "not wired", which appends a duplicate -- harmless,
-// because git takes the last value of a repeated key.
-func includeIsWired(blob []byte) bool {
-	inInclude := false
-	for _, raw := range strings.Split(string(blob), "\n") {
-		line := strings.TrimSpace(raw)
-		if i := strings.IndexAny(line, "#;"); i >= 0 {
-			line = strings.TrimSpace(line[:i])
-		}
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			// Section header. Only a bare [include] carries include.path;
-			// [includeIf "..."] is conditional and is not ours.
-			inInclude = strings.EqualFold(strings.TrimSpace(strings.Trim(line, "[]")), "include")
-			continue
-		}
-		if !inInclude {
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		if !strings.EqualFold(strings.TrimSpace(key), "path") {
-			continue
-		}
-		if strings.TrimSpace(value) == includePath {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Config) wireInclude(r *workspaceRoot) error {
-	const gitconfig = ".gitconfig"
-	target := r.path(gitconfig)
-
-	existing, err := r.readFile(gitconfig)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-
-	// Read the include out of the bytes we already hold, rather than handing
-	// the path to git.
-	//
-	// `git config -f <path>` resolves the path itself, from scratch, in another
-	// process. Reading first did not make that safe -- ordering is not
-	// atomicity, and the window is a whole fork/exec: a guest that swapped a
-	// FIFO in after the read parked a `git` child on it that blocked forever
-	// AND outlived brig. Two such orphans, nine hours old, were still running on
-	// a developer machine when this was found.
-	//
-	// git's own parser is more permissive than this one (line continuations,
-	// [include "..."] subsections), so the cost of getting it wrong is a
-	// duplicate include stanza, not a missing one. That is the safe direction:
-	// git takes the last value, and appending a second identical include.path
-	// changes nothing.
-	if includeIsWired(existing) {
-		return nil
-	}
-
-	if bytes.Contains(existing, []byte(managedGitconfig)) {
-		c.warnf("%s", notice.Newf("%s names %s, but git does not load it", target, managedGitconfig).
-			Note("an earlier append landed on a line with no trailing newline").
-			Note("brig adds it again on a line of its own").
-			Do("look at the line above it for a stray '[include]'", ""))
-	}
-
-	f, err := r.openFile(gitconfig, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	// Give the appended section a line of its own, whatever came before.
-	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
-		if _, err := f.WriteString("\n"); err != nil {
-			return err
-		}
-	}
-	_, err = fmt.Fprintf(f, "[include]\n\tpath = %s\n", includePath)
-	return err
 }

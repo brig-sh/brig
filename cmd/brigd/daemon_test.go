@@ -385,7 +385,6 @@ func testProfile(t *testing.T, name string, extra ...string) string {
 func TestARequestThatWouldPromptIsRefusedRatherThanAsked(t *testing.T) {
 	stubRuntime(t)
 	agent := testProfile(t, "promptcheck")
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 	// A real terminal on the daemon's stdin, the way starting brigd from a
 	// shell leaves one, and nothing written to it. This is what makes the test
 	// about the fix rather than about `go test` running without a terminal: a
@@ -439,7 +438,6 @@ func TestARequestThatWouldPromptIsRefusedRatherThanAsked(t *testing.T) {
 func TestACleanColdBootWarnsAboutNothing(t *testing.T) {
 	stubRuntime(t)
 	agent := testProfile(t, "cleanboot")
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 	// The image check is the other thing that speaks on a cold boot, and with
 	// no cosign on this machine it has something true to say. Off, so what is
 	// left in the buffer is the narration this test is about -- and off says
@@ -464,7 +462,12 @@ func TestACleanColdBootWarnsAboutNothing(t *testing.T) {
 		if strings.Contains(w, "starting sandbox") || strings.Contains(w, "workspace ") {
 			t.Errorf("progress narration came back as a warning: %q", w)
 		}
-		if !strings.Contains(w, "BRIG_VERIFY") {
+		// The first boot of a session also says that the home is in the
+		// sandbox and goes when it stops, and how to keep work. That is for
+		// the client to act on too: it is where the agent's files are not.
+		homeNotice := strings.Contains(w, "the guest home of "+agent+" is in the sandbox") ||
+			strings.Contains(w, "to keep your work, share a project")
+		if !strings.Contains(w, "BRIG_VERIFY") && !homeNotice {
 			t.Errorf("a boot with nothing wrong with it warned anyway: %q", w)
 		}
 	}
@@ -588,7 +591,6 @@ func askJSON(t *testing.T, socket, request string) map[string]any {
 func TestEveryResponseCarriesVersionAndEchoesID(t *testing.T) {
 	stubRuntime(t)
 	agent := testProfile(t, "versioned")
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 	// Off, so a cold boot does not stop to check an image with no cosign here.
 	t.Setenv("BRIG_VERIFY", "off")
 	socket := filepath.Join(shortDir(t), "brigd.sock")
@@ -663,7 +665,6 @@ func TestProtocolVersionHandling(t *testing.T) {
 func TestErrorPathsCarryTheirCode(t *testing.T) {
 	stubRuntime(t)
 	agent := testProfile(t, "codes")
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 	socket := filepath.Join(shortDir(t), "brigd.sock")
 	startDaemon(t, socket)
 
@@ -691,7 +692,6 @@ func TestAMissingRuntimeIsTheRuntimeCode(t *testing.T) {
 	t.Setenv("BRIG_RUNTIME_BIN", "")
 	missing := filepath.Join(shortDir(t), "not-a-runtime")
 	agent := testProfile(t, "noruntime", "runtimeBin: "+missing)
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 	socket := filepath.Join(shortDir(t), "brigd.sock")
 	startDaemon(t, socket)
 
@@ -711,7 +711,6 @@ func TestAMissingRuntimeIsTheRuntimeCode(t *testing.T) {
 func TestAPolicyVzCannotEnforceIsTheCapabilityCode(t *testing.T) {
 	stubRuntime(t)
 	agent := testProfile(t, "policyvz", "hypervisor: vz")
-	t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 	t.Setenv("BRIG_VERIFY", "off")
 	dir := shortDir(t)
 	doc := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n"
@@ -750,7 +749,6 @@ func TestAPolicyOnAProfileThatSetsIsolatedIsTheCapabilityCode(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			t.Setenv("BRIG_WORKSPACE", filepath.Join(shortDir(t), "ws"))
 			t.Setenv("BRIG_VERIFY", "off")
 			dir := shortDir(t)
 			doc := "apiVersion: brig.sh/v1alpha1\nkind: Policy\nmetadata:\n  name: no-net\nspec:\n  egress:\n    default: deny\n"
@@ -878,9 +876,9 @@ func pausedStub(t *testing.T, sandbox string) {
 func TestEnsureRefusesAPausedSandboxBeforeItsHomeIsWritten(t *testing.T) {
 	agent := testProfile(t, "pausedcheck")
 	pausedStub(t, "brig-pausedcheck")
-	ws := filepath.Join(shortDir(t), "ws")
-	t.Setenv("BRIG_WORKSPACE", ws)
-	t.Setenv("BRIG_STATE_DIR", shortDir(t))
+	state := shortDir(t)
+	ws := filepath.Join(state, "persist", "brig-pausedcheck")
+	t.Setenv("BRIG_STATE_DIR", state)
 	t.Setenv("BRIG_VERIFY", "off")
 
 	resp := newDaemon().ensure(Request{Agent: agent})
@@ -888,7 +886,7 @@ func TestEnsureRefusesAPausedSandboxBeforeItsHomeIsWritten(t *testing.T) {
 		t.Errorf("ensure = %+v, want the paused refusal", resp)
 	}
 	if entries, _ := os.ReadDir(ws); len(entries) != 0 {
-		t.Errorf("the guest home holds %v, want nothing", entries)
+		t.Errorf("the persist directory holds %v, want nothing", entries)
 	}
 }
 

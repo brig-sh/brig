@@ -10,7 +10,7 @@ network: isolated
 genericBoot: true
 # The root account, which is what makes this work on a rootless Linux install:
 # rootlesskit maps container uid 0 to the invoking user, so a root guest IS
-# that user -- it opens /dev/kvm and owns the workspace it writes. A guest on
+# that user -- it opens /dev/kvm and owns the project it writes. A guest on
 # 501 or 1000 lands on a subuid that owns nothing. It costs nothing on macOS,
 # where hvi presents the host user's files as uid 0 by default.
 #
@@ -19,7 +19,7 @@ guestHome: /root
 
 # pi is model-agnostic, so there is no one provider credential to name, and
 # none is forwarded. Run `/login` inside pi, which keeps the result in
-# ~/.pi/agent/auth.json in the persisted home, or name a provider's key in
+# ~/.pi/agent/auth.json until the sandbox stops, or name a provider's key in
 # BRIG_FORWARD_ENV, with GH_TOKEN beside it, since that list replaces the
 # binding below. None is denied: pi has OAuth logins (Anthropic, OpenAI
 # Codex, Copilot, xAI and others), but it lets a stored credential own its

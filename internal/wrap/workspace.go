@@ -9,14 +9,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
 	"github.com/brig-sh/brig/internal/notice"
 )
 
-// markerFile identifies the workspace from inside the guest. See Marker.
+// markerFile identifies the persist directory from inside the guest. See
+// Marker.
 const markerFile = ".brig-workspace"
 
 // warnf says something the reader has to act on: an expired credential, an
@@ -148,15 +148,14 @@ func (c *Config) phase(what string) (end func()) {
 	return func() {}
 }
 
-// Marker identifies this workspace by path and inode.
+// Marker identifies the persist directory by path and inode.
 //
 // A share is bound at boot and cannot be changed on a live VM, so a
-// long-lived sandbox can end up mounting something other than the workspace:
-// point BRIG_WORKSPACE somewhere new while the VM is up, or rename or replace
-// the directory underneath it, and the guest keeps the old binding -- which,
-// once the original path is gone, surfaces as an EMPTY guest home. Everything
-// then looks broken in a way that points nowhere near the mount: the agent
-// asks for a login and a theme as though freshly installed.
+// long-lived sandbox can end up mounting something other than the directory
+// brig writes: rename or replace it on the host while the VM is up, and the
+// guest keeps the old binding. The agent then writes its kept state into a
+// directory that has no name on the host, and what brig writes on the host
+// never reaches it.
 //
 // Path alone is not enough to detect it, because a renamed and recreated
 // directory reuses the path with a different inode, so the marker carries
@@ -177,37 +176,21 @@ func Marker(dir string) (string, error) {
 	return fmt.Sprintf("%s:%d", real, sys.Ino), nil
 }
 
-// PrepareWorkspace makes the host side of the sandbox ready. It runs whether
-// or not a VM has to be started: the workspace lives on the host, and the
-// marker written here is what the stale-share check reads back.
+// PrepareWorkspace makes the host side of the sandbox ready: its persist
+// directory. It runs whether or not a VM has to be started: the directory is
+// on the host, and the marker written here is what the stale-share check
+// reads back.
 //
-// Everything below writes into a directory the sandbox has had read-write for
-// however long it has been running, so the whole of it goes through one
-// [workspaceRoot] rather than through paths joined onto c.Workspace. See
-// rootio.go for what that buys.
+// Everything below writes into a directory the sandbox may have had
+// read-write for however long it has been running, so the whole of it goes
+// through one [workspaceRoot] rather than through paths joined onto
+// c.Workspace. See rootio.go for what that buys.
 //
-// It refuses a guest home that holds a cloud identity, as a boot does. See
-// prepareWorkspace for the run that attaches to a sandbox already up.
+// Only what the profile keeps across boots is written here. The rest of what
+// brig puts in the guest home goes in with an exec. See deliverHomeFiles.
 func (c *Config) PrepareWorkspace() error {
-	return c.prepareWorkspace(nil)
-}
-
-// prepareWorkspace is PrepareWorkspace, except that a guest home that holds
-// a cloud identity is let through when attachable says the run may attach to
-// the sandbox up on it. The checks are about what a new guest's SDK reads at
-// boot, and an identity that appeared in the home after the boot passed them
-// is one the guest wrote itself, with `aws configure` or `gcloud auth login`,
-// not one the host handed it. Refusing it here refused every later sh and
-// exec on the sandbox. A recreate of that sandbox is a boot, and
-// EnsureRunning refuses it there. See attachableHome for when the run may
-// attach.
-//
-// attachable is asked only for a home the checks refuse, so a run on any
-// other home asks the runtime nothing before the place it always has. An
-// error is taken as no: the home is refused, as it would be at a boot.
-func (c *Config) prepareWorkspace(attachable func() (bool, error)) error {
 	if strings.ContainsAny(c.Workspace, " \t") {
-		return fmt.Errorf("workspace path must not contain spaces: %s", c.Workspace)
+		return fmt.Errorf("the state directory path must not contain spaces: %s", c.Workspace)
 	}
 	r, err := c.openWorkspace()
 	if err != nil {
@@ -215,21 +198,7 @@ func (c *Config) prepareWorkspace(attachable func() (bool, error)) error {
 	}
 	defer func() { _ = r.Close() }()
 
-	// Before anything is seeded, so a refused run writes nothing. The one
-	// home let through is the one the running sandbox booted on, which its
-	// own runs have been writing all along.
-	if err := c.workspaceRefusal(r); err != nil {
-		if attachable == nil {
-			return err
-		}
-		if ok, askErr := attachable(); askErr != nil || !ok {
-			return err
-		}
-	}
 	if err := c.seedHostConfig(r); err != nil {
-		return err
-	}
-	if err := c.migrateClaudeState(r); err != nil {
 		return err
 	}
 	if err := c.seedOnboarding(r); err != nil {
@@ -246,19 +215,10 @@ func (c *Config) prepareWorkspace(attachable func() (bool, error)) error {
 	return r.writeIfChanged(markerFile, marker+"\n", 0o644)
 }
 
-// workspaceRefusal refuses a boot whose guest home holds an AWS or gcloud
-// identity file that a route of this run would lose to. See
-// awsWorkspaceRefusal and gcpWorkspaceRefusal.
-func (c *Config) workspaceRefusal(r *workspaceRoot) error {
-	if err := c.awsWorkspaceRefusal(r); err != nil {
-		return err
-	}
-	return c.gcpWorkspaceRefusal(r)
-}
-
-// homeChecks names the checks of workspaceRefusal that apply to this run:
-// "aws" with a route that vends, "gcp" with a gcp route. The boot record
-// keeps them, so a later run can tell whether the home passed them at boot.
+// homeChecks names the cloud identity checks that apply to this run: "aws"
+// with a route that vends, "gcp" with a gcp route. The boot record keeps
+// them, so a later run can tell whether the guest home passed them at boot.
+// See guestIdentityRefusal.
 func (c *Config) homeChecks() []string {
 	var checks []string
 	if c.vends() {
@@ -270,66 +230,18 @@ func (c *Config) homeChecks() []string {
 	return checks
 }
 
-// attachableHome reports whether this run may attach to a sandbox that is
-// up despite an identity in its guest home. It holds only when all three
-// hold:
-//
-//   - the sandbox is running;
-//   - this run's home is the one the sandbox booted on. Its name does not
-//     depend on the home, so a run that names another one, such as --home ~,
-//     finds it up all the same. That home has passed no check, and a refused
-//     run writes nothing to it;
-//   - the boot passed every check this run makes. A policy attached since the
-//     boot, such as a gcp route that adds no egress rule and so recreates
-//     nothing, brings a check the home never passed, and an identity there may
-//     be one the host left before the boot. A sandbox an older release booted
-//     has no record of its checks, and is refused the same way.
-//
-// The home and the checks are what brig recorded at boot (rememberSession
-// and recordBoot), in brig's state directory, which the guest cannot reach.
-func (c *Config) attachableHome() (bool, error) {
-	// A paused sandbox reads as running, and is not one to attach to.
-	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
-		return false, err
-	}
-	running, err := c.Runtime.Running(c.VMName)
-	if err != nil || !running {
-		return false, err
-	}
-	home, _ := rememberedWorkspace(c.sessionRef(), c.VMName)
-	if home == "" || filepath.Clean(home) != filepath.Clean(c.Workspace) {
-		return false, nil
-	}
-	booted := BootRecords()[c.VMName].HomeChecks
-	for _, check := range c.homeChecks() {
-		if !slices.Contains(booted, check) {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-// bootRefusal is workspaceRefusal through a root of its own, for the moment
-// EnsureRunning knows it boots. prepareWorkspace let a home with an identity
-// through for a sandbox that was up, which the run may recreate, or which may
-// have stopped by the time the run decides to boot.
-func (c *Config) bootRefusal() error {
-	r, err := c.openWorkspace()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = r.Close() }()
-	return c.workspaceRefusal(r)
-}
-
-// seedOnboarding makes a fresh workspace usable without an interactive login,
+// seedOnboarding makes a new session usable without an interactive login,
 // WITHOUT putting a credential on disk.
 //
-// A forwarded token authenticates the agent on its own. What a fresh
-// workspace still stops for is first-run ONBOARDING, which is a separate
-// thing from authentication and unskippable in the guest, since choosing a
-// login method there opens a browser the guest does not have. A couple of
-// non-secret flags in the agent's own state file settle it.
+// A forwarded token authenticates the agent on its own. What a new session
+// still stops for is first-run ONBOARDING, which is a separate thing from
+// authentication and unskippable in the guest, since choosing a login method
+// there opens a browser the guest does not have. A couple of non-secret
+// flags in the agent's own state file settle it.
+//
+// Here only for a state file the profile keeps across boots, which is on the
+// host. One it does not keep is in the guest and seeded there at every boot.
+// See deliverOnboarding.
 //
 // The file is created only when it is absent. An existing one belongs to the
 // agent: the single key brig changes in a file it did not create is the
@@ -341,7 +253,7 @@ func (c *Config) bootRefusal() error {
 // attempt is visible.
 func (c *Config) seedOnboarding(r *workspaceRoot) error {
 	ob := c.Profile.Onboarding
-	if ob == nil || ob.File == "" {
+	if ob == nil || ob.File == "" || !c.persisted(ob.File) {
 		return nil
 	}
 	// A state file inside a directory needs the directory first, made through
@@ -365,88 +277,15 @@ func (c *Config) seedOnboarding(r *workspaceRoot) error {
 	return r.writeFile(ob.File, append(blob, '\n'), 0o600)
 }
 
-// Where Claude Code kept its global state before and after it was pointed at
-// its config directory with CLAUDE_CONFIG_DIR.
-const (
-	legacyClaudeState = ".claude.json"
-	claudeState       = ".claude/.claude.json"
-)
-
-// migrateClaudeState moves a workspace's .claude.json into .claude, once.
+// warnStaleCredentials points out a credential file in the persist directory.
+// brig never writes one to a host path: a credential it delivers as a file
+// goes into a tmpfs the profile declares. So such a file is a real token
+// sitting on host disk, and a process in the sandbox put it there, through
+// the share of that directory. Say so rather than deleting somebody's file.
 //
-// With CLAUDE_CONFIG_DIR set the agent reads its global state from inside its
-// config directory, so an existing workspace would otherwise start over:
-// onboarding, trust and per-project settings all live in that file. Only for
-// a profile whose onboarding file is the new path, only when the old file is
-// there and the new one is not, and through the root, so a symlink at either
-// end or at .claude is refused rather than followed.
-//
-// Only in a home brig prepared before, which carries its marker. The file in
-// any other directory belongs to whoever put it there. Never in the user's
-// own home either: there .claude.json is the host agent's state, and moving
-// it would reset the host agent.
-func (c *Config) migrateClaudeState(r *workspaceRoot) error {
-	ob := c.Profile.Onboarding
-	if ob == nil || ob.File != claudeState || isUserHome(c.Workspace) {
-		return nil
-	}
-	old, err := r.exists("move", legacyClaudeState)
-	if err != nil || !old {
-		return err
-	}
-	prepared, err := r.exists("move", markerFile)
-	if err != nil {
-		return err
-	}
-	if !prepared {
-		// Said once. This run writes the marker and seeds the new file, and
-		// from the next run on the seeded file wins, so nothing repeats it.
-		if fresh, err := r.exists("move", claudeState); err == nil && !fresh {
-			c.warnf("%s", notice.New(r.path(legacyClaudeState)+" stays where it is").
-				Note("brig did not prepare this home, so it moves nothing in it, and says so only this once; "+
-					"%s now reads its state from %s", c.Profile.Binary, claudeState).
-				Do("to keep using it", "mv "+r.path(legacyClaudeState)+" "+r.path(claudeState)))
-		}
-		return nil
-	}
-	if err := ensureTarget(r, slashDir(claudeState), false); err != nil {
-		return err
-	}
-	moved, err := r.exists("move", claudeState)
-	if err != nil || moved {
-		return err
-	}
-	return r.rename(legacyClaudeState, claudeState)
-}
-
-// isUserHome returns whether dir is the user's home directory. It returns
-// true when either cannot be read, so a caller about to change files there
-// leaves them alone.
-func isUserHome(dir string) bool {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return true
-	}
-	a, errA := os.Stat(home)
-	b, errB := os.Stat(dir)
-	if errA != nil || errB != nil {
-		return true
-	}
-	return os.SameFile(a, b)
-}
-
-// warnStaleCredentials points out a credential file in the workspace. brig
-// never writes to a host path: a credential it delivers as a file goes into a
-// tmpfs the profile declares, which the workspace cannot see. So such a file
-// is a real token sitting on disk. An older wrapper may have left it, which
-// is how adopting a Homebrew-era workspace gets here. Or a process in the
-// sandbox wrote it outside the tmpfs: with claude-code's tmpfs at
-// /brig/claude, a claude started without CLAUDE_CONFIG_DIR writes it to the
-// home share. Say so rather than deleting somebody's file.
-//
-// The lstat is against the WORKSPACE, not against the guest. brig writes the
-// credential to mountTarget, under the tmpfs, so nothing brig writes reaches
-// the directory this reads.
+// The home itself is not read: it is in the guest, and a credential a process
+// writes there, a claude started without CLAUDE_CONFIG_DIR for one, stays on
+// the sandbox's disk and goes with it.
 func (c *Config) warnStaleCredentials(r *workspaceRoot) {
 	for _, rel := range c.Profile.StaleCredentialFiles {
 		rel = filepath.FromSlash(rel)
@@ -469,9 +308,9 @@ func (c *Config) warnStaleCredentials(r *workspaceRoot) {
 // stays up.
 //
 // Only a repository the guest can see counts. The guest has nothing but the
-// workspace mounted as its home, so a .git above the workspace is invisible
-// in there and the guest keys on the directory itself. The walk stops at the
-// workspace for exactly that reason.
+// directory named here mounted, so a .git above it is invisible in there and
+// the guest keys on the directory itself. The walk stops at that directory
+// for exactly that reason.
 func TrustKey(cwd, workspace, guestHome string) string {
 	guestCwd := GuestCwd(cwd, workspace, guestHome)
 	if guestCwd == guestHome && !under(cwd, workspace) {
@@ -499,10 +338,9 @@ func TrustKey(cwd, workspace, guestHome string) string {
 // trustKey is the directory this run has to pre-trust: the guest path the
 // agent will actually be in.
 //
-// With a project mounted that is the project, not anything under the home.
-// Otherwise the agent starts in /work/<basename> and asks whether you trust a
-// directory brig just handed it, which is the one thing this seeding exists to
-// prevent.
+// With a project mounted that is the project, not the home. Otherwise the
+// agent starts in /work/<basename> and asks whether you trust a directory brig
+// just handed it, which is the one thing this seeding exists to prevent.
 //
 // The project is passed as its own workspace, because to the guest that is what
 // it is: /work/<basename> is the mount, and nothing above it is visible in
@@ -520,7 +358,9 @@ func (c *Config) trustKey() string {
 	if c.Project != "" {
 		return TrustKey(c.Project, c.Project, c.GuestProject)
 	}
-	return TrustKey(c.Cwd, c.Workspace, c.Profile.GuestHome)
+	// No project: the agent starts in its home, which no host directory
+	// maps to.
+	return c.Profile.GuestHome
 }
 
 func under(cwd, workspace string) bool {
@@ -541,13 +381,16 @@ func under(cwd, workspace string) bool {
 // sees only the workspace, so choosing to mount it already answers the
 // dialog's question. BRIG_TRUST_WORKSPACE=0 keeps the dialog.
 //
-// This writes one key, only when it needs to, through a temporary file at the
-// workspace root renamed over the state file, so a partial write leaves the
-// agent's state intact. It runs before the agent starts and stops once the key
-// is set. That narrows the window against a session already writing the same
-// file rather than closing it.
+// Here only for a state file the profile keeps across boots, like the seed
+// above. One in the guest gets its trust entry with the seed, at every boot.
 //
-// A state file the profile hostmounts is written in place instead. The guest
+// This writes one key, only when it needs to. A state file below a kept
+// directory is written through a temporary file renamed over it, so a partial
+// write leaves the agent's state intact. It runs before the agent starts and
+// stops once the key is set. That narrows the window against a session already
+// writing the same file rather than closing it.
+//
+// A state file the profile hostmounts as a file is written in place instead. The guest
 // holds that file through a bind, and a virtio-fs server that tracks files by
 // handle, as virtiofsd does, keeps the bind on the old file after a rename:
 // the key would never reach the agent, and what the agent wrote next would go
@@ -557,14 +400,14 @@ func under(cwd, workspace string) bool {
 // claude-code, the only shipped profile with onboarding:, takes this path.
 //
 // The read matters as much as the write, and is the less obvious of the two.
-// A rename cannot be made to land outside the workspace, which makes this look
+// A rename cannot be made to land outside the directory, which makes this look
 // safe from the writing end -- but reading through a symlink and renaming the
-// result back into the guest's home is a copy IN: point the state file at any
+// result back into a directory the guest mounts is a copy IN: point the state file at any
 // JSON the host user can read, ~/.docker/config.json say, and this hands it to
 // the sandbox. Both ends go through the root.
 func (c *Config) trustGuestCwd(r *workspaceRoot) error {
 	ob := c.Profile.Onboarding
-	if !c.TrustWorkspace || ob == nil || ob.TrustKey[0] == "" {
+	if !c.TrustWorkspace || ob == nil || ob.TrustKey[0] == "" || !c.persisted(ob.File) {
 		return nil
 	}
 	path := r.path(ob.File)
@@ -645,7 +488,9 @@ func (c *Config) fileHostMount(rel string) bool {
 	return false
 }
 
-// seedHostConfig copies the host's own agent configuration into the workspace.
+// seedHostConfig copies the host's own agent configuration into the persist
+// directory, for each directory of it the profile keeps across boots. One it
+// does not keep is copied into the guest. See deliverHostConfig.
 //
 // Copied, not mounted read-only. Read-only looks like the careful choice and
 // is the wrong one: agents write inside these directories -- installing a
@@ -660,13 +505,16 @@ func (c *Config) fileHostMount(rel string) bool {
 // overwritten. Same rule as seedOnboarding: what is already there belongs to
 // the agent.
 //
-// The destination is the sandbox's home, so a .claude the guest replaced with
-// a symlink would otherwise have this create directories and copy the host's
-// real configuration to wherever the link pointed. Every destination path goes
-// through the root; the source paths stay ordinary, because the host's own
-// ~/.claude is outside the workspace on purpose.
+// The destination is a directory the sandbox can write, so a .claude the
+// guest replaced with a symlink would otherwise have this create directories
+// and copy the host's real configuration to wherever the link pointed. Every
+// destination path goes through the root; the source paths stay ordinary,
+// because the host's own ~/.claude is outside that directory on purpose.
 func (c *Config) seedHostConfig(r *workspaceRoot) error {
 	for _, seed := range c.HostConfig {
+		if !c.persisted(seed.Rel) {
+			continue
+		}
 		if err := r.mkdirAll(seed.Rel, 0o755); err != nil {
 			return err
 		}
@@ -691,12 +539,12 @@ func (c *Config) seedHostConfig(r *workspaceRoot) error {
 	return nil
 }
 
-// copyTree copies a host file or directory into the workspace, following
+// copyTree copies a host file or directory into the persist directory, following
 // neither symlinks nor the host's ownership. Symlinks are recreated as
 // symlinks: a skill that points somewhere is the author's business, and
 // resolving it here would copy in whatever it aimed at.
 //
-// src is a host path and read as one. dst is workspace-relative and every
+// src is a host path and read as one. dst is relative to the root and every
 // write to it goes through the root, which is also what keeps a recreated
 // symlink harmless: the copy stays a link, and anything brig later writes
 // through it is refused rather than followed.

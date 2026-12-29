@@ -65,14 +65,18 @@ func (c *Config) envelope(set creds.Set) []envelopeRow {
 		// row says what stands between the guest and the host, this one says
 		// what the guest may use up on the host side of it.
 		envelopeRow{"BUDGETS", c.budgetsLine()},
-		// The workspace is mounted as the guest's home, read-write. The
-		// annotation is here rather than implied so a later read-only mount has
-		// a place to say so in the row it already has, instead of needing a new
-		// one.
-		envelopeRow{"WORKSPACE", fmt.Sprintf("%s (read-write)", c.Workspace)},
+		// The home is in the sandbox, and the row says so: the question it
+		// answers is whether what the agent writes there is on the host.
+		envelopeRow{"HOME", homeLine(c.Profile.GuestHome)},
 	)
-	// Directly under the home, because it is the same subject read twice: two
-	// host directories this run is about to hand a sandbox read-write. Only
+	// The one part of the home that is on the host, for a profile that keeps
+	// some of it: the directory, and the paths bound from it.
+	if c.sharesPersist() {
+		rows = append(rows, envelopeRow{"KEPT", fmt.Sprintf("%s (read-write): %s",
+			c.Workspace, strings.Join(c.keptPaths(), ", "))})
+	}
+	// Directly under them, because it is the same subject: the host
+	// directories this run is about to hand a sandbox read-write. Only
 	// when there is one -- a run that named no project has no second mount to
 	// report, and a row saying so on every ordinary run is a row people learn
 	// to skip. The guest path is named beside the host path because it is the

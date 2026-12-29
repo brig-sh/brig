@@ -17,8 +17,8 @@ import (
 // mounted and what filesystem a path sits on -- and records every command it
 // was given.
 //
-// A recording double rather than a stub, because the ORDER is the design: pin
-// before cover, cover before bind, create before write. A double that answered
+// A recording double rather than a stub, because the ORDER is the design:
+// cover before bind, create before write. A double that answered
 // correctly while losing the sequence could not fail the test this file exists
 // to make fail.
 type guestFake struct {
@@ -41,6 +41,12 @@ type guestFake struct {
 	feedLimit int
 	// dropTail is how many bytes at the end of a Feed never reach the guest.
 	dropTail int
+	// asUser is every command that ran as the image's own user, with no
+	// User set: what brig writes into the home, which is the agent's.
+	asUser []string
+	// seeds is the stdin of every Feed that is not a credential, by the
+	// guest path it was fed to.
+	seeds map[string][]byte
 }
 
 type guestFile struct {
@@ -57,7 +63,23 @@ func newGuestFake() *guestFake {
 		files:  map[string]*guestFile{},
 		swaps:  "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
 		fail:   map[string]error{},
+		seeds:  map[string][]byte{},
 	}
+}
+
+// sharePersist gives the guest the share of the persist directory, with each
+// of rels in it, as a boot of a profile that keeps them does.
+func (g *guestFake) sharePersist(rels ...string) {
+	g.mounts[persistGuest] = true
+	for _, rel := range rels {
+		g.files[persistSource(rel)] = &guestFile{owner: "x", mode: "700"}
+	}
+}
+
+// homeScript reports whether script is one brig runs as the image's user to
+// write into the guest home.
+func homeScript(script string) bool {
+	return script == guestHomeScript || script == gitFilesScript
 }
 
 func (g *guestFake) MaxFeed() int { return g.feedLimit }
@@ -72,6 +94,20 @@ func (g *guestFake) record(spec runtime.ExecSpec) string {
 
 func (g *guestFake) Output(spec runtime.ExecSpec) (string, error) {
 	line := g.record(spec)
+	if len(spec.Cmd) > 2 && spec.Cmd[0] == "sh" && homeScript(spec.Cmd[2]) {
+		// The home and the files in it are the agent's, so these run as the
+		// image's user and never as root.
+		if spec.User != "" {
+			return "", fmt.Errorf("%q ran as %q; a file in the home is written as the image's user", line, spec.User)
+		}
+		g.asUser = append(g.asUser, line)
+		for pattern, err := range g.fail {
+			if strings.Contains(line, pattern) {
+				return "", err
+			}
+		}
+		return "", nil
+	}
 	if spec.User != guestRootUser {
 		return "", fmt.Errorf("delivery ran %q as %q; the mounts need root", line, spec.User)
 	}
@@ -120,8 +156,8 @@ func (g *guestFake) mount(argv []string) error {
 		}
 		g.fstype[target] = g.fstypeOf(source)
 	} else {
-		// A tmpfs cover hides everything under it, which is exactly what the
-		// pin-first ordering exists to survive.
+		// A tmpfs cover hides everything under it, which is why a kept path
+		// is bound in from the share afterwards.
 		for p := range g.files {
 			if strings.HasPrefix(p, target+"/") {
 				delete(g.files, p)
@@ -190,6 +226,19 @@ func ownerOf(f *guestFile) string {
 // TestASwappedCredentialPathNeverTakesTheValue runs the script itself.
 func (g *guestFake) Feed(spec runtime.ExecSpec) error {
 	g.record(spec)
+	if len(spec.Cmd) == 5 && (spec.Cmd[2] == onboardingSeedScript || spec.Cmd[2] == hostConfigScript) {
+		// What brig seeds in the home: no secret, and the agent's own, so it
+		// goes in as the image's user.
+		if spec.User != "" {
+			return fmt.Errorf("a seed was fed as %q; it is written as the image's user", spec.User)
+		}
+		body, err := io.ReadAll(spec.Stdin)
+		if err != nil {
+			return err
+		}
+		g.seeds[spec.Cmd[4]] = body
+		return nil
+	}
 	if len(spec.Cmd) != 9 || spec.Cmd[2] != secretFileScript {
 		return fmt.Errorf("a value was fed to %q", spec.Cmd)
 	}
@@ -246,26 +295,60 @@ func deliveryConfig(t *testing.T, g *guestFake) *Config {
 	if err := c.prepareVolumeTargets(); err != nil {
 		t.Fatalf("prepareVolumeTargets: %v", err)
 	}
-	// The guest sees the workspace as its home, so what the host prepared is
-	// there before anything mounts.
-	for _, rel := range []string{".claude", ".claude/sessions", ".claude/history.jsonl"} {
-		g.files["/home/x/"+rel] = &guestFile{owner: "x", mode: "700"}
-	}
+	// The guest sees the persist directory at its share, so what the host
+	// prepared is there before anything mounts. The home is the image's own
+	// and holds none of it.
+	g.sharePersist(".claude/sessions", ".claude/history.jsonl")
 	return c
 }
 
-func TestDeliveryPinsBeforeItCovers(t *testing.T) {
+// The order that keeps the state: the tmpfs goes on first, at a mount point
+// brig makes, and each kept path is then bound in from the share of the
+// persist directory. Nothing is bound from the home, which is the sandbox's
+// own disk, and nothing is pinned, since no source is under the cover.
+func TestDeliveryCoversBeforeItBinds(t *testing.T) {
 	g := newGuestFake()
 	c := deliveryConfig(t, g)
 	if err := c.deliverSecretFiles(); err != nil {
 		t.Fatalf("deliverSecretFiles: %v", err)
 	}
+	home := indexOf(t, g.log, "sh -c "+guestHomeScript)
+	mkdir := indexOf(t, g.log, "mkdir -p /home/x/.claude")
 	cover := indexOf(t, g.log, "mount -t tmpfs")
-	pin := indexOf(t, g.log, "mount --bind /home/x/.claude/sessions /run/brig/persist/")
-	back := indexOf(t, g.log, "mount --bind /run/brig/persist/.claude%2Fsessions /home/x/.claude/sessions")
-	if !(pin < cover && cover < back) {
-		t.Errorf("order was pin=%d cover=%d bind-back=%d; a cover before the pin loses the "+
-			"state it was meant to keep\n%s", pin, cover, back, strings.Join(g.log, "\n"))
+	sessions := indexOf(t, g.log, "mount --bind /brig/persist/.claude/sessions /home/x/.claude/sessions")
+	history := indexOf(t, g.log, "mount --bind /brig/persist/.claude/history.jsonl /home/x/.claude/history.jsonl")
+	if !(home < mkdir && mkdir < cover && cover < sessions && cover < history) {
+		t.Errorf("order was home=%d mkdir=%d cover=%d sessions=%d history=%d\n%s",
+			home, mkdir, cover, sessions, history, strings.Join(g.log, "\n"))
+	}
+	for _, line := range g.log {
+		if strings.HasPrefix(line, "mount --bind /home/x/") {
+			t.Errorf("a kept path was bound from the home, which is not on the host: %q", line)
+		}
+		if strings.Contains(line, "/run/brig/persist") {
+			t.Errorf("a kept path was pinned: %q", line)
+		}
+	}
+}
+
+// A guest with no share of the persist directory has nothing to bind a kept
+// path from. Binding a path of its own disk would have the agent write state
+// it believes is kept, so the run stops before anything is covered.
+func TestDeliveryRefusesAGuestWithoutThePersistShare(t *testing.T) {
+	g := newGuestFake()
+	c := deliveryConfig(t, g)
+	delete(g.mounts, persistGuest)
+	err := c.deliverSecretFiles()
+	if err == nil || !strings.Contains(err.Error(), persistGuest+" is not mounted") {
+		t.Fatalf("err = %v, want a refusal naming %s", err, persistGuest)
+	}
+	for _, line := range g.log {
+		if strings.HasPrefix(line, "mount") {
+			t.Errorf("something was mounted before the refusal: %q", line)
+		}
+	}
+	if len(g.fed) != 0 {
+		t.Errorf("a credential was fed to a guest that keeps nothing: %v", g.fed)
 	}
 }
 
@@ -367,7 +450,6 @@ func TestVolumesWithNoFilesStillReachTheAgent(t *testing.T) {
 	if err := c.prepareVolumeTargets(); err != nil {
 		t.Fatalf("prepareVolumeTargets: %v", err)
 	}
-	g.files["/home/x/.claude"] = &guestFile{owner: "x", mode: "700"}
 	if err := c.deliverSecretFiles(); err != nil {
 		t.Fatalf("deliverSecretFiles: %v", err)
 	}
@@ -421,8 +503,8 @@ func TestVerificationFailsTheRun(t *testing.T) {
 	})
 }
 
-// Every one of these paths is inside the workspace, which the sandbox has had
-// write access to for weeks. A root-run mount --bind that followed a planted
+// Every one of these paths is inside the persist directory, which the sandbox
+// has had write access to for as long as it ran. A root-run mount --bind that followed a planted
 // link would be an arbitrary-write primitive reaching the host bundle, so the
 // run fails and names the path rather than repairing it.
 func TestAPlantedSymlinkAtAVolumeTargetFailsTheRun(t *testing.T) {
@@ -452,7 +534,7 @@ func TestAPlantedSymlinkAtAVolumeTargetFailsTheRun(t *testing.T) {
 // The early check refuses a link that is already there when the run begins;
 // this is the window it does not cover on its own. A hostmount source that
 // passed prepareVolumeTargets can be swapped for a symlink by the guest -- which
-// holds the workspace as its home -- before the share is built one restart
+// mounts the persist directory read-write -- before the share is built one restart
 // later, and nothing re-checked it until the runtime resolved it host-side and
 // bound its target read-write into the next boot. The boot
 // re-runs the check through the handle it already holds, so a source that has
@@ -518,8 +600,8 @@ func TestAVolumeSourceSwappedForASymlinkAfterPrepIsRefusedBeforeBoot(t *testing.
 }
 
 // A container runtime has no privileged exec to mount with, so its mounts have
-// to be part of the create request. hull gets neither: it does the three-phase
-// mount itself, and passing these would mount the same paths twice.
+// to be part of the create request. hull gets neither: it covers and binds
+// itself, and passing these would mount the same paths twice.
 func TestCreateTimeVolumesAreForTheRuntimesThatCannotMount(t *testing.T) {
 	g := newGuestFake()
 	c := deliveryConfig(t, g)

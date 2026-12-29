@@ -155,10 +155,10 @@ func TestVolumeAndFileValidation(t *testing.T) {
 			{Kind: VolumeHostMount, Path: ".claude/sessions", Source: "elsewhere"}}}, "source"},
 		{"file on a tmpfs", Profile{Volumes: []Volume{
 			{Kind: VolumeTmpfs, Path: ".claude", File: true}}}, "file"},
-		// The one that reads as protection and is not: the workspace is
-		// already guestHome, so this mounts a path onto itself.
+		// A hostmount is an exception to the tmpfs above it, and brig binds
+		// it in under that tmpfs. With none above it, nothing binds it.
 		{"hostmount under no tmpfs", Profile{Volumes: []Volume{
-			{Kind: VolumeHostMount, Path: ".claude/sessions"}}}, "onto itself"},
+			{Kind: VolumeHostMount, Path: ".claude/sessions"}}}, "under no tmpfs"},
 		{"the reference shape is accepted", Profile{Volumes: []Volume{
 			{Kind: VolumeHostMount, Path: ".claude/sessions"}, tmpfs}}, ""},
 
@@ -179,7 +179,7 @@ func TestVolumeAndFileValidation(t *testing.T) {
 			{Kind: VolumeTmpfs, Path: ".claude", At: "/root/state"}}}, "guestHome"},
 		{"at: is guestHome", Profile{GuestHome: "/root", Volumes: []Volume{
 			{Kind: VolumeTmpfs, Path: ".claude", At: "/root"}}}, "guestHome"},
-		// Above the home is worse than in it: the tmpfs would hide the share.
+		// Above the home is worse than in it: the tmpfs would hide the home.
 		{"at: above guestHome", Profile{GuestHome: "/home/claude", Volumes: []Volume{
 			{Kind: VolumeTmpfs, Path: ".claude", At: "/home"}}}, "guestHome"},
 		{"at: in a system tree", Profile{Volumes: []Volume{
@@ -304,5 +304,27 @@ func TestANumericModeInAJSONProfileIsRefused(t *testing.T) {
 		"files": [{"ref": "secrets.cred", "path": ".cfg/c", "mode": 420}]}`
 	if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "mode must be a quoted string") {
 		t.Errorf("Parse = %v; want the quoted-string refusal", err)
+	}
+}
+
+// Every hostmount is bound from the share of the persist directory, at
+// PersistGuest. A tmpfs at that path, under it or above it would cover the
+// share, or put memory where the profile says host disk, so an at: there is
+// refused when the profile is parsed.
+func TestAtMayNotOverlapThePersistShare(t *testing.T) {
+	for _, at := range []string{PersistGuest, PersistGuest + "/claude", "/brig"} {
+		p := Profile{GuestHome: "/root", Volumes: []Volume{
+			{Kind: VolumeTmpfs, Path: ".claude", At: at},
+			{Kind: VolumeHostMount, Path: ".claude/sessions"}}}
+		err := p.validateVolumes()
+		if err == nil || !strings.Contains(err.Error(), PersistGuest) {
+			t.Errorf("at: %s: err = %v, want a refusal naming %s", at, err, PersistGuest)
+		}
+	}
+	ok := Profile{GuestHome: "/root", Volumes: []Volume{
+		{Kind: VolumeTmpfs, Path: ".claude", At: "/brig/claude"},
+		{Kind: VolumeHostMount, Path: ".claude/sessions"}}}
+	if err := ok.validateVolumes(); err != nil {
+		t.Errorf("a path beside the share was refused: %v", err)
 	}
 }

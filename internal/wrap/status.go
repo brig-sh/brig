@@ -15,9 +15,9 @@ import (
 // as whom", asked without starting anything.
 func (c *Config) Status(set creds.Set) {
 	if c.RawName != "" {
-		c.sayf("session %q -> %s (sandbox %s)", c.RawName, c.Workspace, c.VMName)
+		c.sayf("session %q (sandbox %s)", c.RawName, c.VMName)
 	} else {
-		c.sayf("workspace %s (sandbox %s)", c.Workspace, c.VMName)
+		c.sayf("sandbox %s", c.VMName)
 	}
 	// The runtime is the one line here that needs a runtime. When none is on
 	// PATH env still reports the rest -- the profile, the environment, the host

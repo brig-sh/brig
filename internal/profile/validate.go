@@ -62,7 +62,7 @@ func (p Profile) validateVolumes() error {
 		// profile ends up persisting somewhere its author did not name.
 		if v.Source != "" {
 			return fmt.Errorf("volume %q carries source:, which only kind: %s takes -- a %s "+
-				"is bound from the same path in the workspace", v.Path, VolumeNamed, VolumeHostMount)
+				"is bound from the same path in the sandbox's persist directory", v.Path, VolumeNamed, VolumeHostMount)
 		}
 		if v.File && v.Kind != VolumeHostMount {
 			return fmt.Errorf("volume %q is kind: %s and sets file:, which only %s takes",
@@ -71,7 +71,7 @@ func (p Profile) validateVolumes() error {
 		if v.Size != "" {
 			if v.Kind != VolumeTmpfs {
 				return fmt.Errorf("volume %q is kind: %s and sets size:, which only %s takes -- "+
-					"a %s is as large as the workspace it comes from",
+					"a %s is as large as the host disk it is kept on",
 					v.Path, v.Kind, VolumeTmpfs, VolumeHostMount)
 			}
 			// Refused here rather than at mount time: mount(8) answers an
@@ -124,10 +124,10 @@ func (p Profile) validateVolumes() error {
 			continue
 		}
 		if !nestedUnder(v.Path, tmpfs) {
-			return fmt.Errorf("volume %q is a %s under no %s, so it would mount the "+
-				"workspace onto itself -- the workspace is already guestHome. Either drop "+
-				"it, or add the %s it is meant to punch a hole in",
-				v.Path, VolumeHostMount, VolumeTmpfs, VolumeTmpfs)
+			return fmt.Errorf("volume %q is a %s under no %s, and a %s is bound in under "+
+				"the %s that covers it. Either drop it, or add the %s it is meant to "+
+				"punch a hole in",
+				v.Path, VolumeHostMount, VolumeTmpfs, VolumeHostMount, VolumeTmpfs, VolumeTmpfs)
 		}
 	}
 	return nil
