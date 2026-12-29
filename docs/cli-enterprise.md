@@ -851,8 +851,9 @@ body of a sandbox report, so the batch signature covers them:
 | `runtime.version` | The version number in the answer of the runtime's `--version`. The agent asks when it starts, again after an hour, and when the binary's path, size or modification time changes. When a question fails it asks again after a minute, and that wait doubles with each further failure up to an hour; while the binary is unchanged the last known version stays. It does not wait for the answer to send a report. |
 
 A field that cannot be read is left out, and so is `runtime` when the agent
-found none. So is `brig_version` or `runtime.version` when it holds a character
-that is not printable or is longer than 64 characters. The object names no
+found none. So is `brig_version` or `runtime.version` when it holds anything
+but ASCII letters, digits and `.`, `-`, `+`, `_` and `~`, or is longer than 64
+characters. The object names no
 user, home directory, path, host name, serial number, machine id, network
 address or environment variable.
 

@@ -241,15 +241,24 @@ func cleanOSVersion(v string) string {
 
 // boundVersion is v when it can be sent as a version, and "" otherwise. A
 // version word is what a binary says of itself, a runtime wrapper included,
-// so it is held to the rule of a release string: UTF-8, printable characters
-// only, at most maxOSVersion of them. One that breaks it is dropped whole,
-// since part of a version names another one.
+// so it is held to the characters versions use: ASCII letters and digits and
+// ".", "-", "+", "_" and "~", at most maxOSVersion of them. That leaves no
+// room for a path, a space or an escape byte. One that breaks the rule is
+// dropped whole, since part of a version names another one.
 func boundVersion(v string) string {
-	if !utf8.ValidString(v) || utf8.RuneCountInString(v) > maxOSVersion ||
-		strings.ContainsFunc(v, func(r rune) bool { return !unicode.IsPrint(r) }) {
+	if len(v) > maxOSVersion || strings.ContainsFunc(v, func(r rune) bool { return !versionRune(r) }) {
 		return ""
 	}
 	return v
+}
+
+// versionRune reports whether r can be part of a version word.
+func versionRune(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	}
+	return strings.ContainsRune(".-+_~", r)
 }
 
 // memTotal is the MemTotal of a /proc/meminfo, in bytes, or 0.

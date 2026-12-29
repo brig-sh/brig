@@ -155,18 +155,22 @@ func TestOSVersionIsBoundedAndCleaned(t *testing.T) {
 	}
 }
 
-// A version word that is not short printable text is left out, not cut.
+// A version word that is long or holds anything but version characters is
+// left out, not cut.
 func TestAVersionWordIsBoundedOrLeftOut(t *testing.T) {
 	// A word of n runes with the shape of a version.
-	word := func(n int) string { return "1.2.3-" + strings.Repeat("é", n-len("1.2.3-")) }
+	word := func(n int) string { return "1.2.3-" + strings.Repeat("a", n-len("1.2.3-")) }
 	for name, c := range map[string]struct{ in, want string }{
-		"normal":            {"0.3.1-rc2", "0.3.1-rc2"},
-		"escape byte":       {"0.3.1\x1b[31m", ""},
-		"control character": {"0.3.1\x01", ""},
-		"65 runes":          {word(maxOSVersion + 1), ""},
-		"64 runes":          {word(maxOSVersion), word(maxOSVersion)},
-		"not UTF-8":         {"0.3.1\xff", ""},
-		"empty":             {"", ""},
+		"normal":             {"0.3.1-rc2", "0.3.1-rc2"},
+		"escape byte":        {"0.3.1\x1b[31m", ""},
+		"control character":  {"0.3.1\x01", ""},
+		"a path":             {"1.2.3/home/x", ""},
+		"a non-ASCII letter": {"1.2.3-é", ""},
+		"every allowed sign": {"1.2.3-rc.1+build_7~x", "1.2.3-rc.1+build_7~x"},
+		"65 runes":           {word(maxOSVersion + 1), ""},
+		"64 runes":           {word(maxOSVersion), word(maxOSVersion)},
+		"not UTF-8":          {"0.3.1\xff", ""},
+		"empty":              {"", ""},
 	} {
 		f := fakeFactReaders("linux", "amd64", "", "hull "+c.in)
 		f.version = c.in
@@ -179,6 +183,22 @@ func TestAVersionWordIsBoundedOrLeftOut(t *testing.T) {
 		if got.Runtime.Version != c.want {
 			t.Errorf("%s: runtime version = %q, want %q", name, got.Runtime.Version, c.want)
 		}
+	}
+}
+
+// TestOSReleaseFallsBackWhenTheFirstFileNamesNothing: an /etc/os-release that
+// can be read but holds no PRETTY_NAME does not end the search.
+func TestOSReleaseFallsBackWhenTheFirstFileNamesNothing(t *testing.T) {
+	dir := t.TempDir()
+	etc, lib := filepath.Join(dir, "etc"), filepath.Join(dir, "lib")
+	if err := os.WriteFile(etc, []byte("NAME=x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lib, []byte("PRETTY_NAME=\"Lib OS\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := releaseName([]string{etc, lib}); got != "Lib OS" {
+		t.Fatalf("releaseName = %q, want the name from the second file", got)
 	}
 }
 

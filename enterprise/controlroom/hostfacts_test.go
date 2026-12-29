@@ -285,3 +285,26 @@ func TestAnUnreadableAnswerAnnouncesNothingAndFailsNothing(t *testing.T) {
 		}
 	}
 }
+
+// TestIsRefusalLeavesOutTheKeyAndTheRetryableAnswers: only an answer that
+// refuses what the report holds starts the host facts backoff. A 401 or a 403
+// is about the key, and a 408, 409, 429 or 5xx is not a refusal of the body.
+func TestIsRefusalLeavesOutTheKeyAndTheRetryableAnswers(t *testing.T) {
+	for status, want := range map[int]bool{
+		http.StatusBadRequest:          true,
+		http.StatusUnauthorized:        false,
+		http.StatusForbidden:           false,
+		http.StatusRequestTimeout:      false,
+		http.StatusConflict:            false,
+		http.StatusTooManyRequests:     false,
+		http.StatusBadGateway:          false,
+		http.StatusUnprocessableEntity: true,
+	} {
+		if got := isRefusal(&StatusError{Status: status}); got != want {
+			t.Errorf("isRefusal(%d) = %v, want %v", status, got, want)
+		}
+	}
+	if isRefusal(fmt.Errorf("no answer")) {
+		t.Error("an error with no status is not a refusal")
+	}
+}
