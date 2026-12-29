@@ -18,10 +18,12 @@ var versionTimeout = 5 * time.Second
 // Version runs `<bin> --version` and returns what it prints, trimmed.
 //
 // A package-level helper rather than a Runtime method on purpose. The Runtime
-// interface is being changed by another issue in parallel, and brig doctor is
-// the only caller that wants the version string, so a free function keeps the
-// two from colliding -- and PinsDigest already shells the same command for a
-// bool, so nothing new is learned about the binary that was not learned before.
+// interface is being changed by another issue in parallel, and only brig
+// doctor and the host agent's host facts want the version string, so a free
+// function keeps the two from colliding -- and PinsDigest already shells the
+// same command for a bool, so nothing new is learned about the binary that was
+// not learned before. The host agent is long-lived and calls this in the
+// background, so a change to the timeout or the output affects it too.
 func Version(bin string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
 	defer cancel()

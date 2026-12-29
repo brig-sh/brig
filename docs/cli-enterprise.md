@@ -848,7 +848,7 @@ body of a sandbox report, so the batch signature covers them:
 | `cpus` | The logical CPUs the agent can use. |
 | `memory_mb` | The physical memory in MiB: `MemTotal` of `/proc/meminfo` on Linux, `hw.memsize` on macOS. |
 | `runtime.kind` | The runtime the agent found when it started, as `brig info` names it. |
-| `runtime.version` | The version number in the answer of the runtime's `--version`. The agent asks when it starts, again after an hour, and when the binary's path, size or modification time changes. It does not wait for the answer to send a report. |
+| `runtime.version` | The version number in the answer of the runtime's `--version`. The agent asks when it starts, again after an hour, and when the binary's path, size or modification time changes. When a question fails it asks again after a minute, and that wait doubles with each further failure up to an hour; while the binary is unchanged the last known version stays. It does not wait for the answer to send a report. |
 
 A field that cannot be read is left out, and so is `runtime` when the agent
 found none. The object names no user, home directory, path, host name, serial
