@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -196,7 +197,9 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 					return fmt.Errorf("controlroom: record %s batch: %w", path, err)
 				}
 			}
-			if out != nil && len(data) > 0 {
+			if a, ok := out.(*reportAnswer); ok {
+				a.read(data)
+			} else if out != nil && len(data) > 0 {
 				if err := json.Unmarshal(data, out); err != nil {
 					return fmt.Errorf("controlroom: decode %s: %w", path, err)
 				}
@@ -436,13 +439,61 @@ func (c *Client) ReportSandboxes(ctx context.Context, sb []Sandbox) error {
 // snapshots at least 10 s apart as gone, so a caller sends one only when it
 // read the whole list.
 func (c *Client) ReportSnapshot(ctx context.Context, sb []Sandbox) error {
+	_, err := c.reportHostSnapshot(ctx, sb, nil)
+	return err
+}
+
+// CapabilityHostFacts is the capability the control plane announces in its
+// answer to a sandbox report: it accepts a host_facts block in one.
+const CapabilityHostFacts = "host_facts"
+
+// HostFacts describes the host machine itself, for the control plane to list
+// its hosts by. It names no person, path, address or machine identifier. A
+// field that could not be read is left out, never sent as zero.
+type HostFacts struct {
+	BrigVersion string       `json:"brig_version,omitempty"`
+	OS          string       `json:"os,omitempty"`
+	Arch        string       `json:"arch,omitempty"`
+	OSVersion   string       `json:"os_version,omitempty"`
+	CPUs        int          `json:"cpus,omitempty"`
+	MemoryMB    uint64       `json:"memory_mb,omitempty"`
+	Runtime     *HostRuntime `json:"runtime,omitempty"`
+}
+
+// HostRuntime is the sandbox runtime a host uses. It does not carry the path
+// of its binary, which can name a user's home.
+type HostRuntime struct {
+	Kind    string `json:"kind,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+// reportAnswer is what a sandbox report's answer announces. Reading it never
+// fails the report: the control plane took the batch whatever the body says,
+// and an older one announces nothing.
+type reportAnswer struct{ hostFacts bool }
+
+func (a *reportAnswer) read(data []byte) {
+	var body struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	a.hostFacts = json.Unmarshal(data, &body) == nil && slices.Contains(body.Capabilities, CapabilityHostFacts)
+}
+
+// reportHostSnapshot is ReportSnapshot with the host's facts, when host is not
+// nil, and reports whether the answer announced CapabilityHostFacts. The
+// control plane refuses a field it does not know, so a caller passes host only
+// once an answer has announced it.
+func (c *Client) reportHostSnapshot(ctx context.Context, sb []Sandbox, host *HostFacts) (bool, error) {
 	if sb == nil {
 		sb = []Sandbox{}
 	}
-	return c.postJSON(ctx, "/agent/sandboxes", "sandboxes", struct {
-		Snapshot  bool      `json:"snapshot"`
-		Sandboxes []Sandbox `json:"sandboxes"`
-	}{true, sb}, nil)
+	var out reportAnswer
+	err := c.postJSON(ctx, "/agent/sandboxes", "sandboxes", struct {
+		Snapshot  bool       `json:"snapshot"`
+		Sandboxes []Sandbox  `json:"sandboxes"`
+		HostFacts *HostFacts `json:"host_facts,omitempty"`
+	}{true, sb, host}, &out)
+	return out.hostFacts, err
 }
 
 // Event is one event as R21 takes it.
