@@ -12,7 +12,8 @@ import (
 // versionTimeout bounds the one question Version asks the binary, the same 5s
 // PinsDigest gives `--version`: the binary is on the host and normally answers
 // at once, so a bound this generous only ever fires on one that has wedged.
-const versionTimeout = 5 * time.Second
+// A var for tests.
+var versionTimeout = 5 * time.Second
 
 // Version runs `<bin> --version` and returns what it prints, trimmed.
 //
@@ -26,6 +27,10 @@ func Version(bin string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--version")
 	cmd.Env = mergeEnv(telemetryEnv(false))
+	// Without WaitDelay a child the runtime left behind holds the output
+	// pipe, and Output waits on it long after the deadline. See
+	// agentCallWaitDelay.
+	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err

@@ -338,8 +338,7 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 		takes && r.lastHostFacts == ""
 	sent := r.lastHostFacts
 	r.mu.Unlock()
-	// Between repeats a changed fact waits for the next snapshot: reading
-	// them runs the runtime's binary, too much for every tick.
+	// Between repeats a changed fact waits for the next snapshot.
 	if !due {
 		return nil
 	}
@@ -361,15 +360,23 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 			// The control plane may have gone back to a version that refuses
 			// the block. The next report goes without it, and its answer
 			// says again whether to send it.
+			// A batch left pending still delivers this block later, so
+			// what the control plane holds is not known: the next block
+			// goes even if it equals the last one accepted.
 			r.mu.Lock()
 			r.takesHostFacts = false
+			r.lastHostFacts = ""
 			r.mu.Unlock()
 		}
 		return err
 	}
 	r.mu.Lock()
 	r.takesHostFacts = announced
-	if host != nil {
+	switch {
+	case !announced:
+		// One that asks again, as after a rollback, may hold none.
+		r.lastHostFacts = ""
+	case host != nil:
 		r.lastHostFacts = encoded
 	}
 	r.lastSnapshot, r.lastSnapshotAt = key, now
