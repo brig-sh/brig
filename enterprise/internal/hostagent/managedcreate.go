@@ -148,7 +148,7 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 		start: func() error {
 			// What brig run --detach does: the env, then the sandbox up with
 			// its agent, and nothing attached.
-			if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
+			if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
 				return err
 			}
 			set, err := cfg.BuildEnv()

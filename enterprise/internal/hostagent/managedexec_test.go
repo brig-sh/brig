@@ -267,6 +267,7 @@ func TestManagedExecThatFailsACheckIsNotRun(t *testing.T) {
 			x.rt.set(managedSandbox, "")
 		}, detail: "not the boot this agent created"},
 		{name: "a stopped sandbox", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, stateStopped) }, detail: "reads back as stopped"},
+		{name: "a paused sandbox", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, statePaused) }, detail: "sandbox is paused: resume it first"},
 		{name: "a sandbox that is gone", alter: func(_ *testing.T, x *execEnv) { x.rt.set(managedSandbox, "") }, detail: "reads back as absent"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

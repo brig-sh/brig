@@ -157,6 +157,9 @@ type Session struct {
 	// carries the reason rather than a bare flag because that reason is the only
 	// account of what broke, and the daemon has no terminal to print it on.
 	RunningError string `json:"runningError,omitempty"`
+	// Paused is true only when the runtime reports the sandbox paused. Such a
+	// sandbox is Running too, and ensure refuses it.
+	Paused bool `json:"paused,omitempty"`
 }
 
 func main() {
@@ -763,16 +766,17 @@ func (d *daemon) ensure(req Request) Response {
 	lock.Lock()
 	defer lock.Unlock()
 
+	// A paused sandbox is refused ahead of BuildEnv, which writes to the guest
+	// home. A pause read that fails is EnsureRunning's to refuse.
+	if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
+		return withWarnings(errResp(err), said)
+	}
 	// BuildEnv fails the whole request rather than booting a sandbox missing a
 	// binding it needs -- same rule as the CLI's own path. A run naming several
 	// absent secrets makes this Error multi-line, one fix per secret -- import
 	// or create, depending on the secret; there is no brigd client in this
 	// repo today, so whatever renders
 	// Response.Error next must not collapse those newlines onto one line.
-	// Ahead of BuildEnv, which writes to the guest home.
-	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
-		return withWarnings(errResp(err), said)
-	}
 	set, err := cfg.BuildEnv()
 	if err != nil {
 		return withWarnings(errResp(err), said)
@@ -858,6 +862,7 @@ func (d *daemon) status() []Session {
 		if err != nil {
 			e.RunningError = err.Error()
 		}
+		e.Paused = errors.Is(wrap.KnownPaused(e.rt, vm), wrap.ErrSandboxPaused)
 		out = append(out, e.Session)
 	}
 	return out

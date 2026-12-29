@@ -125,7 +125,10 @@ func reportCmd(stdout, stderr io.Writer, args []string) error {
 		if timedOut {
 			in.TimedOut++
 		}
-		in.Paused = reportPaused(rt, name)
+		in.Paused, in.PauseUnknown, timedOut = reportPaused(rt, name)
+		if timedOut {
+			in.TimedOut++
+		}
 		in.SessionRecord = reportSessionRecord(cfg)
 		var gw runtime.GatewayFiles
 		in.Logs, gw = reportLogs(cfg, rt, name)
@@ -407,21 +410,36 @@ func reportRunning(rt runtime.Runtime, name string) (bool, string, bool) {
 	}
 }
 
-// reportPaused is why the report keeps out of the sandbox name, or empty. As
-// in reportRunning, the runtime may not answer, and a state that was not read
-// is taken as paused.
-func reportPaused(rt runtime.Runtime, name string) string {
-	done := make(chan error, 1)
-	go func() { done <- wrap.PausedRefusal(rt, name) }()
+// reportPaused asks whether the sandbox name is paused. The first value is set
+// only on a positive answer, and keeps the report out of the sandbox. The
+// second says why the state could not be read, and the third whether that was a
+// timeout. A report is how a broken runtime is diagnosed, so an unread state
+// holds nothing back.
+func reportPaused(rt runtime.Runtime, name string) (string, string, bool) {
+	reader, ok := rt.(runtime.PauseReader)
+	if !ok {
+		return "", "", false
+	}
+	type result struct {
+		paused bool
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		paused, err := reader.Paused(name)
+		done <- result{paused, err}
+	}()
 	select {
-	case err := <-done:
-		if err != nil {
-			return err.Error()
+	case res := <-done:
+		switch {
+		case res.err != nil:
+			return "", "the runtime said: " + res.err.Error(), false
+		case res.paused:
+			return wrap.ErrSandboxPaused.Error(), "", false
 		}
-		return ""
+		return "", "", false
 	case <-time.After(reportStepTimeout):
-		return wrap.ErrSandboxPaused.Error() + " (the runtime did not say within " +
-			reportStepTimeout.String() + " whether it is)"
+		return "", "the runtime did not answer within " + reportStepTimeout.String(), true
 	}
 }
 

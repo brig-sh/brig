@@ -19,6 +19,7 @@ import (
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/ttytest"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // stubRuntime points the daemon at a runtime with no existing instances.
@@ -912,6 +913,61 @@ exit 0
 	for _, line := range strings.Split(string(argv), "\n") {
 		if strings.HasPrefix(line, "run") || strings.HasPrefix(line, "create") {
 			t.Errorf("the runtime was asked to boot: %s", line)
+		}
+	}
+}
+
+// pausedStub is a hull that lists sandbox as paused.
+func pausedStub(t *testing.T, sandbox string) {
+	t.Helper()
+	bin := stubRuntime(t)
+	if err := os.WriteFile(bin, []byte(hullstub.MacOS("#!/bin/sh\n[ \"$1\" = ps ] && echo '"+sandbox+" paused'\nexit 0\n")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ensure refuses a paused sandbox ahead of BuildEnv, which writes to the guest
+// home.
+func TestEnsureRefusesAPausedSandboxBeforeItsHomeIsWritten(t *testing.T) {
+	agent := testProfile(t, "pausedcheck")
+	pausedStub(t, "brig-pausedcheck")
+	ws := filepath.Join(shortDir(t), "ws")
+	t.Setenv("BRIG_WORKSPACE", ws)
+	t.Setenv("BRIG_STATE_DIR", shortDir(t))
+	t.Setenv("BRIG_VERIFY", "off")
+
+	resp := newDaemon().ensure(Request{Agent: agent})
+	if resp.OK || resp.Error != wrap.ErrSandboxPaused.Error() {
+		t.Errorf("ensure = %+v, want the paused refusal", resp)
+	}
+	if entries, _ := os.ReadDir(ws); len(entries) != 0 {
+		t.Errorf("the guest home holds %v, want nothing", entries)
+	}
+}
+
+// pauseRuntime is a livenessRuntime that can pause.
+type pauseRuntime struct {
+	livenessRuntime
+	paused bool
+	err    error
+}
+
+func (r pauseRuntime) Paused(string) (bool, error) { return r.paused, r.err }
+
+// paused is set on a positive answer only, beside running.
+func TestStatusSaysPaused(t *testing.T) {
+	d := newDaemon()
+	up := livenessRuntime{running: true}
+	for name, rt := range map[string]pauseRuntime{
+		"brig-paused":  {up, true, nil},
+		"brig-up":      {up, false, nil},
+		"brig-unknown": {up, true, errors.New("cannot connect")},
+	} {
+		d.sessions[name] = entry{Session: Session{Sandbox: name}, rt: rt}
+	}
+	for _, s := range d.status() {
+		if !s.Running || s.Paused != (s.Sandbox == "brig-paused") {
+			t.Errorf("%+v", s)
 		}
 	}
 }

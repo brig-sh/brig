@@ -281,29 +281,38 @@ func (n *nerdctl) Running(name string) (bool, error) {
 			return true, nil
 		}
 	}
-	return n.Paused(name)
+	// Plain ps leaves a paused container out. One status answers both ways, so
+	// a container resumed since that ps is read as up.
+	status, err := n.status(name)
+	return pausedStatus(status) || strings.HasPrefix(strings.ToLower(status), "up"), err
 }
 
-// Paused reads the status of the container under this exact name, stopped and
-// paused ones included.
+// Paused is true when the status of the container says paused.
 func (n *nerdctl) Paused(name string) (bool, error) {
+	status, err := n.status(name)
+	return pausedStatus(status), err
+}
+
+// status is the status column of the container under this exact name, stopped
+// and paused ones included, or "" when there is none.
+func (n *nerdctl) status(name string) (string, error) {
 	cmd := exec.Command(n.bin, "ps", "-a", "--filter", "name=^"+name+"$", "--format", "{{.Names}}\t{{.Status}}")
 	cmd.Env = mergeEnv(telemetryEnv(false))
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
 		if said := strings.TrimSpace(errb.String()); said != "" {
-			return false, fmt.Errorf("%s ps: %w: %s", n.bin, err, firstLines(said, 3))
+			return "", fmt.Errorf("%s ps: %w: %s", n.bin, err, firstLines(said, 3))
 		}
-		return false, fmt.Errorf("%s ps: %w", n.bin, err)
+		return "", fmt.Errorf("%s ps: %w", n.bin, err)
 	}
 	for _, line := range strings.Split(out.String(), "\n") {
 		got, status, ok := strings.Cut(strings.TrimSpace(line), "\t")
-		if ok && got == name && pausedStatus(status) {
-			return true, nil
+		if ok && got == name {
+			return strings.TrimSpace(status), nil
 		}
 	}
-	return false, nil
+	return "", nil
 }
 
 // pausedStatus reports whether a status column says paused. nerdctl prints

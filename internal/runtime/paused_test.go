@@ -8,7 +8,8 @@ import (
 // A paused sandbox is up and paused. Read as down, it would be removed and
 // booted again.
 func TestHullAPausedSandboxIsUpAndPaused(t *testing.T) {
-	h := &hull{bin: stubBin(t, "#!/bin/sh\ncat <<'EOF'\nNAME STATE\n"+
+	// Plain `ps`, with no -a, lists a paused instance with the state "paused".
+	h := &hull{bin: stubBin(t, "#!/bin/sh\n[ \"$*\" = ps ] || exit 64\ncat <<'EOF'\nNAME STATE\n"+
 		"brig-paused paused\nbrig-up running\nbrig-stopped stopped\nEOF\n")}
 
 	for _, tc := range []struct {
@@ -78,6 +79,17 @@ func TestAPauseReadThatFailsIsAnError(t *testing.T) {
 	for _, r := range []PauseReader{&hull{bin: brokenBin(t)}, &nerdctl{bin: brokenBin(t)}} {
 		if _, err := r.Paused("brig-a"); err == nil || !strings.Contains(err.Error(), "cannot connect to the daemon") {
 			t.Errorf("%T: err = %v, want the runtime's explanation", r, err)
+		}
+	}
+}
+
+// A container resumed between the two reads is in neither a paused state nor
+// the earlier plain `ps`, and is up.
+func TestNerdctlASandboxResumedBetweenTheReadsIsUp(t *testing.T) {
+	for _, status := range []string{"Up", "Up 3 minutes"} {
+		up, err := nerdctlStub(t, status).Running("brig-a")
+		if err != nil || !up {
+			t.Errorf("%q: running %v (%v), want up", status, up, err)
 		}
 	}
 }

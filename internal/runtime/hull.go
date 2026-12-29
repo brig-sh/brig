@@ -602,7 +602,8 @@ func (h *hull) Paused(name string) (bool, error) {
 
 // psState is the state `ps` lists for name, or "" when it lists none. It
 // parses `ps` rather than asking for one instance, because a stopped
-// instance still holds its name and must not read as running.
+// instance still holds its name and must not read as running. A paused instance
+// is listed by plain `hull ps` with the state "paused".
 //
 // A `ps` that did not run is returned as an error rather than folded into
 // false. The two are different events -- no sandbox is up, versus this hull

@@ -261,6 +261,7 @@ On Linux, from `internal/runtime/nerdctl.go`:
 nerdctl image inspect --format {{index .RepoDigests 0}} <ref>   # the digest to pin
 nerdctl ps --filter name=^<name>$ --format {{.Names}}
 nerdctl ps -a --format {{.Names}}\t{{.Status}}
+nerdctl ps -a --filter name=^<name>$ --format {{.Names}}\t{{.Status}}   # is it up or paused?
 nerdctl inspect --format {{json .}} <name>   # its network: networkinspect.go
 nerdctl network ls --format {{.Name}}
 nerdctl network create <name>            # --network isolated: a network per sandbox

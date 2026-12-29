@@ -90,6 +90,9 @@ type Input struct {
 	// then run in the guest and its VMM is not sampled: the stack tools stop
 	// the process and can send it SIGCONT, which would resume it.
 	Paused string
+	// PauseUnknown is why the pause state could not be read, or empty. It is
+	// said in the summary and holds nothing back.
+	PauseUnknown string
 }
 
 // mayRun is whether the sandbox runs or may: the guest is worth asking.
@@ -444,7 +447,14 @@ func (r Report) summary() string {
 		if r.in.RunningUnknown != "" {
 			running = "unknown, " + r.in.RunningUnknown
 		}
-		fmt.Fprintf(&b, "sandbox       %s (running: %s)\n", r.in.Sandbox, running)
+		if r.in.Paused != "" {
+			fmt.Fprintf(&b, "sandbox       %s (paused)\n", r.in.Sandbox)
+		} else {
+			fmt.Fprintf(&b, "sandbox       %s (running: %s)\n", r.in.Sandbox, running)
+		}
+		if r.in.PauseUnknown != "" {
+			fmt.Fprintf(&b, "pause state   not read, %s\n", r.in.PauseUnknown)
+		}
 		fmt.Fprintf(&b, "network       %s\n", r.in.Network)
 	}
 	if r.HaveVM {
