@@ -304,7 +304,7 @@ these cases:
 | a name on the profile's `deny` list | as for a forwarded variable. `BRIG_ALLOW_DENIED=1` applies here too |
 | a value that looks like an unresolved secret reference | as for a forwarded variable. `BRIG_ALLOW_REFS=1` applies here too |
 | a name the session sets | the command gets the session's value |
-| a name the profile binds and a policy of the run keeps on the host | such as a secret a route brokers. A host variable the profile reads it from is refused too, when it has another name: an `env.` ref, or a `from: env` source of a secret |
+| a name the profile binds and a policy of the run keeps on the host | such as a secret a route brokers. A host variable the profile reads it from is refused too, when it has another name: an `env.` ref, or a `from: env` source of a secret. It is not refused when a binding the run keeps hands the guest the same credential |
 | `GH_TOKEN` or `GITHUB_TOKEN` under a route to GitHub | the route keeps the token on the host. `BRIG_FORWARD_GITHUB_TOKEN=1` applies here too |
 | a variable that selects another AWS or Google identity, under a route that vends one | the same names a run refuses from the profile |
 | `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable | Brig passes these on the runtime's command line, and yours name host paths. Set one inside the command |

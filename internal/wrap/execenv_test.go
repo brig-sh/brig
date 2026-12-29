@@ -523,6 +523,67 @@ spec:
 	}
 }
 
+// A credential the guest gets under another name is not kept on the host, so
+// its host variable is the caller's to pass. Only a binding that is sure to
+// deliver it counts.
+func TestExecEnvTakesTheHostNameOfACredentialTheGuestStillGets(t *testing.T) {
+	const route = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: brokered}
+spec:
+  routes:
+    - name: git
+      preset: github-token
+      upstream: https://github.com
+      credential: {secretRef: {name: gh-token}}
+`
+	const secret = "secrets:\n  - {name: gh, required: false, from: env, var: WORK_TOKEN}\n"
+	for _, tc := range []struct {
+		name, body, forward string
+		refused             bool
+	}{
+		{"a secret another binding names", secret +
+			"env:\n  - {name: GH_TOKEN, ref: secrets.gh}\n  - {name: PAT, ref: secrets.gh}\n", "", false},
+		{"a variable another binding reads",
+			"env:\n  - {name: GH_TOKEN, ref: env.WORK_TOKEN}\n  - {name: PAT, ref: env.WORK_TOKEN}\n", "", false},
+		{"a secret first in the chain of another binding", secret +
+			"env:\n  - {name: GH_TOKEN, ref: secrets.gh}\n  - {name: PAT, refs: [secrets.gh, env.OTHER_TOKEN]}\n", "", false},
+		{"a secret later in the chain of another binding", secret +
+			"env:\n  - {name: GH_TOKEN, ref: secrets.gh}\n  - {name: PAT, refs: [env.OTHER_TOKEN, secrets.gh]}\n", "", true},
+		{"a binding brig drops", secret +
+			"env:\n  - {name: GH_TOKEN, ref: secrets.gh}\n  - {name: BRIG_PROJECT, ref: secrets.gh}\n", "", true},
+		{"a binding that BRIG_FORWARD_ENV replaced",
+			"env:\n  - {name: GH_TOKEN, ref: env.WORK_TOKEN}\n  - {name: PAT, ref: env.WORK_TOKEN}\n", "UNRELATED", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
+			t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
+			t.Setenv("BRIG_POLICY_DIR", dir)
+			t.Setenv("BRIG_FORWARD_ENV", tc.forward)
+			t.Setenv("WORK_TOKEN", "value-of-the-credential")
+			t.Setenv("OTHER_TOKEN", "value-of-another")
+			if err := os.WriteFile(filepath.Join(dir, "brokered.yaml"), []byte(route), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p := testProfile(t, tc.body)
+			p.Policy = []string{"brokered"}
+			c, err := Load(p, Options{}, fakeRuntime{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.ExecEnv = []string{"WORK_TOKEN"}
+			err = c.ExecEnvRefusal()
+			if tc.refused && (err == nil || !strings.Contains(err.Error(), "keeps it on the host")) {
+				t.Errorf("err = %v, want a refusal: the guest may not get the credential", err)
+			}
+			if !tc.refused && err != nil {
+				t.Errorf("refused what the guest already gets: %v", err)
+			}
+		})
+	}
+}
+
 // A route to GitHub that the caller's policy declares and a supplied set does
 // not apply still keeps the token on the host, and Load records it, so the
 // name the profile does not bind is refused too.

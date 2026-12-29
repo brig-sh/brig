@@ -1158,8 +1158,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		}
 	}
 	hostKept := hostNamesKept(declaredSecrets, routeSkipped)
-	addHostNamesKept(hostKept, declaredEnv, t.Env, declaredSecrets)
-	addHostNamesKept(hostKept, declaredBindings, bindings, declaredSecrets)
+	delivered := deliveredRefs(bindings)
+	addHostNamesKept(hostKept, declaredEnv, t.Env, declaredSecrets, delivered)
+	addHostNamesKept(hostKept, declaredBindings, bindings, declaredSecrets, delivered)
 	// Dropped here rather than only where the guest env is built, so the run's
 	// own reports -- the CREDENTIALS row, plan, info -- never name a variable
 	// the guest does not get. See projectVar.

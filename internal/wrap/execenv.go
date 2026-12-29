@@ -185,7 +185,11 @@ func hostNamesKept(decls []profile.SecretDecl, brokered []string) map[string]str
 // policies of a run took out: the ones in before and not in after. An env. ref
 // of such a binding is a second name for what it would have delivered, and so
 // is a from: env source of a secret it names, brokered or not.
-func addHostNamesKept(kept map[string]string, before, after []profile.EnvBinding, decls []profile.SecretDecl) {
+//
+// A ref in delivered is left out: the guest gets that credential under another
+// name, so no policy keeps it on the host. See deliveredRefs.
+func addHostNamesKept(kept map[string]string, before, after []profile.EnvBinding, decls []profile.SecretDecl,
+	delivered map[profile.Ref]bool) {
 	left := bindingNames(after)
 	for _, b := range before {
 		if slices.Contains(left, b.Name) {
@@ -193,7 +197,7 @@ func addHostNamesKept(kept map[string]string, before, after []profile.EnvBinding
 		}
 		for _, raw := range b.RefList() {
 			r, err := profile.ParseRef(raw)
-			if err != nil {
+			if err != nil || delivered[r] {
 				continue
 			}
 			switch r.Namespace {
@@ -206,6 +210,25 @@ func addHostNamesKept(kept map[string]string, before, after []profile.EnvBinding
 			}
 		}
 	}
+}
+
+// deliveredRefs are the refs whose value the guest gets from bindings, the
+// ones a run keeps after its policies. Only the first ref of a chain counts: a
+// later one is read only when those before it have no value, so the guest may
+// not get it. A binding of BRIG_PROJECT counts for nothing: withoutProjectVar
+// drops it after this.
+func deliveredRefs(bindings []profile.EnvBinding) map[profile.Ref]bool {
+	refs := map[profile.Ref]bool{}
+	for _, b := range bindings {
+		list := b.RefList()
+		if len(list) == 0 || b.Name == projectVar {
+			continue
+		}
+		if r, err := profile.ParseRef(list[0]); err == nil {
+			refs[r] = true
+		}
+	}
+	return refs
 }
 
 // secretHostNames are the variables of brig's own environment that the secret
