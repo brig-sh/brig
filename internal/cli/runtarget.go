@@ -130,8 +130,9 @@ func runTarget(opts options, tail []string, wantJSON bool) error {
 	if err := cfg.Refusal(); err != nil {
 		return err
 	}
-	// Before the approval is recorded, and before --recreate or the boot.
-	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
+	// Before the approval is recorded, and before --recreate or the boot. Those
+	// refuse a pause read that fails themselves, after the run's hints.
+	if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
 		return err
 	}
 	d := cfg.Plan()

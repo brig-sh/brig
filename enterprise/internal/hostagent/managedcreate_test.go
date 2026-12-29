@@ -4906,3 +4906,35 @@ func TestManagedCreateStartedAndGoneIsNotConfirmed(t *testing.T) {
 		})
 	}
 }
+
+// pausedBootRuntime is a bootRuntime whose sandbox is paused.
+type pausedBootRuntime struct{ bootRuntime }
+
+func (*pausedBootRuntime) Paused(string) (bool, error) { return true, nil }
+
+// The real load does not start a paused sandbox, and refuses ahead of BuildEnv,
+// which reads secrets and writes to the guest home: a profile whose required
+// secret is missing is refused as paused, not as missing it.
+func TestManagedLoadRefusesAPausedSandboxBeforeBuildEnv(t *testing.T) {
+	homes := newSandboxHomes(fakerProfile(t), managedConnector)
+	body := "name: faker\nimage: img\nguestHome: /home/faker\nbinary: agent\nmem: 1024\ncpus: 1\n" +
+		"secrets:\n  - name: absent\n    required: true\nenv:\n  - name: TOKEN\n    ref: secrets.absent\n"
+	if err := os.WriteFile(filepath.Join(profile.Dir(), "faker.yaml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := profile.Load(profile.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	const sandbox = "brig-faker-build-1"
+	if err := homes.fresh(sandbox); err != nil {
+		t.Fatal(err)
+	}
+	l, err := sandboxOps{rt: &pausedBootRuntime{}, logf: t.Logf}.load(createRequest{Profile: "faker",
+		Name: "build-1", Home: homes.path(sandbox), CPUs: 1, MemMB: 512, Policies: &wrap.PolicySet{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.start(); !errors.Is(err, wrap.ErrSandboxPaused) {
+		t.Errorf("start = %v, want the paused refusal", err)
+	}
+}

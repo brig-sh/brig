@@ -457,8 +457,8 @@ type VMInspector interface {
 // pause holds a sandbox contained, and a new guest would undo that. Optional:
 // a runtime that does not implement it is never paused.
 //
-// An error means the state could not be read, and a caller treats the sandbox
-// as paused.
+// An error means the state could not be read. A caller then does not replace or
+// enter a sandbox that may exist.
 type PauseReader interface {
 	Paused(name string) (bool, error)
 }
