@@ -8,6 +8,7 @@ import (
 	"errors"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -226,6 +227,108 @@ func TestTheRuntimeVersionIsAskedAgainHourlyOrOnANewBinary(t *testing.T) {
 	check("another time", now.Add(versionRefresh), 4)
 	h.rt = factsRuntime{kind: "hull", bin: bin + "-other"}
 	check("another path", now.Add(versionRefresh), 5)
+}
+
+func TestAFailedVersionProbeKeepsTheVersionOfAnUnchangedBinary(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "hull")
+	if err := os.WriteFile(bin, []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var fail error
+	f := fakeFactReaders("linux", "amd64", "", "")
+	f.runtimeVersion = func(string) (string, error) { return "hull 1.0.0", fail }
+	h := &hostFacts{readers: f, rt: factsRuntime{kind: "hull", bin: bin}}
+	now := time.Now()
+	h.refresh(now)
+	fail = errors.New("signal: killed")
+	h.refresh(now.Add(versionRefresh))
+	if got := h.read().Runtime.Version; got != "1.0.0" {
+		t.Errorf("version after a failed probe = %q, want 1.0.0", got)
+	}
+	if err := os.WriteFile(bin, []byte("ab"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.refresh(now.Add(versionRefresh))
+	if got := h.read().Runtime.Version; got != "" {
+		t.Errorf("version after a failed probe of a new binary = %q, want none", got)
+	}
+}
+
+func TestAFailedVersionProbeIsRetriedWithADoublingWait(t *testing.T) {
+	asked, fail := 0, errors.New("signal: killed")
+	f := fakeFactReaders("linux", "amd64", "", "")
+	f.runtimeVersion = func(string) (string, error) { asked++; return "hull 1.0.0", fail }
+	h := &hostFacts{readers: f, rt: factsRuntime{kind: "hull", bin: "/usr/bin/hull"}}
+	at := time.Now()
+	h.refresh(at)
+	// after asserts that the next probe comes wait after the last, not sooner.
+	after := func(wait time.Duration) {
+		t.Helper()
+		before := asked
+		h.refresh(at.Add(wait - time.Second))
+		if asked != before {
+			t.Errorf("asked again before %v", wait)
+		}
+		at = at.Add(wait)
+		h.refresh(at)
+		if asked != before+1 {
+			t.Errorf("asked %d times after %v, want %d", asked, wait, before+1)
+		}
+	}
+	for _, minutes := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60} {
+		after(minutes * time.Minute)
+	}
+	// An answer ends the retries, and the next failure starts them over.
+	fail = nil
+	after(versionRefresh)
+	if got := h.read().Runtime.Version; got != "1.0.0" {
+		t.Errorf("version = %q, want 1.0.0", got)
+	}
+	fail = errors.New("signal: killed")
+	after(versionRefresh)
+	after(versionRetry)
+}
+
+// The agent starts the version probe itself: a runtime that names an absolute
+// binary has its kind and version in the agent's reports.
+func TestTheAgentReportsTheRuntimeVersion(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh to run the stub runtime with")
+	}
+	bin := filepath.Join(t.TempDir(), "hull")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'hull v0.3.1'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e, room, srv := startAgentRoom(t)
+	defer srv.Close()
+	room.hostFacts = true
+	journal(t, e.stateDir, "brig-a", e.deployment)
+	journal(t, e.stateDir, "brig-b", e.deployment)
+	// The clock of these tests stands still, so a report that left before the
+	// probe answered is followed by another only when the sandboxes change:
+	// they do after every report.
+	brig := func() map[string]bool {
+		room.mu.Lock()
+		defer room.mu.Unlock()
+		live := map[string]bool{"brig-a": true}
+		if len(room.reports)%2 == 1 {
+			live["brig-b"] = true
+		}
+		return live
+	}
+	cfg := e.config(srv, brig)
+	cfg.runtime = func() (sandboxRuntime, error) {
+		return factsRuntime{sandboxRuntime: brigRuntime(brig), kind: "hull", bin: bin}, nil
+	}
+	if !runAgent(t, cfg, func() bool {
+		room.mu.Lock()
+		defer room.mu.Unlock()
+		return slices.ContainsFunc(room.reports, func(p []byte) bool {
+			return strings.Contains(string(p), `"runtime":{"kind":"hull","version":"0.3.1"}`)
+		})
+	}) {
+		t.Error("no report held the runtime's version")
+	}
 }
 
 // The agent reads the facts of its host and sends them in a signed report,
