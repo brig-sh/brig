@@ -71,7 +71,11 @@ type Reporter struct {
 	// deployment admits on R21 alone. Registry still names the sandboxes the
 	// records are sent for.
 	SkipSandboxes bool
-	Sources       []Source
+	// HostFacts, when set, reads the facts of the host. They go with a
+	// snapshot once the control plane has announced CapabilityHostFacts: the
+	// first time, and again when a value changes.
+	HostFacts func() HostFacts
+	Sources   []Source
 	// Runtime is reported with each sandbox, e.g. "hull" or "kubernetes".
 	Runtime string
 	// State is a file that keeps, across restarts, how far each file was sent
@@ -107,6 +111,8 @@ type Reporter struct {
 
 	lastSnapshot   string    // the last full snapshot sent, as compared
 	lastSnapshotAt time.Time // when it was sent
+	takesHostFacts bool      // the last snapshot's answer announced them
+	lastHostFacts  string    // the last host facts sent, encoded; not kept in State
 }
 
 // Stats is what the reporter did.
@@ -326,15 +332,46 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 	sort.Slice(kept, func(i, j int) bool { return kept[i].Sandbox < kept[j].Sandbox })
 	key := fmt.Sprint(kept)
 	r.mu.Lock()
-	due := key != r.lastSnapshot || now.Sub(r.lastSnapshotAt) >= snapshotEvery
+	takes := r.takesHostFacts && r.HostFacts != nil
+	// Facts never sent do not wait for the next repeat.
+	due := key != r.lastSnapshot || now.Sub(r.lastSnapshotAt) >= snapshotEvery ||
+		takes && r.lastHostFacts == ""
+	sent := r.lastHostFacts
 	r.mu.Unlock()
+	// Between repeats a changed fact waits for the next snapshot: reading
+	// them runs the runtime's binary, too much for every tick.
 	if !due {
 		return nil
 	}
-	if err := r.Client.ReportSnapshot(ctx, kept); err != nil {
+	var host *HostFacts
+	var encoded string
+	if takes {
+		f := r.HostFacts()
+		b, err := json.Marshal(f)
+		if err != nil {
+			return err
+		}
+		if encoded = string(b); encoded != sent {
+			host = &f
+		}
+	}
+	announced, err := r.Client.reportHostSnapshot(ctx, kept, host)
+	if err != nil {
+		if host != nil {
+			// The control plane may have gone back to a version that refuses
+			// the block. The next report goes without it, and its answer
+			// says again whether to send it.
+			r.mu.Lock()
+			r.takesHostFacts = false
+			r.mu.Unlock()
+		}
 		return err
 	}
 	r.mu.Lock()
+	r.takesHostFacts = announced
+	if host != nil {
+		r.lastHostFacts = encoded
+	}
 	r.lastSnapshot, r.lastSnapshotAt = key, now
 	r.stats.Sandboxes += len(kept)
 	r.mu.Unlock()
