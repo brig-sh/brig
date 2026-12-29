@@ -222,8 +222,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return err
 	}
 	// Before anything is recorded, written to the guest home or registered:
-	// a paused sandbox is left exactly as it is.
-	if err := c.PausedRefusal(); err != nil {
+	// a paused sandbox is left exactly as it is. Only a positive answer here;
+	// a read that fails is refused below, once the run has said its hints.
+	if err := KnownPaused(c.Runtime, c.VMName); err != nil {
 		return err
 	}
 	// Before anything is prepared or booted: a name that sanitises onto a
@@ -290,6 +291,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// there yet is a boot that fails or a directory the runtime invents
 	// somewhere brig never looked. Symlink-safe, through the workspace root.
 	if err := c.prepareVolumeTargets(); err != nil {
+		return err
+	}
+
+	// After everything a run says about a runtime that does not answer, and
+	// before anything is stopped, removed, booted, routed or run.
+	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
 		return err
 	}
 

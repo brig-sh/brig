@@ -159,6 +159,14 @@ permission error comes back, or containerd is down.
 
 In a client, show this session as "cannot tell", not as stopped.
 
+A paused sandbox carries `paused` beside `running`, and `ensure` refuses it.
+brigd sets `paused` only when the runtime says so, and leaves it out otherwise.
+
+```json
+{"agent":"claude-code","sandbox":"brig-claude-code","workspace":"/Users/me/.brig/homes/brig-claude-code",
+  "running":true,"paused":true}
+```
+
 ### Warnings
 
 The response carries what the run warns about as `warnings`, one line each,

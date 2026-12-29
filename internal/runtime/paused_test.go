@@ -8,7 +8,8 @@ import (
 // A paused sandbox is up and paused. Read as down, it would be removed and
 // booted again.
 func TestHullAPausedSandboxIsUpAndPaused(t *testing.T) {
-	h := &hull{bin: stubBin(t, "#!/bin/sh\ncat <<'EOF'\nNAME STATE\n"+
+	// Plain `ps`, with no -a, lists a paused instance with the state "paused".
+	h := &hull{bin: stubBin(t, "#!/bin/sh\n[ \"$*\" = ps ] || exit 64\ncat <<'EOF'\nNAME STATE\n"+
 		"brig-paused paused\nbrig-up running\nbrig-stopped stopped\nEOF\n")}
 
 	for _, tc := range []struct {

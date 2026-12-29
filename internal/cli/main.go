@@ -893,9 +893,10 @@ func dispatch(args []string) error {
 		cfg.NoSpinner = true
 	}
 	// Ahead of the .git look, which is recorded, and of BuildEnv, which writes
-	// to the guest home: a paused sandbox is left exactly as it is.
+	// to the guest home: a paused sandbox is left exactly as it is. A pause read
+	// that fails is EnsureRunning's to refuse, after the run's hints.
 	if verb == "run" || verb == "sh" || verb == "exec" {
-		if err := cfg.PausedRefusal(); err != nil {
+		if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
 			return err
 		}
 	}

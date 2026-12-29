@@ -11,9 +11,12 @@ import (
 // paused sandbox. brig never resumes one as a side effect.
 var ErrSandboxPaused = errors.New("sandbox is paused: resume it first")
 
-// PausedRefusal is ErrSandboxPaused when rt reports the sandbox name paused,
-// and nil when it does not or cannot pause. A state that could not be read is
-// refused too: replacing a guest on an unknown state is the unsafe choice.
+// PausedRefusal is why a command that would start, replace or enter the sandbox
+// name must not: ErrSandboxPaused when rt reports it paused, and the read error
+// when rt could not say, since replacing a guest on an unknown state is the
+// unsafe choice. It is nil when the sandbox is not paused, when rt cannot
+// pause, and when the read failed but rt says there is no such sandbox, which
+// leaves nothing to protect.
 func PausedRefusal(rt runtime.Runtime, name string) error {
 	reader, ok := rt.(runtime.PauseReader)
 	if !ok {
@@ -21,8 +24,12 @@ func PausedRefusal(rt runtime.Runtime, name string) error {
 	}
 	paused, err := reader.Paused(name)
 	if err != nil {
-		return fmt.Errorf("%w (whether %s is paused could not be read, so it is treated as paused: %w)",
-			ErrSandboxPaused, name, err)
+		if exister, ok := rt.(runtime.Exister); ok {
+			if exists, eerr := exister.Exists(name); eerr == nil && !exists {
+				return nil
+			}
+		}
+		return fmt.Errorf("cannot tell whether the sandbox is paused: %w", err)
 	}
 	if paused {
 		return ErrSandboxPaused
@@ -30,17 +37,17 @@ func PausedRefusal(rt runtime.Runtime, name string) error {
 	return nil
 }
 
-// PausedRefusal is PausedRefusal for this run's sandbox, asked by a command
-// that would run or enter it. When the state could not be read and Refusal
-// refuses the run anyway, both are said, and the exit status stays that of
-// Refusal, which names what to fix first.
-func (c *Config) PausedRefusal() error {
-	err := PausedRefusal(c.Runtime, c.VMName)
-	if err == nil || err == ErrSandboxPaused {
-		return err
+// KnownPaused is ErrSandboxPaused only when rt reports the sandbox name paused.
+// It is the check to make early, ahead of what a run says about a runtime that
+// does not answer: a read that fails here is refused by PausedRefusal later,
+// before anything is stopped, removed, booted, routed or run.
+func KnownPaused(rt runtime.Runtime, name string) error {
+	reader, ok := rt.(runtime.PauseReader)
+	if !ok {
+		return nil
 	}
-	if refused := c.Refusal(); refused != nil {
-		return fmt.Errorf("%w. Also: %w", refused, err)
+	if paused, err := reader.Paused(name); err == nil && paused {
+		return ErrSandboxPaused
 	}
-	return err
+	return nil
 }
