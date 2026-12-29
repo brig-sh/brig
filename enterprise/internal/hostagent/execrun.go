@@ -27,9 +27,10 @@ const ExecSupervisorCommand = "exec-supervisor"
 // supervisor sees hull gone before it gives up on it.
 const execEndDelay = 5 * time.Second
 
-// pauseReadLimit bounds the pause read of a managed exec, which comes before
-// the job's timeout starts and so is not bounded by it.
-const pauseReadLimit = 10 * time.Second
+// preStartLimit bounds what a managed exec does ahead of its command, finding
+// the runtime and reading the pause state. The job's timeout has not started
+// then, so it bounds neither.
+const preStartLimit = 10 * time.Second
 
 // supervisorArgv is the command line of the supervisor of one exec: this
 // binary, the hidden subcommand, the exec's directory, the sandbox and the
@@ -80,7 +81,7 @@ func SuperviseExec(args []string) error {
 		},
 		func(ctx context.Context) error {
 			var err error
-			if rt, err = execRuntime(ctx, sandbox, bin, pauseReadLimit); err != nil {
+			if rt, err = execRuntime(ctx, sandbox, bin, preStartLimit); err != nil {
 				return errors.New(cleanReason(err))
 			}
 			return nil

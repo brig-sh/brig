@@ -274,7 +274,7 @@ func TestAnExecInAPausedSandboxIsRefused(t *testing.T) {
 	}
 	t.Setenv("BRIG_RUNTIME", "hull")
 	t.Setenv("BRIG_RUNTIME_BIN", h.bin)
-	if _, err := execRuntime(t.Context(), managedSandbox, h.bin, pauseReadLimit); !errors.Is(err, wrap.ErrSandboxPaused) {
+	if _, err := execRuntime(t.Context(), managedSandbox, h.bin, preStartLimit); !errors.Is(err, wrap.ErrSandboxPaused) {
 		t.Errorf("err = %v, want the paused refusal", err)
 	}
 }
