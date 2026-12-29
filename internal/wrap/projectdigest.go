@@ -168,6 +168,9 @@ func (c *Config) Recreate() error {
 		return fmt.Errorf("brig has no record of the session of %s, so a recreate would leave its "+
 			"guest home to be deleted as an orphan", c.VMName)
 	}
+	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
+		return err
+	}
 	c.forgetRoutes()
 	_ = c.Runtime.Stop(c.VMName)
 	if err := c.Runtime.Remove(c.VMName); err != nil {

@@ -288,6 +288,10 @@ func (c *Config) homeChecks() []string {
 // The home and the checks are what brig recorded at boot (rememberSession
 // and recordBoot), in brig's state directory, which the guest cannot reach.
 func (c *Config) attachableHome() (bool, error) {
+	// A paused sandbox reads as running, and is not one to attach to.
+	if err := PausedRefusal(c.Runtime, c.VMName); err != nil {
+		return false, err
+	}
 	running, err := c.Runtime.Running(c.VMName)
 	if err != nil || !running {
 		return false, err

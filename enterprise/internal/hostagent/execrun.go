@@ -15,6 +15,7 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/internal/execsup"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 // ExecSupervisorCommand is the hidden brig host subcommand that supervises
@@ -93,6 +94,9 @@ func execInSandbox(ctx context.Context, rt brigruntime.Runtime, sandbox string, 
 	// process's own streams, deaf to ctx.
 	if rt.Kind() != "hull" {
 		return 0, fmt.Errorf("exec is not supported on %s", rt.Kind())
+	}
+	if err := wrap.PausedRefusal(rt, sandbox); err != nil {
+		return 0, err
 	}
 	argv := job.Argv
 	if job.Script != "" {

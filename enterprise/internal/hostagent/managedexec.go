@@ -20,6 +20,7 @@ import (
 	"github.com/brig-sh/brig/enterprise/internal/execsup"
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
+	"github.com/brig-sh/brig/internal/wrap"
 )
 
 const (
@@ -144,6 +145,8 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 	switch _, state, err := m.sandboxState(cmd.Sandbox); {
 	case err != nil:
 		return nil, fmt.Errorf("the sandbox list could not be read, so nothing was run: %w", err)
+	case state == statePaused:
+		return nil, fmt.Errorf("%w, so nothing was run", wrap.ErrSandboxPaused)
 	case state != stateRunning:
 		return nil, fmt.Errorf("the sandbox reads back as %s, not running, so nothing was run", state)
 	}

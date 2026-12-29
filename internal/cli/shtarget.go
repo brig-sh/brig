@@ -8,6 +8,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
 
@@ -69,6 +70,9 @@ func shTarget(verb string, opts options, tail []string, wantJSON bool) error {
 	// Before the runtime is asked about the sandbox: this runtime cannot see
 	// a sandbox another one booted. See (*Config).RuntimeRefusal.
 	if err := cfg.RuntimeRefusal(); err != nil {
+		return err
+	}
+	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
 		return err
 	}
 	running, err := cfg.Runtime.Running(cfg.VMName)
@@ -198,7 +202,7 @@ type TargetSessionDocument struct {
 	Target  string `json:"target"`
 	Session string `json:"session,omitempty"`
 	Sandbox string `json:"sandbox"`
-	// State is running or stopped. A session that is not there is a
+	// State is running, paused or stopped. A session that is not there is a
 	// not-found, not a state.
 	State   string               `json:"state"`
 	Runtime string               `json:"runtime"`
@@ -242,6 +246,15 @@ func targetSessionData(cfg *wrap.Config, ref projectRef) (TargetSessionDocument,
 	state := "stopped"
 	if running {
 		state = "running"
+	}
+	if pr, ok := cfg.Runtime.(runtime.PauseReader); ok {
+		paused, err := pr.Paused(cfg.VMName)
+		if err != nil {
+			return TargetSessionDocument{}, err
+		}
+		if paused {
+			state = "paused"
+		}
 	}
 	tg, _ := cfg.TargetOf()
 	return TargetSessionDocument{

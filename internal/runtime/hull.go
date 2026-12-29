@@ -569,7 +569,21 @@ func (h *hull) askAssetDir(ctx context.Context) (string, error) {
 	return dir, nil
 }
 
-// Running parses `ps` rather than asking for one instance, because a stopped
+// Running is true for a sandbox that is running or paused. A paused one is up:
+// read as down, it would be removed and booted again.
+func (h *hull) Running(name string) (bool, error) {
+	state, err := h.psState(name)
+	return state == "running" || state == statePaused, err
+}
+
+// Paused is true when `ps` lists the sandbox as paused.
+func (h *hull) Paused(name string) (bool, error) {
+	state, err := h.psState(name)
+	return state == statePaused, err
+}
+
+// psState is the state `ps` lists for name, or "" when it lists none. It
+// parses `ps` rather than asking for one instance, because a stopped
 // instance still holds its name and must not read as running.
 //
 // A `ps` that did not run is returned as an error rather than folded into
@@ -577,24 +591,24 @@ func (h *hull) askAssetDir(ctx context.Context) (string, error) {
 // could not be asked -- and the caller acts on the difference; see the note on
 // Runtime.Running. hull's own explanation is captured and carried along,
 // because "exit status 1" on its own tells nobody which of the two it was.
-func (h *hull) Running(name string) (bool, error) {
+func (h *hull) psState(name string) (string, error) {
 	cmd := exec.Command(h.bin, "ps")
 	cmd.Env = mergeEnv(telemetryEnv(false))
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
 		if said := strings.TrimSpace(errb.String()); said != "" {
-			return false, fmt.Errorf("%s ps: %w: %s", h.bin, err, firstLines(said, 3))
+			return "", fmt.Errorf("%s ps: %w: %s", h.bin, err, firstLines(said, 3))
 		}
-		return false, fmt.Errorf("%s ps: %w", h.bin, err)
+		return "", fmt.Errorf("%s ps: %w", h.bin, err)
 	}
 	for _, line := range strings.Split(out.String(), "\n") {
 		f := strings.Fields(line)
-		if len(f) >= 2 && f[0] == name && f[1] == "running" {
-			return true, nil
+		if len(f) >= 2 && f[0] == name {
+			return f[1], nil
 		}
 	}
-	return false, nil
+	return "", nil
 }
 
 // Exists asks `hull inspect`, which answers for one instance, stopped ones

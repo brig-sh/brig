@@ -892,6 +892,13 @@ func dispatch(args []string) error {
 		// A program reads a --json run, so it gets no progress line.
 		cfg.NoSpinner = true
 	}
+	// Ahead of the .git look, which is recorded, and of BuildEnv, which writes
+	// to the guest home: a paused sandbox is left exactly as it is.
+	if verb == "run" || verb == "sh" || verb == "exec" {
+		if err := cfg.PausedRefusal(); err != nil {
+			return err
+		}
+	}
 	// Before the verb does anything, so a change the guest made to the
 	// project's .git is named ahead of the stop or rm a user is likely to
 	// follow with git, and the look a boot compares against is taken before
@@ -5150,6 +5157,10 @@ func publishPorts(cfg *wrap.Config, ref string, ports []string, wantJSON bool) e
 	if err := cfg.CanPublish(add); err != nil {
 		return err
 	}
+	// A paused sandbox's ports and their record stay as they are.
+	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
+		return err
+	}
 	running, err := cfg.Runtime.Running(cfg.VMName)
 	if err != nil {
 		return fmt.Errorf("cannot tell whether the sandbox %s is running, so brig cannot "+
@@ -5189,6 +5200,9 @@ func unpublishPorts(cfg *wrap.Config, ref string, ports []string, all, wantJSON 
 	if all && len(ports) > 0 {
 		return usagef("--all withdraws every port, so naming %q as well asks for two "+
 			"different things; drop one", ports[0])
+	}
+	if err := wrap.PausedRefusal(cfg.Runtime, cfg.VMName); err != nil {
+		return err
 	}
 	var drop []runtime.Publication
 	switch {
