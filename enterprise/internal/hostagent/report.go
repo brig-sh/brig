@@ -376,6 +376,8 @@ func (c Config) run(ctx context.Context) error {
 		logf("could not start reporting: %v", err)
 		return c.end(fmt.Errorf("could not start reporting: %w", err))
 	}
+	facts := hostFactReaders()
+	rs.r.HostFacts = func() controlroom.HostFacts { return facts.read(rt) }
 	rs.r.Load()
 	logf("reporting this host's sandboxes to %s", c.Deployment)
 

@@ -49,6 +49,11 @@ check Brig made when it booted. These are the facts `brig --json ls` prints
 on the host. The ref is sent only when it is one the deployment can take; a
 sandbox whose ref it cannot take is listed without one.
 
+When the control plane asks for them, a sandbox report also carries a few
+facts of the machine: its size, its system, and the versions of the agent's
+binary and of the runtime. They name no user, path or address. See "The host
+facts in a report" in `docs/cli-enterprise.md`.
+
 When the agent skips lines of a log, as at its first start, it sends a notice
 that names the log, its sandbox and how much of it was skipped. A notice goes
 only for a log of one of this deployment's sandboxes, or for the broker's

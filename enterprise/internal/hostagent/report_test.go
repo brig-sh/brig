@@ -40,6 +40,10 @@ type fakeRoom struct {
 	paths     []string
 	events    []controlroom.Event
 	sandboxes int
+	// hostFacts announces CapabilityHostFacts in the answer to a sandbox
+	// report; reports are the payloads of the reports taken.
+	hostFacts bool
+	reports   [][]byte
 	status    int    // if set, the status to answer events with
 	body      string // the body to answer events with
 	conflict  bool   // answer the first events post with a head mismatch
@@ -141,7 +145,12 @@ func (f *fakeRoom) handler() http.Handler {
 		switch r.URL.Path {
 		case controlroom.Base + "/agent/sandboxes":
 			f.sandboxes++
+			f.reports = append(f.reports, payload)
 			f.taken[digest] = true
+			if f.hostFacts {
+				_, _ = w.Write([]byte(`{"capabilities":["host_facts"]}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{}`))
 		case controlroom.Base + "/agent/events":
 			if f.conflict && !f.did409 {

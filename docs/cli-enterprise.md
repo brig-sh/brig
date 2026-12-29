@@ -812,6 +812,56 @@ A managed host's record, made by `brig host enroll`, is shown by
 `brig host env`, `brig host verify`, `brig host introspection` and
 `brig policy relax` refuse it and exit `1`.
 
+#### The host facts in a report
+
+The host's agent, both the one a run starts and `brig host serve`, can tell
+the control plane what the host is. It does so only for a control plane that
+asks. The control plane asks with `"capabilities": ["host_facts"]` in its
+answer to a sandbox report (`POST /agent/sandboxes`). This is not a capability
+of the lease, and not one of those a managed host announces on its command
+poll. An agent sends nothing extra to a control plane that does not ask, so one
+that refuses unknown fields keeps taking its reports.
+
+The facts go in a `host_facts` object beside `snapshot` and `sandboxes` in the
+body of a sandbox report, so the batch signature covers them:
+
+```json
+{
+  "snapshot": true,
+  "sandboxes": [],
+  "host_facts": {
+    "brig_version": "v1.2.3",
+    "os": "linux",
+    "arch": "amd64",
+    "os_version": "Ubuntu 24.04.1 LTS",
+    "cpus": 8,
+    "memory_mb": 16384,
+    "runtime": { "kind": "nerdctl", "version": "2.3.5" }
+  }
+}
+```
+
+| Field | Value |
+| --- | --- |
+| `brig_version` | The version `brig version` prints, of the agent's binary. |
+| `os`, `arch` | The platform of the binary, such as `linux` or `darwin`, and `amd64` or `arm64`. |
+| `os_version` | `PRETTY_NAME` of `/etc/os-release` on Linux, the product version on macOS. |
+| `cpus` | The logical CPUs the agent can use. |
+| `memory_mb` | The physical memory in MiB: `MemTotal` of `/proc/meminfo` on Linux, `hw.memsize` on macOS. |
+| `runtime.kind` | The runtime the agent found when it started, as `brig info` names it. |
+| `runtime.version` | The version number in the answer of the runtime's `--version`. |
+
+A field that cannot be read is left out, and so is `runtime` when the agent
+found none. The object names no user, home directory, path, host name, serial
+number, machine id, network address or environment variable.
+
+The agent sends the object with the first report after the control plane asks
+for it, and again when a value changes. It looks for a change each time it sends
+a snapshot, which is at least every 30 seconds while it reports. Each object
+replaces the one before it. A new agent process sends it again, since the agent
+keeps the last one in memory only. If a report that carries the object fails,
+the next one goes without it until an answer asks again.
+
 ### `brig host enroll`
 
 ```bash
