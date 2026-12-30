@@ -115,6 +115,12 @@ hull. A hull whose `version --json` fails, prints something else, or has no
 is a budget the hull does not enforce. `brig info`
 names the answer in its `BUDGETS` row.
 
+Two more keys say what a hull can do to a sandbox that is running:
+`capabilities.pause.hvi` says `hull pause` and `hull resume` work on an `hvi`
+instance, and `capabilities.gateway.cut` says the network gateway takes
+`--cut` and serves `/cut`. A missing key, a report without the section, and a
+hull whose `version --json` fails all mean the hull does not support it.
+
 The name is the sandbox name without `brig-`, then 8 hex digits of an HMAC of
 the sandbox name and the guest home. A sandbox name with nothing left once
 `brig-` and the characters a host name cannot carry are gone gives
@@ -663,6 +669,8 @@ The rest of what Brig asks of a runtime is in optional interfaces in
 - `NetworkChecker`, `NetworkPruner` and `SharedNetworkPruner`: a network
   that went stale, and networks left behind.
 - `Publisher`: ports opened on a running sandbox.
+- `Pauser` and `NetworkCutter`: pause and resume a sandbox, and cut and
+  restore its network.
 - `BootResolver`: the boot assets, fetched before the boot.
 - `ImageRemover`: old versions of an image, removed after a boot.
 - `FeedLimiter` and `FallbackReporter`: a size limit on stdin, and a line
