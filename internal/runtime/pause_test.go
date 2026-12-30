@@ -246,14 +246,27 @@ func TestPauseIsConfirmedOnlyWhenEveryRowSaysPaused(t *testing.T) {
 		}
 	})
 	t.Run("the reads together keep to one bound", func(t *testing.T) {
-		// Pausing on every read but the fourth, which hangs.
-		count := t.TempDir() + "/n"
-		ps := "echo x >> '" + count + "'; if [ $(wc -l < '" + count + "') -ge 4 ]; then " + hangs + "; fi; " +
+		// Three reads that take 0.3s each and say pausing, then one that
+		// hangs. With one bound of 1s for all of them the pause gives up
+		// after about 1s. With a bound for each read the fourth would run
+		// for another second, to about 1.9s. The time counts from the first
+		// read, as the calls before it have bounds of their own and a busy
+		// machine is slow to start them.
+		old := pauseCallTimeout
+		pauseCallTimeout = time.Second
+		t.Cleanup(func() { pauseCallTimeout = old })
+		dir := t.TempDir()
+		count, first := dir+"/n", dir+"/first"
+		ps := "[ -e '" + first + "' ] || : > '" + first + "'; echo x >> '" + count + "'; if [ $(wc -l < '" + count + "') -ge 4 ]; then " + hangs + "; fi; sleep 0.3; " +
 			lists("pausing")
 		h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, ps)
-		start := time.Now()
 		wantNotConfirmed(t, "pause", h.Pause(context.Background(), "brig-a"))
-		if took := time.Since(start); took > 3*pauseCallTimeout+2*time.Second {
+		end := time.Now()
+		fi, err := os.Stat(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if took := end.Sub(fi.ModTime()); took > 1500*time.Millisecond {
 			t.Errorf("took %s with a bound of %s", took, pauseCallTimeout)
 		}
 	})
