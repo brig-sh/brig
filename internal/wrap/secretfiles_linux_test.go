@@ -32,7 +32,11 @@ func (g *shellGuest) MaxFeed() int { return 0 }
 
 func (g *shellGuest) Output(spec runtime.ExecSpec) (string, error) {
 	out, err := exec.Command(spec.Cmd[0], spec.Cmd[1:]...).Output()
-	return string(out), err
+	if err != nil {
+		// As hull: a command that failed answers with its status alone.
+		return "", err
+	}
+	return string(out), nil
 }
 
 func (g *shellGuest) Feed(spec runtime.ExecSpec) error {
@@ -160,6 +164,149 @@ func TestACredentialPathOffTheTmpfsIsRefused(t *testing.T) {
 	}
 	if got, err := os.ReadFile(old); err != nil || string(got) != "keep" {
 		t.Errorf("the file there holds %q, %v; want it untouched", got, err)
+	}
+}
+
+// nestedConfig is a Config that delivers n with the guest's real shell, into a
+// new directory on /dev/shm that stands in for the tmpfs. The account of the
+// test cannot chown to root, so a chown first on PATH writes down what it was
+// asked and gives the path to that account, following a link or not as asked.
+// chowns reads what it wrote.
+func nestedConfig(t *testing.T, n nestedCredential) (c *Config, base, me string, chowns func() []string) {
+	t.Helper()
+	g := &shellGuest{}
+	_, base = raceConfig(t, g)
+	account, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	me = account.Username
+	c = bindingConfig(t, n.profile(""))
+	c.Runtime = g
+	c.Profile.GuestHome = "/home/" + me
+	c.Profile.Volumes[0].At = filepath.Join(base, "state")
+	if err := os.Mkdir(filepath.Join(base, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	real, err := exec.LookPath("chown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	log := filepath.Join(bin, "log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\nh=\n" +
+		"[ \"$1\" != -h ] || { h=-h; shift; }\n[ \"$1\" != -- ] || shift\n" +
+		"exec " + real + " $h " + me + " \"$2\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "chown"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	return c, base, me, func() []string {
+		b, err := os.ReadFile(log)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return nonEmptyLines(string(b))
+	}
+}
+
+func TestTheGuestShellMakesTheDirectoriesAboveACredential(t *testing.T) {
+	for _, n := range nestedCredentials {
+		t.Run(n.path, func(t *testing.T) {
+			c, _, _, _ := nestedConfig(t, n)
+			for _, value := range []string{"first", "second"} {
+				c.secrets = creds.Resolution{Values: map[string]string{"cred": value}}
+				if err := c.writeSecretFiles(); err != nil {
+					t.Fatalf("the %s value: %v", value, err)
+				}
+				if got, err := os.ReadFile(c.mountTarget(n.path)); err != nil || string(got) != value {
+					t.Errorf("the file holds %q, %v; want %q", got, err, value)
+				}
+			}
+			for _, dir := range n.dirs {
+				info, err := os.Lstat(c.mountTarget(dir))
+				if err != nil || info.Mode() != os.ModeDir|0o700 {
+					t.Errorf("%s is %v, %v; want a directory only its owner can open", dir, info, err)
+				}
+			}
+		})
+	}
+}
+
+// Delivery runs on a sandbox that is up too, where the agent owns the tree
+// under the tmpfs. What it left where a credential's directory belongs must
+// stop the run, at whichever level it is: root following a link there would
+// change the owner of a directory brig did not make, and write the credential
+// into it.
+func TestWhatTheAgentLeftAtACredentialDirectoryIsRefused(t *testing.T) {
+	plants := map[string]struct {
+		want  string
+		plant func(path, victim string) error
+	}{
+		"a link to a directory": {"is a link", func(path, victim string) error {
+			return os.Symlink(victim, path)
+		}},
+		"a link to nothing": {"is a link", func(path, victim string) error {
+			return os.Symlink(filepath.Join(victim, "missing"), path)
+		}},
+		"a file": {"is not a directory", func(path, _ string) error {
+			return os.WriteFile(path, []byte("the agent's"), 0o600)
+		}},
+	}
+	for _, n := range nestedCredentials {
+		for i, dir := range n.dirs {
+			for name, p := range plants {
+				t.Run(dir+" is "+name, func(t *testing.T) {
+					c, base, me, chowns := nestedConfig(t, n)
+					// On the same tmpfs, so the check that a credential
+					// lands on one does not refuse it instead.
+					victim := filepath.Join(base, "victim")
+					if err := os.Mkdir(victim, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					for _, above := range n.dirs[:i] {
+						if err := os.Mkdir(c.mountTarget(above), 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					planted := c.mountTarget(dir)
+					if err := p.plant(planted, victim); err != nil {
+						t.Fatal(err)
+					}
+					before, err := os.Lstat(planted)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.secrets = creds.Resolution{Values: map[string]string{"cred": "SECRET"}}
+					err = c.writeSecretFiles()
+					if err == nil || !strings.Contains(err.Error(), planted) || !strings.Contains(err.Error(), p.want) {
+						t.Errorf("err = %v, want one that says %s %s", err, planted, p.want)
+					}
+					if left, err := os.ReadDir(victim); err != nil || len(left) != 0 {
+						t.Errorf("delivery left %v, %v where the link points", left, err)
+					}
+					if after, err := os.Lstat(planted); err != nil || !os.SameFile(before, after) {
+						t.Errorf("what the agent left was replaced: %v, %v", after, err)
+					}
+					// The refusal must not cost a live agent the rest of its
+					// tree: whatever root took is handed back.
+					owner := map[string]string{}
+					for _, line := range chowns() {
+						f := strings.Fields(line)
+						target := f[len(f)-1]
+						if target == planted || strings.HasPrefix(target, planted+"/") {
+							t.Errorf("chown %s was run on what the agent left", line)
+						}
+						owner[target] = f[len(f)-2]
+					}
+					for _, above := range append([]string{n.tmpfs}, n.dirs[:i]...) {
+						if got := owner[c.mountTarget(above)]; got != me {
+							t.Errorf("%s is left with %q, want it handed back to %s", above, got, me)
+						}
+					}
+				})
+			}
+		}
 	}
 }
 

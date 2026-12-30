@@ -96,7 +96,7 @@ func (g *guestFake) Output(spec runtime.ExecSpec) (string, error) {
 	case argv[0] == "mount":
 		return "", g.mount(argv)
 	case argv[0] == "chown":
-		return "", g.chown(argv[1], argv[2])
+		return "", g.chown(argv[len(argv)-2], argv[len(argv)-1])
 	case argv[0] == "stat":
 		return g.stat(argv)
 	case argv[0] == "sh":
@@ -164,8 +164,23 @@ func (g *guestFake) fstypeOf(target string) string {
 	return "fuseblk"
 }
 
-// shell handles the one script delivery runs without a value: the touch that
-// makes a file-shaped mount target.
+// holdDir is what a guest does when brig makes a credential's directory: it
+// is there afterwards, and root's. A guest that is not root owns a directory
+// brig has not taken back, so one made below it could be swapped for a link.
+func (g *guestFake) holdDir(target string) error {
+	if g.files[target] == nil {
+		parent := target[:strings.LastIndex(target, "/")]
+		if owner := ownerOf(g.files[parent]); owner != guestRootUser {
+			return fmt.Errorf("%s was made in %s while %s owned it", target, parent, owner)
+		}
+		g.files[target] = &guestFile{mode: "700"}
+	}
+	return g.chown(guestRootUser, target)
+}
+
+// shell handles the scripts delivery runs without a value: the one that takes
+// a credential's directory, and the touch that makes a file-shaped mount
+// target.
 func (g *guestFake) shell(argv []string) error {
 	script, args := argv[2], argv[4:]
 	if script == guestProjectScript {
@@ -177,6 +192,9 @@ func (g *guestFake) shell(argv []string) error {
 			g.files[args[1]] = &guestFile{owner: args[2], mode: "600", body: "copy of " + args[0]}
 		}
 		return nil
+	}
+	if strings.Contains(script, "mkdir -m 0700") {
+		return g.holdDir(args[0])
 	}
 	if strings.Contains(script, "dirname") {
 		g.files[args[0]] = &guestFile{owner: "root", mode: "600"}
@@ -303,6 +321,67 @@ func TestDeliveryWritesTheCredentialIntoTheTmpfs(t *testing.T) {
 	// cannot write its own state into the directory brig just made for it.
 	if owner := g.files["/home/x/.claude"].owner; owner != "x" {
 		t.Errorf(".claude is left owned by %q", owner)
+	}
+}
+
+// nestedCredential is a files: path below its tmpfs, and every directory
+// between the two, shallowest first.
+type nestedCredential struct {
+	tmpfs, path string
+	dirs        []string
+}
+
+// One missing directory and several: what makes the first must make the rest.
+var nestedCredentials = []nestedCredential{
+	{".tool", ".tool/auth/token", []string{".tool/auth"}},
+	{".folder", ".folder/subfolder/subsubfolder/token",
+		[]string{".folder/subfolder", ".folder/subfolder/subsubfolder"}},
+}
+
+// profile is a profile with that credential, its tmpfs at at when that is set.
+func (n nestedCredential) profile(at string) string {
+	body := "secrets:\n  - name: cred\n    required: false\n" +
+		"files:\n  - ref: secrets.cred\n    path: " + n.path + "\n" +
+		"volumes:\n  - kind: tmpfs\n    path: " + n.tmpfs + "\n"
+	if at != "" {
+		body += "    at: " + at + "\n"
+	}
+	return body
+}
+
+// The tmpfs starts empty, so nothing but brig can make the directories between
+// it and a credential. A profile that names some is valid, and stopped every
+// run while brig only changed their owner.
+func TestDeliveryMakesTheDirectoriesAboveACredential(t *testing.T) {
+	for _, n := range nestedCredentials {
+		for _, at := range []string{"", "/brig/state"} {
+			t.Run(n.path+" at:"+at, func(t *testing.T) {
+				g := newGuestFake()
+				c := bindingConfig(t, n.profile(at))
+				c.Runtime = g
+				if err := c.prepareVolumeTargets(); err != nil {
+					t.Fatalf("prepareVolumeTargets: %v", err)
+				}
+				g.files["/home/x/"+n.tmpfs] = &guestFile{owner: "x", mode: "700"}
+				// Twice: the second finds the directories made, and the
+				// agent's, as a run on a sandbox that is up does.
+				for _, value := range []string{"first", "second"} {
+					c.secrets = creds.Resolution{Values: map[string]string{"cred": value}}
+					if err := c.deliverSecretFiles(); err != nil {
+						t.Fatalf("delivery of the %s value: %v", value, err)
+					}
+					cred := g.files[c.mountTarget(n.path)]
+					if cred == nil || cred.body != value || cred.owner != "x" || cred.mode != "600" {
+						t.Fatalf("credential = %+v, want %q, x's and 600", cred, value)
+					}
+					for _, dir := range append([]string{n.tmpfs}, n.dirs...) {
+						if owner := ownerOf(g.files[c.mountTarget(dir)]); owner != "x" {
+							t.Errorf("%s is left owned by %s, so the agent cannot use it", dir, owner)
+						}
+					}
+				}
+			})
+		}
 	}
 }
 
