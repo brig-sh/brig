@@ -246,14 +246,20 @@ func TestPauseIsConfirmedOnlyWhenEveryRowSaysPaused(t *testing.T) {
 		}
 	})
 	t.Run("the reads together keep to one bound", func(t *testing.T) {
-		// Pausing on every read but the fourth, which hangs.
+		// Three reads that take 0.3s each and say pausing, then one that
+		// hangs. With one bound of 1s for all of them the pause gives up
+		// after about 1s. With a bound for each read the fourth would run
+		// for another second, to about 1.9s.
+		old := pauseCallTimeout
+		pauseCallTimeout = time.Second
+		t.Cleanup(func() { pauseCallTimeout = old })
 		count := t.TempDir() + "/n"
-		ps := "echo x >> '" + count + "'; if [ $(wc -l < '" + count + "') -ge 4 ]; then " + hangs + "; fi; " +
+		ps := "echo x >> '" + count + "'; if [ $(wc -l < '" + count + "') -ge 4 ]; then " + hangs + "; fi; sleep 0.3; " +
 			lists("pausing")
 		h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, ps)
 		start := time.Now()
 		wantNotConfirmed(t, "pause", h.Pause(context.Background(), "brig-a"))
-		if took := time.Since(start); took > 3*pauseCallTimeout+2*time.Second {
+		if took := time.Since(start); took > 1500*time.Millisecond {
 			t.Errorf("took %s with a bound of %s", took, pauseCallTimeout)
 		}
 	})
