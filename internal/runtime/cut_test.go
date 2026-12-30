@@ -132,7 +132,8 @@ func newCutRig(t *testing.T) *cutRig {
 		"d='" + dir + "'\n" +
 		"echo \"$*\" >> \"$d/calls\"\n" +
 		"case \"$1\" in\n" +
-		"version) cat \"$d/report\" ;;\n" +
+		"version) [ -f \"$d/version.sh\" ] && . \"$d/version.sh\"\n" +
+		"  cat \"$d/report\" ;;\n" +
 		"inspect) [ -f \"$d/inspect.sh\" ] && . \"$d/inspect.sh\"\n" +
 		"  [ -f \"$d/inspect\" ] && exec cat \"$d/inspect\"\n" +
 		"  echo \"error: instance not found: $2\" >&2; exit 1 ;;\n" +
@@ -375,6 +376,103 @@ func TestAHullThatCannotCutRecordsNothing(t *testing.T) {
 		t.Error("a record was made")
 	}
 	wantCutCalls(t, api)
+}
+
+// wantUnasked is an error that leaves the hull free to answer the next time.
+func wantUnasked(t *testing.T, what string, err error) {
+	t.Helper()
+	var unsupported *UnsupportedError
+	if err == nil || errors.As(err, &unsupported) || !strings.Contains(err.Error(), "did not say what it can do") {
+		t.Errorf("%s = %v, want a hull that could not be asked", what, err)
+	}
+}
+
+// unaskable are the ways `hull version --json` gives no answer while the
+// caller's context is live. The slow one outlasts the report timeout, which is
+// shortened for it.
+var unaskable = map[string]struct {
+	script string
+	report time.Duration
+}{
+	"version --json fails":   {script: "exit 1\n"},
+	"version --json is slow": {script: "exec sleep 30\n", report: 500 * time.Millisecond},
+}
+
+func (r *cutRig) unanswering(script string, report time.Duration) {
+	r.t.Helper()
+	if report > 0 {
+		old := runReportTimeout
+		runReportTimeout = report
+		r.t.Cleanup(func() { runReportTimeout = old })
+	}
+	r.write("version.sh", script)
+}
+
+// Negative: a hull that could not be asked is not one that cannot cut. A cut
+// still records and cuts what it can, a restore and a boot change nothing.
+func TestAHullThatCannotBeAskedIsNotCalledTooOld(t *testing.T) {
+	for name, c := range unaskable {
+		t.Run(name, func(t *testing.T) {
+			r := newCutRig(t)
+			api := r.running()
+			r.unanswering(c.script, c.report)
+
+			cut, err := r.state()
+			wantUnasked(t, "NetworkCut", err)
+			if cut {
+				t.Error("NetworkCut said true with an error")
+			}
+
+			err = r.cut()
+			wantUnasked(t, "CutNetwork", err)
+			if err != nil && !strings.Contains(err.Error(), "cut not confirmed") {
+				t.Errorf("CutNetwork = %v, want not confirmed", err)
+			}
+			if !r.recorded() || !api.isCut() {
+				t.Errorf("recorded %v, cut %v; want both", r.recorded(), api.isCut())
+			}
+
+			api.took()
+			err = r.restore()
+			wantUnasked(t, "RestoreNetwork", err)
+			if err != nil && !strings.Contains(err.Error(), "restore not confirmed") {
+				t.Errorf("RestoreNetwork = %v, want not confirmed", err)
+			}
+			wantCutCalls(t, api)
+			if !r.recorded() || !api.isCut() {
+				t.Errorf("recorded %v, cut %v after a restore; want both", r.recorded(), api.isCut())
+			}
+
+			if err := r.boot("isolated"); err == nil || r.ran() != "" {
+				t.Errorf("boot = %v, ran %q; want a refusal", err, r.ran())
+			}
+
+			// The failure was not kept, so a retry gets the answer.
+			if err := os.Remove(filepath.Join(r.dir, "version.sh")); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.restore(); err != nil || r.recorded() || api.isCut() {
+				t.Errorf("retried restore = %v, recorded %v, cut %v", err, r.recorded(), api.isCut())
+			}
+		})
+	}
+}
+
+// The network is read from inspect, not from the report, so one that cannot be
+// cut alone is still refused and not recorded.
+func TestAHullThatCannotBeAskedRecordsNoSharedSandbox(t *testing.T) {
+	r := newCutRig(t)
+	sock, err := gatewaySocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.instance("running", "gateway", sock)
+	r.unanswering("exit 1\n", 0)
+
+	wantUnsupported(t, r.cut(), cutSharedNetwork)
+	if r.recorded() {
+		t.Error("a shared sandbox was recorded as cut")
+	}
 }
 
 func TestANetworkThatCannotBeCutAloneIsUnsupported(t *testing.T) {
