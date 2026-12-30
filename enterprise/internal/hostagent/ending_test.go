@@ -4,6 +4,7 @@
 package hostagent
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -230,5 +231,53 @@ func TestContainedSinceCountsOnlyAKillOrARevoke(t *testing.T) {
 				t.Errorf("%s %s: containedSince = %v, %v; want %v", op, outcome, got, err, counts)
 			}
 		}
+	}
+}
+
+// A claim is read before its statement is verified. A time in a spelling that
+// JSON cannot write back must not keep the refusal out of the journal.
+func TestAClaimedIssueTimeNeverBreaksTheJournalLine(t *testing.T) {
+	for _, c := range []struct {
+		name, at string
+		zero     bool
+	}{
+		{"the spelling a statement has", "2026-12-30T01:02:03Z", false},
+		{"an offset of 24 hours", "2026-01-01T00:00:00+24:00", true},
+		{"a year past 9999 once in UTC", "9999-12-31T23:59:59-01:00", true},
+		{"another offset", "2026-12-30T01:02:03+02:00", true},
+		{"a fraction of a second", "2026-12-30T01:02:03.5Z", true},
+		{"not a time", "soon", true},
+		{"nothing", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := claim{CommandIssuedAt: c.at}.issuedAt()
+			if got.IsZero() != c.zero {
+				t.Errorf("issuedAt(%q) = %v, want zero %v", c.at, got, c.zero)
+			}
+			if _, err := json.Marshal(CommandEntry{CommandIssuedAt: got}); err != nil {
+				t.Errorf("a line with issuedAt(%q) does not marshal: %v", c.at, err)
+			}
+		})
+	}
+}
+
+// The refusal of a statement with a bad signature and such a time is still
+// journaled and reported.
+func TestARefusedCommandWithAnUnwritableIssueTimeIsJournaled(t *testing.T) {
+	c := newCmdEnv(t)
+	forged := c.command(t, "forged", map[string]any{"command_issued_at": "2026-01-01T00:00:00+24:00"})
+	good := c.command(t, "good", nil)
+	forged.Signature = good.Signature
+	c.deliver(forged)
+	c.run(t, func() bool { return len(c.results()) == 1 })
+	if got := c.ops(); len(got) != 0 {
+		t.Errorf("a forged command ran %q", got)
+	}
+	if r := c.results()[0].payload; r.Confirmed || r.Result.Refused == "" {
+		t.Errorf("result %+v, want a refusal", r)
+	}
+	_, entries := journalLines(t, c.stateDir)
+	if len(entries) != 1 || entries[0].Outcome != OutcomeRefused || !entries[0].CommandIssuedAt.IsZero() {
+		t.Errorf("journal = %+v, want one refusal with no issue time", entries)
 	}
 }

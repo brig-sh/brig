@@ -121,9 +121,10 @@ func lastCommandIn(scan lineScan, stateDir string, match func(CommandEntry) bool
 // One refused as of an unknown sandbox at or after accepted, when the create it
 // is asked for was journaled as accepted, counts too. Its statement verified,
 // and it found no sandbox because the create was left unanswered and waited for
-// its next delivery, with nothing in progress for the kill to end. The line
-// does not say when the command was first issued, so a late one for an earlier
-// sandbox of the name counts as well: the create then fails, and can be asked
+// its next delivery, with nothing in progress for the kill to end. An older
+// line does not say when the command was first issued, and this does not use
+// the time of a line that does, so a late one for an earlier sandbox of the
+// name counts as well: the create then fails, and can be asked
 // for again, where a kill that is passed over cannot be made good.
 //
 // A journal that cannot be read is an error, not an absence: taken as absent, a

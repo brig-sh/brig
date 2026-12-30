@@ -467,13 +467,18 @@ type claim struct {
 }
 
 // issuedAt is when the statement says its command was first issued, or zero
-// when it says nothing that reads as a time.
+// when it does not say so in the one spelling a verified statement has: UTC,
+// to the whole second. A claim is read before its statement is verified, and
+// the time goes into the journal line of a refusal. Another spelling can
+// parse to a time that JSON cannot write, an offset of 24 hours or a year
+// past 9999 once in UTC, and the refusal of that statement would then be
+// kept out of the journal.
 func (c claim) issuedAt() time.Time {
 	t, err := time.Parse(time.RFC3339, c.CommandIssuedAt)
-	if err != nil {
+	if err != nil || c.CommandIssuedAt != t.UTC().Format(time.RFC3339) {
 		return time.Time{}
 	}
-	return t
+	return t.UTC()
 }
 
 // peekClaim reads the fields of an unverified statement for the journal and the
