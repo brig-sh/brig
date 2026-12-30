@@ -607,7 +607,16 @@ func (h *hull) Paused(name string) (bool, error) {
 // Runtime.Running. hull's own explanation is captured and carried along,
 // because "exit status 1" on its own tells nobody which of the two it was.
 func (h *hull) psState(name string) (string, error) {
-	cmd := exec.Command(h.bin, "ps")
+	return h.psStateContext(context.Background(), name)
+}
+
+// psStateContext is psState with the `ps` ended when ctx is.
+func (h *hull) psStateContext(ctx context.Context, name string) (string, error) {
+	cmd := exec.CommandContext(ctx, h.bin, "ps")
+	// Only for a ctx that can end. See agentCallWaitDelay.
+	if ctx.Done() != nil {
+		cmd.WaitDelay = agentCallWaitDelay
+	}
 	cmd.Env = mergeEnv(telemetryEnv(false))
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
