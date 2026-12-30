@@ -1394,6 +1394,7 @@ func (c *Config) Remove() error {
 		// stays goes on forwarding its ports, and brig ls must show them.
 		runtime.ForgetPublications(c.VMName)
 		runtime.ForgetBootedNet(c.VMName)
+		runtime.ForgetNetworkCut(c.VMName)
 		ForgetBoot(c.VMName)
 	}
 	// After the record goes, and only when the sandbox went: a person asked

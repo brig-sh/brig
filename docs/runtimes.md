@@ -154,6 +154,51 @@ its run also needs a gateway that diverts that address, which needs hull
 [v0.1.0](https://github.com/brig-sh/hull/releases/tag/v0.1.0) or later.
 Brig asks the gateway before boot, and refuses an older hull with exit `7`.
 
+## Cutting a sandbox's network
+
+Brig on hull can cut one sandbox off its network and restore it, while the
+sandbox keeps running. This is the `NetworkCutter` interface of
+`internal/runtime`. No `brig` command calls it yet.
+
+The cut is made on the sandbox's own network gateway, so it needs a sandbox
+that has one: an [isolated](#run-paths-compared) sandbox, which every sandbox
+under a policy is, on `hvi` or on hull on Linux.
+
+| sandbox | answer |
+| --- | --- |
+| on a gateway of its own | cut and restored on that gateway |
+| with no network (`--network offline`) | counts as cut once recorded |
+| stopped | recorded, and boots cut |
+| on the shared network | refused, `unsupported_shared_network`. The network stays open |
+| on `vz`, on `qemu`, or on the CNI bridge of an old sandbox on Linux | refused, `unsupported_backend_no_gateway` |
+| on a hull without `capabilities.gateway.cut`, or behind a running gateway from before it | refused, `unsupported_runtime_too_old` |
+
+The gateway keeps the cut in memory. Brig keeps a record of it, one file for
+each sandbox, mode 0600, in `host/netcut` under the state directory
+(`~/.brig`, or `BRIG_STATE_DIR`). Every later boot of the sandbox starts its
+gateway with `--cut`, and boots the guest only when the gateway says the
+network is cut. A stop, a restart and a recreate keep the record. `brig rm`
+drops it once the sandbox is gone.
+
+Each answer fails closed:
+
+- A cut is confirmed only when the gateway says the network is cut. A restore
+  is confirmed only when the gateway says it is not, and the record is gone.
+  Anything else is `not confirmed`, and the state is then unknown.
+- A record that cannot be read counts as cut.
+- A boot with a record is refused when hull cannot cut, or when the run would
+  put the sandbox on the shared network or on a backend with no gateway.
+- Each cut or restore takes at most 10 seconds. One made while the same
+  sandbox is booting waits for the boot's lock, and if that takes too long it
+  is not confirmed and records nothing. Make the call again.
+
+The limits:
+
+- A published port keeps its listener on the host.
+- Bytes the gateway had already read may still arrive.
+- The record follows the state directory. A boot with another
+  `BRIG_STATE_DIR` does not see it.
+
 ## Where the boundary sits
 
 <p align="center">
