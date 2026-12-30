@@ -448,19 +448,31 @@ func TestAKillStillRunningIsNotConfirmed(t *testing.T) {
 	}
 }
 
-// A command delivered twice runs once: the second delivery is answered with
-// the first result.
+// runPolls runs the agent until the room has answered n more polls.
+func (c *cmdEnv) runPolls(t *testing.T, n int) {
+	t.Helper()
+	polls := func() int {
+		c.room.mu.Lock()
+		defer c.room.mu.Unlock()
+		return c.room.polls
+	}
+	until := polls() + n
+	c.run(t, func() bool { return polls() >= until })
+}
+
+// A command delivered twice runs once and is answered once: a poll answered
+// before the deployment recorded the result still lists the command, and a
+// second batch for it would be refused.
 func TestADuplicateDeliveryRunsOnce(t *testing.T) {
 	c := newCmdEnv(t)
 	cmd := c.command(t, "k1", nil)
 	c.deliver(cmd, cmd)
-	c.run(t, func() bool { return len(c.results()) == 2 })
+	c.runPolls(t, 8)
 	if got := c.ops(); len(got) != 1 {
 		t.Errorf("ops = %q, want one kill", got)
 	}
-	rs := c.results()
-	if fmt.Sprint(rs[0]) != fmt.Sprint(rs[1]) {
-		t.Errorf("the second result %+v differs from the first %+v", rs[1], rs[0])
+	if rs := c.results(); len(rs) != 1 {
+		t.Errorf("%d results sent, want one", len(rs))
 	}
 	if _, entries := journalLines(t, c.stateDir); len(entries) != 1 {
 		t.Errorf("%d journal lines, want one", len(entries))
@@ -570,8 +582,10 @@ func TestAFailedResultIsKeptOncePerCommand(t *testing.T) {
 
 // The deployment delivers a command again until it has a result, signed
 // afresh with a new nonce and signing time each time. A redelivery of a
-// command id already handled is answered with the first result and runs
-// nothing: with a new nonce it once passed the check and ran again.
+// command id already handled runs nothing, and is not answered again once the
+// deployment took the first result: with a new nonce it once passed the check
+// and ran again. The journal is what tells it. An answer read back from it
+// is in TestAHandledCommandIsAnsweredAfterARestart.
 func TestARedeliveredCommandIsAnsweredFromTheJournal(t *testing.T) {
 	c := newCmdEnv(t)
 	first := c.command(t, "k1", nil)
@@ -580,13 +594,12 @@ func TestARedeliveredCommandIsAnsweredFromTheJournal(t *testing.T) {
 		"command_issued_at": testNow.Format(time.RFC3339),
 	})
 	c.deliver(first, again)
-	c.run(t, func() bool { return len(c.results()) == 2 })
+	c.runPolls(t, 8)
 	if got := c.ops(); len(got) != 1 {
 		t.Fatalf("ops = %q, want one kill for one command", got)
 	}
-	rs := c.results()
-	if fmt.Sprint(rs[0]) != fmt.Sprint(rs[1]) {
-		t.Errorf("the redelivery was answered %+v, not with the first result %+v", rs[1], rs[0])
+	if rs := c.results(); len(rs) != 1 {
+		t.Errorf("%d results sent, want one", len(rs))
 	}
 	if _, entries := journalLines(t, c.stateDir); len(entries) != 1 {
 		t.Errorf("%d journal lines, want one", len(entries))
@@ -635,17 +648,17 @@ func TestACommandForASandboxNotYetListedIsDecidedAgainUnderAFreshNonce(t *testin
 
 	first := c.command(t, "k1", map[string]any{"sandbox": "brig-z"})
 	c.deliver(first, first)
-	c.run(t, func() bool { return len(c.results()) == 2 })
+	c.runPolls(t, 8)
 	rs := c.results()
-	if rs[0].payload.Result.Refused != reasonUnknownSandbox || rs[1].payload.Result.Refused != reasonUnknownSandbox {
-		t.Fatalf("results = %+v, want unknown_sandbox twice", rs)
+	if len(rs) != 1 || rs[0].payload.Result.Refused != reasonUnknownSandbox {
+		t.Fatalf("results = %+v, want unknown_sandbox once", rs)
 	}
 
 	mu.Lock()
 	listed["brig-z"] = true
 	mu.Unlock()
 	c.deliver(c.command(t, "k1", map[string]any{"sandbox": "brig-z"})) // re-signed: a fresh nonce
-	c.run(t, func() bool { return len(c.results()) == 3 })
+	c.run(t, func() bool { return len(c.results()) == 2 })
 	if got := c.ops(); fmt.Sprint(got) != "[kill brig-z]" {
 		t.Fatalf("ops = %q, want the kill once the sandbox is listed", got)
 	}

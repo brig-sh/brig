@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -80,8 +82,8 @@ type Batcher interface {
 	// is given the answer body so the Batcher can keep the receipt the deployment
 	// signed for the batch. The bytes are the response as read, or empty.
 	Accept(response []byte) error
-	// Resume adopts the head the deployment named in a 409 batch_head_mismatch,
-	// so the next Seal of the same payload follows the server's record.
+	// Resume adopts the head the deployment named in a 409 and drops the
+	// pending batch, so the next Seal follows the server's record.
 	Resume(seq int64, digest string) error
 	// Discard drops the pending batch after a 4xx other than 408, 409 and 429,
 	// which the deployment writes nothing for, so the next Seal signs a new
@@ -100,6 +102,50 @@ type Client struct {
 	// Accept, so two posts sealed at once would carry the same sequence number
 	// and the deployment would refuse the second as a fork.
 	sealMu sync.Mutex
+	// answered is when the deployment took each command result, by resultKey,
+	// for answeredFor. sealedResult is the key of the result last sealed, whose
+	// batch may be pending, or "" when the last batch was no result. sealMu
+	// guards both.
+	answered     map[string]time.Time
+	sealedResult string
+	// now is the clock, time.Now but in tests.
+	now func() time.Time
+}
+
+// answeredFor is how long a command result the deployment took is remembered,
+// so that it is not signed again. A command is delivered on each poll until it
+// has an answer, so a poll answered just before the result was recorded still
+// lists it. The window is longer than such a poll can wait behind other
+// commands, and it ends, so a command the deployment still delivers after it
+// is answered once more.
+const answeredFor = 10 * time.Minute
+
+// resultKey names one result of one command: the path and the payload.
+func resultKey(path string, payload []byte) string {
+	sum := sha256.Sum256(payload)
+	return path + " " + string(sum[:])
+}
+
+// tookResult remembers the result last sealed as taken, and forgets the ones
+// taken answeredFor ago. The caller holds sealMu.
+func (c *Client) tookResult() {
+	if c.sealedResult == "" {
+		return
+	}
+	now := c.now()
+	maps.DeleteFunc(c.answered, func(_ string, at time.Time) bool { return now.Sub(at) >= answeredFor })
+	if c.answered == nil {
+		c.answered = map[string]time.Time{}
+	}
+	c.answered[c.sealedResult] = now
+	c.sealedResult = ""
+}
+
+// hasTaken reports whether the deployment took the result key names within
+// answeredFor. The caller holds sealMu.
+func (c *Client) hasTaken(key string) bool {
+	at, ok := c.answered[key]
+	return ok && c.now().Sub(at) < answeredFor
 }
 
 // UseBatcher sets the hook that signs each agent request as a chained batch. A
@@ -147,7 +193,7 @@ func NewClient(base, key string, hc *http.Client) (*Client, error) {
 		// redirect policy, if it has one, is left as it is.
 		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
-	return &Client{base: base, key: key, hc: &cp}, nil
+	return &Client{base: base, key: key, hc: &cp, now: time.Now}, nil
 }
 
 // URL is the deployment the client talks to.
@@ -163,6 +209,10 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 		return fmt.Errorf("controlroom: encode %s: %w", path, err)
 	}
 	sealed := c.batch != nil && route != ""
+	result := ""
+	if sealed && route == routeResult {
+		result = resultKey(path, payload)
+	}
 	if sealed {
 		c.sealMu.Lock()
 		defer c.sealMu.Unlock()
@@ -172,6 +222,10 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 		// is sealed until it is settled.
 		if err := c.resendPending(ctx); err != nil {
 			return err
+		}
+		// Checked after the pending batch, which may have been this result.
+		if result != "" && c.hasTaken(result) {
+			return nil
 		}
 	}
 	// A sealed batch that the server says follows the wrong head is resent once,
@@ -186,6 +240,7 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 				return fmt.Errorf("controlroom: seal %s: %w", path, err)
 			}
 			body, contentType = b, ct
+			c.sealedResult = result
 		}
 		resp, data, err := c.send(ctx, path, body, contentType)
 		if err != nil {
@@ -196,6 +251,7 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 				if err := c.batch.Accept(data); err != nil {
 					return fmt.Errorf("controlroom: record %s batch: %w", path, err)
 				}
+				c.tookResult()
 			}
 			if a, ok := out.(*reportAnswer); ok {
 				a.read(data)
@@ -207,11 +263,16 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 			return nil
 		}
 		if sealed && attempt == 0 {
-			if seq, digest, ok := headMismatch(resp.StatusCode, data); ok {
+			if seq, digest, ok := namedHead(resp.StatusCode, data); ok {
 				if err := c.batch.Resume(seq, digest); err != nil {
 					return fmt.Errorf("controlroom: resume %s chain: %w", path, err)
 				}
-				continue
+				if errorCode(data) == codeHeadMismatch {
+					continue
+				}
+				// Refused for what it says and not for its place in the
+				// chain, so signing it again would be refused again.
+				return statusError(resp, data)
 			}
 		}
 		if sealed && discards(resp.StatusCode) {
@@ -225,7 +286,7 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 
 // resendPending sends the Batcher's pending batch, if one stands, to its own
 // path with its exact bytes, and settles it by the answer: a 2xx accepts it, a
-// 409 batch_head_mismatch resumes from the named head, and a 4xx the
+// 409 that names a head resumes from that head, and a 4xx the
 // deployment writes nothing for discards it. Anything else leaves it pending
 // and is returned. The deployment answers a resend of its head with its first
 // answer and counts events it already has as duplicates, so a resend stores
@@ -243,9 +304,10 @@ func (c *Client) resendPending(ctx context.Context) error {
 		if err := c.batch.Accept(data); err != nil {
 			return fmt.Errorf("controlroom: record %s batch: %w", path, err)
 		}
+		c.tookResult()
 		return nil
 	}
-	if seq, digest, ok := headMismatch(resp.StatusCode, data); ok {
+	if seq, digest, ok := namedHead(resp.StatusCode, data); ok {
 		if err := c.batch.Resume(seq, digest); err != nil {
 			return fmt.Errorf("controlroom: resume %s chain: %w", path, err)
 		}
@@ -263,8 +325,8 @@ func (c *Client) resendPending(ctx context.Context) error {
 // discards reports whether a status settles a sealed batch as refused: a 4xx
 // other than 408, 409 and 429. The deployment writes nothing for these, so a
 // new statement for the seq is not a fork. A 408 or a 429 may come after the
-// batch was taken, and a 409 other than a head mismatch is the deployment's
-// record of the seq, so each of those keeps the batch to resend.
+// batch was taken, and a 409 that names no head does not say whether it was,
+// so each of those keeps the batch to resend.
 func discards(status int) bool {
 	switch status {
 	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
@@ -329,14 +391,17 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 	return req, nil
 }
 
-// headMismatch reads a 409 batch_head_mismatch and the head it names to resume
-// from. The code may sit at the top level or under an error object, as the
-// deployment's other answers do (see errorCode).
-func headMismatch(status int, data []byte) (seq int64, digest string, ok bool) {
+// codeHeadMismatch is the code of a 409 for a batch that does not follow the
+// deployment's head. The code may sit at the top level or under an error
+// object, as the deployment's other answers do (see errorCode).
+const codeHeadMismatch = "batch_head_mismatch"
+
+// namedHead reads the head a 409 names as the last batch the deployment holds.
+// It settles a pending batch whatever the 409 is for: a head before the batch
+// says that the deployment did not take it, the batch itself that it did, and
+// a later one that the chain went on.
+func namedHead(status int, data []byte) (seq int64, digest string, ok bool) {
 	if status != http.StatusConflict {
-		return 0, "", false
-	}
-	if errorCode(data) != "batch_head_mismatch" {
 		return 0, "", false
 	}
 	var m struct {
@@ -724,13 +789,17 @@ func (a *pollAnswer) UnmarshalJSON(data []byte) error {
 // ErrCommandID is a command id that cannot name a command in a path.
 var ErrCommandID = errors.New("controlroom: the command id is not valid")
 
+// routeResult is the batch route of a command result.
+const routeResult = "result"
+
 // PostCommandResult sends the result of command id as a batch on the result
-// route, on the same chain as the reports.
+// route, on the same chain as the reports. A result the deployment took within
+// answeredFor is not sent again.
 func (c *Client) PostCommandResult(ctx context.Context, id string, result any) error {
 	if !ValidCommandID(id) {
 		return ErrCommandID
 	}
-	return c.postJSON(ctx, "/agent/commands/"+url.PathEscape(id)+"/result", "result", result, nil)
+	return c.postJSON(ctx, "/agent/commands/"+url.PathEscape(id)+"/result", routeResult, result, nil)
 }
 
 // CommandBundle writes the bundle of command id to w, and returns its size. It
