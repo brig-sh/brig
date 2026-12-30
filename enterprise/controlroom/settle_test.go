@@ -168,6 +168,47 @@ func TestAPendingBatchIsSettledByTheHeadARefusalNames(t *testing.T) {
 	}
 }
 
+// A result left pending and refused on its resend is not signed again by the
+// post of the same result that resent it.
+func TestARefusedResendOfTheSameResultIsNotSignedAgain(t *testing.T) {
+	r := &room{answers: []string{`503 {}`, `409 {"error":{"code":"invalid_state"},"head":{"seq":0,"digest":""}}`}}
+	c := r.serve(t)
+	c.UseBatcher(&chainBatcher{})
+	for range 2 {
+		if err := c.PostCommandResult(context.Background(), "c1", "a"); err == nil {
+			t.Fatal("a refusal was taken as an answer")
+		}
+	}
+	if len(r.got) != 2 || r.got[0] != r.got[1] {
+		t.Fatalf("sent %q, want the one batch twice", r.got)
+	}
+	if err := c.PostCommandResult(context.Background(), "c2", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.got) != 3 || !strings.Contains(r.got[2], "/c2/result 1 ") {
+		t.Errorf("sent %q, want the next result at the freed seq", r.got)
+	}
+}
+
+// The head settles a refused batch on the retry after a head mismatch too.
+func TestARefusalOfTheRetrySettlesTheBatch(t *testing.T) {
+	r := &room{answers: []string{
+		`409 {"code":"batch_head_mismatch","head":{"seq":5,"digest":"sha256:abc"}}`,
+		`409 {"error":{"code":"invalid_state"},"head":{"seq":5,"digest":"sha256:abc"}}`,
+	}}
+	c := r.serve(t)
+	c.UseBatcher(&chainBatcher{})
+	if err := c.PostCommandResult(context.Background(), "c1", "a"); err == nil {
+		t.Fatal("a 409 was taken as an answer")
+	}
+	if err := c.PostCommandResult(context.Background(), "c2", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.got) != 3 || !strings.Contains(r.got[2], "/c2/result 6 ") {
+		t.Errorf("sent %q, want the next result right after the retry", r.got)
+	}
+}
+
 // A 409 that names no head leaves the batch pending. The deployment may hold
 // it, and a second statement for its seq would fork the chain.
 func TestARefusalThatNamesNoHeadKeepsTheBatch(t *testing.T) {

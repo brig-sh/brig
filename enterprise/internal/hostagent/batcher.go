@@ -106,7 +106,8 @@ func (b *batcher) Discard() error {
 	return b.chain.Discard()
 }
 
-// Resume adopts the head the deployment named in a 409 batch_head_mismatch.
+// Resume adopts the head the deployment named in a 409: see
+// controlroom.Batcher.
 func (b *batcher) Resume(seq int64, digest string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

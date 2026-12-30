@@ -220,7 +220,7 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 		// restart, goes first, as it was signed: the deployment may already
 		// hold it, and only these bytes are not a fork for its seq. Nothing new
 		// is sealed until it is settled.
-		if err := c.resendPending(ctx); err != nil {
+		if err := c.resendPending(ctx, result); err != nil {
 			return err
 		}
 		// Checked after the pending batch, which may have been this result.
@@ -262,16 +262,17 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 			}
 			return nil
 		}
-		if sealed && attempt == 0 {
+		if sealed {
 			if seq, digest, ok := namedHead(resp.StatusCode, data); ok {
 				if err := c.batch.Resume(seq, digest); err != nil {
 					return fmt.Errorf("controlroom: resume %s chain: %w", path, err)
 				}
-				if errorCode(data) == codeHeadMismatch {
+				if attempt == 0 && errorCode(data) == codeHeadMismatch {
 					continue
 				}
 				// Refused for what it says and not for its place in the
-				// chain, so signing it again would be refused again.
+				// chain, or misplaced twice: signing it again would be
+				// refused again.
 				return statusError(resp, data)
 			}
 		}
@@ -291,7 +292,11 @@ func (c *Client) postJSON(ctx context.Context, path, route string, in, out any) 
 // and is returned. The deployment answers a resend of its head with its first
 // answer and counts events it already has as duplicates, so a resend stores
 // nothing twice; the answer is for the earlier post and is not decoded here.
-func (c *Client) resendPending(ctx context.Context) error {
+//
+// result is the resultKey of the post that waits, or "". When the pending batch
+// is that same result and is refused for what it says, the refusal is returned:
+// signing the result again would only be refused again.
+func (c *Client) resendPending(ctx context.Context, result string) error {
 	path, body, contentType, ok := c.batch.Pending()
 	if !ok {
 		return nil
@@ -310,6 +315,9 @@ func (c *Client) resendPending(ctx context.Context) error {
 	if seq, digest, ok := namedHead(resp.StatusCode, data); ok {
 		if err := c.batch.Resume(seq, digest); err != nil {
 			return fmt.Errorf("controlroom: resume %s chain: %w", path, err)
+		}
+		if result != "" && result == c.sealedResult && errorCode(data) != codeHeadMismatch {
+			return statusError(resp, data)
 		}
 		return nil
 	}
