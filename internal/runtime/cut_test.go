@@ -585,6 +585,128 @@ func TestAStoppedSandboxIsRecordedAndConfirmed(t *testing.T) {
 	}
 }
 
+// Negative: hull says "instance not found" of a sandbox it cannot read too, and
+// leaves it out of ps. With anything held for the name, that is not a stopped
+// sandbox, and nothing is confirmed.
+func TestAnInstanceHullDoesNotReportIsNotTakenForStopped(t *testing.T) {
+	hold := func(r *cutRig, take func(string) error) {
+		r.t.Helper()
+		if err := take(cutName); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	address := func(name string) error { _, err := gatewayCIDR(name); return err }
+	network := func(name string) error { _, err := sandboxNet(name); return err }
+	booted := func(net string) func(string) error {
+		return func(name string) error { return RecordBootedNet(name, net) }
+	}
+	garbage := func(file string) func(*cutRig) {
+		return func(r *cutRig) {
+			dir, err := gatewayDir()
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, file), []byte("{"), 0o600); err != nil {
+				r.t.Fatal(err)
+			}
+		}
+	}
+	for name, setup := range map[string]func(*cutRig){
+		// Running on the shared network, with metadata hull cannot read.
+		"running on the shared network": func(r *cutRig) {
+			sock, err := gatewaySocket()
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			listenAt(r.t, sock)
+			hold(r, address)
+			hold(r, booted("shared"))
+		},
+		"a shared address":                 func(r *cutRig) { hold(r, address) },
+		"a network of its own":             func(r *cutRig) { hold(r, network) },
+		"a boot record":                    func(r *cutRig) { hold(r, booted("shared")) },
+		"shared addresses it cannot read":  garbage("gateway-ips.json"),
+		"isolated networks it cannot read": garbage("sandbox-nets.json"),
+		"boot records it cannot read":      garbage("networks.json"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newCutRig(t)
+			setup(r)
+			if cut, err := r.state(); err == nil {
+				t.Errorf("NetworkCut = %v with no error", cut)
+			}
+			if err := r.cut(); err == nil || !strings.Contains(err.Error(), "cut not confirmed") {
+				t.Errorf("CutNetwork = %v, want not confirmed", err)
+			}
+			if !r.recorded() {
+				t.Error("the record did not stay")
+			}
+			if cut, err := r.state(); err == nil {
+				t.Errorf("NetworkCut = %v with no error after the cut", cut)
+			}
+			if err := r.restore(); err == nil || !r.recorded() {
+				t.Errorf("restore = %v, recorded %v; want not confirmed and recorded", err, r.recorded())
+			}
+		})
+	}
+}
+
+// Negative: a gateway of the sandbox's own says nothing of a guest that may be
+// on the shared network.
+func TestASharedAddressOutweighsALiveGatewayOfItsOwn(t *testing.T) {
+	r := newCutRig(t)
+	api := r.gateway(&cutAPI{})
+	if _, err := gatewayCIDR(cutName); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.cut(); err == nil || !strings.Contains(err.Error(), "cut not confirmed") {
+		t.Errorf("CutNetwork = %v, want not confirmed", err)
+	}
+	if !r.recorded() || !api.isCut() {
+		t.Errorf("recorded %v, cut %v; want both", r.recorded(), api.isCut())
+	}
+	if cut, err := r.state(); err == nil {
+		t.Errorf("NetworkCut = %v with no error", cut)
+	}
+}
+
+// With no sign of the name, or only a gateway of its own that confirms the
+// cut, a sandbox hull does not report is cut and confirmed.
+func TestAnUnreportedSandboxWithNoOtherSignIsConfirmed(t *testing.T) {
+	t.Run("nothing held but for another name", func(t *testing.T) {
+		r := newCutRig(t)
+		const other = "brig-b"
+		if _, err := gatewayCIDR(other); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sandboxNet(other); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecordBootedNet(other, "shared"); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.cut(); err != nil || !r.recorded() {
+			t.Errorf("CutNetwork = %v, recorded %v", err, r.recorded())
+		}
+		if cut, err := r.state(); err != nil || !cut {
+			t.Errorf("NetworkCut = %v, %v; want true", cut, err)
+		}
+	})
+	t.Run("a live gateway of its own", func(t *testing.T) {
+		r := newCutRig(t)
+		api := r.gateway(&cutAPI{})
+		if err := RecordBootedNet(cutName, "isolated"); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.cut(); err != nil || !api.isCut() {
+			t.Errorf("CutNetwork = %v, cut %v", err, api.isCut())
+		}
+		if cut, err := r.state(); err != nil || !cut {
+			t.Errorf("NetworkCut = %v, %v; want true", cut, err)
+		}
+	})
+}
+
 // Negative: a sandbox that is up with no gateway to ask is never confirmed
 // either way. A paused one is up.
 func TestARunningSandboxWithNoGatewayIsNotConfirmed(t *testing.T) {

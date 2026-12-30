@@ -193,6 +193,13 @@ Each answer fails closed:
   the answer is `not confirmed` and not `unsupported_runtime_too_old`. A cut
   still writes the record and cuts a gateway of the sandbox's own. A restore
   changes nothing.
+- hull says `instance not found` of a sandbox it cannot read too, so that
+  alone does not make a sandbox stopped. Brig looks for what it holds for the
+  name: an address on the shared network, a network of its own, or the record
+  of its boot. With one of these, a cut or a restore is `not confirmed` and
+  `NetworkCut` returns an error. A live gateway of the sandbox's own is still
+  cut and read back, unless a shared address is held too. A sandbox removed
+  outside `brig rm` can leave such a trace behind.
 - Each cut or restore takes at most 10 seconds. One made while the same
   sandbox is booting waits for the boot's lock, and if that takes too long it
   is not confirmed and records nothing. Make the call again.

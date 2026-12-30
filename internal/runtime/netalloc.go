@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -75,6 +76,24 @@ func (a netAlloc) slot(name string) (int, error) {
 func (a netAlloc) lookup(name string) (int, bool) {
 	slot, ok := a.read()[name]
 	return slot, ok && slot >= a.first && slot <= a.last
+}
+
+// holds is lookup for a caller that must not take a store it cannot read for
+// one with nothing in it.
+func (a netAlloc) holds(name string) (bool, error) {
+	blob, err := os.ReadFile(a.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	assigned := map[string]int{}
+	if err := json.Unmarshal(blob, &assigned); err != nil {
+		return false, fmt.Errorf("%s is not readable as a network map: %w", a.path, err)
+	}
+	_, ok := assigned[name]
+	return ok, nil
 }
 
 // release gives a removed sandbox's slot back. Losing this is not fatal -- it
