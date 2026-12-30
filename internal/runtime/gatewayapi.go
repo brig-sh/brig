@@ -58,6 +58,12 @@ type gatewayForward struct {
 // the socket. Every call goes through here so the timeout and the socket
 // plumbing are written once.
 func gatewayAPI(sock, method, path string, body any) ([]byte, int, error) {
+	return gatewayAPIWithin(context.Background(), sock, method, path, body)
+}
+
+// gatewayAPIWithin is gatewayAPI for a caller with a bound of its own, which
+// ends the call before gatewayAPITimeout does if it is the nearer.
+func gatewayAPIWithin(ctx context.Context, sock, method, path string, body any) ([]byte, int, error) {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
@@ -78,7 +84,7 @@ func gatewayAPI(sock, method, path string, body any) ([]byte, int, error) {
 		}
 		payload = bytes.NewReader(blob)
 	}
-	req, err := http.NewRequest(method, "http://gateway"+path, payload)
+	req, err := http.NewRequestWithContext(ctx, method, "http://gateway"+path, payload)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -98,6 +104,58 @@ func gatewayAPI(sock, method, path string, body any) ([]byte, int, error) {
 		return out, resp.StatusCode, ErrNoForwardAPI
 	}
 	return out, resp.StatusCode, nil
+}
+
+// gatewayCutPath is the cut on the gateway's API: PUT cuts the network, GET
+// reads it and DELETE restores it. A gateway started with --cut is cut from
+// the start. See cut.go.
+const gatewayCutPath = "/cut"
+
+// errNoCutAPI is what a gateway too old to cut a network answers with.
+var errNoCutAPI = errors.New("this sandbox's network gateway cannot cut its network")
+
+// callGatewayCut makes one call to the cut of the gateway on sock. A 404 is a
+// gateway with no such route, whatever the method.
+func callGatewayCut(ctx context.Context, sock, method string) ([]byte, error) {
+	body, status, err := gatewayAPIWithin(ctx, gatewayAPISocket(sock), method, gatewayCutPath, nil)
+	switch {
+	case errors.Is(err, ErrNoForwardAPI) || err == nil && status == http.StatusNotFound:
+		return nil, errNoCutAPI
+	case err != nil:
+		return nil, err
+	case status != http.StatusOK && status != http.StatusNoContent:
+		return nil, fmt.Errorf("the gateway answered %s %s with: %s", method, gatewayCutPath, message(body, status))
+	}
+	return body, nil
+}
+
+func putGatewayCut(ctx context.Context, sock string) error {
+	_, err := callGatewayCut(ctx, sock, http.MethodPut)
+	return err
+}
+
+func deleteGatewayCut(ctx context.Context, sock string) error {
+	_, err := callGatewayCut(ctx, sock, http.MethodDelete)
+	return err
+}
+
+// gatewayCutState is whether the gateway on sock says its network is cut. An
+// answer with no boolean "cut" says nothing, and is not read as false.
+func gatewayCutState(ctx context.Context, sock string) (bool, error) {
+	body, err := callGatewayCut(ctx, sock, http.MethodGet)
+	if err != nil {
+		return false, err
+	}
+	var state struct {
+		Cut *bool `json:"cut"`
+	}
+	if err := json.Unmarshal(body, &state); err != nil {
+		return false, fmt.Errorf("the gateway's cut could not be read: %w", err)
+	}
+	if state.Cut == nil {
+		return false, errors.New("the gateway did not say whether the network is cut")
+	}
+	return *state.Cut, nil
 }
 
 // gatewayForwards is every forward a gateway is running.

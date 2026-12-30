@@ -295,6 +295,8 @@ func sharedGatewayAt(t *testing.T, sandbox string, host int) *forwardAPI {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("BRIG_GATEWAY_DIR", dir)
+	// A boot takes a lock in the host state directory.
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
 
 	sock, err := gatewaySocket()
 	if err != nil {

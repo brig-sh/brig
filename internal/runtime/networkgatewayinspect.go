@@ -9,15 +9,15 @@ import (
 // isolated gateways write a spec, so read beside the socket in the saved argv.
 // This is gateway evidence, not VM identity: an old shared override at exactly
 // that path could inherit a stale spec from an isolated gateway.
-func inspectedGateway(name, socket string) (string, error) {
+func inspectedGateway(name, socket string, read gatewayReader) (string, error) {
 	control, ok := strings.CutSuffix(socket, ".qemu")
 	if !ok || control == "" {
 		return "", fmt.Errorf("inspect network of %s: unrecognised gateway socket", name)
 	}
-	return inspectedGatewayControl(name, control)
+	return read(name, control)
 }
 
-// inspectedGatewayControl is inspectedGateway from the gateway's control
+// inspectedGatewayControl is what SandboxNetwork reads a gateway as, from the gateway's control
 // socket, which hull on Linux prints where macOS has the VMM's argv.
 func inspectedGatewayControl(name, control string) (string, error) {
 	if sandboxSocketName(control) {
