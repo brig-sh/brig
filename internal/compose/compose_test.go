@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func load(doc string, opts Options) (Stack, error) {
@@ -150,6 +151,7 @@ func TestInterpolate(t *testing.T) {
 		"${NO}":            "NO is not set",
 		"${NO:?set it}":    "set it",
 		"${EMPTY:?set it}": "set it",
+		"${NO:?\x1b[2Jx}":  `"\x1b[2Jx"`,
 		"${A":              "not closed",
 		"${A:-b":           "not closed",
 		"${A/x/y}":         "a form other than",
@@ -162,6 +164,51 @@ func TestInterpolate(t *testing.T) {
 			t.Errorf("interpolate(%q) = %q, want an error", in, got)
 		} else if !strings.Contains(err.Error(), want) {
 			t.Errorf("interpolate(%q): %q does not say %q", in, err, want)
+		}
+	}
+}
+
+// Negative: no error puts a control character of the file on the terminal. The
+// file is read, and its errors printed, before anybody approved it.
+func TestNoErrorHoldsAControlCharacter(t *testing.T) {
+	const esc = `\e[2J\nbrig: approved`
+	values := []string{`"` + esc + `"`, `["` + esc + `"]`, `{"` + esc + `": "` + esc + `"}`, `[{"` + esc + `": 1}]`,
+		`!!int "` + esc + `"`, `[!!bool "` + esc + `"]`, `{!!float "` + esc + `": 1}`,
+		`"${X:?` + esc + `}"`, `["${X:?` + esc + `}"]`, `"${X:-` + esc + `}"`, `["A=${X:?` + esc + `}"]`}
+	docs := []string{`"` + esc + `": 1`, "services: {\"" + esc + "\": {image: x}}", "services: {db: {image: \x1b[2J}}",
+		"services: {db: {image: x, \"" + esc + "\": 1, \"" + esc + "\": 2}}"}
+	for _, v := range values {
+		docs = append(docs, "services: {db: {image: "+v+"}}", "services: {db: {image: x}}\nvolumes: {a: "+v+"}")
+		for _, k := range []string{"command", "environment", "ports", "expose", "depends_on", "healthcheck", "volumes",
+			"mem_limit", "cpus", "profiles", "build"} {
+			docs = append(docs, "services: {db: {image: x, "+k+": "+v+"}}")
+		}
+		for _, k := range []string{"test", "interval", "retries", "disable"} {
+			docs = append(docs, "services: {db: {image: x, healthcheck: {"+k+": "+v+"}}}")
+		}
+	}
+	refused := 0
+	for _, doc := range docs {
+		if _, err := load(doc, Options{}); err != nil {
+			refused++
+			checkPrintable(t, doc, err)
+		}
+	}
+	if refused < len(docs)/2 {
+		t.Errorf("only %d of %d files were refused", refused, len(docs))
+	}
+	// The parser's own lines stay apart.
+	_, err := load("services: {db: {image: x, image: y}}\nservices: {}", Options{})
+	wantErr(t, err, "unmarshal errors:\n  line ")
+}
+
+// checkPrintable fails for an error with a character that is not safe to
+// print, or with a line of its own that the file wrote.
+func checkPrintable(t *testing.T, doc string, err error) {
+	t.Helper()
+	for i, line := range strings.Split(err.Error(), "\n") {
+		if strings.IndexFunc(line, func(c rune) bool { return !unicode.IsPrint(c) }) >= 0 || i > 0 && !strings.HasPrefix(line, "  ") {
+			t.Errorf("%q: the error is %q", doc, err)
 		}
 	}
 }
@@ -508,12 +555,14 @@ func FuzzSelect(f *testing.F) {
 	f.Add(one("volumes: ['./a:/x']\nports: ['1:80']"), "deploy")
 	f.Add(one("environment: {<<: {A: b}, C: '${D:-e}'}\nmem_limit: 1g"), "")
 	f.Add("services: {a: {image: x, depends_on: [b]}, b: {image: '${I:-y}'}}", "")
+	f.Add(one("command: !!int \"\\e[2J\"\nports: ['${P:?\\e}']"), "")
 	f.Fuzz(func(t *testing.T, doc, dir string) {
 		if dir != "" && dir != "deploy" {
 			dir = "deploy"
 		}
 		s, err := load(doc, Options{Dir: dir})
 		if err != nil {
+			checkPrintable(t, doc, err)
 			return
 		}
 		seen := map[string]bool{}

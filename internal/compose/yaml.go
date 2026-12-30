@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 
 	// The YAML parser that sigs.k8s.io/yaml wraps, imported through the same
 	// module so go.mod gains nothing. The wrapper hands back a number or a
@@ -146,6 +148,30 @@ func parseYAML(blob []byte) (node, error) {
 			return node{}, errors.New("the file holds more than one YAML document")
 		}
 	}
+}
+
+// escaped is an error of the YAML parser that is safe to print. The parser
+// quotes the file as it is, and the file is the repository's: an escape
+// sequence in it could clear the terminal, and a newline could add a line that
+// reads as brig's own. The only newlines kept are the parser's.
+func escaped(err error) error {
+	lines := []string{err.Error()}
+	var several *goyaml.TypeError
+	if errors.As(err, &several) {
+		lines = append([]string{"yaml: unmarshal errors:"}, several.Errors...)
+	}
+	for i, line := range lines {
+		var b strings.Builder
+		for _, c := range line {
+			if unicode.IsPrint(c) {
+				b.WriteRune(c)
+			} else {
+				b.WriteString(strings.Trim(strconv.QuoteRune(c), "'"))
+			}
+		}
+		lines[i] = b.String()
+	}
+	return errors.New(strings.Join(lines, "\n  "))
 }
 
 func deeper(v any, limit int) bool {

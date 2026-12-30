@@ -380,6 +380,8 @@ type manager struct {
 	// first says that there was no record: the session never had a stack.
 	first bool
 	since map[string]time.Time
+	// ready are the services this call has waited for. See await.
+	ready map[string]bool
 	// assets is Stack.Assets, and found what it returned.
 	assets func() (runtime.BootAssets, error)
 	found  *runtime.BootAssets
@@ -396,7 +398,8 @@ func open(ctx context.Context, rt runtime.Runtime, name string, notice io.Writer
 	if err != nil {
 		return nil, err
 	}
-	m := &manager{StackRunner: runner, rt: rt, name: name, path: path, notice: notice, since: map[string]time.Time{}}
+	m := &manager{StackRunner: runner, rt: rt, name: name, path: path, notice: notice, since: map[string]time.Time{},
+		ready: map[string]bool{}}
 	if m.unlock, err = m.lock(ctx); err != nil {
 		return nil, fmt.Errorf("could not lock the stack of %s: %w", name, err)
 	}
@@ -613,13 +616,24 @@ func quote(intro, said string) string {
 // The check alone is not enough. A Postgres that sets up its database runs a
 // server on a unix socket first, which pg_isready takes for the real one, and
 // the port is closed until that is done.
+//
+// A service that another one waits for is awaited again at the end of the
+// start. Its check is not run a second time: the time it has is long over by
+// then, and one check that fails would take the whole stack down.
 func (m *manager) await(ctx context.Context, svc Service) error {
+	if m.ready[svc.Name] {
+		return m.checkUp(svc)
+	}
+	from := m.since[svc.Name]
 	if svc.Health != nil {
 		if err := m.awaitHealth(ctx, svc); err != nil {
 			return err
 		}
+		// The check has a deadline of its own, which can be later than one
+		// for the port that counts from the boot.
+		from = time.Now()
 	}
-	deadline := m.since[svc.Name].Add(portWait)
+	deadline := from.Add(portWait)
 	for _, port := range svc.Ports {
 		for {
 			err := m.ProbeService(m.net, svc.Name, port)
@@ -650,6 +664,7 @@ func (m *manager) await(ctx context.Context, svc Service) error {
 			}
 		}
 	}
+	m.ready[svc.Name] = true
 	return nil
 }
 

@@ -533,6 +533,70 @@ func TestAHealthCheckIsNeverABusyLoop(t *testing.T) {
 	}
 }
 
+// A port has its whole wait after the check passed, however long the check took.
+// A Postgres passes on the server it sets its database up with, before the port
+// is open.
+func TestAPortIsWaitedForFromWhenTheCheckPassed(t *testing.T) {
+	f := newFakeHull(t)
+	pollEvery, portWait = 250*time.Millisecond, time.Minute
+	s := webStack(nil)
+	s.Services[0].Health = &compose.Health{Test: []string{"check"}, Timeout: time.Second, Interval: time.Second, Retries: 120}
+	var said bytes.Buffer
+	s.Notice = &said
+	synctest.Test(t, func(t *testing.T) {
+		begun := time.Now()
+		after := func(d time.Duration) error {
+			if time.Since(begun) < d {
+				return errors.New("not yet")
+			}
+			return nil
+		}
+		f.health = func(runtime.ExecSpec) (string, error) { return "", after(70 * time.Second) }
+		f.port = func(service string, _ int) error {
+			if service != "db" {
+				return nil
+			}
+			return after(100 * time.Second)
+		}
+		mustStart(t, f, s)
+		if took := time.Since(begun); took < 100*time.Second {
+			t.Errorf("the start took %s, and the port of db opens after 100s", took)
+		}
+	})
+	if strings.Contains(said.String(), "does not answer") || strings.Contains(recordOf(t), "silent") {
+		t.Errorf("said %q, and recorded %s", said.String(), recordOf(t))
+	}
+}
+
+// A service that was healthy is not checked again at the end of the start, when
+// its time is over and one check that fails would undo everything. One that
+// stopped since is still found.
+func TestAServiceIsAwaitedOnce(t *testing.T) {
+	f := newFakeHull(t)
+	checks := 0
+	f.health = func(runtime.ExecSpec) (string, error) {
+		if checks++; checks > 1 {
+			return "", errors.New("a busy moment")
+		}
+		return "", nil
+	}
+	mustStart(t, f, webStack(nil))
+	if checks != 1 {
+		t.Errorf("the check of db ran %d times", checks)
+	}
+
+	f = newFakeHull(t)
+	f.dies = func(name string) string {
+		if name == box("cache") {
+			f.up[box("db")] = false
+		}
+		return ""
+	}
+	if _, err := Start(t.Context(), f, webStack(nil)); err == nil || !strings.Contains(err.Error(), "service db stopped") {
+		t.Errorf("a service that stopped after it was healthy: %v", err)
+	}
+}
+
 // The start period is on top of the retries.
 func TestTheStartPeriodCounts(t *testing.T) {
 	f := newFakeHull(t)

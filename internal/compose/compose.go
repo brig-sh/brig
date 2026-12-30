@@ -140,7 +140,7 @@ func Parse(blob []byte) (*File, error) {
 	}
 	root, err := parseYAML(blob)
 	if err != nil {
-		return nil, err
+		return nil, escaped(err)
 	}
 	if root.kind != mapKind {
 		return nil, errors.New("the compose file is not a mapping with a services key")

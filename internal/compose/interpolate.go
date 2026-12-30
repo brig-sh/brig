@@ -98,7 +98,7 @@ func braced(s string, env map[string]string, nested int, skip bool) (value, rest
 	case skip:
 		return "", rest, nil
 	case used && op == '?':
-		return "", "", fmt.Errorf("variable %s is not set: %s", name, word)
+		return "", "", fmt.Errorf("variable %s is not set: %q", name, word)
 	case used:
 		return word, rest, nil
 	case op == '+':
