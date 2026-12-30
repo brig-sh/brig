@@ -216,7 +216,7 @@ func TestPauseIsConfirmedOnlyWhenEveryRowSaysPaused(t *testing.T) {
 		"pausing for good":          lists("pausing"),
 		"running and paused":        "printf 'NAME STATE\\nbrig-a running\\nbrig-a paused\\n'",
 		"paused and running":        "printf 'NAME STATE\\nbrig-a paused\\nbrig-a running\\n'",
-		"paused and stopped":        "printf 'NAME STATE\\nbrig-a paused\\nbrig-a stopped\\n'",
+		"only stopped rows":         "printf 'NAME STATE\\nbrig-a stopped\\nbrig-a stopped\\n'",
 		"another name's paused row": "printf 'NAME STATE\\nbrig-b paused\\nbrig-a running\\n'",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -234,6 +234,29 @@ func TestPauseIsConfirmedOnlyWhenEveryRowSaysPaused(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("a stopped row left beside the paused one", func(t *testing.T) {
+		for _, ps := range []string{
+			"printf 'NAME STATE\\nbrig-a paused\\nbrig-a stopped\\n'",
+			"printf 'NAME STATE\\nbrig-a stopped\\nbrig-a paused\\n'",
+		} {
+			h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, ps)
+			if err := h.Pause(context.Background(), "brig-a"); err != nil {
+				t.Errorf("%s: %v", ps, err)
+			}
+		}
+	})
+	t.Run("the reads together keep to one bound", func(t *testing.T) {
+		// Pausing on every read but the fourth, which hangs.
+		count := t.TempDir() + "/n"
+		ps := "echo x >> '" + count + "'; if [ $(wc -l < '" + count + "') -ge 4 ]; then " + hangs + "; fi; " +
+			lists("pausing")
+		h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, ps)
+		start := time.Now()
+		wantNotConfirmed(t, "pause", h.Pause(context.Background(), "brig-a"))
+		if took := time.Since(start); took > 3*pauseCallTimeout+2*time.Second {
+			t.Errorf("took %s with a bound of %s", took, pauseCallTimeout)
+		}
+	})
 	t.Run("two rows, both paused", func(t *testing.T) {
 		h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, "printf 'NAME STATE\\nbrig-a paused\\nbrig-a paused\\n'")
 		if err := h.Pause(context.Background(), "brig-a"); err != nil {
@@ -242,12 +265,19 @@ func TestPauseIsConfirmedOnlyWhenEveryRowSaysPaused(t *testing.T) {
 	})
 }
 
+func TestResumePassesOverAStoppedRowBesideTheRunningOne(t *testing.T) {
+	h, _ := pauseHull(t, pauseReportTrue, fails, succeeds, "printf 'NAME STATE\\nbrig-a running\\nbrig-a stopped\\n'")
+	if err := h.Resume(context.Background(), "brig-a"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestResumeIsConfirmedOnlyWhenEveryRowSaysRunning(t *testing.T) {
 	for name, ps := range map[string]string{
-		"running and paused":  "printf 'NAME STATE\\nbrig-a running\\nbrig-a paused\\n'",
-		"running and stopped": "printf 'NAME STATE\\nbrig-a running\\nbrig-a stopped\\n'",
-		"pausing":             lists("pausing"),
-		"not listed":          "echo 'NAME STATE'",
+		"running and paused": "printf 'NAME STATE\\nbrig-a running\\nbrig-a paused\\n'",
+		"only a stopped row": lists("stopped"),
+		"pausing":            lists("pausing"),
+		"not listed":         "echo 'NAME STATE'",
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, _ := pauseHull(t, pauseReportTrue, fails, succeeds, ps)

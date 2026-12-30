@@ -34,8 +34,9 @@ var pausePollInterval = 100 * time.Millisecond
 // reads from them. Paused counts a sandbox that is pausing, and one that is
 // listed twice with one row paused, as paused, so that nothing replaces a
 // sandbox that may be contained. A pause is confirmed only when every row
-// with the name says paused. While a row says pausing the listing is read
-// again, until the bound of one hull call has passed.
+// with the name that is not stopped says paused, and there is one. While a
+// row says pausing the listing is read again, until the bound of one hull
+// call has passed since the first read.
 //
 // An error that says "not confirmed" leaves the state unknown. hull may have
 // stopped the guest before it failed or before brig gave up on it.
@@ -43,7 +44,10 @@ func (h *hull) Pause(ctx context.Context, name string) error {
 	if err := h.pauseVerb(ctx, "pause", name); err != nil {
 		return pauseFailure("pause", name, err)
 	}
-	deadline := time.Now().Add(pauseCallTimeout)
+	// One bound for every read of the listing, so that the reads together
+	// take no longer than one hull call may.
+	ctx, cancel := context.WithTimeout(ctx, pauseCallTimeout)
+	defer cancel()
 	for {
 		rows, err := h.pauseReadBack(ctx, name)
 		if err != nil {
@@ -52,15 +56,19 @@ func (h *hull) Pause(ctx context.Context, name string) error {
 		if allRows(rows, statePaused) {
 			return nil
 		}
-		if !slices.Contains(rows, "pausing") || !time.Now().Before(deadline) || ctx.Err() != nil {
+		if !slices.Contains(rows, "pausing") {
 			return pauseFailure("pause", name, fmt.Errorf("%s ps lists it as %s", h.bin, listed(rows)))
 		}
-		time.Sleep(pausePollInterval)
+		select {
+		case <-ctx.Done():
+			return pauseFailure("pause", name, fmt.Errorf("%s ps still lists it as %s", h.bin, listed(rows)))
+		case <-time.After(pausePollInterval):
+		}
 	}
 }
 
 // Resume runs `hull resume` and reads the state back: every row with the
-// name has to say running. After any error the sandbox must be treated as
+// name that is not stopped has to say running, and there has to be one. After any error the sandbox must be treated as
 // still paused.
 func (h *hull) Resume(ctx context.Context, name string) error {
 	if err := h.pauseVerb(ctx, "resume", name); err != nil {
@@ -77,16 +85,21 @@ func (h *hull) Resume(ctx context.Context, name string) error {
 }
 
 // allRows reports whether hull listed the sandbox, and every row in state.
+// A stopped row listed beside another row is passed over: it is what an
+// earlier instance of the name left behind, and says nothing of the one that
+// was signalled. A sandbox whose only rows are stopped is not in state.
 func allRows(rows []string, state string) bool {
-	if len(rows) == 0 {
-		return false
-	}
+	live := 0
 	for _, row := range rows {
+		if row == "stopped" {
+			continue
+		}
 		if row != state {
 			return false
 		}
+		live++
 	}
-	return true
+	return live > 0
 }
 
 // listed is the rows of a sandbox for an error.
