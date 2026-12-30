@@ -857,6 +857,7 @@ func (h *hull) joinGateway(name, net string, policy Egress, cut bool) (sock, cid
 		// A network of this sandbox's own, which is also the only place a
 		// policy can be enforced: the rules go on this gateway, and no
 		// other sandbox is behind it. See gateway.go and sandboxnet.go.
+		_, held := lookupSandboxNet(name)
 		index, err := sandboxNet(name)
 		if err != nil {
 			return "", "", false, nil, err
@@ -867,6 +868,12 @@ func (h *hull) joinGateway(name, net string, policy Egress, cut bool) (sock, cid
 		}
 		sock, err := ensureIsolatedGateway(h.bin, h.gatewayPath(), name, index, policy, flags...)
 		if err != nil {
+			// A /30 this boot assigned goes back, since no guest will join a
+			// gateway on it. One held before stays: an old gateway that could not
+			// be stopped may still serve it.
+			if !held {
+				releaseSandboxNet(name)
+			}
 			return "", "", false, nil, err
 		}
 		if cut {

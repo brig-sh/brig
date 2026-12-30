@@ -140,7 +140,8 @@ func newCutRig(t *testing.T) *cutRig {
 		"ps) [ -f \"$d/ps.sh\" ] && . \"$d/ps.sh\"\n" +
 		"  exec cat \"$d/ps\" ;;\n" +
 		"run) [ -f \"$d/run.sh\" ] && . \"$d/run.sh\" ;;\n" +
-		"network-gateway) BRIG_TEST_CUT_GATEWAY=1 exec '" + self + "' -test.run='^TestCutGatewayHelperProcess$' -- \"$@\" ;;\n" +
+		"network-gateway) [ -f \"$d/gateway.sh\" ] && . \"$d/gateway.sh\"\n" +
+		"  BRIG_TEST_CUT_GATEWAY=1 exec '" + self + "' -test.run='^TestCutGatewayHelperProcess$' -- \"$@\" ;;\n" +
 		"esac\n" +
 		"exit 0\n"
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
@@ -588,7 +589,8 @@ func TestAStoppedSandboxIsRecordedAndConfirmed(t *testing.T) {
 
 // Negative: hull says "instance not found" of a sandbox it cannot read too, and
 // leaves it out of ps. With anything held for the name, that is not a stopped
-// sandbox, and nothing is confirmed.
+// sandbox: no cut and no reading is confirmed. A restore is, unless a store
+// cannot be read, since no gateway of the sandbox's own holds a cut.
 func TestAnInstanceHullDoesNotReportIsNotTakenForStopped(t *testing.T) {
 	hold := func(r *cutRig, take func(string) error) {
 		r.t.Helper()
@@ -612,27 +614,56 @@ func TestAnInstanceHullDoesNotReportIsNotTakenForStopped(t *testing.T) {
 			}
 		}
 	}
-	for name, setup := range map[string]func(*cutRig){
+	both := func(setups ...func(*cutRig)) func(*cutRig) {
+		return func(r *cutRig) {
+			for _, setup := range setups {
+				setup(r)
+			}
+		}
+	}
+	holding := func(takes ...func(string) error) func(*cutRig) {
+		return func(r *cutRig) {
+			for _, take := range takes {
+				hold(r, take)
+			}
+		}
+	}
+	const (
+		byBoot   = "A successful boot clears this"
+		byRecord = "`brig ls`, `brig rm <ref>` of its session or a successful boot clears this"
+	)
+	for name, tc := range map[string]struct {
+		setup func(*cutRig)
+		// held and remedy are what the error of a cut names. Both are empty
+		// for a store that cannot be read, and only then is a restore not
+		// confirmed.
+		held, remedy string
+	}{
 		// Running on the shared network, with metadata hull cannot read.
-		"running on the shared network": func(r *cutRig) {
+		"running on the shared network": {both(func(r *cutRig) {
 			sock, err := gatewaySocket()
 			if err != nil {
 				r.t.Fatal(err)
 			}
 			listenAt(r.t, sock)
-			hold(r, address)
-			hold(r, booted("shared"))
-		},
-		"a shared address":                 func(r *cutRig) { hold(r, address) },
-		"a network of its own":             func(r *cutRig) { hold(r, network) },
-		"a boot record":                    func(r *cutRig) { hold(r, booted("shared")) },
-		"shared addresses it cannot read":  garbage("gateway-ips.json"),
-		"isolated networks it cannot read": garbage("sandbox-nets.json"),
-		"boot records it cannot read":      garbage("networks.json"),
+		}, holding(address, booted("shared"))), "an address on the shared network", byBoot},
+		"a shared address":     {holding(address), "an address on the shared network", byBoot},
+		"a network of its own": {holding(network), "a network of its own", byBoot},
+		// The record does not outrank a hold that `brig ls` leaves behind.
+		"a network of its own and a boot record": {holding(network, booted("isolated")),
+			"a network of its own", byBoot},
+		"a boot record":                    {holding(booted("shared")), "the record of its boot", byRecord},
+		"shared addresses it cannot read":  {setup: garbage("gateway-ips.json")},
+		"isolated networks it cannot read": {setup: garbage("sandbox-nets.json")},
+		"boot records it cannot read":      {setup: garbage("networks.json")},
+		"a shared address beside isolated networks it cannot read": {
+			setup: both(holding(address), garbage("sandbox-nets.json"))},
+		"a shared address beside boot records it cannot read": {
+			setup: both(holding(address), garbage("networks.json"))},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newCutRig(t)
-			setup(r)
+			tc.setup(r)
 			if cut, err := r.state(); err == nil {
 				t.Errorf("NetworkCut = %v with no error", cut)
 			}
@@ -642,13 +673,107 @@ func TestAnInstanceHullDoesNotReportIsNotTakenForStopped(t *testing.T) {
 			if !r.recorded() {
 				t.Error("the record did not stay")
 			}
-			if cut, err := r.state(); err == nil {
+			cut, err := r.state()
+			if err == nil {
 				t.Errorf("NetworkCut = %v with no error after the cut", cut)
 			}
-			if err := r.restore(); err == nil || !r.recorded() {
-				t.Errorf("restore = %v, recorded %v; want not confirmed and recorded", err, r.recorded())
+			if tc.held == "" {
+				if err := r.restore(); err == nil || !strings.Contains(err.Error(), "restore not confirmed") ||
+					!r.recorded() {
+					t.Errorf("restore = %v, recorded %v; want not confirmed and recorded", err, r.recorded())
+				}
+				return
+			}
+			if err != nil {
+				wantHeld(t, err, tc.held, tc.remedy)
+			}
+			wantHeld(t, r.cut(), tc.held, tc.remedy)
+			if err := r.restore(); err != nil || r.recorded() {
+				t.Errorf("restore = %v, recorded %v; want confirmed and dropped", err, r.recorded())
 			}
 		})
+	}
+}
+
+// wantHeld is an error that names what is held for the sandbox and what clears
+// it, and no other remedy.
+func wantHeld(t *testing.T, err error, held, remedy string) {
+	t.Helper()
+	want := "brig still holds " + held + " for it. " + remedy
+	if err == nil || !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("error = %v, want one ending %q", err, want)
+	}
+}
+
+// An isolated sandbox is stopped and cut. The next run removes the instance and
+// fails before a guest is up, so the record of the earlier boot stays. A cut is
+// still not confirmed, and a restore is not held by that record.
+func TestAFailedBootDoesNotHoldARestore(t *testing.T) {
+	r := newCutRig(t)
+	r.instance("stopped", "gateway", r.sock)
+	if err := RecordBootedNet(cutName, "isolated"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.cut(); err != nil {
+		t.Fatalf("CutNetwork of a stopped sandbox = %v", err)
+	}
+	if err := os.Remove(filepath.Join(r.dir, "inspect")); err != nil {
+		t.Fatal(err)
+	}
+	r.write("ps", "NAME STATE\n")
+	if err := r.boot("shared"); err == nil || r.ran() != "" {
+		t.Fatalf("boot = %v, ran %q; want refused", err, r.ran())
+	}
+
+	err := r.cut()
+	if err == nil || !strings.Contains(err.Error(), "cut not confirmed") {
+		t.Errorf("CutNetwork = %v, want not confirmed", err)
+	}
+	wantHeld(t, err, "the record of its boot",
+		"`brig ls`, `brig rm <ref>` of its session or a successful boot clears this")
+	if !r.recorded() {
+		t.Error("the record did not stay")
+	}
+	if err := r.restore(); err != nil {
+		t.Errorf("RestoreNetwork = %v", err)
+	}
+	if r.recorded() {
+		t.Error("the record of the cut stayed")
+	}
+}
+
+// A gateway that does not start gives back the /30 the boot assigned, which
+// would otherwise count as something held for the name.
+func TestAGatewayThatDoesNotStartGivesBackItsNetwork(t *testing.T) {
+	r := newCutRig(t)
+	r.write("gateway.sh", "exit 1\n")
+	err := r.boot("isolated")
+	if err == nil || !strings.Contains(err.Error(), "did not come up") || r.ran() != "" {
+		t.Fatalf("boot = %v, ran %q; want a gateway that did not come up", err, r.ran())
+	}
+	if index, ok := lookupSandboxNet(cutName); ok {
+		t.Errorf("network %d is still held", index)
+	}
+	if err := r.cut(); err != nil {
+		t.Errorf("CutNetwork = %v", err)
+	}
+}
+
+// Negative: an old gateway that could not be stopped may still serve the /30
+// held before the boot, so the failed boot keeps it.
+func TestAGatewayThatCannotBeStoppedKeepsItsNetwork(t *testing.T) {
+	r := newCutRig(t)
+	if _, err := sandboxNet(cutName); err != nil {
+		t.Fatal(err)
+	}
+	// Answering, with no record of its process: nothing brig can signal.
+	listenAt(r.t, r.sock)
+	err := r.boot("isolated")
+	if err == nil || !strings.Contains(err.Error(), "could not be stopped") || r.ran() != "" {
+		t.Fatalf("boot = %v, ran %q; want a gateway that could not be stopped", err, r.ran())
+	}
+	if _, ok := lookupSandboxNet(cutName); !ok {
+		t.Error("the network of a gateway still up was given back")
 	}
 }
 
@@ -668,6 +793,13 @@ func TestASharedAddressOutweighsALiveGatewayOfItsOwn(t *testing.T) {
 	}
 	if cut, err := r.state(); err == nil {
 		t.Errorf("NetworkCut = %v with no error", cut)
+	}
+	// With a gateway of its own up, the address holds a restore too.
+	if err := r.restore(); err == nil || !strings.Contains(err.Error(), "restore not confirmed") {
+		t.Errorf("RestoreNetwork = %v, want not confirmed", err)
+	}
+	if !r.recorded() || !api.isCut() {
+		t.Errorf("after restore: recorded %v, cut %v; want both", r.recorded(), api.isCut())
 	}
 }
 
