@@ -1,7 +1,9 @@
 package wrap
 
 import (
+	"errors"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -432,15 +434,17 @@ func (c *Config) writeSecretFiles() (err error) {
 	}
 
 	// Hold the directories root-owned across the write: see releaseTmpfs.
-	dirs := c.credentialDirs(pending)
-	if err := c.chownGuest(dirs, guestRootUser); err != nil {
-		return err
-	}
+	// Handed back even when a later one is refused, or the refusal would lock
+	// an agent that is already running out of its own tmpfs.
+	held, err := c.holdCredentialDirs(c.credentialDirs(pending))
 	defer func() {
-		if release := c.chownGuest(dirs, c.Profile.GuestUser()); err == nil {
+		if release := c.chownGuest(held, c.Profile.GuestUser()); err == nil {
 			err = release
 		}
 	}()
+	if err != nil {
+		return err
+	}
 
 	for _, b := range pending {
 		if err := c.writeSecretFile(b); err != nil {
@@ -565,18 +569,67 @@ func (c *Config) credentialDirs(files []profile.FileBinding) []string {
 	return out
 }
 
-// chownGuest hands a set of directories to one user, shallowest first so a
-// parent is never handed over while a child below it is still being written.
-func (c *Config) chownGuest(dirs []string, user string) error {
+// credentialDirScript makes $1 a directory of root's, and refuses a $1 that is
+// a link or anything but a directory.
+//
+// The tmpfs starts empty, so a directory between it and a credential is there
+// only if something made it. On a sandbox that is up it can also be whatever
+// the agent left. Root following a link there would change the owner of a
+// directory brig did not make, and the credential would go into it, so a link
+// is refused rather than repaired. mkdir has no -p: the parent is there, and
+// a plain mkdir fails on a link that appeared since the check. The mode is the
+// tmpfs's own.
+//
+// The reason for a refusal is the exit status, since a command that fails
+// hands back nothing it printed.
+const credentialDirScript = `set -e
+[ ! -L "$1" ] || exit 41
+[ ! -e "$1" ] || [ -d "$1" ] || exit 42
+[ -d "$1" ] || mkdir -m 0700 -- "$1"
+chown -h root "$1"`
+
+// credentialDirRefusals is what each status of credentialDirScript means. Any
+// other is a command in it that failed.
+var credentialDirRefusals = map[int]string{41: "it is a link", 42: "it is not a directory"}
+
+// holdCredentialDirs makes each of dirs a directory of root's, creating the
+// ones that are missing, and returns those it took, also on an error.
+//
+// Shallowest first, so a directory is checked and made only once root has its
+// parent, where a guest that is not root can no longer swap it.
+func (c *Config) holdCredentialDirs(dirs []string) (held []string, err error) {
+	for _, dir := range shallowestFirst(dirs) {
+		if err := c.guestRoot("sh", "-c", credentialDirScript, "sh", dir); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && credentialDirRefusals[exit.ExitCode()] != "" {
+				// A stop, which empties the tmpfs. brig sh delivers too, so it
+				// cannot be used to remove what is there.
+				err = fmt.Errorf("%s. Stop the sandbox and run again: %s",
+					credentialDirRefusals[exit.ExitCode()], c.stopCommand())
+			}
+			return held, fmt.Errorf("could not make %s a directory for a credential in the sandbox: %w", dir, err)
+		}
+		held = append(held, dir)
+	}
+	return held, nil
+}
+
+func shallowestFirst(dirs []string) []string {
 	ordered := slices.Clone(dirs)
 	slices.SortStableFunc(ordered, func(a, b string) int {
 		return strings.Count(a, "/") - strings.Count(b, "/")
 	})
-	if user != guestRootUser {
-		slices.Reverse(ordered)
-	}
+	return ordered
+}
+
+// chownGuest hands a set of directories to the guest user, deepest first so a
+// parent is never handed over while root still has a child below it. chown -h
+// never follows a link, as in credentialDirScript.
+func (c *Config) chownGuest(dirs []string, user string) error {
+	ordered := shallowestFirst(dirs)
+	slices.Reverse(ordered)
 	for _, dir := range ordered {
-		if err := c.guestRoot("chown", user, dir); err != nil {
+		if err := c.guestRoot("chown", "-h", user, dir); err != nil {
 			return fmt.Errorf("could not hand %s to %s in the sandbox: %w", dir, user, err)
 		}
 	}

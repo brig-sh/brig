@@ -28,12 +28,12 @@ path.
 | --- | --- |
 | `/bin/true` | The readiness probe. Brig runs it until it succeeds |
 | `cat` | Reads a marker file in the guest home, `/proc/self/mountinfo` and `/proc/swaps`. Also writes a credential, inside the script that `sh` runs, with the value on stdin |
-| `sh` | Two short scripts. One creates a credential file with `set -C`, checks it and writes the value, all through one open descriptor. The other creates a mount target |
+| `sh` | Three short scripts. One makes each directory between a tmpfs and a credential, and refuses a link there. One creates a credential file with `set -C`, checks it and writes the value, all through one open descriptor. The other creates a mount target |
 | `stat` | `stat -L -c` on `/proc/self/fd/3` proves that the open credential file is a regular file (`%F`) of the right ownership and mode (`%U\|%a`) before the value goes into it, and that it holds the whole value (`%s`) afterwards. `stat -f -c %T` reports the filesystem that a path or the open file sits on |
 | `mount` | `mount -t tmpfs` covers a directory that the profile declares. `mount --bind` keeps each hostmount in place under it |
-| `mkdir` | Creates mount targets, as `mkdir -p` and inside a shell script as `mkdir -p -- "$(dirname "$1")"` |
+| `mkdir` | Creates mount targets, as `mkdir -p` and inside a shell script as `mkdir -p -- "$(dirname "$1")"`. Also creates a missing directory above a credential, as `mkdir -m 0700` |
 | `dirname` | Inside that same script. It is an external command and not a shell builtin |
-| `chown` | Hands the covered directories to root across a credential write and back to the guest user afterwards. Also sets the owner of the credential file |
+| `chown` | Hands the covered directories to root across a credential write and back to the guest user afterwards, as `chown -h`, which follows no link. Also sets the owner of the credential file |
 | `chmod` | Sets the mode that a `files:` binding declares |
 | `rm` | `rm -f --` on the credential file before Brig creates it, in a directory already checked to be `tmpfs`, so a planted symlink is removed and not followed |
 | `sleep` | **Linux only.** The sandbox runs `sleep infinity` so that it outlives each exec |
@@ -234,7 +234,9 @@ Put them somewhere else, or have the agent create them on first run.
 
 **`files:` targets must land in a declared tmpfs.** Brig refuses a profile
 whose `files:` path is not covered by one. An uncovered target writes a
-credential into the guest home, which is host disk.
+credential into the guest home, which is host disk. A target can be in a
+subdirectory of the tmpfs. Brig creates the directories that are missing, with
+mode `0700`, and hands them to the guest user.
 
 **A `files:` binding is an ordinary file, never a bind mount.** Agents
 rewrite a credential by writing a temp file and renaming it, which fails on
