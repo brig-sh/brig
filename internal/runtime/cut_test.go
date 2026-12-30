@@ -137,7 +137,8 @@ func newCutRig(t *testing.T) *cutRig {
 		"inspect) [ -f \"$d/inspect.sh\" ] && . \"$d/inspect.sh\"\n" +
 		"  [ -f \"$d/inspect\" ] && exec cat \"$d/inspect\"\n" +
 		"  echo \"error: instance not found: $2\" >&2; exit 1 ;;\n" +
-		"ps) exec cat \"$d/ps\" ;;\n" +
+		"ps) [ -f \"$d/ps.sh\" ] && . \"$d/ps.sh\"\n" +
+		"  exec cat \"$d/ps\" ;;\n" +
 		"run) [ -f \"$d/run.sh\" ] && . \"$d/run.sh\" ;;\n" +
 		"network-gateway) BRIG_TEST_CUT_GATEWAY=1 exec '" + self + "' -test.run='^TestCutGatewayHelperProcess$' -- \"$@\" ;;\n" +
 		"esac\n" +
@@ -1079,7 +1080,14 @@ func TestACutWithAnEndedContextIsNotConfirmed(t *testing.T) {
 // Every step of a call shares one bound.
 func TestACutIsBounded(t *testing.T) {
 	const bound = 300 * time.Millisecond
-	calls := map[string]func(*cutRig) error{"cut": (*cutRig).cut, "restore": (*cutRig).restore}
+	calls := map[string]func(*cutRig) error{
+		"cut":     (*cutRig).cut,
+		"restore": (*cutRig).restore,
+		"read": func(r *cutRig) error {
+			_, err := r.state()
+			return err
+		},
+	}
 	for name, c := range map[string]struct {
 		stall func(*testing.T, *cutRig)
 		// kept says the cut was recorded before the stall was met.
@@ -1097,13 +1105,7 @@ func TestACutIsBounded(t *testing.T) {
 		}, kept: true},
 		"hull ps hangs": {stall: func(_ *testing.T, r *cutRig) {
 			r.instance("running", "gateway", r.sock)
-			path := filepath.Join(r.dir, "ps")
-			if err := os.Remove(path); err != nil {
-				r.t.Fatal(err)
-			}
-			if err := mkfifo(path); err != nil {
-				r.t.Fatal(err)
-			}
+			r.write("ps.sh", "exec sleep 30\n")
 		}, kept: true},
 		"the lock is held": {stall: func(t *testing.T, r *cutRig) {
 			r.running()
@@ -1115,6 +1117,10 @@ func TestACutIsBounded(t *testing.T) {
 		}},
 	} {
 		for verb, call := range calls {
+			// NetworkCut takes no lock.
+			if verb == "read" && name == "the lock is held" {
+				continue
+			}
 			t.Run(verb+", "+name, func(t *testing.T) {
 				shortCutBound(t, bound)
 				r := newCutRig(t)
@@ -1126,7 +1132,12 @@ func TestACutIsBounded(t *testing.T) {
 				if took := time.Since(start); took > 10*bound {
 					t.Errorf("took %s with a bound of %s", took, bound)
 				}
-				if err == nil || !strings.Contains(err.Error(), verb+" not confirmed") {
+				switch {
+				case verb == "read":
+					if err == nil {
+						t.Error("NetworkCut answered")
+					}
+				case err == nil || !strings.Contains(err.Error(), verb+" not confirmed"):
 					t.Errorf("err = %v, want not confirmed", err)
 				}
 				if verb == "cut" && r.recorded() != c.kept {
