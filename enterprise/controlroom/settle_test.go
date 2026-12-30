@@ -171,7 +171,17 @@ func TestAPendingBatchIsSettledByTheHeadARefusalNames(t *testing.T) {
 // A result left pending and refused on its resend is not signed again by the
 // post of the same result that resent it.
 func TestARefusedResendOfTheSameResultIsNotSignedAgain(t *testing.T) {
-	r := &room{answers: []string{`503 {}`, `409 {"error":{"code":"invalid_state"},"head":{"seq":0,"digest":""}}`}}
+	for name, refusal := range map[string]string{
+		"a 409 that names the head": `409 {"error":{"code":"invalid_state"},"head":{"seq":0,"digest":""}}`,
+		"a 422":                     `422 {"error":{"code":"result_not_applied"}}`,
+	} {
+		t.Run(name, func(t *testing.T) { refusedResend(t, refusal) })
+	}
+}
+
+func refusedResend(t *testing.T, refusal string) {
+	t.Helper()
+	r := &room{answers: []string{`503 {}`, refusal}}
 	c := r.serve(t)
 	c.UseBatcher(&chainBatcher{})
 	for range 2 {

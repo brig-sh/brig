@@ -301,6 +301,7 @@ func (c *Client) resendPending(ctx context.Context, result string) error {
 	if !ok {
 		return nil
 	}
+	same := result != "" && result == c.sealedResult
 	resp, data, err := c.send(ctx, path, body, contentType)
 	if err != nil {
 		return err
@@ -316,7 +317,7 @@ func (c *Client) resendPending(ctx context.Context, result string) error {
 		if err := c.batch.Resume(seq, digest); err != nil {
 			return fmt.Errorf("controlroom: resume %s chain: %w", path, err)
 		}
-		if result != "" && result == c.sealedResult && errorCode(data) != codeHeadMismatch {
+		if same && errorCode(data) != codeHeadMismatch {
 			return statusError(resp, data)
 		}
 		return nil
@@ -324,6 +325,9 @@ func (c *Client) resendPending(ctx context.Context, result string) error {
 	if discards(resp.StatusCode) {
 		if err := c.batch.Discard(); err != nil {
 			return fmt.Errorf("controlroom: discard %s batch: %w", path, err)
+		}
+		if same {
+			return statusError(resp, data)
 		}
 		return nil
 	}
