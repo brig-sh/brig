@@ -463,6 +463,35 @@ type PauseReader interface {
 	Paused(name string) (bool, error)
 }
 
+// Pauser is implemented by a runtime that can pause and resume a sandbox. A
+// nil error means the runtime confirmed the new state. After any other
+// outcome of Pause the caller must not assume that the sandbox is paused, and
+// after any other outcome of Resume it must treat the sandbox as still paused.
+// An *UnsupportedError says this runtime cannot do it. Optional.
+type Pauser interface {
+	Pause(ctx context.Context, name string) error
+	Resume(ctx context.Context, name string) error
+}
+
+// NetworkCutter is implemented by a runtime that can cut a running sandbox
+// off its network and restore it. Optional.
+type NetworkCutter interface {
+	CutNetwork(ctx context.Context, name string) error
+	RestoreNetwork(ctx context.Context, name string) error
+	// NetworkCut reports whether the sandbox's network is cut. An error means
+	// the state could not be read, and cut then says nothing: a caller must
+	// not read false as a network that is up.
+	NetworkCut(ctx context.Context, name string) (cut bool, err error)
+}
+
+// UnsupportedError says that this runtime, backend or hull build cannot do
+// what was asked. Reason says which.
+type UnsupportedError struct {
+	Reason string
+}
+
+func (e *UnsupportedError) Error() string { return "unsupported: " + e.Reason }
+
 // statePaused is the state List and a PauseReader know a paused sandbox by.
 const statePaused = "paused"
 
