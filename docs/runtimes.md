@@ -118,8 +118,10 @@ names the answer in its `BUDGETS` row.
 Two more keys say what a hull can do to a sandbox that is running:
 `capabilities.pause.hvi` says `hull pause` and `hull resume` work on an `hvi`
 instance, and `capabilities.gateway.cut` says the network gateway takes
-`--cut` and serves `/cut`. A missing key, a report without the section, and a
-hull whose `version --json` fails all mean the hull does not support it.
+`--cut` and serves `/cut`. A missing key and a report without the section
+mean the hull does not support it. A hull whose `version --json` fails gives
+no answer either way: Brig counts on neither, and a call to pause or cut is
+`not confirmed` rather than unsupported.
 
 The name is the sandbox name without `brig-`, then 8 hex digits of an HMAC of
 the sandbox name and the guest home. A sandbox name with nothing left once
@@ -297,6 +299,7 @@ hull network-gateway --socket <path> --qemu-socket <path>.qemu
       --host brig.internal=<gateway-ip>]                   # brig.internal
      [--host <route>.brig.internal=<gateway-ip>]...       # each host route
      [--divert 169.254.170.2:80=<divert socket>]          # a route that vends
+     [--cut]                                              # a sandbox recorded as cut
 ```
 
 Every exec goes through `hull exec`, and every kind of exec builds the same
