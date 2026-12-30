@@ -612,6 +612,29 @@ func (h *hull) psState(name string) (string, error) {
 
 // psStateContext is psState with the `ps` ended when ctx is.
 func (h *hull) psStateContext(ctx context.Context, name string) (string, error) {
+	rows, err := h.psRows(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	state := ""
+	for _, row := range rows {
+		switch row {
+		case statePaused, "pausing":
+			return statePaused, nil
+		case "running":
+			state = row
+		default:
+			if state == "" {
+				state = row
+			}
+		}
+	}
+	return state, nil
+}
+
+// psRows is the state of every row `hull ps` lists under name, in order and
+// as hull wrote it. It is empty when hull lists no such row.
+func (h *hull) psRows(ctx context.Context, name string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, h.bin, "ps")
 	// Only for a ctx that can end. See agentCallWaitDelay.
 	if ctx.Done() != nil {
@@ -622,28 +645,17 @@ func (h *hull) psStateContext(ctx context.Context, name string) (string, error) 
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
 		if said := strings.TrimSpace(errb.String()); said != "" {
-			return "", fmt.Errorf("%s ps: %w: %s", h.bin, err, firstLines(said, 3))
+			return nil, fmt.Errorf("%s ps: %w: %s", h.bin, err, firstLines(said, 3))
 		}
-		return "", fmt.Errorf("%s ps: %w", h.bin, err)
+		return nil, fmt.Errorf("%s ps: %w", h.bin, err)
 	}
-	state := ""
+	var rows []string
 	for _, line := range strings.Split(out.String(), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 || f[0] != name {
-			continue
-		}
-		switch f[1] {
-		case statePaused, "pausing":
-			return statePaused, nil
-		case "running":
-			state = f[1]
-		default:
-			if state == "" {
-				state = f[1]
-			}
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == name {
+			rows = append(rows, f[1])
 		}
 	}
-	return state, nil
+	return rows, nil
 }
 
 // Exists asks `hull inspect`, which answers for one instance, stopped ones

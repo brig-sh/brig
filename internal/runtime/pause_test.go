@@ -175,19 +175,83 @@ func TestPausingTwiceAndResumingARunningSandboxSucceed(t *testing.T) {
 }
 
 func TestAHullThatDoesNotReportPauseIsNotAskedTo(t *testing.T) {
-	for name, report := range map[string]string{
-		"an older report": `{"version": "v0.3.2", "capabilities": {"run": {"hostname": true}}}`,
-		"no report":       "unknown command",
-	} {
-		for verb, run := range verbs {
-			h, log := pauseHull(t, report, succeeds, succeeds, lists("paused"))
-			var u *UnsupportedError
-			if err := run(h); !errors.As(err, &u) {
-				t.Errorf("%s, %s: err = %v, want an UnsupportedError", name, verb, err)
-			}
-			if got := calls(t, log, verb); len(got) != 0 {
-				t.Errorf("%s: hull was run all the same: %q", name, got)
-			}
+	for verb, run := range verbs {
+		h, log := pauseHull(t, `{"version": "v0.3.2", "capabilities": {"run": {"hostname": true}}}`,
+			succeeds, succeeds, lists("paused"))
+		var u *UnsupportedError
+		if err := run(h); !errors.As(err, &u) {
+			t.Errorf("%s: err = %v, want an UnsupportedError", verb, err)
 		}
+		if got := calls(t, log, verb); len(got) != 0 {
+			t.Errorf("%s: hull was run all the same: %q", verb, got)
+		}
+	}
+}
+
+// A hull that gave no report may give one the next time, so it is not one
+// that cannot pause. It is still not run.
+func TestAHullThatCouldNotBeAskedIsNotConfirmedAndNotRun(t *testing.T) {
+	for verb, run := range verbs {
+		h, log := pauseHull(t, "unknown command", succeeds, succeeds, lists("paused"))
+		err := run(h)
+		wantNotConfirmed(t, verb, err)
+		var u *UnsupportedError
+		if errors.As(err, &u) {
+			t.Errorf("%s: err = %v, want no UnsupportedError", verb, err)
+		}
+		if got := calls(t, log, verb); len(got) != 0 {
+			t.Errorf("%s: hull was run all the same: %q", verb, got)
+		}
+	}
+}
+
+// Paused reads a sandbox that is pausing, or listed twice with one row
+// paused, as paused. A pause is confirmed by neither.
+func TestPauseIsConfirmedOnlyWhenEveryRowSaysPaused(t *testing.T) {
+	old, oldPoll := pauseCallTimeout, pausePollInterval
+	pauseCallTimeout, pausePollInterval = 300*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { pauseCallTimeout, pausePollInterval = old, oldPoll })
+
+	for name, ps := range map[string]string{
+		"pausing for good":          lists("pausing"),
+		"running and paused":        "printf 'NAME STATE\\nbrig-a running\\nbrig-a paused\\n'",
+		"paused and running":        "printf 'NAME STATE\\nbrig-a paused\\nbrig-a running\\n'",
+		"paused and stopped":        "printf 'NAME STATE\\nbrig-a paused\\nbrig-a stopped\\n'",
+		"another name's paused row": "printf 'NAME STATE\\nbrig-b paused\\nbrig-a running\\n'",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, ps)
+			wantNotConfirmed(t, "pause", h.Pause(context.Background(), "brig-a"))
+		})
+	}
+
+	t.Run("pausing, then paused", func(t *testing.T) {
+		count := t.TempDir() + "/n"
+		ps := "echo x >> '" + count + "'; if [ $(wc -l < '" + count + "') -lt 3 ]; then " +
+			lists("pausing") + "; else " + lists("paused") + "; fi"
+		h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, ps)
+		if err := h.Pause(context.Background(), "brig-a"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("two rows, both paused", func(t *testing.T) {
+		h, _ := pauseHull(t, pauseReportTrue, succeeds, fails, "printf 'NAME STATE\\nbrig-a paused\\nbrig-a paused\\n'")
+		if err := h.Pause(context.Background(), "brig-a"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestResumeIsConfirmedOnlyWhenEveryRowSaysRunning(t *testing.T) {
+	for name, ps := range map[string]string{
+		"running and paused":  "printf 'NAME STATE\\nbrig-a running\\nbrig-a paused\\n'",
+		"running and stopped": "printf 'NAME STATE\\nbrig-a running\\nbrig-a stopped\\n'",
+		"pausing":             lists("pausing"),
+		"not listed":          "echo 'NAME STATE'",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := pauseHull(t, pauseReportTrue, fails, succeeds, ps)
+			wantNotConfirmed(t, "resume", h.Resume(context.Background(), "brig-a"))
+		})
 	}
 }
