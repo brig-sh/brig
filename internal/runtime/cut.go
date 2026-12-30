@@ -292,7 +292,7 @@ type cutPosture int
 
 const (
 	// cutOwnGateway is a sandbox with a gateway of its own. It is also one
-	// hull holds no instance of, which may be booting onto such a gateway.
+	// hull reports no instance of, which may be booting onto such a gateway.
 	cutOwnGateway cutPosture = iota
 	cutOffline
 	cutSharedGateway
@@ -335,7 +335,7 @@ func (h *hull) cutTarget(ctx context.Context, name string) (cutSandbox, error) {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		} else if strings.Contains(said, "instance not found") {
-			return at, nil
+			return at, unreportedSandbox(ctx, name, own)
 		}
 		return at, fmt.Errorf("%s inspect %s: %w: %s", h.bin, name, err, firstLines(said, 3))
 	}
@@ -371,6 +371,52 @@ func (h *hull) cutTarget(ctx context.Context, name string) (cutSandbox, error) {
 		at.posture = cutForeignNetwork
 	}
 	return at, nil
+}
+
+// unreportedSandbox decides what hull's "instance not found" is worth to a
+// cut. hull says it of a sandbox whose metadata it cannot read too, and leaves
+// that one out of `ps` (see SandboxNetwork), so it does not prove that nothing
+// runs under the name. An error means brig still holds something for the name,
+// or could not read whether it does.
+//
+// A live gateway of the sandbox's own is no error. The caller cuts or reads
+// that gateway, which answers for itself, and a boot that hull does not list
+// yet looks like this. An address on the shared network counts for more than
+// that gateway, since the guest may be there and not behind it.
+func unreportedSandbox(ctx context.Context, name, own string) error {
+	held := func(what string) error {
+		return fmt.Errorf("hull reports no instance of %s, which does not prove that it is not "+
+			"running, and brig still holds %s for it", name, what)
+	}
+	shared, err := sharedIPs()
+	if err != nil {
+		return err
+	}
+	if ok, err := shared.holds(name); err != nil {
+		return err
+	} else if ok {
+		return held("an address on the shared network")
+	}
+	if gatewayUp(ctx, own) {
+		return nil
+	}
+	isolated, err := isolatedNets()
+	if err != nil {
+		return err
+	}
+	if ok, err := isolated.holds(name); err != nil {
+		return err
+	} else if ok {
+		return held("a network of its own")
+	}
+	booted, err := BootedNet(name)
+	if err != nil {
+		return err
+	}
+	if booted != "" {
+		return held("the record of its boot")
+	}
+	return nil
 }
 
 // sandboxUp reports whether hull lists the sandbox in any state but stopped.
