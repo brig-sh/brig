@@ -2830,10 +2830,10 @@ echo "== hull on Linux: refusals and run line =="
 # the macOS hull and the section is skipped.
 if [ "$(uname -s)" = Linux ]; then
   lh="$WORK/lh"
-  mkdir -p "$lh/ws" "$lh/state" "$lh/gw" "$lh/policies"
+  mkdir -p "$lh/state" "$lh/gw" "$lh/policies"
   lh_brig() {
     STUB_HULL_VERSION='dev (go1.26.8, linux/amd64)' STUB_LOG="$lh/argv.log" STUB_STATE="$lh/sandbox" \
-      BRIG_WORKSPACE="$lh/ws" BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
+      BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
       BRIG_POLICY_DIR="$lh/policies" "$WORK/brig" "$@"
   }
 
@@ -2910,7 +2910,7 @@ YAML
   lh_brig policy attach lh-route claude-code > /dev/null 2>&1
   lh_stored() {
     STUB_HULL_VERSION='dev (go1.26.8, linux/amd64)' STUB_LOG="$lh/argv.log" STUB_STATE="$lh/sandbox" \
-      BRIG_WORKSPACE="$lh/ws" BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
+      BRIG_STATE_DIR="$lh/state" BRIG_GATEWAY_DIR="$lh/gw" \
       BRIG_POLICY_DIR="$lh/policies" BRIG_BROKER_BIN="$WORK/brig-broker-helper" \
       BRIG_TEST_SECRETS=claude-credentials "$WORK/brig-stored" "$@"
   }
@@ -2991,15 +2991,15 @@ YAML
 
   # The command line of that run, as hull on Linux takes it: the network
   # is named and is the shared gateway, vz (a macOS backend) boots on the
-  # bundle's hvi, the kernel and initrd go as urunc annotations, the workspace
-  # is a share, and the guest stays up on sleep infinity. Nothing else of the
+  # bundle's hvi, the kernel and initrd go as urunc annotations, the persist
+  # directory is a share, and the guest stays up on sleep infinity. Nothing else of the
   # macOS line reaches it: no rootfs type or window. A forwarded credential
   # goes by name, and its value only through the environment, which is the
   # second promise. Read from the words: line, so each argument is matched
   # whole.
   words="$(grep '^words:\[run\]' "$lh/argv.log" | tail -1)"
   for want in '[--net][shared]' "[--gateway-sock][$lh_shared" '[--gateway-cidr][' \
-      '[--hypervisor][hvi]' '[--snapshotter][' "[--shared-dir][$lh/ws:" '[--env][GH_TOKEN]'; do
+      '[--hypervisor][hvi]' '[--snapshotter][' "[--shared-dir][$lh/state/persist/" '[--env][GH_TOKEN]'; do
     case "$words" in
       *"$want"*) ok "hull on Linux's run line carries $want" ;;
       *) bad "hull on Linux's run line carries $want -- got: $words" ;;
