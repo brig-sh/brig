@@ -3293,6 +3293,7 @@ func removeSandbox(cfg *wrap.Config, ref string, dryRun bool) error {
 						"but brig could not forget its session: %w", ref, err)
 				}
 				runtime.ForgetBootedNet(cfg.VMName)
+				runtime.ForgetNetworkCut(cfg.VMName)
 				wrap.ForgetBoot(cfg.VMName)
 				// You asked to be rid of it, which ends its boot. See
 				// wrap.EndedBoot.
@@ -3455,6 +3456,7 @@ func removeWithoutConfig(rt runtime.Runtime, name string) (home string, homeErr 
 	wrap.ForgetSlugClaim(name)
 	runtime.ForgetPublications(name)
 	runtime.ForgetBootedNet(name)
+	runtime.ForgetNetworkCut(name)
 	wrap.ForgetBoot(name)
 	if err != nil {
 		return home, homeErr, false, err

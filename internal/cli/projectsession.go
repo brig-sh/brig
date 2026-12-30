@@ -259,6 +259,7 @@ func removeProject(cfg *wrap.Config, ref projectRef, dryRun bool) error {
 		}
 		_, _ = wrap.ForgetSandbox(cfg.VMName)
 		runtime.ForgetBootedNet(cfg.VMName)
+		runtime.ForgetNetworkCut(cfg.VMName)
 		wrap.ForgetBoot(cfg.VMName)
 		// You asked to be rid of it, which ends its boot. See
 		// wrap.EndedBoot.
