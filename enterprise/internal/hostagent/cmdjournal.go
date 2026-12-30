@@ -51,6 +51,10 @@ type CommandEntry struct {
 	// for the command answers it, so the first is kept.
 	BootID string `json:"boot_id,omitempty"`
 	Nonce  string `json:"nonce,omitempty"`
+	// CommandIssuedAt is when the control plane first issued the command, as
+	// its statement says, or zero for a line that holds none. On a refused
+	// line it is a claim, as Op is.
+	CommandIssuedAt time.Time `json:"command_issued_at,omitzero"`
 }
 
 // appendCommand appends e as one line to the command journal under stateDir,
@@ -140,6 +144,29 @@ func containedSince(stateDir, deployment, sandbox string, since, accepted time.T
 		return !found
 	})
 	return found, err
+}
+
+// latestCommandIssuedAt is the latest command_issued_at among the commands for
+// sandbox of deployment that the command journal under stateDir holds as run,
+// whose op is in ops. It is zero when there is none. A refused command is
+// passed over: it was not run, and its time is only what its statement claimed,
+// which may be any time at all.
+//
+// A journal that cannot be read is an error, not an absence.
+func latestCommandIssuedAt(stateDir, deployment, sandbox string, ops map[string]bool) (time.Time, error) {
+	var latest time.Time
+	_, err := hostlease.ScanLines(commandsJournal(stateDir), 0, func(b []byte) bool {
+		var line CommandEntry
+		if json.Unmarshal(b, &line) == nil && line.Deployment == deployment && line.Sandbox == sandbox &&
+			ops[line.Op] && line.Outcome != OutcomeRefused && line.CommandIssuedAt.After(latest) {
+			latest = line.CommandIssuedAt
+		}
+		return true
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return latest, nil
 }
 
 // commandSource sends each refused line of the command journal that is for

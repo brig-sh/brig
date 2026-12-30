@@ -112,6 +112,8 @@ type managedRecord struct {
 // needs, so a kill waits only for one of its own sandbox that has started,
 // and for any other kill or credential revoke, as those run one at a time
 // among themselves. A create of its own sandbox it ends first: see endCreate.
+// A host command that does not end a create is refused while one of its
+// sandbox is in progress: see answerWhileCreating.
 // An exec holds up none of them once it has started.
 //
 // A brig.host-command/v0 statement, a kill or a credential revoke, goes to
@@ -582,13 +584,16 @@ func (m *managedCommander) endUnjournaled(r *runningCreate) error {
 // Ended, the create delivers no more secret files and installs no more plugins.
 // Credentials passed in the boot environment are part of the boot, so a guest
 // that has booted holds them until the create's cleanup removes it.
-// The create fails, removes what it booted, and gives up the lock. raw is
-// verified first. It returns the create, or nil when raw ends none. An error
-// is a command journal that could not be read. raw ends the create then too,
-// but is not to be decided: see mayAct.
+// The create fails, removes what it booted, and gives up the lock. Only an op
+// that endsCreate names does this, and raw is verified first. It returns the
+// create, or nil when raw ends none. An error is a command journal that could
+// not be read. raw ends the create then too, but is not to be decided: see
+// mayAct.
 func (m *managedCommander) endCreate(sandbox string, raw controlroom.Command) (*runningCreate, error) {
 	r := m.createOf(sandbox)
-	if r == nil {
+	// The op is only claimed here. mayAct verifies the statement that claims it.
+	stmt, _ := base64.StdEncoding.DecodeString(raw.Statement)
+	if r == nil || !endsCreate(peekClaim(stmt).Op) {
 		return nil, nil
 	}
 	ends, err := m.hostFor(raw.ID).mayAct(raw, r.began)
@@ -796,13 +801,17 @@ func postContext(loop context.Context) (context.Context, context.CancelFunc) {
 	}
 }
 
-// answerHost decides and journals a kill or a credential revoke once it is its
-// turn, and returns the result to post. ok is false when the command is left
+// answerHost decides and journals a host command once it is its turn, and
+// returns the result to post. ok is false when the command is left
 // unanswered, for its next delivery.
 func (m *managedCommander) answerHost(raw controlroom.Command, stmt []byte) (res commandResult, ok bool) {
 	// The lock is keyed by what the statement claims, before it is verified;
 	// it only orders work, and host verifies before it acts.
-	sandbox := peekClaim(stmt).Sandbox
+	claimed := peekClaim(stmt)
+	sandbox := claimed.Sandbox
+	if refusedWhileCreating(claimed.Op, m.createOf(sandbox) != nil) {
+		return m.answerWhileCreating(raw)
+	}
 	ended, err := m.endCreate(sandbox, raw)
 	kept := m.heldKill(raw.ID)
 	if ended != nil && ended != kept.create {
@@ -910,6 +919,26 @@ func (m *managedCommander) answerHost(raw controlroom.Command, stmt []byte) (res
 	res = host.decideAmended(raw, amend)
 	m.dropHeldKill(raw.ID)
 	return res, true
+}
+
+// answerWhileCreating answers a host command that does not end a create,
+// delivered while a create of its sandbox is in progress. It does not take the
+// sandbox's lock, which that create holds until it is done. Nothing runs
+// without the lock: the command is answered from the journal, or refused.
+func (m *managedCommander) answerWhileCreating(raw controlroom.Command) (res commandResult, ok bool) {
+	m.hostMu.Lock()
+	defer m.hostMu.Unlock()
+	if !m.permitted() {
+		m.logf("did not answer host command %s: the managed lease no longer allows it", raw.ID)
+		return commandResult{}, false
+	}
+	if m.signalled() {
+		m.logf("did not answer host command %s: the agent is stopping", raw.ID)
+		return commandResult{}, false
+	}
+	host := m.hostFor(raw.ID)
+	host.creating = true
+	return host.answer(raw)
 }
 
 // heldKill is what is kept of the kill or credential revoke id. Its create is
