@@ -186,8 +186,13 @@ Each answer fails closed:
   is confirmed only when the gateway says it is not, and the record is gone.
   Anything else is `not confirmed`, and the state is then unknown.
 - A record that cannot be read counts as cut.
-- A boot with a record is refused when hull cannot cut, or when the run would
-  put the sandbox on the shared network or on a backend with no gateway.
+- A boot with a record is refused when hull does not say it can cut, or when
+  the run would put the sandbox on the shared network or on a backend with no
+  gateway.
+- A hull that does not answer `version --json` is not one that cannot cut, so
+  the answer is `not confirmed` and not `unsupported_runtime_too_old`. A cut
+  still writes the record and cuts a gateway of the sandbox's own. A restore
+  changes nothing.
 - Each cut or restore takes at most 10 seconds. One made while the same
   sandbox is booting waits for the boot's lock, and if that takes too long it
   is not confirmed and records nothing. Make the call again.

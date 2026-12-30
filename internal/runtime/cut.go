@@ -64,6 +64,10 @@ var errCutGatewayDown = errors.New("the sandbox is up and its network gateway is
 //
 // An error that says "not confirmed" leaves the state unknown. The record is
 // kept whenever it was written.
+//
+// A hull that could not be asked what it can do is handled as a sandbox whose
+// network cannot be read: the record is written and a gateway of the sandbox's
+// own is cut, but nothing is confirmed.
 func (h *hull) CutNetwork(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, netCutTimeout)
 	defer cancel()
@@ -71,8 +75,10 @@ func (h *hull) CutNetwork(ctx context.Context, name string) error {
 }
 
 func (h *hull) cutNetwork(ctx context.Context, name string) error {
-	if err := h.requireNetworkCut(ctx); err != nil {
-		return err
+	askErr := h.requireNetworkCut(ctx)
+	var tooOld *UnsupportedError
+	if askErr != nil && (errors.As(askErr, &tooOld) || ctx.Err() != nil) {
+		return askErr
 	}
 	unlock, err := lockCut(ctx, name)
 	if err != nil {
@@ -94,12 +100,16 @@ func (h *hull) cutNetwork(ctx context.Context, name string) error {
 			return err
 		}
 	}
-	if postureErr != nil {
+	unproven := askErr
+	if unproven == nil {
+		unproven = postureErr
+	}
+	if unproven != nil {
 		// Nothing is confirmed, but a gateway of the sandbox's own is cut.
 		if gatewayUp(ctx, at.sock) {
 			_ = cutGateway(ctx, at.sock)
 		}
-		return postureErr
+		return unproven
 	}
 	if at.posture == cutOffline {
 		return nil
@@ -256,18 +266,23 @@ func cutFailure(verb, name string, err error) error {
 }
 
 // requireNetworkCut refuses a hull that does not report it can cut, waiting
-// no longer than ctx allows for the report. A ctx that has ended says nothing
-// of the hull.
+// no longer than ctx allows for the report. Only a hull that answered is
+// refused as unsupported. One that could not be asked may answer the next
+// time, and a ctx that has ended says nothing of the hull, so both are plain
+// errors.
 func (h *hull) requireNetworkCut(ctx context.Context) error {
 	wait := runReportTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(deadline))
 	}
-	if r, ok := gatewayReportWithin(h.bin, wait); ok && r.Cut {
+	report, asked := hullReportWithin(h.bin, wait)
+	switch {
+	case asked && report.Gateway != nil && report.Gateway.Cut:
 		return nil
-	}
-	if ctx.Err() != nil {
+	case ctx.Err() != nil:
 		return ctx.Err()
+	case !asked:
+		return fmt.Errorf("%s did not say what it can do", h.bin)
 	}
 	return &UnsupportedError{Reason: cutRuntimeTooOld}
 }
