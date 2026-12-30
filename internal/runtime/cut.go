@@ -164,7 +164,12 @@ func (h *hull) restoreNetwork(ctx context.Context, name string) error {
 	defer unlock()
 
 	at, err := h.cutTarget(ctx, name)
-	if err != nil {
+	// What brig holds for a sandbox hull does not report stops a cut and not
+	// a restore. With no gateway of the sandbox's own answering, no cut is in
+	// force that dropping the record would report as lifted, and a failed boot
+	// leaves such a trace behind.
+	var held *unreportedHold
+	if err != nil && (!errors.As(err, &held) || held.gatewayUp) {
 		return err
 	}
 	// A record that cannot be read is one to drop, like any other.
@@ -373,48 +378,80 @@ func (h *hull) cutTarget(ctx context.Context, name string) (cutSandbox, error) {
 	return at, nil
 }
 
+// unreportedHold is brig holding something for a sandbox hull reports no
+// instance of.
+type unreportedHold struct {
+	name, what string
+	// remedy is what clears it, in the words of the error.
+	remedy string
+	// gatewayUp says a gateway of the sandbox's own answers as well.
+	gatewayUp bool
+}
+
+func (e *unreportedHold) Error() string {
+	return fmt.Sprintf("hull reports no instance of %s, which does not prove that it is not "+
+		"running, and brig still holds %s for it. %s", e.name, e.what, e.remedy)
+}
+
+// What clears each thing held. `brig ls` and `brig rm` of a sandbox hull does
+// not report drop the record of its boot and keep its address and its network,
+// so neither is named for those two.
+const (
+	clearedByBoot   = "A successful boot clears this"
+	clearedByRecord = "`brig ls`, `brig rm <ref>` of its session or a successful boot clears this"
+)
+
 // unreportedSandbox decides what hull's "instance not found" is worth to a
-// cut. hull says it of a sandbox whose metadata it cannot read too, and leaves
-// that one out of `ps` (see SandboxNetwork), so it does not prove that nothing
-// runs under the name. An error means brig still holds something for the name,
-// or could not read whether it does.
+// cut or a restore. hull says it of a sandbox whose metadata it cannot read
+// too, and leaves that one out of `ps` (see SandboxNetwork), so it does not
+// prove that nothing runs under the name. An *unreportedHold means brig still
+// holds something for the name. Any other error means brig could not read
+// whether it does.
 //
 // A live gateway of the sandbox's own is no error. The caller cuts or reads
 // that gateway, which answers for itself, and a boot that hull does not list
 // yet looks like this. An address on the shared network counts for more than
 // that gateway, since the guest may be there and not behind it.
+//
+// With no such gateway every store is read before anything is reported as
+// held, because a restore goes ahead on a hold and not on a store that cannot
+// be read.
 func unreportedSandbox(ctx context.Context, name, own string) error {
-	held := func(what string) error {
-		return fmt.Errorf("hull reports no instance of %s, which does not prove that it is not "+
-			"running, and brig still holds %s for it", name, what)
-	}
 	shared, err := sharedIPs()
 	if err != nil {
 		return err
 	}
-	if ok, err := shared.holds(name); err != nil {
+	onShared, err := shared.holds(name)
+	if err != nil {
 		return err
-	} else if ok {
-		return held("an address on the shared network")
 	}
+	address := &unreportedHold{name: name, what: "an address on the shared network", remedy: clearedByBoot}
 	if gatewayUp(ctx, own) {
+		if onShared {
+			address.gatewayUp = true
+			return address
+		}
 		return nil
 	}
 	isolated, err := isolatedNets()
 	if err != nil {
 		return err
 	}
-	if ok, err := isolated.holds(name); err != nil {
+	ownNet, err := isolated.holds(name)
+	if err != nil {
 		return err
-	} else if ok {
-		return held("a network of its own")
 	}
 	booted, err := BootedNet(name)
 	if err != nil {
 		return err
 	}
-	if booted != "" {
-		return held("the record of its boot")
+	switch {
+	case onShared:
+		return address
+	case ownNet:
+		return &unreportedHold{name: name, what: "a network of its own", remedy: clearedByBoot}
+	case booted != "":
+		return &unreportedHold{name: name, what: "the record of its boot", remedy: clearedByRecord}
 	}
 	return nil
 }

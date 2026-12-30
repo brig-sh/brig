@@ -198,10 +198,17 @@ Each answer fails closed:
 - hull says `instance not found` of a sandbox it cannot read too, so that
   alone does not make a sandbox stopped. Brig looks for what it holds for the
   name: an address on the shared network, a network of its own, or the record
-  of its boot. With one of these, a cut or a restore is `not confirmed` and
-  `NetworkCut` returns an error. A live gateway of the sandbox's own is still
-  cut and read back, unless a shared address is held too. A sandbox removed
-  outside `brig rm` can leave such a trace behind.
+  of its boot. With one of these, a cut writes the record and is
+  `not confirmed`, and `NetworkCut` returns an error. A live gateway of the
+  sandbox's own is still cut and read back, unless a shared address is held
+  too.
+- A restore is not blocked by these when no gateway of the sandbox's own
+  answers, because no cut is then in force. It drops the record and is
+  confirmed. It stays `not confirmed` when Brig cannot read what it holds.
+- A failed boot, or a sandbox removed outside `brig rm`, can leave such a
+  trace behind. `brig ls`, `brig rm <ref>` or a successful boot clears the
+  record of a boot. A successful boot also ends the doubt that a held address
+  or network raises.
 - Each cut or restore takes at most 10 seconds. One made while the same
   sandbox is booting waits for the boot's lock, and if that takes too long it
   is not confirmed and records nothing. Make the call again.
