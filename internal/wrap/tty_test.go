@@ -22,8 +22,8 @@ func TestGuestTTY(t *testing.T) {
 
 		{"login shell at a terminal", TTYAuto, true, true, true, true},
 		{"login shell with stdout redirected", TTYAuto, true, true, false, true},
-		{"login shell with stdin piped", TTYAuto, true, false, true, true},
-		{"login shell driven by a script", TTYAuto, true, false, false, true},
+		{"login shell with stdin piped", TTYAuto, true, false, true, false},
+		{"login shell driven by a script", TTYAuto, true, false, false, false},
 
 		{"--tty on a command driven by a script", TTYAlways, false, false, false, true},
 		{"--tty on a command with stdout redirected", TTYAlways, false, true, false, true},

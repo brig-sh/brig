@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -188,12 +189,14 @@ func enrollCmd(out io.Writer, args []string) error {
 	// A fresh enrollment clears what an earlier one left, as brig login does:
 	// the stop marker that brig logout or a refusal wrote would show the new
 	// host as stopped, and the announced state would hide the reporting notice.
-	// Both are non-secret files beside the leases.
+	// The kept managed lease goes too: it names the connector and the machine,
+	// not the enrollment, so it would still verify, and brig host serve would
+	// report under it before it asked for one of the new enrollment. An agent
+	// still running holds the old record and that lease in memory and could
+	// write the lease back, so it is stopped first.
 	if ls, err := openLeases(); err == nil {
 		dir := filepath.Dir(ls.Dir())
-		if err := hostlease.RemoveStopMarker(dir, d.String()); err != nil {
-			fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s\n", d, clean(err.Error()))
-		}
+		forgetManagedLease(out, ls, dir, d)
 		_ = hostlease.RemoveAnnounced(dir, d.String())
 	}
 	row := func(label, v string) { fmt.Fprintf(out, "%-14s %s\n", label+":", v) }
@@ -211,8 +214,52 @@ func enrollCmd(out io.Writer, args []string) error {
 	}
 	// Everything the Control Room may do to this host is named here: this is
 	// what the operator reads to know what the enrollment allows.
-	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host, remove them, which deletes each sandbox and the guest home Brig made for it, and revoke their credentials.\nbrig host serve %s runs this host's agent.\n", d)
+	fmt.Fprintf(out, "The Control Room may now stop sandboxes on this host, remove them, which deletes each sandbox and the guest home Brig made for it, and revoke their credentials. It may also create a sandbox on it, which boots under the deployment's sandbox policy. It may run a command in a sandbox it created, with the environment values the command carries. A sandbox it creates gets the credentials its profile names, from the secret store of the user the agent runs as and from the environment of its service. The Control Room picks the profile, so it chooses which of those credentials reach a sandbox it creates.\nbrig host serve %s runs this host's agent.\n", d)
 	return nil
+}
+
+// forgetManagedLease deletes the kept managed lease for d while a stop marker
+// stands, and clears the marker last: while it stands, the agent systemd starts
+// next exits before it reads the lease. It clears the marker however it
+// returns, and holds back a signal that would end Brig meanwhile, for at most
+// about agentRestartWait. A marker left behind would make each start of brig
+// host serve exit 1, and systemd would start it again without end. A signal
+// inherited as ignored stays ignored.
+func forgetManagedLease(out io.Writer, ls *hostlease.LeaseStore, dir string, d nofireauth.Deployment) {
+	held := make(chan os.Signal, 1)
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(sig) {
+			signal.Notify(held, sig)
+		}
+	}
+	defer signal.Stop(held)
+	defer func() {
+		if err := hostlease.RemoveStopMarker(dir, d.String()); err != nil {
+			fmt.Fprintf(out, "Could not clear the reporting stop marker for %s: %s. brig host serve exits while that file is there, so delete it.\n", d, clean(err.Error()))
+		}
+	}()
+	stopRunningServe(out, dir, d)
+	if err := ls.ForgetManaged(d.String()); err != nil {
+		fmt.Fprintf(out, "Could not delete the kept managed lease for %s: %s\n", d, clean(err.Error()))
+	}
+}
+
+// stopRunningServe ends a brig host serve for d that is running, if one is, as
+// brig login ends a laptop's agent: it writes the stop marker, waits briefly
+// for the agent's lock, and leaves the marker for its caller to clear. The
+// marker's reason is not brig login's: brig host serve exits 78 on that one,
+// and a unit with RestartPreventExitStatus=78 would then leave the new record
+// with no agent. It writes the marker with no agent running too: one that
+// starts before the kept lease is deleted could load that lease, and would hold
+// it until its half life. With none running the wait ends at once.
+func stopRunningServe(out io.Writer, dir string, d nofireauth.Deployment) {
+	if err := hostlease.WriteStopMarker(dir, d.String(), hostlease.StopManagedEnrolledAgain, now()); err != nil {
+		fmt.Fprintf(out, "Could not write the stop marker that ends a running brig host serve for %s: %s. If one runs, restart it so that it uses the new enrollment.\n", d, clean(err.Error()))
+		return
+	}
+	if !hostlease.WaitForUnlock(dir, d.String(), agentRestartWait) {
+		fmt.Fprintf(out, "The running brig host serve for %s has not stopped yet. Restart it so that it uses the new enrollment.\n", d)
+	}
 }
 
 // keyLocation says where the host's own signing key is.

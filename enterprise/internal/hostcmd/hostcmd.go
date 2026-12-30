@@ -146,10 +146,15 @@ No argument takes the token itself: an argument that holds crenr_, the token's
 prefix, anywhere is refused unprinted, so the file's name must not hold it
 either. A managed host's enrollment accepts containment: once enrolled, the
 Control Room may stop sandboxes on this host, remove them, which deletes each
-sandbox and the guest home Brig made for it, and revoke their credentials. The
-command prints the host, the connector, the team, the environment, the pinned
-signing key id, and where the host's own key is and its custody, never the
-token or a key.
+sandbox and the guest home Brig made for it, and revoke their credentials. It
+may also create a sandbox on it, which boots under the deployment's sandbox
+policy, with the credentials its profile names, from the secret store of the
+user the agent runs as and from the environment of its service. The Control Room
+picks the profile, so it chooses which of those credentials reach a sandbox it
+creates. It may also run a command in a sandbox it created, with the
+environment values the command carries. The command prints the host, the
+connector, the team, the environment, the pinned signing key id, and where the
+host's own key is and its custody, never the token or a key.
 On Linux it makes the ECDSA half of the host's own key in the TPM, through
 /dev/tpmrm0, so a copy of the record, a backup or a disk image cannot sign as
 the host on another machine; the ML-DSA half stays in the record. On the
@@ -184,8 +189,10 @@ SIGTERM or SIGINT it exits 0 and leaves the sandboxes running. It exits 78 when
 a restart cannot help: the deployment revoked the host (it then marks the
 record revoked), refused it, or no longer leases it as a managed host, or the
 record is missing, damaged or brig login's, which brig host report serves, a
-stop marker stands, or the runtime is not hull or nerdctl run as root. It exits
-1 on any other failure, for systemd to restart it.
+stop marker stands, the runtime is not hull, or the
+command line has no URL, more than one, a URL that is not valid, an unknown
+flag or an argument that holds crenr_. It exits 1 on any other failure, for
+systemd to restart it.
 
 brig host leave deletes a managed host's record, after it stops the reporting
 agent and deletes the stored leases. It sends nothing to the deployment, which
@@ -261,6 +268,11 @@ func hostCmd(out io.Writer, args []string) error {
 	// Before anything can quote an argument: brig host --token-file=TOKEN
 	// enroll is an unknown command, and that error names it.
 	if tokenOnCommandLine(args) {
+		if args[0] == "serve" {
+			// As serveCmd does for a command line it cannot use: the unit
+			// holds that line, so a restart would only be refused again.
+			return noRestart(errTokenOnCommandLine())
+		}
 		return errTokenOnCommandLine()
 	}
 	if len(args) == 0 {
@@ -288,6 +300,9 @@ func hostCmd(out io.Writer, args []string) error {
 		// Hidden: a run starts the reporting agent, a person has no reason to.
 		// It is not in the usage or the completion, and it never fails.
 		return hostagent.Run(out, args[1:])
+	case hostagent.ExecSupervisorCommand:
+		// Hidden too: the agent of a managed host starts one for each exec.
+		return hostagent.SuperviseExec(args[1:])
 	}
 	return fmt.Errorf("brig host has no %q command; it has status, env, verify, introspection, enroll, serve and leave", clean(args[0]))
 }
@@ -298,7 +313,9 @@ func clean(s string) string { return nofireauth.CleanLine(s) }
 // parse reads the one optional deployment argument and the flags flags
 // declares on the set, which may come before or after the URL, as with brig
 // login. Every subcommand reads its arguments here, so a bad flag or a second
-// URL is the same usage error, exit 2, whichever subcommand it went to.
+// URL is the same usage error, exit 2, whichever subcommand it went to, except
+// serve, which exits 78: systemd runs it, and a restart would read the same
+// command line again.
 func parse(name string, args []string, flags func(*flag.FlagSet)) (arg string, help bool, err error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -432,8 +449,11 @@ type statusDTO struct {
 	KeyGone      bool   `json:"key_gone,omitempty"`
 	KeyUnchecked string `json:"key_unchecked,omitempty"`
 	// LastCommand is the last containment command the agent took or refused.
-	LastCommand *CommandFields `json:"last_command,omitempty"`
-	Lease       *LeaseFields   `json:"lease,omitempty"`
+	// LastCommandUnread is why status could not tell: the command journal could
+	// not be read. The agent decides no kill or credential revoke then.
+	LastCommand       *CommandFields `json:"last_command,omitempty"`
+	LastCommandUnread string         `json:"last_command_unread,omitempty"`
+	Lease             *LeaseFields   `json:"lease,omitempty"`
 }
 
 // CommandFields is one line of the command journal as status shows it. Of a
@@ -452,20 +472,25 @@ type CommandFields struct {
 // the host enrolled, its text cleaned: a refused command's fields are whatever
 // its sender wrote. The journal names a deployment by its URL, and after a
 // logout and login the URL may serve another deployment, whose status must not
-// show the commands of the one before.
-func lastCommand(deployment string, enrolledAt time.Time) *CommandFields {
+// show the commands of the one before. unread is why the journal could not be
+// read, cleaned too, or empty. There is no last command then, rather than one
+// that a line past the failure may have followed.
+func lastCommand(deployment string, enrolledAt time.Time) (last *CommandFields, unread string) {
 	ls, err := openLeases()
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	e, ok := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment, enrolledAt)
+	e, ok, err := hostagent.LastCommand(filepath.Dir(ls.Dir()), deployment, enrolledAt)
+	if err != nil {
+		return nil, clean(err.Error())
+	}
 	if !ok {
-		return nil
+		return nil, ""
 	}
 	return &CommandFields{
 		Op: clean(e.Op), Sandbox: clean(e.Sandbox), IssuedBy: clean(e.IssuedBy),
 		Time: e.Time.UTC().Format(time.RFC3339), Outcome: clean(e.Outcome), Reason: clean(e.Reason),
-	}
+	}, ""
 }
 
 // agentFields reads the reporting agent's state for a deployment: whether an
@@ -524,6 +549,7 @@ func statusCmd(out io.Writer, args []string) error {
 			revokedAt = rec.RevokedAt.UTC().Format(time.RFC3339)
 		}
 		running, lastReport, stopped := agentFields(d.String())
+		last, unread := lastCommand(d.String(), rec.EnrolledAt)
 		ar := running
 		dto = statusDTO{
 			Enrolled: true, Deployment: d.String(), Host: rec.Host, ConnectorID: rec.ConnectorID,
@@ -531,7 +557,7 @@ func statusCmd(out io.Writer, args []string) error {
 			SigningKeyID: rec.SigningKeyID, SigningAlgorithm: algorithm,
 			ReportingKeyID: rec.ReportingKeyID, ReportingCustody: rec.ReportingCustody,
 			RevokedAt: revokedAt, AgentRunning: &ar, AgentLastReport: lastReport, AgentStopped: clean(stopped),
-			Contain: rec.Contain, LastCommand: lastCommand(d.String(), rec.EnrolledAt),
+			Contain: rec.Contain, LastCommand: last, LastCommandUnread: unread,
 			Lease: &lf,
 		}
 		if rec.Managed {
@@ -637,6 +663,9 @@ func statusCmd(out io.Writer, args []string) error {
 			outcome += " (" + c.Reason + ")"
 		}
 		row("Last command", fmt.Sprintf("%s %s by %s at %s: %s", c.Op, c.Sandbox, c.IssuedBy, c.Time, outcome))
+	}
+	if dto.LastCommandUnread != "" {
+		row("Last command", "not known: the host command journal could not be read: "+dto.LastCommandUnread)
 	}
 	row("Lease state", lf.State)
 	row("Lease expiry", lf.Expiry)

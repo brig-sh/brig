@@ -52,6 +52,9 @@ type relaxer struct {
 	// journaled reads the relaxation each running sandbox's run journaled
 	// (see sandboxView.RunningRelaxations), or is nil for none.
 	journaled func() map[string]journaledRelaxation
+	// routes ends the relaxed routes of the sandboxes, at the same steps and
+	// on the same exits, or is nil.
+	routes *routeEnder
 
 	// applied is the relaxation in force on each sandbox, as this agent put
 	// it there.
@@ -80,6 +83,9 @@ type relaxer struct {
 	// stepped is set once a step has read a verified lease. Before that,
 	// last says nothing: it is nil on every agent start.
 	stepped bool
+	// ours, when not nil, has release leave the sandboxes in it. See
+	// keepOurs.
+	ours map[string]string
 }
 
 // pendingRevert is a revert to ask again. rel is the relaxation it ends, or
@@ -291,16 +297,24 @@ func (x *relaxer) failedAgain(name string, err error) bool {
 	return true
 }
 
+// keepOurs has release leave the egress of the sandboxes in running, which
+// are this deployment's, for an agent that exits with another one to follow
+// it. See routeEnder.keepOurs for why the others are not left.
+func (x *relaxer) keepOurs(running map[string]string) { x.ours = running }
+
 // release puts the base back on each sandbox this agent relaxed whose
 // relaxation is still before its not_after, and on each sandbox in
-// unreverted whose reverted line is still owed while it is inside its retry
-// bound: one that left the running set while relaxed, or whose journaled
-// relaxation the lease no longer holds. It is for an agent that exits
+// unreverted while it is inside its retry bound: one that left the running
+// set while relaxed, whose journaled relaxation the lease no longer holds, or
+// that an earlier agent may have left relaxed. The last owes no reverted
+// line, and is put back all the same: this agent is the only one that knows
+// to ask if the sandbox has moved. It is for an agent that exits
 // because the host was logged out, failed its gate, or was refused or
 // revoked: what this agent put in force is known only to it, and no agent is
 // left to end it early. It is best effort and waits at most releaseBudget; a
 // sandbox it could not put back keeps the relaxation until its enforcer ends
-// it at not_after. It returns how many reverted lines it wrote.
+// it at not_after. After keepOurs it leaves the sandboxes of this deployment.
+// It returns how many reverted lines it wrote.
 func (x *relaxer) release(now time.Time) (written int) {
 	type result struct {
 		name string
@@ -310,23 +324,26 @@ func (x *relaxer) release(now time.Time) (written int) {
 		// pending is set for an entry of unreverted, unset for one of
 		// applied.
 		pending bool
-		err     error
+		// line is whether a reverted line is owed.
+		line bool
+		err  error
 	}
+	left := func(name string) bool { _, ok := x.ours[name]; return ok }
 	var todo []result
 	for name, cur := range x.applied {
-		if cur.Active(now) {
-			todo = append(todo, result{name: name, id: cur.ID, ends: cur.NotAfter.Format(time.RFC3339)})
+		if cur.Active(now) && !left(name) {
+			todo = append(todo, result{name: name, id: cur.ID, ends: cur.NotAfter.Format(time.RFC3339), line: true})
 		}
 	}
 	for name, p := range x.unreverted {
-		if _, dup := x.applied[name]; dup || !p.line || !p.within(now) {
+		if _, dup := x.applied[name]; dup || left(name) || !p.within(now) {
 			continue
 		}
 		ends := "not_after"
 		if p.rel != nil {
 			ends = p.rel.NotAfter.Format(time.RFC3339)
 		}
-		todo = append(todo, result{name: name, id: p.lineID(), ends: ends, pending: true})
+		todo = append(todo, result{name: name, id: p.lineID(), ends: ends, pending: true, line: p.line})
 	}
 	// One at a time: sandboxes on hull's shared network share one gateway.
 	// The channel holds every result, so the goroutine ends even after a
@@ -354,8 +371,10 @@ func (x *relaxer) release(now time.Time) (written int) {
 			} else {
 				delete(x.applied, r.name)
 			}
-			x.line(now, r.id, r.name, relaxReverted)
-			written++
+			if r.line {
+				x.line(now, r.id, r.name, relaxReverted)
+				written++
+			}
 		case <-timeout.C:
 			x.logf("gave up ending %d relaxations on exit after %s; their enforcers end them at not_after", n, releaseBudget)
 			return written
@@ -408,8 +427,8 @@ func (x *relaxer) swap(now time.Time, name string, want *hostlease.Relaxation) b
 func (x *relaxer) revert(now time.Time, name string, cur *hostlease.Relaxation) bool {
 	err := hostlease.RevertRelaxation(x.rt, name)
 	if hostlease.CannotSwap(err) {
-		// Asking again will not help: a sandbox whose resolver is gone was
-		// asked every step until not_after. Its enforcer's own deadline ends
+		// Asking again will not help: a sandbox with no enforcer was asked
+		// every step until not_after. Its enforcer's own deadline ends
 		// the relaxation, so it is logged once and not asked again while it
 		// runs. No reverted line goes, as nothing was reverted.
 		delete(x.applied, name)

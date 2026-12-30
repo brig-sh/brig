@@ -145,6 +145,8 @@ func (c Client) callHeader(timeout time.Duration, method, path string, header ht
 			ref.Kind = RefusalMCPSource
 		case RefusalRouteEnded:
 			ref.Kind = RefusalRouteEnded
+		case RefusalNoRoute:
+			ref.Kind = RefusalNoRoute
 		}
 		return ref
 	}
@@ -163,7 +165,8 @@ type RefusedError struct {
 	// credential on the host, such as an expired AWS login, "revoked" for a
 	// sandbox whose broker access is revoked, "mcp-source" for an MCP
 	// registration that may not keep the credential source the broker holds,
-	// and "route-ended" for a mint for a route that has ended.
+	// "route-ended" for a mint for a route that has ended, and "no-route" for
+	// the end of a route the sandbox is not registered with.
 	Kind string
 }
 
@@ -194,6 +197,12 @@ const RefusalMCPSource = "mcp-source"
 // RefusalRouteEnded is the RefusalHeader value of a mint refused because the
 // route reached its NotAfter or was ended by EndRoutes.
 const RefusalRouteEnded = "route-ended"
+
+// RefusalNoRoute is the RefusalHeader value of the 404 to EndRoutes for a
+// route that a registered sandbox does not have. The status alone does not say
+// it: a sandbox that is not registered gets a 404 too, and may register again
+// with the route.
+const RefusalNoRoute = "no-route"
 
 func (e *RefusedError) Error() string { return "the credential broker refused: " + e.Message }
 

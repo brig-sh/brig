@@ -49,14 +49,12 @@ func recordPath(backend, version, variant string) string {
 
 // version is what the record is filed and titled under: the runtime bundle's
 // on Linux, since that is what install.sh pins and a release ships, and the
-// runtime's own everywhere else. A nerdctl the bundle did not install falls
-// back to its own version, and the record says there was no bundle.
+// runtime's own everywhere else.
 //
-// hull on Linux is filed under the bundle too. The bundle builds hull from a
-// commit, not a tag, so hull reports the pseudo-version Go gives that commit,
-// which names no release. The bundle's tag names it, and the urunc, hvi and
-// kernel the boot went through with it. A hull with no bundle gets no record:
-// see hullLinuxStack.
+// The bundle builds hull from a commit, not a tag, so hull reports the
+// pseudo-version Go gives that commit, which names no release. The bundle's
+// tag names it, and the urunc, hvi and kernel the boot went through with it. A
+// hull on Linux with no bundle gets no record: see hullLinuxStack.
 func (r *report) version() string {
 	if r.bundle != "" {
 		return r.bundle
@@ -66,7 +64,7 @@ func (r *report) version() string {
 
 // variant is the build of the runtime bundle that ran, when there are two of
 // one version: "rootless" for the rootless bundle, and nothing for the plain
-// one, for hvi, and for a nerdctl the bundle did not install. See recordPath.
+// one, and for hvi. See recordPath.
 func (r *report) variant() string {
 	if r.pins["ROOTLESS"] == "true" {
 		return "rootless"
@@ -177,14 +175,7 @@ func (r *report) markdown() string {
 	}
 	w("| boot assets | `%s` |", cell(r.scrub(orNone(r.assets))))
 	if r.probe != "" {
-		// brig exec is a retired spelling, and script/check-retired-spellings.sh
-		// fails a doc that teaches it. The record names the verb its probes
-		// ran under rather than teaching it, which is what the marker says.
-		marker := ""
-		if r.probe == "brig exec" {
-			marker = " <!-- retired-ok -->"
-		}
-		w("| probes ran under | `%s`%s |", r.probe, marker)
+		w("| probes ran under | `%s` |", r.probe)
 	}
 	if c := r.counts(); c != "" {
 		w("| result | **%s**: %s |", result, c)

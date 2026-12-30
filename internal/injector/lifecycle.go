@@ -790,6 +790,19 @@ func Revoke(dir, id string, r RevokeRequest) (RevokeResponse, error) {
 	return withBroker(dir, func(c Client) (RevokeResponse, error) { return c.Revoke(id, r) })
 }
 
+// EndRoutes ends routes of the sandbox id with the broker serving dir. It
+// starts no broker: one that does not run serves no route and holds no token,
+// and a broker started for this would have the sandbox not registered. That
+// is ErrNotRunning, and the caller asks again, since the sandbox may register
+// again.
+func EndRoutes(dir, id string, r EndRoutesRequest) error {
+	if _, ok := livePID(dir); !ok {
+		return ErrNotRunning
+	}
+	_, err := Client{Socket: filepath.Join(dir, SocketName)}.EndRoutes(id, r)
+	return err
+}
+
 // Reinstate lifts the revocation of the sandbox id. A running broker is asked,
 // since it holds what it loaded at start whatever the file says now. With no
 // broker and no revocation file in dir there is nothing to lift, and no broker

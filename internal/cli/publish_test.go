@@ -120,7 +120,7 @@ func TestJSONOnAPublishLineIsNotAPort(t *testing.T) {
 	}
 }
 
-// #228: nerdctl implements no Publisher, so brig cannot ask it whether a port
+// #228: brig cannot ask a runtime that implements no Publisher whether a port
 // is forwarded. That is not the same answer as a port which is not, and
 // reporting false for it called every open port on a Linux host shut.
 func TestPortStateIsUnknownWhenNothingCanAnswer(t *testing.T) {

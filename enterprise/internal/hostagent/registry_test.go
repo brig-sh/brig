@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -402,10 +401,10 @@ type kindedRuntime struct {
 func (k kindedRuntime) Kind() string { return k.kind }
 
 // A sandbox is reported under the runtime the agent lists it with, whatever
-// the platform: hull on a Linux host that carries it was reported as nerdctl,
-// and nerdctl on a Mac as hull. With no runtime the platform's default stands.
+// the platform. With no runtime it is reported under hull, the one runtime
+// brig drives, on Linux as on a Mac.
 func TestSandboxesAreReportedUnderTheRuntimeThatListsThem(t *testing.T) {
-	for _, kind := range []string{"hull", "nerdctl", "docker"} {
+	for _, kind := range []string{"hull"} {
 		dir := t.TempDir()
 		journal(t, dir, "brig-a", testDeployment)
 		rt := kindedRuntime{&fakeRuntime{list: []string{"brig-a running"}}, kind}
@@ -416,11 +415,7 @@ func TestSandboxesAreReportedUnderTheRuntimeThatListsThem(t *testing.T) {
 			t.Errorf("%s: snapshot = %+v (%t), want brig-a under %s", kind, got, ok, kind)
 		}
 	}
-	want := "nerdctl"
-	if runtime.GOOS == "darwin" {
-		want = "hull"
-	}
-	if got := runtimeName(nil); got != want {
+	if got, want := runtimeName(nil), "hull"; got != want {
 		t.Errorf("with no runtime the sandboxes are reported under %q, want %q", got, want)
 	}
 }

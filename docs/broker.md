@@ -8,8 +8,8 @@ the credential. A route on the `aws` preset is the exception: it answers the
 guest with temporary AWS keys. See [Routes that vend](#routes-that-vend).
 
 `internal/broker` is the request handler, and `brig-broker` the process
-that hosts it. hull on `hvi`, hull on Linux and nerdctl with
-urunc reach a route at `brig.internal`, and a route that vends at
+that hosts it. hull on `hvi` and hull on Linux reach a route at
+`brig.internal`, and a route that vends at
 `169.254.170.2`. A pod on a Kubernetes node reaches a broker that the node's
 shim started with `--listen` at `brig.internal`, over the network. See
 [Running the broker on a node](#running-the-broker-on-a-node). A run bound to
@@ -1105,6 +1105,14 @@ record left behind can therefore refuse a registration of its route with no
 After that, such a registration serves the route with no end. A registration
 with another `notAfter` does not wait for it.
 
+The exception is a route with a record that moves to a mode a divert handler
+serves, any mode but `endpoint` and `host`. That handler would serve the
+route past its end, so the broker refuses every registration of the sandbox
+that has the route in that mode with 400, with or without a `notAfter`,
+until the record expires. When the registration carries no `notAfter`, the
+refusal says when that is, in UTC. A registration with the route in mode
+`endpoint` or `host` does not wait.
+
 These limits apply:
 
 - A request that passed the checks before the end runs to its end, a
@@ -1178,7 +1186,7 @@ underscores. 255 bytes is the longest name of a directory.
 | `DELETE /services/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from every guest service. Its service tokens fail from the next request on. The divert socket is closed when its routes do not hold it. Either way, the service requests in flight on it end. `remaining` counts the sandboxes registered for routes or for a service |
 | `DELETE /services/<kind>/sandboxes/<id>` | | `{removed, remaining}`. Drops the sandbox from the guest service of `kind` and keeps its other services. Its requests in flight end, though the routes keep the socket. A kind the broker does not serve, or a sandbox not registered for it, is a 404 that says which. Brig takes only those two as nothing to revoke |
 | `POST /sandboxes/<id>/revoke` | `{by, reason, scope}`. `by` and `reason` are each at most 256 bytes on one line, and optional. `scope` is empty, for a revocation that lasts until a reinstatement, or `boot`. Any other `scope` is a 400 | `{removed, remaining, already, revocation: {id, at, by, reason, scope}}`. Removes the sandbox as `DELETE` does, drops it from every guest service, and records the revocation in `revoked.json` before it answers. A sandbox revoked before keeps its first record: `already` is then true, `revocation` is that first record, and the `by` and `reason` of this request are not recorded. `already` is absent otherwise. A request with no `scope`, of a sandbox revoked for one boot, replaces that record with a lasting one, and `already` is absent. A request with `scope` `boot`, of a sandbox revoked for one boot, replaces that record with one of its own time, `by` and `reason`, and `already` is true. A record that could not be written is a 500, with the sandbox removed all the same. See [Revocation](#revocation) |
-| `POST /sandboxes/<id>/routes/end` | `{routes, by, reason}`. `routes` names at least one route. `by` and `reason` are as in a revoke | `{ended: [{id, policy, route, notAfter, endedAt, by, reason}], already}`. Ends the named routes now and keeps the others. `already` names those that had ended before: each keeps its record, and the `by` and `reason` of this request are not recorded for it. A sandbox that is not registered, or a route it does not have, is a 404 that says which, and then no route is ended. A route with no `notAfter` is a 400, and then no route is ended either. A broker older than the call answers 404 as well. A record that could not be written is a 500. See [The end of a route](#the-end-of-a-route) |
+| `POST /sandboxes/<id>/routes/end` | `{routes, by, reason}`. `routes` names at least one route. `by` and `reason` are as in a revoke | `{ended: [{id, policy, route, notAfter, endedAt, by, reason}], already}`. Ends the named routes now and keeps the others. `already` names those that had ended before: each keeps its record, and the `by` and `reason` of this request are not recorded for it. A sandbox that is not registered, or a route it does not have, is a 404 that says which, and then no route is ended. The 404 for a route that a registered sandbox does not have carries `X-Brig-Refusal: no-route`. A route with no `notAfter` is a 400, and then no route is ended either. A broker older than the call answers 404 as well. A record that could not be written is a 500. See [The end of a route](#the-end-of-a-route) |
 | `DELETE /revocations/<id>` | | `{reinstated}`, false when the sandbox was not revoked |
 | `DELETE /revocations/<id>/boot?before=<time>` | | `{reinstated}`. Lifts the revocation only when its `scope` is `boot` and it was recorded at or before `before`, an RFC 3339 time, and is false otherwise. A lasting revocation stays. A missing or malformed `before` is a 400 and lifts nothing. See [A revocation for one boot](#a-revocation-for-one-boot) |
 | `POST /tokens` | `{sandbox, session, route, ttlSeconds}` | `{token}`. At most 12 hours. A route that has ended is a 403 with `X-Brig-Refusal: route-ended` |
@@ -1639,7 +1647,7 @@ and sends the request upstream on a TLS connection of its own.
 An `endpoint` route can never:
 
 - leave the tool as it is. The tool is pointed at the route URL, and on
-  hull and nerdctl it trusts the brig CA for `brig.internal`.
+  hull it trusts the brig CA for `brig.internal`.
 - serve a tool that pins the upstream's certificate, or that has no setting
   for its endpoint. A `host` route serves a tool of this kind that takes a
   host name, such as `gh`: see [The github-api preset](#the-github-api-preset).
@@ -1672,7 +1680,7 @@ broker:
 | Where | What is refused |
 | --- | --- |
 | `brig policy check` | a route that the run would refuse, on the runtime and hypervisor the run would use. It prints a row per run path and exits non-zero |
-| `brig run`, `brig sh` and `brig plan` | a route on hull on `vz` or `qemu`, on docker, on hull or nerdctl with no network, or on a hull whose gateway takes no `--divert`. A route that vends on a hull whose gateway cannot divert `169.254.170.2`. Nothing is started, and Brig exits `7`. See [Route mode answers](runtimes.md#route-mode-answers) |
+| `brig run`, `brig sh` and `brig plan` | a route on hull on `vz` or `qemu`, on hull with no network, or on a hull whose gateway takes no `--divert`. A route that vends on a hull whose gateway cannot divert `169.254.170.2`. Nothing is started, and Brig exits `7`. See [Route mode answers](runtimes.md#route-mode-answers) |
 
 `brig info` names the modes the run path serves in its `BROKER` row.
 
@@ -1682,8 +1690,8 @@ broker:
 
 | Transport | Runtime | Route URL |
 | --- | --- | --- |
-| `brig.internal` | hull on `hvi`, hull on Linux, nerdctl with urunc | `https://brig.internal/<sandbox-id>/r/<route>`, or `https://<route>.brig.internal` for a `host` route |
-| link-local | hull on `hvi`, hull on Linux, nerdctl with urunc, for a route that vends | `http://169.254.170.2/<sandbox-id>/r/<route>` |
+| `brig.internal` | hull on `hvi`, hull on Linux | `https://brig.internal/<sandbox-id>/r/<route>`, or `https://<route>.brig.internal` for a `host` route |
+| link-local | hull on `hvi`, hull on Linux, for a route that vends | `http://169.254.170.2/<sandbox-id>/r/<route>` |
 
 **brig.internal.** TLS to a name only Brig serves, with the brig CA trusted
 in the guest. At first start the broker creates the CA, an ECDSA P-256 key in
@@ -1698,7 +1706,6 @@ broker through the sandbox's divert socket:
 | Runtime | Name | Port 443 | Other ports of the address |
 | --- | --- | --- | --- |
 | hull on `hvi` and hull on Linux | a `--host` record of the gateway's address on `hull network-gateway` | a `--divert` of the address to the divert socket | reset. The gateway never dials its own address |
-| nerdctl | a record the egress resolver answers with the bridge's address, whatever the policy | the sandbox's nftables table redirects it to the relay of the resolver. See [Routing brig.internal](policies.md#routing-briginternal) | refused by the table |
 
 The broker learns the address when Brig registers the sandbox. A diverted
 connection to it is served as `brig.internal` and never dialed. The broker
@@ -1727,11 +1734,9 @@ Brig takes the first of `/etc/ssl/certs/ca-certificates.crt`,
 has. An image with none gets the CA alone.
 
 `brig.internal` needs a network of the sandbox's own. hull starts a gateway
-for the sandbox whatever the posture. On nerdctl, a run with a route always
-takes the `isolated` posture, which gives the sandbox a network of its own.
-hull on `vz` and `qemu` takes its network from vmnet, and docker manages its
-own bridges, so neither has a gateway to answer the name on. A
-run with a route there is refused before boot, with exit `7`.
+for the sandbox whatever the posture. hull on `vz` and `qemu` takes its
+network from vmnet, so it has no gateway to answer the name on. A run with a
+route there is refused before boot, with exit `7`.
 
 **The address listener.** A pod has no divert socket. A broker started with
 `--listen` serves the same routes on a TCP address, with TLS and the same
@@ -1770,7 +1775,6 @@ states the bounds of the token that does cross.
 | Runtime | Port 80 | Other ports, and the rest of `169.254.0.0/16` |
 | --- | --- | --- |
 | hull on `hvi` and hull on Linux | a `--divert` of the address to the divert socket | reset by the gateway |
-| nerdctl | the sandbox's nftables table redirects it to the relay of the resolver. See [Routing brig.internal](policies.md#routing-briginternal) | refused by the table under a policy with a default |
 
 No `allow` rule is needed for the address, and Brig adds none under
 `default: deny`. On hull, the gateway must take a divert of a link-local

@@ -8,10 +8,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
 )
 
@@ -28,6 +32,9 @@ type opsRuntime struct {
 }
 
 func (r *opsRuntime) Kind() string { return r.kind }
+
+// Bin is asked by the managed agent as it starts, to know which runtime it is.
+func (r *opsRuntime) Bin() string { return r.kind }
 
 // LogsHint is what a stop that failed asks for, to name in its error.
 func (r *opsRuntime) LogsHint(string) string { return "the log" }
@@ -78,7 +85,7 @@ func TestSandboxOpsDoNotConfirmASandboxStillListed(t *testing.T) {
 			if c.op == "remove" {
 				act = o.remove
 			}
-			rb := act(managedSandbox)
+			rb := act(managedSandbox, nil)
 			if rb.Confirmed || rb.State != c.state || !strings.Contains(rb.Detail, c.detail) {
 				t.Errorf("read-back %+v, want unconfirmed, %s, with %q", rb, c.state, c.detail)
 			}
@@ -110,8 +117,8 @@ func TestSandboxOpsRefuseASandboxOfAnotherRuntime(t *testing.T) {
 			if op == "remove" {
 				act = o.remove
 			}
-			rb := act(managedSandbox)
-			if rb.Confirmed || !strings.Contains(rb.Detail, "runs on nerdctl, not hull") {
+			rb := act(managedSandbox, nil)
+			if rb.Confirmed || !strings.Contains(rb.Detail, "was booted on nerdctl, which brig no longer drives") {
 				t.Errorf("read-back %+v, want unconfirmed with the refusal", rb)
 			}
 			if len(rt.acted) != 0 {
@@ -133,6 +140,10 @@ func TestSandboxOpsRefuseASandboxOfAnotherRuntime(t *testing.T) {
 // stop and remove are answered unconfirmed and nothing is acted on. One
 // recorded in the agent's own place is acted on.
 func TestSandboxOpsRefuseASandboxOfAnotherPlace(t *testing.T) {
+	// Only hull on Linux keeps its sandboxes in containerd.
+	if goruntime.GOOS != "linux" {
+		t.Skip("hull keeps no sandbox in containerd on " + goruntime.GOOS)
+	}
 	for _, c := range []struct {
 		name, place string
 		acts        bool
@@ -150,17 +161,17 @@ func TestSandboxOpsRefuseASandboxOfAnotherPlace(t *testing.T) {
 				t.Setenv("CONTAINERD_ADDRESS", "")
 				index := filepath.Join(state, "sessions.json")
 				before := []byte(`{"ubuntu@build-1":{"home":"/nowhere","sandbox":"` + managedSandbox +
-					`","runtime":"nerdctl","place":"` + c.place + `"}}`)
+					`","runtime":"hull","place":"` + c.place + `"}}`)
 				if err := os.WriteFile(index, before, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				rt := &opsRuntime{kind: "nerdctl"}
+				rt := &opsRuntime{kind: "hull"}
 				o := sandboxOps{rt: rt, logf: t.Logf}
 				act := o.stop
 				if op == "remove" {
 					act = o.remove
 				}
-				rb := act(managedSandbox)
+				rb := act(managedSandbox, nil)
 				if c.acts {
 					if !rb.Confirmed || len(rt.acted) == 0 {
 						t.Errorf("read-back %+v after %q, want the %s run and confirmed", rb, rt.acted, op)
@@ -213,7 +224,7 @@ func TestAManagedStopOrRemoveDoesNotEndTheBoot(t *testing.T) {
 				if op == "remove" {
 					act = o.remove
 				}
-				if rb := act(managedSandbox); !rb.Confirmed || !slices.Contains(rt.acted, op+" "+managedSandbox) {
+				if rb := act(managedSandbox, nil); !rb.Confirmed || !slices.Contains(rt.acted, op+" "+managedSandbox) {
 					t.Fatalf("read-back %+v after %q, want the %s run and confirmed", rb, rt.acted, op)
 				}
 				after, err := os.ReadFile(ended)
@@ -263,7 +274,7 @@ func TestAFailedRemoveIsConfirmedOnlyWhenTheSandboxDoesNotExist(t *testing.T) {
 			t.Setenv("BRIG_STATE_DIR", t.TempDir())
 			t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
 			rt := &existsRuntime{opsRuntime: opsRuntime{kind: "hull", refusal: c.refusal}, exists: c.exists, existsErr: c.existsErr}
-			rb := sandboxOps{rt: rt, logf: t.Logf}.remove(managedSandbox)
+			rb := sandboxOps{rt: rt, logf: t.Logf}.remove(managedSandbox, nil)
 			state := stateUnknown
 			if c.confirmed {
 				state = stateAbsent
@@ -290,12 +301,103 @@ func TestAConfirmedRemoveSaysThatTheGuestHomeIsLeft(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "sessions.json"), index, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rb := sandboxOps{rt: &opsRuntime{kind: "hull"}, logf: t.Logf}.remove(managedSandbox)
+	rb := sandboxOps{rt: &opsRuntime{kind: "hull"}, logf: t.Logf}.remove(managedSandbox, nil)
 	want := "the sandbox was removed, but its guest home could not be deleted and stays on the host until the next run of that session"
 	if !rb.Confirmed || rb.State != stateAbsent || rb.Detail != want {
 		t.Errorf("read-back %+v, want confirmed, absent, with %q", rb, want)
 	}
 	if _, err := os.Stat(home); err != nil {
 		t.Errorf("the home this case is about is gone: %v", err)
+	}
+}
+
+// A managed remove deletes the guest home the agent kept for the sandbox,
+// which brig itself never does, once the sandbox is gone: also when the
+// runtime's remove failed because it was gone already. A home of a sandbox
+// that is still there stays, and so does what a link in the home names.
+func TestAManagedRemoveDeletesTheAgentsGuestHome(t *testing.T) {
+	refusal := errors.New("busy")
+	for _, c := range []struct {
+		name    string
+		refusal error
+		exists  bool
+		detail  string
+	}{
+		{name: "removed"},
+		{name: "gone already", refusal: refusal, detail: "its guest home was deleted, but the runtime's remove failed: busy"},
+		{name: "still there", refusal: refusal, exists: true, detail: "still there after the remove"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			state := t.TempDir()
+			t.Setenv("BRIG_STATE_DIR", state)
+			t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+			homes := newSandboxHomes(state, managedConnector)
+			outside := t.TempDir()
+			for _, name := range []string{managedSandbox, "brig-ubuntu-build-2"} {
+				if err := homes.fresh(name); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(homes.path(name), "link")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rt := &existsRuntime{opsRuntime: opsRuntime{kind: "hull", refusal: c.refusal}, exists: c.exists}
+			rb := sandboxOps{rt: rt, logf: t.Logf, homes: homes}.remove(managedSandbox, nil)
+			if rb.Confirmed == c.exists || !strings.Contains(rb.Detail, c.detail) || (c.detail == "" && rb.Detail != "") {
+				t.Errorf("read-back %+v, want confirmed %v with %q", rb, !c.exists, c.detail)
+			}
+			if _, err := os.Lstat(homes.path(managedSandbox)); (err == nil) != c.exists {
+				t.Errorf("the guest home: %v, want it there %v", err, c.exists)
+			}
+			for _, kept := range []string{outside, homes.path("brig-ubuntu-build-2")} {
+				if _, err := os.Stat(kept); err != nil {
+					t.Errorf("the remove took %s: %v", kept, err)
+				}
+			}
+		})
+	}
+}
+
+// A managed remove that failed and left the sandbox running leaves it this
+// deployment's, so a kill of it after that is run, not refused as
+// unknown_sandbox.
+func TestAKillAfterAFailedManagedRemoveIsRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	t.Setenv("BRIG_STATE_DIR", m.stateDir)
+	t.Setenv("BRIG_GATEWAY_DIR", t.TempDir())
+	boots := []byte(`{"` + managedSandbox + `":{"bootedAt":"` + testBoot.Format(time.RFC3339Nano) + `"}}`)
+	if err := os.WriteFile(filepath.Join(m.stateDir, "boots.json"), boots, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal(t, m.stateDir, managedSandbox, m.deployment)
+	rt := &opsRuntime{kind: "hull", keeps: managedSandbox, listed: stateRunning, refusal: errors.New("busy")}
+	m.cfg.runtime = func() (sandboxRuntime, error) { return rt, nil }
+	m.cfg.boots, m.cfg.contain.boot = bootRecords, nil
+	// The agent's own remove, through wrap, in place of the recorder.
+	m.cfg.contain.remove = nil
+	var kills atomic.Int32
+	m.cfg.contain.kill = func(string) readBack { kills.Add(1); return readBack{State: stateStopped, Confirmed: true} }
+
+	remove, _ := m.managedCommand(cid("c1"), hoststmt.ManagedRemove)
+	m.deliver(remove)
+	stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox})
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool { return len(m.results()) == 1 })
+	if ok {
+		m.deliver(delivered("k1", stmt, m.signer.Sign(stmt)))
+		ok = waitFor(t, func() bool { return len(m.results()) == 2 })
+	}
+	cancel()
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("results = %+v, want the remove and the kill answered\n%s", m.results(), m.out)
+	}
+	if r := m.results()[0]; r.id != cid("c1") || r.payload.Confirmed || !strings.Contains(r.payload.Detail, "still there after the remove") {
+		t.Errorf("the remove was answered %s, want unconfirmed", r.raw)
+	}
+	if r := m.results()[1]; kills.Load() != 1 || !r.payload.Confirmed || r.payload.Result.Refused != "" {
+		t.Errorf("%d kills ran, answered %s, want one, confirmed", kills.Load(), r.raw)
 	}
 }

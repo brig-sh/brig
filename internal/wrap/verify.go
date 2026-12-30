@@ -379,7 +379,7 @@ func (c *Config) verifyBootAssets() error {
 	// bundle in the registry lists neither. Its release's signed record does,
 	// and checkBootDigests checks that once the files are resolved, so a
 	// signature on the boot bundle has nothing to say here.
-	// The bundle runs on Linux alone, under nerdctl or under hull on Linux. On
+	// The bundle runs on Linux alone, under hull on Linux. On
 	// any other runtime, hull on macOS among them, a SHA256SUMS alone in a
 	// named directory is somebody's build, or hull's own record beside what it
 	// fetched, and gets the boot bundle's check. The runtime says which it is:
@@ -740,7 +740,7 @@ func (c *Config) bootDigestsUnread(assets runtime.BootAssets, bundle string, cau
 //
 // brig cannot tell that launcher's directory from anyone else's once it keeps
 // no record, so the note is about the launcher, and only a named directory on
-// a runtime that boots the bundle's files gets it: nerdctl, or hull on Linux.
+// a runtime that boots the bundle's files gets it: hull on Linux.
 // On hull on macOS the bundle plays no part, and a note about it sent a Mac
 // user who named a build of their own looking in the wrong place.
 func (c *Config) linuxBundleNote(assets runtime.BootAssets) string {

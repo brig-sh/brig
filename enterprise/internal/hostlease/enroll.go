@@ -196,6 +196,18 @@ const (
 	ContainDeclined = "declined"
 )
 
+// Runnable reports whether a run on the machine machineID can ask for a lease
+// with r. A run gets none with a revoked record or a managed host's, and
+// Decide refuses one pinned to another signing algorithm or made on another
+// machine. An empty machineID, one that could not be read, skips the machine
+// check, as Decide does.
+func (r HostRecord) Runnable(machineID string) bool {
+	if r.Revoked || r.Managed || r.Algorithm() != compsig.Algorithm {
+		return false
+	}
+	return machineID == "" || CheckMachine(r.MachineID, machineID) == nil
+}
+
 // Algorithm is the signing algorithm the record pinned, with an empty field
 // read as ed25519.
 func (r HostRecord) Algorithm() string {
@@ -234,8 +246,8 @@ type enrollResponse struct {
 		// the person is in no team.
 		Teams      []string `json:"teams"`
 		ReportOnly bool     `json:"report_only"`
-		// Environment is sent for a managed host only.
-		Environment string `json:"environment"`
+		// Environment is kept for a managed host only.
+		Environment environmentName `json:"environment"`
 	} `json:"connector"`
 	HostKey string `json:"host_key"`
 	// Capabilities is what the deployment grants this host, as a lease names
@@ -247,6 +259,38 @@ type enrollResponse struct {
 		Algorithm string `json:"algorithm"`
 		PublicKey string `json:"public_key"`
 	} `json:"signing"`
+}
+
+// environmentName is the name of a connector's environment. The server sends
+// the environment as an object, of which Brig keeps the name, or as null for a
+// connector that has none. A plain string is read as the name, so an answer in
+// that older form still enrolls the host.
+type environmentName string
+
+// errEnvironmentShape is the error of an environment that is neither an
+// object with a string name, a string nor null. Whether encoding/json adds the
+// field's path to an error a custom decoder returns depends on the Go release,
+// so record names the field itself when it sees this error.
+var errEnvironmentShape = errors.New("the environment has the wrong type")
+
+func (n *environmentName) UnmarshalJSON(data []byte) error {
+	if len(data) != 0 && data[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return errEnvironmentShape
+		}
+		*n = environmentName(s)
+		return nil
+	}
+	// A null leaves env empty, and any other type is an error of its own.
+	var env struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		return errEnvironmentShape
+	}
+	*n = environmentName(env.Name)
+	return nil
 }
 
 type errorResponse struct {
@@ -388,9 +432,23 @@ func (e enrollment) post(ctx context.Context, deps Deps, d nofireauth.Deployment
 func (e enrollment) record(deps Deps, d nofireauth.Deployment, raw []byte, managed bool) (HostRecord, error) {
 	var r enrollResponse
 	if err := json.Unmarshal(raw, &r); err != nil {
-		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid JSON", d)
+		// The text of a type error can quote the answer, which holds the host
+		// key, so only the name of the field is shown.
+		var te *json.UnmarshalTypeError
+		switch {
+		case errors.Is(err, errEnvironmentShape):
+			return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not the expected shape: the field connector.environment has the wrong type", d)
+		case !errors.As(err, &te):
+			return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid JSON", d)
+		case te.Field == "":
+			return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not the expected shape", d)
+		}
+		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not the expected shape: the field %s has the wrong type", d, te.Field)
 	}
 	pub, err := checkAnswer(r)
+	if err == nil && managed && r.Connector.Environment == "" {
+		err = errors.New("it names no environment")
+	}
 	if err != nil {
 		return HostRecord{}, fmt.Errorf("the enrollment answer of %s is not valid: %w", d, err)
 	}
@@ -415,7 +473,7 @@ func (e enrollment) record(deps Deps, d nofireauth.Deployment, raw []byte, manag
 	if managed {
 		// Only a managed record carries these, so a laptop's stored record
 		// stays byte for byte what it was.
-		rec.Managed, rec.Environment = true, r.Connector.Environment
+		rec.Managed, rec.Environment = true, string(r.Connector.Environment)
 	} else {
 		// A managed host has no owner, so it is in the one team its token
 		// names and keeps no list.

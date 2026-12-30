@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -746,6 +747,120 @@ func TestARunForAnotherDeploymentBeforeTheOpRunsStopsIt(t *testing.T) {
 	for _, r := range c.results() {
 		if r.id == "kill-a" && r.payload.Result.Refused != reasonUnknownSandbox {
 			t.Errorf("kill of brig-a: result %+v, want refused %s", r.payload, reasonUnknownSandbox)
+		}
+	}
+}
+
+// commandOf is findCommand over a journal that must read.
+func commandOf(t *testing.T, stateDir, deployment, id string) (CommandEntry, bool) {
+	t.Helper()
+	e, ok, err := findCommand(hostlease.ScanLines, stateDir, deployment, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, ok
+}
+
+// A read of the command journal that fails partway is an error, whether or not
+// a line before the failure matched: that line need not be the last.
+func TestTheCommandJournalReadErrorIsNotAnAbsence(t *testing.T) {
+	dir := t.TempDir()
+	add := func(outcome string) int64 {
+		t.Helper()
+		if err := appendCommand(dir, CommandEntry{Time: testNow, Deployment: testDeployment, ID: "c1", Outcome: outcome}); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(commandsJournal(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Size()
+	}
+	first := add(OutcomeRefused)
+	add(OutcomeConfirmed)
+	for _, keep := range []int64{0, first} {
+		scan, broken := partialScan(keep)
+		if e, ok, err := findCommand(scan, dir, testDeployment, "c1"); ok || !errors.Is(err, broken) {
+			t.Errorf("after %d bytes findCommand = %+v, %v, %v; want the read error", keep, e, ok, err)
+		}
+	}
+	if e, ok, err := LastCommand(dir, testDeployment, testNow); err != nil || !ok || e.Outcome != OutcomeConfirmed {
+		t.Errorf("LastCommand = %+v, %v, %v; want the last line", e, ok, err)
+	}
+	// A directory in the journal's place cannot be read, for root either.
+	if err := errors.Join(os.Remove(commandsJournal(dir)), os.Mkdir(commandsJournal(dir), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if e, ok, err := LastCommand(dir, testDeployment, testNow); ok || err == nil {
+		t.Errorf("LastCommand of an unreadable journal = %+v, %v, %v; want an error", e, ok, err)
+	}
+}
+
+// resultLog is a commandClient that keeps each result posted.
+type resultLog struct{ results []commandResult }
+
+func (r *resultLog) PollCommands(context.Context) ([]controlroom.Command, error) { return nil, nil }
+
+func (r *resultLog) PostCommandResult(_ context.Context, _ string, result any) error {
+	r.results = append(r.results, result.(commandResult))
+	return nil
+}
+
+// A kill or a credential revoke whose journal line cannot be read is neither
+// run nor answered, though it would verify, and nothing is journaled for it.
+// Delivered again once the journal reads, one done before gets its first
+// answer and a new one runs.
+func TestACommandIsNotDecidedWhenItsJournalCannotBeRead(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		for _, done := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/done %v", op, done), func(t *testing.T) {
+				e := newEnv(t)
+				pub, err := compsig.ParsePublicKey(e.signer.Public)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := "c1"
+				if !done {
+					id = "c2"
+				}
+				if err := appendCommand(e.stateDir, CommandEntry{Time: testNow, Deployment: e.deployment, ID: "c1",
+					Op: op, Sandbox: "brig-a", Outcome: OutcomeConfirmed, Detail: "stored"}); err != nil {
+					t.Fatal(err)
+				}
+				client, ran := &resultLog{}, 0
+				act := func() readBack { ran++; return readBack{State: stateStopped, Confirmed: true, Detail: "ran"} }
+				c := &commander{
+					client: client, stateDir: e.stateDir, deployment: e.deployment, pub: pub,
+					expect: hoststmt.CommandExpect{Connector: testConnector, MachineID: testMachine},
+					nonces: hoststmt.NewFileNonceStore(t.TempDir(), e.deployment),
+					now:    func() time.Time { return testNow }, logf: t.Logf,
+					live:   func(string) (time.Time, bool) { return testBoot, true },
+					boot:   func(string) bootInfo { return bootInfo{BootedAt: testBoot} },
+					bound:  func(string) (time.Time, bool) { return testBoot, true },
+					kill:   func(string) readBack { return act() },
+					revoke: func(string, string) readBack { return act() },
+				}
+				stmt := statement(t, map[string]any{"op": op})
+				cmd := delivered(id, stmt, e.signer.Sign(stmt))
+				c.scan, _ = partialScan(0)
+				c.handle(t.Context(), cmd)
+				if ran != 0 || len(client.results) != 0 {
+					t.Errorf("ran %d times and answered %+v with the journal unreadable, want neither", ran, client.results)
+				}
+				if _, entries := journalLines(t, e.stateDir); len(entries) != 1 {
+					t.Errorf("journal = %+v, want nothing new", entries)
+				}
+
+				c.scan = hostlease.ScanLines
+				c.handle(t.Context(), cmd)
+				wantRan, detail := 1, "ran"
+				if done {
+					wantRan, detail = 0, "stored"
+				}
+				if ran != wantRan || len(client.results) != 1 || !client.results[0].Confirmed || client.results[0].Detail != detail {
+					t.Errorf("then ran %d times and answered %+v, want %d and %q", ran, client.results, wantRan, detail)
+				}
+			})
 		}
 	}
 }

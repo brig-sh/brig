@@ -414,3 +414,35 @@ func TestEnrollConnectionFailureNamesNoToken(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// A run gets a lease only with a record it accepts: not revoked, not a managed
+// host's, pinned to the accepted algorithm and made on this machine. An id that
+// could not be read skips the machine check, as Decide does.
+func TestHostRecordRunnable(t *testing.T) {
+	ok := HostRecord{SigningAlgorithm: compsig.Algorithm, MachineID: "M1"}
+	for _, tc := range []struct {
+		name    string
+		edit    func(*HostRecord)
+		machine string
+		want    bool
+	}{
+		{"accepted", nil, "M1", true},
+		{"machine id not read", nil, "", true},
+		{"revoked", func(r *HostRecord) { r.Revoked = true }, "M1", false},
+		{"managed", func(r *HostRecord) { r.Managed = true }, "M1", false},
+		{"ed25519, empty field", func(r *HostRecord) { r.SigningAlgorithm = "" }, "M1", false},
+		{"another algorithm", func(r *HostRecord) { r.SigningAlgorithm = "ed25519" }, "M1", false},
+		{"another machine", nil, "M2", false},
+		{"a record with no machine id", func(r *HostRecord) { r.MachineID = "" }, "M1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := ok
+			if tc.edit != nil {
+				tc.edit(&r)
+			}
+			if got := r.Runnable(tc.machine); got != tc.want {
+				t.Errorf("Runnable(%q) = %v, want %v", tc.machine, got, tc.want)
+			}
+		})
+	}
+}

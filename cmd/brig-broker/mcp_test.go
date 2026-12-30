@@ -894,10 +894,8 @@ func TestMCPCallIsCutWhenTheGuestStopsReading(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the call to take its slot", func() bool { return rig.inFlight("brig-a") == 1 })
-	// The failed write closes the connection, and crypto/tls gives its
-	// close_notify alert 5 s of its own to go out to the guest that is not
-	// reading, so the slot comes back up to 5 s after the call timeout.
-	// Without the write deadline it never does.
+	// The failed write closes the connection, so the slot comes back after
+	// the call timeout. Without the write deadline it never does.
 	waitWithin(t, 10*time.Second, "the unread call's slot to be given back",
 		func() bool { return rig.inFlight("brig-a") == 0 })
 	g := guestClient(a.DivertSocket, internalA+":443", pool)
@@ -1164,7 +1162,5 @@ func TestRevokingMCPCutsACallTheGuestStoppedReading(t *testing.T) {
 	if _, err := rig.client.RemoveService(mcpKind, "brig-a"); err != nil {
 		t.Fatal(err)
 	}
-	// crypto/tls holds a cut connection for up to 5s to send close_notify,
-	// so the slot can come back a little after 5s.
 	waitWithin(t, 10*time.Second, "the revoked call's slot to be given back", func() bool { return rig.inFlight("brig-a") == 0 })
 }

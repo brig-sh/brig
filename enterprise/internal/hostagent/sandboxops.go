@@ -24,6 +24,9 @@ type sandboxOps struct {
 	rt    sandboxRuntime
 	rtErr error
 	logf  func(string, ...any)
+	// homes are the guest homes the agent keeps for the sandboxes it created.
+	// brig deletes only a home it chose itself, so remove deletes these.
+	homes sandboxHomes
 }
 
 // config is the wrap.Config brig stop and brig rm would build for sandbox,
@@ -43,14 +46,20 @@ func (o sandboxOps) config(sandbox string) (cfg *wrap.Config, rb readBack, ok bo
 }
 
 // stop stops the sandbox. One already stopped, or not there, confirms: that
-// is the end state a stop asks for.
-func (o sandboxOps) stop(sandbox string) readBack {
+// is the end state a stop asks for. last, when it is not nil, is asked just
+// before the stop, and a reason from it refuses the stop: see stillGone.
+func (o sandboxOps) stop(sandbox string, last func() string) readBack {
 	cfg, rb, ok := o.config(sandbox)
 	if !ok {
 		return rb
 	}
-	if rb, refused := elsewhere(cfg); refused {
+	if rb, refused := elsewhere(cfg, "stopped or removed"); refused {
 		return rb
+	}
+	if last != nil {
+		if why := last(); why != "" {
+			return readBack{State: stateUnknown, Detail: why}
+		}
 	}
 	return readBackStopped(o.rt, sandbox, cfg.Stop())
 }
@@ -59,14 +68,19 @@ func (o sandboxOps) stop(sandbox string) readBack {
 // lists it. One that was not there confirms, as brig rm forgets it. After a
 // remove that failed, a runtime that can say whether one sandbox exists is
 // asked that too: hull's list can leave stopped sandboxes out, and one still
-// there would read as gone.
-func (o sandboxOps) remove(sandbox string) readBack {
+// there would read as gone. last is as for stop.
+func (o sandboxOps) remove(sandbox string, last func() string) readBack {
 	cfg, rb, ok := o.config(sandbox)
 	if !ok {
 		return rb
 	}
-	if rb, refused := elsewhere(cfg); refused {
+	if rb, refused := elsewhere(cfg, "stopped or removed"); refused {
 		return rb
+	}
+	if last != nil {
+		if why := last(); why != "" {
+			return readBack{State: stateUnknown, Detail: why}
+		}
 	}
 	rmErr := cfg.Remove()
 	if cfg.HomeErr != nil {
@@ -94,7 +108,16 @@ func (o sandboxOps) remove(sandbox string) readBack {
 		}
 	}
 	rb = readBack{State: stateAbsent, Confirmed: true}
+	had, homeErr := false, error(nil)
+	if o.homes.dir != "" {
+		had, homeErr = o.homes.remove(sandbox)
+	}
 	switch {
+	case homeErr != nil:
+		o.logf("the guest home of %s could not be deleted: %s", sandbox, cleanReason(homeErr))
+		rb.Detail = "the sandbox is gone, but its guest home could not be deleted and stays on the host until the next create of that sandbox"
+	case rmErr != nil && had:
+		rb.Detail = "the sandbox is gone, and its guest home was deleted, but the runtime's remove failed: " + cleanReason(rmErr)
 	case rmErr != nil:
 		// The sandbox is gone, but wrap deletes the guest home only after a
 		// remove the runtime accepted. One that failed because the sandbox
@@ -109,20 +132,35 @@ func (o sandboxOps) remove(sandbox string) readBack {
 	return rb
 }
 
+// recordedElsewhere is why a create must not boot a sandbox of this name, or
+// "" when it may: the session index records the name on another runtime, or
+// in another containerd namespace or address. The agent's list does not show
+// that sandbox, and a boot would start a second guest on its home. With no
+// runtime to drive it says nothing, as the load refuses that itself.
+func (o sandboxOps) recordedElsewhere(sandbox string) string {
+	cfg, _, ok := o.config(sandbox)
+	if !ok {
+		return ""
+	}
+	rb, _ := elsewhere(cfg, "started")
+	return rb.Detail
+}
+
 // elsewhere is the read-back of a sandbox the session index records on a
 // runtime other than the agent's, or on the same kind in another containerd
 // namespace or address. It is asked before a stop or a remove, the first as
 // brig rm asks it and the second as brig ls does before it prunes: the
 // agent's runtime does not list such a sandbox, so a read-back would take it
-// as gone and confirm an op that did nothing while the sandbox still runs.
-// refused is false when the agent may act.
-func elsewhere(cfg *wrap.Config) (rb readBack, refused bool) {
+// as gone and confirm an op that did nothing while the sandbox still runs. A
+// create asks it too: see recordedElsewhere. undone is what the detail says
+// was not done. refused is false when the agent may act.
+func elsewhere(cfg *wrap.Config, undone string) (rb readBack, refused bool) {
 	if err := cfg.RuntimeRefusal(); err != nil {
 		return readBack{State: stateUnknown, Detail: cleanReason(err)}, true
 	}
 	kind := cfg.Runtime.Kind()
 	if slices.Contains(wrap.SandboxesOfOtherPlaces(kind, brigruntime.ContainerdPlace(kind)), cfg.VMName) {
-		return readBack{State: stateUnknown, Detail: "the sandbox is recorded in another containerd namespace or address; nothing was stopped or removed"}, true
+		return readBack{State: stateUnknown, Detail: "the sandbox is recorded in another containerd namespace or address; nothing was " + undone}, true
 	}
 	return readBack{}, false
 }

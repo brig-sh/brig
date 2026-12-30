@@ -79,6 +79,22 @@ type Config struct {
 	// already up, and nothing about the sandbox itself.
 	ExecUser string
 	ExecCwd  string
+	// ExecEnv is --pass-env of `brig sh`: names of variables in brig's own
+	// environment that the one command of this line gets, beside what the
+	// session binds. ExecEnvRefusal reads their values into execVars.
+	ExecEnv  []string
+	execVars []runtime.Var
+	// boundEnv are the names the profile and BRIG_FORWARD_ENV bind, before
+	// a route or a brokered secret took any of them out. A name that is here
+	// and not in Env is one brig keeps on the host for this run.
+	boundEnv []string
+	// hostKept are the variables of brig's own environment that hold what a
+	// route or a brokered secret took out, by the name the host has for them,
+	// which a profile can make another than the guest's. See hostNamesKept.
+	hostKept map[string]string
+	// githubKept is the route that keeps the GitHub token on the host, or ""
+	// when no route does or BRIG_FORWARD_GITHUB_TOKEN put the token back.
+	githubKept string
 
 	Workspace string
 	// EphemeralHome is set when brig chose Workspace because the run named
@@ -111,6 +127,10 @@ type Config struct {
 	Pull       string
 	Mem        int
 	CPUs       int
+	// bootMem and bootCPUs are the size a restart keeps from the sandbox it
+	// replaces, 0 for none. Apart from Mem and CPUs, which stay the size this
+	// run resolved: see keepRunningSize.
+	bootMem, bootCPUs int
 
 	// ReadyTimeout is how long to wait for the guest agent after the runtime
 	// reports the sandbox running. The two are not the same moment: the VMM
@@ -301,8 +321,10 @@ type Config struct {
 	// would have delivered them.
 	routeSkipped []string
 	// unreadSecrets are the secrets in routeSkipped that a credential source
-	// replaces. They are withheld from the guest and never read, so the
-	// store need not hold them. See sourceReplacedSecrets.
+	// replaces, or that only something not applied or a route that has ended
+	// names. They are withheld from the guest and never read, so the store
+	// need not hold them. See sourceReplacedSecrets and
+	// runRelaxation.reading.
 	unreadSecrets []string
 	// routeDecls are the profile's secret declarations before the routed
 	// ones were dropped, for the command a refusal of a missing one names.
@@ -357,6 +379,12 @@ type Config struct {
 	// mcpDeployment is the deployment the servers of the supplied set sign
 	// in at, as the set names it, or "". See PolicySet.Deployment.
 	mcpDeployment string
+	// relaxation is what applies to this run beside the supplied set for a
+	// while, or nil. See relaxation.go.
+	relaxation *runRelaxation
+	// bootAtLoad is the sandbox's boot record as Load read it, or the zero
+	// record. See lateRelaxationRefusal.
+	bootAtLoad BootRecord
 	// refusedProject is the remembered project projectRefused is about. See
 	// KeptProject.
 	refusedProject string
@@ -383,6 +411,8 @@ type Config struct {
 	policySourced bool
 	// bootedHook is the build's Booted, nil when it set none.
 	bootedHook func(BootedRun)
+	// ctx is the build's Ctx, nil when it set none. See ended.
+	ctx context.Context
 	// admitted is the digest of the approval the gate admitted this run of a
 	// target under, or "". See Admit.
 	admitted string
@@ -495,6 +525,12 @@ type Options struct {
 	// refused or failed before the boot. It must not fail the run, and is
 	// given the record even when brig could not write it. See BootedRun.
 	Booted func(BootedRun)
+	// Ctx, when set, ends a start that is still going when it ends: EnsureAgent
+	// and EnsureRunning boot nothing after that, stop waiting for the guest,
+	// deliver no credentials, install no plugin, and return its cause. They do
+	// not end a boot the runtime has begun, nor remove what they booted: that
+	// is the caller's to do, once they have returned.
+	Ctx context.Context
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
 	// BRIG_WORKSPACE do not apply to it, and Workspace must be empty. See
@@ -693,6 +729,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	}
 
 	bindings, envWarnings := envOverride(t.Env, env.Fields("FORWARD_ENV", nil))
+	declared, boundEnv := slices.Clone(bindings), bindingNames(bindings)
+	githubKept := ""
 
 	// The security switches are read strictly: an unrecognised value on any of
 	// them refuses the run rather than being guessed either way. strict marks
@@ -866,7 +904,16 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	// over is the supplied set over the run's own policies. The steps below
 	// may still take an MCP server of the set out of the run.
 	var over *overlay
+	// relax is what the set's relaxation, if any, lets apply to this run.
+	var relax *runRelaxation
+	bootAtLoad := BootRecords()[vmName]
 	if supplied != nil {
+		// The one restart that is known here: EnsureRunning restarts a
+		// sandbox that is up whenever the posture changed.
+		restarts := (&Config{netRecovery: netRecovery, netExplicit: netExplicit, recordedNet: recordedNet,
+			askedNetwork: network}).postureChanged()
+		relax = decideRelaxation(rt, vmName, supplied.Relaxation, bootAtLoad.Relaxation, restarts)
+		supplied = relax.withTools(supplied)
 		// A policy the caller resolved is the repository's unless its origin
 		// says it was read from the person's policy directory. Without a
 		// caller's set every policy was read from that directory here, and is
@@ -875,7 +922,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		if set != nil {
 			repo = func(i int) bool { return i >= len(policyOrigins) || !hostOrigin(policyOrigins[i]) }
 		}
-		l := lay(bound, policyOrigins, repo, supplied)
+		l := lay(bound, policyOrigins, repo, supplied, relax)
 		over = &l
 		if o.Verbosity >= Normal && over.note != "" {
 			Stderr.Say(over.note)
@@ -897,6 +944,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 			}
 			if why != "" {
 				over.dropMCP(func(string) bool { return true })
+				if relax != nil {
+					relax.tools = nil
+				}
 				if o.Verbosity >= Normal {
 					Stderr.Say(suppliedMCPNote(names, over.label) + " not applied: " + why)
 				}
@@ -967,6 +1017,14 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 					Stderr.Say(suppliedMCPNote([]string{name}, over.label) + " not applied: " + printable(why))
 				}
 			}
+			relax.withoutUnservedTools(mcpUnserved)
+		}
+	}
+	// Said only here, once it is known which servers of the set are served, so
+	// no tool is named as granted that the run does not have.
+	if o.Verbosity >= Normal {
+		for _, note := range relax.notes(vmName) {
+			Stderr.Say(note)
 		}
 	}
 	if over != nil {
@@ -1020,8 +1078,15 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 	if served || len(withheld) > 0 {
 		routeDecls = t.Secrets
 		brokered := brokeredSecrets(routes)
-		unreadSecrets = sourceReplacedSecrets(brokered, mcp, mcpCreds.Sources)
-		maps.Copy(brokered, brokeredMCPSecrets(mcp))
+		reading, ofMCP := brokeredSecrets(relax.reading(routes)), brokeredMCPSecrets(mcp)
+		unreadSecrets = sourceReplacedSecrets(reading, mcp, mcpCreds.Sources)
+		for name := range brokered {
+			// One a server names too was decided with the servers above.
+			if reading[name] == "" && ofMCP[name] == "" {
+				unreadSecrets = append(unreadSecrets, name)
+			}
+		}
+		maps.Copy(brokered, ofMCP)
 		for name, server := range withheld {
 			if _, read := brokered[name]; !read {
 				brokered[name] = server
@@ -1070,6 +1135,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		t, bindings, tokenWarnings = withoutGitHubToken(t, bindings, routes,
 			strict("FORWARD_GITHUB_TOKEN", false), env.setting("FORWARD_GITHUB_TOKEN"))
 		envWarnings = append(envWarnings, tokenWarnings...)
+		if api, git := githubRoutes(routes); !strict("FORWARD_GITHUB_TOKEN", false) {
+			githubKept = firstNonEmpty(git, api)
+		}
 	}
 	// A route of a Brigfile's policy that the supplied set's egress took out
 	// would have kept the host's GitHub token out of the guest. The token
@@ -1080,7 +1148,11 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		t, bindings, tokenWarnings = withoutUnappliedGitHubToken(t, bindings, over.github,
 			strict("FORWARD_GITHUB_TOKEN", false), env.setting("FORWARD_GITHUB_TOKEN"))
 		envWarnings = append(envWarnings, tokenWarnings...)
+		if !strict("FORWARD_GITHUB_TOKEN", false) {
+			githubKept = over.github
+		}
 	}
+	hostKept := hostNamesKept(declared, bindings, routeDecls, routeSkipped)
 	// Dropped here rather than only where the guest env is built, so the run's
 	// own reports -- the CREDENTIALS row, plan, info -- never name a variable
 	// the guest does not get. See projectVar.
@@ -1127,6 +1199,9 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		ReadyTimeout:   time.Duration(env.Int("READY_TIMEOUT", 30)) * time.Second,
 		Env:            bindings,
 		envWarnings:    envWarnings,
+		boundEnv:       boundEnv,
+		hostKept:       hostKept,
+		githubKept:     githubKept,
 		OpenStore:      openStore,
 		MacOSVersion:   macOSVersion,
 		GitConfig:      strict("GIT_CONFIG", false),
@@ -1163,6 +1238,8 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		mcpWhy:         mcpWhy,
 		mcpSupplied:    ofSet,
 		mcpDeployment:  mcpDeployment,
+		relaxation:     relax,
+		bootAtLoad:     bootAtLoad,
 		Verify:         verifyMode,
 		VerifyPolicy:   verifyPolicy(env),
 		RuntimePolicy:  runtimePolicy(env),
@@ -1182,6 +1259,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 		policyDocs:     bound,
 		policySourced:  o.PolicySource != nil,
 		bootedHook:     o.Booted,
+		ctx:            o.Ctx,
 	}
 	if strictErr != nil {
 		return nil, strictErr

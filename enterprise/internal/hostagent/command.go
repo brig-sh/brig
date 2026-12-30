@@ -76,6 +76,8 @@ type bootInfo struct {
 	// the mode (off, warn, require).
 	VerificationOutcome string
 	VerificationMode    string
+	// Relaxation is what a relaxation let the sandbox start with, or nil.
+	Relaxation *wrap.BootRelaxation
 }
 
 // commander takes the deployment's containment commands: it polls, verifies
@@ -85,6 +87,7 @@ type bootInfo struct {
 type commander struct {
 	client     commandClient
 	stateDir   string
+	scan       lineScan // reads the command journal
 	deployment string
 	pub        *compsig.PublicKey
 	expect     hoststmt.CommandExpect
@@ -104,10 +107,15 @@ type commander struct {
 	boot func(sandbox string) bootInfo
 	// bound reads the run journal afresh, just before an op runs, and
 	// reports the boot it binds the sandbox to for this deployment now.
-	bound  func(sandbox string) (time.Time, bool)
-	kill   func(sandbox string) readBack
-	revoke func(sandbox, issuedBy string) readBack
-	sleep  func(ctx context.Context, d time.Duration) bool
+	bound func(sandbox string) (time.Time, bool)
+	// created is asked for a sandbox that live does not hold, on a managed host
+	// alone and nil elsewhere: the boot of a running sandbox that the agent's own
+	// record of a create holds, while brig's boot records hold none. It then
+	// takes the place of the boot record, before the op too. See runsUnrecorded.
+	created func(sandbox string) (time.Time, bool)
+	kill    func(sandbox string) readBack
+	revoke  func(sandbox, issuedBy string) readBack
+	sleep   func(ctx context.Context, d time.Duration) bool
 }
 
 // run polls until ctx ends, commands are no longer permitted, or the
@@ -167,21 +175,69 @@ func (c *commander) run(ctx context.Context) {
 // checking it again would refuse its first nonce as replayed after a restart.
 // Any other command is verified, run when it passes, and journaled and
 // answered either way.
+//
+// When the journal cannot be read, whether the command was handled is not
+// known. It is then neither run nor answered, and the deployment delivers it
+// again.
 func (c *commander) handle(ctx context.Context, raw controlroom.Command) {
-	if prev, ok := findCommand(c.stateDir, c.deployment, raw.ID); ok && !decideAgain(prev, raw) {
-		c.post(ctx, raw.ID, resultOf(prev))
-		return
+	if res, ok := c.answer(raw); ok {
+		c.post(ctx, raw.ID, res)
 	}
-	entry := c.decide(raw)
-	if err := appendCommand(c.stateDir, entry); err != nil {
+}
+
+// answer is handle but for the post: it returns the result to post, so that a
+// caller can give up its locks first. ok is false when the journal could not
+// be read, and the command is then not answered.
+func (c *commander) answer(raw controlroom.Command) (res commandResult, ok bool) {
+	return c.answerAmended(raw, func(e CommandEntry) CommandEntry { return e })
+}
+
+// answerAmended is answer, but a command that the journal does not answer has
+// its line passed through amend: see decideAmended.
+func (c *commander) answerAmended(raw controlroom.Command, amend func(CommandEntry) CommandEntry) (res commandResult, ok bool) {
+	prev, seen, err := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
+	if err != nil {
+		c.logUnread(raw.ID, err)
+		return commandResult{}, false
+	}
+	if seen && !decideAgain(prev, raw) {
+		return resultOf(prev), true
+	}
+	return c.decideAmended(raw, amend), true
+}
+
+// decideAmended decides a command that the journal is known not to answer, and
+// passes its line through amend before it is journaled. It returns the result
+// to post. It does not read the journal, so a read that fails cannot keep a
+// command that has already ended a create from its answer.
+func (c *commander) decideAmended(raw controlroom.Command, amend func(CommandEntry) CommandEntry) commandResult {
+	entry := amend(c.decide(raw))
+	c.journal(entry)
+	c.logDecided(entry)
+	return resultOf(entry)
+}
+
+// journal writes the line of a decided command. One that cannot be written is
+// logged, and the command is answered all the same.
+func (c *commander) journal(e CommandEntry) {
+	if err := appendCommand(c.stateDir, e); err != nil {
 		c.logf("could not write the command journal: %s", cleanReason(err))
 	}
-	if entry.Outcome == OutcomeRefused {
-		c.logf("refused command %s (%s): %s", raw.ID, entry.Op, entry.Reason)
+}
+
+// logDecided says what was decided for a command.
+func (c *commander) logDecided(e CommandEntry) {
+	if e.Outcome == OutcomeRefused {
+		c.logf("refused command %s (%s): %s", e.ID, e.Op, e.Reason)
 	} else {
-		c.logf("ran command %s: %s %s, %s", raw.ID, entry.Op, entry.Sandbox, entry.Outcome)
+		c.logf("ran command %s: %s %s, %s", e.ID, e.Op, e.Sandbox, e.Outcome)
 	}
-	c.post(ctx, raw.ID, resultOf(entry))
+}
+
+// logUnread says that command id was left alone because the command journal
+// could not be read.
+func (c *commander) logUnread(id string, err error) {
+	c.logf("did not run command %s: could not read the command journal: %s", id, cleanReason(err))
 }
 
 // decideAgain reports whether a command refused before is decided again when it
@@ -203,6 +259,38 @@ func decideAgain(prev CommandEntry, raw controlroom.Command) bool {
 		return err == nil && peekClaim(stmt).Nonce != prev.Nonce
 	}
 	return false
+}
+
+// readOnlyNonces is a nonce store that records nothing, for a check of a
+// command that is decided for good later.
+type readOnlyNonces struct{ hoststmt.NonceStore }
+
+func (readOnlyNonces) Remember(string, time.Time) error { return nil }
+
+// mayAct reports whether raw is a command this host has yet to act on, for a
+// sandbox that began to be made at began: it verifies, was not answered
+// before, is no replay, and was not first issued for an earlier sandbox of the
+// name. It spends no nonce and writes nothing, as handle decides the command
+// again. A create is ended only on a command that passes, as one ended on a
+// command that is then refused would have been stopped by nobody.
+//
+// unread is the error of a journal that could not be read, which does not say
+// whether raw was answered before. raw is then judged without that: ending a
+// create that can be asked for again is safer than letting one boot that a
+// kill was for. The nonce of a command decided before still refuses the same
+// statement, and its first issue one that is for an earlier sandbox.
+func (c *commander) mayAct(raw controlroom.Command, began time.Time) (acts bool, unread error) {
+	prev, seen, unread := findCommand(c.scan, c.stateDir, c.deployment, raw.ID)
+	if unread == nil && seen && !decideAgain(prev, raw) {
+		return false, nil
+	}
+	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
+	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
+	if err1 != nil || err2 != nil {
+		return false, unread
+	}
+	cmd, err := hoststmt.Check(stmt, sig, c.pub, c.expect, c.now(), readOnlyNonces{c.nonces})
+	return err == nil && !wrongBoot(cmd, bootInfo{BootedAt: began}), unread
 }
 
 // resultOf is the result a journal line records. The first answer to a
@@ -266,6 +354,18 @@ func (c *commander) verifyAndRun(raw controlroom.Command) CommandEntry {
 	}
 	verified := claim{Op: cmd.Op, Sandbox: cmd.Sandbox, IssuedBy: cmd.IssuedBy, BootID: cmd.BootID, Nonce: cmd.Nonce}
 	owned, ok := c.live(cmd.Sandbox)
+	recorded := func() bool {
+		b := c.boot(cmd.Sandbox)
+		return !b.BootedAt.IsZero() && b.BootedAt.Equal(owned)
+	}
+	if !ok && c.created != nil {
+		if owned, ok = c.created(cmd.Sandbox); ok {
+			recorded = func() bool {
+				at, ok := c.created(cmd.Sandbox)
+				return ok && at.Equal(owned)
+			}
+		}
+	}
 	if !ok {
 		return refuse(reasonUnknownSandbox, "this host reports no such sandbox for this deployment", verified)
 	}
@@ -279,7 +379,7 @@ func (c *commander) verifyAndRun(raw controlroom.Command) CommandEntry {
 	// So the boot record and the run journal are both read again just before
 	// the op, and the op runs only on the boot the decision was made on, while
 	// the journal still binds it to this deployment.
-	if b := c.boot(cmd.Sandbox); b.BootedAt.IsZero() || !b.BootedAt.Equal(owned) {
+	if !recorded() {
 		return refuse(reasonUnknownSandbox, "the sandbox booted again, or its boot record went, after the command was checked", verified)
 	}
 	if at, ok := c.bound(cmd.Sandbox); !ok || !at.Equal(owned) {
@@ -368,6 +468,7 @@ func bootRecords() map[string]bootInfo {
 			ImageDigest:         rec.Image.Digest,
 			VerificationOutcome: rec.Image.Verification.Outcome,
 			VerificationMode:    rec.Image.Verification.Mode,
+			Relaxation:          rec.Relaxation,
 		}
 	}
 	return out

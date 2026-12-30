@@ -60,33 +60,30 @@ func pathWith(t *testing.T, kind string) {
 // on another, is refused before anything is touched. That runtime reports the
 // sandbox absent, and rm used to revoke its tokens and forget its session,
 // after which the next run there deleted the home under the VM still on it.
-// It is refused with that runtime off PATH too: BRIG_RUNTIME_BIN or a
-// profile's runtimeBin may still reach it, and its sandbox may still run.
+// brig no longer drives that runtime, and its sandbox may still run.
 func TestRemoveOnAnotherRuntimeTouchesNothing(t *testing.T) {
-	for _, onPath := range []string{"nerdctl", ""} {
-		home := sessionOn(t, "nerdctl")
-		pathWith(t, onPath)
-		var revoked []string
-		swap(t, &revokeRoutes, func(name string) error {
-			revoked = append(revoked, name)
-			return nil
-		})
-		rt := &otherKindRuntime{existsRuntime: &existsRuntime{listRuntime: absent()}, kind: "hull"}
-		err := removeSandbox(&wrap.Config{VMName: "brig-probe-x1", Runtime: rt}, "probe@x1", false)
-		var other *wrap.OtherRuntimeError
-		if !errors.As(err, &other) || other.Recorded != "nerdctl" {
-			t.Fatalf("PATH with %q: rm on hull: %v, want it refused as nerdctl's", onPath, err)
-		}
-		if len(revoked) != 0 || rt.removed || rt.stopped {
-			t.Errorf("PATH with %q: rm acted on a sandbox of another runtime: revoked %v, removed %v, stopped %v",
-				onPath, revoked, rt.removed, rt.stopped)
-		}
-		if got := wrap.WorkspaceOfSandbox("brig-probe-x1"); got != home {
-			t.Errorf("PATH with %q: rm forgot the session of a sandbox on another runtime: %q", onPath, got)
-		}
-		if _, err := os.Stat(filepath.Join(home, "work")); err != nil {
-			t.Errorf("PATH with %q: the guest home lost its work: %v", onPath, err)
-		}
+	home := sessionOn(t, "nerdctl")
+	pathWith(t, "")
+	var revoked []string
+	swap(t, &revokeRoutes, func(name string) error {
+		revoked = append(revoked, name)
+		return nil
+	})
+	rt := &otherKindRuntime{existsRuntime: &existsRuntime{listRuntime: absent()}, kind: "hull"}
+	err := removeSandbox(&wrap.Config{VMName: "brig-probe-x1", Runtime: rt}, "probe@x1", false)
+	var other *wrap.OtherRuntimeError
+	if !errors.As(err, &other) || other.Recorded != "nerdctl" {
+		t.Fatalf("rm on hull: %v, want it refused as nerdctl's", err)
+	}
+	if len(revoked) != 0 || rt.removed || rt.stopped {
+		t.Errorf("rm acted on a sandbox of another runtime: revoked %v, removed %v, stopped %v",
+			revoked, rt.removed, rt.stopped)
+	}
+	if got := wrap.WorkspaceOfSandbox("brig-probe-x1"); got != home {
+		t.Errorf("rm forgot the session of a sandbox on another runtime: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(home, "work")); err != nil {
+		t.Errorf("the guest home lost its work: %v", err)
 	}
 }
 
@@ -193,7 +190,7 @@ func TestListingUnderOneRuntimeKeepsAnothersSession(t *testing.T) {
 // it, as before. internal/wrap reads the index as each host on any host.
 func TestRemoveUnderHullOfASessionWithNoRecordedRuntime(t *testing.T) {
 	home := sessionOn(t, "")
-	pathWith(t, "nerdctl")
+	pathWith(t, "")
 	var revoked []string
 	swap(t, &revokeRoutes, func(name string) error {
 		revoked = append(revoked, name)
@@ -239,8 +236,12 @@ func TestTheCommandLineForgetsASessionOnAnotherRuntime(t *testing.T) {
 	var err error
 	captureStderr(t, func() { _, err = run2(t, []string{"rm", "faker@x1"}) })
 	var other *wrap.OtherRuntimeError
-	if !errors.As(err, &other) || !strings.Contains(err.Error(), "brig rm --forget") {
+	if !errors.As(err, &other) || !strings.Contains(err.Error(), "brig rm <ref> --forget") {
 		t.Fatalf("brig rm faker@x1 under hull: %v, want it refused as nerdctl's, naming --forget", err)
+	}
+	// No setting reaches a runtime brig no longer drives, so none is named.
+	if strings.Contains(err.Error(), "BRIG_RUNTIME") {
+		t.Errorf("the refusal names a BRIG_RUNTIME setting: %v", err)
 	}
 	if got := wrap.WorkspaceOfSandbox("brig-faker-x1"); got != "/ws/x1" {
 		t.Fatalf("the refused rm forgot the session: %q", got)

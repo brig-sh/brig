@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"github.com/brig-sh/brig/api/policy/v1alpha1"
 	"os"
@@ -116,6 +117,14 @@ type projectSessionAt struct {
 // not-found. A verb that reaches into the session says, in that not-found,
 // how to start one; stop and rm have no use for one that is not there.
 func findProjectSession(opts options, reaching bool) (projectSessionAt, error) {
+	return findProjectSessionFor(opts, reaching, false)
+}
+
+// findProjectSessionFor is findProjectSession, and with forgetting it carries
+// on with no runtime for a session the project index records, as rm --forget
+// does for a profile's. One the index does not record needs the runtime to
+// say whether its sandbox is there.
+func findProjectSessionFor(opts options, reaching, forgetting bool) (projectSessionAt, error) {
 	switch {
 	case opts.target == "":
 		return projectSessionAt{}, usagef("--target needs a target name")
@@ -148,7 +157,7 @@ func findProjectSession(opts options, reaching bool) (projectSessionAt, error) {
 	// one, and the profiles brig ships set none. So the runtime is the one
 	// on PATH, the one a run of the target uses.
 	rt, err := detectRuntimeFor(runtime.Preference{})
-	if err != nil {
+	if err != nil && !(forgetting && indexed && errors.Is(err, runtime.ErrNoRuntime)) {
 		return projectSessionAt{}, err
 	}
 	sayFallback(rt)
@@ -171,7 +180,7 @@ func findProjectSession(opts options, reaching bool) (projectSessionAt, error) {
 
 // projectLifecycle is `brig stop --target` and `brig rm --target`.
 func projectLifecycle(verb string, opts options, dryRun, forget bool) error {
-	at, err := findProjectSession(opts, false)
+	at, err := findProjectSessionFor(opts, false, forget)
 	if err != nil {
 		return err
 	}

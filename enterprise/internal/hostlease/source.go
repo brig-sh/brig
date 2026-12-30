@@ -94,6 +94,9 @@ type Runner struct {
 	// default is the one brig ls drives. It is asked only when the lease of
 	// the run carries a relaxation in force.
 	Runtime func() (any, error)
+	// EndRoute ends a route a relaxation let a sandbox start with; the default
+	// asks the credential broker of this host.
+	EndRoute func(sandbox, route string) error
 	// Now is the clock; the default is time.Now.
 	Now func() time.Time
 	// Out is where lines go; the default is os.Stderr.
@@ -104,6 +107,8 @@ type Runner struct {
 	// booted is each sandbox RecordBoot was told this process booted.
 	booted     map[string]bool
 	journalErr sync.Once
+	// elsewhere keeps the line about other enrollments to one per run.
+	elsewhere sync.Once
 }
 
 func (r *Runner) now() time.Time {
@@ -185,7 +190,7 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 			fmt.Fprintf(out, format+"\n", a...)
 		}
 	}
-	in, ok := r.gather(ctx, say)
+	in, ok := r.gather(ctx, run.Verbosity, say)
 	if !ok {
 		r.remember(Decision{Outcome: NotEnrolled})
 		return nil, nil
@@ -228,14 +233,18 @@ func (r *Runner) PolicySource(ctx context.Context, run wrap.PolicyRun) (*wrap.Po
 	// set, the approval of a target given under this enrollment would admit
 	// the same lease from the next one. It comes from the record, so an
 	// outage does not change it.
-	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}, Deployment: d.Deployment}, nil
+	return &wrap.PolicySet{Docs: []policy.Policy{p.Document}, Origins: []string{p.Origin()}, Deployment: d.Deployment,
+		Relaxation: r.runRelaxation(d, say)}, nil
 }
 
 // gather reads what Decide needs. It reports false when the host is not
 // enrolled with the deployment the person is signed in to, or the person is
 // not signed in: no opinion, and no lease request. It tells say when the host
-// record or the machine id could not be read.
-func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) (Input, bool) {
+// record or the machine id could not be read, and when the host is enrolled
+// with another deployment only. v is the verbosity of the run: a quiet one
+// would drop that last line, so it does not look for other enrollments, which
+// can wait on the keychain.
+func (r *Runner) gather(ctx context.Context, v wrap.Verbosity, say func(format string, a ...any)) (Input, bool) {
 	if r.Token == nil {
 		return Input{}, false
 	}
@@ -252,6 +261,9 @@ func (r *Runner) gather(ctx context.Context, say func(format string, a ...any)) 
 	}
 	rec, found, rerr := r.loadRecord(ctx, d)
 	if !found && rerr == nil {
+		if v >= wrap.Normal {
+			r.elsewhere.Do(func() { r.sayEnrolledElsewhere(ctx, d, say) })
+		}
 		return Input{}, false
 	}
 	if found && rec.Managed {
@@ -336,6 +348,56 @@ func (r *Runner) loadRecord(ctx context.Context, d nofireauth.Deployment) (rec H
 	return rec, err == nil, err
 }
 
+// sayEnrolledElsewhere prints one line when this host has no record for d and
+// is enrolled with another deployment. Without it, a person who signed in to
+// that one with a URL argument takes the run as under its lease. It only
+// reports: the run never asks the other deployment, since BRIG_NOFIRE_URL and
+// the default alone choose where a run sends a token.
+func (r *Runner) sayEnrolledElsewhere(ctx context.Context, d nofireauth.Deployment, say func(format string, a ...any)) {
+	others := r.enrolledElsewhere(ctx, d)
+	if len(others) == 0 {
+		return
+	}
+	say("brig: this host is not enrolled with %s, but it is enrolled with %s. This run asks for no lease and uses your local policies. %s selects the deployment",
+		d, strings.Join(others, ", "), nofireauth.EnvURL)
+}
+
+// enrolledElsewhere is the deployments other than d whose lease a run on this
+// host could ask for. The keychain names a host record by a hash, so the
+// records cannot be listed by deployment: the kept leases name the candidates,
+// and the host record of each one confirms it. An enrollment that never got a
+// lease is therefore missed. A record a run would get no lease with, or would
+// be refused with, is left out (HostRecord.Runnable). A failure to read leaves
+// a deployment out, and all the reads share one KeychainWait, so a slow
+// keychain does not hold the run once for each.
+func (r *Runner) enrolledElsewhere(ctx context.Context, d nofireauth.Deployment) []string {
+	ls, err := r.leases()
+	if err != nil {
+		return nil
+	}
+	readID := r.MachineID
+	if readID == nil {
+		readID = MachineID
+	}
+	mid, err := readID()
+	if err != nil {
+		mid = ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, KeychainWait)
+	defer cancel()
+	var others []string
+	for _, name := range ls.deployments() {
+		other, err := nofireauth.ParseDeployment(name)
+		if err != nil || other.String() == d.String() {
+			continue
+		}
+		if rec, found, err := r.loadRecord(ctx, other); err == nil && found && rec.Runnable(mid) {
+			others = append(others, nofireauth.CleanLine(rec.Deployment))
+		}
+	}
+	return others
+}
+
 func (r *Runner) openStore() func(context.Context) (Store, error) {
 	if r.OpenStore != nil {
 		return r.OpenStore
@@ -395,7 +457,24 @@ func (r *Runner) RecordBoot(run wrap.BootedRun) {
 	}
 	r.booted[run.Sandbox] = true
 	r.mu.Unlock()
-	r.record(run.Sandbox, run.Ref, run.Boot.Image.Digest, run.Boot.BootedAt)
+	r.record(run.Sandbox, run.Ref, run.Boot.Image.Digest, run.Boot.BootedAt, run.Boot.Relaxation)
+}
+
+// RecordManagedBoot appends the run journal line of a sandbox a managed
+// host's agent booted for a create. The line is the one brig run writes, so
+// the agent reads it back the same way. The agent makes no run decision: the
+// sandbox runs under p, the entry the create named, in the managed lease l.
+// A managed lease carries no relaxation, so none is looked up. Unlike
+// RecordBoot it returns the write error: without the line the agent would
+// not know the sandbox as this deployment's and would refuse a kill of it.
+func RecordManagedBoot(stateDir string, now time.Time, deployment string, l ManagedLease, p ManagedPolicy, run wrap.BootedRun) error {
+	e := NewJournalEntry(now, run.Sandbox, run.Ref, run.Boot.Image.Digest, Decision{
+		Outcome: Current, Deployment: deployment, Lease: &Lease{
+			ExpiresAt: l.ExpiresAt,
+			Policy:    &LeasePolicy{Scope: p.Scope, Revision: p.Revision, Empty: p.Empty},
+		}})
+	e.BootedAt = FormatBootedAt(run.Boot.BootedAt)
+	return AppendJournal(stateDir, e)
 }
 
 // RecordRun appends a line for a run about to attach to its sandbox. The line
@@ -412,7 +491,7 @@ func (r *Runner) RecordRun(run RunInfo) {
 	if booted {
 		return
 	}
-	r.record(run.Sandbox, run.Ref, r.bootDigest(run.Sandbox), time.Time{})
+	r.record(run.Sandbox, run.Ref, r.bootDigest(run.Sandbox), time.Time{}, nil)
 }
 
 // record appends the line of a run when the last decision let the run start,
@@ -421,8 +500,10 @@ func (r *Runner) RecordRun(run RunInfo) {
 // deployment, so the sandbox is no longer attributed to a deployment an
 // earlier run of the same name was for: a reporting agent attributes a sandbox
 // by the latest line that names it, and then only for the boot that line's
-// booted_at binds. It never fails the run: a write error is printed once.
-func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
+// booted_at binds. relaxed is what a relaxation let the boot have, or nil; its
+// routes are live when this is called. It never fails the run: a write error
+// is printed once.
+func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time, relaxed *wrap.BootRelaxation) {
 	d := r.Decision()
 	if d == nil || d.Outcome == Refused {
 		return
@@ -449,6 +530,9 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 			rel, rt = r.relaxation(dir, sandbox, *d)
 			if rel != nil {
 				e.RelaxationID = rel.ID
+			} else if relaxed != nil && len(relaxed.Routes) > 0 {
+				// The sandbox has its routes though its egress is the base.
+				e.RelaxationID = relaxed.ID
 			}
 		}
 		err = AppendJournal(dir, e)
@@ -456,7 +540,8 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 		// reads it always knows the sandbox may hold it: one that read its
 		// view before the line and then saw the relaxation end is told at
 		// its next step, and reverts it. A line that could not be written
-		// would leave the swap unknown to every agent, so there is no swap.
+		// would leave the swap unknown to every agent, so there is no swap,
+		// and settleRoutes ends the routes for the same reason.
 		switch {
 		case rel != nil && err != nil:
 			fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s because the run journal could not be written, so it runs under the base policy\n",
@@ -466,6 +551,9 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 				r.recheck(rt, sandbox, *d, rel)
 			}
 		}
+	}
+	if relaxed != nil && len(relaxed.Routes) > 0 {
+		r.settleRoutes(sandbox, *d, *relaxed, err == nil)
 	}
 	if err != nil {
 		r.journalErr.Do(func() {
@@ -492,6 +580,12 @@ func (r *Runner) record(sandbox, ref, digest string, bootedAt time.Time) {
 // that keeps the agent from starting, leaves no agent to do either, and the
 // relaxation would hold until not_after whatever the deployment decides. The
 // run stays on the base policy then.
+//
+// Each line says what this run did not apply. settleRoutes makes the same
+// checks of the kept lease and the agent, so where one of them fails it ends
+// the routes too, and the line names the whole run. It does not ask for the
+// runtime, so where only that is missing the routes stay in force, and the
+// line names the egress alone.
 func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, any) {
 	if d.Lease == nil || d.Lease.ActiveRelaxation(r.now()) == nil {
 		return nil, nil
@@ -525,7 +619,7 @@ func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, 
 	// its binary: the time between the line and the swap stays short.
 	rt, err := find()
 	if err != nil {
-		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s (%s), so it runs under the base policy\n",
+		fmt.Fprintf(r.out(), "brig: the relaxed egress of %s was not applied to %s by this run (%s)\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
 		return nil, nil
 	}
@@ -533,13 +627,15 @@ func (r *Runner) relaxation(stateDir, sandbox string, d Decision) (*Relaxation, 
 }
 
 // swap puts rel in force on sandbox through rt, after its journal line was
-// written. A runtime that cannot swap leaves the run on the base policy and
+// written. A runtime that cannot swap leaves the egress on the base policy and
 // says so: a run never gets relaxed egress the host could not revert. The
-// line then names a relaxation the sandbox does not hold, and the agent's
-// revert of it puts back the base the sandbox already has.
+// routes of rel do not need the swap and stay in force, so what is printed
+// names the egress alone. The journal line then names a relaxation whose
+// egress the sandbox does not hold, and the agent's revert of it puts back
+// the base the sandbox already has.
 func (r *Runner) swap(rt any, sandbox string, rel *Relaxation) bool {
 	if err := SwapRelaxation(rt, sandbox, rel); err != nil {
-		fmt.Fprintf(r.out(), "brig: the relaxation %s was not applied to %s (%s), so it runs under the base policy\n",
+		fmt.Fprintf(r.out(), "brig: the relaxed egress of %s was not applied to %s by this run (%s)\n",
 			nofireauth.CleanLine(rel.ID), sandbox, nofireauth.CleanLine(err.Error()))
 		return false
 	}

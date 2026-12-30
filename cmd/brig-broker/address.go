@@ -97,7 +97,8 @@ type registeredListener struct {
 
 // Accept returns the next connection from a registered peer. The arrival
 // check still runs on each request: a sandbox can be removed while its
-// connection stays open.
+// connection stays open. The connection is a guestConn, since TLS goes on top
+// of it.
 func (l registeredListener) Accept() (net.Conn, error) {
 	for {
 		c, err := l.Listener.Accept()
@@ -105,7 +106,7 @@ func (l registeredListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		if peer, ok := connPeer(c); ok && l.registered(peer.Addr().String()) {
-			return c, nil
+			return &guestConn{Conn: c}, nil
 		}
 		_ = c.Close()
 	}

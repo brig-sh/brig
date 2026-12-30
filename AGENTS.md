@@ -82,9 +82,8 @@ script/check-claims.sh
 
 The local gates cannot catch these:
 
-- **The real runtime.** The smoke test stubs `hull` (macOS) and `nerdctl`
-  (Linux). A change to how Brig invokes either one can pass every local gate
-  and still be wrong. If the change touches the run, exec or credential
+- **The real runtime.** The smoke test stubs `hull`. A change to how Brig
+  invokes it can pass every local gate and still be wrong. If the change touches the run, exec or credential
   path, say in the pull request whether you ran it with a real `brig run`.
   Do not claim that you did if you did not.
 - **The keychain.** On macOS, the tests of `internal/secret` use the real

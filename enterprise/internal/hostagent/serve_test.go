@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -37,11 +38,15 @@ type managedRoom struct {
 	lifetime time.Duration
 
 	mu     sync.Mutex
+	behind time.Duration // how far the deployment's clock is behind the host's
 	status int
 	body   string
 	hang   bool
 	caps   []string
 	asked  []time.Time
+	// policies, when set, is the policies of the lease answering the nth
+	// request, counted from 1; otherwise a lease carries none.
+	policies func(n int) []any
 }
 
 func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +76,12 @@ func (m *managedRoom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, m.body)
 		return
 	}
-	stmt := managedStatement(m.t, m.e, now, now.Add(m.lifetime), m.caps...)
+	policies := []any{}
+	if m.policies != nil {
+		policies = m.policies(len(m.asked))
+	}
+	issued := now.UTC().Add(-m.behind)
+	stmt := managedStatementWith(m.t, m.e, issued, issued.Add(m.lifetime), policies, m.caps...)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"statement": base64.StdEncoding.EncodeToString(stmt),
 		"signature": base64.StdEncoding.EncodeToString(m.e.signer.Sign(stmt)),
@@ -101,6 +111,12 @@ func (m *managedRoom) requests() int {
 // contain and manage, or caps when given, from issued to expires.
 func managedStatement(t *testing.T, e *env, issued, expires time.Time, caps ...string) []byte {
 	t.Helper()
+	return managedStatementWith(t, e, issued, expires, []any{}, caps...)
+}
+
+// managedStatementWith is managedStatement carrying policies.
+func managedStatementWith(t *testing.T, e *env, issued, expires time.Time, policies []any, caps ...string) []byte {
+	t.Helper()
 	if len(caps) == 0 {
 		caps = []string{"report", "contain", "manage"}
 	}
@@ -108,7 +124,7 @@ func managedStatement(t *testing.T, e *env, issued, expires time.Time, caps ...s
 		"type": hostlease.ManagedLeaseType, "account": "a", "connector": e.rec.ConnectorID,
 		"host": e.rec.Host, "machine_id": e.rec.MachineID,
 		"issued_at": issued.Format(time.RFC3339), "expires_at": expires.Format(time.RFC3339),
-		"capabilities": caps, "policy": nil, "policies": []any{},
+		"capabilities": caps, "policy": nil, "policies": policies,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +195,7 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.rec.Managed, s.rec.Contain = true, hostlease.ContainAccepted
 	s.save(t)
 	s.mr.e, s.mr.room = s.env, s.env.room(t)
-	// A managed host announces the same capabilities, none yet, on every poll.
+	// A managed host announces what it can load on every poll.
 	s.mr.room.pollWant = managedPollBody
 	s.cfg = s.config(s.srv, func() map[string]bool { return map[string]bool{} })
 	s.cfg.Now = s.clock.now
@@ -187,13 +203,11 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.cfg.serve, s.cfg.out = true, s.out
 	// A runtime the managed agent serves.
 	s.cfg.runtime = ofKind(s.cfg.runtime, "hull")
-	s.cfg.rootless = func() bool { return false }
 	return s
 }
 
-// managedPollBody is the body of every poll a managed host sends: it
-// announces no capability, as the agent runs no create yet.
-const managedPollBody = `{"wait_s":25}`
+// managedPollBody is the body of every poll a managed host sends.
+const managedPollBody = `{"wait_s":25,"capabilities":["sandbox_policy"]}`
 
 // agentRun is one agent running: done is closed when it ended, and err is
 // then what it returned.
@@ -327,6 +341,143 @@ func TestServeRenewsAtHalfLife(t *testing.T) {
 	}
 	cancel()
 	_ = ended(t, done)
+}
+
+// The half life is midway between when the host received the lease and when the
+// lease expires on the host's clock, so a host whose clock is ahead of the
+// server's does not find each fresh lease past its half life and ask again on
+// every tick. With an hour's lease and the clock 40 minutes ahead, the lease
+// expires on the host's clock after 20 minutes, and the agent asks after 10.
+func TestServeRenewsFromTheReceiptWhenTheHostClockIsAhead(t *testing.T) {
+	for _, c := range []struct {
+		ahead, renew time.Duration
+	}{
+		{20 * time.Minute, 20 * time.Minute},
+		{40 * time.Minute, 10 * time.Minute},
+	} {
+		t.Run(c.ahead.String(), func(t *testing.T) {
+			s := newServeEnv(t)
+			s.mr.behind = c.ahead
+			s.start(t)
+			// Two rounds: a renewed lease is counted from its own receipt.
+			for want := 1; want <= 2; want++ {
+				if !waitFor(t, func() bool { return s.count("renewed the managed lease") == want }) {
+					t.Fatalf("lease %d was not taken:\n%s", want, s.out)
+				}
+				s.clock.add(c.renew - time.Minute)
+				// Many ticks pass in this time, and none of them asks.
+				time.Sleep(50 * time.Millisecond)
+				if n := s.mr.requests(); n != want {
+					t.Fatalf("%d lease requests a minute before the renewal is due, want %d", n, want)
+				}
+				s.clock.add(time.Minute)
+			}
+			if !waitFor(t, func() bool { return s.mr.requests() == 3 }) {
+				t.Fatalf("%d lease requests, want 3:\n%s", s.mr.requests(), s.out)
+			}
+			if s.logged("the gate is closed") {
+				t.Errorf("the gate closed between two leases:\n%s", s.out)
+			}
+		})
+	}
+}
+
+// With the host's clock ahead by more than half the lifetime, the renewal is
+// still asked for while the lease is held, so the gate is open before the
+// request, while it is out and after it.
+func TestManagedLeaserKeepsTheGateOpenThroughARenewalWhenTheHostClockIsAhead(t *testing.T) {
+	s := newServeEnv(t)
+	s.mr.behind = 40 * time.Minute
+	var logs syncBuffer
+	ml := s.cfg.resolved().managedLeaser(s.leases, func(f string, a ...any) { fmt.Fprintf(&logs, f+"\n", a...) })
+	note := func() {
+		ml.mu.Lock()
+		defer ml.mu.Unlock()
+		ml.note(s.clock.now())
+	}
+	var during []bool
+	ml.deps.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		during = append(during, ml.usable(s.clock.now()))
+		if len(during) > 1 {
+			// The log would say here that the gate closed.
+			note()
+		}
+		return s.srv.Client().Transport.RoundTrip(r)
+	})}
+	step := func(after time.Duration, want int) {
+		t.Helper()
+		s.clock.add(after)
+		if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil {
+			t.Fatal(err)
+		}
+		if n := s.mr.requests(); n != want {
+			t.Fatalf("%d lease requests, want %d", n, want)
+		}
+		if !ml.usable(s.clock.now()) {
+			t.Fatal("the gate is closed after the step")
+		}
+	}
+	step(0, 1)
+	received := s.clock.now()
+	if due, expiry := ml.halfLife(), ml.kept.ExpiresAt; !due.Equal(received.Add(10*time.Minute)) || !due.Before(expiry) {
+		t.Errorf("the renewal is due %s after the receipt and the lease expires %s after it, want 10m and 20m",
+			due.Sub(received), expiry.Sub(received))
+	}
+	step(10*time.Minute-time.Second, 1)
+	step(time.Second, 2)
+	if len(during) != 2 || during[0] || !during[1] {
+		t.Errorf("the gate was open during each request: %v, want false for the first lease and true for its renewal", during)
+	}
+	if strings.Contains(logs.String(), "the gate is closed") {
+		t.Errorf("the gate closed in the renewal:\n%s", logs.String())
+	}
+}
+
+// The monotonic clock stands still while the host sleeps, so the renewal is due
+// by the wall clock alone. No test can suspend the host: this one checks that a
+// receipt read from a clock with a monotonic reading leaves none in the time
+// the renewal is due, as Before compares by the wall clock then.
+func TestManagedLeaserRenewsByTheWallClock(t *testing.T) {
+	s := newServeEnv(t)
+	s.clock.t = time.Now()
+	if !strings.Contains(s.clock.now().String(), " m=") {
+		t.Fatal("the clock carries no monotonic reading, so this test shows nothing")
+	}
+	ml := s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+		t.Fatalf("no lease opened the gate: %v", err)
+	}
+	if due := ml.halfLife().String(); strings.Contains(due, " m=") {
+		t.Errorf("the renewal is due at %s, which has a monotonic reading", due)
+	}
+}
+
+// A lease an earlier agent kept has no time of receipt, so the agent that
+// starts with it renews it at half its lifetime from when it was issued.
+func TestServeRenewsAKeptLeaseFromItsIssue(t *testing.T) {
+	s := newServeEnv(t)
+	a, cancel := s.start(t)
+	if !waitFor(t, func() bool { return s.logged("renewed the managed lease") }) {
+		t.Fatalf("no lease was taken at start:\n%s", s.out)
+	}
+	cancel()
+	if err := ended(t, a); err != nil {
+		t.Fatal(err)
+	}
+	s.clock.add(20 * time.Minute)
+	_, reqs := s.startNext(t)
+	if !waitFor(t, func() bool { return s.logged("the gate is open") }) {
+		t.Fatalf("the kept lease did not open the gate:\n%s", s.out)
+	}
+	s.clock.add(9 * time.Minute)
+	time.Sleep(50 * time.Millisecond)
+	if n := reqs.leases.Load(); n != 0 {
+		t.Errorf("%d lease requests 29 minutes after the issue, want 0", n)
+	}
+	s.clock.add(time.Minute)
+	if !waitFor(t, func() bool { return reqs.leases.Load() == 1 }) {
+		t.Errorf("%d lease requests 30 minutes after the issue, want 1:\n%s", reqs.leases.Load(), s.out)
+	}
 }
 
 // A 401 that refuses the key or a host_revoked marks the record revoked and
@@ -724,7 +875,7 @@ func TestServeExitsCleanlyOnSIGTERM(t *testing.T) {
 	live := func() map[string]bool { return map[string]bool{"brig-a": true} }
 	cfg := s.config(s.srv, live)
 	cfg.Now, cfg.LeaseDeps = s.cfg.Now, s.cfg.LeaseDeps
-	cfg.runtime, cfg.rootless = ofKind(cfg.runtime, "hull"), s.cfg.rootless
+	cfg.runtime = ofKind(cfg.runtime, "hull")
 	var killed bool
 	var mu sync.Mutex
 	cfg.contain.kill = func(string) readBack { mu.Lock(); killed = true; mu.Unlock(); return readBack{} }
@@ -748,3 +899,262 @@ func TestServeExitsCleanlyOnSIGTERM(t *testing.T) {
 		t.Errorf("the log does not say why it stopped:\n%s", s.out)
 	}
 }
+
+// A lease issued before the one held, as when a create's request is answered
+// before a renewal's but arrives after it, does not replace it: the narrower
+// lease issued later stays, on disk too, and the gate stays closed.
+func TestManagedLeaserKeepsTheLaterIssuedLease(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, func(string, ...any) {})
+	deps := hostlease.Deps{HTTP: s.srv.Client(), Now: s.clock.now}
+	wide, err := hostlease.FetchManagedLease(context.Background(), deps, s.rec)
+	if err != nil || !grantsAll(wide) {
+		t.Fatalf("the first lease: %v, grants all %v", err, grantsAll(wide))
+	}
+	s.clock.add(time.Minute)
+	s.mr.grant(hostlease.CapabilityReport, hostlease.CapabilityContain)
+	if _, err := ml.fetchNow(context.Background(), s.clock.now(), s.rec); err == nil {
+		t.Fatal("a lease without manage was taken as one that opens the gate")
+	}
+	ml.mu.Lock()
+	held := ml.keep(s.clock.now(), s.deployment, wide)
+	ml.mu.Unlock()
+	if grantsAll(held) || ml.usable(s.clock.now()) {
+		t.Error("the earlier, wider lease replaced the later, narrower one")
+	}
+	if l, err := s.leases.VerifiedManaged(s.rec, s.clock.now()); err != nil || l.Grants(hostlease.CapabilityManage) {
+		t.Errorf("the lease on disk grants %v (%v), want the narrower one", l.Capabilities, err)
+	}
+}
+
+// A renewal issued before the lease held, as after the deployment's clock
+// stepped back, is not kept, and the next one waits for the back-off rather
+// than for the next tick. The back-off grows while that goes on, and a lease
+// that is kept clears it.
+func TestManagedLeaserBacksOffAfterAnOlderRenewal(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	step := func(after time.Duration, want int, when string) {
+		t.Helper()
+		s.clock.add(after)
+		if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil {
+			t.Fatal(err)
+		}
+		if n := s.mr.requests(); n != want {
+			t.Fatalf("%d requests %s, want %d", n, when, want)
+		}
+	}
+	step(0, 1, "for the first lease")
+	first := ml.kept.IssuedAt
+	s.mr.mu.Lock()
+	s.mr.behind = 40 * time.Minute
+	s.mr.mu.Unlock()
+	step(31*time.Minute, 2, "at half life")
+	if !ml.kept.IssuedAt.Equal(first) || !ml.usable(s.clock.now()) {
+		t.Fatalf("the lease held was issued at %s, want the first one, at %s", ml.kept.IssuedAt, first)
+	}
+	step(time.Second, 2, "on the next tick")
+	step(renewRetryMin, 3, "once the back-off passed")
+	step(renewRetryMin, 3, "within the longer back-off")
+	step(renewRetryMin, 4, "once the longer back-off passed")
+
+	// What keep does alone: a lease it drops leaves the back-off as it was.
+	next, backoff := ml.nextTry, ml.backoff
+	older := ml.kept
+	older.IssuedAt = older.IssuedAt.Add(-time.Minute)
+	ml.mu.Lock()
+	ml.keep(s.clock.now(), s.deployment, older)
+	ml.mu.Unlock()
+	if !ml.nextTry.Equal(next) || ml.backoff != backoff || next.IsZero() {
+		t.Errorf("next try %s after %s, want %s after %s as before", ml.nextTry, ml.backoff, next, backoff)
+	}
+
+	s.mr.mu.Lock()
+	s.mr.behind = 0
+	s.mr.mu.Unlock()
+	step(4*renewRetryMin, 5, "once the deployment's clock is right")
+	if !ml.nextTry.IsZero() || ml.backoff != 0 || !ml.kept.IssuedAt.After(first) {
+		t.Errorf("next try %s after %s, want the new lease held with no back-off", ml.nextTry, ml.backoff)
+	}
+}
+
+// Each refusal that ends the agent closes the gate in memory at once, and a
+// lease the deployment signed before it that arrives after it is not taken,
+// in memory or on disk.
+func TestManagedLeaserHoldsNoLeaseAfterARefusal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		want error
+	}{
+		"revoked":     {`{"error":{"code":"host_revoked"}}`, hostlease.ErrRevoked},
+		"contained":   {`{"error":{"code":"host_revoked","reason":"contained"}}`, hostlease.ErrContained},
+		"key off":     {`{"error":{"code":"host_revoked","reason":"key_off"}}`, hostlease.ErrKeyOff},
+		"not managed": {`{"error":{"code":"forbidden"}}`, hostlease.ErrNotManagedHost},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newServeEnv(t)
+			ml := s.cfg.resolved().managedLeaser(s.leases, func(string, ...any) {})
+			ctx := context.Background()
+			if err := ml.step(ctx, s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+				t.Fatalf("the first step: %v, want an open gate", err)
+			}
+			s.clock.add(time.Minute)
+			late, err := hostlease.FetchManagedLease(ctx, ml.deps, s.rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.mr.answer(http.StatusForbidden, tc.body)
+			ml.askNow()
+			if err := ml.step(ctx, s.clock.now(), s.rec); !errors.Is(err, tc.want) {
+				t.Fatalf("step = %v, want %v", err, tc.want)
+			}
+			if _, have := ml.current(); have || ml.usable(s.clock.now()) {
+				t.Error("the lease from before the refusal is still held")
+			}
+			ml.mu.Lock()
+			held := ml.keep(s.clock.now(), s.deployment, late)
+			ml.mu.Unlock()
+			if _, have := ml.current(); have || grantsAll(held) || ml.usable(s.clock.now()) {
+				t.Error("a lease that arrived after the refusal opened the gate")
+			}
+			// A request the deployment answers with a lease is refused the
+			// same way.
+			s.mr.answer(0, "")
+			if _, err := ml.fetchNow(ctx, s.clock.now(), s.rec); err == nil {
+				t.Error("fetchNow returned a lease after the refusal")
+			}
+			if _, err := s.leases.VerifiedManaged(s.rec, s.clock.now()); !errors.Is(err, hostlease.ErrNoLease) {
+				t.Errorf("a managed lease is on disk after the refusal: %v", err)
+			}
+		})
+	}
+}
+
+// A refusal that ends the agent, met by a create's own lease request, closes
+// the gate at once, in memory and on disk, so a create queued behind it does
+// not boot before the main loop meets the refusal too.
+func TestManagedLeaserFetchRefusalClosesTheGate(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, func(string, ...any) {})
+	if _, err := ml.fetchNow(context.Background(), s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+		t.Fatalf("no lease opened the gate: %v", err)
+	}
+	s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	if _, err := ml.fetchNow(context.Background(), s.clock.now(), s.rec); !errors.Is(err, hostlease.ErrContained) {
+		t.Fatalf("err = %v, want the containment", err)
+	}
+	if ml.usable(s.clock.now()) {
+		t.Error("the gate is still open after the refusal")
+	}
+	if _, have := ml.current(); have {
+		t.Error("the lease from before the refusal is still held")
+	}
+	if _, err := s.leases.VerifiedManaged(s.rec, s.clock.now()); !errors.Is(err, hostlease.ErrNoLease) {
+		t.Errorf("the lease is still on disk: %v", err)
+	}
+}
+
+// A refusal met by a create's request, then a lease granted to the main loop,
+// as when an administrator released the host in between, ends the agent with
+// a status systemd restarts, rather than leave it running with its gate closed
+// for good.
+func TestManagedLeaserGrantedAfterARefusalRestarts(t *testing.T) {
+	s := newServeEnv(t)
+	ml := s.cfg.resolved().managedLeaser(s.leases, func(string, ...any) {})
+	s.mr.answer(http.StatusForbidden, `{"error":{"code":"host_revoked","reason":"contained"}}`)
+	if _, err := ml.fetchNow(context.Background(), s.clock.now(), s.rec); !errors.Is(err, hostlease.ErrContained) {
+		t.Fatalf("err = %v, want the containment", err)
+	}
+	s.mr.answer(0, "")
+	err := ml.step(context.Background(), s.clock.now(), s.rec)
+	if !errors.Is(err, errGrantedAfterRefusal) || errors.Is(err, ErrNoRestart) {
+		t.Errorf("step = %v, want an end that a restart fixes", err)
+	}
+	if ml.usable(s.clock.now()) {
+		t.Error("the gate opened after the refusal")
+	}
+}
+
+// hangingRenewal is a leaser that holds an open lease and whose renewal is
+// out, unanswered. It returns the channel the renewal's step answers on.
+func (s *serveEnv) hangingRenewal(t *testing.T) (ml *managedLeaser, stepped chan error, cancel context.CancelFunc) {
+	t.Helper()
+	s.cfg.LeaseDeps.LeaseTimeout = time.Minute
+	ml = s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	if err := ml.step(t.Context(), s.clock.now(), s.rec); err != nil || !ml.usable(s.clock.now()) {
+		t.Fatalf("no lease opened the gate: %v", err)
+	}
+	s.mr.mu.Lock()
+	s.mr.hang = true
+	s.mr.mu.Unlock()
+	s.clock.add(31 * time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	stepped = make(chan error, 1)
+	go func() { stepped <- ml.step(ctx, s.clock.now(), s.rec) }()
+	if !waitFor(t, func() bool { return s.mr.requests() == 2 }) {
+		t.Fatal("the renewal was not asked for")
+	}
+	return ml, stepped, cancel
+}
+
+// The gate and the lease held can be read while a renewal request hangs: a
+// kill, the poll loop and a create's lease read do not wait behind it.
+func TestManagedLeaserAnswersWhileARenewalHangs(t *testing.T) {
+	s := newServeEnv(t)
+	ml, stepped, cancel := s.hangingRenewal(t)
+	read := make(chan bool, 1)
+	go func() {
+		_, have := ml.current()
+		read <- have && ml.usable(s.clock.now())
+	}()
+	select {
+	case open := <-read:
+		if !open {
+			t.Error("the gate reads closed while the lease held is unexpired")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the gate could not be read while the renewal was out")
+	}
+	cancel()
+	if err := <-stepped; err != nil {
+		t.Errorf("step = %v", err)
+	}
+}
+
+// A renewal that fails after a create's request brought a lease meanwhile
+// leaves no back-off and no failure behind: the lease held is the new one.
+func TestManagedLeaserRenewalFailedBesideANewLease(t *testing.T) {
+	s := newServeEnv(t)
+	fetched := make(chan struct{})
+	// The renewal is answered 502, and only once the create has its lease.
+	s.cfg.LeaseDeps.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		<-fetched
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: http.NoBody, Request: r}, nil
+	})}
+	ml := s.cfg.resolved().managedLeaser(s.leases, t.Logf)
+	stepped := make(chan error, 1)
+	go func() { stepped <- ml.step(t.Context(), s.clock.now(), s.rec) }()
+	if !waitFor(t, func() bool { ml.mu.Lock(); defer ml.mu.Unlock(); return ml.loaded }) {
+		t.Fatal("the step did not begin")
+	}
+	l, err := hostlease.FetchManagedLease(t.Context(), hostlease.Deps{HTTP: s.srv.Client(), Now: s.clock.now}, s.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ml.mu.Lock()
+	ml.keep(s.clock.now(), s.deployment, l)
+	ml.mu.Unlock()
+	close(fetched)
+	if err := <-stepped; err != nil {
+		t.Fatal(err)
+	}
+	if ml.failing != "" || !ml.nextTry.IsZero() || !ml.usable(s.clock.now()) {
+		t.Errorf("failing %q, next try %v, want the new lease held with neither", ml.failing, ml.nextTry)
+	}
+}
+
+// roundTrip is a transport that is a function.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

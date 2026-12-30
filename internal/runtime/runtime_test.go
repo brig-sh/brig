@@ -218,15 +218,21 @@ func TestMergeEnvLastOneWins(t *testing.T) {
 	}
 }
 
-// The Linux sandbox is a microVM, not a namespace: the container goes to the
-// urunc shim unless someone deliberately asks for something else.
-func TestContainerdRuntimeDefaultsToUrunc(t *testing.T) {
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "")
-	if got := containerdRuntime(); got != "io.containerd.urunc.v2" {
-		t.Errorf("containerdRuntime() = %q, want the urunc shim", got)
+func TestWithDigest(t *testing.T) {
+	d := "sha256:" + strings.Repeat("a", 64)
+	cases := map[string]string{
+		"ghcr.io/brig-sh/x:arm64":     "ghcr.io/brig-sh/x@" + d,
+		"ghcr.io/brig-sh/x":           "ghcr.io/brig-sh/x@" + d,
+		"ghcr.io:443/brig-sh/x:arm64": "ghcr.io:443/brig-sh/x@" + d,
+		"repo@sha256:old":             "repo@" + d,
 	}
-	t.Setenv("BRIG_CONTAINERD_RUNTIME", "runc")
-	if got := containerdRuntime(); got != "runc" {
-		t.Errorf("override ignored: %q", got)
+	for in, want := range cases {
+		if got := withDigest(in, d); got != want {
+			t.Errorf("withDigest(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// An empty digest leaves the reference untouched.
+	if got := withDigest("ghcr.io/brig-sh/x:arm64", ""); got != "ghcr.io/brig-sh/x:arm64" {
+		t.Errorf("withDigest with no digest = %q, want the tag unchanged", got)
 	}
 }

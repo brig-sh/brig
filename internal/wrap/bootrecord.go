@@ -52,6 +52,16 @@ type BootRecord struct {
 	// Policies are the policies bound to the sandbox when it booted, in the
 	// order they were merged. Empty, never null, when none was.
 	Policies []BootPolicy `json:"policies"`
+	// Relaxation is what a relaxation of the supplied policy let the sandbox
+	// be booted with, and nil when there was none. A host agent ends its
+	// routes by it, and a later run goes by it for a sandbox that is up.
+	Relaxation *BootRelaxation `json:"relaxation,omitempty"`
+	// HomeChecks are the cloud identity checks the guest home passed before
+	// this boot: "aws" for a route that vends, "gcp" for a gcp route. A later
+	// run attaches past an identity in that home only when the check it would
+	// make was among them, since only then did the identity appear after the
+	// boot. See attachableHome.
+	HomeChecks []string `json:"homeChecks,omitempty"`
 }
 
 // BootImage is the guest image as it was checked and booted.
@@ -129,7 +139,9 @@ func (c *Config) bootRecord(now time.Time) BootRecord {
 			Digest:       c.BootDigest,
 			Verification: BootVerification{Mode: string(c.Verify), Outcome: "unchecked"},
 		},
-		Policies: policyDigests(c.policyDocs),
+		Policies:   policyDigests(c.policyDocs),
+		Relaxation: c.bootRelaxation(),
+		HomeChecks: c.homeChecks(),
 	}
 	if res := c.imageCheck; res != nil {
 		rec.Image.Verification.Outcome = outcomeWords[res.Outcome]
@@ -169,6 +181,7 @@ func (c *Config) recordBoot() BootRecord {
 	})
 	if err != nil {
 		c.warnf("could not record what %s was booted with: %v", c.VMName, err)
+		c.endUnrecorded()
 	}
 	return rec
 }

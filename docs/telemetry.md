@@ -44,7 +44,7 @@ asks it to run:
 | Host | What is sent |
 | --- | --- |
 | macOS | Brig's events, and hull's events for the sandboxes Brig runs |
-| Linux | Brig's events. `nerdctl` and `docker` send nothing |
+| Linux | Brig's events |
 
 No other call Brig makes to hull is counted: a reachability probe, a `ps`
 lookup and cleanup work send nothing. hull never sends a command event
@@ -174,8 +174,8 @@ tries again.
 A build of Brig with no endpoint, such as one from `go install`, sends
 nothing and queues nothing. `brig telemetry off` empties the queues.
 
-These are hull's files. On Linux, where hull does not run yet, Brig creates `~/.hull` for these files alone. Brig run
-under sudo with your HOME leaves no files there.
+These are hull's files. Brig run under sudo with your HOME leaves no files
+there.
 
 ## What an event carries
 
@@ -204,7 +204,7 @@ A command event also carries:
 | `error_class` | `credentials` | on a failure, one of `usage`, `not-found`, `runtime`, `verify`, `credentials`, `capability` and `other`: the classes of the [exit codes](cli.md), never the message |
 | `agent` | `claude-code` | a profile that Brig ships, by name. Any other profile is sent as `custom` |
 | `agent_hash` | `91805c9cfd386de4` | for a `custom` profile only: a salted hash of its name |
-| `runtime` | `hull` | the runtime Brig drove: `hull`, `nerdctl` or `docker` |
+| `runtime` | `hull` | the runtime Brig drove: `hull` |
 
 `agent_hash` lets one profile of your own be counted across machines without
 sending its name. The salt is in Brig's source, so anyone who guesses the name

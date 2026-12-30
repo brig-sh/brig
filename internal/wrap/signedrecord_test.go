@@ -16,9 +16,7 @@ import (
 // guest has. The boot bundle in the registry is not asked about.
 func macRecordRun(t *testing.T, mode verify.Mode, kernel []byte, blob string) (*Config, *resolvingRuntime, string) {
 	t.Helper()
-	c, rr, log := bundleRecordRun(t, mode, runtimeBundleDir(t, kernel), blob)
-	rr.kind = "hull"
-	return c, rr, log
+	return bundleRecordRun(t, bundleRuntime{kind: "hull"}, mode, runtimeBundleDir(t, kernel), blob)
 }
 
 // The macOS introspection package keeps a release's signed record beside its
@@ -131,8 +129,7 @@ func TestAnIncompleteRecordOnAMacHullGetsTheBootBundlesCheck(t *testing.T) {
 		if err := os.Remove(filepath.Join(filepath.Dir(assets.Kernel), missing)); err != nil {
 			t.Fatal(err)
 		}
-		c, rr, log := bundleRecordRun(t, verify.Require, assets, "ok")
-		rr.kind = "hull"
+		c, rr, log := bundleRecordRun(t, bundleRuntime{kind: "hull"}, verify.Require, assets, "ok")
 		registryServes(t, published())
 
 		err := c.EnsureRunning(creds.Set{})

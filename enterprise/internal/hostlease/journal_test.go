@@ -370,3 +370,40 @@ func TestScanReaderReturnsAReadErrorPartway(t *testing.T) {
 		})
 	}
 }
+
+// A line appended after one that was cut short is on a line of its own, so a
+// scan reads it, and what was there before it is untouched. An append to a
+// journal that is missing, empty or whole adds no blank line.
+func TestAppendLineAfterACutLine(t *testing.T) {
+	for name, tc := range map[string]struct {
+		before string
+		absent bool
+		want   string
+	}{
+		"missing":         {"", true, "{}\n"},
+		"empty":           {"", false, "{}\n"},
+		"whole":           {"a\n", false, "a\n{}\n"},
+		"cut short":       {"a\n{\"v\":", false, "a\n{\"v\":\n{}\n"},
+		"cut, first line": {"{", false, "{\n{}\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "j.jsonl")
+			if !tc.absent {
+				if err := os.WriteFile(path, []byte(tc.before), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			line := []byte("{}")
+			if err := AppendLine(path, line); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.ReadFile(path); string(got) != tc.want {
+				t.Errorf("journal = %q, want %q", got, tc.want)
+			}
+			last := ""
+			if _, err := ScanLines(path, 0, func(l []byte) bool { last = string(l); return true }); err != nil || last != "{}" {
+				t.Errorf("the last line reads as %q, %v; want {}", last, err)
+			}
+		})
+	}
+}

@@ -46,8 +46,12 @@ import (
 )
 
 const (
-	// MaxSpool is the most of the output out.log holds.
-	MaxSpool = 16 << 20
+	// MaxSpool is the most of the output out.log holds. The agent streams the
+	// output from there, and the Control Room keeps at most 64 MiB of a
+	// stream, so a smaller spool would cut a stream short of that. It is also
+	// the disk that one command can take on the host until its directory is
+	// pruned.
+	MaxSpool = 64 << 20
 	// KillGrace is how long the supervisor waits for ExecFunc to return once
 	// it has cancelled it.
 	KillGrace = 10 * time.Second
@@ -104,7 +108,8 @@ var errMarshal = errors.New("execsup: a value is written only to the supervisor'
 
 // ExecFunc runs the job's command and returns its exit code. It makes the
 // command's stdout and stderr both out, and ends the command when ctx is
-// cancelled. An error means the command could not be started.
+// cancelled. An error means the command was not started, whatever the state of
+// ctx: the outcome then says so, and not that a signal or the timeout ended it.
 type ExecFunc func(ctx context.Context, job Job, out *os.File) (exitCode int, err error)
 
 func (j Job) validate() error {
@@ -242,18 +247,31 @@ func Start(dir string, job Job, argv []string) error {
 // value: without PATH, HOME, TMPDIR or XDG_RUNTIME_DIR it cannot find itself,
 // its store or its sockets, and a job's GUEST_DIR=/usr is in most PATHs. Such
 // a value was in the agent's environment already, and the supervisor's is no
-// wider than that. A runtime's own settings, such as HULL_BOOT_ASSETS or
-// CNI_PATH, are not among them: a job that names one, or holds a value found in
-// it, drops it, and the runtime then uses its default.
+// wider than that. The names that say which containerd holds the sandbox stay
+// too: see selectsContainerd. A runtime's other settings, such as
+// HULL_BOOT_ASSETS or CNI_PATH, are not among them: a job that names one, or
+// holds a value found in it, drops it, and the runtime then uses its default.
 func launchEnv(environ []string, job Job) []string {
 	var env []string
 	for _, kv := range environ {
 		name, val, _ := strings.Cut(kv, "=")
-		if runtime.ReadsForItself(name) || !holdsVar(name, val, job.Env) {
+		if runtime.ReadsForItself(name) || selectsContainerd(name) || !holdsVar(name, val, job.Env) {
 			env = append(env, kv)
 		}
 	}
 	return env
+}
+
+// selectsContainerd reports whether a variable of this name says which
+// containerd, namespace or rootless state the runtime uses. Without the
+// agent's own setting the runtime would use its default, and run the command
+// in a sandbox of the same name there, which the agent never checked.
+func selectsContainerd(name string) bool {
+	switch name {
+	case "CONTAINERD_NAMESPACE", "CONTAINERD_ADDRESS", "ROOTLESSKIT_STATE_DIR":
+		return true
+	}
+	return false
 }
 
 func holdsVar(name, val string, vars []Var) bool {
@@ -344,6 +362,7 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	if sctx.Err() != nil {
 		// Stopped before the command began, so it never begins: a runtime
 		// may start it whatever the state of its context.
+		execErr = context.Cause(sctx)
 		close(done)
 	} else {
 		go func() {
@@ -366,7 +385,9 @@ func Run(ctx context.Context, dir string, stdin io.Reader, exec ExecFunc) error 
 	}
 	// inTime, code and execErr are read only when exec has returned.
 	switch {
-	case ended && inTime && execErr != nil:
+	case ended && execErr != nil:
+		// Also when a stop came first: recorded as killed, a command that
+		// never ran would be answered as one that did.
 		out.ExitCode, out.Failure = -1, failNotStarted
 	case ended && inTime:
 		out.ExitCode = code

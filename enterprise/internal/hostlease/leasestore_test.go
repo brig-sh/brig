@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -213,6 +214,28 @@ func TestLeaseStoreForget(t *testing.T) {
 	}
 	if err := st.Forget(testDeployment); err != nil {
 		t.Errorf("a second Forget: %v", err)
+	}
+}
+
+// A lease file is named by the hash of its deployment. One that names another
+// deployment was planted or copied, and must not put that name in a run's line.
+func TestLeaseStoreDeploymentsSkipsAMisnamedFile(t *testing.T) {
+	st := NewLeaseStore(t.TempDir())
+	const kept, planted = "https://one.example", "https://planted.example"
+	for _, d := range []string{kept, planted} {
+		if err := st.Accept(d, Lease{Signed: Signed{Statement: []byte("s"), Signature: []byte("g"), KeyID: "k"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := st.deployments(); !slices.Equal(got, []string{kept, planted}) {
+		t.Fatalf("deployments = %q, want both before the rename", got)
+	}
+	// The same bytes under the name of a third deployment's file.
+	if err := os.Rename(st.path("lease", planted), st.path("lease", "https://third.example")); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.deployments(); !slices.Equal(got, []string{kept}) {
+		t.Errorf("deployments = %q, want only %q", got, kept)
 	}
 }
 

@@ -570,9 +570,32 @@ func runLogin(out, ask io.Writer, d nofireauth.Deployment, src nofireauth.URLSou
 	if held == nil {
 		// brig login only: a sign-in that a run started for itself does not
 		// stop to enroll the host.
-		enrollHost(ctx, out, d, t.AccessToken, trust)
+		enrolled := enrollHost(ctx, out, d, t.AccessToken, trust)
+		if src == nofireauth.FromArg {
+			sayOthersUse(out, d, enrolled)
+		}
 	}
 	return nil
+}
+
+// sayOthersUse says that the URL argument of brig login chose d for this login
+// alone, when the other commands resolve another deployment. Without the line a
+// person takes the login as the choice for runs too, and a run that asks
+// another deployment gets no lease from d. It says nothing when the other
+// commands resolve d too: BRIG_NOFIRE_URL names it, or it is the default and
+// BRIG_NOFIRE_URL is unset. A value that does not parse names
+// no deployment, so it gets the line. The advice to set BRIG_NOFIRE_URL needs
+// enrolled, that this login enrolled the host with d: otherwise a run that
+// asks d may get no lease, or be refused.
+func sayOthersUse(out io.Writer, d nofireauth.Deployment, enrolled bool) {
+	if used, _, err := nofireauth.ResolveDeployment("", os.Getenv(nofireauth.EnvURL)); err == nil && used.String() == d.String() {
+		return
+	}
+	fmt.Fprintf(out, "Other brig commands, runs included, use %s, else %s.", nofireauth.EnvURL, nofireauth.DefaultURL)
+	if enrolled {
+		fmt.Fprintf(out, " Set %s=%s for runs to ask this deployment for a lease.", nofireauth.EnvURL, d)
+	}
+	fmt.Fprintln(out)
 }
 
 // noticesFor is the Notices that writes to w: the shared one for the process's
@@ -769,18 +792,20 @@ func logoutCmd(out io.Writer, args []string) (err error) {
 	// record: it may be there and intact, and a managed host's. So nothing of
 	// the host is touched, no agent stopped and no lease deleted, and logout
 	// goes on with the sign-in, which the person asked to be rid of.
+	//
+	// A keyring that cannot be opened is no answer either. On a server it is
+	// often only out of this session's reach, with no session bus, while it
+	// holds a managed host's record. Taken as no record, logout wrote a stop
+	// marker, and brig host serve then exited for good.
 	var managed bool
 	var damaged, failed error
 	hosts, err := openHostStore()
 	switch {
 	case err == nil:
 		managed, damaged = managedRecord(hosts, d)
-		if hostlease.StoreFailed(damaged) {
+		if hostlease.StoreFailed(damaged) || errors.Is(damaged, hostlease.ErrNoKeychain) {
 			damaged, failed = nil, damaged
 		}
-	case errors.Is(err, hostlease.ErrNoKeychain):
-		// No keychain, so no record: the leases and the marker still go.
-		hosts = nil
 	default:
 		failed = err
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -161,7 +162,7 @@ func (c *Config) backendRefusal(hypervisor string) error {
 	// It failed at the boot bundle, after the verify and the fetch, as a
 	// refused verification, and named neither version (#791). The version is
 	// the one the run reads for PinsDigest anyway, so asking it here starts no
-	// process of its own. nerdctl is not asked.
+	// process of its own. A runtime that is not hull is not asked.
 	if err := runtime.CheckHull(c.Runtime); err != nil {
 		return err
 	}
@@ -186,9 +187,9 @@ func (c *Config) backendRefusal(hypervisor string) error {
 // --shared-dir in internal/runtime/hull.go). A unix socket is a host kernel
 // object, and a guest kernel that finds the socket file on such a mount has
 // nothing to connect to, so a guest there cannot reach a control socket
-// through its mount. nerdctl and docker bind-mount with -v, and a container
-// that shares the host kernel connects through a bind mount as the host
-// would. A runtime brig cannot name is held to the refusal.
+// through its mount. A runtime that bind-mounts them into a guest on the host
+// kernel would let it connect through the mount as the host would, so a
+// runtime brig cannot name is held to the refusal.
 func (c *Config) mountRefusal() error {
 	if c.Runtime != nil && c.Runtime.Kind() == "hull" {
 		return nil
@@ -213,8 +214,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return err
 	}
 	// Before every refusal below, and before the runtime is asked anything: a
-	// nerdctl with no configuration of the bundle's cannot reach its containerd,
-	// and that failure stops the run without naming the launcher.
+	// runtime with no configuration of the bundle's cannot reach its
+	// containerd, and that failure stops the run without naming the launcher.
 	c.warnBundleEnv()
 	// The first refusal. See sessionRefusal.
 	if err := c.sessionRefusal(); err != nil {
@@ -273,7 +274,10 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			}
 		}()
 	}
-	if err := c.PrepareWorkspace(); err != nil {
+	// A home that holds a cloud identity is refused here, before anything is
+	// written to it, unless the run may attach to the sandbox up on it. See
+	// attachableHome, and bootRefusal below for the run that boots after all.
+	if err := c.prepareWorkspace(c.attachableHome); err != nil {
 		return err
 	}
 	// Before the sandbox exists, not only before delivery: a container runtime
@@ -337,6 +341,21 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			}
 			return c.waitReady()
 		}
+		// The size the sandbox booted with, read once and only when something
+		// needs it: a run that names a size, or a restart, which keeps it.
+		// Reading it costs a runtime inspect that a plain reuse has no use for.
+		var size runtime.VM
+		sized := false
+		bootedSize := func() runtime.VM {
+			if !sized {
+				size, sized = c.runningSize(), true
+			}
+			return size
+		}
+		resize := ""
+		if c.asksSize() {
+			resize = c.sizeChange(bootedSize())
+		}
 		switch stale := c.projectShareStale(); {
 		case c.postureChanged() || c.networkStale():
 			if c.netRecovery == networkRecovered && !c.netExplicit {
@@ -349,7 +368,19 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// force on this sandbox -- and returning here would print a POLICY
 			// row for rules nothing is applying.
 			c.warnf("%s", c.networkRestart())
+		case resize != "":
+			// The size is fixed at boot too: no runtime brig drives resizes a
+			// live guest. Before the readiness wait, since a guest that is
+			// about to be replaced need not be waited for.
+			c.warnf("%s", notice.New(resize).
+				Note("a sandbox's size is fixed when it boots, so brig restarts it").
+				Note("%s", disconnects))
 		case !ready():
+			// A wait that ended with the run's context says nothing of the
+			// guest, so it is no reason to restart it.
+			if err := c.ended(); err != nil {
+				return err
+			}
 			// A guest that cannot be reached has said nothing about its mount.
 			// Its log goes with the restart, so it is read here.
 			c.warnGuestLog()
@@ -375,6 +406,18 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 				Note("the directory was renamed or replaced, or the workspace changed").
 				Note("brig restarts it, and %s", disconnects))
 		default:
+			if err := c.lateRelaxationRefusal(); err != nil {
+				return err
+			}
+			// Kept, although the run asked for a size: the runtime could not
+			// say what the sandbox has, and a restart on a guess would
+			// disconnect its other sessions. The run says so rather than
+			// return as if the guest had the size it asked for.
+			if c.asksSize() {
+				if w := c.sizeUnread(bootedSize()); w != "" {
+					c.warnf("%s", w)
+				}
+			}
 			// The broker has to know the sandbox before its agent sends a
 			// request, and the tokens of this exec are minted here. With no
 			// route left, a policy was detached from the running sandbox,
@@ -430,8 +473,17 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 			// Delivered on this path too: the tmpfs dies with the sandbox but
 			// a running one may have been booted before the secret existed,
 			// and rewriting a file the agent already read is how a rotated
-			// credential reaches a live session.
+			// credential reaches a live session. As after a boot, a run told
+			// to end hands the guest none.
+			if err := c.ended(); err != nil {
+				return err
+			}
 			return c.deliverSecretFiles()
+		}
+		// Nor is a sandbox taken down for a boot that the run told to end will
+		// not make.
+		if err := c.ended(); err != nil {
+			return err
 		}
 		// Before the guest is touched: a restart brig makes on its own does
 		// not end the boot a revocation scoped to a boot was for. See
@@ -439,6 +491,21 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		if err := c.holdBootRevocation(); err != nil {
 			return err
 		}
+		// Whatever the restart is for, the boot below replaces this sandbox,
+		// and a figure the run did not ask for stays what it was.
+		c.keepRunningSize(bootedSize())
+	}
+	// This run boots the sandbox, so a relaxation decided for the boot that
+	// was up at Load is decided again, before anything reads the routes.
+	c.relaxForBoot()
+	// Every path from here boots, a first boot or the recreate of a running
+	// sandbox, and the new guest's SDK reads the home before the route,
+	// whoever wrote the identity there. prepareWorkspace let a home with one
+	// through for a sandbox that was up, and that sandbox may have stopped
+	// since. Refused before a running sandbox is stopped, so the sessions
+	// using it keep it.
+	if err := c.bootRefusal(); err != nil {
+		return err
 	}
 	// The boot this run replaces, read before its guest is removed. Another
 	// run of the name can boot and record its own boot before endOldBoot
@@ -483,6 +550,11 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// every non-nil return from verifyImage is a refusal to boot, never an
 		// incidental error, so the whole thing is the class.
 		return &VerifyRefusedError{Err: err}
+	}
+	// The image is resolved, and fetching the kernel below can take minutes.
+	noted := c.noteBootImage(time.Now())
+	if noted != nil {
+		c.progressf("could not record the image this run boots: %v", noted)
 	}
 	// And the kernel the sandbox boots, for a profile that boots a downloaded
 	// bundle rather than its own image. Checked here, beside the image, so the
@@ -585,6 +657,12 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		return err
 	}
 
+	// The last look before the boot: the checks above can take a while, and
+	// a run told to end meanwhile must leave nothing to clean up.
+	if err := c.ended(); err != nil {
+		return err
+	}
+
 	c.progressf("starting sandbox %s...", c.VMName)
 	// What a runtime that cannot mount after boot needs handed to it now
 	// instead. Empty for hull, which execs as root and does the three-phase
@@ -594,6 +672,7 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// that derives them, so the spec that boots and the spec that was checked
 	// before the boot cannot disagree about any of them.
 	check := c.backendSpec(hypervisor)
+	mem, cpus := c.bootSize()
 	spec := runtime.RunSpec{
 		Name:     check.Name,
 		Hostname: guestHostname(check.Name, ws.dir),
@@ -620,8 +699,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// what this line asked for: the record is the sandbox's, and the boot
 		// is where it is made true again after a gateway that forgot it.
 		Publish: check.Publish,
-		Mem:     c.Mem,
-		CPUs:    c.CPUs,
+		Mem:     mem,
+		CPUs:    cpus,
 		// The workspace first, which is the guest's home, then this run's
 		// project if it named one. The host's agent configuration is copied
 		// into the workspace rather than mounted, so it needs no share of its
@@ -652,8 +731,8 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		Progress: c.runtimeOutput(),
 		Notice:   c.runtimeNotice(),
 	}
-	// hull reports a pull, which nests in this phase. nerdctl does not, so its
-	// pull shows as the boot.
+	// hull reports a pull, which nests in this phase. A runtime that does not
+	// shows its pull as the boot.
 	end := c.phase("starting sandbox " + c.VMName)
 	err = c.Runtime.Run(spec)
 	end()
@@ -692,9 +771,22 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// still has this workspace, and the next command has to resolve the same one
 	// to find out.
 	c.rememberSession()
-	if !c.waitReady() {
+	answered := c.waitReady()
+	// Before the credentials: a run told to end hands the guest none.
+	if err := c.ended(); err != nil {
+		return err
+	}
+	if !answered {
 		c.warnGuestLog()
 		return fmt.Errorf("sandbox did not become ready; check '%s'", c.logHint())
+	}
+	// Housekeeping, so it never fails the run. Skipped when this boot is not in
+	// the record: the version it replaced would still read as the newest one,
+	// and the one before that could be what is booting now.
+	if noted == nil {
+		if err := c.removeOldImages(time.Now()); err != nil {
+			c.progressf("could not remove old versions of %s: %v", c.Image, err)
+		}
 	}
 	if c.Profile.IsGUI() {
 		focusWindow()
@@ -833,7 +925,17 @@ func (c *Config) warnBundleEnv() {
 		Do("or load the environment", ". "+env.File))
 }
 
-// waitReady waits for the in-guest agent.
+// ended is why the run must go no further, or nil while it may: the cause its
+// context ended with. A run given no context has nothing that ends it.
+func (c *Config) ended() error {
+	if c.ctx == nil {
+		return nil
+	}
+	return context.Cause(c.ctx)
+}
+
+// waitReady waits for the in-guest agent, until the run's context ends if it
+// has one.
 //
 // A running instance is not yet a reachable one: the runtime marks an
 // instance running as soon as the VMM process starts, while the guest agent
@@ -846,10 +948,10 @@ func (c *Config) waitReady() bool {
 	defer end()
 	deadline := time.Now().Add(c.ReadyTimeout)
 	for {
-		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}}) {
+		if c.Runtime.Probe(runtime.ExecSpec{Name: c.VMName, Cmd: []string{"/bin/true"}, Ctx: c.ctx}) {
 			return true
 		}
-		if time.Now().After(deadline) {
+		if c.ended() != nil || time.Now().After(deadline) {
 			return false
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -902,9 +1004,9 @@ func (c *Config) warnGuestLog() {
 	raw, rawErr := &tailBuffer{limit: guestLogBytes}, &tailBuffer{limit: guestLogBytes}
 	ctx, cancel := context.WithTimeout(context.Background(), guestLogTimeout)
 	defer cancel()
-	// The whole log, cut here: nerdctl 2.3.5's --tail 40 returned a fragment of
-	// the last line and lost the line that said why the guest died. That costs a
-	// long read on a sandbox that ran for days, and only on the way to a failure.
+	// The whole log, cut here: a runtime's own --tail 40 has returned a
+	// fragment of the last line and lost the line that said why the guest
+	// died. That costs a long read on a sandbox that ran for days, and only on the way to a failure.
 	// Best effort, since a runtime with no log leaves the message that follows as
 	// it was.
 	_ = c.Runtime.Logs(runtime.LogsSpec{Name: c.VMName, Tail: -1, Out: raw, Err: rawErr, Ctx: ctx})
@@ -913,10 +1015,10 @@ func (c *Config) warnGuestLog() {
 	if ctx.Err() != nil {
 		return
 	}
-	// The guest's console is the log's stdout on nerdctl, and virtiofsd and the
-	// monitor are its stderr. On hull, stderr is hull's own. Read together they
-	// interleave mid-line, and the runtime's words would read as the guest's, so
-	// each has its own heading. The deciding line can be in either.
+	// The guest's console is the log's stdout, and stderr is the runtime's
+	// own. Read together they interleave mid-line, and the runtime's words
+	// would read as the guest's, so each has its own heading. The deciding
+	// line can be in either.
 	c.warnLogLines("the log of the sandbox ends with", raw)
 	c.warnLogLines("the runtime's error output ends with", rawErr)
 }
@@ -1202,10 +1304,17 @@ func (c *Config) Stop() error {
 // instead of inheriting one chosen for a sandbox that no longer exists.
 //
 // The home is deleted only when the runtime removed the sandbox, because a
-// sandbox that is still there may still be using it. The index is pruned
-// either way, which is how hull releases the gateway address it hands out: the
-// entry describes a sandbox the user has asked to be rid of, and a removal
-// that failed is reported on its own.
+// sandbox that is still there may still be using it.
+//
+// A removal that failed and left the sandbox there keeps the index entry, the
+// slug claim, the published ports, the network record and the boot record. They
+// still describe that sandbox, and a host agent takes a sandbox as its own only
+// by its boot record: with the record gone, a kill of a sandbox that still runs
+// was refused as unknown.
+// The network record stays with the entry because an entry without one makes
+// the next flagless run ask the runtime, which may not be able to say.
+// They are kept, too, when the runtime cannot say whether the sandbox is
+// there; they go when it says that it is gone.
 //
 // A home that could not be deleted is reported in HomeErr, not as the error:
 // the sandbox is gone, and the next run of the session deletes what is left
@@ -1222,18 +1331,25 @@ func (c *Config) Remove() error {
 	if err == nil {
 		c.RemovedHome, c.HomeErr = DropEphemeralHome(c.VMName)
 	}
+	stays := err != nil && SandboxStays(c.Runtime, c.VMName)
 	// The index entries that name this sandbox: the workspace record and the
 	// slug claim. Both are idempotent. Removal clears them, and so does rm of
 	// a sandbox the runtime reports missing, which removes nothing but
 	// forgets the session it left behind.
-	ForgetSandbox(c.VMName)
-	ForgetSlugClaim(c.VMName)
-	// And what it published. A publication survives a stop and a recreate,
-	// because it belongs to the sandbox rather than to one run of it; this is
-	// the one place the sandbox itself goes away.
-	runtime.ForgetPublications(c.VMName)
-	runtime.ForgetBootedNet(c.VMName)
-	ForgetBoot(c.VMName)
+	if !stays {
+		ForgetSandbox(c.VMName)
+		// The claim of the session's name goes with the session: kept
+		// without it, another name of the same slug could take the sandbox
+		// and the home the session still holds.
+		ForgetSlugClaim(c.VMName)
+		// And what it published. A publication survives a stop and a
+		// recreate, because it belongs to the sandbox rather than to one run
+		// of it; this is the one place the sandbox itself goes away. One that
+		// stays goes on forwarding its ports, and brig ls must show them.
+		runtime.ForgetPublications(c.VMName)
+		runtime.ForgetBootedNet(c.VMName)
+		ForgetBoot(c.VMName)
+	}
 	// After the record goes, and only when the sandbox went: a person asked
 	// for this removal, so it ends the boot. See EndedBoot.
 	if err == nil {
@@ -1247,6 +1363,24 @@ func (c *Config) Remove() error {
 		_, _ = Revoke(c.VMName)
 	}
 	return err
+}
+
+// SandboxStays reports whether a sandbox the runtime failed to remove is to be
+// taken as still there. It is gone only when the runtime says so: Exists
+// answers no, or, for a runtime that cannot say for one sandbox, its list
+// answers without it. A runtime that cannot answer at all, as when it failed
+// the remove for the same outage, leaves the sandbox taken as there: its
+// records are kept, since a host agent takes a sandbox as its own only by its
+// boot record, and a record kept for a sandbox that is gone is dropped by the
+// next remove. The list alone is not enough, since hull's can leave a stopped
+// sandbox out.
+func SandboxStays(rt runtime.Runtime, vmName string) bool {
+	if ex, ok := rt.(runtime.Exister); ok {
+		held, err := ex.Exists(vmName)
+		return err != nil || held
+	}
+	list, err := rt.List()
+	return err != nil || slices.ContainsFunc(list, func(in runtime.Instance) bool { return in.Name == vmName })
 }
 
 // oldGuestGone answers the removal that clears the name before a boot, and
@@ -1414,6 +1548,10 @@ func bootRevocationText(r injector.Revocation) string {
 // ExecCwd and ExecUser are the line's own --workdir and --user. HOME and the rest
 // of the environment stay the profile's whichever user runs the command: the
 // line asked for another user, not for another session.
+//
+// execVars are the line's own --pass-env, after everything the session sets.
+// ExecEnvRefusal and execEnvCollision keep them from sharing a name with any
+// of it, so the order decides nothing.
 func (c *Config) execSpec(set creds.Set, argv []string, tty bool) runtime.ExecSpec {
 	cwd := c.GuestCwd
 	if c.ExecCwd != "" {
@@ -1425,7 +1563,7 @@ func (c *Config) execSpec(set creds.Set, argv []string, tty bool) runtime.ExecSp
 		Cwd:     cwd,
 		User:    c.ExecUser,
 		TTY:     tty,
-		Env:     c.guestEnv(set),
+		Env:     append(c.guestEnv(set), c.execVars...),
 		Counted: true,
 		Relay:   c.Relay,
 	}
@@ -1484,6 +1622,9 @@ func (c *Config) guestEnv(set creds.Set) []runtime.Var {
 // Exec hands the terminal to a command inside the sandbox. It does not return
 // on success.
 func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
+	if err := c.execEnvCollision(set); err != nil {
+		return err
+	}
 	return c.Runtime.Replace(c.execSpec(set, argv, tty))
 }
 
@@ -1493,6 +1634,9 @@ func (c *Config) Exec(set creds.Set, argv []string, tty bool) error {
 // Replace cannot. The spec is Exec's own, so the child inherits everything the
 // handover would have carried.
 func (c *Config) ExecAttached(set creds.Set, argv []string, tty bool) (int, error) {
+	if err := c.execEnvCollision(set); err != nil {
+		return 0, err
+	}
 	return c.Runtime.Attach(c.execSpec(set, argv, tty))
 }
 
@@ -1581,8 +1725,8 @@ func ShellCommandError(command []string) error {
 // Shell opens a login shell in the sandbox, or runs one command in it.
 //
 // tty is the caller's answer to GuestTTY. Shell used to force a guest terminal
-// on, which is right for the login shell and wrong for a command whose output
-// a script reads.
+// on, which is right for a login shell someone types into and wrong for a
+// command whose output a script reads, or a login shell that reads a script.
 func (c *Config) Shell(set creds.Set, command []string, tty bool) error {
 	if err := ShellCommandError(command); err != nil {
 		return err

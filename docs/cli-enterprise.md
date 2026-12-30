@@ -144,6 +144,18 @@ are still signed in. A host record that Brig cannot read is treated the same
 way, as it may be a managed host's. [`brig host leave`](#brig-host-leave)
 deletes a managed host's record.
 
+A `URL` argument chooses the deployment for that login only. When the other
+commands use another deployment, because `BRIG_NOFIRE_URL` names another one
+or is unset and the `URL` is not the default, `brig login` ends with a line
+that says which deployment they use:
+
+```
+Other brig commands, runs included, use BRIG_NOFIRE_URL, else https://my.nofire.ai. Set BRIG_NOFIRE_URL=https://nofire.example.com for runs to ask this deployment for a lease.
+```
+
+When this login did not enroll the host, as when enrollment was skipped or
+refused, the line ends after its first sentence.
+
 ## The host lease
 
 A host that `brig login` enrolled asks the deployment for a lease at the start
@@ -152,6 +164,25 @@ signed with the key Brig pinned at enrollment. It names this host and this
 machine, says when it was issued and when it expires, and may carry a policy
 from the organization. Brig checks the signature over the bytes it received,
 then the connector, the machine id and the times.
+
+The deployment that a run asks is `BRIG_NOFIRE_URL`, else
+`https://my.nofire.ai`, as for `brig login` with no argument. A login with a
+`URL` argument does not change it, and `brig login` then prints the line shown
+[above](#brig-login). If this host has no host record for the deployment that
+the run asks, the run asks for no lease and uses your local policies. When the
+host is enrolled with another deployment, the run says so in one line, which
+`-q` hides:
+
+```
+brig: this host is not enrolled with https://my.nofire.ai, but it is enrolled with https://nofire.example.com. This run asks for no lease and uses your local policies. BRIG_NOFIRE_URL selects the deployment
+```
+
+To run under the lease of that deployment, set `BRIG_NOFIRE_URL` to its URL.
+Brig finds the other deployments through the leases it keeps, so it prints no
+line for one that never gave this host a lease. It prints none for a record
+that a run could not use: one revoked by its deployment, a managed host's, one
+pinned to a signing algorithm this Brig does not accept, or one made on
+another machine.
 
 ### What Brig takes from a lease policy
 
@@ -165,9 +196,9 @@ Brig takes two keys from the policy in a lease, and drops the rest:
 | `routes`, and any other key | Drops it, and names it as not enforced. |
 
 An organization can give the agent your NOFire AI identity for the tools it
-lists. That is the one thing a lease adds to a run. It cannot add a route,
-bind a secret of your host or name an upstream, so every other credential the
-guest gets is still one you named for it. The presets a lease may name are a
+lists. That is the one thing the policy in a lease adds to a run. It cannot
+add a route, bind a secret of your host or name an upstream, so every other
+credential the guest gets is still one you named for it. The presets a lease may name are a
 list in Brig, and `nofire` is the only one on it.
 
 An `mcp` entry is taken only in this form, with no other key:
@@ -200,6 +231,19 @@ whose `mcp` entries were all dropped, binds nothing. It is like a lease with
 no policy, and leaves your local policies alone. A lease policy with only an
 `mcp` entry that Brig takes is a policy: its server applies.
 
+Beside the policy, a lease can carry a `relaxation`, which holds for a while
+and always has an `egress`. Brig takes two optional keys from it:
+
+| In the lease's `relaxation` | What Brig does |
+| --- | --- |
+| `routes`: sha256 digests of Brigfile routes | A route that the Brigfile of a run declares, and whose row of the run plan has one of these digests, applies until the relaxation's `not_after`. The lease carries no route: a digest that matches none in the Brigfile does nothing. |
+| `mcp_tools`: tool names, none with a `*` | Adds the tools to the lease's `nofire` server for the runs that start a sandbox while the relaxation is active. It adds no server to a lease that has none. |
+
+A digest of the block, `extras_digest`, covers the two lists. A list that does
+not match it, an entry of another form, or a relaxation with no `egress`
+refuses the whole lease. [Relaxing the
+egress](#relaxing-the-egress-brig-policy-relax) says how to ask for one.
+
 ### Your local policies under a lease
 
 The lease owns the egress of the run when it carries one, and each MCP preset
@@ -214,7 +258,7 @@ and the egress of a lease bounds what it asks the broker to reach.
 | Routes of a policy of yours on the host | Applied as in a run with no lease. The broker holds their secrets on the host. |
 | A passthrough route of a policy of yours on the host | Not applied when the egress of the lease reaches the route's host: under `default: allow`, or under an allow rule that covers the host. Brig names the route and the host, and the run starts. Applied otherwise. |
 | Other MCP servers of a policy of yours on the host | Applied as in a run with no lease, each with its own credential on the host. That includes a server that names a `url` on a host the lease's egress denies. |
-| Routes of a policy that a Brigfile declares | Not applied when the lease carries `egress`. Applied when it carries none. |
+| Routes of a policy that a Brigfile declares | Not applied when the lease carries `egress`, except a route that the lease's active relaxation lists. Applied when it carries none. |
 | MCP servers of a policy that a Brigfile declares | Not applied when the lease carries `egress`. A Brigfile declares a server through a preset, such as `preset: nofire`, and a preset server is left out like any other. Applied when the lease carries none, except a `nofire` server when the lease names that preset. |
 
 A policy is yours when Brig read it from your policy directory: one that the
@@ -421,7 +465,9 @@ If the sign-in has expired or the keychain does not answer, Brig sends no reques
 
 A lease that fails verification is never replaced by the kept one. A host that
 is not enrolled, or a person who is not signed in, gets the stock behavior and
-no output.
+no output, with one exception: a run on a host that is enrolled with another
+deployment prints the line shown in [The host lease](#the-host-lease), signed
+in or not.
 
 Brig also refuses a lease whose policy `head_seq` is lower than the highest one
 it accepted for that deployment and scope. At that same `head_seq`, it refuses
@@ -446,20 +492,43 @@ logout` deletes the lease and the floors of its deployment. It keeps
 ### Relaxing the egress: `brig policy relax`
 
 ```bash
-brig policy relax (--lift all | --allow-host HOST ... | --allow-cidr CIDR ...) [--ttl 1h] --reason TEXT [URL]
+brig policy relax [--lift all | --allow-host HOST ... | --allow-cidr CIDR ...]
+                  [--routes [--target T]] [--allow-tool NAME ...]
+                  [--ttl 1h] --reason TEXT [URL]
 brig policy relax status [ID] [URL]
 brig policy relax end [ID] [URL]
 ```
 
 `brig policy relax` asks the deployment this host is enrolled with to relax
-the egress of the lease policy for a while. `--lift all` lifts the egress
-rules; each `--allow-host` or `--allow-cidr` allows one more destination.
+the lease policy for a while. Give at least one flag of egress, `--routes` or
+`--allow-tool`. `--lift all` lifts the egress rules; each `--allow-host` or
+`--allow-cidr` allows one more destination.
 `--ttl` is from 1m to 8h, 1h when omitted. `--reason` is required, at most 500
 bytes. The command prints the relaxation id and the policy invocation id, then
 asks for the decision every 5 seconds and prints it. Ctrl-C stops the waiting
 and leaves the request filed.
 
-`brig policy relax status` shows a relaxation, and `brig policy relax end`
+`--routes` asks for the routes that the lease's egress leaves out of a run:
+those of the policies that the target declares in the Brigfile of the current
+directory. `--target` names the target. Without it, Brig takes the Brigfile's
+`defaultTarget`. Brig prints each route it asks for and sends its row, as the
+run plan describes it, with the sha256 digest of that row. The row also has
+`routeDigest`, a sha256 digest of the whole route with its preset applied,
+which the run plan does not print. Brig refuses the request, and sends
+nothing, when:
+
+- a route vends cloud keys, as the `aws` preset does. The guest would hold
+  keys with an expiry of their own, which can outlive the relaxation
+- a route has a [granted credential](security.md#granted-credentials), is a
+  passthrough route, or is of a [mode](broker.md) that the broker cannot end
+- the target has no route, or more than 16
+- the policy in the kept lease sets no egress, so no route is left out
+
+`--allow-tool` adds one tool to the lease's `nofire` server. A name is 1 to 128
+of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, so there is no wildcard. Repeat the
+flag for more, up to 16.
+
+`brig policy relax status` shows a relaxation, with its routes and tools, and `brig policy relax end`
 ends one early. With no ID, both take the request this host filed last, until
 it ends or a lease carries it, else the relaxation in the kept lease.
 
@@ -469,12 +538,45 @@ sandbox's egress enforcer holds: at `not_after` the base comes back with no
 Brig process alive. Only a sandbox that booted under the lease policy's scope
 is relaxed. A sandbox that booted under your local policies is not.
 
+The swap needs a runtime that can make it:
+
+| Runtime | Swaps egress |
+| --- | --- |
+| hull on Linux, from the runtime bundle `install.sh` installs | from bundle `v0.1.0-rc27`, which builds hull `91932d8` |
+| hull on macOS | from a hull built at or after `1dc8510`; the `v0.3.3` release cannot |
+| a sandbox on the shared network, on any runtime | no, since its rules cover every sandbox on that network |
+
+A sandbox keeps the gateway it booted with. After `install.sh` moves the Linux
+runtime bundle to rc27, a sandbox that was already running still cannot swap:
+stop it and boot it again.
+
+On a runtime that cannot swap, the sandbox keeps the base egress, and the run
+prints the egress-only line shown below.
+
 A run applies the relaxation only when the kept lease grants the `report`
 capability and no stop marker stands for the reporting agent, since only that
 agent can end a relaxation early. Otherwise the run stays on the base policy,
 and Brig prints one line that says the relaxation was not applied and why.
 The run writes its `runs.jsonl` line, which names the relaxation, before the
-swap. If that line cannot be written, there is no swap.
+swap. If that line cannot be written, there is no swap, and Brig ends the
+relaxation's routes, with one line for each route it ends. When the runtime
+was found, Brig also prints that the run is on the base policy; when it was
+not, Brig prints the egress-only line below instead.
+
+If only the swap is not possible, because the runtime cannot be found or
+refuses it, the line names the egress alone. The relaxation's routes still
+apply when the boot was given them and the kept lease still holds them:
+
+```
+brig: the relaxed egress of <id> was not applied to <sandbox> by this run (<reason>)
+```
+
+The line is about this run only. When the failure was the run's own, such as a
+runtime it could not find, and the run's journal line was written, the
+reporting agent can still put the relaxed egress in force on its next tick.
+When the runtime cannot swap at all, or the journal line was not written, the
+egress stays on the base policy: the agent relaxes only the boots it finds in
+the journal.
 
 While a sandbox is live and the kept lease carries a relaxation, or a request
 this host filed has not ended and no lease carries it yet, the reporting agent
@@ -499,6 +601,90 @@ An early end reaches the host only through a fresh lease. While none can be
 fetched, as with an expired sign-in or the deployment out of reach, the
 relaxation stays until the kept lease expires, when the agent stops and puts
 the base back, or until the relaxation's `not_after`, whichever comes first.
+
+#### The routes and tools of a relaxation
+
+Brig decides them once, when a run starts its sandbox. A sandbox that was
+running before the approval gets neither, and the run that joins it says so.
+The run also says so when the sandbox was started under the same relaxation but
+without a route that the relaxation allows and the Brigfile declares. To get
+them, stop the sandbox with `brig stop` and run it again.
+
+A run that has to restart a running sandbox decides them again, by the
+relaxation that is active then. A route that the relaxation no longer lists is
+not registered. When the restart is for a change of `--network`, the run gets
+what a first run would. For any other restart, such as a sandbox that does not
+answer, the run of a profile gets the added tools. It gets no route that it left
+out when it began, and Brig says to stop the sandbox and run it again for those
+that the Brigfile declares. The run of a target gets only what it was approved
+with, and Brig says how to be asked for the rest.
+
+If another run starts the sandbox again while this one waits, for example at a
+prompt, and the two do not have the same routes and tools of a relaxation, Brig
+refuses this run and registers nothing. Run the command again.
+
+A Brigfile route applies when the digest of its row is in the relaxation. It
+must also pass the [rules for a repository's
+routes](brigfile.md#what-a-repository-policy-may-not-set), as in a run with no
+lease. The row carries a digest of the whole route, so any edit that changes
+the route after the approval drops it, and that route only. The line that
+starts with `Not applied` names it.
+The run prints which routes and tools it got and the `not_after`. A target
+whose approval did not cover the route or the tool is asked again.
+
+A target is asked again after the relaxation ends, too. A run that joins the
+sandbox then declares the lease's own tools, and a run that starts one declares
+neither the routes nor the tools, so the approval digest is another one. At a
+terminal, Brig shows the plan and asks once. Under `--json`, or with no
+terminal, the run is refused until you pass the new digest with `--approve`. A
+relaxation that added only routes does not change the digest of a run that joins
+the sandbox.
+
+The broker holds the `not_after` of each route and refuses its requests from
+then on. See [The end of a route](broker.md#the-end-of-a-route). When the
+relaxation ends early or changes, the reporting agent ends the routes that the
+kept lease no longer holds, on the same tick that puts the egress back. It ends
+them too when it exits for one of the reasons above, except for a failed gate
+check that can pass the next time, such as a machine id that could not be read.
+The agent then exits and leaves the routes, because an ended route does not come
+back. It still ends the routes of a sandbox that a run has since attached to for
+another deployment, because the next agent does not know of that sandbox. The
+same holds when the agent exits for another one to follow it: when it stops only
+to be restarted, when it finds that the host was enrolled again under a new host
+key, or when a signal stops it. `SIGTERM` stops both the agent that a run starts
+and `brig host serve`. `SIGINT` stops only `brig host serve`, because the agent
+that a run starts ignores it. In these cases it
+also leaves the relaxed egress of this deployment's sandboxes in force, and puts
+back the base egress of a sandbox that has moved. The next agent ends the
+routes that the kept lease no longer holds. Until then, only `not_after` ends
+them. Your own routes and the sandbox go on. A run that
+joins the sandbox later goes on without the ended route. The route stays in the
+registration, so that the tokens of a running agent stay valid, but the run gets
+no token for it. The run does not need a secret that only the ended route names,
+so you can delete that secret. If the active relaxation lists the route again,
+the run needs the secret.
+
+A route ended this way stays ended after `brig stop` and a new run. It needs a
+new approval, with another `not_after`, to apply again. The broker keeps the
+record of the end for 8 hours past `not_after`. Until then, the record also
+holds for a run that registers the same route of the same policy with no
+deadline, as after `brig logout` or under a lease with no `egress`. The broker
+refuses the route with `route.ended`, and the run goes on without it. A route
+that reached its `not_after` is refused in the same way.
+
+A run gets no routes and no tools from a relaxation when the lease does not
+grant the `report` capability, when a stop marker stands for the reporting
+agent, or when `not_after` is more than 8 hours away, the longest the broker
+holds a route. Brig prints one line that says why.
+
+A run that cannot serve the lease's `nofire` server gets no tools from the
+relaxation. The sandbox was started with the tools declared, and the approval of
+a target covers them. So the next run into it that can serve the server gets
+the tools, if the relaxation still holds, and a target is not asked again.
+
+The tool list of a running sandbox does not change by itself. After the
+relaxation ends, the agent keeps the added tools until the next `brig` call
+into the sandbox, which registers the lease's own list.
 
 ### What the lease does not do
 
@@ -539,9 +725,11 @@ item with the account that the message names. It still logs out of the
 sign-in. If the record turns out to be a managed host's, the next
 `brig logout` that can read it removes the stop marker it wrote. A store that
 does not answer, or does not open, says nothing about the record, which may be
-there and intact: `brig logout` keeps the record and the stored lease, leaves
-the reporting agent running, says what failed, and still logs out of the
-sign-in. Run `brig logout` again once the store answers.
+there and intact. That includes a keyring that cannot be opened, as in a
+session with no D-Bus session bus. `brig logout` then keeps the record and the
+stored leases, writes no stop marker, leaves the reporting agent running, says
+what failed, and goes on with the sign-in. Run `brig logout` again once the
+store answers.
 
 `SSL_CERT_FILE` and `SSL_CERT_DIR` are confirmed as for `brig login`, with
 `Continue logging out of <URL>? [y/N]`. Whoever sets them can answer the
@@ -583,6 +771,12 @@ key the host record pinned before it shows it, and sends no request. The state
 is `current`, `expired`, `none` or `revoked`. A lease that is missing, or does
 not verify, is `none`, and its other fields are `none` too. A lease with no
 policy has `none` for the policy fields.
+
+Once the host's agent has taken or refused a kill or credential revoke, status
+shows the last one as `Last command:`, and `--json` has it in `last_command`. If
+the journal of those commands cannot be read, the row says so and why, and
+`--json` puts the reason in `last_command_unread`. The agent leaves every kill
+and credential revoke unanswered while that lasts.
 
 For a managed host, the lease is the managed lease that
 [`brig host serve`](#brig-host-serve) keeps, verified the same way. Its policy
@@ -653,10 +847,27 @@ The enrollment sends what `brig login` sends, with a new signing key of the
 host's own, and keeps the record only when the deployment answers `201`. A
 managed host's enrollment accepts containment: once it is enrolled, the Control
 Room may stop sandboxes on this host, remove them, which deletes each sandbox
-and the guest home Brig made for it, and revoke their credentials. On success
-Brig says so, and prints the host name, the connector id, the team, the
+and the guest home Brig made for it, and revoke their credentials. It may also
+create a sandbox on it, which boots under the deployment's sandbox policy, and
+run a command in a sandbox it created, with the environment values the command
+carries. A sandbox it creates gets the credentials its profile names, so the
+Control Room chooses which of the host's credentials reach it. See
+[The NOFire AI login token](security.md#the-nofire-ai-login-token). On
+success Brig says so, and prints the host name, the connector id, the team, the
 environment, the pinned signing key id, and where the host's own key is and
 its custody, never the token or a key.
+
+**After an upgrade.** A host enrolled with a Brig that could not create
+sandboxes starts to take creates once its agent runs a Brig that can. Brig does
+not ask again, and the host record does not say which text its operator
+accepted. The operator can enroll the host again with a new token, which shows
+the current text, or stop the agent, which then takes no commands.
+
+Restart `brig host serve` after each upgrade of Brig, and before you enroll the
+host again: a running agent is still the Brig it started from. An agent from a
+Brig that does not know the stop reason `brig host enroll` writes takes it for a
+logout, exits `78`, and stays stopped in a unit with
+`RestartPreventExitStatus=78`. Start it again then.
 
 #### The host's own key and the TPM
 
@@ -691,21 +902,28 @@ device, or with the TPM off in its firmware, `brig host status` says the key
 was not checked and why: turned back on, the TPM holds the key again.
 
 `brig host enroll` does not replace a record that `brig login` made, and sends
-nothing then: that record holds the policy its runs must obey. The store of
-host records itself refuses to replace a record of the other kind, so a record
-that `brig login` saves while the enrollment request is out is kept too, and
-Brig says that the token is spent. It may enroll again over its own managed
-record, with a new key of the host's own, and the signing key pinned at the
-first enrollment stays pinned. To enroll with a deployment whose signing key
-changed, run [`brig host leave`](#brig-host-leave) first. If the deployment enrolled the host and Brig cannot
-keep the record, the answer is lost, or the answer is HTTP 500 or above, such
-as a gateway's 502 or 504 that can come after the deployment enrolled the
-host, Brig says so: the token may be spent, and a new one is needed. If the deployment answers that it revoked the host,
-Brig marks an existing managed record revoked. If it contained the host or
-turned its key off, Brig says so and marks nothing. A record that is kept
-clears the reporting agent's stop marker and the shown reporting notice that
-an earlier enrollment or `brig logout` left, as `brig login` does, so
-`brig host status` does not show the new host as stopped.
+nothing then: that record holds the policy its runs must obey. The store of host
+records itself refuses to replace a record of the other kind, so a record that
+`brig login` saves while the enrollment request is out is kept too, and Brig
+says that the token is spent. It may enroll again over its own managed record,
+with a new key of the host's own, and the signing key pinned at the first
+enrollment stays pinned. To enroll with a deployment whose signing key changed,
+run [`brig host leave`](#brig-host-leave) first. If the deployment enrolled the
+host and Brig cannot keep the record, the answer is lost, or the answer is HTTP
+500 or above, such as a gateway's 502 or 504 that can come after the deployment
+enrolled the host, Brig says so: the token may be spent, and a new one is
+needed. If the deployment answers that it revoked the host, Brig marks an
+existing managed record revoked. If it contained the host or turned its key off,
+Brig says so and marks nothing. A record that is kept clears the reporting
+agent's stop marker and the shown reporting notice that an earlier enrollment or
+`brig logout` left, as `brig login` does, so `brig host status` does not show
+the new host as stopped. It also deletes the managed lease kept from an earlier
+enrollment, so `brig host serve` asks for a new one before it reports anything.
+It first stops a `brig host serve` that is still running for the deployment,
+which could write that lease back, and waits up to 5 seconds for it. That agent
+exits `1`, so systemd starts it again under the new enrollment. If it has not
+stopped by then, Brig says so: restart it yourself. An agent that starts before
+the lease is deleted exits `1` too, so it cannot load that lease.
 
 Brig keeps the managed host record only in its secret store, never in a file of
 its own. The store is the operating system's keyring by default: the login
@@ -738,79 +956,367 @@ brig host serve URL
 `brig host serve` runs the agent of a host that `brig host enroll` enrolled
 with a token, in the foreground, for systemd to run. It never detaches. With
 the host key it asks the Control Room for a managed lease, which it verifies
-with the pinned signing key and keeps, and it renews the lease at half its
-lifetime. It sends a heartbeat every 30 seconds and reports the host's
+with the pinned signing key and keeps. It renews the lease midway between when
+it received the lease and when the lease expires, both on the host's clock: at
+half the lease's lifetime when that clock is right, and sooner when it is ahead.
+An agent that restarts counts a lease it kept from the time the Control Room
+issued it. It sends a heartbeat every 30 seconds and reports the host's
 sandboxes. Unlike the agent a run starts, it never exits for being idle.
 The snapshot lists no sandboxes yet: the agent reports only those a run
 started under the host record, and no run uses a managed host's record yet.
 Sandboxes show up once runs on the host use the managed record.
 
-It serves the runtimes whose sandbox networking it is built against: hull,
-and nerdctl run as root, so on nerdctl the agent must run as root. On rootless
-nerdctl, on docker (a fallback to docker included), on a runtime binary not
-named `nerdctl` that Brig drives as nerdctl, such as podman, on any other
-runtime, or with none, it says which runtime it found and exits `78`.
+It serves hull, the runtime whose sandbox networking it is built against. On
+any other runtime, or with none, it says what it found and exits `78`.
 
 While it holds no unexpired lease that grants `report`, `contain` and
 `manage`, it reports nothing and runs nothing new, and it asks again after 30
 seconds, doubling up to 10 minutes. It logs each change of that state once.
+A renewal the Control Room is slow to answer holds up no kill, poll or create:
+until its answer comes, the agent goes by the lease it holds.
+A renewal that was issued before the lease it holds, as after the Control Room's
+clock stepped back, is not kept, and the agent asks again on that same back-off.
 If the deployment refuses a heartbeat, the agent logs that and asks for a lease
 at once. While the heartbeats after it are refused too, it does neither again:
 it asks on the usual schedule and back-off. It asks at once in the same way for
 the first command poll in a row that is refused because a grant is missing.
 A new lease that verifies but grants less replaces the one it holds, so the
-agent stops reporting at once. It asks again at half that lease's lifetime, or
-when it is restarted, and a lease that grants all three starts it reporting
-again.
+agent stops reporting at once. That holds for a lease it asked for because of a
+create too. It asks again at half that lease's lifetime, when it is restarted,
+or for a create it had already taken, and a lease that grants all three starts
+it reporting again.
 It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
-While that lease is held, it polls the Control Room for commands. It takes
-stop and remove of a sandbox, which it confirms only when the runtime reads the
-sandbox back as stopped or gone, and kill and credential revoke, which the
-lease's `contain` grant permits with no consent asked, as no person owns the
-machine. On this version a managed stop or remove acts on any Brig sandbox with
-that runtime name. A stop or remove of a sandbox that Brig records on another
-runtime, or in another containerd namespace or address than the agent's, is
-not confirmed, and nothing is stopped or removed. A managed stop or remove,
-like a kill, does not end the boot of the sandbox, so a credential revoke for
-that boot stays in force when the sandbox is run again. See
-[A revocation for one boot](broker.md#a-revocation-for-one-boot). Stops and
-removes run one at a time. A kill or credential revoke is not held in that
-order: it waits only for a stop or remove of its own sandbox that has already
-started, not for one still waiting its turn. Kills and credential revokes run one at a
-time among themselves. The agent holds at most eight commands at
-once, not counting kills and credential revokes, which have a limit of eight
-of their own. A command past its limit is taken on a later poll. Create and
-exec are answered as not supported yet, and nothing is run for them. A
-command that does not verify against the pinned key is answered as failed and
-not run. A command the agent has not seen before is answered as failed and
-not run when it reaches the host at or after its `not_after`, or when its
-`not_after` passes while it waits its turn. If the lease stops allowing
-commands while a command waits its turn, a kill and a credential revoke
-included, the agent neither runs nor answers it, and the Control Room delivers
-it again once a lease allows it.
-Before it acts, the agent records the command in a journal under its state directory, and a
-command delivered again is answered from that journal rather than run twice.
-A stop or remove the agent was killed during is run again only while it is
-still valid.
+While that lease is held, it polls the Control Room for commands and announces
+on each poll that it can load a sandbox policy. It takes exec in a sandbox,
+described below. It takes create, stop and remove of a sandbox, which it
+confirms only when the runtime reads the sandbox back as running, stopped or
+gone, and kill and credential revoke, which the lease's `contain` grant permits
+with no consent asked, as no person owns the machine. A stop or remove of a
+sandbox that Brig records on another runtime, or in another containerd namespace
+or address than the agent's, is not confirmed, and nothing is stopped or
+removed. A managed stop or remove, like a kill, does not end the boot of the
+sandbox, so a credential revoke for that boot stays in force when the sandbox is
+run again. See [A revocation for one boot](broker.md#a-revocation-for-one-boot).
+A remove that fails and leaves the sandbox there keeps Brig's record of its
+boot, so the agent still takes a kill or a credential revoke of it, and a later
+remove retries. Creates, stops and removes run one at a time. A stop or remove
+therefore waits for a create in progress, of any sandbox, until its sandbox is
+up and its plugins are installed, which can take minutes. One whose `not_after`
+passes meanwhile is answered `expired` and does nothing. A kill or credential
+revoke is not held in that order: it waits only for a command of its own sandbox
+that has already started, not for one still waiting its turn, nor for an exec
+that runs. A kill or credential revoke ends a create of its sandbox, one still
+waiting its turn included, which then fails and boots nothing. A second create
+of a sandbox whose create is in progress or waiting is answered failed, and
+starts nothing. When a kill or revoke ends a create in progress, the agent
+starts no delivery of secret files and no plugin install, removes what the
+create booted, and answers the create failed. Credentials that the profile
+passes in the environment are part of the boot: a guest that has booted holds
+them until that cleanup removes it. The kill or revoke is then confirmed when
+the runtime has nothing under the name, and its answer says that it ended the
+create and what the create's cleanup removed. So is one that ended a create
+still waiting its turn. When a sandbox is still there, the kill or revoke runs
+on it as it does on any other. Neither can cut short an image pull or boot that
+the runtime has begun, so there it takes effect once the runtime returns. Only a
+kill or revoke that verifies, and that the agent has not answered before, ends a
+create. One first issued more than a minute before the create began is for an
+earlier sandbox of the name, and does not end it. A create the agent has not
+seen before began when it was issued, not when it reached the host, so a kill
+issued just after it ends it even when both arrive late. Kills and credential
+revokes run one at a time among themselves. The agent holds at most eight
+commands at once, not counting execs, or kills and credential revokes, which
+have a limit of eight of their own. A command past its limit is taken on a later
+poll. The agent notes every create a poll brings before it starts any command of
+that poll, so a kill or revoke that comes with the create, or while the create
+is past the limit, ends it too. A create ended while past the limit, or while it
+waits its turn, is recorded as failed before the kill or revoke is answered. It
+starts nothing when it is delivered again, also when the agent was killed in
+between. A command that does not verify against the pinned key is answered as
+failed and not run. A command the agent has not seen before is answered as
+failed and not run when it reaches the host at or after its `not_after`, or when
+its `not_after` passes while it waits its turn. A create is also answered as
+failed, and starts nothing, when its `not_after` passes while the agent prepares
+the sandbox. If the lease stops allowing commands while one other than an exec
+waits its turn, the agent neither runs nor answers it, and the Control Room
+delivers it again once a lease allows it. A create that a kill or credential
+revoke ended while it waited is recorded as failed even then, so when it is
+delivered again it is answered so, and starts nothing. If an agent was killed
+during that create before, what it booted is left for a stop or remove. Before
+it acts, the agent records the command in a journal under its state directory,
+and a command delivered again is answered from that journal rather than run
+twice. The agent keeps kills and credential revokes in a journal of their own.
+If the journal of a command cannot be read, the agent neither runs the command
+nor answers it, a kill and a credential revoke included, and the Control Room
+delivers it again. An exec that has not been started is the exception: it is
+answered failed at once, as a later delivery would not carry its values. A kill
+or credential revoke left that way still ends a create of its sandbox in
+progress. One that comes while a create is left that way ends that create too,
+and an agent started later does not start it either. If the journal cannot
+record that the create ended, the kill or revoke is not answered, and the
+Control Room delivers it again. Nor is it answered while the journal cannot be
+read and may hold an answer for the create: a create confirmed before is then
+still answered confirmed when it is delivered again. In both cases the kill or
+revoke still runs when a sandbox of the name is on the host, or the agent cannot
+tell, as a create an earlier agent began may have booted one. If the result of a
+managed command cannot be written to the journal, the agent keeps the result in
+memory while it runs, and answers a new delivery with that. The journal keeps a
+command for a day after its `not_after`. It keeps a create for 30 days when it
+has no answer for it yet, or answered it only after its `not_after`, so one
+delivered again late is still looked at as follows, or gets the same answer
+again. It keeps a confirmed remove for 30 days too, and for as long as it keeps
+a create of that sandbox it has no answer for, so a create delivered again does
+not undo it. A command the agent was killed during is run again only while it is
+still valid, and an exec never is. For a create, the agent first looks at the
+sandbox. It confirms the create when this create booted the sandbox and its
+record says that the start had finished, with the secrets delivered and the
+plugin installs over. That holds when the sandbox has stopped since: the answer
+says its state, and nothing is removed or booted again. It does not hold when
+the sandbox is no longer on the host, as when someone removed it with the
+runtime's own tool: the create then runs again while it is valid, and is
+answered failed after that. It removes a sandbox that any other start of this
+create booted, and then runs the create again. A kill or credential revoke of a
+sandbox also ends a create of it that an agent died during: the next agent
+removes what that create booted, does not boot it again, and answers the create
+failed. That holds whether the kill or revoke ran before the create was
+delivered again or arrives while the create runs again. It holds too for a kill
+or revoke that found no sandbox and was refused as `unknown_sandbox` once the
+create was accepted, as while the create waits unanswered for its next delivery,
+however long ago it was first issued. A remove that was confirmed since the
+create was accepted ends it the same way, so a sandbox that was removed does not
+run again. A create whose start had finished is confirmed as above, a sandbox
+that a kill has stopped since included. A sandbox under the name that this
+create did not boot is left as it is, and the create is answered failed. A
+create that fails while the agent is stopping is not answered, and is run again
+in the same way, unless what it booted could not be removed: that create is
+answered failed, and its record stays. A create that has not started its sandbox
+when the agent begins to stop does not start it.
 
-On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes running. It
-lets a command it has started finish first, and leaves a stop or remove still
-waiting its turn unanswered, for the next agent to take. A kill or credential
-revoke it has already taken still runs. It
-exits `78` (`EX_CONFIG`) when a restart cannot help: the deployment revoked
-the host or turned its key off, contained it, or no longer leases it as a
-managed host. On the lease route a revoked host and a turned-off key get the
-same HTTP 401, and Brig marks the record revoked for both. A `host_revoked`
-answer with the reason `contained` or `key_off` does not mark the record. It
-also exits `78` when the record is missing, damaged, revoked or one that
-`brig login` made, or a stop marker stands. A unit with
-`RestartPreventExitStatus=78` then stays stopped.
-When the deployment revoked or contained the host, turned its key off, or no
-longer leases it as a managed host, Brig also deletes the managed lease it
+A create names a sandbox and the policy it runs under: a scope, a revision and a
+digest. The agent starts the sandbox only under that policy, as its lease
+carries it. It looks for the entry with that scope and revision in the lease it
+holds, and the digest must be the entry's. When the lease does not carry it, or
+no longer grants `report`, `contain` and `manage`, the agent asks for one new
+lease and looks again. When neither carries it, or the new lease does not grant
+all three, it starts nothing and answers failed with `policy_not_loaded`. The
+same answer, with the reason, goes to a create whose request the Control Room
+refuses because it cannot lease the host now (`host_not_leasable`), or answers
+with a lease that does not verify. Just before the start it checks again that
+the lease it holds still carries that entry with that digest, and answers the
+same way when it does not. When that lease has expired by then, or no longer
+grants all three, the agent starts nothing and does not answer, as below. When
+the request brings no lease, because it timed out, the Control Room was out of
+reach or it answered another error, the agent starts nothing and does not
+answer: the command stays accepted in the journal, and the create runs again
+when the Control Room delivers it again, while it is still valid. After a
+request that failed, or a renewal that was not kept, creates and renewals share
+one back-off of 30 seconds, doubling up to 10 minutes. A create that needs a new
+lease within it is left unanswered in the same way, and no request is made for
+it. It never takes another policy, or another revision, in its place, and a
+create that names no policy is answered `policy_not_loaded`, as is one for a
+policy that holds anything but egress rules, whose egress has no `default`, or
+whose `allow` list names a range that overlaps `169.254.0.0/16`. An allow-all
+range such as `0.0.0.0/0` overlaps it, so it is refused on a managed host. The
+egress of every managed sandbox also refuses `169.254.0.0/16`, whatever the
+policy says: the agent adds that deny rule to the policy the sandbox starts
+under, and the lease it keeps is left as it was signed. The sandbox starts on a
+network of its own, detached. The create must name the profile itself: an alias
+of one, such as `claude` for `claude-code`, is answered failed with the name to
+use, and nothing is started. The agent keeps a record of each sandbox it
+created, with the signed lease that carried its policy, beside the journal. It
+also writes the `runs.jsonl` line that `brig run` writes for a boot, so the
+sandbox is in its reports, and a kill or a credential revoke reaches it. A
+create whose line cannot be written, or whose boot is not in Brig's own boot
+records (`boots.json`) after the start, is answered failed. So is one whose
+start failed, or whose sandbox the runtime does not list as running after it, a
+list that cannot be read included. The agent then removes the sandbox, but only
+when it can show that this create booted it: the agent writes the time of the
+boot in its own record as soon as the runtime made it, and `boots.json` must
+hold that time or, when Brig could not write or read it, no time for the name.
+After the agent was killed during a create, it removes the sandbox only when
+`boots.json` holds that time. When `boots.json` holds no time for the name, it
+leaves the sandbox, keeps its own record, and answers the create failed. While
+Brig also remembers a session for the name that is not the Control Room's, it
+deletes its record instead, so no later command reaches that sandbox. When the
+agent's own remove of the sandbox is not confirmed, the answer says so and the
+agent keeps its record. A later stop or remove from the Control Room still
+reaches the sandbox, also when `boots.json` holds no time for the name. A kill
+or credential revoke reaches it then too while it runs, unless its `runs.jsonl`
+line could not be written, a run for another deployment took the name since, or
+Brig remembers a session for the name that is not the Control Room's. When
+`boots.json` holds another boot time for the name, as when a `brig run` took the
+name meanwhile, or the runtime never reported a boot, the agent leaves the
+sandbox and its guest home as they are, deletes only its own record, and says so
+in the answer. A name already taken by a sandbox is refused: the agent does not
+take over or replace a sandbox it did not create. A stopped sandbox takes its
+name too, also one that the runtime's list leaves out, and when the runtime
+cannot say whether there is one, nothing is started. The agent looks before it
+prepares the sandbox and again just before the start. A name that Brig records
+on another runtime, or in another containerd namespace or address than the
+agent's, is refused in the same way, at both looks, and nothing is started. So
+is a name that Brig remembers a session for, unless that session is on the guest
+home the agent keeps for the name and `boots.json` holds the boot in the agent's
+record, or no boot, for the name. Another boot there is a person's run that
+resumed that home, whose files stay. The answer says that the session is not the
+Control Room's, and neither the directory a person gave with `--workspace` nor
+the guest home of their run is mounted. A create is refused too while Brig
+remembers a session of its `profile@name` under another sandbox name, as after a
+run with `BRIG_NAME`: starting it would replace what Brig remembers of that run.
+The answer does not give that sandbox name, and the agent's log on the host
+does. `brig rm` of that session, with the same `BRIG_NAME` if it had one, frees
+the name. The guest home of a created sandbox is a directory the agent makes for
+it, empty and with mode `0700`, beside its record. Do not keep your own files
+there. A remove from the Control Room deletes it with the sandbox, and a create
+of the same name starts on a new one. A `brig rm` on the host leaves it, as it
+leaves any guest home Brig did not choose itself. A person's `brig run` of the
+name can resume that home, and Brig tells their session from the agent's only by
+the boot in `boots.json`. Once no boot is there, a later create or remove of the
+name deletes the home with the files of that run. When their sandbox was removed
+with the runtime's own tool, `brig ls` drops both the session and the boot, and
+`brig rm --all` drops the boot and leaves the session, which then counts as the
+agent's. `brig rm` of the name drops both and leaves the home, whether it
+removes their sandbox or finds it gone, and so does a `brig rm --all` that
+removes it. Copy the files out of that home before you run it. The boot is
+missing too when a later `brig run` of the name dropped the one it replaces and
+then did not start, and when Brig could not write it. A stop, remove or exec of
+a sandbox that the agent holds no such record for is answered failed, says that
+this host did not create the sandbox, and does nothing: a sandbox someone runs
+on the host with `brig run` is not the Control Room's to stop or remove. One
+that names a sandbox the agent created as another `profile@name` is answered
+failed too, and nothing is done. So is one whose sandbox is not the boot the
+agent created: `boots.json` must hold the time of the boot that is in the
+agent's record. The record outlives a `brig rm`, and the name may since be that
+of a sandbox someone ran on the host. When the agent's record holds a boot time
+and `boots.json` holds none for the name, as when Brig could not write it, a
+stop or remove goes on, and an exec is refused. A stop or remove of a sandbox
+that is gone has no boot to compare, and goes on: a remove whose answer was lost
+because the agent was killed is confirmed when it is delivered again, and the
+record goes. The agent looks again just before it acts, and when a sandbox is
+under the name by then, or it cannot tell, it does nothing and answers failed.
+In both cases, whether the sandbox is there or gone, it also does nothing and
+answers failed while Brig remembers a session for the name on a home that is not
+the agent's, or on the agent's while `boots.json` holds another boot for the
+name, as after a person's own run whose sandbox went with the runtime's own
+tool: a remove would make Brig forget that session. The agent's record then
+stays, and the command gets the same answer until `brig rm` of that session
+drops it. An exec is never let through this way.
+
+An exec names a sandbox, a timeout, and an argument list or a script, which
+runs under `sh`. The agent runs it only while it is valid, in a sandbox
+that this agent created as the same `profile@name`, that reads back as running,
+and that is still the boot the create made, by Brig's boot records. A sandbox
+someone removed and ran again under the name, or one that booted again, gets no
+exec. An exec with an argument list can also set environment variables. The
+signed command holds a name and a keyed digest for each, and the Control Room
+hands the values out once, beside it. Every name must have a value that matches
+its digest, and no other value may come with them. An exec that fails a check
+is answered failed with the reason, and nothing is run. That holds too when the
+lease stops allowing commands while the exec waits its turn: its values are
+handed out once, and a later delivery would not carry them. The agent writes
+the values to no file of its own and never puts them on a command line, so an
+exec that sets `HOME`, `PATH`, `TMPDIR` or an `XDG_` variable is answered
+failed: Brig can pass those to the runtime only on its command line. A value
+that the command prints can still be in its output, as said in
+[docs/security.md](security.md).
+An exec that sets a name that changes how a host process runs is answered
+failed too, because a value reaches the guest through hull's environment on
+the host. Those names are the ones that start with `LD_`, `DYLD_`, `HULL_` or
+`BRIG_`, or with `MALLOC` in any letter case, and `GLIBC_TUNABLES`, `GODEBUG`,
+`GOTRACEBACK`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS`, `SSL_CERT_FILE` and
+`SSL_CERT_DIR`, and
+`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `ALL_PROXY` in any letter case.
+The names that choose which containerd, namespace, rootless state and CNI
+config hull uses are refused too: `CONTAINERD_NAMESPACE`, `CONTAINERD_ADDRESS`,
+`ROOTLESSKIT_STATE_DIR`, `CNI_PATH` and `NETCONFPATH`.
+An exec sees only the variables it signs and what the runtime itself provides.
+Brig sets no working directory for it, no `HOME`, and none of the profile,
+broker or MCP variables that `brig exec` sets. <!-- retired-ok -->
+
+Each exec runs under a supervisor, a process of its own that the agent starts.
+The agent goes on taking commands meanwhile, for the same sandbox too. A stop
+or a remove of the sandbox first ends its running execs. When the command ends,
+the agent answers with its exit code: `124` when it reached its timeout, `143`
+when `SIGTERM` ended it. The signal can come from a stop or a remove, a reboot
+or a person on the host, and the answer does not say which. In both cases the
+supervisor tells the command to end and ends its client on the host. A process
+the command started, or one that ignores the signal, can go on running in the
+sandbox until the sandbox stops, and the answer says so. The answer holds the
+last 32 KiB of the output the supervisor kept, with stdout and stderr merged in
+the order they were written, and says when something was cut. The supervisor
+keeps the first 64 MiB of the output and discards the rest, so for a command
+that prints more, the answer ends at that point and not at the end of the
+output. A value of 4 bytes or more that the command prints as it is reads
+`[masked]` there.
+
+The agent also sends the output to the Control Room while the command runs,
+about once a second and at most 1 MiB at a time. It sends what the supervisor
+kept, so the same values read `[masked]`, and the Control Room masks each part
+again. A part ends at a line end where it can. A line that has no end yet, such
+as a prompt, is sent about a second or two later as it is. While the command
+prints nothing, the agent sends an empty part every 30 seconds, as the Control
+Room gives up on an exec whose output it has not heard of for 2 minutes. The
+Control Room stores at most 64 MiB of the output of one exec. Once it says that
+it takes no more, because a limit cut the output or because the exec has ended
+for it, the agent stops sending. The command runs on, and the signed answer
+still ends the exec. When the Control Room cannot take the output for now, the
+agent waits and sends it again. The agent sends output, and the empty parts too,
+only while it holds an unexpired lease that grants `report`, `contain` and
+`manage`. Without one the command runs on and its output falls silent, and after
+2 minutes the Control Room may move the exec to `outcome_unknown`. The signed
+answer still settles it. Once such a lease is held again, the agent goes on from
+where it stopped. When the command ends, the agent sends what is left before it
+answers, for at most 5 seconds. A command that prints faster than the Control
+Room takes output, 512 KiB a second for one host after the first 4 MiB, can end
+with some of its output not sent. The answer holds the last 32 KiB all the same.
+When a command ends just as the agent stops, the last of its output may never
+reach the Control Room's stream: the answer still holds the last 32 KiB, and the
+supervisor's copy on the host still holds all that it kept.
+
+An exec survives a restart of the agent. The supervisor runs on, and the next
+agent waits for it and answers. That agent asks the Control Room how much of the
+output it holds and goes on from there, with what the command printed
+meanwhile. It never runs an exec a second time: one that
+the last agent accepted and did not start is answered failed. Under systemd
+this needs `KillMode=process` in the unit, as by default systemd ends every
+process of the unit when it stops the agent. The supervisor keeps the masked
+output, at most 64 MiB of it for each exec, under `exec/` beside the journal.
+The agent deletes it with the journal's lines, a day after the command's
+`not_after` or its answer, whichever is later. It keeps an exec that it has not
+answered for 30 days after it accepted it or after the command's `not_after`,
+whichever is later, and for as long as the supervisor runs.
+
+On `SIGTERM` or `SIGINT` it exits `0` and leaves the sandboxes and their execs
+running. A sandbox that has moved to another deployment loses the routes and the
+egress of a relaxation then, as said in [The routes and tools of a
+relaxation](#the-routes-and-tools-of-a-relaxation). The agent lets a command it
+has started finish first, and leaves a command still waiting its turn
+unanswered, a kill and a credential revoke included, for the next agent to take.
+A waiting kill or revoke that already ended a create is the exception: the agent
+carries it through and journals it, and that create fails. It exits `78`
+(`EX_CONFIG`) when a restart cannot help: the deployment revoked the host or
+turned its key off, contained it, or no longer leases it as a managed host. On
+the lease route a revoked host and a turned-off key get the same HTTP 401, and
+Brig marks the record revoked for both. A `host_revoked` answer with the reason
+`contained` or `key_off` does not mark the record. It also exits `78` when the
+record is missing, damaged, revoked or one that `brig login` made, or a stop
+marker stands, and when the command line has no URL, more than one, a URL that
+is not valid, an unknown flag or an argument that holds `crenr_`, the prefix of
+an enrollment token. A unit with `RestartPreventExitStatus=78` then stays
+stopped. When the deployment revoked or contained the host, turned its key off,
+or no longer leases it as a managed host, Brig also deletes the managed lease it
 kept, so an agent started later, as by a reboot or after the host is enrolled
-again, asks for a new one before it reports anything.
+again, asks for a new one before it reports anything. The agent drops the lease
+it holds in memory at the same moment and takes no other, so a create still
+waiting its turn or being prepared then starts nothing. A create that has begun
+its start is ended as a kill ends one: the agent starts no delivery of secret
+files, removes what the create booted, and answers it failed. A guest that has
+booted holds the credentials of its boot environment until then. An image pull or a boot
+that the runtime has begun is not cut short, and is removed once it returns.
+The agent also ends every exec that still runs, with `SIGTERM` as a stop does:
+it polls no more, so no later stop could reach one. As at a timeout, a process
+that such an exec started can go on running in the sandbox, which itself stays
+up.
 A Control Room that cannot lease the host yet, because it has no environment
 or its team has no live team policy, is no exit: the agent keeps asking. Any
 other failure exits `1`, for systemd to restart it. That includes a keyring
@@ -819,12 +1325,14 @@ the session bus is up, and a TPM that fails or does not answer in time. A
 keyring that stops answering while the agent runs does not end it: the agent
 goes on with the record it holds and reads the keyring again a minute later.
 
-If `brig host enroll` enrolls the host again while the agent runs, the agent
-exits `1` within a minute, so that systemd starts one that uses the new host
-key. That holds too when the deployment refuses the old key first, whatever
-the reason, and the refusal does not mark the new record revoked. If the
-keyring cannot be read when the deployment revokes the key, Brig marks nothing
-and exits `1`.
+If `brig host enroll` enrolls the host again while the agent runs, it tells the
+agent to stop. The agent exits `1`, so that systemd starts one that uses the new
+host key. An agent that was not told, or was still busy, exits `1` within a
+minute, once it finds the new key. That holds too when the deployment refuses
+the old key first, whatever the reason, and the refusal does not mark the new
+record revoked. Execs that still run are ended by such a refusal all the same,
+and the next agent answers them with `143`. If the keyring cannot be read when
+the deployment revokes the key, Brig marks nothing and exits `1`.
 
 An HTTP 401 counts as a revocation only when it is the Control Room's own
 answer for a host key it does not accept. The lease route gives that answer
@@ -977,9 +1485,8 @@ and the warden reads the same instance records. Every verb uses that hull,
 so `brig ls`, `brig doctor` and `brig info` show it as the runtime.
 
 A run is not introspected, and runs as you asked, when you set one of these
-to something other than the package's: `BRIG_RUNTIME` (other than `hull`),
-`BRIG_RUNTIME_BIN`, the hypervisor (other than `hvi`), `BRIG_BOOT_ASSETS` or
-`HULL_BOOT_ASSETS`. With a package that keeps a signed record of its guest,
+to something other than the package's: `BRIG_RUNTIME_BIN`, the hypervisor
+(other than `hvi`), `BRIG_BOOT_ASSETS` or `HULL_BOOT_ASSETS`. With a package that keeps a signed record of its guest,
 as described below, the same holds for `BRIG_VERIFY_RUNTIME_IDENTITY` and
 `BRIG_VERIFY_RUNTIME_ISSUER` set to anything but the package's signer. With
 an older package, it holds for `BRIG_VERIFY=require` instead. These settings
@@ -1122,8 +1629,7 @@ true:
   sign-in](#an-expired-sign-in)). The deployment is `BRIG_NOFIRE_URL`, else
   `https://my.nofire.ai`, as for `brig login` with no argument. A token you
   stored for another deployment does not count.
-- The runtime is hull. With nerdctl nothing is recorded, and `BRIG_RUNTIME`
-  can select it. Only `brig run`, `brig sh` and `brig exec` are recorded, and <!-- retired-ok -->
+- The runtime is hull. Only `brig run`, `brig sh` and `brig exec` are recorded, and <!-- retired-ok -->
   not under `--json`, with `--detach`, or for a GUI agent. `brig exec` driven <!-- retired-ok -->
   over a pipe, as a script or another tool's transport runs it, fails the
   next condition and is not recorded.
@@ -1147,9 +1653,8 @@ true:
   deployment once, with a 3 second timeout.
 
 No setting exists to turn recording on or off. A deployment you did not sign
-in to, such as one `BRIG_NOFIRE_URL` names, `--json`, `brig exec` and <!-- retired-ok -->
-`BRIG_RUNTIME=nerdctl` exist for other reasons, and each leaves a run
-unrecorded.
+in to, such as one `BRIG_NOFIRE_URL` names, `--json` and `brig exec` exist <!-- retired-ok -->
+for other reasons, and each leaves a run unrecorded.
 
 If any of these fails, or the deployment is down, the run goes on as it always
 does, with no message and no delay beyond the timeout. Three cases print
@@ -1354,5 +1859,5 @@ supplies](broker.md#a-credential-the-build-supplies) lists the checks. See
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BRIG_NOFIRE_URL` | `https://my.nofire.ai` | the NOFire AI deployment `brig login` and `brig logout` use when no URL argument is given, and the one a run asks about recording. A value other than the default is confirmed before `brig login` contacts it. A run sends your token only to a deployment you signed in to (global only) |
+| `BRIG_NOFIRE_URL` | `https://my.nofire.ai` | the NOFire AI deployment `brig login` and `brig logout` use when no URL argument is given, and the one a run asks for its lease and about recording. A value other than the default is confirmed before `brig login` contacts it. A run sends your token only to a deployment you signed in to (global only) |
 | `BRIG_HOST_NAME` | the OS host name | the name `brig login` and `brig host enroll` enroll this host under. 1 to 253 ASCII letters, digits, dots, dashes or underscores, starting with a letter or a digit; anything else fails `brig login` before it contacts the deployment (global only) |

@@ -25,7 +25,7 @@ func (r *networkDefaultRuntime) Kind() string { return r.kind }
 // Exercise resolution through the boot request: a parser-only test would miss
 // a profile or run path quietly putting a fresh sandbox back on shared.
 func TestANewSandboxBootsOnItsOwnNetworkByDefault(t *testing.T) {
-	for _, kind := range []string{"hull", "nerdctl"} {
+	for _, kind := range []string{"hull"} {
 		t.Run(kind, func(t *testing.T) {
 			isolateState(t)
 			t.Setenv("BRIG_POLICY_DIR", t.TempDir())
@@ -94,18 +94,37 @@ func TestHviIsTheMacOSDefault(t *testing.T) {
 	}
 }
 
+// On hull on Linux. A fake of kind hull is the macOS hull, which does fall
+// back, so the case drives the real adapter over a stub of the Linux hull,
+// through the detection a run makes.
 func TestLinuxDoesNotInheritTheVZNetworkFallback(t *testing.T) {
 	for _, hv := range []string{"vz", "qemu"} {
-		t.Run(hv, func(t *testing.T) {
+		t.Run(hv+"/hull", func(t *testing.T) {
+			if goruntime.GOOS != "linux" {
+				t.Skip("brig marks a hull as the Linux one only on a Linux host")
+			}
 			isolateState(t)
 			t.Setenv("BRIG_HYPERVISOR", hv)
-			rt := &networkDefaultRuntime{livenessRuntime: &livenessRuntime{}, kind: "nerdctl"}
+			t.Setenv("BRIG_RUNTIME", "hull")
+			bin := filepath.Join(t.TempDir(), "hull")
+			script := "#!/bin/sh\necho \"instance not found: $2\" >&2\nexit 1\n"
+			if err := os.WriteFile(bin, []byte(hullstub.Linux(script)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("BRIG_RUNTIME_BIN", bin)
+			rt, err := runtime.Detect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !runtime.IsLinuxHull(rt) {
+				t.Fatal("the stub was not taken for hull on Linux")
+			}
 			c, err := Load(testProfile(t, ""), Options{Workspace: t.TempDir()}, rt)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if c.Network != NetIsolated {
-				t.Errorf("Linux resolved %q from a macOS-only hypervisor setting", c.Network)
+				t.Errorf("hull on Linux resolved %q from a macOS-only hypervisor setting", c.Network)
 			}
 		})
 	}

@@ -31,6 +31,7 @@ func (c *Config) InfoData(set creds.Set) InfoDocument {
 		Sandbox:     c.VMName,
 		Runtime:     c.infoRuntime(),
 		Isolation:   c.isolationLine(),
+		Budgets:     c.budgets(),
 		Workspace:   c.Workspace,
 		Image:       InfoImage{Ref: c.Image, Pull: c.Pull},
 		Verify:      c.infoVerify(),
@@ -60,13 +61,16 @@ func (c *Config) InfoData(set creds.Set) InfoDocument {
 }
 
 // InfoDocument is the Info payload. Every field is a fact the text report
-// already prints; none carries a credential value.
+// already prints; none carries a credential value. Budgets is the BUDGETS
+// row as a list, always present and empty when the runtime enforces none, so
+// a script never has to tell "none" from "not reported".
 type InfoDocument struct {
 	Session     string           `json:"session,omitempty"`
 	Profile     string           `json:"profile"`
 	Sandbox     string           `json:"sandbox"`
 	Runtime     InfoRuntime      `json:"runtime"`
 	Isolation   string           `json:"isolation"`
+	Budgets     []runtime.Budget `json:"budgets"`
 	Workspace   string           `json:"workspace"`
 	Project     *InfoProject     `json:"project,omitempty"`
 	Image       InfoImage        `json:"image"`

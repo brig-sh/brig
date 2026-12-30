@@ -526,7 +526,7 @@ func TestCreateTimeVolumesAreForTheRuntimesThatCannotMount(t *testing.T) {
 	if tmpfs, shares := c.createTimeVolumes(c.Workspace); tmpfs != nil || shares != nil {
 		t.Errorf("hull was handed create-time mounts: %v, %v", tmpfs, shares)
 	}
-	g.kind = "nerdctl"
+	g.kind = "other"
 	tmpfs, shares := c.createTimeVolumes(c.Workspace)
 	if len(tmpfs) != 1 || !strings.HasPrefix(tmpfs[0], "/home/x/.claude:size=") {
 		t.Errorf("tmpfs = %v", tmpfs)

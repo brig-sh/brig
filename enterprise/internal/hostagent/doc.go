@@ -39,21 +39,54 @@
 // the kept lease expires, when the gate stops the agent and it puts the base
 // back, or until the relaxation's not_after, whichever comes first.
 //
-// The same agent is brig host serve <deployment> for a managed host, a
-// server brig host enroll enrolled with a token, run in the foreground by
-// systemd. HostRecord.Managed selects its rules: it keeps a managed lease
-// fresh with the host key, renewing at half its lifetime whether or not a
-// sandbox is live, on the same back-off; while it holds no unexpired lease
-// that grants report, contain and manage, its gate is closed and it reports
-// nothing but keeps asking. A fresh lease that grants less replaces the one it
-// holds, closes the gate and is renewed at half its lifetime too. It sends a
+// A relaxation may also let a run start with routes of its Brigfile. The agent
+// adds none to a running sandbox. It ends the ones a sandbox started with, at
+// the credential broker, on the same step that puts the egress back; the
+// broker holds their not_after.
+//
+// The same agent is brig host serve <deployment> for a managed host, a server
+// brig host enroll enrolled with a token, run in the foreground by systemd.
+// HostRecord.Managed selects its rules: it keeps a managed lease fresh with
+// the host key, renewing at half its lifetime whether or not a sandbox is
+// live, on the same back-off; while it holds no unexpired lease that grants
+// report, contain and manage, its gate is closed and it reports nothing but
+// keeps asking. A fresh lease that grants less replaces the one it holds,
+// closes the gate and is renewed at half its lifetime too. It sends a
 // heartbeat every 30 s and never exits for being idle. While its gate is open
-// it polls for commands: a stop or a remove of a sandbox, journaled under
-// <state>/host/managed-<connector>/ so each is acted on once, and a kill or a
-// credential revoke, which its lease's contain grant permits with no person's
-// consent. A create or an exec is answered as not supported yet. It returns
-// why it ended, and an end that no restart can fix matches ErrNoRestart, for
-// exit status 78.
+// it polls for commands: a create, a stop or a remove of a sandbox, journaled
+// under <state>/host/managed-<connector>/ so each is acted on once, and a kill
+// or a credential revoke, which its lease's contain grant permits with no
+// person's consent. A create boots only under the policy its lease carries for
+// it, checked by digest, and leaves a record of the sandbox in sandboxes/
+// beside the journal. A kill or a credential revoke for its sandbox ends it.
+// It returns why it ended, and an end that no restart can fix matches
+// ErrNoRestart, for exit status 78.
+//
+// An exec runs on hull, in a sandbox the agent created, under a supervisor of
+// its own (internal/execsup), started as the hidden brig host
+// exec-supervisor. Its directory is exec/<command id>/ beside the journal.
+// The supervisor outlives the agent, so an exec survives a restart: the next
+// agent takes it up from the journal and the directory, and never runs it
+// again. While it runs it holds none of the locks and slots the other commands
+// need, and a stop or a remove of the sandbox ends it first. A refusal of the
+// host that ends the agent ends it too. It is answered with its exit code and
+// the last 32 KiB of its output, stdout and stderr merged. An environment value
+// is checked against the digest the exec signed, goes to the supervisor on its
+// pipe and to hull in its environment, and the agent writes it to no file, log
+// or answer of its own. The command's output can still hold one: the supervisor
+// masks a value of 4 bytes or more that the command prints as it is, and the
+// output, which the stream, the answer and the journal's done line carry, keeps
+// a shorter value or one printed encoded.
+//
+// The output is also sent while the command runs, from the masked spool, about
+// once a second. The deployment stores at most 64 MiB of it, as much as the
+// spool holds. An empty append every 30 s keeps the stream of a silent command
+// open. The next agent after a restart asks the deployment for its offset and
+// goes on from there. The sender stops once the deployment says that the stream
+// ended or was cut, refuses an append for good, names an offset that is out of
+// bounds, or refuses the host. The first three do not touch the command.
+// Otherwise it stops once the command ended and the rest is sent, for which the
+// answer waits at most 5 s.
 //
 // Its lock, chain, state and log live under the host directory of brig's state
 // directory, one set per deployment:

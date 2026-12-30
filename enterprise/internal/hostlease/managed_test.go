@@ -17,9 +17,15 @@ import (
 
 var testEnrollToken = "crenr_" + strings.Repeat("A", 41) + "-_"
 
-func managedAnswer(pub string) string {
+// testEnvironment is a connector's environment as the server sends it.
+var testEnvironment = map[string]any{"id": "5d0c1a52-3f0e-4b1b-9a55-0c6f1f7f2b11", "name": "prod", "production": false}
+
+func managedAnswer(pub string) string { return managedAnswerIn(pub, testEnvironment) }
+
+// managedAnswerIn is managedAnswer with env as the connector's environment.
+func managedAnswerIn(pub string, env any) string {
 	return answer(pub, func(m map[string]any) {
-		m["connector"] = map[string]any{"id": "c1", "host": "web-1", "team": "sre", "environment": "prod", "labels": []string{"x"}}
+		m["connector"] = map[string]any{"id": "c1", "host": "web-1", "team": "sre", "environment": env, "labels": []string{"x"}}
 	})
 }
 
@@ -64,7 +70,7 @@ func TestEnrollManagedSendsTheRequestAndReturnsTheRecord(t *testing.T) {
 // and no list, even when the answer carries one.
 func TestEnrollManagedKeepsOneTeam(t *testing.T) {
 	body := answer(testPub(t), func(m map[string]any) {
-		m["connector"] = map[string]any{"id": "c1", "host": "web-1", "team": "sre", "teams": []string{"payments", "sre"}, "environment": "prod"}
+		m["connector"] = map[string]any{"id": "c1", "host": "web-1", "team": "sre", "teams": []string{"payments", "sre"}, "environment": testEnvironment}
 	})
 	rec, err := EnrollManaged(context.Background(), testDeps(), serve(t, reply(201, body)), testEnrollToken)
 	if err != nil {
@@ -72,6 +78,70 @@ func TestEnrollManagedKeepsOneTeam(t *testing.T) {
 	}
 	if rec.Team != "sre" || rec.Teams != nil || !slices.Equal(rec.TeamList(), []string{"sre"}) {
 		t.Errorf("team = %q, teams = %q, list = %q", rec.Team, rec.Teams, rec.TeamList())
+	}
+}
+
+// The server sends the environment as an object, and the record keeps its name.
+func TestEnrollManagedKeepsTheEnvironmentName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  any
+	}{
+		{"object", map[string]any{"id": "5d0c1a52-3f0e-4b1b-9a55-0c6f1f7f2b11", "name": "fleet-review", "production": false}},
+		{"plain string", "fleet-review"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := serve(t, reply(201, managedAnswerIn(testPub(t), tc.env)))
+			rec, err := EnrollManaged(context.Background(), testDeps(), d, testEnrollToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Environment != "fleet-review" {
+				t.Errorf("environment = %q", rec.Environment)
+			}
+		})
+	}
+}
+
+// An answer Brig cannot use says what is wrong with it: only a syntax error is
+// called invalid JSON, and a wrong type names the field and shows no value.
+func TestEnrollManagedRefusesABadAnswer(t *testing.T) {
+	pub := testPub(t)
+	noEnvironment := answer(pub, func(m map[string]any) {
+		m["connector"] = map[string]any{"id": "c1", "host": "web-1", "team": "sre"}
+	})
+	const shape = "is not the expected shape"
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"null environment", managedAnswerIn(pub, nil), "names no environment"},
+		{"absent environment", noEnvironment, "names no environment"},
+		{"empty environment", managedAnswerIn(pub, ""), "names no environment"},
+		{"environment with no name", managedAnswerIn(pub, map[string]any{"id": "e1"}), "names no environment"},
+		{"number", managedAnswerIn(pub, 90210), shape + ": the field connector.environment has"},
+		{"array", managedAnswerIn(pub, []string{"90210"}), shape + ": the field connector.environment has"},
+		{"name is a number", managedAnswerIn(pub, map[string]any{"name": 90210}), shape + ": the field connector.environment has"},
+		{"another field", answer(pub, func(m map[string]any) { m["host_key"] = 90210 }), shape + ": the field host_key has"},
+		{"not an object", `[90210]`, shape},
+		{"syntax error", `{"connector":90210,`, "is not valid JSON"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := EnrollManaged(context.Background(), testDeps(), serve(t, reply(201, tc.body)), testEnrollToken)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "token spent") {
+				t.Errorf("err = %q, want %q and that the token may be spent", err, tc.want)
+			}
+			if tc.want != "is not valid JSON" && strings.Contains(err.Error(), "not valid JSON") {
+				t.Errorf("err = %q calls valid JSON invalid", err)
+			}
+			for _, value := range []string{"90210", testHostKey} {
+				if strings.Contains(err.Error(), value) {
+					t.Errorf("err = %q shows a value of the answer", err)
+				}
+			}
+		})
 	}
 }
 

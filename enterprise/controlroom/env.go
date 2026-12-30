@@ -12,11 +12,17 @@ import (
 )
 
 // EnvValues is a run's variables as a command delivers them: name to value.
-// The values are secrets. Every way the standard library prints, logs or
-// encodes a value is overridden here, so a value leaves this map only when
-// code indexes it by name. Printing shows the names, which are not secret and
-// tell an operator what was delivered; encoding is refused, so the values are
-// never written to disk or sent on by accident.
+// The values are secrets. When the map is reached through exported fields, fmt
+// and log/slog print it with the values redacted, and encoding/json,
+// encoding/xml and encoding/gob refuse to encode it. gob takes an empty map,
+// which holds no value. Printing shows the names, which are not secret and
+// tell an operator what was delivered.
+//
+// The redaction holds only when the value is reached through exported fields.
+// fmt and slog's text handler print a value reached through an unexported
+// struct field without calling its methods, so they print the secrets. Code
+// must not keep a Command or EnvValues in an unexported field and then log or
+// print the holder.
 type EnvValues map[string]string
 
 // redacted stands in for each value wherever the map is printed.
@@ -100,13 +106,45 @@ func (e EnvValues) MarshalJSON() ([]byte, error) { return nil, ErrEnvEncode }
 // still reach the values through the map.
 func (e EnvValues) MarshalText() ([]byte, error) { return nil, ErrEnvEncode }
 
+// GobEncode refuses a map that holds values: see ErrEnvEncode. encoding/gob
+// does not use the JSON or text methods, and would otherwise write every value
+// in clear. An empty map holds none and encodes as no bytes: a Command whose
+// env was null has one, where gob leaves out the nil map of one with no env.
+func (e EnvValues) GobEncode() ([]byte, error) {
+	if len(e) > 0 {
+		return nil, ErrEnvEncode
+	}
+	return nil, nil
+}
+
+// GobDecode takes what GobEncode writes, no bytes, and leaves the map as it is.
+// Without it gob refuses to decode any Command, as a type that encodes itself
+// must also decode itself. Data that holds anything did not come from
+// GobEncode.
+func (e *EnvValues) GobDecode(data []byte) error {
+	if len(data) > 0 {
+		return ErrEnvMalformed
+	}
+	return nil
+}
+
 // UnmarshalJSON reads the wire form, an object of name to string value. null
-// leaves the map nil. A duplicate name is refused rather than letting the last
-// one win, as encoding/json would: two values for one name mean the answer is
-// not what the deployment meant to send. No error names a value.
+// leaves the map empty. A duplicate name is refused rather than letting the
+// last one win, as encoding/json would: two values for one name mean the answer
+// is not what the deployment meant to send. No error names a value.
+//
+// A receiver that already holds values is refused for the same reason.
+// encoding/json matches keys without regard to case and calls this once for
+// each match, so "env" and "ENV" in one command would otherwise leave only the
+// second object. A caller must therefore decode into a fresh value.
 func (e *EnvValues) UnmarshalJSON(data []byte) error {
+	if *e != nil {
+		return fmt.Errorf("%w: the env object appears more than once", ErrEnvMalformed)
+	}
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		*e = nil
+		// Empty, not nil, so that a later env key is still seen as a second
+		// object.
+		*e = EnvValues{}
 		return nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))

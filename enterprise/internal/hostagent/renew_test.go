@@ -26,6 +26,7 @@ type leaseServer struct {
 	e        *env
 	now      func() time.Time
 	lifetime time.Duration
+	behind   time.Duration // how far the deployment's clock is behind the host's
 
 	// relaxation, when set, is the relaxation block of the lease it signs at
 	// now, with the base policy beside it; nil signs a lease with none.
@@ -56,6 +57,7 @@ func (l *leaseServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(l.body))
 		return
 	}
+	now = now.UTC().Add(-l.behind)
 	stmt, _ := json.Marshal(map[string]any{
 		"type": hostlease.LeaseType, "account": "a", "connector": l.e.rec.ConnectorID, "host": l.e.rec.Host,
 		"machine_id": l.e.rec.MachineID, "user": "u",
@@ -128,6 +130,23 @@ func (r *renewEnv) kept(t *testing.T) (hostlease.Lease, error) {
 	return l, err
 }
 
+// runFetches keeps a lease fetched at the fake clock's now, as a run does
+// beside the renewer.
+func (r *renewEnv) runFetches(t *testing.T) {
+	t.Helper()
+	l, err := hostlease.FetchLease(context.Background(), r.rn.deps, r.rec, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err = hostlease.VerifyLease(r.rec, l.Statement, l.Signature, l.KeyID, r.clock, r.leases.Floors(r.deployment), r.leases.FloorIssued(r.deployment))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.leases.Accept(r.deployment, l); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Before half the lifetime, or with no sandbox live, the renewer asks nothing:
 // neither the deployment nor the keychain.
 func TestRenewerWaitsForHalfLifeAndALiveSandbox(t *testing.T) {
@@ -170,6 +189,82 @@ func TestRenewerKeepsTheLeaseAcrossThreeLifetimes(t *testing.T) {
 			t.Errorf("a renewal at %s, want at the half life %s", at.Sub(testNow), half.Sub(testNow))
 		}
 		half = at.Add(30 * time.Minute)
+	}
+}
+
+// With the host's clock 40 minutes ahead, an hour's lease expires on it 20
+// minutes after the receipt. The renewer asks 10 minutes after each receipt,
+// not on every tick, and the kept lease never lapses.
+func TestRenewerRenewsFromTheReceiptWhenTheHostClockIsAhead(t *testing.T) {
+	r := newRenewEnv(t)
+	r.server.behind = 40 * time.Minute
+	const tick = 10 * time.Second
+	for ; r.clock.Before(testNow.Add(2 * time.Hour)); r.clock = r.clock.Add(tick) {
+		r.rn.step(context.Background(), r.clock, r.rec, true)
+		if _, err := r.kept(t); err != nil {
+			t.Fatalf("at %s the kept lease does not verify: %v", r.clock.Sub(testNow), err)
+		}
+	}
+	asked := r.server.requests()
+	// The lease kept at the start is renewed at 29m30s, then one each 10
+	// minutes until two hours have passed.
+	if len(asked) != 10 {
+		t.Fatalf("%d renewals in two hours, want 10", len(asked))
+	}
+	for i := 1; i < len(asked); i++ {
+		if gap := asked[i].Sub(asked[i-1]); gap != 10*time.Minute {
+			t.Errorf("renewal %d came %s after the one before it, want 10m", i+1, gap)
+		}
+	}
+}
+
+// A lease a run fetched since the last renewal did not come when that renewal
+// did, so it is counted from its own issue.
+func TestRenewerCountsALeaseARunFetchedFromItsIssue(t *testing.T) {
+	r := newRenewEnv(t)
+	r.clock = testNow.Add(30 * time.Minute)
+	r.rn.step(context.Background(), r.clock, r.rec, true)
+	if n := len(r.server.requests()); n != 1 {
+		t.Fatalf("%d lease requests at half life, want 1", n)
+	}
+	// A run renews the lease 20 minutes later.
+	r.clock = r.clock.Add(20 * time.Minute)
+	r.runFetches(t)
+	issued := r.clock
+	r.clock = issued.Add(30*time.Minute - time.Second)
+	r.rn.step(context.Background(), r.clock, r.rec, true)
+	if n := len(r.server.requests()); n != 2 {
+		t.Fatalf("%d lease requests before the half life of the run's lease, want 2", n)
+	}
+	r.clock = issued.Add(30 * time.Minute)
+	r.rn.step(context.Background(), r.clock, r.rec, true)
+	if n := len(r.server.requests()); n != 3 {
+		t.Errorf("%d lease requests at the half life of the run's lease, want 3", n)
+	}
+}
+
+// The renewal is due by the wall clock alone, as a managed lease's is: see
+// TestManagedLeaserRenewsByTheWallClock.
+func TestRenewerRenewsByTheWallClock(t *testing.T) {
+	r := newRenewEnv(t)
+	r.clock = time.Now()
+	if !strings.Contains(r.clock.String(), " m=") {
+		t.Fatal("the clock carries no monotonic reading, so this test shows nothing")
+	}
+	// The renewer has a lease of this clock to renew, past its half life.
+	r.server.behind = 40 * time.Minute
+	r.runFetches(t)
+	r.server.behind = 0
+	r.rn.step(context.Background(), r.clock, r.rec, true)
+	if n := len(r.server.requests()); n != 2 {
+		t.Fatalf("%d lease requests past the half life, want 2", n)
+	}
+	kept, err := r.kept(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if due := r.rn.halfLife(kept).String(); strings.Contains(due, " m=") {
+		t.Errorf("the renewal is due at %s, which has a monotonic reading", due)
 	}
 }
 

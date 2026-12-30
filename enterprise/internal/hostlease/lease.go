@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,6 +98,14 @@ type Relaxation struct {
 	// Egress is the whole relaxed egress section, parsed with the loader the
 	// base policy is parsed with.
 	Egress policy.Egress
+	// Routes are the digests of the Brigfile routes that may apply on this
+	// host until NotAfter, sorted. A digest names a route the Brigfile
+	// already declares (see wrap.RouteRow) and holds nothing of it, so a
+	// lease still carries no route. Nil when it approves none.
+	Routes []string
+	// MCPTools are the tools added to the lease's nofire server until
+	// NotAfter, sorted. Nil when it adds none.
+	MCPTools []string
 }
 
 // Active reports whether the relaxation is in force at now.
@@ -222,11 +231,18 @@ type statement struct {
 // is over the bytes as signed, never over a re-encoding. Unknown fields are
 // refused, as at the top level: a field an older host ignored could narrow
 // what the deployment meant to relax.
+//
+// Routes, MCPTools and ExtrasDigest stay raw so that one that is present and
+// null or empty is told from one that is not there: a deployment leaves out a
+// list with nothing in it.
 type statementRelaxation struct {
-	ID       string          `json:"id"`
-	Digest   string          `json:"digest"`
-	NotAfter time.Time       `json:"not_after"`
-	Egress   json.RawMessage `json:"egress"`
+	ID           string          `json:"id"`
+	Digest       string          `json:"digest"`
+	NotAfter     time.Time       `json:"not_after"`
+	Egress       json.RawMessage `json:"egress"`
+	Routes       json.RawMessage `json:"routes"`
+	MCPTools     json.RawMessage `json:"mcp_tools"`
+	ExtrasDigest json.RawMessage `json:"extras_digest"`
 }
 
 type statementPolicy struct {
@@ -256,7 +272,9 @@ type statementPolicy struct {
 //  8. a relaxation comes with a policy, has an id, a not_after no later than
 //     issued_at plus egress.MaxSwapSpan, and an egress whose digest is that of
 //     its bytes as signed, and the egress parses as an egress section of a
-//     policy (ErrPolicy)
+//     policy; its routes and its mcp_tools, when it has them, are sorted
+//     lists of digests and of tool names, and match its extras_digest
+//     (ErrPolicy)
 //  9. a lease that carries a relaxation, at the head_seq floor of its scope,
 //     was issued no earlier than the issued_at kept for that floor
 //     (ErrOlderLease); a lease with no relaxation is not held to it, since
@@ -392,6 +410,10 @@ func parseRelaxation(raw json.RawMessage, base *LeasePolicy, issuedAt time.Time)
 	if sr.Digest != relaxationDigestPrefix+hex.EncodeToString(sum[:]) {
 		return nil, ErrPolicy
 	}
+	routes, tools, err := parseExtras(sr)
+	if err != nil {
+		return nil, err
+	}
 	name := base.Document.Metadata.Name
 	if name == "" {
 		name, _ = strings.CutPrefix(base.Scope, policyScope)
@@ -409,7 +431,76 @@ func parseRelaxation(raw json.RawMessage, base *LeasePolicy, issuedAt time.Time)
 	if err != nil || p.Spec.Egress == nil {
 		return nil, ErrPolicy
 	}
-	return &Relaxation{ID: sr.ID, Digest: sr.Digest, NotAfter: sr.NotAfter.UTC(), Egress: *p.Spec.Egress}, nil
+	return &Relaxation{ID: sr.ID, Digest: sr.Digest, NotAfter: sr.NotAfter.UTC(), Egress: *p.Spec.Egress,
+		Routes: routes, MCPTools: tools}, nil
+}
+
+// routeDigest is the form of an entry of a relaxation's routes, and toolName
+// that of an entry of its mcp_tools. A tool name has no "*" in it, so a
+// relaxation cannot open every tool of the server.
+var (
+	routeDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	toolName    = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+)
+
+// ValidToolName reports whether name can be asked for as a tool of a
+// relaxation.
+func ValidToolName(name string) bool { return toolName.MatchString(name) }
+
+// parseExtras reads the routes and the mcp_tools of a relaxation block, and
+// checks them against its extras_digest. That digest is over the canonical
+// JSON of the two lists, not over bytes of the statement: they are two members
+// of the block and not one. The digest of the egress does not cover them, so
+// a block with a list and no extras_digest is refused, and so is one with an
+// extras_digest and no list.
+func parseExtras(sr statementRelaxation) (routes, tools []string, err error) {
+	if sr.Routes == nil && sr.MCPTools == nil {
+		if sr.ExtrasDigest != nil {
+			return nil, nil, ErrPolicy
+		}
+		return nil, nil, nil
+	}
+	if routes, err = sortedList(sr.Routes, routeDigest); err != nil {
+		return nil, nil, err
+	}
+	if tools, err = sortedList(sr.MCPTools, toolName); err != nil {
+		return nil, nil, err
+	}
+	// The keys are declared in the order they sort in, and no entry the two
+	// patterns take has a character encoding/json escapes.
+	canonical, err := json.Marshal(struct {
+		MCPTools []string `json:"mcp_tools,omitempty"`
+		Routes   []string `json:"routes,omitempty"`
+	}{tools, routes})
+	if err != nil {
+		return nil, nil, ErrPolicy
+	}
+	var digest string
+	sum := sha256.Sum256(canonical)
+	if json.Unmarshal(sr.ExtrasDigest, &digest) != nil || digest != relaxationDigestPrefix+hex.EncodeToString(sum[:]) {
+		return nil, nil, ErrPolicy
+	}
+	return routes, tools, nil
+}
+
+// sortedList is raw as a list of strings that each match form, or nil when
+// raw is not there. A list that is null, empty, out of order or holds an
+// entry twice is refused: the deployment sends none, so it is not from one
+// this build knows.
+func sortedList(raw json.RawMessage, form *regexp.Regexp) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err != nil || len(list) == 0 {
+		return nil, ErrPolicy
+	}
+	for i, v := range list {
+		if !form.MatchString(v) || (i > 0 && list[i-1] >= v) {
+			return nil, ErrPolicy
+		}
+	}
+	return list, nil
 }
 
 // CheckMachine is the machine check on its own: want, the machine id a record

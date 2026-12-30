@@ -62,9 +62,9 @@ use a delivered credential, as any holder can, for as long as it holds it.
 
 | Case | Posture |
 | --- | --- |
-| New sandbox on `hvi`, or on Linux with nerdctl or hull | `isolated` |
+| New sandbox on `hvi`, or on Linux | `isolated` |
 | The graphical `claude-desktop` profile | `shared`, set explicitly in the profile |
-| The unpublished `cursor` profile, which leaves its posture unset | `isolated` on nerdctl, `hvi` and hull on Linux. The backend fallback on `vz` or `qemu` |
+| The unpublished `cursor` profile, which leaves its posture unset | `isolated` on `hvi` and on Linux. The backend fallback on `vz` or `qemu` |
 | Custom profile without a network choice, on `vz` or `qemu` | `shared`. `brig info` names that fallback |
 | Existing sandbox | Its recorded posture |
 | Existing sandbox from an older session with no record | The actual posture, inspected from the runtime |
@@ -85,23 +85,14 @@ The sandbox is a microVM on macOS and on Linux.
 | Host | How the microVM boots |
 | --- | --- |
 | macOS | [hull](https://github.com/brig-sh/hull) boots it. Its `hvi` backend uses Hypervisor.framework, and [the `hvi` profiles](profiles.md#the-hvi-profiles) ask for it. Its `vz` backend uses Virtualization.framework, and `claude-desktop` runs on `vz`. `cursor` names no backend and gets `hvi`. `BRIG_HYPERVISOR` overrides the profile. See [Run paths compared](runtimes.md#run-paths-compared). `brew install --cask brig` installs hull |
-| Linux | Brig drives `hull` when a `hull` is on `PATH`, and `nerdctl` otherwise. `BRIG_RUNTIME` names either one. Both hand the container to the urunc shim (`io.containerd.urunc.v2`), which on nerdctl is the default. The guest gets its own kernel |
+| Linux | Brig drives `hull`, which hands the container to the urunc shim (`io.containerd.urunc.v2`). The guest gets its own kernel |
 
-On a Linux host that has another microVM shim, `BRIG_CONTAINERD_RUNTIME` can
-name that shim on nerdctl. hull does not read it. Brig refuses a shim that it
-knows shares the host kernel: `runc`, `crun` or the runc shim binaries
-`containerd-shim-runc-v1` and `-v2`, by name or by path. A container that shares the host kernel is not the
-boundary Brig provides.
+A container that shares the host kernel is not the boundary Brig provides.
 
-`--isolation microvm` goes further and refuses every run whose `ISOLATION` row
-is not `microVM`, with exit `7`. That includes a shim that Brig cannot place,
-and docker: Brig tells docker to use the shim and cannot see whether docker
-has it, so docker reads `unknown`. The flag is the only way to state the
-requirement. No variable sets it, so none can weaken it. A run that joins a
-sandbox that is already up is checked against the shim that sandbox was created
-with, read off the runtime, and not only against what a new boot would get. A
-profile cannot name it yet, because the profile format has no schema version to
-name it in.
+`--isolation microvm` refuses every run whose `ISOLATION` row is not
+`microVM`, with exit `7`. The flag is the only way to state the requirement.
+No variable sets it, so none can weaken it. A profile cannot name it yet,
+because the profile format has no schema version to name it in.
 
 The `ISOLATION` row of the execution envelope names the boundary this run
 resolved. `brig info` prints it and boots nothing. `brig --verbose run`
@@ -111,19 +102,10 @@ prints it before the boot:
 ISOLATION    microVM (hull, hvi backend, rootfs overlay-block)
 ISOLATION    microVM (hull, vz backend, rootfs block)
 ISOLATION    microVM (hull over containerd, io.containerd.urunc.v2, hypervisor hvi, rootfs overlay-block)
-ISOLATION    microVM (nerdctl over containerd, io.containerd.urunc.v2, hypervisor urunc default)
-ISOLATION    microVM (nerdctl over containerd, io.containerd.urunc.v2, hypervisor hvi, rootfs overlay-block)
-ISOLATION    microVM (nerdctl over containerd, io.containerd.urunc.v2, hypervisor hvi, rootfs urunc default)
-ISOLATION    container (nerdctl over containerd, BRIG_CONTAINERD_RUNTIME=runc: the guest shares the host kernel)
-ISOLATION    unknown (nerdctl over containerd, BRIG_CONTAINERD_RUNTIME=io.containerd.kata.v2: brig cannot tell whether that shim boots a kernel of its own)
-ISOLATION    unknown (docker over containerd, io.containerd.urunc.v2: brig cannot tell whether docker has that shim, so it cannot tell whether the guest gets a kernel of its own)
+ISOLATION    microVM (hull over containerd, io.containerd.urunc.v2, hypervisor urunc default)
 ```
 
-Brig can boot with a shim it does not recognise, but cannot tell from the
-name whether it boots its own kernel, so the row says `unknown`. A shim
-Brig recognises as sharing the host kernel is named by `brig info`, and the
-run is refused. A shim that `BRIG_CONTAINERD_RUNTIME` chose is printed with
-the variable. The row also names the guest root. See
+The row also names the guest root. See
 [The guest root of a generic boot](runtimes.md#the-guest-root-of-a-generic-boot).
 
 Inside Brig, the guest has your guest home mounted as its home, read-write.
@@ -150,8 +132,7 @@ identity, that holds only where the guest cannot reach the metadata server
 Nothing on the host can open a connection into the sandbox until you publish
 a port. To publish a port, use `--publish` on a run. On macOS, `brig network
 publish` also opens one on a sandbox that is up, and so does hull on
-Linux. On nerdctl a port can be published only when the sandbox is created. `brig network unpublish` closes
-the port.
+Linux. `brig network unpublish` closes the port.
 
 **The port binds to loopback by default.** A published port binds to
 `127.0.0.1` unless you write an address, so it is reachable from this
@@ -214,7 +195,7 @@ A credential reaches the guest by one of two channels, which the profile
 picks for each secret. A third channel, `broker`, keeps the credential on
 the host. A policy's [route](policies.md#routes) names the secret, and the
 guest gets a session token for the route in its place. Routes work on `hvi`,
-and on Linux with hull or nerdctl. A route can also take a credential that
+and on Linux. A route can also take a credential that
 is in no store of yours, placed with the broker while the sandbox runs. See
 [Granted credentials](#granted-credentials), which says how that moves the
 second promise.
@@ -344,6 +325,25 @@ stays off the command line either way. The guest agent logs the argv of
 every exec. On some backends that log is a file on host disk, and a value on
 the command line stays in it after the exec ends.
 
+### A variable for one command
+
+`brig sh --pass-env NAME` hands one command a variable from Brig's own environment.
+It is a second way into the guest, and it is held to what decides the first.
+`brig sh --pass-env` refuses a name on the profile's `deny` list, and the command does not run.
+It also refuses a name the session sets, a name a route or a brokered secret
+keeps on the host, the GitHub token under a route to GitHub, and the variables
+that select another AWS or Google identity under a route that vends one.
+A line with `--target` refuses `--pass-env`, because the approval of a target lists
+the host variables its run reads. [`brig sh`](cli.md#brig-sh) has the whole
+list.
+
+The value follows the rule above: it goes to the runtime in its environment,
+and only the name is on a command line, unless `BRIG_ENV_ARGV=1` is set.
+Anything in the guest that can read the command's environment can read the
+value while the command runs. The command starts from a login shell, so a
+profile file the agent changed in the guest home runs first, with the value in
+its environment, and can keep it.
+
 ### What is still exposed
 
 Give the agent a narrow credential. Prefer a fine-grained `GH_TOKEN` scoped
@@ -467,12 +467,21 @@ that vends is refused when the profile or `BRIG_FORWARD_ENV` also hands the
 guest `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
 `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_CONFIG_FILE`,
 `AWS_SHARED_CREDENTIALS_FILE`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
-`AWS_ROLE_ARN`, or an `AWS_CONTAINER_*` variable. It is also refused when
+`AWS_ROLE_ARN`, or an `AWS_CONTAINER_*` variable. A profile or
+`BRIG_FORWARD_ENV` that sets `HOME` to anything but the guest home is
+refused too, since `HOME` moves `~/.aws` away from the guest home that Brig
+checks. It is also refused when
 `~/.aws` would be in the guest: a guest home that already holds
 `.aws/credentials` or `.aws/config` (for example `--home ~`), or a profile
 volume, `files:` binding, onboarding file or host config seed at `.aws`, a
 host config seed into the guest home itself, or a seed copied from your own
-`~/.aws` or a directory that holds it. Brig compares `.aws` as a macOS file
+`~/.aws` or a directory that holds it. Brig checks the guest home when a
+sandbox boots on it, or when a run recreates one. A run or `brig sh` that
+attaches to a running sandbox is let past an identity in its home only when
+the sandbox booted on that same home with this check in force: the identity
+appeared after the check passed, as a `.aws/credentials` that
+`aws configure` wrote in the guest does. Any other attach is refused as a
+boot is, before Brig writes to the home. Brig compares `.aws` as a macOS file
 system can: with the case folded, and with a letter that is not ASCII taken
 for the ASCII letters it could fold into. The CLI's own cache in
 `~/.aws/cli`, which the
@@ -668,7 +677,13 @@ Brig compares `.config/gcloud` and `.config` as a macOS file system can:
 with the case folded, and with a letter that is not ASCII taken for the
 ASCII letters it could fold into.
 The rest of `.config/gcloud`, which gcloud in the guest writes itself, is
-allowed.
+allowed. Brig checks the guest home when a sandbox boots on it, or when a
+run recreates one. A run or `brig sh` that attaches to a running sandbox is
+let past an identity in its home only when the sandbox booted on that same
+home with this check in force: the identity appeared after the check
+passed, as a login that `gcloud auth login` made in the guest does. Any
+other attach, such as one to a sandbox that booted before a gcp route was
+attached, is refused as a boot is, before Brig writes to the home.
 
 These checks cover what the host hands the guest. A guest that gets another
 identity in some other way, such as `gcloud auth login` in the guest, still
@@ -1035,7 +1050,9 @@ principal that the project's IAM lets write or delete secrets, can delete the
 host record of Brig Enterprise, or replace it with one it made. A run on a
 host with no record is a run on a host that is not enrolled: it asks for no
 lease and goes under your local policies, and nothing on the host says the
-record went. A replaced record can
+record went. At most, on a host that is also enrolled with another deployment,
+the run prints a line that names both. That line says the host is not enrolled,
+not that a record was deleted. A replaced record can
 pin a signing key of its maker's choosing, so a lease that key signs
 verifies, and it can hold another host key or another trust store. The lease
 binds a host only against people who cannot act as the VM's service account.
@@ -1054,7 +1071,7 @@ from the guest to `metadata.google.internal` (`169.254.169.254`) that
 arrived would return the VM's token, and with it every secret in the store,
 not only the ones a run is given. Brig makes no claim that its default
 network keeps a guest from that address: see [Host services](#host-services),
-which names the one control, an egress policy on `hvi` or on nerdctl with
+which names the one control, an egress policy on `hvi` with
 `default: deny`. A run does not forward the store's settings into a guest
 unless you name one to forward. They hold no credential.
 
@@ -1191,19 +1208,8 @@ of sessions and their guest homes there, and the guest could change them.
 Brig does not check this for a project that you name on the run line of a
 profile.
 
-On nerdctl, and on docker, no guest home and no project may hold Brig's
-gateway directory (`~/.brig`, or `BRIG_GATEWAY_DIR`), or lie inside its
-`egress` directory. That directory holds the control socket of each
-sandbox's egress resolver, which takes a request to relax the sandbox's
-egress for up to a day. The socket's file mode keeps other users out, but the
-guest writes as you. These runtimes mount the guest home and the project
-with a bind mount, and a guest that shares the host kernel can connect to a
-host socket through one. Brig checks this before the boot of every run, once
-it knows the backend, for a project of a target and for one you name on the
-run line, and for a guest home you name with `--home`. A guest home that
-Brig chose, under `homes` in `~/.brig`, is outside the `egress` directory.
-
-hull does not refuse these mounts, on vz, hvi, qemu or Linux. It shares a
+A guest home or a project may hold Brig's gateway directory (`~/.brig`, or
+`BRIG_GATEWAY_DIR`), on vz, hvi, qemu or Linux. hull shares a
 directory into the microVM over virtio-fs or 9p. A socket file on such a
 share has no socket behind it in the guest's kernel, so the guest cannot
 connect to a host socket through it. `--home ~` therefore runs on hull.
@@ -1682,10 +1688,9 @@ put the files back, reinstall the bundle with `install.sh`.
 The first two checks need no network, so a changed file refuses even where
 the signature cannot be checked.
 
-On nerdctl and on hull on Linux, a `SHA256SUMS` alone takes a named
+On hull on Linux, a `SHA256SUMS` alone takes a named
 directory to this check, so a bundle with a signature file missing is
-reported as one that cannot be checked. On any other runtime, hull on macOS
-among them, Brig reads the record only when all four files are beside the
+reported as one that cannot be checked. On hull on macOS, Brig reads the record only when all four files are beside the
 kernel, each a regular file: `SHA256SUMS`, `checksums.txt`,
 `checksums.txt.sig` and `checksums.txt.pem`. A `SHA256SUMS` alone, such as
 hull keeps in its own asset directory, is ignored there, and the directory
@@ -1867,6 +1872,53 @@ record can sign as the host.
 spent. A new key of either kind signs a test message that Brig verifies with
 its own public half before the request. On macOS the key is in software.
 
+The Control Room of the deployment can create a sandbox on a managed host. This
+moves the second promise. The sandbox gets the credentials that its profile
+names, as on any run, read from the secret store of the user that
+`brig host serve` runs as and from the environment of its service. But the
+Control Room picks the profile, so it chooses which of those credentials reach
+a guest it creates, and nobody on the host is asked. Keep in that store and in
+that environment only what every sandbox of the deployment may have.
+
+This holds after an upgrade too. A host enrolled with a Brig that could only
+stop and remove sandboxes and revoke their credentials starts to take creates
+once its agent runs a Brig that can create them. It starts to take execs, with
+their environment values, once its agent runs a Brig that can run them. Nobody
+is asked again, and the host record does not say which text was accepted. To see
+the current text, enroll the host again with `brig host enroll` and a new token.
+To take no creates and no execs, stop the agent: it takes no other command then
+either. A kill or credential revoke that has not yet run when a signal tells the
+agent to stop is left for the next agent. Until that agent runs it, the sandbox
+keeps running with its credentials. So does one that waits while the deployment
+refuses the host: the agent then exits, and no next agent runs it. One that
+waits while the lease does not allow commands is delivered again once a lease
+does, and the sandbox keeps its credentials until then. A kill or credential
+revoke is also not run while the host's command journal cannot be read: it is
+delivered again on each poll, and the sandbox keeps its credentials until the
+journal reads.
+
+The first promise holds for such a sandbox too. It mounts one host directory, a
+guest home that the host agent makes for it under Brig's state directory. A
+create never takes over a session that Brig remembers for a person on the host:
+it is refused, and it mounts neither their `--workspace` directory nor the guest
+home of their run. One run is not covered: that of a person who resumed the
+guest home the agent made, once `boots.json` holds no boot for the name. Nothing
+then shows that the files in that home are a person's. A later create or remove
+of the name from the Control Room deletes the home with the files of their run,
+and a new sandbox starts on an empty one. The boot is missing in each of these
+cases:
+
+- Their sandbox was removed with the runtime's own tool, and then someone ran
+  `brig ls` or `brig rm --all`. `brig ls` drops the session and the boot of a
+  sandbox that the runtime does not list. `brig rm --all` drops the boot and
+  leaves the session.
+- `brig rm` of the name ran, whether it removed their sandbox or found it gone,
+  or `brig rm --all` removed it. Each drops the session and the boot, and leaves
+  the home. Copy the files out of that home before you run it.
+- A later `brig run` of the name dropped the boot that it replaces, and then its
+  sandbox did not start.
+- Brig could not write the boot of their run to `boots.json`, and only warned.
+
 `brig host leave` stops the reporting agent, deletes a managed host's stored
 leases and its record, and sends nothing to the deployment. It prints
 the host name and the connector id from the record, never the host key, a
@@ -1874,6 +1926,39 @@ signing key or a token. Until an administrator revokes the host in the Control
 Room, the deployment still accepts the host key that the record held. It
 refuses a record that `brig login` made, and deletes one that it cannot read
 only with `--unreadable`.
+
+On a managed host the Control Room can run a command in a sandbox that the agent
+created, and can give it environment values. The agent hands a value to the
+command only when it matches a keyed digest in the signed command. The value
+goes to the command's supervisor on a pipe, and to the runtime in its
+environment, never on a command line, whatever `BRIG_ENV_ARGV` says. The agent
+writes no value to its log, and its journal and what it sends can hold one only
+inside the command's output. That output leaves the host while the command runs:
+the agent sends it to the Control Room about once a second, and its last 32 KiB
+in the answer. It sends output during the run only while the managed lease
+allows it to report. While the lease does not, the stream falls silent and the
+Control Room may move the exec to `outcome_unknown` after 2 minutes. The signed
+answer is still sent, with those last 32 KiB, and settles the exec. The
+supervisor replaces a value of 4 bytes or more in that output with `[masked]`
+before it writes it to disk, and the agent sends only what is on disk. The
+Control Room masks what it gets again. A shorter value, or one that the command
+prints encoded, is not caught by the supervisor. It can stay in the output kept
+on the host, and so in what the agent sends and in the done line of the journal,
+which holds the answer. Anything else the command prints, such as a file of the
+sandbox, is sent as it is. A process that runs as the same user on the host can
+read the values while the command runs.
+
+Those values reach the guest through hull's environment on the host, so a name
+that changes how a host process loads or behaves would act on hull too. The
+agent refuses an exec that signs one, and runs nothing: a name that starts with
+`LD_`, `DYLD_`, `HULL_`, `BRIG_` or `XDG_`, or with `MALLOC` in any letter case,
+a setting of the Go runtime or of glibc such as `GODEBUG` or `GLIBC_TUNABLES`, a
+proxy setting such as `HTTPS_PROXY` in any letter case, `SSL_CERT_FILE`,
+`SSL_CERT_DIR`, `HOME`, `PATH` and `TMPDIR`, and the names that choose which
+containerd, namespace, rootless state and CNI config hull uses:
+`CONTAINERD_NAMESPACE`,
+`CONTAINERD_ADDRESS`, `ROOTLESSKIT_STATE_DIR`, `CNI_PATH` and `NETCONFPATH`. Any
+other name that a host tool reads is still applied to hull.
 
 A proxy from `HTTPS_PROXY` or `HTTP_PROXY` gets a notice and no question:
 `brig login` and `brig logout` print `Using the proxy <URL> (from <variable>)`,
@@ -1916,6 +2001,11 @@ Brig takes two things from the policy in a lease:
   preset that Brig ships later is not a lease's to name until a release adds
   it to that list.
 
+A lease can also carry a relaxation, which the organization approved for a
+while. It can hold egress, digests of Brigfile routes, and tools for the
+lease's `nofire` server. See [Relaxing the
+egress](cli-enterprise.md#relaxing-the-egress-brig-policy-relax).
+
 What this does to the two promises:
 
 - No host directory is added to the guest.
@@ -1941,7 +2031,8 @@ What this does to the two promises:
   does not decide whether it does.
 - A policy that a Brigfile declares is the repository's, not yours. Under a
   lease that carries egress, the routes of a Brigfile's policy do not apply,
-  and neither do its MCP servers. A Brigfile can declare an MCP server only
+  and neither do its MCP servers, except a route that an active relaxation
+  approved. A Brigfile can declare an MCP server only
   through a preset, and the broker reaches the server of a preset from the
   host, with your login or your secret, as it reaches the upstream of a
   route. So a preset server of a Brigfile is left out with the rest. The
@@ -1952,6 +2043,19 @@ What this does to the two promises:
   route or an MCP server that you want under a lease goes in a policy of your
   own on the host: for a target that runs a profile Brig ships, attach the
   policy to that profile with `brig policy attach`.
+- A relaxation carries no route, only digests. A digest lets a route apply
+  that the Brigfile of the run already declares, when the row of that route in
+  the run plan has the digest. The row names the route, its upstream, its
+  secrets, the policy it is from, its preset, its git rewrites and its guest
+  variables. It also carries a digest of the whole route, so any edit that
+  changes the route drops it. The rules for a repository's routes still hold
+  for it. The secret is one that the Brigfile names, from your store, and it
+  stays on the host with the broker. A route that vends cloud keys never
+  applies through a relaxation, even when its digest is listed.
+- The broker ends an approved route at the relaxation's `not_after`, with no
+  Brig process alive. An early end reaches a running sandbox through the
+  reporting agent. Brig never adds a route or a tool to a sandbox that was
+  started before the approval.
 - A passthrough route of yours does not apply when the egress of the lease
   lets the guest reach the route's host past the broker. Brig names the route
   and the host, and the run starts. With no lease, Brig refuses that run and
@@ -1986,6 +2090,29 @@ What it does not do:
   is enrolled with another, even when both hand out the same policy. The
   approval does not cover the address that the deployment publishes for the
   server, which Brig learns only when the deployment answers.
+- **The approval of a route does not carry over to an edited route.** The row
+  also carries a digest of the whole route, with its preset applied. That
+  covers how the credential is sent (`inject`), the `request` rules and the
+  values of `guest.env`, so an edit to one of those drops the route as an edit
+  to its upstream does. A Brig version that changes the preset of the route
+  drops it too. The row shows the approver a digest of those parts, not their
+  text.
+- **The tools of a relaxation can outlast it.** The broker holds no end for a
+  tool. A running agent keeps the added tools past `not_after`, until the next
+  `brig` call into the sandbox registers the lease's own list, or the sandbox
+  stops.
+- **An early end needs a fresh lease on the host.** While the host cannot get
+  one, an approved route applies until the kept lease expires and the
+  reporting agent ends it, or until `not_after`, whichever comes first. If
+  the agent is killed, `not_after` is what ends the route. The same holds when
+  the agent exits because it could not read the machine id, until the next run
+  starts an agent. A sandbox that has passed to another deployment by then
+  loses its approved routes when the agent exits. An agent that stops only to
+  be restarted leaves the relaxed egress of the other sandboxes in force, and
+  puts back the base egress of a sandbox that has moved to another deployment.
+  So does an agent that finds the host enrolled again under a new host key, an
+  agent that is stopped with `SIGTERM`, and a `brig host serve` that is stopped
+  with `SIGINT`. The agent that a run starts ignores `SIGINT`.
 - **`brig plan` and `brig info` do not ask for the lease.** They show your own
   policies as they would apply with no lease. The lines that `brig run` prints
   are where you see what the lease changed.
@@ -2267,7 +2394,7 @@ If you find an excluded item in a payload, that is a bug. Report it as
 
 ### Network egress
 
-To restrict egress, attach a policy on `hvi`, or on Linux with hull or nerdctl.
+To restrict egress, attach a policy on `hvi`, or on Linux.
 `--network offline` is the one posture with no route out at all, on every
 backend.
 
@@ -2278,31 +2405,20 @@ A sandbox with no policy has unrestricted egress, and that is what
 | Backend | Where a policy is enforced |
 | --- | --- |
 | `hvi`, hull on Linux | At the network gateway Brig gives that sandbox |
-| Linux with nerdctl | In nftables on the sandbox's own bridge, with a resolver of Brig's that answers the guest's DNS |
-| `vz`, `qemu`, docker | No policy is available. Outbound traffic is whatever the runtime allows |
+| `vz`, `qemu` | No policy is available. Outbound traffic is whatever the runtime allows |
 
-Both enforcement points are outside the guest's kernel.
+That enforcement point is outside the guest's kernel.
 
-Every runtime Brig ships refuses to boot a policy it cannot enforce, and does
+The runtime Brig ships refuses to boot a policy it cannot enforce, and does
 not boot that sandbox unconstrained (see
-[Networking and egress policy](policies.md)). That refusal is each adapter's
+[Networking and egress policy](policies.md)). That refusal is the adapter's
 own choice, not a guarantee Brig imposes on every runtime it will ever
 drive. The one exception is `--network offline`: a sandbox with a policy and
 no route out satisfies every rule set, so no backend refuses it.
 
-On nerdctl the nftables table is the sandbox's only filter. It outlives
-Brig's resolver:
-
-- If the resolver dies, the table refuses every new connection.
-- If something removes the table, the sandbox is unfiltered until the
-  resolver installs the table again, within 5 seconds. If the resolver is
-  gone too, the sandbox is unfiltered until the next boot.
-- A table installed again has lost the addresses the guest looked up. It
-  refuses them until the guest asks again.
-
 ### Host services
 
-The one control is an egress policy on `hvi` or on nerdctl, with
+The one control is an egress policy on `hvi`, with
 `default: deny` and no `cidr` allow for the host's own ranges.
 
 Brig does not say whether the guest can reach services bound on the host
@@ -2311,32 +2427,19 @@ endpoint. With no policy bound, Brig adds nothing to narrow that. What the
 guest's network reaches is the runtime's default. Whether that includes the
 host is unmeasured on every backend.
 
-On nerdctl a policy of either default also refuses the addresses of the
-network namespace that holds the sandbox's bridge. DNS and ping to the bridge
-address are the exception, and so is port 443 of the bridge address on a
-run with a route.
-
-| nerdctl | Whose namespace | Effect |
-| --- | --- | --- |
-| Rootful | The host's | The policy covers every address of the host |
-| Rootless | rootlesskit's | The rules judge the host's own addresses like any other |
-
-There is no equivalent on `vz`, `qemu` or docker.
-
 A run with a route reaches one host service by design: the credential
 broker, at `brig.internal` on port 443. A run with a route that vends also
 reaches the broker at `169.254.170.2` on port 80. Brig adds no `allow`
-rule for it. The rest of `169.254.0.0/16` is refused on `hvi`, and on
-nerdctl under a policy with a default. A connection to `169.254.170.2`
+rule for it. The rest of `169.254.0.0/16` is refused on `hvi`. A connection to `169.254.170.2`
 reaches only the broker. See [Transports](broker.md#transports).
 
 ### Sandbox to sandbox
 
 If two agents must not reach each other, run both with `--network isolated`
-on `hvi`, or on Linux with nerdctl or hull. On `vz` and on `qemu`, where that
+on `hvi`, or on Linux. On `vz` and on `qemu`, where that
 posture is refused, run them on separate hosts.
 
-`isolated` is the guarantee. It is the default for new `hvi`, nerdctl and
+`isolated` is the guarantee. It is the default for new `hvi` and
 hull on Linux sandboxes unless another posture is named (see
 [Network posture](#network-posture)). `--network isolated` also moves an
 existing shared sandbox onto it.
@@ -2376,6 +2479,11 @@ published port through its API. See
 The guarantee is about reachability, not resources. An isolated sandbox
 costs one more network on the host. `brig rm --all`
 prunes them.
+
+Brig bounds a sandbox's memory and CPU count, and the ulimits a profile sets
+on hull on macOS. It bounds no task count, disk use, stdout volume or wall
+time for the sandbox as a whole. `brig info` names, in its `BUDGETS` row, the
+budgets the runtime enforces. On hull that is none today.
 
 Brig does not promise that one sandbox cannot reach another under a `shared`
 network. A sandbox gets `shared` in these cases:
@@ -2656,7 +2764,7 @@ profile is only as careful as its author. For a Brigfile target, that author
 is whoever wrote the repository, and the [approval](#brigfile-targets) is
 where you accept what they ask for.
 
-**hull or nerdctl.** The kernel boundary, whether the shared network
+**hull.** The kernel boundary, whether the shared network
 forwards traffic between guests, and every device and namespace decision
 belong to the runtime, not to Brig. Brig reports what it resolved. It
 neither hardens nor weakens what the runtime does.

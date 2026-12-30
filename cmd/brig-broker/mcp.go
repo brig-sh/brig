@@ -606,10 +606,10 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, id, session, n
 	}
 	// The context stops the upstream, and not a write to a guest that
 	// stopped reading: once the socket is full that write blocks until the
-	// guest closes. The write deadline cuts it at the same time; closing
-	// the connection then gives crypto/tls's close_notify up to 5 s more.
-	// Its error is ignored, as for the read deadline: the brig.internal
-	// server's connections support it.
+	// guest closes. The write deadline cuts it at the same time, and
+	// guestConn keeps the close that follows from blocking on the same
+	// socket. Its error is ignored, as for the read deadline: the
+	// brig.internal server's connections support it.
 	_ = rc.SetWriteDeadline(time.Now().Add(mcpCallTimeout))
 	// A revoke ends the request's context, which stops the upstream but not
 	// a write already blocked on a guest that stopped reading. With routes

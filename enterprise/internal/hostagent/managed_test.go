@@ -12,14 +12,17 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/controlroom"
@@ -43,15 +46,52 @@ type managedCmdEnv struct {
 	release chan struct{}
 }
 
+// The agent has created the sandboxes the tests' commands name.
 func newManagedCmdEnv(t *testing.T) *managedCmdEnv {
+	t.Helper()
+	m := newEmptyManagedCmdEnv(t)
+	m.created(t, "build-1", "build-2")
+	return m
+}
+
+// created writes the record a create of ubuntu@name leaves, for each name, and
+// has brig's boot records hold the boot it names, testBoot.
+func (m *managedCmdEnv) created(t *testing.T, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if err := newSandboxRecords(m.stateDir, managedConnector).write(sandboxRecord{V: 1, Command: cid("created " + name),
+			Sandbox: "brig-ubuntu-" + name, SandboxRef: "ubuntu@" + name, BootedAt: testBoot, Started: true}); err != nil {
+			t.Fatal(err)
+		}
+		m.booted("brig-ubuntu-"+name, testBoot)
+	}
+}
+
+// booted has brig's boot records hold a boot of sandbox at at, beside those
+// they hold already. It is called before the agent starts.
+func (m *managedCmdEnv) booted(sandbox string, at time.Time) {
+	before := m.cfg.boots
+	m.cfg.boots = func() map[string]bootInfo {
+		all := map[string]bootInfo{}
+		if before != nil {
+			maps.Copy(all, before())
+		}
+		all[sandbox] = bootInfo{BootedAt: at}
+		return all
+	}
+}
+
+// newEmptyManagedCmdEnv is newManagedCmdEnv on a host whose agent has created
+// no sandbox.
+func newEmptyManagedCmdEnv(t *testing.T) *managedCmdEnv {
 	t.Helper()
 	s := newServeEnv(t)
 	s.rec.ConnectorID = managedConnector
 	s.save(t)
 	s.mr.room.expect.Connector = managedConnector
 	m := &managedCmdEnv{serveEnv: s, back: readBack{State: stateAbsent, Confirmed: true}}
-	op := func(name string) func(string) readBack {
-		return func(sandbox string) readBack {
+	op := func(name string) func(string, func() string) readBack {
+		return func(sandbox string, _ func() string) readBack {
 			m.mu.Lock()
 			m.ran = append(m.ran, name+" "+sandbox)
 			release, back := m.release, m.back
@@ -117,12 +157,20 @@ func managedStmtFor(id, kind string, issued, notAfter time.Time) []byte {
 
 // managedStmtNamed is managedStmtFor for the sandbox ubuntu@name.
 func managedStmtNamed(id, kind, name string, issued, notAfter time.Time) []byte {
+	return managedStmtArgs(id, kind, name, managedArgs[kind], issued, notAfter)
+}
+
+// managedStmtArgs is managedStmtNamed with args as given, NAME in them
+// replaced by name.
+func managedStmtArgs(id, kind, name, args string, issued, notAfter time.Time) []byte {
 	stmt := fmt.Sprintf(`{"args":%s,"command":"%s","connector":"%s",`+
 		`"invocation":"7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7","issued_at":"%s","kind":"%s","nonce":"%032d",`+
 		`"not_after":"%s","sandbox":"brig-ubuntu-NAME","sandbox_ref":"ubuntu@NAME","type":"brig.managed-host-command/v0"}`,
-		managedArgs[kind], id, managedConnector, issued.UTC().Format(time.RFC3339), kind, managedNonces.Add(1),
+		args, id, managedConnector, issued.UTC().Format(time.RFC3339), kind, managedNonces.Add(1),
 		notAfter.UTC().Format(time.RFC3339))
-	return []byte(strings.ReplaceAll(stmt, "NAME", name))
+	// NAMESPACE stays as it is, or an exec that signs CONTAINERD_NAMESPACE
+	// would carry another name.
+	return []byte(strings.NewReplacer("NAMESPACE", "NAMESPACE", "NAME", name).Replace(stmt))
 }
 
 // managedCommand is a managed command signed by the deployment's key, valid
@@ -224,8 +272,7 @@ func (m *managedCmdEnv) runUntil(t *testing.T, cond func() bool) {
 	}
 }
 
-// Every poll a managed host sends announces the same capabilities: none, and
-// not sandbox_policy, while the agent answers each create as not supported.
+// Every poll a managed host sends announces sandbox_policy.
 func TestManagedPollAnnouncesCapabilitiesEveryTime(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	m.runUntil(t, func() bool { return m.polls() >= 3 })
@@ -271,6 +318,10 @@ func (p *pollScript) PollCommandsWith(context.Context, []string) ([]controlroom.
 }
 
 func (p *pollScript) PostCommandResult(context.Context, string, any) error { return nil }
+
+func (*pollScript) AppendCommandOutput(context.Context, string, int64, []byte) (controlroom.OutputAnswer, error) {
+	return controlroom.OutputAnswer{State: controlroom.OutputEnded}, nil
+}
 
 // Only the first of the polls refused in a row for want of a grant asks for a
 // lease, since asking clears the lease back-off. Another failure between them
@@ -470,22 +521,37 @@ func TestManagedUnverifiedIsAnsweredFailedAndNotRun(t *testing.T) {
 	}
 }
 
-// A create and an exec are answered as not supported and never acted on.
+// An exec on a runtime the agent cannot run one on is answered as not
+// supported, and a create that names no policy as policy_not_loaded. Neither
+// is acted on.
 func TestManagedCreateAndExecAreNotSupportedYet(t *testing.T) {
 	m := newManagedCmdEnv(t)
+	var loads atomic.Int32
+	m.cfg.contain.load = func(createRequest) (*loadedSandbox, error) {
+		loads.Add(1)
+		return nil, fmt.Errorf("not booted in a test")
+	}
+	m.cfg.contain.supervisor = sandboxOps{rt: namedRuntime{kind: "other", bin: "/opt/other"}}.supervisorArgv
 	create, cs := m.managedCommand(cid("c-create"), hoststmt.ManagedCreate)
 	exec, es := m.managedCommand(cid("c-exec"), hoststmt.ManagedExec)
 	m.deliver(create, exec)
 	m.runUntil(t, func() bool { return len(m.results()) == 2 })
-	if got := m.ops(); len(got) != 0 {
-		t.Errorf("ops ran: %q", got)
+	if got := m.ops(); len(got) != 0 || loads.Load() != 0 {
+		t.Errorf("ops ran: %q, %d loads", got, loads.Load())
 	}
-	nonce := map[string]string{cid("c-create"): nonceOf(t, cs), cid("c-exec"): nonceOf(t, es)}
 	for _, r := range m.results() {
-		kind := map[string]string{cid("c-create"): hoststmt.ManagedCreate, cid("c-exec"): hoststmt.ManagedExec}[r.id]
-		checkManagedPayload(t, r, false, kind, nonce[r.id])
-		if want := "this agent does not run " + kind + " yet"; r.payload.Detail != want {
-			t.Errorf("%s detail = %q, want %q", r.id, r.payload.Detail, want)
+		switch r.id {
+		case cid("c-exec"):
+			checkManagedPayload(t, r, false, hoststmt.ManagedExec, nonceOf(t, es))
+			if want := "exec is not supported on other"; r.payload.Detail != want {
+				t.Errorf("exec detail = %q, want %q", r.payload.Detail, want)
+			}
+		case cid("c-create"):
+			got := managedPayload(t, r)
+			if got.Confirmed || got.Result.Failure != failurePolicyNotLoaded || got.Result.Op != hoststmt.ManagedCreate ||
+				got.Result.Nonce != nonceOf(t, cs) || got.Result.Policy != "" {
+				t.Errorf("create answered %s, want failed with policy_not_loaded", r.raw)
+			}
 		}
 	}
 }
@@ -530,19 +596,20 @@ func TestManagedEnvIsNeverWritten(t *testing.T) {
 }
 
 // A slow stop does not hold up the poll: a command for another sandbox
-// delivered meanwhile is answered while the stop still runs.
+// delivered meanwhile is answered while the stop still runs. The exec is for
+// a sandbox this agent did not create, so it is answered without running.
 func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	m.release = make(chan struct{})
 	stop, _ := m.managedCommand(cid("c-stop"), hoststmt.ManagedStop)
 	now := m.clock.now()
-	other := managedStmtNamed(cid("c-create"), hoststmt.ManagedCreate, "build-2", now, now.Add(10*time.Minute))
-	create := delivered(cid("c-create"), other, m.signer.Sign(other))
-	m.deliver(stop, create)
+	other := managedStmtNamed(cid("c-exec"), hoststmt.ManagedExec, "build-2", now, now.Add(10*time.Minute))
+	exec := delivered(cid("c-exec"), other, m.signer.Sign(other))
+	m.deliver(stop, exec)
 	done, cancel := m.start(t)
 	ok := waitFor(t, func() bool {
 		rs := m.results()
-		return len(rs) == 1 && rs[0].id == cid("c-create")
+		return len(rs) == 1 && rs[0].id == cid("c-exec")
 	})
 	close(m.release)
 	if ok {
@@ -553,7 +620,7 @@ func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !ok {
-		t.Fatalf("results = %+v, want the create answered while the stop ran, then the stop", m.results())
+		t.Fatalf("results = %+v, want the exec answered while the stop ran, then the stop", m.results())
 	}
 }
 
@@ -562,7 +629,7 @@ func TestManagedSlowStopDoesNotBlockThePoll(t *testing.T) {
 func TestManagedRemovesOfDifferentSandboxesDoNotOverlap(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	var active, overlaps atomic.Int32
-	m.cfg.contain.remove = func(string) readBack {
+	m.cfg.contain.remove = func(string, func() string) readBack {
 		if active.Add(1) > 1 {
 			overlaps.Add(1)
 		}
@@ -597,7 +664,7 @@ func TestManagedKillDoesNotWaitForASlowStop(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	sandboxes := map[string]bool{"brig-a": true}
 	m.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return sandboxes }), nil }, "hull")
-	m.cfg.boots = func() map[string]bootInfo { return map[string]bootInfo{"brig-a": {BootedAt: testBoot}} }
+	m.booted("brig-a", testBoot)
 	journal(t, m.stateDir, "brig-a", m.deployment)
 	m.cfg.contain.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
 	m.release = make(chan struct{})
@@ -652,7 +719,7 @@ func TestManagedHostCommandWithABadSignatureIsRefusedByTheHostPath(t *testing.T)
 			if r.payload.Confirmed || r.payload.Result.Refused != reason {
 				t.Errorf("%s was answered %s, want refused %s", r.id, r.raw, reason)
 			}
-			if e, ok := findCommand(m.stateDir, m.deployment, r.id); !ok || e.Outcome != OutcomeRefused || e.Reason != reason {
+			if e, ok := commandOf(t, m.stateDir, m.deployment, r.id); !ok || e.Outcome != OutcomeRefused || e.Reason != reason {
 				t.Errorf("%s was journaled %+v, want refused %s", r.id, e, reason)
 			}
 			continue
@@ -682,7 +749,7 @@ func (m *managedCmdEnv) killOf(t *testing.T, id, sandbox string) controlroom.Com
 	t.Helper()
 	sandboxes := map[string]bool{sandbox: true}
 	m.cfg.runtime = ofKind(func() (sandboxRuntime, error) { return brigRuntime(func() map[string]bool { return sandboxes }), nil }, "hull")
-	m.cfg.boots = func() map[string]bootInfo { return map[string]bootInfo{sandbox: {BootedAt: testBoot}} }
+	m.booted(sandbox, testBoot)
 	journal(t, m.stateDir, sandbox, m.deployment)
 	m.cfg.contain.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
 	stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": sandbox})
@@ -907,7 +974,7 @@ func TestManagedHostCommandQueuedWhenTheGateClosesIsNotRun(t *testing.T) {
 					t.Errorf("the %s was answered %s", op, r.raw)
 				}
 			}
-			if e, ok := findCommand(m.stateDir, m.deployment, "k1"); ok {
+			if e, ok := commandOf(t, m.stateDir, m.deployment, "k1"); ok {
 				t.Errorf("the %s was journaled: %+v", op, e)
 			}
 		})
@@ -921,16 +988,9 @@ func TestManagedUnqueuedWhenTheGateIsClosedIsNotAnswered(t *testing.T) {
 	now := m.clock.now()
 	expired := managedStmtFor(cid("expired"), hoststmt.ManagedStop, now.Add(-20*time.Minute), now.Add(-10*time.Minute))
 	create, _ := m.managedCommand(cid("create"), hoststmt.ManagedCreate)
-	pub, err := compsig.ParsePublicKey(m.signer.Public)
-	if err != nil {
-		t.Fatal(err)
-	}
 	client := &answerLog{}
-	mc := &managedCommander{
-		client: client, journal: newManagedJournal(m.stateDir, managedConnector), pub: pub,
-		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
-		permitted: func() bool { return false },
-	}
+	mc := m.bareCommander(t, client)
+	mc.permitted = func() bool { return false }
 	for _, cmd := range []controlroom.Command{create, delivered(cid("expired"), expired, m.signer.Sign(expired))} {
 		mc.handle(t.Context(), cmd)
 	}
@@ -942,16 +1002,172 @@ func TestManagedUnqueuedWhenTheGateIsClosedIsNotAnswered(t *testing.T) {
 	}
 }
 
-// answerLog is a managedClient that keeps the id of each result posted.
-type answerLog struct{ ids []string }
+// An exec that finds the gate closed once it has its turn is answered failed,
+// not left for a redelivery as a stop or a remove is: its values are handed
+// out once, so a later delivery could not run it.
+func TestManagedExecWhenTheGateIsClosedIsAnswered(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	now := m.clock.now()
+	stmt := managedStmtArgs(cid("exec"), hoststmt.ManagedExec, "build-1", execArgsOf(30, nil, "true"), now, now.Add(10*time.Minute))
+	pub, err := compsig.ParsePublicKey(m.signer.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &answerLog{}
+	mc := &managedCommander{
+		client: client, journal: newManagedJournal(m.stateDir, managedConnector), pub: pub,
+		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
+		permitted: func() bool { return false },
+	}
+	mc.handle(t.Context(), delivered(cid("exec"), stmt, m.signer.Sign(stmt)))
+	if !slices.Equal(client.ids, []string{cid("exec")}) {
+		t.Fatalf("answered %q, want the exec", client.ids)
+	}
+	lines := managedJournalLines(t, m.stateDir)
+	if len(lines) == 0 {
+		t.Fatal("the exec was not journaled")
+	}
+	last := lines[len(lines)-1]
+	if last.State != managedDone || last.Result == nil || last.Result.Confirmed ||
+		!strings.Contains(last.Result.Detail, "no longer allows") {
+		t.Errorf("journaled %+v, want a failed answer naming the closed gate", last)
+	}
+}
+
+// bareCommander is a managedCommander with no poll loop, for a test that
+// hands it commands itself. Its gate is open, it has no stop or remove, and
+// the sandboxes that created made are its own.
+func (m *managedCmdEnv) bareCommander(t *testing.T, client managedClient) *managedCommander {
+	t.Helper()
+	pub, err := compsig.ParsePublicKey(m.signer.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &managedCommander{
+		client: client, journal: newManagedJournal(m.stateDir, managedConnector), pub: pub,
+		expect: hoststmt.ManagedExpect{Connector: managedConnector}, now: m.clock.now, logf: t.Logf,
+		permitted: func() bool { return true },
+		signalled: func() bool { return false },
+		records:   newSandboxRecords(m.stateDir, managedConnector),
+		boot:      func(sandbox string) bootInfo { return m.cfg.boots()[sandbox] },
+	}
+}
+
+// A stop or a remove whose done line cannot be read is neither run nor
+// answered, and nothing is journaled for it: an answer that it was not acted
+// on would be false and would end its delivery. Delivered again once the
+// journal reads, it gets the stored result.
+func TestManagedJournalReadErrorIsNotAnswered(t *testing.T) {
+	for _, kind := range []string{hoststmt.ManagedStop, hoststmt.ManagedRemove} {
+		t.Run(kind, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			client := &answerLog{}
+			mc := m.bareCommander(t, client)
+			ran := 0
+			op := func(string, func() string) readBack {
+				ran++
+				return readBack{State: stateAbsent, Confirmed: true}
+			}
+			mc.stop, mc.remove = op, op
+			cmd := m.managedNamed(cid("c1"), kind, "build-1")
+			stored := managedResult{Confirmed: true, Detail: "stored"}
+			if err := mc.journal.append(managedEntry{ID: cid("c1"), State: managedDone,
+				NotAfter: m.clock.now().Add(10 * time.Minute), Result: &stored}); err != nil {
+				t.Fatal(err)
+			}
+			reads := mc.journal.scan
+			failsPartway(mc.journal, 0)
+			mc.handle(t.Context(), cmd)
+			if ran != 0 || len(client.ids) != 0 {
+				t.Errorf("ran %d times and answered %+v with the journal unreadable, want neither", ran, client.results)
+			}
+			if lines := managedJournalLines(t, m.stateDir); len(lines) != 1 {
+				t.Errorf("journal = %+v, want the done line alone", lines)
+			}
+			mc.journal.scan = reads
+			mc.handle(t.Context(), cmd)
+			if ran != 0 || len(client.results) != 1 || client.results[0] != stored {
+				t.Errorf("ran %d times and answered %+v, want the stored result alone", ran, client.results)
+			}
+		})
+	}
+}
+
+// An exec whose journal cannot be read is answered failed at once, since a
+// later delivery would not carry its values, and nothing is run or journaled
+// for it. One that an earlier delivery started may have run, so it is left
+// unanswered, and gets its stored result once the journal reads.
+func TestManagedExecWithAnUnreadableJournalIsAnswered(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		t.Run(fmt.Sprintf("started before %v", started), func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			client := &answerLog{}
+			mc := m.bareCommander(t, client)
+			mc.supervisor = func(string, string) ([]string, error) {
+				t.Error("the exec was run")
+				return nil, errors.New("not run")
+			}
+			cmd := m.managedNamed(cid("c1"), hoststmt.ManagedExec, "build-1")
+			stored := managedResult{Confirmed: true, Detail: "stored"}
+			id := cid("other")
+			if started {
+				id = cid("c1")
+				if err := os.MkdirAll(mc.journal.execDir(id), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mc.journal.append(managedEntry{ID: id, State: managedDone,
+				NotAfter: m.clock.now().Add(10 * time.Minute), Result: &stored}); err != nil {
+				t.Fatal(err)
+			}
+			reads := mc.journal.scan
+			failsPartway(mc.journal, 0)
+			mc.handle(t.Context(), cmd)
+			if lines := managedJournalLines(t, m.stateDir); len(lines) != 1 {
+				t.Errorf("journal = %+v, want nothing new", lines)
+			}
+			if !started {
+				if rs := client.results; len(rs) != 1 || rs[0].Confirmed || rs[0].Detail != errJournalUnread.Error() || rs[0].Result.Nonce == "" {
+					t.Errorf("answered %+v, want failed for the journal", rs)
+				}
+				return
+			}
+			if len(client.ids) != 0 {
+				t.Errorf("answered %+v, want no answer for an exec that may have run", client.results)
+			}
+			mc.journal.scan = reads
+			mc.handle(t.Context(), cmd)
+			if rs := client.results; len(rs) != 1 || rs[0] != stored {
+				t.Errorf("then answered %+v, want the stored result", rs)
+			}
+		})
+	}
+}
+
+// answerLog is a managedClient that keeps the id of each result posted, and
+// each managed result.
+type answerLog struct {
+	ids     []string
+	results []managedResult
+}
 
 func (a *answerLog) PollCommandsWith(context.Context, []string) ([]controlroom.Command, error) {
 	return nil, nil
 }
 
-func (a *answerLog) PostCommandResult(_ context.Context, id string, _ any) error {
+// PollCommands lets an answerLog stand in for the host commander's client too.
+func (a *answerLog) PollCommands(context.Context) ([]controlroom.Command, error) { return nil, nil }
+
+func (a *answerLog) PostCommandResult(_ context.Context, id string, result any) error {
 	a.ids = append(a.ids, id)
+	if r, ok := result.(managedResult); ok {
+		a.results = append(a.results, r)
+	}
 	return nil
+}
+
+func (*answerLog) AppendCommandOutput(context.Context, string, int64, []byte) (controlroom.OutputAnswer, error) {
+	return controlroom.OutputAnswer{State: controlroom.OutputEnded}, nil
 }
 
 // A stop answered before and delivered again gets its stored answer while a
@@ -1170,16 +1386,23 @@ func TestManagedJournalPrunesOldLines(t *testing.T) {
 
 // failsPartway makes j's reads fail once the first keep bytes were read.
 func failsPartway(j *managedJournal, keep int64) error {
+	var broken error
+	j.scan, broken = partialScan(keep)
+	return broken
+}
+
+// partialScan is a lineScan whose read fails once the first keep bytes were
+// read, and the error it fails with.
+func partialScan(keep int64) (lineScan, error) {
 	broken := errors.New("input/output error")
-	j.scan = func(path string, from int64, fn func([]byte) bool) (int64, error) {
+	return func(path string, from int64, fn func([]byte) bool) (int64, error) {
 		f, err := os.Open(path)
 		if err != nil {
 			return from, err
 		}
 		defer f.Close()
 		return hostlease.ScanReader(io.MultiReader(io.LimitReader(f, keep), iotest.ErrReader(broken)), from, fn)
-	}
-	return broken
+	}, broken
 }
 
 // A read that fails before the line of a done command is an error, not "not
@@ -1210,6 +1433,41 @@ func TestManagedJournalReadErrorIsNotAnAbsence(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(j.path()); string(after) != string(before) {
 		t.Errorf("the prune rewrote the journal to %q, was %q", after, before)
+	}
+}
+
+// Entries appended together go in one write, after a newline when the journal
+// was cut short, so the accepted and done lines of a create that never ran
+// cannot be split by a crash between two appends.
+func TestManagedJournalAppendsEntriesInOneWrite(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	const fragment = `{"time":"2026-01-01T00:00:00Z","id":"`
+	if err := os.MkdirAll(filepath.Dir(j.path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(j.path(), []byte(fragment), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accepted := managedEntry{ID: cid("c1"), State: managedAccepted, NotAfter: testNow}
+	done := accepted
+	done.State, done.Result = managedDone, &managedResult{Detail: "ended"}
+	if err := j.append(accepted, done); err != nil {
+		t.Fatal(err)
+	}
+	a, err := json.Marshal(accepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := json.Marshal(done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fragment + "\n" + string(a) + "\n" + string(d) + "\n"
+	if got, _ := os.ReadFile(j.path()); string(got) != want {
+		t.Errorf("journal = %q, want %q", got, want)
+	}
+	if e, ok, err := j.find(cid("c1")); err != nil || !ok || e.State != managedDone {
+		t.Errorf("find = %+v, %v, %v, want the done entry", e, ok, err)
 	}
 }
 
@@ -1249,7 +1507,7 @@ func TestManagedJournalAppendsAfterACutLine(t *testing.T) {
 }
 
 // A planted link at the journal is refused, not written through, and the
-// command it would guard is not acted on.
+// command it would guard is neither acted on nor answered.
 func TestManagedPlantedJournalLinkIsRefusedAndNothingRuns(t *testing.T) {
 	m := newManagedCmdEnv(t)
 	j := newManagedJournal(m.stateDir, managedConnector)
@@ -1265,12 +1523,14 @@ func TestManagedPlantedJournalLinkIsRefusedAndNothingRuns(t *testing.T) {
 	}
 	cmd, _ := m.managedCommand(cid("c1"), hoststmt.ManagedStop)
 	m.deliver(cmd)
-	m.runUntil(t, func() bool { return len(m.results()) == 1 })
+	m.runUntil(t, func() bool {
+		return len(m.results()) > 0 || m.logged("did not run managed command "+cid("c1")+": could not read the managed command journal")
+	})
 	if got := m.ops(); len(got) != 0 {
 		t.Errorf("a command ran with no journal to guard it: %q", got)
 	}
-	if r := m.results()[0].payload; r.Confirmed {
-		t.Errorf("result %+v, want confirmed false", r)
+	if rs := m.results(); len(rs) != 0 {
+		t.Errorf("results = %+v, want none", rs)
 	}
 	if b, _ := os.ReadFile(outside); len(b) != 0 {
 		t.Errorf("the journal was written through the link: %q", b)
@@ -1362,5 +1622,676 @@ func TestManagedQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
 		if l.ID == cid("queued") {
 			t.Errorf("the remove was journaled: %+v", l)
 		}
+	}
+}
+
+// A create accepted with no done line outlives the day the other lines are
+// kept, so that a late redelivery still finds it, and goes after 30 days. One
+// done in time, or another kind of command, does not get that long.
+func TestManagedJournalKeepsAnUnansweredCreate(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	for _, e := range []managedEntry{
+		{ID: "open", Kind: hoststmt.ManagedCreate, State: managedAccepted},
+		{ID: "answered", Kind: hoststmt.ManagedCreate, State: managedAccepted},
+		{ID: "answered", Kind: hoststmt.ManagedCreate, State: managedDone},
+		{ID: "stop", Kind: hoststmt.ManagedStop, State: managedAccepted},
+	} {
+		e.NotAfter = testNow
+		if err := j.append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		kept []string
+	}{
+		{23 * time.Hour, []string{"open", "answered", "stop"}},
+		{24 * time.Hour, []string{"open"}},
+		{30*24*time.Hour - time.Second, []string{"open"}},
+		{30 * 24 * time.Hour, nil},
+	} {
+		if err := j.prune(testNow.Add(step.at)); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"open", "answered", "stop"} {
+			if _, ok, err := j.find(id); err != nil || ok != slices.Contains(step.kept, id) {
+				t.Errorf("%s after not_after: %s kept %v (%v), want kept %q", step.at, id, ok, err, step.kept)
+			}
+		}
+	}
+}
+
+// A create done only after its not_after keeps both its lines for 30 days,
+// however soon after it that was: pruned after a day, a create confirmed late
+// whose answer was lost would be answered expired. A stop done late, or a
+// create done at its not_after, is kept for a day as before.
+func TestManagedJournalKeepsACreateDoneLate(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	day := 24 * time.Hour
+	for _, c := range []struct {
+		id, kind string
+		done     time.Duration // from not_after
+	}{
+		{"hour", hoststmt.ManagedCreate, time.Hour},
+		{"days", hoststmt.ManagedCreate, 3 * day},
+		{"in-time", hoststmt.ManagedCreate, 0},
+		{"stop", hoststmt.ManagedStop, 3 * day},
+	} {
+		for _, e := range []managedEntry{
+			{State: managedAccepted, Time: testNow.Add(-time.Minute)},
+			{State: managedDone, Time: testNow.Add(c.done), Result: &managedResult{Confirmed: true}},
+		} {
+			e.ID, e.Kind, e.NotAfter = c.id, c.kind, testNow
+			if err := j.append(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		kept []string
+	}{
+		{3 * day, []string{"hour", "days"}},
+		{30*day - time.Second, []string{"hour", "days"}},
+		{30 * day, nil},
+	} {
+		if err := j.prune(testNow.Add(step.at)); err != nil {
+			t.Fatal(err)
+		}
+		lines := map[string]int{}
+		if _, err := hostlease.ScanLines(j.path(), 0, func(b []byte) bool {
+			var e managedEntry
+			if err := json.Unmarshal(b, &e); err != nil {
+				t.Errorf("a journal line does not parse: %v", err)
+			}
+			lines[e.ID]++
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"hour", "days", "in-time", "stop"} {
+			want := 0
+			if slices.Contains(step.kept, id) {
+				want = 2
+			}
+			if lines[id] != want {
+				t.Errorf("%s after not_after: %d lines of %s, want %d", step.at, lines[id], id, want)
+			}
+		}
+	}
+}
+
+// The done line of a confirmed remove is kept for 30 days past its not_after,
+// however early it was done, so that a create delivered again within them still
+// finds it. A remove that was not confirmed goes after a day.
+func TestManagedJournalKeepsAConfirmedRemove(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	day := 24 * time.Hour
+	since := testNow.Add(-time.Hour)
+	for _, confirmed := range []bool{true, false} {
+		if err := j.append(managedEntry{Time: since, ID: fmt.Sprint(confirmed), State: managedDone, Kind: hoststmt.ManagedRemove,
+			Sandbox: fmt.Sprint("brig-ubuntu-", confirmed), NotAfter: testNow, Result: &managedResult{Confirmed: confirmed}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		kept bool
+	}{{day, true}, {30*day - time.Second, true}, {30 * day, false}} {
+		if err := j.prune(testNow.Add(step.at)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := j.removedSince("brig-ubuntu-true", since); err != nil || got != step.kept {
+			t.Errorf("%s after not_after: the confirmed remove is found %v (%v), want %v", step.at, got, err, step.kept)
+		}
+		if _, ok, err := j.find("false"); err != nil || ok {
+			t.Errorf("%s after not_after: the remove that was not confirmed is kept %v (%v)", step.at, ok, err)
+		}
+	}
+}
+
+// A confirmed remove is kept as long as an unanswered create of its sandbox,
+// however much later the create's not_after is, and the two go together. A
+// create that was answered, or one of another sandbox, does not keep it.
+func TestManagedJournalKeepsARemoveAsLongAsAnOpenCreate(t *testing.T) {
+	j := newManagedJournal(t.TempDir(), managedConnector)
+	day := 24 * time.Hour
+	since := testNow.Add(-time.Hour)
+	// The longest is past what a time.Duration can hold.
+	forever := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, e := range []managedEntry{
+		{ID: "open", Sandbox: "brig-open", NotAfter: testNow.Add(90 * day)},
+		{ID: "sooner", Sandbox: "brig-open", NotAfter: testNow.Add(60 * day)},
+		{ID: "forever", Sandbox: "brig-forever", NotAfter: forever},
+		{ID: "answered", Sandbox: "brig-answered", NotAfter: testNow.Add(90 * day)},
+		{ID: "answered", Sandbox: "brig-answered", NotAfter: testNow.Add(90 * day), State: managedDone, Result: &managedResult{}},
+	} {
+		e.Time, e.Kind = since, hoststmt.ManagedCreate
+		if e.State == "" {
+			e.State = managedAccepted
+		}
+		if err := j.append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sandboxes := []string{"brig-open", "brig-forever", "brig-answered", "brig-other"}
+	for _, sandbox := range sandboxes {
+		if err := j.append(managedEntry{Time: since, ID: "remove " + sandbox, State: managedDone, Kind: hoststmt.ManagedRemove,
+			Sandbox: sandbox, NotAfter: testNow, Result: &managedResult{Confirmed: true}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		at   time.Duration
+		kept []string
+	}{
+		{30*day - time.Second, sandboxes},
+		{30 * day, []string{"brig-open", "brig-forever"}},
+		{120*day - time.Second, []string{"brig-open", "brig-forever"}},
+		{120 * day, []string{"brig-forever"}},
+	} {
+		if err := j.prune(testNow.Add(step.at)); err != nil {
+			t.Fatal(err)
+		}
+		for _, sandbox := range sandboxes {
+			if got, err := j.removedSince(sandbox, since); err != nil || got != slices.Contains(step.kept, sandbox) {
+				t.Errorf("%s after not_after: the remove of %s is found %v (%v)", step.at, sandbox, got, err)
+			}
+		}
+		if _, ok, err := j.find("open"); err != nil || ok != slices.Contains(step.kept, "brig-open") {
+			t.Errorf("%s after not_after: the open create is kept %v (%v), want it to go with the remove", step.at, ok, err)
+		}
+	}
+}
+
+// hangingPost is a managedClient whose post of the result of hung waits until
+// release is closed. posted gets each id as its post starts.
+type hangingPost struct {
+	hung    string
+	posted  chan string
+	release chan struct{}
+}
+
+func (h *hangingPost) PollCommandsWith(context.Context, []string) ([]controlroom.Command, error) {
+	return nil, nil
+}
+
+func (h *hangingPost) PollCommands(context.Context) ([]controlroom.Command, error) { return nil, nil }
+
+func (h *hangingPost) PostCommandResult(_ context.Context, id string, _ any) error {
+	h.posted <- id
+	if id == h.hung {
+		<-h.release
+	}
+	return nil
+}
+
+func (*hangingPost) AppendCommandOutput(context.Context, string, int64, []byte) (controlroom.OutputAnswer, error) {
+	return controlroom.OutputAnswer{State: controlroom.OutputEnded}, nil
+}
+
+// While the post of one command's result hangs, a second command for the same
+// sandbox runs and is answered, and so is one for another sandbox after it:
+// the second does not wait for the sandbox while it holds the lock every
+// create, stop and remove needs.
+func TestManagedHungPostHoldsUpNoOtherCommand(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	client := &hangingPost{hung: cid("first"), posted: make(chan string, 3), release: make(chan struct{})}
+	mc := m.bareCommander(t, client)
+	op := func(string, func() string) readBack { return readBack{State: stateAbsent, Confirmed: true} }
+	mc.stop, mc.remove = op, op
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(client.release)
+	for _, c := range []struct{ id, kind, name string }{
+		{"first", hoststmt.ManagedStop, "build-1"},
+		{"same sandbox", hoststmt.ManagedRemove, "build-1"},
+		{"other sandbox", hoststmt.ManagedStop, "build-2"},
+	} {
+		cmd := m.managedNamed(cid(c.id), c.kind, c.name)
+		wg.Go(func() { mc.handle(t.Context(), cmd) })
+		select {
+		case id := <-client.posted:
+			if id != cid(c.id) {
+				t.Fatalf("%s was answered, want %s", id, cid(c.id))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the command for the %s was not answered while the first one's post hung", c.id)
+		}
+	}
+}
+
+// While the post of a kill's or a credential revoke's result hangs, a stop of
+// its sandbox runs and is answered, and so are a stop and a kill of another
+// sandbox after it. The command is journaled before its post, and runs once.
+func TestManagedHungPostOfAKillHoldsUpNoOtherCommand(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.created(t, "build-1", "build-2")
+			client := &hangingPost{hung: "first", posted: make(chan string, 4), release: make(chan struct{})}
+			mc := c.polledCommander(t)
+			mc.client, mc.host.client, mc.permitted = client, client, func() bool { return true }
+			mc.boot = func(string) bootInfo { return bootInfo{BootedAt: testBoot} }
+			mc.stop = func(string, func() string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+			var ran atomic.Int32
+			act := func(state string) readBack { ran.Add(1); return readBack{State: state, Confirmed: true} }
+			live := func(string) (time.Time, bool) { return testBoot, true }
+			mc.host.live, mc.host.bound, mc.host.boot = live, live, mc.boot
+			mc.host.kill = func(string) readBack { return act(stateStopped) }
+			mc.host.revoke = func(string, string) readBack { return act(stateRevoked) }
+			host := func(id, sandbox string) controlroom.Command {
+				stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": sandbox, "op": op})
+				return delivered(id, stmt, c.signer.Sign(stmt))
+			}
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			defer close(client.release)
+			for _, cmd := range []controlroom.Command{
+				host("first", managedSandbox),
+				c.managedNamed(cid("same sandbox"), hoststmt.ManagedStop, "build-1"),
+				c.managedNamed(cid("other sandbox"), hoststmt.ManagedStop, "build-2"),
+				host("other-kill", "brig-ubuntu-build-2"),
+			} {
+				wg.Go(func() { mc.handle(t.Context(), cmd) })
+				select {
+				case id := <-client.posted:
+					if id != cmd.ID {
+						t.Fatalf("%s was answered, want %s", id, cmd.ID)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s was not answered while the post of the %s hung", cmd.ID, op)
+				}
+			}
+			if e, ok := commandOf(t, c.stateDir, c.deployment, "first"); !ok || e.Outcome != OutcomeConfirmed {
+				t.Errorf("the %s was journaled %+v before its post returned, want confirmed", op, e)
+			}
+			if n := ran.Load(); n != 2 {
+				t.Errorf("%d host commands ran, want each of the two once", n)
+			}
+		})
+	}
+}
+
+// loopEndPost is a client whose post returns only once the command loop has
+// ended, and fails if the post's own ctx ended with it. posting is closed as
+// the post starts.
+type loopEndPost struct {
+	answerLog
+	loop    context.Context
+	posting chan struct{}
+}
+
+func (l *loopEndPost) PostCommandResult(ctx context.Context, id string, result any) error {
+	close(l.posting)
+	<-l.loop.Done()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return l.answerLog.PostCommandResult(ctx, id, result)
+}
+
+// A post in flight when the command loop ends is not cut off with it: the
+// result of a managed command, and that of a kill, still reach the deployment.
+func TestManagedPostInFlightWhenTheLoopEndsCompletes(t *testing.T) {
+	c := newCreateEnv(t)
+	c.created(t, "build-1")
+	for id, cmd := range map[string]controlroom.Command{
+		cid("stop"): c.managedNamed(cid("stop"), hoststmt.ManagedStop, "build-1"),
+		"k1":        c.kill(t, "k1"),
+	} {
+		t.Run(id, func(t *testing.T) {
+			loop, end := context.WithCancel(t.Context())
+			defer end()
+			client := &loopEndPost{loop: loop, posting: make(chan struct{})}
+			mc := c.polledCommander(t)
+			mc.client, mc.host.client, mc.permitted = client, client, func() bool { return true }
+			mc.boot = func(string) bootInfo { return bootInfo{BootedAt: testBoot} }
+			mc.stop = func(string, func() string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+			live := func(string) (time.Time, bool) { return testBoot, true }
+			mc.host.live, mc.host.bound, mc.host.boot = live, live, mc.boot
+			mc.host.kill = func(string) readBack { return readBack{State: stateStopped, Confirmed: true} }
+			mc.dispatch(loop, cmd)
+			select {
+			case <-client.posting:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the result was not posted")
+			}
+			end()
+			mc.wg.Wait()
+			if !slices.Equal(client.ids, []string{id}) {
+				t.Errorf("posted %q, want the result of %s once the loop ended", client.ids, id)
+			}
+		})
+	}
+}
+
+// A post has hostPostAfterStop from the end of the loop, however long it was in
+// flight before that, and no longer.
+func TestPostContextEndsAfterTheLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, end := context.WithCancel(t.Context())
+		ctx, cancel := postContext(loop)
+		defer cancel()
+		time.Sleep(time.Hour)
+		end()
+		time.Sleep(hostPostAfterStop - time.Nanosecond)
+		synctest.Wait()
+		if err := ctx.Err(); err != nil {
+			t.Errorf("the post's ctx ended early: %v", err)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if ctx.Err() == nil {
+			t.Errorf("the post's ctx has not ended %s after the loop", hostPostAfterStop)
+		}
+	})
+}
+
+// Kills and credential revokes that wait their turn when the agent is told to
+// stop are neither run nor answered, and nothing is journaled for them: the
+// next agent gets them again. The kill already started finishes.
+func TestManagedHostCommandQueuedWhenTheAgentStopsIsNotRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	first := m.killOf(t, "running", managedSandbox)
+	started, release := make(chan struct{}, 3), make(chan struct{})
+	var ran atomic.Int32
+	op := func(state string) readBack {
+		ran.Add(1)
+		started <- struct{}{}
+		<-release
+		return readBack{State: state, Confirmed: true}
+	}
+	m.cfg.contain.kill = func(string) readBack { return op(stateStopped) }
+	m.cfg.contain.revoke = func(string, string) readBack { return op(stateRevoked) }
+	m.deliver(first)
+	done, cancel := m.start(t)
+	ok := waitFor(t, func() bool { return len(started) == 1 })
+	queued := []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials}
+	if ok {
+		for _, name := range queued {
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": name})
+			m.deliver(delivered(name, stmt, m.signer.Sign(stmt)))
+		}
+		// Many polls' time for both to reach their locks.
+		settled := m.polls() + 50
+		ok = waitFor(t, func() bool { return m.polls() >= settled })
+	}
+	cancel()
+	close(release)
+	if err := ended(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("the commands were not queued:\n%s", m.out)
+	}
+	if n := ran.Load(); n != 1 {
+		t.Errorf("%d commands ran, want only the one started", n)
+	}
+	if e, ok := commandOf(t, m.stateDir, m.deployment, "running"); !ok || e.Outcome != OutcomeConfirmed {
+		t.Errorf("the kill that had started was journaled %+v, want it confirmed", e)
+	}
+	for _, id := range queued {
+		if !m.logged("did not run host command " + id + ": the agent is stopping") {
+			t.Errorf("%s did not reach its turn:\n%s", id, m.out)
+		}
+		if e, ok := commandOf(t, m.stateDir, m.deployment, id); ok {
+			t.Errorf("%s was journaled: %+v", id, e)
+		}
+		for _, r := range m.results() {
+			if r.id == id {
+				t.Errorf("%s was answered %s", id, r.raw)
+			}
+		}
+	}
+}
+
+// Kills and credential revokes that wait their turn when the agent ends for a
+// reason other than a signal, here a stop marker, are run and journaled: no
+// next agent may come, and the sandbox would keep its credentials.
+func TestManagedHostCommandQueuedWhenTheAgentEndsWithNoSignalIsRun(t *testing.T) {
+	m := newManagedCmdEnv(t)
+	first := m.killOf(t, "running", managedSandbox)
+	started, release := make(chan struct{}, 3), make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(release) })
+	var ran atomic.Int32
+	op := func(state string) readBack {
+		ran.Add(1)
+		started <- struct{}{}
+		<-release
+		return readBack{State: state, Confirmed: true}
+	}
+	m.cfg.contain.kill = func(string) readBack { return op(stateStopped) }
+	m.cfg.contain.revoke = func(string, string) readBack { return op(stateRevoked) }
+	// The command loop alone sleeps with its context.
+	var loopOver atomic.Bool
+	m.cfg.contain.sleep = func(ctx context.Context, _ time.Duration) bool {
+		context.AfterFunc(ctx, func() { loopOver.Store(true) })
+		return sleepCtx(ctx, time.Millisecond)
+	}
+	m.deliver(first)
+	done, _ := m.start(t)
+	// Before the agent's own cleanup, which waits for the kill.
+	defer letGo()
+	if !waitFor(t, func() bool { return len(started) == 1 }) {
+		t.Fatalf("the first kill did not start:\n%s", m.out)
+	}
+	queued := []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials}
+	for _, name := range queued {
+		stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": name})
+		m.deliver(delivered(name, stmt, m.signer.Sign(stmt)))
+	}
+	// Many polls' time for both to reach their locks.
+	settled := m.polls() + 50
+	if !waitFor(t, func() bool { return m.polls() >= settled }) {
+		t.Fatalf("the commands were not queued:\n%s", m.out)
+	}
+	if err := hostlease.WriteStopMarker(m.stateDir, m.deployment, "logged out", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(t, loopOver.Load) {
+		t.Fatalf("the stop marker did not end the agent:\n%s", m.out)
+	}
+	letGo()
+	if err := ended(t, done); err == nil {
+		t.Error("the agent returned nil, as for a signal")
+	}
+	if n := ran.Load(); n != 3 {
+		t.Errorf("%d commands ran, want the one started and the two queued\n%s", n, m.out)
+	}
+	for _, id := range queued {
+		if e, ok := commandOf(t, m.stateDir, m.deployment, id); !ok || e.Outcome != OutcomeConfirmed {
+			t.Errorf("%s was journaled %+v (%v), want it confirmed", id, e, ok)
+		}
+		if !m.answered(id) {
+			t.Errorf("%s ran and was not answered: its post was cut off with the loop", id)
+		}
+	}
+}
+
+// A stop and a remove that wait their turn when the agent ends for a reason
+// other than a signal, here a stop marker, are run and answered, and so is the
+// stop that had started: no next agent may come, and the Control Room would keep
+// each of them pending. A create that waits then still boots nothing, as no
+// agent is left to take a kill for its sandbox.
+func TestManagedQueuedWhenTheAgentEndsWithNoSignalIsRun(t *testing.T) {
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 1, webSpec))
+	c.created(t, "build-1", "build-2", "build-3")
+	c.release = make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(c.release) })
+	// The command loop alone sleeps with its context.
+	var loopOver atomic.Bool
+	c.cfg.contain.sleep = func(ctx context.Context, _ time.Duration) bool {
+		context.AfterFunc(ctx, func() { loopOver.Store(true) })
+		return sleepCtx(ctx, time.Millisecond)
+	}
+	c.deliver(c.managedNamed(cid("slow"), hoststmt.ManagedStop, "build-1"))
+	done, _ := c.start(t)
+	// Before the agent's own cleanup, which waits for the stop.
+	defer letGo()
+	if !waitFor(t, func() bool { return len(c.ops()) == 1 }) {
+		t.Fatalf("the first stop did not start:\n%s", c.out)
+	}
+	now := c.clock.now()
+	create := managedStmtArgs(cid("create"), hoststmt.ManagedCreate, "build-4",
+		createArgs("policy:web", 1, specDigest(webSpec)), now, now.Add(10*time.Minute))
+	c.deliver(c.managedNamed(cid("stop"), hoststmt.ManagedStop, "build-2"),
+		c.managedNamed(cid("remove"), hoststmt.ManagedRemove, "build-3"),
+		delivered(cid("create"), create, c.signer.Sign(create)))
+	// Many polls' time for each to reach its turn.
+	settled := c.polls() + 50
+	if !waitFor(t, func() bool { return c.polls() >= settled }) {
+		t.Fatalf("the commands were not queued:\n%s", c.out)
+	}
+	if err := hostlease.WriteStopMarker(c.stateDir, c.deployment, "logged out", testNow); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(t, loopOver.Load) {
+		t.Fatalf("the stop marker did not end the agent:\n%s", c.out)
+	}
+	letGo()
+	if err := ended(t, done); err == nil {
+		t.Error("the agent returned nil, as for a signal")
+	}
+	for _, op := range []string{"stop brig-ubuntu-build-2", "remove brig-ubuntu-build-3"} {
+		if !slices.Contains(c.ops(), op) {
+			t.Errorf("ops = %q, want %s among them\n%s", c.ops(), op, c.out)
+		}
+	}
+	for _, id := range []string{cid("slow"), cid("stop"), cid("remove")} {
+		if !c.answered(id) {
+			t.Errorf("%s was not answered:\n%s", id, c.out)
+		} else if r := c.resultFor(t, id); !r.payload.Confirmed {
+			t.Errorf("%s was answered %s, want confirmed", id, r.raw)
+		}
+	}
+	if _, started := c.counts(); started != 0 || c.answered(cid("create")) {
+		t.Errorf("the create started %d sandboxes and was answered %v, want neither", started, c.answered(cid("create")))
+	}
+}
+
+// A kill or a credential revoke that ended a create, and waits for the create's
+// cleanup when the agent is told to stop, is journaled as confirmed with what
+// it ended. Left for the next agent, which finds neither the create nor its
+// sandbox, it would be refused as of an unknown sandbox.
+func TestManagedHostCommandThatEndedACreateIsJournaledWhenTheAgentStops(t *testing.T) {
+	for _, op := range []string{hoststmt.OpKill, hoststmt.OpRevokeCredentials} {
+		t.Run(op, func(t *testing.T) {
+			c := newCreateEnv(t)
+			c.leaseWith(policyEntry("web", 1, webSpec))
+			waiting, free := c.startAndWait(t)
+			// The create holds its sandbox's lock while its cleanup hangs here.
+			removing, release := make(chan struct{}), make(chan struct{})
+			remove := c.cfg.contain.remove
+			c.cfg.contain.remove = func(sandbox string, last func() string) readBack {
+				close(removing)
+				<-release
+				return remove(sandbox, last)
+			}
+			done, cancel := c.start(t)
+			// Before the agent's own cleanup, which waits for the create.
+			letGo := sync.OnceFunc(func() { close(release) })
+			defer letGo()
+			defer free()
+			create, _ := c.createCommand(cid("c1"), "policy:web", 1, specDigest(webSpec))
+			c.deliver(create)
+			select {
+			case <-waiting:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the create did not start:\n%s", c.out)
+			}
+			stmt := statement(t, map[string]any{"connector": managedConnector, "sandbox": managedSandbox, "op": op})
+			c.deliver(delivered("k1", stmt, c.signer.Sign(stmt)))
+			select {
+			case <-removing:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the %s did not end the create:\n%s", op, c.out)
+			}
+			cancel()
+			letGo()
+			if err := ended(t, done); err != nil {
+				t.Fatal(err)
+			}
+			e, ok := commandOf(t, c.stateDir, c.deployment, "k1")
+			if !ok {
+				t.Fatalf("the %s that ended the create was left unanswered:\n%s", op, c.out)
+			}
+			if e.Outcome != OutcomeConfirmed || e.Reason != "" || e.State != stateAbsent ||
+				!strings.Contains(e.Detail, "the command ended the create of the sandbox in progress") {
+				t.Errorf("the %s was journaled %+v, want it confirmed with the create it ended", op, e)
+			}
+			if lines := managedJournalLines(t, c.stateDir); len(lines) != 2 || lines[1].State != managedDone || lines[1].Result.Confirmed {
+				t.Errorf("journal = %+v, want the create accepted, then done and failed", lines)
+			}
+		})
+	}
+}
+
+// lostPost is an answerLog whose first post is lost.
+type lostPost struct {
+	answerLog
+	lost int
+}
+
+func (l *lostPost) PostCommandResult(ctx context.Context, id string, result any) error {
+	if l.lost == 0 {
+		l.lost++
+		return errors.New("connection reset")
+	}
+	return l.answerLog.PostCommandResult(ctx, id, result)
+}
+
+// blockJournalWrites puts a directory in the place of j's file, which fails
+// each append, for root too. The returned function puts the file back.
+func blockJournalWrites(t *testing.T, j *managedJournal) (restore func()) {
+	t.Helper()
+	path, aside := j.path(), j.path()+".aside"
+	if err := errors.Join(os.Rename(path, aside), os.Mkdir(path, 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := errors.Join(os.Remove(path), os.Rename(aside, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A command whose done line could not be written and whose post was lost is
+// answered with its true result when it is delivered again, before its
+// not_after or past it, and is not run again.
+func TestManagedResultThatWasNotJournaledAnswersTheRedelivery(t *testing.T) {
+	for name, later := range map[string]time.Duration{"still valid": time.Minute, "past not_after": time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			m := newManagedCmdEnv(t)
+			client := &lostPost{}
+			mc := m.bareCommander(t, client)
+			ran := 0
+			var restore func()
+			// The accepted line is written by the time the stop runs.
+			mc.stop = func(string, func() string) readBack {
+				ran++
+				restore = blockJournalWrites(t, mc.journal)
+				return readBack{State: stateStopped, Confirmed: true, Detail: "stopped"}
+			}
+			cmd := m.managedNamed(cid("c1"), hoststmt.ManagedStop, "build-1")
+			mc.handle(t.Context(), cmd)
+			if ran != 1 || client.lost != 1 || len(client.ids) != 0 {
+				t.Fatalf("ran %d times, lost %d posts, answered %q; want one stop and its post lost", ran, client.lost, client.ids)
+			}
+			restore()
+			if lines := managedJournalLines(t, m.stateDir); len(lines) != 1 || lines[0].State != managedAccepted {
+				t.Fatalf("journal = %+v, want the accepted line alone", lines)
+			}
+			m.clock.add(later)
+			mc.handle(t.Context(), cmd)
+			if ran != 1 {
+				t.Errorf("the stop ran %d times, want once", ran)
+			}
+			if rs := client.results; len(rs) != 1 || !rs[0].Confirmed || rs[0].Detail != "stopped" || rs[0].Result.Nonce == "" {
+				t.Errorf("the redelivery was answered %+v, want the first result", rs)
+			}
+		})
 	}
 }

@@ -25,9 +25,12 @@ const (
 // endings and the command's warnings in it, and a program that spoke a framed
 // protocol over `brig sh` had to strip both from every message.
 //
-// loginShell is `brig sh <ref>` with no command. It keeps its terminal: an
-// interactive login shell is what the reader asked for, and bash without one
-// has no prompt and no job control.
+// loginShell is `brig sh <ref>` with no command. Stdin alone decides for it.
+// At a terminal it is an interactive login shell, and it keeps its terminal
+// when stdout is redirected: bash without one has no prompt and no job
+// control. With a pipe or a file for stdin the shell reads a script, and
+// `brig sh <ref> < script` is a command like any other: on a guest terminal the
+// shell echoed the script into its output, and docker refused the line.
 //
 // A command needs both stdin and stdout to be terminals. Stdin alone is the
 // wrong half. The terminal rewrites output, so stdout is the descriptor that
@@ -45,7 +48,7 @@ func GuestTTY(mode TTYMode, loginShell, stdinTTY, stdoutTTY bool) bool {
 		return false
 	}
 	if loginShell {
-		return true
+		return stdinTTY
 	}
 	return stdinTTY && stdoutTTY
 }

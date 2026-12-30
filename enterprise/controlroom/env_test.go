@@ -3,6 +3,7 @@ package controlroom
 import (
 	"bytes"
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -90,8 +91,10 @@ func TestPollDecodesACommandsEnv(t *testing.T) {
 	if len(env) != 2 || env["API_KEY"] != secretValue || env["OTHER"] != "" {
 		t.Errorf("env names = %v", env.Names())
 	}
-	if cmds[1].Env != nil || cmds[2].Env != nil {
-		t.Errorf("an absent or null env decoded to %d and %d names", len(cmds[1].Env), len(cmds[2].Env))
+	// An absent env leaves the map nil. A null one leaves it empty, so that an
+	// env key after it is seen as a second object.
+	if cmds[1].Env != nil || cmds[2].Env == nil || len(cmds[2].Env) != 0 {
+		t.Errorf("an absent or null env decoded to %#v and %#v", cmds[1].Env, cmds[2].Env)
 	}
 }
 
@@ -161,5 +164,147 @@ func TestMalformedEnvIsRefused(t *testing.T) {
 		if strings.Contains(err.Error(), secretValue) {
 			t.Errorf("%s: the error names the value: %v", env, err)
 		}
+	}
+}
+
+// encoding/json matches keys without regard to case, so one command can carry
+// two env objects. Neither is used: the second would replace the first.
+func TestASecondEnvObjectIsRefused(t *testing.T) {
+	for _, second := range []string{
+		`"ENV":{"B":"` + secretValue + `"}`,
+		`"env":{"B":"` + secretValue + `"}`,
+		`"ENV":{}`,
+		`"ENV":null`,
+	} {
+		var cmd Command
+		err := json.Unmarshal([]byte(`{"id":"c1","env":{"A":"`+secretValue+`"},`+second+`}`), &cmd)
+		if !errors.Is(err, ErrEnvMalformed) || !strings.Contains(err.Error(), "more than once") {
+			t.Errorf("%s: err = %v", second, err)
+			continue
+		}
+		if strings.Contains(err.Error(), secretValue) {
+			t.Errorf("%s: the error names the value: %v", second, err)
+		}
+	}
+
+	// A first env of null is an env key too, so an object after it is a second.
+	for _, answer := range []string{
+		`{"id":"c1","env":null,"ENV":{"A":"` + secretValue + `"}}`,
+		`{"id":"c1","env":null,"env":{"A":"` + secretValue + `"}}`,
+		`{"id":"c1","env":null,"ENV":null}`,
+	} {
+		var cmd Command
+		err := json.Unmarshal([]byte(answer), &cmd)
+		if !errors.Is(err, ErrEnvMalformed) || !strings.Contains(err.Error(), "more than once") {
+			t.Errorf("%s: err = %v, names = %v", answer, err, cmd.Env.Names())
+		}
+	}
+
+	var cmd Command
+	if err := json.Unmarshal([]byte(`{"id":"c1","env":{"A":"x"}}`), &cmd); err != nil || len(cmd.Env) != 1 || cmd.Env["A"] != "x" {
+		t.Errorf("one env object: names = %v, err = %v", cmd.Env.Names(), err)
+	}
+}
+
+// Each command of a poll answer, and each poll, decodes into a fresh Command,
+// so the refusal of a second env object does not reach a normal answer.
+func TestPollDecodesTheEnvOfEveryCommand(t *testing.T) {
+	c, _ := pollServer(t, `{"commands":[{"id":"c1","env":{"A":"1"}},{"id":"c2","env":{"A":"2","B":"3"}}]}`)
+	for poll := range 2 {
+		cmds, err := c.PollCommands(context.Background())
+		if err != nil || len(cmds) != 2 {
+			t.Fatalf("poll %d: commands = %d, err = %v", poll, len(cmds), err)
+		}
+		if a, b := cmds[0].Env, cmds[1].Env; len(a) != 1 || a["A"] != "1" || len(b) != 2 || b["A"] != "2" || b["B"] != "3" {
+			t.Errorf("poll %d: env names = %v and %v", poll, a.Names(), b.Names())
+		}
+	}
+}
+
+// A repeated commands key would decode the second array over the first, and
+// give c2 the env of c1. The answer is refused, an exact repeat included.
+func TestPollRefusesASecondCommandsKey(t *testing.T) {
+	const first = `{"commands":[{"id":"c1","env":{"A":"` + secretValue + `"}}],`
+	for _, second := range []string{
+		`"COMMANDS":[{"id":"c2"}]}`,
+		`"commands":[{"id":"c2"}]}`,
+		`"other":1,"Commands":[]}`,
+		`"COMMANDS":null}`,
+	} {
+		c, _ := pollServer(t, first+second)
+		cmds, err := c.PollCommands(context.Background())
+		if !errors.Is(err, ErrPollMalformed) || !strings.Contains(err.Error(), "more than once") {
+			t.Errorf("%s: err = %v", second, err)
+			continue
+		}
+		if len(cmds) != 0 {
+			t.Errorf("%s: %d commands came with the error", second, len(cmds))
+		}
+		if strings.Contains(err.Error(), secretValue) {
+			t.Errorf("%s: the error names the value: %v", second, err)
+		}
+	}
+}
+
+// The refusal does not reach an answer with one commands key or none.
+func TestPollTakesAtMostOneCommandsKey(t *testing.T) {
+	for answer, want := range map[string]int{
+		`{"other":{"commands":[]},"commands":[{"id":"c1"}]}`: 1,
+		`{"COMMANDS":[{"id":"c1"},{"id":"c2"}]}`:             2,
+		`{"commands":[]}`:                                    0,
+		`{"commands":null}`:                                  0,
+		`{}`:                                                 0,
+		`null`:                                               0,
+		``:                                                   0,
+	} {
+		c, _ := pollServer(t, answer)
+		cmds, err := c.PollCommands(context.Background())
+		if err != nil || len(cmds) != want {
+			t.Errorf("%s: commands = %d, want %d, err = %v", answer, len(cmds), want, err)
+		}
+	}
+	c, _ := pollServer(t, `[]`)
+	if _, err := c.PollCommands(context.Background()); !errors.Is(err, ErrPollMalformed) {
+		t.Errorf("an array answer: err = %v", err)
+	}
+}
+
+// encoding/gob uses none of the JSON or text methods, so EnvValues refuses it
+// on its own: a gob of the map, or of a Command that holds it, would carry
+// every value in clear.
+func TestEnvValuesRefuseGob(t *testing.T) {
+	env := EnvValues{"TOKEN": secretValue}
+	for name, v := range map[string]any{"map": env, "command": Command{ID: "c1", Env: env}} {
+		var buf bytes.Buffer
+		err := gob.NewEncoder(&buf).Encode(v)
+		if !errors.Is(err, ErrEnvEncode) {
+			t.Errorf("%s: err = %v, want ErrEnvEncode", name, err)
+		}
+		if strings.Contains(buf.String(), secretValue) {
+			t.Errorf("%s: the gob holds the value", name)
+		}
+	}
+}
+
+// An env of null decodes to an empty map and not a nil one. It holds no value,
+// so the Command gob-encodes as one with no env key does, and decodes again.
+func TestACommandWithoutEnvValuesGobEncodes(t *testing.T) {
+	for _, answer := range []string{`{"id":"c1","env":null}`, `{"id":"c1","env":{}}`, `{"id":"c1"}`} {
+		var cmd, got Command
+		if err := json.Unmarshal([]byte(answer), &cmd); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(cmd); err != nil {
+			t.Errorf("%s: encode: %v", answer, err)
+			continue
+		}
+		if err := gob.NewDecoder(&buf).Decode(&got); err != nil || got.ID != "c1" || len(got.Env) != 0 {
+			t.Errorf("%s: decoded id %q, names %v, err = %v", answer, got.ID, got.Env.Names(), err)
+		}
+	}
+	var env EnvValues
+	if err := env.GobDecode([]byte(secretValue)); !errors.Is(err, ErrEnvMalformed) || strings.Contains(err.Error(), secretValue) || env != nil {
+		t.Errorf("data that holds something: err = %v, names %v", err, env.Names())
 	}
 }

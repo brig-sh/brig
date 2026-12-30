@@ -29,9 +29,9 @@ call make, and runs its own steps instead. See CONTRIBUTING.md for what CI
 runs. `script/smoke.sh` drives the real binary end to end against a stub
 runtime and a stub cosign, so it runs anywhere: no VM and no macOS needed.
 
-brig drives a runtime it does not own: hull on macOS, nerdctl on Linux. A
-change to how brig invokes either can pass every test here and still be wrong,
-which is what the fifth box is for.
+brig drives a runtime it does not own: hull on macOS and Linux. A change to
+how brig invokes it can pass every test here and still be wrong, which is
+what the fifth box is for.
 -->
 
 - [ ] `make all` passes (vet, test, build)

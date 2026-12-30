@@ -19,16 +19,16 @@ import (
 type logsOptions struct {
 	follow bool
 	// tail is how many trailing lines to show, or -1 for all -- the default,
-	// and what both runtimes read as "all".
+	// and what hull reads as "all".
 	tail int
 	raw  bool
 }
 
 // logsCmd streams a sandbox's log, the one thing no brig command pointed at
 // before: after `brig run -d`, or a boot that never became ready, brig's only
-// advice was to leave brig for `hull logs <sandbox>` or `nerdctl logs
-// <sandbox>` -- which asks the reader for the sandbox name, which is not the
-// ref, and which runtime is underneath, both of which brig has and they do not.
+// advice was to leave brig for `hull logs <sandbox>` -- which asks the reader
+// for the sandbox name, which is not the ref, and which brig has and they do
+// not.
 //
 // It parses its own flags rather than going through the run line, because
 // --gateway takes an optional ref: the shared gateway is one per host and is

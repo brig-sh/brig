@@ -311,9 +311,11 @@ brig agent rm claude -y   # the alias resolves to claude-code's file
 
 `rm` refuses while a sandbox of the profile exists, running or stopped. It
 names the `brig rm <ref>` for each sandbox. Once the file is gone,
-`brig rm <ref>` cannot reach those sandboxes, and only `brig rm --all` or a
-new profile of the same name removes them. `rm` does not refuse an override
-of a built-in, because the name still resolves to the built-in.
+`brig rm <ref>` removes only a sandbox that Brig has a record of, on the
+runtime that Brig finds. It cannot use the `runtimeBin` of the deleted file.
+`brig rm --all`, or a new profile of the same name, removes the others. `rm`
+does not refuse an override of a built-in, because the name still resolves to
+the built-in.
 
 To find those sandboxes, `rm` asks the profile's runtime:
 
@@ -870,9 +872,7 @@ cpus: 2
 Brig never modifies the image, and it runs as it does anywhere else. The
 profile is the same on macOS and Linux.
 
-On Linux it needs `hull` or `nerdctl`, and the urunc that the runtime bundle
-builds.
-Brig refuses docker up front. See
+On Linux it needs `hull` and the urunc that the runtime bundle builds. See
 [runtimes.md](runtimes.md#what-brig-requires-of-each).
 
 The kernel and the initrd:

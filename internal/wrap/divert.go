@@ -87,8 +87,9 @@ func (c *Config) runtimeEgress() runtime.Egress {
 // nothing from DNS, and an allow would cover every port of it, in the range
 // the cloud metadata service lives in.
 //
-// egress.DivertAllow derives each rule, so the resolver adds the same ones
-// to a swap under a deny default.
+// egress.DivertAllow derives each rule. These rules hold for the policy a
+// sandbox boots with. A swap does not carry them, and hull's gateway does not
+// add them (see runtime.EgressSwapper).
 func allowDiverted(allow []runtime.Rule, d runtime.Divert) []runtime.Rule {
 	for _, r := range d.Routes {
 		name, cidr, ok := egress.DivertAllow(r.Host)

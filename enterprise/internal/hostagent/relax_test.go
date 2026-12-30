@@ -404,17 +404,16 @@ func TestTheRelaxerLeavesTheDeadlineToTheEnforcer(t *testing.T) {
 	}
 }
 
-// A runtime that cannot swap, or whose kernel cannot hold the deadline,
-// leaves the sandbox on the base policy: one log line per sandbox, no line
-// sent, and it is not asked again. A failure that may pass sends nothing and
-// is tried at the next step.
+// A runtime that cannot swap, or a sandbox with no egress enforcer, leaves
+// the sandbox on the base policy: one log line per sandbox, no line sent,
+// and it is not asked again. A failure that may pass sends nothing and is
+// tried at the next step.
 func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err   error
 		retry bool
 	}{
 		"no swap API":        {runtime.ErrNoSwapAPI, false},
-		"no kernel deadline": {fmt.Errorf("the egress resolver refused: %w: nft 0.9.3", egress.ErrNoKernelDeadline), false},
 		"no egress enforcer": {fmt.Errorf("could not swap: %w", runtime.ErrNoEgressEnforcer), false},
 		"transient":          {errors.New("the resolver did not answer"), true},
 	} {
@@ -449,8 +448,8 @@ func TestASwapErrorKeepsTheBaseAndSendsNoLine(t *testing.T) {
 	}
 }
 
-// A revert the enforcer can never do, as when the sandbox's resolver is gone,
-// is logged once and not asked again: the enforcer's own deadline ends the
+// A revert the enforcer can never do, as for a sandbox with no enforcer, is
+// logged once and not asked again: the enforcer's own deadline ends the
 // relaxation. A revert that may pass is tried at each step and logged once.
 func TestARevertErrorThatCannotPassIsNotRetried(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -842,6 +841,95 @@ func TestARestartStopMarkerKeepsTheRelaxations(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An agent that stops only to be restarted puts the base back on a sandbox
+// that passed to another deployment since its last tick, and finishes a revert
+// still asked again on one that passed before: the next agent knows of
+// neither. The sandboxes of this deployment keep their egress, and a revert
+// owed on one is left to the next agent.
+func TestARestartStopPutsBackTheEgressOfAMovedSandbox(t *testing.T) {
+	r := newRelaxEnv(t)
+	for _, name := range []string{"brig-a", "brig-b", "brig-c"} {
+		journal(t, r.stateDir, name, r.deployment)
+	}
+	rt := &fakeRuntime{list: []string{"brig-a running", "brig-b running", "brig-c running", "brig-d running", "brig-e running"}}
+	v := newSandboxView(r.stateDir, r.deployment, rt, bootsImage(rt, "", "", ""))
+	v.refresh()
+	until := testNow.Add(30 * time.Minute)
+	r.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", until))
+	r.rx.step(testNow, r.rec, v.RunningScopes())
+	if len(r.rt.swaps) != 3 {
+		t.Fatalf("swaps = %v, want three sandboxes relaxed", r.rt.swaps)
+	}
+	delete(r.rx.applied, "brig-c")
+	r.rx.unreverted = map[string]pendingRevert{
+		"brig-c": {id: relaxID, until: until, line: true},
+		"brig-d": {id: relaxID, until: until, line: true},
+		// Never applied by this agent, so no line is owed.
+		"brig-e": {until: until},
+	}
+
+	journal(t, r.stateDir, "brig-b", "https://other.example.com")
+	cfg := Config{Now: func() time.Time { return testNow.Add(time.Minute) }}
+	cfg.releaseOnStop(context.Background(), hostlease.StopIntrospectionChanged, &reporterState{view: v}, r.rx)
+
+	if got := sortStrings(r.rt.reverts); fmt.Sprint(got) != "[brig-b brig-d brig-e]" {
+		t.Errorf("reverts = %v, want the moved sandboxes alone", got)
+	}
+	var reverted []string
+	for _, l := range r.lines(t) {
+		if strings.HasSuffix(l, relaxReverted) {
+			reverted = append(reverted, l)
+		}
+	}
+	if got := sortStrings(reverted); fmt.Sprint(got) != "[41/brig-b/reverted 41/brig-d/reverted]" {
+		t.Errorf("reverted lines = %v, want one for each line owed", got)
+	}
+}
+
+// An agent whose gate fails for a passing reason finishes a revert that owes
+// no reverted line too, as a restart does: once the sandbox has moved to
+// another deployment, no later agent knows of it. Unlike a restart, it also
+// puts back the sandboxes of this deployment.
+func TestATransientExitFinishesARevertThatOwesNoLine(t *testing.T) {
+	e, _, srv := startAgentRoom(t)
+	defer srv.Close()
+	r := newRelaxEnv(t)
+	r.env = e
+	r.rx.leases, r.rx.journal = e.leases, hostlease.ReportFilesFor(e.stateDir, e.deployment).Relaxations
+	journal(t, e.stateDir, "brig-a", e.deployment)
+	journal(t, e.stateDir, "brig-b", "https://other.example.com")
+	until := testNow.Add(30 * time.Minute)
+	e.keepRelaxed(t, testNow, relaxBlock(relaxID, "pypi.org", until))
+	r.rx.step(testNow, e.rec, map[string]string{"brig-a": relaxScope})
+	r.rx.unreverted["brig-b"] = pendingRevert{until: until}
+
+	rt := &fakeRuntime{list: []string{"brig-a running", "brig-b running"}}
+	v := newSandboxView(e.stateDir, e.deployment, rt, bootsImage(rt, "", "", ""))
+	cfg := e.config(srv, func() map[string]bool { return nil })
+	cfg.Now = func() time.Time { return testNow.Add(time.Minute) }
+	cfg.MachineID = func() (string, error) { return "", errors.New("busy") }
+	signer, err := e.rec.Signer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pass{rec: e.rec, signer: signer}
+	rs, _, err := cfg.build(e.stateDir, e.stateDir, hostlease.ReportFilesFor(e.stateDir, e.deployment), p, v, r.rx.logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With no GateEvery the first pass of the loop checks the gate.
+	if err := cfg.loop(context.Background(), e.stateDir, cfg.gate(e.stateDir), p, rs, nil, nil, nil, r.rx, r.rx.logf); err == nil {
+		t.Fatal("the gate did not fail")
+	}
+
+	if got := sortStrings(r.rt.reverts); fmt.Sprint(got) != "[brig-a brig-b]" {
+		t.Errorf("reverts = %v, want both sandboxes put back", got)
+	}
+	if got := r.lines(t); fmt.Sprint(got) != "[41/brig-a/applied 41/brig-a/reverted]" {
+		t.Errorf("lines = %v, want no line for brig-b", got)
 	}
 }
 

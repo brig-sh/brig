@@ -29,17 +29,6 @@ func TestLinuxRunArgsPassesTheHostname(t *testing.T) {
 	}
 }
 
-func TestNerdctlPassesTheHostname(t *testing.T) {
-	n := &nerdctl{bin: "nerdctl"}
-	args, _, err := n.runArgs(RunSpec{Name: "s", Image: "i", Hostname: "claude-code-refactor-1a2b3c4d"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(args, " "); !strings.Contains(got, "--hostname claude-code-refactor-1a2b3c4d") {
-		t.Errorf("args = %s", got)
-	}
-}
-
 // An older hull refuses --hostname as an unknown flag, which would fail every
 // run, so brig passes it only to a hull that reports run.hostname in its
 // version --json. A hull that reports no run section, or reports it false,
@@ -65,17 +54,6 @@ func TestTakesHostnameReadsTheReport(t *testing.T) {
 		if got := calls(t, log, "run"); len(got) != 0 {
 			t.Errorf("%s: asking started a run: %v", tc.name, got)
 		}
-	}
-}
-
-func TestNerdctlOmitsAnUnsetHostname(t *testing.T) {
-	n := &nerdctl{bin: "nerdctl"}
-	args, _, err := n.runArgs(RunSpec{Name: "s", Image: "i"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(args, " "); strings.Contains(got, "--hostname") {
-		t.Errorf("an unset hostname reached the command line: %s", got)
 	}
 }
 

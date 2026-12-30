@@ -32,7 +32,6 @@ import (
 
 	"github.com/brig-sh/brig/internal/brigsock"
 	"github.com/brig-sh/brig/internal/buildinfo"
-	"github.com/brig-sh/brig/internal/egress"
 	"github.com/brig-sh/brig/internal/exitcode"
 	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
@@ -160,11 +159,6 @@ type Session struct {
 }
 
 func main() {
-	// brigd boots sandboxes through the same runtime code as brig, and that
-	// code starts the egress resolver from the running executable.
-	if len(os.Args) > 1 && os.Args[1] == egress.Verb {
-		os.Exit(egress.Main(os.Args[2:], os.Stderr))
-	}
 	flagSocket := flag.String("socket", "",
 		"unix socket to listen on (default $XDG_RUNTIME_DIR/brigd.sock, or ~/.brig/brigd.sock)")
 	flag.Parse()
@@ -711,9 +705,10 @@ func (d *daemon) config(req Request) (*wrap.Config, *bytes.Buffer, error) {
 	said := &bytes.Buffer{}
 	cfg.Out = said
 	cfg.Err = said
-	// A docker taken because PATH had no nerdctl is something to act on, and
-	// the CLI prints it on stderr (#30). The daemon's stderr is nobody's
-	// terminal, so it goes back to the client with the other warnings.
+	// A runtime's note that it settled for a binary nobody asked for is
+	// something to act on, and the CLI prints it on stderr. The daemon's stderr
+	// is nobody's terminal, so it goes back to the client with the other
+	// warnings.
 	if f, ok := rt.(runtime.FallbackReporter); ok {
 		if note := f.Fallback(); note != "" {
 			fmt.Fprintln(said, note)
@@ -864,9 +859,13 @@ func (d *daemon) status() []Session {
 // names the CLI happens to have loaded -- which is none of them, the two being
 // separate processes. A broken file is reported and skipped. A directory brig
 // no longer reads is refused, as the CLI refuses it, rather than replaced with
-// the built-ins in silence.
+// the built-ins in silence, and so is a setting of the runtime brig no longer
+// drives.
 func loadProfiles() error {
 	if err := profile.RemovedDirSetting(); err != nil {
+		return err
+	}
+	if err := runtime.RemovedSettings(); err != nil {
 		return err
 	}
 	if err := profile.Load(profile.Dir()); err != nil {

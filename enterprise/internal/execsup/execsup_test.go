@@ -171,6 +171,22 @@ func TestRunMasksValues(t *testing.T) {
 	}
 }
 
+// A command can spool as much as the Control Room keeps of one stream, past
+// the 16 MiB that was once the cap.
+func TestRunSpoolsUpToTheStreamCap(t *testing.T) {
+	if MaxSpool != 64<<20 {
+		t.Errorf("MaxSpool = %d, want 64 MiB", MaxSpool)
+	}
+	const printed = 17 << 20
+	r := start(t, Job{Script: fmt.Sprintf("head -c %d /dev/zero", printed), Timeout: 20 * time.Second}, time.Second, MaxSpool)
+	if o := r.wait(t); o.ExitCode != 0 || o.TimedOut || o.Truncated {
+		t.Errorf("outcome %+v", o)
+	}
+	if got := len(r.output(t)); got != printed {
+		t.Errorf("spool holds %d bytes, want %d", got, printed)
+	}
+}
+
 // Past the cap the supervisor keeps draining, so the command finishes
 // normally, and records the truncation.
 func TestRunCapsTheSpool(t *testing.T) {
@@ -431,8 +447,9 @@ func (r *termReader) Read(p []byte) (int, error) {
 	return r.Reader.Read(p)
 }
 
-// A Stop that comes before the job is read is recorded as killed, not lost.
-// Uncaught, the SIGTERM would end this test binary.
+// A Stop that comes before the job is read is recorded as a command that was
+// not started, neither lost nor killed. Uncaught, the SIGTERM would end this
+// test binary.
 func TestStopBeforeTheJobIsReadIsRecorded(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "job")
 	root, err := openDir(dir, true)
@@ -454,11 +471,72 @@ func TestStopBeforeTheJobIsReadIsRecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := Inspect(dir)
-	if err != nil || st.Status != Finished || !st.Outcome.Killed || st.Outcome.ExitCode != 143 {
-		t.Errorf("Inspect = %+v, %v; want finished, killed, 143", st, err)
+	if o := st.Outcome; err != nil || st.Status != Finished || o.Killed || o.Failure != failNotStarted || o.ExitCode != -1 {
+		t.Errorf("Inspect = %+v, %v; want finished, not started, -1", st, err)
 	}
 	if out, _, _ := ReadOutput(dir, 0, 100); len(out) != 0 {
 		t.Errorf("the command ran: %q", out)
+	}
+}
+
+// A Stop that comes while the ExecFunc still prepares the command, which it
+// then does not start, is recorded as a command that was not started too.
+func TestStopBeforeTheCommandStartsIsNotRecordedAsKilled(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "job")
+	root, err := openDir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := claim(root, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	var pipe bytes.Buffer
+	if err := writeJob(&pipe, Job{Script: "echo ran"}); err != nil {
+		t.Fatal(err)
+	}
+	// Run's ctx stands in for the stop: it ends the command as SIGTERM does.
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	if err := Run(ctx, dir, &pipe, func(ectx context.Context, job Job, out *os.File) (int, error) {
+		stop()
+		<-ectx.Done()
+		return shellExec(ectx, job, out)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Inspect(dir)
+	if o := st.Outcome; err != nil || st.Status != Finished || o.Killed || o.Failure != failNotStarted || o.ExitCode != -1 {
+		t.Errorf("Inspect = %+v, %v; want finished, not started, -1", st, err)
+	}
+}
+
+// A timeout that comes before the command starts is recorded as not started,
+// as a stop then is, and not as a timeout of a command that ran.
+func TestTimeoutBeforeTheCommandStartsIsNotRecordedAsTimedOut(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "job")
+	root, err := openDir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := claim(root, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	var pipe bytes.Buffer
+	if err := writeJob(&pipe, Job{Script: "echo ran", Timeout: 10 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), dir, &pipe, func(ectx context.Context, job Job, out *os.File) (int, error) {
+		// The timeout fires while the runtime is being prepared.
+		<-ectx.Done()
+		return shellExec(ectx, job, out)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Inspect(dir)
+	if o := st.Outcome; err != nil || st.Status != Finished || o.TimedOut || o.Failure != failNotStarted || o.ExitCode != -1 {
+		t.Errorf("Inspect = %+v, %v; want finished, not started, -1", st, err)
 	}
 }
 

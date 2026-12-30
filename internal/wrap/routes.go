@@ -35,6 +35,9 @@ type routeServer interface {
 	// when nothing is left. A broker that does not hold it is nothing to
 	// remove. It starts nothing.
 	ForgetService(kind, id string) error
+	// EndRoutes ends routes of a sandbox that have a deadline now. It starts
+	// nothing.
+	EndRoutes(id string, r injector.EndRoutesRequest) error
 	// ReinstateBoot lifts a revocation of a sandbox that is scoped to a
 	// boot and recorded at or before before, the time the old boot ended,
 	// and leaves a lasting one. It reports whether it lifted
@@ -107,6 +110,14 @@ func (b *brokerProcess) ForgetService(kind, id string) error {
 	return injector.ForgetService(dir, kind, id)
 }
 
+func (b *brokerProcess) EndRoutes(id string, r injector.EndRoutesRequest) error {
+	dir, err := injector.Dir()
+	if err != nil {
+		return err
+	}
+	return injector.EndRoutes(dir, id, r)
+}
+
 func (b *brokerProcess) ReinstateBoot(id string, before time.Time) (bool, error) {
 	dir, err := injector.Dir()
 	if err != nil {
@@ -172,8 +183,8 @@ func routesOf(bound []policy.Policy) ([]v1alpha1.Route, map[string]string, error
 
 // routeRefusal is why this run cannot serve its routes, or nil. A route in a
 // mode besides endpoint is checked first (see modeRefusal). A microVM or a
-// container reaches an endpoint route at brig.internal, which hull on hvi and
-// nerdctl route to the broker; on any other run path, a run with a route is
+// container reaches an endpoint route at brig.internal, which hull on hvi
+// routes to the broker; on any other run path, a run with a route is
 // refused rather than booted without the routes its policy names (see
 // endpointCheck).
 //
@@ -253,23 +264,30 @@ var awsShadowVars = []string{
 
 // awsShadowRefusal refuses a run with a route that vends when the guest
 // would also get a variable from awsShadowVars, from the profile or
-// BRIG_FORWARD_ENV.
+// BRIG_FORWARD_ENV. It refuses HOME too, unless it is the guest home itself:
+// HOME moves ~/.aws, and the checks of the profile and of the workspace look
+// only at the guest home's, so an identity under another HOME would win over
+// the route unchecked.
 func (c *Config) awsShadowRefusal() error {
 	if !c.vends() {
 		return nil
 	}
 	var shadow []string
-	for _, name := range bindingNames(c.Env) {
-		if slices.Contains(awsShadowVars, name) && !slices.Contains(shadow, name) {
-			shadow = append(shadow, name)
+	for _, b := range c.Env {
+		if (slices.Contains(awsShadowVars, b.Name) || c.movesHome(b)) && !slices.Contains(shadow, b.Name) {
+			shadow = append(shadow, b.Name)
 		}
 	}
 	if len(shadow) == 0 {
 		return nil
 	}
-	return fmt.Errorf("policy %s declares a route that vends AWS keys, and %s also hands the guest %s, "+
+	msg := fmt.Sprintf("policy %s declares a route that vends AWS keys, and %s also hands the guest %s, "+
 		"which the AWS SDKs read before the route; remove it from the profile and BRIG_FORWARD_ENV, "+
 		"or detach the policy", c.vendList(), c.subject(), strings.Join(shadow, ", "))
+	if slices.Contains(shadow, "HOME") {
+		msg += "; HOME must be the guest home, " + c.Profile.GuestHome
+	}
+	return errors.New(msg)
 }
 
 // vends reports whether this run has a route that vends.
@@ -349,7 +367,8 @@ func (c *Config) serveRoutes(set creds.Set) error {
 	b := c.routeBroker()
 	s := injector.Sandbox{ID: c.VMName, Profile: c.brokerProfile()}
 	for _, r := range c.routes {
-		s.Routes = append(s.Routes, injector.Route{Policy: c.routePolicy[r.Name], Route: r})
+		s.Routes = append(s.Routes, injector.Route{Policy: c.routePolicy[r.Name], Route: r,
+			NotAfter: c.relaxation.deadline(r.Name)})
 	}
 	// The guest's brig.internal is its own gateway's address, which the
 	// runtime diverts to the broker. The broker serves brig.internal on
@@ -385,11 +404,11 @@ func (c *Config) serveRoutes(set creds.Set) error {
 	end := c.phase("registering " + c.VMName + " with the credential broker")
 	_, added, err := b.Register(s)
 	end()
+	var ref *injector.RefusedError
 	if err != nil {
 		// A credential the broker could not vend is the user's to fix on
 		// the host, so it exits as a credential failure and keeps the
 		// broker's words, which carry the fix.
-		var ref *injector.RefusedError
 		if errors.As(err, &ref) && ref.Kind == injector.RefusalCredential {
 			return creds.NewBrokerCredentialError(c.VMName, ref.Message)
 		}
@@ -422,26 +441,41 @@ func (c *Config) serveRoutes(set creds.Set) error {
 		c.brigCA = ca
 	}
 	tokens := map[string]string{}
+	// live are the routes the guest is pointed at. One that has ended gets no
+	// token, and the guest no variable for it.
+	var live []v1alpha1.Route
 	for _, r := range c.routes {
+		// Load said so. The broker may not have been told of the end yet, so
+		// it is not asked for a token that would still work.
+		if c.relaxation.ended(r.Name) {
+			continue
+		}
 		token, err := b.Mint(injector.MintRequest{
 			Sandbox:    c.VMName,
 			Session:    c.RawName,
 			Route:      r.Name,
 			TTLSeconds: int64(injector.TokenTTL / time.Second),
 		})
+		// The end of one route is not a reason to refuse the run: the other
+		// routes are the person's own, and need their tokens.
+		if errors.As(err, &ref) && ref.Kind == injector.RefusalRouteEnded {
+			c.warnf("route %s has ended, so this run goes on without it", r.Name)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("could not mint a session token for route %s: %w", r.Name, err)
 		}
 		tokens[r.Name] = token
+		live = append(live, r)
 	}
 	ep := injector.HostEndpoint{Transport: injector.TransportBrigInternal}
-	vars, err := ep.GuestEnv(c.VMName, c.routes, tokens, added.Regions, set.Vars)
+	vars, err := ep.GuestEnv(c.VMName, live, tokens, added.Regions, set.Vars)
 	if err != nil {
 		return err
 	}
 	c.routeVars = vars
 	c.gcpToken = ""
-	if name, ok := injector.GCloudRoute(c.routes); ok {
+	if name, ok := injector.GCloudRoute(live); ok {
 		c.gcpToken = tokens[name]
 	}
 	return nil
