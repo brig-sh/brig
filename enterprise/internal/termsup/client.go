@@ -55,8 +55,10 @@ func Dial(dir string) (*Client, error) {
 //
 // The supervisor takes the messages of a connection in order. While the program
 // does not read its terminal, input past what the supervisor queues waits, and
-// so does what the same connection sends after it. An End, a Terminate or a
-// HangUp on another connection does not.
+// so does what the same connection sends after it. Input and an Interrupt of
+// other connections wait too, as all share one queue. An End, a Terminate, a
+// HangUp or a Resize on another connection does not. A client that closes while
+// its input waits loses that input and what it typed after it.
 func (c *Client) Send(m Message) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

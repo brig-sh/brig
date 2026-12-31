@@ -11,11 +11,13 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -75,6 +77,7 @@ func superviseMain(dir, blob string) int {
 	log.SetOutput(probe)
 	fmt.Fprintln(probe, strings.Join(append(os.Args, os.Environ()...), "\n"))
 	program := func(ctx context.Context, job Job, slave *os.File, started func(*os.Process)) (Exit, error) {
+		fmt.Fprintf(probe, "\ndumpable: %d\n", dumpable())
 		return testProgram(ctx, job, slave, func(p *os.Process) {
 			fmt.Fprintf(probe, "\nprogram: %d\n", p.Pid)
 			started(p)
@@ -355,6 +358,11 @@ func TestStartIDs(t *testing.T) {
 	if again := s.start(job); again.Status != Exited || again.ExitCode != 4 {
 		t.Errorf("a start of a program that ended gave %+v", again)
 	}
+	reused := next
+	reused.Generation = 1
+	if _, err := Start(s.dir, reused, supervisorArgv(s.dir, s.su)); !errors.Is(err, ErrGeneration) {
+		t.Errorf("another start id with the generation of the last: %v", err)
+	}
 	second := s.start(next)
 	if second.PID == first.PID || second.Generation != 2 {
 		t.Errorf("the next start gave %+v", second)
@@ -366,6 +374,10 @@ func TestStartIDs(t *testing.T) {
 	w.untilExit()
 	if b, _ := os.ReadFile(runs); string(b) != "one\ntwo\n" {
 		t.Errorf("the programs ran as %q", b)
+	}
+	// A late repeat of the first start runs nothing.
+	if _, err := Start(s.dir, job, supervisorArgv(s.dir, s.su)); !errors.Is(err, ErrGeneration) {
+		t.Errorf("the first start after the second: %v", err)
 	}
 	s.waitGone(second)
 	if _, err := os.Lstat(filepath.Join(s.dir, socketName)); !errors.Is(err, fs.ErrNotExist) {
@@ -482,6 +494,101 @@ func TestAStalledClientDoesNotBlockTheProgram(t *testing.T) {
 	w := &watch{s: s, Client: stalled}
 	if e := w.untilExit(); e.Code != 5 || len(w.notHeld) == 0 || w.next != printed {
 		t.Errorf("the stalled client: exit %+v, not held %v, end %d", e, w.notHeld, w.next)
+	}
+}
+
+// Generations count within a boot.
+func TestANewBootCountsFromTheFirstGeneration(t *testing.T) {
+	t.Parallel()
+	s := newSession(t)
+	s.su.Exit = 0
+	job := shJob(startID(1), "exit 1")
+	job.Generation = 7
+	s.waitGone(s.start(job))
+	job = shJob(startID(2), "exit 2")
+	job.BootID = strings.Repeat("0b", 16)
+	s.start(job)
+	if st := s.ended(); st.Generation != 1 || st.ExitCode != 2 {
+		t.Errorf("the first start of the next boot ended as %+v", st)
+	}
+}
+
+// A client that never subscribed does not hold the supervisor once a subscriber
+// has read the exit, and is told of the end too.
+func TestAClientThatNeverSubscribedHoldsNothingUp(t *testing.T) {
+	t.Parallel()
+	s := newSession(t)
+	s.su.Exit = time.Minute // longer than waitGone waits
+	st := s.start(shJob(startID(1), "echo ready; read x"))
+	idle := s.dial()
+	w := s.watch(0)
+	w.until("ready")
+	s.send(w.Client, Input{[]byte("\n")})
+	w.untilExit()
+	s.waitGone(st)
+	var last Status
+	for {
+		m, err := idle.Next()
+		if err != nil {
+			break
+		}
+		if r, ok := m.(Report); ok {
+			last = r.Status
+		}
+	}
+	if last != Exited {
+		t.Errorf("the client that did not subscribe was last told %q", last)
+	}
+}
+
+// Input that waits for room is given up when its client goes. What that client
+// typed later is not queued either: it would follow a hole.
+func TestWaitingInputEndsWithItsClient(t *testing.T) {
+	t.Parallel()
+	base, err := os.MkdirTemp("", "ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(base)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(base, "sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	far, err := net.DialUnix("unix", nil, ln.Addr().(*net.UnixAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer far.Close()
+	near, err := ln.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer near.Close()
+	// Unread bytes must not hide the end.
+	if _, err := far.Write([]byte("unread")); err != nil {
+		t.Fatal(err)
+	}
+	s := &supervisor{pending: make([]byte, maxPending)}
+	s.cond = sync.NewCond(&s.mu)
+	c := &client{conn: near}
+	done := make(chan struct{})
+	go func() { defer close(done); s.queueInput(c, []byte("first")) }()
+	select {
+	case <-done:
+		t.Fatal("the input did not wait for room")
+	case <-time.After(hungUpCheck + 500*time.Millisecond):
+	}
+	far.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the input still waits, and its client has gone")
+	}
+	s.pending = nil
+	s.queueInput(c, []byte("second"))
+	if len(s.pending) != 0 {
+		t.Errorf("%q was queued for a client that has gone", s.pending)
 	}
 }
 
@@ -697,7 +804,9 @@ func TestAKilledSupervisorIsLost(t *testing.T) {
 	if again := s.start(job); again.Status != Lost {
 		t.Errorf("the same start id gave %+v, want lost", again)
 	}
-	s.start(shJob(startID(2), "echo second; read x"))
+	next := shJob(startID(2), "echo second; read x")
+	next.Generation = 2
+	s.start(next)
 	s.watch(0).until("second")
 }
 
