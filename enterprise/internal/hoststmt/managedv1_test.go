@@ -597,3 +597,34 @@ func TestCheckManagedV1ExpiredStillVerifies(t *testing.T) {
 		}
 	}
 }
+
+// A host takes both versions through one path, so a version 1 command in the
+// form of version 0 must keep all of its head, and a create must still say that
+// it is version 1 and carry what only that version has.
+func TestManagedV1AsManaged(t *testing.T) {
+	c := newV1Checker(t)
+	for kind, args := range v1Args() {
+		st := []byte(v1Head(kind, args.String()).String())
+		cmd, err := hoststmt.CheckManagedV1(st, c.key.Sign(st), c.pub, v1Expect, v1Now)
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		got := cmd.Managed()
+		if got.Command != cmd.Command || got.Connector != cmd.Connector || got.Invocation != cmd.Invocation || got.Kind != kind ||
+			got.Sandbox != cmd.Sandbox || got.SandboxRef != cmd.SandboxRef || got.Nonce != cmd.Nonce ||
+			!got.IssuedAt.Equal(cmd.IssuedAt) || !got.NotAfter.Equal(cmd.NotAfter) || got.Exec != nil {
+			t.Errorf("%s reads %+v, from %+v", kind, got, cmd)
+		}
+		if kind != hoststmt.ManagedCreate {
+			if got.Create != nil {
+				t.Errorf("%s reads as a create: %+v", kind, got.Create)
+			}
+			continue
+		}
+		a := got.Create
+		if a == nil || a.V1 != cmd.Create || a.Policy == nil || *a.Policy != cmd.Create.Policy ||
+			a.Name != cmd.Create.Name || a.Profile != cmd.Create.Profile || a.CPUs != cmd.Create.CPUs || a.MemMB != cmd.Create.MemMB {
+			t.Errorf("the create reads %+v, from %+v", a, cmd.Create)
+		}
+	}
+}
