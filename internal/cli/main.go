@@ -2817,7 +2817,8 @@ func sandboxListData(rows []sandboxRow, rt runtime.Runtime) sandboxListJSON {
 	recordedRefs := wrap.RefsBySandbox()
 	for _, r := range rows {
 		s := sandboxJSON{Sandbox: r.name, State: r.state, Workspace: r.workspace, RecordedRuntime: r.runtime}
-		if b, ok := boots[r.name]; ok {
+		// A record with a home and nothing else is of a boot that has only begun.
+		if b, ok := boots[r.name]; ok && (!b.BootedAt.IsZero() || b.Image.Ref != "" || b.NoHostCredentials) {
 			s.Boot = &b
 		}
 		if r.projectSandbox {

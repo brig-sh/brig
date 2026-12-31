@@ -321,7 +321,8 @@ func containsStr(list []string, want string) bool {
 }
 
 // A sandbox brig has a boot record for carries it in ls, and one without, as
-// a sandbox booted by an older release is, carries no boot object at all.
+// a sandbox booted by an older release is, carries no boot object at all. Nor
+// does one that is still booting, of which brig has recorded only the home.
 func TestLsJSONCarriesTheBootRecord(t *testing.T) {
 	t.Setenv("BRIG_STATE_DIR", t.TempDir())
 	booted := wrap.BootRecord{
@@ -332,7 +333,7 @@ func TestLsJSONCarriesTheBootRecord(t *testing.T) {
 		Policies: []wrap.BootPolicy{{Name: "github", Digest: "sha256:" + strings.Repeat("b", 64)}},
 	}
 	dir := os.Getenv("BRIG_STATE_DIR")
-	blob, err := json.Marshal(map[string]wrap.BootRecord{"brig-claude-code": booted})
+	blob, err := json.Marshal(map[string]wrap.BootRecord{"brig-claude-code": booted, "brig-booting": {Home: "/h"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +343,7 @@ func TestLsJSONCarriesTheBootRecord(t *testing.T) {
 	rows := []sandboxRow{
 		{ref: "claude-code", name: "brig-claude-code", state: "running"},
 		{ref: "codex", name: "brig-codex", state: "running"},
+		{ref: "booting", name: "brig-booting", state: "running"},
 	}
 	var buf bytes.Buffer
 	if err := writeJSONDocument(&buf, "SandboxList", sandboxListData(rows, nil)); err != nil {
@@ -363,7 +365,9 @@ func TestLsJSONCarriesTheBootRecord(t *testing.T) {
 		len(got.Policies) != 1 || got.Policies[0].Name != "github" {
 		t.Errorf("boot = %+v, want the record as written", got)
 	}
-	if _, ok := doc.Data.Sandboxes[1]["boot"]; ok {
-		t.Errorf("a sandbox with no record carries a boot object:\n%s", buf.String())
+	for _, s := range doc.Data.Sandboxes[1:] {
+		if _, ok := s["boot"]; ok {
+			t.Errorf("a sandbox with no boot recorded carries a boot object:\n%s", buf.String())
+		}
 	}
 }

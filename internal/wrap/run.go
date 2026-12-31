@@ -759,12 +759,14 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	if err := c.markNoHostCredentials(); err != nil {
 		return err
 	}
+	dropBootHome := c.recordBootHome()
 	// hull reports a pull, which nests in this phase. A runtime that does not
 	// shows its pull as the boot.
 	end := c.phase("starting sandbox " + c.VMName)
 	err = c.Runtime.Run(spec)
 	end()
 	if err != nil {
+		dropBootHome()
 		return fmt.Errorf("could not start the sandbox: %w", err)
 	}
 	booted = true
