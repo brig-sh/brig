@@ -572,13 +572,85 @@ spec:
 			if err != nil {
 				t.Fatal(err)
 			}
+			c.OpenStore = func() (creds.SecretReader, error) {
+				return fakeStore{"gh": "value-of-the-credential"}, nil
+			}
 			c.ExecEnv = []string{"WORK_TOKEN"}
-			err = c.ExecEnvRefusal()
+			err = passEnvRefusal(t, c)
 			if tc.refused && (err == nil || !strings.Contains(err.Error(), "keeps it on the host")) {
 				t.Errorf("err = %v, want a refusal: the guest may not get the credential", err)
 			}
 			if !tc.refused && err != nil {
 				t.Errorf("refused what the guest already gets: %v", err)
+			}
+		})
+	}
+}
+
+// passEnvRefusal asks both refusals, in the order brig sh does.
+func passEnvRefusal(t *testing.T, c *Config) error {
+	t.Helper()
+	if err := c.ExecEnvRefusal(); err != nil {
+		return err
+	}
+	set, err := c.BuildEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.ExecEnvSetRefusal(set)
+}
+
+// A kept binding that names the credential does not always deliver it. The
+// host variable is refused then, and the refusal repeats no value.
+func TestExecEnvRefusesTheHostNameOfACredentialNoBindingDelivered(t *testing.T) {
+	const route = `apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata: {name: brokered}
+spec:
+  routes:
+    - name: git
+      preset: github-token
+      upstream: https://github.com
+      credential: {secretRef: {name: gh-token}}
+`
+	const secret = "secrets:\n  - {name: gh, required: false, from: env, var: WORK_TOKEN}\n"
+	const host = "value-of-the-host-variable"
+	for _, tc := range []struct {
+		name, body string
+		store      fakeStore
+	}{
+		{"the secret was never imported", secret +
+			"env:\n  - {name: GH_TOKEN, ref: secrets.gh}\n  - {name: PAT, ref: secrets.gh}\n", fakeStore{}},
+		{"the chain went on to another ref", secret +
+			"env:\n  - {name: GH_TOKEN, ref: secrets.gh}\n  - {name: PAT, refs: [secrets.gh, env.OTHER_TOKEN]}\n", fakeStore{}},
+		{"the store holds another value", secret +
+			"env:\n  - {name: GH_TOKEN, ref: secrets.gh}\n  - {name: PAT, ref: secrets.gh}\n", fakeStore{"gh": "value-of-the-store"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("BRIG_STATE_DIR", filepath.Join(dir, "state"))
+			t.Setenv("BRIG_WORKSPACE", filepath.Join(dir, "ws"))
+			t.Setenv("BRIG_POLICY_DIR", dir)
+			t.Setenv("BRIG_FORWARD_ENV", "")
+			t.Setenv("WORK_TOKEN", host)
+			t.Setenv("OTHER_TOKEN", "value-of-another")
+			if err := os.WriteFile(filepath.Join(dir, "brokered.yaml"), []byte(route), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p := testProfile(t, tc.body)
+			p.Policy = []string{"brokered"}
+			c, err := Load(p, Options{}, fakeRuntime{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.OpenStore = func() (creds.SecretReader, error) { return tc.store, nil }
+			c.ExecEnv = []string{"WORK_TOKEN"}
+			err = passEnvRefusal(t, c)
+			if err == nil || !strings.Contains(err.Error(), "keeps it on the host") {
+				t.Fatalf("err = %v, want a refusal: the guest does not get the credential", err)
+			}
+			if strings.Contains(err.Error(), "value-of") {
+				t.Errorf("the refusal repeats a value: %v", err)
 			}
 		})
 	}
