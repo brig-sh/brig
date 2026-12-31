@@ -339,10 +339,17 @@ func (h sandboxHomes) remove(sandbox string) (bool, error) {
 	return wrap.RemoveHomeIn(h.dir, sandbox)
 }
 
+// emptyList reports whether raw is a JSON list with nothing in it.
+func emptyList(raw json.RawMessage) bool {
+	var list []json.RawMessage
+	return json.Unmarshal(raw, &list) == nil && list != nil && len(list) == 0
+}
+
 // managedPolicySet checks that a lease's policy entry is one a managed
 // sandbox may run under, and builds the one document it boots with. The
-// entry's spec may hold egress alone, its egress must filter, and no allow
-// rule may reach the link-local range. The document handed to wrap.Load
+// entry's spec may hold egress and an empty list of routes, which asks for
+// nothing, its egress must filter, and no allow rule may reach the link-local
+// range. The document handed to wrap.Load
 // carries linkLocalDeny after the entry's own deny rules. The entry shares
 // memory with the lease, whose signed bytes are kept as they are, so what is
 // changed is a copy.
@@ -351,8 +358,8 @@ func managedPolicySet(e hostlease.ManagedPolicy) (*wrap.PolicySet, error) {
 	if err := json.Unmarshal(e.Spec, &spec); err != nil {
 		return nil, errors.New("the policy's spec does not parse")
 	}
-	for k := range spec {
-		if k != "egress" {
+	for k, v := range spec {
+		if k != "egress" && !(k == "routes" && emptyList(v)) {
 			return nil, fmt.Errorf("the policy's spec holds %q, and a managed sandbox runs under egress rules alone", k)
 		}
 	}
@@ -361,7 +368,8 @@ func managedPolicySet(e hostlease.ManagedPolicy) (*wrap.PolicySet, error) {
 	if eg == nil || (eg.Default != v1alpha1.EgressAllow && eg.Default != v1alpha1.EgressDeny) {
 		return nil, errors.New("the policy's egress names no default, and a managed sandbox's egress must be filtered")
 	}
-	if len(doc.Spec.Routes) != 0 || len(doc.Spec.MCP) != 0 || len(e.Unenforced) != 0 {
+	if len(doc.Spec.Routes) != 0 || len(doc.Spec.MCP) != 0 ||
+		slices.ContainsFunc(e.Unenforced, func(name string) bool { return name != "routes" }) {
 		return nil, errors.New("the policy holds more than egress rules, and a managed sandbox runs under egress rules alone")
 	}
 	for _, r := range eg.Allow {

@@ -264,6 +264,19 @@ func TestManagedCreateBootsUnderItsLeasedPolicy(t *testing.T) {
 	}
 }
 
+// A server may write the list of routes into every policy it signs.
+func TestManagedCreateBootsUnderALeasedPolicyWithNoRoutes(t *testing.T) {
+	const spec = `{"egress":{"default":"deny","allow":[{"host":"a.example.com"}]},"routes":[]}`
+	c := newCreateEnv(t)
+	c.leaseWith(policyEntry("web", 3, spec))
+	cmd, _ := c.createCommand(cid("c1"), "policy:web", 3, specDigest(spec))
+	c.deliver(cmd)
+	c.runUntil(t, func() bool { return len(c.results()) == 1 })
+	if r := c.results()[0]; !managedPayload(t, r).Confirmed {
+		t.Errorf("result %s, want confirmed", r.raw)
+	}
+}
+
 // A created sandbox is this deployment's in the agent's view, bound by a run
 // journal line that names the boot and the policy it runs under, so a kill
 // and a credential revoke for it run rather than be refused unknown_sandbox.
@@ -1810,6 +1823,43 @@ func TestManagedRemoveKeepsTheRecordUntilItIsJournaled(t *testing.T) {
 	}
 	if _, ok, err := newSandboxRecords(m.stateDir, managedConnector).read(managedSandbox); ok || err != nil {
 		t.Errorf("the record is still there after the remove was journaled (%v)", err)
+	}
+}
+
+// An empty list of routes asks for nothing, so a policy that has one runs as
+// one without. Everything else beside the egress is still refused.
+func TestManagedPolicySetTakesNoRoutesButAnEmptyList(t *testing.T) {
+	const egress = `"egress":{"default":"deny","allow":[{"host":"a.example.com"}]}`
+	for _, tt := range []struct {
+		name, spec string
+		unenforced []string
+		ok         bool
+	}{
+		{"egress alone", `{` + egress + `}`, nil, true},
+		{"no routes in the list", `{` + egress + `,"routes":[]}`, []string{"routes"}, true},
+		{"a route", `{` + egress + `,"routes":[{"preset":"anthropic"}]}`, []string{"routes"}, false},
+		{"null routes", `{` + egress + `,"routes":null}`, []string{"routes"}, false},
+		{"routes that are no list", `{` + egress + `,"routes":{}}`, []string{"routes"}, false},
+		{"another empty list", `{` + egress + `,"mcp":[]}`, nil, false},
+		{"something else dropped", `{` + egress + `,"routes":[]}`, []string{"routes", "egress.other"}, false},
+		{"no egress", `{"routes":[]}`, []string{"routes"}, false},
+	} {
+		var spec struct {
+			Egress *v1alpha1.Egress `json:"egress"`
+		}
+		if err := json.Unmarshal([]byte(tt.spec), &spec); err != nil {
+			t.Fatal(err)
+		}
+		set, err := managedPolicySet(hostlease.ManagedPolicy{
+			Scope: "policy:web", Revision: 1, Spec: json.RawMessage(tt.spec), Unenforced: tt.unenforced,
+			Document: policy.Policy{Spec: v1alpha1.PolicySpec{Egress: spec.Egress}},
+		})
+		if (err == nil) != tt.ok {
+			t.Errorf("%s: %v, want ok = %v", tt.name, err, tt.ok)
+		}
+		if err == nil && len(set.Docs[0].Spec.Routes) != 0 {
+			t.Errorf("%s: the sandbox boots with routes", tt.name)
+		}
 	}
 }
 
