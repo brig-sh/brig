@@ -779,6 +779,49 @@ func TestAnAgentThatStaysTakesASlowList(t *testing.T) {
 	}
 }
 
+// A runtime that was killed during the pull of the image lists the sandbox as
+// being created for good, and refuses to stop it. An agent that ended for good
+// waits for one that may still boot, and not for ever.
+func TestAnAgentThatStaysLeavesACreateThatNeverEnds(t *testing.T) {
+	v := newV1Env(t)
+	v.v1Booted(t)
+	v.rt.set(managedSandbox, stateCreating)
+	s := v.testStopper(t)
+	for _, tc := range []struct {
+		after time.Duration
+		owed  bool
+	}{{0, true}, {createGrace, true}, {time.Second, false}} {
+		v.clock.add(tc.after)
+		if tc.after == 0 {
+			v.clock.add(testStopAfter)
+		}
+		if o := s.owes(false, s.patience); o.owed != tc.owed || o.unread != nil {
+			t.Errorf("%v later: %+v, want owed %v", tc.after, o, tc.owed)
+		}
+		s.wg.Wait()
+	}
+	v.rt.set(managedSandbox, stateRunning)
+	if !s.owes(false, s.patience).owed {
+		t.Error("a sandbox that runs is not waited for")
+	}
+}
+
+// An enrollment waits a few seconds for the agent, and the next agent goes on
+// with the stops. So one that systemd starts again does not stay for them.
+func TestAnEnrollmentEndsTheStayBeforeARestart(t *testing.T) {
+	v := newV1Env(t)
+	v.v1Booted(t)
+	v.clock.add(testStopAfter)
+	s := v.testStopper(t)
+	s.hold = time.Minute
+	s.kill = func(string) readBack { return readBack{State: stateRunning, Detail: "stuck"} }
+	why, at := stopMarkerError(hostlease.StopManagedEnrolledAgain), time.Now()
+	err := s.stay(t.Context(), why, func() (string, bool) { return hostlease.StopManagedEnrolledAgain, true })
+	if err != why || time.Since(at) > 5*time.Second {
+		t.Errorf("err = %v after %v, want it at once", err, time.Since(at))
+	}
+}
+
 // An agent that cannot read the list stays, as a sandbox may run past its time.
 // The log says what it waits for and what ends that.
 func TestAnAgentThatCannotReadTheListSaysWhatItWaitsFor(t *testing.T) {
