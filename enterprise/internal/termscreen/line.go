@@ -170,7 +170,7 @@ func (l *line) mark(x int, r rune, cols int) {
 		// The marks of a character that was overwritten stay in the list, so it
 		// is packed when it is full. That leaves at least a quarter of it free,
 		// so the cost of packing is shared by as many marks.
-		if limit := cols + cols/4 + 16; len(l.marks) >= limit {
+		if limit := marksLimit(cols); len(l.marks) >= limit {
 			l.pack(limit)
 		}
 		l.marks = append(l.marks, [maxMarks]rune{r})
@@ -182,6 +182,10 @@ func (l *line) mark(x int, r rune, cols int) {
 		m[i] = r
 	}
 }
+
+// marksLimit is how many cells of a line can have marks before it is packed. It
+// is more than a line has cells.
+func marksLimit(cols int) int { return cols + cols/4 + 16 }
 
 func (l *line) pack(limit int) {
 	kept := make([][maxMarks]rune, 0, limit)
@@ -222,6 +226,11 @@ func (l *line) resize(from, to int) {
 	cells := make([]cell, to)
 	copy(cells, l.cells[:l.n])
 	l.cells = cells
+	// Or a screen that is small now would keep the memory of a large one. A line
+	// that was cleared has it too, so this asks for what the list can hold.
+	if limit := marksLimit(to); cap(l.marks) > limit {
+		l.pack(limit)
+	}
 }
 
 // history is the lines above the main screen, the oldest first.
