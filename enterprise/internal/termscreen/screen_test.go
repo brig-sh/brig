@@ -4,6 +4,7 @@
 package termscreen
 
 import (
+	"bytes"
 	"fmt"
 	"runtime"
 	"slices"
@@ -149,6 +150,9 @@ func TestText(t *testing.T) {
 		{"REP", "ab\x1b[3bc", "abbbbc", 6, 0},
 		{"REP of a wide character", "中\x1b[2b", "中中中", 6, 0},
 		{"REP is a line at most", "a\x1b[65535b", "aaaaaaaaaa\na", 1, 1},
+		{"REP in insert mode", "\r\nxyz\x1b[1;8H\x1b[4ha\x1b[5b", "       aaa\naaaxyz", 3, 1},
+		{"REP of a wide character in insert mode", "0123456789\x1b[1;4H\x1b[4h中\x1b[3b", "012中中中\n中", 2, 1},
+		{"REP of a wide character in insert mode, no wrap", "\x1b[?7labcdefgh\x1b[2G\x1b[4h中\x1b[9b", "a中中中中b", 9, 0},
 		{"REP after a control", "a\r\x1b[3b", "a", 0, 0},
 		{"REP after a sequence", "a\x1b[m\x1b[3b", "a", 1, 0},
 
@@ -168,6 +172,7 @@ func TestText(t *testing.T) {
 		{"wide", "中文", "中文", 4, 0},
 		{"wide at the margin", "abcdefghi中", "abcdefghi\n中", 2, 1},
 		{"wide at the margin, no wrap", "\x1b[?7labcdefghi中", "abcdefghi", 9, 0},
+		{"wide after a full line, no wrap", "\x1b[?7labcdefgh中中\x1b[?7hX", "abcdefgh X", 9, 0},
 		{"over the first half", "中x\x1b[HA", "A x", 1, 0},
 		{"over the second half", "中x\x1b[2GA", " Ax", 2, 0},
 		{"erase half", "a中文\x1b[3G\x1b[2X", "a", 2, 0},
@@ -230,6 +235,53 @@ func TestText(t *testing.T) {
 		if got := textOf(s); got != tt.text || s.cursor.x != tt.x || s.cursor.y != tt.y {
 			t.Errorf("%s: %q shows\n%s\nwith the cursor at %d,%d, want\n%s\nat %d,%d",
 				tt.name, tt.in, got, s.cursor.x, s.cursor.y, tt.text, tt.x, tt.y)
+		}
+	}
+}
+
+// REP places a run at once, and must show what the character shows when it comes
+// that many times.
+func TestRepeatIsTheCharacterAgain(t *testing.T) {
+	const cols = 7
+	for _, char := range []string{"a", "漢"} {
+		for _, modes := range []string{"", "\x1b[4h", "\x1b[?7l", "\x1b[4h\x1b[?7l"} {
+			for _, region := range []string{"", "\x1b[1;2r"} {
+				for x := 1; x <= cols; x++ {
+					for y := 1; y <= 3; y++ {
+						start := region + "\x1b[1;1H\x1b[44m漢bcde\x1b[2;1Hf漢漢hi漢j漢k\x1b[m" + modes + "\x1b[" + itoa(y) + ";" + itoa(x) + "H" + char
+						for n := 1; n <= cols; n++ {
+							got := screenOf(cols, 3, start+"\x1b["+itoa(n)+"b")
+							check(t, got)
+							want := screenOf(cols, 3, start+strings.Repeat(char, n))
+							if !bytes.Equal(got.Snapshot(), want.Snapshot()) {
+								t.Fatalf("%q and %d more shows\n%s\nwant\n%s", start, n, textOf(got), textOf(want))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// In insert mode each run moves the rest of the line, so REP must not be a run
+// for each character.
+func TestRepeatInInsertModeIsBounded(t *testing.T) {
+	for _, tt := range []struct {
+		char  string
+		lines int
+	}{{"a", 2}, {"漢", 3}} {
+		for _, wrap := range []string{"\x1b[?7h", "\x1b[?7l"} {
+			most := 0
+			for x := range maxCols {
+				s := screenOf(maxCols, 2, wrap+"\x1b[4h\x1b["+itoa(x+1)+"G"+tt.char)
+				s.shifted = 0
+				s.Write([]byte("\x1b[65535b"))
+				most = max(most, s.shifted)
+			}
+			if most > tt.lines*maxCols {
+				t.Errorf("%q%s: REP moves %d cells of lines of %d", wrap, tt.char, most, maxCols)
+			}
 		}
 	}
 }

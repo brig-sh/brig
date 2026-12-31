@@ -150,7 +150,10 @@ type Screen struct {
 	// character forgets it.
 	last rune
 	// moved is room for the lines that a scroll moves.
-	moved   []*line
+	moved []*line
+	// shifted counts the cells that insert mode moved or wrote over, for the
+	// test that bounds them.
+	shifted int
 	answers []byte
 }
 

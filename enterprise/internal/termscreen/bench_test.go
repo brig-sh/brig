@@ -61,6 +61,8 @@ func BenchmarkWriteHostile(b *testing.B) {
 		{"insert mode", "\x1b[4h\ra"},
 		{"repeat", "a\x1b[65535b"},
 		{"repeat marks", "a\u0301\u0301\u0301\u0301\u0301\u0301\u0301\x1b[65535b"},
+		{"repeat in insert mode", "\x1b[4ha\x1b[65535b"},
+		{"repeat wide in insert mode", "\x1b[4h漢\x1b[65535b"},
 		{"scroll", "\x1b[65535S"},
 		{"alternate", "\x1b[?1049h\x1b[?1049l"},
 		{"tab", "\r\x1b[65535I"},
