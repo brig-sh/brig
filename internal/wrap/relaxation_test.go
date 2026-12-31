@@ -566,15 +566,18 @@ func TestARelaxationIsNotCarriedIntoAnotherRunsBoot(t *testing.T) {
 // Without a boot record no agent could end the routes early, so a boot that
 // cannot be recorded ends them itself.
 func TestABootThatCannotBeRecordedEndsTheRelaxedRoutes(t *testing.T) {
-	c, _, _ := targetLeaseRun(t, ownSet(t, repoRouteAndServer, fromBrigfile),
+	c, rt, _ := targetLeaseRun(t, ownSet(t, repoRouteAndServer, fromBrigfile),
 		leaseSource(relaxedSet(false, []string{forgeDigest}, nil)), nil, nil)
 	admitted(t, c)
 	dir, err := StateDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, bootRecordName), []byte("not json"), 0o600); err != nil {
-		t.Fatal(err)
+	// From the boot on: a run finds a file that is bad before it, and refuses.
+	rt.onRun = func() {
+		if err := os.WriteFile(filepath.Join(dir, bootRecordName), []byte("not json"), 0o600); err != nil {
+			t.Error(err)
+		}
 	}
 	var out bytes.Buffer
 	c.Err = &out
