@@ -85,6 +85,9 @@ type Config struct {
 	// too, for the journal.
 	serve bool
 	out   io.Writer
+	// stopper keeps the stop times of brig host serve's sandboxes. run sets
+	// it.
+	stopper *stopper
 }
 
 // containSeams are the parts of the command loop the tests replace.
@@ -111,6 +114,9 @@ type containSeams struct {
 	outputPace outputPace
 	boot       func(sandbox string) bootInfo
 	sleep      func(ctx context.Context, d time.Duration) bool
+	// stopEvery and stopHold are the cadence of the stopper, and how long an
+	// agent that ends for a restart stays for it.
+	stopEvery, stopHold time.Duration
 }
 
 // Run is brig host report <deployment URL>, the hidden agent command. It never
@@ -312,7 +318,28 @@ func (c Config) run(ctx context.Context) error {
 	if c.out != nil {
 		logf = teeLog(logf, c.out)
 	}
+	if !c.serve {
+		return c.report(ctx, stateDir, gatewayDir, files, logf)
+	}
+	// Before the gate is judged, and until the last command is done: see
+	// stopper.
+	s := c.newStopper(stateDir, logf)
+	c.stopper = s
+	sctx, stopStopper := context.WithCancel(context.WithoutCancel(ctx))
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); s.run(sctx) }()
+	defer func() {
+		stopStopper()
+		<-stopped
+		s.drain()
+	}()
+	err = c.report(ctx, stateDir, gatewayDir, files, logf)
+	return s.stay(ctx, err, func() (string, bool) { return hostlease.ReadStopMarker(stateDir, c.Deployment) })
+}
 
+// report is the part of run that the gate decides on. run has taken the lock
+// and opened the log.
+func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files hostlease.ReportFiles, logf func(string, ...any)) error {
 	g := c.gate(stateDir)
 	p, ok, reason, transient := g.examine(nil)
 	if !ok {
@@ -469,6 +496,9 @@ func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, r
 			return hostlease.RecordManagedBoot(stateDir, c.Now(), c.Deployment, l, e, b)
 		},
 		boot: c.contain.boot,
+	}
+	if c.stopper != nil {
+		mc.arm = c.stopper.arm
 	}
 	mc.host.created = mc.runsUnrecorded
 	ml.onRefused = func() {
