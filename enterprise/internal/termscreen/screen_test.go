@@ -695,6 +695,27 @@ func TestMemoryIsBoundedOverResizes(t *testing.T) {
 	check(t, s)
 }
 
+// Nor may the room that a scroll of many lines works in.
+func TestMemoryIsBoundedAfterALargeScroll(t *testing.T) {
+	row := []byte(strings.Repeat("x\u0301", 1000))
+	for name, scroll := range map[string]string{
+		"SU": "\x1b[999S", "SD": "\x1b[999T", "IL": "\x1b[H\x1b[999L", "DL": "\x1b[H\x1b[999M",
+	} {
+		before := heapInUse()
+		s := New(1000, 1000)
+		s.Write([]byte("\x1b[?1049h"))
+		for range 1000 {
+			s.Write(row)
+		}
+		s.Write([]byte(scroll))
+		s.Resize(1000, 2)
+		if n := heapInUse() - before; n > 8<<20 {
+			t.Errorf("%s: a screen of 2 rows takes %d MiB after the scroll", name, n>>20)
+		}
+		check(t, s)
+	}
+}
+
 func TestMemoryIsBounded(t *testing.T) {
 	before := heapInUse()
 	s := New(1000, 1000)

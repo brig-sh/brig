@@ -196,6 +196,7 @@ func (s *Screen) scrollUp(top, bottom, n int, keep bool) {
 		l.clear(s.cursor.pen.bg)
 		rows[len(rows)-n+i] = l
 	}
+	clear(s.moved)
 }
 
 // scrollDown takes n rows out at bottom and adds blank ones at top.
@@ -208,6 +209,7 @@ func (s *Screen) scrollDown(top, bottom, n int) {
 		l.clear(s.cursor.pen.bg)
 		rows[i] = l
 	}
+	clear(s.moved)
 }
 
 // control runs a C0 control.

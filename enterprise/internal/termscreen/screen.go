@@ -166,7 +166,8 @@ type Screen struct {
 	// last is the character printed last, for REP, or 0. Anything but a
 	// character forgets it.
 	last rune
-	// moved is room for the lines that a scroll moves.
+	// moved is room for the lines that a scroll moves. It is empty between
+	// scrolls, so it keeps no line that a resize takes away.
 	moved []*line
 	// shifted counts the cells that insert mode moved or wrote over, for the
 	// test that bounds them.
