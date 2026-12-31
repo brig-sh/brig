@@ -568,11 +568,12 @@ func TestResize(t *testing.T) {
 	if got := textOf(s); got != "\ufffd" {
 		t.Errorf("a wide character on one column is %q", got)
 	}
-	// Tab stops of the program stay, and new columns get the default ones.
+	// Tab stops of the program stay, and new columns get one at every eighth after
+	// the last.
 	s = screenOf(10, 1, "\x1b[3g\x1b[3G\x1bH")
 	s.Resize(20, 1)
 	s.Write([]byte("\ra\tb\tc"))
-	if got := textOf(s); got != "a b             c" {
+	if got := textOf(s); got != "a b       c" {
 		t.Errorf("the tab stops give %q", got)
 	}
 	// A coloured line does not colour the columns that are new.
@@ -580,6 +581,66 @@ func TestResize(t *testing.T) {
 	s.Resize(5, 1)
 	if s.row().at(2) != blank(colorBase|1) || s.row().at(3) != blank(0) {
 		t.Errorf("the line is %+v, %+v", s.row().at(2), s.row().at(3))
+	}
+}
+
+// stopsOf returns the columns of the tab stops that are on the screen.
+func stopsOf(b *buffer, cols int) []int {
+	var stops []int
+	for x := range cols {
+		if b.tabs.has(x) {
+			stops = append(stops, x)
+		}
+	}
+	return stops
+}
+
+// The stops here are those of xterm.js 6.1.0-beta.340.
+func TestTabStopsOfEachBuffer(t *testing.T) {
+	const (
+		own   = "\x1b[3g\x1b[4G\x1bH" // one stop, in column 3
+		enter = "\x1b[?1049h"
+		leave = "\x1b[?1049l"
+	)
+	for _, tt := range []struct {
+		name  string
+		steps []event // on a screen of 20 by 2
+		main  []int
+		alt   []int
+	}{
+		{"new", nil, []int{0, 8, 16}, []int{0, 8, 16}},
+		{"of the main screen", []event{{out: own + enter}}, []int{3}, []int{0, 8, 16}},
+		{"of the alternate screen", []event{{out: enter + own}}, []int{0, 8, 16}, []int{3}},
+		{"of both", []event{{out: own + enter + "\x1b[3g\x1b[6G\x1bH"}}, []int{3}, []int{5}},
+		{"47", []event{{out: "\x1b[?47h" + own}}, []int{0, 8, 16}, []int{3}},
+		{"left", []event{{out: enter + own + leave}}, []int{0, 8, 16}, []int{0, 8, 16}},
+		{"entered again", []event{{out: enter + own + leave + enter}}, []int{0, 8, 16}, []int{0, 8, 16}},
+		{"RIS", []event{{out: own + enter + own + "\x1bc"}}, []int{0, 8, 16}, []int{0, 8, 16}},
+		{"DECSTR", []event{{out: own + "\x1b[!p"}}, []int{3}, []int{0, 8, 16}},
+		{"more columns", []event{{out: own + enter}, {cols: 30, rows: 2}}, []int{3, 11, 19, 27}, []int{0, 8, 16, 24}},
+		{"more columns for the alternate screen", []event{{out: enter + own}, {cols: 30, rows: 2}}, []int{0, 8, 16, 24}, []int{3, 11, 19, 27}},
+		{"more rows", []event{{out: own}, {cols: 20, rows: 3}}, []int{3, 11, 19}, []int{0, 8, 16}},
+		{"more rows and no stops", []event{{out: "\x1b[3g"}, {cols: 20, rows: 3}}, []int{0, 8, 16}, []int{0, 8, 16}},
+		{"fewer columns and more", []event{{out: "\x1b[3g\x1b[4G\x1bH\x1b[18G\x1bH"}, {cols: 10, rows: 2}, {cols: 20, rows: 2}}, []int{3, 17}, []int{0, 8, 16}},
+		{"as many columns as a stop that was cut", []event{{out: "\x1b[3g\x1b[4G\x1bH\x1b[18G\x1bH"}, {cols: 5, rows: 2}, {cols: 17, rows: 2}}, []int{3}, []int{0, 8, 16}},
+		{"left after a resize", []event{{out: enter}, {cols: 10, rows: 2}, {out: leave + enter + "\x1b[3g\x1b[4G\x1bH"}, {cols: 20, rows: 2}}, []int{0, 8, 16}, []int{3, 11, 19}},
+	} {
+		s := New(20, 2)
+		for _, e := range tt.steps {
+			if e.cols > 0 {
+				s.Resize(e.cols, e.rows)
+			} else {
+				s.Write([]byte(e.out))
+			}
+			check(t, s)
+		}
+		if got := stopsOf(&s.main, s.cols); !slices.Equal(got, tt.main) {
+			t.Errorf("%s: the stops of the main screen are %v, want %v", tt.name, got, tt.main)
+		}
+		if got := stopsOf(&s.alt, s.cols); !slices.Equal(got, tt.alt) {
+			t.Errorf("%s: the stops of the alternate screen are %v, want %v", tt.name, got, tt.alt)
+		}
+		checkRoundTrip(t, s, "\x1b[3g\x1b[2G\x1bH\x1b[?1049h\x1b[3g\x1b[5G\x1bH")
 	}
 }
 

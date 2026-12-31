@@ -339,7 +339,7 @@ func (s *Screen) c1(b byte) {
 	case 0x85:
 		s.nextLine()
 	case 0x88:
-		s.tabs.set(s.cursor.x)
+		s.buffer().tabs.set(s.cursor.x)
 	case 0x8d:
 		s.reverseIndex()
 	case 0x90:

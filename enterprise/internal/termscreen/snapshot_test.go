@@ -158,7 +158,7 @@ func same(t testing.TB, got, want *Screen) {
 	}
 	m := want.modes
 	m.synchronized = false
-	if got.modes != m || got.cursor != want.cursor || got.tabs != want.tabs || got.onAlt != want.onAlt {
+	if got.modes != m || got.cursor != want.cursor || got.onAlt != want.onAlt {
 		t.Fatalf("%+v, cursor %+v, want %+v, %+v", got.modes, got.cursor, m, want.cursor)
 	}
 	buffers := [][2]*buffer{{&got.main, &want.main}}
@@ -166,6 +166,9 @@ func same(t testing.TB, got, want *Screen) {
 		buffers = append(buffers, [2]*buffer{&got.alt, &want.alt})
 	}
 	for _, b := range buffers {
+		if g, w := stopsOf(b[0], got.cols), stopsOf(b[1], want.cols); !slices.Equal(g, w) {
+			t.Fatalf("a buffer has the tab stops %v, want %v", g, w)
+		}
 		if b[0].top != b[1].top || b[0].bottom != b[1].bottom || b[0].saved != b[1].saved || b[0].keys.n != b[1].keys.n ||
 			!bytes.Equal(b[0].keys.flags[:b[0].keys.n+1], b[1].keys.flags[:b[1].keys.n+1]) {
 			t.Fatalf("a buffer has region %d to %d, saved cursor %+v, keys %v, want %d to %d, %+v, %v", b[0].top, b[0].bottom,
@@ -282,6 +285,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		// The alternate screen needs lines that wrap after the saved cursor of the
 		// main one is written.
 		"\x1b[?7l\x1b7\x1b[?7h0123456789a", "\x1b[?7l\x1b7\x1b[?1049h\x1b[?7h0123456789a", "\x1b7\x1b[?7l0123456789a",
+		"\x1b[3g\x1b[4G\x1bH\x1b[?1049h", "\x1b[?1049h\x1b[3g\x1b[4G\x1bH", "\x1b[3g\x1b[?1049h\x1b[4G\x1bH",
 		"\x1b[3g", "\x1b[H\x1bH\x1b[10G\x1bH", "\x1b[=1u\x1b[>2u\x1b[?1049h\x1b[=4u\x1b[>8u\x1b[>16u",
 	} {
 		s := New(10, 4)

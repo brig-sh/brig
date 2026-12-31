@@ -220,7 +220,7 @@ func (s *Screen) control(b byte) {
 	case '\t':
 		// In a line that is full, it keeps the wrap that waits.
 		if !c.pending {
-			c.x = s.tabs.next(c.x, s.cols)
+			c.x = s.buffer().tabs.next(c.x, s.cols)
 		}
 	case '\n', '\v', '\f':
 		// The program ended the line, so what is below does not go on from it.
@@ -264,7 +264,7 @@ func (s *Screen) escape(b byte) {
 	case 'E':
 		s.nextLine()
 	case 'H':
-		s.tabs.set(s.cursor.x)
+		s.buffer().tabs.set(s.cursor.x)
 	case 'M':
 		s.reverseIndex()
 	case 'c':
@@ -375,14 +375,14 @@ func (s *Screen) csi(b byte) {
 	case 'Z':
 		c.pending = false
 		for range min(ps.count(0), s.cols) {
-			c.x = s.tabs.previous(c.x)
+			c.x = s.buffer().tabs.previous(c.x)
 		}
 	case 'g':
 		switch ps.arg(0) {
 		case 0:
-			s.tabs.unset(c.x)
+			s.buffer().tabs.unset(c.x)
 		case 3:
-			s.tabs = tabStops{}
+			s.buffer().tabs = tabStops{}
 		}
 	case 'J':
 		s.eraseDisplay(ps.arg(0))
@@ -659,6 +659,10 @@ func (s *Screen) showAlt(on bool) {
 	s.onAlt = on
 	if on {
 		s.alt.reset(s.rows, s.cursor.pen.bg)
+	} else {
+		// xterm.js clears the buffer when it is left. A resize until it is entered
+		// again changes the stops, so when they are reset makes a difference.
+		s.alt.tabs.reset(s.cols)
 	}
 	s.keepOrigin()
 }
