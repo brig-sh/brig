@@ -422,6 +422,35 @@ type Sandbox struct {
 	// ImageVerificationMode is the mode the check ran under: off, warn or
 	// require.
 	ImageVerificationMode string `json:"image_verification_mode,omitempty"`
+	// Terminal is the interactive program of the sandbox's current boot. A
+	// control plane that has not announced CapabilitySandboxTerminal refuses the
+	// key, so only a Reporter that has seen it announced sends it.
+	Terminal *SandboxTerminal `json:"terminal,omitempty"`
+}
+
+// The words of SandboxTerminal's State and ExitKind.
+const (
+	TerminalStarting = "starting"
+	TerminalRunning  = "running"
+	TerminalExited   = "exited"
+	TerminalLost     = "lost"
+
+	TerminalByExit     = "exited"
+	TerminalBySignal   = "signalled"
+	TerminalNotStarted = "not_started"
+)
+
+// SandboxTerminal is where the interactive program of one boot stands. It holds
+// nothing that was typed or printed there.
+type SandboxTerminal struct {
+	Session    string `json:"session"`
+	BootID     string `json:"boot_id"`
+	Generation int64  `json:"generation"`
+	State      string `json:"state"`
+	// ExitKind is set in state exited alone, and ExitCode is nil unless the
+	// program ran: a lost program has neither, as nobody knows how it ended.
+	ExitKind string `json:"exit_kind,omitempty"`
+	ExitCode *int   `json:"exit_code,omitempty"`
 }
 
 // ReportSandboxes is R20 without a snapshot: it adds or updates the sandboxes
@@ -447,6 +476,10 @@ func (c *Client) ReportSnapshot(ctx context.Context, sb []Sandbox) error {
 // answer to a sandbox report: it accepts a host_facts block in one.
 const CapabilityHostFacts = "host_facts"
 
+// CapabilitySandboxTerminal is the capability the control plane announces in
+// its answer to a sandbox report: it accepts the terminal key of a sandbox.
+const CapabilitySandboxTerminal = "sandbox_terminal"
+
 // HostFacts describes the host machine itself, for the control plane to list
 // its hosts by. It names no person, path, address or machine identifier. A
 // field that could not be read is left out, never sent as zero.
@@ -470,20 +503,22 @@ type HostRuntime struct {
 // reportAnswer is what a sandbox report's answer announces. Reading it never
 // fails the report: the control plane took the batch whatever the body says,
 // and an older one announces nothing.
-type reportAnswer struct{ hostFacts bool }
+type reportAnswer struct{ hostFacts, terminal bool }
 
 func (a *reportAnswer) read(data []byte) {
 	var body struct {
 		Capabilities []string `json:"capabilities"`
 	}
-	a.hostFacts = json.Unmarshal(data, &body) == nil && slices.Contains(body.Capabilities, CapabilityHostFacts)
+	ok := json.Unmarshal(data, &body) == nil
+	a.hostFacts = ok && slices.Contains(body.Capabilities, CapabilityHostFacts)
+	a.terminal = ok && slices.Contains(body.Capabilities, CapabilitySandboxTerminal)
 }
 
 // reportHostSnapshot is ReportSnapshot with the host's facts, when host is not
-// nil, and reports whether the answer announced CapabilityHostFacts. The
-// control plane refuses a field it does not know, so a caller passes host only
+// nil, and returns what the answer announced. The control plane refuses a field
+// it does not know, so a caller passes host, or a sandbox with a Terminal, only
 // once an answer has announced it.
-func (c *Client) reportHostSnapshot(ctx context.Context, sb []Sandbox, host *HostFacts) (bool, error) {
+func (c *Client) reportHostSnapshot(ctx context.Context, sb []Sandbox, host *HostFacts) (reportAnswer, error) {
 	if sb == nil {
 		sb = []Sandbox{}
 	}
@@ -493,7 +528,7 @@ func (c *Client) reportHostSnapshot(ctx context.Context, sb []Sandbox, host *Hos
 		Sandboxes []Sandbox  `json:"sandboxes"`
 		HostFacts *HostFacts `json:"host_facts,omitempty"`
 	}{true, sb, host}, &out)
-	return out.hostFacts, err
+	return out, err
 }
 
 // Event is one event as R21 takes it.
@@ -559,6 +594,11 @@ type Command struct {
 // CapabilitySandboxPolicy is the capability a managed host agent announces:
 // it can load a sandbox policy.
 const CapabilitySandboxPolicy = "sandbox_policy"
+
+// CapabilityTerminalV1 is the capability a managed host agent announces when it
+// can serve the version 1 interactive sandbox: its create, terminal_start and
+// terminal_end.
+const CapabilityTerminalV1 = "terminal_v1"
 
 // MaxCapabilities is the most capabilities the deployment takes on a poll.
 const MaxCapabilities = 16
