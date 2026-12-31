@@ -85,6 +85,11 @@ type terminalLink struct {
 	queue     []inputItem
 	answering int
 
+	// diff is the diff that is made or sent, or nil. diffTurn is set when a part
+	// of it goes before the next output.
+	diff     *linkDiff
+	diffTurn bool
+
 	attachments
 }
 

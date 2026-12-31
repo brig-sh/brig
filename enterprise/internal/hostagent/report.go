@@ -613,7 +613,7 @@ func (c Config) serveTerminals(p pass, mc *managedCommander, logf func(string, .
 		return
 	}
 	c.terminals.links.serve(terminalHost{connector: p.rec.ConnectorID, pub: p.pub, signer: p.signer, relay: relay,
-		records: mc.records, change: mc.changeTerminal, permitted: mc.permitted})
+		records: mc.records, change: mc.changeTerminal, permitted: mc.permitted, diff: mc.workspaceDiff})
 }
 
 // newCommander builds the commander of brig.host-command/v0 statements, for a

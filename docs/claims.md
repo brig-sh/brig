@@ -256,6 +256,12 @@ the guest has none.
 | "during the checkout**: no hook, no `core.fsmonitor`, no filter, no credential helper, no submodule and no network transport." | The workspace of a managed sandbox | `go:TestWorkspacePrepare` `go:TestTheWorkspaceFixtureRunsWhatItNames` |
 | "The workspace has no remote and no credential." | The workspace of a managed sandbox | `go:TestWorkspacePrepare` |
 | "It compares what the guest answers with the signed commit, and repeats nothing else of the answer." | The workspace of a managed sandbox | `go:TestAGuestThatDoesNotCheckTheCommitOut` |
+| "So no `core.fsmonitor`, external diff, textconv, pager, filter or hook that the program put in `.git/config` runs, and its index and `HEAD` change nothing in the diff." | The workspace of a managed sandbox | `go:TestWorkspaceDiffRunsNothingOfTheRepository` |
+| "The workspace is left as it was." | The workspace of a managed sandbox | `go:TestWorkspaceDiff` |
+| "The host counts them, holds at most 5 MiB for a session in memory, and sends them to the browser that asked." | The workspace of a managed sandbox | `go:TestTheOutputOfADiffIsCapped` `go:TestWorkspaceDiffIsOneAtATime` |
+| "Past 5 MiB, or after 2 minutes, it ends the command." | The workspace of a managed sandbox | `go:TestWorkspaceDiffFailures` |
+| "It writes the diff to no file and no log line." | The workspace of a managed sandbox | `go:TestWorkspaceDiff` |
+| "Only a browser that may write gets one**, and no diff goes to another attachment than the one that asked." | The workspace of a managed sandbox | `go:TestWorkspaceDiffNeedsAWriteGrant` `go:TestWorkspaceDiffOfAnEarlierWriter` |
 | "In a sandbox with no host credential, Brig binds no path of the `claude-code` profile's state directory to the host." | A sign-in inside a managed sandbox | `go:TestAClaudeSandboxWithoutHostCredentialsBindsNothingOfItsHome` `go:TestTheCreateForANativeSignInHoldsNothingOfTheHost` |
 | "Every other run of the profile keeps its mounts." | A sign-in inside a managed sandbox | `go:TestOrdinaryRunsKeepTheMountsOfTheirProfile` |
 | "The last step before it, in the guest, takes `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `GH_TOKEN` and `GITHUB_TOKEN` out of its environment, whatever set them, and sets the limit of a core dump to 0." | A sign-in inside a managed sandbox | `go:TestANativeStartHoldsNoOtherSignIn` `go:TestOnlyANativeStartIsIsolated` |

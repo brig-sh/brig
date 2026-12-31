@@ -88,7 +88,7 @@ shift
 args=("$@")
 args=("${args[@]//\/brig\/workspace/`+x.root+`/brig/workspace}")
 export HOME='`+x.root+`/home' GIT_CONFIG_GLOBAL='`+x.root+`/home/.gitconfig' GIT_CONFIG_SYSTEM='`+x.root+`/home/.gitconfig'
-export GIT_TEMPLATE_DIR='`+x.root+`/templates' PATH='`+bin+":"+path+`'
+export TMPDIR='`+x.dir(t, x.root+"/tmp")+`' GIT_TEMPLATE_DIR='`+x.root+`/templates' PATH='`+bin+":"+path+`'
 exec "${args[@]}"
 `)
 	t.Setenv("PATH", host+":"+path)
@@ -105,6 +105,9 @@ exec "${args[@]}"
 	t.Cleanup(func() {
 		if left, err := os.ReadDir(x.canary); err != nil || len(left) != 0 {
 			t.Errorf("something of the repository, the guest's set-up or a git on the host ran: %v (%v)", left, err)
+		}
+		if left, _ := os.ReadDir(x.root + "/tmp"); len(left) != 0 {
+			t.Errorf("a script left %v in the guest", left)
 		}
 		if left, _ := os.ReadDir(bundleDir(x.stateDir, managedConnector)); len(left) != 0 {
 			t.Errorf("a bundle is left on the host: %v", left)
@@ -127,6 +130,16 @@ func (x *workspaceEnv) file(t *testing.T, path, body string) {
 	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// guestGit puts body before the git of the guest.
+func (x *workspaceEnv) guestGit(t *testing.T, body string) {
+	t.Helper()
+	path := filepath.Join(x.root, "bin/git")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	x.file(t, path, "#!/bin/bash\n"+body+"\nexec '"+x.git+"' \"$@\"\n")
 }
 
 // tells is a command that leaves a canary.
@@ -507,15 +520,7 @@ func TestTheFileOfABundleHasNoName(t *testing.T) {
 // never ready, and what the guest said is in no answer.
 func TestAGuestThatDoesNotCheckTheCommitOut(t *testing.T) {
 	const words = "words-of-the-guest"
-	// shim puts body before the git of the guest.
-	shim := func(t *testing.T, x *workspaceEnv, body string) {
-		t.Helper()
-		path := filepath.Join(x.root, "bin/git")
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-		x.file(t, path, "#!/bin/bash\n"+body+"\nexec '"+x.git+"' \"$@\"\n")
-	}
+	shim := func(t *testing.T, x *workspaceEnv, body string) { t.Helper(); x.guestGit(t, body) }
 	for name, tc := range map[string]struct {
 		arrange func(*testing.T, *workspaceEnv)
 		failure string
@@ -897,12 +902,28 @@ func TestAHullThatTakesAnyInputServesWorkspaces(t *testing.T) {
 	}
 }
 
-// The deployment reads workspace_v1 as the prepare and the diff, and this version
-// makes no diff.
-func TestTheWorkspaceIsNotAnnouncedWithoutTheDiff(t *testing.T) {
+// The deployment reads workspace_v1 as the prepare and the diff, so it takes a
+// guest that git can run in, terminal commands and a terminal connection.
+func TestWhatAnnouncesTheWorkspace(t *testing.T) {
 	x := newWorkspaceEnv(t)
-	m := x.workspaceCommander(t, &termAnswers{})
-	if caps := m.capabilities(); slices.Contains(caps, controlroom.CapabilityWorkspaceV1) != workspaceDiffServed {
-		t.Errorf("the host announces %q", caps)
+	for name, tc := range map[string]struct {
+		without func(*managedCommander)
+		want    bool
+	}{
+		"all of it":     {func(*managedCommander) {}, true},
+		"no guest":      {func(m *managedCommander) { m.workspace = nil }, false},
+		"no terminal":   {func(m *managedCommander) { m.terminalServed = func() (bool, bool) { return false, true } }, false},
+		"no screen":     {func(m *managedCommander) { m.terminals.links = nil }, false},
+		"no connection": {func(m *managedCommander) { m.terminals.links.host = nil }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := x.workspaceCommander(t, &termAnswers{})
+			m.terminals.links = &terminalLinks{host: &terminalHost{}}
+			defer func() { m.terminals.links = nil }()
+			tc.without(m)
+			if caps := m.capabilities(); slices.Contains(caps, controlroom.CapabilityWorkspaceV1) != tc.want {
+				t.Errorf("the host announces %q, want the workspace in it: %v", caps, tc.want)
+			}
+		})
 	}
 }

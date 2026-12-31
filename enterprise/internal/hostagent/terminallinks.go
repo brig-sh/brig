@@ -32,6 +32,8 @@ type terminalPace struct {
 	// agent counts as old. redraw is how long a program has for a size that is
 	// off by one row: see terminalLink.control.
 	replay, redraw time.Duration
+	// diff bounds the making of one diff of a workspace.
+	diff time.Duration
 }
 
 func (p terminalPace) resolved() terminalPace {
@@ -45,6 +47,7 @@ func (p terminalPace) resolved() terminalPace {
 	p.tick = orDefault(p.tick, 500*time.Millisecond)
 	p.replay = orDefault(p.replay, 2*time.Second)
 	p.redraw = orDefault(p.redraw, 100*time.Millisecond)
+	p.diff = orDefault(p.diff, 2*time.Minute)
 	return p
 }
 
@@ -63,6 +66,10 @@ type terminalHost struct {
 	// permitted reports whether the managed gate is open: see
 	// managedCommander.permitted.
 	permitted func() bool
+	// diff makes the diff of the workspace of a boot, in parts that each fit a
+	// frame, or says with a reason of termwire.DiffFailed why there is none. It
+	// takes no lock of the sandbox, and ends soon after ctx does.
+	diff func(ctx context.Context, sandbox, boot string) (parts [][]byte, failure uint8)
 }
 
 // open reports whether the managed gate is open. While it is closed, no grant

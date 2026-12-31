@@ -274,7 +274,13 @@ type linkEnv struct {
 
 func newLinkEnv(t *testing.T) *linkEnv {
 	t.Helper()
-	x := &linkEnv{termEnv: newTermEnv(t)}
+	return linkEnvOn(t, newTermEnv(t))
+}
+
+// linkEnvOn is newLinkEnv for a host that is there already.
+func linkEnvOn(t *testing.T, on *termEnv) *linkEnv {
+	t.Helper()
+	x := &linkEnv{termEnv: on}
 	pub, err := compsig.ParsePublicKey(x.reportPub)
 	if err != nil {
 		t.Fatal(err)

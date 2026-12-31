@@ -79,7 +79,7 @@ type terminalView struct {
 	// a later one stands for those before it.
 	inputAck    uint64
 	inputAckGen uint32
-	diffs       int // diff requests to answer
+	busy        int // diff requests to refuse, as another diff is under way
 	aliveAt     time.Time
 
 	waiting int // the cost of its input on the queue
@@ -326,6 +326,7 @@ func (l *terminalLink) endViewLocked(v *terminalView, word string) {
 		// They would reach the program when the gate opens, maybe much later.
 		l.signals = nil
 	}
+	l.dropDiffLocked(v)
 	if word == "" {
 		l.logf("terminal attachment %s of %s is over", v.id, l.sandbox)
 		return
@@ -436,7 +437,7 @@ func (l *terminalLink) frame(message []byte) {
 			l.cur.answered = max(l.cur.answered, f.Header.Position)
 		}
 	case termwire.DiffRequest:
-		v.diffs++
+		l.requestDiffLocked(v)
 	case termwire.Input:
 		if runs {
 			l.queueInputLocked(inputItem{v: v, start: l.cur.start, gen: l.cur.n, number: f.Header.Position, data: p.Data})
@@ -513,9 +514,11 @@ func (v *terminalView) sentTo(end uint64) {
 
 // nextFrameLocked is the next frame of any attachment, or false when none has
 // one to send now. What answers a browser goes before output, and the output
-// of the attachments takes turns. While the managed gate is not open there are
-// signs of life alone: without them a browser would take the host for gone
-// before its last grant ends.
+// of the attachments takes turns. The parts of a diff take turns with all output,
+// so a diff holds up none for longer than one part takes.
+//
+// While the managed gate is not open there are signs of life alone: without them
+// a browser would take the host for gone before its last grant ends.
 func (l *terminalLink) nextFrameLocked(open bool) (viewFrame, bool) {
 	if !open {
 		for _, v := range l.views {
@@ -530,14 +533,21 @@ func (l *terminalLink) nextFrameLocked(open bool) (viewFrame, bool) {
 			return f, true
 		}
 	}
+	if l.diffTurn {
+		if f, ok := l.nextDiffLocked(); ok {
+			l.diffTurn = false
+			return f, true
+		}
+	}
 	for range l.views {
 		v := l.views[0]
 		l.views = append(l.views[1:], v)
 		if f, ok := l.nextOutputLocked(v); ok {
+			l.diffTurn = true
 			return f, true
 		}
 	}
-	return viewFrame{}, false
+	return l.nextDiffLocked()
 }
 
 func (l *terminalLink) nextAnswerLocked(v *terminalView) (viewFrame, bool) {
@@ -546,10 +556,9 @@ func (l *terminalLink) nextAnswerLocked(v *terminalView) (viewFrame, bool) {
 		f := viewFrame{v, v.inputAckGen, v.inputAck, termwire.InputAck{}}
 		v.inputAck = 0
 		return f, true
-	case v.diffs > 0:
-		// This version prepares no workspace.
-		v.diffs--
-		return viewFrame{v, v.gen, 0, termwire.DiffFailed{Reason: termwire.DiffNoRepository}}, true
+	case v.busy > 0:
+		v.busy--
+		return viewFrame{v, v.gen, 0, termwire.DiffFailed{Reason: termwire.DiffBusy}}, true
 	}
 	return l.nextAliveLocked(v)
 }
