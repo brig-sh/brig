@@ -49,6 +49,23 @@ const guestRootUser = "root"
 // write down.
 func (c *Config) deliverSecretFiles() error {
 	defer func() { c.secrets = creds.Resolution{} }()
+	// A path of its own, with only what holds no credential of the host, so a
+	// delivery added below does not reach such a sandbox. See hostcreds.go.
+	if c.NoHostCredentials {
+		if err := c.ensureGuestProject(); err != nil {
+			return err
+		}
+		if len(c.Profile.Volumes) == 0 {
+			return nil
+		}
+		if err := c.mountVolumes(); err != nil {
+			return err
+		}
+		if err := c.verifyVolumes(); err != nil {
+			return err
+		}
+		return c.releaseTmpfs()
+	}
 	// The brig CA first, for a guest that reaches its routes at
 	// brig.internal. It is no secret, and needs no tmpfs: see
 	// briginternal.go.
