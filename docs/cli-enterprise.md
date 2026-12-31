@@ -1448,8 +1448,10 @@ These are the limits of the stop time:
   `brig host enroll`, also while the runtime does not answer. Until then
   `brig host leave` can say that the agent is still stopping. It does not wait
   for a sandbox that the runtime still lists as being created 10 minutes after
-  its stop time: the create is cancelled at the stop time, and a runtime that was
-  killed during the image pull leaves such an entry for good.
+  its stop time, as a runtime that was killed during the image pull leaves such an
+  entry for good. A pull that still goes on has the same entry, and the agent does
+  not end it. If it ends later, the sandbox boots and runs past its stop time
+  until an agent runs on the host again.
 - Such an agent also stays while it cannot read the runtime's list of sandboxes,
   as on a host whose runtime was removed: a sandbox may still run past its time,
   and no other agent would stop it. The log says so. To end the wait, make the

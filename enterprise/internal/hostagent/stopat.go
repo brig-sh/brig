@@ -40,10 +40,12 @@ const (
 	// stopDrain is how long an agent that ends waits for a stop in progress.
 	stopDrain = 5 * time.Second
 	// createGrace is how long after its stop time a sandbox that the runtime
-	// lists as being created still counts as one that may run. The create is
-	// cancelled at the stop time. A runtime that was killed during the pull of
-	// the image leaves such a record for good, and refuses to stop it, as nothing
-	// runs.
+	// lists as being created still counts as one that may run. A runtime that was
+	// killed during the pull of the image leaves such a record for good, and
+	// refuses to stop it, as nothing runs. One that still pulls has the same
+	// record, and the end of the create does not end it: see wrap.Options.Ctx. It
+	// can boot the sandbox after this, and an agent that has ended for good by
+	// then does not stop it.
 	createGrace = 10 * time.Minute
 	// stateCreating is hull's word for a sandbox whose image is being pulled.
 	stateCreating = "creating"
