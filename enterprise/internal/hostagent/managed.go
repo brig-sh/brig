@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -51,10 +52,12 @@ var grantRefusals = map[string]bool{"manage_not_granted": true, "contain_not_gra
 // a kill needs. An exec counts against neither: it can run for hours, and
 // eight of them would keep out every stop and kill. Nor is one left for a
 // later poll, which would deliver it without its values. The terminal commands
-// have a bound of their own: see maxTerminalInFlight.
+// have a bound of their own: see maxTerminalInFlight. So has the prepare of a
+// workspace, which takes minutes and holds a bundle on disk.
 const (
 	maxManagedInFlight = 8
 	maxHostInFlight    = 8
+	maxPrepareInFlight = 4
 )
 
 // managedClient is the part of the controlroom client the managed command
@@ -101,7 +104,9 @@ type managedResult struct {
 // failurePolicyNotLoaded; a version 1 one can carry another word of
 // managedcreate.go. An exec that ran carries its ExecOutput. A confirmed
 // terminal_start or terminal_end names the boot, the session and the generation,
-// and one that is not carries a word of managedterminal.go.
+// and one that is not carries a word of managedterminal.go. A confirmed
+// workspace_prepare names the boot and the commit, and one that is not carries a
+// word of managedworkspace.go.
 type managedRecord struct {
 	Op             string `json:"op"`
 	Sandbox        string `json:"sandbox"`
@@ -112,6 +117,7 @@ type managedRecord struct {
 	BootID         string `json:"boot_id,omitempty"`
 	Session        string `json:"session,omitempty"`
 	Generation     int64  `json:"generation,omitempty"`
+	Commit         string `json:"commit,omitempty"`
 	Failure        string `json:"failure,omitempty"`
 	*ExecOutput
 }
@@ -201,6 +207,13 @@ type managedCommander struct {
 	// native resolves the guest of a record, to be asked before and during a
 	// start with a native sign-in. It is nil on a host that serves none.
 	native func(rec sandboxRecord, home string) (nativeGuest, error)
+	// workspace resolves the guest of a record to prepare a workspace in, given
+	// its guest home. It is nil on a host that prepares none.
+	workspace func(rec sandboxRecord, home string) (workspaceGuest, error)
+	// bundle writes the bundle of a command to w: see
+	// controlroom.Client.CommandBundle. bundles is the directory it is checked in.
+	bundle  func(ctx context.Context, id string, w io.Writer, limit int64) (int64, error)
+	bundles string
 	// terminals are the directories of those programs.
 	terminals *terminals
 
@@ -234,6 +247,7 @@ type managedCommander struct {
 	hostInFlight    int
 	// terminalInFlight counts the terminal_start and terminal_end commands.
 	terminalInFlight int
+	prepareInFlight  int
 	// unjournaled is the result of each command whose done line could not be
 	// written, by id, for this agent's life. The journal holds at most its
 	// accepted line, and a redelivery answered from that would run the command
@@ -747,6 +761,9 @@ func (m *managedCommander) capabilities() []string {
 	if m.native != nil {
 		caps = append(caps, controlroom.CapabilityNativeAuthV1)
 	}
+	if workspaceDiffServed && m.workspace != nil {
+		caps = append(caps, controlroom.CapabilityWorkspaceV1)
+	}
 	return caps
 }
 
@@ -775,6 +792,8 @@ func (m *managedCommander) dispatch(ctx context.Context, raw controlroom.Command
 			count, bound = &m.hostInFlight, maxHostInFlight
 		case claimsTerminal(stmt):
 			count, bound = &m.terminalInFlight, maxTerminalInFlight
+		case peekManaged(stmt).Kind == hoststmt.ManagedWorkspacePrepare:
+			count, bound = &m.prepareInFlight, maxPrepareInFlight
 		}
 	}
 	if isExec {
@@ -1226,13 +1245,17 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			m.logf("managed command %s: exec in %s, left for the next agent because this one is stopping", id, cmd.Sandbox)
 			return
 		}
-	case cmd.TerminalStart != nil && startServed, cmd.TerminalEnd != nil && m.terminals != nil:
+	case cmd.TerminalStart != nil && startServed, cmd.TerminalEnd != nil && m.terminals != nil,
+		m.workspace != nil && cmd.WorkspacePrepare != nil:
 		// Before the cases below judge its not_after too: a repeat of a start is
 		// answered with what it made, however late. The record of the sandbox
 		// says what was accepted, so the journal holds only the answer.
 		run := m.startTerminal
-		if cmd.TerminalEnd != nil {
+		switch {
+		case cmd.TerminalEnd != nil:
 			run = m.finishTerminal
+		case cmd.WorkspacePrepare != nil:
+			run = m.prepareWorkspace
 		}
 		var answered bool
 		if res, answered = run(ctx, cmd, record, unlock); !answered {

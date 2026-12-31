@@ -77,9 +77,13 @@ func (o sandboxOps) terminalExec(rec sandboxRecord, home, dir string) (terminalE
 		return terminalExec{}, err
 	}
 	exe, bin := argv[0], argv[len(argv)-1]
+	last := rec.Terminal.last()
+	if last != nil && rec.Workspace.holds(last.Workspace) {
+		spec.Cwd = guestWorkspace
+	}
 	out := terminalExec{argv: spec.Cmd,
 		supervisor: []string{exe, "host", TerminalSupervisorCommand, dir, rec.Sandbox, bin, spec.Cwd, spec.User}}
-	native := rec.Terminal.last().native()
+	native := last.native()
 	if native {
 		out.argv = isolated(withSettings(spec.Cmd))
 	}

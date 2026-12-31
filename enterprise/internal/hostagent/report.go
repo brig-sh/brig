@@ -127,6 +127,9 @@ type containSeams struct {
 	// native is the guest that a native sign-in is made in: see
 	// managedCommander.native.
 	native func(rec sandboxRecord, home string) (nativeGuest, error)
+	// workspace is the guest that a workspace is prepared in: see
+	// managedCommander.workspace.
+	workspace func(rec sandboxRecord, home string) (workspaceGuest, error)
 	// nativeReady says whether the claude-code profile of this host is one for
 	// a native sign-in: see nativeProfileReady.
 	nativeReady func() bool
@@ -413,6 +416,10 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	// Only hull is served: see supervisorArgv.
 	if k, ok := rt.(interface{ Kind() string }); ok && k.Kind() == "hull" && c.contain.terminal == nil {
 		c.contain.terminal = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.terminalExec
+		// An old hull stalls on more input than a few KiB, so it gets no bundle.
+		if l, ok := rt.(brigruntime.FeedLimiter); !ok || l.MaxFeed() == 0 {
+			c.contain.workspace = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.workspaceGuest
+		}
 		if c.contain.nativeReady() {
 			c.contain.native = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.nativeGuest
 		}
@@ -562,6 +569,11 @@ func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, r
 	}
 	if c.terminals != nil {
 		mc.terminals, mc.terminal, mc.native = c.terminals, c.contain.terminal, c.contain.native
+		mc.workspace, mc.bundle, mc.bundles = c.contain.workspace, rs.r.Client.CommandBundle, bundleDir(stateDir, p.rec.ConnectorID)
+		// What an agent left that died as it made one.
+		if err := os.RemoveAll(mc.bundles); err != nil {
+			logf("could not delete the bundles an earlier agent left: %s", cleanReason(err))
+		}
 		// The commander of a laptop has no terminal to end, so its ops are
 		// given one here.
 		kill, revoke := mc.host.kill, mc.host.revoke

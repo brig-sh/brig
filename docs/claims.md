@@ -249,6 +249,13 @@ the guest has none.
 | "While the lease has expired or does not grant what a command needs, the host opens no attachment, and nothing that is typed reaches the program and nothing that it prints leaves the host." | The terminal connection of a managed host | `go:TestTerminalLinkHoldsWhileTheGateIsClosed` `go:TestTerminalLinkGateClosesDuringAnAttach` `go:TestTerminalLinkGoesByTheManagedLease` |
 | "Otherwise it ends, what was typed is dropped, and the browser can attach again once the lease allows it." | The terminal connection of a managed host | `go:TestTerminalLinkEndsWhenTheGateStaysClosed` |
 | "The host never sends input twice." | The terminal connection of a managed host | `go:TestTerminalLinkInputOfAFailedSendGoesOnce` `go:TestTerminalLinkInputWithADeadSupervisor` |
+| "No git runs on the host." | The workspace of a managed sandbox | `go:TestWorkspacePrepare` |
+| "No byte of the bundle reaches the guest before all of it was checked." | The workspace of a managed sandbox | `go:TestABundleThatIsNotTheOneSigned` |
+| "While it checks the bundle, the bytes are in a file that has no name and that only the agent's user can read, outside every directory a guest sees." | The workspace of a managed sandbox | `go:TestTheFileOfABundleHasNoName` |
+| "It starts a new repository, and refuses a directory that is there already." | The workspace of a managed sandbox | `go:TestAGuestThatDoesNotCheckTheCommitOut` |
+| "during the checkout**: no hook, no `core.fsmonitor`, no filter, no credential helper, no submodule and no network transport." | The workspace of a managed sandbox | `go:TestWorkspacePrepare` `go:TestTheWorkspaceFixtureRunsWhatItNames` |
+| "The workspace has no remote and no credential." | The workspace of a managed sandbox | `go:TestWorkspacePrepare` |
+| "It compares what the guest answers with the signed commit, and repeats nothing else of the answer." | The workspace of a managed sandbox | `go:TestAGuestThatDoesNotCheckTheCommitOut` |
 | "In a sandbox with no host credential, Brig binds no path of the `claude-code` profile's state directory to the host." | A sign-in inside a managed sandbox | `go:TestAClaudeSandboxWithoutHostCredentialsBindsNothingOfItsHome` `go:TestTheCreateForANativeSignInHoldsNothingOfTheHost` |
 | "Every other run of the profile keeps its mounts." | A sign-in inside a managed sandbox | `go:TestOrdinaryRunsKeepTheMountsOfTheirProfile` |
 | "The last step before it, in the guest, takes `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `GH_TOKEN` and `GITHUB_TOKEN` out of its environment, whatever set them, and sets the limit of a core dump to 0." | A sign-in inside a managed sandbox | `go:TestANativeStartHoldsNoOtherSignIn` `go:TestOnlyANativeStartIsIsolated` |

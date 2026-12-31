@@ -2077,6 +2077,40 @@ the guest is what a person types.
   supervisor breaks before the program has read it, it is gone. The host never
   sends input twice.
 
+### The workspace of a managed sandbox
+
+The Control Room can have the host put a repository in a managed sandbox before its
+program starts. See
+[how it works](cli-enterprise.md#the-workspace-of-a-sandbox). The repository is
+untrusted, and git runs programs that a repository and its config name. So:
+
+- **No git runs on the host.** The host reads a git bundle from the deployment and
+  checks its size and digest against the signed command. No byte of the bundle
+  reaches the guest before all of it was checked. The host does not look into it.
+- **The host keeps no copy.** While it checks the bundle, the bytes are in a file
+  that has no name and that only the agent's user can read, outside every directory
+  a guest sees. The system frees it when the agent ends, however it ends.
+- **The workspace is in the sandbox's root filesystem**, not in a shared directory
+  of the host. It goes with the sandbox. The runtime keeps that filesystem in its
+  own storage on the host's disk.
+- **Git in the guest runs nothing of the repository or of the image's git config
+  during the checkout**: no hook, no `core.fsmonitor`, no filter, no credential
+  helper, no submodule and no network transport. It starts a new repository, and
+  refuses a directory that is there already.
+- **The workspace has no remote and no credential.**
+- **The host does not take the guest's word for the commit.** It compares what the
+  guest answers with the signed commit, and repeats nothing else of the answer.
+
+These are its limits:
+
+- **This is about the checkout alone.** The program that starts in the workspace
+  can run anything in it: a later git command runs with the config of the image and
+  the guest home, and a coding agent can read settings and hooks from the
+  repository. All of it runs in the guest.
+- **A hostile guest can lie.** The program's user can be root in the guest, so
+  something that runs there can change the workspace, or answer with the right
+  commit without having it.
+
 ### A sign-in inside a managed sandbox
 
 A person can sign in to Claude Code inside such a sandbox, with their own

@@ -263,6 +263,8 @@ type sandboxRecord struct {
 	// Terminal is the interactive session of that boot, once a terminal_start
 	// was accepted.
 	Terminal *terminalRecord `json:"terminal,omitempty"`
+	// Workspace is the workspace_prepare of that boot, once one was accepted.
+	Workspace *workspaceRecord `json:"workspace,omitempty"`
 }
 
 // interactive reports whether a version 1 create made the record.
