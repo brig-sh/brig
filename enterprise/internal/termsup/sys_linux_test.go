@@ -4,9 +4,8 @@
 package termsup
 
 import (
-	"io/fs"
+	"errors"
 	"os"
-	"os/exec"
 	"strings"
 	"testing"
 
@@ -34,22 +33,35 @@ func TestTheSupervisorCannotBeDumped(t *testing.T) {
 	}
 }
 
-// A /proc that hides a supervisor must not make it look gone. Not parallel: it
-// replaces startTime.
+// A /proc that hides a supervisor must not make it look gone, and one that hides
+// what has its pid now must not make it look alive. The process here stands for
+// both: it cannot be dumped, so a /proc mounted with hidepid does not show it,
+// while a signal to its pid still arrives. Only the lock tells the two apart.
 func TestAHiddenSupervisorIsNotLost(t *testing.T) {
-	gone := exec.Command("true")
-	if err := gone.Run(); err != nil {
-		t.Fatal(err)
-	}
-	was := startTime
-	defer func() { startTime = was }()
-	s := ownState(t, Running)
-	startTime = func(int) (string, error) { return "", fs.ErrNotExist }
-	if !s.supervisorAlive() {
-		t.Error("a hidden supervisor that runs counts as gone")
-	}
-	s.PID = gone.Process.Pid
-	if s.supervisorAlive() {
-		t.Error("a supervisor that has ended counts as running")
+	t.Parallel()
+	s := newSession(t)
+	hidden := s.start(shJob(startID(1), "echo ready; exec sleep 100"))
+	s.watch(0).until("ready")
+	eventually(t, "the hidden supervisor runs", func() bool {
+		got := mustInspect(t, s.dir)
+		if got.Status == Lost {
+			t.Fatalf("a hidden supervisor that is alive: %+v", got)
+		}
+		return got.Status == Running
+	})
+	for _, status := range []Status{Starting, Running} {
+		st := ownState(t, status)
+		st.PID = hidden.PID
+		dir, lock := lockedDir(t, st)
+		lock.Close()
+		if got := mustInspect(t, dir); got.Status != Lost {
+			t.Errorf("%s, with the pid of a hidden process: %+v, want lost", status, got)
+		}
+		// So the directory takes the next start.
+		next := shJob(startID(2), "true")
+		next.BootID, next.Generation = st.BootID, st.Generation+1
+		if _, err := Start(dir, next, []string{"true"}); errors.Is(err, ErrRunning) {
+			t.Errorf("%s: a hidden, reused pid keeps the next start out", status)
+		}
 	}
 }

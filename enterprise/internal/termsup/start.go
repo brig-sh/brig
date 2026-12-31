@@ -20,15 +20,17 @@ import (
 
 	"github.com/brig-sh/brig/enterprise/internal/execsup"
 	"github.com/brig-sh/brig/internal/brigsock"
-	"github.com/brig-sh/brig/internal/proc"
 )
 
 // maxJob bounds what the supervisor reads from its standard input.
 const maxJob = 8 << 20
 
-// listenerFD is where the supervisor finds the socket Start bound for it: the
-// first of os/exec's ExtraFiles.
-const listenerFD = 3
+// listenerFD and lockFD are where the supervisor finds the socket Start bound
+// for it and the lock Start took for it: the first two of os/exec's ExtraFiles.
+const (
+	listenerFD = 3
+	lockFD     = 4
+)
 
 // ErrRunning is a Start with a new start id in a directory whose program runs.
 var ErrRunning = errors.New("termsup: the directory already runs a program under another start id")
@@ -142,7 +144,8 @@ func readJob(r io.Reader) (Job, error) {
 // Start launches argv, a command line that calls Run on dir, as the supervisor
 // of job, and returns what the directory then records. The supervisor is in a
 // session of its own, so a signal to the agent's process group does not reach
-// it, and Start does not wait for it. The socket is there when Start returns,
+// it, and Start does not wait for it. It holds a lock for as long as it lives,
+// from before Start returns. The socket is there when Start returns,
 // so a client can connect at once.
 //
 // Starts on one directory take turns. One with the start id the directory
@@ -194,7 +197,8 @@ func launch(dir string, job Job, argv []string) (_ State, _ *os.File, err error)
 		return State{}, nil, err
 	}
 	defer unlock()
-	switch st, err := inspect(dir); {
+	last, err := inspect(root, dir)
+	switch st := last; {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
 		// A state that cannot be read may be that of a program that runs.
@@ -217,6 +221,17 @@ func launch(dir string, job Job, argv []string) (_ State, _ *os.File, err error)
 			_ = root.Remove(socketName)
 		}
 	}()
+	lock, err := newLock(root, job.StartID)
+	if err != nil {
+		return State{}, nil, err
+	}
+	// Once the supervisor is launched it holds the lock through its own copy.
+	defer lock.Close()
+	defer func() {
+		if err != nil {
+			_ = root.Remove(lockName(job.StartID))
+		}
+	}()
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return State{}, nil, err
@@ -226,24 +241,25 @@ func launch(dir string, job Job, argv []string) (_ State, _ *os.File, err error)
 	cmd.Dir = "/"
 	cmd.Env = execsup.LaunchEnv(os.Environ(), job.Env)
 	cmd.Stdin = pr
-	cmd.ExtraFiles = []*os.File{ln}
+	cmd.ExtraFiles = []*os.File{ln, lock}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		pw.Close()
 		return State{}, nil, fmt.Errorf("termsup: cannot start the supervisor: %w", err)
 	}
-	// Reaped, or its zombie keeps the pid and start time and reads as running.
+	// Reaped, or its zombie stays for as long as this process runs.
 	go func() { _ = cmd.Wait() }()
 	// Recorded before the job is sent, so before the program can start.
 	st := State{Session: job.Session, BootID: job.BootID, Generation: job.Generation, StartID: job.StartID,
 		PID: cmd.Process.Pid, Status: Starting}
-	if st.PIDStart, err = proc.StartTime(st.PID); err == nil {
-		err = writeState(dir, st)
-	}
-	if err != nil {
+	if err := writeState(dir, st); err != nil {
 		_ = cmd.Process.Kill()
 		pw.Close()
 		return State{}, nil, err
+	}
+	// The state does not name it any more.
+	if last.StartID != "" {
+		_ = root.Remove(lockName(last.StartID))
 	}
 	return st, pw, nil
 }
