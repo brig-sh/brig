@@ -127,6 +127,9 @@ type containSeams struct {
 	// native is the guest that a native sign-in is made in: see
 	// managedCommander.native.
 	native func(rec sandboxRecord, home string) (nativeGuest, error)
+	// nativeReady says whether the claude-code profile of this host is one for
+	// a native sign-in: see nativeProfileReady.
+	nativeReady func() bool
 	// outputPace is the cadence of the output of a managed host's exec.
 	outputPace outputPace
 	boot       func(sandbox string) bootInfo
@@ -404,10 +407,13 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	if c.contain.supervisor == nil {
 		c.contain.supervisor = sandboxOps{rt: rt, rtErr: rtErr}.supervisorArgv
 	}
+	if c.contain.nativeReady == nil {
+		c.contain.nativeReady = nativeProfileReady
+	}
 	// Only hull is served: see supervisorArgv.
 	if k, ok := rt.(interface{ Kind() string }); ok && k.Kind() == "hull" && c.contain.terminal == nil {
 		c.contain.terminal = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.terminalExec
-		if nativeProfileReady() {
+		if c.contain.nativeReady() {
 			c.contain.native = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.nativeGuest
 		}
 	}
@@ -418,6 +424,14 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 		}
 		wctx, stopWatch := context.WithCancel(ctx)
 		defer stopWatch()
+		if c.contain.terminal != nil && c.contain.native != nil {
+			signs := newSignIns(c.contain.native, records, newSandboxHomes(stateDir, p.rec.ConnectorID), c.terminals, c.Now)
+			c.terminals.signIns = signs
+			// Before the first report, which would say unknown of a person who
+			// is signed in. The stop times are kept meanwhile.
+			signs.first(ctx)
+			go signs.watch(wctx)
+		}
 		go c.terminals.watch(wctx)
 	}
 	if c.contain.list == nil {

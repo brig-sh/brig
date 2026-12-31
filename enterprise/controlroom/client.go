@@ -440,6 +440,14 @@ const (
 	TerminalNotStarted = "not_started"
 )
 
+// The words of SandboxTerminal's SignIn.
+const (
+	SignInSignedOut = "signed_out"
+	SignInSignedIn  = "signed_in"
+	SignInExpired   = "expired"
+	SignInUnknown   = "unknown"
+)
+
 // SandboxTerminal is where the interactive program of one boot stands. It holds
 // nothing that was typed or printed there.
 type SandboxTerminal struct {
@@ -451,6 +459,11 @@ type SandboxTerminal struct {
 	// program ran: a lost program has neither, as nobody knows how it ended.
 	ExitKind string `json:"exit_kind,omitempty"`
 	ExitCode *int   `json:"exit_code,omitempty"`
+	// SignIn is whether a person is signed in to a program that was started
+	// with auth native, and is left out for any other. A control plane that
+	// does not know the key refuses the report, so only a host that announces
+	// CapabilityNativeAuthV1 sets it.
+	SignIn string `json:"sign_in,omitempty"`
 }
 
 // ReportSandboxes is R20 without a snapshot: it adds or updates the sandboxes
@@ -604,6 +617,11 @@ const CapabilityTerminalV1 = "terminal_v1"
 // when it also connects its terminals to the relay of the deployment, so that a
 // browser can attach to them.
 const CapabilityTerminalTransportV1 = "terminal_transport_v1"
+
+// CapabilityNativeAuthV1 is the capability a managed host agent announces beside
+// CapabilityTerminalV1 when it can serve a terminal_start with auth native. Such
+// a host then reports SandboxTerminal.SignIn for the program.
+const CapabilityNativeAuthV1 = "native_auth_v1"
 
 // MaxCapabilities is the most capabilities the deployment takes on a poll.
 const MaxCapabilities = 16

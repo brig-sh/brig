@@ -744,6 +744,9 @@ func (m *managedCommander) capabilities() []string {
 	if m.terminals != nil && m.terminals.links.enabled() {
 		caps = append(caps, controlroom.CapabilityTerminalTransportV1)
 	}
+	if m.native != nil {
+		caps = append(caps, controlroom.CapabilityNativeAuthV1)
+	}
 	return caps
 }
 
