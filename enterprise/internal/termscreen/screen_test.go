@@ -77,7 +77,7 @@ func check(t testing.TB, s *Screen) {
 			bad("one line is in two places")
 		}
 		seen[l] = true
-		if l.n > s.cols || l.cells != nil && len(l.cells) != s.cols || len(l.marks) > s.cols+s.cols/4+16 {
+		if l.n > s.cols || l.cells != nil && len(l.cells) != s.cols || len(l.marks) > marksLimit(s.cols) {
 			bad("a line has %d of %d cells, %d marks", l.n, len(l.cells), len(l.marks))
 		}
 		for x, c := range l.cells[:l.n] {
@@ -707,6 +707,26 @@ func TestMarksThatAreOverwrittenGo(t *testing.T) {
 	check(t, s)
 	if got := textOf(s); got != "abc\u0301defg\u0308h" {
 		t.Errorf("the line is %q", got)
+	}
+}
+
+// Nor are those that a line had room for before a resize.
+func TestMarksGoWhenALineGetsShorter(t *testing.T) {
+	s := screenOf(47, 3, strings.Repeat("a\u0301\r", 40)+"a\u0301b\u0308")
+	s.Resize(1, 3)
+	check(t, s)
+	if got := textOf(s); got != "a\u0301" {
+		t.Errorf("the line is %q", got)
+	}
+	checkRoundTrip(t, s, "")
+
+	// A line that was cleared does not keep room for them.
+	s = screenOf(1000, 3, strings.Repeat("a\u0301", 1000)+"\x1b[2J")
+	s.Resize(1, 3)
+	for y, l := range s.main.rows {
+		if cap(l.marks) > marksLimit(1) {
+			t.Errorf("line %d has room for %d marks", y, cap(l.marks))
+		}
 	}
 }
 
