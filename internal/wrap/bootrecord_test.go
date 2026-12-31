@@ -3,6 +3,7 @@ package wrap
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -244,6 +245,65 @@ func keysOf(records map[string]BootRecord) []string {
 		out = append(out, name)
 	}
 	return out
+}
+
+// The home of a boot is recorded before it, for a host agent that meets the
+// sandbox while it boots, and brig ls keeps it. The record of a boot that fails,
+// or of one whose brig died, changes nothing for a later run.
+func TestTheHomeOfABootIsRecordedBeforeIt(t *testing.T) {
+	isolateState(t)
+	g := &sourceGuest{livenessRuntime: &livenessRuntime{}}
+	load := func() *Config {
+		c, err := Load(testProfile(t, ""), Options{NoProject: true}, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Verify, c.Out, c.Err, c.Progress = verify.Off, &bytes.Buffer{}, &bytes.Buffer{}, &bytes.Buffer{}
+		g.workspace = c.Workspace
+		return c
+	}
+	type resolved struct {
+		home                          string
+		ephemeral, remembered, marked bool
+	}
+	of := func(c *Config) resolved {
+		return resolved{c.Workspace, c.EphemeralHome, c.homeRemembered, c.NoHostCredentials}
+	}
+	first := of(load())
+
+	// One whose brig died, on a home that the run named.
+	died := load()
+	died.Workspace = t.TempDir()
+	died.recordBootHome()
+	if got := of(load()); got != first {
+		t.Errorf("after a brig that died a run resolves %+v, want %+v", got, first)
+	}
+
+	var during BootRecord
+	g.onRun = func() {
+		PruneBoots(nil)
+		during = BootRecords()["brig-x"]
+	}
+	g.runErr = errors.New("the runtime went away")
+	if _, err := bringUp(load()); err == nil {
+		t.Fatal("the boot did not fail")
+	}
+	if n := len(BootRecords()); n != 0 {
+		t.Errorf("%d records are left of a boot that failed", n)
+	}
+	if got := of(load()); got != first {
+		t.Errorf("after a boot that failed a run resolves %+v, want %+v", got, first)
+	}
+	c := load()
+	if _, err := bringUp(c); err != nil {
+		t.Fatal(err)
+	}
+	if during.Home != c.Workspace || !during.BootedAt.IsZero() {
+		t.Errorf("during the boot the record is %+v, want the home %s and no boot", during, c.Workspace)
+	}
+	if rec := BootRecords()["brig-x"]; rec.Home != c.Workspace || rec.BootedAt.IsZero() {
+		t.Errorf("the record of the boot is %+v, want its home and its time", rec)
+	}
 }
 
 // A boots.json that is there and cannot be read, or does not parse, is left

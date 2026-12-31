@@ -6,10 +6,13 @@ package hostagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -494,6 +497,55 @@ func TestAListThatHangsIsNotTheLast(t *testing.T) {
 	}
 }
 
+// logOf has s log into the lines it returns.
+func logOf(s *stopper) func() []string {
+	var mu sync.Mutex
+	var lines []string
+	s.logf = func(format string, a ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, a...))
+	}
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(lines)
+	}
+}
+
+// Nor does the stop wait when no list ever answers. One that was stopped, or
+// that hangs, is not a line in the log for each look.
+func TestStopsGoOnWhileEveryListHangs(t *testing.T) {
+	v := newV1Env(t)
+	v.armedRecord(t)
+	v.rt.set(managedSandbox, stateRunning)
+	release := make(chan struct{})
+	s := v.testStopper(t)
+	lines := logOf(s)
+	s.list = func() ([]brigruntime.Instance, error) { <-release; return v.rt.List() }
+	v.clock.add(testStopAfter)
+	for range 20 {
+		s.sweep()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if v.runs() {
+		t.Error("still runs: the stop waits for the lists that hang")
+	}
+	if got := lines(); len(got) != 3 || !strings.Contains(got[0], "has not answered with its list") ||
+		!strings.Contains(got[1], "its stop time") || !strings.Contains(got[2], "is stopped") {
+		t.Errorf("the log is %q, want one line each for the list, the stop and its end", got)
+	}
+	// Once a list answers, a stop is news again.
+	close(release)
+	s.wg.Wait()
+	v.rt.set(managedSandbox, stateRunning)
+	s.sweep()
+	s.wg.Wait()
+	if n := len(lines()); v.runs() || n != 5 {
+		t.Errorf("running %v after %q, want the sandbox someone started again stopped, and logged", v.runs(), lines())
+	}
+}
+
 // A sandbox under the name is left alone only when it is shown to be a
 // person's: another boot, on a home that is not the agent's. One boot of the
 // agent's own home by someone else is stopped.
@@ -513,6 +565,147 @@ func TestStopperLeavesOnlyAPersonsSandbox(t *testing.T) {
 		if v.runs() != persons {
 			t.Errorf("a person's: %v, and it runs: %v", persons, v.runs())
 		}
+	}
+}
+
+// A sandbox that still boots has no boot in brig's records. Its home, which brig
+// recorded before it, or the session of an older boot, says whose it is. With
+// nothing to say so it is the agent's.
+func TestStopperLeavesAPersonsSandboxThatStillBoots(t *testing.T) {
+	const own = "own"
+	for name, tc := range map[string]struct{ booting, session string }{
+		"a person's home":                        {booting: "/home/person/x"},
+		"a person's session":                     {session: "/home/person/x"},
+		"a person's home on the agent's session": {booting: "/home/person/x", session: own},
+		"the agent's home":                       {booting: own},
+		"the agent's session":                    {session: own},
+		"nothing":                                {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newV1Env(t)
+			v.v1Booted(t)
+			agents := newSandboxHomes(v.stateDir, managedConnector).path(managedSandbox)
+			persons := strings.Contains(tc.booting+tc.session, "person")
+			at := func(home string) string {
+				if home == own {
+					return agents
+				}
+				return home
+			}
+			v.boots[managedSandbox] = bootInfo{Home: at(tc.booting)}
+			if tc.session != "" {
+				blob := fmt.Sprintf(`{"ubuntu@build-1": {"home": %q, "sandbox": %q, "runtime": "hull"}}`, at(tc.session), managedSandbox)
+				if err := os.WriteFile(filepath.Join(v.stateDir, "sessions.json"), []byte(blob), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v.clock.add(testStopAfter)
+			s := v.testStopper(t)
+			s.sweep()
+			s.wg.Wait()
+			if v.runs() != persons {
+				t.Errorf("a person's: %v, and it runs: %v", persons, v.runs())
+			}
+		})
+	}
+}
+
+// The agent reads both homes from the record that brig writes.
+func TestTheAgentReadsTheHomeOfABootThatHasBegun(t *testing.T) {
+	t.Setenv("BRIG_STATE_DIR", t.TempDir())
+	path := filepath.Join(os.Getenv("BRIG_STATE_DIR"), "boots.json")
+	if err := os.WriteFile(path, []byte(`{"brig-x": {"home": "/home/person/x"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b := bootRecords()["brig-x"]; b.Home != "/home/person/x" || !b.BootedAt.IsZero() {
+		t.Errorf("the boot is %+v, want its home and no time", b)
+	}
+}
+
+// staying is an agent that ended for good and stays, over a list that the test
+// gives. Each look at the runtime may take 10 s.
+func (v *v1Env) staying(t *testing.T, list func() ([]brigruntime.Instance, error)) (s *stopper, lines func() []string,
+	mark func(string), cancel context.CancelFunc, done chan error) {
+	t.Helper()
+	v.v1Booted(t)
+	s = v.testStopper(t)
+	s.every, s.list = 10*time.Second, list
+	lines = logOf(s)
+	var reason atomic.Value
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done = make(chan error, 1)
+	go func() {
+		done <- s.stay(ctx, noRestart{errors.New("the host is revoked")}, func() (string, bool) {
+			r, ok := reason.Load().(string)
+			return r, ok
+		})
+	}()
+	return s, lines, func(r string) { reason.Store(r) }, cancel, done
+}
+
+// A runtime that does not answer holds up neither a signal nor an enrollment,
+// whose marker is gone again after a few seconds, and is asked once meanwhile.
+func TestAnAgentThatStaysWatchesWhileTheRuntimeHangs(t *testing.T) {
+	for name, tc := range map[string]struct {
+		end  func(mark func(string), cancel context.CancelFunc)
+		want func(error) bool
+	}{
+		"a signal": {end: func(_ func(string), cancel context.CancelFunc) { cancel() },
+			want: func(err error) bool { return err == nil }},
+		"an enrollment": {end: func(mark func(string), _ context.CancelFunc) { mark(hostlease.StopManagedEnrolledAgain) },
+			want: func(err error) bool { return err != nil && !errors.Is(err, ErrNoRestart) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			release, asked := make(chan struct{}), make(chan struct{}, 100)
+			defer close(release)
+			_, _, mark, cancel, done := newV1Env(t).staying(t, func() ([]brigruntime.Instance, error) {
+				asked <- struct{}{}
+				<-release
+				return nil, errors.New("the test is over")
+			})
+			<-asked
+			time.Sleep(2 * stopCheck)
+			tc.end(mark, cancel)
+			select {
+			case err := <-done:
+				if !tc.want(err) {
+					t.Errorf("err = %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("the agent waits for the runtime")
+			}
+			if n := len(asked); n != 0 {
+				t.Errorf("the runtime was asked %d more times while it did not answer", n)
+			}
+		})
+	}
+}
+
+// An agent that cannot read the list stays, as a sandbox may run past its time.
+// The log says what it waits for and what ends that.
+func TestAnAgentThatCannotReadTheListSaysWhatItWaitsFor(t *testing.T) {
+	v := newV1Env(t)
+	_, lines, _, cancel, done := v.staying(t, func() ([]brigruntime.Instance, error) {
+		return nil, errors.New("no runtime was found on this host")
+	})
+	if !waitFor(t, func() bool { return len(lines()) > 0 }) {
+		t.Fatal("the agent says nothing")
+	}
+	for _, want := range []string{"list of sandboxes cannot be read (no runtime was found on this host)",
+		"waits for a list that shows each sandbox with a stop time stopped", "To end the wait", "the host is revoked"} {
+		if got := lines()[0]; !strings.Contains(got, want) || len(got) > 1000 {
+			t.Errorf("the line is %q, want it to say %q", got, want)
+		}
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the agent ended with %v and does not stay", err)
+	default:
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("err = %v after a signal", err)
 	}
 }
 
