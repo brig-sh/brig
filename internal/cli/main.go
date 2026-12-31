@@ -1148,36 +1148,9 @@ func handOver(cfg *wrap.Config, set creds.Set, t profile.Profile, tail []string,
 	return cfg.Exec(set, argv, commandTTY(cfg))
 }
 
-// agentArgs adds the agent's own session-name flag, so the name you typed
-// travels in unchanged as the display name while only the paths use the slug.
-//
-// A target has no ref to name, and its profile's name is the repository's
-// word: a profile it calls claude-code may run anything, and --name means
-// what that program says. So a target gets the flag only when the Brigfile
-// runs the claude-code brig ships, and only for a session with a name.
-//
-// The same claude-code is pointed at the guest's MCP configuration when a
-// service added a server to it. Flag and path are one argument, so a tail
-// that starts with a word of its own cannot be read as the path.
+// agentArgs is the agent's arguments, as wrap.Config.AgentArgs adds to them.
 func agentArgs(cfg *wrap.Config, t profile.Profile, tail []string) []string {
-	claude, name := t.Name == "claude-code", cfg.RawName
-	if target, ok := cfg.TargetOf(); ok {
-		claude, name = target.ProfileSource == "builtin:claude-code", target.Session
-	}
-	if !claude {
-		return tail
-	}
-	var head []string
-	if path := mcpConfigOf(cfg); path != "" {
-		head = append(head, "--mcp-config="+path)
-	}
-	if name != "" {
-		head = append(head, "--name", name)
-	}
-	if len(head) == 0 {
-		return tail
-	}
-	return append(head, tail...)
+	return cfg.AgentArgs(t, mcpConfigOf(cfg), tail)
 }
 
 // mcpConfigOf is the seam a test replaces to give a run an MCP

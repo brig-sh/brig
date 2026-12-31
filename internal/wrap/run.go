@@ -15,6 +15,7 @@ import (
 	"github.com/brig-sh/brig/internal/creds"
 	"github.com/brig-sh/brig/internal/injector"
 	"github.com/brig-sh/brig/internal/notice"
+	"github.com/brig-sh/brig/internal/profile"
 	"github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/termfilter"
 )
@@ -1777,6 +1778,53 @@ func (c *Config) ShellAttached(set creds.Set, command []string, tty bool) (int, 
 		return 0, err
 	}
 	return c.ExecAttached(set, shellArgv(command), tty)
+}
+
+// AgentArgs adds the agent's own session-name flag, so the name you typed
+// travels in unchanged as the display name while only the paths use the slug.
+//
+// A target has no ref to name, and its profile's name is the repository's
+// word: a profile it calls claude-code may run anything, and --name means
+// what that program says. So a target gets the flag only when the Brigfile
+// runs the claude-code brig ships, and only for a session with a name.
+//
+// The same claude-code is pointed at the guest's MCP configuration, mcpConfig,
+// when a service added a server to it. Flag and path are one argument, so a
+// tail that starts with a word of its own cannot be read as the path.
+func (c *Config) AgentArgs(t profile.Profile, mcpConfig string, tail []string) []string {
+	claude, name := t.Name == "claude-code", c.RawName
+	if target, ok := c.TargetOf(); ok {
+		claude, name = target.ProfileSource == "builtin:claude-code", target.Session
+	}
+	if !claude {
+		return tail
+	}
+	var head []string
+	if mcpConfig != "" {
+		head = append(head, "--mcp-config="+mcpConfig)
+	}
+	if name != "" {
+		head = append(head, "--name", name)
+	}
+	if len(head) == 0 {
+		return tail
+	}
+	return append(head, tail...)
+}
+
+// AgentExec is the exec a run with no arguments of its own hands its terminal
+// to: the profile's agent, or a login shell for a profile that is one. It is for
+// a caller that has to start that program itself, on a terminal it keeps, and
+// builds nothing by itself that could differ from a run.
+func (c *Config) AgentExec(set creds.Set) (runtime.ExecSpec, error) {
+	if c.Profile.IsGUI() {
+		return runtime.ExecSpec{}, fmt.Errorf("profile %s runs in a window and has no program for a terminal", c.Profile.Name)
+	}
+	argv := shellArgv(nil)
+	if !c.Profile.IsShell() {
+		argv = append([]string{c.Profile.Binary}, c.AgentArgs(c.Profile, c.MCPConfig(), nil)...)
+	}
+	return c.execSpec(set, argv, true), nil
 }
 
 // recordPublications writes what this command line asked to publish, so the
