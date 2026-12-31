@@ -1395,6 +1395,67 @@ again with `brig host enroll` and a new token. Any other 401, such as one from
 a proxy in front of the Control Room, is an outage: Brig keeps the host key and
 asks again.
 
+#### A create with no host credential
+
+A version 1 create, of type `brig.managed-host-command/v1`, asks for a sandbox
+that holds no credential of the host and that the host stops by itself at a
+signed time. Everything above about a create holds for it too. It holds to four things more,
+and boots nothing when it cannot:
+
+- **No credential of the host enters.** Brig starts the sandbox without the
+  secrets, the forwarded variables, the file bindings and the routes that its
+  profile names. This holds for every later command of Brig in that sandbox
+  too, one that a person runs on the host included. See
+  [A managed sandbox with no host credential](security.md#a-managed-sandbox-with-no-host-credential).
+  When Brig cannot keep one out, the create is answered
+  `credentials_not_excluded`.
+- **Its egress denies by default.** A policy whose default is `allow` is
+  answered `policy_not_loaded`.
+- **It has a boot id.** The host makes 32 hex characters, writes them to its
+  record of the sandbox before the boot, and answers them as `boot_id` when the
+  create is confirmed. A create that is delivered again answers the same one.
+- **It has a stop time**, `stop_at`. The host writes it to the same record
+  before the boot, and reads it back. When that fails, or the time has passed,
+  the create is answered `stop_at_not_armed`.
+
+A version 1 create boots at most once. When the agent dies once the record is
+written, the next agent confirms a create whose start had finished. It answers
+any other one failed, removes what that one booted when it can show so, and
+does not boot it again, also while the create is still valid. A create that the
+agent died before recording runs as usual.
+
+The agent looks every 10 seconds for a sandbox past its stop time, and stops it
+as a kill does. It goes by its records on disk and the wall clock of the host
+alone. So the stop does not wait for the Control Room, for a lease or for a
+command in progress, and an agent that starts, after a restart or a reboot,
+first stops what is past its time. A stop that fails is tried again until the
+runtime lists the sandbox as stopped, and a runtime command that hangs does not
+hold up the next try. A sandbox that someone starts again past its time is
+stopped again. When the host's clock jumps, the stop moves with it. A stop that
+has begun goes on, also when the clock jumps back.
+
+These are the limits of the stop time:
+
+- Nothing stops a sandbox while no agent runs. The next agent does.
+- An agent that the deployment refuses for good, or that finds a stop marker,
+  takes no more commands and stays until the sandboxes that have a stop time are
+  stopped. Then it exits `78`. `SIGTERM` ends it at once, and so does
+  `brig host enroll`. Until then `brig host leave` can say that the agent is
+  still stopping.
+- A person who runs the name again on a guest home of their own has a sandbox of
+  their own, and the agent leaves it alone. One who starts the sandbox again on
+  the agent's home does not.
+- The runtime does the stopping. While it cannot stop the sandbox, the sandbox
+  runs, and the agent's log says so.
+
+A stop, a remove, a kill and a credential revoke act on such a sandbox as on any
+other. An exec does not: it is answered failed, with `interactive_sandbox` in
+the reason. The host's own record decides that, not the command.
+
+The other commands of version 1, `workspace_prepare`, `terminal_start` and
+`terminal_end`, are answered as not run by this version of Brig. The agent does
+not announce version 1 to the Control Room yet.
+
 ### `brig host leave`
 
 ```bash

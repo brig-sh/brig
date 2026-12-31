@@ -1878,7 +1878,9 @@ names, as on any run, read from the secret store of the user that
 `brig host serve` runs as and from the environment of its service. But the
 Control Room picks the profile, so it chooses which of those credentials reach
 a guest it creates, and nobody on the host is asked. Keep in that store and in
-that environment only what every sandbox of the deployment may have.
+that environment only what every sandbox of the deployment may have. A version 1
+create asks for none of them: see
+[below](#a-managed-sandbox-with-no-host-credential).
 
 This holds after an upgrade too. A host enrolled with a Brig that could only
 stop and remove sandboxes and revoke their credentials starts to take creates
@@ -1976,6 +1978,43 @@ Limits: a process that runs as you can read the token, as it can read your
 other keychain items. The token authenticates you to NOFire AI only. No
 sandbox uses it. A signed-in `brig run` on Brig Enterprise uses it to talk to
 the deployment, as the next section says.
+
+### A managed sandbox with no host credential
+
+A version 1 create carries `host_credentials: none`, and keeps the second
+promise whole: the sandbox gets no credential of the host, whichever profile the
+Control Room picks. Brig decides by a list of what may enter, so a source that a
+later Brig adds stays out until somebody puts it on that list.
+
+What enters the sandbox's environment is `HOME`, `BRIG_PROJECT` when there is a
+project, `GIT_TERMINAL_PROMPT=0`, and each `env` entry that the profile writes
+out with `value:`. What stays out is each stored secret, each variable of Brig's
+own environment, `BRIG_FORWARD_ENV` and `GIT_TERMINAL_PROMPT` included, each
+file binding, each broker route and MCP server, the host's git configuration and
+identity, and the host's own agent configuration. A policy that declares a route
+or an MCP server makes the create fail rather than run without it.
+
+Brig writes this to its record of the boot, in `boots.json`, before it starts the
+sandbox, and boots nothing when it cannot. Every later command of Brig reads it
+while the sandbox is there, running or stopped. So a person's `brig run` or
+`brig sh` in that sandbox passes it no credential either, and `--pass-env` is
+refused.
+
+These are its limits:
+
+- **The text of a profile is configuration, not a credential.** A `value:` entry,
+  the onboarding settings and the plugins of a profile enter the sandbox. Do not
+  write a secret into a profile.
+- **It covers what Brig does.** Somebody on the host can still copy a file into
+  the guest home, or run the runtime's own tool with a secret on its command
+  line. Anything that runs as the same user can also edit `boots.json`.
+- **It ends with the sandbox.** A new sandbox of the same name, made by a person
+  or by a version 0 create, gets the credentials of its profile.
+- **It says nothing of what the guest makes itself.** Somebody who signs in
+  inside the sandbox leaves that sign-in in its guest home.
+
+The host stops such a sandbox by itself at the time the Control Room signed. See
+[A create with no host credential](cli-enterprise.md#a-create-with-no-host-credential).
 
 ## The host lease
 
