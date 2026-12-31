@@ -62,6 +62,10 @@ type BootRecord struct {
 	// make was among them, since only then did the identity appear after the
 	// boot. See attachableHome.
 	HomeChecks []string `json:"homeChecks,omitempty"`
+	// NoHostCredentials is set when the sandbox was booted to hold no
+	// credential of this host. Every later run on it holds to that, for as
+	// long as the sandbox is there. See hostcreds.go.
+	NoHostCredentials bool `json:"noHostCredentials,omitempty"`
 }
 
 // BootImage is the guest image as it was checked and booted.
@@ -142,6 +146,8 @@ func (c *Config) bootRecord(now time.Time) BootRecord {
 		Policies:   policyDigests(c.policyDocs),
 		Relaxation: c.bootRelaxation(),
 		HomeChecks: c.homeChecks(),
+
+		NoHostCredentials: c.NoHostCredentials,
 	}
 	if res := c.imageCheck; res != nil {
 		rec.Image.Verification.Outcome = outcomeWords[res.Outcome]

@@ -1,0 +1,178 @@
+package wrap
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/brig-sh/brig/internal/creds"
+	"github.com/brig-sh/brig/internal/profile"
+	"github.com/brig-sh/brig/internal/runtime"
+)
+
+// A sandbox with no credential of the host. The host agent of a deployment
+// asks for one with Options.NoHostCredentials, and the boot record keeps that
+// it did, so every later command of brig on that sandbox holds to it too: a
+// person's `brig sh` on the host would otherwise hand the guest what the boot
+// left out.
+//
+// Everything here names what may enter, never what may not. A credential
+// source that a later release adds is then left out until somebody adds it
+// here on purpose.
+
+// ErrHostCredentials matches the refusal of a run that has to keep every
+// credential of the host out of its sandbox and cannot.
+var ErrHostCredentials = errors.New("a credential of this host cannot be kept out of the sandbox")
+
+// gitPromptOff is the GIT_TERMINAL_PROMPT of such a sandbox. The variable of
+// the host is not read: its value is the host's, whatever it holds.
+const gitPromptOff = "0"
+
+// withoutHostCredentials is the part of t that a sandbox with no credential of
+// the host is run from. It is built from nothing, field by field, so a field
+// that Profile gains later stays out.
+//
+// What stays out today: the secrets and the files, each env entry with a ref,
+// and the host's own agent configuration. An env entry with a value stays, as
+// the text of a profile is configuration: see profile.EnvBinding.Value.
+func withoutHostCredentials(t profile.Profile) profile.Profile {
+	out := profile.Profile{
+		Name:                 t.Name,
+		Desc:                 t.Desc,
+		Binary:               t.Binary,
+		Image:                t.Image,
+		GuestHome:            t.GuestHome,
+		Deny:                 t.Deny,
+		Headless:             t.Headless,
+		Kind:                 t.Kind,
+		GUITitle:             t.GUITitle,
+		Mem:                  t.Mem,
+		CPUs:                 t.CPUs,
+		Hypervisor:           t.Hypervisor,
+		Network:              t.Network,
+		RuntimeBin:           t.RuntimeBin,
+		RootfsType:           t.RootfsType,
+		GenericBoot:          t.GenericBoot,
+		Ulimits:              t.Ulimits,
+		StaleCredentialFiles: t.StaleCredentialFiles,
+		Onboarding:           t.Onboarding,
+		Plugins:              t.Plugins,
+		PluginInstall:        t.PluginInstall,
+		Unpublished:          t.Unpublished,
+		Reserved:             t.Reserved,
+		Policy:               t.Policy,
+	}
+	for _, b := range t.Env {
+		if b.Value != "" && len(b.RefList()) == 0 {
+			out.Env = append(out.Env, profile.EnvBinding{Name: b.Name, Value: b.Value})
+		}
+	}
+	for _, v := range t.Volumes {
+		// Memory, and a directory of the guest's own home.
+		if v.Kind == profile.VolumeTmpfs || v.Kind == profile.VolumeHostMount {
+			out.Volumes = append(out.Volumes, v)
+		}
+	}
+	return out
+}
+
+// bootedWithoutHostCredentials reports whether the sandbox vmName was booted
+// with no credential of the host and is still there, running or stopped. The
+// record outlives a sandbox that the runtime's own tool removed, and says
+// nothing of a new one under the name. A runtime that cannot say is taken to
+// hold it.
+func bootedWithoutHostCredentials(rt runtime.Runtime, vmName string) bool {
+	if !BootRecords()[vmName].NoHostCredentials {
+		return false
+	}
+	exists, err := sandboxExists(rt, vmName)
+	return err != nil || exists
+}
+
+// markNoHostCredentials records that the sandbox about to boot holds no
+// credential of the host. Before the boot, and an error when it fails: a
+// sandbox that is up without the mark is one the next command hands the
+// credentials of its profile. recordBoot, which comes after the boot, only
+// warns.
+//
+// Only the mark is written, because nothing has booted yet.
+func (c *Config) markNoHostCredentials() error {
+	if !c.NoHostCredentials {
+		return nil
+	}
+	err := updateBoots(func(all map[string]BootRecord) bool {
+		rec := all[c.VMName]
+		rec.NoHostCredentials = true
+		all[c.VMName] = rec
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("%w: brig could not record that %s holds none, and a later command would pass it some: %w",
+			ErrHostCredentials, c.VMName, err)
+	}
+	return nil
+}
+
+// hostCredentialRefusal is why this run cannot keep the credentials of the
+// host out of its sandbox, or nil. EnsureRunning returns it before anything is
+// prepared or booted. Load has taken every source out of the profile by then,
+// so what is left is what Load does not decide: the routes and the servers of
+// a policy, and a set or a value that another path put there.
+func (c *Config) hostCredentialRefusal(set creds.Set) error {
+	if !c.NoHostCredentials {
+		// The sandbox was made after Load looked, by the host agent or another
+		// brig. What this run resolved holds the credentials.
+		if bootedWithoutHostCredentials(c.Runtime, c.VMName) {
+			return fmt.Errorf("sandbox %s was created to hold no credential of this host while this run began; "+
+				"run the command again", c.VMName)
+		}
+		return nil
+	}
+	refuse := func(format string, a ...any) error {
+		return fmt.Errorf("%w: %s", ErrHostCredentials, fmt.Sprintf(format, a...))
+	}
+	switch {
+	case c.routesErr != nil:
+		return refuse("the routes of its policies could not be read: %v", c.routesErr)
+	case c.mcpErr != nil:
+		return refuse("the MCP servers of its policies could not be read: %v", c.mcpErr)
+	case len(c.routes) > 0:
+		return refuse("a policy gives it the route %s", c.routes[0].Name)
+	case len(c.mcp) > 0:
+		return refuse("a policy gives it the MCP server %s", c.mcp[0].Server.Name)
+	case len(c.services) > 0:
+		return refuse("the credential broker would serve it %s", c.services[0])
+	case len(c.Profile.Files) > 0:
+		return refuse("its profile writes a secret to %s", c.Profile.Files[0].Path)
+	case len(c.Profile.Secrets) > 0 || len(c.secrets.Values) > 0:
+		return refuse("its profile reads the secret store")
+	case len(c.HostConfig) > 0:
+		return refuse("the agent configuration of this host would be copied into it")
+	case c.GitConfig || c.GitIdentity:
+		return refuse("the git configuration of this host would be passed to it")
+	}
+	for _, v := range set.Vars {
+		if !c.mayEnter(v) {
+			return refuse("the variable %s would be passed to it", v.Name)
+		}
+	}
+	return nil
+}
+
+// mayEnter reports whether v may be in the environment of a sandbox with no
+// credential of the host: HOME, the project's path, the git setting above, and
+// an entry the profile writes out. It goes by the value as well as the name, so
+// a value from elsewhere under one of these names stays out.
+func (c *Config) mayEnter(v runtime.Var) bool {
+	switch v.Name {
+	case "HOME":
+		return v.Value == c.Profile.GuestHome
+	case projectVar:
+		return v.Value == c.GuestProject
+	case "GIT_TERMINAL_PROMPT":
+		return v.Value == gitPromptOff
+	}
+	return slices.ContainsFunc(c.Profile.Env, func(b profile.EnvBinding) bool {
+		return b.Name == v.Name && b.Value == v.Value && len(b.RefList()) == 0
+	})
+}

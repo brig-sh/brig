@@ -68,8 +68,8 @@ func (c *Config) BuildEnv() (creds.Set, error) {
 	// missing token is exactly when git wants to prompt. GIT_TERMINAL_PROMPT=1
 	// on the host opts back in.
 	prompt := os.Getenv("GIT_TERMINAL_PROMPT")
-	if prompt == "" {
-		prompt = "0"
+	if prompt == "" || c.NoHostCredentials {
+		prompt = gitPromptOff
 	}
 	set.AddPlumbing("GIT_TERMINAL_PROMPT", prompt)
 
@@ -219,6 +219,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	c.warnBundleEnv()
 	// The first refusal. See sessionRefusal.
 	if err := c.sessionRefusal(); err != nil {
+		return err
+	}
+	if err := c.hostCredentialRefusal(set); err != nil {
 		return err
 	}
 	// Before anything is recorded, written to the guest home or registered:
@@ -747,6 +750,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 		// stays in the default output. See runtimeOutput and runtimeNotice.
 		Progress: c.runtimeOutput(),
 		Notice:   c.runtimeNotice(),
+	}
+	if err := c.markNoHostCredentials(); err != nil {
+		return err
 	}
 	// hull reports a pull, which nests in this phase. A runtime that does not
 	// shows its pull as the boot.
@@ -1609,6 +1615,9 @@ const projectVar = "BRIG_PROJECT"
 // project. Load already drops a binding or route of that name with a warning
 // (withoutProjectVar); the filter here is what holds the promise for a set
 // built any other way.
+//
+// A sandbox with no credential of the host gets only what mayEnter names,
+// whatever the set, a route or a server put here.
 func (c *Config) guestEnv(set creds.Set) []runtime.Var {
 	vars := make([]runtime.Var, 0, len(set.Vars)+len(c.routeVars)+len(c.mcpVars)+1)
 	for _, v := range set.Vars {
@@ -1624,6 +1633,9 @@ func (c *Config) guestEnv(set creds.Set) []runtime.Var {
 	vars = append(vars, c.mcpVars...)
 	if c.GuestProject != "" {
 		vars = append(vars, runtime.Var{Name: projectVar, Value: c.GuestProject})
+	}
+	if c.NoHostCredentials {
+		vars = slices.DeleteFunc(vars, func(v runtime.Var) bool { return !c.mayEnter(v) })
 	}
 	if c.Profile.GuestHome == "" {
 		return vars
