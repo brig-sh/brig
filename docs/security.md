@@ -2101,15 +2101,37 @@ untrusted, and git runs programs that a repository and its config name. So:
 - **The host does not take the guest's word for the commit.** It compares what the
   guest answers with the signed commit, and repeats nothing else of the answer.
 
+A person who may type in the terminal can also ask for the
+[diff of the workspace](cli-enterprise.md#the-diff-of-a-workspace). By then the
+program had the repository to itself, and could change all of it:
+
+- **Git makes the diff in the guest too, and not with the repository's own
+  settings.** It gets an empty repository of its own for each diff, and reads only
+  the objects of the workspace's one. So no `core.fsmonitor`, external diff,
+  textconv, pager, filter or hook that the program put in `.git/config` runs, and
+  its index and `HEAD` change nothing in the diff. The workspace is left as it was.
+- **The commit is the signed one**, from the host's own record.
+- **The output is untrusted bytes.** The host counts them, holds at most 5 MiB for
+  a session in memory, and sends them to the browser that asked. Past 5 MiB, or
+  after 2 minutes, it ends the command. It writes the diff to no file and no log
+  line.
+- **Only a browser that may write gets one**, and no diff goes to another
+  attachment than the one that asked.
+
 These are its limits:
 
-- **This is about the checkout alone.** The program that starts in the workspace
+- **This is about the checkout and the diff alone.** The program that starts in the workspace
   can run anything in it: a later git command runs with the config of the image and
   the guest home, and a coding agent can read settings and hooks from the
   repository. All of it runs in the guest.
 - **A hostile guest can lie.** The program's user can be root in the guest, so
   something that runs there can change the workspace, or answer with the right
-  commit without having it.
+  commit without having it. It can also replace git, the objects or the output, so a
+  diff shows what the guest says that it changed. Read it as such, and expect
+  terminal sequences in it.
+- **The diff leaves things out**: ignored files, the content of binary files and
+  what is inside a nested repository. A `.gitignore` or `.gitattributes` that the
+  program wrote counts for that, and is itself in the diff.
 
 ### A sign-in inside a managed sandbox
 

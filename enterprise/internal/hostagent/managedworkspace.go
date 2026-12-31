@@ -27,11 +27,6 @@ import (
 // them: Git runs the programs that a repository and its config name, so it runs in
 // the guest alone.
 
-// workspaceDiffServed is whether this version can answer a request for the diff of
-// a workspace. The deployment reads workspace_v1 as both, the prepare and the
-// diff, so the capability is not announced until this is true.
-const workspaceDiffServed = false
-
 // The failures of a workspace_prepare, beside failureWrongBoot. The contract has
 // no word for one that comes too late, or for a second one with other args. No
 // commit was checked out for those either, so they are failureCheckoutFailed.
@@ -211,7 +206,8 @@ func (m *managedCommander) fillWorkspace(ctx context.Context, cmd hoststmt.Manag
 	}
 	limited, cancel := context.WithTimeout(ctx, workspaceGuestLimit)
 	defer cancel()
-	said, status, err := guest(limited, bundle, rec.Workspace.Commit)
+	var said shortOutput
+	status, err := guest(limited, bundle, &said, workspaceScript, rec.Workspace.Commit)
 	switch {
 	case ctx.Err() != nil:
 		return prepareEnded(ctx)
@@ -223,7 +219,7 @@ func (m *managedCommander) fillWorkspace(ctx context.Context, cmd hoststmt.Manag
 		return &terminalRefusal{failureDiskFull, "the disk of the sandbox is full"}
 	case status != 0:
 		return notPrepared("git did not check the commit out in the sandbox")
-	case said != "head "+rec.Workspace.Commit+"\n":
+	case string(said) != "head "+rec.Workspace.Commit+"\n":
 		// What it said instead is the guest's word, so it is not repeated.
 		return notPrepared("the sandbox did not answer with the commit that was signed")
 	}
@@ -326,10 +322,11 @@ func hostDisk(err error) *terminalRefusal {
 	return &terminalRefusal{failureBundleUnavailable, "the bundle could not be kept on this host: " + cleanReason(err)}
 }
 
-// workspaceGuest hands bundle to the guest of one sandbox, which unpacks it and
-// checks commit out in guestWorkspace. said is what it printed, cut short, and
-// status how it ended. Both are the guest's word. An error is of this host.
-type workspaceGuest func(ctx context.Context, bundle *os.File, commit string) (said string, status int, err error)
+// workspaceGuest runs script in the guest of one sandbox, with in on its standard
+// input and its standard output on out. The script gets guestWorkspace, commit and
+// the object format of commit. What it prints and status, how it ended, are the
+// guest's word. An error is of this host, or of out.
+type workspaceGuest func(ctx context.Context, in io.Reader, out io.Writer, script, commit string) (status int, err error)
 
 // workspaceGuest resolves the guest of rec, whose guest home on the host is home.
 // It is for a hull that takes input of any size alone: see Config.report.
@@ -343,30 +340,24 @@ func (o sandboxOps) workspaceGuest(rec sandboxRecord, home string) (workspaceGue
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, bundle *os.File, commit string) (said string, status int, err error) {
+	return func(ctx context.Context, in io.Reader, out io.Writer, script, commit string) (int, error) {
 		format := "sha1"
 		if len(commit) == 64 {
 			format = "sha256"
 		}
 		s := brigruntime.ExecSpec{Name: spec.Name, User: spec.User, Cwd: "/",
-			Cmd: []string{"sh", "-c", workspaceScript, "sh", guestWorkspace, commit, format}}
-		s.Relay = func(argv, env []string) (int, error) {
-			var status int
-			said, status, err = feedGuest(ctx, argv, env, bundle)
-			return status, err
-		}
-		status, err = rt.Attach(s)
-		return said, status, err
+			Cmd: []string{"sh", "-c", script, "sh", guestWorkspace, commit, format}}
+		s.Relay = func(argv, env []string) (int, error) { return feedGuest(ctx, argv, env, in, out) }
+		return rt.Attach(s)
 	}, nil
 }
 
-// feedGuest runs argv, a hull exec, with env and with in on its standard input. It
-// returns the start of what the command printed, and its status. What it writes to
-// standard error is dropped. ctx ends it as runInto does.
-func feedGuest(ctx context.Context, argv, env []string, in *os.File) (string, int, error) {
+// feedGuest runs argv, a hull exec, with env, in on its standard input and its
+// standard output on out, and returns its status. What it writes to standard error
+// is dropped. ctx ends it as runInto does.
+func feedGuest(ctx context.Context, argv, env []string, in io.Reader, out io.Writer) (int, error) {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	var out shortOutput
-	cmd.Env, cmd.Stdin, cmd.Stdout = env, in, &out
+	cmd.Env, cmd.Stdin, cmd.Stdout = env, in, out
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = execEndDelay
 	err := cmd.Run()
@@ -375,9 +366,9 @@ func feedGuest(ctx context.Context, argv, env []string, in *os.File) (string, in
 		err = nil
 	}
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
-	return string(out), cmd.ProcessState.ExitCode(), nil
+	return cmd.ProcessState.ExitCode(), nil
 }
 
 // shortOutput keeps the first bytes written to it, more than a right answer has,

@@ -1609,8 +1609,13 @@ These are its limits:
 
 A `workspace_prepare` puts a repository at one commit in a sandbox that a version
 1 create made, before its program starts. A `terminal_start` that names this
-commit then starts the program in it, in `/brig/workspace`. The agent announces no
-capability for this yet, so a Control Room does not send the command.
+commit then starts the program in it, in `/brig/workspace`. A browser can then ask
+for [its diff](#the-diff-of-a-workspace).
+
+The agent announces both to the Control Room as `workspace_v1`. It does so on a
+host whose hull streams input into a sandbox, and only beside
+[`terminal_transport_v1`](#the-terminal-connection-of-a-managed-host), as the diff
+goes over that connection.
 
 The command names the boot, the commit, and the size and the SHA-256 digest of a
 git bundle of at most 500 MiB. The agent reads the bundle from the deployment, over
@@ -1647,6 +1652,40 @@ These are its limits:
 - **Submodules and Git LFS files are not fetched.** A submodule is an empty
   directory, and an LFS file is its pointer.
 - **It runs on hull alone**, and needs a hull that streams input into a sandbox.
+
+##### The diff of a workspace
+
+A browser whose grant lets it write can ask for the diff of the workspace over the
+terminal connection. Git runs in the guest, as the user of the program, and compares
+the files there with the commit that `workspace_prepare` named, whatever was
+committed since. The agent passes the output on to that browser, encrypted like the
+terminal. What git does not run for it is in
+[The workspace of a managed sandbox](security.md#the-workspace-of-a-managed-sandbox).
+
+The diff has what was changed, deleted and added, also files that `git add` was
+never run on. It leaves these out:
+
+- **New files that a `.gitignore` in the workspace ignores.** The other places that
+  git reads such rules from, `.git/info/exclude` and the user's git config, do not
+  count, so a file ignored only there is in the diff.
+- **The content of binary files.** It says only that they differ. Git takes a file
+  as binary by its content, or because a `.gitattributes` in the workspace says so.
+  So a diff with a binary file in it cannot be applied as a patch.
+- **The files of a repository inside the workspace**, a submodule too. It names the
+  commit that this one is on. One without a commit is not in the diff at all.
+
+A session makes one diff at a time, and sends it only once all of it is there. The
+terminal goes on meanwhile. When there is none, the browser gets one of these:
+
+| Code | When |
+| --- | --- |
+| 1, no repository | This boot has no workspace that was made ready. |
+| 2, too large | The diff is larger than 5 MiB. Nothing of it is sent. |
+| 3, git failed | Git in the guest failed or did not end within 2 minutes, or the sandbox does not run any more. Git fails on a file that the user of the program cannot read, and without the commit in the workspace's `.git`. The agent's log says which. |
+| 4, busy | The session makes or sends another diff. |
+
+A diff ends with the attachment that asked for it, and with the boot. It is not sent
+to a later attachment.
 
 #### The terminal connection of a managed host
 

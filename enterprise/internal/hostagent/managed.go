@@ -207,8 +207,8 @@ type managedCommander struct {
 	// native resolves the guest of a record, to be asked before and during a
 	// start with a native sign-in. It is nil on a host that serves none.
 	native func(rec sandboxRecord, home string) (nativeGuest, error)
-	// workspace resolves the guest of a record to prepare a workspace in, given
-	// its guest home. It is nil on a host that prepares none.
+	// workspace resolves the guest of a record to prepare a workspace in and to
+	// make its diff, given its guest home. It is nil on a host that does neither.
 	workspace func(rec sandboxRecord, home string) (workspaceGuest, error)
 	// bundle writes the bundle of a command to w: see
 	// controlroom.Client.CommandBundle. bundles is the directory it is checked in.
@@ -761,7 +761,9 @@ func (m *managedCommander) capabilities() []string {
 	if m.native != nil {
 		caps = append(caps, controlroom.CapabilityNativeAuthV1)
 	}
-	if workspaceDiffServed && m.workspace != nil {
+	// The deployment reads it as the prepare and the diff, and a diff goes over a
+	// terminal connection.
+	if m.workspace != nil && m.terminals != nil && m.terminals.links.enabled() {
 		caps = append(caps, controlroom.CapabilityWorkspaceV1)
 	}
 	return caps
