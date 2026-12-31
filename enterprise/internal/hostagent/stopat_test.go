@@ -448,6 +448,7 @@ func TestAStopThatHangsIsNotTheLast(t *testing.T) {
 	release := make(chan struct{})
 	s := v.testStopper(t)
 	s.patience = testPatience
+	lines := logOf(s)
 	works := s.kill
 	calls := make(chan string, 100)
 	s.kill = func(sandbox string) readBack {
@@ -470,6 +471,15 @@ func TestAStopThatHangsIsNotTheLast(t *testing.T) {
 	}
 	if hung != maxStopTries {
 		t.Errorf("%d tries of the stop that hangs, want %d", hung, maxStopTries)
+	}
+	said := 0
+	for _, line := range lines() {
+		if strings.Contains(line, managedSandbox+" is past its stop time") && strings.Contains(line, "3 tries have had no answer") {
+			said++
+		}
+	}
+	if said != 1 {
+		t.Errorf("the log says %d times that the sandbox could not be stopped, want once: %q", said, lines())
 	}
 	close(release)
 	s.drain()
@@ -740,6 +750,32 @@ func TestAnAgentThatStaysWatchesWhileTheRuntimeHangs(t *testing.T) {
 				t.Errorf("the runtime was asked %d more times while it did not answer", n)
 			}
 		})
+	}
+}
+
+// A list that takes longer than a look is still an answer: an agent that ended
+// for good sees that its sandboxes are stopped, and ends.
+func TestAnAgentThatStaysTakesASlowList(t *testing.T) {
+	v := newV1Env(t)
+	v.v1Booted(t)
+	v.rt.set(managedSandbox, stateStopped)
+	s := v.testStopper(t)
+	lines := logOf(s)
+	s.list = func() ([]brigruntime.Instance, error) {
+		time.Sleep(10 * s.every)
+		return v.rt.List()
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- s.stay(t.Context(), noRestart{errors.New("the host is revoked")}, func() (string, bool) { return "", false })
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrNoRestart) || len(lines()) != 0 {
+			t.Errorf("err = %v, and the log says %q", err, lines())
+		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("the agent never takes the answer: %q", lines())
 	}
 }
 
