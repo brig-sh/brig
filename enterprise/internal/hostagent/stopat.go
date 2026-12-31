@@ -36,7 +36,17 @@ const (
 	stopHold = 30 * time.Second
 	// stopDrain is how long an agent that ends waits for a stop in progress.
 	stopDrain = 5 * time.Second
+	// listKey and stayKey are the keys of the stopper's log lines that are of no
+	// one sandbox: of a list that hangs, and of an agent that stays.
+	listKey, stayKey = "list", "stay"
+	// saidStopped stands in for the last line of a sandbox that was stopped
+	// while the runtime's list could not be read. Without a list each look stops
+	// it again, and that is not news.
+	saidStopped = "stopped"
 )
+
+// errNoList is of a runtime that does not answer with its list in time.
+var errNoList = errors.New("the runtime does not answer")
 
 // stopper stops each sandbox of a version 1 create at the stop time its record
 // holds. It is a goroutine of brig host serve apart from the main loop and the
@@ -255,34 +265,67 @@ func (s *stopper) due() []armedStop {
 
 // sweep stops each sandbox that is due and that the runtime does not list as
 // stopped. The runtime is asked in goroutines of its own, so that one that does
-// not answer holds up neither the next look nor another sandbox.
+// not answer holds up neither the next look nor another sandbox. A list that
+// cannot be read, or that hangs, stops nothing from being stopped.
 func (s *stopper) sweep() {
 	due := s.due()
-	if len(due) == 0 || !s.take("") {
+	if len(due) == 0 {
+		return
+	}
+	if !s.take("") {
+		s.say(listKey, "the runtime has not answered with its list of sandboxes, so the agent stops each one that is past its stop time without it")
+		for _, a := range due {
+			s.begin(a)
+		}
 		return
 	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer s.give("")
-		// A list that cannot be read stops nothing from being stopped.
 		stopped, err := s.stopped()
+		if err == nil {
+			s.listed(due)
+		}
 		for _, a := range due {
 			if err == nil && stopped(a.rec.Sandbox) {
 				s.settle(a, true)
+				s.listed([]armedStop{a})
 				continue
 			}
-			if !s.take(a.path) {
-				continue
-			}
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				defer s.give(a.path)
-				s.stop(a)
-			}()
+			s.begin(a)
 		}
 	}()
+}
+
+// begin stops the sandbox of a in a goroutine of its own, unless as many stops
+// of it wait as may.
+func (s *stopper) begin(a armedStop) {
+	if !s.take(a.path) {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.give(a.path)
+		s.stop(a)
+	}()
+}
+
+// listed notes that the runtime listed its sandboxes, so that a stop of one of
+// due, or a list that hangs, is news again. A list that another look waited for
+// is no such news: a runtime that is always slow would be a line for each.
+func (s *stopper) listed(due []armedStop) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.tries[""]; t != nil && t.running == 1 && t.waited == 0 {
+		delete(s.said, listKey)
+	}
+	for _, a := range due {
+		if s.said[a.path] == saidStopped {
+			delete(s.said, a.path)
+		}
+	}
 }
 
 // stopped reads the runtime's list once, and returns whether it says of a
@@ -332,15 +375,23 @@ func (s *stopper) stop(a armedStop) {
 }
 
 // anothers reports whether the sandbox under the name of a is shown to be a
-// person's: brig recorded another boot of the name since, and remembers a
-// session for it on a guest home that is not the agent's. A person who starts
-// the agent's own sandbox again boots it on the agent's home, and it is stopped.
+// person's: it is not the boot the agent recorded, and its guest home is not the
+// agent's. A person who starts the agent's own sandbox again boots it on the
+// agent's home, and it is stopped.
+//
+// brig records the home before the boot, and the boot once the runtime has made
+// it, so a sandbox that still boots is told by its home alone. The home of a
+// boot that brig did not record is that of the session it remembers.
 func (s *stopper) anothers(a armedStop) bool {
-	at := s.boot(a.rec.Sandbox).BootedAt
-	if at.IsZero() || at.Equal(a.rec.BootedAt) {
+	b := s.boot(a.rec.Sandbox)
+	if !b.BootedAt.IsZero() && b.BootedAt.Equal(a.rec.BootedAt) {
 		return false
 	}
-	return slices.ContainsFunc(wrap.HomesOfSandbox(a.rec.Sandbox), func(h string) bool { return h != a.home })
+	homes := []string{b.Home}
+	if b.Home == "" {
+		homes = wrap.HomesOfSandbox(a.rec.Sandbox)
+	}
+	return slices.ContainsFunc(homes, func(h string) bool { return h != a.home })
 }
 
 // settle notes that nothing is left to stop for a. With stopped set, the
@@ -352,8 +403,8 @@ func (s *stopper) settle(a armedStop, stopped bool) {
 	if s.begun[a.path] == a.rec.Command {
 		delete(s.begun, a.path)
 	}
-	if stopped && s.said[a.path] != "" {
-		delete(s.said, a.path)
+	if said := s.said[a.path]; stopped && said != "" && said != saidStopped {
+		s.said[a.path] = saidStopped
 		s.logf("sandbox %s is stopped, by its stop time", a.rec.Sandbox)
 	}
 }
@@ -411,35 +462,46 @@ func (s *stopper) sayLocked(key, line string) {
 	s.logf("%s", line)
 }
 
+// owing is whether a sandbox with a stop time still runs, or may, and why the
+// runtime's list could not say, or nil when it did.
+type owing struct {
+	owed   bool
+	unread error
+}
+
 // owes reports whether a sandbox with a stop time still runs, or may: with due
 // set, only one whose time has come. A runtime that does not answer within
 // limit has not said that it is stopped.
-func (s *stopper) owes(due bool, limit time.Duration) bool {
+func (s *stopper) owes(due bool, limit time.Duration) owing {
 	look := s.armed
 	if due {
 		look = s.due
 	}
 	armed := look()
 	if len(armed) == 0 {
-		return false
+		return owing{}
 	}
 	const key = "owes"
 	if !s.take(key) {
-		return true
+		return owing{owed: true, unread: errNoList}
 	}
-	answer := make(chan bool, 1)
+	answer := make(chan owing, 1)
 	go func() {
 		defer s.give(key)
 		stopped, err := s.stopped()
-		answer <- err != nil || slices.ContainsFunc(armed, func(a armedStop) bool {
+		if err != nil {
+			answer <- owing{owed: true, unread: err}
+			return
+		}
+		answer <- owing{owed: slices.ContainsFunc(armed, func(a armedStop) bool {
 			return !stopped(a.rec.Sandbox) && !s.anothers(a)
-		})
+		})}
 	}()
 	select {
-	case owed := <-answer:
-		return owed
+	case o := <-answer:
+		return o
 	case <-time.After(limit):
-		return true
+		return owing{owed: true, unread: errNoList}
 	}
 }
 
@@ -450,6 +512,14 @@ func (s *stopper) owes(due bool, limit time.Duration) bool {
 // as brig host enroll does. One that systemd starts again stays only for the
 // stops that are due, and s.hold at most: a start that fails at once each time
 // would otherwise cut each of them off.
+//
+// An agent that ends for good stays also while the runtime's list cannot be
+// read. A sandbox may then still run past its time, and no other agent would
+// stop it. The log says so, since only a person can end that wait.
+//
+// The runtime is asked in a goroutine, one at a time: a signal or a marker ends
+// the wait while it does not answer. brig host enroll takes its marker away
+// after a few seconds.
 func (s *stopper) stay(ctx context.Context, err error, marker func() (string, bool)) error {
 	if err == nil || ctx.Err() != nil {
 		return err
@@ -459,18 +529,11 @@ func (s *stopper) stay(ctx context.Context, err error, marker func() (string, bo
 	check := time.NewTicker(min(stopCheck, s.every))
 	defer check.Stop()
 	var looked time.Time
-	for said := false; ; said = true {
-		if looked.IsZero() || time.Since(looked) >= s.every/2 {
-			if !s.owes(!last, s.every) {
-				return err
-			}
-			looked = time.Now()
-		}
-		if !last && time.Now().After(until) {
-			return err
-		}
-		if !said && last {
-			s.logf("the agent takes no more commands and stays until the sandboxes that have a stop time are stopped: %s", cleanReason(err))
+	answer := make(chan owing, 1)
+	for asking := false; ; {
+		if !asking && (looked.IsZero() || time.Since(looked) >= s.every/2) {
+			asking = true
+			go func() { answer <- s.owes(!last, s.every) }()
 		}
 		select {
 		case <-ctx.Done():
@@ -478,12 +541,35 @@ func (s *stopper) stay(ctx context.Context, err error, marker func() (string, bo
 				return nil
 			}
 			return err
+		case o := <-answer:
+			if !o.owed {
+				return err
+			}
+			asking, looked = false, time.Now()
+			if last {
+				s.say(stayKey, stayLine(o, err))
+			}
 		case <-check.C:
+		}
+		if !last && time.Now().After(until) {
+			return err
 		}
 		if reason, stands := marker(); last && stands && hostlease.RestartOnly(reason) {
 			return stopMarkerError(reason)
 		}
 	}
+}
+
+// stayLine is what the log says of an agent that ended with err for good and
+// stays for the stops that o says it still owes.
+func stayLine(o owing, err error) string {
+	if o.unread == nil {
+		return "the agent takes no more commands and stays until the sandboxes that have a stop time are stopped: " + cleanReason(err)
+	}
+	return "the agent takes no more commands and stays, because the runtime's list of sandboxes cannot be read (" + cleanReason(o.unread) +
+		") and a sandbox may still run past its stop time. It waits for a list that shows each sandbox with a stop time stopped. " +
+		"To end the wait, make the runtime answer again, or stop the agent's service once you have seen that no such sandbox runs. " +
+		"The agent ended because: " + cleanReason(err)
 }
 
 // drain waits for the calls to the runtime in progress, stopDrain at most.

@@ -1430,7 +1430,8 @@ alone. So the stop does not wait for the Control Room, for a lease or for a
 command in progress, and an agent that starts, after a restart or a reboot,
 first stops what is past its time. A stop that fails is tried again until the
 runtime lists the sandbox as stopped, and a runtime command that hangs does not
-hold up the next try. A sandbox that someone starts again past its time is
+hold up the next try. While the runtime does not answer with its list of
+sandboxes, the agent stops what is past its time without it. A sandbox that someone starts again past its time is
 stopped again. When the host's clock jumps, the stop moves with it. A stop that
 has begun goes on, also when the clock jumps back.
 
@@ -1439,12 +1440,18 @@ These are the limits of the stop time:
 - Nothing stops a sandbox while no agent runs. The next agent does.
 - An agent that the deployment refuses for good, or that finds a stop marker,
   takes no more commands and stays until the sandboxes that have a stop time are
-  stopped. Then it exits `78`. `SIGTERM` ends it at once, and so does
-  `brig host enroll`. Until then `brig host leave` can say that the agent is
-  still stopping.
+  stopped. Then it exits `78`. `SIGTERM` ends it within seconds, and so does
+  `brig host enroll`, also while the runtime does not answer. Until then
+  `brig host leave` can say that the agent is still stopping.
+- Such an agent also stays while it cannot read the runtime's list of sandboxes,
+  as on a host whose runtime was removed: a sandbox may still run past its time,
+  and no other agent would stop it. The log says so. To end the wait, make the
+  runtime answer again, or stop the service once you have seen that no such
+  sandbox runs.
 - A person who runs the name again on a guest home of their own has a sandbox of
-  their own, and the agent leaves it alone. One who starts the sandbox again on
-  the agent's home does not.
+  their own, and the agent leaves it alone, also while it still boots: Brig
+  records the guest home before the boot. One who starts the sandbox again on the
+  agent's home does not.
 - The runtime does the stopping. While it cannot stop the sandbox, the sandbox
   runs, and the agent's log says so.
 
