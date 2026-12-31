@@ -68,6 +68,10 @@ type resultRecord struct {
 // signature check it booted under, which the report carries to the Control Room.
 type bootInfo struct {
 	BootedAt time.Time
+	// Home is the guest home of that boot, or, with BootedAt zero, of one that
+	// brig has begun. Empty when an older brig booted it. It never leaves the
+	// host.
+	Home string
 	// ImageDigest is the digest of the image the sandbox booted, or empty when
 	// the record holds none.
 	ImageDigest string
@@ -465,6 +469,7 @@ func bootRecords() map[string]bootInfo {
 	for name, rec := range recs {
 		out[name] = bootInfo{
 			BootedAt:            rec.BootedAt,
+			Home:                rec.Home,
 			ImageDigest:         rec.Image.Digest,
 			VerificationOutcome: rec.Image.Verification.Outcome,
 			VerificationMode:    rec.Image.Verification.Mode,

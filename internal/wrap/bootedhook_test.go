@@ -132,7 +132,8 @@ func TestTheBootedHookGetsTheRecordWhenItCannotBeWritten(t *testing.T) {
 	// one that is there before it refuses the run, as this runtime cannot say
 	// that the sandbox is a new one.
 	rt.onRun = func() {
-		if err := os.MkdirAll(filepath.Join(os.Getenv("BRIG_STATE_DIR"), bootRecordName), 0o700); err != nil {
+		path := filepath.Join(os.Getenv("BRIG_STATE_DIR"), bootRecordName)
+		if err := errors.Join(os.Remove(path), os.Mkdir(path, 0o700)); err != nil {
 			t.Error(err)
 		}
 	}

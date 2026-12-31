@@ -43,9 +43,17 @@ const bootRecordName = "boots.json"
 
 // BootRecord is what one sandbox was booted with.
 type BootRecord struct {
-	// BootedAt is when the runtime reported the boot started, in UTC.
+	// BootedAt is when the runtime reported the boot started, in UTC. It is zero
+	// in a record written before a boot, which holds no more than Home and
+	// NoHostCredentials.
 	BootedAt time.Time `json:"bootedAt"`
-	Image    BootImage `json:"image"`
+	// Home is the guest home of the boot. It is recorded before the boot too,
+	// while the session index says nothing yet: a host agent goes by it to leave
+	// a person's sandbox alone while it boots. Empty in a record of an older
+	// release. A run never reads it, so one left by a boot that failed changes
+	// nothing.
+	Home  string    `json:"home,omitempty"`
+	Image BootImage `json:"image"`
 	// BootAssets is the kernel and initrd check of a profile that boots a
 	// downloaded bundle, and nil for one that boots its own image.
 	BootAssets *BootAssets `json:"bootAssets,omitempty"`
@@ -138,6 +146,7 @@ var outcomeWords = map[verify.Outcome]string{
 func (c *Config) bootRecord(now time.Time) BootRecord {
 	rec := BootRecord{
 		BootedAt: now.UTC(),
+		Home:     c.Workspace,
 		Image: BootImage{
 			Ref:          c.Image,
 			Digest:       c.BootDigest,
@@ -174,6 +183,40 @@ func policyDigests(docs []policy.Policy) []BootPolicy {
 		out = append(out, BootPolicy{Name: d.Metadata.Name, Digest: digest})
 	}
 	return out
+}
+
+// recordBootHome records the guest home of the sandbox about to boot, and
+// returns what drops it again after a boot that failed. The record of a boot
+// that the runtime could not say is over stays as it is. A write that fails is
+// not said here: recordBoot writes the same file next, and says it.
+func (c *Config) recordBootHome() (undo func()) {
+	_ = updateBoots(func(all map[string]BootRecord) bool {
+		rec := all[c.VMName]
+		if !rec.BootedAt.IsZero() {
+			return false
+		}
+		rec.Home = c.Workspace
+		all[c.VMName] = rec
+		return true
+	})
+	return func() {
+		// A boot can fail and leave the sandbox, which has that home still.
+		if exists, err := sandboxExists(c.Runtime, c.VMName); err == nil && exists {
+			return
+		}
+		_ = updateBoots(func(all map[string]BootRecord) bool {
+			rec, ok := all[c.VMName]
+			if !ok || !rec.BootedAt.IsZero() || rec.Home != c.Workspace {
+				return false
+			}
+			if rec.Home = ""; rec.NoHostCredentials {
+				all[c.VMName] = rec
+			} else {
+				delete(all, c.VMName)
+			}
+			return true
+		})
+	}
 }
 
 // recordBoot records what this run booted, and returns the record. A warning
@@ -291,8 +334,8 @@ func ForgetBoot(name string) {
 	})
 }
 
-// ForgetUnbooted drops the record of name only while it holds no boot: the mark
-// that a create wrote before a boot that then failed. The host agent calls it
+// ForgetUnbooted drops the record of name only while it holds no boot: what a
+// create wrote before a boot that then failed. The host agent calls it
 // for a create of its own that left no sandbox. A record of a boot stays, as it
 // says whose boot was last under the name.
 func ForgetUnbooted(name string) {
@@ -347,12 +390,12 @@ func forgetBootOf(name string, bootedAt time.Time) {
 // PruneBoots drops the record of every sandbox not in keep, so a sandbox
 // removed outside brig does not hand its record to the next one of its name.
 //
-// A record that marks a sandbox as holding no credential of the host, with no
-// boot yet, stays. It was written before the boot, and the runtime does not
-// list the sandbox while it pulls the image. Dropped then, a brig that dies
-// before it records the boot leaves the sandbox up with no mark. brig rm, the
-// next boot of the name and the host agent's cleanup of a failed create drop
-// such a record.
+// A record with no boot yet stays. It was written before the boot, and the
+// runtime does not list the sandbox while it pulls the image. Dropped then, a
+// brig that dies before it records the boot leaves the sandbox up with no mark
+// that it holds no credential of the host, and a host agent cannot tell a
+// person's sandbox while it boots. brig rm, the next boot of the name and the
+// host agent's cleanup of a failed create drop such a record.
 func PruneBoots(keep []string) {
 	// As ForgetBoot, nothing recorded is nothing to lock.
 	if len(BootRecords()) == 0 {
@@ -361,7 +404,7 @@ func PruneBoots(keep []string) {
 	_ = updateBoots(func(all map[string]BootRecord) bool {
 		pruned := false
 		for name, rec := range all {
-			if rec.NoHostCredentials && rec.BootedAt.IsZero() {
+			if rec.BootedAt.IsZero() {
 				continue
 			}
 			if !slices.Contains(keep, name) {

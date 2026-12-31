@@ -190,7 +190,8 @@ func TestAFreshBootLiftsTheBootRevocationAndDropsTheOldBootRecord(t *testing.T) 
 			c.broker = broker
 			var recordAtBoot []BootRecord
 			rt.onRun = func() {
-				if rec, ok := BootRecords()[c.VMName]; ok {
+				// The home of the boot that has begun is there, and no boot.
+				if rec, ok := BootRecords()[c.VMName]; ok && !rec.BootedAt.IsZero() {
 					recordAtBoot = append(recordAtBoot, rec)
 				}
 			}
