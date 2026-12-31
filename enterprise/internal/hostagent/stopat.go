@@ -6,6 +6,7 @@ package hostagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -314,9 +315,13 @@ func (s *stopper) sweep() {
 }
 
 // begin stops the sandbox of a in a goroutine of its own, unless as many stops
-// of it wait as may.
+// of it wait as may. That is logged, as none of those can say that it failed.
 func (s *stopper) begin(a armedStop) {
 	if !s.take(a.path) {
+		if s.full(a.path) {
+			s.say(a.path, fmt.Sprintf("sandbox %s is past its stop time, %s, and could not be stopped: %d tries have had no answer from the runtime, and the agent waits for one of them",
+				a.rec.Sandbox, a.rec.StopAt.UTC().Format(time.RFC3339), maxStopTries))
+		}
 		return
 	}
 	s.wg.Add(1)
@@ -436,6 +441,14 @@ func (s *stopper) hangs(key string) bool {
 func (s *stopper) hangsLocked(key string) bool {
 	t := s.tries[key]
 	return t != nil && t.silent > 0 && time.Since(t.first) >= s.patience
+}
+
+// full reports whether as many calls about key wait as may.
+func (s *stopper) full(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.tries[key]
+	return t != nil && t.running >= maxStopTries
 }
 
 // take reports whether the runtime may be asked about key now, and counts the
@@ -567,7 +580,7 @@ func (s *stopper) stay(ctx context.Context, err error, marker func() (string, bo
 	for asking := false; ; {
 		if !asking && (looked.IsZero() || time.Since(looked) >= s.every/2) {
 			asking = true
-			go func() { answer <- s.owes(!last, s.every) }()
+			go func() { answer <- s.owes(!last, s.patience) }()
 		}
 		select {
 		case <-ctx.Done():
