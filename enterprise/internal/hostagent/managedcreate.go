@@ -310,6 +310,21 @@ func (s sandboxRecords) read(sandbox string) (r sandboxRecord, ok bool, err erro
 	return r, true, nil
 }
 
+// names are the sandboxes that have a record.
+func (s sandboxRecords) names() ([]string, error) {
+	files, err := os.ReadDir(s.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	var out []string
+	for _, f := range files {
+		if name, ok := strings.CutSuffix(f.Name(), ".json"); ok {
+			out = append(out, name)
+		}
+	}
+	return out, err
+}
+
 // write writes the record of r.Sandbox atomically.
 func (s sandboxRecords) write(r sandboxRecord) error {
 	b, err := json.Marshal(r)

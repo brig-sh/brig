@@ -205,6 +205,8 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.cfg.runtime = ofKind(s.cfg.runtime, "hull")
 	// What is announced goes by the system: see hostFacts.servesTerminal.
 	s.cfg.facts = func() factReaders { return fakeFactReaders("linux", "amd64", "", "") }
+	// The profiles that are loaded are those of the test before.
+	s.cfg.contain.nativeReady = func() bool { return false }
 	return s
 }
 

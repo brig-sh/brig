@@ -21,6 +21,10 @@ import (
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
 )
 
+// nativePollBody is the body of every poll of a host that serves a native
+// sign-in.
+const nativePollBody = `{"wait_s":25,"capabilities":["sandbox_policy","terminal_v1","native_auth_v1"]}`
+
 // guestMountTable is the mount table of a sandbox as its create leaves it.
 const guestMountTable = `21 1 0:20 / / rw,relatime - overlay overlay rw
 22 21 0:21 / /root rw,relatime - virtiofs home rw
@@ -155,13 +159,16 @@ func newNativeEnv(t *testing.T) *nativeEnv {
 	}
 	x.ops = sandboxOps{rt: rt, logf: t.Logf, openStore: store}
 	x.cfg.contain.terminal, x.cfg.contain.native = x.ops.terminalExec, x.ops.nativeGuest
+	x.mr.room.pollWant = nativePollBody
 	x.nativeRecord(t, nil)
+	x.rt.set(managedSandbox, "")
 	x.rt.set(nativeSandbox, stateRunning)
 	return x
 }
 
 // nativeRecord writes the record of the sandbox, changed by change, and brig's
-// boot record beside it. The sandbox of termEnv keeps its own boot.
+// boot record beside it. The sandbox of termEnv is gone, so that a report has
+// one.
 func (x *nativeEnv) nativeRecord(t *testing.T, change func(*sandboxRecord)) {
 	t.Helper()
 	if err := newSandboxRecords(x.stateDir, managedConnector).remove(managedSandbox); err != nil {
@@ -176,6 +183,7 @@ func (x *nativeEnv) nativeRecord(t *testing.T, change func(*sandboxRecord)) {
 	if err := newSandboxRecords(x.stateDir, managedConnector).write(r); err != nil {
 		t.Fatal(err)
 	}
+	delete(x.boots, managedSandbox)
 	x.boots[nativeSandbox] = bootInfo{BootedAt: r.BootedAt, NoHostCredentials: true}
 	journalBoot(t, x.stateDir, nativeSandbox, x.deployment, hostlease.FormatBootedAt(r.BootedAt))
 }
