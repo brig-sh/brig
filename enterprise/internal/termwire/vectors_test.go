@@ -229,7 +229,8 @@ func (v vectors) statement(t *testing.T, c testCase) error {
 	}
 	strict(t, c.Context, &ctx)
 	s := termwire.Session{
-		Connector: ctx.Connector, Session: ctx.Session, BootID: ctx.BootID, LastEpoch: ctx.LastEpoch, LastWriter: ctx.LastWriter,
+		Connector: ctx.Connector, Sandbox: "brig-ubuntu-demo", Session: ctx.Session, BootID: ctx.BootID,
+		LastEpoch: ctx.LastEpoch, LastWriter: ctx.LastWriter,
 	}
 	if ctx.Previous != nil {
 		err = termwire.CheckRenewal(g, grantOf(t, ctx.Previous.read(t)), s, ctx.Now)

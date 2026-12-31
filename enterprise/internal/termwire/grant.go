@@ -33,6 +33,7 @@ const (
 // Session is what the host knows of a terminal session when a grant arrives.
 type Session struct {
 	Connector string
+	Sandbox   string // the name of the sandbox the session runs in
 	Session   string
 	BootID    string
 	// LastEpoch and LastWriter are the epoch and the attachment of the last
@@ -46,7 +47,7 @@ type Session struct {
 // clock now. It checks, in this order:
 //
 //	wrong_connector     the connector is this host's
-//	wrong_session       the session is this one
+//	wrong_session       the session is this one, and in this sandbox
 //	wrong_boot          the boot is the one that runs
 //	grant_expired       now is no later than not_after plus GrantLateness
 //	grant_not_yet_valid now is no earlier than issued_at minus GrantLead
@@ -92,7 +93,7 @@ func (s Session) check(g hoststmt.TerminalGrant, now time.Time) error {
 	switch {
 	case g.Connector != s.Connector:
 		return ErrWrongConnector
-	case g.Session != s.Session:
+	case g.Session != s.Session || g.Sandbox != s.Sandbox:
 		return ErrWrongSession
 	case g.BootID != s.BootID:
 		return ErrWrongBoot

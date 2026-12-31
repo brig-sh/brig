@@ -81,7 +81,7 @@ func (p parties) answer(t *testing.T, grant []byte) (hoststmt.TerminalGrant, ter
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := termwire.Session{Connector: g.Connector, Session: g.Session, BootID: g.BootID, LastEpoch: 2, LastWriter: "another"}
+	s := termwire.Session{Connector: g.Connector, Sandbox: g.Sandbox, Session: g.Session, BootID: g.BootID, LastEpoch: 2, LastWriter: "another"}
 	if err := termwire.CheckFirstGrant(g, s, grantIssued.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
