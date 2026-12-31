@@ -1231,7 +1231,13 @@ func (c *Config) shares(home, project string, volumes []runtime.Share) []runtime
 	if project != "" {
 		shares = append(shares, runtime.Share{Host: project, Guest: c.GuestProject})
 	}
-	return append(shares, volumes...)
+	shares = append(shares, volumes...)
+	for _, s := range c.readOnlyShares {
+		// Whatever the caller set: see Options.ReadOnlyShares.
+		s.ReadOnly = true
+		shares = append(shares, s)
+	}
+	return shares
 }
 
 // projectShareStale says why the running sandbox cannot carry this run's
