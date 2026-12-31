@@ -2036,9 +2036,11 @@ the host again. The limits are in
 
 ### The terminal connection of a managed host
 
-This version of Brig holds the code of this connection and does not open it yet.
-See [how it works](cli-enterprise.md#the-terminal-connection-of-a-managed-host).
-It moves neither promise: it reaches no host directory, and what it brings into
+A person can use the interactive program of a managed sandbox from a browser.
+Only `brig host serve` opens this connection, for a sandbox whose program the
+Control Room started. See
+[how it works](cli-enterprise.md#the-terminal-connection-of-a-managed-host). It
+moves neither promise: it reaches no host directory, and what it brings into
 the guest is what a person types.
 
 - **A signed grant lets a person type into the guest.** The host takes a grant

@@ -1603,8 +1603,8 @@ These are its limits:
 
 #### The terminal connection of a managed host
 
-This version of Brig holds the code of the connection that would bring a browser
-to the interactive program, and does not open it yet. This is how it works.
+A person can use the interactive program from a browser. The agent announces
+this to the Control Room as `terminal_transport_v1`.
 
 The agent dials out and takes no connection. For each boot that has a program it
 opens one WebSocket to `/terminal-relay/host` on the host and port of the

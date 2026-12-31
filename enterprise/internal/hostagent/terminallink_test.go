@@ -974,6 +974,25 @@ func TestTerminalLinkGivesUpASilentRelay(t *testing.T) {
 	}
 }
 
+// The agent of brig host serve has a screen model, so it announces that a
+// browser can attach. Who comes late gets the screen as that model has it: what
+// was erased is not on it, and the colors are.
+func TestTheAgentServesTerminalsWithARealScreen(t *testing.T) {
+	x := newLinkEnv(t)
+	x.cfg.newScreen = serveConfig("https://controlroom.example").newScreen
+	x.runs(`printf 'erased\033[2J\033[H\033[31mm4rk\033[0m\r\n'; ` + echoing)
+	conn, _ := x.up(t)
+	b := x.browser(t, conn, 1, writes, 1).attach().resume(0, 0)
+	b.sees("ready")
+	b.acked(b.typed(1, "hello\n"))
+	b.sees("got hello")
+	late := x.browser(t, conn, 2, reads, 0).attach().resume(0, 0)
+	late.sees("got hello")
+	if text := string(late.text); !strings.Contains(text, "m4rk") || strings.Contains(text, "erased") || !strings.Contains(text, "31") {
+		t.Errorf("the snapshot is %q", text)
+	}
+}
+
 // Without a screen model there is no connection, and nothing is announced: the
 // poll of the test holds the exact body.
 func TestTerminalLinkNeedsAScreen(t *testing.T) {
