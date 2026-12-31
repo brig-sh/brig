@@ -204,36 +204,77 @@ const (
 // with a one-time token, is what binds it to this host. The statement is never
 // re-encoded before the signature is checked.
 func CheckManaged(statement, signature []byte, pub *compsig.PublicKey, expect ManagedExpect, now time.Time) (ManagedCommand, error) {
+	if err := verifyManaged(statement, signature, pub, ManagedCommandType); err != nil {
+		return ManagedCommand{}, err
+	}
+	cmd, ok := parseManaged(statement)
+	if !ok {
+		return ManagedCommand{}, ErrManagedMalformed
+	}
+	if err := cmd.checkExpect(expect, now); err != nil {
+		return ManagedCommand{}, err
+	}
+	return cmd, nil
+}
+
+// verifyManaged makes the checks that come before the strict decode: the
+// signature over the bytes as received, then the type.
+func verifyManaged(statement, signature []byte, pub *compsig.PublicKey, want string) error {
 	if pub == nil || !pub.Verify(statement, signature) {
-		return ManagedCommand{}, ErrManagedBadSignature
+		return ErrManagedBadSignature
 	}
 	// The type is read before the strict decode, so a host command offered as a
 	// managed one is refused by its type, not by its differing key set.
 	switch typ, ok := peekType(statement); {
 	case !ok:
-		return ManagedCommand{}, ErrManagedMalformed
-	case typ != ManagedCommandType:
-		return ManagedCommand{}, ErrManagedWrongType
+		return ErrManagedMalformed
+	case typ != want:
+		return ErrManagedWrongType
 	}
-	cmd, ok := parseManaged(statement)
+	return nil
+}
+
+// checkExpect makes the checks that come after the strict decode: the
+// connector, then the two times.
+func (c ManagedCommand) checkExpect(expect ManagedExpect, now time.Time) error {
 	switch {
-	case !ok:
-		return ManagedCommand{}, ErrManagedMalformed
-	case cmd.Connector != expect.Connector:
-		return ManagedCommand{}, ErrManagedWrongConn
-	case cmd.IssuedAt.After(now.Add(CommandSkew)):
-		return ManagedCommand{}, ErrManagedNotYetValid
-	case !cmd.NotAfter.After(cmd.IssuedAt):
-		return ManagedCommand{}, ErrManagedBadLifetime
+	case c.Connector != expect.Connector:
+		return ErrManagedWrongConn
+	case c.IssuedAt.After(now.Add(CommandSkew)):
+		return ErrManagedNotYetValid
+	case !c.NotAfter.After(c.IssuedAt):
+		return ErrManagedBadLifetime
 	}
-	return cmd, nil
+	return nil
 }
 
 // parseManaged decodes a managed command and checks every shape rule.
 func parseManaged(statement []byte) (ManagedCommand, bool) {
+	c, args, ok := parseManagedHead(statement)
+	if !ok {
+		return ManagedCommand{}, false
+	}
+	switch c.Kind {
+	case ManagedCreate:
+		c.Create, ok = parseCreateArgs(args)
+		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name
+	case ManagedExec:
+		c.Exec, ok = parseExecArgs(args)
+	case ManagedStop, ManagedRemove:
+		ok = validRefArgs(args, c.SandboxRef)
+	default:
+		ok = false
+	}
+	return c, ok
+}
+
+// parseManagedHead decodes the keys every managed command has, whatever its
+// version, and checks their shape. It returns the args undecoded and does not
+// judge the kind: both are for the version to read.
+func parseManagedHead(statement []byte) (ManagedCommand, json.RawMessage, bool) {
 	m, err := strictObject(statement, managedKeys)
 	if err != nil || len(m) != len(managedKeys) || !canonicalJSON(statement) {
-		return ManagedCommand{}, false
+		return ManagedCommand{}, nil, false
 	}
 	ok := true
 	str := func(key string) string {
@@ -255,26 +296,15 @@ func parseManaged(statement []byte) (ManagedCommand, bool) {
 	if !ok || !ok1 || !ok2 || !validUUID(c.Command) || !validUUID(c.Connector) ||
 		!validUUID(c.Invocation) || len(c.Nonce) != 32 || !validNonce(c.Nonce) ||
 		c.Sandbox == "" || c.SandboxRef == "" {
-		return ManagedCommand{}, false
+		return ManagedCommand{}, nil, false
 	}
 	c.IssuedAt, c.NotAfter = issuedAt, notAfter
-	switch c.Kind {
-	case ManagedCreate:
-		c.Create, ok = parseCreateArgs(m["args"])
-		ok = ok && c.SandboxRef == c.Create.Profile+"@"+c.Create.Name
-	case ManagedExec:
-		c.Exec, ok = parseExecArgs(m["args"])
-	case ManagedStop, ManagedRemove:
-		ok = validRefArgs(m["args"], c.SandboxRef)
-	default:
-		ok = false
-	}
 	// The statement names the sandbox twice. Names that disagreed would have
 	// the host act on one sandbox and answer for another.
 	profile, name, _ := strings.Cut(c.SandboxRef, "@")
 	// Neither rule takes a second @, a slash or a NUL: the host names a VM and a
 	// directory after the two halves.
-	return c, ok && isProfileName(profile) && isSlug(name) &&
+	return c, m["args"], isProfileName(profile) && isSlug(name) &&
 		c.Sandbox == "brig-"+profile+"-"+name
 }
 
@@ -308,30 +338,47 @@ func isLabelChars(s string) bool {
 // any part of it is there: a create names a whole policy or none.
 func parseCreateArgs(raw json.RawMessage) (*ManagedCreateArgs, bool) {
 	m, err := strictObject(raw, createKeys)
-	name, ok1 := jsonString(m["name"])
-	profile, ok2 := jsonString(m["profile"])
-	cpus, ok3 := positiveInt(m["cpus"])
-	mem, ok4 := positiveInt(m["mem_mb"])
-	if err != nil || !ok1 || !ok2 || !ok3 || !ok4 || name == "" || profile == "" {
+	if err != nil {
 		return nil, false
 	}
-	a := &ManagedCreateArgs{Name: name, Profile: profile, CPUs: cpus, MemMB: mem}
+	a, ok := parseCreateSize(m)
+	if !ok {
+		return nil, false
+	}
 	switch len(m) {
 	case 4:
 		return a, true
 	case len(createKeys):
-		ref, ok1 := jsonString(m["policy"])
-		digest, ok2 := jsonString(m["policy_digest"])
-		rev, ok3 := positiveInt(m["policy_revision"])
-		slug, ok4 := strings.CutPrefix(ref, "policy:")
-		if !ok1 || !ok2 || !ok3 || !ok4 || !validSlug(slug) || len(digest) != 64 ||
-			!isHex(digest) {
-			return nil, false
-		}
-		a.Policy = &ManagedPolicy{Ref: ref, Digest: digest, Revision: rev}
-		return a, true
+		a.Policy, ok = parsePolicy(m)
+		return a, ok
 	}
 	return nil, false
+}
+
+// parseCreateSize reads the four keys every create has: the two names of the
+// sandbox and its size.
+func parseCreateSize(m map[string]json.RawMessage) (*ManagedCreateArgs, bool) {
+	name, ok1 := jsonString(m["name"])
+	profile, ok2 := jsonString(m["profile"])
+	cpus, ok3 := positiveInt(m["cpus"])
+	mem, ok4 := positiveInt(m["mem_mb"])
+	if !ok1 || !ok2 || !ok3 || !ok4 || name == "" || profile == "" {
+		return nil, false
+	}
+	return &ManagedCreateArgs{Name: name, Profile: profile, CPUs: cpus, MemMB: mem}, true
+}
+
+// parsePolicy reads the policy triple of a create.
+func parsePolicy(m map[string]json.RawMessage) (*ManagedPolicy, bool) {
+	ref, ok1 := jsonString(m["policy"])
+	digest, ok2 := jsonString(m["policy_digest"])
+	rev, ok3 := positiveInt(m["policy_revision"])
+	slug, ok4 := strings.CutPrefix(ref, "policy:")
+	if !ok1 || !ok2 || !ok3 || !ok4 || !validSlug(slug) || len(digest) != 64 ||
+		!isHex(digest) {
+		return nil, false
+	}
+	return &ManagedPolicy{Ref: ref, Digest: digest, Revision: rev}, true
 }
 
 // parseExecArgs reads timeout_s, exactly one of argv_b64 and script_b64,
