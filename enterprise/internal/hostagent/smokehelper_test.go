@@ -37,10 +37,16 @@ import (
 const agentHelperEnv = "BRIG_TEST_AGENT_HELPER"
 
 // TestMain hands the process to agentHelper before any test runs, or to the
-// exec supervisor when it was started as one.
+// exec or the terminal supervisor when it was started as one.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == ExecSupervisorCommand {
 		if err := SuperviseExec(os.Args[2:]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) > 2 && os.Args[1] == "host" && os.Args[2] == TerminalSupervisorCommand {
+		if err := SuperviseTerminal(os.Args[3:]); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
