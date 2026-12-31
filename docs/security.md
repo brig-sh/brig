@@ -781,12 +781,11 @@ carries a request that `request.allow` does not see.
 writes the route's session token to `/brig/gcp/token` and points
 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` at it. It is the token the guest already
 has in `BRIG_GCP_TOKEN`, and no Google token. Brig writes it, through stdin,
-on every exec. The file is owned by the guest user, or by root when the
-guest has no account of that name, mode `0600`, in a directory of root's
-outside the guest home, so another user in the guest that is not root
-cannot read it. It is on the sandbox's own disk, not on `tmpfs`, until the
-next exec replaces it or the sandbox is removed. `brig stop` revokes the
-token it holds.
+on every exec. The file is owned by the user the agent runs as, mode `0600`,
+in a directory of root's outside the guest home, so another user in the guest
+that is not root cannot read it. It is on the sandbox's own disk, not on
+`tmpfs`, until the next exec replaces it or the sandbox is removed.
+`brig stop` revokes the token it holds.
 
 `brig sh --user` is the exception. It changes the guest user of one command
 and withholds no credential: that command has `BRIG_GCP_TOKEN`, and every

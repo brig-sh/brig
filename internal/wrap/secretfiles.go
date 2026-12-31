@@ -49,6 +49,9 @@ const guestRootUser = "root"
 // write down.
 func (c *Config) deliverSecretFiles() error {
 	defer func() { c.secrets = creds.Resolution{} }()
+	// Asked again for each delivery: an answer from an earlier one can be of a
+	// sandbox that has been replaced since.
+	c.guestOwnerIDs = ""
 	// The brig CA first, for a guest that reaches its routes at
 	// brig.internal. It is no secret, and needs no tmpfs: see
 	// briginternal.go.
@@ -99,7 +102,11 @@ func (c *Config) releaseTmpfs() error {
 	for _, t := range c.Profile.Tmpfs() {
 		roots = append(roots, c.mountTarget(t.Path))
 	}
-	return c.chownGuest(roots, c.Profile.GuestUser())
+	owner, err := c.guestOwner()
+	if err != nil {
+		return err
+	}
+	return c.chownGuest(roots, owner)
 }
 
 // prepareVolumeTargets creates each hostmount's host-side path, before
@@ -411,13 +418,19 @@ func (c *Config) writeSecretFiles() (err error) {
 		return nil
 	}
 
+	// Asked before anything is held, so a guest that gives no answer is not
+	// left with directories nobody hands back.
+	owner, err := c.guestOwner()
+	if err != nil {
+		return err
+	}
 	// Hold the directories root-owned across the write: see releaseTmpfs.
 	dirs := c.credentialDirs(pending)
-	if err := c.chownGuest(dirs, guestRootUser); err != nil {
+	if err := c.chownGuest(dirs, guestRootOwner); err != nil {
 		return err
 	}
 	defer func() {
-		if release := c.chownGuest(dirs, c.Profile.GuestUser()); err == nil {
+		if release := c.chownGuest(dirs, owner); err == nil {
 			err = release
 		}
 	}()
@@ -431,8 +444,8 @@ func (c *Config) writeSecretFiles() (err error) {
 }
 
 // secretFileScript creates the credential file $1, checks it and fills it from
-// stdin. $2 is its owner, $3 its mode as chmod takes it, $4 the same mode as
-// stat prints it, and $5 the size of the value.
+// stdin. $2 is its owner as uid:gid, $3 its mode as chmod takes it, $4 the
+// same mode as stat prints it, and $5 the size of the value.
 //
 // A root guest can replace the path at any moment, so every check after the
 // create is of descriptor 3, and the value goes through it too. stat -f,
@@ -468,7 +481,7 @@ regular*) ;;
 esac
 chown "$2" "$fd"
 chmod "$3" "$fd"
-got=$(stat -L -c '%U|%a' "$fd")
+got=$(stat -L -c '%u:%g|%a' "$fd")
 [ "$got" = "$2|$4" ] || die "it is $got and must be $2|$4 before a credential goes into it"
 cat >&3
 size=$(stat -L -c %s "$fd")
@@ -505,13 +518,17 @@ func (c *Config) writeSecretFile(b profile.FileBinding) error {
 			"so brig cannot write it through one open file; install a newer %s",
 			b.Path, len(value), c.Runtime.Kind(), l.MaxFeed(), c.Runtime.Kind())
 	}
+	owner, err := c.guestOwner()
+	if err != nil {
+		return err
+	}
 	// The value goes in on stdin. Never argv: see runtime.Var.Secret for
 	// why brig treats a stored credential in a log file as a different
 	// severity of leak from an ambient one.
 	if err := c.Runtime.Feed(runtime.ExecSpec{
 		Name: c.VMName,
 		User: guestRootUser,
-		Cmd: []string{"sh", "-c", secretFileScript, "sh", c.mountTarget(b.Path), c.Profile.GuestUser(),
+		Cmd: []string{"sh", "-c", secretFileScript, "sh", c.mountTarget(b.Path), owner,
 			fmt.Sprintf("%04o", mode.Perm()), fmt.Sprintf("%o", mode.Perm()), fmt.Sprint(len(value))},
 		Stdin: strings.NewReader(value),
 	}); err != nil {
@@ -545,19 +562,23 @@ func (c *Config) credentialDirs(files []profile.FileBinding) []string {
 	return out
 }
 
-// chownGuest hands a set of directories to one user, shallowest first so a
+// chownGuest hands a set of directories to one uid:gid, shallowest first so a
 // parent is never handed over while a child below it is still being written.
-func (c *Config) chownGuest(dirs []string, user string) error {
+//
+// -h, as in guestProjectScript: an agent that is not root owns these between
+// two deliveries and can leave a link to a directory of root's in place of one.
+// Followed, the hand-back would give it that directory.
+func (c *Config) chownGuest(dirs []string, owner string) error {
 	ordered := slices.Clone(dirs)
 	slices.SortStableFunc(ordered, func(a, b string) int {
 		return strings.Count(a, "/") - strings.Count(b, "/")
 	})
-	if user != guestRootUser {
+	if owner != guestRootOwner {
 		slices.Reverse(ordered)
 	}
 	for _, dir := range ordered {
-		if err := c.guestRoot("chown", user, dir); err != nil {
-			return fmt.Errorf("could not hand %s to %s in the sandbox: %w", dir, user, err)
+		if err := c.guestRoot("chown", "-h", "--", owner, dir); err != nil {
+			return fmt.Errorf("could not hand %s to %s in the sandbox: %w", dir, owner, err)
 		}
 	}
 	return nil

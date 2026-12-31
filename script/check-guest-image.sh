@@ -11,9 +11,10 @@
 #
 #   <image>    the image reference, as you would pass it to `brig --image`
 #   [profile]  the profile to boot it under, default claude-code. Its
-#              guestHome: is the guest home, and the guest user is that path's
-#              last element, which is how brig derives it too. Its binary: is
-#              the agent CLI, checked for when the profile names one
+#              guestHome: is the guest home, and its binary: is the agent
+#              CLI, checked for when the profile names one. The guest user is
+#              the one the image runs as, or on a kind: gui profile the
+#              account of the home, and the image is asked for its numbers
 #
 # The boot goes through brig: `BRIG_IMAGE=<image> brig run -d <profile>@image-check`, torn
 # down with `brig rm`. That is the point of the script rather than an
@@ -96,21 +97,11 @@ field() {
 GUEST_HOME="$(field guestHome)"
 BINARY="$(field binary)"
 PROFILE_RUNTIME_BIN="$(field runtimeBin)"
+PROFILE_KIND="$(field kind)"
 if [ -z "$GUEST_HOME" ]; then
 	printf 'the %s profile declares no guestHome:, so there is no guest home to\n' "$PROFILE" >&2
 	printf 'check against. Nothing was checked.\n' >&2
 	exit 2
-fi
-# The last path element, which is how brig derives the account it chowns to.
-# See GuestUser in internal/profile/profile.go.
-GUEST_USER="${GUEST_HOME##*/}"
-# Whether this profile delivers anything as a file or a mount. Everything from
-# sh down to rm in the table is only run for a profile that does, so a missing
-# guest user costs a profile with neither nothing today -- which the line that
-# reports it should say rather than predicting a chown that never happens.
-DELIVERS=no
-if printf '%s\n' "$SPEC" | grep -q '^  "\(files\|volumes\)": \['; then
-	DELIVERS=yes
 fi
 
 # --- the runtime ---
@@ -135,7 +126,7 @@ fi
 
 printf 'brig guest image contract: %s\n' "$IMAGE"
 printf 'brig: %s (%s)\n' "$BRIG_BIN" "$BRIG_FROM"
-printf 'profile: %s, guest home %s, guest user %s\n' "$PROFILE" "$GUEST_HOME" "$GUEST_USER"
+printf 'profile: %s, guest home %s\n' "$PROFILE" "$GUEST_HOME"
 printf 'runtime: %s (%s)\n' "$KIND" "${RT:-none found}"
 
 if dry; then
@@ -259,27 +250,23 @@ expect() {
 	fi
 }
 
-# chown is the one check whose failure has two quite different causes, and the
-# useful one is the account rather than the binary. An image that has chown but
-# not the profile's user fails every run of that profile at credential
-# delivery, and the line that says so has to name the user it looked for.
-chown_check() {
-	local label='chown, guest user' note="hands directories to $GUEST_USER and back"
-	if guest chown "$GUEST_USER" "$SCRATCH/d" >/dev/null; then
-		ok "$label" "$note"
+# The owner brig hands directories to is the uid and gid the image runs as, and
+# brig asks the guest for them. Asked here the same way, with no -u on the
+# exec: guest() would answer for root. The session of a gui profile picks its
+# own user, so there brig asks for the account of the home by name. See
+# guestOwner in internal/wrap/guestowner.go.
+owner_check() {
+	local owner account="" home="${GUEST_HOME%/}"
+	[ "$PROFILE_KIND" != gui ] || account="${home##*/}"
+	# shellcheck disable=SC2016 # expanded by the guest's sh
+	owner="$("$RT" exec "$NAME" -- sh -c 'set -e; u=$(id -u -- ${1:+"$1"}); g=$(id -g -- ${1:+"$1"}); echo "$u:$g"' sh "$account" 2>/dev/null)"
+	if ! [[ "$owner" =~ ^[0-9]+:[0-9]+$ ]]; then
+		bad 'id' "who the agent runs as (said \"$owner\", wanted uid:gid)"
+		skip 'chown' 'no user to hand a directory to'
 		return
 	fi
-	# `id root` first: without it, an image with no id at all would be reported
-	# as an image with no guest user, which is a different repair.
-	if guest id -u root >/dev/null && ! guest id -u "$GUEST_USER" >/dev/null; then
-		local msg="the profile's guest home is $GUEST_HOME, so brig will chown to $GUEST_USER, and this image has no such user"
-		if [ "$DELIVERS" = no ]; then
-			msg="$msg (the $PROFILE profile declares no volumes: or files:, so nothing chowns in it today)"
-		fi
-		bad "$label" "$msg"
-		return
-	fi
-	bad "$label" "$note"
+	ok 'id' "who the agent runs as, $owner"
+	run 'chown' "hands directories to $owner and back" -- chown "$owner" "$SCRATCH/d"
 }
 
 SCRATCH=/run/brig-image-check
@@ -293,7 +280,7 @@ run 'stat -f -c' 'which filesystem a path is on' -- stat -f -c %T /
 run 'mkdir, /run writable' 'mount targets, pin directory' -- mkdir -p "$SCRATCH/d"
 run 'dirname' 'inside createGuestTarget' -- dirname /a/b
 run 'chmod' 'the mode a files: binding declares' -- chmod 0700 "$SCRATCH/d"
-chown_check
+owner_check
 run 'rm' 'removes a planted symlink rather than following it' -- \
 	rm -f "$SCRATCH/absent"
 run 'mount, tmpfs' 'covers a directory so a credential stays off disk' -- \

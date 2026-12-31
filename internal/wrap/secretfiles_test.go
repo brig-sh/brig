@@ -39,6 +39,12 @@ type guestFake struct {
 	// feedLimit is what MaxFeed answers: 0 by default, which is a runtime
 	// that carries any size in one Feed.
 	feedLimit int
+	// owner is what the guest answers guestOwnerScript, and asked is how many
+	// times it was put the question.
+	// accounts are the ones it has by name.
+	owner    string
+	accounts map[string]string
+	asked    int
 	// dropTail is how many bytes at the end of a Feed never reach the guest.
 	dropTail int
 }
@@ -49,6 +55,10 @@ type guestFile struct {
 	body  string
 }
 
+// testGuestOwner is the user the fake's image runs as. Its profiles have the
+// guest home /home/x, and there is no account x: see guestFake.chown.
+const testGuestOwner = "1000:1000"
+
 func newGuestFake() *guestFake {
 	return &guestFake{
 		kind:   "hull",
@@ -57,6 +67,7 @@ func newGuestFake() *guestFake {
 		files:  map[string]*guestFile{},
 		swaps:  "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
 		fail:   map[string]error{},
+		owner:  testGuestOwner + "\n",
 	}
 }
 
@@ -72,6 +83,23 @@ func (g *guestFake) record(spec runtime.ExecSpec) string {
 
 func (g *guestFake) Output(spec runtime.ExecSpec) (string, error) {
 	line := g.record(spec)
+	if len(spec.Cmd) >= 3 && spec.Cmd[2] == guestOwnerScript {
+		g.asked++
+		if spec.User != "" {
+			return "", fmt.Errorf("asked %q who the image runs as", spec.User)
+		}
+		if err := g.fail[guestOwnerScript]; err != nil {
+			return "", err
+		}
+		if len(spec.Cmd) == 5 {
+			ids, ok := g.accounts[spec.Cmd[4]]
+			if !ok {
+				return "", errors.New("exit status 1")
+			}
+			return ids + "\n", nil
+		}
+		return g.owner, nil
+	}
 	if spec.User != guestRootUser {
 		return "", fmt.Errorf("delivery ran %q as %q; the mounts need root", line, spec.User)
 	}
@@ -96,7 +124,10 @@ func (g *guestFake) Output(spec runtime.ExecSpec) (string, error) {
 	case argv[0] == "mount":
 		return "", g.mount(argv)
 	case argv[0] == "chown":
-		return "", g.chown(argv[1], argv[2])
+		if len(argv) != 5 || argv[1] != "-h" || argv[2] != "--" {
+			return "", fmt.Errorf("%q would follow a link the agent planted", line)
+		}
+		return "", g.chown(argv[3], argv[4])
 	case argv[0] == "stat":
 		return g.stat(argv)
 	case argv[0] == "sh":
@@ -134,7 +165,12 @@ func (g *guestFake) mount(argv []string) error {
 	return nil
 }
 
+// chown takes numbers alone. brig is told a uid and a gid, and a name here is
+// one it made up, which fails in a guest that has no such account.
 func (g *guestFake) chown(user, target string) error {
+	if err := numericOwner(user); err != nil {
+		return err
+	}
 	f, ok := g.files[target]
 	if !ok {
 		return fmt.Errorf("chown on %s, which does not exist", target)
@@ -169,6 +205,9 @@ func (g *guestFake) fstypeOf(target string) string {
 func (g *guestFake) shell(argv []string) error {
 	script, args := argv[2], argv[4:]
 	if script == guestProjectScript {
+		if err := numericOwner(args[1]); err != nil {
+			return err
+		}
 		g.files[args[0]] = &guestFile{owner: args[1], mode: "755"}
 		return nil
 	}
@@ -177,6 +216,13 @@ func (g *guestFake) shell(argv []string) error {
 		return nil
 	}
 	return fmt.Errorf("unexpected script %q", script)
+}
+
+func numericOwner(owner string) error {
+	if !guestOwnerAnswer.MatchString(owner + "\n") {
+		return fmt.Errorf("chown: invalid user: %q", owner)
+	}
+	return nil
 }
 
 func ownerOf(f *guestFile) string {
@@ -194,6 +240,9 @@ func (g *guestFake) Feed(spec runtime.ExecSpec) error {
 		return fmt.Errorf("a value was fed to %q", spec.Cmd)
 	}
 	target, user, mode, size := spec.Cmd[4], spec.Cmd[5], spec.Cmd[7], spec.Cmd[8]
+	if err := numericOwner(user); err != nil {
+		return err
+	}
 	if want := strings.TrimLeft(spec.Cmd[6], "0"); mode != want {
 		return fmt.Errorf("the mode is checked as %s and set to %s", mode, want)
 	}
@@ -203,7 +252,7 @@ func (g *guestFake) Feed(spec runtime.ExecSpec) error {
 	}
 	g.fed = append(g.fed, len(body))
 	dir := target[:strings.LastIndex(target, "/")]
-	if owner := g.files[dir]; owner == nil || owner.owner != guestRootUser {
+	if owner := g.files[dir]; owner == nil || owner.owner != guestRootOwner {
 		return fmt.Errorf("a credential was created in %s while %s owned it, so the "+
 			"sandbox could have planted a symlink at %s", dir, ownerOf(g.files[dir]), target)
 	}
@@ -284,8 +333,8 @@ func TestDeliveryWritesTheCredentialIntoTheTmpfs(t *testing.T) {
 	if cred.body != testCredential {
 		t.Errorf("credential body = %q", cred.body)
 	}
-	if cred.owner != "x" || cred.mode != "600" {
-		t.Errorf("credential is %s mode %s; want x 600", cred.owner, cred.mode)
+	if cred.owner != testGuestOwner || cred.mode != "600" {
+		t.Errorf("credential is %s mode %s; want %s 600", cred.owner, cred.mode, testGuestOwner)
 	}
 	if g.fstypeOf("/home/x/.claude/.credentials.json") != "tmpfs" {
 		t.Error("the credential is not on a tmpfs")
@@ -295,7 +344,7 @@ func TestDeliveryWritesTheCredentialIntoTheTmpfs(t *testing.T) {
 	}
 	// The directory is handed back to the agent afterwards, or the agent
 	// cannot write its own state into the directory brig just made for it.
-	if owner := g.files["/home/x/.claude"].owner; owner != "x" {
+	if owner := g.files["/home/x/.claude"].owner; owner != testGuestOwner {
 		t.Errorf(".claude is left owned by %q", owner)
 	}
 }
@@ -371,7 +420,7 @@ func TestVolumesWithNoFilesStillReachTheAgent(t *testing.T) {
 	if err := c.deliverSecretFiles(); err != nil {
 		t.Fatalf("deliverSecretFiles: %v", err)
 	}
-	if owner := g.files["/home/x/.claude"].owner; owner != "x" {
+	if owner := g.files["/home/x/.claude"].owner; owner != testGuestOwner {
 		t.Errorf(".claude is left owned by %q, so the agent cannot write its own state", owner)
 	}
 }

@@ -100,7 +100,7 @@ func TestARelocatedTmpfsMountsAtItsOwnPathWithNoPin(t *testing.T) {
 	if _, ok := g.files["/home/x/.claude/.credentials.json"]; ok {
 		t.Error("a credential was written into the home share")
 	}
-	if owner := g.files["/brig/claude"].owner; owner != "x" {
+	if owner := g.files["/brig/claude"].owner; owner != testGuestOwner {
 		t.Errorf("/brig/claude is left owned by %q after delivery", owner)
 	}
 }

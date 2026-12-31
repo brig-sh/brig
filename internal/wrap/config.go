@@ -166,6 +166,9 @@ type Config struct {
 	// read it twice -- and cleared the moment delivery is done, because a
 	// plaintext refresh token has no business outliving its use.
 	secrets creds.Resolution
+	// guestOwnerIDs is the uid:gid the guest gave guestOwner, kept for the
+	// rest of one delivery, or "" before it is asked.
+	guestOwnerIDs string
 
 	GitConfig       bool
 	GitHosts        []string

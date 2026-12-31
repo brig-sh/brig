@@ -29,10 +29,11 @@ path.
 | `/bin/true` | The readiness probe. Brig runs it until it succeeds |
 | `cat` | Reads a marker file in the guest home, `/proc/self/mountinfo` and `/proc/swaps`. Also writes a credential, inside the script that `sh` runs, with the value on stdin |
 | `sh` | Two short scripts. One creates a credential file with `set -C`, checks it and writes the value, all through one open descriptor. The other creates a mount target |
-| `stat` | `stat -L -c` on `/proc/self/fd/3` proves that the open credential file is a regular file (`%F`) of the right ownership and mode (`%U\|%a`) before the value goes into it, and that it holds the whole value (`%s`) afterwards. `stat -f -c %T` reports the filesystem that a path or the open file sits on |
+| `stat` | `stat -L -c` on `/proc/self/fd/3` proves that the open credential file is a regular file (`%F`) of the right ownership and mode (`%u:%g\|%a`) before the value goes into it, and that it holds the whole value (`%s`) afterwards. `stat -f -c %T` reports the filesystem that a path or the open file sits on |
 | `mount` | `mount -t tmpfs` covers a directory that the profile declares. `mount --bind` keeps each hostmount in place under it |
 | `mkdir` | Creates mount targets, as `mkdir -p` and inside a shell script as `mkdir -p -- "$(dirname "$1")"` |
 | `dirname` | Inside that same script. It is an external command and not a shell builtin |
+| `id` | `id -u` and `id -g` tell Brig who the agent runs as. See [The guest user](#the-guest-user) |
 | `chown` | Hands the covered directories to root across a credential write and back to the guest user afterwards. Also sets the owner of the credential file |
 | `chmod` | Sets the mode that a `files:` binding declares |
 | `rm` | `rm -f --` on the credential file before Brig creates it, in a directory already checked to be `tmpfs`, so a planted symlink is removed and not followed |
@@ -46,7 +47,8 @@ Not every profile needs every binary:
 | --- | --- |
 | `/bin/true`, `cat`, the profile's own binary | Every profile. A profile with no `volumes:` and no `files:` needs only these, and `sleep` on Linux |
 | `sleep` | On Linux only |
-| `sh`, `stat`, `mount`, `mkdir`, `dirname`, `chown`, `chmod`, `rm` | Only when the profile declares `volumes:` or `files:` |
+| `sh`, `stat`, `mount`, `mkdir`, `dirname`, `id`, `chown`, `chmod`, `rm` | Only when the profile declares `volumes:` or `files:` |
+| `sh`, `mkdir`, `id`, `chown` | Also for a target with `projectDir: none` |
 | `bash` | Only for `brig sh`, and for `brig run` on a `kind: shell` profile |
 
 - **`sleep`.** An image without `sleep` works on macOS and fails on Linux.
@@ -115,36 +117,47 @@ The guest home is a host directory that Brig mounts at the profile's
 
 ## The guest user
 
-Brig takes the guest account from the last path element of the profile's
-`guestHome:`. `/home/claude` means the user `claude`. There is no field to
-set the user separately.
+The guest user is the image's `USER`, which is who the agent runs as. Before
+the agent starts, Brig runs `id -u` and `id -g` in the sandbox as that user,
+and gives it `/work`, the `tmpfs` volumes, the credential files and the gcloud
+token file. Brig asks only when a run has one of these to hand over. An answer
+that is not two numbers stops the run.
+
+On a `kind: gui` profile the image starts the agent itself, and can start it as
+another user than its own: the session of `claude-desktop` starts as root and
+runs the app as `claude`. There Brig asks for the account that the last path
+element of `guestHome:` names, and an image without that account stops the run.
+On every other profile `guestHome:` does not decide the user. No field sets it.
+
+The agents of the shipped profiles run as:
 
 | profiles | `guestHome` | guest user |
 | --- | --- | --- |
 | `claude-code`, `codex`, `gemini`, `grok`, `herdr`, `opencode`, `pi` | `/root` | root |
 | `claude-desktop` | `/home/claude` | `claude` |
 | `cursor` | `/home/cursor` | `cursor` |
-| `ubuntu` | `/root/work` | The derived name is `work`, which is not an account in that image. Nothing reads it there, because the image already runs as `root` |
+| `ubuntu` | `/root/work` | root |
 
 A rootless Linux install maps container uid 0 to the invoking user, so a root
 guest can open `/dev/kvm` and own the workspace that it writes.
 
 The image must meet three requirements:
 
-- **That account must exist in the image.** Brig passes the name to `chown`
-  inside the guest, so it must resolve in `/etc/passwd`. An image whose home
-  directory is `/home/claude` but which has no `claude` user fails the run
-  with `could not hand /home/claude/.claude to claude in the sandbox`.
-- **The image must run as that account.** The image's `USER` decides who the
-  agent runs as. Set it to the guest user, with its home at `guestHome`.
+- **`id` must answer as the image's user.** An image without `id` fails the
+  run with ``could not read which user the agent runs as from `id` in the
+  sandbox``. Except on a `kind: gui` profile, the user needs no entry in
+  `/etc/passwd`, because Brig uses the numbers.
+- **The image's user must be able to use `guestHome`.** Set `USER` to the
+  account whose home is there. Brig hands over the paths above, not the guest
+  home itself.
 - **Root must be available to exec as.** Brig mounts and writes credential
   files as root.
 
 On a profile whose guest is root, the agent and those privileged commands
 share one account. The boundary is the VM, not the guest account. Brig
-claims nothing about what the agent can reach inside the sandbox. A
-profile whose `guestHome` sits under a real user's home keeps the two
-accounts apart, and Brig guards that case against planted symlinks.
+claims nothing about what the agent can reach inside the sandbox. An
+image whose agent is not root keeps the two accounts apart, and Brig guards
+that case against planted symlinks.
 
 ### Where the privilege comes from
 
@@ -298,16 +311,13 @@ order of what you hit:
 - **Brig cannot read the guest home.** There is no `cat`, so Brig treats
   the guest as not mounting this guest home.
 - **No credential is delivered.** There is no `sh`, `stat`, `mount`, `mkdir`,
-  `dirname`, `chown`, `chmod` or `rm`.
-- **`chown` has no name to resolve.** There is no `/etc/passwd`, so the guest
-  user does not exist even if the binaries did.
+  `dirname`, `id`, `chown`, `chmod` or `rm`.
 - **`brig sh` cannot get you in to look.** There is no `bash`.
 
 Distroless images fail the same way:
 
 - The `static` and `base` variants carry no shell and no coreutils. Every
-  point in the list applies except the `/etc/passwd` one, because they ship
-  that file with a `nonroot` user.
+  point in the list applies.
 - The `:debug` variants add a busybox shell, which still does not cover the
   whole list.
 
@@ -330,13 +340,14 @@ checks:
 
 | profile field | what the script takes from it |
 | --- | --- |
-| `guestHome:` | The guest home. Its last path element is the user that `chown` must resolve |
+| `guestHome:` | The guest home |
 | `binary:` | The agent CLI that the last line looks for |
 
 How the requirements run:
 
 - They run as root inside the sandbox that Brig created, one check per line
-  of the table in [The binaries](#the-binaries).
+  of the table in [The binaries](#the-binaries). `id` runs as the image's own
+  user.
 - They test behavior, not only presence.
 - If an image does not come up, the script falls back to a list of the image
   filesystem, and says so. Those checks are presence only.

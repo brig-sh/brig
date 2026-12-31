@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -93,20 +92,16 @@ func hostShareDir(t *testing.T) string {
 // entry of that directory, as root can in a guest that runs its agent as root.
 func raceConfig(t *testing.T, g *shellGuest) (c *Config, tmpfs string) {
 	t.Helper()
-	me, err := user.Current()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if info, err := os.Stat("/dev/shm"); err != nil || !info.IsDir() || !onTmpfs(t, "/dev/shm") {
 		t.Skip("/dev/shm is not a tmpfs here")
 	}
+	var err error
 	if tmpfs, err = os.MkdirTemp("/dev/shm", "brig-race"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(tmpfs) })
 	c = bindingConfig(t, volumeProfile)
 	c.Runtime = g
-	c.Profile.GuestHome = "/home/" + me.Username
 	for i := range c.Profile.Volumes {
 		if c.Profile.Volumes[i].Path == ".claude" {
 			c.Profile.Volumes[i].At = filepath.Join(tmpfs, "claude")
@@ -275,7 +270,7 @@ func TestAnOwnerOrModeThatDidNotTakeStopsTheWrite(t *testing.T) {
 			c.Profile.Files[0].Mode = "0640"
 			if tool == "chown" {
 				// Another account, which the skipped chown never set.
-				c.Profile.GuestHome = "/home/nobody"
+				c.guestOwnerIDs = "65534:65534"
 			}
 			c.secrets = creds.Resolution{Values: map[string]string{"cred": "SECRET"}}
 			err := c.writeSecretFile(c.Profile.Files[0])
