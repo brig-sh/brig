@@ -191,6 +191,9 @@ type managedCommander struct {
 	// it. It is nil on a host that cannot serve a terminal, which then does not
 	// announce that it can.
 	terminal func(rec sandboxRecord, home, dir string) (terminalExec, error)
+	// native resolves the guest of a record, to be asked before and during a
+	// start with a native sign-in. It is nil on a host that serves none.
+	native func(rec sandboxRecord, home string) (nativeGuest, error)
 	// terminals are the directories of those programs.
 	terminals *terminals
 

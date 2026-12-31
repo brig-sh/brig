@@ -116,6 +116,9 @@ type containSeams struct {
 	// terminal is what a managed host's terminal_start runs: see
 	// managedCommander.terminal.
 	terminal func(rec sandboxRecord, home, dir string) (terminalExec, error)
+	// native is the guest that a native sign-in is made in: see
+	// managedCommander.native.
+	native func(rec sandboxRecord, home string) (nativeGuest, error)
 	// outputPace is the cadence of the output of a managed host's exec.
 	outputPace outputPace
 	boot       func(sandbox string) bootInfo
@@ -392,6 +395,9 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	// Only hull is served: see supervisorArgv.
 	if k, ok := rt.(interface{ Kind() string }); ok && k.Kind() == "hull" && c.contain.terminal == nil {
 		c.contain.terminal = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.terminalExec
+		if nativeProfileReady() {
+			c.contain.native = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.nativeGuest
+		}
 	}
 	if p.rec.Managed && c.terminals != nil {
 		records := newSandboxRecords(stateDir, p.rec.ConnectorID)
@@ -521,7 +527,7 @@ func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, r
 		mc.arm = c.stopper.arm
 	}
 	if c.terminals != nil {
-		mc.terminals, mc.terminal = c.terminals, c.contain.terminal
+		mc.terminals, mc.terminal, mc.native = c.terminals, c.contain.terminal, c.contain.native
 		// The commander of a laptop has no terminal to end, so its ops are
 		// given one here.
 		kill, revoke := mc.host.kill, mc.host.revoke
