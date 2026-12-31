@@ -16,9 +16,10 @@
 // not trusted: no input makes a Screen fail, take more memory than its size
 // allows, or take a time out of proportion to the input. The largest screen, of
 // 1,000 by 1,000 cells, takes less than 200 MiB with a mark on every cell of it
-// and of the 1,000 lines above, and an empty one next to nothing. A Screen
-// prints as a fixed text, whatever the verb. What Snapshot returns is what the
-// terminal shows, so a caller must not log it.
+// and of the 1,000 lines above, and an empty one next to nothing. One call of
+// Snapshot allocates less than 10 MiB on top of that, what it returns included,
+// whatever the screen holds. A Screen prints as a fixed text, whatever the verb.
+// What Snapshot returns is what the terminal shows, so a caller must not log it.
 //
 // # What it follows
 //

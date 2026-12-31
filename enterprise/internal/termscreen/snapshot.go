@@ -4,7 +4,6 @@
 package termscreen
 
 import (
-	"slices"
 	"strconv"
 	"unicode/utf8"
 )
@@ -43,6 +42,9 @@ const (
 type writer struct {
 	b    []byte
 	cols int
+	// room is how many bytes are of use. Cells and lines are written only until b
+	// is longer than that.
+	room int
 	// pen is what the terminal prints with, after what is in b.
 	pen attr
 }
@@ -51,46 +53,47 @@ type writer struct {
 // same size, whatever that terminal showed before. See "The snapshot" in the
 // package comment.
 func (s *Screen) Snapshot() []byte {
-	const room = maxSnapshot - len(startOver)
-	screens := s.screens(everything)
-	for d := everything + 1; len(screens) > room && d <= onlyASCII; d++ {
-		screens = s.screens(d)
+	// One buffer serves every try and the lines above. In full, the largest
+	// screen is hundreds of times what fits.
+	w := &writer{cols: s.cols, room: maxSnapshot - len(startOver)}
+	s.screens(w, everything)
+	for d := everything + 1; len(w.b) > w.room && d <= onlyASCII; d++ {
+		w.b, w.pen = w.b[:0], attr{}
+		s.screens(w, d)
 	}
-	above := s.above(room - len(screens))
-	return slices.Concat([]byte(startOver), above, screens)
+	ends := s.above(w)
+	b := make([]byte, 0, len(startOver)+ends[len(ends)-1])
+	b = append(b, startOver...)
+	// The newest line was written first.
+	for i := len(ends) - 1; i > 0; i-- {
+		b = append(b, w.b[ends[i-1]:ends[i]]...)
+	}
+	return append(b, w.b[:ends[0]]...)
 }
 
 // above writes as many of the newest lines above the main screen as fit, each
-// with what leads to the next one.
-func (s *Screen) above(room int) []byte {
-	w := writer{cols: s.cols}
+// with what leads to the next one. It returns where the first of them starts
+// and where each ends.
+func (s *Screen) above(w *writer) []int {
+	w.pen = attr{}
 	next := s.main.rows[0]
-	var ends []int
+	ends := []int{len(w.b)}
 	for i := s.history.count - 1; i >= 0; i-- {
 		l := s.history.at(i)
 		w.line(l, everything, next.cont)
-		if len(w.b) > room {
+		if len(w.b) > w.room {
 			break
 		}
 		ends = append(ends, len(w.b))
 		next = l
 	}
-	// The newest was written first.
-	out := make([]byte, 0, len(w.b))
-	for i := len(ends) - 1; i >= 0; i-- {
-		start := 0
-		if i > 0 {
-			start = ends[i-1]
-		}
-		out = append(out, w.b[start:ends[i]]...)
-	}
-	return out
+	return ends
 }
 
 // screens writes the main screen and, if it is shown, the alternate one, then
-// all else that a program set.
-func (s *Screen) screens(d detail) []byte {
-	w := writer{cols: s.cols}
+// all else that a program set. What it leaves in w is of no use if that is over
+// the room.
+func (s *Screen) screens(w *writer, d detail) {
 	shown := &s.main
 	if s.onAlt {
 		mainDetail := min(d, noMainText)
@@ -128,7 +131,25 @@ func (s *Screen) screens(d detail) []byte {
 	w.mode("", 20, s.modes.newline)
 	w.mode("?", 7, !s.modes.noWrap)
 	w.mode("?", 25, !s.modes.hidden)
-	return w.b
+}
+
+// more says whether w has room left, and makes some for the next cell. append
+// alone would grow a large buffer by a quarter at a time, which copies it often
+// and ends far over the room.
+func (w *writer) more() bool {
+	const (
+		cell = 128      // more than any takes, with its attributes and marks
+		rest = 32 << 10 // more than all takes that is not a cell
+	)
+	if len(w.b) > w.room {
+		return false
+	}
+	if cap(w.b)-len(w.b) < cell {
+		b := make([]byte, len(w.b), min(2*cap(w.b)+cell, w.room+rest))
+		copy(b, w.b)
+		w.b = b
+	}
+	return true
 }
 
 func (w *writer) add(s string) { w.b = append(w.b, s...) }
@@ -152,6 +173,9 @@ func (w *writer) mode(prefix string, n int, on bool) {
 
 func (w *writer) rows(rows []*line, d detail) {
 	for i, l := range rows {
+		if !w.more() {
+			return
+		}
 		if i == len(rows)-1 {
 			w.text(l, d, false)
 			return
@@ -185,7 +209,7 @@ func (w *writer) text(l *line, d detail, full bool) {
 			end--
 		}
 	}
-	for x := 0; x < end; x++ {
+	for x := 0; x < end && w.more(); x++ {
 		w.cell(l, l.at(x), d)
 	}
 	w.sgr(attr{})
