@@ -83,6 +83,10 @@ type managedResult struct {
 	// next agent could find brig's boot record gone with the failed remove, and
 	// would then answer without saying why the create failed.
 	leftBehind bool
+	// dropRecord marks a version 1 create that failed and left no sandbox: its
+	// record goes once the answer is journaled, and not before. See failStart
+	// in create.
+	dropRecord bool
 	// contained marks a create that was not run again because a kill, a
 	// credential revoke or a remove of its sandbox came since it began. It too is
 	// journaled as done even while the agent stops: it is answered for good.
@@ -91,8 +95,9 @@ type managedResult struct {
 
 // managedRecord names the command a result answers. A confirmed create
 // also names the policy the sandbox runs under, as the statement named it,
-// and a create refused for its policy carries failurePolicyNotLoaded. An
-// exec that ran carries its ExecOutput.
+// and a version 1 one the boot id. A create refused for its policy carries
+// failurePolicyNotLoaded; a version 1 one can carry another word of
+// managedcreate.go. An exec that ran carries its ExecOutput.
 type managedRecord struct {
 	Op             string `json:"op"`
 	Sandbox        string `json:"sandbox"`
@@ -100,6 +105,7 @@ type managedRecord struct {
 	Policy         string `json:"policy,omitempty"`
 	PolicyRevision int64  `json:"policy_revision,omitempty"`
 	PolicyDigest   string `json:"policy_digest,omitempty"`
+	BootID         string `json:"boot_id,omitempty"`
 	Failure        string `json:"failure,omitempty"`
 	*ExecOutput
 }
@@ -116,8 +122,8 @@ type managedRecord struct {
 //
 // A brig.host-command/v0 statement, a kill or a credential revoke, goes to
 // host, the commander a laptop uses, with its journal and its nonce store.
-// A brig.managed-host-command/v0 statement is verified with CheckManaged and
-// guarded by journal.
+// A brig.managed-host-command statement, version 0 or 1, is verified with
+// checkManaged and guarded by journal.
 type managedCommander struct {
 	client  managedClient
 	host    *commander
@@ -389,7 +395,7 @@ func (m *managedCommander) registerCreates(cmds []controlroom.Command) {
 func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[string]bool) {
 	stmt, err1 := base64.StdEncoding.DecodeString(raw.Statement)
 	sig, err2 := base64.StdEncoding.DecodeString(raw.Signature)
-	if err1 != nil || err2 != nil || peekType(stmt) != hoststmt.ManagedCommandType {
+	if err1 != nil || err2 != nil || !isManagedType(peekType(stmt)) {
 		return
 	}
 	// Only the poll loop puts a command in flight, so one that is not in flight
@@ -401,7 +407,7 @@ func (m *managedCommander) registerCreate(raw controlroom.Command, polled map[st
 		return
 	}
 	now := m.now()
-	cmd, err := hoststmt.CheckManaged(stmt, sig, m.pub, m.expect, now)
+	cmd, err := m.checkManaged(stmt, sig, now)
 	if err != nil || cmd.Kind != hoststmt.ManagedCreate || cmd.Command != raw.ID {
 		return
 	}
@@ -758,7 +764,7 @@ func (m *managedCommander) handle(ctx context.Context, raw controlroom.Command) 
 		m.refuse(ctx, raw.ID, managedClaim{}, reasonMalformed)
 		return
 	}
-	if peekType(stmt) != hoststmt.ManagedCommandType {
+	if !isManagedType(peekType(stmt)) {
 		m.refuse(ctx, raw.ID, peekManaged(stmt), hoststmt.ErrManagedWrongType.Reason)
 		return
 	}
@@ -986,7 +992,7 @@ func (m *managedCommander) answerEnded(r *runningCreate, e CommandEntry) Command
 // bound holds back does, so that a kill meanwhile still ends it.
 func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, sig []byte, values controlroom.EnvValues) (held bool) {
 	now := m.now()
-	cmd, err := hoststmt.CheckManaged(stmt, sig, m.pub, m.expect, now)
+	cmd, err := m.checkManaged(stmt, sig, now)
 	if err != nil {
 		reason := reasonMalformed
 		var re *hoststmt.RefusalError
@@ -1189,12 +1195,14 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		return
 	}
 	entry.Time, entry.State, entry.Result = m.now().UTC(), managedDone, &res
-	if m.journalDone(entry) && cmd.Kind == hoststmt.ManagedRemove && res.Confirmed {
+	if m.journalDone(entry) && ((cmd.Kind == hoststmt.ManagedRemove && res.Confirmed) || res.dropRecord) {
 		// The record goes with the sandbox, so a later create of the name
 		// starts clean. It goes only once the remove is journaled as done: an
 		// agent that died between the two would find no record when the remove
 		// is delivered again, and answer that it never created the sandbox.
-		// One left behind names a sandbox that is gone.
+		// One left behind names a sandbox that is gone. A version 1 create
+		// that failed drops its record on the same terms: an agent that found
+		// the create accepted and no record would boot it a second time.
 		if err := m.records.remove(cmd.Sandbox); err != nil {
 			m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
 		}
@@ -1256,8 +1264,14 @@ func (m *managedCommander) unjournaledResult(id string) (managedResult, bool) {
 // act runs a create, a stop or a remove and words its result. The caller
 // holds actMu and the sandbox's lock.
 func (m *managedCommander) act(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
-	if cmd.Kind == hoststmt.ManagedCreate {
+	switch cmd.Kind {
+	case hoststmt.ManagedCreate:
 		return m.create(ctx, cmd, record)
+	case hoststmt.ManagedStop, hoststmt.ManagedRemove:
+	default:
+		// A kind that verifies and that this agent does not run. Named here,
+		// so that no kind falls through to the remove below.
+		return managedResult{Detail: "this version of brig does not run " + cmd.Kind + "; nothing was done", Result: record}
 	}
 	why, gone := m.refMismatch(cmd)
 	if why != "" {
@@ -1301,6 +1315,25 @@ func (m *managedCommander) post(ctx context.Context, id string, res managedResul
 		return
 	}
 	m.logf("could not send the result of command %s: %s", id, cleanReason(err))
+}
+
+// isManagedType reports whether typ is a version of the managed host command
+// that this agent takes.
+func isManagedType(typ string) bool {
+	return typ == hoststmt.ManagedCommandType || typ == hoststmt.ManagedCommandV1Type
+}
+
+// checkManaged verifies a managed host command of either version, by the
+// check of the version its type claims. Each check refuses the other's type.
+func (m *managedCommander) checkManaged(stmt, sig []byte, now time.Time) (hoststmt.ManagedCommand, error) {
+	if peekType(stmt) != hoststmt.ManagedCommandV1Type {
+		return hoststmt.CheckManaged(stmt, sig, m.pub, m.expect, now)
+	}
+	cmd, err := hoststmt.CheckManagedV1(stmt, sig, m.pub, m.expect, now)
+	if err != nil {
+		return hoststmt.ManagedCommand{}, err
+	}
+	return cmd.Managed(), nil
 }
 
 // peekType is the type a statement claims, read before it is verified.

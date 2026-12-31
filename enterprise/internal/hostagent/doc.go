@@ -62,6 +62,14 @@
 // It returns why it ended, and an end that no restart can fix matches
 // ErrNoRestart, for exit status 78.
 //
+// A version 1 create goes the same way and makes a sandbox that no credential
+// of this host enters, with a boot id and a stop time that are in its record
+// before the boot. It boots once. The stopper, a goroutine apart from the gate
+// and from the network, stops the sandbox at that time from the record alone,
+// so also with the gate closed, and after a restart of the agent or the host.
+// An agent that ends for good stays until those sandboxes are stopped. No exec
+// runs in one.
+//
 // An exec runs on hull, in a sandbox the agent created, under a supervisor of
 // its own (internal/execsup), started as the hidden brig host
 // exec-supervisor. Its directory is exec/<command id>/ beside the journal.

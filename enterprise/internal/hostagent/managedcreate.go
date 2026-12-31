@@ -5,6 +5,8 @@ package hostagent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +31,16 @@ import (
 // because the policy it names is not one its lease carries for it, or is
 // one a managed sandbox may not run under.
 const failurePolicyNotLoaded = "policy_not_loaded"
+
+// The other failures of a version 1 create, which boots nothing on either.
+const (
+	// failureCredentialsNotExcluded is of a create for which brig cannot keep
+	// every credential of this host out of the sandbox.
+	failureCredentialsNotExcluded = "credentials_not_excluded"
+	// failureStopAtNotArmed is of a create whose stop time has passed, or that
+	// this host could not make sure to keep.
+	failureStopAtNotArmed = "stop_at_not_armed"
+)
 
 // errStopAtPassed ends the start of a version 1 create that is still going on
 // at its stop time.
@@ -61,6 +73,9 @@ type createRequest struct {
 	CPUs     int64
 	MemMB    int64
 	Policies *wrap.PolicySet
+	// NoHostCredentials asks for a sandbox that no credential of this host
+	// enters: see wrap.Options.NoHostCredentials.
+	NoHostCredentials bool
 	// Booted is told of the boot as soon as the runtime made it, before the
 	// guest answers.
 	Booted func(wrap.BootedRun)
@@ -75,6 +90,9 @@ type loadedSandbox struct {
 	Network string
 	// Egress is the rule set the sandbox would boot under.
 	Egress policy.Egress
+	// NoHostCredentials is whether the load keeps every credential of this
+	// host out of the sandbox.
+	NoHostCredentials bool
 	// start builds the sandbox's env and starts it with its agent, and does
 	// not attach to it.
 	start func() error
@@ -127,6 +145,8 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 		CPUs:      int(req.CPUs),
 		Policies:  req.Policies,
 		Ctx:       req.Ctx,
+
+		NoHostCredentials: req.NoHostCredentials,
 		Booted: func(b wrap.BootedRun) {
 			o.logf("the runtime started sandbox %s", b.Sandbox)
 			if req.Booted != nil {
@@ -145,10 +165,15 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 	// Nobody is there to answer a question: the run takes the path it has
 	// for that, as brigd's does.
 	cfg.NoTerminal = true
+	if o.openStore != nil {
+		cfg.OpenStore = o.openStore
+	}
 	return &loadedSandbox{
 		Sandbox: cfg.VMName,
 		Network: cfg.Network.RuntimeNet(),
 		Egress:  cfg.Egress,
+
+		NoHostCredentials: cfg.NoHostCredentials,
 		start: func() error {
 			// What brig run --detach does: the env, then the sandbox up with
 			// its agent, and nothing attached.
@@ -199,6 +224,16 @@ type sandboxRecord struct {
 
 // interactive reports whether a version 1 create made the record.
 func (r sandboxRecord) interactive() bool { return r.BootID != "" }
+
+// newBootID makes the boot id of a version 1 create: 32 lower-case hex
+// characters.
+func newBootID() string {
+	b := make([]byte, 16)
+	// It never returns an error: the program ends when the system has no
+	// random bytes.
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
 
 // maxSandboxRecord bounds a record read. A lease is a few kilobytes even with
 // every policy it may carry.
@@ -599,6 +634,13 @@ func (m *managedCommander) onHost(sandbox string) (bool, error) {
 // nothing. A kill or a credential revoke for its sandbox, or a refusal of the
 // host, ends it at any point before the start is over, and it fails: see
 // endCreate and endCreates. The caller has noted it as in progress.
+//
+// A version 1 create takes the same path and holds to more: its policy denies
+// by default, no credential of this host enters the sandbox, and its boot id
+// and its stop time are on disk, with the stopper keeping that time, before the
+// boot. It boots once. From the moment its record is on disk, a failure is its
+// answer for good, and the record stays until that answer is journaled, so that
+// no agent can find the create unanswered with nothing to say that it ran.
 func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord) managedResult {
 	fail := func(format string, a ...any) managedResult {
 		return managedResult{Detail: fmt.Sprintf(format, a...), Result: record}
@@ -610,19 +652,33 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		detail, left := m.cleanUpFailedStart(rec, why)
 		r := fail("%s", detail)
 		r.leftBehind = left
+		if rec.interactive() {
+			// While a sandbox is there, or may be, the record stays, as the
+			// stopper goes by it.
+			present, err := m.onHost(rec.Sandbox)
+			r.dropRecord = !left && err == nil && !present
+			r.leftBehind = true
+		}
 		return r
 	}
-	notLoaded := func(detail string) managedResult {
+	// refused is a create that boots nothing, for the reason failure names.
+	refused := func(failure, detail string) managedResult {
 		r := record
-		r.Failure = failurePolicyNotLoaded
+		r.Failure = failure
 		return managedResult{Detail: detail + "; nothing was started", Result: r}
 	}
+	notLoaded := func(detail string) managedResult { return refused(failurePolicyNotLoaded, detail) }
 	unanswered := func(detail string) managedResult {
 		return managedResult{Detail: detail + "; nothing was started", Result: record, unanswered: true}
 	}
 	a := cmd.Create
 	if a.Policy == nil {
 		return notLoaded("the create names no policy, and a managed host starts no sandbox without one")
+	}
+	v1 := a.V1
+	// Judged once more by arm, just before the boot.
+	if v1 != nil && !m.now().Before(v1.StopAt) {
+		return refused(failureStopAtNotArmed, "the stop_at of the create, "+v1.StopAt.UTC().Format(time.RFC3339)+", has passed")
 	}
 	running := m.createOf(cmd.Sandbox)
 	// The lease request ends with the agent or with the create.
@@ -643,6 +699,9 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if err != nil {
 		return notLoaded(err.Error())
 	}
+	if v1 != nil && set.Docs[0].Spec.Egress.Default != v1alpha1.EgressDeny {
+		return notLoaded("the policy's egress allows by default, and a version 1 create runs under one that denies")
+	}
 	// The runtime lists only the sandboxes of its own place, so the index is
 	// asked for one of this name in another before the list is.
 	if why := m.elsewhere(cmd.Sandbox); why != "" {
@@ -662,6 +721,15 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		Policy: a.Policy.Ref, PolicyRevision: a.Policy.Revision, PolicyDigest: a.Policy.Digest,
 		LeaseStatement: lease.Statement, LeaseSignature: lease.Signature, LeaseKeyID: lease.KeyID,
 	}
+	startCtx := running.ctx
+	if v1 != nil {
+		rec.BootID, rec.StopAt = newBootID(), v1.StopAt
+		// So that a slow start does not go on past the stop time. The stopper
+		// is what keeps that time, whatever this does.
+		var done context.CancelFunc
+		startCtx, done = context.WithTimeoutCause(running.ctx, v1.StopAt.Sub(m.now()), errStopAtPassed)
+		defer done()
+	}
 	// The run journal binds the sandbox to this deployment, by the boot that
 	// brig's boot record holds for it too. Without its line, or without a boot
 	// record that matches it, the agent would leave the sandbox out of its
@@ -669,7 +737,8 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	// sandbox that lacks either is a failed start. The hook runs inside start,
 	// before it returns.
 	var journalErr error
-	loaded, err := m.load(createRequest{Ctx: running.ctx, Profile: a.Profile, Name: a.Name, Home: m.homes.path(cmd.Sandbox), CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
+	loaded, err := m.load(createRequest{Ctx: startCtx, Profile: a.Profile, Name: a.Name, Home: m.homes.path(cmd.Sandbox), CPUs: a.CPUs, MemMB: a.MemMB, Policies: set,
+		NoHostCredentials: v1 != nil,
 		Booted: func(b wrap.BootedRun) {
 			// First, so that an agent that dies after this finds that the
 			// sandbox is this create's to remove. A write that fails is only
@@ -681,10 +750,17 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 			}
 			journalErr = m.recordBoot(lease, entry, b)
 		}})
+	if errors.Is(err, wrap.ErrHostCredentials) {
+		return refused(failureCredentialsNotExcluded, cleanReason(err))
+	}
 	if err != nil {
 		return fail("the sandbox could not be prepared, so nothing was started: %s", cleanReason(err))
 	}
 	switch {
+	case v1 != nil && !loaded.NoHostCredentials:
+		return refused(failureCredentialsNotExcluded, "the sandbox would start with the credentials of this host that its profile names")
+	case v1 != nil && loaded.Egress.Default != v1alpha1.EgressDeny:
+		return notLoaded("the sandbox would start with its egress allowed by default")
 	case loaded.Sandbox != cmd.Sandbox:
 		// The two must agree, or the record, the lock and the read-back
 		// would be of one sandbox while another booted.
@@ -737,11 +813,26 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	if err := m.homes.fresh(cmd.Sandbox); err != nil {
 		return fail("the guest home could not be made, so nothing was started: %s", cleanReason(err))
 	}
-	if err := m.records.write(rec); err != nil {
+	dropHome := func() {
 		if _, err := m.homes.remove(cmd.Sandbox); err != nil {
 			m.logf("could not delete the guest home of %s: %s", cmd.Sandbox, cleanReason(err))
 		}
+	}
+	if err := m.records.write(rec); err != nil {
+		dropHome()
+		if v1 != nil {
+			return refused(failureStopAtNotArmed, "the sandbox record, which holds the stop time, could not be written: "+cleanReason(err))
+		}
 		return fail("the sandbox record could not be written, so nothing was started: %s", cleanReason(err))
+	}
+	if v1 != nil {
+		if err := m.armStop(rec); err != nil {
+			dropHome()
+			if err := m.records.remove(cmd.Sandbox); err != nil {
+				m.logf("could not delete the record of sandbox %s: %s", cmd.Sandbox, cleanReason(err))
+			}
+			return refused(failureStopAtNotArmed, "the stop time could not be armed: "+cleanReason(err))
+		}
 	}
 	err = loaded.start()
 	if ended := running.ended(); ended != nil {
@@ -749,7 +840,11 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 		err = ended
 	}
 	if err != nil {
-		return failStart(rec, "the sandbox did not start: "+cleanReason(err))
+		r := failStart(rec, "the sandbox did not start: "+cleanReason(err))
+		if errors.Is(err, wrap.ErrHostCredentials) {
+			r.Result.Failure = failureCredentialsNotExcluded
+		}
+		return r
 	}
 	if journalErr != nil {
 		return failStart(rec, "the sandbox started, and the run journal could not bind it to this deployment, so it could not be killed: "+cleanReason(journalErr))
@@ -782,7 +877,16 @@ func (m *managedCommander) create(ctx context.Context, cmd hoststmt.ManagedComma
 	}
 	r := record
 	r.Policy, r.PolicyRevision, r.PolicyDigest = a.Policy.Ref, a.Policy.Revision, a.Policy.Digest
+	r.BootID = rec.BootID
 	return managedResult{Confirmed: true, Detail: "the sandbox is running under " + a.Policy.Ref + " revision " + fmt.Sprint(a.Policy.Revision), Result: r}
+}
+
+// armStop has the stopper keep the stop time of rec, whose record is on disk.
+func (m *managedCommander) armStop(rec sandboxRecord) error {
+	if m.arm == nil {
+		return errors.New("this agent does not stop a sandbox by itself")
+	}
+	return m.arm(rec)
 }
 
 // notBooted is the detail of a create that left alone what it found under
@@ -856,6 +960,9 @@ func (m *managedCommander) runsUnrecorded(sandbox string) (time.Time, bool) {
 // sandbox this create cannot be shown to have booted is left as it is with its
 // home, and only the record goes, since it would claim that sandbox for this
 // create.
+//
+// The record of a version 1 create is not deleted here: see failStart in
+// create.
 func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (detail string, leftBehind bool) {
 	did := "what it left was removed"
 	if m.mayRemove(rec) {
@@ -880,6 +987,10 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 				did += ", and its guest home could not be deleted: " + cleanReason(err)
 			}
 		}
+	}
+	if rec.interactive() {
+		// Kept until the answer is journaled: see managedResult.dropRecord.
+		return why + "; " + did, false
 	}
 	if err := m.records.remove(rec.Sandbox); err != nil {
 		return fmt.Sprintf("%s; %s, and its record could not be deleted: %s", why, did, cleanReason(err)), false
@@ -915,6 +1026,9 @@ func (m *managedCommander) cleanUpFailedStart(rec sandboxRecord, why string) (de
 // containedSince. Nor does it run again once a remove of the sandbox was
 // confirmed since accepted: the sandbox would come back after the Control Room
 // was told that it is gone.
+//
+// A version 1 create with a record does not run again at all: see
+// endInteractive.
 func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, accepted time.Time) managedResult {
 	rec, ours, err := m.records.read(cmd.Sandbox)
 	if err != nil {
@@ -939,7 +1053,11 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 	if booted && rec.Started && present {
 		r := record
 		r.Policy, r.PolicyRevision, r.PolicyDigest = rec.Policy, rec.PolicyRevision, rec.PolicyDigest
+		r.BootID = rec.BootID
 		return managedResult{Confirmed: true, Detail: fmt.Sprintf("the sandbox was started under %s revision %d, and now reads back as %s", rec.Policy, rec.PolicyRevision, state), Result: r}
+	}
+	if ours && rec.interactive() {
+		return m.endInteractive(rec, record, present, removable)
 	}
 	// left is what a remove that confirmed still left, such as a guest home
 	// it could not delete, or "".
@@ -1014,6 +1132,41 @@ func (m *managedCommander) reconcileCreate(ctx context.Context, cmd hoststmt.Man
 		return managedResult{Detail: detail, Result: record, contained: removed}
 	}
 	return m.create(ctx, cmd, record)
+}
+
+// endInteractive answers a version 1 create that an agent died in the middle
+// of, with its record on disk. The record was written just before the start, so
+// the sandbox may have booted, under the boot id in it, and a second boot is
+// never made: the create has failed. What it left is removed when removable
+// shows that this create booted it. The record goes only with a sandbox that
+// is gone for certain. Until then the stopper still keeps its stop time, also
+// for one the record holds no boot of: the start of the agent that died can
+// still be bringing that one up.
+func (m *managedCommander) endInteractive(rec sandboxRecord, record managedRecord, present, removable bool) managedResult {
+	res := managedResult{Result: record, leftBehind: true,
+		Detail: "the agent stopped while it created the sandbox, and a version 1 create boots only once"}
+	switch {
+	case present && removable:
+		rb := m.remove(rec.Sandbox, nil)
+		if !rb.Confirmed {
+			res.Detail += "; what it left could not be removed: " + rb.Detail
+			return res
+		}
+		res.Detail += "; what it left was removed"
+		if rb.Detail != "" {
+			res.Detail += ": " + rb.Detail
+		}
+		res.dropRecord = true
+	case present:
+		res.Detail += "; " + notBooted
+	default:
+		if err := m.forgetGone(rec.Sandbox); err != nil {
+			m.logf("could not delete what sandbox %s left: %s", rec.Sandbox, cleanReason(err))
+		}
+		res.Detail += "; no sandbox of the name is on this host"
+		res.dropRecord = !rec.BootedAt.IsZero()
+	}
+	return res
 }
 
 // refMismatch is why a stop, a remove or an exec must not act on its sandbox,
