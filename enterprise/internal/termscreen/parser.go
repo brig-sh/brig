@@ -151,7 +151,7 @@ func (ps *parser) store(p []byte) {
 	ps.strLong = ps.strLong || n < len(p)
 }
 
-// step takes one character that is not printable ASCII in the ground state.
+// step takes one character in any state.
 func (s *Screen) step(r rune) {
 	ps := &s.parser
 	switch {
@@ -181,7 +181,11 @@ func (s *Screen) step(r rune) {
 		return
 	}
 	if ps.state == ground {
-		if r != 0x7f {
+		switch {
+		case r < 0x7f:
+			// It came after a character that was cut short by it.
+			s.printASCII([]byte{byte(r)})
+		case r > 0x7f:
 			s.print(r)
 		}
 		return

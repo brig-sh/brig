@@ -1,0 +1,421 @@
+// Copyright 2026 NOFire AI. All rights reserved.
+// Use of this file is governed by the NOFire AI Enterprise License in enterprise/LICENSE.
+
+package termscreen
+
+import (
+	"slices"
+	"strconv"
+	"unicode/utf8"
+)
+
+// maxSnapshot is the most that Snapshot returns.
+const maxSnapshot = 2 << 20
+
+// startOver makes a terminal that was used before a blank one. The modes that
+// putModes writes in either case are not here.
+const startOver = "\x1b[?2026l" + // show what follows
+	"\x1b[?1049l" + // the main screen
+	"\x1b[!p" + // a soft reset, for what a terminal has beyond this model
+	"\x1b[?25l" + // no cursor that runs over the screen
+	"\x1b[?7h\x1b[?6l\x1b[4l\x1b[20l" +
+	plainText +
+	"\x1b[r\x1b[H\x1b[2J\x1b[3J"
+
+// plainText is the default attributes and character sets.
+const plainText = "\x1b[m\x1b(B\x1b)B\x0f"
+
+// detail is how much of the two screens a snapshot holds. Each step leaves out
+// what the ones before it do, and one thing more.
+type detail int
+
+const (
+	everything detail = iota
+	noMainAttrs
+	noAttrs
+	noMarks
+	noMainText
+	onlyASCII
+)
+
+// writer builds a snapshot. Only fixed text, numbers and the characters of
+// cells go into it.
+type writer struct {
+	b    []byte
+	cols int
+	// pen is what the terminal prints with, after what is in b.
+	pen attr
+}
+
+// Snapshot returns a stream that draws the present state on a terminal of the
+// same size, whatever that terminal showed before. See "The snapshot" in the
+// package comment.
+func (s *Screen) Snapshot() []byte {
+	const room = maxSnapshot - len(startOver)
+	screens := s.screens(everything)
+	for d := everything + 1; len(screens) > room && d <= onlyASCII; d++ {
+		screens = s.screens(d)
+	}
+	above := s.above(room - len(screens))
+	return slices.Concat([]byte(startOver), above, screens)
+}
+
+// above writes as many of the newest lines above the main screen as fit, each
+// with what leads to the next one.
+func (s *Screen) above(room int) []byte {
+	w := writer{cols: s.cols}
+	next := s.main.rows[0]
+	var ends []int
+	for i := s.history.count - 1; i >= 0; i-- {
+		l := s.history.at(i)
+		w.line(l, everything, next.cont)
+		if len(w.b) > room {
+			break
+		}
+		ends = append(ends, len(w.b))
+		next = l
+	}
+	// The newest was written first.
+	out := make([]byte, 0, len(w.b))
+	for i := len(ends) - 1; i >= 0; i-- {
+		start := 0
+		if i > 0 {
+			start = ends[i-1]
+		}
+		out = append(out, w.b[start:ends[i]]...)
+	}
+	return out
+}
+
+// screens writes the main screen and, if it is shown, the alternate one, then
+// all else that a program set.
+func (s *Screen) screens(d detail) []byte {
+	w := writer{cols: s.cols}
+	shown := &s.main
+	if s.onAlt {
+		mainDetail := min(d, noMainText)
+		if d == noMainAttrs {
+			mainDetail = noAttrs
+		}
+		w.rows(s.main.rows, mainDetail)
+		w.tabs(&s.tabs)
+		w.saved(&s.main)
+		w.region(&s.main, s.rows)
+		w.keys(&s.main.keys)
+		// 1049 would save the cursor again.
+		w.add("\x1b[?1047h\x1b[r\x1b[H\x1b[2J")
+		shown = &s.alt
+	}
+	if d == noMainAttrs {
+		d = everything
+	}
+	if d == noMainText {
+		d = noMarks
+	}
+	w.rows(shown.rows, d)
+	w.tabs(&s.tabs)
+	w.saved(shown)
+	w.region(shown, s.rows)
+	w.keys(&shown.keys)
+	w.modes(s.modes)
+	w.position(s.cursor, shown)
+	if s.cursor.pending {
+		w.pend(shown.rows[s.cursor.y], d)
+	}
+	// These come after the cell that pend prints, and do not move the cursor.
+	w.prints(s.cursor)
+	w.mode("", 4, s.modes.insert)
+	w.mode("", 20, s.modes.newline)
+	w.mode("?", 7, !s.modes.noWrap)
+	w.mode("?", 25, !s.modes.hidden)
+	return w.b
+}
+
+func (w *writer) add(s string) { w.b = append(w.b, s...) }
+
+func (w *writer) num(n int) { w.b = strconv.AppendInt(w.b, int64(n), 10) }
+
+// csi writes a control sequence with one number.
+func (w *writer) csi(prefix string, n int, final string) {
+	w.add("\x1b[" + prefix)
+	w.num(n)
+	w.add(final)
+}
+
+func (w *writer) mode(prefix string, n int, on bool) {
+	if on {
+		w.csi(prefix, n, "h")
+	} else {
+		w.csi(prefix, n, "l")
+	}
+}
+
+func (w *writer) rows(rows []*line, d detail) {
+	for i, l := range rows {
+		if i == len(rows)-1 {
+			w.text(l, d, false)
+			return
+		}
+		w.line(l, d, rows[i+1].cont && d != noMainText)
+	}
+}
+
+// line writes a line and moves to the next one, which goes on from it if joined
+// is set. To say so, it fills the line and prints one more character, which
+// makes the terminal wrap by itself. That character is a blank in the default
+// colours, as the line that may scroll in takes its background from it.
+func (w *writer) line(l *line, d detail, joined bool) {
+	w.text(l, d, joined)
+	if joined {
+		w.add(" \r")
+	} else {
+		w.add("\r\n")
+	}
+}
+
+// text writes the cells of a line, without the default blanks at its end unless
+// full is set.
+func (w *writer) text(l *line, d detail, full bool) {
+	end := w.cols
+	if !full {
+		if l.fill == 0 || d == noAttrs || d >= noMarks {
+			end = l.n
+		}
+		for end > 0 && shownAs(l.at(end-1), d) == blank(0) {
+			end--
+		}
+	}
+	for x := 0; x < end; x++ {
+		w.cell(l, l.at(x), d)
+	}
+	w.sgr(attr{})
+}
+
+// shownAs returns what a snapshot of less detail makes of a cell. It keeps what
+// each cell takes, so nothing moves.
+func shownAs(c cell, d detail) cell {
+	if d >= noAttrs {
+		c.attr = attr{}
+	}
+	if d >= noMarks {
+		c.marks = 0
+	}
+	switch {
+	case d == noMainText:
+		return blank(0)
+	case d == onlyASCII && c.part == tail:
+		c.r, c.part = ' ', whole
+	case d == onlyASCII && c.r > '~':
+		c.r, c.part = '?', whole
+	}
+	return c
+}
+
+func (w *writer) cell(l *line, c cell, d detail) {
+	c = shownAs(c, d)
+	if c.part == tail {
+		return
+	}
+	w.sgr(c.attr)
+	w.b = utf8.AppendRune(w.b, c.r)
+	for _, m := range l.marksOf(c) {
+		w.b = utf8.AppendRune(w.b, m)
+	}
+}
+
+// pend prints the last character of a line again, which leaves the wrap that
+// waits after it.
+func (w *writer) pend(l *line, d detail) {
+	x := w.cols - 1
+	c := l.at(x)
+	if shownAs(c, d).part == tail {
+		w.add("\x1b[D")
+		c = l.at(x - 1)
+	}
+	w.cell(l, c, d)
+}
+
+func (w *writer) tabs(t *tabStops) {
+	w.add("\x1b[3g")
+	for x := range w.cols {
+		if t[x/64]>>(x%64)&1 != 0 {
+			w.csi("", x+1, "G\x1bH")
+		}
+	}
+}
+
+// saved makes the terminal save the cursor that b holds, and undoes what that
+// took. The scroll region is the whole screen, so every row can be reached.
+func (w *writer) saved(b *buffer) {
+	c := b.saved
+	w.position(c, &buffer{})
+	w.prints(c)
+	w.add("\x1b7\x1b[?6l" + plainText)
+	w.pen = attr{}
+}
+
+// position sets DECOM and moves the cursor.
+func (w *writer) position(c cursor, b *buffer) {
+	w.mode("?", 6, c.origin)
+	y := c.y
+	if c.origin {
+		y -= b.top
+	}
+	w.add("\x1b[")
+	w.num(y + 1)
+	w.add(";")
+	w.num(c.x + 1)
+	w.add("H")
+}
+
+// prints sets the attributes and the character sets of c.
+func (w *writer) prints(c cursor) {
+	w.sgr(c.pen)
+	if c.drawing[0] {
+		w.add("\x1b(0")
+	}
+	if c.drawing[1] {
+		w.add("\x1b)0")
+	}
+	if c.shift == 1 {
+		w.add("\x0e")
+	}
+}
+
+func (w *writer) region(b *buffer, rows int) {
+	if b.top == 0 && b.bottom == rows-1 {
+		w.add("\x1b[r")
+		return
+	}
+	w.add("\x1b[")
+	w.num(b.top + 1)
+	w.add(";")
+	w.num(b.bottom + 1)
+	w.add("r")
+}
+
+// keys empties the terminal's stack, by a count over what one holds, and fills
+// it again. A terminal that does not know the protocol ignores all of it.
+func (w *writer) keys(k *keys) {
+	w.add("\x1b[<99u")
+	w.csi("=", int(k.flags[0]), ";1u")
+	for _, f := range k.flags[1 : k.n+1] {
+		w.csi(">", int(f), "u")
+	}
+}
+
+// modes writes the modes that change nothing on the screen.
+func (w *writer) modes(m modes) {
+	w.mode("?", 1, m.cursorKeys)
+	if m.keypad {
+		w.add("\x1b=")
+	} else {
+		w.add("\x1b>")
+	}
+	w.mode("?", 1004, m.focus)
+	w.mode("?", 2004, m.paste)
+	w.mode("?", 1000, false)
+	w.mode("?", 1002, false)
+	w.mode("?", 1003, false)
+	if m.mouse != 0 {
+		w.mode("?", m.mouse, true)
+	}
+	// Where only one encoding holds, 1006 is the one that must win.
+	w.mode("?", 1005, m.mouseEncoding&encodeUTF8 != 0)
+	w.mode("?", 1015, m.mouseEncoding&encodeURXVT != 0)
+	w.mode("?", 1006, m.mouseEncoding&encodeSGR != 0)
+	w.csi(">4;", int(m.otherKeys), "m")
+	w.csi("", int(m.shape), " q")
+}
+
+// sgr changes the attributes that the terminal prints with to a.
+func (w *writer) sgr(a attr) {
+	from := w.pen
+	if a == from {
+		return
+	}
+	w.pen = a
+	if a == (attr{}) {
+		w.add("\x1b[m")
+		return
+	}
+	w.add("\x1b[")
+	on := a.style &^ from.style
+	off := from.style &^ a.style
+	if off&(bold|faint) != 0 {
+		// One number switches both off.
+		w.add("22;")
+		on |= a.style & (bold | faint)
+	}
+	for n, st := range styleOf {
+		// 6 is a second number for 5.
+		if st == 0 || n == 6 {
+			continue
+		}
+		if on&st != 0 {
+			w.num(n)
+			w.add(";")
+		} else if off&st != 0 && n > 2 {
+			w.num(20 + n)
+			w.add(";")
+		}
+	}
+	if u := a.style & underlineMask; u != from.style&underlineMask {
+		switch u {
+		case 0:
+			w.add("24;")
+		case underlineOne:
+			w.add("4;")
+		default:
+			w.add("4:")
+			w.num(int(u / underlineOne))
+			w.add(";")
+		}
+	}
+	if a.fg != from.fg {
+		w.color(a.fg, 30)
+	}
+	if a.bg != from.bg {
+		w.color(a.bg, 40)
+	}
+	if a.ul != from.ul {
+		w.color(a.ul, 50)
+	}
+	// The last ';' becomes the end of the sequence.
+	w.b[len(w.b)-1] = 'm'
+}
+
+// color writes a colour and a ';'. base is the number of the first of the 16
+// colours of its kind: the text or the background, or 50 for the underline,
+// which has none.
+func (w *writer) color(c color, base int) {
+	n := int(c &^ colorKind)
+	// The underline colour is written with colons: a terminal that does not
+	// know 58 would take what follows a ';' for other attributes.
+	sep, space := ";", ";"
+	if base == 50 {
+		sep, space = ":", "::"
+	}
+	switch c & colorKind {
+	case 0:
+		w.num(base + 9)
+	case colorBase:
+		if n >= 8 {
+			n += 60 - 8
+		}
+		w.num(base + n)
+	case colorIndexed:
+		w.num(base + 8)
+		w.add(sep + "5" + sep)
+		w.num(n)
+	case colorRGB:
+		w.num(base + 8)
+		w.add(sep + "2" + space)
+		w.num(n >> 16)
+		w.add(sep)
+		w.num(n >> 8 & 255)
+		w.add(sep)
+		w.num(n & 255)
+	}
+	w.add(";")
+}
