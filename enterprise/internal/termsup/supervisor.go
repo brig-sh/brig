@@ -157,7 +157,7 @@ func Run(ctx context.Context, dir string, stdin io.Reader, program Program) erro
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer stop()
 	// A core file would put the terminal on disk.
-	noCore()
+	noCoreFile()
 	// FileListener makes a copy that is closed at exec. The descriptor itself
 	// is not, and the program must not inherit it.
 	f := os.NewFile(listenerFD, "socket")
@@ -184,6 +184,9 @@ func supervise(ctx context.Context, dir string, stdin io.Reader, ln *net.UnixLis
 	if err != nil {
 		return err
 	}
+	// Not before the job is there: Start reads the start time of this process
+	// before it sends the job, and may not be able to after this.
+	noDump()
 	// Start records this process before it sends the job, so a stray supervisor
 	// stops here and never writes over the state of another.
 	st, err := readState(dir)

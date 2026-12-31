@@ -188,6 +188,15 @@ func eventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
+func mustInspect(t *testing.T, dir string) State {
+	t.Helper()
+	st, err := Inspect(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
 func (s *session) waitGone(st State) {
 	s.t.Helper()
 	eventually(s.t, "the supervisor goes away", func() bool { return !st.supervisorAlive() })
@@ -511,6 +520,13 @@ func TestANewBootCountsFromTheFirstGeneration(t *testing.T) {
 	if st := s.ended(); st.Generation != 1 || st.ExitCode != 2 {
 		t.Errorf("the first start of the next boot ended as %+v", st)
 	}
+	s.waitGone(mustInspect(t, s.dir))
+	// Nothing here tells an earlier boot from a later one. That is the caller's.
+	job.StartID, job.BootID = startID(3), strings.Repeat("0a", 16)
+	if st := s.start(job); st.BootID != job.BootID {
+		t.Errorf("a start for the earlier boot gave %+v", st)
+	}
+	s.ended()
 }
 
 // A client that never subscribed does not hold the supervisor once a subscriber
@@ -592,8 +608,9 @@ func TestWaitingInputEndsWithItsClient(t *testing.T) {
 	}
 }
 
-// While the program does not read, one client's input waits and another client
-// is served.
+// While the program does not read, input waits, and a client that sends none is
+// still served: it reads output and can end the program. Input of another client
+// would wait too, as all share one queue.
 func TestInputNobodyReadsHoldsUpOnlyItsSender(t *testing.T) {
 	t.Parallel()
 	s := newSession(t)
