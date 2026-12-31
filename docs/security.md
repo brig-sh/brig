@@ -2025,11 +2025,12 @@ These are its limits:
 - **It says nothing of what the guest makes itself.** Somebody who signs in
   inside the sandbox leaves that sign-in in its guest home.
 
-The host stops such a sandbox by itself at the time the Control Room signed. One
-case can pass that time with no agent on the host to stop the sandbox: the agent
-has ended for good, and the image pull that the create began still goes on 10
-minutes after the stop time. The sandbox then boots when the pull ends, and runs
-until an agent runs on the host again. See
+The host stops such a sandbox by itself at the time the Control Room signed, but
+only while its agent runs. A sandbox runs past that time when the host service
+was stopped or disabled, and when the host itself was down. It can also do so
+after the agent has ended for good: an image pull that still goes on 10 minutes
+after the stop time ends in a boot that nothing stops, until an agent runs on
+the host again. The limits are in
 [A create with no host credential](cli-enterprise.md#a-create-with-no-host-credential).
 
 ## The host lease
