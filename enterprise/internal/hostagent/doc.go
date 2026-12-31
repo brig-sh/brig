@@ -82,6 +82,17 @@
 // end and do not wait for it. The report names where the program stands, once
 // the control plane asked for that.
 //
+// Given a model of a terminal's screen (Config.newScreen), the agent also
+// connects these programs to browsers, and announces that. For each boot whose
+// program was started it dials one WebSocket to the relay on the deployment's
+// own origin, and it takes no connection itself. A terminalLink is that session:
+// it reads the output of the program at all times into a ring and the screen
+// model, which its attachments share, whether the relay is there or not. The
+// frames, the key exchange and the grants are those of internal/termwire. The
+// epoch of the last writer is in the record of the sandbox before the writer is
+// answered. The connection is closed with the boot, and nothing that ends a boot
+// waits for it: only the end of the agent does.
+//
 // An exec runs on hull, in a sandbox the agent created, under a supervisor of
 // its own (internal/execsup), started as the hidden brig host
 // exec-supervisor. Its directory is exec/<command id>/ beside the journal.

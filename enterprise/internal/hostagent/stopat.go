@@ -123,7 +123,7 @@ func (c Config) newStopper(stateDir string, logf func(string, ...any)) *stopper 
 		every: orDefault(c.contain.stopEvery, stopEvery), hold: orDefault(c.contain.stopHold, stopHold),
 		patience: stopPatience}
 	if c.terminals != nil {
-		s.end = c.terminals.end
+		s.end = c.terminals.endBoot
 	}
 	var mu sync.Mutex
 	var rt sandboxRuntime
