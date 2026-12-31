@@ -1,0 +1,1 @@
+{"audience":"relay.example.com","boot_id":"5f0c1d2e3a4b5c6d7e8f901a2b3c4d5e","connector":"a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d","issued_at":"2027-01-04T10:00:00+01:00","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","session":"0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11","type":"brig.terminal-host-connect/v1"}
