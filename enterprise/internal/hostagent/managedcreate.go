@@ -112,6 +112,34 @@ func (l *loadedSandbox) filtered() bool {
 // names a runtime binary of its own is refused, and so is an alias of a
 // profile.
 func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
+	cfg, err := o.loadConfig(req)
+	if err != nil {
+		return nil, err
+	}
+	return &loadedSandbox{
+		Sandbox: cfg.VMName,
+		Network: cfg.Network.RuntimeNet(),
+		Egress:  cfg.Egress,
+
+		NoHostCredentials: cfg.NoHostCredentials,
+		start: func() error {
+			// What brig run --detach does: the env, then the sandbox up with
+			// its agent, and nothing attached.
+			if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
+				return err
+			}
+			set, err := cfg.BuildEnv()
+			if err != nil {
+				return err
+			}
+			return cfg.EnsureAgent(set)
+		},
+	}, nil
+}
+
+// loadConfig is the load itself. A terminal_start makes it too, for a sandbox
+// that is up: see terminalSpec.
+func (o sandboxOps) loadConfig(req createRequest) (*wrap.Config, error) {
 	if o.rt == nil {
 		return nil, errors.New(noRuntime(o.rtErr).Detail)
 	}
@@ -169,25 +197,7 @@ func (o sandboxOps) load(req createRequest) (*loadedSandbox, error) {
 	if o.openStore != nil {
 		cfg.OpenStore = o.openStore
 	}
-	return &loadedSandbox{
-		Sandbox: cfg.VMName,
-		Network: cfg.Network.RuntimeNet(),
-		Egress:  cfg.Egress,
-
-		NoHostCredentials: cfg.NoHostCredentials,
-		start: func() error {
-			// What brig run --detach does: the env, then the sandbox up with
-			// its agent, and nothing attached.
-			if err := wrap.KnownPaused(cfg.Runtime, cfg.VMName); err != nil {
-				return err
-			}
-			set, err := cfg.BuildEnv()
-			if err != nil {
-				return err
-			}
-			return cfg.EnsureAgent(set)
-		},
-	}, nil
+	return cfg, nil
 }
 
 // sandboxRecord is what the agent keeps of a sandbox it created, at

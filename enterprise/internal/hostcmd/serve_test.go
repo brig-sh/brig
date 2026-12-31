@@ -96,8 +96,17 @@ func TestServeNeedsAURL(t *testing.T) {
 // The exec supervisor is reachable as a subcommand and shown nowhere: not in
 // the usage, the synopsis, the completion or the unknown-command error.
 func TestExecSupervisorIsHidden(t *testing.T) {
-	name := hostagent.ExecSupervisorCommand
-	if err := hostCmd(io.Discard, []string{name}); err == nil || !strings.Contains(err.Error(), "exec supervisor takes") {
+	checkHidden(t, hostagent.ExecSupervisorCommand, "exec supervisor takes")
+}
+
+// brig host terminal-supervisor is dispatched and hidden the same way.
+func TestTerminalSupervisorIsHidden(t *testing.T) {
+	checkHidden(t, hostagent.TerminalSupervisorCommand, "terminal supervisor takes")
+}
+
+func checkHidden(t *testing.T, name, takes string) {
+	t.Helper()
+	if err := hostCmd(io.Discard, []string{name}); err == nil || !strings.Contains(err.Error(), takes) {
 		t.Errorf("brig host %s was not dispatched: %v", name, err)
 	}
 	shown := hostUsage + Commands()[0].Synopsis + strings.Join(completeHost(nil, ""), " ") +
