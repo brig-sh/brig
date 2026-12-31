@@ -20,3 +20,22 @@ func TestAReadOnlyShareIsReadOnly(t *testing.T) {
 		t.Errorf("an ordinary run shares %+v, want its home alone", got)
 	}
 }
+
+// notHull is a runtime that is not told that a share is read-only.
+type notHull struct{ *sourceGuest }
+
+func (notHull) Kind() string { return "podman" }
+
+// A runtime that would mount it for writing gets none of it.
+func TestAReadOnlyShareNeedsHull(t *testing.T) {
+	g, _, load := claudeHost(t)
+	p := load(Options{}).Profile
+	o := Options{Workspace: t.TempDir(), ReadOnlyShares: []runtime.Share{{Host: "/h", Guest: "/etc/x"}}}
+	if _, err := Load(p, o, notHull{g}); err == nil {
+		t.Error("a runtime that ignores the flag is given a read-only share")
+	}
+	o.ReadOnlyShares = nil
+	if _, err := Load(p, o, notHull{g}); err != nil {
+		t.Errorf("a run with no such share is refused: %v", err)
+	}
+}
