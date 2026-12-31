@@ -30,6 +30,15 @@ type vectors struct {
 
 // Every case of the manifest has the answer the manifest holds: the decoded
 // value, or the refusal word.
+//
+//	statement_connect  the signature, then the decode
+//	statement_grant    the same, then the grant against the context: what the
+//	                   host knows, its clock, and the grant that is renewed
+//	statement_hello    the same, then the hello against the grant it answers
+//	key_exchange       both sides from fixed private values, each step
+//	                   compared. A refused case names the side that refuses.
+//	frame              one frame from one side, at the counter of the context
+//	frame_sequence     frames in order. Of a refused case all but the last open.
 func TestVectors(t *testing.T) {
 	v := vectors{manifest: readManifest(t), keys: map[string]*compsig.PublicKey{}, signer: newSigner(t)}
 	for name, k := range v.Keys {
