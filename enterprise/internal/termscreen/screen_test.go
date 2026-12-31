@@ -93,7 +93,7 @@ func check(t testing.TB, s *Screen) {
 			}
 		}
 	}
-	for _, b := range []*buffer{&s.main, &s.alt} {
+	for _, b := range []*buffer{&s.main, s.buffer()} {
 		if b.top < 0 || b.bottom >= s.rows || b.top > b.bottom || b.saved.x >= s.cols || b.saved.y >= s.rows || b.saved.y < 0 {
 			bad("region %d to %d, saved cursor %d,%d", b.top, b.bottom, b.saved.x, b.saved.y)
 		}
@@ -192,6 +192,8 @@ func TestText(t *testing.T) {
 
 		{"line drawing", "\x1b(0lqk\x1b(Bq", "┌─┐q", 4, 0},
 		{"line drawing in G1", "\x1b)0q\x0eq~ \x0fq", "q─· q", 5, 0},
+
+		{"line drawing after half a character", "\x1b(0\xe2q\x1b(B\xe2q", "�─�q", 4, 0},
 
 		{"SCOSC", "ab\x1b[scd\x1b[uX", "abXd", 3, 0},
 		{"DECRC with nothing saved", "ab\x1b8X", "Xb", 1, 0},

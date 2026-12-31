@@ -76,3 +76,12 @@ func BenchmarkWriteHostile(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkSnapshot(b *testing.B) {
+	s := New(120, 40)
+	s.Write(colorOutput())
+	b.ReportAllocs()
+	for b.Loop() {
+		s.Snapshot()
+	}
+}
