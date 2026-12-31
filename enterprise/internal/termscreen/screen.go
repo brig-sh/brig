@@ -21,15 +21,29 @@ const (
 	maxKeys = 16
 )
 
-// tabStops has one bit for each column.
+// tabStops has one bit for each column. The stops that a resize to fewer columns
+// takes off the screen stay, as they do in xterm.js.
 type tabStops [(maxCols + 63) / 64]uint64
 
 func (t *tabStops) set(x int)   { t[x/64] |= 1 << (x % 64) }
 func (t *tabStops) unset(x int) { t[x/64] &^= 1 << (x % 64) }
 
-// setDefault puts a stop at every eighth column of [from, to).
-func (t *tabStops) setDefault(from, to int) {
-	for x := max(8, (from+7)/8*8); x < to; x += 8 {
+func (t *tabStops) has(x int) bool { return t[x/64]>>(x%64)&1 != 0 }
+
+// reset leaves a stop at every eighth column.
+func (t *tabStops) reset(cols int) {
+	*t = tabStops{}
+	t.resize(cols)
+}
+
+// resize is what xterm.js does for a new size, when only the rows change too: it
+// puts a stop at every eighth column after the last one on the screen. If the
+// program took all away, that is every eighth of the line.
+func (t *tabStops) resize(cols int) {
+	if t.has(cols) {
+		return
+	}
+	for x := t.previous(cols); x < cols; x += 8 {
 		t.set(x)
 	}
 }
@@ -111,6 +125,7 @@ type buffer struct {
 	top, bottom int
 	saved       cursor
 	keys        keys
+	tabs        tabStops
 }
 
 // The mouse modes. The three that say what is reported replace each other, and
@@ -144,7 +159,6 @@ type Screen struct {
 	// nothing while it is not, and it is cleared each time it is entered.
 	onAlt   bool
 	modes   modes
-	tabs    tabStops
 	history history
 
 	parser  parser
@@ -193,13 +207,13 @@ func (Screen) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "[terminal 
 func (s *Screen) reset() {
 	s.onAlt = false
 	s.cursor, s.modes = cursor{}, modes{}
-	s.tabs = tabStops{}
-	s.tabs.setDefault(0, s.cols)
 	s.history.clear()
 	s.main.reset(s.rows, 0)
+	s.main.tabs.reset(s.cols)
+	s.alt.tabs.reset(s.cols)
 }
 
-// reset clears the buffer and all that belongs to it.
+// reset clears the buffer and all that belongs to it but the tab stops.
 func (b *buffer) reset(rows int, bg color) {
 	for _, l := range b.rows {
 		l.clear(bg)
@@ -242,6 +256,8 @@ func (s *Screen) Resize(cols, rows uint16) {
 		s.alt.rows = blankLines(r)
 	}
 	s.rows = r
+	s.main.tabs.resize(c)
+	s.alt.tabs.resize(c)
 }
 
 func (s *Screen) setCols(cols int) {
@@ -258,13 +274,6 @@ func (s *Screen) setCols(cols int) {
 		s.cursor.x++
 	}
 	s.cursor.x = min(s.cursor.x, cols-1)
-	if cols > s.cols {
-		s.tabs.setDefault(s.cols, cols)
-	} else {
-		for x := cols; x < s.cols; x++ {
-			s.tabs.unset(x)
-		}
-	}
 	s.cols = cols
 }
 

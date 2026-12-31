@@ -29,9 +29,11 @@
 // to U+009F, as xterm takes it. Where terminals differ, the model does as
 // xterm.js does, as that draws the snapshot:
 //
-//   - Each buffer has its own scroll region, saved cursor and stack of kitty
-//     keyboard flags. The alternate screen is cleared when it is entered, by 47
-//     too, and nothing of it is kept while the main one is shown.
+//   - Each buffer has its own scroll region, saved cursor, tab stops and stack of
+//     kitty keyboard flags. The alternate screen is cleared when it is entered,
+//     by 47 too, and nothing of it is kept while the main one is shown.
+//   - A resize puts a tab stop at every eighth column after the last one, if only
+//     the rows change too, and keeps those that it takes off the screen.
 //   - A line that leaves the main screen at the top goes above it when the
 //     scroll region starts there, even if the region ends before the last row.
 //     SU and DL do not move lines there.
@@ -88,9 +90,11 @@
 // is shown, and what is not ASCII, which becomes '?'. The last two happen only
 // to a screen of more than 250,000 cells. The largest screen always fits.
 //
-// A snapshot of its own snapshot is the same bytes. It does not say that the
-// output ended inside a sequence or a character. If it did, a terminal that gets
-// the output from there on after the snapshot shows the rest as text.
+// A snapshot of its own snapshot is the same bytes. It does not hold the tab
+// stops to the right of the screen, which no sequence can set, so they are gone
+// if the terminal gets wider later. It does not say that the output ended inside
+// a sequence or a character. If it did, a terminal that gets the output from
+// there on after the snapshot shows the rest as text.
 //
 // # Queries
 //

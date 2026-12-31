@@ -101,7 +101,7 @@ func (s *Screen) screens(w *writer, d detail) {
 			mainDetail = noAttrs
 		}
 		w.rows(s.main.rows, mainDetail)
-		w.tabs(&s.tabs)
+		w.tabs(&s.main.tabs)
 		w.saved(&s.main)
 		w.region(&s.main, s.rows)
 		w.keys(&s.main.keys)
@@ -116,7 +116,7 @@ func (s *Screen) screens(w *writer, d detail) {
 		d = noMarks
 	}
 	w.rows(shown.rows, d)
-	w.tabs(&s.tabs)
+	w.tabs(&shown.tabs)
 	w.saved(shown)
 	w.region(shown, s.rows)
 	w.keys(&shown.keys)
@@ -259,10 +259,13 @@ func (w *writer) pend(l *line, d detail) {
 	w.cell(l, c, d)
 }
 
+// tabs writes all stops on the screen, the default ones too: a terminal that was
+// used before can have others, and one that has a single set for both screens has
+// those of the main one when the alternate one is entered.
 func (w *writer) tabs(t *tabStops) {
 	w.add("\x1b[3g")
 	for x := range w.cols {
-		if t[x/64]>>(x%64)&1 != 0 {
+		if t.has(x) {
 			w.csi("", x+1, "G\x1bH")
 		}
 	}
