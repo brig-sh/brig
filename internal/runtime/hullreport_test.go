@@ -260,3 +260,39 @@ func TestVersionIsNotHeldByAChildOfHull(t *testing.T) {
 		t.Errorf("the question took %v", took)
 	}
 }
+
+// Only a hull that says so passes the signals on. One whose report cannot be read
+// is an error, and an upgrade in place is seen, as nothing is kept.
+func TestExecTTYSignals(t *testing.T) {
+	for name, c := range map[string]struct {
+		doc      string
+		exit     int
+		want, ok bool
+	}{
+		"the key is true":      {`{"version": "v0.3.4", "capabilities": {"exec": {"ttySignals": true}}}`, 0, true, true},
+		"the key is false":     {`{"version": "v0.3.4", "capabilities": {"exec": {"ttySignals": false}}}`, 0, false, true},
+		"another key":          {`{"version": "v0.3.4", "capabilities": {"exec": {"other": true}}}`, 0, false, true},
+		"no exec section":      {`{"version": "v0.3.3", "capabilities": {"run": {"hostname": true}}}`, 0, false, true},
+		"no capabilities":      {`{"version": "v0.1.0"}`, 0, false, true},
+		"not the document":     {`hull v0.3.4`, 0, false, false},
+		"a command that fails": {`{"version": "v0.3.4", "capabilities": {"exec": {"ttySignals": true}}}`, 1, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, _ := reportHull(t, c.doc, c.exit, "")
+			if got, err := ExecTTYSignals(bin); got != c.want || (err == nil) != c.ok {
+				t.Errorf("ExecTTYSignals = %v, %v, want %v, read %v", got, err, c.want, c.ok)
+			}
+		})
+	}
+	old, _ := reportHull(t, `{"version": "v0.3.3"}`, 0, "")
+	newer, _ := reportHull(t, `{"version": "v0.3.4", "capabilities": {"exec": {"ttySignals": true}}}`, 0, "")
+	if got, _ := ExecTTYSignals(old); got {
+		t.Error("the old hull says that it passes signals on")
+	}
+	if err := os.Rename(newer, old); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ExecTTYSignals(old); !got {
+		t.Errorf("after an upgrade in place it says no (%v)", err)
+	}
+}

@@ -203,11 +203,13 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.cfg.serve, s.cfg.out = true, s.out
 	// A runtime the managed agent serves.
 	s.cfg.runtime = ofKind(s.cfg.runtime, "hull")
+	// What is announced goes by the system: see hostFacts.servesTerminal.
+	s.cfg.facts = func() factReaders { return fakeFactReaders("linux", "amd64", "", "") }
 	return s
 }
 
 // managedPollBody is the body of every poll a managed host sends.
-const managedPollBody = `{"wait_s":25,"capabilities":["sandbox_policy"]}`
+const managedPollBody = `{"wait_s":25,"capabilities":["sandbox_policy","terminal_v1"]}`
 
 // agentRun is one agent running: done is closed when it ended, and err is
 // then what it returned.

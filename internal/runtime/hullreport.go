@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os/exec"
 	"sync"
 	"time"
@@ -24,6 +25,14 @@ type runReport struct {
 	Hostname bool `json:"hostname"`
 }
 
+// execReport is what a hull says its exec does, as `hull version --json` prints
+// it under capabilities.exec. A key this hull does not print reads as false.
+type execReport struct {
+	// TTYSignals is whether `hull exec -t` passes a SIGHUP and a SIGTERM to the
+	// command, and then exits with the command's status.
+	TTYSignals bool `json:"ttySignals"`
+}
+
 // budgetReport is which resource budgets a hull says a sandbox it boots
 // has enforced, as `hull version --json` would print it under
 // capabilities.budgets. No hull prints the section yet. A key this hull does
@@ -42,6 +51,7 @@ type hullReport struct {
 	Gateway *gatewayReport `json:"gateway"`
 	Run     *runReport     `json:"run"`
 	Budgets *budgetReport  `json:"budgets"`
+	Exec    *execReport    `json:"exec"`
 }
 
 // hullReports holds what each hull binary answered: a *hullReport, empty for
@@ -117,12 +127,37 @@ func budgetReportOf(bin string) (*budgetReport, bool) {
 	return r.Budgets, true
 }
 
+// ExecTTYSignals reports whether the hull at bin says that `hull exec -t` passes
+// a SIGHUP and a SIGTERM to the command and exits with its status. A hull older
+// than that key does not say so. An error is a report that could not be read,
+// which says nothing of the hull.
+//
+// Like Version, it takes the path and asks each time. Its caller is the host
+// agent, which outlives an upgrade of hull in place, where a kept answer would
+// be that of the hull before.
+func ExecTTYSignals(bin string) (bool, error) {
+	r, ok := askHullReport(bin, runReportTimeout)
+	if !ok {
+		return false, errors.New("the capability report of hull could not be read")
+	}
+	return r.Exec != nil && r.Exec.TTYSignals, nil
+}
+
 // hullReportWithin asks the hull at bin for its capabilities once, and keeps
 // the answer. False is a hull brig could not read an answer from in time.
 func hullReportWithin(bin string, wait time.Duration) (*hullReport, bool) {
 	if v, ok := hullReports.Load(bin); ok {
 		return v.(*hullReport), true
 	}
+	r, ok := askHullReport(bin, wait)
+	if ok {
+		hullReports.Store(bin, r)
+	}
+	return r, ok
+}
+
+// askHullReport is hullReportWithin with nothing kept.
+func askHullReport(bin string, wait time.Duration) (*hullReport, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "version", "--json")
@@ -150,7 +185,6 @@ func hullReportWithin(bin string, wait time.Duration) (*hullReport, bool) {
 	if r == nil {
 		r = &hullReport{}
 	}
-	hullReports.Store(bin, r)
 	return r, true
 }
 

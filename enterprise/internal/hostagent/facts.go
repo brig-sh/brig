@@ -33,6 +33,8 @@ type factReaders struct {
 	osVersion func() string
 	// runtimeVersion is what the runtime binary at bin prints for --version.
 	runtimeVersion func(bin string) (string, error)
+	// ttySignals is brigruntime.ExecTTYSignals. It is asked on macOS alone.
+	ttySignals func(bin string) (bool, error)
 }
 
 func hostFactReaders() factReaders {
@@ -44,6 +46,7 @@ func hostFactReaders() factReaders {
 		memory:         physicalMemory,
 		osVersion:      osVersion,
 		runtimeVersion: brigruntime.Version,
+		ttySignals:     brigruntime.ExecTTYSignals,
 	}
 }
 
@@ -72,12 +75,17 @@ type runtimeBinary struct {
 type hostFacts struct {
 	readers factReaders
 	rt      sandboxRuntime // the runtime the agent found, or nil
+	// first, when set, is closed by watch once the first probe is over.
+	first chan struct{}
 
 	mu      sync.Mutex
-	version string        // the runtime's version, or "" when none was read
-	asked   runtimeBinary // the binary last asked
-	askedAt time.Time     // when; zero before the first time
-	retry   time.Duration // the wait after a failed probe, or 0 after one that answered
+	version string // the runtime's version, or "" when none was read
+	// ttySignals is whether the runtime says that it passes the signals of a
+	// terminal on: see servesTerminal.
+	ttySignals bool
+	asked      runtimeBinary // the binary last asked
+	askedAt    time.Time     // when; zero before the first time
+	retry      time.Duration // the wait after a failed probe, or 0 after one that answered
 }
 
 // binary is the runtime's binary when it may be run. Only an absolute path is:
@@ -90,11 +98,11 @@ func (h *hostFacts) binary() (string, bool) {
 	return named.Bin(), true
 }
 
-// refresh asks the runtime for its version when it was never asked, when
-// versionRefresh has passed, or when the binary's path, size or modification
-// time changed. A probe that fails leaves the version of an unchanged binary as
-// it was, and is tried again sooner, from versionRetry on. It waits for the
-// answer.
+// refresh asks the runtime for its version, and on macOS for ttySignals, when
+// it was never asked, when versionRefresh has passed, or when the binary's
+// path, size or modification time changed. A probe that fails leaves what an
+// unchanged binary said as it was, and is tried again sooner, from
+// versionRetry on. It waits for the answer.
 func (h *hostFacts) refresh(now time.Time) {
 	bin, ok := h.binary()
 	if !ok {
@@ -115,35 +123,74 @@ func (h *hostFacts) refresh(now time.Time) {
 		return
 	}
 	if seen != h.asked {
-		h.version, h.retry = "", 0 // they were another binary's
+		h.version, h.ttySignals, h.retry = "", false, 0 // they were another binary's
 	}
 	h.asked, h.askedAt = seen, now
 	h.mu.Unlock()
 	out, err := h.readers.runtimeVersion(bin)
+	var signals bool
+	var signalsErr error
+	if err == nil && h.readers.os == "darwin" {
+		signals, signalsErr = h.readers.ttySignals(bin)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	failed := min(max(2*h.retry, versionRetry), versionRefresh)
 	if err != nil {
 		// A loaded host can time a probe out, which says nothing new about
 		// the binary.
-		h.retry = min(max(2*h.retry, versionRetry), versionRefresh)
+		h.retry = failed
 		return
 	}
 	// Only the version word is kept, never the rest of the output.
 	h.version, h.retry = brigruntime.VersionToken(out), 0
+	if signalsErr != nil {
+		h.retry = failed
+		return
+	}
+	h.ttySignals = signals
 }
 
 // watch refreshes at once and then each interval, until ctx ends.
 func (h *hostFacts) watch(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
-	for {
-		h.refresh(time.Now())
+	h.refresh(time.Now())
+	if h.first != nil {
+		close(h.first)
+	}
+	for ; ; h.refresh(time.Now()) {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
 	}
+}
+
+// servesTerminal reports whether the hull of this host can serve a terminal. On
+// macOS it takes a hull that says it passes the signals of an end on:
+// capabilities.exec.ttySignals of its `version --json`. An earlier one dies of
+// the signal, so no terminal_end could be confirmed. A report that cannot be read
+// counts as no. hull on Linux passes them on in every release, and has no such
+// key to say so.
+//
+// It goes by what the last refresh read, so a hull that is replaced under the
+// agent counts from the next one on. It starts no process, and waits only for the
+// first probe, which is bounded: a command that is delivered as the agent starts
+// must not be refused for a question that nobody has asked yet.
+func (h *hostFacts) servesTerminal(ctx context.Context) bool {
+	if h.readers.os != "darwin" {
+		return true
+	}
+	select {
+	case <-h.first:
+	case <-ctx.Done():
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ttySignals
 }
 
 // read gathers the facts of this host and of its runtime. It starts no
