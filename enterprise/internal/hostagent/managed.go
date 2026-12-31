@@ -97,7 +97,9 @@ type managedResult struct {
 // also names the policy the sandbox runs under, as the statement named it,
 // and a version 1 one the boot id. A create refused for its policy carries
 // failurePolicyNotLoaded; a version 1 one can carry another word of
-// managedcreate.go. An exec that ran carries its ExecOutput.
+// managedcreate.go. An exec that ran carries its ExecOutput. A confirmed
+// terminal_start or terminal_end names the boot, the session and the generation,
+// and one that is not carries a word of managedterminal.go.
 type managedRecord struct {
 	Op             string `json:"op"`
 	Sandbox        string `json:"sandbox"`
@@ -106,6 +108,8 @@ type managedRecord struct {
 	PolicyRevision int64  `json:"policy_revision,omitempty"`
 	PolicyDigest   string `json:"policy_digest,omitempty"`
 	BootID         string `json:"boot_id,omitempty"`
+	Session        string `json:"session,omitempty"`
+	Generation     int64  `json:"generation,omitempty"`
 	Failure        string `json:"failure,omitempty"`
 	*ExecOutput
 }
@@ -181,6 +185,12 @@ type managedCommander struct {
 	supervisor func(dir, sandbox string) ([]string, error)
 	// outputPace is the cadence of the output of a running exec.
 	outputPace outputPace
+	// terminal resolves what a terminal_start runs in the sandbox of a record,
+	// given its guest home and the directory of its supervisor, without starting
+	// it. It is nil on a host that cannot serve a terminal.
+	terminal func(rec sandboxRecord, home, dir string) (terminalExec, error)
+	// terminals are the directories of those programs.
+	terminals *terminals
 
 	locks keyedLocks
 	// hostMu runs one host command at a time: host's nonce store reads and
@@ -634,6 +644,11 @@ func (m *managedCommander) run(ctx context.Context) {
 			pruned = now
 			if err := m.journal.prune(now); err != nil {
 				m.logf("could not prune the managed command journal: %s", cleanReason(err))
+			}
+			if m.terminals != nil {
+				if err := m.terminals.prune(m.host.stateDir); err != nil {
+					m.logf("could not prune the state of ended interactive programs: %s", cleanReason(err))
+				}
 			}
 		}
 		if !m.permitted() {
@@ -1135,6 +1150,18 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			m.logf("managed command %s: exec in %s, left for the next agent because this one is stopping", id, cmd.Sandbox)
 			return
 		}
+	case m.terminal != nil && cmd.TerminalStart != nil, m.terminal != nil && cmd.TerminalEnd != nil:
+		// Before the cases below judge its not_after too: a repeat of a start is
+		// answered with what it made, however late. The record of the sandbox
+		// says what was accepted, so the journal holds only the answer.
+		run := m.startTerminal
+		if cmd.TerminalEnd != nil {
+			run = m.finishTerminal
+		}
+		var answered bool
+		if res, answered = run(ctx, cmd, record, unlock); !answered {
+			return
+		}
 	case seen && cmd.Kind == hoststmt.ManagedCreate:
 		// Accepted, and never done: the agent died first, the request for its
 		// lease had no answer, or the gate closed before its boot. The runtime
@@ -1282,6 +1309,7 @@ func (m *managedCommander) act(ctx context.Context, cmd hoststmt.ManagedCommand,
 		last = func() string { return m.stillGone(cmd.Sandbox) }
 	}
 	m.stopExecs(cmd.Sandbox)
+	m.endTerminalOf(cmd.Sandbox)
 	var rb readBack
 	if cmd.Kind == hoststmt.ManagedStop {
 		rb = m.stop(cmd.Sandbox, last)
