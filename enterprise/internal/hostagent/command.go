@@ -68,6 +68,9 @@ type resultRecord struct {
 // signature check it booted under, which the report carries to the Control Room.
 type bootInfo struct {
 	BootedAt time.Time
+	// NoHostCredentials is brig's mark that the sandbox holds no credential of
+	// this host.
+	NoHostCredentials bool
 	// Home is the guest home of that boot, or, with BootedAt zero, of one that
 	// brig has begun. Empty when an older brig booted it. It never leaves the
 	// host.
@@ -474,6 +477,7 @@ func bootRecords() map[string]bootInfo {
 			VerificationOutcome: rec.Image.Verification.Outcome,
 			VerificationMode:    rec.Image.Verification.Mode,
 			Relaxation:          rec.Relaxation,
+			NoHostCredentials:   rec.NoHostCredentials,
 		}
 	}
 	return out

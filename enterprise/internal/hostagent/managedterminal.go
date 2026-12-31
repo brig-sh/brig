@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
@@ -112,6 +113,13 @@ func (m *managedCommander) madeStart(cmd hoststmt.ManagedCommand) (bool, error) 
 // start can come under another command id, and after the journal has forgotten
 // the first.
 func (m *managedCommander) startTerminal(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, unlock func()) (res managedResult, answered bool) {
+	return m.startProgram(ctx, cmd, record, unlock, false)
+}
+
+// startProgram is startTerminal. checked says that the guest was asked whether a
+// native sign-in stays in it, which is done without the lock: all that comes
+// before is then judged again.
+func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.ManagedCommand, record managedRecord, unlock func(), checked bool) (res managedResult, answered bool) {
 	a := cmd.TerminalStart
 	rec, refusal, err := m.terminalBoot(cmd, a.BootID)
 	if err != nil {
@@ -162,8 +170,26 @@ func (m *managedCommander) startTerminal(ctx context.Context, cmd hoststmt.Manag
 	if a.Workspace != hoststmt.ManagedWorkspaceEmpty {
 		return (&terminalRefusal{failureWorkspaceNotReady, "no workspace was prepared, and this version of brig prepares none; nothing was started"}).answer(record), true
 	}
-	if a.Auth != hoststmt.ManagedAuthNone {
-		return (&terminalRefusal{failureAuthNotIsolated, "this version of brig has no isolated sign-in for the program; nothing was started"}).answer(record), true
+	if want.native() {
+		why := m.nativeRefusal(rec)
+		if why == "" && !checked {
+			// A stop or a kill does not wait for the guest's answer.
+			unlock()
+			if why = m.checkGuest(ctx, rec); why == "" {
+				relock := sync.OnceFunc(m.locks.lock(cmd.Sandbox))
+				defer relock()
+				if !m.permitted() {
+					return m.leaveTerminal(cmd, "the managed lease no longer allows it", nil)
+				}
+				return m.startProgram(ctx, cmd, record, relock, true)
+			}
+			if m.signalled() || ctx.Err() != nil {
+				return m.leaveTerminal(cmd, "the agent is stopping", nil)
+			}
+		}
+		if why != "" {
+			return (&terminalRefusal{failureAuthNotIsolated, why}).answer(record), true
+		}
 	}
 	if m.signalled() || ctx.Err() != nil {
 		return m.leaveTerminal(cmd, "the agent is stopping", nil)
