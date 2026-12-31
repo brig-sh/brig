@@ -74,6 +74,12 @@ type Config struct {
 	boots func() map[string]bootInfo
 	// facts reads the facts of the host; the default is hostFactReaders.
 	facts func() factReaders
+	// newScreen makes the model of a terminal for the terminal connections of
+	// brig host serve. While it is nil, which is the default, the agent opens
+	// none and announces none.
+	newScreen func(cols, rows uint16) screen
+	// terminalPace is the cadence of those connections.
+	terminalPace terminalPace
 	// endRoute ends a relaxed route of a sandbox; the default asks the
 	// credential broker of this host.
 	endRoute func(sandbox, route string) error
@@ -335,6 +341,7 @@ func (c Config) run(ctx context.Context) error {
 	// Before the gate is judged, and until the last command is done: see
 	// stopper.
 	c.terminals = newTerminals(stateDir, logf)
+	c.terminals.links = c.newTerminalLinks(c.terminals)
 	s := c.newStopper(stateDir, logf)
 	c.stopper = s
 	sctx, stopStopper := context.WithCancel(context.WithoutCancel(ctx))
@@ -453,7 +460,14 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	}
 	// The loop decides when the agent ends; a command in flight is let finish so
 	// its journal line and result are not cut off half written.
-	defer func() { stopCommands(); <-commandsDone }()
+	defer func() {
+		if c.terminals != nil {
+			c.terminals.links.endAll()
+			defer c.terminals.links.wait()
+		}
+		stopCommands()
+		<-commandsDone
+	}()
 	rx := &relaxer{leases: g.Leases, rt: rt, journal: files.Relaxations, logf: logf, journaled: view.RunningRelaxations,
 		routes: &routeEnder{leases: g.Leases, booted: view.RelaxedBoots, up: view.Up, end: c.endRoute, logf: logf}}
 	return c.end(c.loop(ctx, stateDir, g, p, rs, filter, c.renewer(stateDir, g.Leases, logf), ml, rx, logf))
@@ -537,8 +551,10 @@ func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, r
 		}
 		mc.host.revoke = func(sandbox, issuedBy string) readBack {
 			mc.endTerminalOf(sandbox)
+			defer mc.noteTerminalClosed(sandbox)
 			return revoke(sandbox, issuedBy)
 		}
+		c.serveTerminals(p, mc, logf)
 	}
 	mc.host.created = mc.runsUnrecorded
 	ml.onRefused = func() {
@@ -551,6 +567,21 @@ func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, r
 		}
 	}
 	return mc
+}
+
+// serveTerminals lets the agent open terminal connections, when it has a screen
+// model for them and a way to the relay.
+func (c Config) serveTerminals(p pass, mc *managedCommander, logf func(string, ...any)) {
+	if c.terminals.links == nil || mc.terminal == nil {
+		return
+	}
+	relay, err := newTerminalRelay(c.Deployment, p.rec.HostKey, c.HTTPClient)
+	if err != nil {
+		logf("no terminal connections: %s", cleanReason(err))
+		return
+	}
+	c.terminals.links.serve(terminalHost{connector: p.rec.ConnectorID, pub: p.pub, signer: p.signer, relay: relay,
+		records: mc.records, change: mc.changeTerminal})
 }
 
 // newCommander builds the commander of brig.host-command/v0 statements, for a
@@ -745,8 +776,12 @@ func (c Config) loop(ctx context.Context, stateDir string, g gate, p pass, rs *r
 		// One read of the journal and the boot records and one listing of the
 		// runtime a tick; the filter, the liveness, the report and the snapshot
 		// all use it.
+		looked := time.Now()
 		rs.view.refresh()
 		filter.refresh(rs.view.Mine())
+		if managed && c.terminals != nil {
+			c.terminals.links.sync(rs.view, looked, c.terminals.starting)
+		}
 		live := len(rs.view.Running()) > 0
 		open := true
 		if managed {

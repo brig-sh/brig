@@ -39,6 +39,23 @@ type terminalRecord struct {
 	Generation int64 `json:"generation"`
 	// Starts are the starts accepted, the last one last.
 	Starts []terminalStart `json:"starts"`
+	// Epoch and Writer are of the last attachment that was let type. They are
+	// here before it is, so that an agent that starts again does not take an
+	// earlier writer's grant once more.
+	Epoch  uint64 `json:"epoch,omitempty"`
+	Writer string `json:"writer,omitempty"`
+	// Size is the last one that a browser gave the program, or nil.
+	Size *terminalSize `json:"size,omitempty"`
+	// Closed is a session whose credentials were revoked while its sandbox went
+	// on. It has no terminal connection until the next start is accepted.
+	Closed bool `json:"closed,omitempty"`
+}
+
+// terminalSize is a size of the terminal of a generation.
+type terminalSize struct {
+	Generation int64 `json:"generation"`
+	Cols       int64 `json:"cols"`
+	Rows       int64 `json:"rows"`
 }
 
 // terminalStart is one accepted start and its args. It holds no command line and
@@ -88,6 +105,8 @@ type terminals struct {
 	logf func(string, ...any)
 	// wake has a value once a terminal changed since the last report.
 	wake chan struct{}
+	// links are the terminal connections of the programs, or nil.
+	links *terminalLinks
 
 	mu sync.Mutex
 	// launching are the starts in progress, by boot id: from before their
@@ -135,6 +154,7 @@ func (t *terminals) begin(boot, start string) (ended func() bool, done func()) {
 	t.mu.Lock()
 	t.launching[boot] = l
 	t.mu.Unlock()
+	t.links.allow(boot)
 	t.changed()
 	return func() bool {
 			t.mu.Lock()
@@ -156,6 +176,20 @@ func (t *terminals) launches(boot, start string) bool {
 	defer t.mu.Unlock()
 	l := t.launching[boot]
 	return l != nil && l.start == start
+}
+
+// starting reports whether any start of boot is in progress.
+func (t *terminals) starting(boot string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.launching[boot] != nil
+}
+
+// endBoot is end for a boot that is over, with the terminal connection of it.
+// That is not waited for either.
+func (t *terminals) endBoot(boot string) {
+	t.links.end(boot)
+	t.end(boot)
 }
 
 // end tells the program of boot to end, and does not wait for it: the caller
@@ -186,6 +220,7 @@ func (t *terminals) endAll(stateDir, connector string) {
 	t.refused = true
 	boots := slices.Collect(maps.Keys(t.launching))
 	t.mu.Unlock()
+	t.links.endAll()
 	// Before the records: a start writes its record first.
 	found, err := t.boots()
 	if err != nil {
