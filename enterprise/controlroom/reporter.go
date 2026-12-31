@@ -5,9 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -113,6 +113,7 @@ type Reporter struct {
 	lastSnapshotAt time.Time // when it was sent
 	takesHostFacts bool      // the last snapshot's answer announced them
 	lastHostFacts  string    // the last host facts sent, encoded; not kept in State
+	takesTerminal  bool      // the last snapshot's answer announced CapabilitySandboxTerminal
 }
 
 // Stats is what the reporter did.
@@ -320,17 +321,30 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 	if !ok {
 		return nil
 	}
+	r.mu.Lock()
+	takesTerminal := r.takesTerminal
+	r.mu.Unlock()
 	var kept []Sandbox
+	var terminals bool
 	for _, s := range sb {
 		if ValidName(s.Sandbox) {
 			if s.Runtime == "" {
 				s.Runtime = r.Runtime
 			}
+			if !takesTerminal {
+				s.Terminal = nil
+			}
+			terminals = terminals || s.Terminal != nil
 			kept = append(kept, s)
 		}
 	}
 	sort.Slice(kept, func(i, j int) bool { return kept[i].Sandbox < kept[j].Sandbox })
-	key := fmt.Sprint(kept)
+	// Encoded, as a terminal is compared by what it says and not by where it is.
+	compared, err := json.Marshal(kept)
+	if err != nil {
+		return err
+	}
+	key := string(compared)
 	r.mu.Lock()
 	takes := r.takesHostFacts && r.HostFacts != nil
 	// Facts never sent do not wait for the next repeat.
@@ -354,7 +368,7 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 			host = &f
 		}
 	}
-	announced, err := r.Client.reportHostSnapshot(ctx, kept, host)
+	answer, err := r.Client.reportHostSnapshot(ctx, kept, host)
 	if err != nil {
 		if host != nil {
 			// The control plane may have gone back to a version that refuses
@@ -368,12 +382,22 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 			r.lastHostFacts = ""
 			r.mu.Unlock()
 		}
+		if terminals && refusesReport(err) {
+			// One that went back to a version without the key refuses the report
+			// with a 4xx. After any other failure the key stays: without it, the
+			// next report would leave out programs that still run. The next
+			// report does not wait for a repeat, so a control plane that still
+			// takes the key gets it soon.
+			r.mu.Lock()
+			r.takesTerminal, r.lastSnapshot = false, ""
+			r.mu.Unlock()
+		}
 		return err
 	}
 	r.mu.Lock()
-	r.takesHostFacts = announced
+	r.takesHostFacts, r.takesTerminal = answer.hostFacts, answer.terminal
 	switch {
-	case !announced:
+	case !answer.hostFacts:
 		// One that asks again, as after a rollback, may hold none.
 		r.lastHostFacts = ""
 	case host != nil:
@@ -383,6 +407,14 @@ func (r *Reporter) reportSnapshot(ctx context.Context, now time.Time) error {
 	r.stats.Sandboxes += len(kept)
 	r.mu.Unlock()
 	return nil
+}
+
+// refusesReport reports whether err is the control plane's refusal of a report as
+// it is. A 429 asks for the same report later. A 5xx, and no answer at all, say
+// nothing of it.
+func refusesReport(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.Status >= 400 && se.Status <= 499 && se.Status != http.StatusTooManyRequests
 }
 
 // pending is one event with where its line ends in its file.
