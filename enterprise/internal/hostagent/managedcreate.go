@@ -30,6 +30,10 @@ import (
 // one a managed sandbox may not run under.
 const failurePolicyNotLoaded = "policy_not_loaded"
 
+// errStopAtPassed ends the start of a version 1 create that is still going on
+// at its stop time.
+var errStopAtPassed = errors.New("the stop_at of the create passed")
+
 // linkLocalDeny is the rule every managed sandbox's egress carries, added by
 // the agent after whatever the policy says: the gateway the sandbox gets
 // refuses the link-local range whatever the policy allows.
@@ -185,7 +189,16 @@ type sandboxRecord struct {
 	// the sandbox as running before any of that, so only a record with this
 	// mark lets a create be confirmed.
 	Started bool `json:"started,omitempty"`
+	// BootID and StopAt are of a version 1 create alone, and are on disk
+	// before its boot. BootID names the one boot the create makes. StopAt is
+	// when this host stops the sandbox by itself, as the signed statement says:
+	// see stopper, which reads it from here.
+	BootID string    `json:"boot_id,omitempty"`
+	StopAt time.Time `json:"stop_at,omitzero"`
 }
+
+// interactive reports whether a version 1 create made the record.
+func (r sandboxRecord) interactive() bool { return r.BootID != "" }
 
 // maxSandboxRecord bounds a record read. A lease is a few kilobytes even with
 // every policy it may carry.
