@@ -36,6 +36,8 @@
 //     scroll region starts there, even if the region ends before the last row.
 //     SU and DL do not move lines there.
 //   - A cursor that DECSC saves in a full line does not wrap after DECRC.
+//   - DECSC saves DECAWM too, and DECRC sets it, as in the betas of xterm.js 6.1
+//     but not in 6.0. DECSTR leaves the character sets, DECOM and DECAWM saved.
 //   - Of the mouse modes 1000, 1002 and 1003, the last one set holds, and a
 //     reset of any switches the mouse off.
 //

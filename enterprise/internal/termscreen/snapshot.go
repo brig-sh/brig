@@ -129,7 +129,7 @@ func (s *Screen) screens(w *writer, d detail) {
 	w.prints(s.cursor)
 	w.mode("", 4, s.modes.insert)
 	w.mode("", 20, s.modes.newline)
-	w.mode("?", 7, !s.modes.noWrap)
+	w.mode("?", 7, !s.cursor.noWrap)
 	w.mode("?", 25, !s.modes.hidden)
 }
 
@@ -269,12 +269,18 @@ func (w *writer) tabs(t *tabStops) {
 }
 
 // saved makes the terminal save the cursor that b holds, and undoes what that
-// took. The scroll region is the whole screen, so every row can be reached.
+// took. The scroll region is the whole screen, so every row can be reached, and
+// lines wrap, as what comes after it may need that.
 func (w *writer) saved(b *buffer) {
 	c := b.saved
 	w.position(c, &buffer{})
 	w.prints(c)
-	w.add("\x1b7\x1b[?6l" + plainText)
+	if c.noWrap {
+		w.add("\x1b[?7l\x1b7\x1b[?7h")
+	} else {
+		w.add("\x1b7")
+	}
+	w.add("\x1b[?6l" + plainText)
 	w.pen = attr{}
 }
 

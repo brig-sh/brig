@@ -68,7 +68,7 @@ func (s *Screen) reportMode(mode int) {
 		case 6:
 			on = s.cursor.origin
 		case 7:
-			on = !m.noWrap
+			on = !s.cursor.noWrap
 		case 25:
 			on = !m.hidden
 		case 47, 1047, 1049:
