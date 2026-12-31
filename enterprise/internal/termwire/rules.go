@@ -13,6 +13,8 @@ type Rules struct {
 	writer    bool
 	resumed   bool
 	lastInput uint64
+	// refused is the first refusal, as in Opener.
+	refused error
 }
 
 // NewRules returns the rules of the attachment that g, its first grant, opens.
@@ -30,10 +32,18 @@ func NewRules(g hoststmt.TerminalGrant) *Rules {
 //	not_writer      an input, resize, signal or diff_request needs a write grant
 //	duplicate_input the number of an input is higher than the last accepted one
 //
-// A refusal ends the attachment. An input is applied at most once: a browser
+// The first refusal ends the attachment: every later call gives the same one,
+// whatever it is handed. An input is applied at most once: a browser
 // that connects again never sends old input again, and this holds one that
 // does. A number may be left out.
 func (r *Rules) Check(f Frame) error {
+	if r.refused == nil {
+		r.refused = r.check(f)
+	}
+	return r.refused
+}
+
+func (r *Rules) check(f Frame) error {
 	typ := f.Header.Type
 	if f.Header.Epoch != r.epoch || (typ == TypeResume) == r.resumed {
 		return ErrBadFrame

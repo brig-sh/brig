@@ -24,7 +24,7 @@ func writeGrant() hoststmt.TerminalGrant {
 
 // A grant with every fault is refused for each in turn as they are mended.
 func TestGrantOrder(t *testing.T) {
-	s := termwire.Session{Connector: "connector", Session: "session", BootID: "boot", LastEpoch: 3, LastWriter: "another"}
+	s := termwire.Session{Connector: "connector", Sandbox: "sandbox", Session: "session", BootID: "boot", LastEpoch: 3, LastWriter: "another"}
 	now := grantIssued
 	first := writeGrant()
 	first.Connector, first.Session, first.BootID, first.Serial = "x", "x", "x", 2
@@ -65,7 +65,7 @@ func TestGrantOrder(t *testing.T) {
 
 // The clock, on both sides of both its bounds.
 func TestGrantTimes(t *testing.T) {
-	s := termwire.Session{Connector: "connector", Session: "session", BootID: "boot"}
+	s := termwire.Session{Connector: "connector", Sandbox: "sandbox", Session: "session", BootID: "boot"}
 	for at, want := range map[time.Duration]error{
 		0: nil, 65 * time.Second: nil, -60 * time.Second: nil,
 		65*time.Second + 1: termwire.ErrGrantExpired, time.Hour: termwire.ErrGrantExpired,
@@ -94,16 +94,25 @@ func TestGrantEpoch(t *testing.T) {
 		"a lower epoch, the same one": {writeGrant(), 4, "attachment", termwire.ErrStaleEpoch},
 		"a reader beside a writer":    {reader, 4, "another", nil},
 	} {
-		s := termwire.Session{Connector: "connector", Session: "session", BootID: "boot", LastEpoch: tc.epoch, LastWriter: tc.writer}
+		s := termwire.Session{Connector: "connector", Sandbox: "sandbox", Session: "session", BootID: "boot", LastEpoch: tc.epoch, LastWriter: tc.writer}
 		if err := termwire.CheckFirstGrant(tc.g, s, grantIssued); !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
 		}
 	}
 }
 
+// The host signs the sandbox of a grant into its hello, so a grant that names
+// another sandbox than the session's is refused.
+func TestGrantForAnotherSandbox(t *testing.T) {
+	s := termwire.Session{Connector: "connector", Sandbox: "another", Session: "session", BootID: "boot"}
+	if err := termwire.CheckFirstGrant(writeGrant(), s, grantIssued); !errors.Is(err, termwire.ErrWrongSession) {
+		t.Errorf("err = %v, want %v", err, termwire.ErrWrongSession)
+	}
+}
+
 // A renewal changes its serial, by one, and its times. Nothing else.
 func TestRenewal(t *testing.T) {
-	s := termwire.Session{Connector: "connector", Session: "session", BootID: "boot", LastEpoch: 3, LastWriter: "attachment"}
+	s := termwire.Session{Connector: "connector", Sandbox: "sandbox", Session: "session", BootID: "boot", LastEpoch: 3, LastWriter: "attachment"}
 	previous := writeGrant()
 	previous.Serial = 7
 	for name, tc := range map[string]struct {
@@ -114,7 +123,7 @@ func TestRenewal(t *testing.T) {
 		"same serial":      {func(g *hoststmt.TerminalGrant) { g.Serial = 7 }, termwire.ErrBadRenewal},
 		"skipped serial":   {func(g *hoststmt.TerminalGrant) { g.Serial = 9 }, termwire.ErrBadRenewal},
 		"first grant":      {func(g *hoststmt.TerminalGrant) { g.Serial = 1 }, termwire.ErrBadRenewal},
-		"sandbox":          {func(g *hoststmt.TerminalGrant) { g.Sandbox = "x" }, termwire.ErrBadRenewal},
+		"sandbox":          {func(g *hoststmt.TerminalGrant) { g.Sandbox = "x" }, termwire.ErrWrongSession},
 		"role":             {func(g *hoststmt.TerminalGrant) { g.Role, g.Epoch = "read", 0 }, termwire.ErrBadRenewal},
 		"higher epoch":     {func(g *hoststmt.TerminalGrant) { g.Epoch = 4 }, termwire.ErrBadRenewal},
 		"share":            {func(g *hoststmt.TerminalGrant) { g.ClientShare = []byte("shard") }, termwire.ErrBadRenewal},
