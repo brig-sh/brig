@@ -750,9 +750,10 @@ func TestV1StartThatFailsWithASandboxLeftKeepsItsStopTime(t *testing.T) {
 }
 
 // brig ls keeps the mark that a boot begun left behind, so the cleanup of the
-// create is what drops it: of the agent that made the create, and of the one
-// after an agent that died.
-func TestAFailedV1CreateLeavesNoMark(t *testing.T) {
+// create is what drops it. The agent after one that died keeps it too: the boot
+// may still be going on, and a later run of the name must then pass the guest no
+// credential of this host.
+func TestTheMarkOfAFailedV1Create(t *testing.T) {
 	mark := func(t *testing.T, v *v1Env) {
 		blob := `{"` + managedSandbox + `": {"noHostCredentials": true}}`
 		if err := os.WriteFile(filepath.Join(v.stateDir, "boots.json"), []byte(blob), 0o600); err != nil {
@@ -763,28 +764,31 @@ func TestAFailedV1CreateLeavesNoMark(t *testing.T) {
 			t.Error("brig ls dropped the mark")
 		}
 	}
-	for name, arrange := range map[string]func(*testing.T, *v1Env) controlroom.Command{
-		"the boot failed": func(t *testing.T, v *v1Env) controlroom.Command {
+	for name, tc := range map[string]struct {
+		stays   bool
+		arrange func(*testing.T, *v1Env) controlroom.Command
+	}{
+		"the boot failed": {arrange: func(t *testing.T, v *v1Env) controlroom.Command {
 			v.altered(func(l *loadedSandbox) {
 				l.start = func() error { mark(t, v); return errors.New("the runtime went away") }
 			})
 			cmd, _ := v.v1Create(cid("c1"), webSpec, v.clock.now().Add(testStopAfter))
 			return cmd
-		},
-		"the agent died": func(t *testing.T, v *v1Env) controlroom.Command {
+		}},
+		"the agent died": {stays: true, arrange: func(t *testing.T, v *v1Env) controlroom.Command {
 			mark(t, v)
 			return v.v1Died(t, "", func(*sandboxRecord) {})
-		},
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newV1CreateEnv(t)
-			cmd := arrange(t, v)
+			cmd := tc.arrange(t, v)
 			v.runDelivering(t, func() bool { return len(v.results()) == 1 }, cmd)
 			if managedPayload(t, v.results()[0]).Confirmed {
 				t.Errorf("answered %s, want failed", v.results()[0].raw)
 			}
-			if all := wrap.BootRecords(); len(all) != 0 {
-				t.Errorf("the boot records are %+v, want none", all)
+			if all := wrap.BootRecords(); all[managedSandbox].NoHostCredentials != tc.stays || !tc.stays && len(all) != 0 {
+				t.Errorf("the boot records are %+v, want the mark %v", all, tc.stays)
 			}
 		})
 	}
