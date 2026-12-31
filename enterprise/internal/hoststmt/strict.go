@@ -90,3 +90,9 @@ func (e *RefusalError) Error() string { return e.message }
 func refusal(reason, message string) *RefusalError {
 	return &RefusalError{Reason: reason, message: message}
 }
+
+// NewRefusal makes a refusal for a package that checks something this one does
+// not, such as the frames of a terminal, so that its callers read one error
+// type for every refusal. The message must be a fixed text: it reaches logs,
+// so it never holds a byte of what was refused.
+func NewRefusal(reason, message string) *RefusalError { return refusal(reason, message) }
