@@ -4,6 +4,7 @@
 package hostagent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,10 +14,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/brig-sh/brig/enterprise/controlroom"
 	"github.com/brig-sh/brig/enterprise/internal/hostlease"
 	"github.com/brig-sh/brig/enterprise/internal/termsup"
 )
+
+// terminalWatchEvery is how often the agent looks whether a terminal changed,
+// so that a report goes at once and not at the next tick.
+const terminalWatchEvery = 500 * time.Millisecond
 
 // maxTerminalStarts bounds the starts a sandbox record keeps to answer a repeat
 // from. The repeat of one dropped since is refused for its generation, so it
@@ -70,15 +77,17 @@ func (t *terminalRecord) find(start string) *terminalStart {
 }
 
 // terminals are the termsup directories of the interactive programs of this
-// host, one for each boot. The command loop and the stopper share it. It takes
-// none of the command loop's locks, as a stop at the stop time must not wait for
-// them.
+// host, one for each boot. The command loop, the stopper and the report share
+// it. It takes none of the command loop's locks, as a stop at the stop time
+// must not wait for them.
 type terminals struct {
 	// dir is absolute, as a supervisor runs in /. It is not below the
 	// directory of a connector: the path of a socket has room for about a
 	// hundred bytes, and a boot id tells the directories apart by itself.
 	dir  string
 	logf func(string, ...any)
+	// wake has a value once a terminal changed since the last report.
+	wake chan struct{}
 
 	mu sync.Mutex
 	// launching are the starts in progress, by boot id: from before their
@@ -100,12 +109,20 @@ func newTerminals(stateDir string, logf func(string, ...any)) *terminals {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	return &terminals{dir: dir, logf: logf, launching: map[string]*terminalLaunch{}}
+	return &terminals{dir: dir, logf: logf, wake: make(chan struct{}, 1), launching: map[string]*terminalLaunch{}}
 }
 
 // path is the termsup directory of a boot. The boot id is the host's own, from
 // its record.
 func (t *terminals) path(boot string) string { return filepath.Join(t.dir, boot) }
+
+// changed has the next report go at once.
+func (t *terminals) changed() {
+	select {
+	case t.wake <- struct{}{}:
+	default:
+	}
+}
 
 // begin notes a start of boot as in progress. The caller holds the lock of the
 // sandbox and has seen that none is, so there is one at a time. It lets go of
@@ -118,6 +135,7 @@ func (t *terminals) begin(boot, start string) (ended func() bool, done func()) {
 	t.mu.Lock()
 	t.launching[boot] = l
 	t.mu.Unlock()
+	t.changed()
 	return func() bool {
 			t.mu.Lock()
 			defer t.mu.Unlock()
@@ -128,6 +146,7 @@ func (t *terminals) begin(boot, start string) (ended func() bool, done func()) {
 				delete(t.launching, boot)
 			}
 			t.mu.Unlock()
+			t.changed()
 		}
 }
 
@@ -211,6 +230,93 @@ func (t *terminals) stateOf(boot string, s terminalStart) (st termsup.State, the
 		return termsup.State{}, false, nil
 	}
 	return st, err == nil && st.StartID == s.Start, err
+}
+
+// watch notes a change of any program until ctx ends.
+func (t *terminals) watch(ctx context.Context) {
+	tick := time.NewTicker(terminalWatchEvery)
+	defer tick.Stop()
+	var last map[string]termsup.State
+	for {
+		// What cannot be read is no change: the next look, or the next report,
+		// tells.
+		if boots, err := t.boots(); err == nil {
+			now := map[string]termsup.State{}
+			for _, boot := range boots {
+				if st, err := termsup.Inspect(t.path(boot)); err == nil {
+					now[boot] = st
+				} else if st, ok := last[boot]; ok && !errors.Is(err, fs.ErrNotExist) {
+					now[boot] = st
+				}
+			}
+			if last != nil && !maps.Equal(last, now) {
+				t.changed()
+			}
+			last = now
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// report is where the interactive program of the sandbox stands, for its entry
+// in the report, or nil when its boot at booted has none. An error says nothing
+// of it.
+func (t *terminals) report(records sandboxRecords, sandbox string, booted time.Time) (*controlroom.SandboxTerminal, error) {
+	// A later start can take the place of the last one between the looks below.
+	for again := false; ; again = true {
+		rec, ok, err := records.read(sandbox)
+		if err != nil {
+			return nil, err
+		}
+		s := rec.Terminal.last()
+		if !ok || s == nil || !rec.BootedAt.Equal(booted) {
+			return nil, nil
+		}
+		out := &controlroom.SandboxTerminal{Session: rec.Terminal.Session, BootID: rec.BootID, Generation: s.Generation}
+		stand, st, err := t.look(records, rec, *s)
+		switch {
+		case err != nil:
+			return nil, err
+		case stand == startRecorded:
+			fillTerminal(out, st)
+		case stand == startLaunching:
+			out.State = controlroom.TerminalStarting
+		case stand == startNever:
+			out.State, out.ExitKind = controlroom.TerminalExited, controlroom.TerminalNotStarted
+		case stand == startReplaced && !again:
+			continue
+		default:
+			out.State = controlroom.TerminalLost
+		}
+		return out, nil
+	}
+}
+
+// fillTerminal puts st in out in the words of the report.
+func fillTerminal(out *controlroom.SandboxTerminal, st termsup.State) {
+	switch st.Status {
+	case termsup.Starting:
+		out.State = controlroom.TerminalStarting
+	case termsup.Running:
+		out.State = controlroom.TerminalRunning
+	case termsup.Exited:
+		out.State = controlroom.TerminalExited
+		switch st.ExitKind {
+		case termsup.ByExit:
+			out.ExitKind, out.ExitCode = controlroom.TerminalByExit, &st.ExitCode
+		case termsup.BySignal:
+			out.ExitKind, out.ExitCode = controlroom.TerminalBySignal, &st.ExitCode
+		default:
+			out.ExitKind = controlroom.TerminalNotStarted
+		}
+	default:
+		// Lost has neither a kind nor a code: nobody knows how it ended.
+		out.State = controlroom.TerminalLost
+	}
 }
 
 // startStand is where an accepted start stands.

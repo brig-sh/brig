@@ -120,6 +120,10 @@ type sandboxView struct {
 	runtime string
 	// boots reads brig's boot records, once a refresh.
 	boots func() map[string]bootInfo
+	// terminal is where the interactive program of a sandbox stands, given the
+	// boot that makes the sandbox this deployment's, or nil when it has none. It
+	// is nil for a host that serves no terminal.
+	terminal func(sandbox string, boot time.Time) (*controlroom.SandboxTerminal, error)
 
 	mu      sync.Mutex
 	journal runJournal
@@ -208,9 +212,28 @@ func (v *sandboxView) refresh() {
 				sb.Ref, sb.Agent, sb.Label = ref, parsed.Agent, parsed.Label
 			}
 		}
+		if v.terminal != nil {
+			term, err := v.terminal(in.Name, v.owned[in.Name])
+			if err != nil {
+				// One failed look is no news of the program, as a listing that
+				// fails is none of a sandbox.
+				term = v.lastTerminal(in.Name)
+			}
+			sb.Terminal = term
+		}
 		listed = append(listed, sb)
 	}
 	v.listed, v.fresh = listed, true
+}
+
+// lastTerminal is the terminal of sandbox in the last listing.
+func (v *sandboxView) lastTerminal(sandbox string) *controlroom.SandboxTerminal {
+	for _, sb := range v.listed {
+		if sb.Sandbox == sandbox {
+			return sb.Terminal
+		}
+	}
+	return nil
 }
 
 // Mine is the set of this deployment's sandboxes as the last refresh read

@@ -756,6 +756,133 @@ func TestARefusalOfTheHostEndsItsTerminals(t *testing.T) {
 	}
 }
 
+// terminalsReported is the terminal key of the sandbox in each report taken, ""
+// for none, with a repeat left out.
+func (x *termEnv) terminalsReported(t *testing.T) []string {
+	t.Helper()
+	x.mr.room.mu.Lock()
+	defer x.mr.room.mu.Unlock()
+	var out []string
+	for _, p := range x.mr.room.reports {
+		var body struct {
+			Sandboxes []map[string]json.RawMessage `json:"sandboxes"`
+		}
+		if err := json.Unmarshal(p, &body); err != nil {
+			t.Fatal(err)
+		}
+		for _, sb := range body.Sandboxes {
+			if term := string(sb["terminal"]); len(out) == 0 || out[len(out)-1] != term {
+				out = append(out, term)
+			}
+		}
+	}
+	return out
+}
+
+func reportOf(state string, generation int, rest string) string {
+	return fmt.Sprintf(`{"session":"%s","boot_id":"%s","generation":%d,"state":"%s"%s}`, termSession, testBootID, generation, state, rest)
+}
+
+// The report names the program's state once the control plane said that it takes
+// it, and at once when it changes: the ticks here are an hour apart.
+func TestTheReportCarriesTheTerminal(t *testing.T) {
+	x := newTermEnv(t)
+	x.mr.room.sandboxTerminal = true
+	x.cfg.ReportInterval = 50 * time.Millisecond
+	x.runUntil(t, func() bool { return len(x.terminalsReported(t)) > 0 })
+	x.cfg.ReportInterval = time.Hour
+	last := func(want string) {
+		t.Helper()
+		if !waitFor(t, func() bool { got := x.terminalsReported(t); return len(got) > 0 && got[len(got)-1] == want }) {
+			t.Fatalf("the terminals reported are %q, want %s last\n%s", x.terminalsReported(t), want, x.out)
+		}
+	}
+	x.start(t)
+	n := 0
+	send := func(cmd controlroom.Command) {
+		t.Helper()
+		n++
+		x.deliver(cmd)
+		if !waitFor(t, func() bool { return len(x.results()) == n }) {
+			t.Fatalf("command %d was not answered\n%s", n, x.out)
+		}
+	}
+	send(x.startCommand("s1", startArgs(1, 1)))
+	last(reportOf("running", 1, ""))
+	x.ready(t)
+	send(x.endCommand("e1", testBootID, termSession, 1))
+	last(reportOf("exited", 1, `,"exit_kind":"exited","exit_code":3`))
+	x.runs(blunt)
+	send(x.startCommand("s2", startArgs(2, 2)))
+	last(reportOf("running", 2, ""))
+	send(x.endCommand("e2", testBootID, termSession, 2))
+	last(reportOf("exited", 2, `,"exit_kind":"signalled","exit_code":1`))
+	x.onLaunch(func(sandboxRecord) error { return errors.New("broken") })
+	send(x.startCommand("s3", startArgs(3, 3)))
+	last(reportOf("exited", 3, `,"exit_kind":"not_started"`))
+	x.onLaunch(nil)
+	x.runs("exit 0")
+	send(x.startCommand("s4", startArgs(4, 4)))
+	last(reportOf("exited", 4, `,"exit_kind":"exited","exit_code":0`))
+	// A crash, or a reboot, is lost: nobody saw an end.
+	x.runs(polite)
+	send(x.startCommand("s5", startArgs(5, 5)))
+	last(reportOf("running", 5, ""))
+	x.crash(t)
+	last(reportOf("lost", 5, ""))
+}
+
+// A control plane that did not announce it is sent no terminal, whatever runs.
+func TestTheReportLeavesTheTerminalOutUnlessAnnounced(t *testing.T) {
+	x := newTermEnv(t)
+	x.deliver(x.startCommand("s1", startArgs(1, 1)))
+	x.start(t)
+	if !waitFor(t, func() bool { return len(x.results()) == 1 }) {
+		t.Fatalf("the start was not answered\n%s", x.out)
+	}
+	time.Sleep(3 * terminalWatchEvery / 2)
+	if got := x.terminalsReported(t); !slices.Equal(got, []string{""}) {
+		t.Errorf("the terminals reported are %q, want none", got)
+	}
+}
+
+// What the record says before the supervisor has a state: it starts while the
+// start is in progress, and never ran when no agent is left that does.
+func TestTheTerminalBeforeItsSupervisor(t *testing.T) {
+	x := newTermEnv(t)
+	records := newSandboxRecords(x.stateDir, managedConnector)
+	state := func(booted time.Time) string {
+		t.Helper()
+		got, err := x.terms.report(records, managedSandbox, booted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			return ""
+		}
+		return got.State
+	}
+	rec, _, _ := x.record()
+	if got := state(rec.BootedAt); got != "" {
+		t.Errorf("with no start it is %q", got)
+	}
+	rec.Terminal = &terminalRecord{Session: termSession, Generation: 1, Starts: []terminalStart{{Start: termStart(1), Generation: 1}}}
+	if err := records.write(rec); err != nil {
+		t.Fatal(err)
+	}
+	_, done := x.terms.begin(testBootID, termStart(1))
+	if got := state(rec.BootedAt); got != controlroom.TerminalStarting {
+		t.Errorf("during its start it is %q", got)
+	}
+	done()
+	if got := state(rec.BootedAt); got != controlroom.TerminalExited {
+		t.Errorf("with no start in progress it is %q, want one that never ran", got)
+	}
+	if got := state(rec.BootedAt.Add(time.Minute)); got != "" {
+		t.Errorf("for another boot of the name it is %q, want none", got)
+	}
+}
+
 // The record keeps a bounded number of starts. The repeat of one it dropped
 // starts nothing either.
 func TestTheRecordKeepsABoundedNumberOfStarts(t *testing.T) {
@@ -1015,5 +1142,73 @@ func TestAnEndDuringALaunchEndsThatGeneration(t *testing.T) {
 				t.Errorf("hull was run %d times, active %v; want no second program", len(execs), x.active(testBootID))
 			}
 		})
+	}
+}
+
+// The start, the end and the report agree on a generation that did not start,
+// whichever of them is asked first, and none claims more than the host knows.
+func TestTheAnswersAgreeOnAStartThatFailed(t *testing.T) {
+	for name, c := range map[string]struct {
+		// lost has the supervisor die before it recorded a start, which it may
+		// have made. Without, the agent died before it launched one.
+		lost   bool
+		end    string // the failure of the end, "" for confirmed
+		report string
+	}{
+		"nothing was launched":    {false, "", controlroom.TerminalExited},
+		"the supervisor was lost": {true, failureEndUnconfirmed, controlroom.TerminalLost},
+	} {
+		for _, startFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, start first %v", name, startFirst), func(t *testing.T) {
+				x := newTermEnv(t)
+				log := &termAnswers{}
+				m := x.commander(t, log)
+				rec, _, _ := x.record()
+				if c.lost {
+					checkConfirmed(t, "the start", answerTo(t, m, log, x.startCommand("s1", startArgs(1, 1))), 1)
+					x.crash(t)
+					path := filepath.Join(x.terms.path(testBootID), "state.json")
+					b, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b = []byte(strings.Replace(string(b), `"state":"running"`, `"state":"starting"`, 1))
+					if err := os.WriteFile(path, b, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if st := x.inspect(t); st.Status != termsup.Lost || st.Began {
+						t.Fatalf("the state is %+v", st)
+					}
+				} else {
+					rec.Terminal = &terminalRecord{Session: termSession, Generation: 1, Starts: []terminalStart{
+						{Start: termStart(1), Generation: 1, Cols: 80, Rows: 24, Workspace: "empty", Auth: "none"}}}
+					x.writeRecord(t, rec)
+				}
+				start := func() {
+					t.Helper()
+					got := answerTo(t, m, log, x.startCommand("s2", startArgs(1, 1)))
+					checkRefused(t, "the start", got, failureStartFailed)
+					if says := strings.Contains(got.Detail, "did not start"); says == c.lost {
+						t.Errorf("the start says %q", got.Detail)
+					}
+				}
+				if startFirst {
+					start()
+				}
+				got := answerTo(t, m, log, x.endCommand("e1", testBootID, termSession, 1))
+				if c.end == "" {
+					checkConfirmed(t, "the end", got, 1)
+				} else {
+					checkRefused(t, "the end", got, c.end)
+				}
+				term, err := x.terms.report(m.records, managedSandbox, rec.BootedAt)
+				if err != nil || term == nil || term.State != c.report || (term.ExitKind == controlroom.TerminalNotStarted) == c.lost {
+					t.Errorf("the report says %+v, %v, want %s", term, err, c.report)
+				}
+				if !startFirst {
+					start()
+				}
+			})
+		}
 	}
 }
