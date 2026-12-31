@@ -43,6 +43,7 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:00:10Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "expect": {
@@ -78,6 +79,7 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:01:05Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "expect": {
@@ -113,6 +115,7 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:00:10Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "expect": {
@@ -151,6 +154,7 @@
         "previous": {
           "file": "statements/grant_write.statement"
         },
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "expect": {
@@ -186,6 +190,7 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:00:10Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "wrong_connector"
@@ -208,7 +213,31 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:00:10Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10"
+      },
+      "refused": "wrong_session"
+    },
+    {
+      "name": "grant_wrong_sandbox",
+      "kind": "statement_grant",
+      "input": {
+        "signature": {
+          "file": "signatures/grant_write.sig"
+        },
+        "statement": {
+          "file": "statements/grant_write.statement"
+        },
+        "verify_with": "control_room"
+      },
+      "context": {
+        "boot_id": "5f0c1d2e3a4b5c6d7e8f901a2b3c4d5e",
+        "connector": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+        "last_epoch": 2,
+        "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
+        "now": "2027-01-04T09:00:10Z",
+        "sandbox": "brig-other-demo",
+        "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "wrong_session"
     },
@@ -230,6 +259,7 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:00:10Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "wrong_boot"
@@ -252,6 +282,7 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:01:06Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "grant_expired"
@@ -274,6 +305,7 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T08:58:59Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "grant_not_yet_valid"
@@ -296,6 +328,7 @@
         "last_epoch": 4,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:00:10Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "stale_epoch"
@@ -318,6 +351,7 @@
         "last_epoch": 3,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:00:10Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "stale_epoch"
@@ -340,6 +374,7 @@
         "last_epoch": 2,
         "last_writer": "7b1f7a52-2b53-4c0a-8d7e-0a4f3d2c1b10",
         "now": "2027-01-04T09:01:06Z",
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "wrong_boot"
@@ -365,6 +400,7 @@
         "previous": {
           "file": "statements/grant_write.statement"
         },
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "wrong_boot"
@@ -390,6 +426,7 @@
         "previous": {
           "file": "statements/grant_write.statement"
         },
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "bad_renewal"
@@ -415,6 +452,7 @@
         "previous": {
           "file": "statements/grant_write.statement"
         },
+        "sandbox": "brig-ubuntu-demo",
         "session": "0f6c2f1e-6c1b-4c55-9d43-3c1f3f0f9a11"
       },
       "refused": "bad_renewal"
