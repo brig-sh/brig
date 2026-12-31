@@ -536,6 +536,9 @@ func (c *Config) EnsureRunning(set creds.Set) (err error) {
 	// run of the name can boot and record its own boot before endOldBoot
 	// drops this one, and that record must stay. See endOldBoot.
 	oldBoot := recordedBoot(c.VMName)
+	if err := c.holdNoHostCredentials(); err != nil {
+		return err
+	}
 	if running {
 		_ = c.Runtime.Stop(c.VMName)
 		_ = c.Runtime.Remove(c.VMName)
