@@ -588,6 +588,7 @@ type sourcesGuest struct {
 	handed strings.Builder
 	home   string
 	mounts []string
+	spec   brigruntime.RunSpec
 }
 
 func (g *sourcesGuest) MaxFeed() int { return 0 }
@@ -598,7 +599,7 @@ func (g *sourcesGuest) take(env []brigruntime.Var) {
 }
 func (g *sourcesGuest) Run(s brigruntime.RunSpec) error {
 	g.take(s.Env)
-	g.home = s.Shares[0].Host
+	g.home, g.spec = s.Shares[0].Host, s
 	return nil
 }
 func (g *sourcesGuest) Output(s brigruntime.ExecSpec) (string, error) {
