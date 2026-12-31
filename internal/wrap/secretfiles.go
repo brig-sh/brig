@@ -64,6 +64,9 @@ func (c *Config) deliverSecretFiles() error {
 		if err := c.verifyVolumes(); err != nil {
 			return err
 		}
+		if err := c.seedGuestState(); err != nil {
+			return err
+		}
 		return c.releaseTmpfs()
 	}
 	// The brig CA first, for a guest that reaches its routes at
