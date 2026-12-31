@@ -303,6 +303,9 @@ func hostCmd(out io.Writer, args []string) error {
 	case hostagent.ExecSupervisorCommand:
 		// Hidden too: the agent of a managed host starts one for each exec.
 		return hostagent.SuperviseExec(args[1:])
+	case hostagent.TerminalSupervisorCommand:
+		// Hidden for the same reason.
+		return hostagent.SuperviseTerminal(args[1:])
 	}
 	return fmt.Errorf("brig host has no %q command; it has status, env, verify, introspection, enroll, serve and leave", clean(args[0]))
 }
