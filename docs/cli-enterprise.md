@@ -1450,6 +1450,9 @@ These are the limits of the stop time:
   and no other agent would stop it. The log says so. To end the wait, make the
   runtime answer again, or stop the service once you have seen that no such
   sandbox runs.
+- The agent keeps the stop times of every deployment this host has enrolled with,
+  as the sandboxes of an earlier one are still there. So an agent that ends for
+  good also waits for those.
 - A person who runs the name again on a guest home of their own has a sandbox of
   their own, and the agent leaves it alone, also while it still boots: Brig
   records the guest home before the boot. One who starts the sandbox again on the
