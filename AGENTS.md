@@ -104,12 +104,13 @@ rename, say why in the pull request and ask a maintainer for the
 Brig keeps its direct dependencies to four. It runs `cosign`, `oras` and
 `security` as subprocesses and does not link them. Do not add a module to
 `go.mod` unless the pull request says why the standard library or a
-subprocess is not sufficient. The Brig Enterprise module has four dependencies
+subprocess is not sufficient. The Brig Enterprise module has five dependencies
 of its own: a zstd library for the session recorder, `circl` for the ML-DSA
 half of the host lease signature, `go-tpm` for the TPM that holds the ECDSA
-half of a host's own signing key on Linux, and `golang.org/x/text` for the width
-of a character on a terminal. [CONTRIBUTING.md](CONTRIBUTING.md)
-says why each is linked.
+half of a host's own signing key on Linux, `golang.org/x/text` for the width of
+a character on a terminal, and `gorilla/websocket` for the outbound terminal
+connection of a managed host. [CONTRIBUTING.md](CONTRIBUTING.md) says why each
+is linked.
 
 ## Commits and pull requests
 

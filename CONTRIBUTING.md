@@ -104,7 +104,7 @@ as subprocesses and does not link them. That keeps the attack surface small
 for a tool that handles credentials. Do not add a dependency unless the pull
 request says why a subprocess or the standard library is not sufficient.
 
-The Brig Enterprise module requires five modules directly. `golang.org/x/sys` is
+The Brig Enterprise module requires six modules directly. `golang.org/x/sys` is
 one of the core's four, at the same version, and Brig Enterprise requires it
 directly for the session
 recorder's pseudo-terminal, terminal-mode and `select` calls. It adds no module
@@ -140,6 +140,13 @@ says how many cells it takes on a terminal
 subprocess for each character of a stream is not an option, and a copy of the
 table would have to follow Unicode by hand. Brig uses only its `width` package,
 which links its `transform` package and adds no other module to the build.
+The sixth is `github.com/gorilla/websocket`, for the outbound terminal
+connection of a managed host (`enterprise/internal/hostagent`). The standard
+library has no WebSocket client, and the connection carries every key that a
+person types, so a subprocess would be one more process that holds it. Brig uses
+only the client: an architecture test fails if the agent uses the server's half
+or opens a listener. It has a BSD 2-clause license and adds no other module to
+the build. `enterprise/go.mod` alone lists it.
 
 ## The two promises
 
