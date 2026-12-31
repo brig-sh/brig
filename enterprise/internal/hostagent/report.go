@@ -393,6 +393,15 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	if k, ok := rt.(interface{ Kind() string }); ok && k.Kind() == "hull" && c.contain.terminal == nil {
 		c.contain.terminal = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.terminalExec
 	}
+	if p.rec.Managed && c.terminals != nil {
+		records := newSandboxRecords(stateDir, p.rec.ConnectorID)
+		view.terminal = func(sandbox string, boot time.Time) (*controlroom.SandboxTerminal, error) {
+			return c.terminals.report(records, sandbox, boot)
+		}
+		wctx, stopWatch := context.WithCancel(ctx)
+		defer stopWatch()
+		go c.terminals.watch(wctx)
+	}
 	if c.contain.list == nil {
 		c.contain.list = func() ([]brigruntime.Instance, error) {
 			if rt == nil {
@@ -932,15 +941,22 @@ func (c Config) releaseMoved(rs *reporterState, rx *relaxer) {
 // the login replaced outlived the login about half the time.
 const stopCheck = time.Second
 
-// waitTick waits for the next tick, looking for the stop marker meanwhile. It
-// reports false when the marker was written or ctx ended.
+// waitTick waits for the next tick, or for a change of a terminal, looking for
+// the stop marker meanwhile. It reports false when the marker was written or ctx
+// ended.
 func (c Config) waitTick(ctx context.Context, t *time.Ticker, stateDir string) bool {
 	check := time.NewTicker(min(stopCheck, c.ReportInterval))
 	defer check.Stop()
+	var changed <-chan struct{}
+	if c.terminals != nil {
+		changed = c.terminals.wake
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return false
+		case <-changed:
+			return true
 		case <-t.C:
 			return true
 		case <-check.C:
