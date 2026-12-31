@@ -39,6 +39,14 @@ const (
 	stopHold = 30 * time.Second
 	// stopDrain is how long an agent that ends waits for a stop in progress.
 	stopDrain = 5 * time.Second
+	// createGrace is how long after its stop time a sandbox that the runtime
+	// lists as being created still counts as one that may run. The create is
+	// cancelled at the stop time. A runtime that was killed during the pull of
+	// the image leaves such a record for good, and refuses to stop it, as nothing
+	// runs.
+	createGrace = 10 * time.Minute
+	// stateCreating is hull's word for a sandbox whose image is being pulled.
+	stateCreating = "creating"
 	// listKey and stayKey are the keys of the stopper's log lines that are of no
 	// one sandbox: of a list that hangs, and of an agent that stays.
 	listKey, stayKey = "list", "stay"
@@ -299,12 +307,12 @@ func (s *stopper) sweep() {
 	go func() {
 		defer s.wg.Done()
 		defer s.give("")
-		stopped, err := s.stopped()
+		state, err := s.states()
 		if err == nil {
 			s.listed(due)
 		}
 		for _, a := range due {
-			if err == nil && stopped(a.rec.Sandbox) {
+			if err == nil && stoppedState(state(a.rec.Sandbox)) {
 				s.settle(a, true)
 				s.listed([]armedStop{a})
 				continue
@@ -349,9 +357,8 @@ func (s *stopper) listed(due []armedStop) {
 	}
 }
 
-// stopped reads the runtime's list once, and returns whether it says of a
-// sandbox that it does not run.
-func (s *stopper) stopped() (func(sandbox string) bool, error) {
+// states reads the runtime's list once, and returns what it says of a sandbox.
+func (s *stopper) states() (func(sandbox string) string, error) {
 	list, err := s.list()
 	if err != nil {
 		return nil, err
@@ -360,9 +367,11 @@ func (s *stopper) stopped() (func(sandbox string) bool, error) {
 	for _, in := range list {
 		states[in.Name] = runtimeState(in.State)
 	}
-	return func(sandbox string) bool {
-		state, ok := states[sandbox]
-		return !ok || stoppedState(state)
+	return func(sandbox string) string {
+		if state, ok := states[sandbox]; ok {
+			return state
+		}
+		return stateAbsent
 	}, nil
 }
 
@@ -535,13 +544,15 @@ func (s *stopper) owes(due bool, limit time.Duration) owing {
 	answer := make(chan owing, 1)
 	go func() {
 		defer s.give(key)
-		stopped, err := s.stopped()
+		state, err := s.states()
 		if err != nil {
 			answer <- owing{owed: true, unread: err}
 			return
 		}
 		answer <- owing{owed: slices.ContainsFunc(armed, func(a armedStop) bool {
-			return !stopped(a.rec.Sandbox) && !s.anothers(a)
+			now := state(a.rec.Sandbox)
+			left := now == stateCreating && s.now().Sub(a.rec.StopAt) > createGrace
+			return !stoppedState(now) && !left && !s.anothers(a)
 		})}
 	}()
 	select {
@@ -558,7 +569,8 @@ func (s *stopper) owes(due bool, limit time.Duration) owing {
 // stop time runs, a signal comes, or marker says that a restart is asked for,
 // as brig host enroll does. One that systemd starts again stays only for the
 // stops that are due, and s.hold at most: a start that fails at once each time
-// would otherwise cut each of them off.
+// would otherwise cut each of them off. A marker that asks for a restart ends
+// that too, as the next agent goes on with them.
 //
 // An agent that ends for good stays also while the runtime's list cannot be
 // read. A sandbox may then still run past its time, and no other agent would
@@ -601,8 +613,11 @@ func (s *stopper) stay(ctx context.Context, err error, marker func() (string, bo
 		if !last && time.Now().After(until) {
 			return err
 		}
-		if reason, stands := marker(); last && stands && hostlease.RestartOnly(reason) {
-			return stopMarkerError(reason)
+		if reason, stands := marker(); stands && hostlease.RestartOnly(reason) {
+			if last {
+				return stopMarkerError(reason)
+			}
+			return err
 		}
 	}
 }
