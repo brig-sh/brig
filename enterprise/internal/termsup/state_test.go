@@ -14,31 +14,53 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/hoststmt"
-	"github.com/brig-sh/brig/internal/proc"
 )
 
 // ownState is a state whose supervisor is this process.
 func ownState(t *testing.T, status Status) State {
 	t.Helper()
-	start, err := proc.StartTime(os.Getpid())
-	if err != nil {
-		t.Fatal(err)
-	}
 	return State{Session: testID, BootID: strings.Repeat("ab", 16), Generation: 2, StartID: testID,
-		PID: os.Getpid(), PIDStart: start, Status: status}
+		PID: os.Getpid(), Status: status}
 }
 
+// stateDir is a directory that holds s, whose supervisor is alive: its lock is
+// held until the test ends.
 func stateDir(t *testing.T, s State) string {
+	t.Helper()
+	dir, lock := lockedDir(t, s)
+	t.Cleanup(func() { lock.Close() })
+	return dir
+}
+
+// lockedDir is a directory that holds s and the lock of its supervisor, and
+// that lock, held.
+func lockedDir(t *testing.T, s State) (string, *os.File) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "s")
 	if err := writeState(dir, s); err != nil {
 		t.Fatal(err)
 	}
-	return dir
+	return dir, lockIn(t, dir, s.StartID)
 }
 
-// A supervisor counts as alive only with the pid and the start time recorded.
-// One that is gone is lost, whatever ran, and an end that was recorded stays.
+// lockIn makes and holds the lock of the start id in dir.
+func lockIn(t *testing.T, dir, startID string) *os.File {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	lock, err := newLock(root, startID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lock
+}
+
+// A supervisor counts as alive while its lock is held, and only then. One that
+// is gone is lost, whatever ran and whatever has its pid now, and an end that was
+// recorded stays.
 func TestInspectTellsARecordedSupervisorFromAReusedPid(t *testing.T) {
 	gone := exec.Command("true")
 	if err := gone.Run(); err != nil {
@@ -46,36 +68,81 @@ func TestInspectTellsARecordedSupervisorFromAReusedPid(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		change func(*State)
-		want   Status
+		// free lets go of the lock, or removes its file.
+		free func(dir string, lock *os.File) error
+		want Status
 	}{
-		"alive, starting":    {func(s *State) { s.Status = Starting }, Starting},
-		"alive, running":     {func(s *State) {}, Running},
-		"a reused pid":       {func(s *State) { s.PIDStart = "1" }, Lost},
-		"reused, starting":   {func(s *State) { s.PIDStart, s.Status = "1", Starting }, Lost},
-		"no such pid":        {func(s *State) { s.PID = gone.Process.Pid }, Lost},
-		"no pid":             {func(s *State) { s.PID = 0 }, Lost},
-		"no start time":      {func(s *State) { s.PIDStart = "" }, Lost},
-		"ended, reused pid":  {func(s *State) { s.PIDStart, s.Status, s.ExitKind = "1", Exited, ByExit }, Exited},
-		"given up on, alive": {func(s *State) { s.Status = Lost }, Lost},
+		"alive, starting":        {func(s *State) { s.Status = Starting }, nil, Starting},
+		"alive, running":         {func(s *State) {}, nil, Running},
+		"alive, pid not seen":    {func(s *State) { s.PID = gone.Process.Pid }, nil, Running},
+		"a reused pid":           {func(s *State) {}, unlocked, Lost},
+		"reused, starting":       {func(s *State) { s.Status = Starting }, unlocked, Lost},
+		"no such pid":            {func(s *State) { s.PID = gone.Process.Pid }, unlocked, Lost},
+		"no pid":                 {func(s *State) { s.PID = 0 }, unlocked, Lost},
+		"no lock file":           {func(s *State) {}, noLockFile, Lost},
+		"the lock of another id": {func(s *State) { s.StartID = startID(9) }, otherLock, Lost},
+		"ended, reused pid":      {func(s *State) { s.Status, s.ExitKind = Exited, ByExit }, unlocked, Exited},
+		"given up on, alive":     {func(s *State) { s.Status = Lost }, nil, Lost},
 	} {
 		s := ownState(t, Running)
 		tc.change(&s)
-		got, err := Inspect(stateDir(t, s))
+		dir, lock := lockedDir(t, s)
+		if tc.free != nil {
+			if err := tc.free(dir, lock); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := Inspect(dir)
 		s.Status = tc.want
 		if err != nil || got != s {
 			t.Errorf("%s: Inspect = %+v, %v, want %+v", name, got, err, s)
 		}
+		lock.Close()
+	}
+}
+
+func unlocked(_ string, lock *os.File) error { return lock.Close() }
+
+func noLockFile(_ string, lock *os.File) error {
+	return errors.Join(os.Remove(lock.Name()), lock.Close())
+}
+
+// otherLock leaves the lock held under the name of another start.
+func otherLock(dir string, lock *os.File) error {
+	return os.Rename(lock.Name(), filepath.Join(dir, lockName(startID(8))))
+}
+
+// Many that look at once do not take each other for the supervisor.
+func TestALookDoesNotHoldTheLock(t *testing.T) {
+	dir, lock := lockedDir(t, ownState(t, Running))
+	lock.Close()
+	done := make(chan struct{})
+	for range 8 {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for range 500 {
+				if st, err := Inspect(dir); err != nil || st.Status != Lost {
+					t.Errorf("Inspect = %+v, %v, want lost", st, err)
+					return
+				}
+			}
+		}()
+	}
+	for range 8 {
+		<-done
 	}
 }
 
 func TestStateIsPrivate(t *testing.T) {
 	dir := stateDir(t, ownState(t, Running))
-	for path, want := range map[string]fs.FileMode{dir: fs.ModeDir | 0o700, filepath.Join(dir, stateName): 0o600} {
+	modes := map[string]fs.FileMode{dir: fs.ModeDir | 0o700, filepath.Join(dir, stateName): 0o600,
+		filepath.Join(dir, lockName(testID)): 0o600}
+	for path, want := range modes {
 		if fi, err := os.Lstat(path); err != nil || fi.Mode() != want {
 			t.Errorf("%s: %v, %v, want %v", path, fi.Mode(), err, want)
 		}
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+	if entries, _ := os.ReadDir(dir); len(entries) != len(modes)-1 {
 		t.Errorf("a write left %d files", len(entries))
 	}
 }

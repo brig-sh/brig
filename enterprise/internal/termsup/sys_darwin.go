@@ -22,9 +22,6 @@ const (
 // noDump does nothing: the limit of the core file is all that this system has.
 func noDump() {}
 
-// hidden is false, as this system shows a user all of the user's processes.
-func hidden(int) bool { return false }
-
 // peerUID is the user of the process on the other end of conn, as the kernel
 // recorded it.
 func peerUID(conn *net.UnixConn) (int, error) {
