@@ -2023,7 +2023,8 @@ These are its limits:
   Brig remembers its session, and a run of the name gets no credential. `brig ls`
   drops that session too.
 - **It says nothing of what the guest makes itself.** Somebody who signs in
-  inside the sandbox leaves that sign-in in its guest home.
+  inside the sandbox leaves that sign-in in its guest home, unless the program is
+  Claude Code: see the next section.
 
 The host stops such a sandbox by itself at the time the Control Room signed, but
 only while its agent runs. A sandbox runs past that time when the host service
@@ -2073,6 +2074,71 @@ the guest is what a person types.
   once it handed it to the supervisor of the program. When the connection to that
   supervisor breaks before the program has read it, it is gone. The host never
   sends input twice.
+
+### A sign-in inside a managed sandbox
+
+A person can sign in to Claude Code inside such a sandbox, with their own
+account. The Control Room asks for it with `auth: native` in a `terminal_start`.
+The CLI is the unmodified one of the image, and the person signs in with its own
+login. Brig does not read that sign-in, copy it, refresh it or log it. It has no
+store for it and takes no part in the login.
+
+Where the sign-in is kept:
+
+- In a sandbox with no host credential, Brig binds no path of the `claude-code`
+  profile's state directory to the host. The history, the sessions, the projects,
+  the plugins, the skills, the settings and `.claude.json` start empty or from
+  Brig's own seed, in guest memory, and are gone when the sandbox stops.
+- `~/.config/anthropic`, where the CLI keeps a sign-in through an Anthropic
+  profile, is guest memory there too.
+- Every other run of the profile keeps its mounts.
+
+What the CLI starts with:
+
+- The last step before it, in the guest, takes `ANTHROPIC_*`,
+  `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `GH_TOKEN` and `GITHUB_TOKEN` out of
+  its environment, whatever set them, and sets the limit of a core dump to 0.
+- `/etc/claude-code/managed-settings.json` turns off the connectors of the
+  person's account and Remote Control. The host agent writes the file in a
+  directory of its own. The guest sees that directory through a read-only mount,
+  which hull makes. Brig writes nothing there from inside the guest.
+
+Just before the start, Brig asks the guest where those directories are mounted,
+which digest the settings file has, which version the CLI is, and whether the
+settings in the guest home name another sign-in. A start that does not hold to
+all of it is refused as `auth_not_isolated`. See
+[A native sign-in](cli-enterprise.md#a-native-sign-in).
+
+Brig then asks the CLI whether somebody is signed in, and keeps one word of the
+answer. The e-mail address, the organization and the plan in the answer are in no
+log, report, command result or file of the host.
+
+These are its limits:
+
+- **Other code in the guest can read the sign-in.** Everything that runs as the
+  same guest user can. The hooks, the settings and the plugins of a checkout run
+  as that user, so use only workspaces that you trust.
+- **A guest process that is root can change what it runs itself.** It can mount
+  over the settings, run another program under the name `claude`, or forge what
+  Brig is told. The guest user of this profile is root. The check finds a sandbox
+  that was set up wrong, not one that is hostile.
+- **The settings bind the unmodified CLI and no other code in the guest.**
+- **Remote Control uses the same address as the model**, so no network rule can
+  stop it. The setting is what turns it off.
+- **A stop removes the guest's copy and does not revoke the sign-in at
+  Anthropic.** To revoke it, sign out in the CLI before the stop, or end the
+  session in the account.
+- **Brig does not show that a network rule for the address of the connectors
+  works.** The setting turns the connectors off. No rule was tested for it.
+- **The guest home is still a directory of the host.** What the CLI, or a command
+  it runs, writes there outside the two directories above is on the host's disk
+  until the sandbox is removed.
+- **Guest memory can reach the host's swap.** Brig refuses a guest that has swap
+  of its own. It does not control the swap or the hibernation of the host, nor
+  who can read the memory of the virtual machine there.
+- **What the program prints goes through the host**, which keeps the last 1 MiB
+  of the terminal in memory. A code or a link that the CLI shows for the login is
+  in it, and so is what the person types.
 
 ## The host lease
 
