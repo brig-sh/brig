@@ -1655,7 +1655,9 @@ sign-in stays in guest memory. It runs when all of this holds, and is refused as
   `~/.config/anthropic`.
 - `/etc/claude-code/managed-settings.json` has the digest of the file that the
   host agent wrote. It is a read-only mount, and holds
-  `disableClaudeAiConnectors` and `disableRemoteControl`, both `true`.
+  `disableClaudeAiConnectors` and `disableRemoteControl`, both `true`. The CLI
+  gets the same settings with `--settings`, because managed settings that the
+  person's organization serves can take the place of this file.
 - The CLI is version 2.1.339 or later.
 - No settings file in the guest home names an `apiKeyHelper` or one of the
   variables below, and there is no Anthropic profile in `~/.config/anthropic`.

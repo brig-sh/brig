@@ -35,6 +35,15 @@ var managedSettings = []byte(`{
 }
 `)
 
+// withSettings is argv, whose first word is the program, with managedSettings on
+// its command line too. The program takes managed settings from one source, so
+// those that the organization of the person who signs in serves can stand in for
+// the file. Remote Control is off when any settings turn it off.
+func withSettings(argv []string) []string {
+	line := string(bytes.Join(bytes.Fields(managedSettings), nil))
+	return append([]string{argv[0], "--settings", line}, argv[1:]...)
+}
+
 // managedSettingsDigest is the SHA-256 of managedSettings, in hex.
 func managedSettingsDigest() string {
 	sum := sha256.Sum256(managedSettings)

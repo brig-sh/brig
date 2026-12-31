@@ -81,7 +81,7 @@ func (o sandboxOps) terminalExec(rec sandboxRecord, home, dir string) (terminalE
 		supervisor: []string{exe, "host", TerminalSupervisorCommand, dir, rec.Sandbox, bin, spec.Cwd, spec.User}}
 	native := rec.Terminal.last().native()
 	if native {
-		out.argv = isolated(spec.Cmd)
+		out.argv = isolated(withSettings(spec.Cmd))
 	}
 	for _, v := range spec.Env {
 		if native && signsIn(v.Name) {
