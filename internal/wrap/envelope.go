@@ -330,6 +330,10 @@ func (c *Config) Info(set creds.Set) {
 	if c.projectRefused != nil {
 		c.warnf("%v", c.projectRefused)
 	}
+	// Nor does it say why the run would be passed no credential.
+	if c.bootsUnread != nil {
+		c.warnf("%v", c.bootsUnread)
+	}
 	c.renderEnvelope(c.Out, set)
 	c.Status(set)
 }

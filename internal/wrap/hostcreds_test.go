@@ -2,9 +2,11 @@ package wrap
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -57,12 +59,30 @@ type sourceGuest struct {
 	guest     *guestFake
 	exists    bool
 	existsErr error
-	envs      [][]runtime.Var
+	// runErr is what the next boot fails with, once.
+	runErr error
+	// onRemove, when set, runs at the next removal, which is once a restart is
+	// past its first checks.
+	onRemove func()
+	envs     [][]runtime.Var
 }
 
 func (g *sourceGuest) Exists(string) (bool, error) { return g.exists, g.existsErr }
 func (g *sourceGuest) MaxFeed() int                { return 0 }
+func (g *sourceGuest) PinsDigest() bool            { return false }
+func (g *sourceGuest) Remove(name string) error {
+	g.exists, g.running = false, false
+	if g.onRemove != nil {
+		g.onRemove()
+		g.onRemove = nil
+	}
+	return g.livenessRuntime.Remove(name)
+}
 func (g *sourceGuest) Run(spec runtime.RunSpec) error {
+	if err := g.runErr; err != nil {
+		g.runErr = nil
+		return err
+	}
 	g.envs = append(g.envs, spec.Env)
 	if err := g.livenessRuntime.Run(spec); err != nil {
 		return err
@@ -278,14 +298,17 @@ func TestAMarkedSandboxTheRuntimeCannotFindIsPassedNothing(t *testing.T) {
 	}
 }
 
-// The mark is of a sandbox, not of its name: one that is gone says nothing of
-// the next one.
+// The mark is of a sandbox, not of its name: one that brig rm removed says
+// nothing of the next one.
 func TestTheNextSandboxOfTheNameGetsItsCredentials(t *testing.T) {
 	g, load := everySourceHost(t)
-	if _, err := bringUp(load(Options{NoHostCredentials: true})); err != nil {
+	c := load(Options{NoHostCredentials: true})
+	if _, err := bringUp(c); err != nil {
 		t.Fatal(err)
 	}
-	g.running, g.exists = false, false
+	if err := c.Remove(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := bringUp(load(Options{})); err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +317,155 @@ func TestTheNextSandboxOfTheNameGetsItsCredentials(t *testing.T) {
 	}
 	if BootRecords()["brig-x"].NoHostCredentials {
 		t.Error("the new sandbox is recorded as one that holds no credential")
+	}
+}
+
+// A restart removes the sandbox before it boots the next one. When it fails in
+// between, wherever that is, the session is still on the guest home of the
+// sandbox that was made to hold nothing, and so is the run after it.
+func TestARestartThatFailsKeepsTheCredentialsOut(t *testing.T) {
+	refused := errors.New("the runtime went away")
+	for name, fail := range map[string]func(*sourceGuest, *Config){
+		"at the boot": func(g *sourceGuest, _ *Config) { g.runErr = refused },
+		"at the image check": func(_ *sourceGuest, c *Config) {
+			c.Verify, c.Image = verify.Require, "docker.io/library/ubuntu:24.04"
+		},
+		// The record of the boot it replaces is dropped by then.
+		"just before the boot": func(g *sourceGuest, c *Config) {
+			ctx, end := context.WithCancel(context.Background())
+			c.ctx, g.onRemove = ctx, end
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, load := everySourceHost(t)
+			if _, err := bringUp(load(Options{NoHostCredentials: true})); err != nil {
+				t.Fatal(err)
+			}
+			g.running = false
+			c := load(Options{})
+			fail(g, c)
+			if _, err := bringUp(c); err == nil {
+				t.Fatal("the restart did not fail")
+			}
+			if g.exists || g.boots != 1 {
+				t.Fatalf("exists %v after %d boots, want the old sandbox gone and no new one", g.exists, g.boots)
+			}
+			c = load(Options{})
+			if _, err := bringUp(c); err != nil {
+				t.Fatal(err)
+			}
+			if got := g.held(t); len(got) != 0 || g.boots != 2 {
+				t.Errorf("after %d boots the sandbox holds %q of this host", g.boots, got)
+			}
+			// Until brig rm.
+			if err := c.Remove(); err != nil {
+				t.Fatal(err)
+			}
+			if load(Options{}).NoHostCredentials {
+				t.Error("the mark outlives brig rm")
+			}
+		})
+	}
+}
+
+// A boot record that cannot be read does not say that a sandbox may hold the
+// credentials of the host. Every command that would pass it some is refused,
+// and what is in the file stays for the person who repairs it.
+func TestNoCredentialEntersWhileTheBootRecordsCannotBeRead(t *testing.T) {
+	g, load := everySourceHost(t)
+	early := load(Options{})
+	if _, err := bringUp(load(Options{NoHostCredentials: true})); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(os.Getenv("BRIG_STATE_DIR"), bootRecordName)
+	whole, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PASSED", passedValue)
+	for name, blob := range map[string][]byte{"cut short": whole[:len(whole)/2], "empty": {}} {
+		if err := os.WriteFile(path, blob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, running := range []bool{true, false} {
+			g.running = running
+			c := load(Options{})
+			for what, err := range map[string]error{
+				"the run":            second(bringUp(c)),
+				"a run from before":  second(bringUp(early)),
+				"a run of the agent": c.EnsureAgent(creds.Set{}),
+			} {
+				if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "Put back a good copy") {
+					t.Errorf("%s, running %v: %s: err = %v, want a refusal that names the file", name, running, what, err)
+				}
+			}
+			// What brig plan reports.
+			if err := c.agentRefusal(); err == nil || !strings.Contains(err.Error(), path) {
+				t.Errorf("%s: a plan says %v, want the refusal", name, err)
+			}
+			c.ExecEnv = []string{"PASSED"}
+			if err := c.ExecEnvRefusal(); err == nil || !strings.Contains(err.Error(), path) || len(c.execVars) != 0 {
+				t.Errorf("%s: --pass-env gave %v and %d variables, want a refusal", name, err, len(c.execVars))
+			}
+		}
+		if got := g.held(t); len(got) != 0 || g.boots != 1 {
+			t.Errorf("%s: after %d boots the sandbox holds %q", name, g.boots, got)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, blob) {
+			t.Errorf("%s: the file is now %q (%v)", name, got, err)
+		}
+	}
+	// A name with neither a sandbox nor a session is a new one, whatever the
+	// file held.
+	other := load(Options{Name: "other"})
+	g.exists = false
+	if marked, err := bootedWithoutHostCredentials(g, other.VMName); marked || err != nil {
+		t.Errorf("a new name: %v, %v", marked, err)
+	}
+	// A file that is not there is as it always was, and one put back holds.
+	if err := os.WriteFile(path, whole, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c := load(Options{}); !c.NoHostCredentials || c.bootsUnread != nil {
+		t.Errorf("with the file back: %v, %v", c.NoHostCredentials, c.bootsUnread)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if c := load(Options{}); c.NoHostCredentials || c.bootsUnread != nil {
+		t.Errorf("with no file: %v, %v", c.NoHostCredentials, c.bootsUnread)
+	}
+}
+
+// second is the error of a call that returns a set beside it.
+func second(_ creds.Set, err error) error { return err }
+
+// brig ls asks a runtime that does not list the sandbox until its image is
+// pulled. The mark outlasts that, so that the brig that makes the sandbox can
+// die before it records the boot. It goes with brig rm, and with the next boot.
+func TestAMarkIsNotPrunedBeforeTheBoot(t *testing.T) {
+	g, load := everySourceHost(t)
+	if err := load(Options{NoHostCredentials: true}).markNoHostCredentials(); err != nil {
+		t.Fatal(err)
+	}
+	PruneSessions(nil)
+	PruneBoots(nil)
+	g.exists, g.running = true, true
+	if !load(Options{}).NoHostCredentials {
+		t.Error("brig ls during the pull dropped the mark, and a run would pass the sandbox credentials")
+	}
+	ForgetBoot("brig-x")
+	if n := len(BootRecords()); n != 0 {
+		t.Errorf("%d records are left after brig rm", n)
+	}
+	// One of a boot goes with its sandbox, as ever.
+	g.exists, g.running = false, false
+	if _, err := bringUp(load(Options{NoHostCredentials: true})); err != nil {
+		t.Fatal(err)
+	}
+	PruneBoots(nil)
+	if n := len(BootRecords()); n != 0 {
+		t.Errorf("%d records are left of a sandbox that booted and is gone", n)
 	}
 }
 
@@ -374,6 +546,28 @@ func TestTheGuestEnvironmentIsFilteredWithoutHostCredentials(t *testing.T) {
 	env := envOf(c.guestEnv(set))
 	if len(env) != 2 || env["PLAIN"].Value != "plain-value" || env["HOME"].Value != "/home/x" {
 		t.Errorf("the environment is %v, want PLAIN and HOME", env)
+	}
+}
+
+// Each value: entry of a profile enters, one under the name of a variable that
+// brig sets included. Only that value does.
+func TestAProfileMaySetTheVariablesOfBrigItself(t *testing.T) {
+	g, load := everySourceHost(t)
+	c := load(Options{NoHostCredentials: true})
+	own := []profile.EnvBinding{{Name: "GIT_TERMINAL_PROMPT", Value: "1"}, {Name: "HOME", Value: "/srv/x"}}
+	c.Profile.Env, c.Env = append(c.Profile.Env, own...), append(c.Env, own...)
+	set, err := bringUp(c)
+	if err != nil || g.boots != 1 {
+		t.Fatalf("err = %v after %d boots, want the sandbox", err, g.boots)
+	}
+	for _, b := range own {
+		if !slices.ContainsFunc(g.envs[0], func(v runtime.Var) bool { return v.Name == b.Name && v.Value == b.Value }) {
+			t.Errorf("the environment is %v, want %s=%s", g.envs[0], b.Name, b.Value)
+		}
+		other := creds.Set{Vars: append(slices.Clone(set.Vars), runtime.Var{Name: b.Name, Value: ambientValue})}
+		if err := c.hostCredentialRefusal(other); !errors.Is(err, ErrHostCredentials) {
+			t.Errorf("another %s: err = %v, want ErrHostCredentials", b.Name, err)
+		}
 	}
 }
 

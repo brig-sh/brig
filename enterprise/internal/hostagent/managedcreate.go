@@ -600,9 +600,10 @@ func (m *managedCommander) othersSession(sandbox string) bool {
 }
 
 // forgetGone drops the session and the guest home of a sandbox this agent
-// created that is no longer on this host. While brig remembers a session of
-// someone else's for the name, it leaves all of that as it is. The caller has
-// seen that the sandbox is gone.
+// created that is no longer on this host, and the mark that brig left in its
+// boot records when the boot of a create failed, which brig ls keeps. While brig
+// remembers a session of someone else's for the name, it leaves all of that as
+// it is. The caller has seen that the sandbox is gone.
 func (m *managedCommander) forgetGone(sandbox string) error {
 	if m.othersSession(sandbox) {
 		return nil
@@ -610,6 +611,7 @@ func (m *managedCommander) forgetGone(sandbox string) error {
 	if _, err := wrap.ForgetSandbox(sandbox); err != nil {
 		return err
 	}
+	wrap.ForgetUnbooted(sandbox)
 	_, err := m.homes.remove(sandbox)
 	return err
 }
