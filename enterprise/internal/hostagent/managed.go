@@ -166,6 +166,10 @@ type managedCommander struct {
 	recordBoot func(hostlease.ManagedLease, hostlease.ManagedPolicy, wrap.BootedRun) error
 	// boot reads a sandbox's boot record afresh, as a kill does.
 	boot func(sandbox string) bootInfo
+	// arm has the stopper of this agent keep the stop time of a record that is
+	// on disk, or says why it does not. It is nil in an agent with no stopper,
+	// which boots no version 1 create.
+	arm func(sandboxRecord) error
 	// supervisor is the command line of the supervisor of an exec, given its
 	// directory and its sandbox, or why this host runs none.
 	supervisor func(dir, sandbox string) ([]string, error)
