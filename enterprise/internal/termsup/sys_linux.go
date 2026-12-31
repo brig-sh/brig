@@ -4,7 +4,9 @@
 package termsup
 
 import (
+	"errors"
 	"net"
+	"os"
 
 	"golang.org/x/sys/unix"
 )
@@ -43,4 +45,23 @@ func peerUID(conn *net.UnixConn) (int, error) {
 		return 0, credErr
 	}
 	return int(cred.Uid), nil
+}
+
+// listenOn takes over a listening Unix socket. Go accepts with accept4 here,
+// which makes a connection and marks it closed at exec in one step.
+func listenOn(fd uintptr) (listener, error) {
+	// FileListener makes a copy that is closed at exec. The descriptor itself
+	// is not, and the program must not inherit it.
+	f := os.NewFile(fd, "socket")
+	ln, err := net.FileListener(f)
+	f.Close()
+	if err != nil {
+		return nil, err
+	}
+	uln, ok := ln.(*net.UnixListener)
+	if !ok {
+		ln.Close()
+		return nil, errors.New("not a Unix socket")
+	}
+	return uln, nil
 }

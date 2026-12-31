@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/brig-sh/brig/enterprise/internal/execsup"
+	"golang.org/x/sys/unix"
 )
 
 // The test binary is the supervisor, and the launcher that starts one, when its
@@ -1045,6 +1046,84 @@ func TestAnotherUserIsTurnedAway(t *testing.T) {
 	if st, err := Inspect(s.dir); err != nil || !st.active() {
 		t.Errorf("another user ended the program: %+v, %v", st, err)
 	}
+}
+
+// A program that starts while a client connects does not get the connection. With
+// it, the client would never see the supervisor close its end.
+func TestAProgramDoesNotInheritAConnection(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(base)
+	at := &net.UnixAddr{Name: filepath.Join(base, "sock"), Net: "unix"}
+	bound, err := net.ListenUnix("unix", at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bound.Close()
+	f, err := bound.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := listenOn(uintptr(fd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepts := make(chan struct{})
+	go func() {
+		defer close(accepts)
+		for {
+			conn, err := ln.AcceptUnix()
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if err != nil {
+				t.Errorf("accept: %v", err)
+				return
+			}
+			conn.Close()
+		}
+	}()
+	stop, starts := make(chan struct{}), sync.WaitGroup{}
+	for range 2 {
+		starts.Go(func() {
+			for range 60 {
+				// It outlives the wait below for the end of a connection.
+				cmd := exec.Command("sleep", "100")
+				if err := cmd.Start(); err != nil {
+					t.Errorf("start: %v", err)
+					return
+				}
+				starts.Go(func() {
+					<-stop
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				})
+			}
+		})
+	}
+	for end := time.Now().Add(time.Second); time.Now().Before(end) && !t.Failed(); {
+		conn, err := net.DialUnix("unix", nil, at)
+		if err != nil {
+			t.Errorf("dial: %v", err)
+			break
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := conn.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Error("a closed connection is still open: a program has it")
+		}
+		conn.Close()
+	}
+	close(stop)
+	starts.Wait()
+	ln.Close()
+	<-accepts
 }
 
 // A supervisor that the state does not name runs nothing and writes nothing.
