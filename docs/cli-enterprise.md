@@ -1484,9 +1484,8 @@ the reason. The host's own record decides that, not the command.
 The agent announces version 1 to the Control Room as `terminal_v1`, beside
 `sandbox_policy`, on a host whose hull [can end a program](#which-hull-it-needs).
 Beside that it announces `native_auth_v1` when its `claude-code` profile keeps the
-state of the program in guest memory, as the shipped one does. `terminal_start` and
-`terminal_end` are described next. `workspace_prepare` is answered as not run by this version
-of Brig.
+state of the program in guest memory, as the shipped one does. `terminal_start`,
+`terminal_end` and `workspace_prepare` are described next.
 
 #### The interactive program of a sandbox
 
@@ -1538,7 +1537,7 @@ not confirmed names the reason in `failure`:
 | `not_interactive` | start | A version 0 create made the sandbox. |
 | `wrong_generation` | both | A start whose generation is not the last one plus one, or that comes while a program runs. An end whose generation is not the last one. |
 | `start_conflict` | start | The start id was used with other args, or the boot has another session. |
-| `workspace_not_ready` | start | The start names a commit. Only `empty` is served. |
+| `workspace_not_ready` | start | The start names a commit, and [no workspace](#the-workspace-of-a-sandbox) is ready at that commit. A start that names `empty` needs none. |
 | `auth_not_isolated` | start | The start asks for `native` auth, and a condition of [a native sign-in](#a-native-sign-in) does not hold, or it asks for `none` after a `native` start in the same boot. The detail says which. |
 | `start_failed` | start | The host cannot show that the program started. The sandbox does not run, is paused, or is no longer the boot of the command. Or its stop time or the command's `not_after` has passed, the runtime's client could not be started, or the supervisor died first. |
 | `wrong_session` | end | The boot has no such session. |
@@ -1605,6 +1604,49 @@ These are its limits:
   program is, and leaves it to the stop time of the sandbox.
 - The host remembers the last 100 starts of a boot. An older one delivered again
   is answered `wrong_generation`, and starts nothing.
+
+#### The workspace of a sandbox
+
+A `workspace_prepare` puts a repository at one commit in a sandbox that a version
+1 create made, before its program starts. A `terminal_start` that names this
+commit then starts the program in it, in `/brig/workspace`. The agent announces no
+capability for this yet, so a Control Room does not send the command.
+
+The command names the boot, the commit, and the size and the SHA-256 digest of a
+git bundle of at most 500 MiB. The agent reads the bundle from the deployment, over
+its own connection, and checks the size and the digest of all of it. Only then does
+it hand the bytes to the guest. Git runs in the guest alone, as the user of the
+program. What it does not run there is in
+[The workspace of a managed sandbox](security.md#the-workspace-of-a-managed-sandbox).
+
+A boot takes one workspace, and none after its first `terminal_start`. The same
+command delivered again, also under another command id, is answered with the first
+outcome. A confirmed one answers `boot_id` and `commit`. One that is not confirmed
+names the reason in `failure`, and a start that names the commit is then refused as
+`workspace_not_ready`:
+
+| `failure` | When |
+| --- | --- |
+| `wrong_boot` | The boot id is not that of the sandbox now under the name, the host has no such sandbox, or a version 0 create made it. |
+| `bundle_unavailable` | The deployment did not answer with the bundle within 10 minutes, or the host could not keep it. |
+| `bundle_mismatch` | The bundle has another size or another digest than the command. |
+| `bundle_too_large` | The bundle is larger than 500 MiB. |
+| `disk_full` | The disk of the host or of the sandbox is full. |
+| `checkout_failed` | Git in the guest did not end on the commit within 10 minutes. Also a command that is too late, a second one with other args, and a prepare that was ended. The detail says which. |
+
+A stop, a remove, a kill, a credential revoke and the stop time do not wait for a
+prepare. They end it. So does an agent that stops, or dies: the next one answers the
+command as failed and does not try it again. To try again, create a new sandbox.
+
+These are its limits:
+
+- **The image needs `git`**, 2.29 or later, and the user of the program must be able
+  to make `/brig/workspace`. The shipped profiles run as root.
+- **The bundle must be complete.** One that builds on commits it does not hold, as
+  one of a shallow clone can, fails.
+- **Submodules and Git LFS files are not fetched.** A submodule is an empty
+  directory, and an LFS file is its pointer.
+- **It runs on hull alone**, and needs a hull that streams input into a sandbox.
 
 #### The terminal connection of a managed host
 

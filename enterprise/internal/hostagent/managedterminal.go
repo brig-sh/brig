@@ -199,8 +199,8 @@ func (m *managedCommander) startProgram(ctx context.Context, cmd hoststmt.Manage
 	if t.last().native() && !want.native() {
 		return (&terminalRefusal{failureAuthNotIsolated, nativeEarlier}).answer(record), true
 	}
-	if a.Workspace != hoststmt.ManagedWorkspaceEmpty {
-		return (&terminalRefusal{failureWorkspaceNotReady, "no workspace was prepared, and this version of brig prepares none; nothing was started"}).answer(record), true
+	if a.Workspace != hoststmt.ManagedWorkspaceEmpty && !rec.Workspace.holds(a.Workspace) {
+		return (&terminalRefusal{failureWorkspaceNotReady, "the boot has no workspace ready at that commit; nothing was started"}).answer(record), true
 	}
 	// blocked is why an accepted start launches nothing.
 	var blocked error

@@ -119,6 +119,8 @@ type terminals struct {
 	// launching. The sandbox is not locked then, so there can be several of a
 	// boot.
 	checking map[*terminalCheck]struct{}
+	// preparing ends each workspace_prepare in progress, by boot id.
+	preparing map[string]context.CancelCauseFunc
 	// refused is set once the deployment refused this host.
 	refused bool
 }
@@ -143,7 +145,7 @@ func newTerminals(stateDir string, logf func(string, ...any)) *terminals {
 		dir = abs
 	}
 	return &terminals{dir: dir, logf: logf, wake: make(chan struct{}, 1), launching: map[string]*terminalLaunch{},
-		checking: map[*terminalCheck]struct{}{}}
+		checking: map[*terminalCheck]struct{}{}, preparing: map[string]context.CancelCauseFunc{}}
 }
 
 // path is the termsup directory of a boot. The boot id is the host's own, from
@@ -220,9 +222,41 @@ func (t *terminals) starting(boot string) bool {
 	return t.launching[boot] != nil
 }
 
-// endBoot is end for a boot that is over, with the terminal connection of it.
-// That is not waited for either.
+// prepare notes a workspace_prepare of boot as in progress. ctx ends, with
+// errPrepareEnded as its cause, once something stops the sandbox, which waits for
+// nothing. The caller holds the lock of the sandbox and has seen that none is in
+// progress. done ends the note, after the outcome is on disk.
+func (t *terminals) prepare(parent context.Context, boot string) (ctx context.Context, done func()) {
+	ctx, end := context.WithCancelCause(parent)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.preparing[boot] = end
+	if t.refused {
+		end(errPrepareEnded)
+	}
+	return ctx, func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		delete(t.preparing, boot)
+		end(nil)
+	}
+}
+
+// prepares reports whether a workspace_prepare of boot is in progress.
+func (t *terminals) prepares(boot string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.preparing[boot] != nil
+}
+
+// endBoot is end for a boot that is over, with the terminal connection of it and
+// the prepare of its workspace. Those are not waited for either.
 func (t *terminals) endBoot(boot string) {
+	t.mu.Lock()
+	if end := t.preparing[boot]; end != nil {
+		end(errPrepareEnded)
+	}
+	t.mu.Unlock()
 	t.links.end(boot)
 	t.end(boot)
 }
@@ -260,6 +294,9 @@ func (t *terminals) endAll(stateDir, connector string) {
 	t.mu.Lock()
 	t.refused = true
 	boots := slices.Collect(maps.Keys(t.launching))
+	for _, end := range t.preparing {
+		end(errPrepareEnded)
+	}
 	t.mu.Unlock()
 	t.links.endAll()
 	// Before the records: a start writes its record first.

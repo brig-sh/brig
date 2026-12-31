@@ -353,12 +353,14 @@ func TestV1CreateThatCannotBeArmedBootsNothing(t *testing.T) {
 	}
 }
 
-// The kind of version 1 that no host runs yet verifies, is answered as not run,
-// and does nothing. Above all, it is not taken for a remove.
+// A kind of version 1 that this host cannot run verifies, is answered as not run,
+// and does nothing. Above all, it is not taken for a remove. An old hull
+// stalls on a large input, so it is given no workspace.
 func TestV1KindsThatThisVersionDoesNotRun(t *testing.T) {
 	hex40, hex64 := strings.Repeat("a", 40), strings.Repeat("b", 64)
 	v := newV1CreateEnv(t)
 	v.created(t, "build-1")
+	v.cfg.runtime = func() (sandboxRuntime, error) { return feedLimitedRuntime{kindRuntime{v.rt, "hull"}, 4096}, nil }
 	kinds := map[string]string{
 		hoststmt.ManagedWorkspacePrepare: `{"boot_id":"` + testBootID + `","bundle_bytes":1,"bundle_sha256":"` + hex64 + `","commit":"` + hex40 + `"}`,
 	}

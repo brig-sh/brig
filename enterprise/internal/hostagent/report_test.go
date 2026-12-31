@@ -78,6 +78,9 @@ type fakeRoom struct {
 	taken map[string]bool
 	// output is the streams of the execs' output.
 	output fakeOutput
+	// bundle answers the bundle route. It is set before the agent starts, and
+	// runs without mu, since an answer can take its time.
+	bundle http.HandlerFunc
 }
 
 // roomResult is one result the fake deployment took.
@@ -90,6 +93,10 @@ type roomResult struct {
 
 func (f *fakeRoom) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.bundle != nil && strings.HasSuffix(r.URL.Path, "/bundle") {
+			f.bundle(w, r)
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.paths = append(f.paths, r.URL.Path)
