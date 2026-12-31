@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -836,6 +837,86 @@ func TestTheTerminalBeforeItsSupervisor(t *testing.T) {
 	}
 	if got := state(rec.BootedAt.Add(time.Minute)); got != "" {
 		t.Errorf("for another boot of the name it is %q, want none", got)
+	}
+}
+
+// Only a host whose runtime can serve a terminal announces it, and one that
+// cannot starts none.
+func TestOnlyHullAnnouncesTerminals(t *testing.T) {
+	x := newTermEnv(t)
+	log := &termAnswers{}
+	m := x.commander(t, log)
+	if got := m.capabilities(); !slices.Equal(got, []string{"sandbox_policy", "terminal_v1"}) {
+		t.Errorf("a host with hull announces %q", got)
+	}
+	m.terminal = nil
+	if got := m.capabilities(); !slices.Equal(got, []string{"sandbox_policy"}) {
+		t.Errorf("a host without announces %q", got)
+	}
+	if got := answerTo(t, m, log, x.startCommand("s1", startArgs(1, 1))); got.Confirmed || !strings.Contains(got.Detail, "does not run terminal_start") {
+		t.Errorf("a host without answers a start %+v", got)
+	}
+}
+
+// Nothing that the terminal carries, and no value of its environment, is in a
+// file, a log line, an answer or a report.
+func TestNoTerminalContentLeavesTheTerminal(t *testing.T) {
+	x := newTermEnv(t)
+	x.mr.room.sandboxTerminal = true
+	const typed, printed = "typed-in-the-terminal", "printed-by-the-program"
+	x.runs(`trap 'exit 0' HUP TERM; printf 'printed-%s\n' by-the-program; while :; do sleep 0.02; done`)
+	x.deliver(x.startCommand("s1", startArgs(1, 1)))
+	x.start(t)
+	if !waitFor(t, func() bool { return len(x.results()) == 1 }) {
+		t.Fatalf("the start was not answered\n%s", x.out)
+	}
+	c, err := termsup.Dial(x.terms.path(testBootID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.Send(termsup.Input{Data: []byte(typed + "\n")})
+	_ = c.Send(termsup.Subscribe{})
+	var seen strings.Builder
+	for !strings.Contains(seen.String(), printed) || !strings.Contains(seen.String(), typed) {
+		m, err := c.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o, ok := m.(termsup.Output); ok {
+			seen.Write(o.Data)
+		}
+	}
+	x.deliver(x.endCommand("e1", testBootID, termSession, 1))
+	if !waitFor(t, func() bool { return len(x.results()) == 2 && !x.active(testBootID) }) {
+		t.Fatalf("the end was not answered\n%s", x.out)
+	}
+	clean := func(where, s string) {
+		for _, secret := range []string{typed, printed, "plain-env-value"} {
+			if strings.Contains(s, secret) {
+				t.Errorf("%s holds %q", where, secret)
+			}
+		}
+	}
+	clean("the log", x.out.String())
+	for _, r := range x.results() {
+		clean("an answer", r.raw)
+	}
+	x.mr.room.mu.Lock()
+	for _, r := range x.mr.room.reports {
+		clean("a report", string(r))
+	}
+	x.mr.room.mu.Unlock()
+	clean("hull's command line", strings.Join(x.hull.execs(t), "\n"))
+	if err := filepath.WalkDir(x.stateDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		clean(path, string(b))
+		return err
+	}); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
 	}
 }
 
