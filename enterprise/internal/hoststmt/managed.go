@@ -70,10 +70,11 @@ type ManagedCommand struct {
 
 	Create *ManagedCreateArgs
 	Exec   *ManagedExecArgs
-	// TerminalStart and TerminalEnd are the args of two kinds that only version
-	// 1 has. See ManagedCommandV1.Managed.
-	TerminalStart *ManagedTerminalStartArgs
-	TerminalEnd   *ManagedTerminalEndArgs
+	// WorkspacePrepare, TerminalStart and TerminalEnd are the args of three kinds
+	// that only version 1 has. See ManagedCommandV1.Managed.
+	WorkspacePrepare *ManagedWorkspacePrepareArgs
+	TerminalStart    *ManagedTerminalStartArgs
+	TerminalEnd      *ManagedTerminalEndArgs
 }
 
 // ManagedCreateArgs are the arguments of a create.

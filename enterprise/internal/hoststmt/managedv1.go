@@ -118,14 +118,13 @@ func (c ManagedCommandV1) Expired(now time.Time) bool { return !now.Before(c.Not
 
 // Managed is c in the form of a version 0 command, for a host that takes both
 // versions through one path. A create keeps its own args in Create.V1, which is
-// what tells it from a version 0 create. The args of a workspace_prepare are left
-// out, as no host runs one yet.
+// what tells it from a version 0 create.
 func (c ManagedCommandV1) Managed() ManagedCommand {
 	out := ManagedCommand{
 		Command: c.Command, Connector: c.Connector, Invocation: c.Invocation, Kind: c.Kind,
 		Sandbox: c.Sandbox, SandboxRef: c.SandboxRef, Nonce: c.Nonce,
 		IssuedAt: c.IssuedAt, NotAfter: c.NotAfter,
-		TerminalStart: c.TerminalStart, TerminalEnd: c.TerminalEnd,
+		WorkspacePrepare: c.WorkspacePrepare, TerminalStart: c.TerminalStart, TerminalEnd: c.TerminalEnd,
 	}
 	if a := c.Create; a != nil {
 		policy := a.Policy
