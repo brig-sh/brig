@@ -198,6 +198,9 @@ type managedCommander struct {
 	// terminalUnserved is whether the log says that it cannot. Only the poll loop
 	// uses it.
 	terminalUnserved bool
+	// native resolves the guest of a record, to be asked before and during a
+	// start with a native sign-in. It is nil on a host that serves none.
+	native func(rec sandboxRecord, home string) (nativeGuest, error)
 	// terminals are the directories of those programs.
 	terminals *terminals
 

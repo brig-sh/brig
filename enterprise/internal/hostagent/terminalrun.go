@@ -79,7 +79,14 @@ func (o sandboxOps) terminalExec(rec sandboxRecord, home, dir string) (terminalE
 	exe, bin := argv[0], argv[len(argv)-1]
 	out := terminalExec{argv: spec.Cmd,
 		supervisor: []string{exe, "host", TerminalSupervisorCommand, dir, rec.Sandbox, bin, spec.Cwd, spec.User}}
+	native := rec.Terminal.last().native()
+	if native {
+		out.argv = isolated(spec.Cmd)
+	}
 	for _, v := range spec.Env {
+		if native && signsIn(v.Name) {
+			continue
+		}
 		out.env = append(out.env, execsup.Var{Name: v.Name, Value: execsup.NewValue(v.Value)})
 	}
 	return out, nil
