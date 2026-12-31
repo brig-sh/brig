@@ -1432,9 +1432,11 @@ alone. So the stop does not wait for the Control Room, for a lease or for a
 command in progress, and an agent that starts, after a restart or a reboot,
 first stops what is past its time. A stop that fails is tried again until the
 runtime lists the sandbox as stopped, and a runtime command that hangs does not
-hold up the next try. While the runtime does not answer with its list of
-sandboxes, the agent stops what is past its time without it. A sandbox that someone starts again past its time is
-stopped again. When the host's clock jumps, the stop moves with it. A stop that
+hold up the next try. When the runtime has not answered with its list of
+sandboxes for 20 seconds, the agent stops what is past its time without it. At
+most three commands wait for the runtime at once for each sandbox. A sandbox
+that someone starts again past its time is stopped again, once the runtime
+answers. When the host's clock jumps, the stop moves with it. A stop that
 has begun goes on, also when the clock jumps back.
 
 These are the limits of the stop time:
