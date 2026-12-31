@@ -712,7 +712,11 @@ func (m *managedCommander) capabilities() []string {
 	if m.terminal == nil {
 		return managedCapabilities
 	}
-	return append(slices.Clone(managedCapabilities), controlroom.CapabilityTerminalV1)
+	all := append(slices.Clone(managedCapabilities), controlroom.CapabilityTerminalV1)
+	if m.native != nil {
+		all = append(all, controlroom.CapabilityNativeAuthV1)
+	}
+	return all
 }
 
 // dispatch starts one delivered command in its own goroutine, unless it is

@@ -203,6 +203,8 @@ func newServeEnv(t *testing.T) *serveEnv {
 	s.cfg.serve, s.cfg.out = true, s.out
 	// A runtime the managed agent serves.
 	s.cfg.runtime = ofKind(s.cfg.runtime, "hull")
+	// The profiles that are loaded are those of the test before.
+	s.cfg.contain.nativeReady = func() bool { return false }
 	return s
 }
 

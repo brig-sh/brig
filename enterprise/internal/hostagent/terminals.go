@@ -85,6 +85,9 @@ type terminals struct {
 	logf func(string, ...any)
 	// wake has a value once a terminal changed since the last report.
 	wake chan struct{}
+	// signIns has the state of the native sign-ins, on a host that announces
+	// them, and is nil on any other. It is set before the first report.
+	signIns *signIns
 
 	mu sync.Mutex
 	// launching are the starts in progress, by boot id: from before their
@@ -255,6 +258,9 @@ func (t *terminals) report(records sandboxRecords, sandbox string, booted time.T
 		}
 		launching := t.launches(rec.BootID, s.Start)
 		out := &controlroom.SandboxTerminal{Session: rec.Terminal.Session, BootID: rec.BootID, Generation: s.Generation}
+		if s.native() && t.signIns != nil {
+			out.SignIn = t.signIns.state(rec.BootID, s.Start)
+		}
 		if s.Failed {
 			out.State, out.ExitKind = controlroom.TerminalExited, controlroom.TerminalNotStarted
 			return out, nil
