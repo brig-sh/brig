@@ -296,18 +296,14 @@ func TestV1CreateThatCannotBeArmedBootsNothing(t *testing.T) {
 	}
 }
 
-// The other kinds of version 1 verify, are answered as not run, and do
-// nothing. Above all, none is taken for a remove.
+// The kind of version 1 that no host runs yet verifies, is answered as not run,
+// and does nothing. Above all, it is not taken for a remove.
 func TestV1KindsThatThisVersionDoesNotRun(t *testing.T) {
-	const uuid = "7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7"
 	hex40, hex64 := strings.Repeat("a", 40), strings.Repeat("b", 64)
 	v := newV1CreateEnv(t)
 	v.created(t, "build-1")
 	kinds := map[string]string{
 		hoststmt.ManagedWorkspacePrepare: `{"boot_id":"` + testBootID + `","bundle_bytes":1,"bundle_sha256":"` + hex64 + `","commit":"` + hex40 + `"}`,
-		hoststmt.ManagedTerminalStart: `{"auth":"none","boot_id":"` + testBootID + `","cols":80,"generation":1,"rows":24,"session":"` + uuid +
-			`","start":"` + uuid + `","workspace":"empty"}`,
-		hoststmt.ManagedTerminalEnd: `{"boot_id":"` + testBootID + `","generation":1,"session":"` + uuid + `"}`,
 	}
 	var cmds []controlroom.Command
 	for kind, args := range kinds {

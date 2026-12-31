@@ -88,6 +88,9 @@ type Config struct {
 	// stopper keeps the stop times of brig host serve's sandboxes. run sets
 	// it.
 	stopper *stopper
+	// terminals are the interactive programs of brig host serve's sandboxes.
+	// run sets it too.
+	terminals *terminals
 }
 
 // containSeams are the parts of the command loop the tests replace.
@@ -110,6 +113,9 @@ type containSeams struct {
 	// supervisor is the command line of the supervisor of a managed host's
 	// exec.
 	supervisor func(dir, sandbox string) ([]string, error)
+	// terminal is what a managed host's terminal_start runs: see
+	// managedCommander.terminal.
+	terminal func(rec sandboxRecord, home, dir string) (terminalExec, error)
 	// outputPace is the cadence of the output of a managed host's exec.
 	outputPace outputPace
 	boot       func(sandbox string) bootInfo
@@ -323,6 +329,7 @@ func (c Config) run(ctx context.Context) error {
 	}
 	// Before the gate is judged, and until the last command is done: see
 	// stopper.
+	c.terminals = newTerminals(stateDir, logf)
 	s := c.newStopper(stateDir, logf)
 	c.stopper = s
 	sctx, stopStopper := context.WithCancel(context.WithoutCancel(ctx))
@@ -381,6 +388,10 @@ func (c Config) report(ctx context.Context, stateDir, gatewayDir string, files h
 	}
 	if c.contain.supervisor == nil {
 		c.contain.supervisor = sandboxOps{rt: rt, rtErr: rtErr}.supervisorArgv
+	}
+	// Only hull is served: see supervisorArgv.
+	if k, ok := rt.(interface{ Kind() string }); ok && k.Kind() == "hull" && c.contain.terminal == nil {
+		c.contain.terminal = sandboxOps{rt: rt, rtErr: rtErr, logf: logf}.terminalExec
 	}
 	if c.contain.list == nil {
 		c.contain.list = func() ([]brigruntime.Instance, error) {
@@ -500,12 +511,29 @@ func (c Config) managedCommander(ctx context.Context, stateDir string, p pass, r
 	if c.stopper != nil {
 		mc.arm = c.stopper.arm
 	}
+	if c.terminals != nil {
+		mc.terminals, mc.terminal = c.terminals, c.contain.terminal
+		// The commander of a laptop has no terminal to end, so its ops are
+		// given one here.
+		kill, revoke := mc.host.kill, mc.host.revoke
+		mc.host.kill = func(sandbox string) readBack {
+			mc.endTerminalOf(sandbox)
+			return kill(sandbox)
+		}
+		mc.host.revoke = func(sandbox, issuedBy string) readBack {
+			mc.endTerminalOf(sandbox)
+			return revoke(sandbox, issuedBy)
+		}
+	}
 	mc.host.created = mc.runsUnrecorded
 	ml.onRefused = func() {
 		// The creates first: that marks the host refused, which an exec that
 		// starts meanwhile looks for.
 		mc.endCreates()
 		mc.stopExecs("")
+		if mc.terminals != nil {
+			mc.terminals.endAll(stateDir, p.rec.ConnectorID)
+		}
 	}
 	return mc
 }
