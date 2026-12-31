@@ -63,9 +63,11 @@ type stopper struct {
 	logf     func(string, ...any)
 	list     func() ([]brigruntime.Instance, error)
 	kill     func(sandbox string) readBack
-	boot     func(sandbox string) bootInfo
-	every    time.Duration
-	hold     time.Duration
+	// end tells the interactive program of a boot to end, and does not wait.
+	end   func(bootID string)
+	boot  func(sandbox string) bootInfo
+	every time.Duration
+	hold  time.Duration
 
 	// mu guards the maps, which are keyed by the path of a record.
 	mu sync.Mutex
@@ -99,6 +101,9 @@ type stopTries struct{ running, waited int }
 func (c Config) newStopper(stateDir string, logf func(string, ...any)) *stopper {
 	s := &stopper{stateDir: stateDir, now: c.Now, logf: logf, list: c.contain.list, kill: c.contain.kill, boot: c.contain.boot,
 		every: orDefault(c.contain.stopEvery, stopEvery), hold: orDefault(c.contain.stopHold, stopHold)}
+	if c.terminals != nil {
+		s.end = c.terminals.end
+	}
 	var mu sync.Mutex
 	var rt sandboxRuntime
 	find := func() (sandboxRuntime, error) {
@@ -323,6 +328,9 @@ func (s *stopper) stop(a armedStop) {
 	s.mu.Unlock()
 	if first {
 		s.say(a.path, "stopping sandbox "+a.rec.Sandbox+": its stop time, "+at+", has come")
+	}
+	if s.end != nil && a.rec.interactive() {
+		s.end(a.rec.BootID)
 	}
 	if rb := s.kill(a.rec.Sandbox); !rb.Confirmed {
 		s.say(a.path, "sandbox "+a.rec.Sandbox+" is past its stop time, "+at+", and could not be stopped; the agent tries again: "+rb.Detail)
