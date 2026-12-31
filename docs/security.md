@@ -1998,7 +1998,9 @@ Brig writes this to its record of the boot, in `boots.json`, before it starts th
 sandbox, and boots nothing when it cannot. Every later command of Brig reads it
 while the sandbox is there, running or stopped. So a person's `brig run` or
 `brig sh` in that sandbox passes it no credential either, and `--pass-env` is
-refused.
+refused. The same holds for
+[the interactive program](cli-enterprise.md#the-interactive-program-of-a-sandbox)
+that the Control Room starts there: it gets the environment of such a run.
 
 These are its limits:
 

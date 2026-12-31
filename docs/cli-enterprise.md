@@ -1041,7 +1041,9 @@ It takes the lock of the agent a run starts, so a second agent for the
 deployment exits `1`.
 
 While that lease is held, it polls the Control Room for commands and announces
-on each poll that it can load a sandbox policy. It takes exec in a sandbox,
+on each poll that it can load a sandbox policy, and, when the host runs hull,
+that it serves the interactive sandboxes of
+[version 1](#a-create-with-no-host-credential). It takes exec in a sandbox,
 described below. It takes create, stop and remove of a sandbox, which it
 confirms only when the runtime reads the sandbox back as running, stopped or
 gone, and kill and credential revoke, which the lease's `contain` grant permits
@@ -1452,9 +1454,97 @@ A stop, a remove, a kill and a credential revoke act on such a sandbox as on any
 other. An exec does not: it is answered failed, with `interactive_sandbox` in
 the reason. The host's own record decides that, not the command.
 
-The other commands of version 1, `workspace_prepare`, `terminal_start` and
-`terminal_end`, are answered as not run by this version of Brig. The agent does
-not announce version 1 to the Control Room yet.
+The agent announces version 1 to the Control Room as `terminal_v1`, beside
+`sandbox_policy`, on a host that runs hull. `terminal_start` and `terminal_end`
+are described next. `workspace_prepare` is answered as not run by this version
+of Brig.
+
+#### The interactive program of a sandbox
+
+A `terminal_start` starts one program on a terminal in a sandbox that a version
+1 create made, and a `terminal_end` ends it. The command names no program. It is
+the one that `brig run` starts for the profile, with the same arguments, user,
+directory and environment, less every credential of the host. A profile that is a
+shell gets a login shell.
+
+The program runs under a supervisor of its own, which `brig host serve` starts
+from the same binary. So it goes on over a restart of the agent, and the next
+agent finds it and does not start it twice. Under systemd this needs
+`KillMode=process`, as an exec does. The supervisor holds the terminal and the
+last 1 MiB of its output in memory. Nothing that is typed or printed there is in
+a file, a log line, an answer or a report.
+
+Each boot has one session, and each program of a session has a generation, which
+counts up from 1. The host writes the session, the generation and the start to
+its record of the sandbox before it starts anything. The same start delivered
+again, also under another command id, is answered with the program it made. A
+command is judged by that record: no field of the command says which boot is the
+current one, or that a sandbox is interactive.
+
+A confirmed command answers `boot_id`, `session` and `generation`. One that is
+not confirmed names the reason in `failure`:
+
+| `failure` | Command | When |
+| --- | --- | --- |
+| `wrong_boot` | both | The boot id is not that of the sandbox now under the name, or the host has no such sandbox. |
+| `not_interactive` | start | A version 0 create made the sandbox. |
+| `wrong_generation` | both | A start whose generation is not the last one plus one, or that comes while a program runs. An end whose generation is not the last one. |
+| `start_conflict` | start | The start id was used with other args, or the boot has another session. |
+| `workspace_not_ready` | start | The start names a commit. Only `empty` is served. |
+| `auth_not_isolated` | start | The start asks for `native` auth. Only `none` is served. |
+| `start_failed` | start | The program did not start: the sandbox does not run or is paused, its stop time or the command's `not_after` has passed, or the runtime could not run the program. |
+| `wrong_session` | end | The boot has no such session. |
+| `end_unconfirmed` | end | The host cannot show that the program ended. |
+
+A start that is answered `start_failed` uses its generation up, and the same
+start is answered so again. A start that is refused for another reason uses
+nothing up. A command that finds a record which cannot be read or written is left
+unanswered, so the Control Room delivers it again.
+
+A stop, a remove, a kill, a credential revoke and the stop time end the program
+too, and do not wait for it. One that comes during a start leaves no program.
+A refusal that ends the agent for good, such as a containment, ends every
+program, as it does the execs.
+
+The agent reports where the program stands in the `terminal` object of the
+sandbox in a sandbox report. It sends that only to a control plane that asks for
+it, with `sandbox_terminal` in the `capabilities` of its answer to a report, as
+for [the host facts](#the-host-facts-in-a-report). A change is reported at once.
+
+```json
+"terminal": {
+  "session": "7c6b5a49-3827-4615-a4b3-c2d1e0f9a8b7",
+  "boot_id": "0123456789abcdef0123456789abcdef",
+  "generation": 1,
+  "state": "exited",
+  "exit_kind": "exited",
+  "exit_code": 0
+}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `starting` | The start is accepted and the program does not run yet. |
+| `running` | The program runs. |
+| `exited` | It ended. `exit_kind` is `exited` with its status in `exit_code`, `signalled` with the number of the signal, or `not_started`, with no code, for a program that never ran. |
+| `lost` | The supervisor is gone, as after a reboot or a crash, or it gave the program up. Nobody knows how the program ended, so there is no `exit_kind` and no `exit_code`. The next generation can start. |
+
+These are its limits:
+
+- **An end is about the runtime's client on the host.** The host tells that
+  client to end, with `SIGHUP`, then `SIGTERM`, then `SIGKILL`, 5 seconds apart.
+  An end is confirmed when the client ended by itself. One that a signal cut off
+  did not pass the signal on, so the program may still run in the sandbox, and
+  the answer is `end_unconfirmed`. A process that the program started can run on
+  in either case. To be sure, stop the sandbox.
+- **A lost program may still run in the sandbox.** The host cannot tell. The
+  next generation can then run beside what is left of it.
+- **The sandbox stays up** after an end, until a stop or its stop time.
+- **Nobody can reach the terminal through the Control Room yet.** This version
+  of Brig starts, reports and ends the program, and connects no one to it.
+- **It runs on hull alone.**
+- The host remembers the last 100 starts of a boot. An older one delivered again
+  is answered `wrong_generation`, and starts nothing.
 
 ### `brig host leave`
 
