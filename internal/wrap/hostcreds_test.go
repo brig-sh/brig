@@ -335,6 +335,11 @@ func TestARestartThatFailsKeepsTheCredentialsOut(t *testing.T) {
 			ctx, end := context.WithCancel(context.Background())
 			c.ctx, g.onRemove = ctx, end
 		},
+		// It sees no sandbox while the image is checked.
+		"after a brig ls": func(g *sourceGuest, c *Config) {
+			g.runErr = refused
+			g.onRemove = func() { PruneSessions(nil); PruneBoots(nil) }
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g, load := everySourceHost(t)
@@ -356,6 +361,9 @@ func TestARestartThatFailsKeepsTheCredentialsOut(t *testing.T) {
 			}
 			if got := g.held(t); len(got) != 0 || g.boots != 2 {
 				t.Errorf("after %d boots the sandbox holds %q of this host", g.boots, got)
+			}
+			if rec := BootRecords()["brig-x"]; !rec.NoHostCredentials || rec.Replacing {
+				t.Errorf("the record of the new boot is %+v, want the mark alone", rec)
 			}
 			// Until brig rm.
 			if err := c.Remove(); err != nil {

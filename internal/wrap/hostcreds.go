@@ -84,7 +84,8 @@ func withoutHostCredentials(t profile.Profile) profile.Profile {
 // It holds as well while a session names the sandbox. A restart removes the
 // sandbox before it boots the next one, and a boot that fails in between leaves
 // the session on the same guest home with no sandbox. The run after it boots on
-// that home. brig rm ends it, as it drops the session and the record.
+// that home. The record says so by itself too, as brig ls drops such a session:
+// see holdNoHostCredentials. brig rm ends it, as it drops both.
 //
 // A file of boot records that is there and cannot be read says nothing either
 // way, so it is an error, for the run to refuse: see Config.bootsUnread. Only a
@@ -94,7 +95,7 @@ func bootedWithoutHostCredentials(rt runtime.Runtime, vmName string) (bool, erro
 	if err == nil && !all[vmName].NoHostCredentials {
 		return false, nil
 	}
-	if len(HomesOfSandbox(vmName)) == 0 {
+	if !all[vmName].Replacing && len(HomesOfSandbox(vmName)) == 0 {
 		if exists, existsErr := sandboxExists(rt, vmName); existsErr == nil && !exists {
 			return false, nil
 		}
@@ -105,6 +106,34 @@ func bootedWithoutHostCredentials(rt runtime.Runtime, vmName string) (bool, erro
 			"`brig rm` each sandbox that was created to hold none, and then delete the file", vmName, err)
 	}
 	return true, nil
+}
+
+// holdNoHostCredentials keeps the mark of a sandbox that this run is about to
+// remove and boot again. The image check and the boot come after the removal and
+// can take minutes. A brig ls meanwhile sees no sandbox, and would drop the mark
+// and the session. After a failed boot the next run could then hand the
+// credentials of the profile to a guest on the same home. An error when it cannot
+// be written, and the sandbox is then left as it is.
+//
+// It ends when the new boot is recorded, or when brig rm drops the record.
+func (c *Config) holdNoHostCredentials() error {
+	if !c.NoHostCredentials {
+		return nil
+	}
+	err := updateBoots(func(all map[string]BootRecord) bool {
+		rec := all[c.VMName]
+		if !rec.NoHostCredentials || rec.Replacing {
+			return false
+		}
+		rec.Replacing = true
+		all[c.VMName] = rec
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("%w: brig could not record that %s is started again without any: %w",
+			ErrHostCredentials, c.VMName, err)
+	}
+	return nil
 }
 
 // markNoHostCredentials records that the sandbox about to boot holds no

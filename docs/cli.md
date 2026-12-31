@@ -525,6 +525,7 @@ has no `boot` object.
 | `relaxation` | what a relaxation of a host lease let the sandbox start with: its `id`, its `notAfter`, the `name` and `digest` of each Brigfile route in `routes`, and the nofire `tools` it was started with, also when the server could not be served then. `routes` and `tools` are omitted when nothing of the relaxation applied. The whole is omitted when there was no relaxation. See [Relaxing the egress](cli-enterprise.md#relaxing-the-egress-brig-policy-relax) |
 | `homeChecks` | the cloud identity checks that the guest home passed before the boot: `aws` for a route that vends, `gcp` for a gcp route. A later run attaches past an identity in that home only for a check listed here. Omitted when none applied |
 | `noHostCredentials` | `true` when the sandbox was made to hold no credential of the host (see [A create with no host credential](cli-enterprise.md#a-create-with-no-host-credential)). Every later run on it passes it none, until `brig rm`. While such a sandbox still boots, its `boot` object holds only this, `home` and a zero `bootedAt`. Omitted otherwise |
+| `replacing` | `true` beside `noHostCredentials` from before a restart removes the old sandbox until the new boot is recorded. It stays when that boot fails, until the next one or `brig rm`. Omitted otherwise |
 
 The record is a file in Brig's state directory. It reports what Brig did, and
 anything that runs as you can rewrite it.

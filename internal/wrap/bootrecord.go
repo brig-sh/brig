@@ -74,6 +74,10 @@ type BootRecord struct {
 	// credential of this host. Every later run on it holds to that, until brig
 	// rm. See hostcreds.go.
 	NoHostCredentials bool `json:"noHostCredentials,omitempty"`
+	// Replacing is set with NoHostCredentials while brig replaces the sandbox:
+	// from before the old guest is removed until the new boot is recorded. It
+	// stays when the boot in between fails. See holdNoHostCredentials.
+	Replacing bool `json:"replacing,omitempty"`
 }
 
 // BootImage is the guest image as it was checked and booted.
@@ -379,7 +383,7 @@ func forgetBootOf(name string, bootedAt time.Time) {
 			return false
 		}
 		if rec.NoHostCredentials {
-			all[name] = BootRecord{NoHostCredentials: true}
+			all[name] = BootRecord{NoHostCredentials: true, Replacing: rec.Replacing}
 		} else {
 			delete(all, name)
 		}
@@ -390,8 +394,9 @@ func forgetBootOf(name string, bootedAt time.Time) {
 // PruneBoots drops the record of every sandbox not in keep, so a sandbox
 // removed outside brig does not hand its record to the next one of its name.
 //
-// A record with no boot yet stays. It was written before the boot, and the
-// runtime does not list the sandbox while it pulls the image. Dropped then, a
+// A record with no boot yet stays, and so does the one of a sandbox that brig is
+// replacing. The first was written before the boot, and the runtime lists neither
+// sandbox while it pulls the image. Dropped then, a
 // brig that dies before it records the boot leaves the sandbox up with no mark
 // that it holds no credential of the host, and a host agent cannot tell a
 // person's sandbox while it boots. brig rm, the next boot of the name and the
@@ -404,7 +409,7 @@ func PruneBoots(keep []string) {
 	_ = updateBoots(func(all map[string]BootRecord) bool {
 		pruned := false
 		for name, rec := range all {
-			if rec.BootedAt.IsZero() {
+			if rec.BootedAt.IsZero() || rec.Replacing {
 				continue
 			}
 			if !slices.Contains(keep, name) {
