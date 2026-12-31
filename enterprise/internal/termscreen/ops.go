@@ -63,24 +63,21 @@ func (s *Screen) advance(k int) {
 
 // print prints a character that is not ASCII.
 func (s *Screen) print(r rune) {
-	k := s.classes.of(r)
-	switch k {
+	switch k := s.classes.of(r); k {
 	case dropped:
-		return
 	case combining:
 		s.combine(r)
-		return
-	case wide:
-		if s.cols < 2 {
-			r, k = replacement, narrow
-		}
+	default:
+		s.last = r
+		s.put(r, k == wide)
 	}
-	s.last = r
-	s.put(r, k == wide)
 }
 
 func (s *Screen) put(r rune, wide bool) {
 	c := &s.cursor
+	if wide && s.cols < 2 {
+		r, wide = replacement, false
+	}
 	if c.pending && !s.modes.noWrap {
 		s.wrap()
 	}
