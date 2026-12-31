@@ -128,9 +128,13 @@ func TestTheBootedHookIsCalledWhenTheGuestNeverAnswers(t *testing.T) {
 func TestTheBootedHookGetsTheRecordWhenItCannotBeWritten(t *testing.T) {
 	rt := &livenessRuntime{}
 	c := livenessConfig(t, rt)
-	// A directory where the record goes, so the write fails.
-	if err := os.MkdirAll(filepath.Join(os.Getenv("BRIG_STATE_DIR"), bootRecordName), 0o700); err != nil {
-		t.Fatal(err)
+	// A directory where the record goes, so the write fails. From the boot on:
+	// one that is there before it refuses the run, as this runtime cannot say
+	// that the sandbox is a new one.
+	rt.onRun = func() {
+		if err := os.MkdirAll(filepath.Join(os.Getenv("BRIG_STATE_DIR"), bootRecordName), 0o700); err != nil {
+			t.Error(err)
+		}
 	}
 	errOut := &bytes.Buffer{}
 	c.Err, c.Verbosity = errOut, Normal
