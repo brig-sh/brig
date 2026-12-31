@@ -33,9 +33,12 @@ func NewRules(g hoststmt.TerminalGrant) *Rules {
 //	duplicate_input the number of an input is higher than the last accepted one
 //
 // The first refusal ends the attachment: every later call gives the same one,
-// whatever it is handed. An input is applied at most once: a browser
-// that connects again never sends old input again, and this holds one that
-// does. A number may be left out.
+// whatever it is handed. A number may be left out.
+//
+// An input is applied at most once. Within a connection the numbers see to it.
+// Past it, the caller does: an attachment ends with its connection, and its id is
+// refused after that. A caller that forgot the id, since it started again, makes
+// new keys for the grant, so no input that was sealed before opens.
 func (r *Rules) Check(f Frame) error {
 	if r.refused == nil {
 		r.refused = r.check(f)
