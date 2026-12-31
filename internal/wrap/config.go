@@ -186,6 +186,8 @@ type Config struct {
 	// or nil. Load also serves stop, rm and info, so it notes it, takes no
 	// credential from the host, and leaves the refusal to sessionRefusal.
 	bootsUnread error
+	// readOnlyShares are Options.ReadOnlyShares.
+	readOnlyShares []runtime.Share
 
 	// Verify is how strictly the guest image is checked before boot, and
 	// VerifyPolicy is what counts as ours.
@@ -548,6 +550,11 @@ type Options struct {
 	// configuration. A run that cannot hold to it fails with
 	// ErrHostCredentials before it boots. See hostcreds.go.
 	NoHostCredentials bool
+	// ReadOnlyShares are directories of the host the boot shows the guest
+	// read-only, beside its home and its project. Whoever asks owns them and
+	// keeps anything secret out: brig does not look at what they hold. A later
+	// run of the sandbox that boots it again does not bring them back.
+	ReadOnlyShares []runtime.Share
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
 	// BRIG_WORKSPACE do not apply to it, and Workspace must be empty. See
@@ -1300,6 +1307,7 @@ func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
 
 		NoHostCredentials: noHostCredentials,
 		bootsUnread:       bootsUnread,
+		readOnlyShares:    o.ReadOnlyShares,
 	}
 	if strictErr != nil {
 		return nil, strictErr
