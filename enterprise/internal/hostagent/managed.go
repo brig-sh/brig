@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,9 +31,9 @@ const reasonWrongCommand = "wrong_command"
 // journal of lines past their keep time.
 const journalPruneEvery = time.Hour
 
-// managedCapabilities is what a managed host announces on every poll. The
+// managedCapabilities is what every managed host announces on every poll. The
 // deployment replaces its record of them with each poll, so the list is sent
-// each time, not once.
+// each time, not once. See managedCommander.capabilities.
 var managedCapabilities = []string{controlroom.CapabilitySandboxPolicy}
 
 // grantRefusals are the poll refusals that mean the lease the deployment
@@ -187,7 +188,8 @@ type managedCommander struct {
 	outputPace outputPace
 	// terminal resolves what a terminal_start runs in the sandbox of a record,
 	// given its guest home and the directory of its supervisor, without starting
-	// it. It is nil on a host that cannot serve a terminal.
+	// it. It is nil on a host that cannot serve a terminal, which then does not
+	// announce that it can.
 	terminal func(rec sandboxRecord, home, dir string) (terminalExec, error)
 	// terminals are the directories of those programs.
 	terminals *terminals
@@ -665,7 +667,7 @@ func (m *managedCommander) run(ctx context.Context) {
 			closed = false
 			m.logf("polling for commands again: the managed lease allows it")
 		}
-		cmds, err := m.client.PollCommandsWith(ctx, managedCapabilities)
+		cmds, err := m.client.PollCommandsWith(ctx, m.capabilities())
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -700,6 +702,14 @@ func (m *managedCommander) run(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// capabilities is what this host announces.
+func (m *managedCommander) capabilities() []string {
+	if m.terminal == nil {
+		return managedCapabilities
+	}
+	return append(slices.Clone(managedCapabilities), controlroom.CapabilityTerminalV1)
 }
 
 // dispatch starts one delivered command in its own goroutine, unless it is

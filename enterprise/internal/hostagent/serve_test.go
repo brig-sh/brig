@@ -207,7 +207,7 @@ func newServeEnv(t *testing.T) *serveEnv {
 }
 
 // managedPollBody is the body of every poll a managed host sends.
-const managedPollBody = `{"wait_s":25,"capabilities":["sandbox_policy"]}`
+const managedPollBody = `{"wait_s":25,"capabilities":["sandbox_policy","terminal_v1"]}`
 
 // agentRun is one agent running: done is closed when it ended, and err is
 // then what it returned.
