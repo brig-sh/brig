@@ -3,16 +3,22 @@
 
 // Package termscreen is a model of the screen of a terminal. It reads the
 // output of a program on a pseudo-terminal, and knows what a terminal that had
-// read the same would show. While nobody is attached, a program that asks its
-// terminal something waits for an answer that no terminal gives, and the model
-// gives that answer.
+// read the same would show.
+//
+// A viewer that comes back too late cannot be sent the old output again: it can
+// hold queries, the viewer's terminal would answer them, and the program would
+// read the answers as typed input. While nobody is attached, a program that
+// asks its terminal something waits for an answer that no terminal gives. The
+// model is for both: it can write the screen out as a snapshot, and it gives
+// the answers itself.
 //
 // The package does no I/O, starts no goroutine and logs nothing. The program is
 // not trusted: no input makes a Screen fail, take more memory than its size
 // allows, or take a time out of proportion to the input. The largest screen, of
 // 1,000 by 1,000 cells, takes less than 200 MiB with a mark on every cell of it
 // and of the 1,000 lines above, and an empty one next to nothing. A Screen
-// prints as a fixed text, whatever the verb.
+// prints as a fixed text, whatever the verb. What Snapshot returns is what the
+// terminal shows, so a caller must not log it.
 //
 // # What it follows
 //
@@ -20,7 +26,7 @@
 // VT500, over characters of UTF-8 in place of bytes. A byte that is not UTF-8
 // is shown as U+FFFD. A C1 control is one when it comes as a character, U+0080
 // to U+009F, as xterm takes it. Where terminals differ, the model does as
-// xterm.js does, as that is what people attach with:
+// xterm.js does, as that draws the snapshot:
 //
 //   - Each buffer has its own scroll region, saved cursor and stack of kitty
 //     keyboard flags. The alternate screen is cleared when it is entered, by 47
@@ -43,11 +49,45 @@
 // So each emoji of a joined sequence takes its own two cells, with the joiner
 // on the one before, and VARIATION SELECTOR-16 is kept as a mark and does not
 // make a character wide. xterm.js does the same with its Unicode 11 widths. A
-// viewer with other widths shows such a line shifted.
+// viewer with other widths shows such a line shifted, in live output as well as
+// in a snapshot.
 //
 // The model drops the other format characters, among them those that change
 // the direction of text, the line and paragraph separators, and the code points
 // that Unicode keeps for characters that are not drawn. They take no cell.
+//
+// # The snapshot
+//
+// Snapshot returns at most 2 MiB that draw the present state on a terminal of
+// the same size, a new one or one that showed something else. It is made of a
+// fixed set of sequences, numbers and the characters of the cells, and copies
+// nothing else that the program wrote. None of the sequences makes a terminal
+// answer. It holds, in this order:
+//
+//   - a reset: the main screen, no modes, nothing on the screen or above it;
+//   - the lines above the main screen, and that screen;
+//   - the alternate screen, if it is shown;
+//   - the tab stops, the saved cursor, the scroll region, the keyboard flags
+//     and the modes;
+//   - the position of the cursor, and the last character of the line again if
+//     the next one is to wrap, which is the only way to say so;
+//   - what would change that character, and so comes after it: the attributes,
+//     the character sets, IRM, LNM, DECAWM and whether the cursor is seen.
+//
+// A line that wrapped is written so that the terminal wraps it itself, and
+// knows that the two lines are one. A terminal that lacks a mode ignores it.
+// Synchronized output (2026) is always off after a snapshot.
+//
+// If all that is over 2 MiB, the oldest lines above the main screen go first. A
+// screen that is still too large loses the following, one after the other until
+// it fits: the attributes of the main screen while the alternate one is shown,
+// all attributes, the marks, the text of the main screen while the alternate one
+// is shown, and what is not ASCII, which becomes '?'. The last two happen only
+// to a screen of more than 250,000 cells. The largest screen always fits.
+//
+// A snapshot of its own snapshot is the same bytes. It does not say that the
+// output ended inside a sequence or a character. If it did, a terminal that gets
+// the output from there on after the snapshot shows the rest as text.
 //
 // # Queries
 //
