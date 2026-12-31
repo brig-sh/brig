@@ -55,6 +55,22 @@ func TestHullVMParsesInspect(t *testing.T) {
 	}
 }
 
+// The status stays running while an instance is paused, and brig report goes by
+// the status when it could not read the pause state.
+func TestHullVMSaysPaused(t *testing.T) {
+	for paused, want := range map[string]string{"true": "paused", "false": "running"} {
+		doc := strings.Replace(hullInspectJSON, `"status": "running",`, `"status": "running", "paused": `+paused+`,`, 1)
+		h := &hull{bin: scriptBin(t, "hull", "cat <<'EOF'\n"+doc+"\nEOF")}
+		vm, err := h.VM(context.Background(), "brig-plum")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if vm.Status != want {
+			t.Errorf("paused %s: status = %q, want %q", paused, vm.Status, want)
+		}
+	}
+}
+
 func TestHullVMFailsWhenInspectFails(t *testing.T) {
 	h := &hull{bin: scriptBin(t, "hull", "echo 'instance not found' >&2; exit 1")}
 	if _, err := h.VM(context.Background(), "gone"); err == nil {
