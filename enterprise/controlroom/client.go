@@ -291,12 +291,11 @@ func (c *Client) send(ctx context.Context, path string, body []byte, contentType
 // its body already read and closed, so the caller reads headers and the bytes
 // without holding the connection.
 func (c *Client) do(ctx context.Context, method, path string, body []byte, contentType string) (*http.Response, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.base+Base+path, bytes.NewReader(body))
+	req, err := c.newRequest(ctx, method, path, bytes.NewReader(body))
 	if err != nil {
-		return nil, nil, fmt.Errorf("controlroom: build %s: %w", path, err)
+		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", contentType)
-	req.Header.Set(apiKeyHeader, c.key)
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return nil, nil, fmt.Errorf("controlroom: csrf token: %w", err)
@@ -318,6 +317,16 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, conte
 		return nil, nil, ErrUnreachable
 	}
 	return resp, data, nil
+}
+
+// newRequest is a request to path of the agent routes, with the agent key.
+func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+Base+path, body)
+	if err != nil {
+		return nil, fmt.Errorf("controlroom: build %s: %w", path, err)
+	}
+	req.Header.Set(apiKeyHeader, c.key)
+	return req, nil
 }
 
 // headMismatch reads a 409 batch_head_mismatch and the head it names to resume
@@ -623,6 +632,11 @@ const CapabilityTerminalTransportV1 = "terminal_transport_v1"
 // a host then reports SandboxTerminal.SignIn for the program.
 const CapabilityNativeAuthV1 = "native_auth_v1"
 
+// CapabilityWorkspaceV1 is the capability a managed host agent announces beside
+// CapabilityTerminalV1 when it can take a workspace_prepare and answer a request
+// for the diff of that workspace. The deployment reads it as both.
+const CapabilityWorkspaceV1 = "workspace_v1"
+
 // MaxCapabilities is the most capabilities the deployment takes on a poll.
 const MaxCapabilities = 16
 
@@ -717,6 +731,63 @@ func (c *Client) PostCommandResult(ctx context.Context, id string, result any) e
 		return ErrCommandID
 	}
 	return c.postJSON(ctx, "/agent/commands/"+url.PathEscape(id)+"/result", "result", result, nil)
+}
+
+// CommandBundle writes the bundle of command id to w, and returns its size. It
+// reads at most limit bytes, so a size of limit says that there may be more. When
+// the answer declares more than limit, that is the size returned, and nothing is
+// read. ctx alone bounds the time, since a bundle takes longer than any other
+// answer.
+//
+// A read that breaks off is ErrUnreachable, and a write that fails is the error
+// of w. A refusal is a *StatusError with no message: what else the answer says is
+// not for a log.
+func (c *Client) CommandBundle(ctx context.Context, id string, w io.Writer, limit int64) (int64, error) {
+	if !ValidCommandID(id) {
+		return 0, ErrCommandID
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, "/agent/commands/"+url.PathEscape(id)+"/bundle", nil)
+	if err != nil {
+		return 0, err
+	}
+	// Named, so that the transport does not ask for gzip and unpack it: the size
+	// and the digest are of the bytes as they are sent.
+	req.Header.Set("Accept-Encoding", "identity")
+	hc := *c.hc
+	hc.Timeout = 0
+	// Whatever a caller's client does with a redirect, the key goes nowhere else.
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, ErrUnreachable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, &StatusError{Status: resp.StatusCode}
+	}
+	if resp.ContentLength > limit {
+		return resp.ContentLength, nil
+	}
+	n, err := io.Copy(w, io.LimitReader(bundleBody{resp.Body}, limit))
+	if err != nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return n, err
+}
+
+// bundleBody reads a body, and tells an error of the connection from one of the
+// writer that the body goes to.
+type bundleBody struct{ r io.Reader }
+
+func (b bundleBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && err != io.EOF {
+		err = ErrUnreachable
+	}
+	return n, err
 }
 
 // MaxOutputBatch is the most bytes of output the deployment takes in one
