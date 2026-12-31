@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -105,7 +107,7 @@ func checkSnapshot(t testing.TB, snap []byte) {
 	}
 	for p := snap; len(p) > 0; {
 		if p[0] < ' ' {
-			n := len(allowed.Find(p[:min(len(p), 64)]))
+			n := len(allowed.Find(p[:min(len(p), 128)]))
 			if n == 0 {
 				t.Fatalf("a snapshot holds %.20q", p)
 			}
@@ -362,5 +364,58 @@ func TestSnapshotFits(t *testing.T) {
 				t.Errorf("the cursor is %+v, want %+v", again.cursor, s.cursor)
 			}
 		})
+	}
+}
+
+// maxSnapshotMemory is what the package comment states for one call.
+const maxSnapshotMemory = 10 << 20
+
+// Every viewer that comes late costs a call, so a call must not take what the
+// whole of a hostile screen would be as text.
+func TestSnapshotMemoryIsBounded(t *testing.T) {
+	// A row of the cells that take the most to write out. Each changes all three
+	// colours and every style, and has all its marks.
+	var b strings.Builder
+	for i := range maxCols {
+		n := 100 + i%2
+		fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%d;58:2::%d:%d:%dm", n, n, n, n, n, n, n, n, n)
+		b.WriteString([]string{"\x1b[22;1;3;5;7;9;4:3m", "\x1b[22;2;23;25;27;29;4:5m"}[i%2])
+		b.WriteString("𝐱" + strings.Repeat("\U00010a01", maxMarks))
+	}
+	hostile := screenOf(maxCols, 1, b.String()).row()
+	fill := func(lines []*line) {
+		for _, l := range lines {
+			// To write that text for every line would take most of a minute.
+			*l = line{cells: slices.Clone(hostile.cells), n: hostile.n, marks: slices.Clone(hostile.marks)}
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		rows uint16
+		alt  bool
+	}{
+		{"both screens", maxRows, true},
+		{"main screen", maxRows, false},
+		{"lines above", 1, false},
+	} {
+		s := New(maxCols, tt.rows)
+		s.Write([]byte(strings.Repeat("\n", maxHistory+maxRows)))
+		if tt.alt {
+			s.Write([]byte("\x1b[?1049h"))
+			fill(s.alt.rows)
+		}
+		fill(s.main.rows)
+		fill(s.history.slots)
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		snap := s.Snapshot()
+		runtime.ReadMemStats(&after)
+		checkSnapshot(t, snap)
+		n := after.TotalAlloc - before.TotalAlloc
+		if n > maxSnapshotMemory {
+			t.Errorf("%s: a snapshot allocates %d bytes, want at most %d", tt.name, n, maxSnapshotMemory)
+		}
+		t.Logf("%s: a snapshot of %d bytes allocates %.1f MiB", tt.name, len(snap), float64(n)/(1<<20))
 	}
 }
