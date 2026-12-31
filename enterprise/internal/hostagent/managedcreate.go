@@ -269,6 +269,12 @@ func newSandboxRecords(stateDir, connector string) sandboxRecords {
 // stop or a remove act on a sandbox created as another one.
 func (s sandboxRecords) read(sandbox string) (r sandboxRecord, ok bool, err error) {
 	b, err := hoststmt.ReadFile(s.dir, sandbox+".json", maxSandboxRecord)
+	// A write that puts its file in place between the look at the path and the
+	// open reads as another file swapped in. The stopper and the terminal
+	// connections read without the lock of the sandbox, so they look again.
+	for tries := 0; errors.Is(err, hoststmt.ErrNotRegular) && tries < 3; tries++ {
+		b, err = hoststmt.ReadFile(s.dir, sandbox+".json", maxSandboxRecord)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return sandboxRecord{}, false, nil
 	}
