@@ -38,6 +38,16 @@
 // The supervisor stays for up to ExitGrace after the program has ended, for the
 // clients to read the rest, and goes as soon as one has and none is behind.
 //
+// # Whether a supervisor is alive
+//
+// A supervisor holds a file lock for its whole life. Start takes the lock on a
+// new file and hands the open file over, so there is no moment at which a
+// supervisor that was launched does not hold it. The supervisor closes its copy
+// in what it starts, so the lock is free once the supervisor is gone, also when
+// the program lives on. A held lock means alive and a free one gone. The pid in
+// the state decides nothing, as a later process can have it, and a /proc mounted
+// with hidepid shows neither.
+//
 // # What an end proves
 //
 // An End sends SIGHUP to the program's process group on the host, then SIGTERM

@@ -158,6 +158,10 @@ func Run(ctx context.Context, dir string, stdin io.Reader, program Program) erro
 	defer stop()
 	// A core file would put the terminal on disk.
 	noCoreFile()
+	// Before anything is started: a program that inherited the lock would hold it
+	// past the end of this process.
+	unix.CloseOnExec(lockFD)
+	ownLock = os.NewFile(lockFD, "lock")
 	ln, err := listenOn(listenerFD)
 	if err != nil {
 		return errors.New("termsup: no Unix socket was handed to the supervisor")
@@ -165,6 +169,11 @@ func Run(ctx context.Context, dir string, stdin io.Reader, program Program) erro
 	defer ln.Close()
 	return supervise(ctx, dir, stdin, ln, program)
 }
+
+// ownLock is the lock of this supervisor. Nothing closes it, so the kernel lets
+// go of it when the process ends, however that comes. It is in a variable as an
+// os.File that nothing refers to is closed when it is collected.
+var ownLock *os.File
 
 // listener is the socket that clients connect to. A connection it returns is
 // closed at exec from the start: the program must never inherit one, as it could
@@ -186,8 +195,6 @@ func supervise(ctx context.Context, dir string, stdin io.Reader, ln listener, pr
 	if err != nil {
 		return err
 	}
-	// Not before the job is there: Start reads the start time of this process
-	// before it sends the job, and may not be able to after this.
 	noDump()
 	// Start records this process before it sends the job, so a stray supervisor
 	// stops here and never writes over the state of another.
@@ -195,7 +202,7 @@ func supervise(ctx context.Context, dir string, stdin io.Reader, ln listener, pr
 	if err != nil {
 		return err
 	}
-	if st.StartID != job.StartID || st.Status != Starting || st.PID != os.Getpid() || !st.supervisorAlive() {
+	if st.StartID != job.StartID || st.Status != Starting || st.PID != os.Getpid() || !holdsLock(root, st.StartID) {
 		return errors.New("termsup: the directory was not claimed for this supervisor")
 	}
 	master, slave, err := ptyrelay.OpenPty()
@@ -283,6 +290,20 @@ func supervise(ctx context.Context, dir string, stdin io.Reader, ln listener, pr
 	others.Wait()
 	s.removeSocket(root)
 	return err
+}
+
+// holdsLock reports whether the lock this process was handed is that of the
+// start id. Start took it before it launched this process.
+func holdsLock(root *os.Root, startID string) bool {
+	if ownLock == nil {
+		return false
+	}
+	mine, err := ownLock.Stat()
+	if err != nil {
+		return false
+	}
+	named, err := root.Lstat(lockName(startID))
+	return err == nil && os.SameFile(mine, named)
 }
 
 // linger returns once a client has been sent the exit and none is still behind,
