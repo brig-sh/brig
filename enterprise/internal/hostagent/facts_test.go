@@ -370,7 +370,7 @@ func TestTheAgentReportsHostFactsOnceAnnounced(t *testing.T) {
 
 // On macOS the hull in place decides whether a terminal is served, also after it
 // was replaced under the agent, and the first answer waits for the first probe. A
-// probe that fails says no.
+// probe that fails changes nothing, and before one that answered nothing is known.
 func TestServesTerminalGoesByTheHullInPlace(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "hull")
 	install := func(content string) {
@@ -386,7 +386,8 @@ func TestServesTerminalGoesByTheHullInPlace(t *testing.T) {
 	h := &hostFacts{readers: f, rt: factsRuntime{kind: "hull", bin: bin}, first: make(chan struct{})}
 	ctx, cancel := context.WithCancel(t.Context())
 	answer := make(chan bool, 1)
-	go func() { answer <- h.servesTerminal(ctx) }()
+	serves := func() bool { got, _ := h.servesTerminal(t.Context()); return got }
+	go func() { got, _ := h.servesTerminal(ctx); answer <- got }()
 	select {
 	case got := <-answer:
 		t.Fatalf("it answered %v before any probe", got)
@@ -402,7 +403,7 @@ func TestServesTerminalGoesByTheHullInPlace(t *testing.T) {
 		t.Helper()
 		install(content)
 		h.refresh(time.Now())
-		if got := h.servesTerminal(t.Context()); got != want {
+		if got := serves(); got != want {
 			t.Errorf("%s: it serves a terminal: %v, want %v", what, got, want)
 		}
 	}
@@ -412,23 +413,31 @@ func TestServesTerminalGoesByTheHullInPlace(t *testing.T) {
 	check("a newer one", "abc", true)
 	fail = errors.New("signal: killed")
 	h.refresh(time.Now().Add(versionRefresh))
-	if !h.servesTerminal(t.Context()) {
+	if !serves() {
 		t.Error("a report of the same hull that failed withdrew it")
 	}
-	check("one that does not answer", "abcd", false)
+	check("one that does not answer", "abcd", true)
 	if got := h.read().Runtime.Version; got != "0.3.3" {
 		t.Errorf("the version is %q, want the one it printed", got)
 	}
 	fail = nil
 	h.refresh(time.Now().Add(versionRefresh + 2*versionRetry))
-	if !h.servesTerminal(t.Context()) {
+	if !serves() {
 		t.Error("a report that failed was not asked for again")
 	}
 	says = false
 	h.refresh(time.Now().Add(3 * versionRefresh))
-	if h.servesTerminal(t.Context()) {
+	if serves() {
 		t.Error("the same hull now says no, and it still serves a terminal")
 	}
 	h.readers.os = "linux"
 	check("the same on Linux", "abcd", true)
+
+	mute := &hostFacts{readers: f, rt: h.rt, first: make(chan struct{})}
+	mute.readers.ttySignals = func(string) (bool, error) { return false, errors.New("signal: killed") }
+	close(mute.first)
+	mute.refresh(time.Now())
+	if served, known := mute.servesTerminal(t.Context()); served || known {
+		t.Errorf("a hull that never answered: served %v, known %v", served, known)
+	}
 }

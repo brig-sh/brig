@@ -196,7 +196,7 @@ func (x *termEnv) commander(t *testing.T, log *termAnswers) *managedCommander {
 	m.list, m.homes = x.rt.List, newSandboxHomes(x.stateDir, managedConnector)
 	m.sleep = func(ctx context.Context, _ time.Duration) bool { return sleepCtx(ctx, 5*time.Millisecond) }
 	m.terminals, m.terminal = x.terms, x.cfg.contain.terminal
-	m.terminalServed = func() bool { return true }
+	m.terminalServed = func() (bool, bool) { return true, true }
 	return m
 }
 
@@ -922,7 +922,8 @@ func TestOnlyHullAnnouncesTerminals(t *testing.T) {
 
 // On macOS a terminal takes a hull that says it passes the signals on. The agent
 // announces it and serves it with one, and does neither with one that does not
-// say so or whose report it cannot read. On Linux each hull serves it.
+// say so. While its report cannot be read, a start is left for later. On Linux each
+// hull serves it.
 func TestTheHullOfTheHostDecidesOnTerminals(t *testing.T) {
 	const none, no = `{"run":{"hostname":true}}`, `{"exec":{"ttySignals":false}}`
 	for _, c := range []struct {
@@ -946,7 +947,17 @@ func TestTheHullOfTheHostDecidesOnTerminals(t *testing.T) {
 				x.mr.room.pollWant = `{"wait_s":25,"capabilities":["sandbox_policy"]}`
 			}
 			x.deliver(x.startCommand("s1", startArgs(1, 1)))
-			x.runUntil(t, func() bool { return len(x.results()) == 1 && x.polls() >= 3 })
+			unread := c.goos == "darwin" && c.report == ""
+			x.runUntil(t, func() bool { return (unread || len(x.results()) == 1) && x.polls() >= 3 })
+			if unread {
+				if got := x.results(); len(got) != 0 {
+					t.Errorf("the start is answered %+v", got)
+				}
+				if rec, _, _ := x.record(); rec.Terminal != nil || len(x.hull.execs(t)) != 0 {
+					t.Errorf("the start left %+v and hull was run as %q", rec.Terminal, x.hull.execs(t))
+				}
+				return
+			}
 			got := managedPayload(t, x.results()[0])
 			if c.served {
 				checkConfirmed(t, "the start", got, 1)
@@ -959,6 +970,39 @@ func TestTheHullOfTheHostDecidesOnTerminals(t *testing.T) {
 				t.Errorf("the start left %+v and hull was run as %q", rec.Terminal, x.hull.execs(t))
 			}
 		})
+	}
+}
+
+// A host that stopped serving terminals still ends a program that it started, and
+// answers a start by what it knows: not run when hull said no, nothing when hull
+// has not answered yet, unless the start has expired.
+func TestAHostThatStoppedServingEndsItsProgram(t *testing.T) {
+	x := newTermEnv(t)
+	log := &termAnswers{}
+	m := x.commander(t, log)
+	checkConfirmed(t, "the start", answerTo(t, m, log, x.startCommand("s1", startArgs(1, 1))), 1)
+	x.ready(t)
+	served, known := false, false
+	m.terminalServed = func() (bool, bool) { return served, known }
+	again := x.startCommand("s2", startArgs(2, 2))
+	m.handle(t.Context(), again)
+	if got := log.of(again.ID); len(got) != 0 {
+		t.Errorf("a start before hull has answered is answered %+v", got)
+	}
+	checkConfirmed(t, "the end", answerTo(t, m, log, x.endCommand("e1", testBootID, termSession, 1)), 1)
+	if x.active(testBootID) {
+		t.Error("the program still runs")
+	}
+	known = true
+	if got := answerTo(t, m, log, again); got.Confirmed || !strings.Contains(got.Detail, "does not run terminal_start") {
+		t.Errorf("a start once hull said no is answered %+v", got)
+	}
+	known = false
+	late := x.startCommand("s3", startArgs(2, 2))
+	now := m.now
+	m.now = func() time.Time { return now().Add(24 * time.Hour) }
+	if got := answerTo(t, m, log, late); got.Confirmed || !strings.Contains(got.Detail, "expired") {
+		t.Errorf("an expired start is answered %+v", got)
 	}
 }
 

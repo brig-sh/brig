@@ -191,9 +191,10 @@ type managedCommander struct {
 	// given its guest home and the directory of its supervisor, without starting
 	// it. It is nil on a host whose runtime has no terminal.
 	terminal func(rec sandboxRecord, home, dir string) (terminalExec, error)
-	// terminalServed says whether the runtime as it is now can serve a terminal:
-	// see hostFacts.servesTerminal. See servesTerminal too.
-	terminalServed func() bool
+	// terminalServed says whether the runtime as it is now can serve a terminal,
+	// and whether that is known yet: see hostFacts.servesTerminal. See
+	// servesTerminal too.
+	terminalServed func() (served, known bool)
 	// terminalUnserved is whether the log says that it cannot. Only the poll loop
 	// uses it.
 	terminalUnserved bool
@@ -712,15 +713,19 @@ func (m *managedCommander) run(ctx context.Context) {
 	}
 }
 
-// servesTerminal reports whether this host runs the terminal commands. One that
-// does not announce them answers them as not run.
-func (m *managedCommander) servesTerminal() bool {
-	return m.terminal != nil && m.terminalServed != nil && m.terminalServed()
+// servesTerminal reports whether this host starts programs on a terminal, and
+// whether that is known yet. One that does not announces nothing of it and answers
+// a start as not run. It still ends a program that it has on record.
+func (m *managedCommander) servesTerminal() (served, known bool) {
+	if m.terminal == nil || m.terminalServed == nil {
+		return false, true
+	}
+	return m.terminalServed()
 }
 
 // capabilities is what this host announces.
 func (m *managedCommander) capabilities() []string {
-	served := m.servesTerminal()
+	served, _ := m.servesTerminal()
 	if unserved := m.terminal != nil && !served; unserved != m.terminalUnserved {
 		m.terminalUnserved = unserved
 		if unserved {
@@ -1179,7 +1184,15 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 		return
 	}
 	var res managedResult
+	startServed, known := true, true
+	if cmd.TerminalStart != nil {
+		startServed, known = m.servesTerminal()
+	}
 	switch {
+	case !known && !expired:
+		// The deployment delivers it again, and the hull may have answered by then.
+		m.leaveTerminal(cmd, "hull has not said yet whether it can serve a terminal", nil)
+		return
 	case cmd.Kind == hoststmt.ManagedExec:
 		// Before the cases below judge its not_after: one accepted runs to its
 		// own timeout, however late its answer.
@@ -1188,7 +1201,7 @@ func (m *managedCommander) handleManaged(ctx context.Context, id string, stmt, s
 			m.logf("managed command %s: exec in %s, left for the next agent because this one is stopping", id, cmd.Sandbox)
 			return
 		}
-	case (cmd.TerminalStart != nil || cmd.TerminalEnd != nil) && m.servesTerminal():
+	case cmd.TerminalStart != nil && startServed, cmd.TerminalEnd != nil && m.terminals != nil:
 		// Before the cases below judge its not_after too: a repeat of a start is
 		// answered with what it made, however late. The record of the sandbox
 		// says what was accepted, so the journal holds only the answer.
