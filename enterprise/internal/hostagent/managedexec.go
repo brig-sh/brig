@@ -126,6 +126,12 @@ func (m *managedCommander) checkExec(cmd hoststmt.ManagedCommand, values control
 	if !m.permitted() {
 		return nil, errors.New("the managed lease no longer allows commands, so nothing was run")
 	}
+	// The host's own record says that a version 1 create made the sandbox, not a
+	// field of the command. A terminal is what runs there, and an exec would
+	// bring it the values that the create promised to keep out.
+	if rec, ok, err := m.records.read(cmd.Sandbox); err == nil && ok && rec.interactive() {
+		return nil, fmt.Errorf("%s is an interactive_sandbox, made by a version 1 create, and takes no exec; nothing was run", cmd.Sandbox)
+	}
 	// What a create that was cut off left gets that reason first: it has no
 	// boot time, and refMismatch would refuse it as another boot.
 	if rec, ok, err := m.records.read(cmd.Sandbox); err == nil && ok && rec.SandboxRef == cmd.SandboxRef && !rec.Started {

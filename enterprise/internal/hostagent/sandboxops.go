@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/brig-sh/brig/internal/creds"
 	brigruntime "github.com/brig-sh/brig/internal/runtime"
 	"github.com/brig-sh/brig/internal/wrap"
 )
@@ -27,6 +28,9 @@ type sandboxOps struct {
 	// homes are the guest homes the agent keeps for the sandboxes it created.
 	// brig deletes only a home it chose itself, so remove deletes these.
 	homes sandboxHomes
+	// openStore replaces the secret store of a sandbox that load resolves, for
+	// the tests. Nil leaves it brig's own.
+	openStore func() (creds.SecretReader, error)
 }
 
 // config is the wrap.Config brig stop and brig rm would build for sandbox,
