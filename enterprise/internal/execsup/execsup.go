@@ -258,11 +258,16 @@ func Start(dir string, job Job, argv []string) error {
 // too: see selectsContainerd. A runtime's other settings, such as
 // HULL_BOOT_ASSETS or CNI_PATH, are not among them: a job that names one, or
 // holds a value found in it, drops it, and the runtime then uses its default.
-func launchEnv(environ []string, job Job) []string {
+func launchEnv(environ []string, job Job) []string { return LaunchEnv(environ, job.Env) }
+
+// LaunchEnv is launchEnv for the values of vars. It is exported for the other
+// supervisor of the host agent (internal/termsup), so that the names that stay
+// are one list.
+func LaunchEnv(environ []string, vars []Var) []string {
 	var env []string
 	for _, kv := range environ {
 		name, val, _ := strings.Cut(kv, "=")
-		if runtime.ReadsForItself(name) || selectsContainerd(name) || !holdsVar(name, val, job.Env) {
+		if runtime.ReadsForItself(name) || selectsContainerd(name) || !holdsVar(name, val, vars) {
 			env = append(env, kv)
 		}
 	}
