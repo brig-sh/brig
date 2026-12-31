@@ -40,6 +40,9 @@ const (
 
 	// maxPending is the input queued for a program that does not read it.
 	maxPending = 1 << 20
+	// hungUpCheck is how often input that waits for room in the queue looks
+	// whether its client is still there.
+	hungUpCheck = time.Second
 )
 
 // Overridden by the tests, which cannot wait the real durations or be another
@@ -136,6 +139,9 @@ type client struct {
 	told, writing bool
 	// deaf is set when a write failed, and gone when the reads have ended.
 	deaf, gone bool
+	// dropped is set when the client went while its input waited for room. That
+	// input is not queued, and so nothing that it typed after it is.
+	dropped bool
 }
 
 // Run is the supervisor: it reads the job Start sends on stdin, runs it through
@@ -151,11 +157,7 @@ func Run(ctx context.Context, dir string, stdin io.Reader, program Program) erro
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer stop()
 	// A core file would put the terminal on disk.
-	var core unix.Rlimit
-	if unix.Getrlimit(unix.RLIMIT_CORE, &core) == nil {
-		core.Cur = 0
-		_ = unix.Setrlimit(unix.RLIMIT_CORE, &core)
-	}
+	noCore()
 	// FileListener makes a copy that is closed at exec. The descriptor itself
 	// is not, and the program must not inherit it.
 	f := os.NewFile(listenerFD, "socket")
@@ -295,9 +297,15 @@ func (s *supervisor) linger() {
 	}
 }
 
+// behind reports whether a client has something left to read: a subscriber the
+// exit, and any other the last report.
 func (s *supervisor) behind() bool {
 	for c := range s.clients {
-		if !c.deaf && (!c.told || c.writing) {
+		done := c.told
+		if !c.subscribed {
+			done = c.reported == s.state.Status
+		}
+		if !c.deaf && (!done || c.writing) {
 			return true
 		}
 	}
@@ -473,17 +481,55 @@ func waitReadable(fd, wake int, timeout time.Duration) (fdReady, wakeReady bool,
 	}
 }
 
-// queueInput queues p for the program, in the order the calls come. While the
-// queue is full it waits, which holds up the client that sent p and no other.
+// queueInput queues p for the program, in the order the calls come. The clients
+// share the queue. While it is full the call waits, and with it every client
+// that sends input or an interrupt. Their output goes on, and a resize, a
+// terminate, a hang up and an end do not pass through the queue.
+//
+// An interrupt keeps its place behind the input before it. Ahead of that, it
+// would let a line run that a person typed and then cancelled.
 func (s *supervisor) queueInput(c *client, p []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for len(s.pending)+len(p) > maxPending && !s.stopped && !c.gone {
+	for len(s.pending)+len(p) > maxPending && !s.stopped && !c.dropped {
+		// The goroutine that waits here is the one that would read the end of
+		// the connection, so it has to ask for it.
+		timer := time.AfterFunc(hungUpCheck, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.cond.Broadcast()
+		})
 		s.cond.Wait()
+		timer.Stop()
+		c.dropped = hungUp(c.conn)
 	}
-	if !s.stopped {
+	if !s.stopped && !c.dropped {
 		s.pending = append(s.pending, p...)
 		s.cond.Broadcast()
+	}
+}
+
+// hungUp reports whether the other end of conn has closed it, also while bytes
+// it sent before are unread.
+func hungUp(conn *net.UnixConn) bool {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return true
+	}
+	fds := []unix.PollFd{{Events: unix.POLLIN}}
+	err = raw.Control(func(fd uintptr) {
+		fds[0].Fd = int32(fd)
+		_, _ = unix.Poll(fds, 0)
+	})
+	return err != nil || fds[0].Revents&unix.POLLHUP != 0
+}
+
+// noCoreFile sets the limit of a core file to zero.
+func noCoreFile() {
+	var core unix.Rlimit
+	if unix.Getrlimit(unix.RLIMIT_CORE, &core) == nil {
+		core.Cur = 0
+		_ = unix.Setrlimit(unix.RLIMIT_CORE, &core)
 	}
 }
 
