@@ -553,7 +553,9 @@ type Options struct {
 	// ReadOnlyShares are directories of the host the boot shows the guest
 	// read-only, beside its home and its project. Whoever asks owns them and
 	// keeps anything secret out: brig does not look at what they hold. A later
-	// run of the sandbox that boots it again does not bring them back.
+	// run of the sandbox that boots it again does not bring them back. Load
+	// refuses them on any runtime but hull, as no other one is told of the flag
+	// and the guest could write to them.
 	ReadOnlyShares []runtime.Share
 	// Identity, when set, names the sandbox, the home, the index entry and
 	// the settings prefix in place of the profile's name. BRIG_NAME and
@@ -571,6 +573,9 @@ type Options struct {
 
 // Load resolves the configuration for one invocation.
 func Load(t profile.Profile, o Options, rt runtime.Runtime) (*Config, error) {
+	if len(o.ReadOnlyShares) > 0 && (rt == nil || rt.Kind() != "hull") {
+		return nil, errors.New("only hull shows a sandbox a read-only directory of the host")
+	}
 	envAgent := t.Name
 	if o.Identity != nil {
 		envAgent = o.Identity.EnvAgent
